@@ -44,22 +44,33 @@ async def _count(table: str) -> int:
         return result.scalar_one()
 
 
+async def _drop(table: str) -> None:
+    async with context(actor=system("t"), org=None) as ctx:
+        await ctx.session.execute(text(f"DROP TABLE IF EXISTS {table}"))
+
+
 async def test_context_commits_on_clean_exit(database: Database) -> None:
     async with context(actor=system("t"), org=None) as ctx:
         await ctx.session.execute(text("CREATE TABLE t_commit (id INTEGER)"))
-    async with context(actor=system("t"), org=None) as ctx:
-        await ctx.session.execute(text("INSERT INTO t_commit (id) VALUES (1)"))
-    assert await _count("t_commit") == 1
+    try:
+        async with context(actor=system("t"), org=None) as ctx:
+            await ctx.session.execute(text("INSERT INTO t_commit (id) VALUES (1)"))
+        assert await _count("t_commit") == 1
+    finally:
+        await _drop("t_commit")
 
 
 async def test_context_rolls_back_on_exception(database: Database) -> None:
     async with context(actor=system("t"), org=None) as ctx:
         await ctx.session.execute(text("CREATE TABLE t_rollback (id INTEGER)"))
-    with pytest.raises(RuntimeError):
-        async with context(actor=system("t"), org=None) as ctx:
-            await ctx.session.execute(text("INSERT INTO t_rollback (id) VALUES (1)"))
-            raise RuntimeError("boom")
-    assert await _count("t_rollback") == 0
+    try:
+        with pytest.raises(RuntimeError):
+            async with context(actor=system("t"), org=None) as ctx:
+                await ctx.session.execute(text("INSERT INTO t_rollback (id) VALUES (1)"))
+                raise RuntimeError("boom")
+        assert await _count("t_rollback") == 0
+    finally:
+        await _drop("t_rollback")
 
 
 async def test_emit_collects_pending_events(database: Database) -> None:

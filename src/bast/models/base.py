@@ -2,6 +2,7 @@
 
     class Order(Model):
         customer: Customer                       # belongs-to: `customer_id` + FK
+        customer_id: int                         # optional: declares the FK column for typing
         total: Decimal
         status: Literal["pending", "approved"] = "pending"
         items: HasMany["OrderItem"]              # reverse of OrderItem.order
@@ -10,14 +11,18 @@
             expose = ["list", "get"]
 
 Every model gets `id`, `created_at` and `updated_at`; tenant models (the
-default) also get `organization_id`. The declaration is validated completely
-before anything is registered, so a bad declaration leaves no trace.
+default) also get `organization_id`. Generated columns can be annotated for the
+type checker (`customer_id: int`, `organization_id: int` on a tenant model):
+the annotation must match the generated column and adds nothing else. The
+declaration is validated completely before anything is registered, so a bad
+declaration leaves no trace.
 """
 
 import builtins
 import re
 import sys
-from dataclasses import dataclass, field as dataclass_field
+from dataclasses import dataclass, replace
+from dataclasses import field as dataclass_field
 from datetime import datetime
 from typing import Any, ClassVar, Final, Literal, cast, get_args, get_origin
 
@@ -87,7 +92,8 @@ class Model:
     id: int
     created_at: datetime
     updated_at: datetime
-    organization_id: int
+    # `organization_id` is deliberately not declared here: global models have no such column.
+    # Tenant models that read it declare `organization_id: int` themselves.
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
@@ -252,11 +258,16 @@ def _declare(cls: type[Model]) -> None:
             raise ConfigurationError(f"{where}: cannot evaluate annotation {raw!r} ({exc})") from exc
         if get_origin(annotation) is ClassVar:
             continue
-        if attr in reserved or hasattr(Model, attr):
-            raise ConfigurationError(f"{where}: {attr!r} is reserved by Bast")
-
         value = cls.__dict__.get(attr, MISSING)
         options = value if isinstance(value, FieldOptions) else FieldOptions(default=value)
+
+        if attr == "organization_id" and not global_model:
+            _check_generated_annotation(where, annotation, options, nullable=False)
+            if options.unique:
+                raise ConfigurationError(f"{where}: organization_id cannot be unique")
+            continue  # typing-only declaration of the generated tenant column
+        if attr in reserved or hasattr(Model, attr):
+            raise ConfigurationError(f"{where}: {attr!r} is reserved by Bast")
 
         if get_origin(annotation) is HasMany:
             target_name = _model_name(get_args(annotation)[0])
@@ -277,8 +288,12 @@ def _declare(cls: type[Model]) -> None:
             if options.default is not MISSING or options.max_length is not None:
                 raise ConfigurationError(f"{where}: a belongs-to relation takes no default or max_length")
             column = f"{attr}_id"
-            if column in fields or column in raw_annotations:
-                raise ConfigurationError(f"{where}: belongs-to column {column!r} clashes with a field")
+            unique = options.unique
+            if column in fields:  # `<attr>_id: int` was annotated first
+                explicit = fields.pop(column)
+                if explicit.relation is not None:
+                    raise ConfigurationError(f"{where}: column {column!r} is already used")
+                unique = unique or explicit.unique
             relations[attr] = Relation(
                 name=attr, kind="belongs_to", target_name=target_name, column=column, nullable=nullable
             )
@@ -286,7 +301,7 @@ def _declare(cls: type[Model]) -> None:
                 name=column,
                 python_type=int,
                 nullable=nullable,
-                unique=options.unique,
+                unique=unique,
                 index=True,
                 relation=attr,
             )
@@ -297,8 +312,12 @@ def _declare(cls: type[Model]) -> None:
             literal_values(inner)
         except UnsupportedType:
             raise ConfigurationError(f"{where}: unsupported field type {raw!r}") from None
-        if attr in fields:
-            raise ConfigurationError(f"{where}: clashes with a belongs-to column")
+        existing = fields.get(attr)
+        if existing is not None and existing.relation is not None:
+            # `<relation>_id: int` annotated after its belongs-to: typing-only (checked below).
+            if options.unique:
+                fields[attr] = replace(existing, unique=True)
+            continue
         if options.default is None and not nullable:
             raise ConfigurationError(f"{where}: default None needs an optional type (`X | None`)")
         allowed = literal_values(inner)
@@ -317,6 +336,16 @@ def _declare(cls: type[Model]) -> None:
     clashes = (set(fields) & set(relations)) | (set(fields) & reserved)
     if clashes:
         raise ConfigurationError(f"{name}: field name(s) clash: {', '.join(sorted(clashes))}")
+    for relation in relations.values():
+        if relation.column is not None:
+            explicit = raw_annotations.get(relation.column)
+            if explicit is not None:  # an annotated FK column must match the relation
+                _check_generated_annotation(
+                    f"{name}.{relation.column}",
+                    _evaluate(cls, explicit),
+                    _options_for(cls, relation.column),
+                    nullable=relation.nullable,
+                )
 
     # Everything is validated: build the table, then register.
     table = Table(table_name, registry.metadata, *_columns(fields, global_model))
@@ -338,6 +367,24 @@ def _declare(cls: type[Model]) -> None:
     except BaseException:
         registry.metadata.remove(table)
         raise
+
+
+def _options_for(cls: type, attr: str) -> FieldOptions:
+    value = cls.__dict__.get(attr, MISSING)
+    return value if isinstance(value, FieldOptions) else FieldOptions(default=value)
+
+
+def _check_generated_annotation(where: str, annotation: Any, options: FieldOptions, *, nullable: bool) -> None:
+    """An annotation of a generated id column (`customer_id`, `organization_id`) must match it."""
+    try:
+        inner, is_nullable = unwrap_optional(annotation)
+    except UnsupportedType:
+        inner, is_nullable = None, False
+    expected = "int | None" if nullable else "int"
+    if inner is not int or is_nullable != nullable:
+        raise ConfigurationError(f"{where}: a generated id column must be annotated `{expected}`")
+    if options.default is not MISSING or options.max_length is not None or options.index:
+        raise ConfigurationError(f"{where}: a generated id column takes no default, index or max_length")
 
 
 def _columns(fields: dict[str, FieldSpec], global_model: bool) -> list[Any]:

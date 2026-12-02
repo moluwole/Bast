@@ -11,7 +11,15 @@ from bast.db import Database
 from bast.errors import ConfigurationError
 from bast.models import registry
 from bast.tenancy import Organization
-from tests.support.shop_models import Country, Customer, Order, OrderItem
+from tests.support.shop_models import (
+    Country,
+    Customer,
+    Order,
+    OrderItem,
+    customer_id_of,
+    order_id_of,
+    organization_id_of,
+)
 
 
 def test_table_name_and_columns() -> None:
@@ -138,19 +146,62 @@ def test_reserved_field_name_raises() -> None:
     assert "BadReservedModel" not in registry.models
 
 
-def test_belongs_to_column_clash_raises() -> None:
-    with pytest.raises(ConfigurationError, match="customer_id"):
+def test_explicit_fk_annotation_is_the_generated_column() -> None:
+    registry.configure()
+    assert list(Order.__bast__.fields) == ["customer_id", "total", "status"]
+    assert Order.__bast__.fields["customer_id"].relation == "customer"
+    assert list(OrderItem.__bast__.fields)[0] == "order_id"  # annotated before its belongs-to
+    assert OrderItem.__bast__.fields["order_id"].relation == "order"
+    assert {fk.target_fullname for fk in OrderItem.__table__.c["order_id"].foreign_keys} == {"orders.id"}
+    assert set(Order.input_model(partial=False).model_fields) == {"customer_id", "total", "status"}
+    assert "organization_id" not in Customer.input_model(partial=False).model_fields
+    order = Order(customer_id=7, total=Decimal("1"))
+    assert customer_id_of(order) == 7
+    assert order_id_of(OrderItem(order_id=3)) == 3
+    assert organization_id_of(Customer(organization_id=5)) == 5
 
-        class BadClashModel(Model):
-            customer: Customer
-            customer_id: int
 
+def test_explicit_nullable_fk_annotation_must_match() -> None:
+    class DeclOptionalFk(Model):
+        customer: Customer | None
+        customer_id: int | None
+
+    try:
+        assert DeclOptionalFk.__table__.c["customer_id"].nullable is True
+    finally:
+        registry.unregister("DeclOptionalFk")
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda: type("BadFkStr", (Model,), {"__annotations__": {"customer": Customer, "customer_id": str}}),
+        lambda: type(
+            "BadFkFirst", (Model,), {"__annotations__": {"customer_id": "int | None", "customer": Customer}}
+        ),
+        lambda: type(
+            "BadFkNullable", (Model,), {"__annotations__": {"customer": Customer | None, "customer_id": int}}
+        ),
+        lambda: type(
+            "BadFkDefault",
+            (Model,),
+            {"__annotations__": {"customer": Customer, "customer_id": int}, "customer_id": 1},
+        ),
+        lambda: type("BadOrgId", (Model,), {"__annotations__": {"organization_id": "int | None"}}),
+    ],
+)
+def test_mismatched_generated_column_annotation_raises(build: Any) -> None:
+    with pytest.raises(ConfigurationError, match="_id"):
+        build()
+    assert not any(name.startswith("Bad") for name in registry.models)
+
+
+def test_belongs_to_organization_on_tenant_model_clashes() -> None:
     with pytest.raises(ConfigurationError, match="organization_id"):
 
         class BadOrgModel(Model):
             organization: Organization
 
-    assert "BadClashModel" not in registry.models
     assert "BadOrgModel" not in registry.models
 
 

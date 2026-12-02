@@ -1,0 +1,372 @@
+"""`Model`: data-only declarations, turned into tables behind the scenes.
+
+    class Order(Model):
+        customer: Customer                       # belongs-to: `customer_id` + FK
+        total: Decimal
+        status: Literal["pending", "approved"] = "pending"
+        items: HasMany["OrderItem"]              # reverse of OrderItem.order
+
+        class Meta:
+            expose = ["list", "get"]
+
+Every model gets `id`, `created_at` and `updated_at`; tenant models (the
+default) also get `organization_id`. The declaration is validated completely
+before anything is registered, so a bad declaration leaves no trace.
+"""
+
+import builtins
+import re
+import sys
+from dataclasses import dataclass, field as dataclass_field
+from datetime import datetime
+from typing import Any, ClassVar, Final, Literal, cast, get_args, get_origin
+
+from pydantic import BaseModel
+from sqlalchemy import Column, ForeignKey, Table, UniqueConstraint, func
+
+from bast.errors import ConfigurationError
+from bast.models import registry
+from bast.models.fields import (
+    ID_TYPE,
+    MISSING,
+    FieldOptions,
+    FieldSpec,
+    UnsupportedType,
+    UTCDateTime,
+    column_type,
+    literal_values,
+    unwrap_optional,
+)
+
+Operation = Literal["list", "get", "create", "update", "delete"]
+OPERATIONS: Final[frozenset[str]] = frozenset({"list", "get", "create", "update", "delete"})
+META_OPTIONS: Final[frozenset[str]] = frozenset({"table", "global_model", "expose", "plural"})
+
+
+@dataclass
+class Relation:
+    """A belongs-to or has-many relation; `target`/`remote_column` are set by `registry.configure()`."""
+
+    name: str
+    kind: Literal["belongs_to", "has_many"]
+    target_name: str
+    column: str | None = None  # belongs-to: the local foreign key column, `<name>_id`
+    nullable: bool = False
+    target: "type[Model] | None" = None
+    remote_column: str | None = None  # has-many: the foreign key column on the target
+
+
+@dataclass
+class ModelInfo:
+    """Everything Bast knows about a declared model."""
+
+    name: str
+    table_name: str
+    plural: str
+    global_model: bool
+    expose: tuple[Operation, ...]
+    fields: dict[str, FieldSpec]  # writable columns, in declaration order
+    relations: dict[str, Relation]
+    mapped: bool = False
+    schemas: dict[str, type[BaseModel]] = dataclass_field(default_factory=lambda: {})
+
+    @property
+    def attribute_names(self) -> frozenset[str]:
+        base = {"id", "created_at", "updated_at"}
+        if not self.global_model:
+            base.add("organization_id")
+        return frozenset(base | set(self.fields) | set(self.relations))
+
+
+class Model:
+    """Base class for Bast models. Subclass it and annotate fields; never instantiate it directly."""
+
+    __table__: ClassVar[Table]
+    __bast__: ClassVar[ModelInfo]
+
+    id: int
+    created_at: datetime
+    updated_at: datetime
+    organization_id: int
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        _declare(cls)
+
+    def __init__(self, **values: Any) -> None:
+        info = type(self).__bast__
+        unknown = set(values) - info.attribute_names
+        if unknown:
+            raise TypeError(f"{type(self).__name__} has no field(s) {', '.join(sorted(unknown))}")
+        for spec in info.fields.values():
+            if spec.name not in values and spec.has_default:
+                setattr(self, spec.name, spec.make_default())
+        for name, value in values.items():
+            setattr(self, name, value)
+
+    @classmethod
+    def input_model(cls, partial: bool = False) -> type[BaseModel]:
+        """Pydantic model for create (`partial=False`) or update (`partial=True`) input.
+
+        Excludes id, timestamps and organization_id; belongs-to is `<name>_id: int`.
+        """
+        from bast.models.schema import build_input_model
+
+        key = "patch" if partial else "input"
+        schemas = cls.__bast__.schemas
+        if key not in schemas:
+            schemas[key] = build_input_model(cls, partial=partial)
+        return schemas[key]
+
+    @classmethod
+    def output_model(cls) -> type[BaseModel]:
+        """Pydantic model that reads an instance (`model_validate(obj)`) for output."""
+        from bast.models.schema import build_output_model
+
+        schemas = cls.__bast__.schemas
+        if "output" not in schemas:
+            schemas["output"] = build_output_model(cls)
+        return schemas["output"]
+
+
+class HasMany[T: Model]:
+    """Annotation for the reverse side of a belongs-to: `items: HasMany["OrderItem"]`.
+
+    Load it explicitly with `await order.related("items")`.
+    """
+
+
+# --- declaration -------------------------------------------------------------------------------
+
+
+def snake_case(name: str) -> str:
+    name = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", name)
+    return re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name).lower()
+
+
+def pluralize(word: str) -> str:
+    if re.search(r"[^aeiou]y$", word):
+        return word[:-1] + "ies"
+    if re.search(r"(s|x|z|ch|sh)$", word):
+        return word + "es"
+    return word + "s"
+
+
+class _ModelRef:
+    """Stand-in for a model name that is not defined yet (a forward reference)."""
+
+    ref_name: ClassVar[str]
+
+
+class _AnnotationNamespace(dict[str, Any]):
+    """Locals for evaluating string annotations: unknown names become model references."""
+
+    def __init__(self, module_globals: dict[str, Any]) -> None:
+        super().__init__()
+        self._globals = module_globals
+
+    def __missing__(self, key: str) -> Any:
+        if key in self._globals or hasattr(builtins, key):
+            raise KeyError(key)  # let eval fall through to globals / builtins
+        if key in registry.models:
+            return registry.models[key]
+        return type(key, (_ModelRef,), {"ref_name": key})
+
+
+def _evaluate(cls: type, annotation: Any) -> Any:
+    if not isinstance(annotation, str):
+        return annotation
+    module = sys.modules.get(cls.__module__)
+    module_globals: dict[str, Any] = dict(vars(module)) if module is not None else {}
+    return eval(annotation, module_globals, _AnnotationNamespace(module_globals))  # noqa: S307
+
+
+def _model_name(target: Any) -> str | None:
+    """The model name an annotation refers to, or None if it is not a model reference."""
+    if isinstance(target, str):
+        return target if target.isidentifier() else None
+    forward_arg = getattr(target, "__forward_arg__", None)  # typing.ForwardRef
+    if isinstance(forward_arg, str):
+        return _model_name(forward_arg)
+    if isinstance(target, type) and issubclass(target, _ModelRef):
+        return target.ref_name
+    if isinstance(target, type) and issubclass(target, Model) and target is not Model:
+        return target.__name__
+    return None
+
+
+def _parse_meta(cls: type) -> tuple[str, str, bool, tuple[Operation, ...]]:
+    meta: Any = cls.__dict__.get("Meta")
+    meta_vars = cast(dict[str, Any], vars(meta)) if meta is not None else {}
+    options = {key: value for key, value in meta_vars.items() if not key.startswith("__")}
+    unknown = set(options) - META_OPTIONS
+    if unknown:
+        raise ConfigurationError(
+            f"{cls.__name__}.Meta: unknown option(s) {', '.join(sorted(unknown))}; "
+            f"allowed: {', '.join(sorted(META_OPTIONS))}"
+        )
+    global_model = options.get("global_model", False)
+    if not isinstance(global_model, bool):
+        raise ConfigurationError(f"{cls.__name__}.Meta.global_model must be a bool")
+    expose_raw: Any = options.get("expose", [])
+    expose_items: list[Any] = (
+        list(cast(tuple[Any, ...], expose_raw)) if isinstance(expose_raw, list | tuple) else [None]
+    )
+    if not all(isinstance(op, str) and op in OPERATIONS for op in expose_items):
+        raise ConfigurationError(
+            f"{cls.__name__}.Meta.expose must be a list of {', '.join(sorted(OPERATIONS))}"
+        )
+    expose = cast(tuple[Operation, ...], tuple(expose_items))
+    plural = options.get("plural") or pluralize(snake_case(cls.__name__))
+    table = options.get("table") or plural
+    if not isinstance(plural, str) or not isinstance(table, str):
+        raise ConfigurationError(f"{cls.__name__}.Meta.table and Meta.plural must be strings")
+    return table, plural, global_model, expose
+
+
+def _declare(cls: type[Model]) -> None:
+    name = cls.__name__
+    if any(issubclass(base, Model) and base is not Model for base in cls.__bases__):
+        raise ConfigurationError(f"{name}: subclassing another model is not supported")
+    if name in registry.models:
+        raise ConfigurationError(f"A model named {name!r} is already declared")
+
+    table_name, plural, global_model, expose = _parse_meta(cls)
+    if table_name in registry.metadata.tables:
+        raise ConfigurationError(f"{name}: table {table_name!r} is already used by another model")
+
+    reserved = {"id", "created_at", "updated_at"}
+    if not global_model:
+        reserved.add("organization_id")
+    fields: dict[str, FieldSpec] = {}
+    relations: dict[str, Relation] = {}
+    raw_annotations: dict[str, Any] = cls.__dict__.get("__annotations__", {})
+
+    for attr, raw in raw_annotations.items():
+        if attr.startswith("_") or attr == "Meta":
+            continue
+        where = f"{name}.{attr}"
+        try:
+            annotation = _evaluate(cls, raw)
+        except Exception as exc:
+            raise ConfigurationError(f"{where}: cannot evaluate annotation {raw!r} ({exc})") from exc
+        if get_origin(annotation) is ClassVar:
+            continue
+        if attr in reserved or hasattr(Model, attr):
+            raise ConfigurationError(f"{where}: {attr!r} is reserved by Bast")
+
+        value = cls.__dict__.get(attr, MISSING)
+        options = value if isinstance(value, FieldOptions) else FieldOptions(default=value)
+
+        if get_origin(annotation) is HasMany:
+            target_name = _model_name(get_args(annotation)[0])
+            if target_name is None:
+                raise ConfigurationError(f"{where}: HasMany[...] needs a model or model name")
+            if options != FieldOptions():
+                raise ConfigurationError(f"{where}: a HasMany relation takes no default or options")
+            relations[attr] = Relation(name=attr, kind="has_many", target_name=target_name)
+            continue
+
+        try:
+            inner, nullable = unwrap_optional(annotation)
+        except UnsupportedType:
+            raise ConfigurationError(f"{where}: unsupported field type {raw!r}") from None
+
+        target_name = _model_name(inner)
+        if target_name is not None:
+            if options.default is not MISSING or options.max_length is not None:
+                raise ConfigurationError(f"{where}: a belongs-to relation takes no default or max_length")
+            column = f"{attr}_id"
+            if column in fields or column in raw_annotations:
+                raise ConfigurationError(f"{where}: belongs-to column {column!r} clashes with a field")
+            relations[attr] = Relation(
+                name=attr, kind="belongs_to", target_name=target_name, column=column, nullable=nullable
+            )
+            fields[column] = FieldSpec(
+                name=column,
+                python_type=int,
+                nullable=nullable,
+                unique=options.unique,
+                index=True,
+                relation=attr,
+            )
+            continue
+
+        try:
+            column_type(inner, options.max_length)
+            literal_values(inner)
+        except UnsupportedType:
+            raise ConfigurationError(f"{where}: unsupported field type {raw!r}") from None
+        if attr in fields:
+            raise ConfigurationError(f"{where}: clashes with a belongs-to column")
+        if options.default is None and not nullable:
+            raise ConfigurationError(f"{where}: default None needs an optional type (`X | None`)")
+        allowed = literal_values(inner)
+        if allowed is not None and options.default not in (MISSING, None) and options.default not in allowed:
+            raise ConfigurationError(f"{where}: default {options.default!r} is not one of {allowed}")
+        fields[attr] = FieldSpec(
+            name=attr,
+            python_type=inner,
+            nullable=nullable,
+            default=options.default,
+            unique=options.unique,
+            index=options.index,
+            max_length=options.max_length,
+        )
+
+    clashes = (set(fields) & set(relations)) | (set(fields) & reserved)
+    if clashes:
+        raise ConfigurationError(f"{name}: field name(s) clash: {', '.join(sorted(clashes))}")
+
+    # Everything is validated: build the table, then register.
+    table = Table(table_name, registry.metadata, *_columns(fields, global_model))
+    try:
+        for attr in raw_annotations:
+            if attr in cls.__dict__ and (attr in fields or attr in relations):
+                delattr(cls, attr)  # defaults live on the column / FieldSpec, not the class
+        cls.__table__ = table
+        cls.__bast__ = ModelInfo(
+            name=name,
+            table_name=table_name,
+            plural=plural,
+            global_model=global_model,
+            expose=expose,
+            fields=fields,
+            relations=relations,
+        )
+        registry.register(cls)
+    except BaseException:
+        registry.metadata.remove(table)
+        raise
+
+
+def _columns(fields: dict[str, FieldSpec], global_model: bool) -> list[Any]:
+    items: list[Any] = [Column("id", ID_TYPE, primary_key=True, autoincrement=True)]
+    if not global_model:
+        items.append(
+            Column("organization_id", ID_TYPE, ForeignKey("organizations.id"), nullable=False, index=True)
+        )
+    for spec in fields.values():
+        sa_type = ID_TYPE if spec.relation else column_type(spec.python_type, spec.max_length)
+        default: Any = None
+        if spec.has_default:
+            default = spec.make_default if isinstance(spec.default, dict | list) else spec.default
+        items.append(
+            Column(
+                spec.name,
+                sa_type,
+                nullable=spec.nullable,
+                default=default,
+                index=spec.index,
+                unique=spec.unique and global_model,
+            )
+        )
+        if spec.unique and not global_model:
+            items.append(UniqueConstraint("organization_id", spec.name))  # unique per organization
+    items.append(Column("created_at", UTCDateTime(), nullable=False, server_default=func.now()))
+    items.append(
+        Column(
+            "updated_at", UTCDateTime(), nullable=False, server_default=func.now(), onupdate=func.now()
+        )
+    )
+    return items

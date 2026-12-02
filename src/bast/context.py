@@ -1,0 +1,82 @@
+"""Request context: who is acting, for which organization, in which transaction.
+
+The active context lives in a ContextVar, so each asyncio task (each request)
+sees only its own. This isolation is what keeps organizations apart.
+"""
+
+from collections.abc import AsyncGenerator
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from bast.db import get_database
+from bast.errors import MissingContextError
+
+ActorType = Literal["user", "api_key", "agent", "system", "anonymous"]
+Via = Literal["rest", "graphql", "tool", "internal"]
+
+
+@dataclass(frozen=True)
+class Actor:
+    type: ActorType
+    id: str | None
+    roles: frozenset[str] = frozenset()
+
+    def has_role(self, role: str) -> bool:
+        return "*" in self.roles or role in self.roles
+
+
+ANONYMOUS = Actor(type="anonymous", id=None)
+
+
+def system(name: str) -> Actor:
+    return Actor(type="system", id=name, roles=frozenset({"*"}))
+
+
+@dataclass
+class Context:
+    actor: Actor
+    organization_id: int | None
+    session: AsyncSession
+    pending_events: list[tuple[str, Any]] = field(default_factory=lambda: [])
+    via: Via = "internal"
+
+    def emit(self, name: str, payload: Any) -> None:
+        self.pending_events.append((name, payload))
+
+
+_current: ContextVar[Context | None] = ContextVar("bast_context", default=None)
+
+
+def current_context() -> Context:
+    ctx = _current.get()
+    if ctx is None:
+        raise MissingContextError()
+    return ctx
+
+
+async def _after_commit(ctx: Context) -> None:
+    """Hook point: Task 6 dispatches `ctx.pending_events` here."""
+
+
+@asynccontextmanager
+async def _context(actor: Actor, org: int | None, via: Via) -> AsyncGenerator[Context]:
+    async with get_database().session() as session:
+        ctx = Context(actor=actor, organization_id=org, session=session, via=via)
+        token = _current.set(ctx)
+        try:
+            async with session.begin():
+                yield ctx
+        finally:
+            _current.reset(token)
+    await _after_commit(ctx)
+
+
+def context(
+    *, actor: Actor, org: int | None, via: Via = "internal"
+) -> AbstractAsyncContextManager[Context]:
+    """Open a session and transaction; commit on clean exit, roll back on error."""
+    return _context(actor, org, via)

@@ -1,0 +1,50 @@
+import asyncio
+
+import pytest
+
+from bast.context import ANONYMOUS, Actor, context, current_context, system
+from bast.db import Database
+from bast.errors import MissingContextError
+
+
+async def test_current_context_without_context_raises() -> None:
+    with pytest.raises(MissingContextError):
+        current_context()
+
+
+async def test_context_sets_and_resets(database: Database) -> None:
+    async with context(actor=system("t"), org=1) as ctx:
+        assert current_context() is ctx
+        assert ctx.organization_id == 1
+    with pytest.raises(MissingContextError):
+        current_context()
+
+
+async def test_contexts_isolated_between_tasks(database: Database) -> None:
+    async def run(org: int) -> int | None:
+        async with context(actor=system("t"), org=org):
+            await asyncio.sleep(0)
+            return current_context().organization_id
+
+    assert await asyncio.gather(run(1), run(2)) == [1, 2]
+
+
+async def test_context_rolls_back_and_resets_on_exception(database: Database) -> None:
+    with pytest.raises(RuntimeError):
+        async with context(actor=system("t"), org=1):
+            raise RuntimeError("boom")
+    with pytest.raises(MissingContextError):
+        current_context()
+
+
+async def test_emit_collects_pending_events(database: Database) -> None:
+    async with context(actor=system("t"), org=None) as ctx:
+        ctx.emit("a", 1)
+        assert ctx.pending_events == [("a", 1)]
+
+
+def test_system_actor_has_every_role() -> None:
+    assert system("x").has_role("manager") is True
+    assert ANONYMOUS.has_role("manager") is False
+    assert Actor(type="user", id="1", roles=frozenset({"a"})).has_role("a") is True
+    assert Actor(type="user", id="1").has_role("a") is False

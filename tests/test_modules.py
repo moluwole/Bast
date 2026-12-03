@@ -39,7 +39,7 @@ def _write_config(root: Path, source: str) -> None:
 
 
 def test_unknown_feature_is_named(settings: Settings) -> None:
-    with pytest.raises(ConfigurationError, match=r"'databse'.*database, auth, organizations, audit, mail"):
+    with pytest.raises(ConfigurationError, match=r"'databse'.*database, auth, organizations, audit, jobs, mail"):
         Bast(features=["databse"], settings=settings)
 
 
@@ -115,7 +115,8 @@ def test_features_must_be_names_not_a_string(settings: Settings) -> None:
 
 
 def test_all_features_resolve(settings: Settings) -> None:
-    assert resolve(FEATURES, settings) == frozenset(FEATURES)
+    memory = settings.model_copy(update={"queue_driver": "memory"})  # `jobs` on the in-process queue
+    assert resolve(FEATURES, memory) == frozenset(FEATURES)
 
 
 def test_database_url_without_database_feature_warns(caplog: pytest.LogCaptureFixture, fresh_process: None) -> None:

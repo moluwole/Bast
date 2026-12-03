@@ -47,4 +47,5 @@ MODULE: Final = DatabaseModule(
     name="database",
     packages=(("sqlalchemy", "database"), ("alembic", "database")),
     imports=("bast.database", "bast.models"),
+    driven_by="DATABASE_URL",
 )

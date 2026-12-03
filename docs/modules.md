@@ -18,11 +18,12 @@ start with a message naming the fix. It never waits for the first request:
 
 | Mistake | What Bast says (abridged) |
 |---|---|
-| A misspelled feature | `Unknown feature 'databse': the features are database, auth, organizations, audit, mail` |
+| A misspelled feature | `Unknown feature 'databse': the features are database, auth, organizations, audit, jobs, mail` |
 | A missing dependency | `'auth' needs 'database': add it to features in config/app.py` |
 | A missing setting | `DATABASE_URL is not set: the 'database' feature needs it` |
 | A weak or missing key | `APP_KEY is not set: it signs access tokens`, `APP_KEY must be at least 32 bytes long` |
 | A missing install extra | `'auth' needs: pip install 'Bast[auth]'` |
+| A missing queue setting | `'jobs' needs REDIS_URL (or QUEUE_DRIVER=memory)` |
 | A missing database driver | `'database' needs: pip install 'Bast[sqlite]' (DATABASE_URL uses aiosqlite)` |
 | A `Model` with `database` off | `... needs the 'database' feature: add it to features in config/app.py` |
 
@@ -41,6 +42,7 @@ and a `.env` with a fresh `APP_KEY`.
 | `auth` | `database` | `Bast[auth]` | `APP_KEY` (at least 32 bytes), `ACCESS_TOKEN_TTL`, `REFRESH_TOKEN_TTL` |
 | `organizations` | `auth` | none beyond `auth` | `ORGANIZATION_HEADER` |
 | `audit` | `database` | none beyond `database` | none |
+| `jobs` | nothing (`database` for jobs with record parameters) | `Bast[jobs]` with `QUEUE_DRIVER=redis` (the default); none with `memory` | `QUEUE_DRIVER`, `REDIS_URL`, `JOB_STATUS_RETENTION`, `JOB_VISIBILITY_MARGIN` |
 | `mail` | nothing | none | `MAIL_MAILER`, `MAIL_HOST`, `MAIL_PORT`, `MAIL_USERNAME`, `MAIL_PASSWORD`, `MAIL_FROM_ADDRESS` |
 
 The kernel's own settings (`APP_NAME`, `DEBUG`, `DEFAULT_PAGE_SIZE`, `MAX_PAGE_SIZE`,

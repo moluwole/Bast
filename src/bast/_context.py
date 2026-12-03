@@ -17,7 +17,7 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
 ActorType = Literal["user", "api_key", "agent", "system", "anonymous"]
-Via = Literal["rest", "graphql", "tool", "internal"]
+Via = Literal["rest", "graphql", "tool", "internal", "job"]
 RequestJoin = Literal["continue", "finish"]
 """How a context joins the REST request's session (see `bast.hooks.SessionProvider.scope`)."""
 
@@ -74,6 +74,17 @@ class Context:
 
     def emit(self, name: str, payload: Any) -> None:
         self.pending_events.append((name, payload))
+
+    async def progress(self, done: int, total: int | None = None, note: str | None = None) -> None:
+        """Report how far the running job has got (`done` of `total`, with an optional note).
+
+        Only a job's own context can: anywhere else it is a ConfigurationError."""
+        from bast.hooks import get_hooks  # bast.hooks imports this module
+
+        runtime = get_hooks().jobs
+        if runtime is None:
+            raise ConfigurationError("progress is only available inside a running job")
+        await runtime.progress(done, total, note)
 
     def refuse_write(self) -> ConfigurationError:
         """The error for a write attempted in a read-only context (recorded on the context)."""

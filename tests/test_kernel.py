@@ -33,8 +33,9 @@ KERNEL = [
     "bast.modules.organizations",
     "bast.modules.audit",
     "bast.modules.mail",
+    "bast.modules.jobs",
 ]
-HEAVY = ["sqlalchemy", "alembic", "jwt", "argon2", "bast.database", "bast.auth", "bast.audit", "bast.organizations"]
+HEAVY = ["sqlalchemy", "alembic", "jwt", "argon2", "bast.database", "bast.auth", "bast.audit", "bast.organizations", "bast.jobs", "redis"]
 
 
 @pytest.mark.parametrize("module", KERNEL)

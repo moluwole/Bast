@@ -23,7 +23,8 @@ APP_PACKAGES: Final = ("tests.apps.", "bench.ladder.bast_rungs.")
 """The modules `fresh_process` evicts: the test apps' and the benchmark ladder's Bast modules."""
 
 ALL_FEATURES: Final = ("database", "auth", "organizations", "audit", "mail")
-"""Every feature module: the 0001 suite runs with all of them on."""
+"""Every feature module the 0001 suite runs with. `jobs` is not among them: it is opt-in, and the
+suite proves that with it off nothing changes."""
 
 
 @pytest.fixture(autouse=True)

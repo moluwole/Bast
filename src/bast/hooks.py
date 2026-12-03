@@ -8,7 +8,10 @@ hook here:
 - `records`: loads an action's record parameters (`database`);
 - `callers`: turn a request's headers into the caller, run in order by the doors (`auth`, then
   `organizations`);
-- `audit`: records what actions did (`audit`).
+- `audit`: records what actions did (`audit`);
+- `jobs`: the running job's progress reporting (`jobs`), and `actors`: who a queued job runs as;
+- `shutdown`: callbacks the app's lifespan awaits on shutdown, last registered first (a module
+  that holds a connection closes it there).
 
 A hook left `None` (or no caller steps) means the feature is off: contexts have no session, actions
 take no record parameters, every request is anonymous in no organization, nothing is audited.
@@ -17,7 +20,7 @@ The installed hooks are process-wide, like the settings: `install(hooks)` replac
 `get_hooks()` reads them (an empty `Hooks()` until something is installed).
 """
 
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol
@@ -135,6 +138,22 @@ class AuditSink(Protocol):
         ...
 
 
+class JobRuntime(Protocol):
+    """What a running job's context reaches (`Context.progress`); the `jobs` feature provides it."""
+
+    async def progress(self, done: int, total: int | None, note: str | None) -> None:
+        """Record how far the running job has got."""
+        ...
+
+
+class ActorResolver(Protocol):
+    """Turns a queued job's recorded caller back into the caller it runs as (the `jobs` feature)."""
+
+    async def resolve(self, caller: Caller) -> Caller:
+        """Return the caller to run as, or raise `CallerDenied` when it may no longer act."""
+        ...
+
+
 @dataclass
 class Hooks:
     features: frozenset[str] = frozenset()
@@ -142,6 +161,9 @@ class Hooks:
     records: RecordLoader | None = None
     callers: tuple[CallerStep, ...] = ()
     audit: AuditSink | None = None
+    jobs: JobRuntime | None = None
+    actors: ActorResolver | None = None
+    shutdown: tuple[Callable[[], Awaitable[None]], ...] = ()
 
 
 _hooks: Hooks = Hooks()

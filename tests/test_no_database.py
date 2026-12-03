@@ -27,6 +27,8 @@ HEAVY = [
     "bast.organizations",
     "bast.mail",
     "bast.crud",
+    "bast.jobs",
+    "redis",
 ]
 
 

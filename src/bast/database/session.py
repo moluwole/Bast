@@ -66,13 +66,19 @@ class _RequestSession:
     closed: bool = False
     writers: set["asyncio.Task[Any]"] = field(default_factory=lambda: set())
     """The tasks writing an audit entry on it right now (shielded tasks can outlive the request)."""
+    _opening: asyncio.Lock = field(default_factory=asyncio.Lock)
+    """Held while the connection is checked out or returned: two tasks using it first at once
+    share one connection, and `close` never misses one still being checked out."""
 
     async def open(self) -> AsyncSession:
-        if self.session is None:
-            database = get_database()
-            self.connection = await database.engine.connect()
-            self.session = database.session(bind=self.connection)
-        return self.session
+        async with self._opening:
+            if self.closed:
+                raise RuntimeError("the request session is closed")
+            if self.session is None:
+                database = get_database()
+                self.connection = await database.engine.connect()
+                self.session = database.session(bind=self.connection)
+            return self.session
 
     def unowned(self) -> bool:
         """Open, and no context is running on it."""
@@ -94,14 +100,15 @@ class _RequestSession:
         self.closed = True
         while self.writers:
             await asyncio.wait(set(self.writers))
-        session, connection = self.session, self.connection
-        self.session = self.connection = None
-        try:
-            if session is not None:
-                await session.close()
-        finally:
-            if connection is not None:
-                await connection.close()
+        async with self._opening:
+            session, connection = self.session, self.connection
+            self.session = self.connection = None
+            try:
+                if session is not None:
+                    await session.close()
+            finally:
+                if connection is not None:
+                    await connection.close()
 
 
 _request: ContextVar[_RequestSession | None] = ContextVar("bast_request_session", default=None)
@@ -171,9 +178,10 @@ async def _joined(state: _RequestSession, ctx: Context, join: RequestJoin) -> As
     """Run `ctx` on the request session: in its open transaction, else a new one. On error the
     transaction is rolled back. On a clean exit "continue" flushes (so a change `ctx` made is
     checked against `ctx`'s rules, as its own commit would) and leaves the transaction open;
-    "finish" commits it. After "finish" every object is expunged, as closing the action's own
-    session would: its records (event payloads, the result) are detached, and nothing left dirty
-    in them can be flushed later by another transaction on the session."""
+    "finish" commits it. After either every object is expunged, as closing the context's own
+    session would: the caller lookup's records are never handed to the action as its own (it
+    loads fresh instances), and the action's records (event payloads, the result) are detached,
+    so nothing left dirty in them can be flushed later by another transaction on the session."""
     session = await state.open()
     ctx.session = session
     previous = session.info.get(SESSION_CONTEXT_KEY)
@@ -187,6 +195,7 @@ async def _joined(state: _RequestSession, ctx: Context, join: RequestJoin) -> As
                 await session.commit()
             else:
                 await session.flush()
+                session.expunge_all()
         except BaseException:
             await session.rollback()
             raise

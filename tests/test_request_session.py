@@ -14,20 +14,24 @@ import os
 import sys
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
 import pytest
 from pydantic import SecretStr
+from sqlalchemy import inspect
 
 from bast import Action, Bast, Context, Settings
 from bast._context import context, system
 from bast.actions import registry as action_registry
 from bast.audit import AuditEntry
-from bast.auth import User
+from bast.auth import ApiKey, User
 from bast.auth.request import lookup
 from bast.database import engine as bast_db
 from bast.database.engine import get_database
+from bast.database import session as session_module
+from bast.database.session import _RequestSession  # pyright: ignore[reportPrivateUsage]
 from bast.events import on
 from bast.hooks import Caller, get_hooks
 from bast.models import registry
@@ -155,7 +159,18 @@ def _define_shop_actions(probe: Probe) -> None:
         probe.handler_waiting.set()
         await probe.handler_release.wait()
 
+    class ReloadMyKey(Action):
+        """Load the calling API key."""
+
+        policy = "authenticated"
+
+        async def handle(self, ctx: Context) -> None:
+            assert ctx.actor.id is not None
+            probe.sessions["action_session"] = ctx.session
+            probe.sessions["action_key"] = await ApiKey.find_or_fail(int(ctx.actor.id))
+
     del WriteThenFail, InnerContext, Stall, Collide, EmitCustomer, rename, EmitPoolProbe, pool_probe, slow_handler
+    del ReloadMyKey
 
 
 def _define_role_actions() -> None:
@@ -525,6 +540,56 @@ async def test_slow_event_handler_holds_no_connection(app_all: Bast, world: Worl
     assert probe.checked_out == [0]
     [entry] = await audit_entries("emit_pool_probe")
     assert entry.outcome == "succeeded"
+    assert checked_out(app_all) == 0
+
+
+async def test_action_does_not_reuse_the_lookups_records(app_all: Bast, world: World, probe: Probe) -> None:
+    """The lookup's records leave the session when it ends: an action that loads the caller's own
+    API key gets a fresh instance, on the same (shared) session."""
+
+    class KeepKey:
+        async def resolve(self, spec: Any, headers: Any, caller: Caller) -> Caller:
+            if caller.actor.type == "api_key":
+                assert caller.actor.id is not None
+                async with lookup("auth.resolve") as ctx:
+                    probe.sessions["lookup_session"] = ctx.session
+                    probe.sessions["lookup_key"] = await ApiKey.where(id=int(caller.actor.id)).first()
+            return caller
+
+    hooks = get_hooks()
+    hooks.callers = (*hooks.callers, KeepKey())
+    async with _client(app_all) as client:
+        response, counts = await count_request(
+            app_all, lambda: client.post("/api/reload-my-key", json={}, headers={"X-API-Key": world.key})
+        )
+    assert response.status_code == 200, response.text
+    assert counts.checkouts == 1
+    assert probe.sessions["action_session"] is probe.sessions["lookup_session"]
+    lookup_key, action_key = probe.sessions["lookup_key"], probe.sessions["action_key"]
+    assert lookup_key is not None and action_key.id == lookup_key.id
+    assert action_key is not lookup_key
+    assert inspect(lookup_key).detached
+
+
+async def test_concurrent_first_use_opens_one_connection(app_all: Bast, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two tasks using the request session first at once share one connection (checking one out
+    yields to the event loop, so the second must not start another)."""
+    database = get_database()
+
+    class SlowConnect:
+        engine = SimpleNamespace(connect=lambda: _slow(database.engine.connect()))
+        session = staticmethod(database.session)
+
+    async def _slow(connecting: Any) -> Any:
+        await asyncio.sleep(0.01)
+        return await connecting
+
+    monkeypatch.setattr(session_module, "get_database", SlowConnect)
+    state = _RequestSession()
+    first, second = await asyncio.gather(state.open(), state.open())
+    assert first is second
+    assert checked_out(app_all) == 1
+    await state.close()
     assert checked_out(app_all) == 0
 
 

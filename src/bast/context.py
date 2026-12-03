@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from bast.db import get_database
 from bast.errors import MissingContextError
+from bast.events import dispatch
 
 ActorType = Literal["user", "api_key", "agent", "system", "anonymous"]
 Via = Literal["rest", "graphql", "tool", "internal"]
@@ -61,10 +62,6 @@ def current_context() -> Context:
     return ctx
 
 
-async def _after_commit(ctx: Context) -> None:
-    """Hook point: Task 6 dispatches `ctx.pending_events` here."""
-
-
 @asynccontextmanager
 async def _context(actor: Actor, org: int | None, via: Via) -> AsyncGenerator[Context]:
     async with get_database().session() as session:
@@ -76,7 +73,7 @@ async def _context(actor: Actor, org: int | None, via: Via) -> AsyncGenerator[Co
                 yield ctx
         finally:
             _current.reset(token)
-    await _after_commit(ctx)
+    await dispatch(ctx.pending_events)
 
 
 def context(

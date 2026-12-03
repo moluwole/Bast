@@ -7,7 +7,7 @@ from pydantic import SecretStr
 
 from bast import db as bast_db
 from bast import settings as bast_settings
-from bast import policies
+from bast import events, policies
 from bast.models import registry
 
 
@@ -40,6 +40,9 @@ async def database(tmp_path: Path) -> AsyncIterator[bast_db.Database]:
 
 @pytest.fixture(autouse=True)
 def policy_registry() -> Iterator[None]:
-    """Registrations made by a test never leak into the next one (built-ins survive)."""
-    with policies._registry_snapshot():  # pyright: ignore[reportPrivateUsage]
+    """Policy and event-handler registrations made by a test never leak into the next one (built-ins survive)."""
+    with (
+        policies._registry_snapshot(),  # pyright: ignore[reportPrivateUsage]
+        events._registry_snapshot(),  # pyright: ignore[reportPrivateUsage]
+    ):
         yield

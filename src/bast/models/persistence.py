@@ -160,7 +160,11 @@ def _check_organization(ctx: Context | None, obj: Model, state: InstanceState[An
 
 
 def _check_references(session: Session, ctx: Context | None, obj: Model, state: InstanceState[Any]) -> None:
-    """New or changed belongs-to ids pointing at tenant models must exist in the context's org."""
+    """Every belongs-to id that may be written must point at a record in the context's org.
+
+    Rather than predicting which of the FK column and a held related instance SQLAlchemy will write,
+    both are checked whenever either changed; if both changed and disagree, that is rejected.
+    """
     is_new = state.key is None
     for relation in type(obj).__bast__.relations.values():
         if relation.kind != "belongs_to":
@@ -169,40 +173,50 @@ def _check_references(session: Session, ctx: Context | None, obj: Model, state: 
         target = _target(relation.target)
         if target.__bast__.global_model:
             continue
-        changed = is_new or state.attrs[relation.column].history.has_changes()
-        target_id = state.dict.get(relation.column)
-        if relation.name in state.dict:  # a related instance was assigned; its id wins at flush
-            changed = changed or state.attrs[relation.name].history.has_changes()
-            assigned = state.dict[relation.name]
-            if assigned is None:
-                target_id = None
-            else:
-                assigned_state: InstanceState[Any] = sa_inspect(assigned)
-                if assigned_state.key is None:
-                    continue  # inserted in this same flush, under the same checks
-                target_id = assigned_state.key[1][0]
-        if not changed or target_id is None:
+        column_changed = is_new or state.attrs[relation.column].history.has_changes()
+        relation_held = relation.name in state.dict
+        relation_changed = relation_held and state.attrs[relation.name].history.has_changes()
+        if not (column_changed or relation_changed):
             continue
-        missing = InvalidInput(
-            f"{relation.column}: no {target.__name__} with id {target_id}",
-            details={relation.column: f"No {target.__name__} with this id"},
+        candidates: list[Any] = []
+        column_value = state.dict.get(relation.column)
+        if column_value is not None:
+            candidates.append(column_value)
+        if relation_held and state.dict[relation.name] is not None:
+            assigned_state: InstanceState[Any] = sa_inspect(state.dict[relation.name])
+            if assigned_state.key is not None:  # a pending instance is inserted under the same checks
+                assigned_id = assigned_state.key[1][0]
+                if column_changed and relation_changed and column_value not in (None, assigned_id):
+                    raise InvalidInput(
+                        f"{relation.column} and {relation.name} disagree; set only one of them",
+                        details={relation.column: f"Disagrees with {relation.name}"},
+                    )
+                candidates.append(assigned_id)
+        for target_id in dict.fromkeys(candidates):
+            _check_reference(session, ctx, obj, relation.column, target, target_id)
+
+
+def _check_reference(
+    session: Session, ctx: Context | None, obj: Model, column: str, target: type[Model], target_id: Any
+) -> None:
+    missing = InvalidInput(
+        f"{column}: no {target.__name__} with id {target_id}",
+        details={column: f"No {target.__name__} with this id"},
+    )
+    if isinstance(target_id, bool) or not isinstance(target_id, int) or not -(2**63) <= target_id < 2**63:
+        raise missing
+    where = f"{type(obj).__name__}.{column}"
+    if ctx is None:
+        raise MissingContextError(f"Writing {where} needs a Bast context")
+    if ctx.organization_id is None:
+        raise PolicyDenied(f"{where}: a reference to a {target.__name__} requires an organization context")
+    table = target.__table__
+    with session.no_autoflush:
+        found = session.scalar(
+            select(table.c.id).where(table.c.id == target_id, table.c.organization_id == ctx.organization_id)
         )
-        if isinstance(target_id, bool) or not isinstance(target_id, int) or not -(2**63) <= target_id < 2**63:
-            raise missing
-        where = f"{type(obj).__name__}.{relation.column}"
-        if ctx is None:
-            raise MissingContextError(f"Writing {where} needs a Bast context")
-        if ctx.organization_id is None:
-            raise PolicyDenied(f"{where}: a reference to a {target.__name__} requires an organization context")
-        table = target.__table__
-        with session.no_autoflush:
-            found = session.scalar(
-                select(table.c.id).where(
-                    table.c.id == target_id, table.c.organization_id == ctx.organization_id
-                )
-            )
-        if found is None:
-            raise missing
+    if found is None:
+        raise missing
 
 
 def _target(target: type[Model] | None) -> type[Model]:

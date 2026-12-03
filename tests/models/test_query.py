@@ -587,3 +587,65 @@ async def test_cursor_id_out_of_range_is_invalid(database: Database) -> None:
             await Order.query().paginate(first=1, after=encode({"id": 10**30}))
         with pytest.raises(InvalidInput):
             await Order.query().order_by("total").paginate(first=1, after=encode({"id": 1, "v": [10**400]}))
+
+
+async def _customer_of_order(order_id: int) -> int | None:
+    async with context(actor=SYSTEM, org=None) as ctx:
+        table = Order.__table__
+        return await ctx.session.scalar(select(table.c.customer_id).where(table.c.id == order_id))
+
+
+async def _order_holding_customer(org_id: int, customer_id: int) -> tuple[Order, int]:
+    customer = await Customer.find_or_fail(customer_id)
+    order = Order(customer=customer, total=Decimal("1"))
+    await order.save()
+    return order, order.id
+
+
+async def test_changed_fk_column_beside_held_relation_is_checked_on_save(database: Database) -> None:
+    org1, org2 = await make_org("one"), await make_org("two")
+    own, other = await make_customer(org1), await make_customer(org2)
+    async with context(actor=SYSTEM, org=org1):
+        order, order_id = await _order_holding_customer(org1, own)
+        order.customer_id = other  # the held `customer` is unchanged, so the column is what is written
+        with pytest.raises(InvalidInput):
+            await order.save()
+    assert await _customer_of_order(order_id) == own
+
+
+async def test_changed_fk_column_beside_held_relation_is_checked_at_commit(database: Database) -> None:
+    org1, org2 = await make_org("one"), await make_org("two")
+    own, other = await make_customer(org1), await make_customer(org2)
+    order_id = 0
+    with pytest.raises(InvalidInput):
+        async with context(actor=SYSTEM, org=org1):
+            order, order_id = await _order_holding_customer(org1, own)
+            order.customer_id = other  # no save(): the commit's flush is checked
+    assert await _customer_of_order(order_id) is None  # the whole context rolled back
+
+
+async def test_reassigned_relation_to_foreign_instance_is_checked(database: Database) -> None:
+    org1, org2 = await make_org("one"), await make_org("two")
+    own, other = await make_customer(org1), await make_customer(org2)
+    async with context(actor=SYSTEM, org=org2):
+        foreign = await Customer.find_or_fail(other)
+    async with context(actor=SYSTEM, org=org1):
+        order, order_id = await _order_holding_customer(org1, own)
+        order.customer = foreign  # the column is untouched; the relation's id is what is written
+        with pytest.raises(InvalidInput):
+            await order.save()
+    assert await _customer_of_order(order_id) == own
+    with pytest.raises(InvalidInput):
+        async with context(actor=SYSTEM, org=org1):
+            order = await Order.find_or_fail(order_id)
+            order.customer = foreign  # no save()
+    assert await _customer_of_order(order_id) == own
+
+
+async def test_conflicting_fk_column_and_relation_are_rejected(database: Database) -> None:
+    org1 = await make_org("one")
+    first, second = await make_customer(org1, "Ada"), await make_customer(org1, "Grace")
+    async with context(actor=SYSTEM, org=org1):
+        customer = await Customer.find_or_fail(first)
+        with pytest.raises(InvalidInput, match="disagree"):
+            await Order(customer=customer, customer_id=second, total=Decimal("1")).save()

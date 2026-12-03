@@ -54,6 +54,24 @@ class RecordRun(Job):
         runs.append(Run("record_run", ctx.actor, ctx.organization_id, ctx.via, {"label": label}))
 
 
+class SlowOk(Job):
+    """Run for about a second, then succeed."""
+
+    policy = "jobs.anyone"
+
+    async def handle(self, ctx: Context) -> None:
+        await asyncio.sleep(1)
+
+
+class Hang(Job):
+    """Run far longer than any test waits."""
+
+    policy = "jobs.anyone"
+
+    async def handle(self, ctx: Context) -> None:
+        await asyncio.sleep(120)
+
+
 class RecordElsewhere(Job):
     """Record who ran it, from another queue."""
 

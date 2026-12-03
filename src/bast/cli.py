@@ -40,9 +40,8 @@ import re
 import secrets
 import signal
 import sys
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
-from collections.abc import Callable
 from importlib import resources
 from string import Template
 from pathlib import Path
@@ -197,6 +196,19 @@ def _hide(text: str, secrets: list[str]) -> str:
     return text
 
 
+def _configured_urls() -> list[str | None]:
+    """The URLs the environment and `./.env` (which `Settings` reads too) give, for when the app is not loaded."""
+    urls: list[str | None] = [os.environ.get(name) for name in _URL_SETTINGS]
+    try:
+        from dotenv import dotenv_values
+
+        values = dotenv_values(Path.cwd() / ".env")
+        urls += [values.get(name) for name in _URL_SETTINGS]
+    except Exception:  # python-dotenv missing, or the file unreadable: the environment alone
+        pass
+    return urls
+
+
 def _describe(exc: Exception) -> str:
     """An error as one line, never carrying values: database, Redis and settings errors can hold a URL or a secret."""
     if isinstance(exc, ValidationError):
@@ -205,7 +217,7 @@ def _describe(exc: Exception) -> str:
     if isinstance(exc, _withheld_errors()):
         return f"{type(exc).__name__} (details withheld: they may contain the database or Redis URL)"
     # The app is not loaded here, so the settings are not known: hide what the environment gives.
-    return _hide(f"{type(exc).__name__}: {exc}", _url_secrets(*(os.environ.get(name) for name in _URL_SETTINGS)))
+    return _hide(f"{type(exc).__name__}: {exc}", _url_secrets(*_configured_urls()))
 
 
 def _mask(text: str, spec: str) -> str:
@@ -706,12 +718,6 @@ async def _serve(queues: tuple[str, ...], concurrency: int) -> None:
     from bast.jobs.runtime import runtime
     from bast.jobs.worker import work
 
-    try:
-        await _check_queue()
-    except Exception as exc:
-        raise click.ClickException(
-            f"Could not reach Redis: {type(exc).__name__} (details withheld: they may contain the Redis URL)"
-        ) from None
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
 
@@ -726,6 +732,14 @@ async def _serve(queues: tuple[str, ...], concurrency: int) -> None:
             loop.add_signal_handler(number, on_signal)
         except NotImplementedError:  # no signal handlers on this platform
             pass
+    try:
+        await _check_queue()
+    except Exception as exc:
+        raise click.ClickException(
+            f"Could not reach Redis: {type(exc).__name__} (details withheld: they may contain the Redis URL)"
+        ) from None
+    if stop.is_set():  # signalled while connecting
+        return
     click.echo(f"Worker serving {', '.join(queues)} (concurrency {concurrency})", err=True)
     await work(runtime(), queues, concurrency=concurrency, stop=stop, report=click.echo)
 
@@ -748,11 +762,21 @@ def jobs_failed(ctx: click.Context, limit: int) -> None:
         return
     click.echo("ID NAME STATE ERROR ATTEMPTS FINISHED")
     for status in parked:
-        finished = "-" if status.finished_at is None else datetime.fromtimestamp(status.finished_at, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        finished = _finished_time(status.finished_at)
         click.echo(
             f"{_clean_field(status.id)} {_clean_field(status.name)} {status.state} {_clean_field(status.error)} "
             f"{status.attempts} {finished}"
         )
+
+
+def _finished_time(value: object) -> str:
+    """A finish time as UTC ISO; "-" when there is none or it cannot be read (a tampered status)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return "-"
+    try:
+        return datetime.fromtimestamp(value, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (OverflowError, OSError, ValueError):
+        return "-"
 
 
 async def _list_parked(limit: int) -> list[Any]:

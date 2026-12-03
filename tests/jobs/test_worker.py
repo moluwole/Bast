@@ -60,13 +60,39 @@ async def test_run_pending_survives_a_reserve_that_raises(build: Build, caplog: 
     assert "hunter2" not in text and "cache.internal" not in text and SECRET_URL not in text
 
 
-async def test_run_pending_gives_up_on_a_reserve_that_keeps_raising(build: Build) -> None:
+async def test_run_pending_raises_when_the_queue_keeps_failing(build: Build) -> None:
     await build()
     await dispatch("a")
     flaky = Flaky(driver(), failures=10_000)
     runtime().driver = flaky  # type: ignore[assignment]
-    assert await jobs_package.run_pending() == 0  # returns instead of raising or looping forever
+    with pytest.raises(worker.QueueUnavailable) as raised:  # not mistaken for an empty queue
+        await jobs_package.run_pending()
     assert flaky.calls == worker.MAX_CONSECUTIVE_FAILURES
+    assert "hunter2" not in str(raised.value) and "cache.internal" not in str(raised.value)
+    assert raised.value.__cause__ is None and raised.value.__suppress_context__
+
+
+async def test_a_report_that_fails_is_not_logged_as_a_settle_failure(
+    build: Build, caplog: pytest.LogCaptureFixture
+) -> None:
+    await build()
+    job_id = await dispatch("a")
+    stop = asyncio.Event()
+    calls = 0
+
+    def report(line: str) -> None:
+        nonlocal calls
+        calls += 1
+        stop.set()
+        raise BrokenPipeError("stdout is gone")
+
+    with caplog.at_level(logging.INFO, logger="bast.jobs"):
+        await asyncio.wait_for(
+            worker.work(runtime(), ("default",), concurrency=1, stop=stop, report=report, wait=0.01), timeout=10
+        )
+    assert calls == 1
+    assert "could not be settled" not in caplog.text
+    assert f"Could not report job {job_id}: BrokenPipeError" in caplog.text
 
 
 async def test_the_worker_survives_a_reserve_that_raises(build: Build, caplog: pytest.LogCaptureFixture) -> None:

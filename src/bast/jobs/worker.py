@@ -36,6 +36,11 @@ _UNSAFE: Final = re.compile(r"[^\w.:/@+=-]")
 _MAX_FIELD: Final = 200
 
 
+class QueueUnavailable(RuntimeError):
+    """The queue could not be reached (`run_pending` gave up after repeated failures). Carries no
+    message from the failure: it can hold the Redis URL."""
+
+
 def clean(text: str) -> str:
     """`text` fit for one output line: whitespace and control characters (an envelope's name and id
     are not checked before a worker prints them) become "?", and it is cut short."""
@@ -96,13 +101,18 @@ async def _loop(
             continue
         try:
             await run_one(jobs.driver, envelope, clock=jobs.clock)
-            report(await finished_line(jobs.driver, envelope))
+            line = await finished_line(jobs.driver, envelope)
         except Exception as exc:
             logger.error(
                 "Job %s (id %s) could not be settled: %s",
                 clean(envelope.name), clean(envelope.job_id), type(exc).__name__,
             )  # fmt: skip
             await _pause(stop, error_delay(1))
+            continue
+        try:
+            report(line)
+        except Exception as exc:  # a closed stdout says nothing about the job, which is settled
+            logger.error("Could not report job %s: %s", clean(envelope.job_id), type(exc).__name__)
 
 
 async def _pause(stop: asyncio.Event, seconds: float) -> None:

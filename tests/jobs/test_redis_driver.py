@@ -403,3 +403,15 @@ async def test_a_corrupt_parked_status_is_left_out_of_the_listing(redis_driver: 
         clock.advance(1)
     await _tamper_hash(redis_driver, "bad", parked="not a status")
     assert [status.id for status in await redis_driver.parked()] == ["good"]
+
+
+async def test_a_negative_attempt_is_rejected_like_the_take_script_treats_it(
+    redis_driver: RedisDriver, clock: Clock
+) -> None:
+    await redis_driver.push(envelope(clock, "bad"))
+    await _tamper_hash(redis_driver, "bad", attempt="-3")
+    await redis_driver.push(envelope(clock, "good"))
+    taken = await redis_driver.reserve(["default"], wait=0)
+    assert taken is not None and taken.job_id == "good"
+    assert await redis_driver.reserve(["default"], wait=0) is None
+    assert [(p.id, p.error) for p in await redis_driver.parked()] == [("bad", "EnvelopeRejected")]

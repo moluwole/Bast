@@ -513,6 +513,8 @@ def _envelope(job_id: str, text: str, attempt: str | None, not_before: str | Non
         envelope = Envelope.from_json(text)
         if envelope.job_id != job_id:
             return None
+        if attempt is not None and int(attempt) < 0:
+            return None  # as the take script treats it: corrupt
         return replace(
             envelope,
             attempt=envelope.attempt if attempt is None else int(attempt),

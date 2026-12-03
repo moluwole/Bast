@@ -303,3 +303,89 @@ def test_the_jobs_commands_need_the_jobs_feature(fresh_process: None, project: P
         result = CliRunner().invoke(cli.main, ["--app", "plainapp:app", *command])
         assert result.exit_code == 2 and "'jobs' feature" in result.output, result.output
     sys.modules.pop("plainapp", None)
+
+
+async def in_flight_count() -> int:
+    client = runtime().driver.redis  # type: ignore[attr-defined]
+    return int(await client.zcard(f"{REDIS_PREFIX}inflight"))
+
+
+async def wait_in_flight(timeout: float = 30) -> None:
+    deadline = time.monotonic() + timeout
+    while await in_flight_count() == 0:
+        assert time.monotonic() < deadline, "the job never started"
+        await asyncio.sleep(0.05)
+
+
+@redis_only
+async def test_a_signal_while_a_job_runs_lets_it_finish_first(
+    build: Build, clock: Clock, redis_url: str, project: Path, start_worker: StartWorker
+) -> None:
+    app = await build()
+    clock.now = time.time()
+    job_id = await dispatch("SlowOk")
+    env = env_for(project, app.settings.database_url or "", redis_url=redis_url)
+    worker = await start_worker(env)
+    await worker.wait_for(r"^Worker serving")
+    await wait_in_flight()
+    code = await worker.stop(signal.SIGTERM)  # the job still has most of its second to run
+    assert code == 0, worker.lines
+    assert f"slow_ok {job_id} succeeded attempts=1" in worker.lines
+    assert await in_flight_count() == 0
+    assert await queued() == []
+
+
+@redis_only
+async def test_a_second_signal_exits_at_once_with_130(
+    build: Build, clock: Clock, redis_url: str, project: Path, start_worker: StartWorker
+) -> None:
+    app = await build()
+    clock.now = time.time()
+    await dispatch("Hang")
+    env = env_for(project, app.settings.database_url or "", redis_url=redis_url)
+    worker = await start_worker(env)
+    await worker.wait_for(r"^Worker serving")
+    await wait_in_flight()
+    worker.process.send_signal(signal.SIGTERM)
+    await worker.wait_for(r"^Stopping")  # the first signal is handled: it waits for the job
+    assert await worker.stop(signal.SIGTERM) == 130
+
+
+@redis_only
+async def test_jobs_failed_survives_a_finish_time_it_cannot_read(
+    build: Build, clock: Clock, redis_url: str, project: Path
+) -> None:
+    import json
+
+    app = await build()
+    clock.now = time.time()
+    broken = await dispatch("AlwaysFails")
+    await run_pending()
+    clock.advance(10)
+    fine = await dispatch("AlwaysFails")
+    await run_pending()
+    client = runtime().driver.redis  # type: ignore[attr-defined]
+    key = f"{REDIS_PREFIX}job:{broken}"
+    for bad in ("x", 1e20, True):
+        status = json.loads(await client.hget(key, "parked"))
+        status["finished_at"] = bad
+        await client.hset(key, "parked", json.dumps(status))
+        env = env_for(project, app.settings.database_url or "", redis_url=redis_url)
+        code, out = await cli_run(project, env, "jobs:failed")
+        assert code == 0, out
+        assert "Traceback" not in out
+        row = next(line for line in out.splitlines() if broken in line)
+        assert row.split()[-1] == "-"
+        assert fine in out
+
+
+def test_describe_also_hides_a_url_that_only_the_dotenv_file_gives(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    url = f"redis://:{PASSWORD}@cache.internal:6379/0"
+    (project / ".env").write_text(f"REDIS_URL={url}\n")
+    monkeypatch.chdir(project)
+    monkeypatch.delenv("REDIS_URL", raising=False)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    leaked = cli._describe(RuntimeError(f"bad thing at {url}"))  # pyright: ignore[reportPrivateUsage]
+    assert PASSWORD not in leaked and "cache.internal" not in leaked

@@ -46,6 +46,17 @@ _UNSET = _Unset()
 def generate_crud(model: type[Model]) -> list[ActionSpec]:
     """Declare (once) and return the CRUD actions the model exposes via `Meta.expose`."""
     exposed = model.__bast__.expose
+    if "create" in exposed:
+        unset = [
+            spec.name
+            for spec in model.__bast__.fields.values()
+            if spec.read_only and not spec.has_default and not spec.nullable
+        ]
+        if unset:
+            raise ConfigurationError(
+                f"{model.__name__}: read_only field(s) {', '.join(unset)} need a default (or `| None`) "
+                "when `create` is exposed: clients cannot send them"
+            )
     specs: list[ActionSpec] = []
     for op in _ORDER:
         if op not in exposed:
@@ -108,6 +119,7 @@ def _filter_fields(model: type[Model]) -> list[FieldSpec]:
 
 def _make_handle(model: type[Model], op: CrudOp, singular: str) -> Callable[..., Awaitable[Any]]:
     fields = list(model.__bast__.fields.values())
+    writable = [spec for spec in fields if not spec.read_only]  # ruling R16: read-only is never input
     base = [inspect.Parameter("self", inspect.Parameter.POSITIONAL_OR_KEYWORD),
             inspect.Parameter("ctx", inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=Context)]
     params: list[inspect.Parameter] = []
@@ -135,7 +147,7 @@ def _make_handle(model: type[Model], op: CrudOp, singular: str) -> Callable[...,
 
         handle = get_handle
     elif op == "create":
-        for spec in fields:
+        for spec in writable:
             default: Any = inspect.Parameter.empty
             if spec.has_default:
                 default = spec.make_default()
@@ -152,7 +164,7 @@ def _make_handle(model: type[Model], op: CrudOp, singular: str) -> Callable[...,
         handle = create_handle
     elif op == "update":
         params = [_param(singular, model)]
-        for spec in fields:
+        for spec in writable:
             annotation: Any = spec.python_type | None if spec.nullable else spec.python_type
             # A FieldInfo as the default: pydantic uses it as the field (factory default, so no
             # non-serialisable default reaches the JSON schema).

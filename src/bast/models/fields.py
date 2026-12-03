@@ -34,6 +34,7 @@ class FieldOptions:
     unique: bool = False
     index: bool = False
     max_length: int | None = None
+    read_only: bool = False
 
 
 def field(
@@ -42,13 +43,21 @@ def field(
     unique: bool = False,
     index: bool = False,
     max_length: int | None = None,
+    read_only: bool = False,
 ) -> Any:
     """Declare extra options for a model field: `email: str = field(unique=True)`.
 
     On a tenant model `unique` means unique within the organization.
+
+    `read_only=True` (ruling R16) keeps the field out of every create and update input
+    (`Model.input_model()`, and so the generated CRUD actions and both doors): clients cannot send
+    it, and sending it is a validation error. It is still in the output. Its value comes from the
+    default or from an action's code (`order.status = "approved"`), e.g. a status only a guarded
+    action may change. Plain fields only, not belongs-to relations or their id columns.
+
     Typed as `Any` so it can be assigned to a field of any type.
     """
-    return FieldOptions(default=default, unique=unique, index=index, max_length=max_length)
+    return FieldOptions(default=default, unique=unique, index=index, max_length=max_length, read_only=read_only)
 
 
 @dataclass(frozen=True)
@@ -63,6 +72,7 @@ class FieldSpec:
     index: bool = False
     max_length: int | None = None
     relation: str | None = None  # the belongs-to relation this foreign key column serves
+    read_only: bool = False  # never client input (ruling R16); set by defaults and action code
 
     @property
     def has_default(self) -> bool:

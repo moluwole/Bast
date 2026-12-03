@@ -41,6 +41,8 @@ def _output_type(spec: FieldSpec) -> Any:
 def build_input_model(model: type["Model"], *, partial: bool) -> type[BaseModel]:
     fields: dict[str, Any] = {}
     for spec in model.__bast__.fields.values():
+        if spec.read_only:  # ruling R16: output only
+            continue
         if partial:
             # Omitted fields stay unset (use `model_dump(exclude_unset=True)`); explicit null is
             # still rejected for non-nullable fields because the default is not validated.

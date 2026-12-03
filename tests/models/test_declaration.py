@@ -1,6 +1,6 @@
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import Any
+from typing import Any, Literal
 
 import pydantic
 import pytest
@@ -334,3 +334,43 @@ def test_registry_snapshot_without_keep_forgets_new_models() -> None:
     assert "DeclSnapshotOnly" not in registry.models
     assert "decl_snapshot_onlies" not in registry.metadata.tables
     assert "Customer" in registry.models
+
+
+def test_read_only_field_is_output_only() -> None:
+    """Ruling R16: `field(read_only=True)` keeps a field out of create and update input; its value
+    comes from the default or from action code, and it is still in the output."""
+
+    class DeclTicket(Model):
+        title: str
+        state: Literal["open", "closed"] = field(read_only=True, default="open")
+        closed_by: str | None = field(read_only=True, default=None)
+
+    try:
+        assert DeclTicket.__bast__.fields["state"].read_only is True
+        assert DeclTicket.__bast__.fields["title"].read_only is False
+        assert set(DeclTicket.input_model(partial=False).model_fields) == {"title"}
+        assert set(DeclTicket.input_model(partial=True).model_fields) == {"title"}
+        with pytest.raises(pydantic.ValidationError):
+            DeclTicket.input_model(partial=False)(title="x", state="closed")  # extra="forbid"
+        assert {"state", "closed_by"} <= set(DeclTicket.output_model().model_fields)
+        ticket = DeclTicket(title="x")
+        assert ticket.state == "open"
+        ticket.state = "closed"  # code may set it
+        assert DeclTicket(title="y", state="closed").state == "closed"
+    finally:
+        registry.unregister("DeclTicket")
+
+
+def test_read_only_is_for_plain_fields() -> None:
+    with pytest.raises(ConfigurationError, match="read_only"):
+
+        class DeclReadOnlyRef(Model):  # pyright: ignore[reportUnusedClass]
+            customer: Customer = field(read_only=True)
+
+    with pytest.raises(ConfigurationError, match="read_only"):
+
+        class DeclReadOnlyFk(Model):  # pyright: ignore[reportUnusedClass]
+            customer: Customer
+            customer_id: int = field(read_only=True)
+
+    assert "DeclReadOnlyRef" not in registry.models and "DeclReadOnlyFk" not in registry.models

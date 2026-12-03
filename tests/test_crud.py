@@ -12,7 +12,7 @@ from bast.context import Actor, context, system
 from bast.crud import generate_crud
 from bast.db import Database
 from bast.errors import ConfigurationError, InvalidInput, NotFound, PolicyDenied
-from bast import Model
+from bast import Model, field
 from bast.models import registry as models_registry
 from bast.models.query import Page
 from bast.policies import _policies, ensure_registered, policy  # pyright: ignore[reportPrivateUsage]
@@ -235,3 +235,63 @@ def test_reserved_filter_names_are_a_configuration_error() -> None:
     finally:
         models_registry.models.pop("Paged", None)
         models_registry.metadata.remove(models_registry.metadata.tables[Paged.__bast__.table_name])
+
+
+async def test_read_only_field_is_not_crud_input(database: Database) -> None:
+    """Ruling R16: generated create and update never accept a read-only field (sending it is a
+    validation error, nothing is written or audited); it is still returned, and an action's code
+    may set it."""
+
+    class CrudTicket(Model):
+        title: str
+        state: str = field(read_only=True, default="open")
+
+        class Meta:
+            expose = ["create", "update"]
+
+    try:
+        models_registry.configure()
+        async with database.engine.begin() as conn:
+            await conn.run_sync(CrudTicket.__table__.create)
+        policy("crud_tickets.create")(lambda actor, record: True)
+        policy("crud_tickets.update")(lambda actor, record: True)
+        specs = by_name(generate_crud(CrudTicket))
+        assert set(specs["create_crud_ticket"].input_model.model_fields) == {"title"}
+        assert set(specs["update_crud_ticket"].input_model.model_fields) == {"crud_ticket_id", "title"}
+
+        org = await make_org("acme")
+        with pytest.raises(InvalidInput) as refused:
+            await call(specs["create_crud_ticket"], org, title="x", state="closed")
+        assert refused.value.code == "validation_error"
+        created = await call(specs["create_crud_ticket"], org, title="x")
+        assert created.state == "open"
+        with pytest.raises(InvalidInput):
+            await call(specs["update_crud_ticket"], org, crud_ticket_id=created.id, state="closed")
+
+        async with context(actor=SYSTEM, org=org):  # an action's code may set it
+            ticket = await CrudTicket.find_or_fail(created.id)
+            ticket.state = "closed"
+            await ticket.save()
+        async with context(actor=SYSTEM, org=org):
+            assert (await CrudTicket.find_or_fail(created.id)).state == "closed"
+        async with context(actor=SYSTEM, org=None):
+            entries = await AuditEntry.query().get()
+        assert [(e.action, e.outcome) for e in entries] == [("create_crud_ticket", "succeeded")]
+    finally:
+        async with database.engine.begin() as conn:
+            await conn.run_sync(CrudTicket.__table__.drop, checkfirst=True)
+        models_registry.unregister("CrudTicket")
+
+
+def test_read_only_field_needs_a_value_when_create_is_exposed() -> None:
+    class CrudBadge(Model):
+        label: str = field(read_only=True)
+
+        class Meta:
+            expose = ["create"]
+
+    try:
+        with pytest.raises(ConfigurationError, match="read_only"):
+            generate_crud(CrudBadge)
+    finally:
+        models_registry.unregister("CrudBadge")

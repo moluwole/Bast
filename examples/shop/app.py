@@ -11,11 +11,12 @@ works too.
 from bast import Bast, Settings
 
 MODULES = [f"{__package__}.models", f"{__package__}.policies", f"{__package__}.actions"]
+FEATURES = ["database", "auth", "organizations", "audit", "mail"]
 
 
 def create_app(settings: Settings | None = None) -> Bast:
     """The shop app; `settings` default to the environment (and `.env`)."""
-    return Bast(modules=MODULES, settings=settings)
+    return Bast(modules=MODULES, features=FEATURES, settings=settings)
 
 
 app = create_app()

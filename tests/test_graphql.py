@@ -24,6 +24,7 @@ from bast.errors import ConfigurationError
 from bast.models import registry
 from bast.models.query import Query
 from bast.tenancy import Organization
+from tests.conftest import ALL_FEATURES
 from tests.support import shop_actions as _shop_actions  # noqa: F401  # registers once, outside any snapshot
 from tests.support.shop_models import Customer, Order, OrderItem
 
@@ -44,7 +45,7 @@ def _fresh_import() -> None:
 @pytest.fixture
 async def app(tmp_path: Path) -> AsyncIterator[Bast]:
     _fresh_import()
-    built = Bast(modules=[APP_MODULE], settings=_settings(tmp_path))
+    built = Bast(modules=[APP_MODULE], features=ALL_FEATURES, settings=_settings(tmp_path))
     engine = built.database.engine
     try:
         async with engine.begin() as conn:
@@ -443,7 +444,7 @@ async def test_transport_rules(client: httpx.AsyncClient) -> None:
 
 async def test_graphql_ide_setting(tmp_path: Path) -> None:
     _fresh_import()
-    built = Bast(modules=[APP_MODULE], settings=_settings(tmp_path, graphql_ide=True))
+    built = Bast(modules=[APP_MODULE], features=ALL_FEATURES, settings=_settings(tmp_path, graphql_ide=True))
     try:
         transport = httpx.ASGITransport(app=built)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
@@ -505,7 +506,7 @@ def test_name_collision_fails_app_build(tmp_path: Path) -> None:
             return 0
 
     with pytest.raises(ConfigurationError, match="orders"):
-        Bast(modules=[APP_MODULE], settings=_settings(tmp_path))
+        Bast(modules=[APP_MODULE], features=ALL_FEATURES, settings=_settings(tmp_path))
     bast_db.reset()
 
 
@@ -525,7 +526,7 @@ async def test_internal_action_is_not_exposed(app: Bast, client: httpx.AsyncClie
     policy("internal.recalculate")(lambda actor, record: True)
     spec = action_registry["recalculate"]
     assert spec.internal
-    rebuilt = Bast(modules=[APP_MODULE], settings=app.settings)
+    rebuilt = Bast(modules=[APP_MODULE], features=ALL_FEATURES, settings=app.settings)
     assert "recalculate" not in {s.name for s in rebuilt.specs}
     transport = httpx.ASGITransport(app=rebuilt)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:

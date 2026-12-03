@@ -22,6 +22,14 @@ KERNEL = [
     "bast.settings",
     "bast.errors",
     "bast.events",
+    "bast.app",
+    "bast.config",
+    "bast.modules",
+    "bast.modules.database",
+    "bast.modules.auth",
+    "bast.modules.organizations",
+    "bast.modules.audit",
+    "bast.modules.mail",
 ]
 HEAVY = ["sqlalchemy", "alembic", "jwt", "argon2", "bast.database", "bast.auth", "bast.audit", "bast.organizations"]
 

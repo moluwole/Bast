@@ -5,7 +5,9 @@ object. `configure_mailer(m)` installs a mailer of your own (pass None to go bac
 
 Actions send mail with `send_after_commit(ctx, to, subject, body)`: the message travels as the
 built-in event `MAIL_EVENT`, so it goes out only once the action has committed (never for a
-rolled-back action, and never while the action holds a database transaction). A delivery failure
+rolled-back action, and never while the action holds a database transaction). The handler that
+delivers it is registered by the `mail` feature (`register_handler()`); importing this module
+registers nothing. A delivery failure
 is logged, never raised: the action has already succeeded.
 """
 
@@ -124,7 +126,9 @@ async def _deliver(message: Message) -> None:
         logger.exception("Could not send mail %r to %s", message.subject, message.to)
 
 
-register_builtin(MAIL_EVENT, _deliver)
+def register_handler() -> None:
+    """Deliver queued messages after commit (the `mail` module's install; idempotent)."""
+    register_builtin(MAIL_EVENT, _deliver)
 
 
 _configured: Mailer | None = None

@@ -25,7 +25,7 @@ import typing
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeGuard, Union, get_args, get_origin
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeGuard, Union, cast, get_args, get_origin
 
 from pydantic import BaseModel, ConfigDict, create_model
 
@@ -62,6 +62,8 @@ class ActionSpec:
     """For generated CRUD actions: which operation this is (doors route and name by it)."""
     internal: bool = False
     """Never exposed by a door (REST, GraphQL); callable from code via `run_action`."""
+    requires: tuple[str, ...] = ()
+    """The features (see `bast.modules`) the action needs; an app without one of them does not serve it."""
 
 
 class Action:
@@ -85,6 +87,8 @@ class Action:
     path: ClassVar[str | None] = None
     internal: ClassVar[bool] = False
     """True for actions only code may run: no door (REST, GraphQL) exposes them."""
+    requires: ClassVar[tuple[str, ...]] = ()
+    """The features the action needs (e.g. `("mail",)`): an app without one of them does not serve it."""
     name: ClassVar[str | None] = None
     crud_op: ClassVar[CrudOp | None] = None
     resource: ClassVar[type[Model] | None] = None
@@ -191,7 +195,19 @@ def _build_spec(cls: type[Action]) -> ActionSpec:
         path=cls.path,
         crud_op=cls.__dict__.get("crud_op"),
         internal=bool(cls.internal),
+        requires=_requires(cls),
     )
+
+
+def _requires(cls: type[Action]) -> tuple[str, ...]:
+    from bast.modules import FEATURES
+
+    requires: object = getattr(cls, "requires", ())
+    if not isinstance(requires, tuple) or not all(name in FEATURES for name in cast(tuple[object, ...], requires)):
+        raise ConfigurationError(
+            f"{cls.__name__}.requires must be a tuple of feature names ({', '.join(FEATURES)}), got {requires!r}"
+        )
+    return cast(tuple[str, ...], requires)
 
 
 def _type_hints(cls: type, handle: Any) -> dict[str, Any]:

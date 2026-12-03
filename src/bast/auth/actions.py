@@ -27,7 +27,6 @@ from bast.auth.passwords import hash_password, verify_password
 from bast.auth.tokens import hash_token, issue_access_token, new_api_key, new_opaque_token
 from bast._context import Context, context, system
 from bast.errors import InvalidInput, PolicyDenied, Unauthenticated
-from bast.mail import send_after_commit
 from bast.models.base import Model
 from bast.settings import get_settings
 from bast.tenancy import Organization
@@ -164,6 +163,7 @@ class Register(Action):
     """
 
     policy = "public"
+    requires = ("auth",)
     path = "/auth/register"
 
     async def handle(
@@ -184,6 +184,7 @@ class Login(Action):
     """Sign in with email and password; returns access and refresh tokens."""
 
     policy = "public"
+    requires = ("auth",)
     path = "/auth/login"
 
     async def handle(self, ctx: Context, email: Email, password: Password) -> dict[str, Any]:
@@ -199,6 +200,7 @@ class Refresh(Action):
     """Exchange a refresh token for new access and refresh tokens (the old refresh token stops working)."""
 
     policy = "public"
+    requires = ("auth",)
     path = "/auth/refresh"
 
     async def handle(self, ctx: Context, refresh_token: Token) -> dict[str, Any]:
@@ -230,6 +232,7 @@ class Logout(Action):
     """Revoke a refresh token. Always succeeds, whether or not the token was valid."""
 
     policy = "public"
+    requires = ("auth",)
     path = "/auth/logout"
 
     async def handle(self, ctx: Context, refresh_token: Token) -> dict[str, Any]:
@@ -249,6 +252,7 @@ class RequestPasswordReset(Action):
     """Email a password reset token (valid for one hour) if an account exists. Always answers ok."""
 
     policy = "public"
+    requires = ("auth", "mail")
     path = "/auth/password-reset/request"
 
     async def handle(self, ctx: Context, email: Email) -> dict[str, Any]:
@@ -261,6 +265,8 @@ class RequestPasswordReset(Action):
             "Someone asked to reset the password of your account. If it was you, use this reset\n"
             f"token: {plaintext}\n\nIt expires in one hour. If it was not you, ignore this email."
         )
+        from bast.mail import send_after_commit  # only apps with the `mail` feature serve this action
+
         send_after_commit(ctx, email, "Reset your password", body)
         return {"ok": True}
 
@@ -269,6 +275,7 @@ class ResetPassword(Action):
     """Set a new password with a reset token; signs the account out of every session."""
 
     policy = "public"
+    requires = ("auth", "mail")
     path = "/auth/password-reset/confirm"
 
     async def handle(self, ctx: Context, token: Token, password: NewPassword) -> dict[str, Any]:
@@ -294,6 +301,7 @@ class InviteMember(Action):
     """Invite someone by email to join the current organization with a role (the invitation lasts 7 days)."""
 
     policy = "members.invite"
+    requires = ("auth", "organizations", "mail")
     path = "/auth/invitations"
 
     async def handle(self, ctx: Context, email: Email, role: Role) -> dict[str, Any]:
@@ -313,6 +321,8 @@ class InviteMember(Action):
             f"You have been invited to join {organization.name} as {role}. To accept, use this invitation\n"
             f"token: {plaintext}\n\nIt expires in 7 days."
         )
+        from bast.mail import send_after_commit  # only apps with the `mail` feature serve this action
+
         send_after_commit(ctx, email, f"You are invited to join {organization.name}", body)
         return {
             "id": invitation.id,
@@ -326,6 +336,7 @@ class AcceptInvitation(Action):
     """Accept an invitation: joins its organization, creating the account (password and name needed) if there is none."""
 
     policy = "public"
+    requires = ("auth", "organizations", "mail")
     path = "/auth/invitations/accept"
 
     async def handle(
@@ -357,6 +368,7 @@ class CreateApiKey(Action):
     """Create an API key for the current organization with a role. The key is shown only in this response."""
 
     policy = "api_keys.create"
+    requires = ("auth",)
     path = "/auth/api-keys"
 
     async def handle(self, ctx: Context, name: Name, role: Role) -> dict[str, Any]:

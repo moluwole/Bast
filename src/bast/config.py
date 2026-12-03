@@ -1,0 +1,59 @@
+"""The project's own configuration package: `config/app.py` says which feature modules are on.
+
+    # config/app.py
+    features = ["database", "auth", "organizations", "audit", "mail"]
+
+`Bast()` reads it when it is not given `features`. Without a `config` package (or without
+`config/app.py`, or without `features` in it) every module is off: a kernel-only app.
+"""
+
+import importlib
+import importlib.util
+import os
+import sys
+from collections.abc import Generator
+from contextlib import contextmanager
+from typing import cast
+
+from bast.errors import ConfigurationError
+
+
+def load_features(config_package: str = "config") -> tuple[str, ...]:
+    """The `features` of `<config_package>.app`, found on `sys.path` or in the working directory;
+    `()` when there is no such module. They must be a list or tuple of names."""
+    importlib.invalidate_caches()  # a config package created since the last import is found
+    with _working_directory_importable():
+        if not _exists(config_package) or not _exists(f"{config_package}.app"):
+            return ()
+        app_config = importlib.import_module(f"{config_package}.app")
+    features: object = getattr(app_config, "features", ())
+    if not isinstance(features, list | tuple) or not all(
+        isinstance(name, str) for name in cast("list[object] | tuple[object, ...]", features)
+    ):
+        where = f"{config_package.replace('.', '/')}/app.py"
+        raise ConfigurationError(f"{where}: features must be a list of feature names, got {features!r}")
+    return tuple(cast("list[str] | tuple[str, ...]", features))
+
+
+def _exists(module: str) -> bool:
+    if module in sys.modules:
+        return sys.modules.get(module) is not None  # None: imports of it are blocked
+    try:
+        return importlib.util.find_spec(module) is not None
+    except ImportError:
+        return False
+
+
+@contextmanager
+def _working_directory_importable() -> Generator[None]:
+    """Put the working directory on `sys.path` while importing (a server started by a console
+    script, such as `granian` or `bast`, does not have it there)."""
+    cwd = os.getcwd()
+    if cwd in sys.path or "" in sys.path:
+        yield
+        return
+    sys.path.insert(0, cwd)
+    try:
+        yield
+    finally:
+        sys.path.remove(cwd)

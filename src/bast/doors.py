@@ -19,9 +19,14 @@ API_KEY_HEADER: Final = "x-api-key"
 """The header an API key arrives in (lower case; header names are case-insensitive)."""
 
 
-def served(specs: Iterable[ActionSpec]) -> tuple[ActionSpec, ...]:
-    """The specs a door exposes: every one that is not `internal` (ruling R15)."""
-    return tuple(spec for spec in specs if not spec.internal)
+def served(specs: Iterable[ActionSpec], features: frozenset[str] | None = None) -> tuple[ActionSpec, ...]:
+    """The specs a door exposes: every one that is not `internal` (ruling R15) and, given the
+    app's `features`, whose `requires` are all among them (None: `specs` were already chosen)."""
+    return tuple(
+        spec
+        for spec in specs
+        if not spec.internal and (features is None or set(spec.requires) <= features)
+    )
 
 
 def is_public(spec: ActionSpec) -> bool:

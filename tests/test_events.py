@@ -96,8 +96,9 @@ async def test_registry_isolated_between_tests_b() -> None:
 
 
 def test_builtin_handlers_survive_registry_snapshots() -> None:
-    from bast.mail import MAIL_EVENT, _deliver  # pyright: ignore[reportPrivateUsage]
+    from bast.mail import MAIL_EVENT, _deliver, register_handler  # pyright: ignore[reportPrivateUsage]
 
+    register_handler()  # what the `mail` feature's install does
     with events._registry_snapshot():  # pyright: ignore[reportPrivateUsage]
         events._handlers.clear()  # pyright: ignore[reportPrivateUsage]
     assert events._handlers[MAIL_EVENT] == [_deliver]  # pyright: ignore[reportPrivateUsage]

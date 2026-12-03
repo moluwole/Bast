@@ -88,3 +88,19 @@ Step 2 had its own plan and review.
 
 - The same file covers the review focus: a context opened inside an action's `handle` keeps its own session and commits on its own; an action that raises after writing is rolled back and audited "failed"; a cancelled request returns its connection; a 422 after a successful lookup closes the session with no audit entry; a slow body holds no connection; an event handler holds no request connection; the action never reuses a lookup's record; GraphQL and `bast.context()` keep step 1's counts.
 - The existing suite passes on SQLite and Postgres 16, unchanged. The ladder was re-run for rungs 2–5 (`bench/RESULTS.md`, "Caller resolution, step 2").
+
+## Amendment: the connection is pinned only for the audit entry (rung 2 work)
+
+Approved by the owner with the rung 2 fixes (`bench/RESULTS.md`, "Rung 2: request overhead"). Step 2 pinned the request session to one connection, checked out when the session was first used, and began its transaction explicitly. The pin exists for one reason: the audit entry is written in a second transaction after the action's, and it must follow on the same connection. Without an audit hook nothing runs on the session after the action's transaction, so the pin bought nothing and cost an extra round into SQLAlchemy per request.
+
+- **With an audit hook installed:** unchanged. The session is pinned to one connection; the audit entry follows on it.
+- **Without one:** the session is bound to the engine. Its one transaction takes the connection with its first statement and returns it at its end. The caller lookup and the action still share that one transaction, so a request still checks out at most one connection.
+- **No explicit BEGIN in either case:** the transaction begins with the first statement, as SQLAlchemy's sessions do. A request whose caller lookup and action run no SQL opens no transaction, and without an audit hook checks out no connection.
+
+Counts, added to the step 2 table (`tests/test_request_session.py`, `tests/bench/test_ladder_request_cost.py`):
+
+| Request | Checkouts | Transactions |
+|---|---|---|
+| action that runs no SQL, without the audit log | 0 | 0 |
+| action that runs no SQL, with the audit log (read-only, so not audited) | 1 | 0 |
+| ladder rung 2 list and approve (Bast and its FastAPI twin alike) | 1 | 1 |

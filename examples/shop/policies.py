@@ -37,7 +37,7 @@ policy("customers.create")(is_staff)
 policy("orders.list")(is_staff)
 policy("orders.get")(is_staff)
 policy("orders.create")(is_staff)  # `create_order` and `Checkout`
-policy("orders.update")(is_owner)  # a raw edit of any field (status included): owners only
+policy("orders.update")(is_owner)  # a raw edit (customer, total; never status): owners only
 
 
 @policy("orders.approve")

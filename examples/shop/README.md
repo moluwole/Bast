@@ -29,7 +29,7 @@ bast --app examples.shop.app:app run
 | Model       | Fields                                                                 | Exposed                         |
 |-------------|------------------------------------------------------------------------|---------------------------------|
 | `Customer`  | `name`, `email`                                                        | list, get, create               |
-| `Order`     | `customer` (belongs-to), `total`, `status` (`pending`/`approved`/`rejected`, default `pending`), `items` (has-many `OrderItem`) | list, get, create, update |
+| `Order`     | `customer` (belongs-to), `total`, `status` (`pending`/`approved`/`rejected`, default `pending`, read-only), `items` (has-many `OrderItem`) | list, get, create, update |
 | `OrderItem` | `order` (belongs-to), `sku`, `quantity`, `unit_price`                  | not exposed (created by `Checkout`) |
 
 All three are tenant models: every row belongs to one organization, and every query and save is
@@ -50,7 +50,7 @@ record is `not_found`, never `forbidden`: its existence is not revealed.
 | `orders.list`      | `list_orders`                    | owner, admin, manager, clerk                        |
 | `orders.get`       | `get_order`                      | owner, admin, manager, clerk                        |
 | `orders.create`    | `create_order`, `checkout`       | owner, admin, manager, clerk                        |
-| `orders.update`    | `update_order`                   | owner, admin (a raw edit of any field, status too)  |
+| `orders.update`    | `update_order`                   | owner, admin (a raw edit of customer and total)     |
 | `orders.approve`   | `approve_order`                  | manager, and only while the order is `pending`      |
 
 **Scope:** a clerk (who holds no other managing role) sees only orders with `total < 1000`, in
@@ -59,8 +59,15 @@ it either.
 
 `checkout` and `create_order` share `orders.create`. `create_order` is the raw CRUD create (an
 import, a correction); `checkout` is how orders are normally placed, with the total computed from
-the lines. Because it is a raw create it accepts any `total` and `status` (even `approved`):
-narrow `orders.create` or drop `create` from `Order.Meta.expose` if that is too much trust.
+the lines.
+
+**Status only changes through actions.** `Order.status` is declared
+`field(read_only=True, default="pending")`: it is in every response but in no create or update
+input, so no role can send it (REST answers `validation_error`; in GraphQL `createOrder` and
+`updateOrder` have no `status` argument). Every order starts `pending`, and the only way to approve
+one is `ApproveOrder`, guarded by `orders.approve`. Use `read_only` for any field whose changes
+must go through an action and its policy; a policy sees the record, not the input, so it cannot
+guard individual fields of a generated create or update.
 
 ## Actions
 
@@ -86,8 +93,12 @@ Every mutating call (create, update, approve, checkout, and the auth actions) wr
 `AuditEntry`, whether it succeeded, was denied or failed, recording the door (`via`: `rest` or
 `graphql`) and the actor type (`user`, or `api_key` for a machine). For an action, `record_id` is
 its first record parameter: the order for `approve_order`, the customer for `checkout`. Reads are
-not audited. Invalid input and ids that are not found (including other organizations' ids) are
-refused before anything runs, so they leave no entry.
+not audited. Requests refused before the action runs leave no entry: input that fails validation
+(a missing field, a read-only field, a bad checkout line) and ids that are not found while loading
+(including other organizations' ids). A request refused once the action is running is audited:
+`denied` for a policy refusal, `failed` otherwise, e.g. a `create_order` whose `customer_id` names
+another organization's customer, rejected when the order is saved (`validation_error`, audited as
+`failed` with error `InvalidInput`).
 
 ## A walk through
 

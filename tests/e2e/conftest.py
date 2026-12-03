@@ -21,6 +21,7 @@ from pydantic import SecretStr
 
 from bast import Bast, Settings, actions, events, policies
 from bast import db as bast_db
+from bast import mail
 from bast import settings as bast_settings
 from bast.mail import ConsoleMailer, configure_mailer
 from bast.models import registry as models_registry
@@ -102,11 +103,15 @@ async def app(shop: ModuleType, tmp_path: Path) -> AsyncIterator[Bast]:
 
 
 @pytest.fixture
-def outbox() -> ConsoleMailer:
-    """Mail sent by the app (invitation tokens are read from it)."""
+def outbox() -> Iterator[ConsoleMailer]:
+    """Mail sent by the app (invitation tokens are read from it); the previous mailer comes back after."""
+    previous = mail._configured  # pyright: ignore[reportPrivateUsage]
     mailer = ConsoleMailer()
     configure_mailer(mailer)
-    return mailer
+    try:
+        yield mailer
+    finally:
+        configure_mailer(previous)
 
 
 @pytest.fixture

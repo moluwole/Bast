@@ -7,7 +7,7 @@ query and save is confined to the caller's organization automatically.
 from decimal import Decimal
 from typing import Literal
 
-from bast import HasMany, Model
+from bast import HasMany, Model, field
 
 
 class Customer(Model):
@@ -23,7 +23,9 @@ class Order(Model):
     customer_id: int  # the generated foreign key, declared so the type checker knows it
     organization_id: int  # the generated tenant column, declared for the same reason
     total: Decimal
-    status: Literal["pending", "approved", "rejected"] = "pending"
+    # Read-only: never client input (create and update refuse it). Orders start "pending" and only
+    # actions change the status, so approval always goes through ApproveOrder and its policy.
+    status: Literal["pending", "approved", "rejected"] = field(read_only=True, default="pending")
     items: HasMany["OrderItem"]
 
     class Meta:

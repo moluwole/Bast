@@ -11,7 +11,11 @@ from decimal import Decimal
 from types import ModuleType
 from typing import Any
 
-from bast import AuditEntry, Bast, on
+import pytest
+
+from bast import AuditEntry, Bast, on, run_action
+from bast import graphql as graphql_door
+from bast import rest as rest_door
 from bast.context import context, system
 from bast.mail import ConsoleMailer
 from tests.e2e.conftest import token_in
@@ -111,12 +115,43 @@ async def test_cross_door_policy_denied(door: Door, outbox: ConsoleMailer) -> No
 async def test_only_owners_edit_orders_directly(door: Door, outbox: ConsoleMailer) -> None:
     shop = await open_shop(door, outbox, "acme")
     order = await place_order(door, shop, "50.00")
+    before = len(await audit_entries())
 
     for member in (shop.manager, shop.clerk):
-        refused = await door.call("update_order", member, id=order, status="approved")
+        refused = await door.call("update_order", member, id=order, total="1.00")
         assert refused.failed_with("forbidden"), refused
     edited = (await door.call("update_order", shop.owner, id=order, total="45.00")).ok()
     assert Decimal(edited["total"]) == Decimal("45.00") and edited["status"] == "pending"
+
+    entries = (await audit_entries())[before:]
+    assert [(e.action, e.outcome) for e in entries] == [
+        ("update_order", "denied"),
+        ("update_order", "denied"),
+        ("update_order", "succeeded"),
+    ]
+    for entry in entries:
+        assert entry.via == door.via and entry.actor_type == "user" and entry.record_id == order
+        assert entry.organization_id == shop.org
+
+
+async def test_status_is_never_client_input(door: Door, outbox: ConsoleMailer) -> None:
+    """Order.status is read-only (ruling R16): no create or update can set it, whatever the role, so
+    approval only happens through ApproveOrder and its policy."""
+    shop = await open_shop(door, outbox, "acme")
+    order = await place_order(door, shop, "50.00")
+    # REST validates the body (422); GraphQL has no such argument, so the query itself is refused.
+    refused_code = "validation_error" if door.via == "rest" else "bad_request"
+    before = len(await audit_entries())
+
+    for member in (shop.clerk, shop.manager, shop.owner):
+        created = await door.call("create_order", member, customer_id=shop.customer, total="5.00", status="approved")
+        assert created.failed_with(refused_code), created
+        edited = await door.call("update_order", member, id=order, status="approved")
+        assert edited.failed_with(refused_code), edited
+
+    page = (await door.call("list_orders", shop.owner)).ok()
+    assert [(item["id"], item["status"]) for item in page["items"]] == [(order, "pending")]
+    assert (await audit_entries())[before:] == []  # refused before anything ran
 
 
 # --- tenancy (Review Focus 1) ----------------------------------------------------------------------------
@@ -158,8 +193,11 @@ async def test_cross_org_mutation_is_not_found(door: Door, outbox: ConsoleMailer
 
     unchanged = (await door.call("get_order", globex.manager, id=theirs)).ok()
     assert unchanged["status"] == "pending" and Decimal(unchanged["total"]) == Decimal("75.00")
-    # Nothing was attempted on the other organization's records, so nothing was audited for them.
-    assert await audit_entries(organization_id=acme.org, action__in=["approve_order", "update_order", "checkout"]) == []
+    # Ids of records the caller cannot see are refused while loading, before anything runs: no
+    # entry. The create ran and was rejected when saving (R9, at flush), so it is audited as failed.
+    entries = await audit_entries(organization_id=acme.org, action__in=["approve_order", "update_order", "checkout", "create_order"])
+    assert [(e.action, e.outcome, e.error) for e in entries] == [("create_order", "failed", "InvalidInput")]
+    assert entries[0].via == door.via and entries[0].actor_type == "user"
 
 
 # --- record scope -------------------------------------------------------------------------------------------
@@ -231,7 +269,9 @@ async def test_api_key_actor_audited_as_api_key(door: Door, outbox: ConsoleMaile
 # --- concurrency (Review Focus 3) -------------------------------------------------------------------------------
 
 
-async def test_concurrent_requests_different_orgs(door: Door, outbox: ConsoleMailer) -> None:
+async def test_concurrent_requests_different_orgs(
+    door: Door, outbox: ConsoleMailer, monkeypatch: pytest.MonkeyPatch
+) -> None:
     acme = await open_shop(door, outbox, "acme")
     globex = await open_shop(door, outbox, "globex")
     expected = {
@@ -240,9 +280,26 @@ async def test_concurrent_requests_different_orgs(door: Door, outbox: ConsoleMai
     }
     callers = [(acme.org, acme.manager), (globex.org, globex.manager)] * 10  # interleaved
 
+    # Count actions in flight, so the test fails if the requests ever stop overlapping.
+    in_flight = 0
+    most_in_flight = 0
+
+    async def counted(*args: Any, **kwargs: Any) -> Any:
+        nonlocal in_flight, most_in_flight
+        in_flight += 1
+        most_in_flight = max(most_in_flight, in_flight)
+        try:
+            return await run_action(*args, **kwargs)
+        finally:
+            in_flight -= 1
+
+    monkeypatch.setattr(rest_door, "run_action", counted)
+    monkeypatch.setattr(graphql_door, "run_action", counted)
+
     results = await asyncio.gather(*(door.call("list_orders", auth) for _, auth in callers))
 
     assert len(results) == 20
+    assert most_in_flight > 1, "the requests ran one after another"
     for (org, _), outcome in zip(callers, results, strict=True):
         page = outcome.ok()
         assert ids(page) == expected[org]
@@ -281,6 +338,9 @@ async def test_checkout_emits_event(door: Door, outbox: ConsoleMailer) -> None:
     assert Decimal(order["total"]) == Decimal("25.50")
     assert order["status"] == "pending" and order["customer_id"] == shop.customer
     assert received == [(order["id"], 2, True)]
+    [entry] = await audit_entries(action="checkout")
+    assert entry.outcome == "succeeded" and entry.via == door.via and entry.actor_type == "user"
+    assert entry.organization_id == shop.org and entry.record_id == shop.customer
 
 
 async def test_checkout_rejects_bad_items(door: Door, outbox: ConsoleMailer) -> None:

@@ -14,6 +14,7 @@ import httpx
 type Via = Literal["rest", "graphql"]
 
 STATUS_OF: Final = {
+    "bad_request": 400,
     "unauthenticated": 401,
     "forbidden": 403,
     "not_found": 404,

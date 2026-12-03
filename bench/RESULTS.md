@@ -93,8 +93,11 @@ Bast is ahead on both requests/s and p99 in 1 of 9 rows. Every row from rung 3 u
 fails when, at any rung and endpoint, Bast's median requests/s is more than 10% below `bench/ladder/baseline.json` or its
 median p99 more than 15% above. It never fails on Bast against FastAPI (that is the release gate, read from the table
 above). **`baseline.json` was produced on the laptop VM above** (identical to the `results.json` of this run), not on a
-GitHub runner; absolute numbers differ between the two, so the first CI run will likely fail the gate until the baseline
-is replaced by the `bench-results` artifact of a workflow run on the integration branch (see the comment in the workflow).
+GitHub runner; absolute numbers differ between the two. It is therefore marked **provisional** (`"provisional": true` in
+its `meta`): `report check` prints each slower number as a `WARNING` line and exits 0, while a broken run (a rung and
+endpoint missing from either side, nothing compared, a rising share of non-2xx responses) still fails. To arm the gate,
+replace `baseline.json` with the `bench-results` artifact of the first workflow run on the integration branch (see the
+comment in the workflow); that file has no `provisional` flag.
 
 ## Profile next
 

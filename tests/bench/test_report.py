@@ -5,6 +5,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from bench.ladder import report
 
 RESULTS_TEMPLATE = "intro text\n\n<!-- ladder:start -->\nold table\n<!-- ladder:end -->\n\nclosing text, untouched\n"
@@ -170,3 +172,73 @@ def test_gate_tolerates_a_small_non_2xx_share_already_in_the_baseline() -> None:
         for r in data["results"]["1"]["POST /api/quote"]["bast"]["runs"]:
             r["status"] = {"200": 95 + (5 - bad), "403": bad}
     assert report.regressions(current, baseline) == []
+
+
+def _provisional(data: dict[str, Any]) -> dict[str, Any]:
+    data["meta"]["provisional"] = True
+    return data
+
+
+def _slower(data: dict[str, Any]) -> dict[str, Any]:
+    for r in data["results"]["1"]["POST /api/quote"]["bast"]["runs"]:
+        r["rps"] *= 0.5
+        r["p99"] *= 2
+    return data
+
+
+def _check(tmp_path: Path, current: dict[str, Any], baseline: dict[str, Any]) -> int:
+    now, base = tmp_path / "now.json", tmp_path / "base.json"
+    now.write_text(json.dumps(current))
+    base.write_text(json.dumps(baseline))
+    return report.main(["check", str(now), str(base)])
+
+
+def test_provisional_baseline_warns_on_slower_numbers_and_passes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert _check(tmp_path, _slower(fixture()), _provisional(fixture())) == 0
+    lines = capsys.readouterr().out.splitlines()
+    warnings = [line for line in lines if line.startswith("WARNING ")]
+    assert len(warnings) == 2 and all("rung 1 POST /api/quote" in line for line in warnings)
+    assert not any(line.startswith("REGRESSION") for line in lines)
+    assert "provisional" in lines[-2] and lines[-1] == "no regression against the baseline"
+
+
+def test_firm_baseline_still_fails_on_slower_numbers(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    baseline = fixture()
+    assert report.is_provisional(baseline) is False
+    assert _check(tmp_path, _slower(fixture()), baseline) == 1
+    lines = capsys.readouterr().out.splitlines()
+    assert len([line for line in lines if line.startswith("REGRESSION ")]) == 2
+    assert not any(line.startswith("WARNING") for line in lines)
+
+
+def test_provisional_flag_must_be_true_to_count() -> None:
+    baseline = fixture()
+    baseline["meta"]["provisional"] = "yes"
+    assert report.is_provisional(baseline) is False
+
+
+def test_provisional_baseline_still_fails_on_mismatched_rungs(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    current = fixture()
+    del current["results"]["2"]
+    assert _check(tmp_path, current, _provisional(fixture())) == 1
+    assert "REGRESSION rung 2 GET /api/orders?first=25: in the baseline but missing" in capsys.readouterr().out
+
+
+def test_provisional_baseline_still_fails_when_nothing_was_compared(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert _check(tmp_path, {**fixture(), "results": {}}, _provisional(fixture())) == 1
+    assert "REGRESSION nothing to compare" in capsys.readouterr().out
+
+
+def test_provisional_baseline_still_fails_on_a_rise_in_non_2xx(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    current = fixture()
+    for r in current["results"]["1"]["POST /api/quote"]["bast"]["runs"]:
+        r["status"] = {"200": 50, "500": 50}
+    assert _check(tmp_path, current, _provisional(fixture())) == 1
+    assert "not 2xx" in capsys.readouterr().out
+

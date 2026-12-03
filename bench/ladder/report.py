@@ -6,7 +6,9 @@
 `write` replaces what is between `<!-- ladder:start -->` and `<!-- ladder:end -->` (and nothing else).
 `check` exits 1 when a rung's Bast median requests/s is more than 10% below the baseline's, or its
 median p99 more than 15% above it. It never compares Bast with FastAPI: that is the release gate,
-read from the table.
+read from the table. A baseline whose `meta` has `"provisional": true` (one not yet taken on the CI
+runner) turns those slower numbers into WARNING lines and exit 0; a broken run (a rung and endpoint
+missing from either side, nothing compared, a rising share of non-2xx responses) still fails.
 
 The medians are always recomputed from every run's raw numbers in the JSON.
 """
@@ -145,40 +147,53 @@ def _label(key: tuple[str, str]) -> str:
 
 
 def regressions(current: Json, baseline: Json) -> list[str]:
-    """What is wrong against the baseline (Bast only), one message each.
+    """What is wrong against the baseline (Bast only), one message each: the broken-run problems of
+    `compare`, then the slower numbers."""
+    broken, slower = compare(current, baseline)
+    return broken + slower
 
-    Besides slower numbers: a rung and endpoint in one file and not the other, no comparison at all,
-    and a share of non-2xx responses more than one percentage point above the baseline's (an app that
-    starts answering fast errors looks faster)."""
-    found: list[str] = []
+
+def compare(current: Json, baseline: Json) -> tuple[list[str], list[str]]:
+    """(broken, slower) against the baseline (Bast only), one message each.
+
+    Broken: a rung and endpoint in one file and not the other, no comparison at all, and a share of
+    non-2xx responses more than one percentage point above the baseline's (an app that starts
+    answering fast errors looks faster). Slower: requests/s or p99 beyond the tolerance."""
+    broken: list[str] = []
+    slower: list[str] = []
     now_keys, then_keys = _keys(current), _keys(baseline)
     for key in sorted(then_keys - now_keys, key=lambda k: (int(k[0]), k[1])):
-        found.append(f"{_label(key)}: in the baseline but missing from this run")
+        broken.append(f"{_label(key)}: in the baseline but missing from this run")
     for key in sorted(now_keys - then_keys, key=lambda k: (int(k[0]), k[1])):
-        found.append(f"{_label(key)}: in this run but missing from the baseline")
+        broken.append(f"{_label(key)}: in this run but missing from the baseline")
     shared = now_keys & then_keys
     if not shared:
-        found.append("nothing to compare: this run and the baseline have no rung and endpoint in common")
+        broken.append("nothing to compare: this run and the baseline have no rung and endpoint in common")
     for rung, endpoint in sorted(shared, key=lambda k: (int(k[0]), k[1])):
         apps, before = current["results"][rung][endpoint], baseline["results"][rung][endpoint]
         now, then = _summary(apps["bast"]), _summary(before["bast"])
         if now["rps"] < then["rps"] * (1 - RPS_DROP):
-            found.append(
+            slower.append(
                 f"rung {rung} {endpoint}: {now['rps']:,.0f} requests/s against a baseline of {then['rps']:,.0f} "
                 f"({now['rps'] / then['rps'] - 1:+.1%}, the limit is -{RPS_DROP:.0%})"
             )
         if now["p99"] > then["p99"] * (1 + P99_RISE):
-            found.append(
+            slower.append(
                 f"rung {rung} {endpoint}: p99 {now['p99']:.1f} ms against a baseline of {then['p99']:.1f} ms "
                 f"({now['p99'] / then['p99'] - 1:+.1%}, the limit is +{P99_RISE:.0%})"
             )
         bad_now, bad_then = _non_2xx(apps["bast"]), _non_2xx(before["bast"])
         if bad_now > bad_then + NON_2XX_RISE:
-            found.append(
+            broken.append(
                 f"rung {rung} {endpoint}: {bad_now:.1%} of responses were not 2xx against {bad_then:.1%} in the "
                 f"baseline (the limit is +{NON_2XX_RISE:.0%} points)"
             )
-    return found
+    return broken, slower
+
+
+def is_provisional(baseline: Json) -> bool:
+    """Whether the baseline is marked provisional (`"provisional": true` in its `meta`)."""
+    return baseline.get("meta", {}).get("provisional") is True
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -196,11 +211,21 @@ def main(argv: list[str] | None = None) -> int:
         update(args.results, render(current))
         print(f"wrote {args.results}")
         return 0
-    found = regressions(current, json.loads(args.baseline_json.read_text()))
-    for message in found:
+    baseline: Json = json.loads(args.baseline_json.read_text())
+    broken, slower = compare(current, baseline)
+    provisional = is_provisional(baseline)
+    for message in broken:
         print(f"REGRESSION {message}")
-    print("no regression against the baseline" if not found else f"{len(found)} regression(s)")
-    return 1 if found else 0
+    for message in slower:
+        print(f"{'WARNING' if provisional else 'REGRESSION'} {message}")
+    failed = broken + ([] if provisional else slower)
+    if provisional and slower:
+        print(
+            f"{len(slower)} warning(s): the baseline is provisional, so slower numbers do not fail the gate "
+            "(re-baseline from this workflow's bench-results artifact and drop the flag)"
+        )
+    print("no regression against the baseline" if not failed else f"{len(failed)} regression(s)")
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
 {
   "meta": {
+    "provisional": true,
     "date": "2026-12-03",
     "commit": "c19ca87 (dirty)",
     "runs": 3,

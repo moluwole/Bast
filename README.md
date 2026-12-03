@@ -188,7 +188,7 @@ Bast 2 is a first release. Know these before you depend on it:
 - There is no rate limiting and no CORS handling; put them in front (a proxy) or add them
   yourself.
 - SQLite is for development and tests (a single writer). Use Postgres in production
-  (`pip install "Bast[postgres]"`).
+  (`uv add "Bast[postgres]"` or `pip install "Bast[postgres]"`).
 
 ## History
 

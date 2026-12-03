@@ -1,0 +1,71 @@
+# Contributing to Bast
+
+Thank you for helping. Bast is MIT-licensed. By sending a contribution you agree that it is released under the same [license](LICENSE).
+
+Please follow the [Code of Conduct](CODE_OF_CONDUCT.rst) in issues, pull requests and discussions.
+
+## Reporting a bug
+
+1. Check the open issues first. If the bug is already reported, add your details to that issue.
+2. Open a new issue with a short, specific title.
+3. Say what you ran, what you expected, and what happened instead.
+4. Include the smallest code that reproduces it, the full traceback, your Python version and OS, and which database you used (SQLite or Postgres).
+
+Do not paste secrets: `BAST_SECRET_KEY`, database URLs with passwords, or tokens.
+
+## Suggesting a feature
+
+Open an issue that describes the problem you want solved before describing a solution. Explain who hits it and how often, what you do today instead, and how other frameworks handle it, if you know.
+
+A large change, such as a new module or a change to what Bast guarantees, needs a design document first (see [Design documents](#design-documents)).
+
+## Setting up
+
+You need Python 3.12 or newer. Postgres is optional; the test suite uses SQLite by default.
+
+```sh
+git clone https://github.com/moluwole/Bast.git
+cd Bast
+python3.12 -m venv .venv && . .venv/bin/activate
+pip install -e ".[dev,postgres]"
+```
+
+## Running the checks
+
+CI runs exactly these, on Python 3.12 and 3.13, and every one must pass before a pull request can merge.
+
+```sh
+pytest -q          # the test suite, on a throwaway SQLite database
+pyright            # strict type checking: must report 0 errors
+```
+
+To run the suite on Postgres 16 as CI does, start a throwaway database and point the tests at it:
+
+```sh
+docker run -d --rm --name bast-test-pg -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=bast_test -p 5432:5432 postgres:16
+BAST_TEST_DATABASE_URL=postgresql+asyncpg://postgres:postgres@localhost:5432/bast_test pytest -q
+docker stop bast-test-pg
+```
+
+## Making a change
+
+- **One change per pull request.** A pull request fixes one bug or adds one thing, so it can be reviewed and, if needed, reverted on its own.
+- **Branch from `master`**, and keep your branch up to date with it before asking for review.
+- **Tests come with the code.** A fix includes a test that fails without it. A feature includes tests for what it does and for the inputs it refuses.
+- **Keep Bast's guarantees.** Every action goes through one pipeline, whichever way it is called (REST or GraphQL). Data never crosses between organizations. Every change is audited. If your change touches the pipeline, policies, tenancy or audit, say in the pull request how those still hold.
+- **Keep the public API typed.** Code must pass `pyright` in strict mode without new `# pyright: ignore` comments, unless you explain each one.
+- **Update the docs** (`README.md`, `docs/`, `examples/shop`) when behaviour a user can see changes.
+
+### Commit messages
+
+- Write the subject in the imperative mood, under 72 characters: "Add cursor pagination to lists", not "Added pagination".
+- Use the body, if needed, to say why the change was made.
+- Reference issues as `#123`.
+
+### Design documents
+
+Changes that decide how Bast works, not just how one piece of code works, are written up in [`design/`](design/) as a numbered document (`NNNN-short-name.md`) before they are built. A design document records the problem, the options considered, what was decided and why, and what stays open. Open the design as its own pull request, and list it in `design/README.md`.
+
+## Review
+
+A maintainer reviews every pull request. Expect questions: they are about the code, never about you. Pull requests that pass CI, stay small and explain their reasoning get merged fastest.

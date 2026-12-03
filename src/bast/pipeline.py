@@ -4,10 +4,11 @@ Order: validate the input, open a context (read-only for an action declared `mut
 with a session when the `database` feature is on), load the record parameters (org-scoped, through
 the record hook), check the policy against the first record parameter's record, run `handle`,
 render the result (when the door asks for it), commit, audit, then dispatch the emitted events.
-A door that turns the result into its answer anyway (REST: JSON bytes) passes `render`: the result
-is rendered inside the action's context, before its transaction ends, so the records it holds are
-dropped before the commit is awaited rather than kept alive across it. A result that cannot be
-rendered fails the action like any other error in it (rolled back, audited "failed"). The audit entry is written only after the action's context has exited, committed
+A door that turns the result into its answer anyway (REST: JSON bytes) passes `render`: pending
+changes are flushed (as the commit would, under the same checks), then the result is rendered
+inside the action's context, before its transaction ends, so the records it holds are dropped
+before the commit is awaited rather than kept alive across it. A result that cannot be rendered
+fails the action like any other error in it (rolled back, audited "failed"). The audit entry is written only after the action's context has exited, committed
 or rolled back (ruling R11), so it never competes with the action's own transaction; events are
 dispatched only after a successful action has been audited. Inside a REST request the request's
 session is released once the action is audited (succeeded, failed or denied), so neither event
@@ -108,8 +109,14 @@ async def run_action(
                 handle = getattr(spec.action_cls(), "handle")
                 result = await handle(ctx, **records, **values)
                 if render is not None:
-                    record_id = _record_id(result) if record_id is None else record_id
-                    result = render(result)
+                    if ctx.has_session:
+                        # What the commit would write is written now, under the same checks, so
+                        # the answer shows the stored rows (ids, timestamps, onupdate values).
+                        await ctx.session.flush()
+                    rendered = render(result)
+                    if record_id is None:  # only once rendered: a failed render rolls the row back
+                        record_id = _record_id(result)
+                    result = rendered
         except Exception as exc:
             # A unique/foreign-key/check violation or a value the database rejects: the caller's
             # input, but never the database's message, which can quote table names and values.

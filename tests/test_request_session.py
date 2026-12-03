@@ -10,6 +10,7 @@ Outside the REST door nothing changes: `bast.context()`, contexts opened inside 
 """
 
 import asyncio
+import json
 import os
 import sys
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -37,6 +38,7 @@ from bast.hooks import Caller, get_hooks
 from bast.models import registry
 from bast.organizations import Organization
 from bast.pipeline import run_action
+from bast.serialization import dumps
 from tests.conftest import ALL_FEATURES
 from tests.support import shop_actions as _shop_actions  # noqa: F401  # registers once, outside any snapshot
 from tests.support.caller_counts import RequestCounts, count_caller_queries, count_request_queries
@@ -83,6 +85,27 @@ def _define_shop_actions(probe: Probe) -> None:
         async def handle(self, ctx: Context, name: str) -> object:
             await Customer(name=name, email=f"{name}@x.io").save()
             return object()
+
+    class RenameWithoutSave(Action):
+        """Change a loaded customer without saving it, and return it (the commit's flush writes it)."""
+
+        policy = "orders.create"
+        path = "/test/rename-without-save"
+
+        async def handle(self, ctx: Context, customer: Customer, name: str) -> Customer:
+            customer.name = name
+            return customer
+
+    class AddWithoutSave(Action):
+        """Create a customer with `session.add` alone, and return it."""
+
+        policy = "orders.create"
+        path = "/test/add-without-save"
+
+        async def handle(self, ctx: Context, name: str) -> Customer:
+            customer = Customer(name=name, email=f"{name}@x.io")
+            ctx.session.add(customer)
+            return customer
 
     class InnerContext(Action):
         """Save a customer in a context of its own, one through a nested action, then one in the
@@ -178,7 +201,7 @@ def _define_shop_actions(probe: Probe) -> None:
             probe.sessions["action_session"] = ctx.session
             probe.sessions["action_key"] = await ApiKey.find_or_fail(int(ctx.actor.id))
 
-    del WriteThenFail, WriteThenUnrenderable, InnerContext, Stall, Collide, EmitCustomer, rename, EmitPoolProbe, pool_probe, slow_handler
+    del WriteThenFail, WriteThenUnrenderable, RenameWithoutSave, AddWithoutSave, InnerContext, Stall, Collide, EmitCustomer, rename, EmitPoolProbe, pool_probe, slow_handler
     del ReloadMyKey
 
 
@@ -460,6 +483,61 @@ async def test_result_is_rendered_before_the_commit(app_all: Bast, world: World)
     [entry] = await audit_entries("write_then_unrenderable")
     assert (entry.outcome, entry.error) == ("failed", "TypeError")
     assert checked_out(app_all) == 0
+
+
+async def test_unsaved_change_is_flushed_before_the_result_is_rendered(app_all: Bast, world: World) -> None:
+    """A record changed without `save()` is flushed before the JSON is written: the answer shows
+    the stored row, `updated_at` included (onupdate fires at the flush)."""
+    async with context(actor=SYSTEM, org=world.org):
+        customer = Customer(name="Old", email="old@x.io")
+        await customer.save()
+        before = customer.updated_at
+    async with _client(app_all) as client:
+        response = await client.post(
+            "/api/test/rename-without-save", json={"customer_id": customer.id, "name": "New"}, headers=member_headers(world)
+        )
+    assert response.status_code == 200, response.text
+    async with context(actor=SYSTEM, org=world.org):
+        stored = await Customer.find_or_fail(customer.id)
+    body = response.json()
+    assert body["name"] == stored.name == "New"
+    assert stored.updated_at != before
+    assert body["updated_at"] == json.loads(dumps(stored))["updated_at"]
+
+
+async def test_record_added_without_save_is_flushed_before_the_result_is_rendered(app_all: Bast, world: World) -> None:
+    """`session.add` alone: the flush before rendering assigns the id, the organization and the
+    timestamps, so the answer is the stored record and the audit entry names it."""
+    async with _client(app_all) as client:
+        response = await client.post("/api/test/add-without-save", json={"name": "Added"}, headers=member_headers(world))
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["id"] is not None and body["organization_id"] == world.org and body["created_at"]
+    async with context(actor=SYSTEM, org=world.org):
+        stored = await Customer.find_or_fail(body["id"])
+    assert body == json.loads(dumps(stored))
+    [entry] = await audit_entries("add_without_save")
+    assert (entry.outcome, entry.record_id) == ("succeeded", body["id"])
+
+
+async def test_failed_render_audits_no_record(app_all: Bast, world: World) -> None:
+    """A render that fails rolls the created row back, so the "failed" entry names no record."""
+
+    def render(result: Any) -> bytes:
+        raise TypeError("cannot render")
+
+    with pytest.raises(TypeError):
+        await run_action(
+            action_registry["create_customer"],
+            {"name": "Unrendered", "email": "unrendered@x.io"},
+            actor=system("script"),
+            organization_id=world.org,
+            via="internal",
+            render=render,
+        )
+    assert await customer_names(world.org) == set()
+    [entry] = await audit_entries("create_customer")
+    assert (entry.outcome, entry.error, entry.record_id) == ("failed", "TypeError", None)
 
 
 async def test_render_runs_in_the_action_s_transaction(app_all: Bast, world: World) -> None:

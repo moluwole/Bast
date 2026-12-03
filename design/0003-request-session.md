@@ -104,3 +104,12 @@ Counts, added to the step 2 table (`tests/test_request_session.py`, `tests/bench
 | action that runs no SQL, without the audit log | 0 | 0 |
 | action that runs no SQL, with the audit log (read-only, so not audited) | 1 | 0 |
 | ladder rung 2 list and approve (Bast and its FastAPI twin alike) | 1 | 1 |
+
+## Amendment: the REST answer is rendered before the commit (rung 2 work)
+
+Approved by the owner with the rung 2 fixes (`bench/RESULTS.md`, "The list's remaining gap: garbage collection"). The REST door used to write its JSON after the pipeline had committed, so the records a list loaded stayed alive across the COMMIT round trip; under load they filled the young GC generation. Now `run_action` takes an optional `render`, and the REST door passes its JSON writer:
+
+- **Order inside the action's context:** `handle` returns, pending changes are flushed (as the commit would, under the same tenancy checks and with the same error translation), the result is rendered, then the transaction commits. The answer therefore shows the stored rows: ids, timestamps and `onupdate` values of records added or changed without `save()` included.
+- **New failure mode:** a result that cannot be rendered fails the action like any other error in it. It is rolled back and audited "failed" (with no record id, since that row was rolled back), and the client gets a 500. Before, the change was committed and the client got a 500 anyway.
+- **Trade-off:** the transaction, its connection and any row locks it took (an approve's `UPDATE`) are now held through the serialization, as in FastAPI's session-per-request. Serialization is in-memory work of tens of microseconds, but a lock is held that much longer.
+- GraphQL and code-level `run_action` are unchanged: they pass no `render`.

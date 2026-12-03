@@ -63,6 +63,11 @@ class Context:
             raise ConfigurationError("this needs the 'database' feature")
         return self._session
 
+    @property
+    def has_session(self) -> bool:
+        """The context has a database session (the app has the `database` feature)."""
+        return self._session is not None
+
     @session.setter
     def session(self, value: "AsyncSession | None") -> None:
         self._session = value

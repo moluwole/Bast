@@ -156,42 +156,54 @@ async def _unique_slug(name: str) -> str:
 # --- registration, login, refresh, logout --------------------------------------------------------
 
 
+async def _create_user(email: str, password: str, name: str) -> User:
+    if await User.where(email=email).first() is not None:
+        raise InvalidInput("An account with this email already exists", details={"email": "Already registered"})
+    user = User(email=email, password_hash=await hash_new_password(password), name=name)
+    await user.save()
+    return user
+
+
 class Register(Action):
     """Create an account and a new organization owned by it; returns access and refresh tokens.
-
-    Without the `organizations` feature there is no organization: only the account is created, with
-    no roles and `organization_name` ignored (an owner grants roles with `AssignRole`); with it,
-    `organization_name` is required.
 
     An email that is already registered is refused, which reveals that the account exists
     (accepted for now; rate limiting is outside Core's scope).
     """
 
     policy = "public"
-    requires = ("auth",)
+    requires = ("auth", "organizations")
     path = "/auth/register"
 
     async def handle(
-        self, ctx: Context, email: Email, password: NewPassword, name: Name,
-        organization_name: Name | None = None,
+        self, ctx: Context, email: Email, password: NewPassword, name: Name, organization_name: Name
     ) -> dict[str, Any]:
-        organizations = "organizations" in get_hooks().features
-        if organizations and organization_name is None:
-            raise InvalidInput("An organization name is required", details={"organization_name": "Required"})
-        if await User.where(email=email).first() is not None:
-            raise InvalidInput("An account with this email already exists", details={"email": "Already registered"})
-        user = User(email=email, password_hash=await hash_new_password(password), name=name)
-        await user.save()
-        if not organizations:
-            return await _issue_tokens(user.id)
         from bast.organizations.models import Membership, Organization
 
-        assert organization_name is not None
+        user = await _create_user(email, password, name)
         organization = Organization(name=organization_name, slug=await _unique_slug(organization_name))
         await organization.save()
         await Membership(user_id=user.id, organization_id=organization.id, role="owner").save()
         tokens = await _issue_tokens(user.id)
         return {**tokens, "organization_id": organization.id}
+
+
+class RegisterWithoutOrganizations(Action):
+    """Create an account with no roles (an owner grants them with `AssignRole`); returns access and
+    refresh tokens. The `register` of apps without the `organizations` feature (same path and field).
+
+    An email that is already registered is refused, as for `Register`.
+    """
+
+    policy = "public"
+    requires = ("auth",)
+    excluded_by = ("organizations",)
+    path = "/auth/register"
+    graphql_name = "register"
+
+    async def handle(self, ctx: Context, email: Email, password: NewPassword, name: Name) -> dict[str, Any]:
+        user = await _create_user(email, password, name)
+        return await _issue_tokens(user.id)
 
 
 class Login(Action):
@@ -357,6 +369,7 @@ __all__ = [
     "Logout",
     "Refresh",
     "Register",
+    "RegisterWithoutOrganizations",
     "RequestPasswordReset",
     "ResetPassword",
 ]

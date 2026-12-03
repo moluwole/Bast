@@ -29,6 +29,7 @@ from bast.auth.actions import (
     Logout,
     Refresh,
     Register,
+    RegisterWithoutOrganizations,
     RequestPasswordReset,
     ResetPassword,
 )
@@ -58,6 +59,7 @@ __all__ = [
     "Refresh",
     "RefreshToken",
     "Register",
+    "RegisterWithoutOrganizations",
     "RequestPasswordReset",
     "ResetPassword",
     "User",

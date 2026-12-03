@@ -150,3 +150,44 @@ def test_auth_alone_is_a_valid_feature_set(settings: Settings, fresh_process: No
 def test_assign_role_route_exists_without_organizations(settings: Settings, fresh_process: None) -> None:
     app = Bast(features=["database", "auth"], settings=settings)
     assert "/api/auth/roles" in {getattr(route, "path", None) for route in app.routes}
+
+
+def _register_field(app: Bast) -> str:
+    sdl = str(app.graphql_schema)
+    return next(line for line in sdl.splitlines() if line.strip().startswith("register("))
+
+
+def test_register_input_without_organizations_has_no_organization_name(settings: Settings, fresh_process: None) -> None:
+    app = Bast(features=["database", "auth"], settings=settings)
+    field = _register_field(app)
+    assert "organizationName" not in field and "email: String!" in field
+    assert [s.name for s in app.specs if s.path == "/auth/register"] == ["register_without_organizations"]
+
+
+def test_register_input_with_organizations_is_the_0001_one(settings: Settings, fresh_process: None) -> None:
+    app = Bast(features=["database", "auth", "organizations"], settings=settings)
+    assert "organizationName: String!" in _register_field(app)
+    assert [s.name for s in app.specs if s.path == "/auth/register"] == ["register"]
+
+
+async def test_missing_organization_name_is_a_validation_error_with_organizations(
+    tmp_path: Path, fresh_process: None
+) -> None:
+    url = os.environ.get("TEST_DATABASE_URL") or f"sqlite+aiosqlite:///{tmp_path}/with_orgs.db"
+    app = Bast(features=["database", "auth", "organizations"], settings=Settings(database_url=url, app_key=SECRET))
+    engine = app.database.engine
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(registry.metadata.create_all)
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+            r = await c.post("/api/auth/register", json={"email": "o@example.com", "password": PASSWORD, "name": "O"})
+            assert r.status_code == 422
+            assert r.json()["error"]["code"] == "validation_error"
+            details = r.json()["error"]["details"]
+            assert [(d["type"], d["loc"]) for d in details] == [("missing", ["organization_name"])]
+    finally:
+        async with engine.begin() as conn:
+            await conn.run_sync(registry.metadata.drop_all)
+        await engine.dispose()
+        bast_db.reset()

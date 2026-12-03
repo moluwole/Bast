@@ -66,6 +66,8 @@ class ActionSpec:
     """The features (see `bast.modules`) the action needs; an app without one of them does not serve it."""
     excluded_by: tuple[str, ...] = ()
     """Features that replace the action; an app with one of them does not serve it."""
+    graphql_name: str | None = None
+    """The GraphQL field name when it is not the camel-cased `name` (see `Action.graphql_name`)."""
 
 
 class Action:
@@ -93,6 +95,9 @@ class Action:
     """The features the action needs (e.g. `("mail",)`): an app without one of them does not serve it."""
     excluded_by: ClassVar[tuple[str, ...]] = ()
     """Features that replace the action (e.g. `("organizations",)`): an app with one does not serve it."""
+    graphql_name: ClassVar[str | None] = None
+    """The GraphQL field name, when it must differ from the camel-cased action name: two actions that
+    are never served together (by `requires` / `excluded_by`) may share one field name and REST `path`."""
     name: ClassVar[str | None] = None
     crud_op: ClassVar[CrudOp | None] = None
     resource: ClassVar[type[Model] | None] = None
@@ -201,6 +206,7 @@ def _build_spec(cls: type[Action]) -> ActionSpec:
         internal=bool(cls.internal),
         requires=_feature_names(cls, "requires"),
         excluded_by=_feature_names(cls, "excluded_by"),
+        graphql_name=cls.__dict__.get("graphql_name"),
     )
 
 

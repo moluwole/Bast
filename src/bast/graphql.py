@@ -586,7 +586,7 @@ class _Builder:
         elif spec.crud_op == "get" and spec.resource is not None:
             name = camel(snake_case(spec.resource.__name__))
         else:
-            name = camel(spec.name)
+            name = spec.graphql_name or camel(spec.name)
         return _check_name(name, f"field name of action {spec.name}")
 
     def arguments(self, spec: ActionSpec) -> list[_Arg]:

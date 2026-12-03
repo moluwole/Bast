@@ -21,13 +21,6 @@ pip install -e ".[sqlite,auth]"   # kernel + the SQLite driver + the auth packag
 panther --help
 ```
 
-With [uv](https://docs.astral.sh/uv/) you can skip the venv step; `uv venv` creates `.venv`, and `uv pip install` is a drop-in for `pip install`:
-
-```sh
-uv venv && . .venv/bin/activate
-uv pip install -e ".[sqlite,auth]"
-```
-
 ```text
 Usage: panther [OPTIONS] COMMAND [ARGS]...
 
@@ -55,6 +48,13 @@ Commands:
 (`bast` is a deprecated alias of `panther`.) Bast's base install is only the kernel; each feature
 brings its own packages, so you install just the extras you use. Here: `sqlite` (the database
 feature and its driver) and `auth`.
+
+With [uv](https://docs.astral.sh/uv/) you can skip the venv step; `uv venv` creates `.venv`, and `uv pip install` is a drop-in for `pip install`:
+
+```sh
+uv venv && . .venv/bin/activate
+uv pip install -e ".[sqlite,auth]"
+```
 
 ## 2. Start a project from the shop
 

@@ -30,6 +30,7 @@ class MemoryDriver:
         self._in_flight: dict[str, tuple[str, float]] = {}  # job id -> (envelope JSON, deadline)
         self._parked: dict[str, tuple[str, JobStatus]] = {}
         self._statuses: dict[str, tuple[JobStatus, float | None]] = {}  # job id -> (status, expires at)
+        self._deliveries: dict[str, int] = {}  # job id -> the last delivery given out (never goes down)
         self._pushed = asyncio.Event()
 
     def queued(self) -> list[Envelope]:
@@ -43,9 +44,8 @@ class MemoryDriver:
         self._pushed.set()
 
     def _current(self, envelope: Envelope) -> bool:
-        """Whether `envelope` is its job's current delivery (in flight, with this attempt)."""
-        held = self._in_flight.get(envelope.job_id)
-        return held is not None and Envelope.from_json(held[0]).attempt == envelope.attempt
+        """Whether `envelope` is its job's current delivery (in flight, and the last one given out)."""
+        return envelope.job_id in self._in_flight and self._deliveries.get(envelope.job_id) == envelope.delivery
 
     async def reserve(self, queues: Sequence[str], *, wait: float) -> Envelope | None:
         found = self._take(queues)
@@ -72,7 +72,9 @@ class MemoryDriver:
                 envelope = min(due, key=lambda e: e.not_before)
                 text = self._ready.pop(envelope.job_id)
                 self._in_flight[envelope.job_id] = (text, now + envelope.timeout + self.visibility_margin)
-                return envelope
+                delivery = self._deliveries.get(envelope.job_id, 0) + 1
+                self._deliveries[envelope.job_id] = delivery
+                return replace(envelope, delivery=delivery)
         return None
 
     # The fenced calls below do not await between checking the delivery and changing it: in one
@@ -122,7 +124,16 @@ class MemoryDriver:
         return True
 
     async def set_status(self, status: JobStatus) -> None:
+        existing = self._status(status.id)
+        if existing is not None and existing.state in FINISHED and status.state not in FINISHED:
+            return  # never brings a finished job back to life
         self._store_status(status)
+
+    async def update_status(self, envelope: Envelope, status: JobStatus) -> bool:
+        if not self._current(envelope):
+            return False
+        self._store_status(status)
+        return True
 
     def _store_status(self, status: JobStatus) -> None:
         expires = self.clock() + self.status_retention if status.state in FINISHED else None
@@ -149,11 +160,9 @@ class MemoryDriver:
         if stored is None:
             return False
         envelope = replace(Envelope.from_json(stored[0]), attempt=0, not_before=self.clock())
-        existing = await self.get_status(job_id)
+        existing = self._status(job_id)
         if existing is not None:
-            await self.set_status(
-                replace(existing, state="queued", attempts=0, error=None, finished_at=None)
-            )
+            self._store_status(replace(existing, state="queued", attempts=0, error=None, finished_at=None))
         await self.push(envelope)
         return True
 

@@ -10,7 +10,7 @@ Keys (under `prefix`, "bast:jobs:" by default):
   `job_visibility_margin`): at-least-once delivery, whatever happens to the worker;
 - `job:{id}`: a hash of one job: its envelope as it was pushed (`envelope`, the signed JSON, never
   rewritten), its delivery state beside it (`attempt`, `not_before`, which the signature does not
-  cover), what routing needs (`queue`, `timeout`), its status (`status`, `status_expires`), and, while
+  cover, and `delivery`, counted up on every take and never reset), what routing needs (`queue`, `timeout`), its status (`status`, `status_expires`), and, while
   it is parked, its parked status (`parked`);
 - `parked`: a sorted set of the ids of parked jobs, scored by when they were parked.
 
@@ -29,8 +29,10 @@ does not expire, so it can always be queued again, but its status still stops be
 after the retention, as with the memory driver.
 
 Settling is fenced on the delivery (see `bast.jobs.drivers`): the ack, retry and park scripts
-change anything only while the job is in flight with the caller's `attempt`, and write the
-finished status in the same step.
+change anything only while the job is in flight and the caller's `envelope.delivery` is the one
+last given out, and write the finished status in the same step; status writes during a run
+(`update_status`: the running state, progress) are fenced the same way. An unfenced `set_status`
+never turns a finished status back into an unfinished one, nor takes its expiry away.
 
 Clocks: in-flight deadlines and due times are taken from each worker's own clock, so the hosts
 running workers must keep their clock skew well under `job_visibility_margin`, or a job may be
@@ -66,7 +68,7 @@ _PROMOTE_LIMIT: Final = 1000
 """At most this many delayed, and as many expired in-flight, jobs are moved back per reserve."""
 
 # KEYS: delayed, inflight. ARGV: prefix, now, visibility margin, queue names (earliest first).
-# Returns {id, envelope, attempt, not_before, queue}, or false when no queue has a due job.
+# Returns {id, envelope, attempt, not_before, queue, delivery}, or false when no queue has a due job.
 _TAKE: Final = """
 local prefix, now, margin = ARGV[1], tonumber(ARGV[2]), tonumber(ARGV[3])
 local due = redis.call('ZRANGE', KEYS[1], '-inf', ARGV[2], 'BYSCORE', 'LIMIT', 0, %(limit)d)
@@ -95,7 +97,8 @@ for i = 4, #ARGV do
     if job[1] and not redis.call('ZSCORE', KEYS[2], id) then
       local deadline = now + (tonumber(job[2]) or 0) + margin
       redis.call('ZADD', KEYS[2], string.format('%%.6f', deadline), id)
-      return {id, job[1], job[3] or '0', job[4] or ARGV[2], ARGV[i]}
+      local delivery = redis.call('HINCRBY', prefix .. 'job:' .. id, 'delivery', 1)
+      return {id, job[1], job[3] or '0', job[4] or ARGV[2], ARGV[i], tostring(delivery)}
     end
   end
 end
@@ -103,11 +106,11 @@ return false
 """ % {"limit": _PROMOTE_LIMIT}
 
 # Lua helpers the settling scripts share. `current`: whether the caller holds the job's current
-# delivery (in flight, with its `attempt`). `write_status`: store a status ('' for none), with its
+# delivery (in flight, and its `delivery` the last one given out). `write_status`: store a status ('' for none), with its
 # expiry time ('' while unfinished) and, unless the job is parked, the hash's expiry (ms).
 _HELPERS: Final = """
-local function current(job, inflight, id, attempt)
-  return redis.call('ZSCORE', inflight, id) and redis.call('HGET', job, 'attempt') == attempt
+local function current(job, inflight, id, delivery)
+  return redis.call('ZSCORE', inflight, id) and redis.call('HGET', job, 'delivery') == delivery
 end
 local function write_status(job, status, expires, pexpire)
   if status == '' then return end
@@ -123,8 +126,8 @@ end
 """
 
 # KEYS: job, inflight, delayed, queue list. ARGV: id, envelope, queue, timeout, attempt,
-# not_before, now, then "push" (store this envelope) or "retry" (fenced on ARGV[9], the attempt
-# being retried; keeps the stored envelope), then status, its expiry time, its expiry in ms.
+# not_before, now, then "push" (store this envelope) or "retry" (fenced on ARGV[9], the
+# delivery being retried; keeps the stored envelope), then status, its expiry time, its expiry in ms.
 # Returns 1, or 0 if a retry no longer holds the delivery (nothing changed).
 _ENQUEUE: Final = _HELPERS + """
 if ARGV[8] == 'push' then
@@ -145,7 +148,7 @@ end
 return 1
 """
 
-# KEYS: job, inflight. ARGV: id, attempt, status, its expiry time, its expiry in ms. Returns 1, or 0
+# KEYS: job, inflight. ARGV: id, delivery, status, its expiry time, its expiry in ms. Returns 1, or 0
 # if the caller no longer holds the delivery (nothing changed).
 _ACK: Final = _HELPERS + """
 if not current(KEYS[1], KEYS[2], ARGV[1], ARGV[2]) then return 0 end
@@ -156,7 +159,7 @@ if redis.call('HEXISTS', KEYS[1], 'status') == 0 then redis.call('DEL', KEYS[1])
 return 1
 """
 
-# KEYS: job, inflight, parked. ARGV: id, the attempt held, parked status, status ('' for none),
+# KEYS: job, inflight, parked. ARGV: id, the delivery held, parked status, status ('' for none),
 # its expiry time, parked at, then envelope, queue, timeout and not_before ('' for an entry that
 # is not an envelope: what is stored is kept). Returns 1, or 0 if the caller no longer holds the
 # delivery (nothing changed).
@@ -177,9 +180,20 @@ redis.call('ZADD', KEYS[3], ARGV[6], ARGV[1])
 return 1
 """
 
-# KEYS: job. ARGV: status, its expiry time, its expiry in ms.
+# KEYS: job. ARGV: status, its expiry time ('' while unfinished), its expiry in ms. An unfinished
+# status never replaces a finished one. Returns 1 if stored.
 _SET_STATUS: Final = _HELPERS + """
+if ARGV[2] == '' and redis.call('HEXISTS', KEYS[1], 'status_expires') == 1 then return 0 end
 write_status(KEYS[1], ARGV[1], ARGV[2], ARGV[3])
+return 1
+"""
+
+# KEYS: job, inflight. ARGV: id, delivery, status, its expiry time, its expiry in ms. Returns 1, or
+# 0 if the caller no longer holds the delivery (nothing changed).
+_UPDATE_STATUS: Final = _HELPERS + """
+if not current(KEYS[1], KEYS[2], ARGV[1], ARGV[2]) then return 0 end
+write_status(KEYS[1], ARGV[3], ARGV[4], ARGV[5])
+return 1
 """
 
 # KEYS: job, parked. ARGV: id, prefix, now, status ('' to leave it). Returns 1 if requeued.
@@ -255,6 +269,7 @@ class RedisDriver:
         self._ack = self._script(_ACK)
         self._park = self._script(_PARK)
         self._set_status = self._script(_SET_STATUS)
+        self._update_status = self._script(_UPDATE_STATUS)
         self._requeue = self._script(_REQUEUE)
         self._parked_statuses = self._script(_PARKED)
 
@@ -316,7 +331,7 @@ class RedisDriver:
             keys=[self.job_key(job_id), self._in_flight, self._delayed, self._queue_key(envelope.queue)],
             args=[
                 job_id, envelope.to_json(), envelope.queue, _number(envelope.timeout), str(attempt),
-                _number(not_before), _number(self.clock()), mode, str(envelope.attempt), *self._status_args(status),
+                _number(not_before), _number(self.clock()), mode, str(envelope.delivery), *self._status_args(status),
             ],
         )  # fmt: skip
         return bool(done)
@@ -355,13 +370,13 @@ class RedisDriver:
             )
             if not taken:
                 return None
-            job_id, text, attempt, not_before, queue = cast(list[str], taken)
+            job_id, text, attempt, not_before, queue, delivery = cast(list[str], taken)
             envelope = _envelope(job_id, text, attempt, not_before)
             if envelope is not None:
-                return envelope
-            await self._reject(job_id, queue, attempt)  # never stops the queue: on to the next job
+                return replace(envelope, delivery=int(delivery))
+            await self._reject(job_id, queue, delivery)  # never stops the queue: on to the next job
 
-    async def _reject(self, job_id: str, queue: str, attempt: str) -> None:
+    async def _reject(self, job_id: str, queue: str, delivery: str) -> None:
         """Park an entry that is not an envelope, as `park(..., trusted=False)` would."""
         now = self.clock()
         existing = await self._readable_status(job_id)
@@ -370,12 +385,12 @@ class RedisDriver:
             id=job_id, name="", queue=queue, state="failed", attempts=0, done=None, total=None, note=None,
             error=REJECTED, queued_by=_ANONYMOUS, organization_id=None, created_at=now, finished_at=now,
         )  # fmt: skip
-        await self._park_status(job_id, attempt, listed, status, envelope=None)
+        await self._park_status(job_id, delivery, listed, status, envelope=None)
 
     async def ack(self, envelope: Envelope, *, status: JobStatus | None = None) -> bool:
         done = await self._ack(
             keys=[self.job_key(envelope.job_id), self._in_flight],
-            args=[envelope.job_id, str(envelope.attempt), *self._status_args(status)],
+            args=[envelope.job_id, str(envelope.delivery), *self._status_args(status)],
         )
         return bool(done)
 
@@ -398,17 +413,17 @@ class RedisDriver:
                 JobStatus.queued(envelope),
                 state=state, error=error, queued_by=_ANONYMOUS, organization_id=None, finished_at=now,
             )  # fmt: skip
-        return await self._park_status(envelope.job_id, str(envelope.attempt), listed, status, envelope=envelope)
+        return await self._park_status(envelope.job_id, str(envelope.delivery), listed, status, envelope=envelope)
 
     async def _park_status(
-        self, job_id: str, attempt: str, listed: JobStatus, status: JobStatus | None, *, envelope: Envelope | None
+        self, job_id: str, delivery: str, listed: JobStatus, status: JobStatus | None, *, envelope: Envelope | None
     ) -> bool:
         now = self.clock()
         done = await self._park(
             keys=[self.job_key(job_id), self._in_flight, self._parked],
             args=[
                 job_id,
-                attempt,
+                delivery,
                 _dump_status(listed),
                 "" if status is None else _dump_status(status),
                 _number(now + self.status_retention),
@@ -423,6 +438,13 @@ class RedisDriver:
 
     async def set_status(self, status: JobStatus) -> None:
         await self._set_status(keys=[self.job_key(status.id)], args=self._status_args(status))
+
+    async def update_status(self, envelope: Envelope, status: JobStatus) -> bool:
+        done = await self._update_status(
+            keys=[self.job_key(envelope.job_id), self._in_flight],
+            args=[envelope.job_id, str(envelope.delivery), *self._status_args(status)],
+        )
+        return bool(done)
 
     async def _readable_status(self, job_id: str) -> JobStatus | None:
         """The job's status, a corrupt one counting as none (so it never stops a park or requeue)."""

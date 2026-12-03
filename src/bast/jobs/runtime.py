@@ -25,7 +25,7 @@ QUEUE_EVENT: Final = "bast.jobs.queue"
 @dataclass(frozen=True)
 class _Running:
     driver: QueueDriver
-    job_id: str
+    envelope: Envelope
 
 
 _running: ContextVar[_Running | None] = ContextVar("bast_running_job", default=None)
@@ -48,22 +48,34 @@ class JobsRuntime:
         running = _running.get()
         if running is None:
             raise ConfigurationError("progress is only available inside a running job")
-        status = await running.driver.get_status(running.job_id)
-        if status is not None:
-            await running.driver.set_status(replace(status, done=done, total=total, note=note))
+        # Fenced on the delivery: a worker whose job was delivered again elsewhere writes nothing.
+        status = await status_of(running.driver, running.envelope)
+        await running.driver.update_status(
+            running.envelope, replace(status, state="running", done=done, total=total, note=note)
+        )
 
     async def close(self) -> None:
         await self.driver.close()
 
 
 @contextmanager
-def running_job(driver: QueueDriver, job_id: str) -> Generator[None]:
-    """Inside, `job_id` is the job this task is running (its progress goes to its status)."""
-    token = _running.set(_Running(driver, job_id))
+def running_job(driver: QueueDriver, envelope: Envelope) -> Generator[None]:
+    """Inside, `envelope` is the job (delivery) this task is running: its progress goes to its status."""
+    token = _running.set(_Running(driver, envelope))
     try:
         yield
     finally:
         _running.reset(token)
+
+
+async def status_of(driver: QueueDriver, envelope: Envelope) -> JobStatus:
+    """The job's stored status; if there is none, or it cannot be read, the status `envelope` was
+    queued with (so a corrupt status never stops a job from running or being settled)."""
+    try:
+        status = await driver.get_status(envelope.job_id)
+    except ValueError:
+        status = None
+    return status or JobStatus.queued(envelope)
 
 
 def runtime() -> JobsRuntime:

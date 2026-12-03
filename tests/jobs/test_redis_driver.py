@@ -54,10 +54,11 @@ async def test_push_reserve_and_ack(redis_driver: RedisDriver, clock: Clock) -> 
     job = envelope(clock)
     await redis_driver.push(job)
     taken = await redis_driver.reserve(["default"], wait=0)
-    assert taken == job
+    assert taken == replace(job, delivery=1)
     assert await in_flight(redis_driver) == ["job-1"]
     assert await redis_driver.reserve(["default"], wait=0) is None  # not taken twice
-    await redis_driver.ack(job)
+    assert await redis_driver.ack(job) is False  # not this delivery
+    assert taken is not None and await redis_driver.ack(taken) is True
     assert await in_flight(redis_driver) == []
     assert await stored_json(redis_driver, "job-1") is None
     assert await redis_driver.queued() == []
@@ -73,7 +74,7 @@ async def test_the_envelope_is_stored_exactly_as_it_was_signed(redis_driver: Red
     await redis_driver.retry(taken, delay=0)
     assert await stored_json(redis_driver, "job-1") == signed  # the delivery state is kept beside it
     again = await redis_driver.reserve(["default"], wait=0)
-    assert again == replace(job, attempt=1, not_before=clock())
+    assert again == replace(job, attempt=1, not_before=clock(), delivery=2)
 
 
 async def test_earlier_queues_come_first(redis_driver: RedisDriver, clock: Clock) -> None:
@@ -329,3 +330,15 @@ async def test_a_corrupt_status_never_stops_a_park_or_a_requeue(
     assert await redis_driver.requeue("job-1") is True
     again = await redis_driver.reserve(["default"], wait=0)
     assert again is not None and again.job_id == "job-1"
+
+
+async def test_an_unreadable_entry_without_delivery_state_is_parked_on_its_first_take(
+    redis_driver: RedisDriver, clock: Clock
+) -> None:
+    key = redis_driver.job_key("bare")
+    await redis_driver.redis.hset(key, mapping={"envelope": "not json", "queue": "default"})  # pyright: ignore[reportGeneralTypeIssues]
+    await redis_driver.redis.rpush(f"{REDIS_PREFIX}q:default", "bare")  # pyright: ignore[reportGeneralTypeIssues]
+    assert await redis_driver.reserve(["default"], wait=0) is None
+    [parked] = await redis_driver.parked()
+    assert (parked.id, parked.error) == ("bare", "EnvelopeRejected")
+    assert await in_flight(redis_driver) == []  # not left in flight until its deadline

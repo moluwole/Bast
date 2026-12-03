@@ -9,8 +9,8 @@ anything; an envelope whose signature is missing or wrong is refused (parked as 
 who a job runs as, or what it is given.
 
 The signature covers everything but the delivery state the driver keeps up to date as it delivers
-the job (`attempt`, `not_before`): changing those only changes when, and how many more times, the
-same job runs.
+the job (`attempt`, `not_before`, `delivery`): changing those only changes when, and how many
+more times, the same job runs.
 
 Rotating APP_KEY makes every envelope signed with the old key fail the check: jobs still queued
 when the key changes are refused (parked as "EnvelopeRejected"), not run. Drain the queue first,
@@ -40,11 +40,11 @@ REJECTED: Final = "EnvelopeRejected"
 stored content that is not an envelope at all."""
 
 _KEY_LABEL: Final = b"bast.jobs"
-_UNSIGNED: Final = frozenset({"attempt", "not_before", "signature"})
+_UNSIGNED: Final = frozenset({"attempt", "not_before", "delivery", "signature"})
 _FIELDS: Final = frozenset(
     {
         "job_id", "name", "queue", "inputs", "actor", "organization_id", "attempt", "max_retries", "timeout",
-        "enqueued_at", "not_before", "signature",
+        "enqueued_at", "not_before", "delivery", "signature",
     }
 )  # fmt: skip
 
@@ -53,7 +53,10 @@ _FIELDS: Final = frozenset(
 class Envelope:
     """One queued job: which action, with which (validated) inputs, for whom, and its delivery state.
 
-    `attempt` is how many times it was delivered before (0 on the first run). `actor` is who queued
+    `attempt` is how many times it was delivered before (0 on the first run; `requeue` resets it:
+    it counts against `max_retries`). `delivery` is set by the driver on every take and only ever
+    goes up, requeues included: it tells this delivery from every other one of the same job, so a
+    worker whose job was delivered again cannot settle the new delivery. `actor` is who queued
     it, built only from the queuing context's actor (`bast.actors.ref_of`); `organization_id` is
     that reference's organization."""
 
@@ -68,6 +71,7 @@ class Envelope:
     enqueued_at: float
     not_before: float
     attempt: int = 0
+    delivery: int = 0
     signature: str | None = None
 
     def __post_init__(self) -> None:
@@ -94,10 +98,10 @@ class Envelope:
         actor = ActorRef.from_dict(fields["actor"])
         _check(fields, str, "job_id", "name", "queue")
         _check(fields, dict, "inputs")
-        _check(fields, int, "attempt", "max_retries")
+        _check(fields, int, "attempt", "max_retries", "delivery")
         _check(fields, float | int, "timeout", "enqueued_at", "not_before")
-        if fields["attempt"] < 0 or fields["max_retries"] < 0:
-            raise ValueError("a job envelope's attempt and max_retries are not negative")
+        if fields["attempt"] < 0 or fields["max_retries"] < 0 or fields["delivery"] < 0:
+            raise ValueError("a job envelope's attempt, max_retries and delivery are not negative")
         if not all(math.isfinite(fields[name]) for name in ("timeout", "enqueued_at", "not_before")):
             raise ValueError("a job envelope's times are finite")
         if fields["signature"] is not None and not isinstance(fields["signature"], str):
@@ -116,6 +120,7 @@ class Envelope:
             enqueued_at=fields["enqueued_at"],
             not_before=fields["not_before"],
             attempt=fields["attempt"],
+            delivery=fields["delivery"],
             signature=fields["signature"],
         )
 

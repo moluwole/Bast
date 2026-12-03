@@ -39,9 +39,9 @@ from bast.actions import ActionSpec, registry
 from bast.actors import resolve_actor
 from bast.errors import ConfigurationError, InvalidInput, NotFound, PolicyDenied, Unauthenticated
 from bast.jobs.drivers import QueueDriver
-from bast.jobs.envelope import REJECTED, Envelope, JobStatus, verify
+from bast.jobs.envelope import REJECTED, Envelope, verify
 from bast.jobs.job import Job
-from bast.jobs.runtime import running_job
+from bast.jobs.runtime import running_job, status_of
 from bast.pipeline import record_audit, run_action
 
 logger = logging.getLogger("bast.jobs")
@@ -59,8 +59,11 @@ async def run_one(driver: QueueDriver, envelope: Envelope, *, clock: Callable[[]
         await _park(driver, envelope, "failed", ConfigurationError.__name__)
         return
 
-    status = await driver.get_status(envelope.job_id) or JobStatus.queued(envelope)
-    await driver.set_status(replace(status, state="running", attempts=envelope.attempt + 1, error=None))
+    status = await status_of(driver, envelope)
+    running = replace(status, state="running", attempts=envelope.attempt + 1, error=None)
+    if not await driver.update_status(envelope, running):
+        _stale(envelope)  # delivered again elsewhere before this worker started: not run here
+        return
 
     try:
         actor = await resolve_actor(envelope.actor)
@@ -84,7 +87,7 @@ async def run_one(driver: QueueDriver, envelope: Envelope, *, clock: Callable[[]
         return
 
     try:
-        with running_job(driver, envelope.job_id):
+        with running_job(driver, envelope):
             await run_action(
                 spec,
                 envelope.inputs,
@@ -102,7 +105,7 @@ async def run_one(driver: QueueDriver, envelope: Envelope, *, clock: Callable[[]
     except Exception as exc:
         await _failed(driver, spec, envelope, exc)
         return
-    status = await driver.get_status(envelope.job_id) or JobStatus.queued(envelope)
+    status = await status_of(driver, envelope)
     if not await driver.ack(envelope, status=replace(status, state="succeeded", finished_at=clock())):
         _stale(envelope)
 
@@ -110,7 +113,7 @@ async def run_one(driver: QueueDriver, envelope: Envelope, *, clock: Callable[[]
 async def _failed(driver: QueueDriver, spec: ActionSpec, envelope: Envelope, exc: Exception) -> None:
     error = type(exc).__name__
     if envelope.attempt < envelope.max_retries:
-        status = await driver.get_status(envelope.job_id) or JobStatus.queued(envelope)
+        status = await status_of(driver, envelope)
         retried = await driver.retry(
             envelope, delay=backoff(spec, envelope.attempt + 1), status=replace(status, state="retrying", error=error)
         )

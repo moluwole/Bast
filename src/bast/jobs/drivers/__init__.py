@@ -3,8 +3,10 @@
 Drivers store envelopes in their signed form (see `bast.jobs.envelope`) and never sign or check
 them: the dispatcher signs, the worker checks.
 
-Settling a job (`ack`, `retry`, `park`) is fenced on the delivery: it applies only while the caller
-still holds the job's current delivery (the job is in flight with the caller's `attempt`). A worker
+Settling a job (`ack`, `retry`, `park`) and writing its status while it runs (`update_status`) are
+fenced on the delivery: they apply only while the caller still holds the job's current delivery
+(the job is in flight, and the caller's `envelope.delivery` is the one the driver gave out last;
+the driver counts deliveries up on every take, requeues included). A worker
 that took too long, whose job was delivered again to another worker, changes nothing (the call
 returns False), so it can neither undo nor duplicate the new delivery, nor overwrite its status.
 """
@@ -25,7 +27,7 @@ class QueueDriver(Protocol):
         """The next due job of `queues` (earlier queues first), waiting up to `wait` seconds for
         one, or None. The job is in flight until it is acknowledged, retried or parked; one not
         settled within its `timeout` plus `job_visibility_margin` is delivered again, its `attempt`
-        one higher."""
+        one higher. The envelope's `delivery` is this delivery's number (one higher on every take)."""
         ...
 
     async def ack(self, envelope: Envelope, *, status: JobStatus | None = None) -> bool:
@@ -52,7 +54,13 @@ class QueueDriver(Protocol):
         ...
 
     async def set_status(self, status: JobStatus) -> None:
-        """Store `status`; a finished one expires after `job_status_retention` seconds."""
+        """Store `status`, unfenced; a finished one expires after `job_status_retention` seconds.
+        An unfinished status never replaces a finished one (nor takes its expiry away)."""
+        ...
+
+    async def update_status(self, envelope: Envelope, status: JobStatus) -> bool:
+        """Store `status` for the running job, fenced like `ack`: False (and nothing changed) if
+        `envelope` is no longer the job's current delivery."""
         ...
 
     async def get_status(self, job_id: str) -> JobStatus | None:

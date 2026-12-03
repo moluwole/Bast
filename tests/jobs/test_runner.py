@@ -145,6 +145,21 @@ async def test_a_read_only_job_cannot_write_and_its_attempt_is_audited_failed(bu
     assert [(e.action, e.outcome, e.error) for e in entries] == [("read_only_writer", "failed", "ConfigurationError")]
 
 
+@pytest.mark.parametrize("queue_driver", ["redis"], indirect=True)
+async def test_a_job_whose_status_is_corrupt_still_runs_and_is_settled(build: Build) -> None:
+    from bast.jobs.drivers.redis import RedisDriver
+
+    await build()
+    queue = runtime().driver
+    assert isinstance(queue, RedisDriver)
+    job_id = await shop().RecordRun.dispatch(label="x")
+    await queue.redis.hset(queue.job_key(job_id), "status", "not json")  # pyright: ignore[reportGeneralTypeIssues]
+    assert await run_pending() == 1
+    assert len(shop().runs) == 1
+    assert (await status_of(job_id)).state == "succeeded"
+    assert await run_pending() == 0  # settled, not delivered again
+
+
 # --- the actor, looked up again when the job runs -----------------------------------------------
 
 

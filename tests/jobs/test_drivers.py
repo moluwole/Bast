@@ -110,3 +110,43 @@ async def test_a_never_reserved_job_cannot_be_settled(queue: QueueDriver, clock:
     assert await queue.park(job, state="failed", error="RuntimeError") is False
     taken = await queue.reserve(["default"], wait=0)
     assert taken is not None and await queue.ack(taken) is True
+
+
+async def test_a_late_settle_after_a_requeue_changes_nothing(queue: QueueDriver, clock: Clock) -> None:
+    """A overruns; B parks it; it is requeued; C takes it with attempt 0 again. A's attempt matches
+    C's, but its delivery does not: nothing A does lands on C's delivery."""
+    a, b = await redelivered(queue, clock)
+    assert await queue.park(b, state="failed", error="RuntimeError") is True
+    assert await queue.requeue("job-1") is True
+    c = await queue.reserve(["default"], wait=0)
+    assert c is not None and c.attempt == a.attempt == 0 and c.delivery > b.delivery > a.delivery
+    running = replace(JobStatus.queued(c), state="running", attempts=1)
+    assert await queue.update_status(c, running) is True
+
+    assert await queue.update_status(a, replace(running, done=1, note="stale")) is False
+    assert await queue.ack(a, status=replace(running, state="succeeded", finished_at=clock())) is False
+    assert await queue.retry(a, delay=0, status=replace(running, state="retrying")) is False
+    assert await queue.park(a, state="failed", error="RuntimeError") is False
+    assert await queue.get_status("job-1") == running
+    assert await queue.parked() == []
+
+    assert await queue.retry(c, delay=0, status=replace(running, state="retrying", error="RuntimeError")) is True
+    d = await queue.reserve(["default"], wait=0)
+    assert d is not None and d.attempt == 1
+
+
+async def test_a_stale_status_write_changes_nothing(queue: QueueDriver, clock: Clock) -> None:
+    a, b = await redelivered(queue, clock)
+    running = await queue.get_status("job-1")
+    assert running is not None
+    assert await queue.update_status(a, replace(running, done=5, note="stale")) is False  # after redelivery
+    assert await queue.get_status("job-1") == running
+    assert await queue.update_status(b, replace(running, done=1, total=2)) is True  # the holder's progress
+    succeeded = replace(running, state="succeeded", finished_at=clock())
+    assert await queue.ack(b, status=succeeded) is True
+    assert await queue.update_status(a, replace(running, done=9)) is False  # after it finished
+    assert await queue.update_status(b, replace(running, done=9)) is False
+    await queue.set_status(replace(running, state="running"))  # unfenced: never revives a finished job
+    assert await queue.get_status("job-1") == succeeded
+    clock.advance(3600)
+    assert await queue.get_status("job-1") is None  # and it still expires

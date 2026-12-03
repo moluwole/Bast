@@ -31,6 +31,17 @@ _BUILTINS: dict[str, PolicyFn] = {"public": _public, "authenticated": _authentic
 _policies.update(_BUILTINS)
 
 
+def register_builtin(name: str, fn: PolicyFn) -> None:
+    """Framework-internal: register a built-in policy (e.g. from `bast.auth`); like "public", it survives test snapshots."""
+    existing = _BUILTINS.get(name)
+    if existing is not None and existing is not fn:
+        raise ConfigurationError(f"Built-in policy {name!r} is already registered")
+    if name in _policies and _policies[name] is not fn:
+        raise ConfigurationError(f"Policy {name!r} is already registered")
+    _BUILTINS[name] = fn
+    _policies[name] = fn
+
+
 @contextmanager
 def _registry_snapshot() -> Generator[None]:
     """Restore the policy and scope registries on exit (test isolation); built-ins always survive."""

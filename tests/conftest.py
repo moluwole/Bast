@@ -7,7 +7,8 @@ from pydantic import SecretStr
 
 from bast import db as bast_db
 from bast import settings as bast_settings
-from bast import actions, events, policies
+from bast import actions, events, mail, policies
+from bast import auth as _auth  # noqa: F401  # registers the built-in auth actions before any snapshot
 from bast.models import registry
 
 
@@ -18,6 +19,7 @@ def settings(monkeypatch: pytest.MonkeyPatch) -> bast_settings.Settings:
         database_url="sqlite+aiosqlite://", secret_key=SecretStr("test-secret-key-at-least-32-bytes-long")
     )
     monkeypatch.setattr(bast_settings, "_settings", test_settings)
+    monkeypatch.setattr(mail, "_configured", None)
     return test_settings
 
 

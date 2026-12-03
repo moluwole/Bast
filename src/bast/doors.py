@@ -9,7 +9,7 @@ from typing import Any, Final
 from starlette.datastructures import Headers
 
 from bast._context import ANONYMOUS, Via
-from bast.actions import ActionSpec
+from bast.actions import ActionSpec, runs_with
 from bast.errors import BastError, InvalidInput, PolicyDenied, Unauthenticated
 from bast.hooks import AuditRecord, Caller, CallerDenied, get_hooks
 from bast.serialization import to_jsonable
@@ -21,11 +21,11 @@ API_KEY_HEADER: Final = "x-api-key"
 
 def served(specs: Iterable[ActionSpec], features: frozenset[str] | None = None) -> tuple[ActionSpec, ...]:
     """The specs a door exposes: every one that is not `internal` (ruling R15) and, given the
-    app's `features`, whose `requires` are all among them (None: `specs` were already chosen)."""
+    app's `features`, whose `requires` are all among them and `excluded_by` none (None: `specs` were already chosen)."""
     return tuple(
         spec
         for spec in specs
-        if not spec.internal and (features is None or set(spec.requires) <= features)
+        if not spec.internal and (features is None or runs_with(spec, features))
     )
 
 

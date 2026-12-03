@@ -53,9 +53,8 @@ def test_missing_dependency_says_where_to_add_it(settings: Settings) -> None:
         resolve(["database", "organizations"], settings)
 
 
-def test_auth_currently_needs_organizations(settings: Settings) -> None:
-    with pytest.raises(ConfigurationError, match="'auth' currently needs 'organizations'"):
-        resolve(["database", "auth"], settings)
+def test_auth_does_not_need_organizations(settings: Settings) -> None:
+    assert resolve(["database", "auth"], settings) == {"database", "auth"}
 
 
 def test_missing_setting_is_named() -> None:

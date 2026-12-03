@@ -23,6 +23,7 @@ a tenant model for per-organization data. Load it with `Profile.where(user_id=..
 """
 
 from bast.auth.actions import (
+    AssignRole,
     CreateApiKey,
     Login,
     Logout,
@@ -31,7 +32,7 @@ from bast.auth.actions import (
     RequestPasswordReset,
     ResetPassword,
 )
-from bast.auth.models import ApiKey, PasswordReset, RefreshToken, User
+from bast.auth.models import ApiKey, PasswordReset, RefreshToken, User, UserRole
 from bast.auth.policies import MANAGER_ROLES  # importing it registers "members.invite", "api_keys.create"
 from bast.auth.passwords import hash_password, verify_password
 from bast.auth.request import AuthStep, Headers, resolve_request
@@ -47,6 +48,7 @@ from bast.auth.tokens import (
 __all__ = [
     "MANAGER_ROLES",
     "ApiKey",
+    "AssignRole",
     "AuthStep",
     "CreateApiKey",
     "Headers",
@@ -59,6 +61,7 @@ __all__ = [
     "RequestPasswordReset",
     "ResetPassword",
     "User",
+    "UserRole",
     "decode_access_token",
     "hash_password",
     "hash_token",

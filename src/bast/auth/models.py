@@ -10,7 +10,7 @@ Memberships and invitations are the `organizations` feature's (`bast.organizatio
 """
 
 from datetime import datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 from bast.models.base import Model
 from bast.models.fields import field
@@ -59,14 +59,14 @@ class PasswordReset(Model):
 
 
 class ApiKey(Model):
-    """A machine credential `bast_<prefix>_<secret>` bound to one organization and one role.
+    """A machine credential `bast_<prefix>_<secret>` bound to one role, and (with `organizations`) to one
+    organization; without it the key and its role apply app-wide.
 
     Looked up by `prefix`; `secret_hash` is the sha256 hex of the full key.
     """
 
     name: str
     organization: "Organization" = field(requires="organizations")
-    organization_id: int
     prefix: str = field(unique=True)
     secret_hash: str = field(hidden=True)
     role: str
@@ -75,3 +75,18 @@ class ApiKey(Model):
     class Meta:
         global_model = True
         requires = ("auth",)
+
+
+class UserRole(Model):
+    """A role a user holds app-wide (apps without `organizations`; with it, roles come from memberships)."""
+
+    user: User
+    user_id: int
+    role: str
+
+    _bast_unique_together: ClassVar[tuple[tuple[str, ...], ...]] = (("user_id", "role"),)
+
+    class Meta:
+        global_model = True
+        requires = ("auth",)
+        excluded_by = ("organizations",)

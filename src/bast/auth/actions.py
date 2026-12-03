@@ -22,11 +22,12 @@ from pydantic import AfterValidator, Field, StringConstraints
 from sqlalchemy import CursorResult, select, update
 
 from bast.actions import Action
-from bast.auth.models import ApiKey, PasswordReset, RefreshToken, User
+from bast.auth.models import ApiKey, PasswordReset, RefreshToken, User, UserRole
 from bast.auth.passwords import hash_password, verify_password
 from bast.auth.tokens import hash_token, issue_access_token, new_api_key, new_opaque_token
 from bast._context import Context, context, system
-from bast.errors import InvalidInput, PolicyDenied, Unauthenticated
+from bast.hooks import get_hooks
+from bast.errors import InvalidInput, NotFound, PolicyDenied, Unauthenticated
 from bast.models.base import Model
 from bast.settings import get_settings
 
@@ -158,6 +159,10 @@ async def _unique_slug(name: str) -> str:
 class Register(Action):
     """Create an account and a new organization owned by it; returns access and refresh tokens.
 
+    Without the `organizations` feature there is no organization: only the account is created, with
+    no roles and `organization_name` ignored (an owner grants roles with `AssignRole`); with it,
+    `organization_name` is required.
+
     An email that is already registered is refused, which reveals that the account exists
     (accepted for now; rate limiting is outside Core's scope).
     """
@@ -167,14 +172,21 @@ class Register(Action):
     path = "/auth/register"
 
     async def handle(
-        self, ctx: Context, email: Email, password: NewPassword, name: Name, organization_name: Name
+        self, ctx: Context, email: Email, password: NewPassword, name: Name,
+        organization_name: Name | None = None,
     ) -> dict[str, Any]:
-        from bast.organizations.models import Membership, Organization  # auth needs organizations for now
-
+        organizations = "organizations" in get_hooks().features
+        if organizations and organization_name is None:
+            raise InvalidInput("An organization name is required", details={"organization_name": "Required"})
         if await User.where(email=email).first() is not None:
             raise InvalidInput("An account with this email already exists", details={"email": "Already registered"})
         user = User(email=email, password_hash=await hash_new_password(password), name=name)
         await user.save()
+        if not organizations:
+            return await _issue_tokens(user.id)
+        from bast.organizations.models import Membership, Organization
+
+        assert organization_name is not None
         organization = Organization(name=organization_name, slug=await _unique_slug(organization_name))
         await organization.save()
         await Membership(user_id=user.id, organization_id=organization.id, role="owner").save()
@@ -300,23 +312,46 @@ class ResetPassword(Action):
 
 
 class CreateApiKey(Action):
-    """Create an API key for the current organization with a role. The key is shown only in this response."""
+    """Create an API key with a role, for the current organization (app-wide, a global key, without the
+    `organizations` feature). The key is shown only in this response."""
 
     policy = "api_keys.create"
     requires = ("auth",)
     path = "/auth/api-keys"
 
     async def handle(self, ctx: Context, name: Name, role: Role) -> dict[str, Any]:
-        organization_id = require_organization(ctx)
         check_grantable(ctx, role)
         plaintext, prefix, secret_hash = new_api_key()
-        key = ApiKey(name=name, organization_id=organization_id, prefix=prefix, secret_hash=secret_hash, role=role)
+        key = ApiKey(name=name, prefix=prefix, secret_hash=secret_hash, role=role)
+        if "organizations" in get_hooks().features:
+            key.organization_id = require_organization(ctx)  # pyright: ignore[reportAttributeAccessIssue]
         await key.save()
         return {"id": key.id, "name": name, "prefix": prefix, "role": role, "api_key": plaintext}
 
 
+class AssignRole(Action):
+    """Give a user an app-wide role (apps without the `organizations` feature; assigning twice is fine).
+
+    An owner may assign any role, an admin any role except "owner".
+    """
+
+    policy = "roles.assign"
+    requires = ("auth",)
+    excluded_by = ("organizations",)
+    path = "/auth/roles"
+
+    async def handle(self, ctx: Context, user_id: int, role: Role) -> dict[str, Any]:
+        check_grantable(ctx, role)
+        if await User.find(user_id) is None:
+            raise NotFound("User not found")
+        if await UserRole.where(user_id=user_id, role=role).first() is None:
+            await UserRole(user_id=user_id, role=role).save()
+        return {"user_id": user_id, "role": role}
+
+
 __all__ = [
     "MIN_PASSWORD_LENGTH",
+    "AssignRole",
     "CreateApiKey",
     "Login",
     "Logout",

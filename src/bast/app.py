@@ -45,7 +45,7 @@ from starlette.routing import BaseRoute, Route
 from starlette.types import Receive, Scope, Send
 
 from bast import actions, policies
-from bast.actions import ActionSpec
+from bast.actions import ActionSpec, runs_with
 from bast.config import load_features
 from bast.doors import served
 from bast.errors import ConfigurationError
@@ -90,7 +90,7 @@ class Bast:
         else:
             _refuse_models()
 
-        runnable = [spec for spec in actions.registry.values() if set(spec.requires) <= self.features]
+        runnable = [spec for spec in actions.registry.values() if runs_with(spec, self.features)]
         policies.ensure_registered(spec.policy for spec in runnable)
         self.specs = served(runnable, self.features)
         # Route and name clashes are configuration errors too, raised before any side effect.

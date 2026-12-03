@@ -9,7 +9,7 @@ from starlette.datastructures import Headers as RequestHeaders
 
 from bast._context import ANONYMOUS, Actor, Context, open_context, system
 from bast.actions import ActionSpec
-from bast.auth.models import ApiKey, User
+from bast.auth.models import ApiKey, User, UserRole
 from bast.auth.tokens import decode_access_token, hash_token, parse_api_key
 from bast.doors import API_KEY_HEADER, organizations_disabled
 from bast.errors import InvalidInput, Unauthenticated
@@ -28,9 +28,11 @@ __all__ = ["API_KEY_HEADER", "AuthStep", "CallerDenied", "Headers", "resolve_req
 class AuthStep:
     """The `auth` feature's caller step (`bast.hooks.CallerStep`): who is calling.
 
-    - `Authorization: Bearer <access token>`: the user, with no roles (roles come from an
-      organization membership, see `bast.organizations.request.OrganizationStep`).
-    - `X-API-Key: bast_<prefix>_<secret>`: the key, with its role, in the organization it is bound to.
+    - `Authorization: Bearer <access token>`: the user. With `organizations` it has no roles yet
+      (they come from a membership, see `bast.organizations.request.OrganizationStep`); without
+      it, the user's app-wide roles (`UserRole`).
+    - `X-API-Key: bast_<prefix>_<secret>`: the key, with its role; with `organizations` in the
+      organization it is bound to, without it app-wide.
     - Neither: the caller it is given (anonymous).
 
     Bad or expired credentials, inactive or deleted users are `Unauthenticated`; both credentials
@@ -107,11 +109,14 @@ def _bearer_token(authorization: str) -> str:
 
 async def _resolve_user(token: str) -> Actor:
     user_id = decode_access_token(token)
+    roles: frozenset[str] = frozenset()
     async with lookup("auth.resolve"):
         user = await User.find(user_id)
+        if user is not None and user.is_active and "organizations" not in get_hooks().features:
+            roles = frozenset(row.role for row in await UserRole.where(user_id=user.id).get())
     if user is None or not user.is_active:
         raise Unauthenticated("Invalid or expired access token")
-    return Actor(type="user", id=str(user.id))
+    return Actor(type="user", id=str(user.id), roles=roles)
 
 
 async def _resolve_api_key(value: str) -> Caller:
@@ -123,8 +128,9 @@ async def _resolve_api_key(value: str) -> Caller:
     if key is None or not hmac.compare_digest(hash_token(value), key.secret_hash):
         raise Unauthenticated("Invalid API key")
     actor = Actor(type="api_key", id=str(key.id), roles=frozenset({key.role}))
-    # The organization the key is bound to (none in an app without organizations).
-    organization_id: int | None = getattr(key, "organization_id", None)
+    if "organizations" not in get_hooks().features:
+        return Caller(actor, None)  # the key has no organization: its role applies app-wide
+    organization_id: int = getattr(key, "organization_id")  # noqa: B009  # only with `organizations`
     return Caller(actor, organization_id)
 
 

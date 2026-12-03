@@ -64,6 +64,8 @@ class ActionSpec:
     """Never exposed by a door (REST, GraphQL); callable from code via `run_action`."""
     requires: tuple[str, ...] = ()
     """The features (see `bast.modules`) the action needs; an app without one of them does not serve it."""
+    excluded_by: tuple[str, ...] = ()
+    """Features that replace the action; an app with one of them does not serve it."""
 
 
 class Action:
@@ -89,6 +91,8 @@ class Action:
     """True for actions only code may run: no door (REST, GraphQL) exposes them."""
     requires: ClassVar[tuple[str, ...]] = ()
     """The features the action needs (e.g. `("mail",)`): an app without one of them does not serve it."""
+    excluded_by: ClassVar[tuple[str, ...]] = ()
+    """Features that replace the action (e.g. `("organizations",)`): an app with one does not serve it."""
     name: ClassVar[str | None] = None
     crud_op: ClassVar[CrudOp | None] = None
     resource: ClassVar[type[Model] | None] = None
@@ -195,19 +199,25 @@ def _build_spec(cls: type[Action]) -> ActionSpec:
         path=cls.path,
         crud_op=cls.__dict__.get("crud_op"),
         internal=bool(cls.internal),
-        requires=_requires(cls),
+        requires=_feature_names(cls, "requires"),
+        excluded_by=_feature_names(cls, "excluded_by"),
     )
 
 
-def _requires(cls: type[Action]) -> tuple[str, ...]:
+def _feature_names(cls: type[Action], attribute: str) -> tuple[str, ...]:
     from bast.modules import FEATURES
 
-    requires: object = getattr(cls, "requires", ())
-    if not isinstance(requires, tuple) or not all(name in FEATURES for name in cast(tuple[object, ...], requires)):
+    names: object = getattr(cls, attribute, ())
+    if not isinstance(names, tuple) or not all(name in FEATURES for name in cast(tuple[object, ...], names)):
         raise ConfigurationError(
-            f"{cls.__name__}.requires must be a tuple of feature names ({', '.join(FEATURES)}), got {requires!r}"
+            f"{cls.__name__}.{attribute} must be a tuple of feature names ({', '.join(FEATURES)}), got {names!r}"
         )
-    return cast(tuple[str, ...], requires)
+    return cast(tuple[str, ...], names)
+
+
+def runs_with(spec: ActionSpec, features: frozenset[str]) -> bool:
+    """Whether an app with `features` serves `spec`: its `requires` are on and its `excluded_by` are off."""
+    return set(spec.requires) <= features and not set(spec.excluded_by) & features
 
 
 def _type_hints(cls: type, handle: Any) -> dict[str, Any]:

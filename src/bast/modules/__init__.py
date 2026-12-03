@@ -42,9 +42,6 @@ FEATURES: tuple[str, ...] = ("database", "auth", "organizations", "audit", "mail
 
 _WHERE: Final = "add it to features in config/app.py"
 
-# Dependencies that hold only until auth works without organizations (Phase 1, Task 5).
-_TEMPORARY_REQUIRES: Final[dict[str, tuple[str, ...]]] = {"auth": ("organizations",)}
-
 
 @dataclass(frozen=True)
 class Module:
@@ -90,9 +87,6 @@ def resolve(features: Iterable[str], settings: Settings) -> frozenset[str]:
         for needed in mod.requires:
             if needed not in enabled:
                 raise ConfigurationError(f"'{mod.name}' needs '{needed}': {_WHERE}")
-        for needed in _TEMPORARY_REQUIRES.get(mod.name, ()):
-            if needed not in enabled:
-                raise ConfigurationError(f"'{mod.name}' currently needs '{needed}': {_WHERE}")
 
     for mod in modules:
         missing = [extra for package, extra in mod.packages if not _installed(package)]

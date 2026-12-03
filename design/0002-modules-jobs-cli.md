@@ -1,6 +1,6 @@
 # 0002 — Opt-in modules, background jobs and the `panther` CLI
 
-- **Status:** Draft
+- **Status:** Accepted
 - **Date:** 2026-12-03
 - **Builds on:** [0001 — Bast 2.0 Core](0001-core.md). Where this document and 0001 disagree, this one wins (see "What changes in 0001").
 

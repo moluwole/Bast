@@ -399,20 +399,91 @@ What it says, counted from the table:
 - Single laptop VM, one run of 3 × 15 s per row: indicative only. Differences of a few percent are noise. That
   includes rung 2's 3% gap and rung 5 approve being "level". It was not run on a GitHub runner.
 
+### The list's remaining gap: garbage collection
+
+After the changes above, the list was still about 3% behind under the server, though level in-process. Measurements
+under the server (Granian, oha, 64 connections, 10 s, interleaved runs):
+
+- **Not the wire or the I/O threads.** The two apps' responses are byte-identical, headers included. CPU on
+  Granian's Rust threads was the same for both (25–28 µs per request). The difference was on the Python thread:
+  453–465 µs per request for Bast against 431–438 µs for FastAPI.
+- **Garbage collection.** A `gc.callbacks` timer showed Bast spending 61–63 µs per request in the collector against
+  FastAPI's 38–44 µs. Bast ran about 1.7× FastAPI's gen-0 and gen-1 collections and 56 full collections against 32,
+  with heaps of the same size (about 100k objects). There was no cyclic garbage in either app, and each request's own
+  allocation footprint was the same when run one at a time.
+- **Why.** At each collection Bast's young generation held about 22 `Order` instances, their SQLAlchemy
+  `InstanceState`s and 13 asyncpg records per request; FastAPI's held none. FastAPI validates its rows into the
+  response and drops them before any further suspension. Bast kept them alive across the COMMIT round trip, because
+  the REST door serialized only after the pipeline had committed. With 64 requests in flight, those row graphs filled
+  the young generation, triggered collections, and were traversed by every one of them.
+
+**Fix (approved by the owner):** `run_action` takes an optional `render`, applied inside the action's context right
+after `handle` returns. The REST door passes its JSON writer. The rows are dropped before the commit is awaited, and
+the transaction and connection stay open for the serialization, as FastAPI's do.
+
+One behaviour change: a result that cannot be serialized now fails the action (rolled back, audited "failed"), where
+before it was committed behind a 500. `tests/test_request_session.py` pins this, and the test fails on the previous
+code. GraphQL and code-level `run_action` are unchanged.
+
+Effect under the server (3 interleaved rounds each, main-thread CPU per request; "before" is commit `35b3799`):
+
+| | list | approve |
+|---|---|---|
+| FastAPI | 439–461 µs | 488–500 µs |
+| Bast before | 454–470 µs | 505–537 µs |
+| Bast with early rendering | 417–425 µs | 504–511 µs |
+
+Bast's GC time fell to 43 µs per request (FastAPI: 36–45). On approve the change makes no difference: one row is not
+enough to matter, and approve's remaining 2–4% is the flush listeners described above.
+
+### Ladder after early rendering
+
+Commit `0e6bced` (clean tree), the same command and VM as above. Raw numbers are in
+`bench/ladder/results-rung2-render.json`. "Before" is the run in the table above (`results-rung2-overhead.json`).
+
+| rung | endpoint | Bast req/s | FastAPI req/s | req/s ratio | before | change | Bast p99 (ms) | FastAPI p99 (ms) | p99 ratio | before | change | ahead (req/s) | ahead (p99) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|:---:|
+| 2 | GET /api/orders?first=25 | 2,325 | 2,149 | 1.08 | 0.97 | +0.11 | 113.1 | 130.9 | 0.86 | 0.90 | -0.04 | yes | yes |
+| 2 | POST /api/orders/{id}/approve | 1,652 | 1,824 | 0.91 | 0.97 | -0.06 | 111.4 | 146.1 | 0.76 | 0.73 | +0.03 | no | yes |
+| 3 | GET /api/orders?first=25 | 1,485 | 1,347 | 1.10 | 1.15 | -0.05 | 174.5 | 175.0 | 1.00 | 1.06 | -0.07 | yes | level |
+| 3 | POST /api/orders/{id}/approve | 1,260 | 1,146 | 1.10 | 1.09 | +0.01 | 161.5 | 190.4 | 0.85 | 0.69 | +0.15 | yes | yes |
+| 4 | GET /api/orders?first=25 | 1,405 | 1,113 | 1.26 | 1.14 | +0.12 | 182.8 | 259.1 | 0.71 | 1.09 | -0.39 | yes | yes |
+| 4 | POST /api/orders/{id}/approve | 1,175 | 1,099 | 1.07 | 1.03 | +0.04 | 166.0 | 199.5 | 0.83 | 0.90 | -0.06 | yes | yes |
+| 5 | GET /api/orders?first=25 | 1,418 | 1,214 | 1.17 | 1.08 | +0.08 | 113.7 | 188.7 | 0.60 | 0.66 | -0.05 | yes | yes |
+| 5 | POST /api/orders/{id}/approve | 896 | 815 | 1.10 | 1.00 | +0.10 | 145.7 | 263.7 | 0.55 | 0.66 | -0.11 | yes | yes |
+
+What it says, counted from the table:
+
+- **Requests/s: Bast is ahead in 7 of 8 rows and behind in 1, rung 2 approve (0.91).** The targeted A/B above shows
+  early rendering does not slow approve, so that row's drop from 0.97 is this run's noise; approve's real gap is the
+  2–4% of CPU described above. Bast's approve runs were 1,746, 1,652 and 1,601 req/s, and FastAPI's 1,840, 1,824 and
+  1,686.
+- **Rung 2 list is ahead: 2,325 against 2,149 req/s (ratio 1.082).** It was 0.97 before. Bast rose 8.4%
+  (2,146 to 2,325) and FastAPI drifted -2.9%.
+- **p99: Bast is ahead in 7 of 8 rows and level in 1**, the rung 3 list (174.5 against 175.0 ms, ratio 0.997). The
+  rung 3 and rung 4 lists, behind in the run above (1.06 and 1.09), are level and ahead here (1.00 and 0.71). Part of
+  the rung 4 list's p99 swing is FastAPI's (+46.3%, 177.1 to 259.1 ms).
+- **Ahead on both measures: 6 of 8 rows**, every row except rung 2 approve (req/s) and the rung 3 list (p99 level).
+- **FastAPI's drift against the run above:**
+  - requests/s: rung 4 list -8.7%, rung 5 approve -7.8%, rung 3 list +3.9%, rung 2 list -2.9%; the other four rows are
+    within 2.1%.
+  - p99: rung 4 list +46.3%, rung 2 list +11.4%, rung 5 approve +8.7%, rung 3 approve -8.0%; the other four rows are
+    within 2.3%.
+
+  The large leads at the rung 4 list (1.26) and rung 5 approve (1.10) are therefore partly FastAPI being slower in
+  this run.
+- **Disturbed runs.** This run had some: rung 3 approve run 3 (Bast 891, FastAPI 770 req/s) and rung 4 list run 1
+  (Bast 1,210, FastAPI 971). Medians absorb a single bad run, but differences of a few percent here are noise. Single
+  laptop VM, indicative only; not run on a GitHub runner.
+
 ### Verdict
 
-**Rung 2 is still behind FastAPI on requests/s, by 3% on both endpoints (down from 15% and 7%), and ahead on p99.**
+**Rung 2 list is now ahead of FastAPI (1.08 on requests/s, ahead on p99). Rung 2 approve is still behind**: by 2–4%
+of worker CPU in the targeted A/B, and 0.91 on requests/s in a noisy ladder run (0.97 in the run before).
 
-Why it is not level:
-
-- The remaining CPU difference on approve (about 5% in-process before the twin gained its relationship) sits in
-  Bast's flush listeners: write tracking (`is_modified`) and the tenancy and reference checks. Those are Core
-  guarantees and were left as they are.
-- Under the server there is a further 2–3% on the list that the in-process measurement does not show; it was not
-  located.
-
-Rungs 3–5 are ahead or level on requests/s. Two p99 rows (the rung 3 and rung 4 lists) are now behind, because of the
-pinning trade-off above.
+The approve gap is Bast's flush listeners: write tracking (`is_modified`) and the tenancy and reference checks.
+Those are Core guarantees and were left as they are. Rungs 3–5 are ahead on requests/s in this run, and ahead or
+level on p99.
 
 ## 0001 baseline (history): Bast vs FastAPI on the shop
 

@@ -64,6 +64,8 @@ def build_output_model(model: type["Model"]) -> type[BaseModel]:
     info = model.__bast__
     fields: dict[str, Any] = {"id": (int, ...)}
     for spec in info.fields.values():
+        if spec.hidden:  # secrets never leave through a door
+            continue
         fields[spec.name] = (_output_type(spec), ...)
     if not info.global_model:
         fields["organization_id"] = (int, ...)

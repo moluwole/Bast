@@ -540,3 +540,13 @@ async def test_internal_action_is_not_exposed(app: Bast, client: httpx.AsyncClie
 
 def test_internal_flag_defaults_off() -> None:
     assert not action_registry["approve_order"].internal
+
+
+async def test_returned_user_never_includes_its_password_hash(app: Bast, client: httpx.AsyncClient) -> None:
+    """I-4: the GraphQL User type has no hidden field, so it cannot even be selected."""
+    _, headers = await make_member("me@x.io")
+    assert "passwordHash" not in app.graphql_schema.as_str()
+    body = await gql(client, "{ me { id email } }", headers)
+    assert body["data"]["me"]["email"] == "me@x.io"
+    refused = await gql(client, "{ me { passwordHash } }", headers)
+    assert codes(refused) and refused.get("data") is None

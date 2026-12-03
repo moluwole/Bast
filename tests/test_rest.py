@@ -384,3 +384,13 @@ def test_to_jsonable() -> None:
         to_jsonable(object())
     with pytest.raises(TypeError):
         to_jsonable({1: "non-string key"})
+
+
+async def test_returned_user_never_includes_its_password_hash(client: httpx.AsyncClient) -> None:
+    """I-4: an action returning a built-in auth model serves no hidden field."""
+    _, headers = await make_member("me@x.io")
+    response = await client.post("/api/me", headers=headers)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["email"] == "me@x.io"
+    assert "password_hash" not in body and "argon2" not in response.text

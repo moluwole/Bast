@@ -296,3 +296,34 @@ def test_read_only_field_needs_a_value_when_create_is_exposed() -> None:
             generate_crud(CrudBadge)
     finally:
         models_registry.unregister("CrudBadge")
+
+
+def test_hidden_field_is_never_output_or_a_list_filter() -> None:
+    """I-4: `field(hidden=True)` leaves the output model and the list filters (and so both doors)."""
+
+    class CrudVault(Model):
+        label: str
+        secret_digest: str = field(hidden=True)
+
+        class Meta:
+            expose = ["list", "get"]
+
+    try:
+        models_registry.configure()
+        assert set(CrudVault.output_model().model_fields) == {
+            "id", "label", "organization_id", "created_at", "updated_at"
+        }
+        specs = by_name(generate_crud(CrudVault))
+        assert "secret_digest" not in specs["list_crud_vaults"].input_model.model_fields
+        assert "label" in specs["list_crud_vaults"].input_model.model_fields
+    finally:
+        models_registry.unregister("CrudVault")
+
+
+def test_built_in_secret_hashes_are_hidden() -> None:
+    from bast.auth.models import ApiKey, Invitation, PasswordReset, RefreshToken, User
+
+    assert "password_hash" not in User.output_model().model_fields
+    assert "secret_hash" not in ApiKey.output_model().model_fields
+    for model in (RefreshToken, PasswordReset, Invitation):
+        assert "token_hash" not in model.output_model().model_fields

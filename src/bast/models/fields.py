@@ -35,6 +35,7 @@ class FieldOptions:
     index: bool = False
     max_length: int | None = None
     read_only: bool = False
+    hidden: bool = False
 
 
 def field(
@@ -44,6 +45,7 @@ def field(
     index: bool = False,
     max_length: int | None = None,
     read_only: bool = False,
+    hidden: bool = False,
 ) -> Any:
     """Declare extra options for a model field: `email: str = field(unique=True)`.
 
@@ -55,9 +57,17 @@ def field(
     default or from an action's code (`order.status = "approved"`), e.g. a status only a guarded
     action may change. Plain fields only, not belongs-to relations or their id columns.
 
+    `hidden=True` keeps the field out of every output (`Model.output_model()`, REST responses,
+    GraphQL types) and out of the generated list filters, so it can never be read or probed through a
+    door; code still reads and writes it. Use it for secrets such as password and token hashes. It
+    is still accepted as input wherever the model is (the built-in auth models are never CRUD-exposed).
+    Plain fields only, not belongs-to relations or their id columns.
+
     Typed as `Any` so it can be assigned to a field of any type.
     """
-    return FieldOptions(default=default, unique=unique, index=index, max_length=max_length, read_only=read_only)
+    return FieldOptions(
+        default=default, unique=unique, index=index, max_length=max_length, read_only=read_only, hidden=hidden
+    )
 
 
 @dataclass(frozen=True)
@@ -73,6 +83,7 @@ class FieldSpec:
     max_length: int | None = None
     relation: str | None = None  # the belongs-to relation this foreign key column serves
     read_only: bool = False  # never client input (ruling R16); set by defaults and action code
+    hidden: bool = False  # never output nor a list filter; secrets such as hashes
 
     @property
     def has_default(self) -> bool:

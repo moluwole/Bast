@@ -114,7 +114,11 @@ def _param(name: str, annotation: Any, default: Any = inspect.Parameter.empty) -
 
 
 def _filter_fields(model: type[Model]) -> list[FieldSpec]:
-    return [spec for spec in model.__bast__.fields.values() if not is_json_dict(spec.python_type)]
+    return [
+        spec
+        for spec in model.__bast__.fields.values()
+        if not spec.hidden and not is_json_dict(spec.python_type)  # a hidden field cannot be probed
+    ]
 
 
 def _make_handle(model: type[Model], op: CrudOp, singular: str) -> Callable[..., Awaitable[Any]]:

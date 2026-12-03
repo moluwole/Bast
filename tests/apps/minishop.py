@@ -11,6 +11,7 @@ from typing import Any
 
 from bast import Action, Context, policy
 from bast.app import Bast
+from bast.auth.models import User
 from bast._context import Actor
 from bast.settings import Settings
 from tests.support.shop_actions import ApproveOrder, Checkout, CountOrders, CreateOrderNote
@@ -24,6 +25,7 @@ __all__ = [
     "CreateOrderNote",
     "Customer",
     "ListOrderItems",
+    "Me",
     "Order",
     "OrderItem",
     "create_app",
@@ -37,6 +39,10 @@ def _member(actor: Actor, record: Any | None) -> bool:
     return bool(actor.roles)
 
 
+def _user(actor: Actor, record: Any | None) -> bool:
+    return actor.type == "user"
+
+
 def _manager(actor: Actor, record: Any | None) -> bool:
     return bool(actor.roles & MANAGERS)
 
@@ -48,6 +54,7 @@ policy("orders.get")(_member)
 policy("orders.create")(_member)
 policy("orders.approve")(_manager)
 policy("order_items.list")(_member)
+policy("users.me")(_user)
 
 
 class ListOrderItems(Action):
@@ -60,6 +67,17 @@ class ListOrderItems(Action):
 
     async def handle(self, ctx: Context, first: int | None = None, after: str | None = None) -> Page[OrderItem]:
         return await OrderItem.query().paginate(first=first, after=after)
+
+
+class Me(Action):
+    """The calling user (a built-in auth model: its password hash must never be served)."""
+
+    policy = "users.me"
+    mutates = False
+
+    async def handle(self, ctx: Context) -> User:
+        assert ctx.actor.id is not None
+        return await User.find_or_fail(int(ctx.actor.id))
 
 
 class Ping(Action):

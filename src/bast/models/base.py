@@ -332,8 +332,8 @@ def _declare(cls: type[Model]) -> None:
         if target_name is not None:
             if options.default is not MISSING or options.max_length is not None:
                 raise ConfigurationError(f"{where}: a belongs-to relation takes no default or max_length")
-            if options.read_only:
-                raise ConfigurationError(f"{where}: read_only is not supported on a belongs-to relation")
+            if options.read_only or options.hidden:
+                raise ConfigurationError(f"{where}: read_only and hidden are not supported on a belongs-to relation")
             column = f"{attr}_id"
             unique = options.unique
             if column in fields:  # `<attr>_id: int` was annotated first
@@ -379,6 +379,7 @@ def _declare(cls: type[Model]) -> None:
             index=options.index,
             max_length=options.max_length,
             read_only=options.read_only,
+            hidden=options.hidden,
         )
 
     clashes = (set(fields) & set(relations)) | (set(fields) & reserved)
@@ -431,8 +432,16 @@ def _check_generated_annotation(where: str, annotation: Any, options: FieldOptio
     expected = "int | None" if nullable else "int"
     if inner is not int or is_nullable != nullable:
         raise ConfigurationError(f"{where}: a generated id column must be annotated `{expected}`")
-    if options.default is not MISSING or options.max_length is not None or options.index or options.read_only:
-        raise ConfigurationError(f"{where}: a generated id column takes no default, index, max_length or read_only")
+    if (
+        options.default is not MISSING
+        or options.max_length is not None
+        or options.index
+        or options.read_only
+        or options.hidden
+    ):
+        raise ConfigurationError(
+            f"{where}: a generated id column takes no default, index, max_length, read_only or hidden"
+        )
 
 
 def _utcnow() -> datetime:

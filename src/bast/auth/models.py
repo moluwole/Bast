@@ -4,7 +4,8 @@ All are global models (no automatic `organization_id`) because they are read
 before an organization is known: on login, on token refresh, and while
 resolving a request. `ApiKey` and `Invitation` belong to an organization
 through an explicit `organization` belongs-to (ruling R3); code reading them
-filters by that organization itself. None of them is exposed through CRUD.
+filters by that organization itself. None of them is exposed through CRUD. Password, key and
+token hashes are `hidden`: never in any output, even when an action returns one of these models.
 """
 
 from datetime import datetime
@@ -18,7 +19,7 @@ from bast.tenancy import Organization
 
 class User(Model):
     email: str = field(unique=True)
-    password_hash: str
+    password_hash: str = field(hidden=True)
     name: str
     is_active: bool = True
 
@@ -49,7 +50,7 @@ class RefreshToken(Model):
 
     user: User
     user_id: int
-    token_hash: str = field(unique=True)
+    token_hash: str = field(unique=True, hidden=True)
     expires_at: datetime
     revoked_at: datetime | None = None
 
@@ -62,7 +63,7 @@ class PasswordReset(Model):
 
     user: User
     user_id: int
-    token_hash: str = field(unique=True)
+    token_hash: str = field(unique=True, hidden=True)
     expires_at: datetime
     used_at: datetime | None = None
 
@@ -80,7 +81,7 @@ class ApiKey(Model):
     organization: Organization
     organization_id: int
     prefix: str = field(unique=True)
-    secret_hash: str
+    secret_hash: str = field(hidden=True)
     role: str
     last_used_at: datetime | None = None
 
@@ -95,7 +96,7 @@ class Invitation(Model):
     organization_id: int
     email: str
     role: str
-    token_hash: str = field(unique=True)
+    token_hash: str = field(unique=True, hidden=True)
     expires_at: datetime
     accepted_at: datetime | None = None
 

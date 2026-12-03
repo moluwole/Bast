@@ -103,6 +103,26 @@ From that, with no further code:
 (Snippets are abridged from the real files in [`examples/shop`](examples/shop), which also hold
 the role table and the checkout action.)
 
+## Outside actions: `bast.context`
+
+Scripts, seeds, event handlers and tests use the database through an explicit context: who is
+acting, in which organization. There is no unscoped way around it, and it is audited too: a
+context that writes anything records one audit entry when it ends, named by its `label`
+(succeeded on commit, failed with the error's class name on rollback). A context that only reads
+records nothing.
+
+```python
+import bast
+from shop.models import Customer
+
+async with bast.context(org=1, actor=bast.system("seed"), label="seed"):
+    await Customer(name="Ada", email="ada@example.com").save()
+```
+
+Secrets stay in the database: mark a field `field(hidden=True)` and it is never in any output
+(REST, GraphQL) and cannot be used as a list filter. The built-in password, API key and token
+hashes are hidden.
+
 ## Try it
 
 The [quickstart](docs/quickstart.md) installs Bast, runs the shop on SQLite and walks through
@@ -119,8 +139,13 @@ register, create, checkout, approve (denied, then allowed) and a GraphQL query w
 
 Bast 2 Core is a first release. Know these before you depend on it:
 
-- GraphQL queries are bounded by depth (10) and by caps on has-many relations, but their total
-  fan-out and complexity are not bounded further.
+- GraphQL requests are bounded by depth (10), by root fields per operation (20, aliases and root
+  fragments included; `BAST_GRAPHQL_MAX_ROOT_FIELDS`), by relation loads per request (2000, past
+  which relation fields fail with `bad_request`; `BAST_GRAPHQL_MAX_RELATION_LOADS`) and by the
+  has-many cap (100 records). There is no finer cost analysis, and a query's root fields still run
+  concurrently, so lower the root-field limit if your connection pool is small.
+- `field(hidden=True)` keeps a field out of outputs and list filters only; a model exposed for
+  `create`/`update` still accepts it as input.
 - GraphQL inputs that are lists of objects (such as a checkout's `items`) are untyped JSON; they
   are validated by the action, but the schema does not describe their shape.
 - Mail (invitations, password resets) is sent in the request, after the commit: a slow SMTP

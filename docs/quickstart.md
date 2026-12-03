@@ -7,16 +7,17 @@ checked. You need Python 3.12+ and `curl`; `jq` is used to pick values out of re
 The app is the reference shop in [`examples/shop`](../examples/shop): customers, orders, an
 approval step and a checkout. Its README explains the model, roles and policies in full.
 
-Bast 2 is `2.0.0.dev0` and not on PyPI yet, so install it from a checkout.
+Bast 2 is `2.0.0.dev0` and not on PyPI yet, so install it from a checkout of the repository's
+default branch. (Until 2.0 is released, its code lives on the integration branch: if the default
+branch does not have it yet, check that branch out after cloning.)
 
 ## 1. Install
 
 ```sh
 git clone https://github.com/moluwole/Bast.git
 cd Bast
-git checkout feat/bast2-core   # the 2.0 work, until it lands on the default branch
 python3 -m venv .venv && . .venv/bin/activate
-pip install -e .
+pip install -e ".[sqlite]"   # the sqlite extra brings the SQLite driver used below
 bast --help
 ```
 

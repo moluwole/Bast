@@ -43,6 +43,7 @@ dev = [
 ]
 
 [project.scripts]
+panther = "bast.cli:main"
 bast = "bast.cli:main"
 
 [tool.hatch.build.targets.wheel]

@@ -98,7 +98,7 @@ From that, with no further code:
 - One transaction per action, one audit entry per mutating call (succeeded, denied or failed),
   and events delivered after the commit.
 - Built-in accounts: register, login with rotating refresh tokens, invitations, API keys.
-- `bast makemigrations`, `bast migrate` and `bast run` (Granian) from the command line.
+- `panther migration:create`, `panther migration:run` and `panther run` (Granian) from the command line.
 
 (Snippets are abridged from the real files in [`examples/shop`](examples/shop), which also hold
 the role table and the checkout action.)

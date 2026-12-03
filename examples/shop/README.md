@@ -17,9 +17,10 @@ examples/shop/
 ```sh
 export DATABASE_URL=sqlite+aiosqlite:///shop.db
 export APP_KEY=change-me-to-at-least-32-random-bytes
-bast --app examples.shop.app:app makemigrations
-bast --app examples.shop.app:app migrate
-bast --app examples.shop.app:app run
+export APP_MODULE=examples.shop.app:app
+panther migration:create
+panther migration:run
+panther run
 ```
 
 `examples.shop.app:create_app` works wherever `:app` does (the CLI builds the app by calling it).

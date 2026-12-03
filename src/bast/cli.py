@@ -1,20 +1,31 @@
-"""The `bast` command line: `makemigrations`, `migrate` and `run`.
+"""The `panther` command line (also installed as `bast`, which is deprecated).
 
 Users never touch Alembic or Granian directly. The app comes from `--app module:attr` or the
-`BAST_APP` environment variable; `attr` is a `Bast` instance or a zero-argument factory returning
-one. The current directory is importable, as with uvicorn.
+`APP_MODULE` environment variable (default `app:app`); `attr` is a `Bast` instance or a
+zero-argument factory returning one. The current directory is importable, as with uvicorn.
 
-- `bast makemigrations -m "message"`: creates `./migrations/` on first use, then writes a revision
-  for the difference between the registered models and the database (nothing, and "No changes
-  detected", when there is none).
-- `bast migrate [--to REV]`: applies migrations (default `head`; `base` undoes them all).
-- `bast run [--host H] [--port P] [--reload]`: serves the app with Granian.
+- `panther run [--host H] [--port P] [--reload]`: serves the app with Granian.
+- `panther migration:create -m "message"`: creates `./migrations/` on first use, then writes a
+  revision for the difference between the registered models and the database (nothing, and "No
+  changes detected", when there is none).
+- `panther migration:run [--to REV]`: applies migrations (default `head`).
+- `panther migration:rollback`: undoes the latest migration.
+- `panther migration:reset [--yes]`: undoes every migration (asks first).
+- `panther generate:key [--force]`: writes a new `APP_KEY` into `./.env`.
+- `panther users:grant EMAIL ROLE [--organization SLUG]`: gives an existing user a role.
+
+Commands that need a feature the app has off (`migration:*` need `database`, `users:grant`
+needs `auth`) exit with code 2 and say which feature to add to `config/app.py`.
 
 Alembic's configuration is built in memory; no `alembic.ini` is written.
 """
 
+import asyncio
 import importlib
+import re
+import secrets
 import sys
+from collections.abc import Callable
 from importlib import resources
 from pathlib import Path
 
@@ -24,12 +35,14 @@ from alembic.config import Config
 from alembic.util.exc import CommandError
 from granian import Granian
 from granian.constants import Interfaces
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import SQLAlchemyError
 
 from bast.app import Bast
 
+DEFAULT_APP = "app:app"
+RENAME_NOTICE = "'bast' is now 'panther'; the 'bast' command will be removed in the next release."
 MIGRATIONS_DIR = "migrations"
 FILE_TEMPLATE = "%%(year)d%%(month).2d%%(day).2d_%%(rev)s_%%(slug)s"
 
@@ -46,7 +59,9 @@ def _import_target(spec: str) -> object:
     try:
         module = importlib.import_module(module_name)
     except ModuleNotFoundError as exc:
-        raise click.UsageError(f"Cannot import app module {module_name!r}: {exc}") from exc
+        raise click.UsageError(
+            f"Cannot import app module {module_name!r}: {exc} (pass --app module:attr or set APP_MODULE)"
+        ) from exc
     except Exception as exc:
         raise click.UsageError(f"Importing app module {module_name!r} failed: {_describe(exc)}") from exc
     try:
@@ -80,8 +95,21 @@ def load_app(spec: str) -> Bast:
 def _app_spec(ctx: click.Context) -> str:
     spec = ctx.obj
     if not isinstance(spec, str) or not spec:
-        raise click.UsageError("No app given: pass --app module:attr or set BAST_APP.")
+        raise click.UsageError("No app given: pass --app module:attr or set APP_MODULE.")
     return spec
+
+
+def _require_feature(app: Bast, feature: str) -> None:
+    if feature not in app.features:
+        raise click.UsageError(f"This command needs the '{feature}' feature: add it to features in config/app.py")
+
+
+def _database_app(ctx: click.Context) -> tuple[str, Bast]:
+    """The app spec and the loaded app, for a command that needs the `database` feature."""
+    spec = _app_spec(ctx)
+    app = load_app(spec)
+    _require_feature(app, "database")
+    return spec, app
 
 
 class DatabaseUnreachable(click.ClickException):
@@ -147,20 +175,29 @@ def _scaffold(directory: Path) -> None:
 def _command_error(exc: CommandError) -> click.ClickException:
     message = str(exc)
     if "not up to date" in message:
-        message += " Run `bast migrate` first."
+        message += " Run `panther migration:run` first."
     return click.ClickException(message)
 
 
 @click.group()
-@click.option("--app", "app_spec", envvar="BAST_APP", help="The app as module:attr (or set BAST_APP).")
+@click.option(
+    "--app",
+    "app_spec",
+    envvar="APP_MODULE",
+    default=DEFAULT_APP,
+    show_default=True,
+    help="The app as module:attr (or set APP_MODULE).",
+)
 @click.pass_context
 def main(ctx: click.Context, app_spec: str | None) -> None:
-    """Bast: migrations and the development server."""
+    """Panther: migrations, keys, roles and the development server."""
+    if ctx.info_name == "bast":
+        click.echo(RENAME_NOTICE, err=True)
     _apps.clear()
     ctx.obj = app_spec
 
 
-@main.command()
+@main.command("migration:create")
 @click.option("-m", "--message", default=None, help="A short description of the change.")
 @click.option(
     "--allow-drop-tables",
@@ -168,10 +205,9 @@ def main(ctx: click.Context, app_spec: str | None) -> None:
     help="Also write drop_table for database tables no model declares (left alone by default).",
 )
 @click.pass_context
-def makemigrations(ctx: click.Context, message: str | None, allow_drop_tables: bool) -> None:
+def migration_create(ctx: click.Context, message: str | None, allow_drop_tables: bool) -> None:
     """Write a migration for the changes in your models."""
-    spec = _app_spec(ctx)
-    load_app(spec)
+    spec, _ = _database_app(ctx)
     directory = Path.cwd() / MIGRATIONS_DIR
     _scaffold(directory)
     config = _alembic_config(spec, skip_empty=True, allow_drop_tables=allow_drop_tables)
@@ -190,28 +226,148 @@ def makemigrations(ctx: click.Context, message: str | None, allow_drop_tables: b
     drops: list[str] = config.attributes.get("drops", [])
     if drops:
         click.echo("WARNING: this migration drops data: " + ", ".join(drops), err=True)
-        click.echo("Review it before running `bast migrate`.", err=True)
+        click.echo("Review it before running `panther migration:run`.", err=True)
 
 
-@main.command()
-@click.option("--to", "target", default="head", show_default=True, help="Revision to migrate to ('base' undoes all).")
-@click.pass_context
-def migrate(ctx: click.Context, target: str) -> None:
-    """Apply migrations to the database."""
-    spec = _app_spec(ctx)
-    load_app(spec)
+def _run_migration(spec: str, step: Callable[[Config], None], what: str) -> None:
     if not (Path.cwd() / MIGRATIONS_DIR / "env.py").is_file():
-        raise click.ClickException("No migrations directory here; run `bast makemigrations` first.")
+        raise click.ClickException("No migrations directory here; run `panther migration:create` first.")
     try:
-        if target == "base":
-            command.downgrade(_alembic_config(spec), "base")
-        else:
-            command.upgrade(_alembic_config(spec), target)
+        step(_alembic_config(spec))
     except CommandError as exc:
         raise click.ClickException(str(exc)) from exc
     except SQLAlchemyError as exc:
-        raise _failed(exc, spec, "Migration failed") from exc
+        raise _failed(exc, spec, what) from exc
+
+
+@main.command("migration:run")
+@click.option("--to", "target", default="head", show_default=True, help="Revision to migrate to ('base' undoes all).")
+@click.pass_context
+def migration_run(ctx: click.Context, target: str) -> None:
+    """Apply migrations to the database."""
+    spec, _ = _database_app(ctx)
+    if target == "base":
+        _run_migration(spec, lambda config: command.downgrade(config, "base"), "Migration failed")
+    else:
+        _run_migration(spec, lambda config: command.upgrade(config, target), "Migration failed")
     click.echo(f"Migrated to {target}")
+
+
+@main.command("migration:rollback")
+@click.pass_context
+def migration_rollback(ctx: click.Context) -> None:
+    """Undo the latest migration."""
+    spec, _ = _database_app(ctx)
+    _run_migration(spec, lambda config: command.downgrade(config, "-1"), "Rollback failed")
+    click.echo("Rolled back one migration")
+
+
+@main.command("migration:reset")
+@click.option("--yes", "-y", is_flag=True, help="Do not ask for confirmation.")
+@click.pass_context
+def migration_reset(ctx: click.Context, yes: bool) -> None:
+    """Undo every migration (drops the tables they created and their data)."""
+    spec, _ = _database_app(ctx)
+    if not yes:
+        click.confirm("This undoes every migration and drops their tables and data. Continue?", abort=True)
+    _run_migration(spec, lambda config: command.downgrade(config, "base"), "Reset failed")
+    click.echo("Reset to base")
+
+
+_KEY_LINE = re.compile(r"^APP_KEY=(.*)$", re.MULTILINE)
+
+
+@main.command("generate:key")
+@click.option("--force", is_flag=True, help="Replace an APP_KEY that is already set.")
+def generate_key(force: bool) -> None:
+    """Write a new random APP_KEY into ./.env."""
+    path = Path.cwd() / ".env"
+    text = path.read_text(encoding="utf-8") if path.exists() else ""
+    existing = _KEY_LINE.search(text)
+    if existing is not None and existing.group(1).strip().strip("'\"") and not force:
+        raise click.ClickException(
+            "APP_KEY is already set in .env; pass --force to replace it (this invalidates tokens)."
+        )
+    line = f"APP_KEY={secrets.token_urlsafe(48)}"
+    if existing is not None:
+        text = text[: existing.start()] + line + text[existing.end() :]
+    else:
+        text = text + ("" if not text or text.endswith("\n") else "\n") + line + "\n"
+    created = not path.exists()
+    path.write_text(text, encoding="utf-8")
+    if created:
+        path.chmod(0o600)
+    click.echo("Application key set in .env")
+
+
+@main.command("users:grant")
+@click.argument("email")
+@click.argument("role")
+@click.option(
+    "--organization",
+    "organization",
+    default=None,
+    metavar="SLUG",
+    help="The organization (needed with the 'organizations' feature).",
+)
+@click.pass_context
+def users_grant(ctx: click.Context, email: str, role: str, organization: str | None) -> None:
+    """Give the user EMAIL the role ROLE (app-wide, or in the organization SLUG)."""
+    spec = _app_spec(ctx)
+    app = load_app(spec)
+    _require_feature(app, "auth")
+    with_organizations = "organizations" in app.features
+    if with_organizations and organization is None:
+        raise click.UsageError("This app has organizations: pass --organization SLUG.")
+    if organization is not None and not with_organizations:
+        raise click.UsageError("--organization needs the 'organizations' feature: add it to features in config/app.py")
+    from bast.auth.actions import Role  # the same role-name rule the API applies
+
+    try:
+        role = TypeAdapter(Role).validate_python(role)
+    except ValidationError as exc:
+        raise click.ClickException(f"Invalid role: {exc.errors()[0]['msg'].removeprefix('Value error, ')}") from None
+    email = email.strip().lower()
+    try:
+        message = asyncio.run(_grant(app, email, role, organization))
+    except GrantError as exc:
+        raise click.ClickException(str(exc)) from None
+    except (SQLAlchemyError, OSError) as exc:
+        raise click.ClickException(_mask(f"Could not grant the role: {type(exc).__name__}", spec)) from None
+    click.echo(message)
+
+
+class GrantError(Exception):
+    """A grant that cannot be made (unknown user or organization); the message is shown as is."""
+
+
+async def _grant(app: Bast, email: str, role: str, organization: str | None) -> str:
+    import bast
+    from bast.auth.models import User, UserRole
+
+    try:
+        async with bast.context(actor=bast.system("cli"), org=None, label="cli.users.grant"):
+            user = await User.where(email=email).first()
+            if user is None:
+                raise GrantError(f"No user with the email {email}")
+            if organization is None:
+                if await UserRole.where(user_id=user.id, role=role).first() is None:
+                    await UserRole(user_id=user.id, role=role).save()
+                return f"Granted {role} to {email}"
+            from bast.organizations.models import Membership, Organization
+
+            org = await Organization.where(slug=organization).first()
+            if org is None:
+                raise GrantError(f"No organization with the slug {organization}")
+            membership = await Membership.where(user_id=user.id, organization_id=org.id).first()
+            if membership is None:
+                await Membership(user_id=user.id, organization_id=org.id, role=role).save()
+            else:
+                membership.role = role
+                await membership.save()
+            return f"Granted {role} to {email} in {organization}"
+    finally:
+        await app.database.engine.dispose()
 
 
 @main.command()

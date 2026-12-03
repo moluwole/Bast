@@ -1,4 +1,4 @@
-"""Seed the benchmark database (run after `bast migrate`).
+"""Seed the benchmark database (run after `panther migration:run`).
 
 Organization 1 ("bench"): one customer, one owner and one manager (both members), 10 000 pending
 orders (ids 1..10000) for the list benchmark.

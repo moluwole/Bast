@@ -1,5 +1,6 @@
-"""The `bast` CLI: makemigrations, migrate and run (tests/apps/minishop.py, a SQLite file database)."""
+"""The `panther` CLI: migration:*, generate:key, users:grant and run (tests/apps/minishop.py, a SQLite file database)."""
 
+import re
 import sys
 from collections.abc import Iterator
 from pathlib import Path
@@ -37,12 +38,12 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("DATABASE_URL", f"sqlite+aiosqlite:///{tmp_path}/cli.db")
     monkeypatch.setenv("APP_KEY", "cli-tests-secret-key-at-least-32-bytes")
-    monkeypatch.delenv("BAST_APP", raising=False)
+    monkeypatch.delenv("APP_MODULE", raising=False)
     monkeypatch.setattr(sys, "path", list(sys.path))
-    for name in (APP_MODULE, "shopapp", "factoryapp"):
+    for name in (APP_MODULE, "shopapp", "factoryapp", "roleapp", "kernelapp", "app"):
         sys.modules.pop(name, None)
     yield tmp_path
-    for name in (APP_MODULE, "shopapp", "factoryapp"):
+    for name in (APP_MODULE, "shopapp", "factoryapp", "roleapp", "kernelapp", "app"):
         sys.modules.pop(name, None)
     bast_db.reset()
 
@@ -55,8 +56,8 @@ def _revisions(project: Path) -> list[Path]:
     return sorted((project / "migrations" / "versions").glob("*.py"))
 
 
-def test_makemigrations_creates_dir_and_revision(project: Path) -> None:
-    result = invoke("--app", "shopapp:app", "makemigrations", "-m", "initial")
+def test_migration_create_creates_dir_and_revision(project: Path) -> None:
+    result = invoke("--app", "shopapp:app", "migration:create", "-m", "initial")
     assert result.exit_code == 0, result.output
     assert (project / "migrations" / "env.py").is_file()
     assert (project / "migrations" / "script.py.mako").is_file()
@@ -69,9 +70,9 @@ def test_makemigrations_creates_dir_and_revision(project: Path) -> None:
     assert "bast_audit_entries" in source
 
 
-def test_migrate_creates_tables(project: Path) -> None:
-    assert invoke("--app", "shopapp:app", "makemigrations", "-m", "initial").exit_code == 0
-    result = invoke("--app", "shopapp:app", "migrate")
+def test_migration_run_creates_tables(project: Path) -> None:
+    assert invoke("--app", "shopapp:app", "migration:create", "-m", "initial").exit_code == 0
+    result = invoke("--app", "shopapp:app", "migration:run")
     assert result.exit_code == 0, result.output
     engine = create_engine(f"sqlite:///{project}/cli.db")
     tables = set(inspect(engine).get_table_names())
@@ -79,28 +80,28 @@ def test_migrate_creates_tables(project: Path) -> None:
     assert {"orders", "customers", "organizations", "bast_audit_entries", "alembic_version"} <= tables
 
 
-def test_second_makemigrations_without_changes_reports_no_changes(project: Path) -> None:
-    assert invoke("--app", "shopapp:app", "makemigrations", "-m", "initial").exit_code == 0
-    assert invoke("--app", "shopapp:app", "migrate").exit_code == 0
-    result = invoke("--app", "shopapp:app", "makemigrations", "-m", "again")
+def test_second_migration_create_without_changes_reports_no_changes(project: Path) -> None:
+    assert invoke("--app", "shopapp:app", "migration:create", "-m", "initial").exit_code == 0
+    assert invoke("--app", "shopapp:app", "migration:run").exit_code == 0
+    result = invoke("--app", "shopapp:app", "migration:create", "-m", "again")
     assert result.exit_code == 0, result.output
     assert "No changes detected" in result.output
     assert len(_revisions(project)) == 1
 
 
-def test_makemigrations_with_an_unmigrated_revision_still_reports_changes_against_the_database(project: Path) -> None:
-    """Alembic compares with the database: before `migrate`, a second makemigrations refuses to run."""
-    assert invoke("--app", "shopapp:app", "makemigrations", "-m", "initial").exit_code == 0
-    result = invoke("--app", "shopapp:app", "makemigrations", "-m", "again")
+def test_migration_create_with_an_unmigrated_revision_still_reports_changes_against_the_database(project: Path) -> None:
+    """Alembic compares with the database: before `migration:run`, a second migration:create refuses to run."""
+    assert invoke("--app", "shopapp:app", "migration:create", "-m", "initial").exit_code == 0
+    result = invoke("--app", "shopapp:app", "migration:create", "-m", "again")
     assert result.exit_code != 0
     assert "Traceback" not in result.output
-    assert "migrate" in result.output
+    assert "migration:run" in result.output
 
 
-def test_migrate_to_a_revision_and_base(project: Path) -> None:
-    assert invoke("--app", "shopapp:app", "makemigrations", "-m", "initial").exit_code == 0
-    assert invoke("--app", "shopapp:app", "migrate", "--to", "head").exit_code == 0
-    assert invoke("--app", "shopapp:app", "migrate", "--to", "base").exit_code == 0
+def test_migration_run_to_a_revision_and_base(project: Path) -> None:
+    assert invoke("--app", "shopapp:app", "migration:create", "-m", "initial").exit_code == 0
+    assert invoke("--app", "shopapp:app", "migration:run", "--to", "head").exit_code == 0
+    assert invoke("--app", "shopapp:app", "migration:run", "--to", "base").exit_code == 0
     engine = create_engine(f"sqlite:///{project}/cli.db")
     tables = set(inspect(engine).get_table_names())
     engine.dispose()
@@ -108,15 +109,15 @@ def test_migrate_to_a_revision_and_base(project: Path) -> None:
 
 
 def test_app_from_environment_and_factory(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("BAST_APP", "factoryapp:build")
-    result = invoke("makemigrations", "-m", "initial")
+    monkeypatch.setenv("APP_MODULE", "factoryapp:build")
+    result = invoke("migration:create", "-m", "initial")
     assert result.exit_code == 0, result.output
     assert len(_revisions(project)) == 1
 
 
 @pytest.mark.parametrize("spec", ["nomodule_xyz:app", "shopapp:missing", "no-colon", "shopapp:APP_SOURCE_NOT_AN_APP"])
 def test_bad_app_is_a_click_error(project: Path, spec: str) -> None:
-    result = invoke("--app", spec, "migrate")
+    result = invoke("--app", spec, "migration:run")
     assert result.exit_code == 2
     assert "Traceback" not in result.output
     assert "Error" in result.output
@@ -124,15 +125,16 @@ def test_bad_app_is_a_click_error(project: Path, spec: str) -> None:
 
 def test_non_app_attribute_is_a_click_error(project: Path) -> None:
     (project / "notapp.py").write_text("thing = 42\n")
-    result = invoke("--app", "notapp:thing", "migrate")
+    result = invoke("--app", "notapp:thing", "migration:run")
     assert result.exit_code == 2
     assert "Bast" in result.output
 
 
 def test_missing_app_is_a_click_error(project: Path) -> None:
-    result = invoke("migrate")
+    """No --app, no APP_MODULE and no app.py: the default `app:app` cannot be imported."""
+    result = invoke("migration:run")
     assert result.exit_code == 2
-    assert "BAST_APP" in result.output
+    assert "APP_MODULE" in result.output
 
 
 def test_run_invokes_granian(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -181,8 +183,8 @@ def test_run_defaults_and_factory(project: Path, monkeypatch: pytest.MonkeyPatch
 
 
 def _migrated(project: Path) -> None:
-    assert invoke("--app", "shopapp:app", "makemigrations", "-m", "initial").exit_code == 0
-    assert invoke("--app", "shopapp:app", "migrate").exit_code == 0
+    assert invoke("--app", "shopapp:app", "migration:create", "-m", "initial").exit_code == 0
+    assert invoke("--app", "shopapp:app", "migration:run").exit_code == 0
 
 
 def _sql(project: Path, statement: str) -> None:
@@ -195,7 +197,7 @@ def _sql(project: Path, statement: str) -> None:
 def test_unknown_table_is_not_dropped_by_default(project: Path) -> None:
     _migrated(project)
     _sql(project, "CREATE TABLE legacy (id INTEGER PRIMARY KEY)")
-    result = invoke("--app", "shopapp:app", "makemigrations", "-m", "again")
+    result = invoke("--app", "shopapp:app", "migration:create", "-m", "again")
     assert result.exit_code == 0, result.output
     assert "No changes detected" in result.output
     assert len(_revisions(project)) == 1
@@ -204,18 +206,18 @@ def test_unknown_table_is_not_dropped_by_default(project: Path) -> None:
 def test_unknown_table_is_dropped_with_allow_drop_tables_and_warned(project: Path) -> None:
     _migrated(project)
     _sql(project, "CREATE TABLE legacy (id INTEGER PRIMARY KEY)")
-    result = invoke("--app", "shopapp:app", "makemigrations", "-m", "again", "--allow-drop-tables")
+    result = invoke("--app", "shopapp:app", "migration:create", "-m", "again", "--allow-drop-tables")
     assert result.exit_code == 0, result.output
     assert "drop_table('legacy')" in max(_revisions(project), key=lambda p: p.stat().st_mtime_ns).read_text()
     assert "WARNING" in result.output
     assert "table legacy" in result.output
-    assert "Review it before running `bast migrate`" in result.output
+    assert "Review it before running `panther migration:run`" in result.output
 
 
 def test_dropped_column_is_warned_about(project: Path) -> None:
     _migrated(project)
     _sql(project, "ALTER TABLE customers ADD COLUMN legacy_note VARCHAR")
-    result = invoke("--app", "shopapp:app", "makemigrations", "-m", "drop note")
+    result = invoke("--app", "shopapp:app", "migration:create", "-m", "drop note")
     assert result.exit_code == 0, result.output
     assert "WARNING" in result.output
     assert "column customers.legacy_note" in result.output
@@ -239,17 +241,17 @@ def _restart(monkeypatch: pytest.MonkeyPatch, **env: str) -> None:
     sys.modules.pop("shopapp", None)  # rebuild the app; minishop stays imported (its policies register once)
 
 
-@pytest.mark.parametrize("command_args", [["migrate"], ["makemigrations", "-m", "x"]])
+@pytest.mark.parametrize("command_args", [["migration:run"], ["migration:create", "-m", "x"]])
 def test_unreachable_database_is_a_clean_error(
     project: Path, monkeypatch: pytest.MonkeyPatch, command_args: list[str]
 ) -> None:
-    assert invoke("--app", "shopapp:app", "makemigrations", "-m", "initial").exit_code == 0
+    assert invoke("--app", "shopapp:app", "migration:create", "-m", "initial").exit_code == 0
     _restart(monkeypatch, DATABASE_URL=f"postgresql+asyncpg://bob:{PASSWORD}@127.0.0.1:1/nodb")
     result = invoke("--app", "shopapp:app", *command_args)
     _assert_clean_failure(result, "Could not reach the database")
 
 
-@pytest.mark.parametrize("command_args", [["migrate"], ["makemigrations", "-m", "x"]])
+@pytest.mark.parametrize("command_args", [["migration:run"], ["migration:create", "-m", "x"]])
 def test_malformed_database_url_is_a_clean_error(
     project: Path, monkeypatch: pytest.MonkeyPatch, command_args: list[str]
 ) -> None:
@@ -259,7 +261,7 @@ def test_malformed_database_url_is_a_clean_error(
 
 
 def test_failing_migration_reports_the_sql_error(project: Path) -> None:
-    assert invoke("--app", "shopapp:app", "makemigrations", "-m", "initial").exit_code == 0
+    assert invoke("--app", "shopapp:app", "migration:create", "-m", "initial").exit_code == 0
     _sql(project, "CREATE TABLE already_here (id INTEGER PRIMARY KEY)")
     (revision,) = _revisions(project)
     revision.write_text(
@@ -268,7 +270,7 @@ def test_failing_migration_reports_the_sql_error(project: Path) -> None:
             "def upgrade() -> None:\n    op.execute('CREATE TABLE already_here (id INTEGER PRIMARY KEY)')",
         )
     )
-    result = invoke("--app", "shopapp:app", "migrate")
+    result = invoke("--app", "shopapp:app", "migration:run")
     _assert_clean_failure(result, "Migration failed")
     assert "already_here" in result.output
     assert "already exists" in result.output
@@ -285,6 +287,218 @@ def test_mask_hides_the_database_url_and_password(project: Path, monkeypatch: py
 
 def test_invalid_settings_list_only_field_names(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _restart(monkeypatch, ACCESS_TOKEN_TTL=f"not-a-number-{PASSWORD}")
-    result = invoke("--app", "shopapp:app", "migrate")
+    result = invoke("--app", "shopapp:app", "migration:run")
     _assert_clean_failure(result, "access_token_ttl", code=2)
     assert "invalid settings" in result.output
+
+
+# --- panther: rollback, reset, keys, roles, alias, defaults ---------------------------------------
+
+
+def _current_revision(project: Path) -> str | None:
+    engine = create_engine(f"sqlite:///{project}/cli.db")
+    try:
+        with engine.connect() as conn:
+            rows = conn.exec_driver_sql("SELECT version_num FROM alembic_version").fetchall()
+    finally:
+        engine.dispose()
+    return rows[0][0] if rows else None
+
+
+def test_migration_rollback_and_reset(project: Path) -> None:
+    _migrated(project)
+    (first,) = _revisions(project)
+    _sql(project, "ALTER TABLE customers ADD COLUMN legacy_note VARCHAR")
+    assert invoke("--app", "shopapp:app", "migration:create", "-m", "drop note").exit_code == 0
+    assert invoke("--app", "shopapp:app", "migration:run").exit_code == 0
+    assert _current_revision(project) != first.name.split("_")[1]
+    result = invoke("--app", "shopapp:app", "migration:rollback")
+    assert result.exit_code == 0, result.output
+    assert _current_revision(project) == first.name.split("_")[1]
+    result = invoke("--app", "shopapp:app", "migration:reset", "--yes")
+    assert result.exit_code == 0, result.output
+    assert _current_revision(project) is None
+    engine = create_engine(f"sqlite:///{project}/cli.db")
+    tables = set(inspect(engine).get_table_names())
+    engine.dispose()
+    assert "orders" not in tables
+
+
+def test_migration_reset_asks_for_confirmation(project: Path) -> None:
+    _migrated(project)
+    declined = CliRunner().invoke(cli.main, ["--app", "shopapp:app", "migration:reset"], input="n\n")
+    assert declined.exit_code == 1
+    assert _current_revision(project) is not None
+    no_tty = CliRunner().invoke(cli.main, ["--app", "shopapp:app", "migration:reset"])
+    assert no_tty.exit_code == 1
+    assert _current_revision(project) is not None
+    confirmed = CliRunner().invoke(cli.main, ["--app", "shopapp:app", "migration:reset"], input="y\n")
+    assert confirmed.exit_code == 0, confirmed.output
+    assert _current_revision(project) is None
+
+
+def test_generate_key_writes_dotenv(tmp_path: Path) -> None:
+    result = invoke("generate:key")
+    assert result.exit_code == 0, result.output
+    text = (tmp_path / ".env").read_text()
+    assert re.search(r"^APP_KEY=\S{64}$", text, re.MULTILINE)
+    key = text.split("=", 1)[1].strip()
+    assert key not in result.output
+
+
+def test_generate_key_fills_an_empty_line_and_keeps_other_settings(tmp_path: Path) -> None:
+    (tmp_path / ".env").write_text("DEBUG=true\nAPP_KEY=\nDATABASE_URL=sqlite+aiosqlite:///x.db\n")
+    assert invoke("generate:key").exit_code == 0
+    text = (tmp_path / ".env").read_text()
+    assert re.search(r"^APP_KEY=\S{64}$", text, re.MULTILINE)
+    assert "DEBUG=true\n" in text
+    assert text.endswith("DATABASE_URL=sqlite+aiosqlite:///x.db\n")
+
+
+def test_generate_key_appends_when_the_file_has_no_key(tmp_path: Path) -> None:
+    (tmp_path / ".env").write_text("DEBUG=true")
+    assert invoke("generate:key").exit_code == 0
+    lines = (tmp_path / ".env").read_text().splitlines()
+    assert lines[0] == "DEBUG=true"
+    assert re.fullmatch(r"APP_KEY=\S{64}", lines[1])
+
+
+def test_generate_key_refuses_to_replace_without_force(tmp_path: Path) -> None:
+    (tmp_path / ".env").write_text("APP_KEY=keep-this-one\n")
+    result = invoke("generate:key")
+    assert result.exit_code == 1
+    assert "--force" in result.output
+    assert (tmp_path / ".env").read_text() == "APP_KEY=keep-this-one\n"
+    assert invoke("generate:key", "--force").exit_code == 0
+    assert re.fullmatch(r"APP_KEY=\S{64}\n", (tmp_path / ".env").read_text())
+
+
+GLOBAL_APP_SOURCE = """
+from bast import Bast, Settings
+
+app = Bast(modules=["tests.apps.roleshop"], features=["database", "auth", "audit"], settings=Settings())
+"""
+
+
+def _register_user(project: Path, email: str) -> None:
+    """Insert a user (and, in organization apps, nothing else) through a synchronous engine."""
+    engine = create_engine(f"sqlite:///{project}/cli.db")
+    with engine.begin() as conn:
+        conn.exec_driver_sql(
+            "INSERT INTO users (email, password_hash, name, is_active, created_at, updated_at) "
+            "VALUES (?, 'x', 'Ada', 1, '2026-01-01 00:00:00', '2026-01-01 00:00:00')",
+            (email,),
+        )
+    engine.dispose()
+
+
+def _rows(project: Path, statement: str) -> list[tuple[Any, ...]]:
+    engine = create_engine(f"sqlite:///{project}/cli.db")
+    try:
+        with engine.connect() as conn:
+            return [tuple(row) for row in conn.exec_driver_sql(statement).fetchall()]
+    finally:
+        engine.dispose()
+
+
+@pytest.fixture
+def project_with_auth(project: Path, fresh_process: None) -> Path:
+    """An app with `auth` but not `organizations` (app-wide roles), migrated, with one user."""
+    (project / "roleapp.py").write_text(GLOBAL_APP_SOURCE)
+    sys.modules.pop("tests.apps.roleshop", None)
+    assert invoke("--app", "roleapp:app", "migration:create", "-m", "initial").exit_code == 0
+    assert invoke("--app", "roleapp:app", "migration:run").exit_code == 0
+    _register_user(project, "ada@example.com")
+    return project
+
+
+def test_users_grant_global_role(project_with_auth: Path) -> None:
+    result = invoke("--app", "roleapp:app", "users:grant", "Ada@Example.com", "editor")
+    assert result.exit_code == 0, result.output
+    assert _rows(project_with_auth, "SELECT role FROM user_roles") == [("editor",)]
+    assert invoke("--app", "roleapp:app", "users:grant", "ada@example.com", "editor").exit_code == 0
+    assert len(_rows(project_with_auth, "SELECT role FROM user_roles")) == 1
+    audit = _rows(project_with_auth, "SELECT action FROM bast_audit_entries")
+    assert ("cli.users.grant",) in audit
+
+
+def test_users_grant_rejects_bad_input(project_with_auth: Path) -> None:
+    unknown = invoke("--app", "roleapp:app", "users:grant", "nobody@example.com", "editor")
+    assert unknown.exit_code == 1
+    assert "nobody@example.com" in unknown.output
+    bad_role = invoke("--app", "roleapp:app", "users:grant", "ada@example.com", "Bad Role!")
+    assert bad_role.exit_code == 1
+    assert "Invalid role" in bad_role.output
+    needs_orgs = invoke("--app", "roleapp:app", "users:grant", "ada@example.com", "editor", "--organization", "acme")
+    assert needs_orgs.exit_code == 2
+    assert _rows(project_with_auth, "SELECT role FROM user_roles") == []
+
+
+def test_users_grant_membership_with_organizations(project: Path) -> None:
+    _migrated(project)
+    _register_user(project, "ada@example.com")
+    engine = create_engine(f"sqlite:///{project}/cli.db")
+    with engine.begin() as conn:
+        conn.exec_driver_sql(
+            "INSERT INTO organizations (name, slug, created_at, updated_at) "
+            "VALUES ('Acme', 'acme', '2026-01-01 00:00:00', '2026-01-01 00:00:00')"
+        )
+    engine.dispose()
+    missing = invoke("--app", "shopapp:app", "users:grant", "ada@example.com", "admin")
+    assert missing.exit_code == 2
+    assert "--organization" in missing.output
+    unknown_org = invoke("--app", "shopapp:app", "users:grant", "ada@example.com", "admin", "--organization", "nope")
+    assert unknown_org.exit_code == 1
+    assert "nope" in unknown_org.output
+    created = invoke("--app", "shopapp:app", "users:grant", "ada@example.com", "member", "--organization", "acme")
+    assert created.exit_code == 0, created.output
+    assert _rows(project, "SELECT role FROM memberships") == [("member",)]
+    updated = invoke("--app", "shopapp:app", "users:grant", "ada@example.com", "owner", "--organization", "acme")
+    assert updated.exit_code == 0, updated.output
+    assert _rows(project, "SELECT role FROM memberships") == [("owner",)]
+
+
+KERNEL_APP_SOURCE = """
+from bast import Bast
+
+app = Bast(modules=["tests.apps.bare"])
+"""
+
+
+@pytest.fixture
+def kernel_project(project: Path, fresh_process: None) -> Path:
+    (project / "kernelapp.py").write_text(KERNEL_APP_SOURCE)
+    sys.modules.pop("tests.apps.bare", None)
+    return project
+
+
+@pytest.mark.parametrize("name", ["migration:create", "migration:run", "migration:rollback", "migration:reset"])
+def test_migration_commands_need_database(kernel_project: Path, name: str) -> None:
+    result = invoke("--app", "kernelapp:app", name)
+    assert result.exit_code == 2
+    assert "This command needs the 'database' feature: add it to features in config/app.py" in result.output
+
+
+def test_users_grant_needs_auth(kernel_project: Path) -> None:
+    result = invoke("--app", "kernelapp:app", "users:grant", "ada@example.com", "editor")
+    assert result.exit_code == 2
+    assert "This command needs the 'auth' feature: add it to features in config/app.py" in result.output
+
+
+def test_bast_alias_warns(project: Path) -> None:
+    from bast.cli import RENAME_NOTICE
+
+    result = CliRunner().invoke(cli.main, ["--app", "shopapp:app", "migration:create", "-m", "x"], prog_name="bast")
+    assert result.exit_code == 0, result.output
+    assert result.output.count(RENAME_NOTICE) == 1
+    assert RENAME_NOTICE in result.stderr
+    quiet = CliRunner().invoke(cli.main, ["--app", "shopapp:app", "migration:run"], prog_name="panther")
+    assert RENAME_NOTICE not in quiet.output
+
+
+def test_default_app_module_is_app_colon_app(project: Path) -> None:
+    (project / "app.py").write_text(APP_SOURCE)
+    sys.modules.pop("app", None)
+    result = invoke("migration:create", "-m", "initial")
+    assert result.exit_code == 0, result.output
+    assert len(_revisions(project)) == 1

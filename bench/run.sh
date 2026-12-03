@@ -49,8 +49,8 @@ export DATABASE_URL="postgresql+asyncpg://postgres:bench@127.0.0.1:$PGPORT/postg
 export APP_KEY="$("$PY" -c 'import secrets; print(secrets.token_urlsafe(48))')"
 export PYTHONPATH="$ROOT"
 
-echo "== schema (bast makemigrations + migrate) and seed"
-(cd "$WORK" && "$BIN/bast" --app examples.shop.app:app makemigrations -m bench && "$BIN/bast" --app examples.shop.app:app migrate)
+echo "== schema (panther migration:create + migration:run) and seed"
+(cd "$WORK" && APP_MODULE=examples.shop.app:app "$BIN/panther" migration:create -m bench && APP_MODULE=examples.shop.app:app "$BIN/panther" migration:run)
 SEED="$("$PY" "$ROOT/bench/seed.py")"
 TOKEN="$(echo "$SEED" | "$PY" -c 'import json,sys; print(json.load(sys.stdin)["manager_token"])')"
 

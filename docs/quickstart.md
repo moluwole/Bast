@@ -18,18 +18,19 @@ git clone https://github.com/moluwole/Bast.git
 cd Bast
 python3 -m venv .venv && . .venv/bin/activate
 pip install -e ".[sqlite]"   # the sqlite extra brings the SQLite driver used below
-bast --help
+panther --help
 ```
 
 ```text
-Usage: bast [OPTIONS] COMMAND [ARGS]...
+Usage: panther [OPTIONS] COMMAND [ARGS]...
 
   Bast: migrations and the development server.
 
 Commands:
-  makemigrations  Write a migration for the changes in your models.
-  migrate         Apply migrations to the database.
-  run             Serve the app with Granian.
+  migration:create    Write a migration for the changes in your models.
+  migration:run       Apply migrations to the database.
+  run                 Serve the app with Granian.
+  (and migration:rollback, migration:reset, generate:key, users:grant)
 ```
 
 ## 2. Start a project from the shop
@@ -59,9 +60,10 @@ without it.
 ## 3. Create the database and run
 
 ```sh
-bast --app shop.app:app makemigrations -m initial
-bast --app shop.app:app migrate
-bast --app shop.app:app run
+export APP_MODULE=shop.app:app
+panther migration:create -m initial
+panther migration:run
+panther run
 ```
 
 ```text
@@ -72,8 +74,8 @@ Migrated to head
 [INFO] Listening at: http://127.0.0.1:8000
 ```
 
-`makemigrations` writes a migration for the difference between your models and the database;
-`migrate` applies it. Leave the server running and use a second terminal for the rest (it listens
+`migration:create` writes a migration for the difference between your models and the database;
+`migration:run` applies it. Leave the server running and use a second terminal for the rest (it listens
 on port 8000; `--port` changes that).
 
 ## 4. Register, and create some data over REST

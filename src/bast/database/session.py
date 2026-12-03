@@ -13,9 +13,13 @@ Listeners on `BastSession` watch what the session runs:
 
 `DatabaseSessions.request()` gives a REST request one session on one connection (design 0003,
 step 2). The contexts that ask to join it (`join_request`: the shared caller lookup, then the
-action) run on it, one after the other and in one transaction: the lookup begins it and leaves it
-open, the action commits or rolls it back where its own transaction would end. Each is the
-session's owning context while it runs. An audit entry written while the session is between
+action) run on it, one after the other and in one transaction: it begins with the first statement
+either runs and stays open between them, and the action commits or rolls it back where its own
+transaction would end. Each is the session's owning context while it runs. With an audit hook
+installed the session is pinned to one connection, checked out when the session is first used, so
+the audit entry follows on it; without one nothing runs on it after that transaction, so the
+transaction itself holds the connection (taken with its first statement, returned at its end) and
+a request that runs no SQL checks out none. An audit entry written while the session is between
 transactions (`write_session`) is committed in a transaction of its own on it, so it still comes
 after the action's transaction has ended (ruling R11). Once that entry is written the pipeline
 releases the session (`release_request`), before dispatching the action's events: an event
@@ -76,8 +80,16 @@ class _RequestSession:
                 raise RuntimeError("the request session is closed")
             if self.session is None:
                 database = get_database()
-                self.connection = await database.engine.connect()
-                self.session = database.session(bind=self.connection)
+                if get_hooks().audit is None:
+                    # Nothing is written on it after the action's transaction (no audit entry),
+                    # so it never needs a second one: its transaction takes the connection with
+                    # its first statement and returns it at its end (one checkout, no extra
+                    # round into SQLAlchemy to pin one).
+                    self.session = database.session()
+                else:
+                    # The audit entry follows the action's transaction on the same connection.
+                    self.connection = await database.engine.connect()
+                    self.session = database.session(bind=self.connection)
             return self.session
 
     def unowned(self) -> bool:
@@ -94,6 +106,17 @@ class _RequestSession:
         """An action has ended its transaction on it, and nothing is running on it."""
         return self.finished and not self.writers and self.unowned()
 
+    def done(self) -> bool:
+        """Closed and fully returned: no audit write left to wait for, no close still returning
+        the connection (closing it again would do nothing)."""
+        return (
+            self.closed
+            and not self.writers
+            and not self._opening.locked()
+            and self.session is None
+            and self.connection is None
+        )
+
     async def close(self) -> None:
         """Wait for the audit writes still running on it, then return its connection (once:
         closing it again does nothing)."""
@@ -105,7 +128,12 @@ class _RequestSession:
             self.session = self.connection = None
             try:
                 if session is not None:
-                    await session.close()
+                    if session.in_transaction():
+                        await session.close()
+                    else:
+                        # No transaction (the action committed or rolled back): closing does no
+                        # I/O, so it runs here, without a bridge into SQLAlchemy's greenlet.
+                        session.sync_session.close()
             finally:
                 if connection is not None:
                     await connection.close()
@@ -126,7 +154,8 @@ class DatabaseSessions:
         finally:
             _request.reset(token)
             try:
-                await asyncio.shield(state.close())  # a cancelled request still returns its connection
+                if not state.done():  # usually closed already by `release_request`: no task then
+                    await asyncio.shield(state.close())  # a cancelled request still returns its connection
             except Exception:
                 if not state.finished:
                     raise
@@ -187,8 +216,8 @@ async def _joined(state: _RequestSession, ctx: Context, join: RequestJoin) -> As
     previous = session.info.get(SESSION_CONTEXT_KEY)
     session.info[SESSION_CONTEXT_KEY] = ctx
     try:
-        if not session.in_transaction():
-            await session.begin()
+        # No explicit BEGIN: the session begins on its first statement (one bridge into
+        # SQLAlchemy fewer), and a context that runs none costs no transaction at all.
         try:
             yield
             if join == "finish":

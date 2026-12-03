@@ -88,3 +88,28 @@ Step 2 had its own plan and review.
 
 - The same file covers the review focus: a context opened inside an action's `handle` keeps its own session and commits on its own; an action that raises after writing is rolled back and audited "failed"; a cancelled request returns its connection; a 422 after a successful lookup closes the session with no audit entry; a slow body holds no connection; an event handler holds no request connection; the action never reuses a lookup's record; GraphQL and `bast.context()` keep step 1's counts.
 - The existing suite passes on SQLite and Postgres 16, unchanged. The ladder was re-run for rungs 2–5 (`bench/RESULTS.md`, "Caller resolution, step 2").
+
+## Amendment: the connection is pinned only for the audit entry (rung 2 work)
+
+Approved by the owner with the rung 2 fixes (`bench/RESULTS.md`, "Rung 2: request overhead"). Step 2 pinned the request session to one connection, checked out when the session was first used, and began its transaction explicitly. The pin's purpose is the audit entry: it is written in a second transaction after the action's, and it must follow on the same connection. Without an audit hook nothing runs on the session after the action's transaction, so the pin is not needed for correctness, and dropping it is a trade-off rather than a free win: it saves a round into SQLAlchemy and connection churn per request (higher requests/s, lower p50), but holding connections only for the transaction gives a longer tail under pool contention, like FastAPI's session-per-request (the rung 3 and 4 list p99 in `bench/RESULTS.md`). The owner chose the throughput.
+
+- **With an audit hook installed:** unchanged. The session is pinned to one connection; the audit entry follows on it.
+- **Without one:** the session is bound to the engine. Its one transaction takes the connection with its first statement and returns it at its end. The caller lookup and the action still share that one transaction, so a request still checks out at most one connection.
+- **No explicit BEGIN in either case:** the transaction begins with the first statement, as SQLAlchemy's sessions do. A request whose caller lookup and action run no SQL opens no transaction, and without an audit hook checks out no connection.
+
+Counts, added to the step 2 table (`tests/test_request_session.py`, `tests/bench/test_ladder_request_cost.py`):
+
+| Request | Checkouts | Transactions |
+|---|---|---|
+| action that runs no SQL, without the audit log | 0 | 0 |
+| action that runs no SQL, with the audit log (read-only, so not audited) | 1 | 0 |
+| ladder rung 2 list and approve (Bast and its FastAPI twin alike) | 1 | 1 |
+
+## Amendment: the REST answer is rendered before the commit (rung 2 work)
+
+Approved by the owner with the rung 2 fixes (`bench/RESULTS.md`, "The list's remaining gap: garbage collection"). The REST door used to write its JSON after the pipeline had committed, so the records a list loaded stayed alive across the COMMIT round trip; under load they filled the young GC generation. Now `run_action` takes an optional `render`, and the REST door passes its JSON writer:
+
+- **Order inside the action's context:** `handle` returns, pending changes are flushed (as the commit would, under the same tenancy checks and with the same error translation), the result is rendered, then the transaction commits. The answer therefore shows the stored rows: ids, timestamps and `onupdate` values of records added or changed without `save()` included.
+- **New failure mode:** a result that cannot be rendered fails the action like any other error in it. It is rolled back and audited "failed" (with no record id, since that row was rolled back), and the client gets a 500. Before, the change was committed and the client got a 500 anyway.
+- **Trade-off:** the transaction, its connection and any row locks it took (an approve's `UPDATE`) are now held through the serialization, as in FastAPI's session-per-request. Serialization is in-memory work of tens of microseconds, but a lock is held that much longer.
+- GraphQL and code-level `run_action` are unchanged: they pass no `render`.

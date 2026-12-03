@@ -32,7 +32,7 @@ from dataclasses import field as dataclass_field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Self, cast, get_args, get_origin
 
-from pydantic import BaseModel
+from pydantic import BaseModel, TypeAdapter
 from sqlalchemy import Column, ForeignKey, MetaData, Table, UniqueConstraint, func
 
 from bast._naming import snake_case
@@ -100,6 +100,8 @@ class ModelInfo:
     declared global, in an app with the `organizations` feature."""
     mapped: bool = False
     schemas: dict[str, type[BaseModel]] = dataclass_field(default_factory=lambda: {})
+    adapters: dict[str, "TypeAdapter[Any]"] = dataclass_field(default_factory=lambda: {})
+    """Cached pydantic adapters over the output model (`output_adapter`, `output_list_adapter`)."""
 
     def __post_init__(self) -> None:
         self.fields = dict(self.declared_fields)
@@ -135,6 +137,7 @@ class ModelInfo:
         }
         self.tenant = not self.global_model and "organizations" in features
         self.schemas.clear()
+        self.adapters.clear()
 
 
 class Model:
@@ -229,6 +232,23 @@ class Model:
         if "output" not in schemas:
             schemas["output"] = build_output_model(cls)
         return schemas["output"]
+
+    @classmethod
+    def output_adapter(cls) -> "TypeAdapter[BaseModel]":
+        """`output_model()` as an adapter: reads an instance (`from_attributes=True`), dumps JSON bytes."""
+        adapters = cls.__bast__.adapters
+        if "output" not in adapters:
+            adapters["output"] = TypeAdapter(cls.output_model())
+        return adapters["output"]
+
+    @classmethod
+    def output_list_adapter(cls) -> "TypeAdapter[list[BaseModel]]":
+        """A list of `output_model()`s, validated and dumped in one call (a page of records)."""
+        adapters = cls.__bast__.adapters
+        if "output_list" not in adapters:
+            list_of_outputs: Any = list.__class_getitem__(cls.output_model())  # list[<output model>]
+            adapters["output_list"] = TypeAdapter(list_of_outputs)
+        return adapters["output_list"]
 
 
 class HasMany[T: Model]:

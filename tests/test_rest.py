@@ -20,7 +20,9 @@ from bast._context import context, system
 from bast.errors import ConfigurationError
 from bast.models import registry
 from bast.models.query import Page
-from bast.serialization import to_jsonable
+import orjson
+
+from bast.serialization import dumps, to_jsonable
 from bast.organizations import Membership, Organization
 from tests.conftest import ALL_FEATURES
 from tests.support import shop_actions as _shop_actions  # noqa: F401  # registers once, outside any snapshot
@@ -385,6 +387,47 @@ def test_to_jsonable() -> None:
         to_jsonable(object())
     with pytest.raises(TypeError):
         to_jsonable({1: "non-string key"})
+
+
+async def test_dumps_writes_the_bytes_to_jsonable_would(app: Bast) -> None:
+    """The REST door writes a record or a page of records straight to JSON (one validation, one
+    dump); the bytes are those of `orjson.dumps(to_jsonable(...))`: Decimal as a string, UTC as
+    `Z`, nulls, non-ASCII text, hidden fields left out."""
+    async with context(actor=SYSTEM, org=None):
+        organization = Organization(name="Ünïcode Ltd", slug="unicode")
+        await organization.save()
+        user = User(email="u@x.io", password_hash=hash_password("secret-password"), name="U")
+        await user.save()
+    async with context(actor=SYSTEM, org=organization.id):
+        ada = Customer(name="Ada “Countess” Lovelace", email="ada@x.io")
+        bob = Customer(name="Bob", email="bob@x.io", nickname="b")
+        await ada.save()
+        await bob.save()
+        order = Order(customer=ada, total=Decimal("12.5"))
+        await order.save()
+        customers = await Customer.query().order_by("id").get()
+        page = await Customer.query().paginate(first=1)
+        values: list[object] = [
+            ada,
+            order,
+            page,
+            Page(items=customers, next_cursor=None),
+            Page(items=[], next_cursor="abc"),
+            Page(items=[ada, order], next_cursor=None),  # two models: item by item
+            user,
+            {"plain": [Decimal("1.50"), None]},
+        ]
+        for value in values:
+            assert dumps(value) == orjson.dumps(to_jsonable(value)), value
+        assert b"password" not in dumps(user)
+
+
+def test_page_built_by_hand_is_written_item_by_item() -> None:
+    """A `Page` of plain values (not records) is written as before: item by item."""
+    page = Page(items=[{"a": Decimal("1.50")}, {"b": None}], next_cursor="c")  # pyright: ignore[reportArgumentType]
+    expected = {"items": [{"a": "1.50"}, {"b": None}], "next_cursor": "c"}
+    assert to_jsonable(page) == expected
+    assert dumps(page) == orjson.dumps(expected)
 
 
 async def test_returned_user_never_includes_its_password_hash(client: httpx.AsyncClient) -> None:

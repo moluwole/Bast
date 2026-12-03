@@ -97,7 +97,8 @@ class SessionProvider(Protocol):
         """Close the open `request()` session now, returning its connection, if an action has
         finished on it and nothing is running on it (else do nothing). The pipeline calls it once
         the action is audited, before dispatching its events, so an event handler never holds the
-        request's connection. A failure to close is logged, not raised."""
+        request's connection. The close completes even if the caller is cancelled (the provider
+        shields it). A failure to close is logged, not raised."""
         ...
 
     def translate_error(self, exc: BaseException) -> BastError | None:

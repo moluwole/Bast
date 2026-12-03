@@ -36,7 +36,7 @@ from pydantic import BaseModel, TypeAdapter
 from sqlalchemy import Column, ForeignKey, MetaData, Table, UniqueConstraint, func
 
 from bast._naming import snake_case
-from bast.errors import ConfigurationError
+from bast.errors import ConfigurationError, NotFound
 from bast.models import registry
 from bast.modules import FEATURES
 from bast.models.fields import (
@@ -184,12 +184,15 @@ class Model:
     @classmethod
     async def find(cls, id: int) -> Self | None:
         """The record with this id in the current scope, or None."""
-        return await cls.query().where(id=id).first()
+        return await cls.query().where(id=id)._only()  # pyright: ignore[reportPrivateUsage]
 
     @classmethod
     async def find_or_fail(cls, id: int) -> Self:
         """The record with this id in the current scope; raises NotFound otherwise."""
-        return await cls.query().where(id=id).first_or_fail()
+        record = await cls.query().where(id=id)._only()  # pyright: ignore[reportPrivateUsage]
+        if record is None:
+            raise NotFound(f"{cls.__name__} not found")
+        return record
 
     async def save(self) -> None:
         """Insert or update this record in the current context."""

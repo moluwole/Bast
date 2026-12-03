@@ -33,6 +33,7 @@ from bast._context import Context, current_context
 from bast.database.engine import BastSession
 from bast.database.session import SESSION_CONTEXT_KEY
 from bast.errors import BastError, ConfigurationError, InvalidInput, MissingContextError, PolicyDenied
+from bast.models import registry
 from bast.models.base import Model
 from bast.settings import get_settings
 
@@ -132,6 +133,8 @@ def _before_flush(session: Session, flush_context: UOWTransaction, instances: It
         if session.new or session.deleted or any(session.is_modified(obj) for obj in session.dirty):
             raise ctx.refuse_write()
         return
+    if not registry.has_tenants():
+        return  # no tenant model, so no organization or reference check can apply
     deleted = set(session.deleted)
     for obj in deleted:
         if isinstance(obj, Model) and type(obj).__bast__.tenant:

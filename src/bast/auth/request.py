@@ -1,0 +1,90 @@
+"""Resolving a request's credentials into an Actor and an organization id."""
+
+import hmac
+import re
+from collections.abc import Mapping
+from typing import Final
+
+from bast.auth.models import ApiKey, Membership, User
+from bast.auth.tokens import decode_access_token, hash_token, parse_api_key
+from bast.context import ANONYMOUS, Actor, context, system
+from bast.errors import InvalidInput, PolicyDenied, Unauthenticated
+from bast.settings import Settings
+
+API_KEY_HEADER: Final = "x-api-key"
+_ORG_ID_RE: Final = re.compile(r"[0-9]{1,18}")
+_AUTH_ACTOR: Final = system("auth")
+
+
+async def resolve_request(headers: Mapping[str, str], settings: Settings) -> tuple[Actor, int | None]:
+    """Who is calling, and which organization they act in.
+
+    - `Authorization: Bearer <access token>`: a user. With the organization header the user must
+      be a member of that organization (`PolicyDenied` otherwise) and gets that membership's role;
+      without it the user acts in no organization with no roles.
+    - `X-API-Key: bast_<prefix>_<secret>`: the key, acting in its own organization with its role;
+      an organization header naming another organization is `PolicyDenied`.
+    - Neither: `ANONYMOUS` in no organization (an organization header then is `Unauthenticated`).
+
+    Bad or expired credentials, inactive or deleted users are `Unauthenticated`; both credentials
+    at once, or a non-integer organization header, are `InvalidInput`. Header names are
+    case-insensitive.
+    """
+    lowered = {name.lower(): value for name, value in headers.items()}
+    authorization = lowered.get("authorization")
+    api_key = lowered.get(API_KEY_HEADER)
+    if authorization is not None and api_key is not None:
+        raise InvalidInput("Send either an Authorization header or an X-API-Key header, not both")
+    org_id = _organization_id(lowered.get(settings.organization_header.lower()), settings)
+
+    if authorization is not None:
+        return await _resolve_user(_bearer_token(authorization), org_id)
+    if api_key is not None:
+        return await _resolve_api_key(api_key, org_id)
+    if org_id is not None:
+        raise Unauthenticated("Authentication is required to act in an organization")
+    return ANONYMOUS, None
+
+
+def _organization_id(value: str | None, settings: Settings) -> int | None:
+    if value is None:
+        return None
+    if not _ORG_ID_RE.fullmatch(value):
+        header = settings.organization_header
+        raise InvalidInput(f"{header} must be an organization id", details={header: "Must be an integer"})
+    return int(value)
+
+
+def _bearer_token(authorization: str) -> str:
+    scheme, _, token = authorization.partition(" ")
+    if scheme.lower() != "bearer" or not token or " " in token:
+        raise Unauthenticated("Authorization must be `Bearer <access token>`")
+    return token
+
+
+async def _resolve_user(token: str, org_id: int | None) -> tuple[Actor, int | None]:
+    user_id = decode_access_token(token)
+    async with context(actor=_AUTH_ACTOR, org=None):
+        user = await User.find(user_id)
+        if user is None or not user.is_active:
+            raise Unauthenticated("Invalid or expired access token")
+        if org_id is None:
+            return Actor(type="user", id=str(user.id)), None
+        membership = await Membership.where(user_id=user.id, organization_id=org_id).first()
+        if membership is None:
+            raise PolicyDenied("You are not a member of this organization")
+        return Actor(type="user", id=str(user.id), roles=frozenset({membership.role})), org_id
+
+
+async def _resolve_api_key(value: str, org_id: int | None) -> tuple[Actor, int | None]:
+    prefix = parse_api_key(value)
+    if prefix is None:
+        raise Unauthenticated("Invalid API key")
+    async with context(actor=_AUTH_ACTOR, org=None):
+        key = await ApiKey.where(prefix=prefix).first()
+    if key is None or not hmac.compare_digest(hash_token(value), key.secret_hash):
+        raise Unauthenticated("Invalid API key")
+    if org_id is not None and org_id != key.organization_id:
+        raise PolicyDenied("This API key belongs to another organization")
+    actor = Actor(type="api_key", id=str(key.id), roles=frozenset({key.role}))
+    return actor, key.organization_id

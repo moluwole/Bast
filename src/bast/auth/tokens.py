@@ -1,0 +1,84 @@
+"""Access tokens (HS256 JWT), opaque tokens and API key material."""
+
+import hashlib
+import re
+import secrets
+import string
+import time
+from typing import Any, Final
+
+import jwt
+
+from bast.errors import Unauthenticated
+from bast.settings import get_settings
+
+ALGORITHM: Final = "HS256"
+ACCESS_TOKEN_TYPE: Final = "access"
+
+API_KEY_HEAD: Final = "bast"
+API_KEY_PREFIX_LENGTH: Final = 8
+API_KEY_SECRET_LENGTH: Final = 32
+# No `_`, so `bast_<prefix>_<secret>` splits unambiguously.
+_API_KEY_ALPHABET: Final = string.ascii_letters + string.digits
+_API_KEY_RE: Final = re.compile(
+    rf"{API_KEY_HEAD}_([A-Za-z0-9]{{{API_KEY_PREFIX_LENGTH}}})_[A-Za-z0-9]{{{API_KEY_SECRET_LENGTH}}}"
+)
+_USER_ID_RE: Final = re.compile(r"[1-9][0-9]{0,17}")
+
+
+def issue_access_token(user_id: int, *, ttl: int | None = None) -> str:
+    """A signed access token for `user_id`, valid for `ttl` seconds (default `settings.access_token_ttl`)."""
+    settings = get_settings()
+    now = int(time.time())
+    lifetime = settings.access_token_ttl if ttl is None else ttl
+    claims = {"sub": str(user_id), "iat": now, "exp": now + lifetime, "typ": ACCESS_TOKEN_TYPE}
+    # PyJWT types its key with optional `cryptography` key classes, unknown when that is not installed.
+    return jwt.encode(  # pyright: ignore[reportUnknownMemberType]
+        claims, settings.secret_key.get_secret_value(), algorithm=ALGORITHM
+    )
+
+
+def decode_access_token(token: str) -> int:
+    """The user id of a valid access token; `Unauthenticated` for anything else."""
+    try:
+        claims: dict[str, Any] = jwt.decode(  # pyright: ignore[reportUnknownMemberType]
+            token,
+            get_settings().secret_key.get_secret_value(),
+            algorithms=[ALGORITHM],
+            options={"require": ["exp", "iat", "sub"]},
+            leeway=0,
+        )
+    except jwt.PyJWTError:
+        raise Unauthenticated("Invalid or expired access token") from None
+    sub = claims.get("sub")
+    if claims.get("typ") != ACCESS_TOKEN_TYPE or not isinstance(sub, str) or not _USER_ID_RE.fullmatch(sub):
+        raise Unauthenticated("Invalid or expired access token")
+    return int(sub)
+
+
+def hash_token(token: str) -> str:
+    """The sha256 hex digest stored in place of an opaque token or API key."""
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def new_opaque_token() -> tuple[str, str]:
+    """A fresh random token for refresh/reset/invite links: (plaintext, sha256 hex)."""
+    token = secrets.token_urlsafe(32)
+    return token, hash_token(token)
+
+
+def new_api_key() -> tuple[str, str, str]:
+    """A fresh API key: (plaintext `bast_<prefix8>_<secret32>`, prefix, sha256 hex of the plaintext).
+
+    Show the plaintext once; store only the prefix and the hash.
+    """
+    prefix = "".join(secrets.choice(_API_KEY_ALPHABET) for _ in range(API_KEY_PREFIX_LENGTH))
+    secret = "".join(secrets.choice(_API_KEY_ALPHABET) for _ in range(API_KEY_SECRET_LENGTH))
+    plaintext = f"{API_KEY_HEAD}_{prefix}_{secret}"
+    return plaintext, prefix, hash_token(plaintext)
+
+
+def parse_api_key(value: str) -> str | None:
+    """The prefix of a well-formed API key, or None."""
+    match = _API_KEY_RE.fullmatch(value)
+    return match.group(1) if match else None

@@ -15,7 +15,7 @@ from bast.models import registry
 def settings(monkeypatch: pytest.MonkeyPatch) -> bast_settings.Settings:
     """Known settings for every test, independent of the environment."""
     test_settings = bast_settings.Settings(
-        database_url="sqlite+aiosqlite://", secret_key=SecretStr("test-secret")
+        database_url="sqlite+aiosqlite://", secret_key=SecretStr("test-secret-key-at-least-32-bytes-long")
     )
     monkeypatch.setattr(bast_settings, "_settings", test_settings)
     return test_settings

@@ -1,0 +1,148 @@
+"""Passwords, access tokens, opaque tokens and API key material."""
+
+import hashlib
+import time
+
+import jwt
+import pytest
+
+from bast.auth import (
+    decode_access_token,
+    hash_password,
+    hash_token,
+    issue_access_token,
+    new_api_key,
+    new_opaque_token,
+    parse_api_key,
+    verify_password,
+)
+from bast.errors import Unauthenticated
+from bast.settings import Settings
+
+
+def test_access_token_roundtrip() -> None:
+    token = issue_access_token(42)
+    assert decode_access_token(token) == 42
+
+
+def test_access_token_claims(settings: Settings) -> None:
+    token = issue_access_token(7)
+    claims = jwt.decode(token, settings.secret_key.get_secret_value(), algorithms=["HS256"])
+    assert claims["sub"] == "7"
+    assert claims["typ"] == "access"
+    assert claims["exp"] - claims["iat"] == settings.access_token_ttl
+    assert jwt.get_unverified_header(token)["alg"] == "HS256"
+
+
+def test_expired_token_unauthenticated() -> None:
+    token = issue_access_token(42, ttl=-1)
+    with pytest.raises(Unauthenticated):
+        decode_access_token(token)
+
+
+def test_tampered_token_unauthenticated() -> None:
+    token = issue_access_token(42)
+    header, payload, signature = token.split(".")
+    flipped = signature[:-2] + ("AA" if signature[-2:] != "AA" else "BB")
+    with pytest.raises(Unauthenticated):
+        decode_access_token(f"{header}.{payload}.{flipped}")
+
+
+def test_token_signed_with_other_key_unauthenticated() -> None:
+    now = int(time.time())
+    token = jwt.encode(
+        {"sub": "42", "iat": now, "exp": now + 60, "typ": "access"}, "another-secret-key-at-least-32-bytes-long", algorithm="HS256"
+    )
+    with pytest.raises(Unauthenticated):
+        decode_access_token(token)
+
+
+def test_alg_none_rejected() -> None:
+    now = int(time.time())
+    token = jwt.encode({"sub": "42", "iat": now, "exp": now + 60, "typ": "access"}, None, algorithm="none")
+    with pytest.raises(Unauthenticated):
+        decode_access_token(token)
+
+
+def test_other_hmac_alg_rejected(settings: Settings) -> None:
+    now = int(time.time())
+    secret = settings.secret_key.get_secret_value().ljust(64, "x")
+    token = jwt.encode({"sub": "42", "iat": now, "exp": now + 60, "typ": "access"}, secret, algorithm="HS512")
+    with pytest.raises(Unauthenticated):
+        decode_access_token(token)
+
+
+@pytest.mark.parametrize(
+    "claims",
+    [
+        {"sub": "42", "iat": 0, "exp": 0, "typ": "refresh"},  # wrong typ
+        {"sub": "42", "iat": 0, "exp": 0},  # no typ
+        {"iat": 0, "exp": 0, "typ": "access"},  # no sub
+        {"sub": "42", "exp": 0, "typ": "access"},  # no iat
+        {"sub": "42", "iat": 0, "typ": "access"},  # no exp
+        {"sub": "abc", "iat": 0, "exp": 0, "typ": "access"},  # non-integer sub
+        {"sub": "007", "iat": 0, "exp": 0, "typ": "access"},  # non-canonical sub
+        {"sub": "-1", "iat": 0, "exp": 0, "typ": "access"},  # negative sub
+    ],
+)
+def test_bad_claims_unauthenticated(settings: Settings, claims: dict[str, object]) -> None:
+    now = int(time.time())
+    payload = {k: (now if k == "iat" else now + 60 if k == "exp" else v) for k, v in claims.items()}
+    token = jwt.encode(payload, settings.secret_key.get_secret_value(), algorithm="HS256")
+    with pytest.raises(Unauthenticated):
+        decode_access_token(token)
+
+
+@pytest.mark.parametrize("token", ["", "garbage", "a.b.c"])
+def test_garbage_token_unauthenticated(token: str) -> None:
+    with pytest.raises(Unauthenticated):
+        decode_access_token(token)
+
+
+def test_password_hash_and_verify() -> None:
+    hashed = hash_password("correct horse")
+    assert hashed != "correct horse"
+    assert hashed.startswith("$argon2")
+    assert verify_password("correct horse", hashed)
+    assert not verify_password("wrong horse", hashed)
+
+
+@pytest.mark.parametrize("bad_hash", ["", "not-a-hash", "$argon2id$v=19$m=1,t=1,p=1$xx$yy"])
+def test_verify_password_never_raises_on_malformed_hash(bad_hash: str) -> None:
+    assert verify_password("anything", bad_hash) is False
+
+
+def test_opaque_token_is_random_and_hash_matches() -> None:
+    plain, digest = new_opaque_token()
+    other, _ = new_opaque_token()
+    assert plain != other
+    assert len(plain) >= 40
+    assert digest == hashlib.sha256(plain.encode()).hexdigest() == hash_token(plain)
+
+
+def test_api_key_format_and_parse() -> None:
+    plain, prefix, secret_hash = new_api_key()
+    head, key_prefix, secret = plain.split("_")
+    assert head == "bast"
+    assert key_prefix == prefix
+    assert len(prefix) == 8 and len(secret) == 32
+    assert prefix.isalnum() and secret.isalnum()
+    assert secret_hash == hash_token(plain)
+    assert parse_api_key(plain) == prefix
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "",
+        "bast",
+        "bast_abc_def",
+        "nope_abcdefgh_" + "a" * 32,
+        "bast_abcdefgh_" + "a" * 31,
+        "bast_abcdefg_" + "a" * 32,
+        "bast_abcdefgh_" + "a" * 32 + "_x",
+        "bast_abcd-fgh_" + "a" * 32,
+    ],
+)
+def test_parse_api_key_rejects_malformed(value: str) -> None:
+    assert parse_api_key(value) is None

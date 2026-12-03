@@ -178,7 +178,7 @@ async def test_a_worker_serves_only_the_queues_it_is_given(
     assert [e.name for e in await queued()] == ["record_run"]  # the default queue was left alone
 
 
-def test_the_memory_driver_is_refused_with_exit_2(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_memory_driver_is_refused_with_exit_2(fresh_process: None, project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     env = env_for(project, f"sqlite+aiosqlite:///{project}/w.db", redis_url=None, driver="memory")
     for name, value in env.items():
         monkeypatch.setenv(name, value)
@@ -254,7 +254,7 @@ async def test_the_redis_url_never_appears_in_output(project: Path, command: lis
     assert code == 1, out
     assert PASSWORD not in out and url not in out and "127.0.0.1:1" not in out
     assert "Traceback" not in out
-    assert "Could not reach Redis" in out
+    assert "Could not" in out and "ConnectionError" in out
 
 
 async def test_a_bad_redis_url_never_appears_in_output(project: Path) -> None:
@@ -265,7 +265,9 @@ async def test_a_bad_redis_url_never_appears_in_output(project: Path) -> None:
     assert PASSWORD not in out and url not in out
 
 
-def test_mask_and_describe_hide_the_redis_url_and_its_password(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_mask_and_describe_hide_the_redis_url_and_its_password(
+    fresh_process: None, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     url = f"redis://:{PASSWORD}@cache.internal:6379/0"
     for name, value in env_for(project, f"sqlite+aiosqlite:///{project}/w.db", redis_url=url).items():
         monkeypatch.setenv(name, value)
@@ -289,7 +291,7 @@ def test_mask_and_describe_hide_the_redis_url_and_its_password(project: Path, mo
         sys.modules.pop("jobapp", None)
 
 
-def test_the_jobs_commands_need_the_jobs_feature(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_jobs_commands_need_the_jobs_feature(fresh_process: None, project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     (project / "plainapp.py").write_text(
         "from bast import Bast\napp = Bast(features=('database',))\n"
     )

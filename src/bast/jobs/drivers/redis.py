@@ -479,7 +479,18 @@ class RedisDriver:
         if limit <= 0:
             return []
         found = await self._parked_statuses(keys=[self._parked], args=[self.prefix, str(limit)])
-        return [_load_status(text) for text in cast(list[str], found)]
+        listed: list[JobStatus] = []
+        for text in cast(list[str], found):
+            try:
+                listed.append(_load_status(text))
+            except ValueError:  # one corrupt entry never hides the others
+                continue
+        return listed
+
+    async def ping(self) -> None:
+        """Raise if the server cannot be reached (what `panther worker` checks before it starts)."""
+        client: Any = self.redis  # redis-py leaves ping partly untyped
+        await client.ping()
 
     async def requeue(self, job_id: str) -> bool:
         existing = await self._readable_status(job_id)

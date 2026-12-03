@@ -392,3 +392,14 @@ async def test_a_corrupt_attempt_on_an_expired_job_never_stops_the_queue(
     assert first is not None and first.job_id == "good"
     assert await redis_driver.reserve(["default"], wait=0) is None  # "bad" is rejected, not raised on
     assert [p.id for p in await redis_driver.parked()] == ["bad"]
+
+
+async def test_a_corrupt_parked_status_is_left_out_of_the_listing(redis_driver: RedisDriver, clock: Clock) -> None:
+    for job_id in ("bad", "good"):
+        await redis_driver.push(envelope(clock, job_id))
+        taken = await redis_driver.reserve(["default"], wait=0)
+        assert taken is not None
+        assert await redis_driver.park(taken, state="failed", error="Boom") is True
+        clock.advance(1)
+    await _tamper_hash(redis_driver, "bad", parked="not a status")
+    assert [status.id for status in await redis_driver.parked()] == ["good"]

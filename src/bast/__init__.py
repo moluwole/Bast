@@ -63,11 +63,25 @@ _EXPORTS: Final[dict[str, str]] = {
 }
 
 
+# Modules backed by the database extra (SQLAlchemy): importing one without it names the extra to install.
+_DATABASE_MODULES: Final[frozenset[str]] = frozenset({"bast.models", "bast.models.query", "bast.audit"})
+
+
 def __getattr__(name: str) -> Any:
     module = _EXPORTS.get(name)
     if module is None:
         raise AttributeError(f"module 'bast' has no attribute {name!r}")
-    value = getattr(importlib.import_module(module), name)
+    try:
+        imported = importlib.import_module(module)
+    except ImportError as exc:
+        if module not in _DATABASE_MODULES:
+            raise
+        from bast.errors import ConfigurationError
+
+        raise ConfigurationError(
+            f"bast.{name} needs the database extra ({exc}): pip install 'Bast[database]'"
+        ) from exc
+    value = getattr(imported, name)
     globals()[name] = value  # later lookups skip this function
     return value
 

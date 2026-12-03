@@ -2,6 +2,8 @@
 
 import subprocess
 import sys
+import textwrap
+from pathlib import Path
 
 import pytest
 
@@ -23,6 +25,7 @@ KERNEL = [
     "bast.errors",
     "bast.events",
     "bast.app",
+    "bast.cli",
     "bast.config",
     "bast.modules",
     "bast.modules.database",
@@ -53,6 +56,68 @@ def test_lazy_export_loads_on_use() -> None:
         check=True,
     )
     assert out.stdout.strip() == "True"
+
+
+# Runs Python as on a base install: the extras' packages cannot be imported (a meta path finder refuses them).
+BASE_INSTALL = textwrap.dedent(
+    """
+    import sys
+
+    class _NoExtras:
+        def find_spec(self, name, path=None, target=None):
+            if name.split(".")[0] in {"sqlalchemy", "alembic", "jwt", "argon2"}:
+                raise ModuleNotFoundError(f"No module named {name!r}", name=name)
+            return None
+
+    sys.meta_path.insert(0, _NoExtras())
+    """
+)
+
+
+def _base_install(code: str, cwd: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-c", BASE_INSTALL + textwrap.dedent(code)],
+        capture_output=True,
+        text=True,
+        cwd=cwd,
+        env={"PATH": "", "PYTHONPATH": ""},
+    )
+
+
+def _panther(*args: str) -> str:
+    return f"from bast.cli import main\nmain({list(args)!r}, prog_name='panther')\n"
+
+
+def test_panther_help_runs_on_a_base_install(tmp_path: Path) -> None:
+    out = _base_install(_panther("--help"), tmp_path)
+    assert out.returncode == 0, out.stderr
+    assert "migration:run" in out.stdout
+
+
+def test_panther_new_and_feature_check_run_on_a_base_install(tmp_path: Path) -> None:
+    out = _base_install(_panther("new", "demo"), tmp_path)
+    assert out.returncode == 0, out.stderr
+    assert (tmp_path / "demo" / "config" / "app.py").is_file()
+
+    out = _base_install(_panther("migration:run"), tmp_path / "demo")
+    assert out.returncode == 2, out.stderr
+    assert "needs the 'database' feature" in out.stderr
+    assert "Traceback" not in out.stderr
+
+
+def test_database_export_without_the_extra_names_it(tmp_path: Path) -> None:
+    out = _base_install(
+        """
+        from bast.errors import ConfigurationError
+        try:
+            from bast import Model
+        except ConfigurationError as exc:
+            print(exc)
+        """,
+        tmp_path,
+    )
+    assert out.returncode == 0, out.stderr
+    assert "pip install 'Bast[database]'" in out.stdout
 
 
 def test_unknown_attribute_is_an_attribute_error() -> None:

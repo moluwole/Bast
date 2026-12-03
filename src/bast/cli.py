@@ -38,21 +38,22 @@ from collections.abc import Callable
 from importlib import resources
 from string import Template
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import click
-from alembic import command
-from alembic.config import Config
-from alembic.util.exc import CommandError
 from granian import Granian
 from granian.constants import Interfaces
 from pydantic import TypeAdapter, ValidationError
-from sqlalchemy.engine import make_url
-from sqlalchemy.exc import SQLAlchemyError
 
 from bast._naming import slugify, snake_case
 from bast.app import Bast
 from bast.config import load_features
 from bast.errors import ConfigurationError
+
+if TYPE_CHECKING:  # the database extra (alembic, SQLAlchemy) is imported only by the commands that use it
+    from alembic.config import Config
+    from alembic.util.exc import CommandError
+    from sqlalchemy.exc import SQLAlchemyError
 
 DEFAULT_APP = "app:app"
 RENAME_NOTICE = "'bast' is now 'panther'; the 'bast' command will be removed in the next release."
@@ -146,18 +147,28 @@ class BackfillNeeded(click.ClickException):
         )
 
 
+def _database_errors() -> tuple[type[Exception], ...]:
+    """`OSError`, plus SQLAlchemy's base error once SQLAlchemy is loaded (never imported here: it may not be installed)."""
+    sqlalchemy_exc = sys.modules.get("sqlalchemy.exc")
+    if sqlalchemy_exc is None:
+        return (OSError,)
+    return (OSError, sqlalchemy_exc.SQLAlchemyError)
+
+
 def _describe(exc: Exception) -> str:
     """An error as one line, never carrying values: database and settings errors can hold the URL or a secret."""
     if isinstance(exc, ValidationError):
         fields = sorted({".".join(str(part) for part in err["loc"]) for err in exc.errors()})
         return f"invalid settings for {', '.join(fields)} (values withheld)"
-    if isinstance(exc, SQLAlchemyError | OSError):
+    if isinstance(exc, _database_errors()):
         return f"{type(exc).__name__} (details withheld: they may contain the database URL)"
     return f"{type(exc).__name__}: {exc}"
 
 
 def _mask(text: str, spec: str) -> str:
     """Hide the configured database URL and its password in `text` (defence in depth)."""
+    from sqlalchemy.engine import make_url
+
     url = load_app(spec).settings.database_url
     secrets = [url] if url else []
     try:
@@ -171,13 +182,15 @@ def _mask(text: str, spec: str) -> str:
     return text
 
 
-def _failed(exc: SQLAlchemyError, spec: str, what: str) -> click.ClickException:
+def _failed(exc: "SQLAlchemyError", spec: str, what: str) -> click.ClickException:
     """A SQL error raised while a migration step ran: the DBAPI message says what to fix."""
     detail = str(getattr(exc, "orig", None) or type(exc).__name__)
     return click.ClickException(_mask(f"{what}: {type(exc).__name__}: {detail}", spec))
 
 
-def _alembic_config(spec: str, *, skip_empty: bool = False, allow_drop_tables: bool = False) -> Config:
+def _alembic_config(spec: str, *, skip_empty: bool = False, allow_drop_tables: bool = False) -> "Config":
+    from alembic.config import Config
+
     config = Config()
     config.set_main_option("script_location", str(Path.cwd() / MIGRATIONS_DIR).replace("%", "%%"))
     config.set_main_option("file_template", FILE_TEMPLATE)
@@ -197,7 +210,7 @@ def _scaffold(directory: Path) -> None:
             destination.write_text((templates / source).read_text(encoding="utf-8"), encoding="utf-8")
 
 
-def _command_error(exc: CommandError) -> click.ClickException:
+def _command_error(exc: "CommandError") -> click.ClickException:
     message = str(exc)
     if "not up to date" in message:
         message += " Run `panther migration:run` first."
@@ -233,6 +246,10 @@ def main(ctx: click.Context, app_spec: str | None) -> None:
 def migration_create(ctx: click.Context, message: str | None, allow_drop_tables: bool) -> None:
     """Write a migration for the changes in your models."""
     spec, _ = _database_app(ctx)
+    from alembic import command
+    from alembic.util.exc import CommandError
+    from sqlalchemy.exc import SQLAlchemyError
+
     directory = Path.cwd() / MIGRATIONS_DIR
     _scaffold(directory)
     config = _alembic_config(spec, skip_empty=True, allow_drop_tables=allow_drop_tables)
@@ -254,7 +271,10 @@ def migration_create(ctx: click.Context, message: str | None, allow_drop_tables:
         click.echo("Review it before running `panther migration:run`.", err=True)
 
 
-def _run_migration(spec: str, step: Callable[[Config], None], what: str) -> None:
+def _run_migration(spec: str, step: Callable[["Config"], None], what: str) -> None:
+    from alembic.util.exc import CommandError
+    from sqlalchemy.exc import SQLAlchemyError
+
     if not (Path.cwd() / MIGRATIONS_DIR / "env.py").is_file():
         raise click.ClickException("No migrations directory here; run `panther migration:create` first.")
     try:
@@ -275,6 +295,8 @@ def _run_migration(spec: str, step: Callable[[Config], None], what: str) -> None
 def migration_run(ctx: click.Context, target: str) -> None:
     """Apply migrations to the database."""
     spec, _ = _database_app(ctx)
+    from alembic import command
+
     if target == "base":
         _run_migration(spec, lambda config: command.downgrade(config, "base"), "Migration failed")
     else:
@@ -287,6 +309,8 @@ def migration_run(ctx: click.Context, target: str) -> None:
 def migration_rollback(ctx: click.Context) -> None:
     """Undo the latest migration."""
     spec, _ = _database_app(ctx)
+    from alembic import command
+
     _run_migration(spec, lambda config: command.downgrade(config, "-1"), "Rollback failed")
     click.echo("Rolled back one migration")
 
@@ -299,6 +323,8 @@ def migration_reset(ctx: click.Context, yes: bool) -> None:
     spec, _ = _database_app(ctx)
     if not yes:
         click.confirm("This undoes every migration and drops their tables and data. Continue?", abort=True)
+    from alembic import command
+
     _run_migration(spec, lambda config: command.downgrade(config, "base"), "Reset failed")
     click.echo("Reset to base")
 
@@ -320,6 +346,8 @@ def organizations_backfill(ctx: click.Context, name: str, slug: str | None) -> N
     slug = slugify(name) if slug is None else slug
     if len(slug) > 100 or not _SLUG.fullmatch(slug):
         raise click.UsageError("--slug must be lower-case letters and digits joined by '-' (at most 100).")
+    from alembic.util.exc import CommandError
+
     from bast.organizations.backfill import write_backfill
 
     _scaffold(Path.cwd() / MIGRATIONS_DIR)
@@ -523,7 +551,7 @@ def users_grant(ctx: click.Context, email: str, role: str, organization: str | N
         message = asyncio.run(_grant(app, email, role, organization))
     except GrantError as exc:
         raise click.ClickException(str(exc)) from None
-    except (SQLAlchemyError, OSError) as exc:
+    except _database_errors() as exc:
         raise click.ClickException(_mask(f"Could not grant the role: {type(exc).__name__}", spec)) from None
     click.echo(message)
 

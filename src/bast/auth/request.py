@@ -2,8 +2,8 @@
 
 import hmac
 import re
-from collections.abc import Mapping
-from typing import Final
+from collections.abc import Iterable, Mapping
+from typing import Final, cast
 
 from bast.auth.models import ApiKey, Membership, User
 from bast.auth.tokens import decode_access_token, hash_token, parse_api_key
@@ -16,7 +16,10 @@ _ORG_ID_RE: Final = re.compile(r"[0-9]{1,18}")
 _AUTH_ACTOR: Final = system("auth")
 
 
-async def resolve_request(headers: Mapping[str, str], settings: Settings) -> tuple[Actor, int | None]:
+Headers = Mapping[str, str] | Iterable[tuple[str, str]]
+
+
+async def resolve_request(headers: Headers, settings: Settings) -> tuple[Actor, int | None]:
     """Who is calling, and which organization they act in.
 
     - `Authorization: Bearer <access token>`: a user. With the organization header the user must
@@ -29,8 +32,13 @@ async def resolve_request(headers: Mapping[str, str], settings: Settings) -> tup
     Bad or expired credentials, inactive or deleted users are `Unauthenticated`; both credentials
     at once, or a non-integer organization header, are `InvalidInput`. Header names are
     case-insensitive.
+
+    `headers` is a mapping or an iterable of `(name, value)` pairs. A mapping's `.items()` is
+    iterated, so a multi-valued mapping (Starlette's `Headers`) shows every duplicate. If
+    Authorization, X-API-Key or the organization header appears more than once (in any letter
+    case) the request is ambiguous: `InvalidInput`.
     """
-    lowered = {name.lower(): value for name, value in headers.items()}
+    lowered = _single_valued(headers, {"authorization", API_KEY_HEADER, settings.organization_header.lower()})
     authorization = lowered.get("authorization")
     api_key = lowered.get(API_KEY_HEADER)
     if authorization is not None and api_key is not None:
@@ -44,6 +52,21 @@ async def resolve_request(headers: Mapping[str, str], settings: Settings) -> tup
     if org_id is not None:
         raise Unauthenticated("Authentication is required to act in an organization")
     return ANONYMOUS, None
+
+
+def _single_valued(headers: Headers, guarded: set[str]) -> dict[str, str]:
+    pairs: Iterable[tuple[str, str]]
+    if isinstance(headers, Mapping):
+        pairs = cast(Mapping[str, str], headers).items()
+    else:
+        pairs = headers
+    lowered: dict[str, str] = {}
+    for name, value in pairs:
+        key = name.lower()
+        if key in guarded and key in lowered:
+            raise InvalidInput(f"The {name} header must be sent only once", details={name: "Duplicate header"})
+        lowered[key] = value
+    return lowered
 
 
 def _organization_id(value: str | None, settings: Settings) -> int | None:

@@ -18,7 +18,7 @@ a tenant model for per-organization data. Load it with `Profile.where(user_id=..
 
 from bast.auth.models import ApiKey, Invitation, Membership, PasswordReset, RefreshToken, User
 from bast.auth.passwords import hash_password, verify_password
-from bast.auth.request import resolve_request
+from bast.auth.request import Headers, resolve_request
 from bast.auth.tokens import (
     decode_access_token,
     hash_token,
@@ -31,6 +31,7 @@ from bast.tenancy import Organization
 
 __all__ = [
     "ApiKey",
+    "Headers",
     "Invitation",
     "Membership",
     "Organization",

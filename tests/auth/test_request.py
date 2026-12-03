@@ -203,6 +203,57 @@ async def test_resolve_leaves_no_context_behind(world: World, settings: Settings
         current_context()
 
 
+@pytest.mark.parametrize("name", ["Authorization", "X-API-Key", "X-Organization"])
+async def test_duplicate_header_pairs_invalid(world: World, settings: Settings, name: str) -> None:
+    values = {
+        "Authorization": f"Bearer {issue_access_token(world.alice)}",
+        "X-API-Key": world.key_a,
+        "X-Organization": str(world.org_a),
+    }
+    pairs = [(name, values[name]), (name.lower(), values[name])]
+    with pytest.raises(InvalidInput):
+        await resolve_request(pairs, settings)
+
+
+async def test_duplicate_org_headers_with_different_values_invalid(world: World, settings: Settings) -> None:
+    pairs = [
+        ("Authorization", f"Bearer {issue_access_token(world.alice)}"),
+        ("X-Organization", str(world.org_a)),
+        ("X-Organization", str(world.org_b)),
+    ]
+    with pytest.raises(InvalidInput):
+        await resolve_request(pairs, settings)
+
+
+async def test_case_variant_keys_in_a_mapping_invalid(world: World, settings: Settings) -> None:
+    headers = {**bearer(world.alice), "X-Organization": str(world.org_a), "x-organization": str(world.org_b)}
+    with pytest.raises(InvalidInput):
+        await resolve_request(headers, settings)
+
+
+async def test_multi_valued_mapping_duplicates_invalid(world: World, settings: Settings) -> None:
+    """A Mapping whose items() yields duplicates (like Starlette's Headers) is checked through items()."""
+
+    class MultiHeaders(dict[str, str]):
+        def __init__(self, raw: list[tuple[str, str]]) -> None:
+            super().__init__(raw)
+            self._raw = raw
+
+        def items(self):  # type: ignore[override]
+            return list(self._raw)
+
+    raw = [*bearer(world.alice).items(), ("x-organization", str(world.org_a)), ("x-organization", str(world.org_b))]
+    with pytest.raises(InvalidInput):
+        await resolve_request(MultiHeaders(raw), settings)
+
+
+async def test_pairs_resolve_like_a_mapping(world: World, settings: Settings) -> None:
+    pairs = [*bearer(world.alice).items(), ("X-Organization", str(world.org_a)), ("Accept", "a"), ("Accept", "b")]
+    actor, org = await resolve_request(pairs, settings)
+    assert actor.roles == frozenset({"admin"})
+    assert org == world.org_a
+
+
 # --- models ------------------------------------------------------------------------------------
 
 
@@ -216,3 +267,8 @@ async def test_user_email_unique(world: World) -> None:
     with pytest.raises(InvalidInput):
         async with context(actor=SYSTEM, org=None):
             await User(email="alice@example.com", password_hash="x", name="Again").save()
+
+
+def test_membership_unique_constraint_is_named() -> None:
+    names = {c.name for c in Membership.__table__.constraints if c.name}
+    assert "uq_memberships_user_id_organization_id" in names

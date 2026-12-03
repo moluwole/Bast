@@ -107,7 +107,9 @@ def test_password_hash_and_verify() -> None:
     assert not verify_password("wrong horse", hashed)
 
 
-@pytest.mark.parametrize("bad_hash", ["", "not-a-hash", "$argon2id$v=19$m=1,t=1,p=1$xx$yy"])
+@pytest.mark.parametrize(
+    "bad_hash", ["", "not-a-hash", "$argon2id$v=19$m=1,t=1,p=1$xx$yy", "é$argon2", "$argon2id$v=19$m=65536,t=3,p=4$é$é"]
+)
 def test_verify_password_never_raises_on_malformed_hash(bad_hash: str) -> None:
     assert verify_password("anything", bad_hash) is False
 

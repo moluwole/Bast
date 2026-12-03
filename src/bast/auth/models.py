@@ -39,7 +39,9 @@ class Membership(Model):
         global_model = True
 
 
-Membership.__table__.append_constraint(UniqueConstraint("user_id", "organization_id"))
+Membership.__table__.append_constraint(
+    UniqueConstraint("user_id", "organization_id", name="uq_memberships_user_id_organization_id")
+)
 
 
 class RefreshToken(Model):

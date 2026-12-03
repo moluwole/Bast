@@ -43,7 +43,7 @@ from bast.doors import audit_refused_caller, error_details, resolve_caller, serv
 from bast.errors import BastError, ConfigurationError, InvalidInput, NotFound
 from bast.hooks import get_hooks
 from bast.pipeline import run_action
-from bast.serialization import to_jsonable
+from bast.serialization import dumps
 from bast.settings import Settings
 
 logger = logging.getLogger("bast.rest")
@@ -186,7 +186,7 @@ async def _handle(route: RestRoute, request: Request, settings: Settings) -> Res
         )
         if route.status == 204:
             return Response(status_code=204)
-        return json_response(to_jsonable(result), route.status)
+        return Response(dumps(result), status_code=route.status, media_type="application/json")
     except BastError as exc:
         return error_response(exc, action=route.spec.name)
     except Exception:

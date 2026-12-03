@@ -186,7 +186,16 @@ def _define_role_actions() -> None:
             await user.save()
             return {"name": user.name}
 
-    del RenameMe
+    class Noop(Action):
+        """Answer without touching the database."""
+
+        policy = "public"
+        mutates = False
+
+        async def handle(self, ctx: Context) -> dict[str, bool]:
+            return {"ok": True}
+
+    del RenameMe, Noop
 
 
 async def _built(app: Bast) -> AsyncIterator[Bast]:
@@ -315,6 +324,37 @@ async def test_rest_request_without_audit_is_one_transaction(app_roles: Bast) ->
         )
     assert response.status_code == 200, response.text
     assert counts.checkouts == 1 and counts.transactions == 1
+
+
+async def test_action_without_sql_opens_no_transaction(app_roles: Bast) -> None:
+    """The session begins with its first statement: an action that runs none opens no transaction,
+    and, with no audit hook (nothing to pin a connection for), checks out no connection either."""
+    audited = "audit" in app_roles.features
+    async with _client(app_roles) as client:
+        response, counts = await count_request(app_roles, lambda: client.post("/api/noop"))
+    assert response.status_code == 200, response.text
+    assert (counts.checkouts, counts.transactions, counts.statements) == (1 if audited else 0, 0, 0)
+    assert checked_out(app_roles) == 0
+
+
+async def test_request_session_is_pinned_only_with_an_audit_hook(app_roles: Bast) -> None:
+    """With an audit hook the request session holds one connection (the audit entry follows the
+    action's transaction on it); without one it takes a connection only inside a transaction."""
+    audited = "audit" in app_roles.features
+    state = _RequestSession()
+    token = session_module._request.set(state)  # pyright: ignore[reportPrivateUsage]
+    try:
+        session = await state.open()
+        assert (state.connection is not None) == audited
+        assert checked_out(app_roles) == (1 if audited else 0)
+        async with session.begin():
+            await session.connection()
+            assert checked_out(app_roles) == 1
+        assert checked_out(app_roles) == (1 if audited else 0)
+    finally:
+        session_module._request.reset(token)  # pyright: ignore[reportPrivateUsage]
+        await state.close()
+    assert checked_out(app_roles) == 0
 
 
 async def test_read_only_action_is_one_checkout_and_one_transaction(app_all: Bast, world: World) -> None:

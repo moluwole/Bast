@@ -28,7 +28,7 @@ from bast.auth.request import AuthStep, lookup
 from bast.database import Database
 from bast.database import engine as bast_db
 from bast.doors import resolve_caller, run_caller_steps, user_check_deferred
-from bast.errors import ConfigurationError, MissingContextError, Unauthenticated
+from bast.errors import ConfigurationError, InvalidInput, MissingContextError, Unauthenticated
 from bast.hooks import Caller, get_hooks
 from bast.models import registry
 from bast.organizations import Membership, Organization
@@ -361,6 +361,17 @@ async def test_caller_lookup_without_a_database_is_a_no_op() -> None:
     async with caller_lookup():
         with pytest.raises(MissingContextError):
             current_context()
+
+
+@pytest.mark.parametrize("name", ["login", "count_orders"])
+async def test_no_caller_step_is_the_anonymous_caller(name: str, settings: Settings) -> None:
+    """With no caller step installed (no auth), every request is anonymous in no organization,
+    public or not, and an organization header is still refused when organizations are off."""
+    assert not get_hooks().callers
+    spec = action_registry[name]
+    assert await resolve_caller(spec, Headers({"authorization": "Bearer x"}), settings) == Caller()
+    with pytest.raises(InvalidInput):
+        await resolve_caller(spec, Headers({settings.organization_header: "1"}), settings)
 
 
 async def test_shared_lookup_refuses_writes(database: Database) -> None:

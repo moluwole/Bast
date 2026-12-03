@@ -62,7 +62,9 @@ async def run_action(
         # Neither the submitted values nor exception objects are echoed back: only where and why.
         details = exc.errors(include_url=False, include_context=False, include_input=False)
         raise InvalidInput(details=details) from None
-    inputs: dict[str, Any] = validated.model_dump(mode="json")
+    # The audited inputs, as received (dumped before `handle` can touch them); with no audit
+    # sink nothing is ever recorded, so nothing is dumped.
+    inputs: dict[str, Any] = {} if get_hooks().audit is None else validated.model_dump(mode="json")
     record_fields = {f"{param}_id" for param in spec.record_params}
     values = {name: getattr(validated, name) for name in type(validated).model_fields if name not in record_fields}
 
@@ -133,7 +135,8 @@ async def _release_request() -> None:
     `bast.hooks.SessionProvider.release_request`): nothing after it, the events above all, holds it."""
     provider = get_hooks().session
     if provider is not None:
-        await asyncio.shield(provider.release_request())
+        # Not shielded here: the provider shields its own close (one task per request, not two).
+        await provider.release_request()
 
 
 async def _load_records(spec: ActionSpec, validated: Any) -> dict[str, Any]:
@@ -167,6 +170,8 @@ async def _audit(
 ) -> None:
     if not (spec.mutates or spec.audit_reads or force):
         return
+    if get_hooks().audit is None:
+        return  # nothing would be recorded: no shielded task for it
     # Shielded: cancelling the caller mid-write must not lose the entry.
     await asyncio.shield(_write_audit(spec, actor, organization_id, via, record_id, inputs, outcome, error))
 

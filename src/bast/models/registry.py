@@ -187,6 +187,7 @@ def _start_over() -> None:
     for model in _built:
         model.__bast__.mapped = False
         model.__bast__.schemas.clear()
+        model.__bast__.adapters.clear()
         if "__table__" in model.__dict__:
             delattr(model, "__table__")
     _built.clear()

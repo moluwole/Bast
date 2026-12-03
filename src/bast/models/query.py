@@ -12,7 +12,7 @@ narrowed by the actor's policy scopes; neither can be bypassed through this API.
 import base64
 import binascii
 import json
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
@@ -201,20 +201,20 @@ class Query[M: "Model"]:
         if not name or lookup not in LOOKUPS:
             name, lookup = key, "exact"
         column = self._column(name, f"Cannot filter on {key!r}")
-        invalid = InvalidInput(f"Invalid filter value for {key!r}", details={key: "Invalid value"})
+        invalid = _InvalidFilter(key)  # the error is built only when it is raised
         if lookup == "isnull":
             if not isinstance(value, bool):
-                raise invalid
+                raise invalid()
             return column.is_(None) if value else column.is_not(None)
         if lookup == "exact" and value is None:
             return column.is_(None)
         if lookup == "contains":
             if not isinstance(value, str) or not isinstance(column.type, String):
-                raise invalid
+                raise invalid()
             return column.contains(value, autoescape=True)
         if lookup == "in":
             if isinstance(value, str | bytes) or not isinstance(value, Iterable):
-                raise invalid
+                raise invalid()
             return column.in_([self._coerce(name, item, invalid) for item in cast(Iterable[Any], value)])
         coerced = self._coerce(name, value, invalid)
         if lookup == "exact":
@@ -227,21 +227,21 @@ class Query[M: "Model"]:
             return column < coerced
         return column <= coerced
 
-    def _coerce(self, name: str, value: Any, invalid: InvalidInput) -> Any:
+    def _coerce(self, name: str, value: Any, invalid: Callable[[], InvalidInput]) -> Any:
         """`value` as the field's Python type (text forms accepted), or `invalid`."""
         column = self._model.__table__.c[name]
         if value is None:
             if not column.nullable:
-                raise invalid
+                raise invalid()
             return None
         try:
             result = _coerce(self._python_type(name), value)
         except (ValueError, TypeError, InvalidOperation, OverflowError):
-            raise invalid from None
+            raise invalid() from None
         if isinstance(result, Decimal) and isinstance(column.type, Numeric):
             precision, scale = column.type.precision, column.type.scale
             if precision is not None and abs(result) >= Decimal(10) ** (precision - (scale or 0)):
-                raise invalid
+                raise invalid()
         return result
 
     # --- ordering and cursors -------------------------------------------------------------------
@@ -285,26 +285,26 @@ class Query[M: "Model"]:
 
     def _decode_cursor(self, cursor: str) -> list[Any]:
         """The ordering values a cursor carries (matching `_full_ordering()`), or InvalidInput."""
-        invalid = InvalidInput("Invalid cursor", details={"after": "Invalid cursor"})
+        invalid = _invalid_cursor
         try:
             payload: Any = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))
         except (ValueError, binascii.Error, UnicodeDecodeError):
-            raise invalid from None
+            raise invalid() from None
         if not isinstance(payload, dict):
-            raise invalid
+            raise invalid()
         payload = cast(dict[str, Any], payload)
         expected_keys = {"id", "v"} if self._ordering else {"id"}
         last_id = payload.get("id")
         if set(payload) != expected_keys or not _is_int(last_id) or not BIGINT_MIN <= last_id <= BIGINT_MAX:
-            raise invalid
+            raise invalid()
         if not self._ordering:
             return [last_id]
         raw_values = payload["v"]
         if not isinstance(raw_values, list):
-            raise invalid
+            raise invalid()
         raw_values = cast(list[Any], raw_values)
         if len(raw_values) != len(self._ordering):
-            raise invalid
+            raise invalid()
         values = [self._coerce(order.column, raw, invalid) for order, raw in zip(self._ordering, raw_values)]
         if len(self._full_ordering()) > len(self._ordering):
             values.append(last_id)
@@ -375,6 +375,22 @@ async def _execute(session: AsyncSession, statement: Executable) -> Result[Any]:
         raise
     except StatementError as exc:  # a value could not be bound
         raise InvalidInput("Invalid query value") from exc
+
+
+class _InvalidFilter:
+    """Builds the InvalidInput for a bad value of filter `key` (only when one is raised)."""
+
+    __slots__ = ("key",)
+
+    def __init__(self, key: str) -> None:
+        self.key = key
+
+    def __call__(self) -> InvalidInput:
+        return InvalidInput(f"Invalid filter value for {self.key!r}", details={self.key: "Invalid value"})
+
+
+def _invalid_cursor() -> InvalidInput:
+    return InvalidInput("Invalid cursor", details={"after": "Invalid cursor"})
 
 
 def _to_json(value: Any) -> Any:

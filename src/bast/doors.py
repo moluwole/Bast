@@ -66,6 +66,8 @@ async def resolve_caller(spec: ActionSpec, headers: Headers, settings: Settings)
     """
     if has_organization(headers, settings) and "organizations" not in get_hooks().features:
         raise organizations_disabled(settings)
+    if not get_hooks().callers:
+        return Caller()  # no caller step installed: an anonymous caller in no organization
     if is_public(spec):
         caller = await run_caller_steps(spec, without_organization(headers, settings))
         return Caller(caller.actor, None)

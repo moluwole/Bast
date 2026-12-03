@@ -37,7 +37,7 @@ def to_jsonable(value: object) -> Any:
     page_type = page_class()
     if page_type is not None and isinstance(value, page_type):
         page = cast("Page[Model]", value)
-        return {"items": [to_jsonable(item) for item in page.items], "next_cursor": page.next_cursor}
+        return {"items": _models(page.items), "next_cursor": page.next_cursor}
     if isinstance(value, Decimal):
         return str(value)
     if isinstance(value, datetime):
@@ -58,9 +58,51 @@ def to_jsonable(value: object) -> Any:
     raise TypeError(f"Cannot serialize a value of type {type(value).__name__}")
 
 
+def _one_model(items: "list[Model]") -> "type[Model] | None":
+    """The model of every item, if they are all of one model (a page always is)."""
+    model = type(items[0])
+    return model if all(type(item) is model for item in items) else None
+
+
+def _models(items: "list[Model]") -> list[Any]:
+    """A page's records as JSON values: one validation and one dump for the whole list (the same
+    output as `to_jsonable` on each record)."""
+    if not items:
+        return []
+    model = _one_model(items)
+    if model is None:
+        return [to_jsonable(item) for item in items]
+    adapter = model.output_list_adapter()
+    return adapter.dump_python(adapter.validate_python(items, from_attributes=True), mode="json")
+
+
 def dumps(value: object) -> bytes:
-    """`value` encoded as JSON bytes (through `to_jsonable`)."""
+    """`value` encoded as JSON bytes: the same bytes as `orjson.dumps(to_jsonable(value))`.
+
+    A record, or a page of records of one model, is written by its output model straight to JSON
+    (no intermediate dicts, as `to_jsonable` builds); anything else goes through `to_jsonable`.
+    """
+    if is_model_instance(value):
+        adapter = type(value).output_adapter()
+        return adapter.dump_json(adapter.validate_python(value, from_attributes=True))
+    page = _page_json(value)
+    if page is not None:
+        return page
     return orjson.dumps(to_jsonable(value))
+
+
+def _page_json(value: object) -> bytes | None:
+    """A page of records of one model as JSON bytes, written by the output model; else None."""
+    page_type = page_class()
+    if page_type is None or not isinstance(value, page_type):
+        return None
+    page = cast("Page[Model]", value)
+    model = _one_model(page.items) if page.items else None
+    if model is None:
+        return None
+    adapter = model.output_list_adapter()
+    items = adapter.dump_json(adapter.validate_python(page.items, from_attributes=True))
+    return b'{"items":' + items + b',"next_cursor":' + orjson.dumps(page.next_cursor) + b"}"
 
 
 def _datetime(value: datetime) -> str:

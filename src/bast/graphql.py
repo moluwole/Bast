@@ -32,7 +32,10 @@ logger and shown only as "Internal server error" with code `internal_error`.
 
 Transport: POST with a JSON body only (no GET queries, no batching, no multipart); GraphiQL only
 when `Settings.graphql_ide` is set; introspection is on; queries nested deeper than
-`Settings.graphql_max_depth` are refused before anything runs (`bad_request`). GraphQL answers 200 even when a field
+`Settings.graphql_max_depth`, or selecting more than `Settings.graphql_max_root_fields` root fields
+(aliases and root fragments included), are refused before anything runs (`bad_request`); past
+`Settings.graphql_max_relation_loads` relation fields in one request, further relation fields
+resolve to null with a `bad_request` error. GraphQL answers 200 even when a field
 fails: the errors are in the body.
 """
 
@@ -49,12 +52,20 @@ from typing import Annotated, Any, Final, Literal, NewType, Optional, Union, cas
 
 import strawberry
 from cross_web import HTTPException as StrawberryHTTPException
-from graphql import GraphQLError
+from graphql import (
+    FieldNode,
+    FragmentSpreadNode,
+    GraphQLError,
+    InlineFragmentNode,
+    OperationDefinitionNode,
+    SelectionSetNode,
+    ValidationRule,
+)
 from starlette.requests import Request
 from starlette.responses import Response
 from starlette.types import Receive, Scope, Send
 from strawberry.asgi import GraphQL
-from strawberry.extensions import QueryDepthLimiter
+from strawberry.extensions import AddValidationRules, QueryDepthLimiter
 from strawberry.http import GraphQLHTTPResponse
 from strawberry.scalars import JSON
 from strawberry.schema.config import StrawberryConfig
@@ -86,6 +97,7 @@ logger = logging.getLogger("bast.graphql")
 
 PATH: Final = "/graphql"
 DEFAULT_MAX_DEPTH: Final = 10
+DEFAULT_MAX_ROOT_FIELDS: Final = 20
 _INTERNAL_MESSAGE: Final = "Internal server error"
 _NAME_RE: Final = re.compile(r"[_A-Za-z][_0-9A-Za-z]*")
 _RESERVED_TYPE_NAMES: Final = frozenset(
@@ -267,6 +279,49 @@ def _format_error(error: GraphQLError) -> dict[str, Any]:
     return formatted
 
 
+class _RequestTooLarge(BastError):
+    """The request asks for more work than one GraphQL request may do."""
+
+    code = "bad_request"
+    status = 400
+    default_message = "This request loads too many relations"
+
+
+def _root_field_limit(max_root_fields: int) -> type[ValidationRule]:
+    """A validation rule refusing operations with more than `max_root_fields` root fields.
+
+    Every root selection counts, aliases included (`a: ping b: ping` is two), and fragments at the
+    root are expanded, so the limit cannot be dodged. Runs before execution: nothing is resolved.
+    """
+
+    class RootFieldLimit(ValidationRule):
+        def enter_operation_definition(self, node: OperationDefinitionNode, *_args: Any) -> None:
+            count = self._count(node.selection_set, set())
+            if count > max_root_fields:
+                self.report_error(
+                    GraphQLError(
+                        f"This operation selects {count} root fields; at most {max_root_fields} are allowed",
+                        node,
+                    )
+                )
+
+        def _count(self, selection_set: SelectionSetNode, seen: set[str]) -> int:
+            total = 0
+            for selection in selection_set.selections:
+                if isinstance(selection, FieldNode):
+                    total += 1
+                elif isinstance(selection, InlineFragmentNode):
+                    total += self._count(selection.selection_set, seen)
+                elif isinstance(selection, FragmentSpreadNode) and selection.name.value not in seen:
+                    seen.add(selection.name.value)  # a cycle is reported by GraphQL's own rules
+                    fragment = self.context.get_fragment(selection.name.value)
+                    if fragment is not None:
+                        total += self._count(fragment.selection_set, seen)
+            return total
+
+    return RootFieldLimit
+
+
 class _Schema(strawberry.Schema):
     def process_errors(self, errors: list[GraphQLError], execution_context: ExecutionContext | None = None) -> None:
         """Log only errors that escaped every resolver (the resolvers log their own)."""
@@ -294,6 +349,14 @@ class _RequestContext:
         self._resolve_lock = asyncio.Lock()
         self.nested_lock = asyncio.Lock()
         """Relation fields load one at a time, so a request holds at most one extra connection."""
+        self.relation_loads = 0
+
+    def count_relation_load(self) -> None:
+        """Count one relation load; past `Settings.graphql_max_relation_loads` the load is refused."""
+        self.relation_loads += 1
+        limit = self._settings.graphql_max_relation_loads
+        if self.relation_loads > limit:
+            raise _RequestTooLarge(f"This request loads more than {limit} relations; ask for fewer records or levels")
 
     async def caller(self, spec: ActionSpec) -> _Caller:
         headers = self.request.headers
@@ -484,6 +547,7 @@ class _Builder:
             caller = row.caller
             request = cast(_RequestContext, info.context)
             try:
+                request.count_relation_load()
                 async with request.nested_lock:
                     # The parent's context is closed: read in a new one for the same actor and
                     # organization, so org scoping and policy scopes apply as at the top level.
@@ -582,7 +646,12 @@ def _health() -> str:
     return "ok"
 
 
-def build_schema(specs: Iterable[ActionSpec], *, max_depth: int = DEFAULT_MAX_DEPTH) -> strawberry.Schema:
+def build_schema(
+    specs: Iterable[ActionSpec],
+    *,
+    max_depth: int = DEFAULT_MAX_DEPTH,
+    max_root_fields: int = DEFAULT_MAX_ROOT_FIELDS,
+) -> strawberry.Schema:
     """The GraphQL schema serving `specs` (internal actions excluded); see the module docstring."""
     exposed = served(specs)
     builder = _Builder(exposed)
@@ -604,18 +673,25 @@ def build_schema(specs: Iterable[ActionSpec], *, max_depth: int = DEFAULT_MAX_DE
     if not roots["Query"]:  # GraphQL requires a query type
         roots["Query"]["health"] = cast(StrawberryField, strawberry.field(resolver=_health, name="health"))
     query = _root_type("Query", roots["Query"])
+    root_limit = _root_field_limit(max_root_fields)
     mutation = _root_type("Mutation", roots["Mutation"]) if roots["Mutation"] else None
     return _Schema(
         query=query,
         mutation=mutation,
         config=StrawberryConfig(scalar_map=_SCALARS, default_resolver=_read_field),
-        extensions=[lambda: QueryDepthLimiter(max_depth=max_depth)],  # a fresh one per request
+        extensions=[  # a fresh one per request
+            lambda: QueryDepthLimiter(max_depth=max_depth),
+            lambda: AddValidationRules([root_limit]),
+        ],
     )
 
 
 def build_app(specs: Iterable[ActionSpec], settings: Settings) -> GraphQLApp:
     """The ASGI app serving `build_schema(specs)` (mount it at `PATH`)."""
-    return GraphQLApp(build_schema(specs, max_depth=settings.graphql_max_depth), settings)
+    schema = build_schema(
+        specs, max_depth=settings.graphql_max_depth, max_root_fields=settings.graphql_max_root_fields
+    )
+    return GraphQLApp(schema, settings)
 
 
 __all__: list[str] = ["PATH", "GraphQLApp", "build_app", "build_schema", "camel"]

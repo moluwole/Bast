@@ -550,3 +550,51 @@ async def test_returned_user_never_includes_its_password_hash(app: Bast, client:
     assert body["data"]["me"]["email"] == "me@x.io"
     refused = await gql(client, "{ me { passwordHash } }", headers)
     assert codes(refused) and refused.get("data") is None
+
+
+async def test_root_fields_and_aliases_are_capped(
+    app: Bast, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """I-5: more than `graphql_max_root_fields` root selections (aliases and fragments included)
+    are refused before anything runs."""
+    calls: list[object] = []
+    real = graphql_door.resolve_request
+
+    async def spy(headers: Any, settings: Settings) -> Any:
+        calls.append(headers)
+        return await real(headers, settings)
+
+    monkeypatch.setattr(graphql_door, "resolve_request", spy)
+    limit = app.settings.graphql_max_root_fields
+    assert limit == 20
+    allowed = "{ " + " ".join(f"p{i}: ping" for i in range(limit)) + " }"
+    body = await gql(client, allowed)
+    assert body.get("errors") is None and len(body["data"]) == limit
+
+    calls.clear()
+    over = "{ " + " ".join(f"p{i}: ping" for i in range(limit + 1)) + " }"
+    body = await gql(client, over)
+    assert body["data"] is None and codes(body) == ["bad_request"]
+    assert calls == []
+
+    via_fragment = (
+        "query { ...F p: ping } fragment F on Query { " + " ".join(f"f{i}: ping" for i in range(limit)) + " }"
+    )
+    body = await gql(client, via_fragment)
+    assert body["data"] is None and codes(body) == ["bad_request"]
+    assert calls == []
+
+
+async def test_relation_loads_are_capped_per_request(
+    app: Bast, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """I-5: past `graphql_max_relation_loads` a request's relation fields fail with bad_request."""
+    assert app.settings.graphql_max_relation_loads == 2000
+    org, auth = await make_member("owner@shop.io")
+    for name in ("Ada", "Bob", "Cy"):
+        await make_order(org, name=name)
+    monkeypatch.setattr(app.settings, "graphql_max_relation_loads", 2)
+    body = await gql(client, "{ orders { items { id customer { name } } } }", auth)
+    customers = [item["customer"] for item in body["data"]["orders"]["items"]]
+    assert customers[:2] == [{"name": "Ada"}, {"name": "Bob"}] and customers[2] is None
+    assert codes(body) == ["bad_request"]

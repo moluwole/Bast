@@ -26,6 +26,10 @@ class Settings(BaseSettings):
     mail_from: str | None = None
     graphql_max_depth: int = 10
     """Deepest GraphQL selection nesting accepted; deeper queries are refused before execution."""
+    graphql_max_root_fields: int = 20
+    """Most root fields (aliases and fragments included) in one GraphQL operation; refused before execution."""
+    graphql_max_relation_loads: int = 2000
+    """Most relation fields one GraphQL request may load; further ones fail with `bad_request`."""
     graphql_ide: bool = False
     """Serve GraphiQL at GET /graphql (off by default; introspection is always on)."""
 

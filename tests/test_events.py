@@ -101,3 +101,23 @@ def test_builtin_handlers_survive_registry_snapshots() -> None:
     with events._registry_snapshot():  # pyright: ignore[reportPrivateUsage]
         events._handlers.clear()  # pyright: ignore[reportPrivateUsage]
     assert events._handlers[MAIL_EVENT] == [_deliver]  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_failing_partial_handler_is_logged_and_others_still_run(caplog: pytest.LogCaptureFixture) -> None:
+    """M-2: a functools.partial (no __qualname__) that raises is logged like any other handler."""
+    import functools
+
+    seen: list[Any] = []
+
+    async def failing(tag: str, payload: Any) -> None:
+        raise RuntimeError(tag)
+
+    async def after(payload: Any) -> None:
+        seen.append(payload)
+
+    on("thing")(functools.partial(failing, "boom"))
+    on("thing")(after)
+    with caplog.at_level(logging.ERROR, logger="bast.events"):
+        await dispatch([("thing", 1)])
+    assert seen == [1]
+    assert "failed for 'thing'" in caplog.text

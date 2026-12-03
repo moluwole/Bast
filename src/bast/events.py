@@ -69,4 +69,6 @@ async def dispatch(events: list[tuple[str, Any]]) -> None:
             try:
                 await handler(payload)
             except Exception:
-                logger.exception("Event handler %s failed for %r", handler.__qualname__, name)
+                # A functools.partial or callable object has no __qualname__.
+                label = getattr(handler, "__qualname__", None) or repr(handler)
+                logger.exception("Event handler %s failed for %r", label, name)

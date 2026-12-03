@@ -137,3 +137,36 @@ def test_gate_cli_exit_codes(tmp_path: Path) -> None:
     bad.write_text(json.dumps(worse))
     assert report.main(["check", str(good), str(base)]) == 0
     assert report.main(["check", str(bad), str(base)]) == 1
+
+
+def test_gate_fails_on_rungs_missing_from_either_side() -> None:
+    baseline, current = fixture(), fixture()
+    del current["results"]["2"]  # a run with --rungs 1
+    current["results"]["1"]["GET /renamed"] = current["results"]["1"].pop("POST /api/quote")
+    found = report.regressions(current, baseline)
+    assert any("rung 1 POST /api/quote" in m and "missing from this run" in m for m in found)
+    assert any("rung 2 GET /api/orders?first=25" in m and "missing from this run" in m for m in found)
+    assert any("rung 1 GET /renamed" in m and "missing from the baseline" in m for m in found)
+
+
+def test_gate_fails_when_nothing_was_compared() -> None:
+    baseline = fixture()
+    current = {**fixture(), "results": {}}
+    assert any("nothing to compare" in m for m in report.regressions(current, baseline))
+
+
+def test_gate_flags_a_rise_in_non_2xx_responses() -> None:
+    baseline, current = fixture(), fixture()
+    for r in current["results"]["1"]["POST /api/quote"]["bast"]["runs"]:
+        r["rps"] *= 1.5  # faster, because it now answers errors
+        r["status"] = {"200": 50, "500": 50}
+    found = report.regressions(current, baseline)
+    assert len(found) == 1 and "rung 1" in found[0] and "not 2xx" in found[0]
+
+
+def test_gate_tolerates_a_small_non_2xx_share_already_in_the_baseline() -> None:
+    baseline, current = fixture(), fixture()
+    for data, bad in ((baseline, 5), (current, 6)):  # 5% then 6%: +1 point, at the margin
+        for r in data["results"]["1"]["POST /api/quote"]["bast"]["runs"]:
+            r["status"] = {"200": 95 + (5 - bad), "403": bad}
+    assert report.regressions(current, baseline) == []

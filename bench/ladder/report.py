@@ -133,25 +133,51 @@ def update(path: Path, block: str) -> None:
     path.write_text(f"{head}{START}\n{block}\n{END}{tail}")
 
 
+NON_2XX_RISE: Final = 0.01
+
+
+def _keys(data: Json) -> set[tuple[str, str]]:
+    return {(rung, endpoint) for rung, entries in data["results"].items() for endpoint in entries}
+
+
+def _label(key: tuple[str, str]) -> str:
+    return f"rung {key[0]} {key[1]}"
+
+
 def regressions(current: Json, baseline: Json) -> list[str]:
-    """What got worse than the baseline by more than the tolerance (Bast only), one message each."""
+    """What is wrong against the baseline (Bast only), one message each.
+
+    Besides slower numbers: a rung and endpoint in one file and not the other, no comparison at all,
+    and a share of non-2xx responses more than one percentage point above the baseline's (an app that
+    starts answering fast errors looks faster)."""
     found: list[str] = []
-    for rung, entries in sorted(current["results"].items(), key=lambda item: int(item[0])):
-        for endpoint, apps in entries.items():
-            before = baseline["results"].get(rung, {}).get(endpoint)
-            if before is None:
-                continue
-            now, then = _summary(apps["bast"]), _summary(before["bast"])
-            if now["rps"] < then["rps"] * (1 - RPS_DROP):
-                found.append(
-                    f"rung {rung} {endpoint}: {now['rps']:,.0f} requests/s against a baseline of {then['rps']:,.0f} "
-                    f"({now['rps'] / then['rps'] - 1:+.1%}, the limit is -{RPS_DROP:.0%})"
-                )
-            if now["p99"] > then["p99"] * (1 + P99_RISE):
-                found.append(
-                    f"rung {rung} {endpoint}: p99 {now['p99']:.1f} ms against a baseline of {then['p99']:.1f} ms "
-                    f"({now['p99'] / then['p99'] - 1:+.1%}, the limit is +{P99_RISE:.0%})"
-                )
+    now_keys, then_keys = _keys(current), _keys(baseline)
+    for key in sorted(then_keys - now_keys, key=lambda k: (int(k[0]), k[1])):
+        found.append(f"{_label(key)}: in the baseline but missing from this run")
+    for key in sorted(now_keys - then_keys, key=lambda k: (int(k[0]), k[1])):
+        found.append(f"{_label(key)}: in this run but missing from the baseline")
+    shared = now_keys & then_keys
+    if not shared:
+        found.append("nothing to compare: this run and the baseline have no rung and endpoint in common")
+    for rung, endpoint in sorted(shared, key=lambda k: (int(k[0]), k[1])):
+        apps, before = current["results"][rung][endpoint], baseline["results"][rung][endpoint]
+        now, then = _summary(apps["bast"]), _summary(before["bast"])
+        if now["rps"] < then["rps"] * (1 - RPS_DROP):
+            found.append(
+                f"rung {rung} {endpoint}: {now['rps']:,.0f} requests/s against a baseline of {then['rps']:,.0f} "
+                f"({now['rps'] / then['rps'] - 1:+.1%}, the limit is -{RPS_DROP:.0%})"
+            )
+        if now["p99"] > then["p99"] * (1 + P99_RISE):
+            found.append(
+                f"rung {rung} {endpoint}: p99 {now['p99']:.1f} ms against a baseline of {then['p99']:.1f} ms "
+                f"({now['p99'] / then['p99'] - 1:+.1%}, the limit is +{P99_RISE:.0%})"
+            )
+        bad_now, bad_then = _non_2xx(apps["bast"]), _non_2xx(before["bast"])
+        if bad_now > bad_then + NON_2XX_RISE:
+            found.append(
+                f"rung {rung} {endpoint}: {bad_now:.1%} of responses were not 2xx against {bad_then:.1%} in the "
+                f"baseline (the limit is +{NON_2XX_RISE:.0%} points)"
+            )
     return found
 
 

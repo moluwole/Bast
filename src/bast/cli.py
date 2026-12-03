@@ -13,13 +13,17 @@ zero-argument factory returning one. The current directory is importable, as wit
 - `panther migration:reset [--yes]`: undoes every migration (asks first).
 - `panther generate:key [--force]`: writes a new `APP_KEY` into `./.env`.
 - `panther users:grant EMAIL ROLE [--organization SLUG]`: gives an existing user a role.
+- `panther organizations:backfill --name NAME [--slug SLUG]`: writes the migration that moves every
+  existing row and user into one organization, for a project turning `organizations` on with data
+  (`migration:create` refuses to add `organization_id` to existing tables and points here).
 - `panther new NAME`: creates a project directory (kernel-only: no features on, a fresh `APP_KEY`).
 - `panther create:model|action|policy NAME`: (`create:action` also writes the policy stub) writes `models/`, `actions/` or `policies/<name>.py`
   in the current directory from a template; never overwrites. They need no registration: `Bast`
   imports every file of the listed packages.
 
 Commands that need a feature the app has off (`migration:*` need `database`, `users:grant`
-needs `auth`) exit with code 2 and say which feature to add to `config/app.py`.
+needs `auth`, `organizations:backfill` needs `organizations`) exit with code 2 and say which
+feature to add to `config/app.py`.
 
 Alembic's configuration is built in memory; no `alembic.ini` is written.
 """
@@ -45,7 +49,7 @@ from pydantic import TypeAdapter, ValidationError
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import SQLAlchemyError
 
-from bast._naming import snake_case
+from bast._naming import slugify, snake_case
 from bast.app import Bast
 from bast.config import load_features
 from bast.errors import ConfigurationError
@@ -127,6 +131,18 @@ class DatabaseUnreachable(click.ClickException):
     def __init__(self, exc: Exception) -> None:
         super().__init__(
             f"Could not reach the database: {type(exc).__name__} (details withheld: they may contain the database URL)"
+        )
+
+
+class BackfillNeeded(click.ClickException):
+    """`migration:create` would add `organization_id` to tables that already exist (raised by the migration environment)."""
+
+    exit_code = 2
+
+    def __init__(self) -> None:
+        super().__init__(
+            "Turning on organizations for existing tables needs a backfill: "
+            "run 'panther organizations:backfill --name <organization name>'"
         )
 
 
@@ -247,6 +263,8 @@ def _run_migration(spec: str, step: Callable[[Config], None], what: str) -> None
         raise click.ClickException(str(exc)) from exc
     except SQLAlchemyError as exc:
         raise _failed(exc, spec, what) from exc
+    except RuntimeError as exc:  # a migration refusing to run (the backfill's downgrade) says why
+        raise click.ClickException(_mask(f"{what}: {exc}", spec)) from exc
 
 
 @main.command("migration:run")
@@ -281,6 +299,37 @@ def migration_reset(ctx: click.Context, yes: bool) -> None:
         click.confirm("This undoes every migration and drops their tables and data. Continue?", abort=True)
     _run_migration(spec, lambda config: command.downgrade(config, "base"), "Reset failed")
     click.echo("Reset to base")
+
+
+_SLUG = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*")
+
+
+@main.command("organizations:backfill")
+@click.option("--name", required=True, help="The organization every existing row and user moves into.")
+@click.option("--slug", default=None, help="Its slug (default: made from the name).")
+@click.pass_context
+def organizations_backfill(ctx: click.Context, name: str, slug: str | None) -> None:
+    """Write the migration that moves existing rows and users into one organization."""
+    spec, app = _database_app(ctx)
+    _require_feature(app, "organizations")
+    name = name.strip()
+    if not name or len(name) > 200 or not name.isprintable():
+        raise click.UsageError("--name must be 1 to 200 printable characters.")
+    slug = slugify(name) if slug is None else slug
+    if len(slug) > 100 or not _SLUG.fullmatch(slug):
+        raise click.UsageError("--slug must be lower-case letters and digits joined by '-' (at most 100).")
+    from bast.organizations.backfill import write_backfill
+
+    _scaffold(Path.cwd() / MIGRATIONS_DIR)
+    try:
+        path = write_backfill(_alembic_config(spec), app.features, name, slug)
+    except CommandError as exc:
+        raise _command_error(exc) from exc
+    except ConfigurationError as exc:  # the models cannot be built without organizations
+        raise click.ClickException(f"Could not write the backfill: {exc}") from exc
+    click.echo(f"Created {path.relative_to(Path.cwd())}")
+    click.echo(f"Every existing row and user moves into the organization {name!r} ({slug}).")
+    click.echo("Review it, then run `panther migration:run`.")
 
 
 _KEY_LINE = re.compile(r"^APP_KEY=(.*)$", re.MULTILINE)

@@ -26,6 +26,7 @@ from bast.auth.models import ApiKey, PasswordReset, RefreshToken, User, UserRole
 from bast.auth.passwords import hash_password, verify_password
 from bast.auth.tokens import hash_token, issue_access_token, new_api_key, new_opaque_token
 from bast._context import Context, context, system
+from bast._naming import slugify
 from bast.hooks import get_hooks
 from bast.errors import InvalidInput, NotFound, PolicyDenied, Unauthenticated
 from bast.models.base import Model
@@ -138,14 +139,10 @@ def check_grantable(ctx: Context, role: str) -> None:
         raise PolicyDenied("Only an owner can grant the owner role")
 
 
-def _slug_base(name: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:100].strip("-") or "organization"
-
-
 async def _unique_slug(name: str) -> str:
     from bast.organizations.models import Organization
 
-    base = _slug_base(name)
+    base = slugify(name)
     candidate, n = base, 1
     while await Organization.where(slug=candidate).first() is not None:
         n += 1

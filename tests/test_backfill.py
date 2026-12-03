@@ -1,0 +1,352 @@
+"""Turning `organizations` on in a project that already has rows (Review Focus 5).
+
+`panther migration:create` refuses to add `organization_id` to existing tables and points to
+`panther organizations:backfill`, whose migration moves every row, API key and user into one
+organization (and whose downgrade restores the app-wide state). The project is a directory with
+`config/app.py`, its own models and an app module; the switch from `["database", "auth"]` to
+`["database", "auth", "organizations"]` rewrites `config/app.py`. SQLite file, or Postgres with
+`TEST_DATABASE_URL`.
+"""
+
+import asyncio
+import importlib
+import os
+import sys
+from collections.abc import Awaitable, Callable, Iterator
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from click.testing import CliRunner, Result
+from sqlalchemy import Connection, MetaData, inspect, pool, text
+from sqlalchemy.ext.asyncio import create_async_engine
+
+from bast import cli
+from bast.database import engine as bast_db
+
+BACKFILL_NEEDED = (
+    "Turning on organizations for existing tables needs a backfill: "
+    "run 'panther organizations:backfill --name <organization name>'"
+)
+PASSWORD = "correct horse battery staple"
+WITHOUT = ["database", "auth"]
+WITH = ["database", "auth", "organizations"]
+PROJECT_MODULES = ("bfapp", "bfmodels", "config", "config.app")
+
+MODELS_SOURCE = '''
+from typing import Any
+
+from bast import Model, policy
+from bast._context import Actor
+from bast.models.fields import field
+
+
+class Customer(Model):
+    name: str
+    email: str = field(unique=True)
+
+    class Meta:
+        expose = ["list", "get", "create"]
+
+
+class Invoice(Model):
+    customer: Customer
+    total: int
+
+
+def _member(actor: Actor, record: Any | None) -> bool:
+    return bool(actor.roles)
+
+
+for _op in ("list", "get", "create"):
+    policy(f"customers.{_op}")(_member)
+'''
+
+APP_SOURCE = """
+from bast import Bast, Settings
+
+app = Bast(modules=["bfmodels"], settings=Settings())
+"""
+
+
+def _purge() -> None:
+    for name in PROJECT_MODULES:
+        sys.modules.pop(name, None)
+
+
+def _set_features(project: Path, features: list[str]) -> None:
+    (project / "config" / "app.py").write_text(f"features = {features!r}\n")
+    for name in ("bfapp", "config", "config.app"):  # the models stay imported (declared once)
+        sys.modules.pop(name, None)
+
+
+def _in_database[T](url: str, work: Callable[[Connection], T]) -> T:
+    async def go() -> T:
+        engine = create_async_engine(url, poolclass=pool.NullPool)
+        try:
+            async with engine.begin() as conn:
+                return await conn.run_sync(work)
+        finally:
+            await engine.dispose()
+
+    return asyncio.run(go())
+
+
+def _drop_everything(conn: Connection) -> None:
+    metadata = MetaData()
+    metadata.reflect(conn)
+    metadata.drop_all(conn)
+
+
+@pytest.fixture
+def project_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fresh_process: None) -> Iterator[Path]:
+    """A project with features ["database", "auth"], its own models and an empty database."""
+    url = os.environ.get("TEST_DATABASE_URL") or f"sqlite+aiosqlite:///{tmp_path}/backfill.db"
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config" / "__init__.py").write_text("")
+    (tmp_path / "bfmodels.py").write_text(MODELS_SOURCE)
+    (tmp_path / "bfapp.py").write_text(APP_SOURCE)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("DATABASE_URL", url)
+    monkeypatch.setenv("APP_KEY", "backfill-tests-secret-key-at-least-32-bytes")
+    monkeypatch.setenv("APP_MODULE", "bfapp:app")
+    monkeypatch.setattr(sys, "path", [str(tmp_path), *sys.path])
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)  # config/app.py is rewritten within a second
+    _purge()
+    _set_features(tmp_path, WITHOUT)
+    _in_database(url, _drop_everything)
+    try:
+        yield tmp_path
+    finally:
+        _purge()
+        bast_db.reset()
+        _in_database(url, _drop_everything)
+
+
+def invoke(*args: str) -> Result:
+    return CliRunner().invoke(cli.main, list(args))
+
+
+def _ok(*args: str) -> Result:
+    result = invoke(*args)
+    assert result.exit_code == 0, result.output
+    return result
+
+
+def _http[T](steps: Callable[[httpx.AsyncClient], Awaitable[T]]) -> T:
+    """Run `steps` against the project's app (built for the current config/app.py)."""
+
+    async def go() -> T:
+        sys.modules.pop("bfapp", None)
+        app = importlib.import_module("bfapp").app
+        try:
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                return await steps(client)
+        finally:
+            await app.database.engine.dispose()
+            bast_db.reset()
+            sys.modules.pop("bfapp", None)  # the next command builds its own app
+
+    return asyncio.run(go())
+
+
+async def _login(client: httpx.AsyncClient) -> dict[str, str]:
+    r = await client.post("/api/auth/login", json={"email": "ada@example.com", "password": PASSWORD})
+    assert r.status_code == 200, r.text
+    return {"Authorization": f"Bearer {r.json()['access_token']}"}
+
+
+def _url() -> str:
+    return os.environ["DATABASE_URL"]
+
+
+def _rows(statement: str) -> list[tuple[Any, ...]]:
+    return _in_database(_url(), lambda conn: [tuple(row) for row in conn.execute(text(statement))])
+
+
+def _tables() -> set[str]:
+    return _in_database(_url(), lambda conn: set(inspect(conn).get_table_names()))
+
+
+def _columns(table: str) -> dict[str, dict[str, Any]]:
+    return _in_database(_url(), lambda conn: {c["name"]: dict(c) for c in inspect(conn).get_columns(table)})
+
+
+def _uniques(table: str) -> set[str]:
+    return _in_database(_url(), lambda conn: {str(u["name"]) for u in inspect(conn).get_unique_constraints(table)})
+
+
+def _revisions(project: Path) -> list[Path]:
+    return sorted((project / "migrations" / "versions").glob("*.py"))
+
+
+def _project_with_rows(project: Path) -> str:
+    """Migrate without organizations; one user (global roles owner and editor), 3 customers, an
+    invoice and an API key. Returns the API key."""
+    _ok("migration:create", "-m", "initial")
+    _ok("migration:run")
+
+    async def register(client: httpx.AsyncClient) -> None:
+        r = await client.post(
+            "/api/auth/register", json={"email": "ada@example.com", "password": PASSWORD, "name": "Ada"}
+        )
+        assert r.status_code in (200, 201), r.text
+
+    _http(register)
+    _ok("users:grant", "ada@example.com", "owner")
+    _ok("users:grant", "ada@example.com", "editor")
+
+    async def fill(client: httpx.AsyncClient) -> str:
+        headers = await _login(client)
+        for name in ("Ann", "Bob", "Cy"):
+            r = await client.post("/api/customers", json={"name": name, "email": f"{name}@x.io"}, headers=headers)
+            assert r.status_code == 201, r.text
+        r = await client.post("/api/auth/api-keys", json={"name": "ci", "role": "member"}, headers=headers)
+        assert r.status_code in (200, 201), r.text
+        return r.json()["api_key"]
+
+    api_key = _http(fill)
+    first_customer = _rows("SELECT min(id) FROM customers")[0][0]
+    _in_database(
+        _url(),
+        lambda conn: conn.execute(
+            text(
+                "INSERT INTO invoices (customer_id, total, created_at, updated_at) "
+                "VALUES (:customer, 42, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+            ),
+            {"customer": first_customer},
+        ),
+    )
+    return api_key
+
+
+def _backfilled(project: Path) -> None:
+    """Switch organizations on: migration:create refuses, organizations:backfill + migration:run."""
+    _set_features(project, WITH)
+    revisions = _revisions(project)
+    refused = invoke("migration:create", "-m", "orgs")
+    assert refused.exit_code == 2, refused.output
+    assert BACKFILL_NEEDED in refused.output
+    assert "Traceback" not in refused.output
+    assert _revisions(project) == revisions  # nothing written
+    written = _ok("organizations:backfill", "--name", "Acme")
+    assert "panther migration:run" in written.output
+    assert len(_revisions(project)) == len(revisions) + 1
+    _ok("migration:run")
+
+
+def test_backfill_moves_existing_rows_into_one_organization(project_db: Path) -> None:
+    api_key = _project_with_rows(project_db)
+    _backfilled(project_db)
+
+    ((org_id, name, slug),) = _rows("SELECT id, name, slug FROM organizations")
+    assert (name, slug) == ("Acme", "acme")
+    assert _rows("SELECT organization_id FROM customers") == [(org_id,)] * 3
+    assert _rows("SELECT organization_id FROM invoices") == [(org_id,)]
+    assert _rows("SELECT organization_id FROM api_keys") == [(org_id,)]
+    for table in ("customers", "invoices", "api_keys"):
+        assert _columns(table)["organization_id"]["nullable"] is False, table
+    assert _uniques("customers") == {"uq_customers_organization_id_email"}
+    ((user_id,),) = _rows("SELECT id FROM users")
+    assert _rows("SELECT user_id, organization_id, role FROM memberships") == [(user_id, org_id, "owner")]
+    assert "user_roles" not in _tables()
+
+    # The registered models and the database now agree.
+    again = _ok("migration:create", "-m", "after backfill")
+    assert "No changes detected" in again.output
+
+    async def use(client: httpx.AsyncClient) -> None:
+        headers = await _login(client)
+        listed = await client.get("/api/customers", headers={**headers, "X-Organization": str(org_id)})
+        assert listed.status_code == 200, listed.text
+        assert sorted(c["name"] for c in listed.json()["items"]) == ["Ann", "Bob", "Cy"]
+        by_key = await client.get("/api/customers", headers={"X-API-Key": api_key, "X-Organization": str(org_id)})
+        assert by_key.status_code == 200, by_key.text
+        assert len(by_key.json()["items"]) == 3
+
+    _http(use)
+
+
+def test_backfill_downgrade_restores_global_state(project_db: Path) -> None:
+    _project_with_rows(project_db)
+    _backfilled(project_db)
+    (user_id,), = _rows("SELECT id FROM users")
+
+    _ok("migration:rollback")
+
+    tables = _tables()
+    assert not {"organizations", "memberships", "invitations"} & tables  # the upgrade created them
+    assert _rows("SELECT user_id, role FROM user_roles") == [(user_id, "owner")]
+    for table in ("customers", "invoices", "api_keys"):
+        assert "organization_id" not in _columns(table), table
+    assert _uniques("customers") == {"uq_customers_email"}
+    assert len(_rows("SELECT id FROM customers")) == 3
+
+    (backfill,) = (path for path in _revisions(project_db) if path.name.endswith("_organizations_backfill.py"))
+    backfill.unlink()  # organizations go off again: the backfill migration goes too
+    _set_features(project_db, WITHOUT)
+    assert "No changes detected" in _ok("migration:create", "-m", "back to global").output
+
+    async def use(client: httpx.AsyncClient) -> None:
+        listed = await client.get("/api/customers", headers=await _login(client))
+        assert listed.status_code == 200, listed.text
+        assert len(listed.json()["items"]) == 3
+
+    _http(use)
+
+
+def test_backfill_downgrade_refuses_while_another_organization_owns_rows(project_db: Path) -> None:
+    _project_with_rows(project_db)
+    _backfilled(project_db)
+
+    def other_organization(conn: Connection) -> None:
+        conn.execute(
+            text(
+                "INSERT INTO organizations (name, slug, created_at, updated_at) "
+                "VALUES ('Other', 'other', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+            )
+        )
+        conn.execute(
+            text(
+                "INSERT INTO customers (organization_id, name, email, created_at, updated_at) "
+                "SELECT id, 'Zed', 'zed@x.io', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP FROM organizations "
+                "WHERE slug = 'other'"
+            )
+        )
+
+    _in_database(_url(), other_organization)
+    result = invoke("migration:rollback")
+    assert result.exit_code == 1
+    assert "Traceback" not in result.output
+    assert "Rollback failed: customers has rows of other organizations" in result.output
+    assert "organization_id" in _columns("customers")
+    assert "user_roles" not in _tables()
+
+
+def test_backfill_slug_option_and_validation(project_db: Path) -> None:
+    _ok("migration:create", "-m", "initial")
+    _set_features(project_db, WITH)
+    bad = invoke("organizations:backfill", "--name", "Acme", "--slug", "Not A Slug")
+    assert bad.exit_code == 2
+    assert "--slug" in bad.output
+    _ok("organizations:backfill", "--name", "Acme Ltd.", "--slug", "acme-hq")
+    (backfill,) = (project_db / "migrations" / "versions").glob("*_organizations_backfill.py")
+    source = backfill.read_text()
+    assert "ORGANIZATION_NAME = 'Acme Ltd.'" in source
+    assert "ORGANIZATION_SLUG = 'acme-hq'" in source
+
+
+def test_backfill_needs_organizations(project_db: Path) -> None:
+    result = invoke("organizations:backfill", "--name", "Acme")
+    assert result.exit_code == 2
+    assert "This command needs the 'organizations' feature: add it to features in config/app.py" in result.output
+
+
+def test_new_project_with_organizations_is_not_refused(project_db: Path) -> None:
+    """Organizations on from the start: the tables are created whole, nothing needs a backfill."""
+    _set_features(project_db, WITH)
+    _ok("migration:create", "-m", "initial")
+    _ok("migration:run")
+    assert "No changes detected" in _ok("migration:create", "-m", "again").output

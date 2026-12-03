@@ -1,8 +1,8 @@
 # Quickstart
 
 Ten minutes from a checkout to a running multi-tenant API: REST and GraphQL, auth, policies and
-audit included. Every command below was run, in order, in a fresh directory, and its output
-checked. You need Python 3.12+ and `curl`; `jq` is used to pick values out of responses.
+audit included. Every command below was run, in order, from a fresh virtual environment, and its
+output checked. You need Python 3.12+ and `curl`; `jq` is used to pick values out of responses.
 
 The app is the reference shop in [`examples/shop`](../examples/shop): customers, orders, an
 approval step and a checkout. Its README explains the model, roles and policies in full.
@@ -17,66 +17,100 @@ branch does not have it yet, check that branch out after cloning.)
 git clone https://github.com/moluwole/Bast.git
 cd Bast
 python3 -m venv .venv && . .venv/bin/activate
-pip install -e ".[sqlite]"   # the sqlite extra brings the SQLite driver used below
+pip install -e ".[sqlite,auth]"   # kernel + the SQLite driver + the auth packages (see docs/modules.md)
 panther --help
 ```
 
 ```text
 Usage: panther [OPTIONS] COMMAND [ARGS]...
 
-  Bast: migrations and the development server.
+  Panther: migrations, keys, roles and the development server.
+
+Options:
+  --app TEXT  The app as module:attr (or set APP_MODULE).  [default: app:app]
+  --help      Show this message and exit.
 
 Commands:
-  migration:create    Write a migration for the changes in your models.
-  migration:run       Apply migrations to the database.
-  run                 Serve the app with Granian.
-  (and migration:rollback, migration:reset, generate:key, users:grant)
+  create:action           Write actions/<name>.py with an action class...
+  create:model            Write models/<name>.py with a model class NAME.
+  create:policy           Write policies/<name>.py with the policy for...
+  generate:key            Write a new random APP_KEY into ./.env.
+  migration:create        Write a migration for the changes in your models.
+  migration:reset         Undo every migration (drops the tables they...
+  migration:rollback      Undo the latest migration.
+  migration:run           Apply migrations to the database.
+  new                     Create a project directory NAME with no...
+  organizations:backfill  Write the migration that moves existing rows...
+  run                     Serve the app with Granian.
+  users:grant             Give the user EMAIL the role ROLE (app-wide, or...
 ```
+
+(`bast` is a deprecated alias of `panther`.) Bast's base install is only the kernel; each feature
+brings its own packages, so you install just the extras you use. Here: `sqlite` (the database
+feature and its driver) and `auth`.
 
 ## 2. Start a project from the shop
 
-Make a directory for your own project and copy the shop into it. It is an ordinary Python
-package, so this is also how you would lay out an app of your own.
+`panther new` creates a project directory with no features switched on and a fresh `APP_KEY` in
+its `.env`. Copy the shop into it. The shop is an ordinary Python package, so this is also how you
+would lay out an app of your own.
 
 ```sh
-mkdir ~/myshop && cd ~/myshop
-cp -r /path/to/Bast/examples/shop ./shop
+cd ..                      # out of the Bast checkout
+panther new myshop
+cd myshop
+cp -r ../Bast/examples/shop ./shop
 ```
 
-Configure it. A SQLite file keeps the quickstart free of setup; use Postgres for anything real
-(`pip install "Bast[postgres]"` and `postgresql+asyncpg://user:pass@host/db`).
+```text
+Created myshop/ with a new APP_KEY in myshop/.env
+Next: cd myshop && panther run   (features are chosen in config/app.py)
+```
+
+Every module is off until it is listed in `features`. The shop carries its own list in
+`shop/config/app.py` (a project of your own puts it in its `config/app.py`):
+
+```python
+features = ["database", "auth", "organizations", "audit", "mail"]
+```
+
+The `database` feature needs `DATABASE_URL`. A SQLite file keeps the quickstart free of setup; use
+Postgres for anything real (`pip install "Bast[postgres]"` and
+`postgresql+asyncpg://user:pass@host/db`). `panther new` already put `APP_KEY` in `.env` (it signs
+access tokens and must be at least 32 bytes; Bast refuses to start without it, and `panther
+generate:key` writes a new one). Add the database to the same file; real environment variables
+override it.
 
 ```sh
-export DATABASE_URL=sqlite+aiosqlite:///shop.db
-export APP_KEY=$(python3 -c "import secrets; print(secrets.token_urlsafe(48))")
+echo 'DATABASE_URL=sqlite+aiosqlite:///shop.db' >> .env
 ```
 
-You can put the same two lines (`DATABASE_URL=...`, `APP_KEY=...`) in a `.env` file in the
-project directory instead; real environment variables override it.
-
-`APP_KEY` signs access tokens and must be at least 32 bytes; Bast refuses to start
-without it.
+If a feature is missing something, Bast stops at start-up and says what to add: for example
+`'auth' needs 'database': add it to features in config/app.py`, or `APP_KEY must be at least 32
+bytes long`. [`docs/modules.md`](modules.md) lists each feature's requirements.
 
 ## 3. Create the database and run
 
 ```sh
-export APP_MODULE=shop.app:app
+export APP_MODULE=shop.app:app    # the app to serve; the default is app:app
 panther migration:create -m initial
 panther migration:run
 panther run
 ```
 
 ```text
-Generating .../migrations/versions/20261203_25b2cdc868e8_initial.py ...  done
-Created migrations/versions/20261203_25b2cdc868e8_initial.py
+Generating .../migrations/versions/20261203_f9b97e4d09b1_initial.py ...  done
+Created migrations/versions/20261203_f9b97e4d09b1_initial.py
 Migrated to head
-[INFO] Starting granian (main PID: 3238)
+[INFO] Starting granian (main PID: 41502)
 [INFO] Listening at: http://127.0.0.1:8000
+[INFO] Spawning worker-1 with PID: 41505
+[INFO] Started worker-1
 ```
 
 `migration:create` writes a migration for the difference between your models and the database;
 `migration:run` applies it. Leave the server running and use a second terminal for the rest (it listens
-on port 8000; `--port` changes that).
+on port 8000; `--port` changes that). In the second terminal, `cd` into `myshop` again.
 
 ## 4. Register, and create some data over REST
 
@@ -171,6 +205,7 @@ Listing is paginated: `GET /api/orders?first=25` returns `{"items": [...], "next
 
 ## Next
 
+- [`docs/modules.md`](modules.md): the features you can switch on, what each needs and gives.
 - [`examples/shop/README.md`](../examples/shop/README.md): the model, roles, policies, actions and audit.
 - [`design/`](../design/): how it fits together and why.
 - [`bench/RESULTS.md`](../bench/RESULTS.md): a first performance baseline.

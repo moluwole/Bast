@@ -1,7 +1,7 @@
 # The reference shop
 
 A small multi-tenant shop: customers, orders with lines, an approval step and a checkout. It is
-Bast Core's reference app: every guarantee Core makes (tenancy, policies, scopes, audit, events)
+Bast's reference app, with every feature switched on: every guarantee Bast makes (tenancy, policies, scopes, audit, events)
 is exercised through it, end to end, over both REST and GraphQL (`tests/e2e/test_shop.py`).
 
 ```
@@ -10,18 +10,27 @@ examples/shop/
   policies.py  who may do what, and what a clerk can see
   actions.py   ApproveOrder, Checkout
   app.py       app = create_app()  (and the create_app factory)
+  config/app.py   features = ["database", "auth", "organizations", "audit", "mail"]
+  .env.example    the settings it reads
 ```
+
+The shop uses all five features (see [`docs/modules.md`](../../docs/modules.md)); `create_app`
+reads them from this package's `config/app.py`, so it behaves the same from any working directory.
+The [quickstart](../../docs/quickstart.md) runs it end to end.
 
 ## Run it
 
 ```sh
+pip install -e ".[sqlite,auth]"          # from the repository root
 export DATABASE_URL=sqlite+aiosqlite:///shop.db
 export APP_KEY=change-me-to-at-least-32-random-bytes
 export APP_MODULE=examples.shop.app:app
-panther migration:create
+panther migration:create -m initial
 panther migration:run
 panther run
 ```
+
+(Or copy `.env.example` to `.env` and run `panther generate:key`.)
 
 `examples.shop.app:create_app` works wherever `:app` does (the CLI builds the app by calling it).
 

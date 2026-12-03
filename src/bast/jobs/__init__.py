@@ -7,6 +7,7 @@
 import asyncio
 from collections.abc import Sequence
 
+from bast.jobs import actions as actions  # registers `job_status` and its policies
 from bast.jobs.job import Job
 from bast.jobs.runner import run_one
 from bast.jobs.runtime import runtime

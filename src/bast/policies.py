@@ -1,7 +1,7 @@
 """Named policies (the one permission check every door uses) and per-model list scopes."""
 
 import inspect
-from collections.abc import Awaitable, Callable, Iterable, Iterator
+from collections.abc import Awaitable, Callable, Generator, Iterable
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
@@ -32,7 +32,7 @@ _policies.update(_BUILTINS)
 
 
 @contextmanager
-def _registry_snapshot() -> Iterator[None]:
+def _registry_snapshot() -> Generator[None]:
     """Restore the policy and scope registries on exit (test isolation); built-ins always survive."""
     saved_policies = dict(_policies)
     saved_scopes = {model: list(fns) for model, fns in _scopes.items()}

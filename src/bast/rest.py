@@ -157,8 +157,19 @@ async def handle(route: RestRoute, request: Request, settings: Settings) -> Resp
     """
     provider = get_hooks().session
     session: AbstractAsyncContextManager[None] = nullcontext() if provider is None else provider.request()
-    async with session:
-        return await _handle(route, request, settings)
+    try:
+        if request.method in _BODY_METHODS:
+            # Buffered before the request session takes a connection (ruling R1): a client that
+            # sends its body slowly never holds one. Parsed after the caller, as before, so a
+            # refused caller is still refused before its input is looked at.
+            await request.body()
+        async with session:
+            return await _handle(route, request, settings)
+    except BastError as exc:
+        return error_response(exc, action=route.spec.name)
+    except Exception:
+        logger.exception("Unhandled error in action %s", route.spec.name)
+        return internal_error_response()
 
 
 async def _handle(route: RestRoute, request: Request, settings: Settings) -> Response:

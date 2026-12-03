@@ -27,6 +27,7 @@ directly (`bast.context()`) let the original error escape.
 """
 
 import asyncio
+import logging
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
@@ -42,6 +43,8 @@ from bast._context import Context, RequestJoin
 from bast.database.engine import BastSession, get_database
 from bast.errors import BastError, InvalidInput
 from bast.hooks import AuditRecord, get_hooks
+
+logger = logging.getLogger("bast.database")
 
 # Key under which a session's owning Context is kept in `session.info` (read by the flush checks).
 SESSION_CONTEXT_KEY: Final = "bast_context"
@@ -106,7 +109,13 @@ class DatabaseSessions:
             yield
         finally:
             _request.reset(token)
-            await asyncio.shield(state.close())  # a cancelled request still returns its connection
+            try:
+                await asyncio.shield(state.close())  # a cancelled request still returns its connection
+            except Exception:
+                if not state.finished:
+                    raise
+                # The action's transaction has ended: a failure to close must not replace its answer.
+                logger.exception("Closing the request session failed")
 
     @asynccontextmanager
     async def scope(
@@ -141,7 +150,11 @@ class DatabaseSessions:
 @asynccontextmanager
 async def _joined(state: _RequestSession, ctx: Context, join: RequestJoin) -> AsyncGenerator[None]:
     """Run `ctx` on the request session: in its open transaction, else a new one. On error the
-    transaction is rolled back; on a clean exit "finish" commits it and "continue" leaves it open."""
+    transaction is rolled back. On a clean exit "continue" flushes (so a change `ctx` made is
+    checked against `ctx`'s rules, as its own commit would) and leaves the transaction open;
+    "finish" commits it. After "finish" every object is expunged, as closing the action's own
+    session would: its records (event payloads, the result) are detached, and nothing left dirty
+    in them can be flushed later by another transaction on the session."""
     session = await state.open()
     ctx.session = session
     previous = session.info.get(SESSION_CONTEXT_KEY)
@@ -153,6 +166,8 @@ async def _joined(state: _RequestSession, ctx: Context, join: RequestJoin) -> As
             yield
             if join == "finish":
                 await session.commit()
+            else:
+                await session.flush()
         except BaseException:
             await session.rollback()
             raise
@@ -160,6 +175,7 @@ async def _joined(state: _RequestSession, ctx: Context, join: RequestJoin) -> As
         session.info[SESSION_CONTEXT_KEY] = previous
         if join == "finish":
             state.finished = True
+            session.expunge_all()
 
 
 @asynccontextmanager

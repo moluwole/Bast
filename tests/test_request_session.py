@@ -25,7 +25,10 @@ from bast._context import context, system
 from bast.actions import registry as action_registry
 from bast.audit import AuditEntry
 from bast.auth import User
+from bast.auth.request import lookup
 from bast.database import engine as bast_db
+from bast.events import on
+from bast.hooks import Caller, get_hooks
 from bast.models import registry
 from bast.organizations import Organization
 from bast.pipeline import run_action
@@ -49,6 +52,7 @@ class Probe:
     def __init__(self) -> None:
         self.stalled = asyncio.Event()
         self.sessions: dict[str, Any] = {}
+        self.handled: list[str] = []
 
 
 def _define_shop_actions(probe: Probe) -> None:
@@ -106,7 +110,28 @@ def _define_shop_actions(probe: Probe) -> None:
             await Customer(name=name, email=f"{name}@x.io").save()
             await Organization(name="Again", slug="a").save()
 
-    del WriteThenFail, InnerContext, Stall, Collide
+    class EmitCustomer(Action):
+        """Save a customer and emit it."""
+
+        policy = "orders.create"
+
+        async def handle(self, ctx: Context, name: str) -> None:
+            customer = Customer(name=name, email=f"{name}@x.io")
+            await customer.save()
+            ctx.emit("test.customer_saved", customer)
+
+    @on("test.customer_saved")
+    async def rename(customer: Any) -> None:
+        try:
+            async with context(actor=SYSTEM, org=customer.organization_id, label="rename"):
+                customer.name = f"{customer.name}-renamed"
+                await customer.save()
+        except Exception as exc:
+            probe.handled.append(type(exc).__name__)
+            raise
+        probe.handled.append("saved")
+
+    del WriteThenFail, InnerContext, Stall, Collide, EmitCustomer, rename
 
 
 def _define_role_actions() -> None:
@@ -435,6 +460,101 @@ async def test_invalid_input_after_caller_closes_the_session(app_all: Bast, worl
         assert checked_out(app_all) == 0
     assert await audit_entries("create_customer") == []
     assert await customer_names(world.org) == set()
+
+
+# --- the request session's records do not outlive the action -------------------------------------
+
+
+async def test_event_handler_can_resave_a_payload(app_all: Bast, world: World, probe: Probe) -> None:
+    """The action's records are detached once it ends (as when its own session closed), so an event
+    handler can save an emitted record in a context of its own."""
+    async with _client(app_all) as client:
+        response = await client.post("/api/emit-customer", json={"name": "Ev"}, headers=member_headers(world))
+    assert response.status_code == 200, response.text
+    assert probe.handled == ["saved"]
+    assert await customer_names(world.org) == {"Ev-renamed"}
+    [entry] = await audit_entries("rename")
+    assert entry.outcome == "succeeded"
+    assert checked_out(app_all) == 0
+
+
+async def test_unflushed_change_in_a_caller_lookup_is_refused(app_all: Bast, world: World) -> None:
+    """A caller step that changes a record without saving it is refused when the lookup ends (as
+    its own commit refused it), not flushed later as the action's write."""
+
+    class Toucher:
+        async def resolve(self, spec: Any, headers: Any, caller: Caller) -> Caller:
+            async with lookup("auth.resolve"):
+                user = await User.where(id=world.member).first()
+                assert user is not None
+                user.name = "touched-by-lookup"
+            return caller
+
+    hooks = get_hooks()
+    hooks.callers = (*hooks.callers, Toucher())
+    async with _client(app_all) as client:
+        response = await client.post(
+            "/api/customers", json={"name": "A", "email": "a@x.io"}, headers=member_headers(world)
+        )
+    assert response.status_code == 500
+    async with context(actor=SYSTEM, org=None):
+        assert (await User.find_or_fail(world.member)).name == "Member"
+    assert await customer_names(world.org) == set()
+    assert checked_out(app_all) == 0
+
+
+# --- ruling R1: the body is read before a connection is taken -------------------------------------
+
+
+async def test_slow_body_holds_no_connection(app_all: Bast, world: World) -> None:
+    headers = [(name.lower().encode(), value.encode()) for name, value in member_headers(world).items()]
+    scope: dict[str, Any] = {
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST",
+        "scheme": "http", "path": "/api/customers", "raw_path": b"/api/customers", "query_string": b"",
+        "root_path": "", "headers": [*headers, (b"content-type", b"application/json")],
+        "server": ("test", 80), "client": ("127.0.0.1", 1234),
+    }
+    chunks = [b'{"name": "Slow", ', b'"email": "slow@x.io"}']
+    waiting, release, done = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    sent: list[dict[str, Any]] = []
+
+    async def receive() -> dict[str, Any]:
+        if chunks:
+            if len(chunks) == 1:
+                waiting.set()
+                await release.wait()
+            return {"type": "http.request", "body": chunks.pop(0), "more_body": bool(chunks)}
+        await done.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message: dict[str, Any]) -> None:
+        sent.append(message)
+        if message["type"] == "http.response.body" and not message.get("more_body"):
+            done.set()
+
+    with count_request_queries(app_all.database.engine) as counts:
+        task = asyncio.create_task(app_all(scope, receive, send))
+        await asyncio.wait_for(waiting.wait(), timeout=10)
+        await asyncio.sleep(0.05)
+        assert counts.checkouts == 0 and checked_out(app_all) == 0
+        release.set()
+        await asyncio.wait_for(task, timeout=10)
+    assert sent[0]["status"] == 201
+    assert counts.checkouts == 1
+    assert checked_out(app_all) == 0
+    assert await customer_names(world.org) == {"Slow"}
+
+
+async def test_bad_token_with_invalid_body_is_still_401(app_all: Bast, world: World) -> None:
+    headers = {"Authorization": "Bearer not-a-token", "X-Organization": str(world.org)}
+    async with _client(app_all) as client:
+        not_json = await client.post("/api/customers", content=b"{not json", headers=headers)
+        invalid = await client.post("/api/customers", json={"name": 1}, headers=headers)
+        outsider = await client.post(
+            "/api/customers", content=b"{not json", headers={**bearer(world.outsider), "X-Organization": str(world.org)}
+        )
+    assert (not_json.status_code, invalid.status_code, outsider.status_code) == (401, 401, 403)
+    assert checked_out(app_all) == 0
 
 
 # --- GraphQL is unchanged ---------------------------------------------------------------------------

@@ -24,10 +24,10 @@ from bast.actions import ActionSpec
 from bast.actions import registry as action_registry
 from bast.auth import ApiKey, User, hash_password, issue_access_token, new_api_key, resolve_request
 from bast.auth.models import UserRole
-from bast.auth.request import lookup
+from bast.auth.request import AuthStep, lookup
 from bast.database import Database
 from bast.database import engine as bast_db
-from bast.doors import resolve_caller, run_caller_steps
+from bast.doors import resolve_caller, run_caller_steps, user_check_deferred
 from bast.errors import ConfigurationError, MissingContextError, Unauthenticated
 from bast.hooks import Caller, get_hooks
 from bast.models import registry
@@ -311,6 +311,31 @@ async def test_step_alone_opens_its_own_lookup(database: Database, own_world: Wo
     assert counts.lookups == ["auth.resolve"]
     with pytest.raises(MissingContextError):
         current_context()
+
+
+async def test_public_auth_step_checks_the_user_itself(database: Database, own_world: World, settings: Settings) -> None:
+    """Ruling R2: called directly (not by the doors' fold), the exported `AuthStep` never returns a
+    caller whose account is unchecked, even with organizations on."""
+    assert "organizations" in get_hooks().features
+    step = AuthStep(settings)
+    with pytest.raises(Unauthenticated):
+        await step.resolve_headers(bearer(own_world.inactive_member), Caller())
+    with pytest.raises(Unauthenticated):
+        await step.resolve(action_registry["login"], Headers(bearer(own_world.inactive_member)), Caller())
+    with pytest.raises(Unauthenticated):
+        await step.resolve_headers(bearer(10_000_000), Caller())  # a deleted (never existing) user
+    caller = await step.resolve_headers(bearer(own_world.member), Caller())
+    assert caller == Caller(Actor(type="user", id=str(own_world.member)), None)
+    assert caller.pending_user_id is None
+    assert not user_check_deferred()
+
+
+async def test_resolve_request_never_returns_a_pending_caller(
+    database: Database, own_world: World, settings: Settings
+) -> None:
+    for headers in (bearer(own_world.inactive_member), {**bearer(own_world.inactive_member), "X-Organization": "x"}):
+        with pytest.raises(Unauthenticated):
+            await resolve_request(headers, settings)
 
 
 async def test_lookup_joins_the_shared_one_only_while_it_is_open(database: Database) -> None:

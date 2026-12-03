@@ -12,8 +12,8 @@ from bast._context import ANONYMOUS, Actor, Context, current_context, open_conte
 from bast.actions import ActionSpec
 from bast.auth.models import ApiKey, User, UserRole
 from bast.auth.tokens import decode_access_token, hash_token, parse_api_key
-from bast.doors import API_KEY_HEADER, organizations_disabled
-from bast.errors import InvalidInput, Unauthenticated
+from bast.doors import API_KEY_HEADER, organizations_disabled, user_check_deferred
+from bast.errors import ConfigurationError, InvalidInput, Unauthenticated
 from bast.hooks import Caller, CallerDenied, get_hooks
 from bast.models.query import _execute  # pyright: ignore[reportPrivateUsage]  # the query API's error translation
 from bast.settings import Settings
@@ -42,9 +42,11 @@ class AuthStep:
     """The `auth` feature's caller step (`bast.hooks.CallerStep`): who is calling.
 
     - `Authorization: Bearer <access token>`: the user. With `organizations` it has no roles yet
-      (they come from a membership, see `bast.organizations.request.OrganizationStep`), and the
-      account itself is checked by that step (`Caller.pending_user_id`), in the same query as
-      the membership; without it, the user and their app-wide roles (`UserRole`), in one query.
+      (they come from a membership, see `bast.organizations.request.OrganizationStep`); run by
+      the doors (`bast.doors.user_check_deferred()`) the account itself is left to that step
+      (`Caller.pending_user_id`), to be checked in the same query as the membership, and called
+      directly it is checked here. Without `organizations`, the user and their app-wide roles
+      (`UserRole`), in one query.
     - `X-API-Key: bast_<prefix>_<secret>`: the key, with its role; with `organizations` in the
       organization it is bound to, without it app-wide.
     - Neither: the caller it is given (anonymous).
@@ -60,17 +62,24 @@ class AuthStep:
         return await self.resolve_headers(headers, caller)
 
     async def resolve_headers(self, headers: Headers, caller: Caller) -> Caller:
-        """`resolve` for any headers: a mapping or an iterable of `(name, value)` pairs."""
-        lowered = single_valued(headers, {"authorization", API_KEY_HEADER})
-        authorization = lowered.get("authorization")
-        api_key = lowered.get(API_KEY_HEADER)
-        if authorization is not None and api_key is not None:
-            raise InvalidInput("Send either an Authorization header or an X-API-Key header, not both")
-        if authorization is not None:
-            return await _resolve_user(_bearer_token(authorization))
-        if api_key is not None:
-            return await _resolve_api_key(api_key)
-        return caller
+        """`resolve` for any headers: a mapping or an iterable of `(name, value)` pairs. The
+        caller returned is checked, unless the doors' fold lets the check be deferred (ruling R2)."""
+        return await _resolve_credentials(headers, caller, defer_user_check=user_check_deferred())
+
+
+async def _resolve_credentials(headers: Headers, caller: Caller, *, defer_user_check: bool) -> Caller:
+    """`AuthStep.resolve_headers`; with `defer_user_check` (and `organizations`) the user's
+    account is left pending for the organization step."""
+    lowered = single_valued(headers, {"authorization", API_KEY_HEADER})
+    authorization = lowered.get("authorization")
+    api_key = lowered.get(API_KEY_HEADER)
+    if authorization is not None and api_key is not None:
+        raise InvalidInput("Send either an Authorization header or an X-API-Key header, not both")
+    if authorization is not None:
+        return await _resolve_user(_bearer_token(authorization), defer_user_check=defer_user_check)
+    if api_key is not None:
+        return await _resolve_api_key(api_key)
+    return caller
 
 
 async def resolve_request(headers: Headers, settings: Settings) -> tuple[Actor, int | None]:
@@ -89,11 +98,14 @@ async def resolve_request(headers: Headers, settings: Settings) -> tuple[Actor, 
     organizations = "organizations" in get_hooks().features
     if not organizations and any(name.lower() == organization_header for name, _ in pairs):
         raise organizations_disabled(settings)
-    caller = await AuthStep(settings).resolve_headers(pairs, Caller(ANONYMOUS, None))
+    # The organization step runs next and checks the account with the membership: one query.
+    caller = await _resolve_credentials(pairs, Caller(ANONYMOUS, None), defer_user_check=organizations)
     if organizations:
         from bast.organizations.request import OrganizationStep
 
         caller = await OrganizationStep(settings).resolve_headers(pairs, caller)
+    if caller.pending_user_id is not None:
+        raise ConfigurationError("resolve_request left the user unchecked")
     return caller.actor, caller.organization_id
 
 
@@ -121,11 +133,14 @@ def _bearer_token(authorization: str) -> str:
     return token
 
 
-async def _resolve_user(token: str) -> Caller:
+async def _resolve_user(token: str, *, defer_user_check: bool) -> Caller:
     user_id = decode_access_token(token)
     if "organizations" in get_hooks().features:
-        # The organizations step checks the account, with the membership when it needs one.
-        return Caller(Actor(type="user", id=str(user_id)), None, pending_user_id=user_id)
+        pending = Caller(Actor(type="user", id=str(user_id)), None, pending_user_id=user_id)
+        if defer_user_check:
+            # The organizations step checks the account, with the membership when it needs one.
+            return pending
+        return await confirm_user(pending)
     users, user_roles = User.__table__, UserRole.__table__
     statement = (
         select(users.c.is_active, user_roles.c.role)

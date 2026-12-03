@@ -36,10 +36,13 @@ if TYPE_CHECKING:
 class Caller:
     """Who a request is from, and which organization it acts in.
 
-    `pending_user_id`: a user whose token is valid but whose account (exists, is active) a later
-    caller step still has to check, so it can do so in the same query as its own lookup (the
-    `auth` step leaves it for the `organizations` step). The doors refuse a caller still pending
-    once every step has run.
+    `pending_user_id`: a user whose token is valid but whose account (exists, is active) is not
+    checked yet; while it is set, `actor` must not be trusted. Only a step run by the doors' fold
+    (`bast.doors.run_caller_steps`, while `bast.doors.user_check_deferred()` is true) may return
+    such a caller, leaving the check to a later step so it is done in the same query as that
+    step's own lookup (the `auth` step leaves it for the `organizations` step). The fold refuses a
+    caller still pending once every step has run (ConfigurationError); everywhere else a step
+    returns a checked caller (`pending_user_id` None).
     """
 
     actor: Actor = ANONYMOUS
@@ -61,6 +64,10 @@ class CallerStep(Protocol):
 
         May raise `Unauthenticated`, `PolicyDenied` (`CallerDenied` when the credentials were
         valid) or `InvalidInput`.
+
+        Pending users (`Caller.pending_user_id`): a step given a pending caller checks the account
+        (or passes it on unchanged, if it does not look at users); a step returns a new pending
+        caller only while `bast.doors.user_check_deferred()` is true, and otherwise a checked one.
         """
         ...
 

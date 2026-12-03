@@ -1,6 +1,6 @@
 # 0003 — Faster caller resolution
 
-- **Status:** Accepted (step 1); step 2 is decided by measurement
+- **Status:** Accepted; step 1 and step 2 implemented (step 2 taken on the step-1 ladder, see below)
 - **Date:** 2026-12-03
 - **Builds on:** [0001 — Bast 2.0 Core](0001-core.md) and 0002 Phase 1 (opt-in modules). Every 0001 guarantee holds unchanged.
 
@@ -35,6 +35,8 @@ The FastAPI app does the same work in one session.
 - **Organizations on, bearer token and an organization header:** the user and their membership role in that organization come back in one query (user left-joined to `memberships` for that organization). The `organizations` feature supplies this query. The `auth` step never imports anything from organizations; the organizations feature extends the auth step's user lookup through a small hook.
 - **API keys:** unchanged, one query.
 
+**Who checks the account (ruling R2).** With organizations on, the `auth` step leaves the user's account unchecked (`Caller.pending_user_id`) for the `organizations` step, which checks it in the same query as the membership. It does so only inside the doors' fold (`run_caller_steps`, which sets `user_check_deferred()` for its duration and refuses a caller still pending at its end). The exported `AuthStep`, called any other way, checks the account itself and never returns a pending caller; `resolve_request` refuses one.
+
 **Behaviour stays the same, including which error wins:**
 
 - A bad, expired or inactive-user token is still `Unauthenticated` before the organization header is even looked at.
@@ -44,9 +46,9 @@ The FastAPI app does the same work in one session.
 
 **GraphQL** already resolves the caller once per request and caches it. It gets the same single lookup and the same joined queries.
 
-## Step 2: approach C (conditional)
+## Step 2: approach C
 
-C runs only if, after step 1, the ladder still shows Bast behind FastAPI at rungs 3–5. Its design is as follows.
+C was to run only if, after step 1, the ladder still showed Bast behind FastAPI. It did: the step-1 ladder (`bench/RESULTS.md`, "Caller resolution, step 1") had Bast behind on requests/s in every row at rungs 2–5, by 4% to 19%, and ahead on both measures in none. So step 2 was taken. Its design is as follows.
 
 - **One session per REST request.** The REST door opens it, and caller lookups and the action share one transaction.
 - **The action's context owns the commit.** It commits or rolls back exactly where it does today.
@@ -54,8 +56,11 @@ C runs only if, after step 1, the ladder still shows Bast behind FastAPI at rung
 - **Refused callers:** the transaction is rolled back, then the "denied" entry is written as today.
 - **GraphQL** keeps one session per root field, because root fields run concurrently.
 - **Outside the doors nothing changes.** `bast.context()` and code-level `run_action` behave exactly as today.
+- **The body is read before the request session opens (ruling R1).** The REST door buffers a body-carrying request's body before it takes a connection, so a client that sends its body slowly never holds one; this is what FastAPI does too. The body is still parsed after the caller is resolved, so precedence is unchanged (a refused caller is refused before its input is looked at). The cost: an unauthenticated request's body is read before it is refused.
+- **The connection is returned before events (release before events).** Once the action's audit entry is written (succeeded, failed or denied), the pipeline releases the request session (`SessionProvider.release_request`) and only then dispatches the action's events. An event handler never holds the request's connection, and one that opens `bast.context()` needs only its own; nothing after the audit holds it.
+- **Nothing is shared through the identity map.** The caller lookup's records are expunged when the lookup ends and the action's when it ends, as closing their own sessions would: the action loads fresh instances, and event payloads and the result are detached.
 
-C would get its own plan and its own review once the step 1 numbers are in.
+Step 2 had its own plan and review.
 
 ## Verification (step 1)
 
@@ -68,3 +73,18 @@ C would get its own plan and its own review once the step 1 numbers are in.
 
 - The existing suite passes on SQLite and Postgres 16. This includes every caller-resolution and refused-caller test, unchanged.
 - The ladder is re-run for rungs 2–5, and the results are recorded in `bench/RESULTS.md` next to the Phase 1 run. The decision on step 2 is taken from those numbers.
+
+## Verification (step 2)
+
+- `tests/test_request_session.py` counts checkouts and transactions over a whole REST request (every checkout and BEGIN on the engine):
+
+  | Request | Checkouts | Transactions |
+  |---|---|---|
+  | mutating action, with the audit log | 1 | 2 (caller lookup and action; then the audit entry) |
+  | mutating action, without the audit log | 1 | 1 |
+  | read-only action | 1 | 1 |
+  | refused caller (non-member, inactive user) on a mutating action | 1 | 2 (the lookup, rolled back; then the "denied" entry) |
+  | refused caller whose token does not decode | 1 (the "denied" entry's) | 1 |
+
+- The same file covers the review focus: a context opened inside an action's `handle` keeps its own session and commits on its own; an action that raises after writing is rolled back and audited "failed"; a cancelled request returns its connection; a 422 after a successful lookup closes the session with no audit entry; a slow body holds no connection; an event handler holds no request connection; the action never reuses a lookup's record; GraphQL and `bast.context()` keep step 1's counts.
+- The existing suite passes on SQLite and Postgres 16, unchanged. The ladder was re-run for rungs 2–5 (`bench/RESULTS.md`, "Caller resolution, step 2").

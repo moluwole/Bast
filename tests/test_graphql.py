@@ -26,6 +26,7 @@ from bast.models.query import Query
 from bast.organizations import Membership, Organization
 from tests.conftest import ALL_FEATURES
 from tests.support import shop_actions as _shop_actions  # noqa: F401  # registers once, outside any snapshot
+from tests.support.caller_counts import count_caller_queries
 from tests.support.shop_models import Customer, Order, OrderItem
 
 SYSTEM = system("test")
@@ -266,7 +267,7 @@ async def test_public_action_ignores_org_header(client: httpx.AsyncClient) -> No
 
 
 async def test_public_and_other_fields_in_one_request_resolve_their_own_caller(
-    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+    app: Bast, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The per-request caller cache is keyed by what resolving reads of the field's action (public or
     not): a public field never reuses the caller (or the refusal) resolved for another field."""
@@ -281,8 +282,12 @@ async def test_public_and_other_fields_in_one_request_resolve_their_own_caller(
 
     monkeypatch.setattr(graphql_door, "resolve_caller", spy)
 
-    signed = await gql(client, "{ a: countOrders p: ping b: countOrders q: ping }", auth)
+    with count_caller_queries(app.database.engine) as counts:
+        signed = await gql(client, "{ a: countOrders p: ping b: countOrders q: ping }", auth)
     assert "errors" not in signed, signed
+    # One lookup (one connection, one query) for each kind of caller resolved.
+    assert (counts.caller_checkouts, counts.caller_statements) == (2, 2)
+    assert counts.lookups == ["caller.resolve", "caller.resolve"]
     assert signed["data"]["a"] == signed["data"]["b"] == 1
     assert signed["data"]["p"] == {"reply": "pong", "organization_id": None, "actor": "user"}
     assert sorted(publicness) == [False, True]  # once per kind, whatever the number of fields

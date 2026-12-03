@@ -3,11 +3,13 @@
 import re
 from typing import Final
 
+from sqlalchemy import and_, select
 from starlette.datastructures import Headers as RequestHeaders
 
 from bast._context import Actor
 from bast.actions import ActionSpec
-from bast.auth.request import Headers, lookup, single_valued
+from bast.auth.models import User
+from bast.auth.request import Headers, confirm_user, invalid_access_token, lookup, lookup_rows, single_valued
 from bast.errors import InvalidInput, Unauthenticated
 from bast.hooks import Caller, CallerDenied
 from bast.organizations.models import Membership
@@ -21,14 +23,16 @@ class OrganizationStep:
     step: which organization the caller acts in, from the organization header.
 
     - No header: the caller as the `auth` step left it (a user in no organization, an API key in
-      its own).
+      its own), with the user's account checked (see `bast.auth.request.confirm_user`).
     - A user: must be a member of that organization (`CallerDenied` otherwise) and gets that
-      membership's role.
+      membership's role. The account and the membership come back in one query; a gone or
+      inactive account is `Unauthenticated`, before membership is considered.
     - An API key: the header must name the key's own organization (`CallerDenied` otherwise).
     - No credentials: `Unauthenticated`.
 
     A header that is not an organization id, or is sent twice (in any letter case), is
-    `InvalidInput`.
+    `InvalidInput`, unless the user's account is gone or inactive (`Unauthenticated` wins, as it
+    did when the `auth` step checked the account itself).
     """
 
     def __init__(self, settings: Settings) -> None:
@@ -40,17 +44,25 @@ class OrganizationStep:
     async def resolve_headers(self, headers: Headers, caller: Caller) -> Caller:
         """`resolve` for any headers: a mapping or an iterable of `(name, value)` pairs."""
         name = self._settings.organization_header.lower()
-        org_id = self._organization_id(single_valued(headers, {name}).get(name))
+        try:
+            org_id = self._organization_id(single_valued(headers, {name}).get(name))
+        except InvalidInput:
+            await confirm_user(caller)  # an unusable account is Unauthenticated first
+            raise
         if org_id is None:
-            return caller
+            return await confirm_user(caller)
         actor = caller.actor
         if actor.type == "user":
             assert actor.id is not None
-            async with lookup("organizations.resolve"):
-                membership = await Membership.where(user_id=int(actor.id), organization_id=org_id).first()
-            if membership is None:
+            if caller.pending_user_id is not None:
+                role = await _account_and_membership(caller.pending_user_id, org_id)
+            else:
+                async with lookup("organizations.resolve"):
+                    membership = await Membership.where(user_id=int(actor.id), organization_id=org_id).first()
+                role = None if membership is None else membership.role
+            if role is None:
                 raise CallerDenied("You are not a member of this organization", actor)
-            return Caller(Actor(type="user", id=actor.id, roles=frozenset({membership.role})), org_id)
+            return Caller(Actor(type="user", id=actor.id, roles=frozenset({role})), org_id)
         if actor.type == "api_key":
             if org_id != caller.organization_id:
                 raise CallerDenied("This API key belongs to another organization", actor)
@@ -64,3 +76,21 @@ class OrganizationStep:
             header = self._settings.organization_header
             raise InvalidInput(f"{header} must be an organization id", details={header: "Must be an integer"})
         return int(value)
+
+
+async def _account_and_membership(user_id: int, org_id: int) -> str | None:
+    """The user's role in organization `org_id` (None: not a member), with the account checked in
+    the same query: `Unauthenticated` if it is gone or inactive."""
+    users, memberships = User.__table__, Membership.__table__
+    on = and_(memberships.c.user_id == users.c.id, memberships.c.organization_id == org_id)
+    statement = (
+        select(users.c.is_active, memberships.c.role)
+        .select_from(users.outerjoin(memberships, on))
+        .where(users.c.id == user_id)
+    )
+    async with lookup("organizations.resolve"):
+        rows = await lookup_rows(statement)
+    if not rows or not rows[0].is_active:
+        raise invalid_access_token()
+    role: str | None = rows[0].role  # one membership per user and organization: at most one row
+    return role

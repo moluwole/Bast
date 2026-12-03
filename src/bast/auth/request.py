@@ -1,19 +1,21 @@
 """Resolving a request's credentials into an Actor (the `auth` feature's caller step)."""
 
 import hmac
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
-from typing import Final, cast
+from typing import Any, Final, cast
 
+from sqlalchemy import Executable, Row, select
 from starlette.datastructures import Headers as RequestHeaders
 
-from bast._context import ANONYMOUS, Actor, Context, open_context, system
+from bast._context import ANONYMOUS, Actor, Context, current_context, open_context, shared_caller_lookup, system
 from bast.actions import ActionSpec
 from bast.auth.models import ApiKey, User, UserRole
 from bast.auth.tokens import decode_access_token, hash_token, parse_api_key
 from bast.doors import API_KEY_HEADER, organizations_disabled
 from bast.errors import InvalidInput, Unauthenticated
 from bast.hooks import Caller, CallerDenied, get_hooks
+from bast.models.query import _execute  # pyright: ignore[reportPrivateUsage]  # the query API's error translation
 from bast.settings import Settings
 
 _AUTH_ACTOR: Final = system("auth")
@@ -22,15 +24,27 @@ _AUTH_ACTOR: Final = system("auth")
 Headers = Mapping[str, str] | Iterable[tuple[str, str]]
 
 
-__all__ = ["API_KEY_HEADER", "AuthStep", "CallerDenied", "Headers", "resolve_request", "single_valued"]
+__all__ = [
+    "API_KEY_HEADER",
+    "AuthStep",
+    "CallerDenied",
+    "Headers",
+    "confirm_user",
+    "invalid_access_token",
+    "lookup",
+    "lookup_rows",
+    "resolve_request",
+    "single_valued",
+]
 
 
 class AuthStep:
     """The `auth` feature's caller step (`bast.hooks.CallerStep`): who is calling.
 
     - `Authorization: Bearer <access token>`: the user. With `organizations` it has no roles yet
-      (they come from a membership, see `bast.organizations.request.OrganizationStep`); without
-      it, the user's app-wide roles (`UserRole`).
+      (they come from a membership, see `bast.organizations.request.OrganizationStep`), and the
+      account itself is checked by that step (`Caller.pending_user_id`), in the same query as
+      the membership; without it, the user and their app-wide roles (`UserRole`), in one query.
     - `X-API-Key: bast_<prefix>_<secret>`: the key, with its role; with `organizations` in the
       organization it is bound to, without it app-wide.
     - Neither: the caller it is given (anonymous).
@@ -53,7 +67,7 @@ class AuthStep:
         if authorization is not None and api_key is not None:
             raise InvalidInput("Send either an Authorization header or an X-API-Key header, not both")
         if authorization is not None:
-            return Caller(await _resolve_user(_bearer_token(authorization)), None)
+            return await _resolve_user(_bearer_token(authorization))
         if api_key is not None:
             return await _resolve_api_key(api_key)
         return caller
@@ -107,16 +121,48 @@ def _bearer_token(authorization: str) -> str:
     return token
 
 
-async def _resolve_user(token: str) -> Actor:
+async def _resolve_user(token: str) -> Caller:
     user_id = decode_access_token(token)
-    roles: frozenset[str] = frozenset()
+    if "organizations" in get_hooks().features:
+        # The organizations step checks the account, with the membership when it needs one.
+        return Caller(Actor(type="user", id=str(user_id)), None, pending_user_id=user_id)
+    users, user_roles = User.__table__, UserRole.__table__
+    statement = (
+        select(users.c.is_active, user_roles.c.role)
+        .select_from(users.outerjoin(user_roles, user_roles.c.user_id == users.c.id))
+        .where(users.c.id == user_id)
+    )
     async with lookup("auth.resolve"):
-        user = await User.find(user_id)
-        if user is not None and user.is_active and "organizations" not in get_hooks().features:
-            roles = frozenset(row.role for row in await UserRole.where(user_id=user.id).get())
-    if user is None or not user.is_active:
-        raise Unauthenticated("Invalid or expired access token")
-    return Actor(type="user", id=str(user.id), roles=roles)
+        rows = await lookup_rows(statement)
+    if not rows or not rows[0].is_active:
+        raise invalid_access_token()
+    roles = frozenset(row.role for row in rows if row.role is not None)
+    return Caller(Actor(type="user", id=str(user_id), roles=roles), None)
+
+
+async def confirm_user(caller: Caller) -> Caller:
+    """`caller` with its pending user (`Caller.pending_user_id`) checked, in one query:
+    `Unauthenticated` if the account is gone or inactive. A caller with none is returned as is."""
+    user_id = caller.pending_user_id
+    if user_id is None:
+        return caller
+    users = User.__table__
+    async with lookup("auth.resolve"):
+        rows = await lookup_rows(select(users.c.is_active).where(users.c.id == user_id))
+    if not rows or not rows[0].is_active:
+        raise invalid_access_token()
+    return Caller(caller.actor, caller.organization_id)
+
+
+def invalid_access_token() -> Unauthenticated:
+    """The error for a token whose user is gone or inactive (the same as for a bad token)."""
+    return Unauthenticated("Invalid or expired access token")
+
+
+async def lookup_rows(statement: Executable) -> Sequence[Row[Any]]:
+    """The rows `statement` returns in the current lookup, with the query API's error translation
+    (a value the database rejects is InvalidInput)."""
+    return (await _execute(current_context().session, statement)).all()
 
 
 async def _resolve_api_key(value: str) -> Caller:
@@ -135,7 +181,13 @@ async def _resolve_api_key(value: str) -> Caller:
 
 
 def lookup(label: str) -> AbstractAsyncContextManager[Context]:
-    """A read-only context for resolving a caller: nothing here may write."""
+    """A read-only context for resolving a caller: nothing here may write.
+
+    Inside the doors' shared caller lookup (`bast._context.caller_lookup`) it is that one (no new
+    session); on its own, as `resolve_request` and tests run a step, it opens its own."""
+    shared = shared_caller_lookup()
+    if shared is not None:
+        return shared
     return open_context(
         actor=_AUTH_ACTOR, org=None, via="internal", label=label, defer_events=False, read_only=True,
         audit_writes=True,

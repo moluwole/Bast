@@ -8,9 +8,9 @@ from typing import Any, Final
 
 from starlette.datastructures import Headers
 
-from bast._context import ANONYMOUS, Via
+from bast._context import ANONYMOUS, Via, caller_lookup
 from bast.actions import ActionSpec, runs_with
-from bast.errors import BastError, InvalidInput, PolicyDenied, Unauthenticated
+from bast.errors import BastError, ConfigurationError, InvalidInput, PolicyDenied, Unauthenticated
 from bast.hooks import AuditRecord, Caller, CallerDenied, get_hooks
 from bast.serialization import to_jsonable
 from bast.settings import Settings
@@ -72,10 +72,20 @@ async def resolve_caller(spec: ActionSpec, headers: Headers, settings: Settings)
 
 async def run_caller_steps(spec: ActionSpec, headers: Headers) -> Caller:
     """Fold the installed caller steps over `headers`, starting from an anonymous caller in no
-    organization (which is who calls when no step is installed)."""
+    organization (which is who calls when no step is installed).
+
+    The steps share one read-only lookup (`caller_lookup`): one session and transaction for all
+    of them. A caller still pending a user check after every step is a misconfiguration
+    (ConfigurationError): it must never reach an action.
+    """
     caller = Caller()
-    for step in get_hooks().callers:
-        caller = await step.resolve(spec, headers, caller)
+    async with caller_lookup():
+        for step in get_hooks().callers:
+            caller = await step.resolve(spec, headers, caller)
+    if caller.pending_user_id is not None:
+        raise ConfigurationError(
+            "a caller step left the user unchecked (is the 'organizations' caller step installed after 'auth'?)"
+        )
     return caller
 
 

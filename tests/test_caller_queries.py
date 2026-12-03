@@ -1,0 +1,398 @@
+"""What resolving the caller costs: one lookup (one connection, one transaction) and one query.
+
+Counts follow ruling R1: the checkouts, transactions and SQL statements issued while the active
+context is a caller lookup (`caller.resolve`, `auth.resolve` or `organizations.resolve`); what the
+action's own context does afterwards is not counted (see `tests.support.caller_counts`).
+"""
+
+import os
+import sys
+from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from pydantic import SecretStr
+from starlette.datastructures import Headers
+
+from bast import Bast, Settings
+from bast import rest as rest_door
+from bast._context import ANONYMOUS, Actor, caller_lookup, context, current_context, system
+from bast.actions import ActionSpec
+from bast.actions import registry as action_registry
+from bast.auth import ApiKey, User, hash_password, issue_access_token, new_api_key, resolve_request
+from bast.auth.models import UserRole
+from bast.auth.request import lookup
+from bast.database import Database
+from bast.database import engine as bast_db
+from bast.doors import resolve_caller, run_caller_steps
+from bast.errors import ConfigurationError, MissingContextError, Unauthenticated
+from bast.hooks import Caller, get_hooks
+from bast.models import registry
+from bast.organizations import Membership, Organization
+from tests.conftest import ALL_FEATURES
+from tests.support import shop_actions as _shop_actions  # noqa: F401  # registers once, outside any snapshot
+from tests.support.caller_counts import CallerCounts, count_caller_queries
+
+SYSTEM = system("test")
+SECRET = SecretStr("caller-queries-tests-secret-key-at-least-32-bytes")
+PASSWORD = "correct horse battery"
+
+
+def _url(tmp_path: Path, name: str) -> str:
+    return os.environ.get("TEST_DATABASE_URL") or f"sqlite+aiosqlite:///{tmp_path}/{name}.db"
+
+
+async def _built(app: Bast) -> AsyncIterator[Bast]:
+    engine = app.database.engine
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(registry.metadata.create_all)
+        yield app
+    finally:
+        async with engine.begin() as conn:
+            await conn.run_sync(registry.metadata.drop_all)
+        await engine.dispose()
+        bast_db.reset()
+
+
+@pytest.fixture
+async def app_all(tmp_path: Path) -> AsyncIterator[Bast]:
+    """tests/apps/minishop.py with every feature on (organizations included)."""
+    sys.modules.pop("tests.apps.minishop", None)
+    settings = Settings(database_url=_url(tmp_path, "all"), app_key=SECRET)
+    app = Bast(modules=["tests.apps.minishop"], features=ALL_FEATURES, settings=settings)
+    async for built in _built(app):
+        yield built
+
+
+@pytest.fixture
+async def app_no_orgs(tmp_path: Path, fresh_process: None) -> AsyncIterator[Bast]:
+    """tests/apps/roleshop.py: database, auth and audit, no organizations (app-wide roles)."""
+    sys.modules.pop("tests.apps.roleshop", None)
+    app = Bast(
+        modules=["tests.apps.roleshop"],
+        features=["database", "auth", "audit"],
+        settings=Settings(database_url=_url(tmp_path, "no_orgs"), app_key=SECRET),
+    )
+    async for built in _built(app):
+        yield built
+
+
+def _client(app: Bast) -> httpx.AsyncClient:
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
+
+
+async def count_during(
+    app: Bast, request: Callable[[], Awaitable[httpx.Response]]
+) -> tuple[httpx.Response, CallerCounts]:
+    with count_caller_queries(app.database.engine) as counts:
+        response = await request()
+    return response, counts
+
+
+def bearer(user_id: int) -> dict[str, str]:
+    return {"Authorization": f"Bearer {issue_access_token(user_id)}"}
+
+
+async def make_user(email: str, *, active: bool = True, roles: tuple[str, ...] = ()) -> int:
+    async with context(actor=SYSTEM, org=None):
+        user = User(email=email, password_hash=hash_password(PASSWORD), name="Someone", is_active=active)
+        await user.save()
+        for role in roles:
+            await UserRole(user_id=user.id, role=role).save()
+        return user.id
+
+
+@dataclass
+class World:
+    org: int
+    other_org: int
+    member: int  # owner of `org`
+    inactive_member: int  # inactive, but still an admin of `org`
+    outsider: int  # active, member of nothing
+    key: str  # API key of `org`, role "agent"
+
+
+async def make_world() -> World:
+    async with context(actor=SYSTEM, org=None):
+        org = Organization(name="A", slug="a")
+        other = Organization(name="B", slug="b")
+        await org.save()
+        await other.save()
+        member = User(email="member@x.io", password_hash=hash_password(PASSWORD), name="Member")
+        inactive = User(email="gone@x.io", password_hash=hash_password(PASSWORD), name="Gone", is_active=False)
+        outsider = User(email="outsider@x.io", password_hash=hash_password(PASSWORD), name="Outsider")
+        for user in (member, inactive, outsider):
+            await user.save()
+        await Membership(user_id=member.id, organization_id=org.id, role="owner").save()
+        await Membership(user_id=inactive.id, organization_id=org.id, role="admin").save()
+        plain, prefix, secret_hash = new_api_key()
+        await ApiKey(name="ci", prefix=prefix, secret_hash=secret_hash, role="agent", organization_id=org.id).save()
+        return World(org.id, other.id, member.id, inactive.id, outsider.id, plain)
+
+
+@pytest.fixture
+async def world(app_all: Bast) -> World:
+    return await make_world()
+
+
+def spec(name: str) -> ActionSpec:
+    return action_registry[name]
+
+
+# --- organizations off: the user and their app-wide roles in one query ----------------------------
+
+
+async def test_orgs_off_bearer_resolves_in_one_lookup_query(app_no_orgs: Bast) -> None:
+    editor = await make_user("editor@x.io", roles=("editor", "reviewer"))
+    async with _client(app_no_orgs) as client:
+        response, counts = await count_during(app_no_orgs, lambda: client.post("/api/publish", headers=bearer(editor)))
+    assert response.status_code == 200, response.text
+    assert response.json() == {"actor_type": "user", "roles": ["editor", "reviewer"]}
+    assert (counts.caller_checkouts, counts.caller_transactions, counts.caller_statements) == (1, 1, 1)
+    assert counts.lookups == ["caller.resolve"]
+
+
+async def test_orgs_off_user_without_roles_is_one_query_and_forbidden(app_no_orgs: Bast) -> None:
+    plain = await make_user("plain@x.io")
+    async with _client(app_no_orgs) as client:
+        response, counts = await count_during(app_no_orgs, lambda: client.post("/api/publish", headers=bearer(plain)))
+    assert response.status_code == 403
+    assert (counts.caller_checkouts, counts.caller_statements) == (1, 1)
+
+
+async def test_orgs_off_inactive_user_with_roles_is_401(app_no_orgs: Bast) -> None:
+    gone = await make_user("gone@x.io", active=False, roles=("editor",))
+    async with _client(app_no_orgs) as client:
+        response, counts = await count_during(app_no_orgs, lambda: client.post("/api/publish", headers=bearer(gone)))
+    assert response.status_code == 401
+    assert counts.caller_statements == 1
+
+
+# --- organizations on: the user and their membership in one query ---------------------------------
+
+
+async def test_orgs_on_bearer_and_header_resolve_in_one_lookup_query(app_all: Bast, world: World) -> None:
+    headers = {**bearer(world.member), "X-Organization": str(world.org)}
+    async with _client(app_all) as client:
+        response, counts = await count_during(app_all, lambda: client.get("/api/orders", headers=headers))
+    assert response.status_code == 200, response.text
+    assert (counts.caller_checkouts, counts.caller_transactions, counts.caller_statements) == (1, 1, 1)
+    assert counts.lookups == ["caller.resolve"]
+
+
+async def test_orgs_on_bearer_and_header_resolve_the_membership_role(app_all: Bast, world: World) -> None:
+    headers = Headers({**bearer(world.member), "X-Organization": str(world.org)})
+    caller = await resolve_caller(spec("list_orders"), headers, app_all.settings)
+    assert caller == Caller(Actor(type="user", id=str(world.member), roles=frozenset({"owner"})), world.org)
+
+
+async def test_bearer_without_org_header_orgs_on_is_one_query_user_only(app_all: Bast, world: World) -> None:
+    """Review Focus 2: the active user, no roles, no organization, in one query."""
+    headers = Headers(bearer(world.member))
+    with count_caller_queries(app_all.database.engine) as counts:
+        caller = await resolve_caller(spec("me"), headers, app_all.settings)
+    assert caller == Caller(Actor(type="user", id=str(world.member), roles=frozenset()), None)
+    assert (counts.caller_checkouts, counts.caller_statements) == (1, 1)
+    async with _client(app_all) as client:
+        response, counts = await count_during(app_all, lambda: client.post("/api/me", headers=bearer(world.member)))
+    assert response.status_code == 200, response.text
+    assert (counts.caller_checkouts, counts.caller_statements) == (1, 1)
+
+
+async def test_non_member_is_denied_after_one_query(app_all: Bast, world: World) -> None:
+    headers = {**bearer(world.outsider), "X-Organization": str(world.org)}
+    async with _client(app_all) as client:
+        response, counts = await count_during(app_all, lambda: client.get("/api/orders", headers=headers))
+    assert response.status_code == 403
+    assert (counts.caller_checkouts, counts.caller_statements) == (1, 1)
+
+
+async def test_member_of_another_org_is_denied(app_all: Bast, world: World) -> None:
+    headers = {**bearer(world.member), "X-Organization": str(world.other_org)}
+    async with _client(app_all) as client:
+        response = await client.get("/api/orders", headers=headers)
+    assert response.status_code == 403
+
+
+async def test_inactive_user_with_malformed_org_header_is_still_401(app_all: Bast, world: World) -> None:
+    """Review Focus 1: an inactive user (with a valid membership) and a malformed organization
+    header is 401, not 422: the user is checked before the header is."""
+    async with _client(app_all) as client:
+        for value in ("abc", "", "1.5"):
+            headers = {**bearer(world.inactive_member), "X-Organization": value}
+            response = await client.get("/api/orders", headers=headers)
+            assert response.status_code == 401, (value, response.text)
+        duplicated = [
+            ("Authorization", bearer(world.inactive_member)["Authorization"]),
+            ("X-Organization", str(world.org)),
+            ("x-organization", str(world.org)),
+        ]
+        response = await client.get("/api/orders", headers=duplicated)
+        assert response.status_code == 401, response.text
+        # An active user with the same headers is still refused for the header.
+        response = await client.get("/api/orders", headers={**bearer(world.member), "X-Organization": "abc"})
+        assert response.status_code == 422
+
+
+async def test_inactive_member_with_valid_org_header_is_401(app_all: Bast, world: World) -> None:
+    headers = {**bearer(world.inactive_member), "X-Organization": str(world.org)}
+    async with _client(app_all) as client:
+        response, counts = await count_during(app_all, lambda: client.get("/api/orders", headers=headers))
+    assert response.status_code == 401
+    assert counts.caller_statements == 1
+
+
+async def test_deleted_user_with_org_header_is_401_not_denied(app_all: Bast, world: World) -> None:
+    """Review Focus 5: a token for a user id that no longer exists is 401, not CallerDenied."""
+    gone = await make_user("deleted@x.io")
+    headers = {**bearer(gone), "X-Organization": str(world.org)}
+    async with context(actor=SYSTEM, org=None):
+        await (await User.find_or_fail(gone)).delete()
+    async with _client(app_all) as client:
+        response = await client.get("/api/orders", headers=headers)
+        assert response.status_code == 401, response.text
+        no_header = await client.post("/api/me", headers=bearer(gone))
+        assert no_header.status_code == 401
+
+
+async def test_api_key_is_one_query(app_all: Bast, world: World) -> None:
+    async with _client(app_all) as client:
+        key = {"X-API-Key": world.key}
+        response, counts = await count_during(app_all, lambda: client.get("/api/orders", headers=key))
+    assert response.status_code == 200, response.text
+    assert (counts.caller_checkouts, counts.caller_statements) == (1, 1)
+
+
+async def test_anonymous_request_opens_no_lookup(app_all: Bast, world: World) -> None:
+    async with _client(app_all) as client:
+        response, counts = await count_during(app_all, lambda: client.post("/api/ping", json={}))
+    assert response.status_code == 200, response.text
+    assert (counts.caller_checkouts, counts.caller_statements) == (0, 0)
+
+
+async def test_public_action_with_bearer_and_header_is_one_user_query(app_all: Bast, world: World) -> None:
+    """R14: the organization header is stripped for a public action, so only the user is checked."""
+    headers = {**bearer(world.member), "X-Organization": str(world.other_org)}
+    async with _client(app_all) as client:
+        response, counts = await count_during(app_all, lambda: client.post("/api/ping", json={}, headers=headers))
+    assert response.status_code == 200, response.text
+    assert response.json() == {"reply": "pong", "organization_id": None, "actor": "user"}
+    assert (counts.caller_checkouts, counts.caller_statements) == (1, 1)
+
+
+# --- a step run on its own ------------------------------------------------------------------------
+
+
+@pytest.fixture
+async def own_world(database: Database) -> World:
+    return await make_world()
+
+
+async def test_step_alone_opens_its_own_lookup(database: Database, own_world: World, settings: Settings) -> None:
+    """Review Focus 4: with no shared lookup open, the steps open their own, as before."""
+    with count_caller_queries(database.engine) as counts:
+        actor, org = await resolve_request({**bearer(own_world.member), "X-Organization": str(own_world.org)}, settings)
+    assert (actor.roles, org) == (frozenset({"owner"}), own_world.org)
+    assert counts.lookups == ["organizations.resolve"]
+    assert (counts.caller_checkouts, counts.caller_statements) == (1, 1)
+
+    with count_caller_queries(database.engine) as counts:
+        actor, org = await resolve_request(bearer(own_world.member), settings)
+    assert (actor.roles, org) == (frozenset(), None)
+    assert counts.lookups == ["auth.resolve"]
+
+    with count_caller_queries(database.engine) as counts:
+        actor, org = await resolve_request({"X-API-Key": own_world.key}, settings)
+    assert (actor.type, org) == ("api_key", own_world.org)
+    assert counts.lookups == ["auth.resolve"]
+    with pytest.raises(MissingContextError):
+        current_context()
+
+
+async def test_lookup_joins_the_shared_one_only_while_it_is_open(database: Database) -> None:
+    async with lookup("auth.resolve") as first:
+        assert first.label == "auth.resolve"
+    async with caller_lookup():
+        async with lookup("auth.resolve") as a:
+            assert a.label == "caller.resolve" and a.read_only
+            assert current_context() is a
+        with pytest.raises(MissingContextError):
+            current_context()  # between lookups no context is active, as between two own lookups
+        async with lookup("organizations.resolve") as b:
+            assert b is a
+            assert b.session is a.session
+    async with lookup("auth.resolve") as after:
+        assert after is not a
+    with pytest.raises(MissingContextError):
+        current_context()
+
+
+async def test_caller_lookup_without_a_database_is_a_no_op() -> None:
+    assert get_hooks().session is None
+    async with caller_lookup():
+        with pytest.raises(MissingContextError):
+            current_context()
+
+
+async def test_shared_lookup_refuses_writes(database: Database) -> None:
+    class Writer:
+        async def resolve(self, spec: Any, headers: Any, caller: Caller) -> Caller:
+            async with lookup("auth.resolve"):
+                await Organization(name="sneaky", slug="sneaky").save()
+            return caller
+
+    hooks = get_hooks()
+    hooks.callers = (*hooks.callers, Writer())
+    with pytest.raises(ConfigurationError, match="read-only"):
+        await run_caller_steps(spec("count_orders"), Headers({}))
+    async with context(actor=SYSTEM, org=None):
+        assert await Organization.where(slug="sneaky").first() is None
+
+
+# --- a caller whose user still needs checking never reaches an action -----------------------------
+
+
+async def test_pending_caller_never_reaches_run_action(
+    app_all: Bast, world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without the organizations step to finish it, the auth step's deferred user check would leave
+    the caller pending: the doors refuse it rather than run the action unchecked."""
+    hooks = get_hooks()
+    monkeypatch.setattr(hooks, "callers", tuple(step for step in hooks.callers if type(step).__name__ == "AuthStep"))
+    with pytest.raises(ConfigurationError):
+        await resolve_caller(spec("me"), Headers(bearer(world.member)), app_all.settings)
+
+    reached: list[str] = []
+
+    async def spy(*args: Any, **kwargs: Any) -> Any:
+        reached.append("run_action")
+        raise AssertionError("a pending caller reached run_action")
+
+    monkeypatch.setattr(rest_door, "run_action", spy)
+    async with _client(app_all) as client:
+        response = await client.post("/api/me", headers=bearer(world.member))
+    assert response.status_code == 500
+    assert reached == []
+
+
+async def test_pending_caller_from_any_step_is_refused(database: Database) -> None:
+    class Pending:
+        async def resolve(self, spec: Any, headers: Any, caller: Caller) -> Caller:
+            return Caller(Actor(type="user", id="1"), None, pending_user_id=1)
+
+    get_hooks().callers = (Pending(),)
+    with pytest.raises(ConfigurationError):
+        await run_caller_steps(spec("count_orders"), Headers({}))
+    assert Caller() == Caller(ANONYMOUS, None)
+
+
+async def test_unauthenticated_from_shared_lookup_leaves_no_context(app_all: Bast, world: World) -> None:
+    with pytest.raises(Unauthenticated):
+        headers = Headers({**bearer(world.inactive_member), "X-Organization": "x"})
+        await resolve_caller(spec("list_orders"), headers, app_all.settings)
+    with pytest.raises(MissingContextError):
+        current_context()

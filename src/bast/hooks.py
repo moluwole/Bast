@@ -34,10 +34,17 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class Caller:
-    """Who a request is from, and which organization it acts in."""
+    """Who a request is from, and which organization it acts in.
+
+    `pending_user_id`: a user whose token is valid but whose account (exists, is active) a later
+    caller step still has to check, so it can do so in the same query as its own lookup (the
+    `auth` step leaves it for the `organizations` step). The doors refuse a caller still pending
+    once every step has run.
+    """
 
     actor: Actor = ANONYMOUS
     organization_id: int | None = None
+    pending_user_id: int | None = None
 
 
 class CallerDenied(PolicyDenied):

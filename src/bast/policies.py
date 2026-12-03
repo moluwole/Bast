@@ -1,14 +1,102 @@
-"""Policies. Task 5 replaces `apply_scopes` with per-model policy scopes."""
+"""Named policies (the one permission check every door uses) and per-model list scopes."""
 
-from typing import TYPE_CHECKING
+import inspect
+from collections.abc import Awaitable, Callable, Iterable, Iterator
+from contextlib import contextmanager
+from typing import TYPE_CHECKING, Any
 
 from bast.context import Actor
+from bast.errors import ConfigurationError, PolicyDenied
 
 if TYPE_CHECKING:
     from bast.models.base import Model
     from bast.models.query import Query
 
+type PolicyFn = Callable[[Actor, Any | None], bool | Awaitable[bool]]
+type ScopeFn = Callable[[Actor, Any], Any]
+
+_policies: dict[str, PolicyFn] = {}
+_scopes: dict[type, list[ScopeFn]] = {}
+
+
+def _public(actor: Actor, record: Any | None) -> bool:
+    return True
+
+
+def _authenticated(actor: Actor, record: Any | None) -> bool:
+    return actor.type != "anonymous"
+
+
+_BUILTINS: dict[str, PolicyFn] = {"public": _public, "authenticated": _authenticated}
+_policies.update(_BUILTINS)
+
+
+@contextmanager
+def _registry_snapshot() -> Iterator[None]:
+    """Restore the policy and scope registries on exit (test isolation); built-ins always survive."""
+    saved_policies = dict(_policies)
+    saved_scopes = {model: list(fns) for model, fns in _scopes.items()}
+    try:
+        yield
+    finally:
+        _policies.clear()
+        _policies.update(saved_policies)
+        _policies.update(_BUILTINS)
+        _scopes.clear()
+        _scopes.update(saved_scopes)
+
+
+def policy[F: PolicyFn](name: str) -> Callable[[F], F]:
+    """Register `fn(actor, record) -> bool` (sync or async) under `name`."""
+
+    def decorator(fn: F) -> F:
+        if name in _policies:
+            raise ConfigurationError(f"Policy {name!r} is already registered")
+        _policies[name] = fn
+        return fn
+
+    return decorator
+
+
+def scope[M: "Model"](
+    model: type[M],
+) -> Callable[[Callable[[Actor, "Query[M]"], "Query[M]"]], Callable[[Actor, "Query[M]"], "Query[M]"]]:
+    """Register `fn(actor, query) -> query` narrowing list results of `model`; scopes compose."""
+
+    def decorator(fn: Callable[[Actor, "Query[M]"], "Query[M]"]) -> Callable[[Actor, "Query[M]"], "Query[M]"]:
+        _scopes.setdefault(model, []).append(fn)
+        return fn
+
+    return decorator
+
+
+async def check(name: str, actor: Actor, record: Any | None = None) -> None:
+    """Raise PolicyDenied unless policy `name` allows `actor` (for `record`, when given)."""
+    fn = _policies.get(name)
+    if fn is None:
+        raise ConfigurationError(f"Unknown policy {name!r}")
+    result = fn(actor, record)
+    allowed = await result if inspect.isawaitable(result) else result
+    if not allowed:
+        raise PolicyDenied()
+
+
+def ensure_registered(names: Iterable[str]) -> None:
+    """Raise ConfigurationError naming every policy in `names` that is not registered."""
+    missing = sorted({name for name in names if name not in _policies})
+    if missing:
+        raise ConfigurationError(f"Unregistered policies: {', '.join(missing)}")
+
 
 def apply_scopes[M: "Model"](model: type[M], actor: Actor, query: "Query[M]") -> "Query[M]":
-    """Narrow `query` to what `actor` may see. Scopes can only add conditions, never remove them."""
+    """Narrow `query` for `actor`. System actors bypass scopes; org scoping is applied by the caller."""
+    if actor.type == "system":
+        return query
+    from bast.models.query import Query
+
+    for fn in _scopes.get(model, ()):
+        result = fn(actor, query)
+        if not isinstance(result, Query):
+            raise ConfigurationError(f"A policy scope for {model.__name__} must return a query")
+        query = result  # pyright: ignore[reportUnknownVariableType]
     return query

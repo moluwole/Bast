@@ -1,5 +1,5 @@
 import os
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 
 import pytest
@@ -7,6 +7,7 @@ from pydantic import SecretStr
 
 from bast import db as bast_db
 from bast import settings as bast_settings
+from bast import policies
 from bast.models import registry
 
 
@@ -35,3 +36,10 @@ async def database(tmp_path: Path) -> AsyncIterator[bast_db.Database]:
             await conn.run_sync(registry.metadata.drop_all)
         await database.engine.dispose()
         bast_db.reset()
+
+
+@pytest.fixture(autouse=True)
+def policy_registry() -> Iterator[None]:
+    """Registrations made by a test never leak into the next one (built-ins survive)."""
+    with policies._registry_snapshot():  # pyright: ignore[reportPrivateUsage]
+        yield

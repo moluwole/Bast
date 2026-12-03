@@ -43,7 +43,7 @@ packages = ["src/bast"]
 [tool.pyright]
 typeCheckingMode = "strict"
 pythonVersion = "3.12"
-include = ["src", "examples", "tests/support", "tests/apps"]
+include = ["src", "examples", "tests/support", "tests/apps", "tests/e2e"]
 venvPath = "."
 venv = ".venv"
 

@@ -1,0 +1,292 @@
+"""The reference shop app (examples/shop), end to end through both doors.
+
+Every test takes the parametrised `door` fixture, so it runs once through REST and once through
+GraphQL with the same assertions. Organizations, users and roles are made with the built-in auth
+actions through the door under test (register, invite, accept, login, API keys).
+"""
+
+import asyncio
+from dataclasses import dataclass
+from decimal import Decimal
+from types import ModuleType
+from typing import Any
+
+from bast import AuditEntry, Bast, on
+from bast.context import context, system
+from bast.mail import ConsoleMailer
+from tests.e2e.conftest import token_in
+from tests.e2e.doors import Door, api_key, bearer
+
+PASSWORD = "correct horse battery staple"
+SYSTEM = system("e2e")
+
+
+@dataclass(frozen=True)
+class Shop:
+    """An organization with one member per role, and one customer."""
+
+    org: int
+    owner: dict[str, str]
+    manager: dict[str, str]
+    clerk: dict[str, str]
+    customer: int
+
+
+async def join(door: Door, outbox: ConsoleMailer, inviter: dict[str, str], org: int, email: str, role: str) -> dict[str, str]:
+    """Invite `email` with `role`, accept the emailed invitation and log in; returns their headers."""
+    door_role = (await door.call("invite", inviter, email=email, role=role)).ok()["role"]
+    assert door_role == role
+    token = token_in(outbox.outbox[-1].body)
+    accepted = (await door.call("accept", token=token, password=PASSWORD, name=role.title())).ok()
+    assert accepted["organization_id"] == org
+    tokens = (await door.call("login", email=email, password=PASSWORD)).ok()
+    return bearer(tokens["access_token"], org)
+
+
+async def open_shop(door: Door, outbox: ConsoleMailer, slug: str) -> Shop:
+    registered = (
+        await door.call(
+            "register", email=f"owner@{slug}.test", password=PASSWORD, name="Owner", organization_name=slug.title()
+        )
+    ).ok()
+    org: int = registered["organization_id"]
+    owner = bearer(registered["access_token"], org)
+    manager = await join(door, outbox, owner, org, f"manager@{slug}.test", "manager")
+    clerk = await join(door, outbox, owner, org, f"clerk@{slug}.test", "clerk")
+    customer = (await door.call("create_customer", owner, name=f"{slug} customer", email=f"buyer@{slug}.test")).ok()
+    assert customer["organization_id"] == org
+    return Shop(org, owner, manager, clerk, customer["id"])
+
+
+async def place_order(door: Door, shop: Shop, total: str) -> int:
+    order = (await door.call("create_order", shop.owner, customer_id=shop.customer, total=total)).ok()
+    assert order["status"] == "pending" and Decimal(order["total"]) == Decimal(total)
+    return order["id"]
+
+
+async def audit_entries(**filters: Any) -> list[AuditEntry]:
+    async with context(actor=SYSTEM, org=None):
+        return await AuditEntry.where(**filters).order_by("id").get()
+
+
+def ids(page: dict[str, Any]) -> list[int]:
+    return [item["id"] for item in page["items"]]
+
+
+# --- the app itself ----------------------------------------------------------------------------------
+
+
+def test_shop_app_is_importable_as_instance_and_factory(shop: ModuleType) -> None:
+    assert isinstance(shop.app, Bast)
+    names = {spec.name for spec in shop.app.specs}
+    assert {"list_orders", "get_order", "create_order", "update_order", "approve_order", "checkout"} <= names
+    assert {"list_customers", "get_customer", "create_customer"} <= names
+    assert not {"delete_order", "update_customer", "delete_customer"} & names
+
+
+# --- policies -----------------------------------------------------------------------------------------
+
+
+async def test_cross_door_policy_denied(door: Door, outbox: ConsoleMailer) -> None:
+    shop = await open_shop(door, outbox, "acme")
+    order = await place_order(door, shop, "50.00")
+
+    denied = await door.call("approve_order", shop.clerk, id=order)
+    assert denied.failed_with("forbidden"), denied
+
+    [entry] = await audit_entries(action="approve_order")
+    assert entry.outcome == "denied" and entry.error == "PolicyDenied"
+    assert entry.via == door.via and entry.actor_type == "user"
+    assert entry.organization_id == shop.org and entry.record_id == order
+    assert (await door.call("get_order", shop.manager, id=order)).ok()["status"] == "pending"
+
+    # The manager may approve a pending order, once: an approved order is no longer pending.
+    assert (await door.call("approve_order", shop.manager, id=order)).ok()["status"] == "approved"
+    again = await door.call("approve_order", shop.manager, id=order)
+    assert again.failed_with("forbidden"), again
+    outcomes = [entry.outcome for entry in await audit_entries(action="approve_order")]
+    assert outcomes == ["denied", "succeeded", "denied"]
+
+
+async def test_only_owners_edit_orders_directly(door: Door, outbox: ConsoleMailer) -> None:
+    shop = await open_shop(door, outbox, "acme")
+    order = await place_order(door, shop, "50.00")
+
+    for member in (shop.manager, shop.clerk):
+        refused = await door.call("update_order", member, id=order, status="approved")
+        assert refused.failed_with("forbidden"), refused
+    edited = (await door.call("update_order", shop.owner, id=order, total="45.00")).ok()
+    assert Decimal(edited["total"]) == Decimal("45.00") and edited["status"] == "pending"
+
+
+# --- tenancy (Review Focus 1) ----------------------------------------------------------------------------
+
+
+async def test_cross_org_read_is_not_found(door: Door, outbox: ConsoleMailer) -> None:
+    acme = await open_shop(door, outbox, "acme")
+    globex = await open_shop(door, outbox, "globex")
+    theirs = await place_order(door, globex, "75.00")
+
+    fetched = await door.call("get_order", acme.manager, id=theirs)
+    assert fetched.failed_with("not_found"), fetched
+    missing = await door.call("get_order", acme.manager, id=theirs + 1000)
+    # Another organization's order is indistinguishable from one that does not exist.
+    assert (fetched.error, fetched.message, fetched.status) == (missing.error, missing.message, missing.status)
+
+    # Its owner still sees it, with its customer through the nested relation (GraphQL).
+    own = (await door.call("get_order", globex.manager, id=theirs)).ok()
+    assert own["id"] == theirs and own["organization_id"] == globex.org
+    if door.via == "graphql":
+        assert own["customer"] == {"id": globex.customer, "name": "globex customer"}
+
+
+async def test_cross_org_mutation_is_not_found(door: Door, outbox: ConsoleMailer) -> None:
+    acme = await open_shop(door, outbox, "acme")
+    globex = await open_shop(door, outbox, "globex")
+    theirs = await place_order(door, globex, "75.00")
+
+    approved = await door.call("approve_order", acme.manager, id=theirs)
+    assert approved.failed_with("not_found"), approved
+    edited = await door.call("update_order", acme.owner, id=theirs, total="1.00")
+    assert edited.failed_with("not_found"), edited
+    checked_out = await door.call(
+        "checkout", acme.manager, customer_id=globex.customer, items=[{"sku": "A", "quantity": 1, "unit_price": "1.00"}]
+    )
+    assert checked_out.failed_with("not_found"), checked_out
+    pointed = await door.call("create_order", acme.owner, customer_id=globex.customer, total="1.00")
+    assert pointed.failed_with("validation_error"), pointed  # a reference to another org's record (R9)
+
+    unchanged = (await door.call("get_order", globex.manager, id=theirs)).ok()
+    assert unchanged["status"] == "pending" and Decimal(unchanged["total"]) == Decimal("75.00")
+    # Nothing was attempted on the other organization's records, so nothing was audited for them.
+    assert await audit_entries(organization_id=acme.org, action__in=["approve_order", "update_order", "checkout"]) == []
+
+
+# --- record scope -------------------------------------------------------------------------------------------
+
+
+async def test_record_scope_on_lists(door: Door, outbox: ConsoleMailer) -> None:
+    shop = await open_shop(door, outbox, "acme")
+    small = [await place_order(door, shop, total) for total in ("10.00", "999.99")]
+    large = [await place_order(door, shop, total) for total in ("1000.00", "2500.00")]
+
+    assert ids((await door.call("list_orders", shop.clerk)).ok()) == small
+    assert ids((await door.call("list_orders", shop.manager)).ok()) == small + large
+    assert ids((await door.call("list_orders", shop.owner)).ok()) == small + large
+
+    # The scope narrows every read, not only lists: a large order is not found for the clerk.
+    hidden = await door.call("get_order", shop.clerk, id=large[0])
+    assert hidden.failed_with("not_found"), hidden
+    assert (await door.call("get_order", shop.clerk, id=small[1])).ok()["id"] == small[1]
+
+
+# --- audit ----------------------------------------------------------------------------------------------------
+
+
+async def test_every_mutation_audited_once(door: Door, outbox: ConsoleMailer) -> None:
+    shop = await open_shop(door, outbox, "acme")
+    before = len(await audit_entries())
+
+    created = (await door.call("create_order", shop.manager, customer_id=shop.customer, total="20.00")).ok()
+    approved = (await door.call("approve_order", shop.manager, id=created["id"])).ok()
+    checked_out = (
+        await door.call(
+            "checkout", shop.manager, customer_id=shop.customer, items=[{"sku": "A", "quantity": 2, "unit_price": "5.00"}]
+        )
+    ).ok()
+    # Reads are not audited.
+    await door.call("list_orders", shop.manager)
+    await door.call("get_order", shop.manager, id=created["id"])
+
+    entries = (await audit_entries())[before:]
+    assert [entry.action for entry in entries] == ["create_order", "approve_order", "checkout"]
+    for entry in entries:
+        assert entry.outcome == "succeeded" and entry.error is None
+        assert entry.via == door.via and entry.actor_type == "user" and entry.actor_id is not None
+        assert entry.organization_id == shop.org
+    assert [entry.record_id for entry in entries] == [created["id"], approved["id"], shop.customer]
+    assert checked_out["id"] not in (created["id"], approved["id"])
+
+
+async def test_api_key_actor_audited_as_api_key(door: Door, outbox: ConsoleMailer) -> None:
+    shop = await open_shop(door, outbox, "acme")
+    issued = (await door.call("create_api_key", shop.owner, name="till", role="manager")).ok()
+    key = api_key(issued["api_key"])
+
+    order = (
+        await door.call("checkout", key, customer_id=shop.customer, items=[{"sku": "A", "quantity": 1, "unit_price": "9.99"}])
+    ).ok()
+    assert (await door.call("approve_order", key, id=order["id"])).ok()["status"] == "approved"
+
+    [created_key] = await audit_entries(action="create_api_key")
+    assert created_key.actor_type == "user" and created_key.via == door.via
+    assert issued["api_key"] not in str(created_key.inputs)
+    entries = await audit_entries(action__in=["checkout", "approve_order"])
+    assert [entry.action for entry in entries] == ["checkout", "approve_order"]
+    for entry in entries:
+        assert entry.actor_type == "api_key" and entry.actor_id == str(issued["id"])
+        assert entry.via == door.via and entry.outcome == "succeeded" and entry.organization_id == shop.org
+
+
+# --- concurrency (Review Focus 3) -------------------------------------------------------------------------------
+
+
+async def test_concurrent_requests_different_orgs(door: Door, outbox: ConsoleMailer) -> None:
+    acme = await open_shop(door, outbox, "acme")
+    globex = await open_shop(door, outbox, "globex")
+    expected = {
+        acme.org: [await place_order(door, acme, total) for total in ("1.00", "2.00", "3.00")],
+        globex.org: [await place_order(door, globex, total) for total in ("4.00", "5.00")],
+    }
+    callers = [(acme.org, acme.manager), (globex.org, globex.manager)] * 10  # interleaved
+
+    results = await asyncio.gather(*(door.call("list_orders", auth) for _, auth in callers))
+
+    assert len(results) == 20
+    for (org, _), outcome in zip(callers, results, strict=True):
+        page = outcome.ok()
+        assert ids(page) == expected[org]
+        assert {item["organization_id"] for item in page["items"]} == {org}
+
+
+# --- checkout and events ------------------------------------------------------------------------------------------
+
+
+async def test_checkout_emits_event(door: Door, outbox: ConsoleMailer) -> None:
+    shop = await open_shop(door, outbox, "acme")
+    received: list[tuple[int, int, bool]] = []
+
+    @on("order.created")
+    async def remember(order: Any) -> None:
+        # Delivered after the commit: the order and its items are visible to a new transaction.
+        async with context(actor=SYSTEM, org=order.organization_id):
+            from examples.shop.models import Order, OrderItem
+
+            stored = await Order.find(order.id)
+            items = await OrderItem.where(order_id=order.id).get()
+        received.append((order.id, len(items), stored is not None))
+
+    order = (
+        await door.call(
+            "checkout",
+            shop.clerk,
+            customer_id=shop.customer,
+            items=[
+                {"sku": "TEA", "quantity": 3, "unit_price": "4.50"},
+                {"sku": "MUG", "quantity": 1, "unit_price": "12.00"},
+            ],
+        )
+    ).ok()
+
+    assert Decimal(order["total"]) == Decimal("25.50")
+    assert order["status"] == "pending" and order["customer_id"] == shop.customer
+    assert received == [(order["id"], 2, True)]
+
+
+async def test_checkout_rejects_bad_items(door: Door, outbox: ConsoleMailer) -> None:
+    shop = await open_shop(door, outbox, "acme")
+    for items in ([], [{"sku": "A", "quantity": 0, "unit_price": "1.00"}], [{"sku": "A", "quantity": 1, "unit_price": "-1"}]):
+        refused = await door.call("checkout", shop.manager, customer_id=shop.customer, items=items)
+        assert refused.failed_with("validation_error"), (items, refused)
+    assert ids((await door.call("list_orders", shop.manager)).ok()) == []
+    assert await audit_entries(action="checkout") == []  # invalid input is refused before anything runs

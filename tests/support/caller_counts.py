@@ -1,8 +1,11 @@
-"""Counting what resolving the caller costs the database (ruling R1).
+"""Counting what resolving the caller (ruling R1), and a whole request, costs the database.
 
 A "caller" checkout, transaction or statement is one that happens while the active context is a
 caller lookup (label `caller.resolve`, `auth.resolve` or `organizations.resolve`). Everything the
 action's own context (and the audit entry after it) does is not counted.
+
+`count_request_queries` counts everything on the engine instead: every checkout, BEGIN and
+statement, whichever context (or none) issued it.
 """
 
 from collections.abc import Generator
@@ -64,6 +67,43 @@ def count_caller_queries(engine: AsyncEngine) -> Generator[CallerCounts]:
         if ctx is not None:
             counts.caller_statements += 1
             counts._note(ctx)  # pyright: ignore[reportPrivateUsage]
+
+    event.listen(pool, "checkout", on_checkout)
+    event.listen(sync_engine, "begin", on_begin)
+    event.listen(sync_engine, "before_cursor_execute", on_statement)
+    try:
+        yield counts
+    finally:
+        event.remove(pool, "checkout", on_checkout)
+        event.remove(sync_engine, "begin", on_begin)
+        event.remove(sync_engine, "before_cursor_execute", on_statement)
+
+
+@dataclass
+class RequestCounts:
+    """Everything a request costs the database, whichever context did it."""
+
+    checkouts: int = 0
+    transactions: int = 0
+    """BEGINs (the engine's `begin` event): one per transaction started on a connection."""
+    statements: int = 0
+
+
+@contextmanager
+def count_request_queries(engine: AsyncEngine) -> Generator[RequestCounts]:
+    """Count every checkout, transaction (BEGIN) and statement on `engine` while open."""
+    counts = RequestCounts()
+    sync_engine = engine.sync_engine
+    pool = sync_engine.pool
+
+    def on_checkout(*_: Any) -> None:
+        counts.checkouts += 1
+
+    def on_begin(*_: Any) -> None:
+        counts.transactions += 1
+
+    def on_statement(*_: Any) -> None:
+        counts.statements += 1
 
     event.listen(pool, "checkout", on_checkout)
     event.listen(sync_engine, "begin", on_begin)

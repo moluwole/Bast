@@ -1,6 +1,6 @@
 """Async database engine and session factory."""
 
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import Session
 
 from bast.errors import ConfigurationError
@@ -18,8 +18,9 @@ class Database:
             self.engine, expire_on_commit=False, sync_session_class=BastSession
         )
 
-    def session(self) -> AsyncSession:
-        return self._sessions()
+    def session(self, bind: AsyncConnection | None = None) -> AsyncSession:
+        """A new session; bound to `bind` (one connection kept across its transactions) if given."""
+        return self._sessions() if bind is None else self._sessions(bind=bind)
 
 
 _database: Database | None = None

@@ -11,6 +11,15 @@ Listeners on `BastSession` watch what the session runs:
 - with `audit_writes`, a context that wrote records one audit entry once its transaction has ended
   (ruling R11), committed ("succeeded") or rolled back ("failed" with the error's class name).
 
+`DatabaseSessions.request()` gives a REST request one session on one connection (design 0003,
+step 2). The contexts that ask to join it (`join_request`: the shared caller lookup, then the
+action) run on it, one after the other and in one transaction: the lookup begins it and leaves it
+open, the action commits or rolls it back where its own transaction would end. Each is the
+session's owning context while it runs. An audit entry written while the session is between
+transactions (`write_session`) is committed in a transaction of its own on it, so it still comes
+after the action's transaction has ended (ruling R11). Any other context, and any context while
+another one owns the session (one opened inside an action's `handle`), opens its own session.
+
 `translate_error` turns a unique, foreign-key or check violation, or a value the database
 rejects, into InvalidInput; the pipeline applies it to what escapes an action (the caller's
 input, but never SQLAlchemy's message, which can quote table names and values). Contexts opened
@@ -20,13 +29,16 @@ directly (`bast.context()`) let the original error escape.
 import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
-from typing import Final
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from typing import Any, Final
 
 from sqlalchemy import TextClause, event
 from sqlalchemy.exc import DataError, IntegrityError
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 from sqlalchemy.orm import ORMExecuteState, Session, UOWTransaction
 
-from bast._context import Context
+from bast._context import Context, RequestJoin
 from bast.database.engine import BastSession, get_database
 from bast.errors import BastError, InvalidInput
 from bast.hooks import AuditRecord, get_hooks
@@ -38,17 +50,80 @@ SESSION_CONTEXT_KEY: Final = "bast_context"
 _READ_KEYWORDS: Final = frozenset({"SELECT", "WITH", "PRAGMA", "SHOW", "EXPLAIN", "VALUES"})
 
 
+@dataclass(eq=False)
+class _RequestSession:
+    """A REST request's one session (`DatabaseSessions.request`), opened on first use."""
+
+    connection: AsyncConnection | None = None
+    session: AsyncSession | None = None
+    finished: bool = False
+    """An action has ended its transaction on it: nothing joins any more."""
+    closed: bool = False
+    writers: set["asyncio.Task[Any]"] = field(default_factory=lambda: set())
+    """The tasks writing an audit entry on it right now (shielded tasks can outlive the request)."""
+
+    async def open(self) -> AsyncSession:
+        if self.session is None:
+            database = get_database()
+            self.connection = await database.engine.connect()
+            self.session = database.session(bind=self.connection)
+        return self.session
+
+    def unowned(self) -> bool:
+        """Open, and no context is running on it."""
+        return not self.closed and (self.session is None or owning_context(self.session.sync_session) is None)
+
+    def joinable(self) -> bool:
+        return not self.finished and not self.writers and self.unowned()
+
+    def between_transactions(self) -> bool:
+        return not self.writers and self.unowned() and (self.session is None or not self.session.in_transaction())
+
+    async def close(self) -> None:
+        """Wait for the audit writes still running on it, then return its connection."""
+        self.closed = True
+        while self.writers:
+            await asyncio.wait(set(self.writers))
+        try:
+            if self.session is not None:
+                await self.session.close()
+        finally:
+            if self.connection is not None:
+                await self.connection.close()
+
+
+_request: ContextVar[_RequestSession | None] = ContextVar("bast_request_session", default=None)
+
+
 class DatabaseSessions:
     """The session provider (`bast.hooks.SessionProvider`) of the `database` feature."""
 
     @asynccontextmanager
-    async def scope(self, ctx: Context, *, read_only: bool, audit_writes: bool) -> AsyncGenerator[None]:
+    async def request(self) -> AsyncGenerator[None]:
+        state = _RequestSession()
+        token = _request.set(state)
         try:
-            async with get_database().session() as session:
-                ctx.session = session
-                session.info[SESSION_CONTEXT_KEY] = ctx
-                async with session.begin():
+            yield
+        finally:
+            _request.reset(token)
+            await asyncio.shield(state.close())  # a cancelled request still returns its connection
+
+    @asynccontextmanager
+    async def scope(
+        self, ctx: Context, *, read_only: bool, audit_writes: bool, join_request: RequestJoin | None = None
+    ) -> AsyncGenerator[None]:
+        joined = None if join_request is None else _request.get()
+        try:
+            if joined is not None and joined.joinable():
+                assert join_request is not None
+                async with _joined(joined, ctx, join_request):
                     yield
+            else:
+                async with get_database().session() as session:
+                    ctx.session = session
+                    session.info[SESSION_CONTEXT_KEY] = ctx
+                    async with session.begin():
+                        yield
         except BaseException as exc:
             if audit_writes and ctx.wrote:
                 await _audit_exit(ctx, type(exc).__name__)
@@ -61,6 +136,56 @@ class DatabaseSessions:
         if isinstance(exc, IntegrityError | DataError):
             return InvalidInput("The request conflicts with existing data or contains an invalid value")
         return None
+
+
+@asynccontextmanager
+async def _joined(state: _RequestSession, ctx: Context, join: RequestJoin) -> AsyncGenerator[None]:
+    """Run `ctx` on the request session: in its open transaction, else a new one. On error the
+    transaction is rolled back; on a clean exit "finish" commits it and "continue" leaves it open."""
+    session = await state.open()
+    ctx.session = session
+    previous = session.info.get(SESSION_CONTEXT_KEY)
+    session.info[SESSION_CONTEXT_KEY] = ctx
+    try:
+        if not session.in_transaction():
+            await session.begin()
+        try:
+            yield
+            if join == "finish":
+                await session.commit()
+        except BaseException:
+            await session.rollback()
+            raise
+    finally:
+        session.info[SESSION_CONTEXT_KEY] = previous
+        if join == "finish":
+            state.finished = True
+
+
+@asynccontextmanager
+async def write_session() -> AsyncGenerator[AsyncSession]:
+    """A session for one write that commits on its own (an audit entry), not in any context.
+
+    Inside a REST request whose session is between transactions (the action's has ended, or a
+    refused caller's lookup was rolled back) it is that session: the caller commits its own
+    transaction on it, and an error rolls it back. Otherwise a new session, closed on exit.
+    """
+    state = _request.get()
+    task = asyncio.current_task()
+    if state is None or task is None or not state.between_transactions():
+        async with get_database().session() as session:
+            yield session
+        return
+    state.writers.add(task)  # before any await: `close` waits for it, nothing else joins meanwhile
+    try:
+        session = await state.open()
+        try:
+            yield session
+        except BaseException:
+            await session.rollback()
+            raise
+    finally:
+        state.writers.discard(task)
 
 
 async def _audit_exit(ctx: Context, error: str | None) -> None:

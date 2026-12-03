@@ -75,7 +75,9 @@ async def run_action(
     try:
         try:
             # A non-mutating action runs read-only: it cannot write unaudited. The pipeline audits
-            # the action itself, so the context does not record an entry of its own.
+            # the action itself, so the context does not record an entry of its own. Inside a REST
+            # request it runs on the request's session, in the caller lookup's transaction, and
+            # ends that transaction where its own would end.
             async with open_context(
                 actor=actor,
                 org=organization_id,
@@ -84,6 +86,7 @@ async def run_action(
                 defer_events=True,
                 read_only=not spec.mutates,
                 audit_writes=False,
+                join_request="finish",
             ) as ctx:
                 opened = ctx
                 events = ctx.pending_events

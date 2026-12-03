@@ -22,7 +22,7 @@ from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
-from bast._context import ANONYMOUS, Actor
+from bast._context import ANONYMOUS, Actor, RequestJoin
 from bast.errors import BastError, PolicyDenied
 
 if TYPE_CHECKING:
@@ -66,10 +66,24 @@ class CallerStep(Protocol):
 
 
 class SessionProvider(Protocol):
-    def scope(self, ctx: "Context", *, read_only: bool, audit_writes: bool) -> AbstractAsyncContextManager[None]:
+    def scope(
+        self, ctx: "Context", *, read_only: bool, audit_writes: bool, join_request: RequestJoin | None = None
+    ) -> AbstractAsyncContextManager[None]:
         """Open a session and transaction for `ctx` and set `ctx.session`; commit on a clean exit,
         roll back on error. `read_only` refuses every write; `audit_writes` records one audit
-        entry (through the audit hook) once the transaction has ended, if anything was written."""
+        entry (through the audit hook) once the transaction has ended, if anything was written.
+
+        With `join_request`, while a `request()` is open and its session is free (no other
+        context running on it, and no action has finished on it yet), `ctx` runs on that session
+        instead: it begins the transaction if none is open, and on error rolls it back.
+        "continue" (the caller lookup) leaves it open on a clean exit; "finish" (the action)
+        commits it and ends the request session's joining. Otherwise, as without it."""
+        ...
+
+    def request(self) -> AbstractAsyncContextManager[None]:
+        """One session for a REST request: the contexts that join it (`scope`'s `join_request`)
+        and the audit entries written after them share its one connection. Closed, its
+        connection returned, on exit."""
         ...
 
     def translate_error(self, exc: BaseException) -> BastError | None:

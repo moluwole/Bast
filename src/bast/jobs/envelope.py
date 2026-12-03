@@ -23,6 +23,7 @@ anonymous actors can be stored then.
 import hashlib
 import hmac
 import json
+import math
 from dataclasses import asdict, dataclass, replace
 from typing import Any, Final, Literal
 
@@ -91,6 +92,10 @@ class Envelope:
         _check(fields, dict, "inputs")
         _check(fields, int, "attempt", "max_retries")
         _check(fields, float | int, "timeout", "enqueued_at", "not_before")
+        if fields["attempt"] < 0 or fields["max_retries"] < 0:
+            raise ValueError("a job envelope's attempt and max_retries are not negative")
+        if not all(math.isfinite(fields[name]) for name in ("timeout", "enqueued_at", "not_before")):
+            raise ValueError("a job envelope's times are finite")
         if fields["signature"] is not None and not isinstance(fields["signature"], str):
             raise ValueError("a job envelope's signature is a string or null")
         if fields["organization_id"] != actor.organization_id:

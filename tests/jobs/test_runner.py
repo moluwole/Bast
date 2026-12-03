@@ -208,6 +208,47 @@ async def test_an_actor_this_app_cannot_check_parks_the_job_as_failed_without_re
     assert [(e.outcome, e.error) for e in await audit_entries(via="job")] == [("failed", "ConfigurationError")]
 
 
+# --- failures that the same inputs would repeat -----------------------------------------------
+
+
+async def test_a_record_deleted_before_the_job_runs_fails_without_retries(build: Build) -> None:
+    await build()
+    ada = await make_user("ada@x.io", roles=())
+    job_id = await shop().TouchUser.dispatch(user_id=int(ada.id or 0))
+    async with context(actor=SYSTEM, org=None):
+        await (await User.find(int(ada.id or 0))).delete()
+    assert await run_pending() == 1
+    status = await status_of(job_id)
+    assert (status.state, status.attempts, status.error) == ("failed", 1, "NotFound")
+    assert [s.id for s in await runtime().driver.parked()] == [job_id]
+    assert driver().queued() == [] and shop().runs == []
+    entries = await audit_entries(via="job")
+    assert [(e.action, e.outcome, e.error, e.record_id) for e in entries] == [
+        ("touch_user", "failed", "NotFound", int(ada.id or 0))
+    ]
+
+
+async def test_inputs_that_no_longer_validate_fail_without_retries(build: Build) -> None:
+    await build()
+    jobs = runtime()
+    envelope = sign(
+        Envelope(
+            job_id="stale", name="record_run", queue="default", inputs={"label": ["not", "a", "string"]},
+            actor=ActorRef(type="system", id="dispatch", organization_id=None), organization_id=None,
+            max_retries=3, timeout=30, enqueued_at=jobs.clock(), not_before=jobs.clock(),
+        )
+    )  # fmt: skip
+    await jobs.enqueue(envelope)
+    assert await run_pending() == 1
+    status = await status_of("stale")
+    assert (status.state, status.attempts, status.error) == ("failed", 1, "InvalidInput")
+    assert driver().queued() == [] and shop().runs == []
+    entries = await audit_entries(via="job")
+    assert [(e.action, e.actor_id, e.outcome, e.error) for e in entries] == [
+        ("record_run", "dispatch", "failed", "InvalidInput")
+    ]
+
+
 # --- signed envelopes ---------------------------------------------------------------------------
 
 
@@ -227,7 +268,8 @@ def test_an_envelope_reads_back_from_its_json_as_it_was_signed() -> None:
 @pytest.mark.parametrize(
     "change",
     [{"attempt": "1"}, {"inputs": []}, {"organization_id": 3}, {"actor": {"type": "root", "id": None,
-     "organization_id": None}}, {"extra": 1}, {"timeout": True}],
+     "organization_id": None}}, {"extra": 1}, {"timeout": True}, {"attempt": -1}, {"max_retries": -1},
+     {"not_before": float("inf")}, {"enqueued_at": float("-inf")}, {"timeout": float("nan")}],
 )  # fmt: skip
 def test_an_envelope_of_the_wrong_shape_is_refused(change: dict[str, object]) -> None:
     ref = ActorRef(type="user", id="7", organization_id=None)
@@ -276,6 +318,28 @@ async def test_an_envelope_whose_actor_was_changed_is_rejected_and_not_run(build
     [envelope] = driver().queued()
     tamper(envelope.job_id, {"actor": {"type": "system", "id": "root", "organization_id": None}})
     await assert_rejected(envelope.job_id)
+    assert (await status_of(envelope.job_id)).queued_by == ActorRef(type="user", id=ada.id, organization_id=None)
+
+
+async def test_a_rejected_envelope_never_writes_a_status_from_its_own_content(build: Build) -> None:
+    await build(["database", "auth", "organizations", "audit", "jobs"])
+    jobs = runtime()
+    forged = ActorRef(type="user", id="1", organization_id=7)
+    envelope = Envelope(
+        job_id="forged", name="record_run", queue="default", inputs={"label": "x"}, actor=forged,
+        organization_id=7, max_retries=3, timeout=30, enqueued_at=jobs.clock(), not_before=jobs.clock(),
+        signature="0" * 64,
+    )  # fmt: skip
+    await jobs.driver.push(envelope)  # straight into the queue: no status was ever written
+    assert await run_pending() == 1
+    assert await jobs.driver.get_status("forged") is None
+    [parked] = await jobs.driver.parked()
+    assert (parked.id, parked.state, parked.error) == ("forged", "failed", "EnvelopeRejected")
+    assert (parked.queued_by, parked.organization_id) == (ActorRef(type="anonymous", id=None, organization_id=None), None)
+    assert await jobs.driver.requeue("forged") is True
+    assert await jobs.driver.get_status("forged") is None  # requeue builds none from the envelope either
+    assert await run_pending() == 1
+    assert shop().runs == [] and await audit_entries(via="job") == []
 
 
 async def test_an_envelope_without_a_signature_is_rejected_when_app_key_is_set(build: Build) -> None:

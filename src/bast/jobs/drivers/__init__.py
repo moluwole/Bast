@@ -30,9 +30,15 @@ class QueueDriver(Protocol):
         """Deliver the job again in `delay` seconds, its `attempt` one higher."""
         ...
 
-    async def park(self, envelope: Envelope, *, state: Literal["failed", "denied"], error: str) -> None:
+    async def park(
+        self, envelope: Envelope, *, state: Literal["failed", "denied"], error: str, trusted: bool = True
+    ) -> None:
         """Set the job aside, not to run again until `requeue`d; its status becomes `state` with
-        `error` (a class name)."""
+        `error` (a class name).
+
+        `trusted=False` is for an envelope that failed its signature check: its content is not
+        believed, so only a status that already exists is updated, and none is built from the
+        envelope (whose `queued_by` and `organization_id` could be forged)."""
         ...
 
     async def set_status(self, status: JobStatus) -> None:
@@ -48,7 +54,8 @@ class QueueDriver(Protocol):
         ...
 
     async def requeue(self, job_id: str) -> bool:
-        """Queue a parked job again, its attempts reset; False if no such job is parked."""
+        """Queue a parked job again, its attempts reset; False if no such job is parked. An
+        existing status goes back to `queued`; none is built from the (unchecked) envelope."""
         ...
 
     async def close(self) -> None:

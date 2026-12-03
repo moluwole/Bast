@@ -133,14 +133,15 @@ async def run_action(
                 raise
             raise translated from exc
     except PolicyDenied as exc:
-        await _audit(spec, actor, organization_id, via, record_id, inputs, "denied", type(exc).__name__)
+        await record_audit(spec, actor, organization_id, via, record_id, inputs, "denied", type(exc).__name__)
         await _release_request()
         raise
     except BaseException as exc:  # CancelledError too: a mutating action never goes unaudited
-        if phase == "run" or not isinstance(exc, NotFound | InvalidInput):
+        # A job's every attempt is audited, a record gone by the time it runs included.
+        if phase == "run" or via == "job" or not isinstance(exc, NotFound | InvalidInput):
             # A read-only action that tried to write is audited too, whatever its audit settings.
             attempted = opened is not None and opened.write_refused
-            await _audit(
+            await record_audit(
                 spec, actor, organization_id, via, record_id, inputs, "failed", type(exc).__name__, force=attempted
             )
         await _release_request()
@@ -148,7 +149,7 @@ async def run_action(
     if record_id is None:
         record_id = _record_id(result)
     # Committed: audit first, then events, so a slow or cancelled handler cannot cost the entry.
-    await _audit(spec, actor, organization_id, via, record_id, inputs, "succeeded", None)
+    await record_audit(spec, actor, organization_id, via, record_id, inputs, "succeeded", None)
     await _release_request()
     await dispatch(events)
     return result
@@ -180,7 +181,7 @@ def _record_id(result: Any) -> int | None:
     return getattr(result, "id", None) if is_model_instance(result) else None
 
 
-async def _audit(
+async def record_audit(
     spec: ActionSpec,
     actor: Actor,
     organization_id: int | None,
@@ -192,6 +193,8 @@ async def _audit(
     *,
     force: bool = False,
 ) -> None:
+    """Framework-internal (the pipeline, and the job runner for attempts stopped before the run):
+    hand one entry to the audit hook, if the action mutates, audits its reads, or `force`. Shielded."""
     if not (spec.mutates or spec.audit_reads or force):
         return
     if get_hooks().audit is None:

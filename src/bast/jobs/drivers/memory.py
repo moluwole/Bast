@@ -7,6 +7,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import replace
 from typing import Literal
 
+from bast.actors import ActorRef
 from bast.jobs.envelope import FINISHED, Envelope, JobStatus
 
 
@@ -75,11 +76,25 @@ class MemoryDriver:
         again = replace(envelope, attempt=envelope.attempt + 1, not_before=self.clock() + delay)
         await self.push(again)
 
-    async def park(self, envelope: Envelope, *, state: Literal["failed", "denied"], error: str) -> None:
+    async def park(
+        self, envelope: Envelope, *, state: Literal["failed", "denied"], error: str, trusted: bool = True
+    ) -> None:
         self._in_flight.pop(envelope.job_id, None)
-        status = await self.get_status(envelope.job_id) or JobStatus.queued(envelope)
-        status = replace(status, state=state, error=error, finished_at=self.clock())
-        await self.set_status(status)
+        existing = await self.get_status(envelope.job_id)
+        if existing is not None or trusted:
+            status = replace(existing or JobStatus.queued(envelope), state=state, error=error, finished_at=self.clock())
+            await self.set_status(status)
+        else:
+            # Listed among the parked jobs (for operators), but never stored as the job's status:
+            # who queued it, and where, are unknown.
+            status = replace(
+                JobStatus.queued(envelope),
+                state=state,
+                error=error,
+                queued_by=ActorRef(type="anonymous", id=None, organization_id=None),
+                organization_id=None,
+                finished_at=self.clock(),
+            )
         self._parked[envelope.job_id] = (envelope.to_json(), status)
 
     async def set_status(self, status: JobStatus) -> None:
@@ -104,7 +119,11 @@ class MemoryDriver:
         if stored is None:
             return False
         envelope = replace(Envelope.from_json(stored[0]), attempt=0, not_before=self.clock())
-        await self.set_status(JobStatus.queued(envelope))
+        existing = await self.get_status(job_id)
+        if existing is not None:
+            await self.set_status(
+                replace(existing, state="queued", attempts=0, error=None, finished_at=None)
+            )
         await self.push(envelope)
         return True
 

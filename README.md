@@ -190,6 +190,12 @@ Bast 2 is a first release. Know these before you depend on it:
 - SQLite is for development and tests (a single writer). Use Postgres in production
   (`pip install "Bast[postgres]"`).
 
+## History
+
+Bast started in 2018 as a Laravel-inspired Python framework built on Tornado and Orator, with the `panther` CLI. Bast 2 is a rewrite. The last 1.x release is preserved at the [`v1-final`](https://github.com/moluwole/Bast/tree/v1-final) tag.
+
+Thanks to Bast 1.x's contributors: abiodun_solomon (the migration generator), eltNEG and Wisdom Anthony.
+
 ## License
 
-See [LICENSE](LICENSE). Contributions: [CONTRIBUTING.rst](CONTRIBUTING.rst).
+MIT. See [LICENSE](LICENSE). To contribute, read [CONTRIBUTING.md](CONTRIBUTING.md).

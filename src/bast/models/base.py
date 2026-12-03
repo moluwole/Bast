@@ -23,8 +23,8 @@ import re
 import sys
 from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
-from datetime import datetime
-from typing import Any, ClassVar, Final, Literal, cast, get_args, get_origin
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Self, cast, get_args, get_origin
 
 from pydantic import BaseModel
 from sqlalchemy import Column, ForeignKey, Table, UniqueConstraint, func
@@ -42,6 +42,9 @@ from bast.models.fields import (
     literal_values,
     unwrap_optional,
 )
+
+if TYPE_CHECKING:
+    from bast.models.query import Query
 
 Operation = Literal["list", "get", "create", "update", "delete"]
 OPERATIONS: Final[frozenset[str]] = frozenset({"list", "get", "create", "update", "delete"})
@@ -109,6 +112,48 @@ class Model:
                 setattr(self, spec.name, spec.make_default())
         for name, value in values.items():
             setattr(self, name, value)
+
+    # --- querying and persistence (implemented in query.py / persistence.py) --------------------
+
+    @classmethod
+    def query(cls) -> "Query[Self]":
+        """A query over this model, scoped to the current context when it runs."""
+        from bast.models.query import Query
+
+        return Query(cls)
+
+    @classmethod
+    def where(cls, **filters: Any) -> "Query[Self]":
+        """`Model.query().where(...)`."""
+        return cls.query().where(**filters)
+
+    @classmethod
+    async def find(cls, id: int) -> Self | None:
+        """The record with this id in the current scope, or None."""
+        return await cls.query().where(id=id).first()
+
+    @classmethod
+    async def find_or_fail(cls, id: int) -> Self:
+        """The record with this id in the current scope; raises NotFound otherwise."""
+        return await cls.query().where(id=id).first_or_fail()
+
+    async def save(self) -> None:
+        """Insert or update this record in the current context."""
+        from bast.models.persistence import save
+
+        await save(self)
+
+    async def delete(self) -> None:
+        """Delete this record in the current context."""
+        from bast.models.persistence import delete
+
+        await delete(self)
+
+    async def related(self, name: str) -> Any:
+        """Load a relation through the scoped query API: the instance (or None), or a list for HasMany."""
+        from bast.models.persistence import related
+
+        return await related(self, name)
 
     @classmethod
     def input_model(cls, partial: bool = False) -> type[BaseModel]:
@@ -387,6 +432,10 @@ def _check_generated_annotation(where: str, annotation: Any, options: FieldOptio
         raise ConfigurationError(f"{where}: a generated id column takes no default, index or max_length")
 
 
+def _utcnow() -> datetime:
+    return datetime.now(UTC)
+
+
 def _columns(fields: dict[str, FieldSpec], global_model: bool) -> list[Any]:
     items: list[Any] = [Column("id", ID_TYPE, primary_key=True, autoincrement=True)]
     if not global_model:
@@ -410,10 +459,20 @@ def _columns(fields: dict[str, FieldSpec], global_model: bool) -> list[Any]:
         )
         if spec.unique and not global_model:
             items.append(UniqueConstraint("organization_id", spec.name))  # unique per organization
-    items.append(Column("created_at", UTCDateTime(), nullable=False, server_default=func.now()))
+    # Timestamps are generated in Python so every backend stores them in the column type's own
+    # format (on SQLite, CURRENT_TIMESTAMP's format would not compare equal to bound values, which
+    # breaks cursor pagination); the server default covers rows inserted outside Bast.
+    items.append(
+        Column("created_at", UTCDateTime(), nullable=False, default=_utcnow, server_default=func.now())
+    )
     items.append(
         Column(
-            "updated_at", UTCDateTime(), nullable=False, server_default=func.now(), onupdate=func.now()
+            "updated_at",
+            UTCDateTime(),
+            nullable=False,
+            default=_utcnow,
+            onupdate=_utcnow,
+            server_default=func.now(),
         )
     )
     return items

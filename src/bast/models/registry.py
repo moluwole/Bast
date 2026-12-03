@@ -7,13 +7,14 @@ test fixture call `configure()` once all models are imported; it is
 idempotent and only maps models declared since the last call.
 """
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final, NoReturn
 
 from sqlalchemy import ForeignKeyConstraint, MetaData
 from sqlalchemy.orm import registry as _OrmRegistry
-from sqlalchemy.orm import relationship
+from sqlalchemy.orm import relationship, strategies
+from sqlalchemy.orm.relationships import RelationshipProperty
 
-from bast.errors import ConfigurationError
+from bast.errors import ConfigurationError, RelationNotLoaded
 
 if TYPE_CHECKING:
     from bast.models.base import Model, Relation
@@ -30,6 +31,30 @@ metadata = MetaData(naming_convention=NAMING_CONVENTION)
 models: dict[str, type["Model"]] = {}
 
 _orm = _OrmRegistry(metadata=metadata)
+
+# Relations never load implicitly: reading `order.customer` raises a Bast error pointing at
+# `await order.related("customer")`, which goes through the scoped query API. This is SQLAlchemy's
+# lazy="raise" with our own error instead of SQLAlchemy's.
+_LAZY: Final = "bast_explicit"
+_LazyLoader: Any = getattr(strategies, "_LazyLoader", None) or getattr(strategies, "LazyLoader")
+
+
+class _ExplicitOnlyLoader(_LazyLoader):  # pyright: ignore[reportUntypedBaseClass]
+    __slots__ = ()
+
+    def __init__(self, parent: Any, strategy_key: Any) -> None:
+        super().__init__(parent, strategy_key)  # pyright: ignore[reportUnknownMemberType]
+        self._raise_always = True
+
+    def _invoke_raise_load(self, state: Any, passive: Any, lazy: Any) -> NoReturn:
+        owner: str = self.parent_property.parent.class_.__name__  # pyright: ignore[reportUnknownMemberType]
+        key: str = self.key  # pyright: ignore[reportUnknownMemberType]
+        raise RelationNotLoaded(
+            f"{owner}.{key} is not loaded; relations load explicitly with `await obj.related(\"{key}\")`"
+        )
+
+
+RelationshipProperty.strategy_for(lazy=_LAZY)(_ExplicitOnlyLoader)  # pyright: ignore[reportUnknownMemberType]
 
 
 def register(model: type["Model"]) -> None:
@@ -116,7 +141,7 @@ def _map(model: type["Model"]) -> None:
                 target,
                 foreign_keys=[table.c[relation.column]],
                 remote_side=[target.__table__.c["id"]],  # many-to-one, also for self-references
-                lazy="raise",
+                lazy=_LAZY,  # pyright: ignore[reportArgumentType]
             )
         else:
             assert relation.remote_column is not None
@@ -124,7 +149,7 @@ def _map(model: type["Model"]) -> None:
                 target,
                 foreign_keys=[target.__table__.c[relation.remote_column]],
                 viewonly=True,
-                lazy="raise",
+                lazy=_LAZY,  # pyright: ignore[reportArgumentType]
             )
     _orm.map_imperatively(model, table, properties=properties, eager_defaults=True)
     info.mapped = True

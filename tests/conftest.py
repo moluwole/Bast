@@ -3,9 +3,21 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 
 import pytest
+from pydantic import SecretStr
 
 from bast import db as bast_db
+from bast import settings as bast_settings
 from bast.models import registry
+
+
+@pytest.fixture(autouse=True)
+def settings(monkeypatch: pytest.MonkeyPatch) -> bast_settings.Settings:
+    """Known settings for every test, independent of the environment."""
+    test_settings = bast_settings.Settings(
+        database_url="sqlite+aiosqlite://", secret_key=SecretStr("test-secret")
+    )
+    monkeypatch.setattr(bast_settings, "_settings", test_settings)
+    return test_settings
 
 
 @pytest.fixture
@@ -13,8 +25,8 @@ async def database(tmp_path: Path) -> AsyncIterator[bast_db.Database]:
     """Configure the Database and create every registered model's table; drop them afterwards."""
     url = os.environ.get("BAST_TEST_DATABASE_URL") or f"sqlite+aiosqlite:///{tmp_path}/test.db"
     database = bast_db.configure(url)
-    registry.configure()
     try:
+        registry.configure()
         async with database.engine.begin() as conn:
             await conn.run_sync(registry.metadata.create_all)
         yield database

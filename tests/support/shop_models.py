@@ -1,14 +1,16 @@
 """Shared test domain (ruling R7): import these models; never redeclare them."""
 
 from decimal import Decimal
-from typing import Literal
+from typing import Literal, assert_type
 
 from bast import HasMany, Model
+from bast.models.query import Page, Query
 
 
 class Customer(Model):
     name: str
     email: str
+    nickname: str | None = None
     organization_id: int  # optional typing-only declaration of the generated tenant column
 
 
@@ -47,3 +49,15 @@ def order_id_of(item: OrderItem) -> int:
 
 def organization_id_of(customer: Customer) -> int:
     return customer.organization_id
+
+
+async def typed_queries() -> None:
+    """The query API keeps the model type (checked by pyright, never run)."""
+    query = Order.where(total__gte=Decimal("1")).order_by("-total").limit(5)
+    assert_type(query, Query[Order])
+    assert_type(await query.get(), list[Order])
+    assert_type(await query.first(), Order | None)
+    assert_type(await query.paginate(first=10), Page[Order])
+    assert_type(await Order.find(1), Order | None)
+    assert_type(await Order.find_or_fail(1), Order)
+    assert_type(await Customer.query().count(), int)

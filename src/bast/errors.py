@@ -52,3 +52,14 @@ class ConfigurationError(BastError):
     code = "internal_error"
     status = 500
     default_message = "Bast is not configured correctly"
+
+
+class RelationNotLoaded(BastError):
+    """A relation attribute was read directly; relations load only through `await obj.related(name)`.
+
+    Relations are never loaded implicitly, so every load goes through the scoped query API.
+    """
+
+    code = "internal_error"
+    status = 500
+    default_message = "Relations are not loaded implicitly; use `await obj.related(name)`"

@@ -6,7 +6,7 @@ policies, the pipeline, the REST and GraphQL doors, validation, errors, in-proce
 
 ```python
 # config/app.py
-features = ["database", "auth", "organizations", "audit", "mail"]
+features = ["database", "auth", "organizations", "audit", "jobs", "mail"]
 ```
 
 A project with no `config/app.py` (or an empty list) is a kernel-only app: plain actions that take
@@ -130,6 +130,196 @@ record, in the `bast_audit_entries` table. Reads are not audited.
 
 **Needs:** `database`. No settings.
 
+## `jobs`
+
+**Gives you:** background work. A `Job` is an action that is queued instead of run, and a worker
+runs it later, outside the request. You get `Job.dispatch`, retries with backoff, a time limit,
+progress reporting, a job status you can read over REST and GraphQL, and the `panther worker`,
+`panther jobs:failed` and `panther jobs:retry` commands.
+
+**Needs:** nothing in `features` (add `database` if a job takes a record, and `auth` if jobs are
+queued by signed-in users). With `QUEUE_DRIVER=redis` (the default) it needs `REDIS_URL` and
+`pip install "Bast[jobs]"`. With `QUEUE_DRIVER=memory` it needs neither.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `QUEUE_DRIVER` | `redis` | `redis` (shared by the app and its workers) or `memory` (this process only) |
+| `REDIS_URL` | none | for example `redis://localhost:6379/0`; kept secret in logs and errors |
+| `JOB_STATUS_RETENTION` | `604800` | seconds a finished job's status can be read (seven days) |
+| `JOB_VISIBILITY_MARGIN` | `30` | seconds added to a job's time limit before a job nobody settled is handed out again |
+
+Redis 7 (or Valkey 7 or 8), a single server: not a cluster.
+
+### A job
+
+```python
+from bast import Context, Job
+
+class ImportCustomers(Job):
+    """Create customers from a list, reporting progress as it goes."""
+
+    policy = "customers.import"
+    timeout = 600      # seconds a run may take (default 300)
+    retries = 2        # extra tries after a failure (default 3)
+
+    async def handle(self, ctx: Context, customers: list[NewCustomer]) -> None:
+        await ctx.progress(0, len(customers), "starting")
+        for done, new in enumerate(customers, start=1):
+            await Customer(name=new.name, email=new.email).save()
+            await ctx.progress(done, len(customers), f"imported {new.name}")
+```
+
+A job is written like any other action: a docstring, a `policy`, and `handle(self, ctx, ...)` with
+typed inputs. Its policy applies and every attempt writes an audit entry (the door is `job`). No
+door serves it: the only way in is `dispatch`.
+
+| Attribute | Default | Meaning |
+|---|---|---|
+| `queue` | `"default"` | the queue it waits in |
+| `retries` | `3` | how many times a failed run is tried again |
+| `backoff` | `5.0` | seconds before the first retry; retry *n* waits `backoff * 2**(n-1)`, at most an hour |
+| `timeout` | `300.0` | seconds a run may take; then it is cancelled and counts as failed (`TimeoutError`) |
+
+`delay` and `actor` are `dispatch`'s own arguments, so a job cannot take inputs with those names
+(Bast refuses the class with `ImportCustomers.handle cannot take delay: dispatch() uses those
+names`).
+
+### Queueing a job
+
+```python
+job_id = await ImportCustomers.dispatch(customers=rows)            # as soon as a worker is free
+job_id = await ImportCustomers.dispatch(customers=rows, delay=60)  # not before 60 seconds from now
+```
+
+`dispatch` returns the job's id. What happens depends on where you call it:
+
+- **Inside an action** (or `bast.context()`): the inputs are checked now (`InvalidInput`, nothing
+  queued) and so is the job's policy, for the caller (`PolicyDenied`, nothing queued). The job
+  runs as that same actor, in that same organization, and is queued only after the action
+  commits: if the action rolls back, the job never existed.
+- **Outside any context** (a script): the job is queued at once and runs as a system actor named
+  `dispatch`, in no organization, or as the `actor=` you pass. Its policy is checked when it runs.
+
+If Redis cannot be reached at the moment a committed action tries to queue its job, the failure is
+logged (`Could not queue job NAME (id ID) on queue 'default': ConnectionError`) and the job is
+lost. The action has already committed.
+
+### Running jobs
+
+```sh
+panther worker                          # serves the "default" queue, 4 jobs at once
+panther worker --queue emails --queue default --concurrency 8
+```
+
+`--queue` can be repeated (earlier queues are served first); `--concurrency` is 1 to 256 (default
+4). The worker prints `Worker serving default (concurrency 4)` to stderr, then one line per
+finished job on stdout:
+
+```text
+import_customers 7rQ2xk0V3m9uYb1HcPzE_A succeeded attempts=1
+```
+
+`SIGTERM` or `SIGINT` stops it: it stops taking jobs and waits for the running ones. A second
+signal quits at once. If Redis cannot be reached at start, it stops with `Could not reach Redis:
+ConnectionError (details withheld: they may contain the Redis URL)`. If Redis goes away while it
+is running, it logs the error by class name and keeps trying.
+
+Run as many workers as you like, on as many hosts as you like: a job is handed to one worker at a
+time. A job handed to a worker that dies or hangs is handed out again once its `timeout` plus
+`JOB_VISIBILITY_MARGIN` has passed.
+
+Before each run, the worker looks the actor up again. If the user was deleted, deactivated or has
+left the organization, the job does not run.
+
+### What becomes of a job
+
+| Outcome | State | Retried? |
+|---|---|---|
+| it returns | `succeeded` | |
+| it raises an error (a timeout too) | `retrying`, then `failed` once the retries are used | yes, with backoff |
+| its policy refuses the actor, or the actor is gone | `denied` | no |
+| its inputs no longer validate, or a record it names is gone | `failed` | no |
+| it hits a configuration error (for example a job that is `mutates = False` writes), or the actor cannot be looked up in this app | `failed` (`ConfigurationError`) | no: retrying cannot fix configuration |
+| its signature is missing or wrong | `failed` (`EnvelopeRejected`) | no, and it is never run |
+
+A job that is `failed` or `denied` is **parked**: set aside, not run again. List the parked jobs
+and queue one again once the cause is fixed:
+
+```sh
+panther jobs:failed [--limit N]     # ID NAME STATE ERROR ATTEMPTS FINISHED, or "No parked jobs"
+panther jobs:retry JOB_ID           # "Queued JOB_ID again with its attempts reset"
+```
+
+`jobs:retry` of an id that is not parked says `No parked job with that id`. Both commands read the
+Redis queue, so they refuse `QUEUE_DRIVER=memory`.
+
+The `ERROR` is always the class name (`TimeoutError`, `PolicyDenied`), never the message, since a
+message can hold anything the job saw.
+
+### Progress and status
+
+Inside a job, `await ctx.progress(done, total=None, note=None)` records how far it has got.
+Anywhere else it raises `ConfigurationError: progress is only available inside a running job`.
+
+Anyone who may read a job can ask for its status with its id:
+
+```sh
+curl -s localhost:8000/api/jobs/status -H "Authorization: Bearer $TOKEN" -H "X-Organization: 1" \
+  -H 'content-type: application/json' -d '{"job_id": "7rQ2xk0V3m9uYb1HcPzE_A"}'
+```
+
+```graphql
+{ jobStatus(jobId: "7rQ2xk0V3m9uYb1HcPzE_A") }
+```
+
+```json
+{"id": "7rQ2xk0V3m9uYb1HcPzE_A", "name": "import_customers", "state": "running", "attempts": 1,
+ "done": 40, "total": 100, "note": "imported Grace", "error": null,
+ "created_at": "2026-12-03T10:00:00Z", "finished_at": null}
+```
+
+`state` is `queued`, `running`, `retrying`, `succeeded`, `failed` or `denied`. The status never
+shows the job's inputs, its queue or who queued it. Over GraphQL the whole status comes back as one
+JSON value.
+
+Who may read it:
+
+- **without `auth`**: anyone who holds the job id;
+- **with `auth`**: the actor that queued it (same type, id and organization), unless a system or
+  anonymous actor queued it;
+- **with `organizations`**: also an owner or admin of the job's organization (policy `jobs.view`).
+  `jobs.view` is built in and cannot be overridden by your own policies.
+
+Every refusal, an unknown id and an expired status all answer the same `not_found`, so nobody
+learns which ids exist. A finished status can be read for `JOB_STATUS_RETENTION` seconds.
+
+### Tests and scripts
+
+With `QUEUE_DRIVER=memory` the queue lives in the process that dispatches, and nothing runs until
+you say so:
+
+```python
+from bast.jobs import run_pending
+
+await ImportCustomers.dispatch(customers=rows)
+ran = await run_pending()          # runs every due job, returns how many
+```
+
+`run_pending` raises `QueueUnavailable` when the queue keeps failing, rather than answering "0 jobs"
+for a queue it could not reach.
+
+### Signed jobs, and rotating `APP_KEY`
+
+With `APP_KEY` set, every queued job is signed (HMAC-SHA256, with a key derived from `APP_KEY`), and
+the worker refuses a job whose signature is missing or wrong. Someone who can write to your Redis
+but does not hold `APP_KEY` cannot change who a job runs as or what it is given.
+
+**Rotating `APP_KEY` invalidates every job still waiting.** Each one is refused and parked as
+`EnvelopeRejected`. Let the queue drain before you change the key, or queue the jobs again after.
+`jobs:retry` does not help: the stored signature is for the old key.
+
+Without `APP_KEY` (no `auth`), jobs are not signed and only system and anonymous actors exist.
+
 ## `mail`
 
 **Gives you:** outgoing mail (invitations, password resets, and `bast.mail` for your own
@@ -157,6 +347,9 @@ a failed send is logged, not raised.
 | `panther migration:reset [--yes]` | undo every migration | `database` |
 | `panther run [--host H] [--port P] [--reload]` | serve with Granian | |
 | `panther users:grant EMAIL ROLE [--organization SLUG]` | give a user a role | `auth` |
+| `panther worker [--queue NAME ...] [--concurrency N]` | run queued jobs until stopped | `jobs`, `QUEUE_DRIVER=redis` |
+| `panther jobs:failed [--limit N]` | list parked jobs | `jobs`, `QUEUE_DRIVER=redis` |
+| `panther jobs:retry JOB_ID` | queue a parked job again | `jobs`, `QUEUE_DRIVER=redis` |
 | `panther organizations:backfill --name NAME [--slug SLUG]` | migration for turning organizations on with data | `organizations` |
 
 The app comes from `--app module:attr` or the `APP_MODULE` environment variable, default
@@ -166,5 +359,5 @@ deprecated alias of `panther`.
 
 ## Not here yet
 
-Only the five features above exist. Background jobs, a scheduler, mail transports other than
-console and SMTP, file storage, notifications and reports are planned but not built.
+Only the six features above exist. A scheduler (jobs that run on a timetable), mail transports
+other than console and SMTP, file storage, notifications and reports are planned but not built.

@@ -73,7 +73,7 @@ def shop() -> Iterator[ModuleType]:
 
         # Importing the app module builds its module-level `app` from the settings: give it some.
         saved_settings = bast_settings._settings  # pyright: ignore[reportPrivateUsage]
-        bast_settings.configure_settings(Settings(database_url="sqlite+aiosqlite://", app_key=SECRET))
+        bast_settings.configure_settings(Settings(database_url="sqlite+aiosqlite://", app_key=SECRET, queue_driver="memory"))
         _forget_shop_modules()
         try:
             import examples.shop.app as shop_app
@@ -89,7 +89,7 @@ def shop() -> Iterator[ModuleType]:
 async def app(shop: ModuleType, tmp_path: Path) -> AsyncIterator[Bast]:
     """A fresh shop app (built by its `create_app` factory) on a fresh database file."""
     url = os.environ.get("TEST_DATABASE_URL") or f"sqlite+aiosqlite:///{tmp_path}/shop.db"
-    built: Bast = shop.create_app(Settings(database_url=url, app_key=SECRET))
+    built: Bast = shop.create_app(Settings(database_url=url, app_key=SECRET, queue_driver="memory"))
     engine = built.database.engine
     try:
         async with engine.begin() as conn:

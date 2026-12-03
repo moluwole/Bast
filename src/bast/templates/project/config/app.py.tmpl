@@ -8,6 +8,8 @@ you which when the app starts.
     "auth"           users, login, tokens and roles. Needs "database", APP_KEY and `pip install 'Bast[auth]'`.
     "organizations"  one organization per tenant, with membership and invitations. Needs "auth".
     "audit"          one audit entry per mutating action. Needs "database".
+    "jobs"           background jobs run by `panther worker`. With QUEUE_DRIVER=redis (the default) it
+                     needs REDIS_URL and `pip install 'Bast[jobs]'`; QUEUE_DRIVER=memory needs neither.
     "mail"           outgoing email (console by default). With MAIL_MAILER=smtp it needs MAIL_HOST
                      and MAIL_FROM_ADDRESS.
 """

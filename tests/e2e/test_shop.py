@@ -390,3 +390,25 @@ async def test_checkout_rejects_bad_items(door: Door, outbox: ConsoleMailer) -> 
         assert refused.failed_with("validation_error"), (items, refused)
     assert ids((await door.call("list_orders", shop.manager)).ok()) == []
     assert await audit_entries(action="checkout") == []  # invalid input is refused before anything runs
+
+
+async def test_customer_import_runs_as_a_job(door: Door, outbox: ConsoleMailer) -> None:
+    from bast.jobs import run_pending
+
+    shop = await open_shop(door, outbox, "acme")
+    people = [{"name": "Ada", "email": "ada@acme.test"}, {"name": "Grace", "email": "grace@acme.test"}]
+
+    queued = (await door.call("queue_import", shop.owner, customers=people)).ok()
+    job_id = queued["job_id"]
+    waiting = (await door.call("job_status", shop.owner, job_id=job_id)).ok()
+    assert waiting["state"] == "queued" and waiting["name"] == "import_customers"
+
+    assert await run_pending() == 1
+
+    done = (await door.call("job_status", shop.owner, job_id=job_id)).ok()
+    assert (done["state"], done["done"], done["total"], done["note"]) == ("succeeded", 2, 2, "imported Grace")
+    listed = (await door.call("list_customers", shop.owner)).ok()
+    assert {item["name"] for item in listed["items"]} >= {"Ada", "Grace"}
+    # Nobody else in the organization sees it, and a clerk may not queue an import.
+    assert (await door.call("job_status", shop.clerk, job_id=job_id)).error == "not_found"
+    assert (await door.call("queue_import", shop.clerk, customers=people)).error == "forbidden"

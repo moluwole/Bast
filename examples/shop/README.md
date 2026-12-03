@@ -1,29 +1,30 @@
 # The reference shop
 
 A small multi-tenant shop: customers, orders with lines, an approval step and a checkout. It is
-Bast's reference app, with every feature switched on: every guarantee Bast makes (tenancy, policies, scopes, audit, events)
+Bast's reference app, with every feature switched on (jobs included): every guarantee Bast makes (tenancy, policies, scopes, audit, events)
 is exercised through it, end to end, over both REST and GraphQL (`tests/e2e/test_shop.py`).
 
 ```
 examples/shop/
   models.py    Customer, Order, OrderItem
   policies.py  who may do what, and what a clerk can see
-  actions.py   ApproveOrder, Checkout
+  actions.py   ApproveOrder, Checkout, QueueCustomerImport and the ImportCustomers job
   app.py       app = create_app()  (and the create_app factory)
-  config/app.py   features = ["database", "auth", "organizations", "audit", "mail"]
+  config/app.py   features = ["database", "auth", "organizations", "audit", "mail", "jobs"]
   .env.example    the settings it reads
 ```
 
-The shop uses all five features (see [`docs/modules.md`](../../docs/modules.md)); `create_app`
+The shop uses all six features (see [`docs/modules.md`](../../docs/modules.md)); `create_app`
 reads them from this package's `config/app.py`, so it behaves the same from any working directory.
 The [quickstart](../../docs/quickstart.md) runs it end to end.
 
 ## Run it
 
 ```sh
-pip install -e ".[sqlite,auth]"          # from the repository root
+pip install -e ".[sqlite,auth,jobs]"     # from the repository root
 export DATABASE_URL=sqlite+aiosqlite:///shop.db
 export APP_KEY=change-me-to-at-least-32-random-bytes
+export QUEUE_DRIVER=memory                # or redis with REDIS_URL: see Background jobs below
 export APP_MODULE=examples.shop.app:app
 panther migration:create -m initial
 panther migration:run
@@ -85,6 +86,7 @@ guard individual fields of a generated create or update.
 |----------------|----------------------------------------|-------------------------------------------------|
 | `ApproveOrder` | `POST /api/orders/{id}/approve`        | `approveOrder(orderId: Int!): Order`            |
 | `Checkout`     | `POST /api/checkout`                   | `checkout(customerId: Int!, items: [JSON!]!): Order` |
+| `QueueCustomerImport` | `POST /api/customers/import`    | `queueCustomerImport(customers: [JSON!]!): JSON` |
 
 `Checkout` takes a customer and 1 to 100 lines (`{"sku": "TEA", "quantity": 3, "unit_price":
 "4.50"}`; quantity above 0, price at least 0 with two decimals). In one transaction it creates the
@@ -97,9 +99,58 @@ The generated CRUD routes are `GET/POST /api/customers`, `GET /api/customers/{id
 `orders`, `order`, `createCustomer`, `createOrder`, `updateOrder`. `order { customer { ... } }`
 loads the customer through the same organization scope and policies as a top-level query.
 
+## Background jobs
+
+Importing customers is the shop's example of the `jobs` feature (full reference:
+[`docs/modules.md`](../../docs/modules.md#jobs)). `QueueCustomerImport` is a normal action: it
+checks the list (1 to 500 `{"name", "email"}` objects) and the `customers.import` policy (owners
+and admins), queues an `ImportCustomers` job and answers at once with `{"job_id": "..."}`. The job
+is queued after the action commits, and a worker runs it later as the same person, in the same
+organization, creating the customers and reporting progress after each one
+(`ctx.progress(done, total, note)`). If it fails it is tried again twice (waiting 5, then 10
+seconds), then parked.
+
+To run it for real you need Redis (7 or later) and a worker. In one terminal, from the repository
+root, with `DATABASE_URL`, `APP_KEY` and `APP_MODULE` set as above and the tables created:
+
+```sh
+docker run -d --rm --name bast-shop-redis -p 6379:6379 redis:7
+export QUEUE_DRIVER=redis
+export REDIS_URL=redis://localhost:6379/0
+panther run                 # the app
+```
+
+In a second terminal (same environment variables):
+
+```sh
+panther worker              # "Worker serving default (concurrency 4)"
+```
+
+In a third, with `TOKEN` and the organization from the walk-through below (an owner's token):
+
+```sh
+curl -s localhost:8000/api/customers/import -H "Authorization: Bearer $TOKEN" -H "X-Organization: 1" \
+  -H 'content-type: application/json' \
+  -d '{"customers": [{"name": "Ada", "email": "ada@example.com"}, {"name": "Grace", "email": "grace@example.com"}]}'
+# -> {"job_id": "..."}
+curl -s localhost:8000/api/jobs/status -H "Authorization: Bearer $TOKEN" -H "X-Organization: 1" \
+  -H 'content-type: application/json' -d '{"job_id": "<job_id>"}'
+# -> {"id": "...", "name": "import_customers", "state": "succeeded", "done": 2, "total": 2, ...}
+```
+
+The worker prints `import_customers <job_id> succeeded attempts=1` when it finishes. A manager or
+clerk who tries to queue an import gets `forbidden`; another member of the organization asking for
+the job's status gets `not_found` (only whoever queued it, and the organization's owners and
+admins, can read it). Stop the worker with Ctrl-C, and the container with
+`docker stop bast-shop-redis`.
+
+With `QUEUE_DRIVER=memory` the job is queued in the app's own process and nothing runs it (a
+worker is a separate process that cannot see it): that setting is for tests, where
+`bast.jobs.run_pending()` runs what is due (`tests/e2e/test_shop.py` does).
+
 ## Audit
 
-Every mutating call (create, update, approve, checkout, and the auth actions) writes exactly one
+Every mutating call (create, update, approve, checkout, queueing an import, every attempt of a job (via `job`), and the auth actions) writes exactly one
 `AuditEntry`, whether it succeeded, was denied or failed, recording the door (`via`: `rest` or
 `graphql`) and the actor type (`user`, or `api_key` for a machine). For an action, `record_id` is
 its first record parameter: the order for `approve_order`, the customer for `checkout`. Reads are

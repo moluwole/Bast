@@ -8,6 +8,13 @@ Each action is served by both doors with no extra code:
 Both run through the one action pipeline: input validation, the record loaded within the caller's
 organization (another organization's id is `not_found`), the policy, one transaction, one audit
 entry, then the emitted events.
+
+Importing customers shows the `jobs` feature. `QueueCustomerImport` is an ordinary action that
+checks the input, queues an `ImportCustomers` job and answers at once with the job's id; a worker
+(`panther worker`) runs the job later, as the person who queued it, and reports its progress:
+
+    QueueCustomerImport   REST  POST /api/customers/import   GraphQL  queueCustomerImport(customers)
+    job_status            REST  POST /api/jobs/status        GraphQL  jobStatus(jobId)
 """
 
 from decimal import Decimal
@@ -15,7 +22,7 @@ from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from bast import Action, Context
+from bast import Action, Context, Job
 
 from .models import Customer, Order, OrderItem
 
@@ -60,3 +67,47 @@ class Checkout(Action):
             await line.save()
         ctx.emit("order.created", order)
         return order
+
+
+class NewCustomer(BaseModel):
+    """One customer to import."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    name: Annotated[str, Field(min_length=1, max_length=200)]
+    email: Annotated[str, Field(min_length=3, max_length=320)]
+
+
+class ImportCustomers(Job):
+    """Create customers from a list, reporting progress as it goes."""
+
+    policy = "customers.import"
+    timeout = 600  # seconds a run may take before it is cancelled and counted as failed
+    retries = 2  # tried again twice after a failure, waiting 5 and then 10 seconds
+
+    async def handle(
+        self, ctx: Context, customers: Annotated[list[NewCustomer], Field(min_length=1, max_length=500)]
+    ) -> None:
+        await ctx.progress(0, len(customers), "starting")
+        for done, new in enumerate(customers, start=1):
+            await Customer(name=new.name, email=new.email).save()
+            await ctx.progress(done, len(customers), f"imported {new.name}")
+
+
+class JobQueued(BaseModel):
+    """The answer to queueing a job: its id, for `job_status`."""
+
+    job_id: str
+
+
+class QueueCustomerImport(Action):
+    """Queue an import of customers; the import itself runs in a worker."""
+
+    policy = "customers.import"
+    path = "/customers/import"
+
+    async def handle(
+        self, ctx: Context, customers: Annotated[list[NewCustomer], Field(min_length=1, max_length=500)]
+    ) -> JobQueued:
+        job_id = await ImportCustomers.dispatch(customers=customers)
+        return JobQueued(job_id=job_id)

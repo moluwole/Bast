@@ -31,6 +31,7 @@ _OUTCOMES: Final = ("succeeded", "denied", "failed")
 
 class AuditEntry(Model):
     organization: Organization | None  # nullable FK: auth flows such as register have no organization
+    organization_id: int | None  # the generated FK column, declared so readers of entries can type it
     actor_type: str
     actor_id: str | None
     action: str

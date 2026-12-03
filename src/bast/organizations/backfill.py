@@ -13,10 +13,13 @@ migration environment) and points here instead.
    it to the new organization's id, adds its foreign key, index and per-organization unique
    constraints (in place of the app-wide ones) and makes it `NOT NULL`; other tables get the
    constraints the feature gives them (the audit log's foreign key; its entries stay app-wide);
-4. turns every `user_roles` row into a membership of the new organization and drops `user_roles`.
+4. makes every user a member of the new organization (with their app-wide role, one per user, or
+   `member` when they have none) and drops `user_roles`.
 
-Its downgrade undoes these steps, and refuses to start while another organization owns rows of a
-tenant table (they would become everyone's). It drops the module's tables only when nothing else
+Its downgrade undoes these steps (`member` memberships do not become app-wide roles; audit
+entries written in the organization lose its id, which would otherwise point at a deleted row),
+and refuses to start while another organization owns rows of a tenant table (they would become
+everyone's). It drops the module's tables only when nothing else
 is left in them, so tables an earlier migration created and filled are kept.
 
 The tables before and after are the model registry's, configured without and with
@@ -37,11 +40,13 @@ from alembic.operations import ops
 from alembic.script import ScriptDirectory
 from alembic.util import rev_id
 from sqlalchemy import Column, Table, UniqueConstraint
+from sqlalchemy.dialects import postgresql, sqlite
 
 from bast.models import registry
 from bast.models.fields import UTCDateTime
 
 ORGANIZATION_COLUMN = "organization_id"
+_DIALECTS = (sqlite.dialect(), postgresql.dialect())  # the backends Bast supports
 MESSAGE = "organizations backfill"
 PREFERRED_ROLES = ("owner", "admin")
 
@@ -104,7 +109,7 @@ def _bodies(before: dict[str, Table], after: dict[str, Table]) -> tuple[list[str
     up += ["# 3. Every row of every tenant table belongs to it; other tables get the feature's constraints."]
     for table in shared:
         old, new = before[table], after[table]
-        changes = _constraints_added(old, new)
+        changes = [*_retyped(old, new), *_constraints_added(old, new)]
         if table in tenant_tables:
             column = new.c[ORGANIZATION_COLUMN]
             added = ops.AddColumnOp(table, Column(ORGANIZATION_COLUMN, column.type, nullable=True))
@@ -117,21 +122,23 @@ def _bodies(before: dict[str, Table], after: dict[str, Table]) -> tuple[list[str
         elif changes:
             up += [f"if {table!r} in existing:", *_render([ops.ModifyTableOps(table, changes)])]
     if moves_roles:
-        up += ["", "# 4. App-wide roles become memberships of the organization."]
-        up += ["if 'user_roles' in existing:", "    _memberships_from_user_roles(organization_id)"]
-        up += ["    op.drop_table('user_roles')"]
+        up += ["", "# 4. Every user becomes a member of the organization, keeping an app-wide role."]
+        up += ["if 'users' in existing:", "    _memberships_for_users(organization_id, existing)"]
+        up += ["if 'user_roles' in existing:", "    op.drop_table('user_roles')"]
 
     down = ["existing = _existing()", "organization_id = _organization_to_undo(existing)"]
     if moves_roles:
-        down += ["", "# 4. Memberships of the organization become app-wide roles again."]
+        down += ["", "# 4. Memberships of the organization become app-wide roles again (not 'member')."]
         down += ["if 'user_roles' not in existing:", *_render(_create(before["user_roles"]))]
         down += ["_user_roles_from_memberships(organization_id)"]
     down += ["", "# 3. The organization column and the feature's constraints go."]
     for table in reversed(shared):
         old, new = before[table], after[table]
-        changes = _constraints_removed(old, new)
+        changes = [*_constraints_removed(old, new), *_retyped(new, old)]
         if table in tenant_tables:
             changes.append(ops.DropColumnOp.from_column_and_tablename(None, table, new.c[ORGANIZATION_COLUMN]))
+        elif changes and ORGANIZATION_COLUMN in old.c:  # the audit log: its ids would point at nothing
+            down += [f"if {table!r} in existing:", f"    _release({table!r}, organization_id)"]
         if changes:
             down += [f"if {table!r} in existing:", *_render([ops.ModifyTableOps(table, changes)])]
     down += ["", "# 2 and 1. The organization, and the module's tables when nothing else is in them."]
@@ -146,6 +153,21 @@ def _create(table: Table) -> list[ops.MigrateOperation]:
     """Create `table` with its indexes (which `CreateTableOp` leaves to separate operations)."""
     indexes = sorted(table.indexes, key=lambda index: str(index.name))
     return [ops.CreateTableOp.from_table(table), *(ops.CreateIndexOp.from_index(index) for index in indexes)]
+
+
+def _retyped(old: Table, new: Table) -> list[ops.MigrateOperation]:
+    """An `organization_id` both tables have but typed differently (the audit log's plain column
+    becomes a foreign key column, `ID_TYPE`), given `new`'s type."""
+    if ORGANIZATION_COLUMN not in old.c or ORGANIZATION_COLUMN not in new.c:
+        return []
+    before, after = old.c[ORGANIZATION_COLUMN], new.c[ORGANIZATION_COLUMN]
+    if all(before.type.compile(dialect=d) == after.type.compile(dialect=d) for d in _DIALECTS):
+        return []
+    return [
+        ops.AlterColumnOp(
+            old.name, ORGANIZATION_COLUMN, existing_type=before.type, existing_nullable=before.nullable, modify_type=after.type
+        )
+    ]
 
 
 def _constraints_added(old: Table, new: Table) -> list[ops.MigrateOperation]:
@@ -195,8 +217,11 @@ _MODULE = '''"""Organizations backfill: existing rows and users move into one or
 
 Written by `panther organizations:backfill`; review it, then run `panther migration:run`.
 The upgrade creates the organizations module's missing tables, inserts the organization, gives
-every row of every tenant table its id (then makes `organization_id` NOT NULL) and turns
-`user_roles` into memberships. The downgrade undoes that.
+every row of every tenant table its id (then makes `organization_id` NOT NULL) and makes every
+user a member of it: with their app-wide role (one: see PREFERRED_ROLES), or `member` when they
+have none. The downgrade undoes that; memberships with the role `member` do not become app-wide
+roles again, so an explicit app-wide `member` role does not survive a downgrade. Audit entries
+written in the organization keep no organization id.
 
 Revision ID: {revision}
 Revises: {down_revision}
@@ -216,8 +241,13 @@ ORGANIZATION_NAME = {organization_name!r}
 ORGANIZATION_SLUG = {organization_slug!r}
 TENANT_TABLES = {tenant_tables!r}
 PREFERRED_ROLES = {preferred_roles!r}
+DEFAULT_ROLE = "member"
 """An organization gives each user one role: a user with several app-wide roles keeps the first
-of these they hold, else the first by name."""
+of these they hold, else the first by name. A user with none gets DEFAULT_ROLE."""
+
+
+class BackfillRefused(Exception):
+    """The downgrade cannot run (`panther` shows the message)."""
 
 organizations = sa.table(
     "organizations",
@@ -235,6 +265,7 @@ memberships = sa.table(
     sa.column("created_at", sa.DateTime(timezone=True)),
     sa.column("updated_at", sa.DateTime(timezone=True)),
 )
+users = sa.table("users", sa.column("id", sa.BigInteger()))
 user_roles = sa.table(
     "user_roles",
     sa.column("user_id", sa.BigInteger()),
@@ -285,17 +316,21 @@ def _one_role(roles: list[str]) -> str:
     return min(roles)
 
 
-def _memberships_from_user_roles(organization_id: int) -> None:
+def _memberships_for_users(organization_id: int, existing: set[str]) -> None:
     bind = op.get_bind()
-    roles: dict[int, list[str]] = {{}}
-    for user_id, role in bind.execute(sa.select(user_roles.c.user_id, user_roles.c.role)):
-        roles.setdefault(user_id, []).append(role)
+    roles: dict[int, list[str]] = {{user_id: [] for (user_id,) in bind.execute(sa.select(users.c.id))}}
+    if "user_roles" in existing:
+        for user_id, role in bind.execute(sa.select(user_roles.c.user_id, user_roles.c.role)):
+            roles.setdefault(user_id, []).append(role)
     now = datetime.now(UTC)
-    rows = [
-        {{"user_id": user_id, "organization_id": organization_id, "role": _one_role(held),
-          "created_at": now, "updated_at": now}}
-        for user_id, held in sorted(roles.items())
-    ]
+    rows: list[dict[str, object]] = []
+    for user_id, held in sorted(roles.items()):
+        role = _one_role(held) if held else DEFAULT_ROLE
+        if len(held) > 1:
+            dropped = ", ".join(sorted(r for r in held if r != role))
+            print(f"User {{user_id}} keeps the role {{role}} in the organization (dropped: {{dropped}})")
+        rows.append({{"user_id": user_id, "organization_id": organization_id, "role": role,
+                      "created_at": now, "updated_at": now}})
     if rows:
         bind.execute(memberships.insert(), rows)
 
@@ -307,14 +342,14 @@ def _organization_to_undo(existing: set[str]) -> int:
         sa.select(organizations.c.id).where(organizations.c.slug == ORGANIZATION_SLUG)
     ).scalar_one_or_none()
     if organization_id is None:
-        raise RuntimeError(f"No organization with the slug {{ORGANIZATION_SLUG!r}}: nothing to undo")
+        raise BackfillRefused(f"No organization with the slug {{ORGANIZATION_SLUG!r}}: nothing to undo")
     for table in TENANT_TABLES:
         if table not in existing:
             continue
         column = _organization_column(table)
         other = bind.execute(sa.select(column).where(column != organization_id).limit(1)).first()
         if other is not None:
-            raise RuntimeError(
+            raise BackfillRefused(
                 f"{{table}} has rows of other organizations; undoing the backfill would make them "
                 "visible to everyone. Delete them first."
             )
@@ -328,12 +363,18 @@ def _user_roles_from_memberships(organization_id: int) -> None:
         {{"user_id": user_id, "role": role, "created_at": now, "updated_at": now}}
         for user_id, role in bind.execute(
             sa.select(memberships.c.user_id, memberships.c.role)
-            .where(memberships.c.organization_id == organization_id)
+            .where(memberships.c.organization_id == organization_id, memberships.c.role != DEFAULT_ROLE)
             .order_by(memberships.c.user_id)
         )
     ]
     if rows:
         bind.execute(user_roles.insert(), rows)
+
+
+def _release(table: str, organization_id: int) -> None:
+    """Rows of `table` (the audit log) that name the organization name none."""
+    column = _organization_column(table)
+    op.get_bind().execute(column.table.update().where(column == organization_id).values(organization_id=None))
 
 
 def _delete_organization(organization_id: int, existing: set[str]) -> None:

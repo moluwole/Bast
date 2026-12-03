@@ -32,6 +32,8 @@ BACKFILL_NEEDED = (
 PASSWORD = "correct horse battery staple"
 WITHOUT = ["database", "auth"]
 WITH = ["database", "auth", "organizations"]
+AUDITED = ["database", "auth", "audit"]
+AUDITED_WITH = ["database", "auth", "audit", "organizations"]
 PROJECT_MODULES = ("bfapp", "bfmodels", "config", "config.app")
 
 MODELS_SOURCE = '''
@@ -152,8 +154,8 @@ def _http[T](steps: Callable[[httpx.AsyncClient], Awaitable[T]]) -> T:
     return asyncio.run(go())
 
 
-async def _login(client: httpx.AsyncClient) -> dict[str, str]:
-    r = await client.post("/api/auth/login", json={"email": "ada@example.com", "password": PASSWORD})
+async def _login(client: httpx.AsyncClient, email: str = "ada@example.com") -> dict[str, str]:
+    r = await client.post("/api/auth/login", json={"email": email, "password": PASSWORD})
     assert r.status_code == 200, r.text
     return {"Authorization": f"Bearer {r.json()['access_token']}"}
 
@@ -183,16 +185,18 @@ def _revisions(project: Path) -> list[Path]:
 
 
 def _project_with_rows(project: Path) -> str:
-    """Migrate without organizations; one user (global roles owner and editor), 3 customers, an
-    invoice and an API key. Returns the API key."""
+    """Migrate without organizations; Ada (global roles owner and editor), Bo (no role), 3
+    customers, an invoice and an API key. Returns the API key."""
     _ok("migration:create", "-m", "initial")
     _ok("migration:run")
 
     async def register(client: httpx.AsyncClient) -> None:
-        r = await client.post(
-            "/api/auth/register", json={"email": "ada@example.com", "password": PASSWORD, "name": "Ada"}
-        )
-        assert r.status_code in (200, 201), r.text
+        for name in ("Ada", "Bo"):
+            r = await client.post(
+                "/api/auth/register",
+                json={"email": f"{name.lower()}@example.com", "password": PASSWORD, "name": name},
+            )
+            assert r.status_code in (200, 201), r.text
 
     _http(register)
     _ok("users:grant", "ada@example.com", "owner")
@@ -222,9 +226,15 @@ def _project_with_rows(project: Path) -> str:
     return api_key
 
 
-def _backfilled(project: Path) -> None:
+def _user_ids() -> tuple[int, int]:
+    ((ada,),) = _rows("SELECT id FROM users WHERE email = 'ada@example.com'")
+    ((bo,),) = _rows("SELECT id FROM users WHERE email = 'bo@example.com'")
+    return ada, bo
+
+
+def _backfilled(project: Path, features: list[str] = WITH) -> None:
     """Switch organizations on: migration:create refuses, organizations:backfill + migration:run."""
-    _set_features(project, WITH)
+    _set_features(project, features)
     revisions = _revisions(project)
     refused = invoke("migration:create", "-m", "orgs")
     assert refused.exit_code == 2, refused.output
@@ -234,7 +244,9 @@ def _backfilled(project: Path) -> None:
     written = _ok("organizations:backfill", "--name", "Acme")
     assert "panther migration:run" in written.output
     assert len(_revisions(project)) == len(revisions) + 1
-    _ok("migration:run")
+    ran = _ok("migration:run")
+    ada, _ = _user_ids()
+    assert f"User {ada} keeps the role owner in the organization (dropped: editor)" in ran.output
 
 
 def test_backfill_moves_existing_rows_into_one_organization(project_db: Path) -> None:
@@ -249,8 +261,11 @@ def test_backfill_moves_existing_rows_into_one_organization(project_db: Path) ->
     for table in ("customers", "invoices", "api_keys"):
         assert _columns(table)["organization_id"]["nullable"] is False, table
     assert _uniques("customers") == {"uq_customers_organization_id_email"}
-    ((user_id,),) = _rows("SELECT id FROM users")
-    assert _rows("SELECT user_id, organization_id, role FROM memberships") == [(user_id, org_id, "owner")]
+    ada, bo = _user_ids()
+    assert _rows("SELECT user_id, organization_id, role FROM memberships ORDER BY user_id") == [
+        (ada, org_id, "owner"),
+        (bo, org_id, "member"),  # no app-wide role: still a member (ruling R9)
+    ]
     assert "user_roles" not in _tables()
 
     # The registered models and the database now agree.
@@ -265,6 +280,10 @@ def test_backfill_moves_existing_rows_into_one_organization(project_db: Path) ->
         by_key = await client.get("/api/customers", headers={"X-API-Key": api_key, "X-Organization": str(org_id)})
         assert by_key.status_code == 200, by_key.text
         assert len(by_key.json()["items"]) == 3
+        roleless = await _login(client, "bo@example.com")
+        by_bo = await client.get("/api/customers", headers={**roleless, "X-Organization": str(org_id)})
+        assert by_bo.status_code == 200, by_bo.text
+        assert len(by_bo.json()["items"]) == 3
 
     _http(use)
 
@@ -272,13 +291,13 @@ def test_backfill_moves_existing_rows_into_one_organization(project_db: Path) ->
 def test_backfill_downgrade_restores_global_state(project_db: Path) -> None:
     _project_with_rows(project_db)
     _backfilled(project_db)
-    (user_id,), = _rows("SELECT id FROM users")
+    ada, _ = _user_ids()
 
     _ok("migration:rollback")
 
     tables = _tables()
     assert not {"organizations", "memberships", "invitations"} & tables  # the upgrade created them
-    assert _rows("SELECT user_id, role FROM user_roles") == [(user_id, "owner")]
+    assert _rows("SELECT user_id, role FROM user_roles") == [(ada, "owner")]  # none for Bo ("member")
     for table in ("customers", "invoices", "api_keys"):
         assert "organization_id" not in _columns(table), table
     assert _uniques("customers") == {"uq_customers_email"}
@@ -350,3 +369,32 @@ def test_new_project_with_organizations_is_not_refused(project_db: Path) -> None
     _ok("migration:create", "-m", "initial")
     _ok("migration:run")
     assert "No changes detected" in _ok("migration:create", "-m", "again").output
+
+
+def test_backfill_with_audit_downgrades_and_upgrades_again(project_db: Path) -> None:
+    """Audit entries written in the organization lose its id on downgrade (it would point at a
+    deleted row and block the foreign key of the next upgrade)."""
+    _set_features(project_db, AUDITED)
+    _project_with_rows(project_db)
+    _backfilled(project_db, AUDITED_WITH)
+    ((org_id,),) = _rows("SELECT id FROM organizations")
+    assert "No changes detected" in _ok("migration:create", "-m", "after the backfill").output
+
+    async def audited(client: httpx.AsyncClient) -> None:
+        headers = {**await _login(client), "X-Organization": str(org_id)}
+        r = await client.post("/api/customers", json={"name": "Dee", "email": "dee@x.io"}, headers=headers)
+        assert r.status_code == 201, r.text
+
+    _http(audited)
+    assert _rows("SELECT organization_id FROM bast_audit_entries WHERE action = 'create_customer' ORDER BY id")[-1] == (
+        org_id,
+    )
+
+    _ok("migration:rollback")
+    assert _rows("SELECT count(*) FROM bast_audit_entries WHERE organization_id IS NOT NULL") == [(0,)]
+    assert len(_rows("SELECT id FROM bast_audit_entries WHERE action = 'create_customer'")) == 4
+
+    _ok("migration:run")  # the backfill again
+    ((again_id,),) = _rows("SELECT id FROM organizations")
+    assert _rows("SELECT DISTINCT organization_id FROM customers") == [(again_id,)]
+    assert "No changes detected" in _ok("migration:create", "-m", "after the second backfill").output

@@ -263,7 +263,9 @@ def _run_migration(spec: str, step: Callable[[Config], None], what: str) -> None
         raise click.ClickException(str(exc)) from exc
     except SQLAlchemyError as exc:
         raise _failed(exc, spec, what) from exc
-    except RuntimeError as exc:  # a migration refusing to run (the backfill's downgrade) says why
+    except Exception as exc:
+        if type(exc).__name__ != "BackfillRefused":  # raised by the backfill migration, which says why
+            raise
         raise click.ClickException(_mask(f"{what}: {exc}", spec)) from exc
 
 
@@ -326,7 +328,7 @@ def organizations_backfill(ctx: click.Context, name: str, slug: str | None) -> N
     except CommandError as exc:
         raise _command_error(exc) from exc
     except ConfigurationError as exc:  # the models cannot be built without organizations
-        raise click.ClickException(f"Could not write the backfill: {exc}") from exc
+        raise click.UsageError(f"Could not write the backfill: {exc}") from exc
     click.echo(f"Created {path.relative_to(Path.cwd())}")
     click.echo(f"Every existing row and user moves into the organization {name!r} ({slug}).")
     click.echo("Review it, then run `panther migration:run`.")

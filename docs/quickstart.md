@@ -134,7 +134,7 @@ curl -s -w ' [%{http_code}]\n' -X POST localhost:8000/api/orders/1/approve -H "X
 {"id":1,"customer_id":1,"total":"13.50","status":"approved",...} [200]
 ```
 
-Both attempts were audited: one `denied` and one `succeeded` entry in the `audit_entries` table,
+Both attempts were audited: one `denied` and one `succeeded` entry in the `bast_audit_entries` table,
 with the door, the actor and the record.
 
 ## 6. The same thing over GraphQL

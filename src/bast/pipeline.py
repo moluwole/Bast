@@ -2,8 +2,12 @@
 
 Order: validate the input, open a context (read-only for an action declared `mutates = False`;
 with a session when the `database` feature is on), load the record parameters (org-scoped, through
-the record hook), check the policy against the first record parameter's record, run `handle`, commit, audit, then dispatch the
-emitted events. The audit entry is written only after the action's context has exited, committed
+the record hook), check the policy against the first record parameter's record, run `handle`,
+render the result (when the door asks for it), commit, audit, then dispatch the emitted events.
+A door that turns the result into its answer anyway (REST: JSON bytes) passes `render`: the result
+is rendered inside the action's context, before its transaction ends, so the records it holds are
+dropped before the commit is awaited rather than kept alive across it. A result that cannot be
+rendered fails the action like any other error in it (rolled back, audited "failed"). The audit entry is written only after the action's context has exited, committed
 or rolled back (ruling R11), so it never competes with the action's own transaction; events are
 dispatched only after a successful action has been audited. Inside a REST request the request's
 session is released once the action is audited (succeeded, failed or denied), so neither event
@@ -19,7 +23,7 @@ callers: the session provider's `translate_error` turns constraint and data erro
 """
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any, Literal
 
 from pydantic import ValidationError
@@ -53,8 +57,11 @@ async def run_action(
     actor: Actor,
     organization_id: int | None,
     via: Via,
+    render: Callable[[Any], Any] | None = None,
 ) -> Any:
-    """Run the action described by `spec` for `actor` in `organization_id`; return what `handle` returns."""
+    """Run the action described by `spec` for `actor` in `organization_id`; return what `handle`
+    returns, or with `render`, `render(` that `)`, computed inside the action's context before its
+    transaction ends (the audit entry still records the id of the record `handle` returned)."""
     _ensure_available(spec, get_hooks().features)
     try:
         validated = spec.input_model.model_validate(dict(raw_input))
@@ -100,6 +107,9 @@ async def run_action(
                 await policies.check(spec.policy, actor, first)
                 handle = getattr(spec.action_cls(), "handle")
                 result = await handle(ctx, **records, **values)
+                if render is not None:
+                    record_id = _record_id(result) if record_id is None else record_id
+                    result = render(result)
         except Exception as exc:
             # A unique/foreign-key/check violation or a value the database rejects: the caller's
             # input, but never the database's message, which can quote table names and values.

@@ -23,7 +23,7 @@ from pydantic import SecretStr
 from sqlalchemy import inspect
 
 from bast import Action, Bast, Context, Settings
-from bast._context import context, system
+from bast._context import context, current_context, system
 from bast.actions import registry as action_registry
 from bast.audit import AuditEntry
 from bast.auth import ApiKey, User
@@ -74,6 +74,15 @@ def _define_shop_actions(probe: Probe) -> None:
         async def handle(self, ctx: Context, name: str) -> None:
             await Customer(name=name, email=f"{name}@x.io").save()
             raise RuntimeError("after the write")
+
+    class WriteThenUnrenderable(Action):
+        """Save a customer, then return something the REST door cannot write as JSON."""
+
+        policy = "orders.create"
+
+        async def handle(self, ctx: Context, name: str) -> object:
+            await Customer(name=name, email=f"{name}@x.io").save()
+            return object()
 
     class InnerContext(Action):
         """Save a customer in a context of its own, one through a nested action, then one in the
@@ -169,7 +178,7 @@ def _define_shop_actions(probe: Probe) -> None:
             probe.sessions["action_session"] = ctx.session
             probe.sessions["action_key"] = await ApiKey.find_or_fail(int(ctx.actor.id))
 
-    del WriteThenFail, InnerContext, Stall, Collide, EmitCustomer, rename, EmitPoolProbe, pool_probe, slow_handler
+    del WriteThenFail, WriteThenUnrenderable, InnerContext, Stall, Collide, EmitCustomer, rename, EmitPoolProbe, pool_probe, slow_handler
     del ReloadMyKey
 
 
@@ -438,6 +447,42 @@ async def test_failed_action_rolls_back_and_is_audited(app_all: Bast, world: Wor
     assert (entry.outcome, entry.error, entry.organization_id) == ("failed", "RuntimeError", world.org)
     assert counts.checkouts == 1 and counts.transactions == 2
     assert checked_out(app_all) == 0
+
+
+async def test_result_is_rendered_before_the_commit(app_all: Bast, world: World) -> None:
+    """The REST door writes the JSON inside the action's context, so a result it cannot write fails
+    the action: rolled back and audited "failed", like any other error in it (nothing is
+    committed behind a 500)."""
+    async with _client(app_all) as client:
+        response = await client.post("/api/write-then-unrenderable", json={"name": "Ghost"}, headers=member_headers(world))
+    assert response.status_code == 500
+    assert await customer_names(world.org) == set()
+    [entry] = await audit_entries("write_then_unrenderable")
+    assert (entry.outcome, entry.error) == ("failed", "TypeError")
+    assert checked_out(app_all) == 0
+
+
+async def test_render_runs_in_the_action_s_transaction(app_all: Bast, world: World) -> None:
+    """`run_action(render=...)` renders inside the action's context, before its transaction ends,
+    returns what `render` returns, and still audits the id of the record `handle` returned."""
+    seen: list[tuple[str, bool]] = []
+
+    def render(result: Any) -> str:
+        ctx = current_context()
+        seen.append((ctx.label, ctx.session.in_transaction()))
+        return f"customer {result.id}"
+
+    rendered = await run_action(
+        action_registry["create_customer"],
+        {"name": "Rendered", "email": "rendered@x.io"},
+        actor=system("script"),
+        organization_id=world.org,
+        via="internal",
+        render=render,
+    )
+    assert seen == [("create_customer", True)]
+    [entry] = await audit_entries("create_customer")
+    assert rendered == f"customer {entry.record_id}" and entry.outcome == "succeeded"
 
 
 async def test_constraint_violation_rolls_back_and_is_audited(app_all: Bast, world: World) -> None:

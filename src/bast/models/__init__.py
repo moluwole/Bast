@@ -8,4 +8,7 @@ from bast.models.fields import field
 # always registered whenever models are used.
 import bast.tenancy as _tenancy  # noqa: E402,F401  # pyright: ignore[reportUnusedImport]
 
+# Registers the flush-boundary tenancy checks on every Bast session (ruling R10).
+import bast.models.persistence as _persistence  # noqa: E402,F401  # pyright: ignore[reportUnusedImport]
+
 __all__ = ["HasMany", "Model", "ModelInfo", "Relation", "field", "registry"]

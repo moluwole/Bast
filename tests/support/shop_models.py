@@ -38,6 +38,16 @@ class Country(Model):
         global_model = True
 
 
+class Announcement(Model):
+    """A global model holding a reference to a tenant model (ruling R10)."""
+
+    title: str
+    author: Customer | None
+
+    class Meta:
+        global_model = True
+
+
 # Typed usage, checked by the repo-wide pyright run (tests/support is in its include list).
 def customer_id_of(order: Order) -> int:
     return order.customer_id

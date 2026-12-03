@@ -18,7 +18,22 @@ from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Any, Final, cast
 
-from sqlalchemy import Column, ColumnElement, Select, String, and_, false, func, or_, select
+from sqlalchemy import (
+    Column,
+    ColumnElement,
+    Executable,
+    Numeric,
+    Result,
+    Select,
+    String,
+    and_,
+    false,
+    func,
+    or_,
+    select,
+)
+from sqlalchemy.exc import DataError, DBAPIError, StatementError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from bast.context import Context, current_context
 from bast.errors import ConfigurationError, InvalidInput, NotFound
@@ -29,6 +44,8 @@ if TYPE_CHECKING:
     from bast.models.base import Model
 
 LOOKUPS: Final[frozenset[str]] = frozenset({"gt", "gte", "lt", "lte", "in", "contains", "isnull"})
+BIGINT_MIN: Final = -(2**63)
+BIGINT_MAX: Final = 2**63 - 1
 
 
 @dataclass(frozen=True)
@@ -104,7 +121,7 @@ class Query[M: "Model"]:
         statement = self._select(ctx).order_by(*self._order_clauses(self._full_ordering()))
         if self._limit is not None:
             statement = statement.limit(self._limit)
-        result = await ctx.session.execute(statement)
+        result = await _execute(ctx.session, statement)
         return cast(list[M], list(result.scalars().all()))
 
     async def first(self) -> M | None:
@@ -123,7 +140,7 @@ class Query[M: "Model"]:
         inner = select(table.c.id).where(*self._scoped_conditions(ctx))
         if self._limit is not None:
             inner = inner.order_by(*self._order_clauses(self._full_ordering())).limit(self._limit)
-        result = await ctx.session.execute(select(func.count()).select_from(inner.subquery()))
+        result = await _execute(ctx.session, select(func.count()).select_from(inner.subquery()))
         return int(result.scalar_one())
 
     async def paginate(self, first: int | None = None, after: str | None = None) -> Page[M]:
@@ -140,7 +157,7 @@ class Query[M: "Model"]:
         if after is not None:
             statement = statement.where(self._after(ordering, self._decode_cursor(after)))
         statement = statement.order_by(*self._order_clauses(ordering)).limit(size + 1)
-        rows = cast(list[M], list((await ctx.session.execute(statement)).scalars().all()))
+        rows = cast(list[M], list((await _execute(ctx.session, statement)).scalars().all()))
         items = rows[:size]
         next_cursor = self._encode_cursor(items[-1]) if len(rows) > size else None
         return Page(items=items, next_cursor=next_cursor)
@@ -185,29 +202,47 @@ class Query[M: "Model"]:
             name, lookup = key, "exact"
         column = self._column(name, f"Cannot filter on {key!r}")
         invalid = InvalidInput(f"Invalid filter value for {key!r}", details={key: "Invalid value"})
-        if lookup == "exact":
-            return column.is_(None) if value is None else column == value
         if lookup == "isnull":
             if not isinstance(value, bool):
                 raise invalid
             return column.is_(None) if value else column.is_not(None)
-        if lookup == "in":
-            if isinstance(value, str | bytes) or not isinstance(value, Iterable):
-                raise invalid
-            return column.in_(list(cast(Iterable[Any], value)))
+        if lookup == "exact" and value is None:
+            return column.is_(None)
         if lookup == "contains":
             if not isinstance(value, str) or not isinstance(column.type, String):
                 raise invalid
             return column.contains(value, autoescape=True)
-        if value is None:
-            raise invalid
+        if lookup == "in":
+            if isinstance(value, str | bytes) or not isinstance(value, Iterable):
+                raise invalid
+            return column.in_([self._coerce(name, item, invalid) for item in cast(Iterable[Any], value)])
+        coerced = self._coerce(name, value, invalid)
+        if lookup == "exact":
+            return column == coerced
         if lookup == "gt":
-            return column > value
+            return column > coerced
         if lookup == "gte":
-            return column >= value
+            return column >= coerced
         if lookup == "lt":
-            return column < value
-        return column <= value
+            return column < coerced
+        return column <= coerced
+
+    def _coerce(self, name: str, value: Any, invalid: InvalidInput) -> Any:
+        """`value` as the field's Python type (text forms accepted), or `invalid`."""
+        column = self._model.__table__.c[name]
+        if value is None:
+            if not column.nullable:
+                raise invalid
+            return None
+        try:
+            result = _coerce(self._python_type(name), value)
+        except (ValueError, TypeError, InvalidOperation, OverflowError):
+            raise invalid from None
+        if isinstance(result, Decimal) and isinstance(column.type, Numeric):
+            precision, scale = column.type.precision, column.type.scale
+            if precision is not None and abs(result) >= Decimal(10) ** (precision - (scale or 0)):
+                raise invalid
+        return result
 
     # --- ordering and cursors -------------------------------------------------------------------
 
@@ -260,7 +295,7 @@ class Query[M: "Model"]:
         payload = cast(dict[str, Any], payload)
         expected_keys = {"id", "v"} if self._ordering else {"id"}
         last_id = payload.get("id")
-        if set(payload) != expected_keys or not _is_int(last_id):
+        if set(payload) != expected_keys or not _is_int(last_id) or not BIGINT_MIN <= last_id <= BIGINT_MAX:
             raise invalid
         if not self._ordering:
             return [last_id]
@@ -270,51 +305,76 @@ class Query[M: "Model"]:
         raw_values = cast(list[Any], raw_values)
         if len(raw_values) != len(self._ordering):
             raise invalid
-        values = [self._from_json(order.column, raw, invalid) for order, raw in zip(self._ordering, raw_values)]
+        values = [self._coerce(order.column, raw, invalid) for order, raw in zip(self._ordering, raw_values)]
         if len(self._full_ordering()) > len(self._ordering):
             values.append(last_id)
         return values
 
-    def _from_json(self, name: str, raw: Any, invalid: InvalidInput) -> Any:
-        column = self._model.__table__.c[name]
-        if raw is None:
-            if not column.nullable:
-                raise invalid
-            return None
-        python_type = self._python_type(name)
-        try:
-            if python_type is int:
-                if not _is_int(raw):
-                    raise invalid
-                return raw
-            if python_type is float:
-                if not isinstance(raw, int | float) or isinstance(raw, bool):
-                    raise invalid
-                return raw
-            if python_type is bool:
-                if not isinstance(raw, bool):
-                    raise invalid
-                return raw
-            if not isinstance(raw, str):
-                raise invalid
-            if python_type is Decimal:
-                number = Decimal(raw)
-                if not number.is_finite():
-                    raise invalid
-                return number
-            if python_type is datetime:
-                return datetime.fromisoformat(raw)
-            if python_type is date:
-                return date.fromisoformat(raw)
-            if python_type is str or literal_values(python_type) is not None:
-                return raw
-        except (ValueError, InvalidOperation):
-            raise invalid from None
-        raise invalid
-
 
 def _is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _coerce(python_type: Any, value: Any) -> Any:
+    """Convert a filter or cursor value to `python_type`; raises ValueError/TypeError if it isn't one."""
+    if isinstance(value, bool) and python_type is not bool:
+        raise TypeError("a bool is not a number, text or date")
+    if python_type is int:
+        number = value if isinstance(value, int) else int(value) if isinstance(value, str) else None
+        if number is None or not BIGINT_MIN <= number <= BIGINT_MAX:
+            raise ValueError("not a 64-bit integer")
+        return number
+    if python_type is float:
+        if not isinstance(value, int | float | str):
+            raise TypeError("not a number")
+        result = float(value)
+        if result != result or result in (float("inf"), float("-inf")):
+            raise ValueError("not a finite number")
+        return result
+    if python_type is Decimal:
+        if isinstance(value, float):
+            value = str(value)
+        if not isinstance(value, Decimal | int | str):
+            raise TypeError("not a number")
+        result = Decimal(value)
+        if not result.is_finite():
+            raise ValueError("not a finite number")
+        return result
+    if python_type is bool:
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str) and value.lower() in ("true", "false", "1", "0"):
+            return value.lower() in ("true", "1")
+        raise ValueError("not a boolean")
+    if python_type is datetime:
+        if isinstance(value, datetime):
+            return value
+        if isinstance(value, str):
+            return datetime.fromisoformat(value)
+        raise TypeError("not a datetime")
+    if python_type is date:
+        if isinstance(value, date) and not isinstance(value, datetime):
+            return value
+        if isinstance(value, str):
+            return date.fromisoformat(value)
+        raise TypeError("not a date")
+    if python_type is str or literal_values(python_type) is not None:
+        if isinstance(value, str):
+            return value
+        raise TypeError("not text")
+    raise TypeError("this field cannot be compared")  # JSON fields: only `isnull` / `=None`
+
+
+async def _execute(session: AsyncSession, statement: Executable) -> Result[Any]:
+    """Run a statement; a value the database rejects is the caller's input error, not a crash."""
+    try:
+        return await session.execute(statement)
+    except DataError as exc:
+        raise InvalidInput("Invalid query value") from exc
+    except DBAPIError:
+        raise
+    except StatementError as exc:  # a value could not be bound
+        raise InvalidInput("Invalid query value") from exc
 
 
 def _to_json(value: Any) -> Any:

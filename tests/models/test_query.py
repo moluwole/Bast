@@ -5,6 +5,7 @@ import json
 from decimal import Decimal
 
 import pytest
+from sqlalchemy import insert, select
 
 from bast.context import context, system
 from bast.db import Database
@@ -17,7 +18,7 @@ from bast.errors import (
 )
 from bast.models.query import Page, Query
 from bast.tenancy import Organization
-from tests.support.shop_models import Country, Customer, Order, OrderItem
+from tests.support.shop_models import Announcement, Country, Customer, Order, OrderItem
 
 SYSTEM = system("test")
 
@@ -164,12 +165,19 @@ async def test_save_rejects_cross_org_reference(database: Database) -> None:
         assert raised.value.details == {"customer_id": "No Customer with this id"}
         with pytest.raises(InvalidInput):
             await Order(customer_id=987_654, total=Decimal("1")).save()
+        for bad_id in [10**30, "1", True]:
+            with pytest.raises(InvalidInput):
+                await Order(customer_id=bad_id, total=Decimal("1")).save()
     async with context(actor=SYSTEM, org=org1):
         order = Order(customer_id=own_customer, total=Decimal("1"))
         await order.save()
         order.customer_id = other_customer
         with pytest.raises(InvalidInput):
             await order.save()
+        assert order.customer_id == own_customer  # the refused change is taken back
+    async with context(actor=SYSTEM, org=org1):
+        orders = await Order.query().get()
+        assert [(o.id, o.customer_id) for o in orders] == [(order.id, own_customer)]
 
 
 async def test_save_updates_and_delete_removes(database: Database) -> None:
@@ -386,9 +394,12 @@ async def test_related_is_scoped(database: Database) -> None:
     async with context(actor=SYSTEM, org=org1):
         await OrderItem(order_id=order_id, sku="A", quantity=1, unit_price=Decimal("5")).save()
     async with context(actor=SYSTEM, org=None) as ctx:
-        # A foreign row pointing at the org-1 order, planted behind Bast's back.
-        ctx.session.add(
-            OrderItem(order_id=order_id, sku="X", quantity=1, unit_price=Decimal("1"), organization_id=org2)
+        # A foreign row pointing at the org-1 order, planted behind Bast's back (a Core insert:
+        # the ORM flush checks would refuse it).
+        await ctx.session.execute(
+            insert(OrderItem.__table__).values(
+                order_id=order_id, sku="X", quantity=1, unit_price=Decimal("1"), organization_id=org2
+            )
         )
     async with context(actor=SYSTEM, org=org1):
         order = await Order.find_or_fail(order_id)
@@ -424,10 +435,15 @@ async def test_assigning_related_instance_is_checked(database: Database) -> None
         order = Order(customer=customer, total=Decimal("1"))
         await order.save()
         assert order.customer_id == own
-        with pytest.raises(InvalidInput):  # unsaved instances are not cascaded in behind save()
-            await Order(customer=Customer(name="New", email="n@example.com"), total=Decimal("1")).save()
-        with pytest.raises(InvalidInput):  # nor are instances from another organization
+        # An unsaved instance is inserted with the order, under the same flush checks.
+        cascaded = Order(customer=Customer(name="New", email="n@example.com"), total=Decimal("1"))
+        await cascaded.save()
+        with pytest.raises(InvalidInput):  # an instance from another organization is refused
             await Order(customer=foreign, total=Decimal("1")).save()
+    async with context(actor=SYSTEM, org=org1):
+        new_customer = await Customer.find_or_fail(cascaded.customer_id)
+        assert new_customer.organization_id == org1
+        assert await Order.query().count() == 2  # the refused order was not written
 
 
 @pytest.mark.parametrize("ordering", ["created_at", "-created_at"])
@@ -445,3 +461,129 @@ async def test_paginate_by_timestamp(database: Database, ordering: str) -> None:
             if cursor is None:
                 break
         assert seen == expected
+
+
+
+# --- the flush boundary (ruling R10) ------------------------------------------------------------
+
+
+async def _org_of_customer(customer_id: int) -> int | None:
+    async with context(actor=SYSTEM, org=None) as ctx:
+        table = Customer.__table__
+        return await ctx.session.scalar(select(table.c.organization_id).where(table.c.id == customer_id))
+
+
+async def test_org_move_without_save_is_refused_at_commit(database: Database) -> None:
+    org1, org2 = await make_org("one"), await make_org("two")
+    customer1 = await make_customer(org1)
+    with pytest.raises(PolicyDenied):
+        async with context(actor=SYSTEM, org=org1):
+            customer = await Customer.find_or_fail(customer1)
+            customer.organization_id = org2  # no save(): the commit's flush is checked too
+    assert await _org_of_customer(customer1) == org1
+    async with context(actor=SYSTEM, org=org2):
+        assert await Customer.query().count() == 0
+
+
+async def test_org_move_is_refused_at_autoflush(database: Database) -> None:
+    org1, org2 = await make_org("one"), await make_org("two")
+    customer1 = await make_customer(org1)
+    with pytest.raises(PolicyDenied):
+        async with context(actor=SYSTEM, org=org1):
+            customer = await Customer.find_or_fail(customer1)
+            customer.organization_id = org2
+            await Order.query().count()  # autoflushes the dirty customer
+    assert await _org_of_customer(customer1) == org1
+
+
+async def test_cross_org_reference_without_save_is_refused(database: Database) -> None:
+    org1, org2 = await make_org("one"), await make_org("two")
+    other = await make_customer(org2)
+    (order_id,) = await make_orders(org1, ["5"])
+    with pytest.raises(InvalidInput):
+        async with context(actor=SYSTEM, org=org1):
+            order = await Order.find_or_fail(order_id)
+            order.customer_id = other
+    async with context(actor=SYSTEM, org=org1):
+        assert (await Order.find_or_fail(order_id)).customer_id != other
+
+
+async def test_refused_save_leaves_the_context_usable(database: Database) -> None:
+    org1, org2 = await make_org("one"), await make_org("two")
+    other = await make_customer(org2)
+    own = await make_customer(org1)
+    async with context(actor=SYSTEM, org=org1):
+        with pytest.raises(InvalidInput):
+            await Order(customer_id=other, total=Decimal("1")).save()
+        with pytest.raises(PolicyDenied):
+            await Customer(name="Eve", email="eve@example.com", organization_id=org2).save()
+        await Order(customer_id=own, total=Decimal("2")).save()  # the context still commits
+    async with context(actor=SYSTEM, org=org1):
+        assert [o.total for o in await Order.query().get()] == [Decimal("2.00")]
+    async with context(actor=SYSTEM, org=org2):
+        assert await Customer.query().count() == 1
+
+
+async def test_direct_session_writes_are_checked(database: Database) -> None:
+    org1 = await make_org("one")
+    with pytest.raises(PolicyDenied):
+        async with context(actor=SYSTEM, org=None) as ctx:
+            ctx.session.add(Customer(name="Ada", email="ada@example.com", organization_id=org1))
+    async with context(actor=SYSTEM, org=org1) as ctx:
+        ctx.session.add(Customer(name="Ada", email="ada@example.com"))  # takes the context's org
+    async with context(actor=SYSTEM, org=org1):
+        assert await Customer.query().count() == 1
+
+
+async def test_global_model_reference_to_tenant_model(database: Database) -> None:
+    org1, org2 = await make_org("one"), await make_org("two")
+    own = await make_customer(org1)
+    other = await make_customer(org2)
+    async with context(actor=SYSTEM, org=org1):
+        await Announcement(title="Hello", author_id=own).save()
+        with pytest.raises(InvalidInput) as raised:
+            await Announcement(title="Foreign", author_id=other).save()
+        assert raised.value.details == {"author_id": "No Customer with this id"}
+    async with context(actor=SYSTEM, org=None):
+        await Announcement(title="Anonymous", author_id=None).save()
+        with pytest.raises(PolicyDenied, match="requires an organization context"):
+            await Announcement(title="No org", author_id=own).save()
+    async with context(actor=SYSTEM, org=None):
+        assert sorted(a.title for a in await Announcement.query().get()) == ["Anonymous", "Hello"]
+
+
+# --- untrusted query values ---------------------------------------------------------------------
+
+
+async def test_filter_values_are_validated(database: Database) -> None:
+    org1 = await make_org("one")
+    await make_orders(org1, ["5", "15"])
+    async with context(actor=SYSTEM, org=org1):
+        for bad in [
+            {"total__gte": "abc"},
+            {"id": "x"},
+            {"id": 10**30},
+            {"id": True},
+            {"created_at__gt": "nope"},
+            {"total__in": [object()]},
+            {"total__in": ["1", "abc"]},
+            {"total__gte": float("nan")},
+            {"status__gt": 5},
+        ]:
+            with pytest.raises(InvalidInput):
+                Order.where(**bad)
+        # Text forms of numbers and dates are accepted, as query strings carry them.
+        assert await Order.where(total__gte="10").count() == 1
+        assert await Order.where(id__in=["1", "2"]).count() == 2
+        assert await Order.where(created_at__gt="2000-01-01T00:00:00+00:00").count() == 2
+
+
+async def test_cursor_id_out_of_range_is_invalid(database: Database) -> None:
+    org1 = await make_org("one")
+    await make_orders(org1, ["1", "2"])
+    encode = lambda value: base64.urlsafe_b64encode(json.dumps(value).encode()).decode()  # noqa: E731
+    async with context(actor=SYSTEM, org=org1):
+        with pytest.raises(InvalidInput):
+            await Order.query().paginate(first=1, after=encode({"id": 10**30}))
+        with pytest.raises(InvalidInput):
+            await Order.query().order_by("total").paginate(first=1, after=encode({"id": 1, "v": [10**400]}))

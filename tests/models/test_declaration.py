@@ -277,7 +277,7 @@ async def test_round_trip_through_database(database: Database) -> None:
     async with context(actor=system("t"), org=None) as ctx:
         org = Organization(name="Acme", slug="acme")
         ctx.session.add(org)
-        await ctx.session.flush()
+    async with context(actor=system("t"), org=org.id) as ctx:
         customer = Customer(name="Ada", email="ada@example.com", organization_id=org.id)
         ctx.session.add(customer)
         await ctx.session.flush()
@@ -291,7 +291,7 @@ async def test_round_trip_through_database(database: Database) -> None:
         )
         order_id = order.id
 
-    async with context(actor=system("t"), org=None) as ctx:
+    async with context(actor=system("t"), org=org.id) as ctx:
         loaded: Any = await ctx.session.get(Order, order_id)
         assert loaded is not None
         assert loaded.total == Decimal("9.50")

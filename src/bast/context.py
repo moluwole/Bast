@@ -48,6 +48,9 @@ class Context:
         self.pending_events.append((name, payload))
 
 
+# Key under which a session's owning Context is kept in `session.info` (read by the flush checks).
+SESSION_CONTEXT_KEY = "bast_context"
+
 _current: ContextVar[Context | None] = ContextVar("bast_context", default=None)
 
 
@@ -66,6 +69,7 @@ async def _after_commit(ctx: Context) -> None:
 async def _context(actor: Actor, org: int | None, via: Via) -> AsyncGenerator[Context]:
     async with get_database().session() as session:
         ctx = Context(actor=actor, organization_id=org, session=session, via=via)
+        session.info[SESSION_CONTEXT_KEY] = ctx
         token = _current.set(ctx)
         try:
             async with session.begin():

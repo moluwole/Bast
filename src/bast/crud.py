@@ -1,0 +1,190 @@
+"""Generated CRUD actions: `Meta.expose` turns a model into ordinary actions.
+
+    class Order(Model):
+        ...
+        class Meta:
+            expose = ["list", "get"]
+
+`generate_crud(Order)` declares `list_orders` and `get_order` as real `Action` subclasses, so
+they are registered, validated and run exactly like hand-written actions: through the pipeline,
+with policy (`orders.list`, `orders.get`, ... which must be registered: there is no default),
+tenancy and audit. Each spec carries `crud_op` for doors that route or name by operation.
+
+Each action's `handle` is a closure whose `__signature__` and `__annotations__` are set from the
+model's fields, so `spec_for` derives the input model like it does for a hand-written action.
+`update` marks every field with a sentinel default (excluded from serialisation, so the audit
+log records only what the client sent): only sent fields are applied, and an explicit null on a
+non-nullable field is rejected by validation.
+"""
+
+import inspect
+from collections.abc import Awaitable, Callable
+from typing import Annotated, Any
+
+from pydantic import Field
+
+from bast.actions import Action, ActionSpec, CrudOp, registry, spec_for
+from bast.context import Context
+from bast.errors import ConfigurationError
+from bast.models.base import Model, snake_case
+from bast.models.fields import FieldSpec, is_json_dict
+from bast.models.query import Page
+
+_ORDER: tuple[CrudOp, ...] = ("list", "get", "create", "update", "delete")
+
+
+class _Unset:
+    """Default of an `update` field the client did not send."""
+
+    def __repr__(self) -> str:
+        return "UNSET"
+
+
+_UNSET = _Unset()
+
+
+def generate_crud(model: type[Model]) -> list[ActionSpec]:
+    """Declare (once) and return the CRUD actions the model exposes via `Meta.expose`."""
+    exposed = model.__bast__.expose
+    specs: list[ActionSpec] = []
+    for op in _ORDER:
+        if op not in exposed:
+            continue
+        name = _action_name(model, op)
+        existing = registry.get(name)
+        if existing is not None and getattr(existing.action_cls, "__bast_crud_model__", None) is model:
+            specs.append(existing)
+            continue
+        specs.append(spec_for(_declare(model, op)))
+    return specs
+
+
+def _action_name(model: type[Model], op: CrudOp) -> str:
+    return f"{op}_{model.__bast__.plural}" if op == "list" else f"{op}_{snake_case(model.__name__)}"
+
+
+def _words(model: type[Model]) -> tuple[str, str]:
+    """(singular, plural) in readable words: `order item`, `order items`."""
+    return snake_case(model.__name__).replace("_", " "), model.__bast__.plural.replace("_", " ")
+
+
+def _description(model: type[Model], op: CrudOp) -> str:
+    singular, plural = _words(model)
+    article = "an" if singular[0] in "aeiou" else "a"
+    return {
+        "list": f"List {plural}.",
+        "get": f"Get {article} {singular} by id.",
+        "create": f"Create {article} {singular}.",
+        "update": f"Update {article} {singular}.",
+        "delete": f"Delete {article} {singular}.",
+    }[op]
+
+
+def _declare(model: type[Model], op: CrudOp) -> type[Action]:
+    singular = snake_case(model.__name__)
+    handle = _make_handle(model, op, singular)
+    class_name = "".join(part.title() for part in _action_name(model, op).split("_"))
+    namespace: dict[str, Any] = {
+        "__doc__": _description(model, op),
+        "__module__": __name__,
+        "__bast_crud_model__": model,
+        "policy": f"{model.__bast__.plural}.{op}",
+        "mutates": op in ("create", "update", "delete"),
+        "name": _action_name(model, op),
+        "crud_op": op,
+        "resource": model,
+        "handle": handle,
+    }
+    return type(class_name, (Action,), namespace)
+
+
+def _param(name: str, annotation: Any, default: Any = inspect.Parameter.empty) -> inspect.Parameter:
+    return inspect.Parameter(name, inspect.Parameter.KEYWORD_ONLY, default=default, annotation=annotation)
+
+
+def _filter_fields(model: type[Model]) -> list[FieldSpec]:
+    return [spec for spec in model.__bast__.fields.values() if not is_json_dict(spec.python_type)]
+
+
+def _make_handle(model: type[Model], op: CrudOp, singular: str) -> Callable[..., Awaitable[Any]]:
+    fields = list(model.__bast__.fields.values())
+    base = [inspect.Parameter("self", inspect.Parameter.POSITIONAL_OR_KEYWORD),
+            inspect.Parameter("ctx", inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=Context)]
+    params: list[inspect.Parameter] = []
+    returns: Any = None
+    handle: Callable[..., Awaitable[Any]]
+
+    if op == "list":
+        filters = [spec for spec in _filter_fields(model) if spec.name not in ("first", "after")]
+        params = [_param("first", int | None, None), _param("after", str | None, None)]
+        params += [_param(spec.name, spec.python_type | None, None) for spec in filters]
+        returns = Page[model]
+
+        async def list_handle(self: Action, ctx: Context, **kwargs: Any) -> Any:
+            page_args = {key: kwargs.pop(key) for key in ("first", "after")}
+            exact = {key: value for key, value in kwargs.items() if value is not None}
+            return await model.where(**exact).paginate(**page_args)
+
+        handle = list_handle
+    elif op == "get":
+        params = [_param(singular, model)]
+        returns = model
+
+        async def get_handle(self: Action, ctx: Context, **kwargs: Any) -> Any:
+            return kwargs[singular]
+
+        handle = get_handle
+    elif op == "create":
+        for spec in fields:
+            default: Any = inspect.Parameter.empty
+            if spec.has_default:
+                default = spec.make_default()
+            elif spec.nullable:
+                default = None
+            params.append(_param(spec.name, spec.python_type | None if spec.nullable else spec.python_type, default))
+        returns = model
+
+        async def create_handle(self: Action, ctx: Context, **kwargs: Any) -> Any:
+            record = model(**kwargs)
+            await record.save()
+            return record
+
+        handle = create_handle
+    elif op == "update":
+        params = [_param(singular, model)]
+        for spec in fields:
+            annotation: Any = spec.python_type | None if spec.nullable else spec.python_type
+            params.append(
+                _param(spec.name, Annotated[annotation, Field(exclude_if=_is_unset)], _UNSET)
+            )
+        returns = model
+
+        async def update_handle(self: Action, ctx: Context, **kwargs: Any) -> Any:
+            record = kwargs.pop(singular)
+            for key, value in kwargs.items():
+                if value is not _UNSET:
+                    setattr(record, key, value)
+            await record.save()
+            return record
+
+        handle = update_handle
+    else:
+        params = [_param(singular, model)]
+        returns = None
+
+        async def delete_handle(self: Action, ctx: Context, **kwargs: Any) -> None:
+            await kwargs[singular].delete()
+
+        handle = delete_handle
+
+    clash = {p.name for p in params} & {"self", "ctx"}
+    if clash:
+        raise ConfigurationError(f"{model.__name__}: field(s) {', '.join(sorted(clash))} clash with CRUD parameters")
+    handle.__signature__ = inspect.Signature(base + params, return_annotation=returns)  # pyright: ignore[reportFunctionMemberAccess]
+    handle.__annotations__ = {p.name: p.annotation for p in base[1:] + params} | {"return": returns}
+    handle.__qualname__ = handle.__name__ = f"{op}_{singular}"
+    return handle
+
+
+def _is_unset(value: Any) -> bool:
+    return value is _UNSET

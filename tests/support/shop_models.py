@@ -13,6 +13,9 @@ class Customer(Model):
     nickname: str | None = None
     organization_id: int  # optional typing-only declaration of the generated tenant column
 
+    class Meta:
+        expose = ["list", "get", "create", "update", "delete"]
+
 
 class Order(Model):
     customer: Customer
@@ -20,6 +23,9 @@ class Order(Model):
     total: Decimal
     status: Literal["pending", "approved", "rejected"] = "pending"
     items: HasMany["OrderItem"]
+
+    class Meta:
+        expose = ["list", "get"]
 
 
 class OrderItem(Model):

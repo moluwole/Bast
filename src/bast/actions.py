@@ -23,12 +23,14 @@ import typing
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, ClassVar, Union, get_args, get_origin
+from typing import Any, ClassVar, Literal, Union, get_args, get_origin
 
 from pydantic import BaseModel, ConfigDict, create_model
 
 from bast.errors import ConfigurationError
 from bast.models.base import Model, snake_case
+
+type CrudOp = Literal["list", "get", "create", "update", "delete"]
 
 registry: dict[str, "ActionSpec"] = {}
 """Every declared action's spec, by action name."""
@@ -50,6 +52,8 @@ class ActionSpec:
     mutates: bool
     audit_reads: bool
     path: str | None
+    crud_op: CrudOp | None = None
+    """For generated CRUD actions: which operation this is (doors route and name by it)."""
 
 
 class Action:
@@ -72,6 +76,9 @@ class Action:
     audit_reads: ClassVar[bool] = False
     path: ClassVar[str | None] = None
     name: ClassVar[str | None] = None
+    crud_op: ClassVar[CrudOp | None] = None
+    resource: ClassVar[type[Model] | None] = None
+    """The model an action is about when it takes no record parameter (generated list/create)."""
 
     def __init_subclass__(cls, *, abstract: bool = False, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
@@ -157,7 +164,7 @@ def _build_spec(cls: type[Action]) -> ActionSpec:
     except Exception as exc:
         raise ConfigurationError(f"{label}.handle has a parameter that cannot be validated: {exc}") from exc
 
-    resource = next(iter(record_params.values()), None)
+    resource = next(iter(record_params.values()), None) or cls.__dict__.get("resource")
     explicit_name = cls.__dict__.get("name")
     return ActionSpec(
         name=explicit_name if isinstance(explicit_name, str) and explicit_name else snake_case(label),
@@ -172,6 +179,7 @@ def _build_spec(cls: type[Action]) -> ActionSpec:
         mutates=bool(cls.mutates),
         audit_reads=bool(cls.audit_reads),
         path=cls.path,
+        crud_op=cls.__dict__.get("crud_op"),
     )
 
 

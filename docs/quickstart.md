@@ -78,7 +78,7 @@ Every module is off until it is listed in `features`. The shop carries its own l
 `shop/config/app.py` (a project of your own puts it in its `config/app.py`):
 
 ```python
-features = ["database", "auth", "organizations", "audit", "mail", "jobs"]
+features = ["database", "auth", "organizations", "audit", "jobs", "mail"]
 ```
 
 The `database` feature needs `DATABASE_URL`. A SQLite file keeps the quickstart free of setup; use
@@ -94,8 +94,10 @@ echo 'QUEUE_DRIVER=memory' >> .env
 ```
 
 The shop also lists `jobs`, which queues its customer import. `QUEUE_DRIVER=memory` keeps the queue
-in the server process, so the quickstart needs no Redis (and nothing runs the import; to see it
-run, follow [the shop README](../examples/shop/README.md#background-jobs) with Redis and a worker).
+in the server process, so the quickstart needs no Redis. Nothing runs memory-queued jobs, so do not
+call `/api/customers/import` here: its job would stay `queued` for ever. To see the import
+complete, follow [the shop README](../examples/shop/README.md#background-jobs) (Redis and
+`panther worker`).
 
 If a feature is missing something, Bast stops at start-up and says what to add: for example
 `'auth' needs 'database': add it to features in config/app.py`, or `APP_KEY must be at least 32

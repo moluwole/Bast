@@ -655,7 +655,7 @@ def _queue_app(ctx: click.Context, *, what: str) -> tuple[str, Bast]:
     return spec, app
 
 
-_MEMORY_WORKER = "the memory driver runs jobs in-process; use QUEUE_DRIVER=redis for a worker"
+_MEMORY_WORKER = "the memory driver keeps jobs in one process and runs nothing by itself; use QUEUE_DRIVER=redis for a worker"
 _MEMORY_COMMAND = "the memory driver keeps jobs in one process, so this command cannot see them; use QUEUE_DRIVER=redis"
 
 

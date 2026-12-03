@@ -214,8 +214,8 @@ Bast 2 is a first release. Know these before you depend on it:
   run again, so write jobs that can safely run twice. A job queued from an action is queued after
   the commit; if Redis is down at that moment the job is lost and the failure is logged. Jobs are
   signed, not encrypted: their inputs sit in Redis as plain JSON, and the status records are not
-  signed (only the jobs themselves are). `QUEUE_DRIVER=memory` runs jobs in the process that queued
-  them (tests and scripts); it is not for production, and `panther worker` refuses it. The Redis
+  signed (only the jobs themselves are). `QUEUE_DRIVER=memory` keeps jobs in the process that queued
+  them and runs nothing by itself: only `run_pending()` (tests and scripts) runs them. It is not for production, and `panther worker` refuses it. The Redis
   queue needs one Redis or Valkey 7+ server, not a cluster, and the clocks of worker hosts must
   agree to well within `JOB_VISIBILITY_MARGIN` (30 seconds). There are no priorities and no
   scheduled or repeating jobs.

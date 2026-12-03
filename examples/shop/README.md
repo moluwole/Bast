@@ -10,7 +10,7 @@ examples/shop/
   policies.py  who may do what, and what a clerk can see
   actions.py   ApproveOrder, Checkout, QueueCustomerImport and the ImportCustomers job
   app.py       app = create_app()  (and the create_app factory)
-  config/app.py   features = ["database", "auth", "organizations", "audit", "mail", "jobs"]
+  config/app.py   features = ["database", "auth", "organizations", "audit", "jobs", "mail"]
   .env.example    the settings it reads
 ```
 
@@ -87,6 +87,7 @@ guard individual fields of a generated create or update.
 | `ApproveOrder` | `POST /api/orders/{id}/approve`        | `approveOrder(orderId: Int!): Order`            |
 | `Checkout`     | `POST /api/checkout`                   | `checkout(customerId: Int!, items: [JSON!]!): Order` |
 | `QueueCustomerImport` | `POST /api/customers/import`    | `queueCustomerImport(customers: [JSON!]!): JSON` |
+| `job_status`   | `POST /api/jobs/status`                | `jobStatus(jobId: String!): JSON`               |
 
 `Checkout` takes a customer and 1 to 100 lines (`{"sku": "TEA", "quantity": 3, "unit_price":
 "4.50"}`; quantity above 0, price at least 0 with two decimals). In one transaction it creates the

@@ -143,7 +143,7 @@ queued by signed-in users). With `QUEUE_DRIVER=redis` (the default) it needs `RE
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `QUEUE_DRIVER` | `redis` | `redis` (shared by the app and its workers) or `memory` (this process only) |
+| `QUEUE_DRIVER` | `redis` | `redis` (shared by the app and its workers) or `memory` (this process only; nothing runs the jobs except `run_pending`) |
 | `REDIS_URL` | none | for example `redis://localhost:6379/0`; kept secret in logs and errors |
 | `JOB_STATUS_RETENTION` | `604800` | seconds a finished job's status can be read (seven days) |
 | `JOB_VISIBILITY_MARGIN` | `30` | seconds added to a job's time limit before a job nobody settled is handed out again |

@@ -185,7 +185,7 @@ def test_the_memory_driver_is_refused_with_exit_2(fresh_process: None, project: 
     monkeypatch.chdir(project)
     monkeypatch.syspath_prepend(str(REPO))
     for command, message in (
-        (["worker"], "the memory driver runs jobs in-process; use QUEUE_DRIVER=redis for a worker"),
+        (["worker"], "the memory driver keeps jobs in one process and runs nothing by itself; use QUEUE_DRIVER=redis for a worker"),
         (["jobs:failed"], "use QUEUE_DRIVER=redis"),
         (["jobs:retry", "abc"], "use QUEUE_DRIVER=redis"),
     ):

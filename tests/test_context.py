@@ -3,6 +3,7 @@ from typing import Any
 
 import pytest
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 
 from bast._context import ANONYMOUS, Actor, context, current_context, system
 from bast.database import Database
@@ -152,6 +153,18 @@ async def test_rolled_back_context_write_is_audited_as_failed(database: Database
     assert (entry.action, entry.outcome, entry.error) == ("seed", "failed", "RuntimeError")
     async with context(actor=system("reader"), org=None):
         assert await Country.query().get() == []
+
+
+async def test_database_error_escapes_a_context_unchanged(database: Database) -> None:
+    """Only the pipeline turns constraint violations into InvalidInput; a context opened directly
+    lets the database's own error escape (and audits the rolled-back write by its class name)."""
+    insert = text("INSERT INTO organizations (name, slug) VALUES ('Acme', 'acme')")
+    with pytest.raises(IntegrityError):
+        async with context(actor=system("seed"), org=None, label="seed") as ctx:
+            await ctx.session.execute(insert)
+            await ctx.session.execute(insert)
+    [entry] = await _context_entries()
+    assert (entry.action, entry.outcome, entry.error) == ("seed", "failed", "IntegrityError")
 
 
 async def test_bulk_statement_counts_as_a_write(database: Database) -> None:

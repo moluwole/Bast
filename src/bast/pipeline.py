@@ -13,7 +13,7 @@ included, as "failed" with its class name. A non-mutating action that attempts a
 (ConfigurationError) and audited as "failed" even without `audit_reads`. Invalid input and a record that is not found while
 loading are not audited: nothing was attempted yet. Audit entries go to the audit hook (`bast.hooks`); with none installed nothing is audited. Audit
 writes are shielded from cancellation. Database errors escaping the action are never shown to
-callers: the session provider turns constraint and data errors into InvalidInput.
+callers: the session provider's `translate_error` turns constraint and data errors into InvalidInput.
 """
 
 import asyncio
@@ -61,25 +61,34 @@ async def run_action(
     events: list[tuple[str, Any]] = []
     opened: Context | None = None
     try:
-        # A non-mutating action runs read-only: it cannot write unaudited. The pipeline audits
-        # the action itself, so the context does not record an entry of its own.
-        async with open_context(
-            actor=actor,
-            org=organization_id,
-            via=via,
-            label=spec.name,
-            defer_events=True,
-            read_only=not spec.mutates,
-            audit_writes=False,
-        ) as ctx:
-            opened = ctx
-            events = ctx.pending_events
-            records = await _load_records(spec, validated)
-            phase = "run"
-            first = None if first_param is None else records[first_param]
-            await policies.check(spec.policy, actor, first)
-            handle = getattr(spec.action_cls(), "handle")
-            result = await handle(ctx, **records, **values)
+        try:
+            # A non-mutating action runs read-only: it cannot write unaudited. The pipeline audits
+            # the action itself, so the context does not record an entry of its own.
+            async with open_context(
+                actor=actor,
+                org=organization_id,
+                via=via,
+                label=spec.name,
+                defer_events=True,
+                read_only=not spec.mutates,
+                audit_writes=False,
+            ) as ctx:
+                opened = ctx
+                events = ctx.pending_events
+                records = await _load_records(spec, validated)
+                phase = "run"
+                first = None if first_param is None else records[first_param]
+                await policies.check(spec.policy, actor, first)
+                handle = getattr(spec.action_cls(), "handle")
+                result = await handle(ctx, **records, **values)
+        except Exception as exc:
+            # A unique/foreign-key/check violation or a value the database rejects: the caller's
+            # input, but never the database's message, which can quote table names and values.
+            provider = get_hooks().session
+            translated = None if provider is None else provider.translate_error(exc)
+            if translated is None:
+                raise
+            raise translated from exc
     except PolicyDenied as exc:
         await _audit(spec, actor, organization_id, via, record_id, inputs, "denied", type(exc).__name__)
         raise

@@ -11,9 +11,10 @@ Listeners on `BastSession` watch what the session runs:
 - with `audit_writes`, a context that wrote records one audit entry once its transaction has ended
   (ruling R11), committed ("succeeded") or rolled back ("failed" with the error's class name).
 
-A unique, foreign-key or check violation, or a value the database rejects, escaping the context
-becomes InvalidInput: the caller's input, but never SQLAlchemy's message, which can quote table
-names and values (the original stays as the `__cause__`, for logs).
+`translate_error` turns a unique, foreign-key or check violation, or a value the database
+rejects, into InvalidInput; the pipeline applies it to what escapes an action (the caller's
+input, but never SQLAlchemy's message, which can quote table names and values). Contexts opened
+directly (`bast.context()`) let the original error escape.
 """
 
 import asyncio
@@ -27,7 +28,7 @@ from sqlalchemy.orm import ORMExecuteState, Session, UOWTransaction
 
 from bast._context import Context
 from bast.database.engine import BastSession, get_database
-from bast.errors import InvalidInput
+from bast.errors import BastError, InvalidInput
 from bast.hooks import AuditRecord, get_hooks
 
 # Key under which a session's owning Context is kept in `session.info` (read by the flush checks).
@@ -43,20 +44,23 @@ class DatabaseSessions:
     @asynccontextmanager
     async def scope(self, ctx: Context, *, read_only: bool, audit_writes: bool) -> AsyncGenerator[None]:
         try:
-            try:
-                async with get_database().session() as session:
-                    ctx.session = session
-                    session.info[SESSION_CONTEXT_KEY] = ctx
-                    async with session.begin():
-                        yield
-            except BaseException as exc:
-                if audit_writes and ctx.wrote:
-                    await _audit_exit(ctx, type(exc).__name__)
-                raise
-        except (IntegrityError, DataError) as exc:
-            raise InvalidInput("The request conflicts with existing data or contains an invalid value") from exc
+            async with get_database().session() as session:
+                ctx.session = session
+                session.info[SESSION_CONTEXT_KEY] = ctx
+                async with session.begin():
+                    yield
+        except BaseException as exc:
+            if audit_writes and ctx.wrote:
+                await _audit_exit(ctx, type(exc).__name__)
+            raise
         if audit_writes and ctx.wrote:
             await _audit_exit(ctx, None)
+
+    def translate_error(self, exc: BaseException) -> BastError | None:
+        """InvalidInput for a constraint violation or a value the database rejects; else None."""
+        if isinstance(exc, IntegrityError | DataError):
+            return InvalidInput("The request conflicts with existing data or contains an invalid value")
+        return None
 
 
 async def _audit_exit(ctx: Context, error: str | None) -> None:

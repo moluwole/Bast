@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from bast._context import ANONYMOUS, Actor
-from bast.errors import PolicyDenied
+from bast.errors import BastError, PolicyDenied
 
 if TYPE_CHECKING:
     from starlette.datastructures import Headers
@@ -63,6 +63,12 @@ class SessionProvider(Protocol):
         """Open a session and transaction for `ctx` and set `ctx.session`; commit on a clean exit,
         roll back on error. `read_only` refuses every write; `audit_writes` records one audit
         entry (through the audit hook) once the transaction has ended, if anything was written."""
+        ...
+
+    def translate_error(self, exc: BaseException) -> BastError | None:
+        """The client error `exc` (escaping an action's context) stands for, if it is a database
+        error the caller caused (a constraint violation, a rejected value); else None. The
+        pipeline raises the result from `exc`."""
         ...
 
 

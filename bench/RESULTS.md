@@ -151,17 +151,20 @@ table above, "change" is this run's ratio minus Phase 1's.
 
 What it says, plainly:
 
-- **Bast is still behind on requests/s in all 8 rows**, by 4% to 19%. It is level or ahead on p99 in 5 of 8 rows
-  (rung 2 approve, rung 3 both, rung 4 approve; the rung 3 differences are under 1%, which is a tie), and ahead on both
-  in none. Phase 1 had it behind on both in every row from rung 3 up.
+- **Bast is still behind on requests/s in all 8 rows**, by 4% to 19%. It is ahead on p99 in 4 of 8 rows
+  (rung 2 approve, rung 3 list and approve, rung 4 approve; the rung 3 margins are under 1%, so those are ties) and
+  level within 1% in a fifth (rung 2 list), and ahead on both in none. Phase 1 had it behind on both in every row from rung 3 up.
 - Rungs 3 to 5 moved the most: the requests/s ratio went from 0.64-0.78 to 0.81-0.96 (+0.12 to +0.30), and the p99
   ratio from 1.13-1.67 to 0.95-1.17. The largest remaining gaps are **rung 5 approve (0.81, 19% fewer requests/s,
   p99 8% higher)** and the rung 4 list (p99 17% higher).
 - Rung 2 has no caller step, so it should not have moved. It did: the list went from 0.90 to 0.84 and approve stayed
   at 0.96. Bast's own rung 2 list number fell 4% (2,029 to 1,941) while FastAPI's rose 2%; that is the size of the
   run-to-run noise of this setup, so read rung 2 as unchanged, not as a regression.
-- FastAPI's own numbers moved between the two runs by up to 4% at rungs 3 to 5, so the ratios are comparable but
-  differences of a few hundredths are noise.
+- FastAPI's own numbers drifted between the two runs: requests/s by up to about 7% (rung 5 list 1,312 to 1,217), p99
+  by more (rung 4 list 157.5 to 183.3 ms, +16%). Part of the rise in the ratios, for instance the rung 5 list's +0.30, is
+  FastAPI slowing down, not Bast speeding up. The p99 ratios carry more noise than the requests/s ratios; read them
+  as direction, not size. The FastAPI version also differs: 0.165.1 in this run, 0.165.0 in Phase 1 (Starlette and the
+  rest as in Phase 1).
 - Single laptop VM, one run of 3 x 15 s per row, other Docker containers on the machine idle: indicative only. The
   Phase 1 run was on a dirty tree (`c19ca87 (dirty)`); this one is on a clean `2527944`.
 
@@ -181,6 +184,9 @@ attached). Shares are of all the worker's samples, cumulative (they include the 
 3. **The audit write, 8.5%** (`_write_audit` at `bast/pipeline.py:171` into `DatabaseAuditSink.record`,
    `bast/audit.py:138`): its own session, an INSERT and a second commit. Phase 1: 14%.
 
+`Session.flush` (17.2% cumulative) is not ranked because it is not one cost: it spans the action's own write and
+the audit commit, so its parts already sit in the audit line and the action's transaction.
+
 Next below them: opening the context (`open_context`, `bast/_context.py:124`, 5.7%), and the ORM flush and commit of
 the action's own write (`Session.flush`, `sqlalchemy/orm/session.py:4626`, 17.2% in all, shared with the audit
 commit). By own time, the largest line is still the socket write (`asyncio/selector_events.py:1075`, 8.8%). Phase 1
@@ -191,8 +197,8 @@ shares were taken the same way but over a different sample set, so compare the o
 **Gap remains at rungs 2-5.**
 
 Bast is behind on requests/s in every row (4-19%, widest at rung 5 approve) and ahead on both measures in none. Step 1
-closed about half to nine tenths of the Phase 1 requests/s gap at rungs 3 to 5, and p99 is now level or ahead in 5
-of 8 rows, so the owner can weigh whether approach C (one session per request) is worth its cost; on these numbers
+closed about half to nine tenths of the Phase 1 requests/s gap at rungs 3 to 5, and p99 is now ahead in 4
+of 8 rows (level in a fifth), so the owner can weigh whether approach C (one session per request) is worth its cost; on these numbers
 it is still the only listed lever for "faster at every rung".
 
 ## 0001 baseline (history): Bast vs FastAPI on the shop

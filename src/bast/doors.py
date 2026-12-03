@@ -43,17 +43,11 @@ def has_organization(headers: Headers, settings: Settings) -> bool:
     return settings.organization_header.lower() in headers
 
 
-class OrganizationsNotEnabled(InvalidInput):
-    """An organization header sent to an app without the `organizations` feature: a malformed
-    request (400), with the `validation_error` code of every refused input."""
-
-    status = 400
-
-
-def organizations_disabled(settings: Settings) -> OrganizationsNotEnabled:
-    """The error for an organization header sent to an app without the `organizations` feature."""
+def organizations_disabled(settings: Settings) -> InvalidInput:
+    """The error for an organization header sent to an app without the `organizations` feature
+    (422 `validation_error`, like every other refused header)."""
     header = settings.organization_header
-    return OrganizationsNotEnabled(
+    return InvalidInput(
         f"organizations are not enabled in this app; remove the {header} header",
         details={header: "Organizations are not enabled"},
     )

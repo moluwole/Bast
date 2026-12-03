@@ -82,14 +82,14 @@ async def test_models_are_global_and_crud_works_without_organizations(client: ht
 
 async def test_org_header_refused_without_organizations(client: httpx.AsyncClient) -> None:
     r = await client.get("/api/customers", headers={"X-Organization": "1"})
-    assert r.status_code == 400 and "organizations are not enabled" in r.json()["error"]["message"]
+    assert r.status_code == 422 and "organizations are not enabled" in r.json()["error"]["message"]
     assert r.json()["error"]["code"] == "validation_error"
     assert r.json()["error"]["message"] == REFUSED
 
 
 async def test_org_header_refused_for_public_actions_too(client: httpx.AsyncClient) -> None:
     r = await client.post("/api/ping", json={}, headers={"X-Organization": "1"})
-    assert r.status_code == 400 and r.json()["error"]["message"] == REFUSED
+    assert r.status_code == 422 and r.json()["error"]["message"] == REFUSED
     assert (await client.post("/api/ping", json={})).json() == {"organization_id": None}
 
 

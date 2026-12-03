@@ -5,7 +5,9 @@ with a session when the `database` feature is on), load the record parameters (o
 the record hook), check the policy against the first record parameter's record, run `handle`, commit, audit, then dispatch the
 emitted events. The audit entry is written only after the action's context has exited, committed
 or rolled back (ruling R11), so it never competes with the action's own transaction; events are
-dispatched only after a successful action has been audited.
+dispatched only after a successful action has been audited. Inside a REST request the request's
+session is released once the action is audited (succeeded, failed or denied), so neither event
+handlers nor anything else after the audit hold its connection.
 
 What is audited (when the action mutates, or opts in with `audit_reads`): a completed action as
 "succeeded"; a PolicyDenied (at any point) as "denied"; any other exception, cancellation
@@ -75,7 +77,9 @@ async def run_action(
     try:
         try:
             # A non-mutating action runs read-only: it cannot write unaudited. The pipeline audits
-            # the action itself, so the context does not record an entry of its own.
+            # the action itself, so the context does not record an entry of its own. Inside a REST
+            # request it runs on the request's session, in the caller lookup's transaction, and
+            # ends that transaction where its own would end.
             async with open_context(
                 actor=actor,
                 org=organization_id,
@@ -84,6 +88,7 @@ async def run_action(
                 defer_events=True,
                 read_only=not spec.mutates,
                 audit_writes=False,
+                join_request="finish",
             ) as ctx:
                 opened = ctx
                 events = ctx.pending_events
@@ -103,6 +108,7 @@ async def run_action(
             raise translated from exc
     except PolicyDenied as exc:
         await _audit(spec, actor, organization_id, via, record_id, inputs, "denied", type(exc).__name__)
+        await _release_request()
         raise
     except BaseException as exc:  # CancelledError too: a mutating action never goes unaudited
         if phase == "run" or not isinstance(exc, NotFound | InvalidInput):
@@ -111,13 +117,23 @@ async def run_action(
             await _audit(
                 spec, actor, organization_id, via, record_id, inputs, "failed", type(exc).__name__, force=attempted
             )
+        await _release_request()
         raise
     if record_id is None:
         record_id = _record_id(result)
     # Committed: audit first, then events, so a slow or cancelled handler cannot cost the entry.
     await _audit(spec, actor, organization_id, via, record_id, inputs, "succeeded", None)
+    await _release_request()
     await dispatch(events)
     return result
+
+
+async def _release_request() -> None:
+    """Return the REST request's connection once the action is over and audited (see
+    `bast.hooks.SessionProvider.release_request`): nothing after it, the events above all, holds it."""
+    provider = get_hooks().session
+    if provider is not None:
+        await asyncio.shield(provider.release_request())
 
 
 async def _load_records(spec: ActionSpec, validated: Any) -> dict[str, Any]:

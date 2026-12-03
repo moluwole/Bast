@@ -1,7 +1,8 @@
 """The audit log: every mutating action leaves exactly one entry, whether it succeeded, was denied or failed.
 
-`record()` writes in its own session and transaction and commits at once, so a denied or failed
-entry survives the rollback of the action it describes. It uses the internal Database session
+`record()` writes in its own transaction and commits at once, so a denied or failed entry survives
+the rollback of the action it describes. Inside a REST request that transaction is on the
+request's session, after the action's transaction has ended; elsewhere it is a session of its own. It uses the internal Database session
 directly (ruling R4): this is framework-internal, not public API. A failed audit write raises;
 it is never swallowed.
 """
@@ -15,7 +16,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, Self
 from uuid import UUID
 
 from bast._context import Actor, current_context
-from bast.database.engine import get_database
+from bast.database.session import write_session
 from bast.hooks import AuditRecord
 from bast.models.base import Model
 from bast.models.fields import field
@@ -126,7 +127,7 @@ async def record(
         outcome=outcome,
         error=error,
     )
-    async with get_database().session() as session:
+    async with write_session() as session:
         session.add(entry)
         await session.commit()
 

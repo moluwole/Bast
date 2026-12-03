@@ -7,3 +7,4 @@ the problem, the options considered, and what was decided and why.
 |---|-------|--------|
 | [0001](0001-core.md) | Bast 2.0 Core | Accepted |
 | [0002](0002-modules-jobs-cli.md) | Opt-in modules, background jobs and the `panther` CLI | Accepted |
+| [0003](0003-request-session.md) | Faster caller resolution | Accepted (steps 1 and 2) |

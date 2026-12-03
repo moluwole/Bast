@@ -136,6 +136,41 @@ async def test_deleted_user_unauthenticated(world: World, settings: Settings) ->
         await resolve_request(headers, settings)
 
 
+async def test_inactive_member_with_org_header_unauthenticated(world: World, settings: Settings) -> None:
+    """The inactive user is still a member of org A: the account check wins over the membership."""
+    with pytest.raises(Unauthenticated):
+        await resolve_request({**bearer(world.inactive), "X-Organization": str(world.org_a)}, settings)
+
+
+@pytest.mark.parametrize("value", ["", "abc", "1.5"])
+async def test_inactive_user_with_malformed_org_header_unauthenticated(
+    world: World, settings: Settings, value: str
+) -> None:
+    """Review Focus 1: the account is checked before the header (401, not 422)."""
+    with pytest.raises(Unauthenticated):
+        await resolve_request({**bearer(world.inactive), "X-Organization": value}, settings)
+
+
+async def test_inactive_user_with_duplicated_org_header_unauthenticated(world: World, settings: Settings) -> None:
+    org = str(world.org_a)
+    pairs = [*bearer(world.inactive).items(), ("X-Organization", org), ("x-organization", org)]
+    with pytest.raises(Unauthenticated):
+        await resolve_request(pairs, settings)
+
+
+async def test_deleted_user_with_org_header_unauthenticated(world: World, settings: Settings) -> None:
+    """Review Focus 5: a token for a user that no longer exists is Unauthenticated, not CallerDenied."""
+    async with context(actor=SYSTEM, org=None):
+        bob = User(email="bob@example.com", password_hash=hash_password("pw"), name="Bob")
+        await bob.save()
+        bob_id = bob.id
+    headers = {**bearer(bob_id), "X-Organization": str(world.org_a)}
+    async with context(actor=SYSTEM, org=None):
+        await (await User.find_or_fail(bob_id)).delete()
+    with pytest.raises(Unauthenticated):
+        await resolve_request(headers, settings)
+
+
 async def test_expired_bearer_unauthenticated(world: World, settings: Settings) -> None:
     token = issue_access_token(world.alice, ttl=-1)
     with pytest.raises(Unauthenticated):

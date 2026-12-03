@@ -3,14 +3,16 @@ what an error may show.
 """
 
 import asyncio
-from collections.abc import Iterable
+from collections.abc import Generator, Iterable
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any, Final
 
 from starlette.datastructures import Headers
 
-from bast._context import ANONYMOUS, Via
+from bast._context import ANONYMOUS, Via, caller_lookup
 from bast.actions import ActionSpec, runs_with
-from bast.errors import BastError, InvalidInput, PolicyDenied, Unauthenticated
+from bast.errors import BastError, ConfigurationError, InvalidInput, PolicyDenied, Unauthenticated
 from bast.hooks import AuditRecord, Caller, CallerDenied, get_hooks
 from bast.serialization import to_jsonable
 from bast.settings import Settings
@@ -70,12 +72,44 @@ async def resolve_caller(spec: ActionSpec, headers: Headers, settings: Settings)
     return await run_caller_steps(spec, headers)
 
 
+_user_check_deferred: ContextVar[bool] = ContextVar("bast_user_check_deferred", default=False)
+
+
+def user_check_deferred() -> bool:
+    """True only while `run_caller_steps` folds the caller steps: a step may then leave the user's
+    account for a later step to check (`Caller.pending_user_id`), because the fold refuses a caller
+    still pending at its end. Anywhere else a step must return a checked caller."""
+    return _user_check_deferred.get()
+
+
+@contextmanager
+def _defer_user_check() -> Generator[None]:
+    token = _user_check_deferred.set(True)
+    try:
+        yield
+    finally:
+        _user_check_deferred.reset(token)
+
+
 async def run_caller_steps(spec: ActionSpec, headers: Headers) -> Caller:
     """Fold the installed caller steps over `headers`, starting from an anonymous caller in no
-    organization (which is who calls when no step is installed)."""
+    organization (which is who calls when no step is installed).
+
+    The steps share one read-only lookup (`caller_lookup`): one session and transaction for all
+    of them. For the duration of the fold a step may defer its user check to a later one
+    (`user_check_deferred`), so the account and the membership come back in one query; a caller
+    still pending a user check after every step is a misconfiguration (ConfigurationError): it
+    must never reach an action.
+    """
     caller = Caller()
-    for step in get_hooks().callers:
-        caller = await step.resolve(spec, headers, caller)
+    async with caller_lookup():
+        with _defer_user_check():
+            for step in get_hooks().callers:
+                caller = await step.resolve(spec, headers, caller)
+    if caller.pending_user_id is not None:
+        raise ConfigurationError(
+            "a caller step left the user unchecked (is the 'organizations' caller step installed after 'auth'?)"
+        )
     return caller
 
 

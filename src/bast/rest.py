@@ -17,7 +17,9 @@ else is `not_found` (a route never reveals what an id looks like). POST and PATC
 object body (an empty body is `{}`); GET and DELETE take query parameters, each at most once. The
 URL's id may not also be sent as input.
 
-Every handler: `resolve_caller` (the installed caller steps) -> `run_action(..., via="rest")` -> JSON. For actions whose
+Every handler: `resolve_caller` (the installed caller steps) -> `run_action(..., via="rest")` -> JSON,
+all on one database session with the `database` feature (the caller lookup and the action in one
+transaction, the audit entry in a second). For actions whose
 policy is "public" the organization header is ignored (ruling R14): credentials are still
 resolved, but the action runs in no organization. A `BastError` becomes the standard error body
 and status; anything else is logged on the `bast.rest` logger and answered with a generic 500.
@@ -26,6 +28,7 @@ and status; anything else is logged on the `bast.rest` logger and answered with 
 import logging
 import re
 from collections.abc import Awaitable, Callable, Iterable
+from contextlib import AbstractAsyncContextManager, nullcontext
 from dataclasses import dataclass
 from typing import Any, Final, cast
 
@@ -38,6 +41,7 @@ from starlette.routing import Route
 from bast.actions import ActionSpec
 from bast.doors import audit_refused_caller, error_details, resolve_caller, served
 from bast.errors import BastError, ConfigurationError, InvalidInput, NotFound
+from bast.hooks import get_hooks
 from bast.pipeline import run_action
 from bast.serialization import to_jsonable
 from bast.settings import Settings
@@ -146,7 +150,29 @@ def _endpoint(methods: dict[str, RestRoute], settings: Settings) -> Endpoint:
 
 
 async def handle(route: RestRoute, request: Request, settings: Settings) -> Response:
-    """Run `route`'s action for `request` and answer with its JSON result or the error body."""
+    """Run `route`'s action for `request` and answer with its JSON result or the error body.
+
+    With the `database` feature the whole request runs in one request session (see
+    `bast.hooks.SessionProvider.request`), closed before the response is returned.
+    """
+    provider = get_hooks().session
+    session: AbstractAsyncContextManager[None] = nullcontext() if provider is None else provider.request()
+    try:
+        if request.method in _BODY_METHODS:
+            # Buffered before the request session takes a connection (ruling R1): a client that
+            # sends its body slowly never holds one. Parsed after the caller, as before, so a
+            # refused caller is still refused before its input is looked at.
+            await request.body()
+        async with session:
+            return await _handle(route, request, settings)
+    except BastError as exc:
+        return error_response(exc, action=route.spec.name)
+    except Exception:
+        logger.exception("Unhandled error in action %s", route.spec.name)
+        return internal_error_response()
+
+
+async def _handle(route: RestRoute, request: Request, settings: Settings) -> Response:
     try:
         record_id = _record_id(route, request)
         try:

@@ -1,19 +1,21 @@
 """Resolving a request's credentials into an Actor (the `auth` feature's caller step)."""
 
 import hmac
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
-from typing import Final, cast
+from typing import Any, Final, cast
 
+from sqlalchemy import Executable, Row, select
 from starlette.datastructures import Headers as RequestHeaders
 
-from bast._context import ANONYMOUS, Actor, Context, open_context, system
+from bast._context import ANONYMOUS, Actor, Context, current_context, open_context, shared_caller_lookup, system
 from bast.actions import ActionSpec
 from bast.auth.models import ApiKey, User, UserRole
 from bast.auth.tokens import decode_access_token, hash_token, parse_api_key
-from bast.doors import API_KEY_HEADER, organizations_disabled
-from bast.errors import InvalidInput, Unauthenticated
+from bast.doors import API_KEY_HEADER, organizations_disabled, user_check_deferred
+from bast.errors import ConfigurationError, InvalidInput, Unauthenticated
 from bast.hooks import Caller, CallerDenied, get_hooks
+from bast.models.query import _execute  # pyright: ignore[reportPrivateUsage]  # the query API's error translation
 from bast.settings import Settings
 
 _AUTH_ACTOR: Final = system("auth")
@@ -22,15 +24,29 @@ _AUTH_ACTOR: Final = system("auth")
 Headers = Mapping[str, str] | Iterable[tuple[str, str]]
 
 
-__all__ = ["API_KEY_HEADER", "AuthStep", "CallerDenied", "Headers", "resolve_request", "single_valued"]
+__all__ = [
+    "API_KEY_HEADER",
+    "AuthStep",
+    "CallerDenied",
+    "Headers",
+    "confirm_user",
+    "invalid_access_token",
+    "lookup",
+    "lookup_rows",
+    "resolve_request",
+    "single_valued",
+]
 
 
 class AuthStep:
     """The `auth` feature's caller step (`bast.hooks.CallerStep`): who is calling.
 
     - `Authorization: Bearer <access token>`: the user. With `organizations` it has no roles yet
-      (they come from a membership, see `bast.organizations.request.OrganizationStep`); without
-      it, the user's app-wide roles (`UserRole`).
+      (they come from a membership, see `bast.organizations.request.OrganizationStep`); run by
+      the doors (`bast.doors.user_check_deferred()`) the account itself is left to that step
+      (`Caller.pending_user_id`), to be checked in the same query as the membership, and called
+      directly it is checked here. Without `organizations`, the user and their app-wide roles
+      (`UserRole`), in one query.
     - `X-API-Key: bast_<prefix>_<secret>`: the key, with its role; with `organizations` in the
       organization it is bound to, without it app-wide.
     - Neither: the caller it is given (anonymous).
@@ -46,17 +62,24 @@ class AuthStep:
         return await self.resolve_headers(headers, caller)
 
     async def resolve_headers(self, headers: Headers, caller: Caller) -> Caller:
-        """`resolve` for any headers: a mapping or an iterable of `(name, value)` pairs."""
-        lowered = single_valued(headers, {"authorization", API_KEY_HEADER})
-        authorization = lowered.get("authorization")
-        api_key = lowered.get(API_KEY_HEADER)
-        if authorization is not None and api_key is not None:
-            raise InvalidInput("Send either an Authorization header or an X-API-Key header, not both")
-        if authorization is not None:
-            return Caller(await _resolve_user(_bearer_token(authorization)), None)
-        if api_key is not None:
-            return await _resolve_api_key(api_key)
-        return caller
+        """`resolve` for any headers: a mapping or an iterable of `(name, value)` pairs. The
+        caller returned is checked, unless the doors' fold lets the check be deferred (ruling R2)."""
+        return await _resolve_credentials(headers, caller, defer_user_check=user_check_deferred())
+
+
+async def _resolve_credentials(headers: Headers, caller: Caller, *, defer_user_check: bool) -> Caller:
+    """`AuthStep.resolve_headers`; with `defer_user_check` (and `organizations`) the user's
+    account is left pending for the organization step."""
+    lowered = single_valued(headers, {"authorization", API_KEY_HEADER})
+    authorization = lowered.get("authorization")
+    api_key = lowered.get(API_KEY_HEADER)
+    if authorization is not None and api_key is not None:
+        raise InvalidInput("Send either an Authorization header or an X-API-Key header, not both")
+    if authorization is not None:
+        return await _resolve_user(_bearer_token(authorization), defer_user_check=defer_user_check)
+    if api_key is not None:
+        return await _resolve_api_key(api_key)
+    return caller
 
 
 async def resolve_request(headers: Headers, settings: Settings) -> tuple[Actor, int | None]:
@@ -75,11 +98,14 @@ async def resolve_request(headers: Headers, settings: Settings) -> tuple[Actor, 
     organizations = "organizations" in get_hooks().features
     if not organizations and any(name.lower() == organization_header for name, _ in pairs):
         raise organizations_disabled(settings)
-    caller = await AuthStep(settings).resolve_headers(pairs, Caller(ANONYMOUS, None))
+    # The organization step runs next and checks the account with the membership: one query.
+    caller = await _resolve_credentials(pairs, Caller(ANONYMOUS, None), defer_user_check=organizations)
     if organizations:
         from bast.organizations.request import OrganizationStep
 
         caller = await OrganizationStep(settings).resolve_headers(pairs, caller)
+    if caller.pending_user_id is not None:
+        raise ConfigurationError("resolve_request left the user unchecked")
     return caller.actor, caller.organization_id
 
 
@@ -107,16 +133,51 @@ def _bearer_token(authorization: str) -> str:
     return token
 
 
-async def _resolve_user(token: str) -> Actor:
+async def _resolve_user(token: str, *, defer_user_check: bool) -> Caller:
     user_id = decode_access_token(token)
-    roles: frozenset[str] = frozenset()
+    if "organizations" in get_hooks().features:
+        pending = Caller(Actor(type="user", id=str(user_id)), None, pending_user_id=user_id)
+        if defer_user_check:
+            # The organizations step checks the account, with the membership when it needs one.
+            return pending
+        return await confirm_user(pending)
+    users, user_roles = User.__table__, UserRole.__table__
+    statement = (
+        select(users.c.is_active, user_roles.c.role)
+        .select_from(users.outerjoin(user_roles, user_roles.c.user_id == users.c.id))
+        .where(users.c.id == user_id)
+    )
     async with lookup("auth.resolve"):
-        user = await User.find(user_id)
-        if user is not None and user.is_active and "organizations" not in get_hooks().features:
-            roles = frozenset(row.role for row in await UserRole.where(user_id=user.id).get())
-    if user is None or not user.is_active:
-        raise Unauthenticated("Invalid or expired access token")
-    return Actor(type="user", id=str(user.id), roles=roles)
+        rows = await lookup_rows(statement)
+    if not rows or not rows[0].is_active:
+        raise invalid_access_token()
+    roles = frozenset(row.role for row in rows if row.role is not None)
+    return Caller(Actor(type="user", id=str(user_id), roles=roles), None)
+
+
+async def confirm_user(caller: Caller) -> Caller:
+    """`caller` with its pending user (`Caller.pending_user_id`) checked, in one query:
+    `Unauthenticated` if the account is gone or inactive. A caller with none is returned as is."""
+    user_id = caller.pending_user_id
+    if user_id is None:
+        return caller
+    users = User.__table__
+    async with lookup("auth.resolve"):
+        rows = await lookup_rows(select(users.c.is_active).where(users.c.id == user_id))
+    if not rows or not rows[0].is_active:
+        raise invalid_access_token()
+    return Caller(caller.actor, caller.organization_id)
+
+
+def invalid_access_token() -> Unauthenticated:
+    """The error for a token whose user is gone or inactive (the same as for a bad token)."""
+    return Unauthenticated("Invalid or expired access token")
+
+
+async def lookup_rows(statement: Executable) -> Sequence[Row[Any]]:
+    """The rows `statement` returns in the current lookup, with the query API's error translation
+    (a value the database rejects is InvalidInput)."""
+    return (await _execute(current_context().session, statement)).all()
 
 
 async def _resolve_api_key(value: str) -> Caller:
@@ -135,7 +196,13 @@ async def _resolve_api_key(value: str) -> Caller:
 
 
 def lookup(label: str) -> AbstractAsyncContextManager[Context]:
-    """A read-only context for resolving a caller: nothing here may write."""
+    """A read-only context for resolving a caller: nothing here may write.
+
+    Inside the doors' shared caller lookup (`bast._context.caller_lookup`) it is that one (no new
+    session); on its own, as `resolve_request` and tests run a step, it opens its own."""
+    shared = shared_caller_lookup()
+    if shared is not None:
+        return shared
     return open_context(
         actor=_AUTH_ACTOR, org=None, via="internal", label=label, defer_events=False, read_only=True,
         audit_writes=True,

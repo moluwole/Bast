@@ -5,10 +5,10 @@ sees only its own. This isolation is what keeps organizations apart.
 """
 
 from collections.abc import AsyncGenerator
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 from bast.errors import ConfigurationError, MissingContextError
 from bast.events import dispatch
@@ -18,6 +18,8 @@ if TYPE_CHECKING:
 
 ActorType = Literal["user", "api_key", "agent", "system", "anonymous"]
 Via = Literal["rest", "graphql", "tool", "internal"]
+RequestJoin = Literal["continue", "finish"]
+"""How a context joins the REST request's session (see `bast.hooks.SessionProvider.scope`)."""
 
 
 @dataclass(frozen=True)
@@ -96,6 +98,7 @@ async def open_context(
     defer_events: bool,
     read_only: bool,
     audit_writes: bool,
+    join_request: RequestJoin | None = None,
 ) -> AsyncGenerator[Context]:
     """Framework-internal: `context()` with the switches the pipeline needs.
 
@@ -106,6 +109,10 @@ async def open_context(
     committed or rolled back. Without a session provider the context has no session. Without the
     `organizations` feature `org` must be None (else ConfigurationError): a context's
     `organization_id` is always None then.
+
+    `join_request` is passed only by the pipeline (the action, "finish") and the shared caller
+    lookup ("continue"): inside a REST request they run on the request's one session (see
+    `bast.hooks.SessionProvider`). Every other context opens a session of its own.
     """
     from bast.hooks import get_hooks  # bast.hooks imports this module
 
@@ -121,7 +128,9 @@ async def open_context(
         if hooks.session is None:
             yield ctx
         else:
-            async with hooks.session.scope(ctx, read_only=read_only, audit_writes=audit_writes):
+            async with hooks.session.scope(
+                ctx, read_only=read_only, audit_writes=audit_writes, join_request=join_request
+            ):
                 yield ctx
     finally:
         _current.reset(token)
@@ -153,3 +162,76 @@ def context(
     return open_context(
         actor=actor, org=org, via=via, label=label, defer_events=defer_events, read_only=False, audit_writes=True
     )
+
+
+CALLER_LOOKUP_LABEL: Final = "caller.resolve"
+
+
+class _SharedLookup:
+    """The one read-only lookup every caller step of a request joins (see `caller_lookup`).
+
+    Opened on first use, so a request whose steps read nothing (no credentials) costs nothing,
+    and kept open until `caller_lookup` exits. It is the active context only inside a step's
+    `async with` on it; between steps no context is active, as between two lookups of their own.
+    """
+
+    def __init__(self, stack: AsyncExitStack, outer: Context | None) -> None:
+        self.stack = stack
+        self.outer = outer  # the context active when `caller_lookup` was entered (usually none)
+        self.ctx: Context | None = None
+
+    @asynccontextmanager
+    async def join(self) -> AsyncGenerator[Context]:
+        if self.ctx is None:
+            previous = _current.get()
+            self.ctx = await self.stack.enter_async_context(
+                open_context(
+                    actor=system("auth"), org=None, via="internal", label=CALLER_LOOKUP_LABEL,
+                    defer_events=False, read_only=True, audit_writes=True, join_request="continue",
+                )
+            )
+            _current.set(previous)  # `open_context` restores it again when the stack closes
+        token = _current.set(self.ctx)
+        try:
+            yield self.ctx
+        finally:
+            _current.reset(token)
+
+
+_shared_lookup: ContextVar[_SharedLookup | None] = ContextVar("bast_caller_lookup", default=None)
+
+
+@asynccontextmanager
+async def caller_lookup() -> AsyncGenerator[None]:
+    """Framework-internal: run a request's caller steps in one shared read-only lookup.
+
+    With a session provider installed (the `database` feature), the steps' lookups (see
+    `shared_caller_lookup`) all join one context labelled "caller.resolve" (actor `system("auth")`,
+    no organization, read-only, writes audited): one session, one transaction, opened by the
+    first step that reads. Inside a REST request that is the request's session, and the
+    transaction is left open for the action (rolled back if a step fails). Without a session
+    provider it does nothing.
+    """
+    from bast.hooks import get_hooks  # bast.hooks imports this module
+
+    if get_hooks().session is None:
+        yield
+        return
+    async with AsyncExitStack() as stack:
+        token = _shared_lookup.set(_SharedLookup(stack, _current.get()))
+        try:
+            yield
+        finally:
+            _shared_lookup.reset(token)
+
+
+def shared_caller_lookup() -> AbstractAsyncContextManager[Context] | None:
+    """The shared caller lookup to join (an `async with` makes it the active context), when a
+    `caller_lookup` is open and no other context was opened inside it; else None."""
+    shared = _shared_lookup.get()
+    if shared is None:
+        return None
+    active = _current.get()
+    if active is not shared.outer and (shared.ctx is None or active is not shared.ctx):
+        return None  # a step opened a context of its own: its lookups stay separate, as before
+    return shared.join()

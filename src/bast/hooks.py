@@ -22,7 +22,7 @@ from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
-from bast._context import ANONYMOUS, Actor
+from bast._context import ANONYMOUS, Actor, RequestJoin
 from bast.errors import BastError, PolicyDenied
 
 if TYPE_CHECKING:
@@ -34,10 +34,20 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class Caller:
-    """Who a request is from, and which organization it acts in."""
+    """Who a request is from, and which organization it acts in.
+
+    `pending_user_id`: a user whose token is valid but whose account (exists, is active) is not
+    checked yet; while it is set, `actor` must not be trusted. Only a step run by the doors' fold
+    (`bast.doors.run_caller_steps`, while `bast.doors.user_check_deferred()` is true) may return
+    such a caller, leaving the check to a later step so it is done in the same query as that
+    step's own lookup (the `auth` step leaves it for the `organizations` step). The fold refuses a
+    caller still pending once every step has run (ConfigurationError); everywhere else a step
+    returns a checked caller (`pending_user_id` None).
+    """
 
     actor: Actor = ANONYMOUS
     organization_id: int | None = None
+    pending_user_id: int | None = None
 
 
 class CallerDenied(PolicyDenied):
@@ -54,15 +64,40 @@ class CallerStep(Protocol):
 
         May raise `Unauthenticated`, `PolicyDenied` (`CallerDenied` when the credentials were
         valid) or `InvalidInput`.
+
+        Pending users (`Caller.pending_user_id`): a step given a pending caller checks the account
+        (or passes it on unchanged, if it does not look at users); a step returns a new pending
+        caller only while `bast.doors.user_check_deferred()` is true, and otherwise a checked one.
         """
         ...
 
 
 class SessionProvider(Protocol):
-    def scope(self, ctx: "Context", *, read_only: bool, audit_writes: bool) -> AbstractAsyncContextManager[None]:
+    def scope(
+        self, ctx: "Context", *, read_only: bool, audit_writes: bool, join_request: RequestJoin | None = None
+    ) -> AbstractAsyncContextManager[None]:
         """Open a session and transaction for `ctx` and set `ctx.session`; commit on a clean exit,
         roll back on error. `read_only` refuses every write; `audit_writes` records one audit
-        entry (through the audit hook) once the transaction has ended, if anything was written."""
+        entry (through the audit hook) once the transaction has ended, if anything was written.
+
+        With `join_request`, while a `request()` is open and its session is free (no other
+        context running on it, and no action has finished on it yet), `ctx` runs on that session
+        instead: it begins the transaction if none is open, and on error rolls it back.
+        "continue" (the caller lookup) leaves it open on a clean exit; "finish" (the action)
+        commits it and ends the request session's joining. Otherwise, as without it."""
+        ...
+
+    def request(self) -> AbstractAsyncContextManager[None]:
+        """One session for a REST request: the contexts that join it (`scope`'s `join_request`)
+        and the audit entries written after them share its one connection. Closed, its
+        connection returned, on exit."""
+        ...
+
+    async def release_request(self) -> None:
+        """Close the open `request()` session now, returning its connection, if an action has
+        finished on it and nothing is running on it (else do nothing). The pipeline calls it once
+        the action is audited, before dispatching its events, so an event handler never holds the
+        request's connection. A failure to close is logged, not raised."""
         ...
 
     def translate_error(self, exc: BaseException) -> BastError | None:

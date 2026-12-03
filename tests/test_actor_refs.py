@@ -95,6 +95,14 @@ async def test_without_auth_an_account_ref_is_a_configuration_error(actor_type: 
         await resolve_actor(ActorRef(type=actor_type, id="1", organization_id=None))
 
 
+@pytest.mark.parametrize("ref_type,ref_id", [("system", "nightly"), ("anonymous", None)])
+async def test_without_auth_a_ref_with_an_organization_is_a_configuration_error(
+    ref_type: Any, ref_id: str | None
+) -> None:
+    with pytest.raises(ConfigurationError, match="organizations are not enabled"):
+        await resolve_actor(ActorRef(type=ref_type, id=ref_id, organization_id=3))
+
+
 def test_a_system_ref_without_a_name_is_a_configuration_error() -> None:
     with pytest.raises(ConfigurationError):
         builtin_actor(ActorRef(type="system", id=None, organization_id=None))
@@ -205,12 +213,12 @@ async def test_orgs_off_an_api_key_gets_its_role(no_orgs: Database) -> None:
         await resolve_actor(ref)
 
 
-@pytest.mark.parametrize("actor_type", ["user", "api_key"])
+@pytest.mark.parametrize("actor_type", ["user", "api_key", "system", "anonymous"])
 async def test_orgs_off_a_ref_with_an_organization_is_a_configuration_error(
     no_orgs: Database, actor_type: Any
 ) -> None:
     with counted(no_orgs) as counts, pytest.raises(ConfigurationError):
-        await resolve_actor(ActorRef(type=actor_type, id="1", organization_id=3))
+        await resolve_actor(ActorRef(type=actor_type, id=None if actor_type == "anonymous" else "1", organization_id=3))
     assert counts.caller_statements == 0
 
 

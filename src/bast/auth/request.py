@@ -11,7 +11,7 @@ from starlette.datastructures import Headers as RequestHeaders
 
 from bast._context import ANONYMOUS, Actor, Context, current_context, open_context, shared_caller_lookup, system
 from bast.actions import ActionSpec
-from bast.actors import ActorRef, builtin_actor
+from bast.actors import ActorRef, builtin_actor, check_organizations_enabled
 from bast.auth.models import ApiKey, User, UserRole
 from bast.auth.tokens import decode_access_token, hash_token, parse_api_key
 from bast.doors import API_KEY_HEADER, organizations_disabled, user_check_deferred
@@ -288,17 +288,14 @@ class AuthActorResolver:
       organization (None without `organizations`), else `CallerDenied`.
     - `system`, `anonymous`: as they were (`bast.actors.builtin_actor`); `agent`: ConfigurationError.
 
-    A reference to an organization in an app without `organizations` is ConfigurationError.
+    A reference to an organization in an app without `organizations` is ConfigurationError,
+    whatever its type (`bast.actors.check_organizations_enabled`).
     """
 
     async def resolve(self, ref: ActorRef) -> Actor:
+        check_organizations_enabled(ref)
         if ref.type not in ("user", "api_key"):
             return builtin_actor(ref)
-        if ref.organization_id is not None and "organizations" not in get_hooks().features:
-            raise ConfigurationError(
-                f"organizations are not enabled in this app: a {ref.type} cannot act in organization "
-                f"{ref.organization_id}"
-            )
         record_id = stored_record_id(ref)
         if ref.type == "user":
             if ref.organization_id is not None:

@@ -6,6 +6,14 @@ from the organization, or an API key deleted, in between is refused rather than 
 
 Without a resolver installed (no `auth` feature) only system and anonymous actors exist: they come
 back as they were. A `user` or `api_key` reference cannot be checked then (ConfigurationError).
+A reference to an organization in an app without `organizations` is ConfigurationError, whatever
+its type.
+
+A reference carries no integrity of its own: nothing in it proves who stored it. Its integrity is
+the job store's, and the job engine authenticates the envelopes it stores before it resolves a
+reference from one. Build references only with `ref_of()`, from a live `Context`'s actor and
+organization, never from input. In particular a `system` reference is trusted as stored: it comes
+back as `system(id)`, which holds "*" (every role) in its organization, with no query and no check.
 """
 
 from dataclasses import dataclass
@@ -31,9 +39,11 @@ class ActorRef:
 
     @classmethod
     def from_dict(cls, data: Any) -> "ActorRef":
-        """The reference `to_dict` stored. Stored data is not trusted: anything that is not exactly
+        """The reference `to_dict` stored. This checks the shape only: anything that is not exactly
         such a reference (an unknown type, a key missing or extra, a value of the wrong type) is
-        ValueError."""
+        ValueError. It does not check where the data came from: a well-formed reference is
+        believed, and a `system` one grants "*" (see the module docstring), so only decode data
+        the job engine has authenticated as an envelope it stored itself."""
         if not isinstance(data, dict) or set(data) != {"type", "id", "organization_id"}:  # pyright: ignore[reportUnknownArgumentType]
             raise ValueError("an actor reference has exactly the keys type, id and organization_id")
         fields: dict[str, Any] = data  # pyright: ignore[reportUnknownVariableType]
@@ -52,9 +62,20 @@ def ref_of(actor: Actor, organization_id: int | None) -> ActorRef:
     return ActorRef(type=actor.type, id=actor.id, organization_id=organization_id)
 
 
+def check_organizations_enabled(ref: ActorRef) -> None:
+    """ConfigurationError if `ref` names an organization and the app has no `organizations`."""
+    if ref.organization_id is not None and "organizations" not in get_hooks().features:
+        raise ConfigurationError(
+            f"organizations are not enabled in this app: a {ref.type} actor cannot act in organization "
+            f"{ref.organization_id}"
+        )
+
+
 def builtin_actor(ref: ActorRef) -> Actor:
     """The actor a reference stands for when no account needs checking: a system or anonymous
-    actor. Any other reference is ConfigurationError (it needs the `auth` feature to check)."""
+    actor. Any other reference is ConfigurationError (it needs the `auth` feature to check), as is
+    one naming an organization in an app without `organizations`."""
+    check_organizations_enabled(ref)
     if ref.type == "system":
         if not ref.id:
             raise ConfigurationError("a system actor reference needs the system actor's name")

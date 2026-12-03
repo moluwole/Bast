@@ -8,7 +8,7 @@ in order, so a large pool keeps repeat picks, which find the order already appro
 
 Prints one line of JSON: the manager's access token and the organization ids.
 
-    python bench/seed.py            (BAST_DATABASE_URL and BAST_SECRET_KEY in the environment)
+    python bench/seed.py            (DATABASE_URL and APP_KEY in the environment)
 """
 
 import asyncio
@@ -44,7 +44,7 @@ SQL = [
 
 
 async def main() -> None:
-    url = os.environ["BAST_DATABASE_URL"]
+    url = os.environ["DATABASE_URL"]
     engine = create_async_engine(url)
     async with engine.begin() as conn:
         for statement in SQL:

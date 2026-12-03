@@ -5,8 +5,8 @@
 Building it (in `__init__`, no server and no database connection needed, so the CLI can import
 the app for migrations):
 
-1. settings: the given ones, else `get_settings()` (the `BAST_*` environment); they become the
-   process-wide settings. A `secret_key` shorter than 32 bytes is refused.
+1. settings: the given ones, else `get_settings()` (the environment and `.env`); they become the
+   process-wide settings. An `app_key` shorter than 32 bytes is refused.
 2. `bast.auth` and every module in `modules` are imported, registering models, actions,
    policies and event handlers; then the model registry is configured (relations mapped).
 3. CRUD actions are generated for every model with `Meta.expose`.
@@ -61,6 +61,9 @@ class Bast:
     def __init__(self, *, modules: list[str], settings: Settings | None = None) -> None:
         self.settings = settings if settings is not None else get_settings()
         _check_secret_key(self.settings)
+        database_url = self.settings.database_url
+        if database_url is None:
+            raise ConfigurationError("DATABASE_URL is not set (set it in the environment or .env)")
         configure_settings(self.settings)
 
         importlib.import_module("bast.auth")  # built-in account models, actions and policies
@@ -77,7 +80,7 @@ class Bast:
         self.graphql_schema = build_schema(self.specs, max_depth=self.settings.graphql_max_depth)
         routes = self._routes()
 
-        self.database = db.configure(self.settings.database_url)
+        self.database = db.configure(database_url)
         self._starlette = Starlette(
             routes=routes,
             exception_handlers={HTTPException: http_exception_handler, Exception: unhandled_exception_handler},
@@ -109,5 +112,7 @@ async def _health(request: Request) -> Response:
 
 
 def _check_secret_key(settings: Settings) -> None:
-    if len(settings.secret_key.get_secret_value().encode()) < MIN_SECRET_KEY_BYTES:
-        raise ConfigurationError(f"BAST_SECRET_KEY must be at least {MIN_SECRET_KEY_BYTES} bytes long")
+    if settings.app_key is None:
+        raise ConfigurationError("APP_KEY is not set: it signs access tokens (set it in the environment or .env)")
+    if len(settings.app_key.get_secret_value().encode()) < MIN_SECRET_KEY_BYTES:
+        raise ConfigurationError(f"APP_KEY must be at least {MIN_SECRET_KEY_BYTES} bytes long")

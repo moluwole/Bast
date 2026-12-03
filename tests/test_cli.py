@@ -35,8 +35,8 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     (tmp_path / "shopapp.py").write_text(APP_SOURCE)
     (tmp_path / "factoryapp.py").write_text(FACTORY_ONLY_SOURCE)
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("BAST_DATABASE_URL", f"sqlite+aiosqlite:///{tmp_path}/cli.db")
-    monkeypatch.setenv("BAST_SECRET_KEY", "cli-tests-secret-key-at-least-32-bytes")
+    monkeypatch.setenv("DATABASE_URL", f"sqlite+aiosqlite:///{tmp_path}/cli.db")
+    monkeypatch.setenv("APP_KEY", "cli-tests-secret-key-at-least-32-bytes")
     monkeypatch.delenv("BAST_APP", raising=False)
     monkeypatch.setattr(sys, "path", list(sys.path))
     for name in (APP_MODULE, "shopapp", "factoryapp"):
@@ -244,7 +244,7 @@ def test_unreachable_database_is_a_clean_error(
     project: Path, monkeypatch: pytest.MonkeyPatch, command_args: list[str]
 ) -> None:
     assert invoke("--app", "shopapp:app", "makemigrations", "-m", "initial").exit_code == 0
-    _restart(monkeypatch, BAST_DATABASE_URL=f"postgresql+asyncpg://bob:{PASSWORD}@127.0.0.1:1/nodb")
+    _restart(monkeypatch, DATABASE_URL=f"postgresql+asyncpg://bob:{PASSWORD}@127.0.0.1:1/nodb")
     result = invoke("--app", "shopapp:app", *command_args)
     _assert_clean_failure(result, "Could not reach the database")
 
@@ -253,7 +253,7 @@ def test_unreachable_database_is_a_clean_error(
 def test_malformed_database_url_is_a_clean_error(
     project: Path, monkeypatch: pytest.MonkeyPatch, command_args: list[str]
 ) -> None:
-    _restart(monkeypatch, BAST_DATABASE_URL=f"not-a-url-{PASSWORD}")
+    _restart(monkeypatch, DATABASE_URL=f"not-a-url-{PASSWORD}")
     result = invoke("--app", "shopapp:app", *command_args)
     _assert_clean_failure(result, "ArgumentError", code=2)  # an app that cannot be built: usage error
 
@@ -276,7 +276,7 @@ def test_failing_migration_reports_the_sql_error(project: Path) -> None:
 
 def test_mask_hides_the_database_url_and_password(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     url = f"postgresql+asyncpg://bob:{PASSWORD}@127.0.0.1:1/nodb"
-    monkeypatch.setenv("BAST_DATABASE_URL", url)
+    monkeypatch.setenv("DATABASE_URL", url)
     cli._apps.clear()  # pyright: ignore[reportPrivateUsage]
     masked = cli._mask(f"boom at {url}; password={PASSWORD}", "shopapp:app")  # pyright: ignore[reportPrivateUsage]
     assert PASSWORD not in masked
@@ -284,7 +284,7 @@ def test_mask_hides_the_database_url_and_password(project: Path, monkeypatch: py
 
 
 def test_invalid_settings_list_only_field_names(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _restart(monkeypatch, BAST_ACCESS_TOKEN_TTL=f"not-a-number-{PASSWORD}")
+    _restart(monkeypatch, ACCESS_TOKEN_TTL=f"not-a-number-{PASSWORD}")
     result = invoke("--app", "shopapp:app", "migrate")
     _assert_clean_failure(result, "access_token_ttl", code=2)
     assert "invalid settings" in result.output

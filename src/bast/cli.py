@@ -106,9 +106,9 @@ def _describe(exc: Exception) -> str:
 def _mask(text: str, spec: str) -> str:
     """Hide the configured database URL and its password in `text` (defence in depth)."""
     url = load_app(spec).settings.database_url
-    secrets = [url]
+    secrets = [url] if url else []
     try:
-        password = make_url(url).password
+        password = make_url(url).password if url else None
     except Exception:
         password = None
     if password:

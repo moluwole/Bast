@@ -46,11 +46,14 @@ Configure it. A SQLite file keeps the quickstart free of setup; use Postgres for
 (`pip install "Bast[postgres]"` and `postgresql+asyncpg://user:pass@host/db`).
 
 ```sh
-export BAST_DATABASE_URL=sqlite+aiosqlite:///shop.db
-export BAST_SECRET_KEY=$(python3 -c "import secrets; print(secrets.token_urlsafe(48))")
+export DATABASE_URL=sqlite+aiosqlite:///shop.db
+export APP_KEY=$(python3 -c "import secrets; print(secrets.token_urlsafe(48))")
 ```
 
-`BAST_SECRET_KEY` signs access tokens and must be at least 32 bytes; Bast refuses to start
+You can put the same two lines (`DATABASE_URL=...`, `APP_KEY=...`) in a `.env` file in the
+project directory instead; real environment variables override it.
+
+`APP_KEY` signs access tokens and must be at least 32 bytes; Bast refuses to start
 without it.
 
 ## 3. Create the database and run

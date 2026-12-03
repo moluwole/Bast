@@ -33,8 +33,8 @@ APP_MODULE = "tests.apps.minishop"
 
 
 def _settings(tmp_path: Path, **overrides: Any) -> Settings:
-    url = os.environ.get("BAST_TEST_DATABASE_URL") or f"sqlite+aiosqlite:///{tmp_path}/graphql.db"
-    return Settings(database_url=url, secret_key=SECRET, **overrides)
+    url = os.environ.get("TEST_DATABASE_URL") or f"sqlite+aiosqlite:///{tmp_path}/graphql.db"
+    return Settings(database_url=url, app_key=SECRET, **overrides)
 
 
 def _fresh_import() -> None:

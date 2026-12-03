@@ -20,6 +20,11 @@ from bast.errors import Unauthenticated
 from bast.settings import Settings
 
 
+def _key(settings: Settings) -> str:
+    assert settings.app_key is not None
+    return settings.app_key.get_secret_value()
+
+
 def test_access_token_roundtrip() -> None:
     token = issue_access_token(42)
     assert decode_access_token(token) == 42
@@ -27,7 +32,7 @@ def test_access_token_roundtrip() -> None:
 
 def test_access_token_claims(settings: Settings) -> None:
     token = issue_access_token(7)
-    claims = jwt.decode(token, settings.secret_key.get_secret_value(), algorithms=["HS256"])
+    claims = jwt.decode(token, _key(settings), algorithms=["HS256"])
     assert claims["sub"] == "7"
     assert claims["typ"] == "access"
     assert claims["exp"] - claims["iat"] == settings.access_token_ttl
@@ -66,7 +71,7 @@ def test_alg_none_rejected() -> None:
 
 def test_other_hmac_alg_rejected(settings: Settings) -> None:
     now = int(time.time())
-    secret = settings.secret_key.get_secret_value().ljust(64, "x")
+    secret = _key(settings).ljust(64, "x")
     token = jwt.encode({"sub": "42", "iat": now, "exp": now + 60, "typ": "access"}, secret, algorithm="HS512")
     with pytest.raises(Unauthenticated):
         decode_access_token(token)
@@ -88,7 +93,7 @@ def test_other_hmac_alg_rejected(settings: Settings) -> None:
 def test_bad_claims_unauthenticated(settings: Settings, claims: dict[str, object]) -> None:
     now = int(time.time())
     payload = {k: (now if k == "iat" else now + 60 if k == "exp" else v) for k, v in claims.items()}
-    token = jwt.encode(payload, settings.secret_key.get_secret_value(), algorithm="HS256")
+    token = jwt.encode(payload, _key(settings), algorithm="HS256")
     with pytest.raises(Unauthenticated):
         decode_access_token(token)
 

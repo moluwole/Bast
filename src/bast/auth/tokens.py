@@ -9,7 +9,7 @@ from typing import Any, Final
 
 import jwt
 
-from bast.errors import Unauthenticated
+from bast.errors import ConfigurationError, Unauthenticated
 from bast.settings import get_settings
 
 ALGORITHM: Final = "HS256"
@@ -26,6 +26,13 @@ _API_KEY_RE: Final = re.compile(
 _USER_ID_RE: Final = re.compile(r"[1-9][0-9]{0,17}")
 
 
+def _signing_key() -> str:
+    key = get_settings().app_key
+    if key is None:
+        raise ConfigurationError("APP_KEY is not set: it signs access tokens")
+    return key.get_secret_value()
+
+
 def issue_access_token(user_id: int, *, ttl: int | None = None) -> str:
     """A signed access token for `user_id`, valid for `ttl` seconds (default `settings.access_token_ttl`)."""
     settings = get_settings()
@@ -34,7 +41,7 @@ def issue_access_token(user_id: int, *, ttl: int | None = None) -> str:
     claims = {"sub": str(user_id), "iat": now, "exp": now + lifetime, "typ": ACCESS_TOKEN_TYPE}
     # PyJWT types its key with optional `cryptography` key classes, unknown when that is not installed.
     return jwt.encode(  # pyright: ignore[reportUnknownMemberType]
-        claims, settings.secret_key.get_secret_value(), algorithm=ALGORITHM
+        claims, _signing_key(), algorithm=ALGORITHM
     )
 
 
@@ -43,7 +50,7 @@ def decode_access_token(token: str) -> int:
     try:
         claims: dict[str, Any] = jwt.decode(  # pyright: ignore[reportUnknownMemberType]
             token,
-            get_settings().secret_key.get_secret_value(),
+            _signing_key(),
             algorithms=[ALGORITHM],
             options={"require": ["exp", "iat", "sub"]},
             leeway=0,

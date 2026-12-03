@@ -31,8 +31,8 @@ APP_MODULE = "tests.apps.minishop"
 
 
 def _settings(tmp_path: Path, **overrides: Any) -> Settings:
-    url = os.environ.get("BAST_TEST_DATABASE_URL") or f"sqlite+aiosqlite:///{tmp_path}/rest.db"
-    return Settings(database_url=url, secret_key=overrides.pop("secret_key", SECRET), **overrides)
+    url = os.environ.get("TEST_DATABASE_URL") or f"sqlite+aiosqlite:///{tmp_path}/rest.db"
+    return Settings(database_url=url, app_key=overrides.pop("app_key", SECRET), **overrides)
 
 
 def _fresh_import() -> None:
@@ -349,7 +349,7 @@ def test_route_collision_fails_app_build(tmp_path: Path) -> None:
 def test_short_secret_key_fails_app_build(tmp_path: Path) -> None:
     _fresh_import()
     with pytest.raises(ConfigurationError, match="32 bytes"):
-        Bast(modules=[APP_MODULE], settings=_settings(tmp_path, secret_key=SecretStr("too-short")))
+        Bast(modules=[APP_MODULE], settings=_settings(tmp_path, app_key=SecretStr("too-short")))
 
 
 def test_app_exposes_its_specs(tmp_path: Path) -> None:

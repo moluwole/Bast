@@ -1,6 +1,6 @@
 """Outgoing mail: a `Mailer` protocol with a console backend (development, tests) and an SMTP backend.
 
-`get_mailer()` returns the mailer chosen by `settings.mail_backend`, built once per settings
+`get_mailer()` returns the mailer chosen by `settings.mail_mailer`, built once per settings
 object. `configure_mailer(m)` installs a mailer of your own (pass None to go back to settings).
 
 Actions send mail with `send_after_commit(ctx, to, subject, body)`: the message travels as the
@@ -53,7 +53,7 @@ class ConsoleMailer:
             self._warned = True
             logger.warning(
                 "Mail is not being delivered: the console mail backend only records messages "
-                "(set BAST_MAIL_BACKEND=smtp to send them)"
+                "(set MAIL_MAILER=smtp to send them)"
             )
         self.outbox.append(Message(to=to, subject=subject, body=body))
         del self.outbox[:-OUTBOX_LIMIT]  # bounded: a long-running process must not hoard tokens
@@ -138,7 +138,7 @@ def configure_mailer(mailer: Mailer | None) -> None:
 
 
 def get_mailer(settings: Settings | None = None) -> Mailer:
-    """The configured mailer, else the one `settings.mail_backend` names (built once per settings)."""
+    """The configured mailer, else the one `settings.mail_mailer` names (built once per settings)."""
     global _cached
     if _configured is not None:
         return _configured
@@ -151,15 +151,15 @@ def get_mailer(settings: Settings | None = None) -> Mailer:
 
 
 def _build(settings: Settings) -> Mailer:
-    if settings.mail_backend == "console":
+    if settings.mail_mailer == "console":
         return ConsoleMailer()
-    if not settings.smtp_host or not settings.mail_from:
-        raise ConfigurationError("The smtp mail backend needs BAST_SMTP_HOST and BAST_MAIL_FROM")
-    password = settings.smtp_password.get_secret_value() if settings.smtp_password is not None else None
+    if not settings.mail_host or not settings.mail_from_address:
+        raise ConfigurationError("The smtp mail backend needs MAIL_HOST and MAIL_FROM_ADDRESS")
+    password = settings.mail_password.get_secret_value() if settings.mail_password is not None else None
     return SmtpMailer(
-        host=settings.smtp_host,
-        port=settings.smtp_port,
-        mail_from=settings.mail_from,
-        user=settings.smtp_user,
+        host=settings.mail_host,
+        port=settings.mail_port,
+        mail_from=settings.mail_from_address,
+        user=settings.mail_username,
         password=password,
     )

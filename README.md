@@ -140,8 +140,8 @@ register, create, checkout, approve (denied, then allowed) and a GraphQL query w
 Bast 2 Core is a first release. Know these before you depend on it:
 
 - GraphQL requests are bounded by depth (10), by root fields per operation (20, aliases and root
-  fragments included; `BAST_GRAPHQL_MAX_ROOT_FIELDS`), by relation loads per request (2000, past
-  which relation fields fail with `bad_request`; `BAST_GRAPHQL_MAX_RELATION_LOADS`) and by the
+  fragments included; `GRAPHQL_MAX_ROOT_FIELDS`), by relation loads per request (2000, past
+  which relation fields fail with `bad_request`; `GRAPHQL_MAX_RELATION_LOADS`) and by the
   has-many cap (100 records). There is no finer cost analysis, and a query's root fields still run
   concurrently, so lower the root-field limit if your connection pool is small.
 - `field(hidden=True)` keeps a field out of outputs and list filters only; a model exposed for

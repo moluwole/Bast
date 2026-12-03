@@ -1,9 +1,9 @@
 """The shop as an ASGI app.
 
-    BAST_DATABASE_URL=sqlite+aiosqlite:///shop.db BAST_SECRET_KEY=... \\
+    DATABASE_URL=sqlite+aiosqlite:///shop.db APP_KEY=... \\
         bast --app examples.shop.app:app run
 
-`app` is built when this module is imported, from the `BAST_*` environment. `create_app()` builds
+`app` is built when this module is imported, from the environment (and `.env`). `create_app()` builds
 another one from explicit settings (tests, scripts): `bast --app examples.shop.app:create_app`
 works too.
 """
@@ -14,7 +14,7 @@ MODULES = [f"{__package__}.models", f"{__package__}.policies", f"{__package__}.a
 
 
 def create_app(settings: Settings | None = None) -> Bast:
-    """The shop app; `settings` default to the `BAST_*` environment."""
+    """The shop app; `settings` default to the environment (and `.env`)."""
     return Bast(modules=MODULES, settings=settings)
 
 

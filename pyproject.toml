@@ -23,6 +23,7 @@ dependencies = [
     "cross-web>=0.9",
     "pydantic>=2.14",
     "pydantic-settings>=2.16",
+    "python-dotenv>=1.0",
     "orjson>=3.13",
     "pyjwt>=2.15",
     "argon2-cffi>=25.1",

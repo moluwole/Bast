@@ -15,8 +15,8 @@ examples/shop/
 ## Run it
 
 ```sh
-export BAST_DATABASE_URL=sqlite+aiosqlite:///shop.db
-export BAST_SECRET_KEY=change-me-to-at-least-32-random-bytes
+export DATABASE_URL=sqlite+aiosqlite:///shop.db
+export APP_KEY=change-me-to-at-least-32-random-bytes
 bast --app examples.shop.app:app makemigrations
 bast --app examples.shop.app:app migrate
 bast --app examples.shop.app:app run

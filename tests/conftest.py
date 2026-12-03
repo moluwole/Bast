@@ -13,10 +13,25 @@ from bast.models import registry
 
 
 @pytest.fixture(autouse=True)
+def _isolated_working_directory(tmp_path: Path) -> Iterator[None]:
+    """Run every test in an empty directory, so a developer's own `.env` never reaches the suite.
+
+    Tests that need files in the repository must use absolute paths. Deliberately not built on
+    `monkeypatch`: autouse fixtures start in name order, and pulling `monkeypatch` in ahead of
+    `policy_registry` would undo a test's own monkeypatching after that fixture's snapshot is restored."""
+    previous = Path.cwd()
+    os.chdir(tmp_path)
+    try:
+        yield
+    finally:
+        os.chdir(previous)
+
+
+@pytest.fixture(autouse=True)
 def settings(monkeypatch: pytest.MonkeyPatch) -> bast_settings.Settings:
     """Known settings for every test, independent of the environment."""
     test_settings = bast_settings.Settings(
-        database_url="sqlite+aiosqlite://", secret_key=SecretStr("test-secret-key-at-least-32-bytes-long")
+        database_url="sqlite+aiosqlite://", app_key=SecretStr("test-secret-key-at-least-32-bytes-long")
     )
     monkeypatch.setattr(bast_settings, "_settings", test_settings)
     monkeypatch.setattr(mail, "_configured", None)
@@ -26,7 +41,7 @@ def settings(monkeypatch: pytest.MonkeyPatch) -> bast_settings.Settings:
 @pytest.fixture
 async def database(tmp_path: Path) -> AsyncIterator[bast_db.Database]:
     """Configure the Database and create every registered model's table; drop them afterwards."""
-    url = os.environ.get("BAST_TEST_DATABASE_URL") or f"sqlite+aiosqlite:///{tmp_path}/test.db"
+    url = os.environ.get("TEST_DATABASE_URL") or f"sqlite+aiosqlite:///{tmp_path}/test.db"
     database = bast_db.configure(url)
     try:
         registry.configure()

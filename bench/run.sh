@@ -45,8 +45,8 @@ for _ in $(seq 60); do
   sleep 1
 done
 
-export BAST_DATABASE_URL="postgresql+asyncpg://postgres:bench@127.0.0.1:$PGPORT/postgres"
-export BAST_SECRET_KEY="$("$PY" -c 'import secrets; print(secrets.token_urlsafe(48))')"
+export DATABASE_URL="postgresql+asyncpg://postgres:bench@127.0.0.1:$PGPORT/postgres"
+export APP_KEY="$("$PY" -c 'import secrets; print(secrets.token_urlsafe(48))')"
 export PYTHONPATH="$ROOT"
 
 echo "== schema (bast makemigrations + migrate) and seed"

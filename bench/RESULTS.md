@@ -126,6 +126,75 @@ the round trips above are mostly waiting on this), so **the lever is fewer round
 (for instance resolving user, membership and the record in one query, or caching the user for the token's lifetime,
 and writing the audit row without a session of its own). Nothing has been tuned yet.
 
+## Caller resolution, step 1 (one lookup, one query)
+
+Step 1 of design 0003 (commit `2527944`): the user, the membership and the `X-Organization` check are resolved in one
+lookup session with one query, instead of two serial ORM queries. The ladder was re-run at rungs 2 to 5 the way Phase 1
+ran it (same Docker Desktop VM and laptop, `python -m bench.ladder.run --runs 3 --duration 15 --connections 64
+--rungs 2-5`, 3 runs of 15 s per endpoint and app, medians). Raw numbers: `bench/ladder/results-caller-step1.json`;
+the Phase 1 numbers (the table above) stay in `bench/ladder/baseline.json`, which this run does not replace (it
+covers rungs 2 to 5 only). Rung 1 was not re-run: step 1 does not touch it.
+
+Ratios are Bast divided by FastAPI (above 1 is better for req/s, below 1 for p99). "Phase 1" is the ratio of the
+table above, "change" is this run's ratio minus Phase 1's.
+
+| rung | endpoint | Bast req/s | FastAPI req/s | req/s ratio | Phase 1 | change | Bast p99 (ms) | FastAPI p99 (ms) | p99 ratio | Phase 1 | change | ahead (req/s) | ahead (p99) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|:---:|
+| 2 | GET /api/orders?first=25 | 1,941 | 2,298 | 0.84 | 0.90 | -0.05 | 122.6 | 121.3 | 1.01 | 1.25 | -0.24 | no | no |
+| 2 | POST /api/orders/{id}/approve | 1,746 | 1,824 | 0.96 | 0.96 | -0.00 | 129.7 | 154.3 | 0.84 | 0.89 | -0.05 | no | yes |
+| 3 | GET /api/orders?first=25 | 1,222 | 1,350 | 0.91 | 0.71 | +0.20 | 183.4 | 183.9 | 1.00 | 1.39 | -0.40 | no | yes |
+| 3 | POST /api/orders/{id}/approve | 1,111 | 1,236 | 0.90 | 0.78 | +0.12 | 167.4 | 168.7 | 0.99 | 1.13 | -0.13 | no | yes |
+| 4 | GET /api/orders?first=25 | 1,154 | 1,257 | 0.92 | 0.67 | +0.24 | 215.4 | 183.3 | 1.17 | 1.67 | -0.50 | no | no |
+| 4 | POST /api/orders/{id}/approve | 1,027 | 1,160 | 0.89 | 0.68 | +0.21 | 179.7 | 189.2 | 0.95 | 1.27 | -0.32 | no | yes |
+| 5 | GET /api/orders?first=25 | 1,169 | 1,217 | 0.96 | 0.66 | +0.30 | 208.1 | 192.8 | 1.08 | 1.64 | -0.56 | no | no |
+| 5 | POST /api/orders/{id}/approve | 727 | 895 | 0.81 | 0.64 | +0.17 | 257.1 | 237.4 | 1.08 | 1.25 | -0.17 | no | no |
+
+What it says, plainly:
+
+- **Bast is still behind on requests/s in all 8 rows**, by 4% to 19%. It is level or ahead on p99 in 5 of 8 rows
+  (rung 2 approve, rung 3 both, rung 4 approve; the rung 3 differences are under 1%, which is a tie), and ahead on both
+  in none. Phase 1 had it behind on both in every row from rung 3 up.
+- Rungs 3 to 5 moved the most: the requests/s ratio went from 0.64-0.78 to 0.81-0.96 (+0.12 to +0.30), and the p99
+  ratio from 1.13-1.67 to 0.95-1.17. The largest remaining gaps are **rung 5 approve (0.81, 19% fewer requests/s,
+  p99 8% higher)** and the rung 4 list (p99 17% higher).
+- Rung 2 has no caller step, so it should not have moved. It did: the list went from 0.90 to 0.84 and approve stayed
+  at 0.96. Bast's own rung 2 list number fell 4% (2,029 to 1,941) while FastAPI's rose 2%; that is the size of the
+  run-to-run noise of this setup, so read rung 2 as unchanged, not as a regression.
+- FastAPI's own numbers moved between the two runs by up to 4% at rungs 3 to 5, so the ratios are comparable but
+  differences of a few hundredths are noise.
+- Single laptop VM, one run of 3 x 15 s per row, other Docker containers on the machine idle: indicative only. The
+  Phase 1 run was on a dirty tree (`c19ca87 (dirty)`); this one is on a clean `2527944`.
+
+### Profile after step 1
+
+One Bast run profiled at rung 5, `POST /api/orders/{id}/approve`, the same way as above (`py-spy record --subprocesses
+-r 250 -f raw`, 15 s, Granian worker under oha load, 4,186 samples; the load ran at about 635 requests/s with py-spy
+attached). Shares are of all the worker's samples, cumulative (they include the awaited queries):
+
+1. **Caller resolution, 15.0%** (`bast/doors.py:70` via `run_caller_steps` at `doors.py:84`, 12.5%): almost all of it
+   is the one lookup, `OrganizationStep.resolve` at `bast/organizations/request.py:42` (9.5%, of which
+   `resolve_headers` at `organizations/request.py:58`, 9.1%); the token step is small (`AuthStep.resolve`,
+   `auth/request.py:60`, 2.8%). In Phase 1 this was 41%.
+2. **Loading the record, 9.1%** (`_load_records` at `bast/pipeline.py:131` through `DatabaseRecords.load`,
+   `bast/database/records.py:14`, and `Model.find_or_fail`, `bast/models/base.py:189`): a round trip of its own, in
+   its own session. Phase 1: 14%.
+3. **The audit write, 8.5%** (`_write_audit` at `bast/pipeline.py:171` into `DatabaseAuditSink.record`,
+   `bast/audit.py:138`): its own session, an INSERT and a second commit. Phase 1: 14%.
+
+Next below them: opening the context (`open_context`, `bast/_context.py:124`, 5.7%), and the ORM flush and commit of
+the action's own write (`Session.flush`, `sqlalchemy/orm/session.py:4626`, 17.2% in all, shared with the audit
+commit). By own time, the largest line is still the socket write (`asyncio/selector_events.py:1075`, 8.8%). Phase 1
+shares were taken the same way but over a different sample set, so compare the order and size, not the decimals.
+
+### Verdict
+
+**Gap remains at rungs 2-5.**
+
+Bast is behind on requests/s in every row (4-19%, widest at rung 5 approve) and ahead on both measures in none. Step 1
+closed about half to nine tenths of the Phase 1 requests/s gap at rungs 3 to 5, and p99 is now level or ahead in 5
+of 8 rows, so the owner can weigh whether approach C (one session per request) is worth its cost; on these numbers
+it is still the only listed lever for "faster at every rung".
+
 ## 0001 baseline (history): Bast vs FastAPI on the shop
 
 A first baseline, recorded for this release. Core sets **no performance target**; this exists so

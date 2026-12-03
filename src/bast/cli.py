@@ -24,6 +24,8 @@ from alembic.config import Config
 from alembic.util.exc import CommandError
 from granian import Granian
 from granian.constants import Interfaces
+from pydantic import ValidationError
+from sqlalchemy.engine import make_url
 from sqlalchemy.exc import SQLAlchemyError
 
 from bast.app import Bast
@@ -82,11 +84,44 @@ def _app_spec(ctx: click.Context) -> str:
     return spec
 
 
+class DatabaseUnreachable(click.ClickException):
+    """The database connection could not be established (raised by the migration environment)."""
+
+    def __init__(self, exc: Exception) -> None:
+        super().__init__(
+            f"Could not reach the database: {type(exc).__name__} (details withheld: they may contain the database URL)"
+        )
+
+
 def _describe(exc: Exception) -> str:
-    """An error as one line; database errors are reduced to their type, as their text can carry the URL and password."""
+    """An error as one line, never carrying values: database and settings errors can hold the URL or a secret."""
+    if isinstance(exc, ValidationError):
+        fields = sorted({".".join(str(part) for part in err["loc"]) for err in exc.errors()})
+        return f"invalid settings for {', '.join(fields)} (values withheld)"
     if isinstance(exc, SQLAlchemyError | OSError):
         return f"{type(exc).__name__} (details withheld: they may contain the database URL)"
     return f"{type(exc).__name__}: {exc}"
+
+
+def _mask(text: str, spec: str) -> str:
+    """Hide the configured database URL and its password in `text` (defence in depth)."""
+    url = load_app(spec).settings.database_url
+    secrets = [url]
+    try:
+        password = make_url(url).password
+    except Exception:
+        password = None
+    if password:
+        secrets.append(password)
+    for secret in secrets:
+        text = text.replace(secret, "***")
+    return text
+
+
+def _failed(exc: SQLAlchemyError, spec: str, what: str) -> click.ClickException:
+    """A SQL error raised while a migration step ran: the DBAPI message says what to fix."""
+    detail = str(getattr(exc, "orig", None) or type(exc).__name__)
+    return click.ClickException(_mask(f"{what}: {type(exc).__name__}: {detail}", spec))
 
 
 def _alembic_config(spec: str, *, skip_empty: bool = False, allow_drop_tables: bool = False) -> Config:
@@ -144,8 +179,8 @@ def makemigrations(ctx: click.Context, message: str | None, allow_drop_tables: b
         revisions = command.revision(config, message=message, autogenerate=True)
     except CommandError as exc:
         raise _command_error(exc) from exc
-    except (SQLAlchemyError, OSError) as exc:
-        raise click.ClickException(f"Could not reach the database: {_describe(exc)}") from exc
+    except SQLAlchemyError as exc:
+        raise _failed(exc, spec, "Could not generate the migration") from exc
     created = [rev for rev in (revisions if isinstance(revisions, list) else [revisions]) if rev is not None]
     if not created:
         click.echo("No changes detected")
@@ -174,8 +209,8 @@ def migrate(ctx: click.Context, target: str) -> None:
             command.upgrade(_alembic_config(spec), target)
     except CommandError as exc:
         raise click.ClickException(str(exc)) from exc
-    except (SQLAlchemyError, OSError) as exc:
-        raise click.ClickException(f"Could not reach the database: {_describe(exc)}") from exc
+    except SQLAlchemyError as exc:
+        raise _failed(exc, spec, "Migration failed") from exc
     click.echo(f"Migrated to {target}")
 
 

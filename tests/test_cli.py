@@ -221,17 +221,70 @@ def test_dropped_column_is_warned_about(project: Path) -> None:
     assert "column customers.legacy_note" in result.output
 
 
-@pytest.mark.parametrize("url", ["postgresql+asyncpg://bob:hunter2secret@127.0.0.1:1/nodb", "not-a-url-hunter2secret"])
-@pytest.mark.parametrize("command_args", [["migrate"], ["makemigrations", "-m", "x"]])
-def test_database_errors_are_clean_and_hide_the_url(
-    project: Path, monkeypatch: pytest.MonkeyPatch, url: str, command_args: list[str]
-) -> None:
-    if command_args[0] == "migrate":
-        assert invoke("--app", "shopapp:app", "makemigrations", "-m", "initial").exit_code == 0
-    monkeypatch.setenv("BAST_DATABASE_URL", url)
-    for name in (APP_MODULE, "shopapp"):
-        sys.modules.pop(name, None)
-    result = invoke("--app", "shopapp:app", *command_args)
-    assert result.exit_code != 0
-    assert "hunter2secret" not in result.output
+PASSWORD = "hunter2secret"
+
+
+def _assert_clean_failure(result: Result, expected: str, code: int = 1) -> None:
+    """A deliberate click error: SystemExit with the message, never a raw exception or the password."""
+    assert isinstance(result.exception, SystemExit), repr(result.exception)
+    assert result.exit_code == code, result.output
+    assert expected in result.output
+    assert PASSWORD not in result.output
     assert "Traceback" not in result.output
+
+
+def _restart(monkeypatch: pytest.MonkeyPatch, **env: str) -> None:
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    sys.modules.pop("shopapp", None)  # rebuild the app; minishop stays imported (its policies register once)
+
+
+@pytest.mark.parametrize("command_args", [["migrate"], ["makemigrations", "-m", "x"]])
+def test_unreachable_database_is_a_clean_error(
+    project: Path, monkeypatch: pytest.MonkeyPatch, command_args: list[str]
+) -> None:
+    assert invoke("--app", "shopapp:app", "makemigrations", "-m", "initial").exit_code == 0
+    _restart(monkeypatch, BAST_DATABASE_URL=f"postgresql+asyncpg://bob:{PASSWORD}@127.0.0.1:1/nodb")
+    result = invoke("--app", "shopapp:app", *command_args)
+    _assert_clean_failure(result, "Could not reach the database")
+
+
+@pytest.mark.parametrize("command_args", [["migrate"], ["makemigrations", "-m", "x"]])
+def test_malformed_database_url_is_a_clean_error(
+    project: Path, monkeypatch: pytest.MonkeyPatch, command_args: list[str]
+) -> None:
+    _restart(monkeypatch, BAST_DATABASE_URL=f"not-a-url-{PASSWORD}")
+    result = invoke("--app", "shopapp:app", *command_args)
+    _assert_clean_failure(result, "ArgumentError", code=2)  # an app that cannot be built: usage error
+
+
+def test_failing_migration_reports_the_sql_error(project: Path) -> None:
+    assert invoke("--app", "shopapp:app", "makemigrations", "-m", "initial").exit_code == 0
+    _sql(project, "CREATE TABLE already_here (id INTEGER PRIMARY KEY)")
+    (revision,) = _revisions(project)
+    revision.write_text(
+        revision.read_text().replace(
+            "def upgrade() -> None:",
+            "def upgrade() -> None:\n    op.execute('CREATE TABLE already_here (id INTEGER PRIMARY KEY)')",
+        )
+    )
+    result = invoke("--app", "shopapp:app", "migrate")
+    _assert_clean_failure(result, "Migration failed")
+    assert "already_here" in result.output
+    assert "already exists" in result.output
+
+
+def test_mask_hides_the_database_url_and_password(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    url = f"postgresql+asyncpg://bob:{PASSWORD}@127.0.0.1:1/nodb"
+    monkeypatch.setenv("BAST_DATABASE_URL", url)
+    cli._apps.clear()  # pyright: ignore[reportPrivateUsage]
+    masked = cli._mask(f"boom at {url}; password={PASSWORD}", "shopapp:app")  # pyright: ignore[reportPrivateUsage]
+    assert PASSWORD not in masked
+    assert "boom at" in masked
+
+
+def test_invalid_settings_list_only_field_names(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _restart(monkeypatch, BAST_ACCESS_TOKEN_TTL=f"not-a-number-{PASSWORD}")
+    result = invoke("--app", "shopapp:app", "migrate")
+    _assert_clean_failure(result, "access_token_ttl", code=2)
+    assert "invalid settings" in result.output

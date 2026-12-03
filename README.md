@@ -212,7 +212,9 @@ Bast 2 is a first release. Know these before you depend on it:
 - Jobs: rotating `APP_KEY` invalidates every job still queued (each is refused and parked as
   `EnvelopeRejected`); drain the queue first. Delivery is at least once: a job whose worker dies is
   run again, so write jobs that can safely run twice. A job queued from an action is queued after
-  the commit; if Redis is down at that moment the job is lost and the failure is logged. Jobs are
+  the commit; if Redis is down at that moment the job is lost and the failure is logged. A read-only
+  action (`mutates = False`) may queue a job that writes: the job is still policy-checked and
+  audited when it runs, but the query that queued it is no longer free of side effects. Jobs are
   signed, not encrypted: their inputs sit in Redis as plain JSON, and the status records are not
   signed (only the jobs themselves are). Without `APP_KEY` nothing is signed: anyone who can write to Redis can run any job as a system actor with every role, so keep Redis private. A job queued from an event handler runs as the system actor `dispatch` (every role, no organization), not as the user whose action raised the event. `QUEUE_DRIVER=memory` keeps jobs in the process that queued
   them and runs nothing by itself: only `run_pending()` (tests and scripts) runs them. It is not for production, and `panther worker` refuses it. The Redis

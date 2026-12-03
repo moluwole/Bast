@@ -335,7 +335,8 @@ and its inputs.
 
 ### Retries, redelivery and time limits
 
-A job is run at most `retries` + 1 times. A run that raises or times out is retried with backoff;
+A job is run at most `retries` + 1 times. A run that raises an ordinary error or times out is retried with backoff (a refused policy, a
+missing record, invalid input or a configuration error parks it at once, as the table above says);
 a worker that dies or hangs without settling the job gets it delivered again after its time limit
 plus `JOB_VISIBILITY_MARGIN`, and that counts too: past the limit the job is parked as `failed`
 with the error `AttemptsExhausted`, without running (see `panther jobs:failed`). A failing run is

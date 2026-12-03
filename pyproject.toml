@@ -33,9 +33,9 @@ auth = ["Bast[database]", "pyjwt>=2.15", "argon2-cffi>=25.1"]
 postgres = ["Bast[database]", "asyncpg>=0.32"]  # postgresql+asyncpg:// URLs
 sqlite = ["Bast[database]", "aiosqlite>=0.22"]  # sqlite+aiosqlite:// URLs (the quickstart, tests)
 all = ["Bast[postgres,sqlite,auth]"]
-bench = ["fastapi>=0.115"]  # only for bench/run.sh
+bench = ["fastapi>=0.115"]  # the benchmark apps (bench/run.sh, bench/ladder)
 dev = [
-    "Bast[all]",
+    "Bast[all,bench]",
     "pytest>=9.2",
     "pytest-asyncio>=1.5",
     "httpx>=0.29",
@@ -52,7 +52,7 @@ packages = ["src/bast"]
 [tool.pyright]
 typeCheckingMode = "strict"
 pythonVersion = "3.12"
-include = ["src", "examples", "tests/support", "tests/apps", "tests/e2e"]
+include = ["src", "examples", "tests/support", "tests/apps", "tests/e2e", "bench/ladder"]
 venvPath = "."
 venv = ".venv"
 

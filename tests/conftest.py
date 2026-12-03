@@ -19,6 +19,9 @@ from bast.models import registry
 from bast.models.base import Model
 from bast.modules import install_modules
 
+APP_PACKAGES: Final = ("tests.apps.", "bench.ladder.bast_rungs.")
+"""The modules `fresh_process` evicts: the test apps' and the benchmark ladder's Bast modules."""
+
 ALL_FEATURES: Final = ("database", "auth", "organizations", "audit", "mail")
 """Every feature module: the 0001 suite runs with all of them on."""
 
@@ -116,7 +119,7 @@ def fresh_process() -> Iterator[None]:
         return _is_framework(model.__module__)
 
     def test_apps() -> dict[str, ModuleType]:
-        return {name: module for name, module in sys.modules.items() if name.startswith("tests.apps.")}
+        return {name: module for name, module in sys.modules.items() if name.startswith(APP_PACKAGES)}
 
     saved = test_apps()
     with registry._registry_snapshot(keep=framework_model):  # pyright: ignore[reportPrivateUsage]

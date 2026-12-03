@@ -1,4 +1,5 @@
-"""The benchmark's FastAPI side: the shop's order list and approve, hand-written on FastAPI.
+"""The hand-tuned "stretch" FastAPI app: the shop's order list and approve at rung 5, hand-written on FastAPI
+with SQLAlchemy Core and no Pydantic (the ladder in bench/ladder has the typical-team parity apps).
 
 It does the same work per request as Bast's pipeline does for these two calls (see
 bench/RESULTS.md for the full comparison and what each side does and does not do):

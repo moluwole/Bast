@@ -14,7 +14,7 @@ zero-argument factory returning one. The current directory is importable, as wit
 - `panther generate:key [--force]`: writes a new `APP_KEY` into `./.env`.
 - `panther users:grant EMAIL ROLE [--organization SLUG]`: gives an existing user a role.
 - `panther new NAME`: creates a project directory (kernel-only: no features on, a fresh `APP_KEY`).
-- `panther create:model|action|policy NAME`: writes `models/`, `actions/` or `policies/<name>.py`
+- `panther create:model|action|policy NAME`: (`create:action` also writes the policy stub) writes `models/`, `actions/` or `policies/<name>.py`
   in the current directory from a template; never overwrites. They need no registration: `Bast`
   imports every file of the listed packages.
 
@@ -379,13 +379,17 @@ def _policy_name(snake: str) -> str:
     return f"{_plural(noun or verb)}.{verb}"
 
 
-def _create(kind: str, name: str) -> None:
+def _create(kind: str, name: str, *, keep_existing: bool = False) -> None:
+    """Write the file for `kind`; an existing file is an error, or left alone with `keep_existing`."""
     class_name = _pascal_case(name)
     snake = snake_case(class_name)
     directory = Path.cwd() / _CREATE_DIRECTORIES[kind]
     target = directory / f"{snake}.py"
     relative = target.relative_to(Path.cwd())
     if target.exists():
+        if keep_existing:
+            click.echo(f"Kept existing {relative}")
+            return
         raise click.ClickException(f"{relative} already exists; nothing was written.")
     if kind == "model" and "database" not in _project_features():
         click.echo(
@@ -424,8 +428,9 @@ def create_model(name: str) -> None:
 @main.command("create:action")
 @click.argument("name")
 def create_action(name: str) -> None:
-    """Write actions/<name>.py with an action class NAME."""
+    """Write actions/<name>.py with an action class NAME, and its policy stub unless one exists."""
     _create("action", name)
+    _create("policy", name, keep_existing=True)
 
 
 @main.command("create:policy")

@@ -98,7 +98,10 @@ def ensure_registered(names: Iterable[str]) -> None:
     """Raise ConfigurationError naming every policy in `names` that is not registered."""
     missing = sorted({name for name in names if name not in _policies})
     if missing:
-        raise ConfigurationError(f"Unregistered policies: {', '.join(missing)}")
+        raise ConfigurationError(
+            f"Unregistered policies: {', '.join(missing)}. "
+            "Register each with @bast.policy(\"<name>\") (or run 'panther create:policy <Name>')"
+        )
 
 
 def apply_scopes[M: "Model"](model: type[M], actor: Actor, query: "Query[M]") -> "Query[M]":

@@ -1,6 +1,7 @@
 """`panther new` and `panther create:model|action|policy` (a generated project in a temporary directory)."""
 
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -13,7 +14,12 @@ from click.testing import CliRunner
 from bast.cli import main
 
 runner = CliRunner()
-ROOT = Path(__file__).resolve().parent.parent
+
+SETTINGS = (
+    "APP_NAME APP_KEY DEBUG DATABASE_URL MAIL_MAILER MAIL_HOST MAIL_PORT MAIL_USERNAME MAIL_PASSWORD "
+    "MAIL_FROM_ADDRESS ACCESS_TOKEN_TTL REFRESH_TOKEN_TTL ORGANIZATION_HEADER MAX_PAGE_SIZE DEFAULT_PAGE_SIZE "
+    "GRAPHQL_MAX_DEPTH GRAPHQL_MAX_ROOT_FIELDS GRAPHQL_MAX_RELATION_LOADS GRAPHQL_IDE"
+).split()
 
 SERVE = """
 from starlette.testclient import TestClient
@@ -77,8 +83,8 @@ def test_new_project_starts_with_no_features_and_serves(tmp_path: Path, monkeypa
     assert key.group(1) not in result.output  # the key is never printed
     assert re.search(r"^APP_KEY=$", (root / ".env.example").read_text(), re.M)
     assert stat.S_IMODE((root / ".env").stat().st_mode) == 0o600
-    for setting in ("APP_NAME", "DATABASE_URL", "MAIL_FROM_ADDRESS", "GRAPHQL_IDE", "ORGANIZATION_HEADER"):
-        assert setting in env
+    for setting in SETTINGS:
+        assert re.search(rf"^(# )?{setting}=", env, re.M), setting
     ignored = (root / ".gitignore").read_text().split()
     assert {".env", ".venv/", "__pycache__/", "*.db"} <= set(ignored)
 
@@ -103,16 +109,43 @@ def test_create_action_is_picked_up_without_registration(new_project: Path) -> N
     result = runner.invoke(main, ["create:action", "Ping"])
     assert result.exit_code == 0, result.output
     assert (new_project / "actions" / "ping.py").is_file()
-    # The template's policy is a placeholder that nothing registers yet: the app still starts,
-    # and the action is served once a policy by that name exists.
+    assert (new_project / "policies" / "ping.py").is_file()  # the paired policy stub
+    assert "policies/ping.py" in result.output
     assert 'policy = "pings.ping"' in (new_project / "actions" / "ping.py").read_text()
-    policy = runner.invoke(main, ["create:policy", "Ping"])
-    assert policy.exit_code == 0, policy.output
+    # The project starts with no other edit, and the stub (signed-in callers only) guards the action.
+    served = _python(
+        new_project,
+        SERVE.format(checks='r = client.post("/api/ping"); print(r.status_code, r.json()["error"]["code"] if r.status_code >= 400 else "")'),
+    )
+    assert served.returncode == 0, served.stderr
+    assert served.stdout.split()[0] in {"401", "403"}, served.stdout
     path = new_project / "policies" / "ping.py"
-    path.write_text(path.read_text().replace("actor.type != \"anonymous\"", "True"))  # allow the anonymous probe
+    path.write_text(path.read_text().replace('actor.type != "anonymous"', "True"))  # allow the anonymous probe
     served = _python(new_project, SERVE.format(checks='r = client.post("/api/ping"); print(r.status_code, r.json())'))
     assert served.returncode == 0, served.stderr
     assert served.stdout.strip().startswith("200"), served.stdout
+
+
+def test_create_action_keeps_an_existing_policy(new_project: Path) -> None:
+    assert runner.invoke(main, ["create:policy", "Ping"]).exit_code == 0
+    path = new_project / "policies" / "ping.py"
+    path.write_text(path.read_text() + "# mine\n")
+    result = runner.invoke(main, ["create:action", "Ping"])
+    assert result.exit_code == 0, result.output
+    assert "# mine" in path.read_text()
+    assert "Kept existing" in result.output
+
+
+def test_unregistered_policy_message_says_how_to_fix_it(new_project: Path) -> None:
+    (new_project / "actions" / "hand.py").write_text(
+        "from bast import Action, Context\n\n\nclass Hand(Action):\n    \"\"\"Wave.\"\"\"\n\n    policy = \"hands.wave\"\n\n"
+        "    async def handle(self, ctx: Context) -> dict[str, bool]:\n        return {\"ok\": True}\n"
+    )
+    result = _python(new_project, "import app")
+    assert result.returncode != 0
+    assert "Unregistered policies: hands.wave" in result.stderr
+    assert "@bast.policy" in result.stderr
+    assert "panther create:policy" in result.stderr
 
 
 def test_create_model_warns_without_database(new_project: Path) -> None:
@@ -130,7 +163,7 @@ def test_create_model_warns_without_database(new_project: Path) -> None:
 
 
 def test_create_refuses_to_overwrite(new_project: Path) -> None:
-    for kind, folder in (("model", "models"), ("action", "actions"), ("policy", "policies")):
+    for kind, folder in (("model", "models"), ("policy", "policies"), ("action", "actions")):
         assert runner.invoke(main, [f"create:{kind}", "Thing"]).exit_code == 0
         file = new_project / folder / "thing.py"
         file.write_text("# edited")
@@ -148,12 +181,14 @@ def test_create_rejects_unusable_names(new_project: Path) -> None:
 
 def test_generated_project_passes_pyright(new_project: Path) -> None:
     (new_project / "config" / "app.py").write_text('features: list[str] = ["database"]\n')
-    for kind in ("model", "action", "policy"):
+    for kind in ("model", "action"):
         assert runner.invoke(main, [f"create:{kind}", "ApproveOrder"]).exit_code == 0
     (new_project / "pyrightconfig.json").write_text('{"typeCheckingMode": "strict", "pythonVersion": "3.12"}')
-    pyright = ROOT / ".venv" / "bin" / "pyright"
+    found = shutil.which("pyright", path=str(Path(sys.executable).parent)) or shutil.which("pyright")
+    if found is None:
+        pytest.skip("pyright is not installed")
     result = subprocess.run(
-        [str(pyright), "--pythonpath", sys.executable, str(new_project)],
+        [found, "--pythonpath", sys.executable, str(new_project)],
         cwd=new_project,
         capture_output=True,
         text=True,

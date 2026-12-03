@@ -519,7 +519,7 @@ Not changed, because they are Core guarantees: write tracking after each flush, 
 
 ### Measured
 
-| measure | before (PR #38, `4b6bae8`) | after (`e3dacf7`) | FastAPI |
+| measure | before (PR #38, measured at `4b6bae8`) | after (measured at `e3dacf7`; code identical to `acb6629` on master) | FastAPI |
 |---|---|---|---|
 | Python calls per approve (cProfile) | 1,962 | 1,915 | 2,008 |
 | paired in-process CPU, sequential, Bast ÷ FastAPI (median of 200 batch pairs, 3 runs) | 1.033–1.037 | 1.006–1.009 | 1 |
@@ -534,7 +534,7 @@ Not changed, because they are Core guarantees: write tracking after each flush, 
 
 ### Ladder (disturbed run)
 
-Commit `e3dacf7`, same command as above, raw numbers in `bench/ladder/results-rung2-approve.json`. The host's load
+Commit `e3dacf7` (code identical to `acb6629`, its rebase onto master), same command as above, raw numbers in `bench/ladder/results-rung2-approve.json`. The host's load
 average stayed at 3–5 from other sessions throughout, and per-run spreads reach 15–30% (rung 5 approve: Bast 882, 692
 and 746 req/s; FastAPI 873, 760 and 873). Ratios are against the "Ladder after early rendering" run.
 
@@ -549,11 +549,17 @@ and 746 req/s; FastAPI 873, 760 and 873). Ratios are against the "Ladder after e
 | 5 | GET /api/orders?first=25 | 1,225 | 1,044 | 1.17 | 1.17 | 167.7 | 233.6 | 0.72 |
 | 5 | POST /api/orders/{id}/approve | 746 | 873 | 0.86 | 1.10 | 209.2 | 250.5 | 0.84 |
 
-- **Do not read this table as a result.** Rung 2 approve reads 0.98 (it was 0.91 and 0.97 in the two runs before).
-  Rung 3 approve (0.96) and rung 5 approve (0.86) moved more than any code change here could explain.
-- The targeted rung 5 check above shows those two rows are noise: this branch's code is level with FastAPI and with
-  PR #38 there.
-- The ladder should be re-run on a quiet machine (or the CI runner) before these rows are quoted.
+- **Do not read this table as a result, in either direction.** Every row moved by more than this branch's code could
+  explain, the favourable rows as much as the unfavourable ones:
+  - in Bast's favour: rung 2 approve 0.91 to 0.98, rung 4 approve 1.07 to 1.16;
+  - against it: rung 3 approve 1.10 to 0.96, rung 5 approve 1.10 to 0.86.
+
+  None of these moves is evidence either way.
+- **What the targeted check covers.** It checked rung 5 approve only, and found this branch level with FastAPI and with
+  PR #38 there. Rung 3 approve was not checked separately. Its path differs from rung 2's only by the caller lookup,
+  which this branch does not touch.
+- **Re-run first.** The ladder should be re-run on a quiet machine (or the CI runner) before any row of this table is
+  quoted.
 
 ### Verdict
 

@@ -97,7 +97,7 @@ async def related(obj: Model, name: str) -> Any:
         target_id = getattr(obj, relation.column)
         if target_id is None:
             return None
-        return await target.query().where(id=target_id).first()
+        return await target.find(target_id)
     assert relation.remote_column is not None
     own_id = getattr(obj, "id", None)
     if own_id is None:

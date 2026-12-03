@@ -3,7 +3,7 @@
 from bast.actions import Action, ActionSpec
 from bast.app import Bast
 from bast.audit import AuditEntry
-from bast.context import Context, system
+from bast.context import Actor, Context, system
 from bast.errors import (
     BastError,
     ConfigurationError,
@@ -16,6 +16,7 @@ from bast.errors import (
 )
 from bast.events import on
 from bast.models import HasMany, Model, field
+from bast.models.query import Page, Query
 from bast.pipeline import run_action
 from bast.policies import policy, scope
 from bast.settings import Settings
@@ -25,6 +26,7 @@ __version__ = "2.0.0.dev0"
 __all__ = [
     "Action",
     "ActionSpec",
+    "Actor",
     "AuditEntry",
     "Bast",
     "BastError",
@@ -35,7 +37,9 @@ __all__ = [
     "MissingContextError",
     "Model",
     "NotFound",
+    "Page",
     "PolicyDenied",
+    "Query",
     "RelationNotLoaded",
     "Settings",
     "Unauthenticated",

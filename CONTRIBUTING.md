@@ -11,7 +11,7 @@ Please follow the [Code of Conduct](CODE_OF_CONDUCT.rst) in issues, pull request
 3. Say what you ran, what you expected, and what happened instead.
 4. Include the smallest code that reproduces it, the full traceback, your Python version and OS, and which database you used (SQLite or Postgres).
 
-Do not paste secrets: `BAST_SECRET_KEY`, database URLs with passwords, or tokens.
+Do not paste secrets: `APP_KEY`, database URLs with passwords, or tokens.
 
 ## Suggesting a feature
 
@@ -43,9 +43,11 @@ To run the suite on Postgres 16 as CI does, start a throwaway database and point
 
 ```sh
 docker run -d --rm --name bast-test-pg -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=bast_test -p 5432:5432 postgres:16
-BAST_TEST_DATABASE_URL=postgresql+asyncpg://postgres:postgres@localhost:5432/bast_test pytest -q
+TEST_DATABASE_URL=postgresql+asyncpg://postgres:postgres@localhost:5432/bast_test pytest -q
 docker stop bast-test-pg
 ```
+
+Pull requests that change `src/bast/` or `bench/` also run the benchmark ladder against FastAPI (`.github/workflows/bench.yml`). It is not a required check, but read its result: a slowdown beyond the tolerance against `bench/ladder/baseline.json` is reported there (see `bench/RESULTS.md`).
 
 ## Making a change
 

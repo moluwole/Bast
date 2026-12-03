@@ -14,7 +14,7 @@ Bast 2 is `2.0.0.dev0` and not on PyPI yet, so install it from a checkout.
 ```sh
 git clone https://github.com/moluwole/Bast.git
 cd Bast
-git checkout <the 2.0 branch you are on>   # skip if you already have it
+git checkout feat/bast2-core   # the 2.0 work, until it lands on the default branch
 python3 -m venv .venv && . .venv/bin/activate
 pip install -e .
 bast --help

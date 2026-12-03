@@ -17,7 +17,9 @@ action) run on it, one after the other and in one transaction: the lookup begins
 open, the action commits or rolls it back where its own transaction would end. Each is the
 session's owning context while it runs. An audit entry written while the session is between
 transactions (`write_session`) is committed in a transaction of its own on it, so it still comes
-after the action's transaction has ended (ruling R11). Any other context, and any context while
+after the action's transaction has ended (ruling R11). Once that entry is written the pipeline
+releases the session (`release_request`), before dispatching the action's events: an event
+handler never holds the request's connection, nor needs a second one. Any other context, and any context while
 another one owns the session (one opened inside an action's `handle`), opens its own session.
 
 `translate_error` turns a unique, foreign-key or check violation, or a value the database
@@ -82,17 +84,24 @@ class _RequestSession:
     def between_transactions(self) -> bool:
         return not self.writers and self.unowned() and (self.session is None or not self.session.in_transaction())
 
+    def releasable(self) -> bool:
+        """An action has ended its transaction on it, and nothing is running on it."""
+        return self.finished and not self.writers and self.unowned()
+
     async def close(self) -> None:
-        """Wait for the audit writes still running on it, then return its connection."""
+        """Wait for the audit writes still running on it, then return its connection (once:
+        closing it again does nothing)."""
         self.closed = True
         while self.writers:
             await asyncio.wait(set(self.writers))
+        session, connection = self.session, self.connection
+        self.session = self.connection = None
         try:
-            if self.session is not None:
-                await self.session.close()
+            if session is not None:
+                await session.close()
         finally:
-            if self.connection is not None:
-                await self.connection.close()
+            if connection is not None:
+                await connection.close()
 
 
 _request: ContextVar[_RequestSession | None] = ContextVar("bast_request_session", default=None)
@@ -116,6 +125,16 @@ class DatabaseSessions:
                     raise
                 # The action's transaction has ended: a failure to close must not replace its answer.
                 logger.exception("Closing the request session failed")
+
+    async def release_request(self) -> None:
+        state = _request.get()
+        if state is None or not state.releasable():
+            return
+        try:
+            await asyncio.shield(state.close())
+        except Exception:
+            # The action's transaction has ended: a failure to close must not replace its answer.
+            logger.exception("Closing the request session failed")
 
     @asynccontextmanager
     async def scope(

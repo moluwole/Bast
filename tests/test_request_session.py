@@ -27,6 +27,7 @@ from bast.audit import AuditEntry
 from bast.auth import User
 from bast.auth.request import lookup
 from bast.database import engine as bast_db
+from bast.database.engine import get_database
 from bast.events import on
 from bast.hooks import Caller, get_hooks
 from bast.models import registry
@@ -53,6 +54,9 @@ class Probe:
         self.stalled = asyncio.Event()
         self.sessions: dict[str, Any] = {}
         self.handled: list[str] = []
+        self.checked_out: list[int] = []
+        self.handler_waiting = asyncio.Event()
+        self.handler_release = asyncio.Event()
 
 
 def _define_shop_actions(probe: Probe) -> None:
@@ -131,7 +135,27 @@ def _define_shop_actions(probe: Probe) -> None:
             raise
         probe.handled.append("saved")
 
-    del WriteThenFail, InnerContext, Stall, Collide, EmitCustomer, rename
+    class EmitPoolProbe(Action):
+        """Emit an event whose handler opens a context of its own (or, `slow`, one that waits)."""
+
+        policy = "orders.create"
+
+        async def handle(self, ctx: Context, slow: bool = False) -> None:
+            ctx.emit("test.slow_handler" if slow else "test.pool_probe", None)
+
+    @on("test.pool_probe")
+    async def pool_probe(_: Any) -> None:
+        async with context(actor=SYSTEM, org=None, label="probe") as own:
+            await own.session.connection()  # the session checks out its connection on first use
+            probe.checked_out.append(get_database().engine.pool.checkedout())  # pyright: ignore[reportAttributeAccessIssue]
+
+    @on("test.slow_handler")
+    async def slow_handler(_: Any) -> None:
+        probe.checked_out.append(get_database().engine.pool.checkedout())  # pyright: ignore[reportAttributeAccessIssue]
+        probe.handler_waiting.set()
+        await probe.handler_release.wait()
+
+    del WriteThenFail, InnerContext, Stall, Collide, EmitCustomer, rename, EmitPoolProbe, pool_probe, slow_handler
 
 
 def _define_role_actions() -> None:
@@ -474,6 +498,32 @@ async def test_event_handler_can_resave_a_payload(app_all: Bast, world: World, p
     assert probe.handled == ["saved"]
     assert await customer_names(world.org) == {"Ev-renamed"}
     [entry] = await audit_entries("rename")
+    assert entry.outcome == "succeeded"
+    assert checked_out(app_all) == 0
+
+
+# --- the request's connection is returned before the events are dispatched ------------------------
+
+
+async def test_event_handler_context_is_the_only_checkout(app_all: Bast, world: World, probe: Probe) -> None:
+    """A handler that opens `bast.context()` holds its own session's connection, not the request's too."""
+    async with _client(app_all) as client:
+        response = await client.post("/api/emit-pool-probe", json={}, headers=member_headers(world))
+    assert response.status_code == 200, response.text
+    assert probe.checked_out == [1]
+    assert checked_out(app_all) == 0
+
+
+async def test_slow_event_handler_holds_no_connection(app_all: Bast, world: World, probe: Probe) -> None:
+    async with _client(app_all) as client:
+        task = asyncio.create_task(client.post("/api/emit-pool-probe", json={"slow": True}, headers=member_headers(world)))
+        await asyncio.wait_for(probe.handler_waiting.wait(), timeout=10)
+        assert checked_out(app_all) == 0  # the request session was released once the action was audited
+        probe.handler_release.set()
+        response = await asyncio.wait_for(task, timeout=10)
+    assert response.status_code == 200, response.text
+    assert probe.checked_out == [0]
+    [entry] = await audit_entries("emit_pool_probe")
     assert entry.outcome == "succeeded"
     assert checked_out(app_all) == 0
 

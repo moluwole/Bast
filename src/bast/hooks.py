@@ -86,6 +86,13 @@ class SessionProvider(Protocol):
         connection returned, on exit."""
         ...
 
+    async def release_request(self) -> None:
+        """Close the open `request()` session now, returning its connection, if an action has
+        finished on it and nothing is running on it (else do nothing). The pipeline calls it once
+        the action is audited, before dispatching its events, so an event handler never holds the
+        request's connection. A failure to close is logged, not raised."""
+        ...
+
     def translate_error(self, exc: BaseException) -> BastError | None:
         """The client error `exc` (escaping an action's context) stands for, if it is a database
         error the caller caused (a constraint violation, a rejected value); else None. The

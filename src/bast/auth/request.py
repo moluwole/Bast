@@ -20,6 +20,14 @@ _AUTH_ACTOR: Final = system("auth")
 Headers = Mapping[str, str] | Iterable[tuple[str, str]]
 
 
+class CallerDenied(PolicyDenied):
+    """PolicyDenied for a caller whose credentials were valid: `actor` is who they are."""
+
+    def __init__(self, message: str, actor: Actor) -> None:
+        super().__init__(message)
+        self.actor = actor
+
+
 async def resolve_request(headers: Headers, settings: Settings) -> tuple[Actor, int | None]:
     """Who is calling, and which organization they act in.
 
@@ -96,7 +104,7 @@ async def _resolve_user(token: str, org_id: int | None) -> tuple[Actor, int | No
             return Actor(type="user", id=str(user.id)), None
         membership = await Membership.where(user_id=user.id, organization_id=org_id).first()
         if membership is None:
-            raise PolicyDenied("You are not a member of this organization")
+            raise CallerDenied("You are not a member of this organization", Actor(type="user", id=str(user.id)))
         return Actor(type="user", id=str(user.id), roles=frozenset({membership.role})), org_id
 
 
@@ -109,7 +117,7 @@ async def _resolve_api_key(value: str, org_id: int | None) -> tuple[Actor, int |
     if key is None or not hmac.compare_digest(hash_token(value), key.secret_hash):
         raise Unauthenticated("Invalid API key")
     if org_id is not None and org_id != key.organization_id:
-        raise PolicyDenied("This API key belongs to another organization")
+        raise CallerDenied("This API key belongs to another organization", Actor(type="api_key", id=str(key.id)))
     actor = Actor(type="api_key", id=str(key.id), roles=frozenset({key.role}))
     return actor, key.organization_id
 

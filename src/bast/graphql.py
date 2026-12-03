@@ -66,7 +66,14 @@ from bast import policies
 from bast.actions import ActionSpec
 from bast.auth.request import resolve_request
 from bast._context import Actor, open_context
-from bast.doors import error_details, has_organization, is_public, served, without_organization
+from bast.doors import (
+    audit_refused_caller,
+    error_details,
+    has_organization,
+    is_public,
+    served,
+    without_organization,
+)
 from bast.errors import BastError, ConfigurationError, InvalidInput
 from bast.models.base import Model, Relation, snake_case
 from bast.models.fields import is_json_dict
@@ -300,6 +307,8 @@ class _RequestContext:
                     self._resolved[stripped] = exc
             outcome = self._resolved[stripped]
         if isinstance(outcome, BastError):
+            # Each refused root field is its own attempt, so each is audited (mutations only).
+            await audit_refused_caller(spec, headers, self._settings, outcome, "graphql")
             raise outcome
         actor, organization_id = outcome
         return _Caller(actor, None if is_public(spec) else organization_id)

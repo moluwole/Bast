@@ -36,7 +36,7 @@ from starlette.responses import Response
 from starlette.routing import Route
 
 from bast.actions import ActionSpec
-from bast.doors import error_details, resolve_caller, served
+from bast.doors import audit_refused_caller, error_details, resolve_caller, served
 from bast.errors import BastError, ConfigurationError, InvalidInput, NotFound
 from bast.pipeline import run_action
 from bast.serialization import to_jsonable
@@ -149,7 +149,11 @@ async def handle(route: RestRoute, request: Request, settings: Settings) -> Resp
     """Run `route`'s action for `request` and answer with its JSON result or the error body."""
     try:
         record_id = _record_id(route, request)
-        actor, organization_id = await resolve_caller(route.spec, request.headers, settings)
+        try:
+            actor, organization_id = await resolve_caller(route.spec, request.headers, settings)
+        except BastError as exc:
+            await audit_refused_caller(route.spec, request.headers, settings, exc, "rest")
+            raise
         raw = await _read_input(route, request, record_id)
         result = await run_action(route.spec, raw, actor=actor, organization_id=organization_id, via="rest")
         if route.status == 204:

@@ -2,15 +2,17 @@
 what an error may show.
 """
 
+import asyncio
 from collections.abc import Iterable
 from typing import Any
 
 from starlette.datastructures import Headers
 
+from bast import audit
+from bast._context import ANONYMOUS, Actor, Via
 from bast.actions import ActionSpec
-from bast.auth.request import resolve_request
-from bast._context import Actor
-from bast.errors import BastError
+from bast.auth.request import API_KEY_HEADER, CallerDenied, resolve_request
+from bast.errors import BastError, PolicyDenied, Unauthenticated
 from bast.serialization import to_jsonable
 from bast.settings import Settings
 
@@ -45,6 +47,39 @@ async def resolve_caller(spec: ActionSpec, headers: Headers, settings: Settings)
         actor, _ = await resolve_request(without_organization(headers, settings), settings)
         return actor, None
     return await resolve_request(headers, settings)
+
+
+async def audit_refused_caller(
+    spec: ActionSpec, headers: Headers, settings: Settings, exc: BastError, via: Via
+) -> None:
+    """Audit a request to a mutating (or `audit_reads`) action refused while resolving the caller.
+
+    Recorded as "denied": a PolicyDenied (e.g. an organization header naming an organization the
+    caller is not a member of), and an Unauthenticated when credentials were presented (a bad token
+    or API key). The actor is who the caller turned out to be, else anonymous; no organization was
+    entered, so the entry has none, and its inputs hold only the organization claimed by the header.
+    The request's own inputs were never read.
+    """
+    if not (spec.mutates or spec.audit_reads):
+        return
+    if isinstance(exc, PolicyDenied):
+        error = "PolicyDenied"
+    elif isinstance(exc, Unauthenticated) and ("authorization" in headers or API_KEY_HEADER in headers):
+        error = "Unauthenticated"
+    else:
+        return
+    actor = exc.actor if isinstance(exc, CallerDenied) else ANONYMOUS
+    write = audit.record(
+        ctx_actor=actor,
+        organization_id=None,
+        action=spec.name,
+        via=via,
+        record_id=None,
+        inputs={"claimed_organization": headers.get(settings.organization_header)},
+        outcome="denied",
+        error=error,
+    )
+    await asyncio.shield(write)  # cancelling the request must not lose the entry
 
 
 def error_details(exc: BastError) -> Any:

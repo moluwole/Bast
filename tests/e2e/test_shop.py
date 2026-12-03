@@ -266,6 +266,46 @@ async def test_api_key_actor_audited_as_api_key(door: Door, outbox: ConsoleMaile
         assert entry.via == door.via and entry.outcome == "succeeded" and entry.organization_id == shop.org
 
 
+async def test_refused_caller_is_audited_for_mutations(door: Door, outbox: ConsoleMailer) -> None:
+    """A member of org A claiming org B is refused while resolving the caller, and audited (I-2)."""
+    acme = await open_shop(door, outbox, "acme")
+    globex = await open_shop(door, outbox, "globex")
+    claimed = {**acme.owner, "X-Organization": str(globex.org)}
+
+    refused = await door.call("create_customer", claimed, name="Mallory", email="m@acme.test")
+    assert refused.failed_with("forbidden"), refused
+    [entry] = await audit_entries(action="create_customer", outcome="denied")
+    assert (entry.via, entry.error, entry.actor_type) == (door.via, "PolicyDenied", "user")
+    assert entry.actor_id is not None and entry.organization_id is None and entry.record_id is None
+    assert entry.inputs == {"claimed_organization": str(globex.org)}
+
+    # Reads refused the same way are not audited.
+    assert (await door.call("list_customers", claimed)).failed_with("forbidden")
+    assert await audit_entries(action="list_customers") == []
+
+
+async def test_bad_credentials_are_audited_for_mutations(door: Door, outbox: ConsoleMailer) -> None:
+    shop = await open_shop(door, outbox, "acme")
+    forged = bearer("not-a-token", shop.org)
+    assert (await door.call("create_customer", forged, name="M", email="m@acme.test")).failed_with("unauthenticated")
+    assert (await door.call("create_customer", api_key("bast_nope_nope"), name="M", email="m@acme.test")).failed_with(
+        "unauthenticated"
+    )
+    entries = await audit_entries(action="create_customer", outcome="denied")
+    assert [(e.actor_type, e.actor_id, e.error, e.via) for e in entries] == [
+        ("anonymous", None, "Unauthenticated", door.via)
+    ] * 2
+    assert [e.inputs for e in entries] == [{"claimed_organization": str(shop.org)}, {"claimed_organization": None}]
+    assert all(e.organization_id is None for e in entries)
+
+    # No credentials at all: the request is not an attempt to authenticate, so nothing extra is written.
+    before = len(await audit_entries(outcome="denied"))
+    assert (await door.call("create_customer", {"X-Organization": str(shop.org)}, name="M", email="m@x.test")).failed_with(
+        "unauthenticated"
+    )
+    assert len(await audit_entries(outcome="denied")) == before
+
+
 # --- concurrency (Review Focus 3) -------------------------------------------------------------------------------
 
 

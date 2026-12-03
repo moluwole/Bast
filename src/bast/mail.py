@@ -15,7 +15,7 @@ import smtplib
 import ssl
 from dataclasses import dataclass, field
 from email.message import EmailMessage
-from typing import Protocol
+from typing import Final, Protocol
 
 from bast._context import Context
 from bast.errors import ConfigurationError
@@ -36,11 +36,14 @@ class Message:
     body: str
 
 
+OUTBOX_LIMIT: Final = 100
+
+
 @dataclass
 class ConsoleMailer:
-    """Delivers nothing: keeps each message in `outbox` (tests, development) and logs only its
-    recipient and subject, never the body (bodies carry reset and invitation tokens). The first
-    message sent warns that mail is not being delivered."""
+    """Delivers nothing: keeps the `OUTBOX_LIMIT` (100) most recent messages in `outbox` (tests,
+    development) and logs only their recipient and subject, never the body (bodies carry reset and
+    invitation tokens). The first message sent warns that mail is not being delivered."""
 
     outbox: list[Message] = field(default_factory=lambda: [])
     _warned: bool = field(default=False, repr=False)
@@ -53,6 +56,7 @@ class ConsoleMailer:
                 "(set BAST_MAIL_BACKEND=smtp to send them)"
             )
         self.outbox.append(Message(to=to, subject=subject, body=body))
+        del self.outbox[:-OUTBOX_LIMIT]  # bounded: a long-running process must not hoard tokens
         logger.info("Mail to %s: %s", to, subject)
 
 
@@ -60,7 +64,10 @@ class ConsoleMailer:
 class SmtpMailer:
     """Sends through an SMTP server with the standard library, off the event loop.
 
-    Port 465 uses implicit TLS; port 587 upgrades with STARTTLS; other ports send as configured.
+    Port 465 uses implicit TLS. On any other port the connection is upgraded with STARTTLS whenever
+    the server offers it. Credentials are never sent without TLS: with `user` set and no TLS the
+    message is refused (ConfigurationError, logged by the after-commit mail handler). Without
+    `user` a server that offers no TLS (a local relay) gets the message in cleartext.
     """
 
     host: str
@@ -85,9 +92,19 @@ class SmtpMailer:
         else:
             smtp = smtplib.SMTP(self.host, self.port, timeout=self.timeout)
         with smtp:
-            if self.port == 587:
-                smtp.starttls(context=context)
+            secure = self.port == 465
+            if not secure:
+                smtp.ehlo()
+                if smtp.has_extn("starttls"):
+                    smtp.starttls(context=context)
+                    smtp.ehlo()  # the server's extensions may differ once encrypted
+                    secure = True
             if self.user is not None:
+                if not secure:
+                    raise ConfigurationError(
+                        f"The SMTP server {self.host}:{self.port} offers no TLS; refusing to send credentials "
+                        "in cleartext (use port 465, or a server that supports STARTTLS)"
+                    )
                 smtp.login(self.user, self.password or "")
             smtp.send_message(message)
 

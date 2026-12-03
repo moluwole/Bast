@@ -1,20 +1,22 @@
 """The FastAPI side's SQLAlchemy ORM models, written by hand over the tables Bast's migrations create.
 
-A typical team declares its models like this (`Mapped[...]` columns on a declarative base). The
-schema itself is Bast's (`panther migration:*` at the rung), so these classes only describe it:
-no foreign keys are declared (nothing here creates tables), and a column Bast adds only with a
-feature exists only on the class of the rung that has it: `TenantOrder` is `Order` with the
-`organization_id` Bast adds to every tenant model once `organizations` is on (rung 4 and up).
+A typical team declares its models like this (`Mapped[...]` columns on a declarative base, a
+foreign key and a `relationship()` for an order's customer, as Bast's `Order` has its `customer`
+belongs-to). The schema itself is Bast's (`panther migration:*` at the rung), so these classes
+only describe it (nothing here creates tables), and a column Bast adds only with a feature exists
+only on the class of the rung that has it: `TenantOrder` is `Order` with the `organization_id` Bast
+adds to every tenant model once `organizations` is on (rung 4 and up), and `TenantCustomer` the
+same for customers.
 """
 
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import JSON, BigInteger, Boolean, DateTime, Integer, Numeric, String
+from sqlalchemy import JSON, BigInteger, Boolean, DateTime, ForeignKey, Integer, Numeric, String
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.engine import Dialect
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 from sqlalchemy.types import TypeDecorator
 
 
@@ -55,9 +57,28 @@ class Timestamps:
     updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow, onupdate=utcnow)
 
 
+class CustomerColumns(Timestamps):
+    id: Mapped[int] = mapped_column(ID, primary_key=True)
+    name: Mapped[str] = mapped_column(String)
+    email: Mapped[str] = mapped_column(String)
+
+
+class Customer(CustomerColumns, Base):
+    """A customer before organizations exist (rungs 2 and 3)."""
+
+    __tablename__ = "customers"
+
+
+class TenantCustomer(CustomerColumns, TenantBase):
+    """A customer of one organization (rungs 4 and 5)."""
+
+    __tablename__ = "customers"
+    organization_id: Mapped[int] = mapped_column(ID, index=True)
+
+
 class OrderColumns(Timestamps):
     id: Mapped[int] = mapped_column(ID, primary_key=True)
-    customer_id: Mapped[int] = mapped_column(ID)
+    customer_id: Mapped[int] = mapped_column(ID, ForeignKey("customers.id"))
     total: Mapped[Decimal] = mapped_column(Numeric(18, 2))
     status: Mapped[str] = mapped_column(String)
 
@@ -66,6 +87,7 @@ class Order(OrderColumns, Base):
     """An order before organizations exist (rungs 2 and 3)."""
 
     __tablename__ = "orders"
+    customer: Mapped[Customer] = relationship()
 
 
 class TenantOrder(OrderColumns, TenantBase):
@@ -73,6 +95,7 @@ class TenantOrder(OrderColumns, TenantBase):
 
     __tablename__ = "orders"
     organization_id: Mapped[int] = mapped_column(ID, index=True)
+    customer: Mapped[TenantCustomer] = relationship()
 
 
 class User(Timestamps, Base):

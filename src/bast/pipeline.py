@@ -24,13 +24,24 @@ from pydantic import ValidationError
 
 from bast import policies
 from bast._lazy import is_model_instance
-from bast.actions import ActionSpec
+from bast.actions import ActionSpec, runs_with
 from bast._context import Actor, Context, Via, open_context
 from bast.errors import ConfigurationError, InvalidInput, NotFound, PolicyDenied
 from bast.events import dispatch
 from bast.hooks import AuditRecord, get_hooks
 
 type _Phase = Literal["load", "run"]
+
+
+def _ensure_available(spec: ActionSpec, features: frozenset[str]) -> None:
+    """Refuse an action the app does not serve (its `requires` off, or an `excluded_by` on), as the doors do."""
+    if runs_with(spec, features):
+        return
+    missing = [name for name in spec.requires if name not in features]
+    if missing:
+        raise ConfigurationError(f"{spec.name} needs the '{missing[0]}' feature")
+    present = next(name for name in spec.excluded_by if name in features)
+    raise ConfigurationError(f"{spec.name} is not available when '{present}' is on")
 
 
 async def run_action(
@@ -42,6 +53,7 @@ async def run_action(
     via: Via,
 ) -> Any:
     """Run the action described by `spec` for `actor` in `organization_id`; return what `handle` returns."""
+    _ensure_available(spec, get_hooks().features)
     try:
         validated = spec.input_model.model_validate(dict(raw_input))
     except ValidationError as exc:

@@ -7,12 +7,12 @@ from typing import Any
 import pytest
 from sqlalchemy.exc import IntegrityError
 
-from bast import Action, Context, run_action
+from bast import Action, Bast, Context, Settings, run_action
 from bast.actions import spec_for
 from bast.audit import AuditEntry
 from bast._context import Actor, context, system
 from bast.database import Database
-from bast.errors import InvalidInput, NotFound, PolicyDenied
+from bast.errors import ConfigurationError, InvalidInput, NotFound, PolicyDenied
 from bast.policies import policy
 from bast.organizations import Organization
 from tests.support.shop_actions import ApproveOrder, Checkout, CountOrders
@@ -456,3 +456,23 @@ async def test_pipeline_context_is_not_audited_twice(database: Database) -> None
     order_id = await make_order(org)
     await run_action(spec_for(ApproveOrder), {"order_id": order_id}, actor=MANAGER, organization_id=org, via="internal")
     assert [e.action for e in await audit_entries() if e.action != "context"] == ["approve_order"]
+
+
+async def test_action_whose_required_feature_is_off_is_refused(settings: Settings, fresh_process: None) -> None:
+    from bast.auth.actions import RequestPasswordReset
+
+    Bast(features=["database", "auth"], settings=settings)  # no mail: nothing would be sent
+    with pytest.raises(ConfigurationError, match="needs the 'mail' feature"):
+        await run_action(
+            spec_for(RequestPasswordReset), {"email": "a@example.com"}, actor=SYSTEM, organization_id=None, via="internal"
+        )
+
+
+async def test_action_excluded_by_an_enabled_feature_is_refused(settings: Settings, fresh_process: None) -> None:
+    from bast.auth.actions import AssignRole
+
+    Bast(features=["database", "auth", "organizations"], settings=settings)  # UserRole is not mapped
+    with pytest.raises(ConfigurationError, match="is not available when 'organizations' is on"):
+        await run_action(
+            spec_for(AssignRole), {"user_id": 1, "role": "editor"}, actor=SYSTEM, organization_id=None, via="internal"
+        )

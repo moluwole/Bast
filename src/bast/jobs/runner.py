@@ -5,6 +5,9 @@ What becomes of a run:
 
 - a signature missing or wrong (APP_KEY set): parked "failed", error "EnvelopeRejected", never run
   and nothing looked up (see `bast.jobs.envelope`); no status is built from its unchecked content;
+- it has already been delivered more than `retries` + 1 times (every earlier delivery's worker
+  died or hung without settling it, so no failure was ever counted): audited "failed", parked
+  "failed", error "AttemptsExhausted", never run;
 - the actor no longer exists, is inactive, or has left the organization (Unauthenticated or
   PolicyDenied while looking it up again): audited "denied", parked "denied", not retried;
 - the actor cannot be looked up in this app, or the run hits a ConfigurationError (a read-only
@@ -24,6 +27,9 @@ time limit plus the visibility margin) changes nothing, and logs "stale delivery
 The run itself (`run_action`, via "job") writes the attempt's one audit entry; the denials and
 failures above that stop a run before it starts are audited here instead, so every attempt has
 exactly one. `error` is always a class name, never a message.
+
+An error that is retried or parked as "failed" for being unexpected is logged with its traceback
+(never the job's inputs); the traceback itself can hold values, as in the REST door's log.
 """
 
 import logging
@@ -47,6 +53,8 @@ from bast.pipeline import record_audit, run_action
 logger = logging.getLogger("bast.jobs")
 
 MAX_BACKOFF: Final = 3600.0
+EXHAUSTED: Final = "AttemptsExhausted"
+"""The error of a job parked for having been delivered more times than it may be."""
 
 
 async def run_one(driver: QueueDriver, envelope: Envelope, *, clock: Callable[[], float] = time.time) -> None:
@@ -57,6 +65,11 @@ async def run_one(driver: QueueDriver, envelope: Envelope, *, clock: Callable[[]
     spec = _job_spec(envelope.name)
     if spec is None:
         await _park(driver, envelope, "failed", ConfigurationError.__name__)
+        return
+
+    if envelope.attempt > envelope.max_retries:  # attempt 0 is the first run: retries + 1 runs at most
+        await _audit(spec, envelope, "failed", EXHAUSTED)
+        await _park(driver, envelope, "failed", EXHAUSTED)
         return
 
     status = await status_of(driver, envelope)
@@ -112,6 +125,9 @@ async def run_one(driver: QueueDriver, envelope: Envelope, *, clock: Callable[[]
 
 async def _failed(driver: QueueDriver, spec: ActionSpec, envelope: Envelope, exc: Exception) -> None:
     error = type(exc).__name__
+    logger.error(
+        "Job %s (id %s) attempt %d failed: %s", spec.name, envelope.job_id, envelope.attempt + 1, error, exc_info=exc
+    )
     if envelope.attempt < envelope.max_retries:
         status = await status_of(driver, envelope)
         retried = await driver.retry(

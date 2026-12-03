@@ -16,6 +16,7 @@ attempt is audited, via "job"), but no door serves it: only `dispatch` queues it
 """
 
 import inspect
+import math
 import secrets
 from typing import Any, ClassVar, Final
 
@@ -69,7 +70,7 @@ class Job(Action, abstract=True):
     async def dispatch(cls, *, delay: float = 0, actor: Actor | None = None, **inputs: Any) -> str:
         """Queue the job to run in `delay` seconds; return its id.
 
-        The inputs are validated now (InvalidInput, and nothing is queued). Inside a context (an
+        The inputs are validated now, and so is `delay` (a finite number, 0 or more): InvalidInput, and nothing is queued. Inside a context (an
         action, `bast.context()`), the job's policy is checked now for the context's actor (with
         its record parameters loaded in the context): PolicyDenied here, and nothing is queued. It
         will run as that actor, in that organization, and is queued only once the context commits:
@@ -77,6 +78,8 @@ class Job(Action, abstract=True):
         as `actor` (a system actor, "dispatch", by default) in no organization; its policy is
         checked when it runs.
         """
+        if not math.isfinite(delay) or delay < 0:
+            raise InvalidInput(f"delay must be a finite number of seconds, 0 or more, not {delay!r}")
         jobs = runtime()
         spec = spec_for(cls)
         if not runs_with(spec, get_hooks().features):

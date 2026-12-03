@@ -199,6 +199,12 @@ job_id = await ImportCustomers.dispatch(customers=rows, delay=60)  # not before 
   commits: if the action rolls back, the job never existed.
 - **Outside any context** (a script): the job is queued at once and runs as a system actor named
   `dispatch`, in no organization, or as the `actor=` you pass. Its policy is checked when it runs.
+- **In an event handler**: handlers run with no context, so a job dispatched there is "outside any
+  context": it runs as the system actor `dispatch`, which holds every role, in no organization,
+  not as the user whose action raised the event. If the job should act for that user, wrap the
+  dispatch in `bast.context(actor=...)` in the handler, or pass `actor=`.
+
+`delay` must be a finite number of seconds, 0 or more (anything else is `InvalidInput`).
 
 If Redis cannot be reached at the moment a committed action tries to queue its job, the failure is
 logged (`Could not queue job NAME (id ID) on queue 'default': ConnectionError`) and the job is
@@ -312,13 +318,33 @@ for a queue it could not reach.
 
 With `APP_KEY` set, every queued job is signed (HMAC-SHA256, with a key derived from `APP_KEY`), and
 the worker refuses a job whose signature is missing or wrong. Someone who can write to your Redis
-but does not hold `APP_KEY` cannot change who a job runs as or what it is given.
+but does not hold `APP_KEY` cannot change who a job runs as or what it is given. They can still
+copy a job they have seen and queue it again (there is no nonce or expiry), and it runs again as
+the same actor, as long as that actor is still valid.
 
 **Rotating `APP_KEY` invalidates every job still waiting.** Each one is refused and parked as
 `EnvelopeRejected`. Let the queue drain before you change the key, or queue the jobs again after.
 `jobs:retry` does not help: the stored signature is for the old key.
 
 Without `APP_KEY` (no `auth`), jobs are not signed and only system and anonymous actors exist.
+**Anyone who can write to your Redis can then queue any job by hand and have it run as a system
+actor, which holds every role** (the worker rebuilds a stored `system` actor without any check).
+Keep that Redis private, or set `APP_KEY`. Job statuses are never signed, with or without it: they
+tell `job_status` who may read a status, so write access to Redis already means reading every job
+and its inputs.
+
+### Retries, redelivery and time limits
+
+A job is run at most `retries` + 1 times. A run that raises or times out is retried with backoff;
+a worker that dies or hangs without settling the job gets it delivered again after its time limit
+plus `JOB_VISIBILITY_MARGIN`, and that counts too: past the limit the job is parked as `failed`
+with the error `AttemptsExhausted`, without running (see `panther jobs:failed`). A failing run is
+logged with its traceback at ERROR on the `bast.jobs` logger (the traceback can hold values, as
+in the REST log; the job's inputs are never logged by Bast itself).
+
+Delivery is at least once, so write jobs that can safely run twice. In particular, a job cancelled
+at its time limit while its transaction is committing may already have committed: its attempt is
+recorded as failed and the job is retried.
 
 ## `mail`
 

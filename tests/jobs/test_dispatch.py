@@ -209,3 +209,11 @@ class Clash(Job):
     with pytest.raises(ConfigurationError, match=f"cannot take {name}"):
         exec(source, {"Job": Job, "Context": Context}, namespace)
     assert "clash" not in registry
+
+
+@pytest.mark.parametrize("delay", [float("inf"), float("-inf"), float("nan"), -1])
+async def test_a_delay_that_is_not_a_finite_non_negative_number_is_refused(build: Build, delay: float) -> None:
+    await build()
+    with pytest.raises(InvalidInput):
+        await shop().RecordRun.dispatch(label="x", delay=delay)
+    assert await queued() == []

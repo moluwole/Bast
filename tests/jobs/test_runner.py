@@ -2,6 +2,7 @@
 run (Review Focus 2), signed envelopes, progress, and what the status shows."""
 
 import asyncio
+import logging
 from dataclasses import replace
 
 import pytest
@@ -73,6 +74,47 @@ async def test_retries_exhausted_park_the_job_as_failed_with_the_error_class_onl
     assert [s.id for s in await runtime().driver.parked()] == [job_id]
     assert await queued() == []
     assert [e.outcome for e in await audit_entries(via="job")] == ["failed"] * 3
+
+
+@both_drivers
+async def test_a_job_that_keeps_abandoning_its_worker_is_parked_once_its_attempts_are_spent(
+    build: Build, clock: Clock
+) -> None:
+    await build()
+    shop().runs.clear()
+    spec = registry["record_run"]
+    job_id = await shop().RecordRun.dispatch(label="poison")  # retries = 3: four deliveries, then no more
+    margin = get_settings().job_visibility_margin
+    for expected in range(4):  # each worker takes it and dies: never settled
+        taken = await runtime().driver.reserve(["default"], wait=0)
+        assert taken is not None and taken.attempt == expected
+        clock.advance(spec.action_cls.timeout + margin)
+    assert await run_pending() == 1  # the fifth delivery is not run, only parked
+    status = await status_of(job_id)
+    assert (status.state, status.error) == ("failed", "AttemptsExhausted")
+    assert [s.id for s in await runtime().driver.parked()] == [job_id]
+    assert await queued() == []
+    assert shop().runs == []
+    assert [(e.action, e.outcome, e.error) for e in await audit_entries(via="job")] == [
+        ("record_run", "failed", "AttemptsExhausted")
+    ]
+    clock.advance(10_000)
+    assert await run_pending() == 0
+
+
+@both_drivers
+async def test_a_failing_job_is_logged_with_its_traceback(
+    build: Build, caplog: pytest.LogCaptureFixture
+) -> None:
+    await build()
+    await shop().AlwaysFails.dispatch()
+    with caplog.at_level(logging.ERROR, logger="bast.jobs"):
+        await run_pending()
+    records = [r for r in caplog.records if r.name == "bast.jobs" and r.levelno == logging.ERROR]
+    assert len(records) == 3  # every failed attempt
+    assert all(r.exc_info is not None and r.exc_info[0] is RuntimeError for r in records)
+    assert "always_fails" in records[0].getMessage()
+    assert "attempt 1" in records[0].getMessage()
 
 
 async def test_backoff_doubles_and_is_capped_at_an_hour(build: Build) -> None:

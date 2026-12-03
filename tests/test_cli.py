@@ -178,3 +178,60 @@ def test_run_defaults_and_factory(project: Path, monkeypatch: pytest.MonkeyPatch
     assert call["address"] == "127.0.0.1"
     assert call["port"] == 8000
     assert call["reload"] is False
+
+
+def _migrated(project: Path) -> None:
+    assert invoke("--app", "shopapp:app", "makemigrations", "-m", "initial").exit_code == 0
+    assert invoke("--app", "shopapp:app", "migrate").exit_code == 0
+
+
+def _sql(project: Path, statement: str) -> None:
+    engine = create_engine(f"sqlite:///{project}/cli.db")
+    with engine.begin() as conn:
+        conn.exec_driver_sql(statement)
+    engine.dispose()
+
+
+def test_unknown_table_is_not_dropped_by_default(project: Path) -> None:
+    _migrated(project)
+    _sql(project, "CREATE TABLE legacy (id INTEGER PRIMARY KEY)")
+    result = invoke("--app", "shopapp:app", "makemigrations", "-m", "again")
+    assert result.exit_code == 0, result.output
+    assert "No changes detected" in result.output
+    assert len(_revisions(project)) == 1
+
+
+def test_unknown_table_is_dropped_with_allow_drop_tables_and_warned(project: Path) -> None:
+    _migrated(project)
+    _sql(project, "CREATE TABLE legacy (id INTEGER PRIMARY KEY)")
+    result = invoke("--app", "shopapp:app", "makemigrations", "-m", "again", "--allow-drop-tables")
+    assert result.exit_code == 0, result.output
+    assert "drop_table('legacy')" in max(_revisions(project), key=lambda p: p.stat().st_mtime_ns).read_text()
+    assert "WARNING" in result.output
+    assert "table legacy" in result.output
+    assert "Review it before running `bast migrate`" in result.output
+
+
+def test_dropped_column_is_warned_about(project: Path) -> None:
+    _migrated(project)
+    _sql(project, "ALTER TABLE customers ADD COLUMN legacy_note VARCHAR")
+    result = invoke("--app", "shopapp:app", "makemigrations", "-m", "drop note")
+    assert result.exit_code == 0, result.output
+    assert "WARNING" in result.output
+    assert "column customers.legacy_note" in result.output
+
+
+@pytest.mark.parametrize("url", ["postgresql+asyncpg://bob:hunter2secret@127.0.0.1:1/nodb", "not-a-url-hunter2secret"])
+@pytest.mark.parametrize("command_args", [["migrate"], ["makemigrations", "-m", "x"]])
+def test_database_errors_are_clean_and_hide_the_url(
+    project: Path, monkeypatch: pytest.MonkeyPatch, url: str, command_args: list[str]
+) -> None:
+    if command_args[0] == "migrate":
+        assert invoke("--app", "shopapp:app", "makemigrations", "-m", "initial").exit_code == 0
+    monkeypatch.setenv("BAST_DATABASE_URL", url)
+    for name in (APP_MODULE, "shopapp"):
+        sys.modules.pop(name, None)
+    result = invoke("--app", "shopapp:app", *command_args)
+    assert result.exit_code != 0
+    assert "hunter2secret" not in result.output
+    assert "Traceback" not in result.output

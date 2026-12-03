@@ -24,6 +24,7 @@ from alembic.config import Config
 from alembic.util.exc import CommandError
 from granian import Granian
 from granian.constants import Interfaces
+from sqlalchemy.exc import SQLAlchemyError
 
 from bast.app import Bast
 
@@ -45,7 +46,7 @@ def _import_target(spec: str) -> object:
     except ModuleNotFoundError as exc:
         raise click.UsageError(f"Cannot import app module {module_name!r}: {exc}") from exc
     except Exception as exc:
-        raise click.UsageError(f"Importing app module {module_name!r} failed: {type(exc).__name__}: {exc}") from exc
+        raise click.UsageError(f"Importing app module {module_name!r} failed: {_describe(exc)}") from exc
     try:
         return getattr(module, attr)
     except AttributeError:
@@ -67,7 +68,7 @@ def load_app(spec: str) -> Bast:
         except click.ClickException:
             raise
         except Exception as exc:
-            raise click.UsageError(f"The app factory {spec!r} failed: {type(exc).__name__}: {exc}") from exc
+            raise click.UsageError(f"The app factory {spec!r} failed: {_describe(exc)}") from exc
     if not isinstance(target, Bast):
         raise click.UsageError(f"{spec!r} is not a Bast app or a factory returning one.")
     _apps[spec] = target
@@ -81,12 +82,20 @@ def _app_spec(ctx: click.Context) -> str:
     return spec
 
 
-def _alembic_config(spec: str, *, skip_empty: bool = False) -> Config:
+def _describe(exc: Exception) -> str:
+    """An error as one line; database errors are reduced to their type, as their text can carry the URL and password."""
+    if isinstance(exc, SQLAlchemyError | OSError):
+        return f"{type(exc).__name__} (details withheld: they may contain the database URL)"
+    return f"{type(exc).__name__}: {exc}"
+
+
+def _alembic_config(spec: str, *, skip_empty: bool = False, allow_drop_tables: bool = False) -> Config:
     config = Config()
     config.set_main_option("script_location", str(Path.cwd() / MIGRATIONS_DIR).replace("%", "%%"))
     config.set_main_option("file_template", FILE_TEMPLATE)
     config.set_main_option("bast_app", spec.replace("%", "%%"))
     config.attributes["skip_empty"] = skip_empty
+    config.attributes["allow_drop_tables"] = allow_drop_tables
     return config
 
 
@@ -118,23 +127,35 @@ def main(ctx: click.Context, app_spec: str | None) -> None:
 
 @main.command()
 @click.option("-m", "--message", default=None, help="A short description of the change.")
+@click.option(
+    "--allow-drop-tables",
+    is_flag=True,
+    help="Also write drop_table for database tables no model declares (left alone by default).",
+)
 @click.pass_context
-def makemigrations(ctx: click.Context, message: str | None) -> None:
+def makemigrations(ctx: click.Context, message: str | None, allow_drop_tables: bool) -> None:
     """Write a migration for the changes in your models."""
     spec = _app_spec(ctx)
     load_app(spec)
     directory = Path.cwd() / MIGRATIONS_DIR
     _scaffold(directory)
+    config = _alembic_config(spec, skip_empty=True, allow_drop_tables=allow_drop_tables)
     try:
-        revisions = command.revision(_alembic_config(spec, skip_empty=True), message=message, autogenerate=True)
+        revisions = command.revision(config, message=message, autogenerate=True)
     except CommandError as exc:
         raise _command_error(exc) from exc
+    except (SQLAlchemyError, OSError) as exc:
+        raise click.ClickException(f"Could not reach the database: {_describe(exc)}") from exc
     created = [rev for rev in (revisions if isinstance(revisions, list) else [revisions]) if rev is not None]
     if not created:
         click.echo("No changes detected")
         return
     for rev in created:
         click.echo(f"Created {Path(rev.path).relative_to(Path.cwd())}")
+    drops: list[str] = config.attributes.get("drops", [])
+    if drops:
+        click.echo("WARNING: this migration drops data: " + ", ".join(drops), err=True)
+        click.echo("Review it before running `bast migrate`.", err=True)
 
 
 @main.command()
@@ -153,6 +174,8 @@ def migrate(ctx: click.Context, target: str) -> None:
             command.upgrade(_alembic_config(spec), target)
     except CommandError as exc:
         raise click.ClickException(str(exc)) from exc
+    except (SQLAlchemyError, OSError) as exc:
+        raise click.ClickException(f"Could not reach the database: {_describe(exc)}") from exc
     click.echo(f"Migrated to {target}")
 
 

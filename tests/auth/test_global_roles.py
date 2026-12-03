@@ -129,6 +129,42 @@ async def test_creating_api_keys_needs_a_global_manager(client: httpx.AsyncClien
     assert r.status_code == 403
 
 
+async def test_admin_cannot_create_an_owner_api_key(client: httpx.AsyncClient, grant: Grant) -> None:
+    admin_id, admin = await _register(client, "keyadmin@example.com")
+    await grant(admin_id, "admin")
+    r = await client.post("/api/auth/api-keys", json={"name": "ci", "role": "owner"}, headers=admin)
+    assert r.status_code == 403
+    r = await client.post("/api/auth/api-keys", json={"name": "ci", "role": "admin"}, headers=admin)
+    assert r.status_code == 200, r.text
+
+
+async def test_inactive_user_with_a_global_role_is_refused(client: httpx.AsyncClient, grant: Grant) -> None:
+    user_id, headers = await _register(client, "gone@example.com")
+    await grant(user_id, "editor")
+    assert (await client.post("/api/publish", headers=headers)).status_code == 200
+    async with bast_context(actor=system("test"), org=None):
+        user = await User.where(id=user_id).first()
+        assert user is not None
+        user.is_active = False
+        await user.save()
+    r = await client.post("/api/publish", headers=headers)
+    assert r.status_code == 401
+
+
+@pytest.mark.parametrize("key_role", ["owner", "admin"])
+async def test_global_manager_api_key_can_assign_roles(client: httpx.AsyncClient, grant: Grant, key_role: str) -> None:
+    owner_id, owner = await _register(client, "keyowner@example.com")
+    target_id, _ = await _register(client, "keytarget@example.com")
+    await grant(owner_id, "owner")
+    r = await client.post("/api/auth/api-keys", json={"name": "ops", "role": key_role}, headers=owner)
+    assert r.status_code == 200, r.text
+    key = {"X-API-Key": r.json()["api_key"]}
+    r = await client.post("/api/auth/roles", json={"user_id": target_id, "role": "editor"}, headers=key)
+    assert r.status_code == 200, r.text
+    async with bast_context(actor=system("test"), org=None):
+        assert [row.role for row in await UserRole.where(user_id=target_id).get()] == ["editor"]
+
+
 def test_user_role_table_absent_with_organizations(settings: Settings, fresh_process: None) -> None:
     app = Bast(features=["database", "auth", "organizations"], settings=settings)
     assert "user_roles" not in registry.metadata.tables

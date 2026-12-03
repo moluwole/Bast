@@ -1,0 +1,112 @@
+"""The in-process queue (`QUEUE_DRIVER=memory`): for tests and scripts, where the app that queues
+the jobs also runs them (`bast.jobs.run_pending`). Nothing survives the process."""
+
+import asyncio
+import time
+from collections.abc import Callable, Sequence
+from dataclasses import replace
+from typing import Literal
+
+from bast.jobs.envelope import FINISHED, Envelope, JobStatus
+
+
+class MemoryDriver:
+    """A `QueueDriver` holding everything in this process. Envelopes are kept as their JSON, as a
+    shared store would keep them. `clock` (seconds) decides when delayed jobs are due and statuses
+    expire: a test can pass one it advances itself."""
+
+    def __init__(
+        self,
+        *,
+        status_retention: float,
+        visibility_margin: float,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        self.clock = clock
+        self.status_retention = status_retention
+        self.visibility_margin = visibility_margin
+        self._ready: dict[str, str] = {}  # job id -> envelope JSON, in the order queued
+        self._in_flight: dict[str, tuple[str, float]] = {}  # job id -> (envelope JSON, deadline)
+        self._parked: dict[str, tuple[str, JobStatus]] = {}
+        self._statuses: dict[str, tuple[JobStatus, float | None]] = {}  # job id -> (status, expires at)
+        self._pushed = asyncio.Event()
+
+    def queued(self) -> list[Envelope]:
+        """Every job waiting to run, due or not (for tests and scripts)."""
+        return [Envelope.from_json(text) for text in self._ready.values()]
+
+    async def push(self, envelope: Envelope) -> None:
+        self._ready[envelope.job_id] = envelope.to_json()
+        self._pushed.set()
+
+    async def reserve(self, queues: Sequence[str], *, wait: float) -> Envelope | None:
+        found = self._take(queues)
+        if found is None and wait > 0:
+            self._pushed.clear()
+            try:
+                await asyncio.wait_for(self._pushed.wait(), wait)
+            except TimeoutError:
+                return None
+            found = self._take(queues)
+        return found
+
+    def _take(self, queues: Sequence[str]) -> Envelope | None:
+        now = self.clock()
+        for job_id, (text, deadline) in list(self._in_flight.items()):
+            if deadline <= now:  # never settled: deliver it again
+                del self._in_flight[job_id]
+                envelope = Envelope.from_json(text)
+                self._ready[job_id] = replace(envelope, attempt=envelope.attempt + 1).to_json()
+        waiting = [Envelope.from_json(text) for text in self._ready.values()]
+        for queue in queues:
+            due = [envelope for envelope in waiting if envelope.queue == queue and envelope.not_before <= now]
+            if due:
+                envelope = min(due, key=lambda e: e.not_before)
+                text = self._ready.pop(envelope.job_id)
+                self._in_flight[envelope.job_id] = (text, now + envelope.timeout + self.visibility_margin)
+                return envelope
+        return None
+
+    async def ack(self, envelope: Envelope) -> None:
+        self._in_flight.pop(envelope.job_id, None)
+
+    async def retry(self, envelope: Envelope, *, delay: float) -> None:
+        self._in_flight.pop(envelope.job_id, None)
+        again = replace(envelope, attempt=envelope.attempt + 1, not_before=self.clock() + delay)
+        await self.push(again)
+
+    async def park(self, envelope: Envelope, *, state: Literal["failed", "denied"], error: str) -> None:
+        self._in_flight.pop(envelope.job_id, None)
+        status = await self.get_status(envelope.job_id) or JobStatus.queued(envelope)
+        status = replace(status, state=state, error=error, finished_at=self.clock())
+        await self.set_status(status)
+        self._parked[envelope.job_id] = (envelope.to_json(), status)
+
+    async def set_status(self, status: JobStatus) -> None:
+        expires = self.clock() + self.status_retention if status.state in FINISHED else None
+        self._statuses[status.id] = (status, expires)
+
+    async def get_status(self, job_id: str) -> JobStatus | None:
+        stored = self._statuses.get(job_id)
+        if stored is None:
+            return None
+        status, expires = stored
+        if expires is not None and expires <= self.clock():
+            del self._statuses[job_id]
+            return None
+        return status
+
+    async def parked(self, limit: int = 100) -> list[JobStatus]:
+        return [status for _, status in reversed(self._parked.values())][:limit]
+
+    async def requeue(self, job_id: str) -> bool:
+        stored = self._parked.pop(job_id, None)
+        if stored is None:
+            return False
+        envelope = replace(Envelope.from_json(stored[0]), attempt=0, not_before=self.clock())
+        await self.set_status(JobStatus.queued(envelope))
+        await self.push(envelope)
+        return True
+
+    async def close(self) -> None:
+        self._pushed.set()  # wake a waiting `reserve`

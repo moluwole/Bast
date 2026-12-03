@@ -24,6 +24,7 @@ if TYPE_CHECKING:
         Unauthenticated,
     )
     from bast.events import on
+    from bast.jobs import Job
     from bast.models import HasMany, Model, field
     from bast.models.query import Page, Query
     from bast.pipeline import run_action
@@ -44,6 +45,7 @@ _EXPORTS: Final[dict[str, str]] = {
     "Context": "bast._context",
     "HasMany": "bast.models",
     "InvalidInput": "bast.errors",
+    "Job": "bast.jobs",
     "MissingContextError": "bast.errors",
     "Model": "bast.models",
     "NotFound": "bast.errors",
@@ -101,6 +103,7 @@ __all__ = [
     "Context",
     "HasMany",
     "InvalidInput",
+    "Job",
     "MissingContextError",
     "Model",
     "NotFound",

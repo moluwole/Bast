@@ -1,0 +1,201 @@
+"""`Job.dispatch`: inputs and policy checked at once, the job queued only once the dispatching
+context commits (Review Focus 1), and never served by a door."""
+
+import logging
+
+import httpx
+import pytest
+
+from bast import Bast, InvalidInput, NotFound, PolicyDenied
+from bast._context import Context, context
+from bast.actions import registry
+from bast.actors import ActorRef
+from bast.errors import ConfigurationError
+from bast.hooks import get_hooks
+from bast.jobs import run_pending
+from bast.jobs.runtime import runtime
+from bast.pipeline import run_action
+from tests.jobs.conftest import SYSTEM, Build, Clock, audit_entries, driver, make_user, shop
+
+
+async def test_a_job_queued_by_an_action_that_then_fails_is_never_queued(build: Build) -> None:
+    await build()
+    ada = await make_user("ada@x.io")
+    with pytest.raises(RuntimeError):
+        await run_action(
+            registry["place_order"], {"label": "x", "fail": True}, actor=ada, organization_id=None, via="internal"
+        )
+    assert driver().queued() == []
+    assert driver()._statuses == {}  # pyright: ignore[reportPrivateUsage]  # no status written either
+    assert await run_pending() == 0
+    assert shop().runs == []
+
+
+async def test_a_job_queued_by_a_rolled_back_context_is_never_queued(build: Build) -> None:
+    await build()
+    job_ids: list[str] = []
+    with pytest.raises(RuntimeError):
+        async with context(actor=SYSTEM, org=None):
+            job_ids.append(await shop().RecordRun.dispatch(label="x"))
+            raise RuntimeError("roll back")
+    assert len(job_ids) == 1  # the id was handed out
+    assert await runtime().driver.get_status(job_ids[0]) is None
+    assert driver().queued() == []
+
+
+async def test_a_job_queued_by_a_successful_action_runs_as_the_queuing_user(build: Build) -> None:
+    await build()
+    ada = await make_user("ada@x.io")
+    job_id = await run_action(registry["place_order"], {"label": "hello"}, actor=ada, organization_id=None, via="rest")
+
+    status = await runtime().driver.get_status(job_id)
+    assert status is not None
+    assert (status.state, status.name, status.queue, status.attempts) == ("queued", "record_run", "default", 0)
+    assert status.queued_by == ActorRef(type="user", id=ada.id, organization_id=None)
+    assert shop().runs == []  # queued, not run
+
+    assert await run_pending() == 1
+    [ran] = shop().runs
+    assert (ran.actor, ran.via, ran.inputs) == (ada, "job", {"label": "hello"})
+
+    entries = await audit_entries(via="job")
+    assert [(e.action, e.actor_type, e.actor_id, e.outcome, e.inputs) for e in entries] == [
+        ("record_run", "user", ada.id, "succeeded", {"label": "hello"})
+    ]
+    done = await runtime().driver.get_status(job_id)
+    assert done is not None and (done.state, done.attempts, done.error) == ("succeeded", 1, None)
+    assert driver().queued() == []
+
+
+async def test_a_policy_refusal_at_dispatch_reaches_the_caller_and_queues_nothing(build: Build) -> None:
+    await build()
+    reader = await make_user("reader@x.io", roles=())
+    with pytest.raises(PolicyDenied):
+        await run_action(registry["place_order"], {"label": "x"}, actor=reader, organization_id=None, via="internal")
+    assert driver().queued() == []
+    assert await run_pending() == 0
+
+
+async def test_record_parameters_are_loaded_for_the_policy_at_dispatch(build: Build) -> None:
+    await build()
+    ada = await make_user("ada@x.io")
+    async with context(actor=SYSTEM, org=None):
+        await shop().TouchUser.dispatch(user_id=int(ada.id or 0))
+    with pytest.raises(NotFound):
+        async with context(actor=SYSTEM, org=None):
+            await shop().TouchUser.dispatch(user_id=999_999)
+    assert await run_pending() == 1
+    assert [run.inputs for run in shop().runs] == [{"user": int(ada.id or 0)}]
+
+
+@pytest.mark.parametrize("inputs", [{}, {"label": "x", "extra": 1}, {"label": ["not", "a", "string"]}])
+async def test_invalid_inputs_raise_at_dispatch(build: Build, inputs: dict[str, object]) -> None:
+    await build()
+    with pytest.raises(InvalidInput):
+        await shop().RecordRun.dispatch(**inputs)
+    with pytest.raises(InvalidInput):
+        async with context(actor=SYSTEM, org=None):
+            await shop().RecordRun.dispatch(**inputs)
+    assert driver().queued() == []
+
+
+async def test_outside_a_context_a_job_is_queued_at_once_as_a_system_actor(build: Build, clock: Clock) -> None:
+    await build()
+    job_id = await shop().RecordRun.dispatch(label="now")
+    [envelope] = driver().queued()
+    assert (envelope.job_id, envelope.actor, envelope.enqueued_at) == (
+        job_id,
+        ActorRef(type="system", id="dispatch", organization_id=None),
+        clock.now,
+    )
+    assert len(job_id) >= 22  # secrets.token_urlsafe(16)
+    assert await run_pending() == 1
+    assert shop().runs[0].actor.id == "dispatch"
+
+
+async def test_outside_a_context_an_explicit_actor_is_used(build: Build) -> None:
+    await build()
+    ada = await make_user("ada@x.io")
+    await shop().RecordRun.dispatch(label="as ada", actor=ada)
+    assert await run_pending() == 1
+    assert shop().runs[0].actor == ada
+
+
+async def test_inside_a_context_the_actor_cannot_be_chosen(build: Build) -> None:
+    await build()
+    ada = await make_user("ada@x.io")
+    with pytest.raises(ConfigurationError, match="outside a context"):
+        async with context(actor=SYSTEM, org=None):
+            await shop().RecordRun.dispatch(label="x", actor=ada)
+
+
+async def test_a_delayed_job_waits_for_the_clock(build: Build, clock: Clock) -> None:
+    await build()
+    await shop().RecordRun.dispatch(label="later", delay=60)
+    assert await run_pending() == 0
+    clock.advance(59.9)
+    assert await run_pending() == 0
+    clock.advance(0.1)
+    assert await run_pending() == 1
+
+
+async def test_a_failed_push_after_commit_is_logged_without_the_inputs(
+    build: Build, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await build()
+
+    async def broken(envelope: object) -> None:
+        raise ConnectionError("queue down")
+
+    monkeypatch.setattr(driver(), "push", broken)
+    with caplog.at_level(logging.ERROR, logger="bast.jobs"):
+        async with context(actor=SYSTEM, org=None) as ctx:
+            job_id = await shop().RecordRun.dispatch(label="top-secret-input")
+            assert isinstance(ctx, Context)
+    [record] = [r for r in caplog.records if r.name == "bast.jobs"]
+    assert "record_run" in record.getMessage() and job_id in record.getMessage() and "'default'" in record.getMessage()
+    assert "top-secret-input" not in caplog.text
+
+
+async def test_jobs_are_not_served_over_rest_or_graphql(build: Build) -> None:
+    app = await build()
+    job_names = {name for name, spec in registry.items() if issubclass(spec.action_cls, shop().Job)}
+    assert {"record_run", "flaky", "import_rows"} <= job_names
+    assert not job_names & {spec.name for spec in app.specs}
+    schema = app.graphql_schema.as_str()
+    assert "recordRun" not in schema and "importRows" not in schema
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post("/api/record-run", json={"label": "x"})
+    assert response.status_code in (404, 405)
+
+
+async def test_a_job_class_always_requires_the_jobs_feature(build: Build) -> None:
+    await build()
+    assert registry["record_run"].requires == ("jobs",)
+    assert registry["record_run"].internal is True
+
+
+async def test_without_the_jobs_feature_dispatch_is_a_configuration_error(build: Build) -> None:
+    app: Bast = await build(["database", "auth", "audit"])
+    assert get_hooks().jobs is None
+    assert "record_run" not in {spec.name for spec in app.specs}
+    with pytest.raises(ConfigurationError, match="'jobs' feature"):
+        await shop().RecordRun.dispatch(label="x")
+
+
+@pytest.mark.parametrize("name", ["delay", "actor"])
+def test_a_job_cannot_take_an_input_named_like_a_dispatch_argument(name: str) -> None:
+    from bast import Context, Job
+
+    namespace: dict[str, object] = {}
+    source = f"""
+class Clash(Job):
+    \"\"\"Clash.\"\"\"
+
+    policy = "public"
+
+    async def handle(self, ctx: Context, {name}: int) -> None: ...
+"""
+    with pytest.raises(ConfigurationError, match=f"cannot take {name}"):
+        exec(source, {"Job": Job, "Context": Context}, namespace)
+    assert "clash" not in registry

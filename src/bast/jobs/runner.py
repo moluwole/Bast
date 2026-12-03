@@ -1,0 +1,133 @@
+"""Running one reserved job: check its envelope, look its actor up again, run it through the
+pipeline, and settle it (acknowledged, retried or parked).
+
+What becomes of a run:
+
+- a signature missing or wrong (APP_KEY set): parked "failed", error "EnvelopeRejected", never run
+  and nothing looked up (see `bast.jobs.envelope`);
+- the actor no longer exists, is inactive, or has left the organization (Unauthenticated or
+  PolicyDenied while looking it up again): audited "denied", parked "denied", not retried;
+- the actor cannot be looked up in this app (ConfigurationError): audited "failed", parked
+  "failed", not retried: retrying cannot fix configuration (`jobs:retry` once it is fixed);
+- the job's policy refuses the actor (PolicyDenied): parked "denied", not retried;
+- any other error, its time limit included (TimeoutError): retried with backoff while it has
+  retries left, else parked "failed";
+- otherwise "succeeded", and acknowledged.
+
+The run itself (`run_action`, via "job") writes the attempt's one audit entry; the denials and
+failures above that stop a run before it starts are audited here instead, so every attempt has
+exactly one. `error` is always a class name, never a message.
+"""
+
+import asyncio
+import time
+from collections.abc import Callable
+from dataclasses import replace
+from typing import Any, Final, Literal
+
+from bast._context import Actor
+from bast.actions import ActionSpec, registry
+from bast.actors import resolve_actor
+from bast.errors import ConfigurationError, PolicyDenied, Unauthenticated
+from bast.hooks import AuditRecord, get_hooks
+from bast.jobs.drivers import QueueDriver
+from bast.jobs.envelope import Envelope, JobStatus, verify
+from bast.jobs.job import Job
+from bast.jobs.runtime import running_job
+from bast.pipeline import run_action
+
+MAX_BACKOFF: Final = 3600.0
+REJECTED: Final = "EnvelopeRejected"
+
+
+async def run_one(driver: QueueDriver, envelope: Envelope, *, clock: Callable[[], float] = time.time) -> None:
+    """Run `envelope`, reserved from `driver`, and settle it; `clock` gives the finishing time."""
+    if not verify(envelope):
+        await driver.park(envelope, state="failed", error=REJECTED)
+        return
+    spec = _job_spec(envelope.name)
+    if spec is None:
+        await driver.park(envelope, state="failed", error=ConfigurationError.__name__)
+        return
+
+    status = await driver.get_status(envelope.job_id) or JobStatus.queued(envelope)
+    await driver.set_status(replace(status, state="running", attempts=envelope.attempt + 1, error=None))
+
+    try:
+        actor = await resolve_actor(envelope.actor)
+    except (Unauthenticated, PolicyDenied) as exc:
+        await _audit(spec, envelope, "denied", type(exc).__name__)
+        await driver.park(envelope, state="denied", error=type(exc).__name__)
+        return
+    except ConfigurationError as exc:
+        await _audit(spec, envelope, "failed", type(exc).__name__)
+        await driver.park(envelope, state="failed", error=type(exc).__name__)
+        return
+    except Exception as exc:
+        await _audit(spec, envelope, "failed", type(exc).__name__)
+        await _failed(driver, spec, envelope, exc)
+        return
+
+    try:
+        with running_job(driver, envelope.job_id):
+            await run_action(
+                spec,
+                envelope.inputs,
+                actor=actor,
+                organization_id=envelope.organization_id,
+                via="job",
+                timeout=envelope.timeout,
+            )
+    except PolicyDenied as exc:
+        await driver.park(envelope, state="denied", error=type(exc).__name__)
+        return
+    except Exception as exc:
+        await _failed(driver, spec, envelope, exc)
+        return
+    status = await driver.get_status(envelope.job_id) or JobStatus.queued(envelope)
+    await driver.set_status(replace(status, state="succeeded", finished_at=clock()))
+    await driver.ack(envelope)
+
+
+async def _failed(driver: QueueDriver, spec: ActionSpec, envelope: Envelope, exc: Exception) -> None:
+    error = type(exc).__name__
+    if envelope.attempt < envelope.max_retries:
+        status = await driver.get_status(envelope.job_id) or JobStatus.queued(envelope)
+        await driver.set_status(replace(status, state="retrying", error=error))
+        await driver.retry(envelope, delay=backoff(spec, envelope.attempt + 1))
+    else:
+        await driver.park(envelope, state="failed", error=error)
+
+
+def backoff(spec: ActionSpec, retry: int) -> float:
+    """Seconds before retry number `retry` (1 for the first): `backoff * 2**(retry-1)`, at most an hour."""
+    base: float = getattr(spec.action_cls, "backoff")
+    return min(base * 2 ** (retry - 1), MAX_BACKOFF)
+
+
+def _job_spec(name: str) -> ActionSpec | None:
+    spec = registry.get(name)
+    if spec is None or not issubclass(spec.action_cls, Job):
+        return None
+    return spec
+
+
+async def _audit(spec: ActionSpec, envelope: Envelope, outcome: Literal["denied", "failed"], error: str) -> None:
+    """The attempt's audit entry when it stopped before the run (which audits itself), with the
+    pipeline's rule: actions that mutate, or audit their reads."""
+    sink = get_hooks().audit
+    if sink is None or not (spec.mutates or spec.audit_reads):
+        return
+    first = next(iter(spec.record_params), None)
+    record_id: Any = None if first is None else envelope.inputs.get(f"{first}_id")
+    entry = AuditRecord(
+        actor=Actor(type=envelope.actor.type, id=envelope.actor.id),
+        organization_id=envelope.organization_id,
+        action=spec.name,
+        via="job",
+        record_id=record_id if isinstance(record_id, int) else None,
+        inputs=envelope.inputs,
+        outcome=outcome,
+        error=error,
+    )
+    await asyncio.shield(sink.record(entry))

@@ -1,0 +1,125 @@
+"""Jobs and the actions that queue them (tests/jobs/): what each run saw, kept in `runs`.
+
+It declares no models of its own (`TouchUser` takes the framework's `User`), so a test can evict it from `sys.modules` and build a fresh app:
+importing it again registers its policies, actions and jobs, with empty `runs` and `controls`.
+"""
+
+import asyncio
+from dataclasses import dataclass, field
+from typing import Any
+
+from bast import Action, Context, Job, policy
+from bast._context import Actor, Via
+from bast.auth import User
+
+
+@dataclass(frozen=True)
+class Run:
+    job: str
+    actor: Actor
+    organization_id: int | None
+    via: Via
+    inputs: dict[str, Any]
+
+
+@dataclass
+class Controls:
+    failures: int = 0
+    """How many more runs of `Flaky` fail."""
+    reached: asyncio.Event = field(default_factory=asyncio.Event)
+    release: asyncio.Event = field(default_factory=asyncio.Event)
+
+
+runs: list[Run] = []
+controls = Controls()
+
+
+@policy("jobs.record")
+def _editors(actor: Actor, record: Any | None) -> bool:
+    return actor.has_role("editor")
+
+
+@policy("jobs.anyone")
+def _anyone(actor: Actor, record: Any | None) -> bool:
+    return True
+
+
+
+class RecordRun(Job):
+    """Record who ran it."""
+
+    policy = "jobs.record"
+
+    async def handle(self, ctx: Context, label: str) -> None:
+        runs.append(Run("record_run", ctx.actor, ctx.organization_id, ctx.via, {"label": label}))
+
+
+class TouchUser(Job):
+    """Record the user it was given."""
+
+    policy = "jobs.anyone"
+
+    async def handle(self, ctx: Context, user: User) -> None:
+        runs.append(Run("touch_user", ctx.actor, ctx.organization_id, ctx.via, {"user": user.id}))
+
+
+class Flaky(Job):
+    """Fail while `controls.failures` is above zero."""
+
+    policy = "jobs.anyone"
+    retries = 3
+    backoff = 5.0
+
+    async def handle(self, ctx: Context) -> None:
+        runs.append(Run("flaky", ctx.actor, ctx.organization_id, ctx.via, {}))
+        if controls.failures > 0:
+            controls.failures -= 1
+            raise RuntimeError("the secret detail of a failure")
+
+
+class AlwaysFails(Job):
+    """Always fail."""
+
+    policy = "jobs.anyone"
+    retries = 2
+    backoff = 0
+
+    async def handle(self, ctx: Context) -> None:
+        runs.append(Run("always_fails", ctx.actor, ctx.organization_id, ctx.via, {}))
+        raise RuntimeError("the secret detail of a failure")
+
+
+class Slow(Job):
+    """Take longer than its time limit."""
+
+    policy = "jobs.anyone"
+    retries = 1
+    backoff = 0
+    timeout = 0.05
+
+    async def handle(self, ctx: Context) -> None:
+        runs.append(Run("slow", ctx.actor, ctx.organization_id, ctx.via, {}))
+        await asyncio.sleep(5)
+
+
+class ImportRows(Job):
+    """Report progress, then wait to be released."""
+
+    policy = "jobs.anyone"
+
+    async def handle(self, ctx: Context) -> None:
+        await ctx.progress(4000, 20000, "rows")
+        controls.reached.set()
+        await controls.release.wait()
+
+
+class PlaceOrder(Action):
+    """Queue a `RecordRun`, then fail if asked to."""
+
+    policy = "authenticated"
+
+    async def handle(self, ctx: Context, label: str, fail: bool = False) -> str:
+        job_id = await RecordRun.dispatch(label=label)
+        if fail:
+            raise RuntimeError("the order could not be placed")
+        return job_id

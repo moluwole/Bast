@@ -11,10 +11,6 @@ if TYPE_CHECKING:
     from bast.app import Bast
 
 
-async def _close() -> None:
-    """Release what the feature holds (a Redis client, once the runtime opens one)."""
-
-
 class JobsModule(Module):
     @override
     def drivers(self, settings: Settings) -> tuple[tuple[str, str], ...]:
@@ -29,8 +25,13 @@ class JobsModule(Module):
 
     @override
     def install(self, app: "Bast", hooks: Hooks) -> None:
-        # `hooks.jobs` is filled in as the worker arrives (`hooks.actors` is the `auth` feature's).
-        hooks.shutdown = (*hooks.shutdown, _close)
+        from bast.jobs.runtime import build_runtime, register_handler
+
+        # Who a job runs as is looked up through `hooks.actors` (the `auth` feature's).
+        runtime = build_runtime(app.settings)
+        hooks.jobs = runtime
+        hooks.shutdown = (*hooks.shutdown, runtime.close)
+        register_handler()
 
 
 MODULE: Final = JobsModule(name="jobs", imports=("bast.jobs",), driven_by="QUEUE_DRIVER=redis")

@@ -87,9 +87,23 @@ async def _run_lifespan(app: Bast) -> None:
     await app({"type": "lifespan", "asgi": {"version": "3.0"}}, receive, send)
 
 
-async def test_the_jobs_module_registers_a_shutdown_callback(fresh_process: None) -> None:
-    Bast(features=["jobs"], settings=Settings(queue_driver="memory"))
-    assert len(get_hooks().shutdown) == 1
+async def test_the_jobs_module_closes_its_queue_driver_on_shutdown(
+    fresh_process: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bast.jobs.runtime import JobsRuntime
+
+    app = Bast(features=["jobs"], settings=Settings(queue_driver="memory"))
+    runtime = get_hooks().jobs
+    assert isinstance(runtime, JobsRuntime)
+    assert get_hooks().shutdown == (runtime.close,)
+    closed: list[bool] = []
+
+    async def close() -> None:
+        closed.append(True)
+
+    monkeypatch.setattr(runtime.driver, "close", close)
+    await _run_lifespan(app)
+    assert closed == [True]
 
 
 async def test_shutdown_callbacks_run_in_reverse_order_on_lifespan_shutdown(fresh_process: None) -> None:

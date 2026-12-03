@@ -59,10 +59,14 @@ async def run_action(
     organization_id: int | None,
     via: Via,
     render: Callable[[Any], Any] | None = None,
+    timeout: float | None = None,
 ) -> Any:
     """Run the action described by `spec` for `actor` in `organization_id`; return what `handle`
     returns, or with `render`, `render(` that `)`, computed inside the action's context before its
-    transaction ends (the audit entry still records the id of the record `handle` returned)."""
+    transaction ends (the audit entry still records the id of the record `handle` returned).
+
+    With `timeout` (seconds), an action not done in time is cancelled, rolled back, and fails with
+    TimeoutError (audited as such): the job worker's time limit."""
     _ensure_available(spec, get_hooks().features)
     try:
         validated = spec.input_model.model_validate(dict(raw_input))
@@ -90,19 +94,22 @@ async def run_action(
             # the action itself, so the context does not record an entry of its own. Inside a REST
             # request it runs on the request's session, in the caller lookup's transaction, and
             # ends that transaction where its own would end.
-            async with open_context(
-                actor=actor,
-                org=organization_id,
-                via=via,
-                label=spec.name,
-                defer_events=True,
-                read_only=not spec.mutates,
-                audit_writes=False,
-                join_request="finish",
-            ) as ctx:
+            async with (
+                asyncio.timeout(timeout),
+                open_context(
+                    actor=actor,
+                    org=organization_id,
+                    via=via,
+                    label=spec.name,
+                    defer_events=True,
+                    read_only=not spec.mutates,
+                    audit_writes=False,
+                    join_request="finish",
+                ) as ctx,
+            ):
                 opened = ctx
                 events = ctx.pending_events
-                records = await _load_records(spec, validated)
+                records = await load_records(spec, validated)
                 phase = "run"
                 first = None if first_param is None else records[first_param]
                 await policies.check(spec.policy, actor, first)
@@ -156,8 +163,8 @@ async def _release_request() -> None:
         await provider.release_request()
 
 
-async def _load_records(spec: ActionSpec, validated: Any) -> dict[str, Any]:
-    """Every record parameter's record (None for an optional one not given), through the record hook."""
+async def load_records(spec: ActionSpec, validated: Any) -> dict[str, Any]:
+    """Framework-internal (the pipeline, and `Job.dispatch`'s policy check): every record parameter's record (None for an optional one not given), through the record hook."""
     if not spec.record_params:
         return {}
     loader = get_hooks().records

@@ -1,0 +1,252 @@
+"""The REST door: routes generated from ActionSpecs.
+
+Routing (everything under `/api`; `{id}` is the record id):
+
+    list    GET    /api/{plural}                (query parameters are the input)
+    get     GET    /api/{plural}/{id}
+    create  POST   /api/{plural}                -> 201
+    update  PATCH  /api/{plural}/{id}
+    delete  DELETE /api/{plural}/{id}           -> 204, empty body
+    action with a record parameter   POST /api/{plural}/{id}/{verb}
+    action with `path`               POST /api{path}
+    any other action                 POST /api/{name}
+
+`{plural}` and `{name}` are kebab-cased (`order_items` -> `order-items`). `{id}` fills the first
+record parameter (`<param>_id`); it must be a non-negative integer of at most 18 digits, anything
+else is `not_found` (a route never reveals what an id looks like). POST and PATCH take a JSON
+object body (an empty body is `{}`); GET and DELETE take query parameters, each at most once. The
+URL's id may not also be sent as input.
+
+Every handler: `resolve_request` -> `run_action(..., via="rest")` -> JSON. For actions whose
+policy is "public" the organization header is ignored (ruling R14): credentials are still
+resolved, but the action runs in no organization. A `BastError` becomes the standard error body
+and status; anything else is logged on the `bast.rest` logger and answered with a generic 500.
+"""
+
+import logging
+import re
+from collections.abc import Awaitable, Callable, Iterable
+from dataclasses import dataclass
+from typing import Any, Final, cast
+
+import orjson
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import Response
+from starlette.routing import Route
+
+from bast.actions import ActionSpec
+from bast.doors import audit_refused_caller, error_details, resolve_caller, served
+from bast.errors import BastError, ConfigurationError, InvalidInput, NotFound
+from bast.pipeline import run_action
+from bast.serialization import to_jsonable
+from bast.settings import Settings
+
+logger = logging.getLogger("bast.rest")
+
+PREFIX: Final = "/api"
+_ID_RE: Final = re.compile(r"[0-9]{1,18}")
+_BODY_METHODS: Final = frozenset({"POST", "PATCH"})
+_INTERNAL_MESSAGE: Final = "Internal server error"
+
+
+@dataclass(frozen=True)
+class RestRoute:
+    """Where one action is served."""
+
+    method: str
+    path: str
+    spec: ActionSpec
+    id_field: str | None
+    """The input field the URL's `{id}` fills, when the path has one."""
+    status: int = 200
+
+
+# --- planning -------------------------------------------------------------------------------------
+
+
+def plan_routes(specs: Iterable[ActionSpec]) -> list[RestRoute]:
+    """The route of every served (non-internal) spec; `ConfigurationError` if two of them could match
+    the same request."""
+    planned: list[RestRoute] = []
+    for spec in served(specs):
+        route = _route_for(spec)
+        for other in planned:
+            if other.method == route.method and _overlap(other.path, route.path):
+                raise ConfigurationError(
+                    f"REST route clash: {route.method} {route.path} ({route.spec.name}) and "
+                    f"{other.method} {other.path} ({other.spec.name})"
+                )
+        planned.append(route)
+    return planned
+
+
+def _kebab(name: str) -> str:
+    return name.replace("_", "-")
+
+
+def _route_for(spec: ActionSpec) -> RestRoute:
+    first = next(iter(spec.record_params), None)
+    id_field = None if first is None else f"{first}_id"
+    if spec.crud_op is not None:
+        if spec.resource is None:
+            raise ConfigurationError(f"CRUD action {spec.name} has no resource model")
+        base = f"{PREFIX}/{_kebab(spec.resource.__bast__.plural)}"
+        if spec.crud_op == "list":
+            return RestRoute("GET", base, spec, None)
+        if spec.crud_op == "create":
+            return RestRoute("POST", base, spec, None, status=201)
+        if id_field is None:
+            raise ConfigurationError(f"CRUD action {spec.name} has no record parameter for its id")
+        method, status = {"get": ("GET", 200), "update": ("PATCH", 200), "delete": ("DELETE", 204)}[spec.crud_op]
+        return RestRoute(method, f"{base}/{{id}}", spec, id_field, status=status)
+    if spec.path is not None:
+        path = spec.path
+        if not path.startswith("/") or path == "/" or "{" in path or "}" in path or "//" in path:
+            raise ConfigurationError(
+                f"Action {spec.name}: `path` must be a literal path like '/auth/login', got {path!r}"
+            )
+        return RestRoute("POST", f"{PREFIX}{path.rstrip('/')}", spec, None)
+    if first is not None:
+        model = spec.record_params[first]
+        return RestRoute("POST", f"{PREFIX}/{_kebab(model.__bast__.plural)}/{{id}}/{spec.verb}", spec, id_field)
+    return RestRoute("POST", f"{PREFIX}/{_kebab(spec.name)}", spec, None)
+
+
+def _overlap(a: str, b: str) -> bool:
+    """Could one request path match both templates? (`{id}` matches any one segment.)"""
+    left, right = a.split("/"), b.split("/")
+    return len(left) == len(right) and all(
+        x == y or x.startswith("{") or y.startswith("{") for x, y in zip(left, right)
+    )
+
+
+# --- serving --------------------------------------------------------------------------------------
+
+
+type Endpoint = Callable[[Request], Awaitable[Response]]
+
+
+def build_routes(specs: Iterable[ActionSpec], settings: Settings) -> list[Route]:
+    """Starlette routes for `specs`: one route per path, dispatching on the method."""
+    by_path: dict[str, dict[str, RestRoute]] = {}
+    for route in plan_routes(specs):
+        by_path.setdefault(route.path, {})[route.method] = route
+    return [
+        Route(path, _endpoint(methods, settings), methods=sorted(methods)) for path, methods in by_path.items()
+    ]
+
+
+def _endpoint(methods: dict[str, RestRoute], settings: Settings) -> Endpoint:
+    async def endpoint(request: Request) -> Response:
+        method = "GET" if request.method == "HEAD" else request.method
+        return await handle(methods[method], request, settings)
+
+    return endpoint
+
+
+async def handle(route: RestRoute, request: Request, settings: Settings) -> Response:
+    """Run `route`'s action for `request` and answer with its JSON result or the error body."""
+    try:
+        record_id = _record_id(route, request)
+        try:
+            actor, organization_id = await resolve_caller(route.spec, request.headers, settings)
+        except BastError as exc:
+            await audit_refused_caller(route.spec, request.headers, settings, exc, "rest")
+            raise
+        raw = await _read_input(route, request, record_id)
+        result = await run_action(route.spec, raw, actor=actor, organization_id=organization_id, via="rest")
+        if route.status == 204:
+            return Response(status_code=204)
+        return json_response(to_jsonable(result), route.status)
+    except BastError as exc:
+        return error_response(exc, action=route.spec.name)
+    except Exception:
+        logger.exception("Unhandled error in action %s", route.spec.name)
+        return internal_error_response()
+
+
+def _record_id(route: RestRoute, request: Request) -> int | None:
+    if route.id_field is None:
+        return None
+    value = cast(str, request.path_params.get("id", ""))
+    if not _ID_RE.fullmatch(value):
+        raise NotFound()
+    return int(value)
+
+
+async def _read_input(route: RestRoute, request: Request, record_id: int | None) -> dict[str, Any]:
+    raw: dict[str, Any]
+    if request.method in _BODY_METHODS:
+        raw = await _json_object(request)
+    else:
+        raw = {}
+        for key, value in request.query_params.multi_items():
+            if key in raw:
+                raise InvalidInput(f"Query parameter {key!r} was sent more than once", details={key: "Sent more than once"})
+            raw[key] = value
+    if route.id_field is not None:
+        if route.id_field in raw:
+            raise InvalidInput(
+                f"{route.id_field} is given by the URL and may not be sent again",
+                details={route.id_field: "Given by the URL"},
+            )
+        raw[route.id_field] = record_id
+    return raw
+
+
+async def _json_object(request: Request) -> dict[str, Any]:
+    body = await request.body()
+    if not body.strip():
+        return {}
+    try:
+        parsed: object = orjson.loads(body)
+    except orjson.JSONDecodeError:
+        raise InvalidInput("The request body is not valid JSON") from None
+    if not isinstance(parsed, dict):
+        raise InvalidInput("The request body must be a JSON object")
+    return cast(dict[str, Any], parsed)
+
+
+# --- responses ------------------------------------------------------------------------------------
+
+
+def json_response(content: Any, status: int = 200, headers: dict[str, str] | None = None) -> Response:
+    """`content` (already plain JSON values) encoded with orjson."""
+    return Response(orjson.dumps(content), status_code=status, headers=headers, media_type="application/json")
+
+
+def error_body(code: str, message: str, details: Any = None) -> dict[str, Any]:
+    return {"error": {"code": code, "message": message, "details": details}}
+
+
+def error_response(exc: BastError, *, action: str | None = None) -> Response:
+    """The standard error body for `exc`. Server-side errors never show their message."""
+    if exc.status >= 500:
+        logger.error("Server error in action %s", action, exc_info=exc)
+        return internal_error_response()
+    return json_response(error_body(exc.code, exc.message, error_details(exc)), exc.status)
+
+
+def internal_error_response() -> Response:
+    return json_response(error_body("internal_error", _INTERNAL_MESSAGE), 500)
+
+
+async def http_exception_handler(request: Request, exc: Exception) -> Response:
+    """Starlette's own 404 (no route) and 405 (wrong method) in the standard error body."""
+    status = exc.status_code if isinstance(exc, HTTPException) else 500
+    headers = exc.headers if isinstance(exc, HTTPException) else None
+    if status == 404:
+        return json_response(error_body("not_found", "Not found"), 404)
+    if status == 405:
+        return json_response(error_body("method_not_allowed", "Method not allowed"), 405, dict(headers or {}))
+    if status >= 500:
+        return internal_error_response()
+    return json_response(error_body("bad_request", "Bad request"), status)
+
+
+async def unhandled_exception_handler(request: Request, exc: Exception) -> Response:
+    """Last resort for errors outside an action handler: logged, never shown."""
+    logger.error("Unhandled error", exc_info=exc)
+    return internal_error_response()
+

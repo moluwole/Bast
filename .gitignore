@@ -58,3 +58,10 @@ bast.egg-info
 # Installer logs
 pip-log.txt
 pip-delete-this-directory.txt
+# Python build artifacts
+__pycache__/
+*.egg-info/
+.pytest_cache/
+dist/
+build/
+.venv/

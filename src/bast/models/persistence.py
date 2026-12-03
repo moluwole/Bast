@@ -1,0 +1,234 @@
+"""Saving, deleting and loading relations of model instances, always in the current `Context`.
+
+Tenancy write rules are enforced at one place, the flush boundary (ruling R10): a
+`before_flush` listener on every Bast session checks everything about to be
+written, however it got into the session (`save()`, an attribute changed without
+`save()` and then autoflushed or committed, a cascade, `session.add`):
+
+- a new tenant row takes the context's organization (none in the context: PolicyDenied);
+- `organization_id` never changes and must equal the context's organization (else PolicyDenied),
+  for inserts, updates and deletes alike;
+- nothing at all is written in a read-only context (an action declared `mutates = False`):
+  ConfigurationError;
+- every new or changed belongs-to id pointing at a tenant model must exist in the context's
+  organization (else InvalidInput naming the field); with no organization in the context such a
+  reference is PolicyDenied, whichever model holds it.
+
+`save()` and `delete()` are thin: add (or delete) and flush (they only pre-check the same
+organization rule without I/O, so a foreign instance is refused even when it has no changes). If the flush is refused they take
+back their own change to the session, so a caught error leaves nothing behind to be committed.
+"""
+
+from collections.abc import Iterable
+from typing import Any
+
+from sqlalchemy import event, select
+from sqlalchemy import inspect as sa_inspect
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import InstanceState, Session, UOWTransaction
+
+from bast._context import SESSION_CONTEXT_KEY, Context, current_context
+from bast.db import BastSession
+from bast.errors import BastError, ConfigurationError, InvalidInput, MissingContextError, PolicyDenied
+from bast.models.base import Model
+from bast.settings import get_settings
+
+
+async def save(obj: Model) -> None:
+    """Insert or update `obj` and flush it, so generated values (`id`, timestamps) are set."""
+    ctx = current_context()
+    session = ctx.session
+    was_attached = obj in session
+    try:
+        if not type(obj).__bast__.global_model:
+            # Same rule as the flush check; also refuses a foreign instance with no pending
+            # changes, which the flush would otherwise skip silently.
+            _check_organization(ctx, obj, sa_inspect(obj))
+        session.add(obj)
+        await session.flush()
+    except BastError:
+        await _undo_save(session, obj, was_attached)
+        raise
+    except IntegrityError as exc:  # the transaction is rolled back; the context fails as a whole
+        raise InvalidInput(
+            f"This {type(obj).__name__} conflicts with existing data or is missing a required value"
+        ) from exc
+
+
+async def delete(obj: Model) -> None:
+    """Delete a saved `obj`."""
+    ctx = current_context()
+    state: InstanceState[Any] = sa_inspect(obj)
+    if state.key is None:
+        if not type(obj).__bast__.global_model:
+            _check_organization(ctx, obj, state)  # a foreign instance is denied, not "unsaved"
+        raise InvalidInput(f"This {type(obj).__name__} has not been saved, so it cannot be deleted")
+    session = ctx.session
+    was_attached = obj in session
+    await session.delete(obj)
+    try:
+        await session.flush()
+    except BastError:
+        if not was_attached and obj in session:
+            session.expunge(obj)
+        raise
+    except IntegrityError as exc:
+        raise InvalidInput(f"This {type(obj).__name__} is still referenced by other records") from exc
+
+
+async def related(obj: Model, name: str) -> Any:
+    """Load a relation through the scoped query API.
+
+    A belongs-to gives the related instance (or None); a has-many gives a list of at most
+    `max_page_size` records, ordered by id (page through `Target.where(...)` for more).
+    """
+    relation = type(obj).__bast__.relations.get(name)
+    if relation is None:
+        raise InvalidInput(
+            f"{type(obj).__name__} has no relation {name!r}", details={name: "Unknown relation"}
+        )
+    target = _target(relation.target)
+    if relation.kind == "belongs_to":
+        assert relation.column is not None
+        target_id = getattr(obj, relation.column)
+        if target_id is None:
+            return None
+        return await target.query().where(id=target_id).first()
+    assert relation.remote_column is not None
+    own_id = getattr(obj, "id", None)
+    if own_id is None:
+        return []
+    cap = get_settings().max_page_size
+    return await target.query().where(**{relation.remote_column: own_id}).order_by("id").limit(cap).get()
+
+
+async def _undo_save(session: AsyncSession, obj: Model, was_attached: bool) -> None:
+    """Take back what a refused `save()` put into the session."""
+    state: InstanceState[Any] = sa_inspect(obj)
+    if not was_attached or state.key is None:
+        if obj in session:
+            session.expunge(obj)
+        return
+    columns = set(type(obj).__table__.c.keys())
+    changed = [attr.key for attr in state.attrs if attr.history.has_changes()]
+    relations = [key for key in changed if key not in columns]
+    if relations:
+        session.expire(obj, relations)
+    restore = [key for key in changed if key in columns]
+    if restore:
+        with session.no_autoflush:
+            await session.refresh(obj, attribute_names=restore)
+
+
+# --- the flush boundary --------------------------------------------------------------------------
+
+
+def _before_flush(session: Session, flush_context: UOWTransaction, instances: Iterable[Any] | None) -> None:
+    ctx: Context | None = session.info.get(SESSION_CONTEXT_KEY)
+    if ctx is not None and ctx.read_only:
+        if session.new or session.deleted or any(session.is_modified(obj) for obj in session.dirty):
+            raise ctx.refuse_write()
+        return
+    deleted = set(session.deleted)
+    for obj in deleted:
+        if isinstance(obj, Model) and not type(obj).__bast__.global_model:
+            _check_organization(ctx, obj, sa_inspect(obj))
+    for obj in [*session.new, *session.dirty]:
+        if not isinstance(obj, Model) or obj in deleted:
+            continue
+        state: InstanceState[Any] = sa_inspect(obj)
+        if not type(obj).__bast__.global_model:
+            org = _check_organization(ctx, obj, state)
+            if state.key is None and state.dict.get("organization_id") is None:
+                setattr(obj, "organization_id", org)  # noqa: B010  (not declared on every model)
+        _check_references(session, ctx, obj, state)
+
+
+event.listen(BastSession, "before_flush", _before_flush)
+
+
+def _check_organization(ctx: Context | None, obj: Model, state: InstanceState[Any]) -> int:
+    """The context's organization, if `obj` may be written in it; otherwise PolicyDenied."""
+    name = type(obj).__name__
+    if ctx is None:
+        raise MissingContextError(f"Writing a {name} needs a Bast context")
+    org = ctx.organization_id
+    if org is None:
+        raise PolicyDenied(f"A {name} belongs to an organization, and this context has none")
+    current = state.dict.get("organization_id")
+    if state.key is None:
+        allowed = current is None or current == org
+    else:
+        history = state.attrs["organization_id"].history
+        original = (history.deleted or history.unchanged or (None,))[0]
+        allowed = original == org and current == org
+    if not allowed:
+        raise PolicyDenied(f"This {name} belongs to another organization or cannot be moved to one")
+    return org
+
+
+def _check_references(session: Session, ctx: Context | None, obj: Model, state: InstanceState[Any]) -> None:
+    """Every belongs-to id that may be written must point at a record in the context's org.
+
+    Rather than predicting which of the FK column and a held related instance SQLAlchemy will write,
+    both are checked whenever either changed; if both changed and disagree, that is rejected.
+    """
+    is_new = state.key is None
+    for relation in type(obj).__bast__.relations.values():
+        if relation.kind != "belongs_to":
+            continue
+        assert relation.column is not None
+        target = _target(relation.target)
+        if target.__bast__.global_model:
+            continue
+        column_changed = is_new or state.attrs[relation.column].history.has_changes()
+        relation_held = relation.name in state.dict
+        relation_changed = relation_held and state.attrs[relation.name].history.has_changes()
+        if not (column_changed or relation_changed):
+            continue
+        candidates: list[Any] = []
+        column_value = state.dict.get(relation.column)
+        if column_value is not None:
+            candidates.append(column_value)
+        if relation_held and state.dict[relation.name] is not None:
+            assigned_state: InstanceState[Any] = sa_inspect(state.dict[relation.name])
+            if assigned_state.key is not None:  # a pending instance is inserted under the same checks
+                assigned_id = assigned_state.key[1][0]
+                if column_changed and relation_changed and column_value not in (None, assigned_id):
+                    raise InvalidInput(
+                        f"{relation.column} and {relation.name} disagree; set only one of them",
+                        details={relation.column: f"Disagrees with {relation.name}"},
+                    )
+                candidates.append(assigned_id)
+        for target_id in dict.fromkeys(candidates):
+            _check_reference(session, ctx, obj, relation.column, target, target_id)
+
+
+def _check_reference(
+    session: Session, ctx: Context | None, obj: Model, column: str, target: type[Model], target_id: Any
+) -> None:
+    missing = InvalidInput(
+        f"{column}: no {target.__name__} with id {target_id}",
+        details={column: f"No {target.__name__} with this id"},
+    )
+    if isinstance(target_id, bool) or not isinstance(target_id, int) or not -(2**63) <= target_id < 2**63:
+        raise missing
+    where = f"{type(obj).__name__}.{column}"
+    if ctx is None:
+        raise MissingContextError(f"Writing {where} needs a Bast context")
+    if ctx.organization_id is None:
+        raise PolicyDenied(f"{where}: a reference to a {target.__name__} requires an organization context")
+    table = target.__table__
+    with session.no_autoflush:
+        found = session.scalar(
+            select(table.c.id).where(table.c.id == target_id, table.c.organization_id == ctx.organization_id)
+        )
+    if found is None:
+        raise missing
+
+
+def _target(target: type[Model] | None) -> type[Model]:
+    if target is None:
+        raise ConfigurationError("Models are not configured yet; call bast.models.registry.configure()")
+    return target

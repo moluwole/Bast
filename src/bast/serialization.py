@@ -1,0 +1,65 @@
+"""Turning action results into JSON: what every door sends back.
+
+`to_jsonable` converts a result into plain JSON values (dict, list, str, int, float, bool, None):
+
+- a `Model` through its output model (`Model.output_model()`), so only declared fields leave;
+- a `Page` as `{"items": [...], "next_cursor": ...}`;
+- `Decimal` as a string (no float rounding); `datetime` as ISO-8601 with its offset, UTC as `Z`
+  (a naive datetime is taken to be UTC); `date` as ISO-8601;
+- a pydantic `BaseModel` via `model_dump(mode="json")`;
+- dicts (string keys), lists and tuples recursively.
+
+Anything else is a `TypeError`: a result the framework does not know how to show is a bug, never
+something to guess at (`repr` could leak internals).
+"""
+
+from datetime import UTC, date, datetime
+from decimal import Decimal
+from typing import Any, cast
+
+import orjson
+from pydantic import BaseModel
+
+from bast.models.base import Model
+from bast.models.query import Page
+
+
+def to_jsonable(value: object) -> Any:
+    """`value` as plain JSON values; `TypeError` for anything not listed in the module docstring."""
+    if value is None or isinstance(value, bool | int | float | str):
+        return value
+    if isinstance(value, Model):
+        return type(value).output_model().model_validate(value).model_dump(mode="json")
+    if isinstance(value, Page):
+        page = cast(Page[Model], value)
+        return {"items": [to_jsonable(item) for item in page.items], "next_cursor": page.next_cursor}
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, datetime):
+        return _datetime(value)
+    if isinstance(value, date):
+        return value.isoformat()
+    if isinstance(value, BaseModel):
+        return value.model_dump(mode="json")
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for key, item in cast(dict[object, object], value).items():
+            if not isinstance(key, str):
+                raise TypeError(f"Cannot serialize a dict key of type {type(key).__name__}")
+            out[key] = to_jsonable(item)
+        return out
+    if isinstance(value, list | tuple):
+        return [to_jsonable(item) for item in cast(list[object] | tuple[object, ...], value)]
+    raise TypeError(f"Cannot serialize a value of type {type(value).__name__}")
+
+
+def dumps(value: object) -> bytes:
+    """`value` encoded as JSON bytes (through `to_jsonable`)."""
+    return orjson.dumps(to_jsonable(value))
+
+
+def _datetime(value: datetime) -> str:
+    aware = value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+    text = aware.isoformat()
+    # The same spelling pydantic uses for model output: UTC as "Z".
+    return text[:-6] + "Z" if text.endswith("+00:00") else text

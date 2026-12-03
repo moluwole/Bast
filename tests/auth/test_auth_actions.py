@@ -1,0 +1,567 @@
+"""The built-in account flows: register, login, refresh, logout, password reset, invitations, API keys."""
+
+import json
+import logging
+import re
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import pytest
+
+from bast.actions import Action, registry, spec_for
+from bast.audit import AuditEntry
+from bast.auth import (
+    ApiKey,
+    Invitation,
+    Membership,
+    PasswordReset,
+    RefreshToken,
+    User,
+    decode_access_token,
+    hash_password,
+    hash_token,
+    new_api_key,
+    new_opaque_token,
+    resolve_request,
+    verify_password,
+)
+from bast.auth.actions import (
+    AcceptInvitation,
+    CreateApiKey,
+    InviteMember,
+    Login,
+    Logout,
+    Refresh,
+    Register,
+    RequestPasswordReset,
+    ResetPassword,
+)
+from bast._context import ANONYMOUS, Actor, Context, context, system
+from bast.db import Database
+from bast.errors import InvalidInput, PolicyDenied, Unauthenticated
+from bast.mail import ConsoleMailer, configure_mailer, get_mailer
+from bast.pipeline import run_action
+from bast.settings import Settings
+from bast.tenancy import Organization
+
+SYSTEM = system("test")
+PASSWORD = "correct horse battery staple"
+
+
+async def run(
+    action: type[Action], payload: dict[str, Any], *, actor: Actor = ANONYMOUS, org: int | None = None
+) -> Any:
+    return await run_action(spec_for(action), payload, actor=actor, organization_id=org, via="internal")
+
+
+async def register(email: str = "Owner@Example.com ", org_name: str = "Acme Corp") -> dict[str, Any]:
+    return await run(
+        Register, {"email": email, "password": PASSWORD, "name": "Owner", "organization_name": org_name}
+    )
+
+
+def outbox() -> ConsoleMailer:
+    mailer = get_mailer()
+    assert isinstance(mailer, ConsoleMailer)
+    return mailer
+
+
+def token_in(body: str) -> str:
+    match = re.search(r"token: (\S+)", body)
+    assert match is not None, body
+    return match.group(1)
+
+
+def user_actor(user_id: int, *roles: str) -> Actor:
+    return Actor(type="user", id=str(user_id), roles=frozenset(roles))
+
+
+# --- registration and login ----------------------------------------------------------------------
+
+
+async def test_register_creates_owner_membership(database: Database) -> None:
+    result = await register()
+    assert set(result) == {"access_token", "refresh_token", "token_type", "organization_id"}
+    assert result["token_type"] == "bearer"
+    user_id = decode_access_token(result["access_token"])
+    async with context(actor=SYSTEM, org=None):
+        user = await User.find_or_fail(user_id)
+        assert user.email == "owner@example.com"
+        assert user.password_hash != PASSWORD and verify_password(PASSWORD, user.password_hash)
+        org = await Organization.find_or_fail(result["organization_id"])
+        assert org.name == "Acme Corp" and org.slug == "acme-corp"
+        membership = await Membership.where(user_id=user_id, organization_id=org.id).first_or_fail()
+        assert membership.role == "owner"
+        stored = await RefreshToken.where(user_id=user_id).get()
+        assert [t.token_hash for t in stored] == [hash_token(result["refresh_token"])]
+
+
+async def test_register_slug_is_unique_and_email_is_unique(database: Database) -> None:
+    first = await register("a@example.com", "Acme Corp")
+    second = await register("b@example.com", "  ACME corp!! ")
+    async with context(actor=SYSTEM, org=None):
+        assert (await Organization.find_or_fail(first["organization_id"])).slug == "acme-corp"
+        assert (await Organization.find_or_fail(second["organization_id"])).slug == "acme-corp-2"
+    with pytest.raises(InvalidInput):
+        await register("A@EXAMPLE.COM", "Other")
+
+
+async def test_register_rejects_short_password_and_bad_email(database: Database) -> None:
+    with pytest.raises(InvalidInput):
+        await run(Register, {"email": "x@example.com", "password": "short", "name": "X", "organization_name": "X"})
+    with pytest.raises(InvalidInput):
+        await run(Register, {"email": "nope", "password": PASSWORD, "name": "X", "organization_name": "X"})
+
+
+async def test_login_returns_tokens(database: Database) -> None:
+    await register()
+    result = await run(Login, {"email": " OWNER@example.com", "password": PASSWORD})
+    assert set(result) == {"access_token", "refresh_token", "token_type"}
+    assert result["token_type"] == "bearer"
+    decode_access_token(result["access_token"])
+
+
+async def test_login_wrong_password_unauthenticated(database: Database) -> None:
+    await register()
+    with pytest.raises(Unauthenticated) as wrong:
+        await run(Login, {"email": "owner@example.com", "password": "wrong password!!"})
+    with pytest.raises(Unauthenticated) as unknown:
+        await run(Login, {"email": "nobody@example.com", "password": PASSWORD})
+    assert wrong.value.message == unknown.value.message
+
+
+async def test_login_inactive_user_same_message(database: Database) -> None:
+    async with context(actor=SYSTEM, org=None):
+        await User(email="gone@example.com", password_hash=hash_password(PASSWORD), name="G", is_active=False).save()
+    with pytest.raises(Unauthenticated) as inactive:
+        await run(Login, {"email": "gone@example.com", "password": PASSWORD})
+    with pytest.raises(Unauthenticated) as unknown:
+        await run(Login, {"email": "nobody@example.com", "password": PASSWORD})
+    assert inactive.value.message == unknown.value.message
+
+
+# --- refresh and logout --------------------------------------------------------------------------
+
+
+async def test_refresh_rotates_and_reuse_revokes_family(database: Database) -> None:
+    first = await register()
+    user_id = decode_access_token(first["access_token"])
+    second = await run(Login, {"email": "owner@example.com", "password": PASSWORD})
+
+    rotated = await run(Refresh, {"refresh_token": first["refresh_token"]})
+    assert set(rotated) == {"access_token", "refresh_token", "token_type"}
+    assert rotated["refresh_token"] != first["refresh_token"]
+    assert decode_access_token(rotated["access_token"]) == user_id
+
+    # Reusing the rotated-away token is treated as theft: every refresh token of the user dies.
+    with pytest.raises(Unauthenticated):
+        await run(Refresh, {"refresh_token": first["refresh_token"]})
+    async with context(actor=SYSTEM, org=None):
+        tokens = await RefreshToken.where(user_id=user_id).get()
+        assert len(tokens) == 3
+        assert all(t.revoked_at is not None for t in tokens)
+    for token in (rotated["refresh_token"], second["refresh_token"]):
+        with pytest.raises(Unauthenticated):
+            await run(Refresh, {"refresh_token": token})
+
+
+async def test_refresh_unknown_and_expired_unauthenticated(database: Database) -> None:
+    first = await register()
+    with pytest.raises(Unauthenticated):
+        await run(Refresh, {"refresh_token": "not-a-real-token"})
+    async with context(actor=SYSTEM, org=None):
+        token = await RefreshToken.where(token_hash=hash_token(first["refresh_token"])).first_or_fail()
+        token.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+        await token.save()
+    with pytest.raises(Unauthenticated):
+        await run(Refresh, {"refresh_token": first["refresh_token"]})
+
+
+async def test_logout_revokes_refresh_token(database: Database) -> None:
+    first = await register()
+    assert await run(Logout, {"refresh_token": first["refresh_token"]}) == {"ok": True}
+    assert await run(Logout, {"refresh_token": "unknown"}) == {"ok": True}
+    async with context(actor=SYSTEM, org=None):
+        token = await RefreshToken.where(token_hash=hash_token(first["refresh_token"])).first_or_fail()
+        assert token.revoked_at is not None
+
+
+# --- password reset ------------------------------------------------------------------------------
+
+
+async def test_password_reset_flow(database: Database) -> None:
+    first = await register()
+    assert await run(RequestPasswordReset, {"email": "OWNER@example.com"}) == {"ok": True}
+    [message] = outbox().outbox
+    assert message.to == "owner@example.com"
+    token = token_in(message.body)
+    async with context(actor=SYSTEM, org=None):
+        reset = await PasswordReset.where(token_hash=hash_token(token)).first_or_fail()
+        assert timedelta(minutes=59) < reset.expires_at - datetime.now(UTC) <= timedelta(hours=1)
+
+    new_password = "an entirely new passphrase"
+    assert await run(ResetPassword, {"token": token, "password": new_password}) == {"ok": True}
+    with pytest.raises(Unauthenticated):
+        await run(Login, {"email": "owner@example.com", "password": PASSWORD})
+    await run(Login, {"email": "owner@example.com", "password": new_password})
+    # The token is single-use, and existing sessions were signed out.
+    with pytest.raises(InvalidInput):
+        await run(ResetPassword, {"token": token, "password": "yet another passphrase"})
+    with pytest.raises(Unauthenticated):
+        await run(Refresh, {"refresh_token": first["refresh_token"]})
+
+
+async def test_reset_password_rejects_bad_expired_and_short(database: Database) -> None:
+    await register()
+    with pytest.raises(InvalidInput):
+        await run(ResetPassword, {"token": "bogus", "password": "a long enough password"})
+    await run(RequestPasswordReset, {"email": "owner@example.com"})
+    token = token_in(outbox().outbox[0].body)
+    with pytest.raises(InvalidInput):
+        await run(ResetPassword, {"token": token, "password": "short"})
+    async with context(actor=SYSTEM, org=None):
+        reset = await PasswordReset.where(token_hash=hash_token(token)).first_or_fail()
+        reset.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+        await reset.save()
+    with pytest.raises(InvalidInput):
+        await run(ResetPassword, {"token": token, "password": "a long enough password"})
+
+
+async def test_reset_for_unknown_email_still_ok_and_sends_nothing(database: Database) -> None:
+    assert await run(RequestPasswordReset, {"email": "nobody@example.com"}) == {"ok": True}
+    assert outbox().outbox == []
+    async with context(actor=SYSTEM, org=None):
+        assert await PasswordReset.query().count() == 0
+
+
+# --- invitations ---------------------------------------------------------------------------------
+
+
+async def _owner_org() -> tuple[int, int]:
+    result = await register()
+    return decode_access_token(result["access_token"]), result["organization_id"]
+
+
+async def test_invite_requires_owner_or_admin(database: Database) -> None:
+    owner_id, org_id = await _owner_org()
+    payload = {"email": "new@example.com", "role": "member"}
+    with pytest.raises(PolicyDenied):
+        await run(InviteMember, payload, actor=user_actor(owner_id, "member"), org=org_id)
+    with pytest.raises(PolicyDenied):
+        await run(InviteMember, payload, actor=ANONYMOUS, org=None)
+    with pytest.raises(PolicyDenied):  # a role but no organization to invite into
+        await run(InviteMember, payload, actor=user_actor(owner_id, "owner"), org=None)
+    assert outbox().outbox == []
+
+    await run(InviteMember, payload, actor=user_actor(owner_id, "admin"), org=org_id)
+    await run(InviteMember, {**payload, "email": "Two@Example.com"}, actor=user_actor(owner_id, "owner"), org=org_id)
+    assert [m.to for m in outbox().outbox] == ["new@example.com", "two@example.com"]
+    async with context(actor=SYSTEM, org=None):
+        invitations = await Invitation.where(organization_id=org_id).order_by("id").get()
+        assert [i.email for i in invitations] == ["new@example.com", "two@example.com"]
+        expires_in = invitations[0].expires_at - datetime.now(UTC)
+        assert timedelta(days=6, hours=23) < expires_in <= timedelta(days=7)
+
+
+async def test_only_an_owner_may_invite_an_owner(database: Database) -> None:
+    owner_id, org_id = await _owner_org()
+    with pytest.raises(PolicyDenied):
+        await run(InviteMember, {"email": "x@example.com", "role": "owner"}, actor=user_actor(owner_id, "admin"), org=org_id)
+    await run(InviteMember, {"email": "x@example.com", "role": "owner"}, actor=user_actor(owner_id, "owner"), org=org_id)
+
+
+async def test_accept_invitation_adds_membership(database: Database) -> None:
+    owner_id, org_id = await _owner_org()
+    await run(InviteMember, {"email": "New@Example.com", "role": "member"}, actor=user_actor(owner_id, "owner"), org=org_id)
+    token = token_in(outbox().outbox[0].body)
+
+    with pytest.raises(InvalidInput):  # a new user needs a password and a name
+        await run(AcceptInvitation, {"token": token})
+    with pytest.raises(InvalidInput):
+        await run(AcceptInvitation, {"token": token, "password": "short", "name": "New"})
+    result = await run(AcceptInvitation, {"token": token, "password": PASSWORD, "name": "New"})
+    assert result == {"ok": True, "organization_id": org_id}
+
+    login = await run(Login, {"email": "new@example.com", "password": PASSWORD})
+    new_id = decode_access_token(login["access_token"])
+    async with context(actor=SYSTEM, org=None):
+        membership = await Membership.where(user_id=new_id, organization_id=org_id).first_or_fail()
+        assert membership.role == "member"
+        invitation = await Invitation.where(token_hash=hash_token(token)).first_or_fail()
+        assert invitation.accepted_at is not None
+    with pytest.raises(InvalidInput):  # single use
+        await run(AcceptInvitation, {"token": token, "password": PASSWORD, "name": "New"})
+
+
+async def test_accept_invitation_for_existing_user_and_existing_member(database: Database) -> None:
+    owner_id, org_id = await _owner_org()
+    other = await register("other@example.com", "Other Org")
+    other_id = decode_access_token(other["access_token"])
+    owner = user_actor(owner_id, "owner")
+    await run(InviteMember, {"email": "other@example.com", "role": "admin"}, actor=owner, org=org_id)
+    await run(InviteMember, {"email": "owner@example.com", "role": "member"}, actor=owner, org=org_id)
+    to_other, to_owner = (token_in(m.body) for m in outbox().outbox)
+
+    # An existing user: the password is ignored, the membership is added.
+    await run(AcceptInvitation, {"token": to_other, "password": "ignored ignored", "name": "Ignored"})
+    # Already a member: accepted, no duplicate membership, role unchanged.
+    await run(AcceptInvitation, {"token": to_owner})
+    async with context(actor=SYSTEM, org=None):
+        assert (await Membership.where(user_id=other_id, organization_id=org_id).first_or_fail()).role == "admin"
+        owner_memberships = await Membership.where(user_id=owner_id, organization_id=org_id).get()
+        assert [m.role for m in owner_memberships] == ["owner"]
+        user = await User.find_or_fail(other_id)
+        assert user.name == "Owner" and verify_password(PASSWORD, user.password_hash)
+        accepted = await Invitation.where(organization_id=org_id).get()
+        assert all(i.accepted_at is not None for i in accepted)
+
+
+async def test_accept_expired_or_unknown_invitation(database: Database) -> None:
+    _, org_id = await _owner_org()
+    with pytest.raises(InvalidInput):
+        await run(AcceptInvitation, {"token": "bogus", "password": PASSWORD, "name": "X"})
+    plaintext, token_hash = new_opaque_token()
+    async with context(actor=SYSTEM, org=None):
+        await Invitation(
+            organization_id=org_id,
+            email="late@example.com",
+            role="member",
+            token_hash=token_hash,
+            expires_at=datetime.now(UTC) - timedelta(seconds=1),
+        ).save()
+    with pytest.raises(InvalidInput):
+        await run(AcceptInvitation, {"token": plaintext, "password": PASSWORD, "name": "Late"})
+
+
+# --- API keys ------------------------------------------------------------------------------------
+
+
+async def test_create_api_key_returns_plaintext_once(database: Database, settings: Settings) -> None:
+    owner_id, org_id = await _owner_org()
+    with pytest.raises(PolicyDenied):
+        await run(CreateApiKey, {"name": "ci", "role": "agent"}, actor=user_actor(owner_id, "member"), org=org_id)
+    with pytest.raises(PolicyDenied):
+        await run(CreateApiKey, {"name": "ci", "role": "agent"}, actor=user_actor(owner_id, "owner"), org=None)
+
+    result = await run(CreateApiKey, {"name": "ci", "role": "agent"}, actor=user_actor(owner_id, "admin"), org=org_id)
+    assert set(result) == {"id", "name", "prefix", "role", "api_key"}
+    async with context(actor=SYSTEM, org=None):
+        key = await ApiKey.find_or_fail(result["id"])
+        assert key.organization_id == org_id and key.role == "agent" and key.prefix == result["prefix"]
+        assert key.secret_hash == hash_token(result["api_key"])
+    actor, org = await resolve_request({"X-API-Key": result["api_key"]}, settings)
+    assert actor == Actor(type="api_key", id=str(result["id"]), roles=frozenset({"agent"}))
+    assert org == org_id
+
+
+# --- audit and registration ----------------------------------------------------------------------
+
+
+async def test_password_values_redacted_in_audit(database: Database) -> None:
+    registered = await register()
+    owner_id, org_id = decode_access_token(registered["access_token"]), registered["organization_id"]
+    login = await run(Login, {"email": "owner@example.com", "password": PASSWORD})
+    with pytest.raises(Unauthenticated):
+        await run(Login, {"email": "owner@example.com", "password": "a wrong password"})
+    refreshed = await run(Refresh, {"refresh_token": login["refresh_token"]})
+    await run(Logout, {"refresh_token": refreshed["refresh_token"]})
+    await run(RequestPasswordReset, {"email": "owner@example.com"})
+    reset_token = token_in(outbox().outbox[0].body)
+    await run(ResetPassword, {"token": reset_token, "password": "the second passphrase"})
+    owner = user_actor(owner_id, "owner")
+    await run(InviteMember, {"email": "new@example.com", "role": "member"}, actor=owner, org=org_id)
+    invite_token = token_in(outbox().outbox[1].body)
+    await run(AcceptInvitation, {"token": invite_token, "password": "the third passphrase", "name": "New"})
+    key = await run(CreateApiKey, {"name": "ci", "role": "agent"}, actor=owner, org=org_id)
+
+    secrets = [
+        PASSWORD,
+        "a wrong password",
+        "the second passphrase",
+        "the third passphrase",
+        registered["refresh_token"],
+        login["refresh_token"],
+        refreshed["refresh_token"],
+        reset_token,
+        invite_token,
+        key["api_key"],
+    ]
+    async with context(actor=SYSTEM, org=None):
+        entries = await AuditEntry.query().get()
+    assert {e.action for e in entries} >= {
+        "register",
+        "login",
+        "refresh",
+        "logout",
+        "request_password_reset",
+        "reset_password",
+        "invite_member",
+        "accept_invitation",
+        "create_api_key",
+    }
+    dumped = json.dumps([e.inputs for e in entries])
+    for secret in secrets:
+        assert secret not in dumped
+    assert any(e.outcome == "failed" and e.action == "login" for e in entries)
+
+
+def test_auth_actions_are_registered_with_paths() -> None:
+    expected = {
+        "register": "/auth/register",
+        "login": "/auth/login",
+        "refresh": "/auth/refresh",
+        "logout": "/auth/logout",
+        "request_password_reset": "/auth/password-reset/request",
+        "reset_password": "/auth/password-reset/confirm",
+        "invite_member": "/auth/invitations",
+        "accept_invitation": "/auth/invitations/accept",
+        "create_api_key": "/auth/api-keys",
+    }
+    assert {name: registry[name].path for name in expected} == expected
+    assert registry["invite_member"].policy == "members.invite"
+    assert registry["create_api_key"].policy == "api_keys.create"
+
+
+# --- fix round 1: role escalation, mail after commit, input hygiene ------------------------------
+
+
+@pytest.mark.parametrize("bad_role", ["*", "1admin", "a b", "admin\n", "", "x" * 65, "ädmin"])
+async def test_roles_must_be_plain_lower_case_names(database: Database, bad_role: str) -> None:
+    owner_id, org_id = await _owner_org()
+    owner = user_actor(owner_id, "owner")
+    with pytest.raises(InvalidInput):
+        await run(InviteMember, {"email": "x@example.com", "role": bad_role}, actor=owner, org=org_id)
+    with pytest.raises(InvalidInput):
+        await run(CreateApiKey, {"name": "k", "role": bad_role}, actor=owner, org=org_id)
+    async with context(actor=SYSTEM, org=None):
+        assert await ApiKey.query().count() == 0
+        assert await Invitation.query().count() == 0
+
+
+async def test_star_role_rejected_and_case_normalised(database: Database) -> None:
+    owner_id, org_id = await _owner_org()
+    admin = user_actor(owner_id, "admin")
+    with pytest.raises(InvalidInput):
+        await run(CreateApiKey, {"name": "k", "role": "*"}, actor=admin, org=org_id)
+    with pytest.raises(InvalidInput):
+        await run(InviteMember, {"email": "x@example.com", "role": "*"}, actor=admin, org=org_id)
+    with pytest.raises(PolicyDenied):  # "Owner" is "owner", which an admin cannot grant
+        await run(CreateApiKey, {"name": "k", "role": "Owner"}, actor=admin, org=org_id)
+    with pytest.raises(PolicyDenied):
+        await run(InviteMember, {"email": "x@example.com", "role": "Owner"}, actor=admin, org=org_id)
+    key = await run(CreateApiKey, {"name": "k", "role": "Owner"}, actor=user_actor(owner_id, "owner"), org=org_id)
+    assert key["role"] == "owner"
+
+
+async def test_admin_may_grant_admin_and_custom_roles_but_not_owner(database: Database) -> None:
+    owner_id, org_id = await _owner_org()
+    admin = user_actor(owner_id, "admin")
+    assert (await run(InviteMember, {"email": "a@example.com", "role": "admin"}, actor=admin, org=org_id))["role"] == "admin"
+    assert (await run(CreateApiKey, {"name": "k", "role": "billing_bot"}, actor=admin, org=org_id))["role"] == "billing_bot"
+    with pytest.raises(PolicyDenied):
+        await run(CreateApiKey, {"name": "k", "role": "owner"}, actor=admin, org=org_id)
+    with pytest.raises(PolicyDenied):
+        await run(InviteMember, {"email": "b@example.com", "role": "owner"}, actor=admin, org=org_id)
+
+
+async def test_non_system_star_role_grants_nothing(database: Database, settings: Settings) -> None:
+    owner_id, org_id = await _owner_org()
+    legacy = Actor(type="user", id=str(owner_id), roles=frozenset({"*"}))
+    assert not legacy.has_role("owner")
+    plain, prefix, secret_hash = new_api_key()
+    async with context(actor=SYSTEM, org=None):  # a legacy row holding "*"
+        await ApiKey(name="old", organization_id=org_id, prefix=prefix, secret_hash=secret_hash, role="*").save()
+    actor, org = await resolve_request({"X-API-Key": plain}, settings)
+    assert not actor.has_role("owner") and not actor.has_role("admin")
+    with pytest.raises(PolicyDenied):
+        await run(InviteMember, {"email": "evil@example.com", "role": "owner"}, actor=actor, org=org)
+    with pytest.raises(PolicyDenied):
+        await run(CreateApiKey, {"name": "k", "role": "member"}, actor=actor, org=org)
+    assert system("x").has_role("owner")
+
+
+async def test_mail_is_sent_only_after_commit(database: Database) -> None:
+    owner_id, org_id = await _owner_org()
+    mailer = outbox()
+    sent_during_handle: list[int] = []
+
+    # Mail queued by an action that then fails is never sent.
+    class FailingInvite(Action):
+        """Invite, then fail."""
+
+        policy = "members.invite"
+
+        async def handle(self, ctx: Context, email: str) -> None:
+            await InviteMember().handle(ctx, email=email, role="member")
+            sent_during_handle.append(len(mailer.outbox))
+            raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError):
+        await run(FailingInvite, {"email": "x@example.com"}, actor=user_actor(owner_id, "owner"), org=org_id)
+    assert sent_during_handle == [0]
+    assert mailer.outbox == []
+    async with context(actor=SYSTEM, org=None):
+        assert await Invitation.query().count() == 0
+
+    # A committed action's mail goes out after the commit.
+    class InviteAndCount(Action):
+        """Invite, recording whether mail went out before commit."""
+
+        policy = "members.invite"
+
+        async def handle(self, ctx: Context, email: str) -> None:
+            await InviteMember().handle(ctx, email=email, role="member")
+            sent_during_handle.append(len(mailer.outbox))
+
+    await run(InviteAndCount, {"email": "y@example.com"}, actor=user_actor(owner_id, "owner"), org=org_id)
+    assert sent_during_handle == [0, 0]
+    assert [m.to for m in mailer.outbox] == ["y@example.com"]
+
+
+async def test_mail_failure_after_commit_is_logged_not_raised(
+    database: Database, caplog: pytest.LogCaptureFixture
+) -> None:
+    class Broken:
+        async def send(self, to: str, subject: str, body: str) -> None:
+            raise OSError("smtp down")
+
+    await register()
+    configure_mailer(Broken())
+    with caplog.at_level(logging.ERROR):
+        assert await run(RequestPasswordReset, {"email": "owner@example.com"}) == {"ok": True}
+    assert "Could not send mail" in caplog.text
+    async with context(actor=SYSTEM, org=None):
+        assert await PasswordReset.query().count() == 1
+
+
+async def test_console_mailer_never_logs_bodies(database: Database, caplog: pytest.LogCaptureFixture) -> None:
+    await register()
+    with caplog.at_level(logging.DEBUG, logger="bast.mail"):
+        await run(RequestPasswordReset, {"email": "owner@example.com"})
+        await run(RequestPasswordReset, {"email": "owner@example.com"})
+    token = token_in(outbox().outbox[0].body)
+    assert token not in caplog.text
+    assert "Reset your password" in caplog.text
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING and "not being delivered" in r.getMessage()]
+    assert len(warnings) == 1
+
+
+async def test_names_reject_control_characters(database: Database) -> None:
+    with pytest.raises(InvalidInput):
+        await run(Register, {"email": "x@example.com", "password": PASSWORD, "name": "X", "organization_name": "Evil\nBcc: a@b.c"})
+    with pytest.raises(InvalidInput):
+        await run(Register, {"email": "x@example.com", "password": PASSWORD, "name": "X\x00", "organization_name": "Fine"})
+
+
+async def test_accept_invitation_for_inactive_user_rejected(database: Database) -> None:
+    owner_id, org_id = await _owner_org()
+    async with context(actor=SYSTEM, org=None):
+        gone = User(email="gone@example.com", password_hash=hash_password(PASSWORD), name="G", is_active=False)
+        await gone.save()
+    await run(InviteMember, {"email": "gone@example.com", "role": "member"}, actor=user_actor(owner_id, "owner"), org=org_id)
+    token = token_in(outbox().outbox[0].body)
+    with pytest.raises(InvalidInput):
+        await run(AcceptInvitation, {"token": token})
+    async with context(actor=SYSTEM, org=None):
+        assert await Membership.where(user_id=gone.id).count() == 0
+        assert (await Invitation.where(token_hash=hash_token(token)).first_or_fail()).accepted_at is None

@@ -1,0 +1,123 @@
+import logging
+from typing import Any
+
+import pytest
+from sqlalchemy import text
+
+from bast import events, on
+from bast._context import context, system
+from bast.db import Database
+from bast.errors import ConfigurationError
+from bast.events import dispatch
+
+
+async def test_events_dispatched_after_commit(database: Database) -> None:
+    seen: list[Any] = []
+
+    @on("order.approved")
+    async def handler(payload: Any) -> None:
+        seen.append(payload)
+
+    async with context(actor=system("t"), org=1) as ctx:
+        ctx.emit("order.approved", {"id": 1})
+        assert seen == []  # not before commit
+    assert seen == [{"id": 1}]
+
+
+async def test_events_dropped_on_rollback(database: Database) -> None:
+    seen: list[Any] = []
+
+    @on("order.approved")
+    async def handler(payload: Any) -> None:
+        seen.append(payload)
+
+    with pytest.raises(RuntimeError):
+        async with context(actor=system("t"), org=1) as ctx:
+            ctx.emit("order.approved", {"id": 1})
+            raise RuntimeError("boom")
+    assert seen == []
+
+
+async def test_handler_exception_does_not_propagate(
+    database: Database, caplog: pytest.LogCaptureFixture
+) -> None:
+    ran: list[str] = []
+
+    @on("x")
+    async def bad(payload: Any) -> None:
+        raise ValueError("handler broke")
+
+    @on("x")
+    async def good(payload: Any) -> None:
+        ran.append("good")
+
+    with caplog.at_level(logging.ERROR, logger="bast.events"):
+        async with context(actor=system("t"), org=1) as ctx:
+            await ctx.session.execute(text("select 1"))
+            ctx.emit("x", None)
+    assert ran == ["good"]
+    assert any(r.name == "bast.events" and r.exc_info for r in caplog.records)
+
+
+async def test_handlers_run_in_registration_order_and_unknown_events_ignored() -> None:
+    order: list[int] = []
+
+    @on("e")
+    async def first(payload: Any) -> None:
+        order.append(1)
+
+    @on("e")
+    async def second(payload: Any) -> None:
+        order.append(2)
+
+    await dispatch([("nobody.listens", 0), ("e", None)])
+    assert order == [1, 2]
+
+
+def test_on_rejects_sync_handler() -> None:
+    def sync_handler(payload: Any) -> None: ...
+
+    with pytest.raises(ConfigurationError):
+        on("e")(sync_handler)  # pyright: ignore[reportArgumentType]
+
+
+async def test_registry_isolated_between_tests_a() -> None:
+    @on("leak")
+    async def h(payload: Any) -> None: ...
+
+
+async def test_registry_isolated_between_tests_b() -> None:
+    seen: list[Any] = []
+    await dispatch([("leak", 1)])
+    assert seen == []
+    from bast import events
+
+    assert events._handlers.get("leak") in (None, [])  # pyright: ignore[reportPrivateUsage]
+
+
+def test_builtin_handlers_survive_registry_snapshots() -> None:
+    from bast.mail import MAIL_EVENT, _deliver  # pyright: ignore[reportPrivateUsage]
+
+    with events._registry_snapshot():  # pyright: ignore[reportPrivateUsage]
+        events._handlers.clear()  # pyright: ignore[reportPrivateUsage]
+    assert events._handlers[MAIL_EVENT] == [_deliver]  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_failing_partial_handler_is_logged_and_others_still_run(caplog: pytest.LogCaptureFixture) -> None:
+    """M-2: a functools.partial (no __qualname__) that raises is logged like any other handler."""
+    import functools
+
+    seen: list[Any] = []
+
+    async def failing(tag: str, payload: Any) -> None:
+        raise RuntimeError(tag)
+
+    async def after(payload: Any) -> None:
+        seen.append(payload)
+
+    on("thing")(functools.partial(failing, "boom"))
+    on("thing")(after)
+    with caplog.at_level(logging.ERROR, logger="bast.events"):
+        await dispatch([("thing", 1)])
+    assert seen == [1]
+    assert "failed for 'thing'" in caplog.text

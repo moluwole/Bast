@@ -1,0 +1,236 @@
+"""Actions: the one way to do something in Bast, and the ActionSpec every door is generated from.
+
+    class ApproveOrder(Action):
+        \"\"\"Approve a pending order.\"\"\"
+
+        policy = "orders.approve"
+
+        async def handle(self, ctx: Context, order: Order, note: str | None = None) -> Order:
+            ...
+
+Declaring the class validates it and registers its `ActionSpec`. The spec comes from the class
+(docstring, ClassVars) and from `handle`'s signature: the first parameter after `self` receives
+the Context; a parameter typed as a Model (or `Model | None`) becomes the input field
+`<param>_id: int` and is loaded, org-scoped, before the policy runs; every other parameter
+becomes a validated input field with its default. Input models forbid unknown fields.
+"""
+
+import inspect
+import re
+import sys
+import types
+import typing
+from collections.abc import Generator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from typing import Any, ClassVar, Literal, Union, get_args, get_origin
+
+from pydantic import BaseModel, ConfigDict, create_model
+
+from bast.errors import ConfigurationError
+from bast.models.base import Model, snake_case
+
+type CrudOp = Literal["list", "get", "create", "update", "delete"]
+
+registry: dict[str, "ActionSpec"] = {}
+"""Every declared action's spec, by action name."""
+
+
+@dataclass(frozen=True)
+class ActionSpec:
+    """Everything a door (REST, GraphQL, tools) needs to expose and run an action."""
+
+    name: str
+    description: str
+    action_cls: type["Action"]
+    input_model: type[BaseModel]
+    output_type: Any
+    record_params: dict[str, type[Model]]
+    resource: type[Model] | None
+    verb: str
+    policy: str
+    mutates: bool
+    audit_reads: bool
+    path: str | None
+    crud_op: CrudOp | None = None
+    """For generated CRUD actions: which operation this is (doors route and name by it)."""
+    internal: bool = False
+    """Never exposed by a door (REST, GraphQL); callable from code via `run_action`."""
+
+
+class Action:
+    """Base class for actions. Subclass it, give it a docstring and a `policy`, and define
+    `async def handle(self, ctx: Context, ...) -> T`.
+
+    Record parameters (typed as a Model, or `Model | None`) are loaded within the current
+    organization before anything else; another organization's id is NotFound. The `policy` is
+    checked against the **first** record parameter's record only (None when it is optional and
+    absent). Additional record parameters are org-scoped but NOT policy-checked: authorise them
+    inside `handle()` (for example `await policies.check("customers.edit", ctx.actor, customer)`).
+
+    `handle` is deliberately not declared here: each action's signature is its own input schema.
+    Pass `abstract=True` (`class Base(Action, abstract=True)`) for a shared base that is not an
+    action itself.
+    """
+
+    policy: ClassVar[str]
+    mutates: ClassVar[bool] = True
+    audit_reads: ClassVar[bool] = False
+    path: ClassVar[str | None] = None
+    internal: ClassVar[bool] = False
+    """True for actions only code may run: no door (REST, GraphQL) exposes them."""
+    name: ClassVar[str | None] = None
+    crud_op: ClassVar[CrudOp | None] = None
+    resource: ClassVar[type[Model] | None] = None
+    """The model an action is about when it takes no record parameter (generated list/create)."""
+
+    def __init_subclass__(cls, *, abstract: bool = False, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        if abstract:
+            return
+        spec = _build_spec(cls)
+        if spec.name in registry:
+            raise ConfigurationError(f"Action {spec.name!r} is already registered")
+        registry[spec.name] = spec
+
+
+def spec_for(action_cls: type[Action]) -> ActionSpec:
+    """The registered ActionSpec of `action_cls`."""
+    for spec in registry.values():
+        if spec.action_cls is action_cls:
+            return spec
+    raise ConfigurationError(f"{action_cls.__name__} is not a registered action")
+
+
+@contextmanager
+def _registry_snapshot() -> Generator[None]:
+    """Restore the action registry on exit (test isolation)."""
+    saved = dict(registry)
+    try:
+        yield
+    finally:
+        registry.clear()
+        registry.update(saved)
+
+
+# --- building the spec ---------------------------------------------------------------------------
+
+_INPUT_CONFIG = ConfigDict(extra="forbid")
+
+
+def _build_spec(cls: type[Action]) -> ActionSpec:
+    label = cls.__name__
+    description = inspect.cleandoc(cls.__doc__ or "")
+    if not description:
+        raise ConfigurationError(f"Action {label} needs a docstring: it is the action's description")
+    policy = getattr(cls, "policy", None)
+    if not isinstance(policy, str) or not policy:
+        raise ConfigurationError(f"Action {label} must set `policy` to a policy name")
+    handle = getattr(cls, "handle", None)
+    if handle is None:
+        raise ConfigurationError(f"Action {label} must define `async def handle(self, ctx, ...)`")
+    if not inspect.iscoroutinefunction(handle):
+        raise ConfigurationError(f"{label}.handle must be an async function")
+
+    hints = _type_hints(cls, handle)
+    params = list(inspect.signature(handle).parameters.values())
+    if len(params) < 2:
+        raise ConfigurationError(f"{label}.handle must take `self` and `ctx: Context` first")
+    if "return" not in hints:
+        raise ConfigurationError(f"{label}.handle needs a return annotation (`-> None` if it returns nothing)")
+
+    record_params: dict[str, type[Model]] = {}
+    fields: dict[str, Any] = {}
+    for param in params[2:]:
+        where = f"{label}.handle parameter {param.name!r}"
+        if param.kind in (param.VAR_POSITIONAL, param.VAR_KEYWORD, param.POSITIONAL_ONLY):
+            raise ConfigurationError(f"{where}: *args, **kwargs and positional-only parameters are not supported")
+        if param.name not in hints:
+            raise ConfigurationError(f"{where} needs a type annotation")
+        annotation = hints[param.name]
+        model, optional = _record_type(annotation, where)
+        if model is not None:
+            if param.default is not param.empty and not (optional and param.default is None):
+                raise ConfigurationError(f"{where}: a record parameter may only default to None")
+            record_params[param.name] = model
+            field_name = f"{param.name}_id"
+            fields[field_name] = (int | None, None) if optional else (int, ...)
+        else:
+            field_name = param.name
+            fields[field_name] = (annotation, ... if param.default is param.empty else param.default)
+    names = [f"{p}_id" if p in record_params else p for p in (param.name for param in params[2:])]
+    duplicates = sorted({n for n in names if names.count(n) > 1})
+    if duplicates:
+        raise ConfigurationError(f"{label}.handle input fields clash: {', '.join(duplicates)}")
+
+    try:
+        input_model: type[BaseModel] = create_model(f"{label}Input", __config__=_INPUT_CONFIG, **fields)
+    except Exception as exc:
+        raise ConfigurationError(f"{label}.handle has a parameter that cannot be validated: {exc}") from exc
+
+    resource = next(iter(record_params.values()), None) or cls.__dict__.get("resource")
+    explicit_name = cls.__dict__.get("name")
+    return ActionSpec(
+        name=explicit_name if isinstance(explicit_name, str) and explicit_name else snake_case(label),
+        description=description,
+        action_cls=cls,
+        input_model=input_model,
+        output_type=hints["return"],
+        record_params=record_params,
+        resource=resource,
+        verb=_verb(label, resource),
+        policy=policy,
+        mutates=bool(cls.mutates),
+        audit_reads=bool(cls.audit_reads),
+        path=cls.path,
+        crud_op=cls.__dict__.get("crud_op"),
+        internal=bool(cls.internal),
+    )
+
+
+def _type_hints(cls: type, handle: Any) -> dict[str, Any]:
+    module = sys.modules.get(cls.__module__)
+    module_globals: dict[str, Any] = dict(vars(module)) if module is not None else {}
+    try:
+        return typing.get_type_hints(handle, globalns=module_globals, include_extras=True)
+    except Exception as exc:
+        raise ConfigurationError(f"{cls.__name__}.handle has annotations that cannot be resolved: {exc}") from exc
+
+
+def _is_model(tp: Any) -> bool:
+    return isinstance(tp, type) and issubclass(tp, Model)
+
+
+def _mentions_model(annotation: Any) -> bool:
+    return _is_model(annotation) or any(_mentions_model(arg) for arg in get_args(annotation))
+
+
+def _record_type(annotation: Any, where: str) -> tuple[type[Model] | None, bool]:
+    """(model, optional) when `annotation` is `Model` or `Model | None`; (None, False) for plain values."""
+    if _is_model(annotation):
+        return annotation, False
+    origin = get_origin(annotation)
+    if origin is Union or origin is types.UnionType:
+        args = get_args(annotation)
+        rest = [arg for arg in args if arg is not type(None)]
+        if len(rest) == 1 and len(rest) < len(args) and _is_model(rest[0]):
+            return rest[0], True
+    if _mentions_model(annotation):
+        raise ConfigurationError(f"{where}: only `Model` or `Model | None` record parameters are supported")
+    return None, False
+
+
+def _words(name: str) -> list[str]:
+    return snake_case(name).split("_")
+
+
+def _verb(class_name: str, resource: type[Model] | None) -> str:
+    """The class name without the resource's name (whole words), kebab-cased."""
+    words = _words(class_name)
+    if resource is not None:
+        target = _words(resource.__name__)
+        for i in range(len(words) - len(target) + 1):
+            if words[i : i + len(target)] == target and len(words) > len(target):
+                words = words[:i] + words[i + len(target) :]
+                break
+    return re.sub(r"_+", "-", "_".join(words))

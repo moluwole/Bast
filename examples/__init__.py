@@ -1,0 +1,1 @@
+"""Example Bast applications."""

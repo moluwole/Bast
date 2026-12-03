@@ -1,0 +1,383 @@
+"""`Query`: the only way to read models. Every query runs in the current `Context`.
+
+    orders = await Order.where(total__gte=Decimal("10")).order_by("-total").get()
+    page = await Order.query().paginate(first=25, after=cursor)
+
+A query is an immutable builder: every method returns a new query, so a shared
+base query can be narrowed freely. When it runs, a tenant model is always
+filtered to the context's organization (nothing at all without one) and then
+narrowed by the actor's policy scopes; neither can be bypassed through this API.
+"""
+
+import base64
+import binascii
+import json
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
+from typing import TYPE_CHECKING, Any, Final, cast
+
+from sqlalchemy import (
+    Column,
+    ColumnElement,
+    Executable,
+    Numeric,
+    Result,
+    Select,
+    String,
+    and_,
+    false,
+    func,
+    or_,
+    select,
+)
+from sqlalchemy.exc import DataError, DBAPIError, StatementError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from bast._context import Context, current_context
+from bast.errors import ConfigurationError, InvalidInput, NotFound
+from bast.models.fields import is_json_dict, literal_values
+from bast.settings import get_settings
+
+if TYPE_CHECKING:
+    from bast.models.base import Model
+
+LOOKUPS: Final[frozenset[str]] = frozenset({"gt", "gte", "lt", "lte", "in", "contains", "isnull"})
+BIGINT_MIN: Final = -(2**63)
+BIGINT_MAX: Final = 2**63 - 1
+
+
+@dataclass(frozen=True)
+class Page[M: "Model"]:
+    """One page of results; pass `next_cursor` as `after` to get the next (None on the last page)."""
+
+    items: list[M]
+    next_cursor: str | None
+
+
+@dataclass(frozen=True)
+class _Ordering:
+    column: str
+    descending: bool
+
+
+class Query[M: "Model"]:
+    """A scoped, immutable query over one model. Build with `Model.query()` / `Model.where(...)`."""
+
+    __slots__ = ("_model", "_conditions", "_ordering", "_limit")
+
+    def __init__(
+        self,
+        model: type[M],
+        conditions: tuple[ColumnElement[bool], ...] = (),
+        ordering: tuple[_Ordering, ...] = (),
+        limit: int | None = None,
+    ) -> None:
+        self._model = model
+        self._conditions = conditions
+        self._ordering = ordering
+        self._limit = limit
+
+    @property
+    def model(self) -> type[M]:
+        return self._model
+
+    def __repr__(self) -> str:
+        return f"<Query {self._model.__name__}: {len(self._conditions)} filter(s)>"
+
+    # --- building -------------------------------------------------------------------------------
+
+    def where(self, **filters: Any) -> "Query[M]":
+        """Add filters (all must match): `field=value` or `field__<lookup>=value`.
+
+        Lookups: gt, gte, lt, lte, in, contains (substring, literal), isnull (bool).
+        """
+        added = tuple(self._condition(key, value) for key, value in filters.items())
+        return Query(self._model, self._conditions + added, self._ordering, self._limit)
+
+    def order_by(self, *fields: str) -> "Query[M]":
+        """Replace the ordering: `order_by("-total", "id")`; `-` sorts descending. Nulls sort last."""
+        ordering: list[_Ordering] = []
+        for spec in fields:
+            descending = spec.startswith("-")
+            name = spec[1:] if descending else spec
+            column = self._column(name, f"Cannot order by {spec!r}")
+            if is_json_dict(self._python_type(column.name)):
+                raise InvalidInput(f"Cannot order by {name!r}", details={name: "Not orderable"})
+            ordering.append(_Ordering(column.name, descending))
+        return Query(self._model, self._conditions, tuple(ordering), self._limit)
+
+    def limit(self, n: int) -> "Query[M]":
+        """Return at most `n` rows from `get()` (ignored by `paginate()`, which has its own page size)."""
+        if isinstance(n, bool) or not isinstance(n, int) or n < 0:  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise InvalidInput("limit must be a non-negative integer", details={"limit": n})
+        return Query(self._model, self._conditions, self._ordering, n)
+
+    # --- running --------------------------------------------------------------------------------
+
+    async def get(self) -> list[M]:
+        ctx = current_context()
+        statement = self._select(ctx).order_by(*self._order_clauses(self._full_ordering()))
+        if self._limit is not None:
+            statement = statement.limit(self._limit)
+        result = await _execute(ctx.session, statement)
+        return cast(list[M], list(result.scalars().all()))
+
+    async def first(self) -> M | None:
+        items = await self.limit(1).get()
+        return items[0] if items else None
+
+    async def first_or_fail(self) -> M:
+        item = await self.first()
+        if item is None:
+            raise NotFound(f"{self._model.__name__} not found")
+        return item
+
+    async def count(self) -> int:
+        ctx = current_context()
+        table = self._model.__table__
+        inner = select(table.c.id).where(*self._scoped_conditions(ctx))
+        if self._limit is not None:
+            inner = inner.order_by(*self._order_clauses(self._full_ordering())).limit(self._limit)
+        result = await _execute(ctx.session, select(func.count()).select_from(inner.subquery()))
+        return int(result.scalar_one())
+
+    async def paginate(self, first: int | None = None, after: str | None = None) -> Page[M]:
+        """A page of at most `first` items (default `default_page_size`, capped at `max_page_size`)."""
+        settings = get_settings()
+        size = settings.default_page_size if first is None else first
+        if isinstance(size, bool) or not isinstance(size, int) or size < 1:  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise InvalidInput("first must be a positive integer", details={"first": first})
+        size = min(size, settings.max_page_size)
+
+        ctx = current_context()
+        ordering = self._full_ordering()
+        statement = self._select(ctx)
+        if after is not None:
+            statement = statement.where(self._after(ordering, self._decode_cursor(after)))
+        statement = statement.order_by(*self._order_clauses(ordering)).limit(size + 1)
+        rows = cast(list[M], list((await _execute(ctx.session, statement)).scalars().all()))
+        items = rows[:size]
+        next_cursor = self._encode_cursor(items[-1]) if len(rows) > size else None
+        return Page(items=items, next_cursor=next_cursor)
+
+    # --- scoping --------------------------------------------------------------------------------
+
+    def _scoped_conditions(self, ctx: Context) -> list[ColumnElement[bool]]:
+        from bast.policies import apply_scopes
+
+        scoped = apply_scopes(self._model, ctx.actor, self)
+        if not isinstance(scoped, Query) or scoped.model is not self._model:  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise ConfigurationError(f"A policy scope for {self._model.__name__} must return a query of it")
+        conditions = list(scoped._conditions)
+        # The organization filter is added after the scopes, so no scope can remove or widen it.
+        if not self._model.__bast__.global_model:
+            org_column = self._model.__table__.c["organization_id"]
+            org = ctx.organization_id
+            conditions.insert(0, org_column == org if org is not None else false())
+        return conditions
+
+    def _select(self, ctx: Context) -> Select[Any]:  # Select's parameters differ in SQLAlchemy 2.0/2.1
+        return select(self._model).where(*self._scoped_conditions(ctx))
+
+    # --- filters --------------------------------------------------------------------------------
+
+    def _column(self, name: str, message: str) -> Column[Any]:
+        columns = self._model.__table__.c
+        if name not in columns:
+            raise InvalidInput(message, details={name: f"Unknown field of {self._model.__name__}"})
+        return columns[name]
+
+    def _python_type(self, name: str) -> Any:
+        if name in ("id", "organization_id"):
+            return int
+        if name in ("created_at", "updated_at"):
+            return datetime
+        return self._model.__bast__.fields[name].python_type
+
+    def _condition(self, key: str, value: Any) -> ColumnElement[bool]:
+        name, _, lookup = key.rpartition("__")
+        if not name or lookup not in LOOKUPS:
+            name, lookup = key, "exact"
+        column = self._column(name, f"Cannot filter on {key!r}")
+        invalid = InvalidInput(f"Invalid filter value for {key!r}", details={key: "Invalid value"})
+        if lookup == "isnull":
+            if not isinstance(value, bool):
+                raise invalid
+            return column.is_(None) if value else column.is_not(None)
+        if lookup == "exact" and value is None:
+            return column.is_(None)
+        if lookup == "contains":
+            if not isinstance(value, str) or not isinstance(column.type, String):
+                raise invalid
+            return column.contains(value, autoescape=True)
+        if lookup == "in":
+            if isinstance(value, str | bytes) or not isinstance(value, Iterable):
+                raise invalid
+            return column.in_([self._coerce(name, item, invalid) for item in cast(Iterable[Any], value)])
+        coerced = self._coerce(name, value, invalid)
+        if lookup == "exact":
+            return column == coerced
+        if lookup == "gt":
+            return column > coerced
+        if lookup == "gte":
+            return column >= coerced
+        if lookup == "lt":
+            return column < coerced
+        return column <= coerced
+
+    def _coerce(self, name: str, value: Any, invalid: InvalidInput) -> Any:
+        """`value` as the field's Python type (text forms accepted), or `invalid`."""
+        column = self._model.__table__.c[name]
+        if value is None:
+            if not column.nullable:
+                raise invalid
+            return None
+        try:
+            result = _coerce(self._python_type(name), value)
+        except (ValueError, TypeError, InvalidOperation, OverflowError):
+            raise invalid from None
+        if isinstance(result, Decimal) and isinstance(column.type, Numeric):
+            precision, scale = column.type.precision, column.type.scale
+            if precision is not None and abs(result) >= Decimal(10) ** (precision - (scale or 0)):
+                raise invalid
+        return result
+
+    # --- ordering and cursors -------------------------------------------------------------------
+
+    def _full_ordering(self) -> tuple[_Ordering, ...]:
+        """The ordering plus `id` as the final tie-breaker, so the order is total."""
+        if any(order.column == "id" for order in self._ordering):
+            return self._ordering
+        return (*self._ordering, _Ordering("id", descending=False))
+
+    def _order_clauses(self, ordering: Sequence[_Ordering]) -> list[ColumnElement[Any]]:
+        clauses: list[ColumnElement[Any]] = []
+        for order in ordering:
+            column = self._model.__table__.c[order.column]
+            clause = column.desc() if order.descending else column.asc()
+            clauses.append(clause.nulls_last() if column.nullable else clause)
+        return clauses
+
+    def _after(self, ordering: Sequence[_Ordering], values: Sequence[Any]) -> ColumnElement[bool]:
+        """Rows strictly after `values` in `ordering` (keyset pagination; nulls sort last)."""
+        alternatives: list[ColumnElement[bool]] = []
+        equal_so_far: list[ColumnElement[bool]] = []
+        for order, value in zip(ordering, values, strict=True):
+            column = self._model.__table__.c[order.column]
+            if value is None:  # nothing sorts after a null except the following keys
+                equal_so_far.append(column.is_(None))
+                continue
+            beyond = column < value if order.descending else column > value
+            if column.nullable:
+                beyond = or_(beyond, column.is_(None))
+            alternatives.append(and_(*equal_so_far, beyond))
+            equal_so_far.append(column == value)
+        return or_(*alternatives) if alternatives else false()
+
+    def _encode_cursor(self, item: M) -> str:
+        payload: dict[str, Any] = {"id": item.id}
+        if self._ordering:
+            payload["v"] = [_to_json(getattr(item, order.column)) for order in self._ordering]
+        raw = json.dumps(payload, separators=(",", ":")).encode()
+        return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+    def _decode_cursor(self, cursor: str) -> list[Any]:
+        """The ordering values a cursor carries (matching `_full_ordering()`), or InvalidInput."""
+        invalid = InvalidInput("Invalid cursor", details={"after": "Invalid cursor"})
+        try:
+            payload: Any = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))
+        except (ValueError, binascii.Error, UnicodeDecodeError):
+            raise invalid from None
+        if not isinstance(payload, dict):
+            raise invalid
+        payload = cast(dict[str, Any], payload)
+        expected_keys = {"id", "v"} if self._ordering else {"id"}
+        last_id = payload.get("id")
+        if set(payload) != expected_keys or not _is_int(last_id) or not BIGINT_MIN <= last_id <= BIGINT_MAX:
+            raise invalid
+        if not self._ordering:
+            return [last_id]
+        raw_values = payload["v"]
+        if not isinstance(raw_values, list):
+            raise invalid
+        raw_values = cast(list[Any], raw_values)
+        if len(raw_values) != len(self._ordering):
+            raise invalid
+        values = [self._coerce(order.column, raw, invalid) for order, raw in zip(self._ordering, raw_values)]
+        if len(self._full_ordering()) > len(self._ordering):
+            values.append(last_id)
+        return values
+
+
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _coerce(python_type: Any, value: Any) -> Any:
+    """Convert a filter or cursor value to `python_type`; raises ValueError/TypeError if it isn't one."""
+    if isinstance(value, bool) and python_type is not bool:
+        raise TypeError("a bool is not a number, text or date")
+    if python_type is int:
+        number = value if isinstance(value, int) else int(value) if isinstance(value, str) else None
+        if number is None or not BIGINT_MIN <= number <= BIGINT_MAX:
+            raise ValueError("not a 64-bit integer")
+        return number
+    if python_type is float:
+        if not isinstance(value, int | float | str):
+            raise TypeError("not a number")
+        result = float(value)
+        if result != result or result in (float("inf"), float("-inf")):
+            raise ValueError("not a finite number")
+        return result
+    if python_type is Decimal:
+        if isinstance(value, float):
+            value = str(value)
+        if not isinstance(value, Decimal | int | str):
+            raise TypeError("not a number")
+        result = Decimal(value)
+        if not result.is_finite():
+            raise ValueError("not a finite number")
+        return result
+    if python_type is bool:
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str) and value.lower() in ("true", "false", "1", "0"):
+            return value.lower() in ("true", "1")
+        raise ValueError("not a boolean")
+    if python_type is datetime:
+        if isinstance(value, datetime):
+            return value
+        if isinstance(value, str):
+            return datetime.fromisoformat(value)
+        raise TypeError("not a datetime")
+    if python_type is date:
+        if isinstance(value, date) and not isinstance(value, datetime):
+            return value
+        if isinstance(value, str):
+            return date.fromisoformat(value)
+        raise TypeError("not a date")
+    if python_type is str or literal_values(python_type) is not None:
+        if isinstance(value, str):
+            return value
+        raise TypeError("not text")
+    raise TypeError("this field cannot be compared")  # JSON fields: only `isnull` / `=None`
+
+
+async def _execute(session: AsyncSession, statement: Executable) -> Result[Any]:
+    """Run a statement; a value the database rejects is the caller's input error, not a crash."""
+    try:
+        return await session.execute(statement)
+    except DataError as exc:
+        raise InvalidInput("Invalid query value") from exc
+    except DBAPIError:
+        raise
+    except StatementError as exc:  # a value could not be bound
+        raise InvalidInput("Invalid query value") from exc
+
+
+def _to_json(value: Any) -> Any:
+    if isinstance(value, Decimal | datetime | date):
+        return str(value) if isinstance(value, Decimal) else value.isoformat()
+    return value

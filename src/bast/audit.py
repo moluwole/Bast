@@ -1,0 +1,120 @@
+"""The audit log: every mutating action leaves exactly one entry, whether it succeeded, was denied or failed.
+
+`record()` writes in its own session and transaction and commits at once, so a denied or failed
+entry survives the rollback of the action it describes. It uses the internal Database session
+directly (ruling R4): this is framework-internal, not public API. A failed audit write raises;
+it is never swallowed.
+"""
+
+import enum
+import re
+from collections.abc import Mapping
+from datetime import date, datetime
+from decimal import Decimal
+from typing import Any, Final, Literal, Self
+from uuid import UUID
+
+from bast._context import Actor, current_context
+from bast.db import get_database
+from bast.models.base import Model
+from bast.models.query import Query
+from bast.tenancy import Organization
+
+REDACTED: Final = "[redacted]"
+_SENSITIVE: Final = re.compile(
+    r"password|passwd|secret|token|authorization|api[_-]?key|credential|cookie|private[_-]?key|session",
+    re.IGNORECASE,
+)
+_ERROR_CLASS: Final = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$")
+_OUTCOMES: Final = ("succeeded", "denied", "failed")
+
+
+class AuditEntry(Model):
+    organization: Organization | None  # nullable FK: auth flows such as register have no organization
+    organization_id: int | None  # the generated FK column, declared so readers of entries can type it
+    actor_type: str
+    actor_id: str | None
+    action: str
+    via: str
+    record_id: int | None
+    inputs: dict[str, Any]
+    outcome: Literal["succeeded", "denied", "failed"]
+    error: str | None
+
+    class Meta:
+        table = "bast_audit_entries"
+        global_model = True
+
+    @classmethod
+    def for_current_org(cls) -> Query[Self]:
+        """Entries of the current context's organization; with no organization, no entries at all."""
+        org = current_context().organization_id
+        if org is None:
+            return cls.query().where(id__in=[])
+        return cls.query().where(organization_id=org)
+
+
+def _clean(value: Any, seen: frozenset[int] = frozenset()) -> Any:
+    """`value` as plain JSON: sensitive keys redacted, everything else stringified or reduced to ids."""
+    if value is None or isinstance(value, bool | int | float | str):
+        return value
+    if isinstance(value, Model):
+        return getattr(value, "id", None) or str(value)
+    if isinstance(value, Decimal | UUID | enum.Enum):
+        return str(value.value if isinstance(value, enum.Enum) else value)
+    if isinstance(value, datetime | date):
+        return value.isoformat()
+    if id(value) in seen:
+        return "[circular]"
+    seen = seen | {id(value)}
+    if isinstance(value, Mapping):
+        out: dict[str, Any] = {}
+        for key, item in value.items():  # pyright: ignore[reportUnknownVariableType]
+            name = str(key)  # pyright: ignore[reportUnknownArgumentType]
+            out[name] = REDACTED if _SENSITIVE.search(name) else _clean(item, seen)
+        return out
+    if isinstance(value, list | tuple | set | frozenset):
+        return [_clean(item, seen) for item in value]  # pyright: ignore[reportUnknownVariableType]
+    return str(value)
+
+
+def redact(inputs: Mapping[str, Any]) -> dict[str, Any]:
+    """A JSON-safe copy of an action's inputs with sensitive values replaced by `"[redacted]"`."""
+    return _clean(inputs)
+
+
+async def record(
+    *,
+    ctx_actor: Actor,
+    organization_id: int | None,
+    action: str,
+    via: str,
+    record_id: int | None,
+    inputs: Mapping[str, Any],
+    outcome: str,
+    error: str | None = None,
+) -> None:
+    """Write one audit entry in its own transaction and commit it immediately.
+
+    `error` is the exception class name only (optionally dotted), never `str(exc)`: exception text
+    can carry secrets, so anything else raises ValueError. Redaction of `inputs` is key-based;
+    secrets inside free-text values are not redacted.
+    """
+    if error is not None and not _ERROR_CLASS.fullmatch(error):
+        raise ValueError("Audit error must be an exception class name, not exception text")
+    if outcome not in _OUTCOMES:
+        raise ValueError(f"Audit outcome must be one of {', '.join(_OUTCOMES)}; got {outcome!r}")
+    entry = AuditEntry(
+        organization_id=organization_id,
+        actor_type=ctx_actor.type,
+        actor_id=ctx_actor.id,
+        action=action,
+        via=via,
+        record_id=record_id,
+        inputs=redact(inputs),
+        outcome=outcome,
+        error=error,
+    )
+    async with get_database().session() as session:
+        session.add(entry)
+        await session.commit()

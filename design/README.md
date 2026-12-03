@@ -1,0 +1,9 @@
+# Bast design proposals
+
+Numbered design documents for significant changes to Bast. Each one records
+the problem, the options considered, and what was decided and why.
+
+| # | Title | Status |
+|---|-------|--------|
+| [0001](0001-core.md) | Bast 2.0 Core | Accepted |
+| [0002](0002-modules-jobs-cli.md) | Opt-in modules, background jobs and the `panther` CLI | Accepted |

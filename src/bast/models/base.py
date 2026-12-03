@@ -137,6 +137,7 @@ class ModelInfo:
         }
         self.tenant = not self.global_model and "organizations" in features
         self.schemas.clear()
+        self.adapters.clear()
 
 
 class Model:

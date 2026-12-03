@@ -59,8 +59,12 @@ def to_jsonable(value: object) -> Any:
 
 
 def _one_model(items: "list[Model]") -> "type[Model] | None":
-    """The model of every item, if they are all of one model (a page always is)."""
-    model = type(items[0])
+    """The model of every item, if they are all records of one model (a page from a query always
+    is; a page built by hand may hold anything, and is then written item by item)."""
+    first = items[0]
+    if not is_model_instance(first):
+        return None
+    model = type(first)
     return model if all(type(item) is model for item in items) else None
 
 

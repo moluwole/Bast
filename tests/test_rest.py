@@ -422,6 +422,14 @@ async def test_dumps_writes_the_bytes_to_jsonable_would(app: Bast) -> None:
         assert b"password" not in dumps(user)
 
 
+def test_page_built_by_hand_is_written_item_by_item() -> None:
+    """A `Page` of plain values (not records) is written as before: item by item."""
+    page = Page(items=[{"a": Decimal("1.50")}, {"b": None}], next_cursor="c")  # pyright: ignore[reportArgumentType]
+    expected = {"items": [{"a": "1.50"}, {"b": None}], "next_cursor": "c"}
+    assert to_jsonable(page) == expected
+    assert dumps(page) == orjson.dumps(expected)
+
+
 async def test_returned_user_never_includes_its_password_hash(client: httpx.AsyncClient) -> None:
     """I-4: an action returning a built-in auth model serves no hidden field."""
     _, headers = await make_member("me@x.io")

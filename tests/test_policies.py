@@ -182,3 +182,55 @@ async def test_scope_returning_non_query_is_configuration_error(database: Databa
 def test_apply_scopes_without_scopes_is_identity() -> None:
     query = Order.query()
     assert apply_scopes(Order, MANAGER, query) is query
+
+
+async def test_scope_cannot_drop_earlier_conditions(database: Database) -> None:
+    org = await _org("acme")
+    ada, _ = await _two_customers_with_orders(org)
+
+    @scope(Order)
+    def fresh(actor: Actor, query: Query[Order]) -> Query[Order]:
+        return Order.query()
+
+    async with context(actor=MANAGER, org=org):
+        with pytest.raises(ConfigurationError):
+            await Order.where(customer_id=ada).count()
+
+
+async def test_non_bool_policy_result_is_configuration_error() -> None:
+    @policy("stringy")
+    def stringy(actor: Actor, record: object | None) -> bool:
+        return "yes"  # pyright: ignore[reportReturnType]
+
+    @policy("listy")
+    async def listy(actor: Actor, record: object | None) -> bool:
+        return [1]  # pyright: ignore[reportReturnType]
+
+    for name in ("stringy", "listy"):
+        with pytest.raises(ConfigurationError):
+            await check(name, MANAGER)
+
+
+async def test_policy_exception_propagates() -> None:
+    @policy("boom")
+    def boom(actor: Actor, record: object | None) -> bool:
+        raise RuntimeError("bug")
+
+    with pytest.raises(RuntimeError):
+        await check("boom", MANAGER)
+
+
+async def test_scope_applies_to_find_and_paginate(database: Database) -> None:
+    org = await _org("acme")
+    ada, bob = await _two_customers_with_orders(org)
+
+    @scope(Order)
+    def own_orders(actor: Actor, query: Query[Order]) -> Query[Order]:
+        return query.where(customer_id=ada)
+
+    async with context(actor=system("test"), org=org):
+        bobs = (await Order.where(customer_id=bob).get())[0]
+    async with context(actor=MANAGER, org=org):
+        assert await Order.find(bobs.id) is None
+        page = await Order.query().paginate(first=10)
+        assert [o.customer_id for o in page.items] == [ada]

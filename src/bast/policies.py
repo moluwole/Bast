@@ -77,6 +77,8 @@ async def check(name: str, actor: Actor, record: Any | None = None) -> None:
         raise ConfigurationError(f"Unknown policy {name!r}")
     result = fn(actor, record)
     allowed = await result if inspect.isawaitable(result) else result
+    if not isinstance(allowed, bool):  # pyright: ignore[reportUnnecessaryIsInstance]
+        raise ConfigurationError(f"Policy {name!r} must return a bool, got {type(allowed).__name__}")
     if not allowed:
         raise PolicyDenied()
 
@@ -98,5 +100,9 @@ def apply_scopes[M: "Model"](model: type[M], actor: Actor, query: "Query[M]") ->
         result = fn(actor, query)
         if not isinstance(result, Query):
             raise ConfigurationError(f"A policy scope for {model.__name__} must return a query")
+        kept = query._conditions  # pyright: ignore[reportPrivateUsage]
+        got = result._conditions  # pyright: ignore[reportPrivateUsage,reportUnknownMemberType,reportUnknownVariableType]
+        if len(got) < len(kept) or any(a is not b for a, b in zip(kept, got)):  # pyright: ignore[reportUnknownArgumentType,reportUnknownVariableType]
+            raise ConfigurationError(f"A policy scope for {model.__name__} must keep the query's existing conditions")
         query = result  # pyright: ignore[reportUnknownVariableType]
     return query

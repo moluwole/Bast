@@ -7,8 +7,9 @@ What becomes of a run:
   and nothing looked up (see `bast.jobs.envelope`); no status is built from its unchecked content;
 - the actor no longer exists, is inactive, or has left the organization (Unauthenticated or
   PolicyDenied while looking it up again): audited "denied", parked "denied", not retried;
-- the actor cannot be looked up in this app (ConfigurationError): audited "failed", parked
-  "failed", not retried: retrying cannot fix configuration (`jobs:retry` once it is fixed);
+- the actor cannot be looked up in this app, or the run hits a ConfigurationError (a read-only
+  job that writes, say): audited "failed", parked "failed", not retried: retrying cannot fix
+  configuration (ruling R5; `jobs:retry` once it is fixed);
 - the job's policy refuses the actor (PolicyDenied): parked "denied", not retried;
 - its inputs no longer validate (InvalidInput), or a record they name is gone (NotFound): parked
   "failed", not retried: the same signed inputs would fail the same way;
@@ -16,11 +17,16 @@ What becomes of a run:
   retries left, else parked "failed";
 - otherwise "succeeded", and acknowledged.
 
+Settling is fenced on the delivery (see `bast.jobs.drivers`), and the finished status is written in
+the same step: a worker whose job was meanwhile delivered again to another worker (it ran past its
+time limit plus the visibility margin) changes nothing, and logs "stale delivery".
+
 The run itself (`run_action`, via "job") writes the attempt's one audit entry; the denials and
 failures above that stop a run before it starts are audited here instead, so every attempt has
 exactly one. `error` is always a class name, never a message.
 """
 
+import logging
 import time
 from collections.abc import Callable
 from dataclasses import replace
@@ -38,17 +44,19 @@ from bast.jobs.job import Job
 from bast.jobs.runtime import running_job
 from bast.pipeline import record_audit, run_action
 
+logger = logging.getLogger("bast.jobs")
+
 MAX_BACKOFF: Final = 3600.0
 
 
 async def run_one(driver: QueueDriver, envelope: Envelope, *, clock: Callable[[], float] = time.time) -> None:
     """Run `envelope`, reserved from `driver`, and settle it; `clock` gives the finishing time."""
     if not verify(envelope):
-        await driver.park(envelope, state="failed", error=REJECTED, trusted=False)
+        await _park(driver, envelope, "failed", REJECTED, trusted=False)
         return
     spec = _job_spec(envelope.name)
     if spec is None:
-        await driver.park(envelope, state="failed", error=ConfigurationError.__name__)
+        await _park(driver, envelope, "failed", ConfigurationError.__name__)
         return
 
     status = await driver.get_status(envelope.job_id) or JobStatus.queued(envelope)
@@ -58,11 +66,11 @@ async def run_one(driver: QueueDriver, envelope: Envelope, *, clock: Callable[[]
         actor = await resolve_actor(envelope.actor)
     except (Unauthenticated, PolicyDenied) as exc:
         await _audit(spec, envelope, "denied", type(exc).__name__)
-        await driver.park(envelope, state="denied", error=type(exc).__name__)
+        await _park(driver, envelope, "denied", type(exc).__name__)
         return
     except ConfigurationError as exc:
         await _audit(spec, envelope, "failed", type(exc).__name__)
-        await driver.park(envelope, state="failed", error=type(exc).__name__)
+        await _park(driver, envelope, "failed", type(exc).__name__)
         return
     except Exception as exc:
         await _audit(spec, envelope, "failed", type(exc).__name__)
@@ -72,7 +80,7 @@ async def run_one(driver: QueueDriver, envelope: Envelope, *, clock: Callable[[]
         spec.input_model.model_validate(envelope.inputs)
     except ValidationError:
         await _audit(spec, envelope, "failed", InvalidInput.__name__)
-        await driver.park(envelope, state="failed", error=InvalidInput.__name__)
+        await _park(driver, envelope, "failed", InvalidInput.__name__)
         return
 
     try:
@@ -86,27 +94,42 @@ async def run_one(driver: QueueDriver, envelope: Envelope, *, clock: Callable[[]
                 timeout=envelope.timeout,
             )
     except PolicyDenied as exc:
-        await driver.park(envelope, state="denied", error=type(exc).__name__)
+        await _park(driver, envelope, "denied", type(exc).__name__)
         return
-    except (NotFound, InvalidInput) as exc:  # the same inputs would fail the same way again
-        await driver.park(envelope, state="failed", error=type(exc).__name__)
+    except (NotFound, InvalidInput, ConfigurationError) as exc:  # trying again would fail the same way
+        await _park(driver, envelope, "failed", type(exc).__name__)
         return
     except Exception as exc:
         await _failed(driver, spec, envelope, exc)
         return
     status = await driver.get_status(envelope.job_id) or JobStatus.queued(envelope)
-    await driver.set_status(replace(status, state="succeeded", finished_at=clock()))
-    await driver.ack(envelope)
+    if not await driver.ack(envelope, status=replace(status, state="succeeded", finished_at=clock())):
+        _stale(envelope)
 
 
 async def _failed(driver: QueueDriver, spec: ActionSpec, envelope: Envelope, exc: Exception) -> None:
     error = type(exc).__name__
     if envelope.attempt < envelope.max_retries:
         status = await driver.get_status(envelope.job_id) or JobStatus.queued(envelope)
-        await driver.set_status(replace(status, state="retrying", error=error))
-        await driver.retry(envelope, delay=backoff(spec, envelope.attempt + 1))
+        retried = await driver.retry(
+            envelope, delay=backoff(spec, envelope.attempt + 1), status=replace(status, state="retrying", error=error)
+        )
+        if not retried:
+            _stale(envelope)
     else:
-        await driver.park(envelope, state="failed", error=error)
+        await _park(driver, envelope, "failed", error)
+
+
+async def _park(
+    driver: QueueDriver, envelope: Envelope, state: Literal["failed", "denied"], error: str, *, trusted: bool = True
+) -> None:
+    if not await driver.park(envelope, state=state, error=error, trusted=trusted):
+        _stale(envelope)
+
+
+def _stale(envelope: Envelope) -> None:
+    """This worker no longer holds the job's delivery: what it would have settled is left alone."""
+    logger.info("Job %s (id %s): stale delivery, left to its current holder", envelope.name, envelope.job_id)
 
 
 def backoff(spec: ActionSpec, retry: int) -> float:

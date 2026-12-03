@@ -40,9 +40,8 @@ class JobsRuntime:
         self.clock = clock
 
     async def enqueue(self, envelope: Envelope) -> None:
-        """Write the job's `queued` status, then push it."""
-        await self.driver.set_status(JobStatus.queued(envelope))
-        await self.driver.push(envelope)
+        """Push the job with its `queued` status, in one step: a failed push leaves no status."""
+        await self.driver.push(envelope, status=JobStatus.queued(envelope))
 
     async def progress(self, done: int, total: int | None, note: str | None) -> None:
         """Record the running job's progress in its status (`Context.progress`)."""

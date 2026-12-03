@@ -173,7 +173,7 @@ async def test_park_sets_the_job_aside_and_requeue_brings_it_back(redis_driver: 
     taken = await redis_driver.reserve(["default"], wait=0)
     assert taken is not None
     clock.advance(5)
-    await redis_driver.park(replace(taken, attempt=2), state="failed", error="RuntimeError")
+    assert await redis_driver.park(taken, state="failed", error="RuntimeError") is True
     assert await in_flight(redis_driver) == []
     assert await redis_driver.queued() == []
     [parked] = await redis_driver.parked()
@@ -183,7 +183,10 @@ async def test_park_sets_the_job_aside_and_requeue_brings_it_back(redis_driver: 
     # Parked, it is kept past the status retention, so it can still be queued again.
     assert await redis_driver.redis.pttl(redis_driver.job_key("job-1")) == -1  # pyright: ignore[reportGeneralTypeIssues]
     clock.advance(1)
-    await redis_driver.park(envelope(clock, "job-2"), state="denied", error="PolicyDenied")
+    await redis_driver.push(envelope(clock, "job-2"))
+    second = await redis_driver.reserve(["default"], wait=0)
+    assert second is not None
+    await redis_driver.park(second, state="denied", error="PolicyDenied")
     assert [s.id for s in await redis_driver.parked()] == ["job-2", "job-1"]  # most recent first
     assert [s.id for s in await redis_driver.parked(limit=1)] == ["job-2"]
 
@@ -271,8 +274,7 @@ async def test_a_finished_status_expires_and_an_unfinished_one_does_not(
     assert await redis_driver.redis.pttl(key) == -1  # pyright: ignore[reportGeneralTypeIssues]
     taken = await redis_driver.reserve(["default"], wait=0)
     assert taken is not None
-    await redis_driver.set_status(replace(JobStatus.queued(job), state="succeeded", finished_at=clock()))
-    await redis_driver.ack(taken)
+    assert await redis_driver.ack(taken, status=replace(JobStatus.queued(job), state="succeeded", finished_at=clock()))
     ttl: int = await redis_driver.redis.pttl(key)  # pyright: ignore[reportGeneralTypeIssues]
     assert RETENTION * 1000 - 5000 < ttl <= RETENTION * 1000
     clock.advance(RETENTION - 1)
@@ -302,3 +304,28 @@ async def test_close_ends_a_waiting_reserve(redis_driver: RedisDriver) -> None:
     await asyncio.sleep(0.05)
     await redis_driver.close()
     assert await asyncio.wait_for(waiting, 5) is None
+
+
+async def test_push_stores_the_status_with_the_job(redis_driver: RedisDriver, clock: Clock) -> None:
+    job = envelope(clock)
+    await redis_driver.push(job, status=JobStatus.queued(job))
+    assert await redis_driver.get_status("job-1") == JobStatus.queued(job)
+    assert await redis_driver.redis.pttl(redis_driver.job_key("job-1")) == -1  # pyright: ignore[reportGeneralTypeIssues]
+
+
+@pytest.mark.parametrize("corrupt", ["not json", json.dumps({"id": "job-1"}), json.dumps(["x"])])
+async def test_a_corrupt_status_never_stops_a_park_or_a_requeue(
+    redis_driver: RedisDriver, clock: Clock, corrupt: str
+) -> None:
+    job = envelope(clock)
+    await redis_driver.push(job)
+    await redis_driver.redis.hset(redis_driver.job_key("job-1"), "status", corrupt)  # pyright: ignore[reportGeneralTypeIssues]
+    taken = await redis_driver.reserve(["default"], wait=0)
+    assert taken is not None
+    assert await redis_driver.park(taken, state="failed", error="RuntimeError") is True
+    status = await redis_driver.get_status("job-1")  # a trusted park builds it again from the envelope
+    assert status is not None and (status.state, status.error) == ("failed", "RuntimeError")
+    await redis_driver.redis.hset(redis_driver.job_key("job-1"), "status", corrupt)  # pyright: ignore[reportGeneralTypeIssues]
+    assert await redis_driver.requeue("job-1") is True
+    again = await redis_driver.reserve(["default"], wait=0)
+    assert again is not None and again.job_id == "job-1"

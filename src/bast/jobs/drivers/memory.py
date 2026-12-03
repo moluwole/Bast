@@ -36,9 +36,16 @@ class MemoryDriver:
         """Every job waiting to run, due or not (for tests and scripts)."""
         return [Envelope.from_json(text) for text in self._ready.values()]
 
-    async def push(self, envelope: Envelope) -> None:
+    async def push(self, envelope: Envelope, *, status: JobStatus | None = None) -> None:
+        if status is not None:
+            self._store_status(status)
         self._ready[envelope.job_id] = envelope.to_json()
         self._pushed.set()
+
+    def _current(self, envelope: Envelope) -> bool:
+        """Whether `envelope` is its job's current delivery (in flight, with this attempt)."""
+        held = self._in_flight.get(envelope.job_id)
+        return held is not None and Envelope.from_json(held[0]).attempt == envelope.attempt
 
     async def reserve(self, queues: Sequence[str], *, wait: float) -> Envelope | None:
         found = self._take(queues)
@@ -68,22 +75,38 @@ class MemoryDriver:
                 return envelope
         return None
 
-    async def ack(self, envelope: Envelope) -> None:
-        self._in_flight.pop(envelope.job_id, None)
+    # The fenced calls below do not await between checking the delivery and changing it: in one
+    # event loop, that is atomic.
 
-    async def retry(self, envelope: Envelope, *, delay: float) -> None:
-        self._in_flight.pop(envelope.job_id, None)
+    async def ack(self, envelope: Envelope, *, status: JobStatus | None = None) -> bool:
+        if not self._current(envelope):
+            return False
+        del self._in_flight[envelope.job_id]
+        if status is not None:
+            self._store_status(status)
+        return True
+
+    async def retry(self, envelope: Envelope, *, delay: float, status: JobStatus | None = None) -> bool:
+        if not self._current(envelope):
+            return False
+        del self._in_flight[envelope.job_id]
+        if status is not None:
+            self._store_status(status)
         again = replace(envelope, attempt=envelope.attempt + 1, not_before=self.clock() + delay)
-        await self.push(again)
+        self._ready[envelope.job_id] = again.to_json()
+        self._pushed.set()
+        return True
 
     async def park(
         self, envelope: Envelope, *, state: Literal["failed", "denied"], error: str, trusted: bool = True
-    ) -> None:
-        self._in_flight.pop(envelope.job_id, None)
-        existing = await self.get_status(envelope.job_id)
+    ) -> bool:
+        if not self._current(envelope):
+            return False
+        del self._in_flight[envelope.job_id]
+        existing = self._status(envelope.job_id)
         if existing is not None or trusted:
             status = replace(existing or JobStatus.queued(envelope), state=state, error=error, finished_at=self.clock())
-            await self.set_status(status)
+            self._store_status(status)
         else:
             # Listed among the parked jobs (for operators), but never stored as the job's status:
             # who queued it, and where, are unknown.
@@ -96,12 +119,19 @@ class MemoryDriver:
                 finished_at=self.clock(),
             )
         self._parked[envelope.job_id] = (envelope.to_json(), status)
+        return True
 
     async def set_status(self, status: JobStatus) -> None:
+        self._store_status(status)
+
+    def _store_status(self, status: JobStatus) -> None:
         expires = self.clock() + self.status_retention if status.state in FINISHED else None
         self._statuses[status.id] = (status, expires)
 
     async def get_status(self, job_id: str) -> JobStatus | None:
+        return self._status(job_id)
+
+    def _status(self, job_id: str) -> JobStatus | None:
         stored = self._statuses.get(job_id)
         if stored is None:
             return None

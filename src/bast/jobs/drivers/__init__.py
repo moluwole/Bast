@@ -2,6 +2,11 @@
 
 Drivers store envelopes in their signed form (see `bast.jobs.envelope`) and never sign or check
 them: the dispatcher signs, the worker checks.
+
+Settling a job (`ack`, `retry`, `park`) is fenced on the delivery: it applies only while the caller
+still holds the job's current delivery (the job is in flight with the caller's `attempt`). A worker
+that took too long, whose job was delivered again to another worker, changes nothing (the call
+returns False), so it can neither undo nor duplicate the new delivery, nor overwrite its status.
 """
 
 from collections.abc import Sequence
@@ -11,8 +16,9 @@ from bast.jobs.envelope import Envelope, JobStatus
 
 
 class QueueDriver(Protocol):
-    async def push(self, envelope: Envelope) -> None:
-        """Queue `envelope`; it becomes due at its `not_before`."""
+    async def push(self, envelope: Envelope, *, status: JobStatus | None = None) -> None:
+        """Queue `envelope`; it becomes due at its `not_before`. `status`, if given, is stored in
+        the same step: never a status without its job."""
         ...
 
     async def reserve(self, queues: Sequence[str], *, wait: float) -> Envelope | None:
@@ -22,19 +28,23 @@ class QueueDriver(Protocol):
         one higher."""
         ...
 
-    async def ack(self, envelope: Envelope) -> None:
-        """The job is done: forget it."""
+    async def ack(self, envelope: Envelope, *, status: JobStatus | None = None) -> bool:
+        """The job is done: forget it, storing its final `status` in the same step. False (and
+        nothing changed) if `envelope` is no longer the job's current delivery."""
         ...
 
-    async def retry(self, envelope: Envelope, *, delay: float) -> None:
-        """Deliver the job again in `delay` seconds, its `attempt` one higher."""
+    async def retry(self, envelope: Envelope, *, delay: float, status: JobStatus | None = None) -> bool:
+        """Deliver the job again in `delay` seconds, its `attempt` one higher, storing `status` in
+        the same step. False (and nothing changed) if `envelope` is no longer the job's current
+        delivery."""
         ...
 
     async def park(
         self, envelope: Envelope, *, state: Literal["failed", "denied"], error: str, trusted: bool = True
-    ) -> None:
+    ) -> bool:
         """Set the job aside, not to run again until `requeue`d; its status becomes `state` with
-        `error` (a class name).
+        `error` (a class name). False (and nothing changed) if `envelope` is no longer the job's
+        current delivery.
 
         `trusted=False` is for an envelope that failed its signature check: its content is not
         believed, so only a status that already exists is updated, and none is built from the

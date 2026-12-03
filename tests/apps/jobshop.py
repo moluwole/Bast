@@ -118,7 +118,6 @@ class ReadOnlyWriter(Job):
 
     policy = "jobs.anyone"
     mutates = False
-    retries = 0
 
     async def handle(self, ctx: Context, email: str) -> None:
         runs.append(Run("read_only_writer", ctx.actor, ctx.organization_id, ctx.via, {"email": email}))

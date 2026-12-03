@@ -164,6 +164,7 @@ async def test_a_failed_push_after_commit_is_logged_without_the_inputs(
     [record] = [r for r in caplog.records if r.name == "bast.jobs"]
     assert "record_run" in record.getMessage() and job_id in record.getMessage() and "'default'" in record.getMessage()
     assert "top-secret-input" not in caplog.text
+    assert await runtime().driver.get_status(job_id) is None  # pushed with its status, or neither
 
 
 async def test_jobs_are_not_served_over_rest_or_graphql(build: Build) -> None:

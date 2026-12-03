@@ -69,3 +69,6 @@ bench/ladder/results.json
 
 # Local settings: APP_KEY, DATABASE_URL and mail credentials
 .env
+
+# uv.lock is committed (reproducible dev and CI installs)
+!uv.lock

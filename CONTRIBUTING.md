@@ -26,6 +26,14 @@ You need Python 3.12 or newer. Postgres is optional; the test suite uses SQLite 
 ```sh
 git clone https://github.com/moluwole/Bast.git
 cd Bast
+uv sync --extra dev --extra postgres
+```
+
+This creates `.venv` from the committed `uv.lock`. Install uv from [docs.astral.sh/uv](https://docs.astral.sh/uv/). If you change dependencies in `pyproject.toml`, run `uv lock` and commit the updated `uv.lock`; CI fails when it is out of date.
+
+Without uv, pip works too:
+
+```sh
 python3.12 -m venv .venv && . .venv/bin/activate
 pip install -e ".[dev,postgres]"
 ```
@@ -35,15 +43,17 @@ pip install -e ".[dev,postgres]"
 CI runs exactly these, on Python 3.12 and 3.13, and every one must pass before a pull request can merge.
 
 ```sh
-pytest -q          # the test suite, on a throwaway SQLite database
-pyright            # strict type checking: must report 0 errors
+uv run pytest -q   # the test suite, on a throwaway SQLite database
+uv run pyright     # strict type checking: must report 0 errors
 ```
+
+With a pip-installed environment, run `pytest -q` and `pyright` directly.
 
 To run the suite on Postgres 16 as CI does, start a throwaway database and point the tests at it:
 
 ```sh
 docker run -d --rm --name bast-test-pg -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=bast_test -p 5432:5432 postgres:16
-TEST_DATABASE_URL=postgresql+asyncpg://postgres:postgres@localhost:5432/bast_test pytest -q
+TEST_DATABASE_URL=postgresql+asyncpg://postgres:postgres@localhost:5432/bast_test uv run pytest -q
 docker stop bast-test-pg
 ```
 

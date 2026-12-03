@@ -49,6 +49,13 @@ Commands:
 brings its own packages, so you install just the extras you use. Here: `sqlite` (the database
 feature and its driver) and `auth`.
 
+With [uv](https://docs.astral.sh/uv/) you can skip the venv step; `uv venv` creates `.venv`, and `uv pip install` is a drop-in for `pip install`:
+
+```sh
+uv venv && . .venv/bin/activate
+uv pip install -e ".[sqlite,auth]"
+```
+
 ## 2. Start a project from the shop
 
 `panther new` creates a project directory with no features switched on and a fresh `APP_KEY` in
@@ -75,7 +82,7 @@ features = ["database", "auth", "organizations", "audit", "mail"]
 ```
 
 The `database` feature needs `DATABASE_URL`. A SQLite file keeps the quickstart free of setup; use
-Postgres for anything real (`pip install "Bast[postgres]"` and
+Postgres for anything real (`pip install "Bast[postgres]"`, or `uv pip install "Bast[postgres]"`, and
 `postgresql+asyncpg://user:pass@host/db`). `panther new` already put `APP_KEY` in `.env` (it signs
 access tokens and must be at least 32 bytes; Bast refuses to start without it, and `panther
 generate:key` writes a new one). Add the database to the same file; real environment variables

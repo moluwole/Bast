@@ -1,0 +1,9 @@
+"""The application: `panther run` serves `app`.
+
+Features (database, auth, ...) are chosen in config/app.py. Every .py file in the packages listed
+below is imported at start-up, so models, policies and actions you add there need no registration.
+"""
+
+from bast import Bast
+
+app = Bast(modules=["models", "policies", "actions"])

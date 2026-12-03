@@ -1,0 +1,11 @@
+"""The "$policy_name" policy: who may do what. Registered when the app starts."""
+
+from typing import Any
+
+from bast import Actor, policy
+
+
+@policy("$policy_name")
+def $snake_name(actor: Actor, record: Any | None = None) -> bool:
+    """Allow any signed-in caller; tighten this (roles, ownership of `record`) before shipping."""
+    return actor.type != "anonymous"

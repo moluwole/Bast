@@ -1,0 +1,13 @@
+"""The $class_name model. Needs the "database" feature (config/app.py)."""
+
+from bast import Model
+
+
+class $class_name(Model):
+    name: str
+
+    # Serve it over REST and GraphQL by listing the operations to expose; each one needs a policy
+    # named "<table>.<operation>" (for example "$snake_plural.list") registered in policies/.
+    #
+    # class Meta:
+    #     expose = ["list", "get", "create"]

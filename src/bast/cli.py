@@ -13,6 +13,10 @@ zero-argument factory returning one. The current directory is importable, as wit
 - `panther migration:reset [--yes]`: undoes every migration (asks first).
 - `panther generate:key [--force]`: writes a new `APP_KEY` into `./.env`.
 - `panther users:grant EMAIL ROLE [--organization SLUG]`: gives an existing user a role.
+- `panther new NAME`: creates a project directory (kernel-only: no features on, a fresh `APP_KEY`).
+- `panther create:model|action|policy NAME`: writes `models/`, `actions/` or `policies/<name>.py`
+  in the current directory from a template; never overwrites. They need no registration: `Bast`
+  imports every file of the listed packages.
 
 Commands that need a feature the app has off (`migration:*` need `database`, `users:grant`
 needs `auth`) exit with code 2 and say which feature to add to `config/app.py`.
@@ -22,11 +26,13 @@ Alembic's configuration is built in memory; no `alembic.ini` is written.
 
 import asyncio
 import importlib
+import keyword
 import re
 import secrets
 import sys
 from collections.abc import Callable
 from importlib import resources
+from string import Template
 from pathlib import Path
 
 import click
@@ -39,7 +45,10 @@ from pydantic import TypeAdapter, ValidationError
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import SQLAlchemyError
 
+from bast._naming import snake_case
 from bast.app import Bast
+from bast.config import load_features
+from bast.errors import ConfigurationError
 
 DEFAULT_APP = "app:app"
 RENAME_NOTICE = "'bast' is now 'panther'; the 'bast' command will be removed in the next release."
@@ -277,11 +286,8 @@ def migration_reset(ctx: click.Context, yes: bool) -> None:
 _KEY_LINE = re.compile(r"^APP_KEY=(.*)$", re.MULTILINE)
 
 
-@main.command("generate:key")
-@click.option("--force", is_flag=True, help="Replace an APP_KEY that is already set.")
-def generate_key(force: bool) -> None:
-    """Write a new random APP_KEY into ./.env."""
-    path = Path.cwd() / ".env"
+def _write_app_key(path: Path, *, force: bool) -> None:
+    """Set `APP_KEY` in the env file `path` (created with mode 0600 when missing); never prints the key."""
     text = path.read_text(encoding="utf-8") if path.exists() else ""
     existing = _KEY_LINE.search(text)
     if existing is not None and existing.group(1).strip().strip("'\"") and not force:
@@ -297,7 +303,136 @@ def generate_key(force: bool) -> None:
     path.write_text(text, encoding="utf-8")
     if created:
         path.chmod(0o600)
+
+
+@main.command("generate:key")
+@click.option("--force", is_flag=True, help="Replace an APP_KEY that is already set.")
+def generate_key(force: bool) -> None:
+    """Write a new random APP_KEY into ./.env."""
+    _write_app_key(Path.cwd() / ".env", force=force)
     click.echo("Application key set in .env")
+
+
+# (template under templates/project, path in the new project)
+_PROJECT_FILES = (
+    ("app.py.tmpl", "app.py"),
+    ("config/__init__.py.tmpl", "config/__init__.py"),
+    ("config/app.py.tmpl", "config/app.py"),
+    ("models/__init__.py.tmpl", "models/__init__.py"),
+    ("actions/__init__.py.tmpl", "actions/__init__.py"),
+    ("policies/__init__.py.tmpl", "policies/__init__.py"),
+    ("env.example.tmpl", ".env.example"),
+    ("gitignore.tmpl", ".gitignore"),
+)
+
+
+def _template(*parts: str) -> str:
+    source = resources.files("bast") / "templates"
+    for part in parts:
+        source = source / part
+    return source.read_text(encoding="utf-8")
+
+
+@main.command("new")
+@click.argument("name")
+def new(name: str) -> None:
+    """Create a project directory NAME with no features on and a fresh APP_KEY."""
+    root = Path.cwd() / name
+    if root.exists() and (not root.is_dir() or any(root.iterdir())):
+        raise click.ClickException(f"{name} already exists and is not an empty directory.")
+    root.mkdir(parents=True, exist_ok=True)
+    for source, target in _PROJECT_FILES:
+        destination = root / target
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_text(_template("project", *source.split("/")), encoding="utf-8")
+    env = root / ".env"
+    env.touch(mode=0o600)
+    env.write_text((root / ".env.example").read_text(encoding="utf-8"), encoding="utf-8")
+    _write_app_key(env, force=False)
+    click.echo(f"Created {name}/ with a new APP_KEY in {name}/.env")
+    click.echo(f"Next: cd {name} && panther run   (features are chosen in config/app.py)")
+
+
+_CREATE_DIRECTORIES = {"model": "models", "action": "actions", "policy": "policies"}
+_TEMPLATE_IMPORTS = {"Model", "Action", "Context", "Actor", "policy", "Any"}
+
+
+def _pascal_case(name: str) -> str:
+    words = [word for word in re.split(r"[_\-\s]+", name) if word]
+    pascal = "".join(word[0].upper() + word[1:] for word in words)
+    if not pascal.isidentifier() or not pascal.isascii() or keyword.iskeyword(pascal) or pascal in _TEMPLATE_IMPORTS:
+        raise click.UsageError(f"{name!r} cannot be used as a class name.")
+    return pascal
+
+
+def _plural(noun: str) -> str:
+    if re.search(r"[^aeiou]y$", noun):
+        return noun[:-1] + "ies"
+    if re.search(r"(s|x|z|ch|sh)$", noun):
+        return noun + "es"
+    return noun + "s"
+
+
+def _policy_name(snake: str) -> str:
+    """`approve_order` -> `orders.approve`: the verb is the first word, the noun the rest."""
+    verb, _, noun = snake.partition("_")
+    return f"{_plural(noun or verb)}.{verb}"
+
+
+def _create(kind: str, name: str) -> None:
+    class_name = _pascal_case(name)
+    snake = snake_case(class_name)
+    directory = Path.cwd() / _CREATE_DIRECTORIES[kind]
+    target = directory / f"{snake}.py"
+    relative = target.relative_to(Path.cwd())
+    if target.exists():
+        raise click.ClickException(f"{relative} already exists; nothing was written.")
+    if kind == "model" and "database" not in _project_features():
+        click.echo(
+            "WARNING: the 'database' feature is off, so the app will not start with a model: "
+            "add 'database' to features in config/app.py",
+            err=True,
+        )
+    directory.mkdir(exist_ok=True)
+    (directory / "__init__.py").touch()
+    text = Template(_template("create", f"{kind}.py.tmpl")).substitute(
+        class_name=class_name,
+        snake_name=snake,
+        snake_plural=_plural(snake),
+        policy_name=_policy_name(snake),
+    )
+    target.write_text(text, encoding="utf-8")
+    click.echo(f"Created {relative}")
+
+
+def _project_features() -> tuple[str, ...]:
+    try:
+        return load_features()
+    except ConfigurationError as exc:
+        raise click.ClickException(str(exc)) from exc
+    except Exception as exc:
+        raise click.ClickException(f"Reading config/app.py failed: {_describe(exc)}") from exc
+
+
+@main.command("create:model")
+@click.argument("name")
+def create_model(name: str) -> None:
+    """Write models/<name>.py with a model class NAME."""
+    _create("model", name)
+
+
+@main.command("create:action")
+@click.argument("name")
+def create_action(name: str) -> None:
+    """Write actions/<name>.py with an action class NAME."""
+    _create("action", name)
+
+
+@main.command("create:policy")
+@click.argument("name")
+def create_policy(name: str) -> None:
+    """Write policies/<name>.py with the policy for the action or model operation NAME."""
+    _create("policy", name)
 
 
 @main.command("users:grant")

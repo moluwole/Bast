@@ -342,3 +342,53 @@ async def test_an_unreadable_entry_without_delivery_state_is_parked_on_its_first
     [parked] = await redis_driver.parked()
     assert (parked.id, parked.error) == ("bare", "EnvelopeRejected")
     assert await in_flight(redis_driver) == []  # not left in flight until its deadline
+
+
+async def _tamper_hash(queue: RedisDriver, job_id: str, **fields: str) -> None:
+    await queue.redis.hset(queue.job_key(job_id), mapping=fields)  # pyright: ignore[reportGeneralTypeIssues]
+
+
+@pytest.mark.parametrize(
+    "delivery", ["not-a-number", "1.5", "-3", "9223372036854775807", "9223372036854775808", "1e400", "nan", ""]
+)
+async def test_a_corrupt_delivery_parks_that_job_and_never_stops_the_queue(
+    redis_driver: RedisDriver, clock: Clock, delivery: str
+) -> None:
+    await redis_driver.push(envelope(clock, "bad"))
+    await _tamper_hash(redis_driver, "bad", delivery=delivery)
+    await redis_driver.push(envelope(clock, "good"))
+
+    taken = await redis_driver.reserve(["default"], wait=0)  # does not raise
+    assert taken is not None and taken.job_id == "good"
+    [parked] = await redis_driver.parked()
+    assert (parked.id, parked.state, parked.error) == ("bad", "failed", "EnvelopeRejected")
+    assert await in_flight(redis_driver) == ["good"]
+    assert await redis_driver.reserve(["default"], wait=0) is None
+
+
+@pytest.mark.parametrize("delivery", ["100000000000000", "9007199254740990"])
+async def test_a_large_delivery_counter_is_counted_up_in_plain_digits(
+    redis_driver: RedisDriver, clock: Clock, delivery: str
+) -> None:
+    job = envelope(clock)
+    await redis_driver.push(job)
+    await _tamper_hash(redis_driver, "job-1", delivery=delivery)
+    taken = await redis_driver.reserve(["default"], wait=0)
+    assert taken is not None and taken.delivery > int(delivery) - 1000
+    stored = await redis_driver.redis.hget(redis_driver.job_key("job-1"), "delivery")  # pyright: ignore[reportGeneralTypeIssues]
+    assert stored == str(taken.delivery) and "e" not in stored
+    assert await redis_driver.ack(taken) is True  # the fence still matches
+
+
+async def test_a_corrupt_attempt_on_an_expired_job_never_stops_the_queue(
+    redis_driver: RedisDriver, clock: Clock
+) -> None:
+    await redis_driver.push(envelope(clock, "bad"))
+    assert await redis_driver.reserve(["default"], wait=0) is not None
+    await _tamper_hash(redis_driver, "bad", attempt="oops")
+    await redis_driver.push(envelope(clock, "good"))
+    clock.advance(60 + MARGIN + 1)  # "bad" is delivered again
+    first = await redis_driver.reserve(["default"], wait=0)  # does not raise
+    assert first is not None and first.job_id == "good"
+    assert await redis_driver.reserve(["default"], wait=0) is None  # "bad" is rejected, not raised on
+    assert [p.id for p in await redis_driver.parked()] == ["bad"]

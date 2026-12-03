@@ -68,8 +68,18 @@ _PROMOTE_LIMIT: Final = 1000
 """At most this many delayed, and as many expired in-flight, jobs are moved back per reserve."""
 
 # KEYS: delayed, inflight. ARGV: prefix, now, visibility margin, queue names (earliest first).
-# Returns {id, envelope, attempt, not_before, queue, delivery}, or false when no queue has a due job.
+# Returns {id, envelope, attempt, not_before, queue, delivery, corrupt}, or false when no queue has a
+# due job. `corrupt` is '1' when the job's stored delivery counter was unusable (not a whole number
+# in 0 .. 2^53, say after tampering): it is reset, and the driver parks the job instead of running
+# it. Counters are read with `tonumber` and written with `%%d`, never HINCRBY (which raises on
+# non-integers and at int64 max, so one bad job would block every reserve) or `tostring` (which
+# renders 1e14 and up in exponent form).
 _TAKE: Final = """
+local function whole(raw)
+  local n = raw and tonumber(raw)
+  if not n or n ~= n or n < 0 or n >= 9007199254740992 or n ~= math.floor(n) then return nil end
+  return n
+end
 local prefix, now, margin = ARGV[1], tonumber(ARGV[2]), tonumber(ARGV[3])
 local due = redis.call('ZRANGE', KEYS[1], '-inf', ARGV[2], 'BYSCORE', 'LIMIT', 0, %(limit)d)
 for _, id in ipairs(due) do
@@ -83,7 +93,9 @@ for _, id in ipairs(expired) do
   local key = prefix .. 'job:' .. id
   local queue = redis.call('HGET', key, 'queue')
   if queue then
-    redis.call('HINCRBY', key, 'attempt', 1)
+    -- A corrupt attempt is left as it is: the driver rejects the entry when it is taken.
+    local attempt = whole(redis.call('HGET', key, 'attempt'))
+    if attempt then redis.call('HSET', key, 'attempt', string.format('%%d', attempt + 1)) end
     redis.call('RPUSH', prefix .. 'q:' .. queue, id)
   end
 end
@@ -97,8 +109,12 @@ for i = 4, #ARGV do
     if job[1] and not redis.call('ZSCORE', KEYS[2], id) then
       local deadline = now + (tonumber(job[2]) or 0) + margin
       redis.call('ZADD', KEYS[2], string.format('%%.6f', deadline), id)
-      local delivery = redis.call('HINCRBY', prefix .. 'job:' .. id, 'delivery', 1)
-      return {id, job[1], job[3] or '0', job[4] or ARGV[2], ARGV[i], tostring(delivery)}
+      local key = prefix .. 'job:' .. id
+      local raw = redis.call('HGET', key, 'delivery')
+      local previous = whole(raw)
+      local delivery = string.format('%%d', (previous or 0) + 1)
+      redis.call('HSET', key, 'delivery', delivery)
+      return {id, job[1], job[3] or '0', job[4] or ARGV[2], ARGV[i], delivery, (raw and not previous) and '1' or '0'}
     end
   end
 end
@@ -370,8 +386,8 @@ class RedisDriver:
             )
             if not taken:
                 return None
-            job_id, text, attempt, not_before, queue, delivery = cast(list[str], taken)
-            envelope = _envelope(job_id, text, attempt, not_before)
+            job_id, text, attempt, not_before, queue, delivery, corrupt = cast(list[str], taken)
+            envelope = None if corrupt == "1" else _envelope(job_id, text, attempt, not_before)
             if envelope is not None:
                 return replace(envelope, delivery=int(delivery))
             await self._reject(job_id, queue, delivery)  # never stops the queue: on to the next job

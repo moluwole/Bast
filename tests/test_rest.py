@@ -153,7 +153,7 @@ async def test_decimal_output_and_read_only_model(client: httpx.AsyncClient) -> 
     assert not_allowed.status_code == 405
     assert not_allowed.json() == error("method_not_allowed", "Method not allowed")
     assert (await client.delete(f"/api/orders/{order_id}", headers=auth)).status_code == 405
-    unknown = await client.get("/api/order-items", headers=auth)
+    unknown = await client.get("/api/countries", headers=auth)
     assert unknown.status_code == 404
     assert unknown.json() == error("not_found", "Not found")
 

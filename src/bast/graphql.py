@@ -14,12 +14,13 @@ their record parameters as `<param>Id`. Two fields or types with the same name a
 Types: a model is an object type named after it, with its output fields (`Decimal` as `String`,
 datetimes as `DateTime` in the REST spelling, JSON dicts as `JSON`, `Literal` as `String`), plus a
 field per relation whose target model is itself served through `get` or `list`: belongs-to as a
-nullable object, has-many as a list. An action returning `None` answers `true`; results that are
+nullable object, has-many as a nullable list (at most `max_page_size` records, by id). Every
+root field is nullable, so one failing field never erases its siblings' data. An action returning `None` answers `true`; results that are
 not models, pages or scalars are `JSON`.
 
 Every action field: the request's caller (resolved at most once per request, see
 `_RequestContext`) -> `run_action(..., via="graphql")`. Relation fields load through
-`Model.related()` inside a read-only context for the same actor and organization as the field that
+`Model.related()` inside a new context (an ordinary one; resolvers only read) for the same actor and organization as the field that
 produced the parent, so organization scoping and policy scopes apply exactly as they do to a
 top-level query; the target's own `get` (or `list`) policy is checked too. A record hidden by
 either scope resolves to `null`.
@@ -30,7 +31,8 @@ fields, bad variables) get code `bad_request`; anything else is logged on the `b
 logger and shown only as "Internal server error" with code `internal_error`.
 
 Transport: POST with a JSON body only (no GET queries, no batching, no multipart); GraphiQL only
-when `Settings.graphql_ide` is set; introspection is on. GraphQL answers 200 even when a field
+when `Settings.graphql_ide` is set; introspection is on; queries nested deeper than
+`Settings.graphql_max_depth` are refused before anything runs (`bad_request`). GraphQL answers 200 even when a field
 fails: the errors are in the body.
 """
 
@@ -46,13 +48,14 @@ from decimal import Decimal
 from typing import Annotated, Any, Final, Literal, NewType, Optional, Union, cast, get_args, get_origin
 
 import strawberry
+from cross_web import HTTPException as StrawberryHTTPException
 from graphql import GraphQLError
 from starlette.requests import Request
 from starlette.responses import Response
 from starlette.types import Receive, Scope, Send
 from strawberry.asgi import GraphQL
+from strawberry.extensions import QueryDepthLimiter
 from strawberry.http import GraphQLHTTPResponse
-from cross_web import HTTPException as StrawberryHTTPException
 from strawberry.scalars import JSON
 from strawberry.schema.config import StrawberryConfig
 from strawberry.types.scalar import ScalarDefinition
@@ -63,7 +66,7 @@ from bast import policies
 from bast.actions import ActionSpec
 from bast.auth.request import resolve_request
 from bast.context import Actor, context
-from bast.doors import error_details, has_organization, is_public, without_organization
+from bast.doors import error_details, has_organization, is_public, served, without_organization
 from bast.errors import BastError, ConfigurationError, InvalidInput
 from bast.models.base import Model, Relation, snake_case
 from bast.models.fields import is_json_dict
@@ -75,6 +78,7 @@ from bast.settings import Settings
 logger = logging.getLogger("bast.graphql")
 
 PATH: Final = "/graphql"
+DEFAULT_MAX_DEPTH: Final = 10
 _INTERNAL_MESSAGE: Final = "Internal server error"
 _NAME_RE: Final = re.compile(r"[_A-Za-z][_0-9A-Za-z]*")
 _RESERVED_TYPE_NAMES: Final = frozenset(
@@ -485,7 +489,7 @@ class _Builder:
             except Exception as exc:
                 raise _as_graphql_error(exc, f"relation {relation.name}") from None
 
-        returns: Any = list[target_cls] if many else Optional[target_cls]  # noqa: UP045
+        returns: Any = Optional[list[target_cls] if many else target_cls]  # noqa: UP045
         resolve.__annotations__ = {"root": Any, "info": strawberry.Info, "return": returns}
         return strawberry.field(resolver=resolve, name=graphql_name)
 
@@ -519,6 +523,9 @@ class _Builder:
 
     def action_field(self, spec: ActionSpec) -> StrawberryField:
         returns, output = self.output(spec.output_type)
+        # Every root field is nullable: one failing field leaves its siblings' data (and a
+        # committed mutation's result) in the response.
+        returns = _nullable(returns, True)
         args = self.arguments(spec)
 
         async def resolve(info: strawberry.Info, **kwargs: Any) -> Any:
@@ -558,15 +565,15 @@ def _health() -> str:
     return "ok"
 
 
-def build_schema(specs: Iterable[ActionSpec]) -> strawberry.Schema:
+def build_schema(specs: Iterable[ActionSpec], *, max_depth: int = DEFAULT_MAX_DEPTH) -> strawberry.Schema:
     """The GraphQL schema serving `specs` (internal actions excluded); see the module docstring."""
-    served = tuple(spec for spec in specs if not spec.internal)
-    builder = _Builder(served)
+    exposed = served(specs)
+    builder = _Builder(exposed)
     for model in [*builder.get_specs, *builder.list_specs]:
         builder.object_class(model)  # every served model has a type, so relations can point at it
     roots: dict[str, dict[str, StrawberryField]] = {"Query": {}, "Mutation": {}}
     owners: dict[tuple[str, str], str] = {}
-    for spec in served:
+    for spec in exposed:
         root = "Mutation" if spec.mutates else "Query"
         field = builder.action_field(spec)
         name = cast(str, field.graphql_name)
@@ -581,12 +588,17 @@ def build_schema(specs: Iterable[ActionSpec]) -> strawberry.Schema:
         roots["Query"]["health"] = cast(StrawberryField, strawberry.field(resolver=_health, name="health"))
     query = _root_type("Query", roots["Query"])
     mutation = _root_type("Mutation", roots["Mutation"]) if roots["Mutation"] else None
-    return _Schema(query=query, mutation=mutation, config=StrawberryConfig(scalar_map=_SCALARS, default_resolver=_read_field))
+    return _Schema(
+        query=query,
+        mutation=mutation,
+        config=StrawberryConfig(scalar_map=_SCALARS, default_resolver=_read_field),
+        extensions=[lambda: QueryDepthLimiter(max_depth=max_depth)],  # a fresh one per request
+    )
 
 
 def build_app(specs: Iterable[ActionSpec], settings: Settings) -> GraphQLApp:
     """The ASGI app serving `build_schema(specs)` (mount it at `PATH`)."""
-    return GraphQLApp(build_schema(specs), settings)
+    return GraphQLApp(build_schema(specs, max_depth=settings.graphql_max_depth), settings)
 
 
 __all__: list[str] = ["PATH", "GraphQLApp", "build_app", "build_schema", "camel"]

@@ -17,6 +17,7 @@ from bast.errors import (
     RelationNotLoaded,
 )
 from bast.models.query import Page, Query
+from bast.settings import Settings
 from bast.tenancy import Organization
 from tests.support.shop_models import Announcement, Country, Customer, Order, OrderItem
 
@@ -411,6 +412,20 @@ async def test_related_is_scoped(database: Database) -> None:
         assert await items[0].related("order") is not None
         with pytest.raises(InvalidInput):
             await order.related("nope")
+
+
+async def test_related_has_many_is_capped_at_max_page_size(
+    database: Database, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "max_page_size", 3)
+    org1 = await make_org("one")
+    (order_id,) = await make_orders(org1, ["5"])
+    async with context(actor=SYSTEM, org=org1):
+        for sku in "EDCBA":
+            await OrderItem(order_id=order_id, sku=sku, quantity=1, unit_price=Decimal("1")).save()
+        order = await Order.find_or_fail(order_id)
+        items = await order.related("items")
+    assert [i.sku for i in items] == ["E", "D", "C"]  # the first max_page_size, by id
 
 
 async def test_unloaded_relation_attribute_raises_bast_error(database: Database) -> None:

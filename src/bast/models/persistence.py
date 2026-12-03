@@ -30,6 +30,7 @@ from bast.context import SESSION_CONTEXT_KEY, Context, current_context
 from bast.db import BastSession
 from bast.errors import BastError, ConfigurationError, InvalidInput, MissingContextError, PolicyDenied
 from bast.models.base import Model
+from bast.settings import get_settings
 
 
 async def save(obj: Model) -> None:
@@ -77,7 +78,8 @@ async def delete(obj: Model) -> None:
 async def related(obj: Model, name: str) -> Any:
     """Load a relation through the scoped query API.
 
-    A belongs-to gives the related instance (or None); a has-many gives a list.
+    A belongs-to gives the related instance (or None); a has-many gives a list of at most
+    `max_page_size` records, ordered by id (page through `Target.where(...)` for more).
     """
     relation = type(obj).__bast__.relations.get(name)
     if relation is None:
@@ -95,7 +97,8 @@ async def related(obj: Model, name: str) -> Any:
     own_id = getattr(obj, "id", None)
     if own_id is None:
         return []
-    return await target.query().where(**{relation.remote_column: own_id}).get()
+    cap = get_settings().max_page_size
+    return await target.query().where(**{relation.remote_column: own_id}).order_by("id").limit(cap).get()
 
 
 async def _undo_save(session: AsyncSession, obj: Model, was_attached: bool) -> None:

@@ -15,6 +15,7 @@ from sqlalchemy import update
 
 from bast import Action, Bast, Context, Settings, policy, run_action, scope
 from bast import db as bast_db
+from bast import graphql as graphql_door
 from bast import policies
 from bast.actions import registry as action_registry
 from bast.auth import Membership, User, hash_password, issue_access_token
@@ -24,7 +25,7 @@ from bast.models import registry
 from bast.models.query import Query
 from bast.tenancy import Organization
 from tests.support import shop_actions as _shop_actions  # noqa: F401  # registers once, outside any snapshot
-from tests.support.shop_models import Customer, Order
+from tests.support.shop_models import Customer, Order, OrderItem
 
 SYSTEM = system("test")
 SECRET = SecretStr("graphql-tests-secret-key-at-least-32-bytes")
@@ -196,7 +197,7 @@ async def test_error_extensions_code(client: httpx.AsyncClient) -> None:
     order_id = await make_order(org)
 
     denied = await gql(client, "mutation($id: Int!) { approveOrder(orderId: $id) { id } }", auth, id=order_id)
-    assert denied["data"] is None
+    assert denied["data"] == {"approveOrder": None}  # root fields are nullable: the error is in `errors`
     assert denied["errors"][0]["message"] == "You are not allowed to do this"
     assert denied["errors"][0]["extensions"] == {"code": "forbidden"}
     assert denied["errors"][0]["path"] == ["approveOrder"]
@@ -239,7 +240,7 @@ async def test_unhandled_exception_is_masked_and_logged(
             "extensions": {"code": "internal_error"},
         }
     ]
-    assert body["data"] is None
+    assert body["data"] == {"explode": None}
     logged = [r for r in caplog.records if r.name == "bast.graphql"]
     assert logged and logged[0].exc_info is not None
     assert "secret-detail-1234" in str(logged[0].exc_info[1])
@@ -332,6 +333,90 @@ async def test_nested_relation_checks_target_get_policy(
     assert denied["errors"][0]["path"] == ["order", "customer"]
 
 
+async def add_items(org: int, order_id: int, skus: str) -> None:
+    async with context(actor=SYSTEM, org=org):
+        for sku in skus:
+            await OrderItem(order_id=order_id, sku=sku, quantity=1, unit_price=Decimal("1")).save()
+
+
+async def test_has_many_relation_respects_org_scope(client: httpx.AsyncClient) -> None:
+    org, auth = await make_member("owner@shop.io")
+    other_org, _ = await make_member("other@shop.io")
+    order_id = await make_order(org)
+    other_order = await make_order(other_org, name="Mallory")
+    await add_items(org, order_id, "A")
+    await add_items(other_org, other_order, "X")
+    # Smuggle the other organization's item onto this order behind the framework's back.
+    async with context(actor=SYSTEM, org=org):
+        ctx = current_context()
+        await ctx.session.execute(update(OrderItem.__table__).values(order_id=order_id))
+
+    body = await gql(client, "query($id: Int!) { order(id: $id) { items { sku order { id } } } }", auth, id=order_id)
+    assert "errors" not in body, body
+    assert body["data"]["order"]["items"] == [{"sku": "A", "order": {"id": order_id}}]
+
+
+async def test_has_many_relation_respects_policy_scope(client: httpx.AsyncClient) -> None:
+    org, owner = await make_member("owner@shop.io")
+    viewer = await add_member(org, "viewer@shop.io", "viewer")
+    order_id = await make_order(org)
+    await add_items(org, order_id, "AS")
+
+    @scope(OrderItem)
+    def _hide_s(actor: Actor, query: Query[OrderItem]) -> Query[OrderItem]:
+        return query if "owner" in actor.roles else query.where(sku__in=["A"])
+
+    query = "query($id: Int!) { order(id: $id) { items { sku } } }"
+    seen = await gql(client, query, owner, id=order_id)
+    assert [i["sku"] for i in seen["data"]["order"]["items"]] == ["A", "S"]
+    hidden = await gql(client, query, viewer, id=order_id)
+    assert "errors" not in hidden, hidden
+    assert hidden["data"]["order"]["items"] == [{"sku": "A"}]
+
+
+async def test_has_many_relation_is_capped(app: Bast, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    org, auth = await make_member("owner@shop.io")
+    order_id = await make_order(org)
+    await add_items(org, order_id, "ABCDE")
+    monkeypatch.setattr(app.settings, "max_page_size", 3)
+    body = await gql(client, "query($id: Int!) { order(id: $id) { items { sku } } }", auth, id=order_id)
+    assert [i["sku"] for i in body["data"]["order"]["items"]] == ["A", "B", "C"]
+
+
+async def test_query_depth_is_limited(client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[object] = []
+
+    async def spy(headers: Any, settings: Settings) -> Any:
+        calls.append(headers)
+        raise AssertionError("must not run")
+
+    monkeypatch.setattr(graphql_door, "resolve_request", spy)
+    deep = "{ orders { items { items { " + "order { items { " * 5 + "sku" + " } }" * 5 + " } } } }"
+    body = await gql(client, deep)
+    assert body["data"] is None
+    assert codes(body) == ["bad_request"]
+    assert "exceeds maximum operation depth" in body["errors"][0]["message"]
+    assert calls == []  # refused before anything ran
+
+
+async def test_failed_mutation_keeps_sibling_results(client: httpx.AsyncClient) -> None:
+    _, auth = await make_member("owner@shop.io")
+    body = await gql(
+        client,
+        """mutation {
+            a: createCustomer(name: "A", email: "a@x.io") { name }
+            login(email: "owner@shop.io", password: "wrong password!")
+            b: createCustomer(name: "B", email: "b@x.io") { name }
+        }""",
+        auth,
+    )
+    # Mutations run one after another; the failed one is null with its error, and the
+    # mutations before and after it still ran.
+    assert body["data"] == {"a": {"name": "A"}, "login": None, "b": {"name": "B"}}
+    assert codes(body) == ["unauthenticated"]
+    assert body["errors"][0]["path"] == ["login"]
+
+
 # --- transport ------------------------------------------------------------------------------------
 
 
@@ -382,22 +467,26 @@ def test_schema_shape(app: Bast) -> None:
         "total: String!",
         "createdAt: DateTime!",
         "customer: Customer",
+        "items: [OrderItem!]",
+        "type OrderItem {",
+        "order: Order",
         "type OrderPage {",
         "items: [Order!]!",
         "nextCursor: String",
-        "orders(first: Int, after: String, customerId: Int, total: String, status: String): OrderPage!",
-        "order(id: Int!): Order!",
-        "countOrders: Int!",
-        "approveOrder(orderId: Int!, note: String): Order!",
-        "createOrderNote(orderId: Int!, text: String!): String!",
-        "checkout(customerId: Int!, total: String!): Order!",
-        "deleteCustomer(id: Int!): Boolean!",
-        "ping(message: String): JSON!",
-        "login(email: String!, password: String!): JSON!",
+        "orders(first: Int, after: String, customerId: Int, total: String, status: String): OrderPage\n",
+        "orderItems(first: Int, after: String): OrderItemPage\n",
+        "order(id: Int!): Order\n",
+        "countOrders: Int\n",
+        "approveOrder(orderId: Int!, note: String): Order\n",
+        "createOrderNote(orderId: Int!, text: String!): String\n",
+        "checkout(customerId: Int!, total: String!): Order\n",
+        "deleteCustomer(id: Int!): Boolean\n",
+        "ping(message: String): JSON\n",
+        "login(email: String!, password: String!): JSON\n",
     ):
         assert expected in sdl, expected
-    # Order exposes no create; OrderItem exposes nothing, so Order has no `items` relation.
-    assert "createOrder(" not in sdl and "OrderItem" not in sdl
+    # Order exposes no create, so there is no createOrder; OrderItem has no get, so no orderItem(id).
+    assert "createOrder(" not in sdl and "orderItem(" not in sdl
     # createOrderNote does not mutate, so it is a query; approveOrder is a mutation.
     query_block = sdl.split("type Query {")[1].split("}")[0]
     assert "createOrderNote" in query_block and "approveOrder" not in query_block

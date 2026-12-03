@@ -1,5 +1,6 @@
-"""A small Bast app for door tests: the shared shop models and actions, their policies, and two
-standalone actions.
+"""A small Bast app for door tests: the shared shop models and actions, their policies, two
+standalone actions, and a hand-written list of order items (so `Order.items` is served as a
+has-many relation; OrderItem itself declares no `Meta.expose`).
 
 It declares no models of its own (ruling R7: the shop models live in `tests.support`), so a test
 can evict it from `sys.modules` and build a fresh app inside its registry snapshot: importing it
@@ -13,9 +14,20 @@ from bast.app import Bast
 from bast.context import Actor
 from bast.settings import Settings
 from tests.support.shop_actions import ApproveOrder, Checkout, CountOrders, CreateOrderNote
-from tests.support.shop_models import Customer, Order
+from bast.models.query import Page
+from tests.support.shop_models import Customer, Order, OrderItem
 
-__all__ = ["ApproveOrder", "Checkout", "CountOrders", "CreateOrderNote", "Customer", "Order", "create_app"]
+__all__ = [
+    "ApproveOrder",
+    "Checkout",
+    "CountOrders",
+    "CreateOrderNote",
+    "Customer",
+    "ListOrderItems",
+    "Order",
+    "OrderItem",
+    "create_app",
+]
 
 MANAGERS = frozenset({"owner", "admin"})
 
@@ -35,6 +47,19 @@ policy("orders.list")(_member)
 policy("orders.get")(_member)
 policy("orders.create")(_member)
 policy("orders.approve")(_manager)
+policy("order_items.list")(_member)
+
+
+class ListOrderItems(Action):
+    """List order items."""
+
+    policy = "order_items.list"
+    mutates = False
+    crud_op = "list"
+    resource = OrderItem
+
+    async def handle(self, ctx: Context, first: int | None = None, after: str | None = None) -> Page[OrderItem]:
+        return await OrderItem.query().paginate(first=first, after=after)
 
 
 class Ping(Action):

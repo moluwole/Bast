@@ -74,7 +74,7 @@ class Bast:
         policies.ensure_registered(spec.policy for spec in actions.registry.values())
         self.specs = served(actions.registry.values())
         # Route and name clashes are configuration errors too, raised before any side effect.
-        self.graphql_schema = build_schema(self.specs)
+        self.graphql_schema = build_schema(self.specs, max_depth=self.settings.graphql_max_depth)
         routes = self._routes()
 
         self.database = db.configure(self.settings.database_url)

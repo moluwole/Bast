@@ -67,7 +67,7 @@ def build_output_model(model: type["Model"]) -> type[BaseModel]:
         if spec.hidden:  # secrets never leave through a door
             continue
         fields[spec.name] = (_output_type(spec), ...)
-    if not info.global_model:
+    if info.tenant:
         fields["organization_id"] = (int, ...)
     fields["created_at"] = (datetime, ...)
     fields["updated_at"] = (datetime, ...)

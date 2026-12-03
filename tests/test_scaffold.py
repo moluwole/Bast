@@ -1,0 +1,199 @@
+"""`panther new` and `panther create:model|action|policy` (a generated project in a temporary directory)."""
+
+import re
+import shutil
+import stat
+import subprocess
+import sys
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+
+from bast.cli import main
+
+runner = CliRunner()
+
+SETTINGS = (
+    "APP_NAME APP_KEY DEBUG DATABASE_URL MAIL_MAILER MAIL_HOST MAIL_PORT MAIL_USERNAME MAIL_PASSWORD "
+    "MAIL_FROM_ADDRESS ACCESS_TOKEN_TTL REFRESH_TOKEN_TTL ORGANIZATION_HEADER MAX_PAGE_SIZE DEFAULT_PAGE_SIZE "
+    "GRAPHQL_MAX_DEPTH GRAPHQL_MAX_ROOT_FIELDS GRAPHQL_MAX_RELATION_LOADS GRAPHQL_IDE"
+).split()
+
+SERVE = """
+from starlette.testclient import TestClient
+
+from app import app
+
+with TestClient(app) as client:
+    {checks}
+"""
+
+
+def _purge_project_modules() -> None:
+    for name in [n for n in sys.modules if n.split(".")[0] in {"config", "app", "models", "actions", "policies"}]:
+        del sys.modules[name]
+
+
+@pytest.fixture(autouse=True)
+def _isolated_modules() -> Iterator[None]:  # pyright: ignore[reportUnusedFunction]
+    _purge_project_modules()
+    yield
+    _purge_project_modules()
+
+
+@pytest.fixture
+def new_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.chdir(tmp_path)
+    result = runner.invoke(main, ["new", "acme"])
+    assert result.exit_code == 0, result.output
+    monkeypatch.chdir(tmp_path / "acme")
+    return tmp_path / "acme"
+
+
+def _python(root: Path, code: str) -> subprocess.CompletedProcess[str]:
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(root)}
+    return subprocess.run(
+        [sys.executable, "-c", code], cwd=root, env=env, capture_output=True, text=True, timeout=120, check=False
+    )
+
+
+def test_new_project_starts_with_no_features_and_serves(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    result = runner.invoke(main, ["new", "acme"])
+    assert result.exit_code == 0, result.output
+    root = tmp_path / "acme"
+    for name in (
+        "app.py",
+        "config/__init__.py",
+        "config/app.py",
+        "models/__init__.py",
+        "actions/__init__.py",
+        "policies/__init__.py",
+        ".env.example",
+        ".env",
+        ".gitignore",
+    ):
+        assert (root / name).is_file(), name
+    assert "features: list[str] = []" in (root / "config" / "app.py").read_text()
+    env = (root / ".env").read_text()
+    key = re.search(r"^APP_KEY=(\S{64})$", env, re.M)
+    assert key is not None
+    assert key.group(1) not in result.output  # the key is never printed
+    assert re.search(r"^APP_KEY=$", (root / ".env.example").read_text(), re.M)
+    assert stat.S_IMODE((root / ".env").stat().st_mode) == 0o600
+    for setting in SETTINGS:
+        assert re.search(rf"^(# )?{setting}=", env, re.M), setting
+    ignored = (root / ".gitignore").read_text().split()
+    assert {".env", ".venv/", "__pycache__/", "*.db"} <= set(ignored)
+
+    served = _python(root, SERVE.format(checks='print(client.get("/health").status_code)'))
+    assert served.returncode == 0, served.stderr
+    assert served.stdout.strip() == "200"
+
+
+def test_new_refuses_non_empty_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "acme").mkdir()
+    (tmp_path / "acme" / "keep.txt").write_text("mine")
+    result = runner.invoke(main, ["new", "acme"])
+    assert result.exit_code != 0
+    assert "not an empty directory" in result.output
+    assert sorted(p.name for p in (tmp_path / "acme").iterdir()) == ["keep.txt"]
+    (tmp_path / "empty").mkdir()
+    assert runner.invoke(main, ["new", "empty"]).exit_code == 0
+
+
+def test_create_action_is_picked_up_without_registration(new_project: Path) -> None:
+    result = runner.invoke(main, ["create:action", "Ping"])
+    assert result.exit_code == 0, result.output
+    assert (new_project / "actions" / "ping.py").is_file()
+    assert (new_project / "policies" / "ping.py").is_file()  # the paired policy stub
+    assert "policies/ping.py" in result.output
+    assert 'policy = "pings.ping"' in (new_project / "actions" / "ping.py").read_text()
+    # The project starts with no other edit, and the stub (signed-in callers only) guards the action.
+    served = _python(
+        new_project,
+        SERVE.format(checks='r = client.post("/api/ping"); print(r.status_code, r.json()["error"]["code"] if r.status_code >= 400 else "")'),
+    )
+    assert served.returncode == 0, served.stderr
+    assert served.stdout.split()[0] in {"401", "403"}, served.stdout
+    path = new_project / "policies" / "ping.py"
+    path.write_text(path.read_text().replace('actor.type != "anonymous"', "True"))  # allow the anonymous probe
+    served = _python(new_project, SERVE.format(checks='r = client.post("/api/ping"); print(r.status_code, r.json())'))
+    assert served.returncode == 0, served.stderr
+    assert served.stdout.strip().startswith("200"), served.stdout
+
+
+def test_create_action_keeps_an_existing_policy(new_project: Path) -> None:
+    assert runner.invoke(main, ["create:policy", "Ping"]).exit_code == 0
+    path = new_project / "policies" / "ping.py"
+    path.write_text(path.read_text() + "# mine\n")
+    result = runner.invoke(main, ["create:action", "Ping"])
+    assert result.exit_code == 0, result.output
+    assert "# mine" in path.read_text()
+    assert "Kept existing" in result.output
+
+
+def test_unregistered_policy_message_says_how_to_fix_it(new_project: Path) -> None:
+    (new_project / "actions" / "hand.py").write_text(
+        "from bast import Action, Context\n\n\nclass Hand(Action):\n    \"\"\"Wave.\"\"\"\n\n    policy = \"hands.wave\"\n\n"
+        "    async def handle(self, ctx: Context) -> dict[str, bool]:\n        return {\"ok\": True}\n"
+    )
+    result = _python(new_project, "import app")
+    assert result.returncode != 0
+    assert "Unregistered policies: hands.wave" in result.stderr
+    assert "@bast.policy" in result.stderr
+    assert "panther create:policy" in result.stderr
+
+
+def test_create_model_warns_without_database(new_project: Path) -> None:
+    result = runner.invoke(main, ["create:model", "OrderItem"])
+    assert result.exit_code == 0
+    assert "'database' feature is off" in result.output
+    text = (new_project / "models" / "order_item.py").read_text()
+    assert "class OrderItem(Model):" in text
+    (new_project / "config" / "app.py").write_text('features: list[str] = ["database"]\n')
+    _purge_project_modules()
+    quiet = runner.invoke(main, ["create:model", "Customer"])
+    assert quiet.exit_code == 0
+    assert "WARNING" not in quiet.output
+    assert (new_project / "models" / "customer.py").is_file()
+
+
+def test_create_refuses_to_overwrite(new_project: Path) -> None:
+    for kind, folder in (("model", "models"), ("policy", "policies"), ("action", "actions")):
+        assert runner.invoke(main, [f"create:{kind}", "Thing"]).exit_code == 0
+        file = new_project / folder / "thing.py"
+        file.write_text("# edited")
+        again = runner.invoke(main, [f"create:{kind}", "Thing"])
+        assert again.exit_code != 0
+        assert "already exists" in again.output
+        assert file.read_text() == "# edited"
+
+
+def test_create_rejects_unusable_names(new_project: Path) -> None:
+    for bad in ("Action", "Model", "9lives", "a.b"):
+        assert runner.invoke(main, ["create:action", bad]).exit_code != 0
+    assert list((new_project / "actions").iterdir()) == [new_project / "actions" / "__init__.py"]
+
+
+def test_generated_project_passes_pyright(new_project: Path) -> None:
+    (new_project / "config" / "app.py").write_text('features: list[str] = ["database"]\n')
+    for kind in ("model", "action"):
+        assert runner.invoke(main, [f"create:{kind}", "ApproveOrder"]).exit_code == 0
+    (new_project / "pyrightconfig.json").write_text('{"typeCheckingMode": "strict", "pythonVersion": "3.12"}')
+    found = shutil.which("pyright", path=str(Path(sys.executable).parent)) or shutil.which("pyright")
+    if found is None:
+        pytest.skip("pyright is not installed")
+    result = subprocess.run(
+        [found, "--pythonpath", sys.executable, str(new_project)],
+        cwd=new_project,
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "0 errors" in result.stdout

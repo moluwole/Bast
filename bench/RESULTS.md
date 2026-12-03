@@ -1,4 +1,132 @@
-# Benchmark: Bast vs FastAPI on the shop
+# Benchmark: the ladder, Bast vs FastAPI
+
+The owner's bar for Bast 2 is to be faster than a typical-team FastAPI app doing the same work **at every
+feature level**. The ladder measures that: five rungs of one shop API, each turning on one more Bast feature, and
+at each rung a parity FastAPI app written the way a typical team writes it (Pydantic models, an async SQLAlchemy ORM
+session per request, `Depends` for auth, its own tenancy filters and audit insert). A test
+(`tests/bench/test_ladder_parity.py`) checks that both apps answer the same requests with the same status and body and
+leave the same rows behind.
+
+| rung | Bast features | endpoints |
+|---|---|---|
+| 1 | none | `POST /api/quote` |
+| 2 | database | `GET /api/orders?first=25`, `POST /api/orders/{id}/approve` (public) |
+| 3 | + auth | the same, bearer token, global role `manager` approves |
+| 4 | + organizations | the same, `X-Organization`, membership roles, clerk scope |
+| 5 | + audit | the same, an audit row and the `order.approved` event |
+
+## Results
+
+**Bast is behind the typical-team FastAPI app at rungs 2 to 5 and ahead only at rung 1. The 2.0 target ("faster at
+every rung") is not met.** This is one run of the CI configuration (3 runs of 15 s per endpoint and app) in a Docker
+VM on a laptop, so it is indicative: differences of a few percent are noise, and the gaps below are not.
+
+<!-- ladder:start -->
+Run on 2026-12-03 at commit `c19ca87 (dirty)` with `python -m bench.ladder.run --runs 3 --duration 15 --connections 64`: the median of 3 measured runs of 15 s per endpoint and app (after a 5 s warm-up), each app under Granian with 1 worker. Ratios are Bast divided by FastAPI: above 1 is better for req/s, below 1 for p99.
+
+| rung | endpoint | Bast req/s | FastAPI req/s | req/s ratio | Bast p99 (ms) | FastAPI p99 (ms) | p99 ratio | Bast ahead (req/s) | Bast ahead (p99) |
+|---|---|---:|---:|---:|---:|---:|---:|:---:|:---:|
+| 1 (kernel) | POST /api/quote | 21,412 | 16,124 | 1.33 | 8.1 | 13.1 | 0.62 | yes | yes |
+| 2 (database) | GET /api/orders?first=25 | 2,029 | 2,263 | 0.90 | 130.2 | 103.8 | 1.25 | no | no |
+| 2 (database) | POST /api/orders/{id}/approve | 1,834 | 1,911 | 0.96 | 127.0 | 143.0 | 0.89 | no | yes |
+| 3 (database+auth) | GET /api/orders?first=25 | 976 | 1,377 | 0.71 | 200.4 | 143.7 | 1.39 | no | no |
+| 3 (database+auth) | POST /api/orders/{id}/approve | 930 | 1,196 | 0.78 | 206.1 | 183.0 | 1.13 | no | no |
+| 4 (database+auth+organizations) | GET /api/orders?first=25 | 874 | 1,295 | 0.67 | 263.6 | 157.5 | 1.67 | no | no |
+| 4 (database+auth+organizations) | POST /api/orders/{id}/approve | 770 | 1,132 | 0.68 | 236.8 | 186.8 | 1.27 | no | no |
+| 5 (database+auth+organizations+audit) | GET /api/orders?first=25 | 867 | 1,312 | 0.66 | 253.1 | 154.6 | 1.64 | no | no |
+| 5 (database+auth+organizations+audit) | POST /api/orders/{id}/approve | 589 | 922 | 0.64 | 284.9 | 227.7 | 1.25 | no | no |
+
+Bast is ahead on both req/s and p99 in 1 of 9 rows.
+
+Stretch: the hand-tuned `bench/fastapi_shop.py` (SQLAlchemy Core, no Pydantic) at rung 5, not the typical-team target.
+
+| rung | endpoint | Bast req/s | stretch req/s | req/s ratio | Bast p99 (ms) | stretch p99 (ms) | p99 ratio | Bast ahead (req/s) | Bast ahead (p99) |
+|---|---|---:|---:|---:|---:|---:|---:|:---:|:---:|
+| 5 (database+auth+organizations+audit) | GET /api/orders?first=25 | 867 | 1,594 | 0.54 | 253.1 | 125.6 | 2.02 | no | no |
+| 5 (database+auth+organizations+audit) | POST /api/orders/{id}/approve | 589 | 852 | 0.69 | 284.9 | 169.6 | 1.68 | no | no |
+
+Approve pool: 1 600 000 pending orders, reset between runs.
+
+- Machine: aarch64, 10 CPUs and 10.7 GiB in the Docker VM (Docker Desktop, kernel 7.0.12-linuxkit); host Darwin arm64
+- Versions: Python 3.12.16; Bast 2.0.0.dev0; fastapi 0.165.0; starlette 1.10.0; granian 2.8.9; sqlalchemy 2.1.9; asyncpg 0.32.0; pyjwt 2.15.1; orjson 3.13.0; Postgres 16.16 (Debian 16.16-1.pgdg13+1); oha 1.17.0; Docker 29.8.0
+<!-- ladder:end -->
+
+Per rung (Bast against typical-team FastAPI, medians):
+
+- Rung 1 (no database): ahead. 33% more requests/s, p99 38% lower. The kernel, validation and serialisation path is not the problem.
+- Rung 2 (database): behind on the list (10% fewer requests/s, p99 25% higher); on approve about level (4% fewer requests/s, but p99 11% lower, so ahead on p99 only).
+- Rung 3 (+auth): behind on both endpoints (list 29% fewer requests/s, p99 39% higher; approve 22% fewer, p99 13% higher). The step down from rung 2 is the largest in the ladder: loading the user per request.
+- Rung 4 (+organizations): behind (list 33% fewer, p99 67% higher; approve 32% fewer, p99 27% higher).
+- Rung 5 (+audit): behind (list 34% fewer, p99 64% higher; approve 36% fewer, p99 25% higher). Against the hand-tuned stretch app it is further behind (46% fewer on the list, 31% on approve).
+
+Bast is ahead on both requests/s and p99 in 1 of 9 rows. Every row from rung 3 up is behind on both.
+
+## How it is run
+
+`python -m bench.ladder.run --runs 3 --duration 15 --connections 64 --stretch` (`bench/run.sh` is a wrapper), then
+`python -m bench.ladder.report write bench/ladder/results.json` rewrites the table above.
+
+- **Where it runs.** The development machine is macOS, so the run happens inside Docker Desktop's Linux VM (10 CPUs,
+  10.7 GiB). One user-defined Docker network holds Postgres 16, one `python:3.12` container with this checkout mounted
+  and installed (`pip install -e ".[dev]"`) that runs each app under Granian (1 worker), and the oha container
+  (`ghcr.io/hatoo/oha:1.17.0`). `--network host` does not exist on Docker Desktop, so the shared network is used on
+  Linux too (CI): one code path. Load generator, Postgres and the app share the VM's CPUs, so **absolute numbers are
+  a laptop VM's; the comparison between the apps, run on the same data in the same VM, is the point.**
+- **Order.** Per rung the schema (`panther migration:create` + `migration:run` from the Bast app of the rung) and the
+  seed are made once. Then for each run every app takes a turn, and the order rotates between runs (run 1: Bast, FastAPI,
+  stretch; run 2: FastAPI, stretch, Bast; ...) so no app always goes first. Each turn starts the app fresh, warms up
+  5 s on each endpoint, resets the state, then measures one oha run per endpoint.
+- **State.** Between measurements approved orders go back to pending, `bast_audit_entries` is truncated and `orders` is
+  vacuumed, so every run starts from the same database.
+- **Approve pool.** An order can only be approved once, and oha cannot walk ids in order, so it picks ids at random
+  from a pool of pending orders (`--rand-regex-url`). The pool is sized to the run, not fixed:
+  2 000 requests/s (a ceiling above anything measured) x (duration + warm-up) x 40, rounded up to 100 000: **1 600 000**
+  here (`approve_pool` in the JSON). A random pick that lands on an order already approved in the same run is refused
+  (403 from rung 3 up, a `denied` audit row at rung 5): under 1% of requests, the same for both apps, and visible in the
+  per-run status codes in `results.json`. Rungs 1 and 2 have no such check.
+- **Raw numbers.** `bench/ladder/results.json` is every run's requests/s, p50, p99 and status codes; the table's
+  medians are recomputed from them.
+
+## The CI gate
+
+`.github/workflows/bench.yml` runs `--runs 3 --duration 15` on pull requests that touch `src/bast/**` or `bench/**` and
+fails when, at any rung and endpoint, Bast's median requests/s is more than 10% below `bench/ladder/baseline.json` or its
+median p99 more than 15% above. It never fails on Bast against FastAPI (that is the release gate, read from the table
+above). **`baseline.json` was produced on the laptop VM above** (identical to the `results.json` of this run), not on a
+GitHub runner; absolute numbers differ between the two. It is therefore marked **provisional** (`"provisional": true` in
+its `meta`): `report check` prints each slower number as a `WARNING` line and exits 0, while a broken run (a rung and
+endpoint missing from either side, nothing compared, a rising share of non-2xx responses) still fails. To arm the gate,
+replace `baseline.json` with the `bench-results` artifact of the first workflow run on the integration branch (see the
+comment in the workflow); that file has no `provisional` flag.
+
+## Profile next
+
+Slowest rung relative to FastAPI: **rung 5, `POST /api/orders/{id}/approve`** (0.64 of FastAPI's requests/s; the rung 5 list is
+almost as far behind at 0.66, and the p99 ratios are the worst of the ladder at rungs 4 and 5). One Bast run was profiled with
+`py-spy record --subprocesses -r 250 -f raw` (15 s, Granian worker under the same oha load; py-spy installed in the
+`python:3.12` container, started with `--cap-add SYS_PTRACE`). Share of the worker's samples, cumulative (includes
+the awaited queries):
+
+1. **Caller resolution, 41%** (`bast/doors.py:70` via `run_caller_steps` at `doors.py:78`): two serial ORM queries before
+   the action starts. The user load in `_resolve_user` (`bast/auth/request.py:111-114`, 23% with `AuthStep.resolve` at
+   `auth/request.py:46`) and the membership load for `X-Organization` (`bast/organizations/request.py:49-50`, 17%), each
+   through `Query.first` (`bast/models/query.py:128`, 30% in all) and the SQLAlchemy `AsyncSession.execute` greenlet
+   bridge (`sqlalchemy/util/concurrency.py:203`, 3.6% of samples in its own time). The ladder's own step from rung 2
+   to rung 3 says the same.
+2. **Opening the context and loading the record, 14% each** (`open_context` at `bast/_context.py:124` with the session scope
+   at `bast/database/session.py:47-50`, 8.5%; `_load_records` at `bast/pipeline.py:119` through `DatabaseRecords.load`,
+   `bast/database/records.py:14`, and `Model.find_or_fail`, `bast/models/base.py:189`): a third round trip, and
+   building the `where` conditions (`Query.where` at `bast/models/query.py:96`, 7.5%) on every call.
+3. **The audit write, 14%** (`_write_audit` at `bast/pipeline.py:159` into `DatabaseAuditSink.record`,
+   `bast/audit.py:131-138`): its own session, an INSERT and a second commit after the action's commit. The typical-team
+   twin does the same insert but not through the model layer.
+
+By own time, the single biggest line is not Bast code: `asyncio/selector_events.py:1075` (socket write, 19% of samples;
+the round trips above are mostly waiting on this), so **the lever is fewer round trips and less ORM per request**
+(for instance resolving user, membership and the record in one query, or caching the user for the token's lifetime,
+and writing the audit row without a session of its own). Nothing has been tuned yet.
+
+## 0001 baseline (history): Bast vs FastAPI on the shop
 
 A first baseline, recorded for this release. Core sets **no performance target**; this exists so
 later releases can be compared with it. The headline: **Bast is slower than the hand-written
@@ -7,8 +135,9 @@ FastAPI equivalent**, by 24 to 30% in requests per second, with p50 29 to 41% hi
 validation, policy and scope lookup, a Context per request, an ORM unit of work, audit and event
 plumbing) against code that issues exactly the queries it needs. We have not profiled it yet.
 
-Reproduce: `uv pip install fastapi --python .venv/bin/python` (or `pip install -e ".[postgres,bench]"`),
-then `bench/run.sh` (needs Docker; about 3 minutes; removes every container it starts).
+This section is kept as history. It was produced by a `bench/run.sh` and `bench/seed.py` that no longer exist: the
+ladder above replaced them (`bench/run.sh` now just starts `python -m bench.ladder.run`). The hand-written app it
+compared against is still `bench/fastapi_shop.py`, now the "stretch" line at rung 5.
 
 <!-- results:start -->
 Run on 2026-12-03 with `bench/run.sh` (oha `-z 30s -c 64` per endpoint, each app under Granian with 1 worker).
@@ -40,7 +169,7 @@ Database state after each approve run (orders approved; audit rows by outcome):
 <!-- results:end -->
 
 
-## What each side does
+### What each side does
 
 Both apps serve the same two endpoints from the same Postgres schema (the one `bast
 makemigrations` generates for `examples/shop`, with the same indexes), the same seeded rows and
@@ -65,7 +194,7 @@ in the audit `inputs`. It is the fastest straightforward way we know to do the s
 hand, and a team would normally write less of it carefully. What Bast does not do that a
 production app might: no response caching, no connection pool tuning, no multi-worker setup.
 
-## How the load is generated
+### How the load is generated
 
 - **oha 1.17.0** in a Docker container, 64 connections for 30 s per endpoint, after a 5 s warm-up
   of the list endpoint; HTTP/1.1 with keep-alive. oha reaches the apps at `host.docker.internal`
@@ -92,7 +221,7 @@ production app might: no response caching, no connection pool tuning, no multi-w
   here are well beyond that (the 3-second smoke run before the real one gave the same ordering
   and ratios within 7%).
 
-## Reading the numbers
+### Reading the numbers
 
 Bast gives up 30% (list) and 24% (approve) of the FastAPI app's throughput, and adds 14 to 17 ms
 at p50 and 64 to 82 ms at p99 under 64 concurrent connections on one worker. The shape is the same

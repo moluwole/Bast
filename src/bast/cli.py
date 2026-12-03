@@ -1,35 +1,62 @@
-"""The `bast` command line: `makemigrations`, `migrate` and `run`.
+"""The `panther` command line (also installed as `bast`, which is deprecated).
 
 Users never touch Alembic or Granian directly. The app comes from `--app module:attr` or the
-`BAST_APP` environment variable; `attr` is a `Bast` instance or a zero-argument factory returning
-one. The current directory is importable, as with uvicorn.
+`APP_MODULE` environment variable (default `app:app`); `attr` is a `Bast` instance or a
+zero-argument factory returning one. The current directory is importable, as with uvicorn.
 
-- `bast makemigrations -m "message"`: creates `./migrations/` on first use, then writes a revision
-  for the difference between the registered models and the database (nothing, and "No changes
-  detected", when there is none).
-- `bast migrate [--to REV]`: applies migrations (default `head`; `base` undoes them all).
-- `bast run [--host H] [--port P] [--reload]`: serves the app with Granian.
+- `panther run [--host H] [--port P] [--reload]`: serves the app with Granian.
+- `panther migration:create -m "message"`: creates `./migrations/` on first use, then writes a
+  revision for the difference between the registered models and the database (nothing, and "No
+  changes detected", when there is none).
+- `panther migration:run [--to REV]`: applies migrations (default `head`).
+- `panther migration:rollback`: undoes the latest migration.
+- `panther migration:reset [--yes]`: undoes every migration (asks first).
+- `panther generate:key [--force]`: writes a new `APP_KEY` into `./.env`.
+- `panther users:grant EMAIL ROLE [--organization SLUG]`: gives an existing user a role.
+- `panther organizations:backfill --name NAME [--slug SLUG]`: writes the migration that moves every
+  existing row and user into one organization, for a project turning `organizations` on with data
+  (`migration:create` refuses to add `organization_id` to existing tables and points here).
+- `panther new NAME`: creates a project directory (kernel-only: no features on, a fresh `APP_KEY`).
+- `panther create:model|action|policy NAME`: (`create:action` also writes the policy stub) writes `models/`, `actions/` or `policies/<name>.py`
+  in the current directory from a template; never overwrites. They need no registration: `Bast`
+  imports every file of the listed packages.
+
+Commands that need a feature the app has off (`migration:*` need `database`, `users:grant`
+needs `auth`, `organizations:backfill` needs `organizations`) exit with code 2 and say which
+feature to add to `config/app.py`.
 
 Alembic's configuration is built in memory; no `alembic.ini` is written.
 """
 
+import asyncio
 import importlib
+import keyword
+import re
+import secrets
 import sys
+from collections.abc import Callable
 from importlib import resources
+from string import Template
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import click
-from alembic import command
-from alembic.config import Config
-from alembic.util.exc import CommandError
 from granian import Granian
 from granian.constants import Interfaces
-from pydantic import ValidationError
-from sqlalchemy.engine import make_url
-from sqlalchemy.exc import SQLAlchemyError
+from pydantic import TypeAdapter, ValidationError
 
+from bast._naming import slugify, snake_case
 from bast.app import Bast
+from bast.config import load_features
+from bast.errors import ConfigurationError
 
+if TYPE_CHECKING:  # the database extra (alembic, SQLAlchemy) is imported only by the commands that use it
+    from alembic.config import Config
+    from alembic.util.exc import CommandError
+    from sqlalchemy.exc import SQLAlchemyError
+
+DEFAULT_APP = "app:app"
+RENAME_NOTICE = "'bast' is now 'panther'; the 'bast' command will be removed in the next release."
 MIGRATIONS_DIR = "migrations"
 FILE_TEMPLATE = "%%(year)d%%(month).2d%%(day).2d_%%(rev)s_%%(slug)s"
 
@@ -46,7 +73,9 @@ def _import_target(spec: str) -> object:
     try:
         module = importlib.import_module(module_name)
     except ModuleNotFoundError as exc:
-        raise click.UsageError(f"Cannot import app module {module_name!r}: {exc}") from exc
+        raise click.UsageError(
+            f"Cannot import app module {module_name!r}: {exc} (pass --app module:attr or set APP_MODULE)"
+        ) from exc
     except Exception as exc:
         raise click.UsageError(f"Importing app module {module_name!r} failed: {_describe(exc)}") from exc
     try:
@@ -80,8 +109,21 @@ def load_app(spec: str) -> Bast:
 def _app_spec(ctx: click.Context) -> str:
     spec = ctx.obj
     if not isinstance(spec, str) or not spec:
-        raise click.UsageError("No app given: pass --app module:attr or set BAST_APP.")
+        raise click.UsageError("No app given: pass --app module:attr or set APP_MODULE.")
     return spec
+
+
+def _require_feature(app: Bast, feature: str) -> None:
+    if feature not in app.features:
+        raise click.UsageError(f"This command needs the '{feature}' feature: add it to features in config/app.py")
+
+
+def _database_app(ctx: click.Context) -> tuple[str, Bast]:
+    """The app spec and the loaded app, for a command that needs the `database` feature."""
+    spec = _app_spec(ctx)
+    app = load_app(spec)
+    _require_feature(app, "database")
+    return spec, app
 
 
 class DatabaseUnreachable(click.ClickException):
@@ -93,22 +135,44 @@ class DatabaseUnreachable(click.ClickException):
         )
 
 
+class BackfillNeeded(click.ClickException):
+    """`migration:create` would add `organization_id` to tables that already exist (raised by the migration environment)."""
+
+    exit_code = 2
+
+    def __init__(self) -> None:
+        super().__init__(
+            "Turning on organizations for existing tables needs a backfill: "
+            "run 'panther organizations:backfill --name <organization name>'"
+        )
+
+
+def _database_errors() -> tuple[type[Exception], ...]:
+    """`OSError`, plus SQLAlchemy's base error once SQLAlchemy is loaded (never imported here: it may not be installed)."""
+    sqlalchemy_exc = sys.modules.get("sqlalchemy.exc")
+    if sqlalchemy_exc is None:
+        return (OSError,)
+    return (OSError, sqlalchemy_exc.SQLAlchemyError)
+
+
 def _describe(exc: Exception) -> str:
     """An error as one line, never carrying values: database and settings errors can hold the URL or a secret."""
     if isinstance(exc, ValidationError):
         fields = sorted({".".join(str(part) for part in err["loc"]) for err in exc.errors()})
         return f"invalid settings for {', '.join(fields)} (values withheld)"
-    if isinstance(exc, SQLAlchemyError | OSError):
+    if isinstance(exc, _database_errors()):
         return f"{type(exc).__name__} (details withheld: they may contain the database URL)"
     return f"{type(exc).__name__}: {exc}"
 
 
 def _mask(text: str, spec: str) -> str:
     """Hide the configured database URL and its password in `text` (defence in depth)."""
+    from sqlalchemy.engine import make_url
+
     url = load_app(spec).settings.database_url
-    secrets = [url]
+    secrets = [url] if url else []
     try:
-        password = make_url(url).password
+        password = make_url(url).password if url else None
     except Exception:
         password = None
     if password:
@@ -118,13 +182,15 @@ def _mask(text: str, spec: str) -> str:
     return text
 
 
-def _failed(exc: SQLAlchemyError, spec: str, what: str) -> click.ClickException:
+def _failed(exc: "SQLAlchemyError", spec: str, what: str) -> click.ClickException:
     """A SQL error raised while a migration step ran: the DBAPI message says what to fix."""
     detail = str(getattr(exc, "orig", None) or type(exc).__name__)
     return click.ClickException(_mask(f"{what}: {type(exc).__name__}: {detail}", spec))
 
 
-def _alembic_config(spec: str, *, skip_empty: bool = False, allow_drop_tables: bool = False) -> Config:
+def _alembic_config(spec: str, *, skip_empty: bool = False, allow_drop_tables: bool = False) -> "Config":
+    from alembic.config import Config
+
     config = Config()
     config.set_main_option("script_location", str(Path.cwd() / MIGRATIONS_DIR).replace("%", "%%"))
     config.set_main_option("file_template", FILE_TEMPLATE)
@@ -144,23 +210,32 @@ def _scaffold(directory: Path) -> None:
             destination.write_text((templates / source).read_text(encoding="utf-8"), encoding="utf-8")
 
 
-def _command_error(exc: CommandError) -> click.ClickException:
+def _command_error(exc: "CommandError") -> click.ClickException:
     message = str(exc)
     if "not up to date" in message:
-        message += " Run `bast migrate` first."
+        message += " Run `panther migration:run` first."
     return click.ClickException(message)
 
 
 @click.group()
-@click.option("--app", "app_spec", envvar="BAST_APP", help="The app as module:attr (or set BAST_APP).")
+@click.option(
+    "--app",
+    "app_spec",
+    envvar="APP_MODULE",
+    default=DEFAULT_APP,
+    show_default=True,
+    help="The app as module:attr (or set APP_MODULE).",
+)
 @click.pass_context
 def main(ctx: click.Context, app_spec: str | None) -> None:
-    """Bast: migrations and the development server."""
+    """Panther: migrations, keys, roles and the development server."""
+    if ctx.info_name == "bast":
+        click.echo(RENAME_NOTICE, err=True)
     _apps.clear()
     ctx.obj = app_spec
 
 
-@main.command()
+@main.command("migration:create")
 @click.option("-m", "--message", default=None, help="A short description of the change.")
 @click.option(
     "--allow-drop-tables",
@@ -168,10 +243,13 @@ def main(ctx: click.Context, app_spec: str | None) -> None:
     help="Also write drop_table for database tables no model declares (left alone by default).",
 )
 @click.pass_context
-def makemigrations(ctx: click.Context, message: str | None, allow_drop_tables: bool) -> None:
+def migration_create(ctx: click.Context, message: str | None, allow_drop_tables: bool) -> None:
     """Write a migration for the changes in your models."""
-    spec = _app_spec(ctx)
-    load_app(spec)
+    spec, _ = _database_app(ctx)
+    from alembic import command
+    from alembic.util.exc import CommandError
+    from sqlalchemy.exc import SQLAlchemyError
+
     directory = Path.cwd() / MIGRATIONS_DIR
     _scaffold(directory)
     config = _alembic_config(spec, skip_empty=True, allow_drop_tables=allow_drop_tables)
@@ -190,28 +268,325 @@ def makemigrations(ctx: click.Context, message: str | None, allow_drop_tables: b
     drops: list[str] = config.attributes.get("drops", [])
     if drops:
         click.echo("WARNING: this migration drops data: " + ", ".join(drops), err=True)
-        click.echo("Review it before running `bast migrate`.", err=True)
+        click.echo("Review it before running `panther migration:run`.", err=True)
 
 
-@main.command()
-@click.option("--to", "target", default="head", show_default=True, help="Revision to migrate to ('base' undoes all).")
-@click.pass_context
-def migrate(ctx: click.Context, target: str) -> None:
-    """Apply migrations to the database."""
-    spec = _app_spec(ctx)
-    load_app(spec)
+def _run_migration(spec: str, step: Callable[["Config"], None], what: str) -> None:
+    from alembic.util.exc import CommandError
+    from sqlalchemy.exc import SQLAlchemyError
+
     if not (Path.cwd() / MIGRATIONS_DIR / "env.py").is_file():
-        raise click.ClickException("No migrations directory here; run `bast makemigrations` first.")
+        raise click.ClickException("No migrations directory here; run `panther migration:create` first.")
     try:
-        if target == "base":
-            command.downgrade(_alembic_config(spec), "base")
-        else:
-            command.upgrade(_alembic_config(spec), target)
+        step(_alembic_config(spec))
     except CommandError as exc:
         raise click.ClickException(str(exc)) from exc
     except SQLAlchemyError as exc:
-        raise _failed(exc, spec, "Migration failed") from exc
+        raise _failed(exc, spec, what) from exc
+    except Exception as exc:
+        if type(exc).__name__ != "BackfillRefused":  # raised by the backfill migration, which says why
+            raise
+        raise click.ClickException(_mask(f"{what}: {exc}", spec)) from exc
+
+
+@main.command("migration:run")
+@click.option("--to", "target", default="head", show_default=True, help="Revision to migrate to ('base' undoes all).")
+@click.pass_context
+def migration_run(ctx: click.Context, target: str) -> None:
+    """Apply migrations to the database."""
+    spec, _ = _database_app(ctx)
+    from alembic import command
+
+    if target == "base":
+        _run_migration(spec, lambda config: command.downgrade(config, "base"), "Migration failed")
+    else:
+        _run_migration(spec, lambda config: command.upgrade(config, target), "Migration failed")
     click.echo(f"Migrated to {target}")
+
+
+@main.command("migration:rollback")
+@click.pass_context
+def migration_rollback(ctx: click.Context) -> None:
+    """Undo the latest migration."""
+    spec, _ = _database_app(ctx)
+    from alembic import command
+
+    _run_migration(spec, lambda config: command.downgrade(config, "-1"), "Rollback failed")
+    click.echo("Rolled back one migration")
+
+
+@main.command("migration:reset")
+@click.option("--yes", "-y", is_flag=True, help="Do not ask for confirmation.")
+@click.pass_context
+def migration_reset(ctx: click.Context, yes: bool) -> None:
+    """Undo every migration (drops the tables they created and their data)."""
+    spec, _ = _database_app(ctx)
+    if not yes:
+        click.confirm("This undoes every migration and drops their tables and data. Continue?", abort=True)
+    from alembic import command
+
+    _run_migration(spec, lambda config: command.downgrade(config, "base"), "Reset failed")
+    click.echo("Reset to base")
+
+
+_SLUG = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*")
+
+
+@main.command("organizations:backfill")
+@click.option("--name", required=True, help="The organization every existing row and user moves into.")
+@click.option("--slug", default=None, help="Its slug (default: made from the name).")
+@click.pass_context
+def organizations_backfill(ctx: click.Context, name: str, slug: str | None) -> None:
+    """Write the migration that moves existing rows and users into one organization."""
+    spec, app = _database_app(ctx)
+    _require_feature(app, "organizations")
+    name = name.strip()
+    if not name or len(name) > 200 or not name.isprintable():
+        raise click.UsageError("--name must be 1 to 200 printable characters.")
+    slug = slugify(name) if slug is None else slug
+    if len(slug) > 100 or not _SLUG.fullmatch(slug):
+        raise click.UsageError("--slug must be lower-case letters and digits joined by '-' (at most 100).")
+    from alembic.util.exc import CommandError
+
+    from bast.organizations.backfill import write_backfill
+
+    _scaffold(Path.cwd() / MIGRATIONS_DIR)
+    try:
+        path = write_backfill(_alembic_config(spec), app.features, name, slug)
+    except CommandError as exc:
+        raise _command_error(exc) from exc
+    except ConfigurationError as exc:  # the models cannot be built without organizations
+        raise click.UsageError(f"Could not write the backfill: {exc}") from exc
+    click.echo(f"Created {path.relative_to(Path.cwd())}")
+    click.echo(f"Every existing row and user moves into the organization {name!r} ({slug}).")
+    click.echo("Review it, then run `panther migration:run`.")
+
+
+_KEY_LINE = re.compile(r"^APP_KEY=(.*)$", re.MULTILINE)
+
+
+def _write_app_key(path: Path, *, force: bool) -> None:
+    """Set `APP_KEY` in the env file `path` (created with mode 0600 when missing); never prints the key."""
+    text = path.read_text(encoding="utf-8") if path.exists() else ""
+    existing = _KEY_LINE.search(text)
+    if existing is not None and existing.group(1).strip().strip("'\"") and not force:
+        raise click.ClickException(
+            "APP_KEY is already set in .env; pass --force to replace it (this invalidates tokens)."
+        )
+    line = f"APP_KEY={secrets.token_urlsafe(48)}"
+    if existing is not None:
+        text = text[: existing.start()] + line + text[existing.end() :]
+    else:
+        text = text + ("" if not text or text.endswith("\n") else "\n") + line + "\n"
+    created = not path.exists()
+    path.write_text(text, encoding="utf-8")
+    if created:
+        path.chmod(0o600)
+
+
+@main.command("generate:key")
+@click.option("--force", is_flag=True, help="Replace an APP_KEY that is already set.")
+def generate_key(force: bool) -> None:
+    """Write a new random APP_KEY into ./.env."""
+    _write_app_key(Path.cwd() / ".env", force=force)
+    click.echo("Application key set in .env")
+
+
+# (template under templates/project, path in the new project)
+_PROJECT_FILES = (
+    ("app.py.tmpl", "app.py"),
+    ("config/__init__.py.tmpl", "config/__init__.py"),
+    ("config/app.py.tmpl", "config/app.py"),
+    ("models/__init__.py.tmpl", "models/__init__.py"),
+    ("actions/__init__.py.tmpl", "actions/__init__.py"),
+    ("policies/__init__.py.tmpl", "policies/__init__.py"),
+    ("env.example.tmpl", ".env.example"),
+    ("gitignore.tmpl", ".gitignore"),
+)
+
+
+def _template(*parts: str) -> str:
+    source = resources.files("bast") / "templates"
+    for part in parts:
+        source = source / part
+    return source.read_text(encoding="utf-8")
+
+
+@main.command("new")
+@click.argument("name")
+def new(name: str) -> None:
+    """Create a project directory NAME with no features on and a fresh APP_KEY."""
+    root = Path.cwd() / name
+    if root.exists() and (not root.is_dir() or any(root.iterdir())):
+        raise click.ClickException(f"{name} already exists and is not an empty directory.")
+    root.mkdir(parents=True, exist_ok=True)
+    for source, target in _PROJECT_FILES:
+        destination = root / target
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_text(_template("project", *source.split("/")), encoding="utf-8")
+    env = root / ".env"
+    env.touch(mode=0o600)
+    env.write_text((root / ".env.example").read_text(encoding="utf-8"), encoding="utf-8")
+    _write_app_key(env, force=False)
+    click.echo(f"Created {name}/ with a new APP_KEY in {name}/.env")
+    click.echo(f"Next: cd {name} && panther run   (features are chosen in config/app.py)")
+
+
+_CREATE_DIRECTORIES = {"model": "models", "action": "actions", "policy": "policies"}
+_TEMPLATE_IMPORTS = {"Model", "Action", "Context", "Actor", "policy", "Any"}
+
+
+def _pascal_case(name: str) -> str:
+    words = [word for word in re.split(r"[_\-\s]+", name) if word]
+    pascal = "".join(word[0].upper() + word[1:] for word in words)
+    if not pascal.isidentifier() or not pascal.isascii() or keyword.iskeyword(pascal) or pascal in _TEMPLATE_IMPORTS:
+        raise click.UsageError(f"{name!r} cannot be used as a class name.")
+    return pascal
+
+
+def _plural(noun: str) -> str:
+    if re.search(r"[^aeiou]y$", noun):
+        return noun[:-1] + "ies"
+    if re.search(r"(s|x|z|ch|sh)$", noun):
+        return noun + "es"
+    return noun + "s"
+
+
+def _policy_name(snake: str) -> str:
+    """`approve_order` -> `orders.approve`: the verb is the first word, the noun the rest."""
+    verb, _, noun = snake.partition("_")
+    return f"{_plural(noun or verb)}.{verb}"
+
+
+def _create(kind: str, name: str, *, keep_existing: bool = False) -> None:
+    """Write the file for `kind`; an existing file is an error, or left alone with `keep_existing`."""
+    class_name = _pascal_case(name)
+    snake = snake_case(class_name)
+    directory = Path.cwd() / _CREATE_DIRECTORIES[kind]
+    target = directory / f"{snake}.py"
+    relative = target.relative_to(Path.cwd())
+    if target.exists():
+        if keep_existing:
+            click.echo(f"Kept existing {relative}")
+            return
+        raise click.ClickException(f"{relative} already exists; nothing was written.")
+    if kind == "model" and "database" not in _project_features():
+        click.echo(
+            "WARNING: the 'database' feature is off, so the app will not start with a model: "
+            "add 'database' to features in config/app.py",
+            err=True,
+        )
+    directory.mkdir(exist_ok=True)
+    (directory / "__init__.py").touch()
+    text = Template(_template("create", f"{kind}.py.tmpl")).substitute(
+        class_name=class_name,
+        snake_name=snake,
+        snake_plural=_plural(snake),
+        policy_name=_policy_name(snake),
+    )
+    target.write_text(text, encoding="utf-8")
+    click.echo(f"Created {relative}")
+
+
+def _project_features() -> tuple[str, ...]:
+    try:
+        return load_features()
+    except ConfigurationError as exc:
+        raise click.ClickException(str(exc)) from exc
+    except Exception as exc:
+        raise click.ClickException(f"Reading config/app.py failed: {_describe(exc)}") from exc
+
+
+@main.command("create:model")
+@click.argument("name")
+def create_model(name: str) -> None:
+    """Write models/<name>.py with a model class NAME."""
+    _create("model", name)
+
+
+@main.command("create:action")
+@click.argument("name")
+def create_action(name: str) -> None:
+    """Write actions/<name>.py with an action class NAME, and its policy stub unless one exists."""
+    _create("action", name)
+    _create("policy", name, keep_existing=True)
+
+
+@main.command("create:policy")
+@click.argument("name")
+def create_policy(name: str) -> None:
+    """Write policies/<name>.py with the policy for the action or model operation NAME."""
+    _create("policy", name)
+
+
+@main.command("users:grant")
+@click.argument("email")
+@click.argument("role")
+@click.option(
+    "--organization",
+    "organization",
+    default=None,
+    metavar="SLUG",
+    help="The organization (needed with the 'organizations' feature).",
+)
+@click.pass_context
+def users_grant(ctx: click.Context, email: str, role: str, organization: str | None) -> None:
+    """Give the user EMAIL the role ROLE (app-wide, or in the organization SLUG)."""
+    spec = _app_spec(ctx)
+    app = load_app(spec)
+    _require_feature(app, "auth")
+    with_organizations = "organizations" in app.features
+    if with_organizations and organization is None:
+        raise click.UsageError("This app has organizations: pass --organization SLUG.")
+    if organization is not None and not with_organizations:
+        raise click.UsageError("--organization needs the 'organizations' feature: add it to features in config/app.py")
+    from bast.auth.actions import Role  # the same role-name rule the API applies
+
+    try:
+        role = TypeAdapter(Role).validate_python(role)
+    except ValidationError as exc:
+        raise click.ClickException(f"Invalid role: {exc.errors()[0]['msg'].removeprefix('Value error, ')}") from None
+    email = email.strip().lower()
+    try:
+        message = asyncio.run(_grant(app, email, role, organization))
+    except GrantError as exc:
+        raise click.ClickException(str(exc)) from None
+    except _database_errors() as exc:
+        raise click.ClickException(_mask(f"Could not grant the role: {type(exc).__name__}", spec)) from None
+    click.echo(message)
+
+
+class GrantError(Exception):
+    """A grant that cannot be made (unknown user or organization); the message is shown as is."""
+
+
+async def _grant(app: Bast, email: str, role: str, organization: str | None) -> str:
+    import bast
+    from bast.auth.models import User, UserRole
+
+    try:
+        async with bast.context(actor=bast.system("cli"), org=None, label="cli.users.grant"):
+            user = await User.where(email=email).first()
+            if user is None:
+                raise GrantError(f"No user with the email {email}")
+            if organization is None:
+                if await UserRole.where(user_id=user.id, role=role).first() is None:
+                    await UserRole(user_id=user.id, role=role).save()
+                return f"Granted {role} to {email}"
+            from bast.organizations.models import Membership, Organization
+
+            org = await Organization.where(slug=organization).first()
+            if org is None:
+                raise GrantError(f"No organization with the slug {organization}")
+            membership = await Membership.where(user_id=user.id, organization_id=org.id).first()
+            if membership is None:
+                await Membership(user_id=user.id, organization_id=org.id, role=role).save()
+            else:
+                membership.role = role
+                await membership.save()
+            return f"Granted {role} to {email} in {organization}"
+    finally:
+        await app.database.engine.dispose()
 
 
 @main.command()

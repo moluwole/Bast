@@ -1,35 +1,99 @@
 import os
+import sys
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
+from types import ModuleType
+from typing import Final, cast
 
 import pytest
 from pydantic import SecretStr
 
-from bast import db as bast_db
+from bast.database import engine as bast_db
 from bast import settings as bast_settings
-from bast import actions, events, mail, policies
-from bast import auth as _auth  # noqa: F401  # registers the built-in auth actions before any snapshot
+from bast import actions, events, hooks, mail, policies
+from bast import audit as _audit  # noqa: F401  # registers the built-in models and actions before any snapshot
+from bast import auth as _auth  # noqa: F401
+from bast import organizations as _organizations  # noqa: F401
+from bast.app import Bast
 from bast.models import registry
+from bast.models.base import Model
+from bast.modules import install_modules
+
+APP_PACKAGES: Final = ("tests.apps.", "bench.ladder.bast_rungs.")
+"""The modules `fresh_process` evicts: the test apps' and the benchmark ladder's Bast modules."""
+
+ALL_FEATURES: Final = ("database", "auth", "organizations", "audit", "mail")
+"""Every feature module: the 0001 suite runs with all of them on."""
+
+
+@pytest.fixture(autouse=True)
+def configured_models() -> None:
+    """Every test starts with the model registry configured for every feature (the 0001 suite's
+    tables), whatever features the previous test configured it for."""
+    registry.configure(features=frozenset(ALL_FEATURES))
+
+
+@pytest.fixture(autouse=True)
+def _isolated_working_directory(tmp_path: Path) -> Iterator[None]:
+    """Run every test in an empty directory, so a developer's own `.env` never reaches the suite.
+
+    Tests that need files in the repository must use absolute paths. Deliberately not built on
+    `monkeypatch`: autouse fixtures start in name order, and pulling `monkeypatch` in ahead of
+    `policy_registry` would undo a test's own monkeypatching after that fixture's snapshot is restored."""
+    previous = Path.cwd()
+    os.chdir(tmp_path)
+    try:
+        yield
+    finally:
+        os.chdir(previous)
 
 
 @pytest.fixture(autouse=True)
 def settings(monkeypatch: pytest.MonkeyPatch) -> bast_settings.Settings:
     """Known settings for every test, independent of the environment."""
     test_settings = bast_settings.Settings(
-        database_url="sqlite+aiosqlite://", secret_key=SecretStr("test-secret-key-at-least-32-bytes-long")
+        database_url="sqlite+aiosqlite://", app_key=SecretStr("test-secret-key-at-least-32-bytes-long")
     )
     monkeypatch.setattr(bast_settings, "_settings", test_settings)
     monkeypatch.setattr(mail, "_configured", None)
     return test_settings
 
 
-@pytest.fixture
-async def database(tmp_path: Path) -> AsyncIterator[bast_db.Database]:
-    """Configure the Database and create every registered model's table; drop them afterwards."""
-    url = os.environ.get("BAST_TEST_DATABASE_URL") or f"sqlite+aiosqlite:///{tmp_path}/test.db"
-    database = bast_db.configure(url)
+@pytest.fixture(autouse=True)
+def installed_hooks() -> Iterator[None]:
+    """Every test starts with no hooks installed (a kernel-only process), and hooks a test installs
+    (directly or by building a `Bast`) never leak into the next one."""
+    saved = hooks.get_hooks()
+    hooks.install(hooks.Hooks())
     try:
-        registry.configure()
+        yield
+    finally:
+        hooks.install(saved)
+
+
+class _FixtureApp:
+    """What the modules' `install` reads and sets on an app, for the `database` fixture (no app built)."""
+
+    def __init__(self, settings: bast_settings.Settings) -> None:
+        self.settings = settings
+        self.database: bast_db.Database | None = None
+
+
+@pytest.fixture
+async def database(tmp_path: Path, settings: bast_settings.Settings) -> AsyncIterator[bast_db.Database]:
+    """Configure the Database and create every registered model's table; drop them afterwards.
+
+    Installs the hooks `Bast(features=ALL_FEATURES)` installs, with the modules' own install code
+    (database sessions and records, the caller step, the audit log, the mail handler), so
+    `bast.context()` and `run_action` work without building an app."""
+    url = os.environ.get("TEST_DATABASE_URL") or f"sqlite+aiosqlite:///{tmp_path}/test.db"
+    stand_in = _FixtureApp(settings.model_copy(update={"database_url": url}))
+    previous = hooks.get_hooks()
+    install_modules(frozenset(ALL_FEATURES), cast(Bast, stand_in))
+    assert stand_in.database is not None
+    database = stand_in.database
+    try:
+        registry.configure(features=frozenset(ALL_FEATURES))
         async with database.engine.begin() as conn:
             await conn.run_sync(registry.metadata.create_all)
         yield database
@@ -38,6 +102,39 @@ async def database(tmp_path: Path) -> AsyncIterator[bast_db.Database]:
             await conn.run_sync(registry.metadata.drop_all)
         await database.engine.dispose()
         bast_db.reset()
+        hooks.install(previous)
+
+
+def _is_framework(module: str) -> bool:
+    return module == "bast" or module.startswith("bast.")
+
+
+@pytest.fixture
+def fresh_process() -> Iterator[None]:
+    """Registries as a new process would have them before an app imports its modules: only Bast's
+    own models and actions (other tests' modules registered theirs at collection), and no
+    `tests.apps` module imported, so building an app imports (and registers) its modules again."""
+
+    def framework_model(model: type[Model]) -> bool:
+        return _is_framework(model.__module__)
+
+    def test_apps() -> dict[str, ModuleType]:
+        return {name: module for name, module in sys.modules.items() if name.startswith(APP_PACKAGES)}
+
+    saved = test_apps()
+    with registry._registry_snapshot(keep=framework_model):  # pyright: ignore[reportPrivateUsage]
+        for name, spec in list(actions.registry.items()):
+            crud_model: type[Model] | None = getattr(spec.action_cls, "__bast_crud_model__", None)
+            if not _is_framework((crud_model or spec.action_cls).__module__):
+                del actions.registry[name]  # restored by `policy_registry`'s snapshot
+        for name in saved:
+            del sys.modules[name]
+        try:
+            yield
+        finally:
+            for name in test_apps():
+                del sys.modules[name]
+            sys.modules.update(saved)
 
 
 @pytest.fixture(autouse=True)

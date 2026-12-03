@@ -15,23 +15,28 @@ something to guess at (`repr` could leak internals).
 
 from datetime import UTC, date, datetime
 from decimal import Decimal
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import orjson
 from pydantic import BaseModel
 
-from bast.models.base import Model
-from bast.models.query import Page
+from bast._lazy import is_model_instance, page_class
+
+if TYPE_CHECKING:
+    from bast.models.base import Model
+    from bast.models.query import Page
 
 
 def to_jsonable(value: object) -> Any:
     """`value` as plain JSON values; `TypeError` for anything not listed in the module docstring."""
     if value is None or isinstance(value, bool | int | float | str):
         return value
-    if isinstance(value, Model):
+    # Models and pages exist only once the model layer is loaded; the kernel never imports it.
+    if is_model_instance(value):
         return type(value).output_model().model_validate(value).model_dump(mode="json")
-    if isinstance(value, Page):
-        page = cast(Page[Model], value)
+    page_type = page_class()
+    if page_type is not None and isinstance(value, page_type):
+        page = cast("Page[Model]", value)
         return {"items": [to_jsonable(item) for item in page.items], "next_cursor": page.next_cursor}
     if isinstance(value, Decimal):
         return str(value)

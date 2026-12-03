@@ -1,7 +1,9 @@
 """Built-in auth policies. Registered when `bast.auth` is imported; like "public", they are always present.
 
 - "members.invite": owners and admins of the current organization may invite members.
-- "api_keys.create": owners and admins of the current organization may create API keys.
+- "api_keys.create": owners and admins of the current organization may create API keys (without
+  `organizations`: global owners and admins create global keys).
+- "roles.assign": global owners and admins may assign app-wide roles (apps without `organizations`).
 """
 
 from typing import Any
@@ -13,9 +15,10 @@ MANAGER_ROLES = ("owner", "admin")
 
 
 def is_manager(actor: Actor, record: Any | None = None) -> bool:
-    """The actor is an owner or admin in the organization it acts in."""
+    """The actor is an owner or admin in the organization it acts in (app-wide without organizations)."""
     return any(actor.has_role(role) for role in MANAGER_ROLES)
 
 
 register_builtin("members.invite", is_manager)
 register_builtin("api_keys.create", is_manager)
+register_builtin("roles.assign", is_manager)

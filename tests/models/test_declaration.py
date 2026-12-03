@@ -7,10 +7,11 @@ import pytest
 
 from bast import HasMany, Model, field
 from bast._context import context, system
-from bast.db import Database
+from bast.database import Database
 from bast.errors import ConfigurationError
 from bast.models import registry
-from bast.tenancy import Organization
+from tests.conftest import ALL_FEATURES
+from bast.organizations import Organization
 from tests.support.shop_models import (
     Country,
     Customer,
@@ -20,6 +21,8 @@ from tests.support.shop_models import (
     order_id_of,
     organization_id_of,
 )
+
+ALL = frozenset(ALL_FEATURES)
 
 
 def test_table_name_and_columns() -> None:
@@ -49,7 +52,7 @@ def test_tenant_model_org_column_is_indexed_non_null_fk() -> None:
 
 
 def test_relations_are_recorded_and_belongs_to_has_fk() -> None:
-    registry.configure()
+    registry.configure(features=ALL)
     customer = Order.__bast__.relations["customer"]
     assert (customer.kind, customer.column, customer.target) == ("belongs_to", "customer_id", Customer)
     items = Order.__bast__.relations["items"]
@@ -147,7 +150,7 @@ def test_reserved_field_name_raises() -> None:
 
 
 def test_explicit_fk_annotation_is_the_generated_column() -> None:
-    registry.configure()
+    registry.configure(features=ALL)
     assert list(Order.__bast__.fields) == ["customer_id", "total", "status"]
     assert Order.__bast__.fields["customer_id"].relation == "customer"
     assert list(OrderItem.__bast__.fields)[0] == "order_id"  # annotated before its belongs-to
@@ -167,6 +170,7 @@ def test_explicit_nullable_fk_annotation_must_match() -> None:
         customer_id: int | None
 
     try:
+        registry.configure(features=ALL)
         assert DeclOptionalFk.__table__.c["customer_id"].nullable is True
     finally:
         registry.unregister("DeclOptionalFk")
@@ -218,12 +222,12 @@ def test_unknown_relation_target_fails_configure_without_side_effects() -> None:
 
     try:
         with pytest.raises(ConfigurationError, match="NoSuchThing"):
-            registry.configure()
+            registry.configure(features=ALL)
     finally:
         registry.unregister("DeclDangling")
     assert "DeclDangling" not in registry.models
     assert "decl_danglings" not in registry.metadata.tables
-    registry.configure()  # the rest of the registry is still healthy
+    registry.configure(features=ALL)  # the rest of the registry is still healthy
 
 
 def test_string_annotations_and_field_options() -> None:
@@ -236,6 +240,7 @@ def test_string_annotations_and_field_options() -> None:
         due: datetime | None = None
 
     try:
+        registry.configure(features=ALL)
         table = DeclNote.__table__
         assert table.c["customer_id"].nullable is True
         assert table.c["body"].index is True
@@ -268,7 +273,7 @@ def test_has_many_requires_back_reference() -> None:
 
     try:
         with pytest.raises(ConfigurationError, match="children"):
-            registry.configure()
+            registry.configure(features=ALL)
     finally:
         registry.unregister("DeclLonely")
 
@@ -318,6 +323,7 @@ def test_registry_snapshot_sets_models_aside_and_restores_them() -> None:
             nickname: str
 
         assert registry.models["Customer"] is Customer
+        registry.configure(features=ALL)
         assert registry.metadata.tables["customers"] is Customer.__table__
 
     assert registry.models == before_models and registry.models["Customer"] is original_customer
@@ -374,3 +380,109 @@ def test_read_only_is_for_plain_fields() -> None:
             customer_id: int = field(read_only=True)
 
     assert "DeclReadOnlyRef" not in registry.models and "DeclReadOnlyFk" not in registry.models
+
+
+# --- tables follow features ----------------------------------------------------------------------
+
+
+def test_tenant_model_has_no_org_column_without_organizations():
+    registry.configure(features=frozenset({"database"}))
+    assert "organization_id" not in Customer.__table__.c
+
+
+def test_tenant_model_gets_org_column_with_organizations():
+    registry.configure(features=frozenset({"database", "auth", "organizations"}))
+    col = Customer.__table__.c.organization_id
+    assert not col.nullable and {fk.column.table.name for fk in col.foreign_keys} == {"organizations"}
+
+
+def test_metadata_holds_only_enabled_modules_tables():
+    registry.configure(features=frozenset({"database"}))
+    assert not {"organizations", "users", "bast_audit_entries", "memberships"} & set(registry.metadata.tables)
+
+
+def test_audit_table_without_organizations_has_no_fk():
+    registry.configure(features=frozenset({"database", "audit"}))
+    assert not registry.metadata.tables["bast_audit_entries"].c.organization_id.foreign_keys
+
+
+def test_built_in_models_of_disabled_features_are_unmapped():
+    from bast.audit import AuditEntry
+    from bast.auth import User
+
+    registry.configure(features=frozenset({"database"}))
+    for model in (Organization, User, AuditEntry):
+        assert not model.__bast__.mapped and not hasattr(model, "__table__")
+    assert Customer.__bast__.mapped and not Customer.__bast__.tenant
+    registry.configure(features=ALL)  # and back: built again, tenant again
+    assert Organization.__bast__.mapped and Customer.__bast__.tenant
+    assert "organization_id" in Customer.__table__.c
+
+
+def test_meta_requires_and_excluded_by():
+    class DeclAuditOnly(Model):
+        note: str
+
+        class Meta:
+            requires = ("audit",)
+
+    class DeclWithoutOrgs(Model):
+        note: str
+
+        class Meta:
+            excluded_by = ["organizations"]
+
+    try:
+        registry.configure(features=frozenset({"database", "audit"}))
+        assert {"decl_audit_onlies", "decl_without_orgses"} <= set(registry.metadata.tables)
+        registry.configure(features=ALL)
+        assert "decl_audit_onlies" in registry.metadata.tables
+        assert "decl_without_orgses" not in registry.metadata.tables and not DeclWithoutOrgs.__bast__.mapped
+        registry.configure(features=frozenset({"database"}))
+        assert "decl_audit_onlies" not in registry.metadata.tables
+    finally:
+        registry.unregister("DeclAuditOnly")
+        registry.unregister("DeclWithoutOrgs")
+
+
+@pytest.mark.parametrize("meta", [{"requires": ("databse",)}, {"excluded_by": "audit"}])
+def test_meta_feature_lists_must_name_features(meta: dict[str, Any]) -> None:
+    with pytest.raises(ConfigurationError, match="feature names"):
+        type("DeclBadMetaFeatures", (Model,), {"__annotations__": {"x": str}, "Meta": type("Meta", (), meta)})
+    assert "DeclBadMetaFeatures" not in registry.models
+
+
+def test_field_requires_a_feature():
+    class DeclOptionalNote(Model):
+        title: str
+        audit_note: str | None = field(requires="audit", default=None)
+        customer: Customer | None = field(requires="audit")
+
+    try:
+        registry.configure(features=ALL)
+        assert {"audit_note", "customer_id"} <= set(DeclOptionalNote.__table__.c.keys())
+        assert "customer" in DeclOptionalNote.__bast__.relations
+        registry.configure(features=frozenset({"database"}))
+        assert set(DeclOptionalNote.__table__.c.keys()) == {"id", "title", "created_at", "updated_at"}
+        assert set(DeclOptionalNote.input_model().model_fields) == {"title"}
+        assert "customer" not in DeclOptionalNote.__bast__.relations
+    finally:
+        registry.unregister("DeclOptionalNote")
+
+
+def test_field_requires_must_name_a_feature():
+    with pytest.raises(ConfigurationError, match="requires"):
+
+        class DeclBadRequires(Model):  # pyright: ignore[reportUnusedClass]
+            title: str = field(requires="nope")
+
+
+def test_relation_to_a_model_of_a_disabled_feature_names_the_feature():
+    class DeclUserNote(Model):
+        author: "User"  # type: ignore[name-defined]  # noqa: F821
+
+    try:
+        with pytest.raises(ConfigurationError, match="'auth'"):
+            registry.configure(features=frozenset({"database"}))
+    finally:
+        registry.unregister("DeclUserNote")

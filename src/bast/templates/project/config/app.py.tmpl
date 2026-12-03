@@ -1,0 +1,15 @@
+"""Which Bast features this application uses. Everything is off by default.
+
+Add a name to `features` to turn that feature on. A feature that needs settings or packages tells
+you which when the app starts.
+
+    "database"       models and the database. Needs DATABASE_URL and `pip install 'Bast[sqlite]'`
+                     or `'Bast[postgres]'`. Migrations: `panther migration:create`, `migration:run`.
+    "auth"           users, login, tokens and roles. Needs "database", APP_KEY and `pip install 'Bast[auth]'`.
+    "organizations"  one organization per tenant, with membership and invitations. Needs "auth".
+    "audit"          one audit entry per mutating action. Needs "database".
+    "mail"           outgoing email (console by default). With MAIL_MAILER=smtp it needs MAIL_HOST
+                     and MAIL_FROM_ADDRESS.
+"""
+
+features: list[str] = []

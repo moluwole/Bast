@@ -1,9 +1,10 @@
 """Saving, deleting and loading relations of model instances, always in the current `Context`.
 
-Tenancy write rules are enforced at one place, the flush boundary (ruling R10): a
+Write rules are enforced at one place, the flush boundary (ruling R10): a
 `before_flush` listener on every Bast session checks everything about to be
 written, however it got into the session (`save()`, an attribute changed without
-`save()` and then autoflushed or committed, a cascade, `session.add`):
+`save()` and then autoflushed or committed, a cascade, `session.add`). Tenant models exist only
+with the `organizations` feature; without it only the read-only rule applies.
 
 - a new tenant row takes the context's organization (none in the context: PolicyDenied);
 - `organization_id` never changes and must equal the context's organization (else PolicyDenied),
@@ -28,8 +29,9 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import InstanceState, Session, UOWTransaction
 
-from bast._context import SESSION_CONTEXT_KEY, Context, current_context
-from bast.db import BastSession
+from bast._context import Context, current_context
+from bast.database.engine import BastSession
+from bast.database.session import SESSION_CONTEXT_KEY
 from bast.errors import BastError, ConfigurationError, InvalidInput, MissingContextError, PolicyDenied
 from bast.models.base import Model
 from bast.settings import get_settings
@@ -41,7 +43,7 @@ async def save(obj: Model) -> None:
     session = ctx.session
     was_attached = obj in session
     try:
-        if not type(obj).__bast__.global_model:
+        if type(obj).__bast__.tenant:
             # Same rule as the flush check; also refuses a foreign instance with no pending
             # changes, which the flush would otherwise skip silently.
             _check_organization(ctx, obj, sa_inspect(obj))
@@ -61,7 +63,7 @@ async def delete(obj: Model) -> None:
     ctx = current_context()
     state: InstanceState[Any] = sa_inspect(obj)
     if state.key is None:
-        if not type(obj).__bast__.global_model:
+        if type(obj).__bast__.tenant:
             _check_organization(ctx, obj, state)  # a foreign instance is denied, not "unsaved"
         raise InvalidInput(f"This {type(obj).__name__} has not been saved, so it cannot be deleted")
     session = ctx.session
@@ -132,13 +134,13 @@ def _before_flush(session: Session, flush_context: UOWTransaction, instances: It
         return
     deleted = set(session.deleted)
     for obj in deleted:
-        if isinstance(obj, Model) and not type(obj).__bast__.global_model:
+        if isinstance(obj, Model) and type(obj).__bast__.tenant:
             _check_organization(ctx, obj, sa_inspect(obj))
     for obj in [*session.new, *session.dirty]:
         if not isinstance(obj, Model) or obj in deleted:
             continue
         state: InstanceState[Any] = sa_inspect(obj)
-        if not type(obj).__bast__.global_model:
+        if type(obj).__bast__.tenant:
             org = _check_organization(ctx, obj, state)
             if state.key is None and state.dict.get("organization_id") is None:
                 setattr(obj, "organization_id", org)  # noqa: B010  (not declared on every model)
@@ -180,7 +182,7 @@ def _check_references(session: Session, ctx: Context | None, obj: Model, state: 
             continue
         assert relation.column is not None
         target = _target(relation.target)
-        if target.__bast__.global_model:
+        if not target.__bast__.tenant:
             continue
         column_changed = is_new or state.attrs[relation.column].history.has_changes()
         relation_held = relation.name in state.dict

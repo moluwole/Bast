@@ -14,14 +14,15 @@ import pytest
 from pydantic import BaseModel, SecretStr
 
 from bast import Action, Bast, Context, Settings
-from bast import db as bast_db
-from bast.auth import Membership, User, hash_password, issue_access_token
+from bast.database import engine as bast_db
+from bast.auth import User, hash_password, issue_access_token
 from bast._context import context, system
 from bast.errors import ConfigurationError
 from bast.models import registry
 from bast.models.query import Page
 from bast.serialization import to_jsonable
-from bast.tenancy import Organization
+from bast.organizations import Membership, Organization
+from tests.conftest import ALL_FEATURES
 from tests.support import shop_actions as _shop_actions  # noqa: F401  # registers once, outside any snapshot
 from tests.support.shop_models import Customer, Order
 
@@ -31,8 +32,8 @@ APP_MODULE = "tests.apps.minishop"
 
 
 def _settings(tmp_path: Path, **overrides: Any) -> Settings:
-    url = os.environ.get("BAST_TEST_DATABASE_URL") or f"sqlite+aiosqlite:///{tmp_path}/rest.db"
-    return Settings(database_url=url, secret_key=overrides.pop("secret_key", SECRET), **overrides)
+    url = os.environ.get("TEST_DATABASE_URL") or f"sqlite+aiosqlite:///{tmp_path}/rest.db"
+    return Settings(database_url=url, app_key=overrides.pop("app_key", SECRET), **overrides)
 
 
 def _fresh_import() -> None:
@@ -43,7 +44,7 @@ def _fresh_import() -> None:
 @pytest.fixture
 async def app(tmp_path: Path) -> AsyncIterator[Bast]:
     _fresh_import()
-    built = Bast(modules=[APP_MODULE], settings=_settings(tmp_path))
+    built = Bast(modules=[APP_MODULE], features=ALL_FEATURES, settings=_settings(tmp_path))
     engine = built.database.engine
     try:
         async with engine.begin() as conn:
@@ -322,13 +323,13 @@ def test_missing_policy_fails_app_build(tmp_path: Path) -> None:
             return None
 
     with pytest.raises(ConfigurationError, match="nobody.wrote.this"):
-        Bast(modules=[APP_MODULE], settings=_settings(tmp_path))
+        Bast(modules=[APP_MODULE], features=ALL_FEATURES, settings=_settings(tmp_path))
 
 
 def test_missing_crud_policy_fails_app_build(tmp_path: Path) -> None:
     # Building without the test app: the exposed shop models still get CRUD, whose policies are missing.
     with pytest.raises(ConfigurationError, match=r"customers\.create.*orders\.list"):
-        Bast(modules=[], settings=_settings(tmp_path))
+        Bast(modules=[], features=ALL_FEATURES, settings=_settings(tmp_path))
 
 
 def test_route_collision_fails_app_build(tmp_path: Path) -> None:
@@ -343,18 +344,18 @@ def test_route_collision_fails_app_build(tmp_path: Path) -> None:
             return None
 
     with pytest.raises(ConfigurationError, match="POST /api/customers"):
-        Bast(modules=[APP_MODULE], settings=_settings(tmp_path))
+        Bast(modules=[APP_MODULE], features=ALL_FEATURES, settings=_settings(tmp_path))
 
 
 def test_short_secret_key_fails_app_build(tmp_path: Path) -> None:
     _fresh_import()
     with pytest.raises(ConfigurationError, match="32 bytes"):
-        Bast(modules=[APP_MODULE], settings=_settings(tmp_path, secret_key=SecretStr("too-short")))
+        Bast(modules=[APP_MODULE], features=ALL_FEATURES, settings=_settings(tmp_path, app_key=SecretStr("too-short")))
 
 
 def test_app_exposes_its_specs(tmp_path: Path) -> None:
     _fresh_import()
-    built = Bast(modules=[APP_MODULE], settings=_settings(tmp_path))
+    built = Bast(modules=[APP_MODULE], features=ALL_FEATURES, settings=_settings(tmp_path))
     names = {spec.name for spec in built.specs}
     assert {"list_customers", "get_order", "approve_order", "ping", "login"} <= names
     assert "create_order" not in names

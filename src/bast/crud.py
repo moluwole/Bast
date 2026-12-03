@@ -26,7 +26,8 @@ from pydantic import Field
 from bast.actions import Action, ActionSpec, CrudOp, registry, spec_for
 from bast._context import Context
 from bast.errors import ConfigurationError
-from bast.models.base import Model, snake_case
+from bast._naming import snake_case
+from bast.models.base import Model
 from bast.models.fields import FieldSpec, is_json_dict
 from bast.models.query import Page
 

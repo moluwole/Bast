@@ -6,7 +6,6 @@ import pytest
 
 from bast.auth import (
     ApiKey,
-    Membership,
     User,
     hash_password,
     issue_access_token,
@@ -14,10 +13,10 @@ from bast.auth import (
     resolve_request,
 )
 from bast._context import ANONYMOUS, Actor, context, current_context, system
-from bast.db import Database
+from bast.database import Database
 from bast.errors import InvalidInput, MissingContextError, PolicyDenied, Unauthenticated
 from bast.settings import Settings
-from bast.tenancy import Organization
+from bast.organizations import Membership, Organization
 
 SYSTEM = system("test")
 

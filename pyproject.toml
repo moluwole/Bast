@@ -12,36 +12,38 @@ license = { file = "LICENSE" }
 # Floors are the versions the test suite runs against. Ceilings guard what Bast reaches into:
 # SQLAlchemy's lazy-loader strategy class (models/registry.py) and Strawberry's view internals
 # (graphql.py); raise them only after the suite passes on the new versions.
+# The base install is the kernel; each feature module's packages come with its extra (`Bast[auth]`).
 dependencies = [
     "starlette>=1.10",
     "granian>=2.8",
-    "sqlalchemy[asyncio]>=2.1,<2.2",
-    "alembic>=1.20",
     "strawberry-graphql>=0.343,<0.350",
     # Strawberry raises cross_web's HTTPException and does not re-export it, so graphql.py
     # imports it from cross_web directly to catch it.
     "cross-web>=0.9",
     "pydantic>=2.14",
     "pydantic-settings>=2.16",
+    "python-dotenv>=1.0",
     "orjson>=3.13",
-    "pyjwt>=2.15",
-    "argon2-cffi>=25.1",
     "click>=8.5",
 ]
 
 [project.optional-dependencies]
-postgres = ["asyncpg>=0.32"]
-sqlite = ["aiosqlite>=0.22"]  # sqlite+aiosqlite:// URLs (the quickstart, tests)
-bench = ["fastapi>=0.115"]  # only for bench/run.sh
+database = ["sqlalchemy[asyncio]>=2.1,<2.2", "alembic>=1.20"]
+auth = ["Bast[database]", "pyjwt>=2.15", "argon2-cffi>=25.1"]
+postgres = ["Bast[database]", "asyncpg>=0.32"]  # postgresql+asyncpg:// URLs
+sqlite = ["Bast[database]", "aiosqlite>=0.22"]  # sqlite+aiosqlite:// URLs (the quickstart, tests)
+all = ["Bast[postgres,sqlite,auth]"]
+bench = ["fastapi>=0.115"]  # the benchmark apps (bench/run.sh, bench/ladder)
 dev = [
+    "Bast[all,bench]",
     "pytest>=9.2",
     "pytest-asyncio>=1.5",
     "httpx>=0.29",
     "pyright>=1.1.414",
-    "aiosqlite>=0.22",
 ]
 
 [project.scripts]
+panther = "bast.cli:main"
 bast = "bast.cli:main"
 
 [tool.hatch.build.targets.wheel]
@@ -50,7 +52,7 @@ packages = ["src/bast"]
 [tool.pyright]
 typeCheckingMode = "strict"
 pythonVersion = "3.12"
-include = ["src", "examples", "tests/support", "tests/apps", "tests/e2e"]
+include = ["src", "examples", "tests/support", "tests/apps", "tests/e2e", "bench/ladder"]
 venvPath = "."
 venv = ".venv"
 

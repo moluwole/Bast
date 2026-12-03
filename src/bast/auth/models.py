@@ -1,20 +1,22 @@
-"""Built-in account models.
+"""Built-in account models (the `auth` feature).
 
 All are global models (no automatic `organization_id`) because they are read
 before an organization is known: on login, on token refresh, and while
-resolving a request. `ApiKey` and `Invitation` belong to an organization
-through an explicit `organization` belongs-to (ruling R3); code reading them
-filters by that organization itself. None of them is exposed through CRUD. Password, key and
+resolving a request. With the `organizations` feature an `ApiKey` belongs to an
+organization through an explicit `organization` belongs-to (ruling R3); code
+reading it filters by that organization itself. None of them is exposed through CRUD. Password, key and
 token hashes are `hidden`: never in any output, even when an action returns one of these models.
+Memberships and invitations are the `organizations` feature's (`bast.organizations.models`).
 """
 
 from datetime import datetime
-
-from sqlalchemy import UniqueConstraint
+from typing import TYPE_CHECKING, ClassVar
 
 from bast.models.base import Model
 from bast.models.fields import field
-from bast.tenancy import Organization
+
+if TYPE_CHECKING:
+    from bast.organizations.models import Organization  # only with the `organizations` feature
 
 
 class User(Model):
@@ -25,24 +27,7 @@ class User(Model):
 
     class Meta:
         global_model = True
-
-
-class Membership(Model):
-    """A user's role in one organization (one membership per user and organization)."""
-
-    user: User
-    user_id: int
-    organization: Organization
-    organization_id: int
-    role: str
-
-    class Meta:
-        global_model = True
-
-
-Membership.__table__.append_constraint(
-    UniqueConstraint("user_id", "organization_id", name="uq_memberships_user_id_organization_id")
-)
+        requires = ("auth",)
 
 
 class RefreshToken(Model):
@@ -56,6 +41,7 @@ class RefreshToken(Model):
 
     class Meta:
         global_model = True
+        requires = ("auth",)
 
 
 class PasswordReset(Model):
@@ -69,17 +55,18 @@ class PasswordReset(Model):
 
     class Meta:
         global_model = True
+        requires = ("auth",)
 
 
 class ApiKey(Model):
-    """A machine credential `bast_<prefix>_<secret>` bound to one organization and one role.
+    """A machine credential `bast_<prefix>_<secret>` bound to one role, and (with `organizations`) to one
+    organization; without it the key and its role apply app-wide.
 
     Looked up by `prefix`; `secret_hash` is the sha256 hex of the full key.
     """
 
     name: str
-    organization: Organization
-    organization_id: int
+    organization: "Organization" = field(requires="organizations")
     prefix: str = field(unique=True)
     secret_hash: str = field(hidden=True)
     role: str
@@ -87,18 +74,19 @@ class ApiKey(Model):
 
     class Meta:
         global_model = True
+        requires = ("auth",)
 
 
-class Invitation(Model):
-    """An invitation to join an organization with a role; only the sha256 hex of the token is stored."""
+class UserRole(Model):
+    """A role a user holds app-wide (apps without `organizations`; with it, roles come from memberships)."""
 
-    organization: Organization
-    organization_id: int
-    email: str
+    user: User
+    user_id: int
     role: str
-    token_hash: str = field(unique=True, hidden=True)
-    expires_at: datetime
-    accepted_at: datetime | None = None
+
+    _bast_unique_together: ClassVar[tuple[tuple[str, ...], ...]] = (("user_id", "role"),)
 
     class Meta:
         global_model = True
+        requires = ("auth",)
+        excluded_by = ("organizations",)

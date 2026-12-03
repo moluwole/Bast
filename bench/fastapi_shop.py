@@ -1,4 +1,5 @@
-"""The benchmark's FastAPI side: the shop's order list and approve, hand-written on FastAPI.
+"""The hand-tuned "stretch" FastAPI app: the shop's order list and approve at rung 5, hand-written on FastAPI
+with SQLAlchemy Core and no Pydantic (the ladder in bench/ladder has the typical-team parity apps).
 
 It does the same work per request as Bast's pipeline does for these two calls (see
 bench/RESULTS.md for the full comparison and what each side does and does not do):
@@ -13,7 +14,7 @@ It reads the same tables Bast migrated (organizations, users, memberships, order
 bast_audit_entries), through SQLAlchemy Core on asyncpg with SQLAlchemy's default pool, exactly as
 Bast does. Run: granian --interface asgi --workers 1 bench.fastapi_shop:app
 
-Environment: BAST_DATABASE_URL (postgresql+asyncpg://...) and BAST_SECRET_KEY, as for Bast.
+Environment: DATABASE_URL (postgresql+asyncpg://...) and APP_KEY, as for Bast.
 """
 
 import base64
@@ -29,11 +30,11 @@ from fastapi.responses import Response
 from sqlalchemy import MetaData, Table, func, insert, select, update
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
-SECRET = os.environ["BAST_SECRET_KEY"]
+SECRET = os.environ["APP_KEY"]
 STAFF = {"owner", "admin", "manager", "clerk"}
 CLERK_ORDER_LIMIT = 1000
 
-engine: AsyncEngine = create_async_engine(os.environ["BAST_DATABASE_URL"])
+engine: AsyncEngine = create_async_engine(os.environ["DATABASE_URL"])
 metadata = MetaData()
 users: Table
 memberships: Table

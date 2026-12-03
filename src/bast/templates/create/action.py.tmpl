@@ -1,0 +1,16 @@
+"""The $class_name action: served by REST and GraphQL, and run through the one action pipeline."""
+
+from bast import Action, Context
+
+
+class $class_name(Action):
+    """Describe what $class_name does; this text is its description in the API."""
+
+    # Who may run it. "$policy_name" is a placeholder: register a policy under that name in
+    # policies/ (`panther create:policy $class_name` writes one), or use "public" or "authenticated".
+    policy = "$policy_name"
+    # Add `mutates = False` below the policy for an action that only reads.
+
+    async def handle(self, ctx: Context) -> dict[str, bool]:
+        # Add inputs as parameters (`name: str`) and records as Model parameters (`order: Order`).
+        return {"ok": True}

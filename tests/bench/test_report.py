@@ -1,0 +1,244 @@
+"""bench/ladder/report.py: medians, ratios and "Bast ahead" marks, the marker block, and the CI gate."""
+
+import copy
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from bench.ladder import report
+
+RESULTS_TEMPLATE = "intro text\n\n<!-- ladder:start -->\nold table\n<!-- ladder:end -->\n\nclosing text, untouched\n"
+
+
+def run(rps: float, p50: float, p99: float, status: dict[str, int] | None = None) -> dict[str, Any]:
+    return {"rps": rps, "p50": p50, "p99": p99, "status": status or {"200": 100}}
+
+
+def app(*runs: dict[str, Any]) -> dict[str, Any]:
+    return {"runs": list(runs)}
+
+
+def fixture() -> dict[str, Any]:
+    """Rung 1 quote: Bast is ahead on both. Rung 2 list: Bast ahead on RPS only. Two runs each."""
+    return {
+        "meta": {
+            "date": "2026-12-03",
+            "commit": "abc1234",
+            "runs": 2,
+            "duration": 15,
+            "connections": 64,
+            "approve_pool": 1_200_000,
+            "machine": "test machine",
+            "versions": {"Python": "3.12", "Bast": "2.0.0.dev0"},
+        },
+        "results": {
+            "1": {
+                "POST /api/quote": {
+                    "bast": app(run(1000, 10.0, 20.0), run(2000, 20.0, 40.0)),
+                    "fastapi": app(run(1000, 20.0, 50.0), run(1000, 30.0, 70.0)),
+                }
+            },
+            "2": {
+                "GET /api/orders?first=25": {
+                    "bast": app(run(900, 10.0, 90.0), run(1100, 14.0, 110.0)),
+                    "fastapi": app(run(400, 10.0, 60.0), run(600, 14.0, 80.0)),
+                }
+            },
+        },
+        "stretch": {
+            "GET /api/orders?first=25": {
+                "bast": app(run(1000, 10.0, 20.0), run(2000, 20.0, 40.0)),
+                "stretch": app(run(3000, 5.0, 10.0), run(3000, 7.0, 14.0)),
+            }
+        },
+    }
+
+
+def test_median_of_two_runs_is_their_mean() -> None:
+    assert report.summarise([run(1000, 10, 20), run(2000, 20, 40)]) == {"rps": 1500, "p50": 15, "p99": 30}
+
+
+def test_rows_have_medians_ratios_and_ahead_marks() -> None:
+    block = report.render(fixture())
+    lines = block.splitlines()
+    quote = next(line for line in lines if "POST /api/quote" in line and line.startswith("| 1"))
+    cells = [cell.strip() for cell in quote.strip("|").split("|")]
+    # rung, endpoint, Bast rps, FastAPI rps, ratio, Bast p99, FastAPI p99, ratio, ahead rps, ahead p99
+    assert cells[2:] == ["1,500", "1,000", "1.50", "30.0", "60.0", "0.50", "yes", "yes"]
+    listing = next(line for line in lines if "GET /api/orders" in line and line.startswith("| 2"))
+    cells = [cell.strip() for cell in listing.strip("|").split("|")]
+    assert cells[2:] == ["1,000", "500", "2.00", "100.0", "70.0", "1.43", "yes", "no"]
+
+
+def test_stretch_is_its_own_line_and_the_verdict_counts_misses() -> None:
+    block = report.render(fixture())
+    stretch = next(line for line in block.splitlines() if line.startswith("| 5 ("))
+    cells = [cell.strip() for cell in stretch.strip("|").split("|")]
+    assert cells[2:] == ["1,500", "3,000", "0.50", "30.0", "12.0", "2.50", "no", "no"]
+    assert "1 of 2" in block  # rows where Bast is ahead on both RPS and p99
+    assert "abc1234" in block and "test machine" in block and "1 200 000" in block
+
+
+def test_update_replaces_only_the_marked_block(tmp_path: Path) -> None:
+    path = tmp_path / "RESULTS.md"
+    path.write_text(RESULTS_TEMPLATE)
+    report.update(path, "NEW BLOCK")
+    text = path.read_text()
+    assert text == "intro text\n\n<!-- ladder:start -->\nNEW BLOCK\n<!-- ladder:end -->\n\nclosing text, untouched\n"
+
+
+def test_update_appends_markers_when_missing(tmp_path: Path) -> None:
+    path = tmp_path / "RESULTS.md"
+    path.write_text("only prose\n")
+    report.update(path, "NEW BLOCK")
+    text = path.read_text()
+    assert text.startswith("only prose\n") and "<!-- ladder:start -->\nNEW BLOCK\n<!-- ladder:end -->" in text
+
+
+def test_cli_writes_the_block(tmp_path: Path) -> None:
+    results, md = tmp_path / "results.json", tmp_path / "RESULTS.md"
+    results.write_text(json.dumps(fixture()))
+    md.write_text(RESULTS_TEMPLATE)
+    assert report.main(["write", str(results), "--results", str(md)]) == 0
+    text = md.read_text()
+    assert text.startswith("intro text") and text.endswith("closing text, untouched\n")
+    assert "old table" not in text and "1,500" in text
+
+
+def test_gate_passes_within_tolerance_and_ignores_fastapi() -> None:
+    baseline, current = fixture(), fixture()
+    bast = current["results"]["1"]["POST /api/quote"]["bast"]["runs"]
+    for r in bast:  # RPS 9% down, p99 14% up: inside the 10% / 15% tolerance
+        r["rps"] *= 0.91
+        r["p99"] *= 1.14
+    current["results"]["1"]["POST /api/quote"]["fastapi"]["runs"] = [run(1, 1, 1000)]
+    assert report.regressions(current, baseline) == []
+
+
+def test_gate_flags_rps_and_p99_regressions() -> None:
+    baseline, current = fixture(), copy.deepcopy(fixture())
+    for r in current["results"]["1"]["POST /api/quote"]["bast"]["runs"]:
+        r["rps"] *= 0.85
+    for r in current["results"]["2"]["GET /api/orders?first=25"]["bast"]["runs"]:
+        r["p99"] *= 1.2
+    found = report.regressions(current, baseline)
+    assert len(found) == 2
+    assert "rung 1" in found[0] and "requests/s" in found[0]
+    assert "rung 2" in found[1] and "p99" in found[1]
+
+
+def test_gate_cli_exit_codes(tmp_path: Path) -> None:
+    good, bad, base = tmp_path / "good.json", tmp_path / "bad.json", tmp_path / "base.json"
+    base.write_text(json.dumps(fixture()))
+    good.write_text(json.dumps(fixture()))
+    worse = fixture()
+    for r in worse["results"]["1"]["POST /api/quote"]["bast"]["runs"]:
+        r["rps"] *= 0.5
+    bad.write_text(json.dumps(worse))
+    assert report.main(["check", str(good), str(base)]) == 0
+    assert report.main(["check", str(bad), str(base)]) == 1
+
+
+def test_gate_fails_on_rungs_missing_from_either_side() -> None:
+    baseline, current = fixture(), fixture()
+    del current["results"]["2"]  # a run with --rungs 1
+    current["results"]["1"]["GET /renamed"] = current["results"]["1"].pop("POST /api/quote")
+    found = report.regressions(current, baseline)
+    assert any("rung 1 POST /api/quote" in m and "missing from this run" in m for m in found)
+    assert any("rung 2 GET /api/orders?first=25" in m and "missing from this run" in m for m in found)
+    assert any("rung 1 GET /renamed" in m and "missing from the baseline" in m for m in found)
+
+
+def test_gate_fails_when_nothing_was_compared() -> None:
+    baseline = fixture()
+    current = {**fixture(), "results": {}}
+    assert any("nothing to compare" in m for m in report.regressions(current, baseline))
+
+
+def test_gate_flags_a_rise_in_non_2xx_responses() -> None:
+    baseline, current = fixture(), fixture()
+    for r in current["results"]["1"]["POST /api/quote"]["bast"]["runs"]:
+        r["rps"] *= 1.5  # faster, because it now answers errors
+        r["status"] = {"200": 50, "500": 50}
+    found = report.regressions(current, baseline)
+    assert len(found) == 1 and "rung 1" in found[0] and "not 2xx" in found[0]
+
+
+def test_gate_tolerates_a_small_non_2xx_share_already_in_the_baseline() -> None:
+    baseline, current = fixture(), fixture()
+    for data, bad in ((baseline, 5), (current, 6)):  # 5% then 6%: +1 point, at the margin
+        for r in data["results"]["1"]["POST /api/quote"]["bast"]["runs"]:
+            r["status"] = {"200": 95 + (5 - bad), "403": bad}
+    assert report.regressions(current, baseline) == []
+
+
+def _provisional(data: dict[str, Any]) -> dict[str, Any]:
+    data["meta"]["provisional"] = True
+    return data
+
+
+def _slower(data: dict[str, Any]) -> dict[str, Any]:
+    for r in data["results"]["1"]["POST /api/quote"]["bast"]["runs"]:
+        r["rps"] *= 0.5
+        r["p99"] *= 2
+    return data
+
+
+def _check(tmp_path: Path, current: dict[str, Any], baseline: dict[str, Any]) -> int:
+    now, base = tmp_path / "now.json", tmp_path / "base.json"
+    now.write_text(json.dumps(current))
+    base.write_text(json.dumps(baseline))
+    return report.main(["check", str(now), str(base)])
+
+
+def test_provisional_baseline_warns_on_slower_numbers_and_passes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert _check(tmp_path, _slower(fixture()), _provisional(fixture())) == 0
+    lines = capsys.readouterr().out.splitlines()
+    warnings = [line for line in lines if line.startswith("WARNING ")]
+    assert len(warnings) == 2 and all("rung 1 POST /api/quote" in line for line in warnings)
+    assert not any(line.startswith("REGRESSION") for line in lines)
+    assert "provisional" in lines[-2] and lines[-1] == "no regression against the baseline"
+
+
+def test_firm_baseline_still_fails_on_slower_numbers(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    baseline = fixture()
+    assert report.is_provisional(baseline) is False
+    assert _check(tmp_path, _slower(fixture()), baseline) == 1
+    lines = capsys.readouterr().out.splitlines()
+    assert len([line for line in lines if line.startswith("REGRESSION ")]) == 2
+    assert not any(line.startswith("WARNING") for line in lines)
+
+
+def test_provisional_flag_must_be_true_to_count() -> None:
+    baseline = fixture()
+    baseline["meta"]["provisional"] = "yes"
+    assert report.is_provisional(baseline) is False
+
+
+def test_provisional_baseline_still_fails_on_mismatched_rungs(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    current = fixture()
+    del current["results"]["2"]
+    assert _check(tmp_path, current, _provisional(fixture())) == 1
+    assert "REGRESSION rung 2 GET /api/orders?first=25: in the baseline but missing" in capsys.readouterr().out
+
+
+def test_provisional_baseline_still_fails_when_nothing_was_compared(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert _check(tmp_path, {**fixture(), "results": {}}, _provisional(fixture())) == 1
+    assert "REGRESSION nothing to compare" in capsys.readouterr().out
+
+
+def test_provisional_baseline_still_fails_on_a_rise_in_non_2xx(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    current = fixture()
+    for r in current["results"]["1"]["POST /api/quote"]["bast"]["runs"]:
+        r["status"] = {"200": 50, "500": 50}
+    assert _check(tmp_path, current, _provisional(fixture())) == 1
+    assert "not 2xx" in capsys.readouterr().out
+

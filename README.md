@@ -81,7 +81,7 @@ class ApproveOrder(Action):
 ```
 
 ```python
-# app.py (the shop builds its module list from its package name)
+# app.py (which features are on comes from config/app.py, next section)
 from bast import Bast
 
 app = Bast(modules=["shop.models", "shop.policies", "shop.actions"])
@@ -98,15 +98,41 @@ From that, with no further code:
 - One transaction per action, one audit entry per mutating call (succeeded, denied or failed),
   and events delivered after the commit.
 - Built-in accounts: register, login with rotating refresh tokens, invitations, API keys.
-- `bast makemigrations`, `bast migrate` and `bast run` (Granian) from the command line.
+- `panther migration:create`, `panther migration:run` and `panther run` (Granian) from the command line.
+
+That list is the shop with every feature switched on. Each of those pieces is optional.
+
+## Features are opt-in
+
+Bast is a small kernel (actions, policies, the pipeline, REST and GraphQL, events) plus feature
+modules, **all off by default**. You switch on the ones a project needs in `config/app.py`:
+
+```python
+# config/app.py
+features = ["database", "auth", "organizations", "audit", "mail"]
+```
+
+| Feature | Gives you | Needs |
+|---|---|---|
+| `database` | models, queries, migrations, a transaction per action | `DATABASE_URL`, `Bast[database]` and a driver (`Bast[postgres]` or `Bast[sqlite]`) |
+| `auth` | users, login, API keys, roles | `database`, `APP_KEY` (32+ bytes), `Bast[auth]` |
+| `organizations` | tenancy: every record and role belongs to an organization | `auth` |
+| `audit` | one audit entry per mutating action | `database` |
+| `mail` | outgoing mail, console or SMTP | `MAIL_HOST` and `MAIL_FROM_ADDRESS` for SMTP |
+
+With no features Bast is a plain action server: no database, nobody signed in. A feature that is
+off costs nothing (it is not even imported). A feature that is missing something it needs stops
+the app at start-up with a message naming the fix, never at the first request. Settings are plain
+environment variables (`DATABASE_URL`, `APP_KEY`, ...) read from the environment and a `.env` file.
+Each feature, its settings and the `panther` commands are in [`docs/modules.md`](docs/modules.md).
 
 (Snippets are abridged from the real files in [`examples/shop`](examples/shop), which also hold
 the role table and the checkout action.)
 
 ## Outside actions: `bast.context`
 
-Scripts, seeds, event handlers and tests use the database through an explicit context: who is
-acting, in which organization. There is no unscoped way around it, and it is audited too: a
+Scripts, seeds, event handlers and tests use the database (the `database` feature) through an
+explicit context: who is acting, in which organization. There is no unscoped way around it, and it is audited too: a
 context that writes anything records one audit entry when it ends, named by its `label`
 (succeeded on commit, failed with the error's class name on rollback). A context that only reads
 records nothing.
@@ -125,23 +151,31 @@ hashes are hidden.
 
 ## Try it
 
-The [quickstart](docs/quickstart.md) installs Bast, runs the shop on SQLite and walks through
-register, create, checkout, approve (denied, then allowed) and a GraphQL query with `curl`.
+The [quickstart](docs/quickstart.md) installs Bast, starts a project with `panther new`, runs the
+shop on SQLite and walks through register, create, checkout, approve (denied, then allowed) and a
+GraphQL query with `curl`.
 
 ## Where to read more
 
 - [`docs/quickstart.md`](docs/quickstart.md): install, run and call the shop.
+- [`docs/modules.md`](docs/modules.md): the features, what each needs and gives, and the `panther` commands.
 - [`examples/shop`](examples/shop): the reference app, with its own README (model, roles, policies, audit).
 - [`design/`](design/): the design documents: what Core guarantees and why.
 - [`bench/RESULTS.md`](bench/RESULTS.md): a first performance baseline against FastAPI, with how it was measured.
 
 ## Known limitations
 
-Bast 2 Core is a first release. Know these before you depend on it:
+Bast 2 is a first release. Know these before you depend on it:
+
+- Five features exist (`database`, `auth`, `organizations`, `audit`, `mail`). Background jobs, a
+  scheduler, other mail providers, file storage, notifications and reports are planned, not built.
+- Turning `organizations` on in a project that already has rows needs
+  `panther organizations:backfill --name NAME` (`panther migration:create` refuses and says so);
+  it puts every row and user in one organization.
 
 - GraphQL requests are bounded by depth (10), by root fields per operation (20, aliases and root
-  fragments included; `BAST_GRAPHQL_MAX_ROOT_FIELDS`), by relation loads per request (2000, past
-  which relation fields fail with `bad_request`; `BAST_GRAPHQL_MAX_RELATION_LOADS`) and by the
+  fragments included; `GRAPHQL_MAX_ROOT_FIELDS`), by relation loads per request (2000, past
+  which relation fields fail with `bad_request`; `GRAPHQL_MAX_RELATION_LOADS`) and by the
   has-many cap (100 records). There is no finer cost analysis, and a query's root fields still run
   concurrently, so lower the root-field limit if your connection pool is small.
 - `field(hidden=True)` keeps a field out of outputs and list filters only; a model exposed for
@@ -149,8 +183,9 @@ Bast 2 Core is a first release. Know these before you depend on it:
 - GraphQL inputs that are lists of objects (such as a checkout's `items`) are untyped JSON; they
   are validated by the action, but the schema does not describe their shape.
 - Mail (invitations, password resets) is sent in the request, after the commit: a slow SMTP
-  server shows up as request latency. A failed send is logged, not raised.
-- There is no rate limiting and no CORS handling in Core; put them in front (a proxy) or add them
+  server shows up as request latency. A failed send is logged, not raised. Only console and SMTP
+  mailers exist.
+- There is no rate limiting and no CORS handling; put them in front (a proxy) or add them
   yourself.
 - SQLite is for development and tests (a single writer). Use Postgres in production
   (`pip install "Bast[postgres]"`).

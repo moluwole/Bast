@@ -22,7 +22,7 @@ def test_get_mailer_defaults_to_console_and_is_cached(settings: Settings) -> Non
     mailer = get_mailer()
     assert isinstance(mailer, ConsoleMailer)
     assert get_mailer(settings) is mailer
-    other = Settings(database_url="sqlite+aiosqlite://", secret_key=SecretStr("x" * 32))
+    other = Settings(database_url="sqlite+aiosqlite://", app_key=SecretStr("x" * 32))
     assert get_mailer(other) is not mailer
 
 
@@ -37,13 +37,13 @@ def test_configure_mailer_overrides(settings: Settings) -> None:
 def test_smtp_mailer_from_settings() -> None:
     settings = Settings(
         database_url="sqlite+aiosqlite://",
-        secret_key=SecretStr("x" * 32),
-        mail_backend="smtp",
-        smtp_host="smtp.example.com",
-        smtp_port=587,
-        smtp_user="user",
-        smtp_password=SecretStr("pw"),
-        mail_from="noreply@example.com",
+        app_key=SecretStr("x" * 32),
+        mail_mailer="smtp",
+        mail_host="smtp.example.com",
+        mail_port=587,
+        mail_username="user",
+        mail_password=SecretStr("pw"),
+        mail_from_address="noreply@example.com",
     )
     mailer = get_mailer(settings)
     assert isinstance(mailer, SmtpMailer)
@@ -51,7 +51,7 @@ def test_smtp_mailer_from_settings() -> None:
 
 
 def test_smtp_mailer_requires_host_and_from() -> None:
-    settings = Settings(database_url="sqlite+aiosqlite://", secret_key=SecretStr("x" * 32), mail_backend="smtp")
+    settings = Settings(database_url="sqlite+aiosqlite://", app_key=SecretStr("x" * 32), mail_mailer="smtp")
     with pytest.raises(ConfigurationError):
         get_mailer(settings)
 

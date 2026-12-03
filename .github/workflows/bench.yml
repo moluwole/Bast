@@ -1,0 +1,49 @@
+name: Bench
+
+# The regression gate for Bast's own speed: the ladder (bench/ladder) against the baseline committed in
+# bench/ladder/baseline.json. It fails when a rung's Bast median requests/s is more than 10% below the
+# baseline or its median p99 more than 15% above it. It never fails on Bast against FastAPI: that is the
+# release gate, recorded in bench/RESULTS.md.
+#
+# To re-baseline (the baseline must come from this workflow's own runner, whose absolute numbers differ
+# from a laptop's): run this workflow on the integration branch, download the `bench-results` artifact
+# and commit its bench-results.json as bench/ladder/baseline.json.
+#
+# The committed baseline is provisional (`"provisional": true` in its meta): it was taken on a laptop's
+# Docker VM, so slower numbers are printed as WARNING lines and do not fail the job. A broken run (a rung
+# missing from either side, nothing compared, a rising share of non-2xx responses) still fails. Re-baseline
+# from the first CI run's `bench-results` artifact as above; the new file has no flag, which arms the gate.
+
+on:
+  pull_request:
+    paths:
+      - "src/bast/**"
+      - "bench/**"
+      - "!bench/RESULTS.md"
+      - ".github/workflows/bench.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ladder:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # The runner script uses only the standard library: the apps, Postgres and oha run in containers.
+      - name: Run the ladder
+        run: python -m bench.ladder.run --runs 3 --duration 15 --connections 64 --out bench-results.json
+      - name: Upload the results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-results
+          path: bench-results.json
+          if-no-files-found: ignore
+      - name: Compare Bast with the baseline
+        run: python -m bench.ladder.report check bench-results.json bench/ladder/baseline.json

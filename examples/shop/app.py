@@ -1,21 +1,23 @@
 """The shop as an ASGI app.
 
-    BAST_DATABASE_URL=sqlite+aiosqlite:///shop.db BAST_SECRET_KEY=... \\
-        bast --app examples.shop.app:app run
+    DATABASE_URL=sqlite+aiosqlite:///shop.db APP_KEY=... \\
+        panther --app examples.shop.app:app run
 
-`app` is built when this module is imported, from the `BAST_*` environment. `create_app()` builds
-another one from explicit settings (tests, scripts): `bast --app examples.shop.app:create_app`
-works too.
+`app` is built when this module is imported, from the environment (and `.env`) and the features in
+`config/app.py` next to this file. `create_app()` builds another one from explicit settings (tests,
+scripts): `panther --app examples.shop.app:create_app run` works too.
 """
 
 from bast import Bast, Settings
+from bast.config import load_features
 
 MODULES = [f"{__package__}.models", f"{__package__}.policies", f"{__package__}.actions"]
 
 
 def create_app(settings: Settings | None = None) -> Bast:
-    """The shop app; `settings` default to the `BAST_*` environment."""
-    return Bast(modules=MODULES, settings=settings)
+    """The shop app; `settings` default to the environment (and `.env`). The features are the
+    shop's own (`config/app.py` in this package), whatever the working directory."""
+    return Bast(modules=MODULES, features=load_features(f"{__package__}.config"), settings=settings)
 
 
 app = create_app()

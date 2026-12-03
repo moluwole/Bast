@@ -4,8 +4,8 @@
     page = await Order.query().paginate(first=25, after=cursor)
 
 A query is an immutable builder: every method returns a new query, so a shared
-base query can be narrowed freely. When it runs, a tenant model is always
-filtered to the context's organization (nothing at all without one) and then
+base query can be narrowed freely. When it runs, a tenant model (with the
+`organizations` feature) is always filtered to the context's organization (nothing at all without one) and then
 narrowed by the actor's policy scopes; neither can be bypassed through this API.
 """
 
@@ -172,7 +172,7 @@ class Query[M: "Model"]:
             raise ConfigurationError(f"A policy scope for {self._model.__name__} must return a query of it")
         conditions = list(scoped._conditions)
         # The organization filter is added after the scopes, so no scope can remove or widen it.
-        if not self._model.__bast__.global_model:
+        if self._model.__bast__.tenant:
             org_column = self._model.__table__.c["organization_id"]
             org = ctx.organization_id
             conditions.insert(0, org_column == org if org is not None else false())

@@ -36,6 +36,7 @@ class FieldOptions:
     max_length: int | None = None
     read_only: bool = False
     hidden: bool = False
+    requires: str | None = None
 
 
 def field(
@@ -46,6 +47,7 @@ def field(
     max_length: int | None = None,
     read_only: bool = False,
     hidden: bool = False,
+    requires: str | None = None,
 ) -> Any:
     """Declare extra options for a model field: `email: str = field(unique=True)`.
 
@@ -63,10 +65,21 @@ def field(
     is still accepted as input wherever the model is (the built-in auth models are never CRUD-exposed).
     Plain fields only, not belongs-to relations or their id columns.
 
+    `requires="organizations"` makes the field exist only in apps with that feature on: without it
+    the field has no column and is in no input or output. On a belongs-to the relation and its
+    foreign key go; its `<name>_id` column stays (a plain column, no foreign key) only if the model
+    annotates it (`organization_id: int | None`).
+
     Typed as `Any` so it can be assigned to a field of any type.
     """
     return FieldOptions(
-        default=default, unique=unique, index=index, max_length=max_length, read_only=read_only, hidden=hidden
+        default=default,
+        unique=unique,
+        index=index,
+        max_length=max_length,
+        read_only=read_only,
+        hidden=hidden,
+        requires=requires,
     )
 
 
@@ -84,6 +97,7 @@ class FieldSpec:
     relation: str | None = None  # the belongs-to relation this foreign key column serves
     read_only: bool = False  # never client input (ruling R16); set by defaults and action code
     hidden: bool = False  # never output nor a list filter; secrets such as hashes
+    requires: str | None = None  # the feature without which the field does not exist
 
     @property
     def has_default(self) -> bool:

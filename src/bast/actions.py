@@ -15,6 +15,8 @@ the Context; a parameter typed as a Model (or `Model | None`) becomes the input 
 becomes a validated input field with its default. Input models forbid unknown fields.
 """
 
+from __future__ import annotations
+
 import inspect
 import re
 import sys
@@ -23,16 +25,20 @@ import typing
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, ClassVar, Literal, Union, get_args, get_origin
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeGuard, Union, cast, get_args, get_origin
 
 from pydantic import BaseModel, ConfigDict, create_model
 
+from bast._lazy import is_model_class
+from bast._naming import snake_case
 from bast.errors import ConfigurationError
-from bast.models.base import Model, snake_case
+
+if TYPE_CHECKING:
+    from bast.models.base import Model
 
 type CrudOp = Literal["list", "get", "create", "update", "delete"]
 
-registry: dict[str, "ActionSpec"] = {}
+registry: dict[str, ActionSpec] = {}
 """Every declared action's spec, by action name."""
 
 
@@ -42,7 +48,7 @@ class ActionSpec:
 
     name: str
     description: str
-    action_cls: type["Action"]
+    action_cls: type[Action]
     input_model: type[BaseModel]
     output_type: Any
     record_params: dict[str, type[Model]]
@@ -56,6 +62,12 @@ class ActionSpec:
     """For generated CRUD actions: which operation this is (doors route and name by it)."""
     internal: bool = False
     """Never exposed by a door (REST, GraphQL); callable from code via `run_action`."""
+    requires: tuple[str, ...] = ()
+    """The features (see `bast.modules`) the action needs; an app without one of them does not serve it."""
+    excluded_by: tuple[str, ...] = ()
+    """Features that replace the action; an app with one of them does not serve it."""
+    graphql_name: str | None = None
+    """The GraphQL field name when it is not the camel-cased `name` (see `Action.graphql_name`)."""
 
 
 class Action:
@@ -79,6 +91,13 @@ class Action:
     path: ClassVar[str | None] = None
     internal: ClassVar[bool] = False
     """True for actions only code may run: no door (REST, GraphQL) exposes them."""
+    requires: ClassVar[tuple[str, ...]] = ()
+    """The features the action needs (e.g. `("mail",)`): an app without one of them does not serve it."""
+    excluded_by: ClassVar[tuple[str, ...]] = ()
+    """Features that replace the action (e.g. `("organizations",)`): an app with one does not serve it."""
+    graphql_name: ClassVar[str | None] = None
+    """The GraphQL field name, when it must differ from the camel-cased action name: two actions that
+    are never served together (by `requires` / `excluded_by`) may share one field name and REST `path`."""
     name: ClassVar[str | None] = None
     crud_op: ClassVar[CrudOp | None] = None
     resource: ClassVar[type[Model] | None] = None
@@ -185,7 +204,26 @@ def _build_spec(cls: type[Action]) -> ActionSpec:
         path=cls.path,
         crud_op=cls.__dict__.get("crud_op"),
         internal=bool(cls.internal),
+        requires=_feature_names(cls, "requires"),
+        excluded_by=_feature_names(cls, "excluded_by"),
+        graphql_name=cls.__dict__.get("graphql_name"),
     )
+
+
+def _feature_names(cls: type[Action], attribute: str) -> tuple[str, ...]:
+    from bast.modules import FEATURES
+
+    names: object = getattr(cls, attribute, ())
+    if not isinstance(names, tuple) or not all(name in FEATURES for name in cast(tuple[object, ...], names)):
+        raise ConfigurationError(
+            f"{cls.__name__}.{attribute} must be a tuple of feature names ({', '.join(FEATURES)}), got {names!r}"
+        )
+    return cast(tuple[str, ...], names)
+
+
+def runs_with(spec: ActionSpec, features: frozenset[str]) -> bool:
+    """Whether an app with `features` serves `spec`: its `requires` are on and its `excluded_by` are off."""
+    return set(spec.requires) <= features and not set(spec.excluded_by) & features
 
 
 def _type_hints(cls: type, handle: Any) -> dict[str, Any]:
@@ -197,8 +235,8 @@ def _type_hints(cls: type, handle: Any) -> dict[str, Any]:
         raise ConfigurationError(f"{cls.__name__}.handle has annotations that cannot be resolved: {exc}") from exc
 
 
-def _is_model(tp: Any) -> bool:
-    return isinstance(tp, type) and issubclass(tp, Model)
+def _is_model(tp: Any) -> TypeGuard[type[Model]]:
+    return is_model_class(tp)
 
 
 def _mentions_model(annotation: Any) -> bool:

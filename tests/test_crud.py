@@ -10,13 +10,14 @@ from bast.actions import ActionSpec, registry
 from bast.audit import AuditEntry
 from bast._context import Actor, context, system
 from bast.crud import generate_crud
-from bast.db import Database
+from bast.database import Database
 from bast.errors import ConfigurationError, InvalidInput, NotFound, PolicyDenied
 from bast import Model, field
 from bast.models import registry as models_registry
 from bast.models.query import Page
 from bast.policies import _policies, ensure_registered, policy  # pyright: ignore[reportPrivateUsage]
-from bast.tenancy import Organization
+from bast.organizations import Organization
+from tests.conftest import ALL_FEATURES
 from tests.support.shop_models import Country, Customer, Order, OrderItem
 
 SYSTEM = system("test")
@@ -234,8 +235,7 @@ def test_reserved_filter_names_are_a_configuration_error() -> None:
         with pytest.raises(ConfigurationError, match="first"):
             generate_crud(Paged)
     finally:
-        models_registry.models.pop("Paged", None)
-        models_registry.metadata.remove(models_registry.metadata.tables[Paged.__bast__.table_name])
+        models_registry.unregister("Paged")
 
 
 async def test_read_only_field_is_not_crud_input(database: Database) -> None:
@@ -251,7 +251,7 @@ async def test_read_only_field_is_not_crud_input(database: Database) -> None:
             expose = ["create", "update"]
 
     try:
-        models_registry.configure()
+        models_registry.configure(features=frozenset(ALL_FEATURES))
         async with database.engine.begin() as conn:
             await conn.run_sync(CrudTicket.__table__.create)
         policy("crud_tickets.create")(lambda actor, record: True)
@@ -309,7 +309,7 @@ def test_hidden_field_is_never_output_or_a_list_filter() -> None:
             expose = ["list", "get"]
 
     try:
-        models_registry.configure()
+        models_registry.configure(features=frozenset(ALL_FEATURES))
         assert set(CrudVault.output_model().model_fields) == {
             "id", "label", "organization_id", "created_at", "updated_at"
         }
@@ -321,7 +321,8 @@ def test_hidden_field_is_never_output_or_a_list_filter() -> None:
 
 
 def test_built_in_secret_hashes_are_hidden() -> None:
-    from bast.auth.models import ApiKey, Invitation, PasswordReset, RefreshToken, User
+    from bast.auth.models import ApiKey, PasswordReset, RefreshToken, User
+    from bast.organizations.models import Invitation
 
     assert "password_hash" not in User.output_model().model_fields
     assert "secret_hash" not in ApiKey.output_model().model_fields

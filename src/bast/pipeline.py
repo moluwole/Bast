@@ -1,7 +1,8 @@
 """The single action pipeline: every door (REST, GraphQL, tools, internal calls) runs actions here.
 
-Order: validate the input, open a context (read-only for an action declared `mutates = False`), load the record parameters (org-scoped), check the
-policy against the first record parameter's record, run `handle`, commit, audit, then dispatch the
+Order: validate the input, open a context (read-only for an action declared `mutates = False`;
+with a session when the `database` feature is on), load the record parameters (org-scoped, through
+the record hook), check the policy against the first record parameter's record, run `handle`, commit, audit, then dispatch the
 emitted events. The audit entry is written only after the action's context has exited, committed
 or rolled back (ruling R11), so it never competes with the action's own transaction; events are
 dispatched only after a successful action has been audited.
@@ -10,8 +11,9 @@ What is audited (when the action mutates, or opts in with `audit_reads`): a comp
 "succeeded"; a PolicyDenied (at any point) as "denied"; any other exception, cancellation
 included, as "failed" with its class name. A non-mutating action that attempts a write is refused
 (ConfigurationError) and audited as "failed" even without `audit_reads`. Invalid input and a record that is not found while
-loading are not audited: nothing was attempted yet. Audit writes are shielded from cancellation. Database errors escaping the action are never shown to callers; constraint
-and data errors become InvalidInput.
+loading are not audited: nothing was attempted yet. Audit entries go to the audit hook (`bast.hooks`); with none installed nothing is audited. Audit
+writes are shielded from cancellation. Database errors escaping the action are never shown to
+callers: the session provider's `translate_error` turns constraint and data errors into InvalidInput.
 """
 
 import asyncio
@@ -19,16 +21,27 @@ from collections.abc import Mapping
 from typing import Any, Literal
 
 from pydantic import ValidationError
-from sqlalchemy.exc import DataError, IntegrityError
 
-from bast import audit, policies
-from bast.actions import ActionSpec
+from bast import policies
+from bast._lazy import is_model_instance
+from bast.actions import ActionSpec, runs_with
 from bast._context import Actor, Context, Via, open_context
-from bast.errors import InvalidInput, NotFound, PolicyDenied
+from bast.errors import ConfigurationError, InvalidInput, NotFound, PolicyDenied
 from bast.events import dispatch
-from bast.models.base import Model
+from bast.hooks import AuditRecord, get_hooks
 
 type _Phase = Literal["load", "run"]
+
+
+def _ensure_available(spec: ActionSpec, features: frozenset[str]) -> None:
+    """Refuse an action the app does not serve (its `requires` off, or an `excluded_by` on), as the doors do."""
+    if runs_with(spec, features):
+        return
+    missing = [name for name in spec.requires if name not in features]
+    if missing:
+        raise ConfigurationError(f"{spec.name} needs the '{missing[0]}' feature")
+    present = next(name for name in spec.excluded_by if name in features)
+    raise ConfigurationError(f"{spec.name} is not available when '{present}' is on")
 
 
 async def run_action(
@@ -40,6 +53,7 @@ async def run_action(
     via: Via,
 ) -> Any:
     """Run the action described by `spec` for `actor` in `organization_id`; return what `handle` returns."""
+    _ensure_available(spec, get_hooks().features)
     try:
         validated = spec.input_model.model_validate(dict(raw_input))
     except ValidationError as exc:
@@ -73,19 +87,20 @@ async def run_action(
             ) as ctx:
                 opened = ctx
                 events = ctx.pending_events
-                records: dict[str, Model | None] = {}
-                for param, model in spec.record_params.items():
-                    wanted: int | None = getattr(validated, f"{param}_id")
-                    records[param] = None if wanted is None else await model.find_or_fail(wanted)
+                records = await _load_records(spec, validated)
                 phase = "run"
                 first = None if first_param is None else records[first_param]
                 await policies.check(spec.policy, actor, first)
                 handle = getattr(spec.action_cls(), "handle")
                 result = await handle(ctx, **records, **values)
-        except (IntegrityError, DataError) as exc:
+        except Exception as exc:
             # A unique/foreign-key/check violation or a value the database rejects: the caller's
-            # input, but never SQLAlchemy's message, which can quote table names and values.
-            raise InvalidInput("The request conflicts with existing data or contains an invalid value") from exc
+            # input, but never the database's message, which can quote table names and values.
+            provider = get_hooks().session
+            translated = None if provider is None else provider.translate_error(exc)
+            if translated is None:
+                raise
+            raise translated from exc
     except PolicyDenied as exc:
         await _audit(spec, actor, organization_id, via, record_id, inputs, "denied", type(exc).__name__)
         raise
@@ -97,12 +112,29 @@ async def run_action(
                 spec, actor, organization_id, via, record_id, inputs, "failed", type(exc).__name__, force=attempted
             )
         raise
-    if record_id is None and isinstance(result, Model):
-        record_id = getattr(result, "id", None)
+    if record_id is None:
+        record_id = _record_id(result)
     # Committed: audit first, then events, so a slow or cancelled handler cannot cost the entry.
     await _audit(spec, actor, organization_id, via, record_id, inputs, "succeeded", None)
     await dispatch(events)
     return result
+
+
+async def _load_records(spec: ActionSpec, validated: Any) -> dict[str, Any]:
+    """Every record parameter's record (None for an optional one not given), through the record hook."""
+    if not spec.record_params:
+        return {}
+    loader = get_hooks().records
+    if loader is None:
+        raise ConfigurationError(f"Action {spec.name} takes record parameters: this needs the 'database' feature")
+    wanted: dict[str, int | None] = {param: getattr(validated, f"{param}_id") for param in spec.record_params}
+    loaded = await loader.load(spec, {param: id_ for param, id_ in wanted.items() if id_ is not None})
+    return {param: None if id_ is None else loaded[param] for param, id_ in wanted.items()}
+
+
+def _record_id(result: Any) -> int | None:
+    """The id of a returned record (models are loaded only with the `database` feature)."""
+    return getattr(result, "id", None) if is_model_instance(result) else None
 
 
 async def _audit(
@@ -133,13 +165,18 @@ async def _write_audit(
     outcome: Literal["succeeded", "denied", "failed"],
     error: str | None,
 ) -> None:
-    await audit.record(
-        ctx_actor=actor,
-        organization_id=organization_id,
-        action=spec.name,
-        via=via,
-        record_id=record_id,
-        inputs=inputs,
-        outcome=outcome,
-        error=error,
+    sink = get_hooks().audit
+    if sink is None:
+        return
+    await sink.record(
+        AuditRecord(
+            actor=actor,
+            organization_id=organization_id,
+            action=spec.name,
+            via=via,
+            record_id=record_id,
+            inputs=inputs,
+            outcome=outcome,
+            error=error,
+        )
     )

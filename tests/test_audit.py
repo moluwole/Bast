@@ -7,9 +7,10 @@ from typing import Any
 import pytest
 
 from bast.audit import AuditEntry, record
-from bast.context import Actor, context, system
+from bast.context import Actor, context, current_context, system
 from bast.db import Database
 from bast.tenancy import Organization
+from tests.support.shop_models import Customer
 
 SYSTEM = system("test")
 AGENT = Actor(type="agent", id="agent-7", roles=frozenset({"support"}))
@@ -58,9 +59,9 @@ async def test_record_writes_entry(database: Database) -> None:
 
 async def test_record_failed_entry_keeps_error(database: Database) -> None:
     org = await make_org("acme")
-    await write(org, outcome="denied", error="PolicyDenied: nope", record_id=None)
+    await write(org, outcome="denied", error="PolicyDenied", record_id=None)
     [entry] = await entries(org)
-    assert (entry.outcome, entry.error, entry.record_id) == ("denied", "PolicyDenied: nope", None)
+    assert (entry.outcome, entry.error, entry.record_id) == ("denied", "PolicyDenied", None)
 
 
 async def test_record_without_organization(database: Database) -> None:
@@ -74,10 +75,33 @@ async def test_record_survives_outer_rollback(database: Database) -> None:
     org = await make_org("acme")
     with pytest.raises(RuntimeError):
         async with context(actor=SYSTEM, org=org):
-            await write(org, outcome="failed", error="boom")
+            # Pending, not flushed: SQLite's single writer lock would block record()'s own connection
+            # if the outer transaction had already written. Had record() shared this session, its
+            # commit would persist the customer.
+            ctx = current_context()
+            ctx.session.add(Customer(name="Ada", email="ada@example.com"))
+            await write(org, outcome="failed", error="RuntimeError")
             raise RuntimeError("action failed")
-    [entry] = await entries(org)
+    async with context(actor=SYSTEM, org=org):
+        assert await Customer.query().count() == 0  # the action's write was rolled back
+    [entry] = await entries(org)  # the audit row was not
     assert entry.outcome == "failed"
+
+
+async def test_error_must_be_a_class_name(database: Database) -> None:
+    for bad in ("PolicyDenied: nope", "bad token abc", "x\ny", ""):
+        with pytest.raises(ValueError):
+            await write(None, error=bad)
+    await write(None, error="bast.errors.PolicyDenied")
+
+
+async def test_more_secret_keys_redacted(database: Database) -> None:
+    org = await make_org("acme")
+    keys = ["Authorization", "api_key", "apiKey", "api-key", "Cookie", "credentials", "private_key",
+            "passwd", "session_id"]
+    await write(org, inputs={"items": [{k: "v" for k in keys}], "ok": "v"})
+    [entry] = await entries(org)
+    assert entry.inputs == {"items": [{k: "[redacted]" for k in keys}], "ok": "v"}
 
 
 async def test_record_commits_immediately_inside_a_context(database: Database) -> None:

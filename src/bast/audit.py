@@ -21,7 +21,11 @@ from bast.models.query import Query
 from bast.tenancy import Organization
 
 REDACTED: Final = "[redacted]"
-_SENSITIVE: Final = re.compile(r"password|secret|token", re.IGNORECASE)
+_SENSITIVE: Final = re.compile(
+    r"password|passwd|secret|token|authorization|api[_-]?key|credential|cookie|private[_-]?key|session",
+    re.IGNORECASE,
+)
+_ERROR_CLASS: Final = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$")
 _OUTCOMES: Final = ("succeeded", "denied", "failed")
 
 
@@ -89,7 +93,14 @@ async def record(
     outcome: str,
     error: str | None = None,
 ) -> None:
-    """Write one audit entry in its own transaction and commit it immediately."""
+    """Write one audit entry in its own transaction and commit it immediately.
+
+    `error` is the exception class name only (optionally dotted), never `str(exc)`: exception text
+    can carry secrets, so anything else raises ValueError. Redaction of `inputs` is key-based;
+    secrets inside free-text values are not redacted.
+    """
+    if error is not None and not _ERROR_CLASS.fullmatch(error):
+        raise ValueError("Audit error must be an exception class name, not exception text")
     if outcome not in _OUTCOMES:
         raise ValueError(f"Audit outcome must be one of {', '.join(_OUTCOMES)}; got {outcome!r}")
     entry = AuditEntry(

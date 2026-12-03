@@ -11,7 +11,9 @@ from pydantic import SecretStr
 from bast.database import engine as bast_db
 from bast import settings as bast_settings
 from bast import actions, events, hooks, mail, policies
-from bast import auth as _auth  # noqa: F401  # registers the built-in auth actions before any snapshot
+from bast import audit as _audit  # noqa: F401  # registers the built-in models and actions before any snapshot
+from bast import auth as _auth  # noqa: F401
+from bast import organizations as _organizations  # noqa: F401
 from bast.app import Bast
 from bast.models import registry
 from bast.models.base import Model
@@ -19,6 +21,13 @@ from bast.modules import install_modules
 
 ALL_FEATURES: Final = ("database", "auth", "organizations", "audit", "mail")
 """Every feature module: the 0001 suite runs with all of them on."""
+
+
+@pytest.fixture(autouse=True)
+def configured_models() -> None:
+    """Every test starts with the model registry configured for every feature (the 0001 suite's
+    tables), whatever features the previous test configured it for."""
+    registry.configure(features=frozenset(ALL_FEATURES))
 
 
 @pytest.fixture(autouse=True)
@@ -81,7 +90,7 @@ async def database(tmp_path: Path, settings: bast_settings.Settings) -> AsyncIte
     assert stand_in.database is not None
     database = stand_in.database
     try:
-        registry.configure()
+        registry.configure(features=frozenset(ALL_FEATURES))
         async with database.engine.begin() as conn:
             await conn.run_sync(registry.metadata.create_all)
         yield database

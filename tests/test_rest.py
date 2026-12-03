@@ -15,13 +15,13 @@ from pydantic import BaseModel, SecretStr
 
 from bast import Action, Bast, Context, Settings
 from bast.database import engine as bast_db
-from bast.auth import Membership, User, hash_password, issue_access_token
+from bast.auth import User, hash_password, issue_access_token
 from bast._context import context, system
 from bast.errors import ConfigurationError
 from bast.models import registry
 from bast.models.query import Page
 from bast.serialization import to_jsonable
-from bast.tenancy import Organization
+from bast.organizations import Membership, Organization
 from tests.conftest import ALL_FEATURES
 from tests.support import shop_actions as _shop_actions  # noqa: F401  # registers once, outside any snapshot
 from tests.support.shop_models import Customer, Order

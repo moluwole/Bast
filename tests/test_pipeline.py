@@ -14,7 +14,7 @@ from bast._context import Actor, context, system
 from bast.database import Database
 from bast.errors import InvalidInput, NotFound, PolicyDenied
 from bast.policies import policy
-from bast.tenancy import Organization
+from bast.organizations import Organization
 from tests.support.shop_actions import ApproveOrder, Checkout, CountOrders
 from tests.support.shop_models import Country, Customer, Order
 

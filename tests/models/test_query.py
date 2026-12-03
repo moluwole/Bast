@@ -18,7 +18,7 @@ from bast.errors import (
 )
 from bast.models.query import Page, Query
 from bast.settings import Settings
-from bast.tenancy import Organization
+from bast.organizations import Organization
 from tests.support.shop_models import Announcement, Country, Customer, Order, OrderItem
 
 SYSTEM = system("test")

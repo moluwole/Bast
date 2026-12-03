@@ -13,8 +13,9 @@ the app for migrations):
 3. The enabled modules' packages are imported (`bast.auth` registers the built-in account models,
    actions and policies), then every module in `modules`; a package is imported with all its
    submodules. Importing registers models, actions, policies and event handlers.
-4. With `database`: the model registry is configured (relations mapped) and CRUD actions are
-   generated for every model with `Meta.expose`. Without it no model may be declared
+4. With `database`: the model registry is configured for the features (each enabled model's
+   table built, with an organization column only with `organizations`; relations mapped) and CRUD
+   actions are generated for every model with `Meta.expose`. Without it no model may be declared
    (`ConfigurationError` naming the feature) and nothing touches a database.
 5. `specs` is what the app exposes: **every imported action that is not `internal`** (ruling R15)
    and whose `requires` features are all on, each guarded by its registered policy (one
@@ -85,7 +86,7 @@ class Bast:
         for name in modules:
             _import_tree(name)
         if "database" in self.features:
-            _configure_models()
+            _configure_models(self.features)
         else:
             _refuse_models()
 
@@ -154,13 +155,13 @@ def _import_tree(name: str) -> None:
         importlib.import_module(info.name)
 
 
-def _configure_models() -> None:
+def _configure_models(features: frozenset[str]) -> None:
     from bast.crud import generate_crud
     from bast.models import registry
 
-    registry.configure()
+    registry.configure(features=features)
     for model in list(registry.models.values()):
-        if model.__bast__.expose:
+        if model.__bast__.expose and model.__bast__.enabled(features):
             generate_crud(model)
 
 

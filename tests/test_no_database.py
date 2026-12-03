@@ -24,7 +24,7 @@ HEAVY = [
     "bast.models",
     "bast.auth",
     "bast.audit",
-    "bast.tenancy",
+    "bast.organizations",
     "bast.mail",
     "bast.crud",
 ]

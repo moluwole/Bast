@@ -18,8 +18,8 @@ nullable object, has-many as a nullable list (at most `max_page_size` records, b
 root field is nullable, so one failing field never erases its siblings' data. An action returning `None` answers `true`; results that are
 not models, pages or scalars are `JSON`.
 
-Every action field: the request's caller (resolved at most once per request, see
-`_RequestContext`) -> `run_action(..., via="graphql")`. Relation fields load through
+Every action field: the request's caller (resolved at most once per request for public fields
+and once for the others, see `_RequestContext`) -> `run_action(..., via="graphql")`. Relation fields load through
 `Model.related()` inside a new context (an ordinary one; resolvers only read) for the same actor and organization as the field that
 produced the parent, so organization scoping and policy scopes apply exactly as they do to a
 top-level query; the target's own `get` (or `list`) policy is checked too. A record hidden by
@@ -81,11 +81,9 @@ from bast.actions import ActionSpec
 from bast.doors import (
     audit_refused_caller,
     error_details,
-    has_organization,
     is_public,
-    run_caller_steps,
+    resolve_caller,
     served,
-    without_organization,
 )
 from bast.errors import BastError, ConfigurationError, InvalidInput
 from bast.hooks import Caller
@@ -339,11 +337,12 @@ class _Schema(strawberry.Schema):
 
 
 class _RequestContext:
-    """Per-request state: the caller, resolved at most once per request per header variant.
+    """Per-request state: the caller, resolved at most once per request for each kind of field.
 
-    Usually that is one run of the caller steps. Only a request that sends the organization header
-    and also calls a "public" action needs a second (without the header, ruling R14), so public
-    actions see exactly what REST shows them.
+    The caller depends on the field's action only through whether it is "public" (a public action
+    resolves without the organization header and runs in no organization, ruling R14), so it is
+    cached by that: a request mixing public and other fields resolves at most twice, and no field
+    reuses a caller resolved for the other kind.
     """
 
     def __init__(self, request: Request, settings: Settings) -> None:
@@ -364,20 +363,19 @@ class _RequestContext:
 
     async def caller(self, spec: ActionSpec) -> _Caller:
         headers = self.request.headers
-        stripped = is_public(spec) and has_organization(headers, self._settings)
+        key = is_public(spec)  # everything of the spec that resolving the caller reads
         async with self._resolve_lock:
-            if stripped not in self._resolved:
+            if key not in self._resolved:
                 try:
-                    source = without_organization(headers, self._settings) if stripped else headers
-                    self._resolved[stripped] = await run_caller_steps(spec, source)
+                    self._resolved[key] = await resolve_caller(spec, headers, self._settings)
                 except BastError as exc:
-                    self._resolved[stripped] = exc
-            outcome = self._resolved[stripped]
+                    self._resolved[key] = exc
+            outcome = self._resolved[key]
         if isinstance(outcome, BastError):
             # Each refused root field is its own attempt, so each is audited (mutations only).
             await audit_refused_caller(spec, headers, self._settings, outcome, "graphql")
             raise outcome
-        return _Caller(outcome.actor, None if is_public(spec) else outcome.organization_id)
+        return _Caller(outcome.actor, outcome.organization_id)
 
 
 class GraphQLApp(GraphQL[_RequestContext, None]):

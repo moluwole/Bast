@@ -23,10 +23,9 @@ class AuthModule(Module):
 
     @override
     def install(self, app: "Bast", hooks: Hooks) -> None:
-        from bast.auth.request import RequestCallerStep
+        from bast.auth.request import AuthStep
 
-        # Resolves credentials and the organization header in one step until the two are split.
-        hooks.callers = (*hooks.callers, RequestCallerStep(app.settings))
+        hooks.callers = (*hooks.callers, AuthStep(app.settings))
 
 
 MODULE: Final = AuthModule(

@@ -10,7 +10,7 @@ from bast.database import Database
 from bast.errors import ConfigurationError, PolicyDenied
 from bast.models.query import Query
 from bast.policies import apply_scopes, check, ensure_registered, policy, scope
-from bast.tenancy import Organization
+from bast.organizations import Organization
 from tests.support.shop_models import Customer, Order
 
 MANAGER = Actor(type="user", id="1", roles=frozenset({"manager"}))

@@ -103,11 +103,18 @@ async def open_context(
     transaction from it. `read_only` refuses every write (ConfigurationError). `audit_writes`
     records one audit entry when the context wrote anything; the pipeline turns it off because it
     audits the action itself. The entry is written after the transaction has ended (ruling R11),
-    committed or rolled back. Without a session provider the context has no session.
+    committed or rolled back. Without a session provider the context has no session. Without the
+    `organizations` feature `org` must be None (else ConfigurationError): a context's
+    `organization_id` is always None then.
     """
     from bast.hooks import get_hooks  # bast.hooks imports this module
 
     hooks = get_hooks()
+    if org is not None and "organizations" not in hooks.features:
+        raise ConfigurationError(
+            f"organizations are not enabled in this app: a context cannot act in organization {org} "
+            "(add 'organizations' to features in config/app.py, or pass org=None)"
+        )
     ctx = Context(actor=actor, organization_id=org, via=via, label=label, features=hooks.features, read_only=read_only)
     token = _current.set(ctx)
     try:

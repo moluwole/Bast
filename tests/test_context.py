@@ -9,7 +9,7 @@ from bast._context import ANONYMOUS, Actor, context, current_context, system
 from bast.database import Database
 from bast.audit import AuditEntry
 from bast.errors import MissingContextError
-from bast.tenancy import Organization
+from bast.organizations import Organization
 from tests.support.shop_models import Country, Customer
 
 

@@ -18,12 +18,12 @@ from bast.database import engine as bast_db
 from bast import graphql as graphql_door
 from bast import policies
 from bast.actions import registry as action_registry
-from bast.auth import Membership, User, hash_password, issue_access_token
+from bast.auth import User, hash_password, issue_access_token
 from bast._context import Actor, context, current_context, system
 from bast.errors import ConfigurationError
 from bast.models import registry
 from bast.models.query import Query
-from bast.tenancy import Organization
+from bast.organizations import Membership, Organization
 from tests.conftest import ALL_FEATURES
 from tests.support import shop_actions as _shop_actions  # noqa: F401  # registers once, outside any snapshot
 from tests.support.shop_models import Customer, Order, OrderItem
@@ -265,6 +265,35 @@ async def test_public_action_ignores_org_header(client: httpx.AsyncClient) -> No
     assert set(login["data"]["login"]) >= {"access_token", "refresh_token"}
 
 
+async def test_public_and_other_fields_in_one_request_resolve_their_own_caller(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The per-request caller cache is keyed by what resolving reads of the field's action (public or
+    not): a public field never reuses the caller (or the refusal) resolved for another field."""
+    org, auth = await make_member("owner@shop.io")
+    await make_order(org)
+    publicness: list[bool] = []
+    real = graphql_door.resolve_caller
+
+    async def spy(spec: Any, headers: Any, settings: Any) -> Any:
+        publicness.append(spec.policy == "public")
+        return await real(spec, headers, settings)
+
+    monkeypatch.setattr(graphql_door, "resolve_caller", spy)
+
+    signed = await gql(client, "{ a: countOrders p: ping b: countOrders q: ping }", auth)
+    assert "errors" not in signed, signed
+    assert signed["data"]["a"] == signed["data"]["b"] == 1
+    assert signed["data"]["p"] == {"reply": "pong", "organization_id": None, "actor": "user"}
+    assert sorted(publicness) == [False, True]  # once per kind, whatever the number of fields
+
+    # The non-public field is refused (an organization without credentials); the public one,
+    # resolved without the header, still answers.
+    anon = await gql(client, "{ countOrders ping }", {"X-Organization": str(org)})
+    assert codes(anon) == ["unauthenticated"]
+    assert anon["data"] == {"countOrders": None, "ping": {"reply": "pong", "organization_id": None, "actor": "anonymous"}}
+
+
 async def test_duplicate_org_header_is_rejected(client: httpx.AsyncClient) -> None:
     org, auth = await make_member("owner@shop.io")
     headers = [("Authorization", auth["Authorization"]), ("X-Organization", str(org)), ("x-organization", str(org))]
@@ -387,11 +416,11 @@ async def test_has_many_relation_is_capped(app: Bast, client: httpx.AsyncClient,
 async def test_query_depth_is_limited(client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[object] = []
 
-    async def spy(spec: Any, headers: Any) -> Any:
+    async def spy(spec: Any, headers: Any, settings: Any) -> Any:
         calls.append(headers)
         raise AssertionError("must not run")
 
-    monkeypatch.setattr(graphql_door, "run_caller_steps", spy)
+    monkeypatch.setattr(graphql_door, "resolve_caller", spy)
     deep = "{ orders { items { items { " + "order { items { " * 5 + "sku" + " } }" * 5 + " } } } }"
     body = await gql(client, deep)
     assert body["data"] is None
@@ -559,13 +588,13 @@ async def test_root_fields_and_aliases_are_capped(
     """I-5: more than `graphql_max_root_fields` root selections (aliases and fragments included)
     are refused before anything runs."""
     calls: list[object] = []
-    real = graphql_door.run_caller_steps
+    real = graphql_door.resolve_caller
 
-    async def spy(spec: Any, headers: Any) -> Any:
+    async def spy(spec: Any, headers: Any, settings: Any) -> Any:
         calls.append(headers)
-        return await real(spec, headers)
+        return await real(spec, headers, settings)
 
-    monkeypatch.setattr(graphql_door, "run_caller_steps", spy)
+    monkeypatch.setattr(graphql_door, "resolve_caller", spy)
     limit = app.settings.graphql_max_root_fields
     assert limit == 20
     allowed = "{ " + " ".join(f"p{i}: ping" for i in range(limit)) + " }"

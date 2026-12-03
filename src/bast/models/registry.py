@@ -1,10 +1,17 @@
 """The process-wide model registry: table metadata, models by name, and mapping.
 
-Declaring a model builds its table and registers it. `configure()` resolves
-relations by name, adds foreign keys and maps every pending model onto its
-table (imperatively, so instances stay plain Bast classes). The app and the
-test fixture call `configure()` once all models are imported; it is
-idempotent and only maps models declared since the last call.
+Declaring a model only registers it. `configure(features=...)` builds the tables of the models that
+exist with those features (`Meta.requires` / `Meta.excluded_by`), with the columns those features
+give them (the tenant `organization_id` only with `organizations`, fields declared
+`field(requires=...)`), resolves relations by name, adds foreign keys and maps each model onto its
+table (imperatively, so instances stay plain Bast classes). `metadata` then holds exactly those
+tables: what migrations autogenerate against.
+
+The app calls `configure()` once all models are imported. Called again with the same features it
+only builds and maps models declared since the last call. Called with other features it starts
+over: every mapping is disposed (SQLAlchemy can unmap all of a registry's classes at once), the
+metadata is emptied, and every enabled model is built and mapped again. A model that is not
+enabled has no table and is not mapped.
 """
 
 from collections.abc import Callable, Generator
@@ -21,6 +28,8 @@ from bast.errors import ConfigurationError, RelationNotLoaded
 if TYPE_CHECKING:
     from bast.models.base import Model, Relation
 
+ORGANIZATIONS_TABLE: Final = "organizations"
+
 NAMING_CONVENTION = {
     "ix": "ix_%(column_0_label)s",
     "uq": "uq_%(table_name)s_%(column_0_N_name)s",
@@ -33,6 +42,13 @@ metadata = MetaData(naming_convention=NAMING_CONVENTION)
 models: dict[str, type["Model"]] = {}
 
 _orm = _OrmRegistry(metadata=metadata)
+
+_configured: frozenset[str] | None = None
+"""The features of the last successful `configure()`; None: start over at the next one."""
+_built: list[type["Model"]] = []
+"""Every model given a table and mapped since the last start-over (registered or not)."""
+_generation = 0
+"""Counts start-overs, so a registry snapshot can tell whether one happened inside it."""
 
 # Relations never load implicitly: reading `order.customer` raises a Bast error pointing at
 # `await order.related("customer")`, which goes through the scoped query API. This is SQLAlchemy's
@@ -70,12 +86,13 @@ def register(model: type["Model"]) -> None:
 def unregister(name: str) -> None:
     """Forget a model and drop its table from the metadata (for tests).
 
-    A model that was already mapped stays mapped; only unmapped models are
-    fully forgotten.
+    A model that was already mapped stays mapped until the next start-over; only unmapped models
+    are fully forgotten.
     """
     model = models.pop(name, None)
-    if model is not None and model.__table__.name in metadata.tables:
-        metadata.remove(model.__table__)
+    table = None if model is None else model.__dict__.get("__table__")
+    if table is not None and metadata.tables.get(table.name) is table:
+        metadata.remove(table)
 
 
 @contextmanager
@@ -85,10 +102,14 @@ def _registry_snapshot(*, keep: "Callable[[type[Model]], bool] | None" = None) -
     With `keep`, every model it rejects is set aside, with its table, until exit: a second set of
     models reusing those names and table names (another app's) can then be declared and mapped in
     between. Models declared inside are forgotten on exit, like `unregister`: one that was mapped
-    stays mapped (SQLAlchemy cannot unmap a class), but its name and table name are free again.
+    stays mapped (until the next start-over), but its name and table name are free again.
+
+    If `configure()` started over inside (another app's features), the tables and mappings saved
+    no longer match: on exit everything is unmapped and the next `configure()` builds afresh.
     """
     saved_models = dict(models)
     saved_tables = dict(metadata.tables)
+    saved_generation = _generation
     if keep is not None:
         for name, model in saved_models.items():
             if not keep(model):
@@ -96,13 +117,16 @@ def _registry_snapshot(*, keep: "Callable[[type[Model]], bool] | None" = None) -
     try:
         yield
     finally:
-        for table in [table for key, table in metadata.tables.items() if saved_tables.get(key) is not table]:
-            metadata.remove(table)
-        for key, table in saved_tables.items():
-            if key not in metadata.tables:
-                metadata._add_table(table.name, table.schema, table)  # pyright: ignore[reportPrivateUsage]
         models.clear()
         models.update(saved_models)
+        if _generation != saved_generation:
+            _start_over()
+        else:
+            for table in [table for key, table in metadata.tables.items() if saved_tables.get(key) is not table]:
+                metadata.remove(table)
+            for key, table in saved_tables.items():
+                if key not in metadata.tables:
+                    metadata._add_table(table.name, table.schema, table)  # pyright: ignore[reportPrivateUsage]
 
 
 def resolve(name: str) -> type["Model"]:
@@ -112,11 +136,34 @@ def resolve(name: str) -> type["Model"]:
         raise ConfigurationError(f"No model named {name!r} is declared") from None
 
 
-def configure() -> None:
-    """Resolve relations and map every model declared since the last call."""
-    pending = [model for model in models.values() if not model.__bast__.mapped]
-    resolved = [(model, _resolve_relations(model)) for model in pending]  # validates; no side effects
+def configure(*, features: frozenset[str]) -> None:
+    """Build the tables of the models enabled by `features`, resolve their relations and map them.
 
+    See the module docstring. A ConfigurationError (an unknown relation target, one that needs a
+    feature that is off, a has-many with no single back reference) leaves nothing half-built.
+    """
+    global _configured
+    features = frozenset(features)
+    if features != _configured:
+        _start_over()
+    pending = [model for model in models.values() if not model.__bast__.mapped and model.__bast__.enabled(features)]
+    if "organizations" in features and any(not model.__bast__.global_model for model in pending):
+        organization = models.get("Organization")
+        if organization is None or organization.__bast__.table_name != ORGANIZATIONS_TABLE:
+            raise ConfigurationError(
+                "The 'organizations' feature is on but its models are not loaded: import bast.organizations"
+            )
+    for model in pending:
+        model.__bast__.apply_features(features)
+    resolved = [(model, _resolve_relations(model, features)) for model in pending]  # validates; no side effects
+
+    from bast.models.base import build_table
+
+    for model in pending:
+        stale = metadata.tables.get(model.__bast__.table_name)
+        if stale is not None:  # a table a snapshot restored for a model no longer registered
+            metadata.remove(stale)
+        model.__table__ = build_table(model, metadata)
     for model, relations in resolved:
         for relation, target, remote_column in relations:
             relation.target = target
@@ -130,15 +177,40 @@ def configure() -> None:
     for model, _ in resolved:
         _map(model)
     _orm.configure()
+    _configured = features
 
 
-def _resolve_relations(model: type["Model"]) -> list[tuple["Relation", type["Model"], str | None]]:
+def _start_over() -> None:
+    """Unmap every model and empty the metadata; the next `configure()` builds everything again."""
+    global _configured, _generation
+    _orm.dispose()
+    for model in _built:
+        model.__bast__.mapped = False
+        model.__bast__.schemas.clear()
+        if "__table__" in model.__dict__:
+            delattr(model, "__table__")
+    _built.clear()
+    metadata.clear()
+    _configured = None
+    _generation += 1
+
+
+def _resolve_relations(
+    model: type["Model"], features: frozenset[str]
+) -> list[tuple["Relation", type["Model"], str | None]]:
     out: list[tuple[Relation, type[Model], str | None]] = []
     for relation in model.__bast__.relations.values():
         where = f"{model.__name__}.{relation.name}"
         if relation.target_name not in models:
             raise ConfigurationError(f"{where}: no model named {relation.target_name!r} is declared")
         target = models[relation.target_name]
+        if not target.__bast__.enabled(features):
+            needs = ", ".join(repr(name) for name in target.__bast__.requires if name not in features)
+            reason = f"needs the {needs} feature" if needs else "is excluded by this app's features"
+            raise ConfigurationError(
+                f"{where}: {relation.target_name} {reason}; add it to features in config/app.py, "
+                f"or declare the relation with field(requires=...)"
+            )
         remote_column: str | None = None
         if relation.kind == "has_many":
             back = [
@@ -182,3 +254,4 @@ def _map(model: type["Model"]) -> None:
             )
     _orm.map_imperatively(model, table, properties=properties, eager_defaults=True)
     info.mapped = True
+    _built.append(model)

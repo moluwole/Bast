@@ -12,8 +12,6 @@ from bast.actions import Action, registry, spec_for
 from bast.audit import AuditEntry
 from bast.auth import (
     ApiKey,
-    Invitation,
-    Membership,
     PasswordReset,
     RefreshToken,
     User,
@@ -26,9 +24,7 @@ from bast.auth import (
     verify_password,
 )
 from bast.auth.actions import (
-    AcceptInvitation,
     CreateApiKey,
-    InviteMember,
     Login,
     Logout,
     Refresh,
@@ -42,7 +38,7 @@ from bast.errors import InvalidInput, PolicyDenied, Unauthenticated
 from bast.mail import ConsoleMailer, configure_mailer, get_mailer
 from bast.pipeline import run_action
 from bast.settings import Settings
-from bast.tenancy import Organization
+from bast.organizations import AcceptInvitation, Invitation, InviteMember, Membership, Organization
 
 SYSTEM = system("test")
 PASSWORD = "correct horse battery staple"

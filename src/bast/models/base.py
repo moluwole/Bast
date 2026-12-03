@@ -10,12 +10,18 @@
         class Meta:
             expose = ["list", "get"]
 
-Every model gets `id`, `created_at` and `updated_at`; tenant models (the
-default) also get `organization_id`. Generated columns can be annotated for the
-type checker (`customer_id: int`, `organization_id: int` on a tenant model):
-the annotation must match the generated column and adds nothing else. The
-declaration is validated completely before anything is registered, so a bad
-declaration leaves no trace.
+Every model gets `id`, `created_at` and `updated_at`; in an app with the
+`organizations` feature, tenant models (the default) also get `organization_id`.
+Generated columns can be annotated for the type checker (`customer_id: int`,
+`organization_id: int` on a tenant model): the annotation must match the
+generated column and adds nothing else. The declaration is validated completely
+before anything is registered, so a bad declaration leaves no trace.
+
+Declaring a model only records it. Its table is built when the app starts, by
+`registry.configure(features=...)`, because what it holds depends on the app's
+features: the organization column (and per-organization unique constraints),
+fields declared `field(requires=...)`, and whether the model exists at all
+(`Meta.requires` / `Meta.excluded_by`).
 """
 
 import builtins
@@ -27,11 +33,12 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Self, cast, get_args, get_origin
 
 from pydantic import BaseModel
-from sqlalchemy import Column, ForeignKey, Table, UniqueConstraint, func
+from sqlalchemy import Column, ForeignKey, MetaData, Table, UniqueConstraint, func
 
 from bast._naming import snake_case
 from bast.errors import ConfigurationError
 from bast.models import registry
+from bast.modules import FEATURES
 from bast.models.fields import (
     ID_TYPE,
     MISSING,
@@ -49,7 +56,9 @@ if TYPE_CHECKING:
 
 Operation = Literal["list", "get", "create", "update", "delete"]
 OPERATIONS: Final[frozenset[str]] = frozenset({"list", "get", "create", "update", "delete"})
-META_OPTIONS: Final[frozenset[str]] = frozenset({"table", "global_model", "expose", "plural"})
+META_OPTIONS: Final[frozenset[str]] = frozenset(
+    {"table", "global_model", "expose", "plural", "requires", "excluded_by"}
+)
 
 
 @dataclass
@@ -63,28 +72,69 @@ class Relation:
     nullable: bool = False
     target: "type[Model] | None" = None
     remote_column: str | None = None  # has-many: the foreign key column on the target
+    requires: str | None = None  # belongs-to: the feature without which the relation does not exist
+    keeps_column: bool = False  # belongs-to: `<name>_id` is annotated, so it stays when `requires` is off
 
 
 @dataclass
 class ModelInfo:
-    """Everything Bast knows about a declared model."""
+    """Everything Bast knows about a declared model.
+
+    `declared_fields` and `declared_relations` are what the class declares; `fields`, `relations`
+    and `tenant` are what exists in the app's features, set by `registry.configure()`.
+    """
 
     name: str
     table_name: str
     plural: str
     global_model: bool
     expose: tuple[Operation, ...]
-    fields: dict[str, FieldSpec]  # writable columns, in declaration order
-    relations: dict[str, Relation]
+    declared_fields: dict[str, FieldSpec]  # writable columns, in declaration order
+    declared_relations: dict[str, Relation]
+    requires: tuple[str, ...] = ()
+    excluded_by: tuple[str, ...] = ()
+    fields: dict[str, FieldSpec] = dataclass_field(default_factory=lambda: {})
+    relations: dict[str, Relation] = dataclass_field(default_factory=lambda: {})
+    tenant: bool = False
+    """The model has an `organization_id` and is scoped to the context's organization: a model not
+    declared global, in an app with the `organizations` feature."""
     mapped: bool = False
     schemas: dict[str, type[BaseModel]] = dataclass_field(default_factory=lambda: {})
+
+    def __post_init__(self) -> None:
+        self.fields = dict(self.declared_fields)
+        self.relations = dict(self.declared_relations)
 
     @property
     def attribute_names(self) -> frozenset[str]:
         base = {"id", "created_at", "updated_at"}
-        if not self.global_model:
+        if self.tenant:
             base.add("organization_id")
         return frozenset(base | set(self.fields) | set(self.relations))
+
+    def enabled(self, features: frozenset[str]) -> bool:
+        """Whether the model exists in an app with `features` (its `Meta.requires` and `excluded_by`)."""
+        return set(self.requires) <= features and not set(self.excluded_by) & features
+
+    def apply_features(self, features: frozenset[str]) -> None:
+        """Set `fields`, `relations` and `tenant` to what exists with `features`.
+
+        A field or belongs-to whose `requires` is off is left out; such a belongs-to's `<name>_id`
+        stays as a plain column if the model annotates it."""
+        fields: dict[str, FieldSpec] = {}
+        for name, spec in self.declared_fields.items():
+            if spec.requires is None or spec.requires in features:
+                fields[name] = spec
+            elif spec.relation is not None and self.declared_relations[spec.relation].keeps_column:
+                fields[name] = replace(spec, relation=None, requires=None)
+        self.fields = fields
+        self.relations = {
+            name: relation
+            for name, relation in self.declared_relations.items()
+            if relation.requires is None or relation.requires in features
+        }
+        self.tenant = not self.global_model and "organizations" in features
+        self.schemas.clear()
 
 
 class Model:
@@ -242,7 +292,24 @@ def _model_name(target: Any) -> str | None:
     return None
 
 
-def _parse_meta(cls: type) -> tuple[str, str, bool, tuple[Operation, ...]]:
+@dataclass(frozen=True)
+class _Meta:
+    table: str
+    plural: str
+    global_model: bool
+    expose: tuple[Operation, ...]
+    requires: tuple[str, ...]
+    excluded_by: tuple[str, ...]
+
+
+def _feature_names(where: str, value: Any) -> tuple[str, ...]:
+    items: list[Any] = list(cast(tuple[Any, ...], value)) if isinstance(value, list | tuple) else [None]
+    if not all(isinstance(item, str) and item in FEATURES for item in items):
+        raise ConfigurationError(f"{where} must be a list of feature names: {', '.join(FEATURES)}")
+    return tuple(cast(list[str], items))
+
+
+def _parse_meta(cls: type) -> _Meta:
     meta: Any = cls.__dict__.get("Meta")
     meta_vars = cast(dict[str, Any], vars(meta)) if meta is not None else {}
     options = {key: value for key, value in meta_vars.items() if not key.startswith("__")}
@@ -268,7 +335,9 @@ def _parse_meta(cls: type) -> tuple[str, str, bool, tuple[Operation, ...]]:
     table = options.get("table") or plural
     if not isinstance(plural, str) or not isinstance(table, str):
         raise ConfigurationError(f"{cls.__name__}.Meta.table and Meta.plural must be strings")
-    return table, plural, global_model, expose
+    requires = _feature_names(f"{cls.__name__}.Meta.requires", options.get("requires", ()))
+    excluded_by = _feature_names(f"{cls.__name__}.Meta.excluded_by", options.get("excluded_by", ()))
+    return _Meta(table, plural, global_model, expose, requires, excluded_by)
 
 
 def _declare(cls: type[Model]) -> None:
@@ -278,8 +347,9 @@ def _declare(cls: type[Model]) -> None:
     if name in registry.models:
         raise ConfigurationError(f"A model named {name!r} is already declared")
 
-    table_name, plural, global_model, expose = _parse_meta(cls)
-    if table_name in registry.metadata.tables:
+    meta = _parse_meta(cls)
+    table_name, global_model = meta.table, meta.global_model
+    if any(model.__bast__.table_name == table_name for model in registry.models.values()):
         raise ConfigurationError(f"{name}: table {table_name!r} is already used by another model")
 
     reserved = {"id", "created_at", "updated_at"}
@@ -301,6 +371,8 @@ def _declare(cls: type[Model]) -> None:
             continue
         value = cls.__dict__.get(attr, MISSING)
         options = value if isinstance(value, FieldOptions) else FieldOptions(default=value)
+        if options.requires is not None and options.requires not in FEATURES:
+            raise ConfigurationError(f"{where}: requires must be a feature name: {', '.join(FEATURES)}")
 
         if attr == "organization_id" and not global_model:
             _check_generated_annotation(where, annotation, options, nullable=False)
@@ -338,7 +410,13 @@ def _declare(cls: type[Model]) -> None:
                     raise ConfigurationError(f"{where}: column {column!r} is already used")
                 unique = unique or explicit.unique
             relations[attr] = Relation(
-                name=attr, kind="belongs_to", target_name=target_name, column=column, nullable=nullable
+                name=attr,
+                kind="belongs_to",
+                target_name=target_name,
+                column=column,
+                nullable=nullable,
+                requires=options.requires,
+                keeps_column=column in raw_annotations,
             )
             fields[column] = FieldSpec(
                 name=column,
@@ -347,6 +425,7 @@ def _declare(cls: type[Model]) -> None:
                 unique=unique,
                 index=True,
                 relation=attr,
+                requires=options.requires,
             )
             continue
 
@@ -376,6 +455,7 @@ def _declare(cls: type[Model]) -> None:
             max_length=options.max_length,
             read_only=options.read_only,
             hidden=options.hidden,
+            requires=options.requires,
         )
 
     clashes = (set(fields) & set(relations)) | (set(fields) & reserved)
@@ -392,26 +472,22 @@ def _declare(cls: type[Model]) -> None:
                     nullable=relation.nullable,
                 )
 
-    # Everything is validated: build the table, then register.
-    table = Table(table_name, registry.metadata, *_columns(fields, global_model))
-    try:
-        for attr in raw_annotations:
-            if attr in cls.__dict__ and (attr in fields or attr in relations):
-                delattr(cls, attr)  # defaults live on the column / FieldSpec, not the class
-        cls.__table__ = table
-        cls.__bast__ = ModelInfo(
-            name=name,
-            table_name=table_name,
-            plural=plural,
-            global_model=global_model,
-            expose=expose,
-            fields=fields,
-            relations=relations,
-        )
-        registry.register(cls)
-    except BaseException:
-        registry.metadata.remove(table)
-        raise
+    # Everything is validated: record the declaration (`registry.configure()` builds the table).
+    for attr in raw_annotations:
+        if attr in cls.__dict__ and (attr in fields or attr in relations):
+            delattr(cls, attr)  # defaults live on the column / FieldSpec, not the class
+    cls.__bast__ = ModelInfo(
+        name=name,
+        table_name=table_name,
+        plural=meta.plural,
+        global_model=global_model,
+        expose=meta.expose,
+        declared_fields=fields,
+        declared_relations=relations,
+        requires=meta.requires,
+        excluded_by=meta.excluded_by,
+    )
+    registry.register(cls)
 
 
 def _options_for(cls: type, attr: str) -> FieldOptions:
@@ -434,9 +510,10 @@ def _check_generated_annotation(where: str, annotation: Any, options: FieldOptio
         or options.index
         or options.read_only
         or options.hidden
+        or options.requires is not None
     ):
         raise ConfigurationError(
-            f"{where}: a generated id column takes no default, index, max_length, read_only or hidden"
+            f"{where}: a generated id column takes no default, index, max_length, read_only, hidden or requires"
         )
 
 
@@ -444,9 +521,21 @@ def _utcnow() -> datetime:
     return datetime.now(UTC)
 
 
-def _columns(fields: dict[str, FieldSpec], global_model: bool) -> list[Any]:
+def build_table(model: type[Model], metadata: MetaData) -> Table:
+    """The table of `model` as its features left it (`ModelInfo.apply_features`), in `metadata`.
+
+    Foreign keys of belongs-to relations are added by `registry.configure()` once targets resolve.
+    A model may list extra unique column sets in a private `_bast_unique_together` class attribute.
+    """
+    info = model.__bast__
+    together: tuple[tuple[str, ...], ...] = getattr(model, "_bast_unique_together", ())
+    extra = [UniqueConstraint(*columns) for columns in together]
+    return Table(info.table_name, metadata, *_columns(info.fields, info.tenant), *extra)
+
+
+def _columns(fields: dict[str, FieldSpec], tenant: bool) -> list[Any]:
     items: list[Any] = [Column("id", ID_TYPE, primary_key=True, autoincrement=True)]
-    if not global_model:
+    if tenant:
         items.append(
             Column("organization_id", ID_TYPE, ForeignKey("organizations.id"), nullable=False, index=True)
         )
@@ -462,10 +551,10 @@ def _columns(fields: dict[str, FieldSpec], global_model: bool) -> list[Any]:
                 nullable=spec.nullable,
                 default=default,
                 index=spec.index,
-                unique=spec.unique and global_model,
+                unique=spec.unique and not tenant,
             )
         )
-        if spec.unique and not global_model:
+        if spec.unique and tenant:
             items.append(UniqueConstraint("organization_id", spec.name))  # unique per organization
     # Timestamps are generated in Python so every backend stores them in the column type's own
     # format (on SQLite, CURRENT_TIMESTAMP's format would not compare equal to bound values, which

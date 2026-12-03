@@ -11,15 +11,18 @@ import re
 from collections.abc import Mapping
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Any, Final, Literal, Self
+from typing import TYPE_CHECKING, Any, Final, Literal, Self
 from uuid import UUID
 
 from bast._context import Actor, current_context
 from bast.database.engine import get_database
 from bast.hooks import AuditRecord
 from bast.models.base import Model
+from bast.models.fields import field
 from bast.models.query import Query
-from bast.tenancy import Organization
+
+if TYPE_CHECKING:
+    from bast.organizations.models import Organization  # only with the `organizations` feature
 
 REDACTED: Final = "[redacted]"
 _SENSITIVE: Final = re.compile(
@@ -31,8 +34,14 @@ _OUTCOMES: Final = ("succeeded", "denied", "failed")
 
 
 class AuditEntry(Model):
-    organization: Organization | None  # nullable FK: auth flows such as register have no organization
-    organization_id: int | None  # the generated FK column, declared so readers of entries can type it
+    """One audit log entry (the `audit` feature's table, `bast_audit_entries`).
+
+    With `organizations` on, `organization_id` is a nullable foreign key to the organization (auth
+    flows such as register have none); without it, a plain column that is always null.
+    """
+
+    organization: "Organization | None" = field(requires="organizations")
+    organization_id: int | None  # the FK column, declared so readers (and apps without organizations) keep it
     actor_type: str
     actor_id: str | None
     action: str
@@ -45,6 +54,7 @@ class AuditEntry(Model):
     class Meta:
         table = "bast_audit_entries"
         global_model = True
+        requires = ("audit",)
 
     @classmethod
     def for_current_org(cls) -> Query[Self]:

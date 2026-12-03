@@ -9,7 +9,7 @@ import pytest
 from bast.audit import AuditEntry, record
 from bast._context import Actor, context, current_context, system
 from bast.database import Database
-from bast.tenancy import Organization
+from bast.organizations import Organization
 from tests.support.shop_models import Customer
 
 SYSTEM = system("test")

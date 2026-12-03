@@ -63,7 +63,7 @@ def current_context() -> Context:
 
 
 @asynccontextmanager
-async def _context(actor: Actor, org: int | None, via: Via) -> AsyncGenerator[Context]:
+async def _context(actor: Actor, org: int | None, via: Via, defer_events: bool) -> AsyncGenerator[Context]:
     async with get_database().session() as session:
         ctx = Context(actor=actor, organization_id=org, session=session, via=via)
         session.info[SESSION_CONTEXT_KEY] = ctx
@@ -73,11 +73,16 @@ async def _context(actor: Actor, org: int | None, via: Via) -> AsyncGenerator[Co
                 yield ctx
         finally:
             _current.reset(token)
-    await dispatch(ctx.pending_events)
+    if not defer_events:
+        await dispatch(ctx.pending_events)
 
 
 def context(
-    *, actor: Actor, org: int | None, via: Via = "internal"
+    *, actor: Actor, org: int | None, via: Via = "internal", defer_events: bool = False
 ) -> AbstractAsyncContextManager[Context]:
-    """Open a session and transaction; commit on clean exit, roll back on error."""
-    return _context(actor, org, via)
+    """Open a session and transaction; commit on clean exit, roll back on error.
+
+    Events emitted inside are dispatched after the commit. With `defer_events=True` they are not:
+    they stay in `ctx.pending_events` for the caller to dispatch (the pipeline audits first).
+    """
+    return _context(actor, org, via, defer_events)

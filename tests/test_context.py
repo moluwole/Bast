@@ -1,4 +1,5 @@
 import asyncio
+from typing import Any
 
 import pytest
 from sqlalchemy import text
@@ -84,3 +85,18 @@ def test_system_actor_has_every_role() -> None:
     assert ANONYMOUS.has_role("manager") is False
     assert Actor(type="user", id="1", roles=frozenset({"a"})).has_role("a") is True
     assert Actor(type="user", id="1").has_role("a") is False
+
+
+async def test_deferred_events_are_left_to_the_caller(database: Database) -> None:
+    from bast.events import on
+
+    got: list[Any] = []
+
+    @on("thing")
+    async def handler(payload: Any) -> None:  # pyright: ignore[reportUnusedFunction]
+        got.append(payload)
+
+    async with context(actor=system("t"), org=None, defer_events=True) as ctx:
+        ctx.emit("thing", 1)
+    assert got == []
+    assert ctx.pending_events == [("thing", 1)]

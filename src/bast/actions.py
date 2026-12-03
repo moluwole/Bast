@@ -56,6 +56,12 @@ class Action:
     """Base class for actions. Subclass it, give it a docstring and a `policy`, and define
     `async def handle(self, ctx: Context, ...) -> T`.
 
+    Record parameters (typed as a Model, or `Model | None`) are loaded within the current
+    organization before anything else; another organization's id is NotFound. The `policy` is
+    checked against the **first** record parameter's record only (None when it is optional and
+    absent). Additional record parameters are org-scoped but NOT policy-checked: authorise them
+    inside `handle()` (for example `await policies.check("customers.edit", ctx.actor, customer)`).
+
     `handle` is deliberately not declared here: each action's signature is its own input schema.
     Pass `abstract=True` (`class Base(Action, abstract=True)`) for a shared base that is not an
     action itself.

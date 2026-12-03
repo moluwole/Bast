@@ -1,5 +1,6 @@
 """run_action: validate, open a context, load, check the policy, handle, audit."""
 
+import asyncio
 from decimal import Decimal
 from typing import Any
 
@@ -257,3 +258,147 @@ async def test_events_dispatch_after_commit(database: Database) -> None:
     await run_action(spec_for(ApproveOrder), {"order_id": order_id}, actor=MANAGER, organization_id=org,
                      via="internal")
     assert got == ["approved"]
+
+
+async def test_policy_gets_first_record_param_even_when_none(database: Database) -> None:
+    seen: list[Any] = []
+
+    @policy("orders.move")
+    def record_seen(actor: Actor, record: Any | None) -> bool:  # pyright: ignore[reportUnusedFunction]
+        seen.append(record)
+        return True
+
+    class MoveOrder(Action):
+        """Optionally move an order to a customer."""
+
+        policy = "orders.move"
+
+        async def handle(self, ctx: Context, order: Order | None, customer: Customer) -> int:
+            return customer.id
+
+    org = await make_org("acme")
+    order_id = await make_order(org)
+    async with context(actor=SYSTEM, org=org):
+        customer_id = (await Order.find_or_fail(order_id)).customer_id
+    spec = spec_for(MoveOrder)
+    assert spec.resource is Order
+    await run_action(spec, {"order_id": None, "customer_id": customer_id}, actor=MANAGER, organization_id=org,
+                     via="internal")
+    assert seen == [None]  # never the Customer: the policy is for the resource, Order
+    [entry] = await audit_entries()
+    assert entry.record_id is None
+
+
+async def test_multi_record_action_loads_all_scoped(database: Database) -> None:
+    seen: list[Any] = []
+
+    @policy("orders.move")
+    def record_seen(actor: Actor, record: Any | None) -> bool:  # pyright: ignore[reportUnusedFunction]
+        seen.append(record)
+        return True
+
+    class MoveOrder(Action):
+        """Move an order to a customer."""
+
+        policy = "orders.move"
+
+        async def handle(self, ctx: Context, order: Order, customer: Customer) -> tuple[int, int]:
+            return order.id, customer.id
+
+    acme, other = await make_org("acme"), await make_org("other")
+    order_id = await make_order(acme)
+    async with context(actor=SYSTEM, org=acme):
+        customer_id = (await Order.find_or_fail(order_id)).customer_id
+    other_order = await make_order(other)
+    async with context(actor=SYSTEM, org=other):
+        other_customer = (await Order.find_or_fail(other_order)).customer_id
+    spec = spec_for(MoveOrder)
+    assert await run_action(spec, {"order_id": order_id, "customer_id": customer_id}, actor=MANAGER,
+                            organization_id=acme, via="internal") == (order_id, customer_id)
+    assert [type(r) for r in seen] == [Order]
+    with pytest.raises(NotFound):  # the second record param is org-scoped too
+        await run_action(spec, {"order_id": order_id, "customer_id": other_customer}, actor=MANAGER,
+                         organization_id=acme, via="internal")
+    assert [e.record_id for e in await audit_entries()] == [order_id]
+
+
+async def test_cancellation_is_audited_failed_and_rolled_back(database: Database) -> None:
+    class CancelOrder(Action):
+        """Approve, then get cancelled."""
+
+        policy = "orders.approve"
+
+        async def handle(self, ctx: Context, order: Order) -> None:
+            order.status = "approved"
+            await order.save()
+            raise asyncio.CancelledError()
+
+    org = await make_org("acme")
+    order_id = await make_order(org)
+    with pytest.raises(asyncio.CancelledError):
+        await run_action(spec_for(CancelOrder), {"order_id": order_id}, actor=MANAGER, organization_id=org,
+                         via="internal")
+    assert await status_of(org, order_id) == "pending"
+    [entry] = await audit_entries()
+    assert (entry.outcome, entry.error) == ("failed", "CancelledError")
+
+
+async def test_policy_denied_while_loading_is_audited_denied(database: Database, monkeypatch: pytest.MonkeyPatch
+                                                             ) -> None:
+    org = await make_org("acme")
+    order_id = await make_order(org)
+
+    async def denied(cls: type[Order], id: int) -> Order:
+        raise PolicyDenied()
+
+    monkeypatch.setattr(Order, "find_or_fail", classmethod(denied))
+    with pytest.raises(PolicyDenied):
+        await run_action(spec_for(ApproveOrder), {"order_id": order_id}, actor=MANAGER, organization_id=org,
+                         via="internal")
+    [entry] = await audit_entries()
+    assert (entry.outcome, entry.error) == ("denied", "PolicyDenied")
+
+
+async def test_success_is_audited_before_events_dispatch(database: Database) -> None:
+    from bast.events import on
+
+    outcomes: list[list[str]] = []
+
+    @on("order.approved")
+    async def handler(payload: Any) -> None:  # pyright: ignore[reportUnusedFunction]
+        outcomes.append([e.outcome for e in await audit_entries()])
+
+    org = await make_org("acme")
+    order_id = await make_order(org)
+    await run_action(spec_for(ApproveOrder), {"order_id": order_id}, actor=MANAGER, organization_id=org,
+                     via="internal")
+    assert outcomes == [["succeeded"]]
+
+
+@pytest.mark.parametrize("actor", [CLERK, MANAGER])
+async def test_events_not_dispatched_on_denied_or_failed(database: Database, actor: Actor) -> None:
+    from bast.events import on
+
+    got: list[Any] = []
+
+    @on("order.approved")
+    async def handler(payload: Any) -> None:  # pyright: ignore[reportUnusedFunction]
+        got.append(payload)
+
+    class ApproveThenFail(Action):
+        """Approve and emit, then fail."""
+
+        policy = "orders.approve"
+
+        async def handle(self, ctx: Context, order: Order) -> None:
+            ctx.emit("order.approved", order)
+            raise RuntimeError("boom")
+
+    org = await make_org("acme")
+    order_id = await make_order(org)
+    spec = spec_for(ApproveOrder if actor is CLERK else ApproveThenFail)
+    with pytest.raises(PolicyDenied if actor is CLERK else RuntimeError):
+        await run_action(spec, {"order_id": order_id}, actor=actor, organization_id=org, via="internal")
+    assert got == []
+    [entry] = await audit_entries()
+    assert entry.outcome == ("denied" if actor is CLERK else "failed")

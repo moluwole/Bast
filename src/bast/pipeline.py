@@ -1,17 +1,19 @@
 """The single action pipeline: every door (REST, GraphQL, tools, internal calls) runs actions here.
 
 Order: validate the input, open a context, load the record parameters (org-scoped), check the
-policy against the first record, run `handle`, commit, then audit. The audit entry is written only
-after the action's context has exited, committed or rolled back (ruling R11), so it never competes
-with the action's own transaction.
+policy against the first record parameter's record, run `handle`, commit, audit, then dispatch the
+emitted events. The audit entry is written only after the action's context has exited, committed
+or rolled back (ruling R11), so it never competes with the action's own transaction; events are
+dispatched only after a successful action has been audited.
 
 What is audited (when the action mutates, or opts in with `audit_reads`): a completed action as
-"succeeded"; a PolicyDenied as "denied"; any other exception after loading as "failed" with its
-class name. Invalid input and a record that is not found while loading are not audited: nothing
-was attempted yet. Database errors escaping the action are never shown to callers; constraint
+"succeeded"; a PolicyDenied (at any point) as "denied"; any other exception, cancellation
+included, as "failed" with its class name. Invalid input and a record that is not found while
+loading are not audited: nothing was attempted yet. Audit writes are shielded from cancellation. Database errors escaping the action are never shown to callers; constraint
 and data errors become InvalidInput.
 """
 
+import asyncio
 from collections.abc import Mapping
 from typing import Any, Literal
 
@@ -22,6 +24,7 @@ from bast import audit, policies
 from bast.actions import ActionSpec
 from bast.context import Actor, Via, context
 from bast.errors import InvalidInput, NotFound, PolicyDenied
+from bast.events import dispatch
 from bast.models.base import Model
 
 type _Phase = Literal["load", "run"]
@@ -46,20 +49,23 @@ async def run_action(
     record_fields = {f"{param}_id" for param in spec.record_params}
     values = {name: getattr(validated, name) for name in type(validated).model_fields if name not in record_fields}
 
+    # The policy and the audit concern the first record parameter only (the spec's resource), even
+    # when it is optional and absent. Further record parameters are org-scoped but not policy-checked.
+    first_param = next(iter(spec.record_params), None)
+    record_id: int | None = None if first_param is None else getattr(validated, f"{first_param}_id")
     phase: _Phase = "load"
-    record_id: int | None = None
     result: Any = None
+    events: list[tuple[str, Any]] = []
     try:
         try:
-            async with context(actor=actor, org=organization_id, via=via) as ctx:
+            async with context(actor=actor, org=organization_id, via=via, defer_events=True) as ctx:
+                events = ctx.pending_events
                 records: dict[str, Model | None] = {}
-                first: Model | None = None
                 for param, model in spec.record_params.items():
                     wanted: int | None = getattr(validated, f"{param}_id")
                     records[param] = None if wanted is None else await model.find_or_fail(wanted)
-                    if first is None and wanted is not None:
-                        first, record_id = records[param], wanted
                 phase = "run"
+                first = None if first_param is None else records[first_param]
                 await policies.check(spec.policy, actor, first)
                 handle = getattr(spec.action_cls(), "handle")
                 result = await handle(ctx, **records, **values)
@@ -68,16 +74,17 @@ async def run_action(
             # input, but never SQLAlchemy's message, which can quote table names and values.
             raise InvalidInput("The request conflicts with existing data or contains an invalid value") from exc
     except PolicyDenied as exc:
-        if phase == "run":
-            await _audit(spec, actor, organization_id, via, record_id, inputs, "denied", type(exc).__name__)
+        await _audit(spec, actor, organization_id, via, record_id, inputs, "denied", type(exc).__name__)
         raise
-    except Exception as exc:
+    except BaseException as exc:  # CancelledError too: a mutating action never goes unaudited
         if phase == "run" or not isinstance(exc, NotFound | InvalidInput):
             await _audit(spec, actor, organization_id, via, record_id, inputs, "failed", type(exc).__name__)
         raise
     if record_id is None and isinstance(result, Model):
         record_id = getattr(result, "id", None)
+    # Committed: audit first, then events, so a slow or cancelled handler cannot cost the entry.
     await _audit(spec, actor, organization_id, via, record_id, inputs, "succeeded", None)
+    await dispatch(events)
     return result
 
 
@@ -93,6 +100,20 @@ async def _audit(
 ) -> None:
     if not (spec.mutates or spec.audit_reads):
         return
+    # Shielded: cancelling the caller mid-write must not lose the entry.
+    await asyncio.shield(_write_audit(spec, actor, organization_id, via, record_id, inputs, outcome, error))
+
+
+async def _write_audit(
+    spec: ActionSpec,
+    actor: Actor,
+    organization_id: int | None,
+    via: Via,
+    record_id: int | None,
+    inputs: dict[str, Any],
+    outcome: Literal["succeeded", "denied", "failed"],
+    error: str | None,
+) -> None:
     await audit.record(
         ctx_actor=actor,
         organization_id=organization_id,

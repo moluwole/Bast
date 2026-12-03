@@ -26,7 +26,7 @@ dependencies = [
 
 [project.optional-dependencies]
 postgres = ["asyncpg>=0.29"]
-bench = ["fastapi"]  # only for bench/run.sh
+bench = ["fastapi>=0.115"]  # only for bench/run.sh
 dev = [
     "pytest>=8.2",
     "pytest-asyncio>=0.23",

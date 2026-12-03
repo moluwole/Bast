@@ -3,7 +3,7 @@
 A first baseline, recorded for this release. Core sets **no performance target**; this exists so
 later releases can be compared with it. The headline: **Bast is slower than the hand-written
 FastAPI equivalent**, by 24 to 30% in requests per second, with p50 29 to 41% higher and p99
-60 to 100% higher (numbers below). That is the cost of the generic pipeline (request resolution, input
+60 to 63% higher (numbers below; single run per app, oha/Postgres/apps on one laptop). That is the cost of the generic pipeline (request resolution, input
 validation, policy and scope lookup, a Context per request, an ORM unit of work, audit and event
 plumbing) against code that issues exactly the queries it needs. We have not profiled it yet.
 
@@ -84,6 +84,10 @@ production app might: no response caching, no connection pool tuning, no multi-w
   for both apps. Every other request approved a real order and wrote a real audit row; the
   database counts under the table (approved orders, audit rows by outcome) match the 200 counts
   to within the few requests in flight when oha stopped.
+- Order and state: Bast always ran first and FastAPI second; the warm-up covered only the list
+  endpoint, so approve starts cold for the first run, and the pool reset's UPDATE leaves dead
+  tuples for the second. These effects pull in opposite directions; the numbers are a baseline,
+  not a verdict.
 - One run per app, so there is no error bar. Differences of a few percent are noise; the gaps
   here are well beyond that (the 3-second smoke run before the real one gave the same ordering
   and ratios within 7%).
@@ -97,4 +101,4 @@ we did not profile, so that is a guess. Where the time goes is the first questio
 performance task; nothing here has been tuned.
 
 The Bast commit is `b68f0af` plus uncommitted edits to `README.md` and `pyproject.toml` only
-(the `dirty` mark); no code under `src/` differed.
+(the `dirty` mark); `src/` is identical at 0596829 (`git diff b68f0af 0596829 -- src/` is empty).

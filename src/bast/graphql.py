@@ -65,7 +65,7 @@ from strawberry.types.field import StrawberryField
 from bast import policies
 from bast.actions import ActionSpec
 from bast.auth.request import resolve_request
-from bast.context import Actor, context
+from bast._context import Actor, open_context
 from bast.doors import error_details, has_organization, is_public, served, without_organization
 from bast.errors import BastError, ConfigurationError, InvalidInput
 from bast.models.base import Model, Relation, snake_case
@@ -478,7 +478,15 @@ class _Builder:
                 async with request.nested_lock:
                     # The parent's context is closed: read in a new one for the same actor and
                     # organization, so org scoping and policy scopes apply as at the top level.
-                    async with context(actor=caller.actor, org=caller.organization_id, via="graphql"):
+                    async with open_context(
+                        actor=caller.actor,
+                        org=caller.organization_id,
+                        via="graphql",
+                        label=f"relation {relation.name}",
+                        defer_events=False,
+                        read_only=True,
+                        audit_writes=True,
+                    ):
                         loaded = await row.record.related(relation.name)
                         if loaded is None:
                             return None

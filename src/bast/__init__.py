@@ -3,7 +3,7 @@
 from bast.actions import Action, ActionSpec
 from bast.app import Bast
 from bast.audit import AuditEntry
-from bast.context import Actor, Context, system
+from bast._context import Actor, Context, context, system
 from bast.errors import (
     BastError,
     ConfigurationError,
@@ -44,6 +44,7 @@ __all__ = [
     "Settings",
     "Unauthenticated",
     "__version__",
+    "context",
     "field",
     "on",
     "policy",

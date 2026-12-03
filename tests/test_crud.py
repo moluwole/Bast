@@ -8,7 +8,7 @@ import pytest
 from bast import run_action
 from bast.actions import ActionSpec, registry
 from bast.audit import AuditEntry
-from bast.context import Actor, context, system
+from bast._context import Actor, context, system
 from bast.crud import generate_crud
 from bast.db import Database
 from bast.errors import ConfigurationError, InvalidInput, NotFound, PolicyDenied
@@ -118,6 +118,7 @@ async def test_create_then_get_roundtrip_via_pipeline(database: Database) -> Non
         await call(specs["get_customer"], other, customer_id=created.id)
     async with context(actor=SYSTEM, org=None):
         entries = await AuditEntry.query().order_by("id").get()
+    entries = [e for e in entries if e.action != "context"]  # setup contexts' own entries
     assert [(e.action, e.outcome, e.record_id) for e in entries] == [("create_customer", "succeeded", created.id)]
 
 
@@ -276,7 +277,7 @@ async def test_read_only_field_is_not_crud_input(database: Database) -> None:
             assert (await CrudTicket.find_or_fail(created.id)).state == "closed"
         async with context(actor=SYSTEM, org=None):
             entries = await AuditEntry.query().get()
-        assert [(e.action, e.outcome) for e in entries] == [("create_crud_ticket", "succeeded")]
+        assert [(e.action, e.outcome) for e in entries if e.action != "context"] == [("create_crud_ticket", "succeeded")]
     finally:
         async with database.engine.begin() as conn:
             await conn.run_sync(CrudTicket.__table__.drop, checkfirst=True)

@@ -10,13 +10,13 @@ from sqlalchemy.exc import IntegrityError
 from bast import Action, Context, run_action
 from bast.actions import spec_for
 from bast.audit import AuditEntry
-from bast.context import Actor, context, system
+from bast._context import Actor, context, system
 from bast.db import Database
 from bast.errors import InvalidInput, NotFound, PolicyDenied
 from bast.policies import policy
 from bast.tenancy import Organization
 from tests.support.shop_actions import ApproveOrder, Checkout, CountOrders
-from tests.support.shop_models import Customer, Order
+from tests.support.shop_models import Country, Customer, Order
 
 SYSTEM = system("test")
 MANAGER = Actor(type="user", id="1", roles=frozenset({"manager"}))
@@ -57,7 +57,8 @@ async def status_of(org: int, order_id: int) -> str:
 
 async def audit_entries() -> list[AuditEntry]:
     async with context(actor=SYSTEM, org=None):
-        return await AuditEntry.query().order_by("id").get()
+        entries = await AuditEntry.query().order_by("id").get()
+    return [entry for entry in entries if entry.action != "context"]  # setup contexts' own entries
 
 
 async def test_pipeline_success_commits_and_audits(database: Database) -> None:
@@ -402,3 +403,56 @@ async def test_events_not_dispatched_on_denied_or_failed(database: Database, act
     assert got == []
     [entry] = await audit_entries()
     assert entry.outcome == ("denied" if actor is CLERK else "failed")
+
+
+async def test_read_only_action_cannot_write(database: Database) -> None:
+    """I-3: `mutates = False` runs in a read-only context; a write fails the action and is audited."""
+    from bast.errors import ConfigurationError
+    @policy("sneaky")
+    def anyone(actor: Actor, record: Any | None) -> bool:  # pyright: ignore[reportUnusedFunction]
+        return True
+
+    class Sneaky(Action):
+        """Claims to read, writes."""
+
+        policy = "sneaky"
+        mutates = False
+
+        async def handle(self, ctx: Context) -> None:
+            await Country(name="Ghana", code="GH").save()
+
+    with pytest.raises(ConfigurationError):
+        await run_action(spec_for(Sneaky), {}, actor=MANAGER, organization_id=None, via="internal")
+    async with context(actor=SYSTEM, org=None):
+        assert await Country.query().get() == []
+    entries = [e for e in await audit_entries() if e.action == "sneaky"]
+    assert [(e.outcome, e.error) for e in entries] == [("failed", "ConfigurationError")]
+
+
+async def test_read_only_action_cannot_run_bulk_dml(database: Database) -> None:
+    from sqlalchemy import update
+
+    from bast.errors import ConfigurationError
+
+    @policy("sneaky")
+    def anyone(actor: Actor, record: Any | None) -> bool:  # pyright: ignore[reportUnusedFunction]
+        return True
+
+    class SneakyBulk(Action):
+        """Claims to read, updates in bulk."""
+
+        policy = "sneaky"
+        mutates = False
+
+        async def handle(self, ctx: Context) -> None:
+            await ctx.session.execute(update(Order.__table__).values(status="approved"))
+
+    with pytest.raises(ConfigurationError):
+        await run_action(spec_for(SneakyBulk), {}, actor=MANAGER, organization_id=None, via="internal")
+
+
+async def test_pipeline_context_is_not_audited_twice(database: Database) -> None:
+    org = await make_org("acme")
+    order_id = await make_order(org)
+    await run_action(spec_for(ApproveOrder), {"order_id": order_id}, actor=MANAGER, organization_id=org, via="internal")
+    assert [e.action for e in await audit_entries() if e.action != "context"] == ["approve_order"]

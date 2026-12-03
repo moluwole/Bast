@@ -36,7 +36,7 @@ from bast.auth.actions import (
     RequestPasswordReset,
     ResetPassword,
 )
-from bast.context import ANONYMOUS, Actor, Context, context, system
+from bast._context import ANONYMOUS, Actor, Context, context, system
 from bast.db import Database
 from bast.errors import InvalidInput, PolicyDenied, Unauthenticated
 from bast.mail import ConsoleMailer, configure_mailer, get_mailer

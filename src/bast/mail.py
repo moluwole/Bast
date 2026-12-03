@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from email.message import EmailMessage
 from typing import Protocol
 
-from bast.context import Context
+from bast._context import Context
 from bast.errors import ConfigurationError
 from bast.events import register_builtin
 from bast.settings import Settings, get_settings

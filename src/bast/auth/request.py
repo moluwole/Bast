@@ -3,11 +3,12 @@
 import hmac
 import re
 from collections.abc import Iterable, Mapping
+from contextlib import AbstractAsyncContextManager
 from typing import Final, cast
 
 from bast.auth.models import ApiKey, Membership, User
 from bast.auth.tokens import decode_access_token, hash_token, parse_api_key
-from bast.context import ANONYMOUS, Actor, context, system
+from bast._context import ANONYMOUS, Actor, Context, open_context, system
 from bast.errors import InvalidInput, PolicyDenied, Unauthenticated
 from bast.settings import Settings
 
@@ -87,7 +88,7 @@ def _bearer_token(authorization: str) -> str:
 
 async def _resolve_user(token: str, org_id: int | None) -> tuple[Actor, int | None]:
     user_id = decode_access_token(token)
-    async with context(actor=_AUTH_ACTOR, org=None):
+    async with _lookup():
         user = await User.find(user_id)
         if user is None or not user.is_active:
             raise Unauthenticated("Invalid or expired access token")
@@ -103,7 +104,7 @@ async def _resolve_api_key(value: str, org_id: int | None) -> tuple[Actor, int |
     prefix = parse_api_key(value)
     if prefix is None:
         raise Unauthenticated("Invalid API key")
-    async with context(actor=_AUTH_ACTOR, org=None):
+    async with _lookup():
         key = await ApiKey.where(prefix=prefix).first()
     if key is None or not hmac.compare_digest(hash_token(value), key.secret_hash):
         raise Unauthenticated("Invalid API key")
@@ -111,3 +112,11 @@ async def _resolve_api_key(value: str, org_id: int | None) -> tuple[Actor, int |
         raise PolicyDenied("This API key belongs to another organization")
     actor = Actor(type="api_key", id=str(key.id), roles=frozenset({key.role}))
     return actor, key.organization_id
+
+
+def _lookup() -> AbstractAsyncContextManager[Context]:
+    """A read-only context for resolving credentials: nothing here may write."""
+    return open_context(
+        actor=_AUTH_ACTOR, org=None, via="internal", label="auth.resolve", defer_events=False, read_only=True,
+        audit_writes=True,
+    )

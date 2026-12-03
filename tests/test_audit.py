@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 
 from bast.audit import AuditEntry, record
-from bast.context import Actor, context, current_context, system
+from bast._context import Actor, context, current_context, system
 from bast.db import Database
 from bast.tenancy import Organization
 from tests.support.shop_models import Customer
@@ -39,7 +39,8 @@ async def write(org_id: int | None, **overrides: Any) -> None:
 
 async def entries(org_id: int | None) -> list[AuditEntry]:
     async with context(actor=SYSTEM, org=org_id):
-        return await AuditEntry.for_current_org().get()
+        found = await AuditEntry.for_current_org().get()
+    return [entry for entry in found if entry.action != "context"]  # setup contexts' own entries
 
 
 async def test_record_writes_entry(database: Database) -> None:

@@ -5,7 +5,7 @@ from collections.abc import Awaitable, Callable, Generator, Iterable
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
-from bast.context import Actor
+from bast._context import Actor
 from bast.errors import ConfigurationError, PolicyDenied
 
 if TYPE_CHECKING:

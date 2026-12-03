@@ -13,7 +13,7 @@ from bast.auth import (
     new_api_key,
     resolve_request,
 )
-from bast.context import ANONYMOUS, Actor, context, current_context, system
+from bast._context import ANONYMOUS, Actor, context, current_context, system
 from bast.db import Database
 from bast.errors import InvalidInput, MissingContextError, PolicyDenied, Unauthenticated
 from bast.settings import Settings

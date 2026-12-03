@@ -19,7 +19,7 @@ from bast import graphql as graphql_door
 from bast import policies
 from bast.actions import registry as action_registry
 from bast.auth import Membership, User, hash_password, issue_access_token
-from bast.context import Actor, context, current_context, system
+from bast._context import Actor, context, current_context, system
 from bast.errors import ConfigurationError
 from bast.models import registry
 from bast.models.query import Query
@@ -188,7 +188,7 @@ async def test_mutation_resource_action(client: httpx.AsyncClient) -> None:
     async with context(actor=SYSTEM, org=None):
         from bast.audit import AuditEntry
 
-        vias = {entry.via for entry in await AuditEntry.query().get()}
+        vias = {entry.via for entry in await AuditEntry.query().get() if entry.action != "context"}
     assert vias == {"graphql"}
 
 

@@ -14,7 +14,7 @@ from decimal import Decimal
 from typing import Any, Final, Literal, Self
 from uuid import UUID
 
-from bast.context import Actor, current_context
+from bast._context import Actor, current_context
 from bast.db import get_database
 from bast.models.base import Model
 from bast.models.query import Query

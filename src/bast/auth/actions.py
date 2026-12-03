@@ -25,7 +25,7 @@ from bast.actions import Action
 from bast.auth.models import ApiKey, Invitation, Membership, PasswordReset, RefreshToken, User
 from bast.auth.passwords import hash_password, verify_password
 from bast.auth.tokens import hash_token, issue_access_token, new_api_key, new_opaque_token
-from bast.context import Context, context, system
+from bast._context import Context, context, system
 from bast.errors import InvalidInput, PolicyDenied, Unauthenticated
 from bast.mail import send_after_commit
 from bast.models.base import Model
@@ -119,7 +119,7 @@ async def _revoke_refresh_tokens(ctx: Context, user_id: int) -> None:
 
 async def _revoke_family(user_id: int) -> None:
     """Revoke every refresh token of `user_id` in its own transaction, so it survives the failing action."""
-    async with context(actor=_AUTH_ACTOR, org=None) as own:
+    async with context(actor=_AUTH_ACTOR, org=None, label="auth.revoke_refresh_tokens") as own:
         await _revoke_refresh_tokens(own, user_id)
 
 

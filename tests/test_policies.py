@@ -5,7 +5,7 @@ from decimal import Decimal
 import pytest
 
 from bast import policies
-from bast.context import ANONYMOUS, Actor, context, system
+from bast._context import ANONYMOUS, Actor, context, system
 from bast.db import Database
 from bast.errors import ConfigurationError, PolicyDenied
 from bast.models.query import Query

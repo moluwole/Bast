@@ -11,7 +11,7 @@ from typing import Any
 
 from bast import Action, Context, policy
 from bast.app import Bast
-from bast.context import Actor
+from bast._context import Actor
 from bast.settings import Settings
 from tests.support.shop_actions import ApproveOrder, Checkout, CountOrders, CreateOrderNote
 from bast.models.query import Page

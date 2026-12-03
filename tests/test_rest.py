@@ -16,7 +16,7 @@ from pydantic import BaseModel, SecretStr
 from bast import Action, Bast, Context, Settings
 from bast import db as bast_db
 from bast.auth import Membership, User, hash_password, issue_access_token
-from bast.context import context, system
+from bast._context import context, system
 from bast.errors import ConfigurationError
 from bast.models import registry
 from bast.models.query import Page

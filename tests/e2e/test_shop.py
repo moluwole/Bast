@@ -16,7 +16,7 @@ import pytest
 from bast import AuditEntry, Bast, on, run_action
 from bast import graphql as graphql_door
 from bast import rest as rest_door
-from bast.context import context, system
+from bast._context import context, system
 from bast.mail import ConsoleMailer
 from tests.e2e.conftest import token_in
 from tests.e2e.doors import Door, api_key, bearer

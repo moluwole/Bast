@@ -6,7 +6,7 @@
 
 from typing import Any
 
-from bast.context import Actor
+from bast._context import Actor
 from bast.policies import register_builtin
 
 MANAGER_ROLES = ("owner", "admin")

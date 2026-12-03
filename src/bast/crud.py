@@ -24,7 +24,7 @@ from typing import Any
 from pydantic import Field
 
 from bast.actions import Action, ActionSpec, CrudOp, registry, spec_for
-from bast.context import Context
+from bast._context import Context
 from bast.errors import ConfigurationError
 from bast.models.base import Model, snake_case
 from bast.models.fields import FieldSpec, is_json_dict

@@ -9,7 +9,7 @@ from starlette.datastructures import Headers
 
 from bast.actions import ActionSpec
 from bast.auth.request import resolve_request
-from bast.context import Actor
+from bast._context import Actor
 from bast.errors import BastError
 from bast.serialization import to_jsonable
 from bast.settings import Settings

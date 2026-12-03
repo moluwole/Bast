@@ -7,7 +7,7 @@ from decimal import Decimal
 import pytest
 from sqlalchemy import insert, select
 
-from bast.context import context, system
+from bast._context import context, system
 from bast.db import Database
 from bast.errors import (
     InvalidInput,

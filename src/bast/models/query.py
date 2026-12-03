@@ -35,7 +35,7 @@ from sqlalchemy import (
 from sqlalchemy.exc import DataError, DBAPIError, StatementError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from bast.context import Context, current_context
+from bast._context import Context, current_context
 from bast.errors import ConfigurationError, InvalidInput, NotFound
 from bast.models.fields import is_json_dict, literal_values
 from bast.settings import get_settings

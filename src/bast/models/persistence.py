@@ -8,6 +8,8 @@ written, however it got into the session (`save()`, an attribute changed without
 - a new tenant row takes the context's organization (none in the context: PolicyDenied);
 - `organization_id` never changes and must equal the context's organization (else PolicyDenied),
   for inserts, updates and deletes alike;
+- nothing at all is written in a read-only context (an action declared `mutates = False`):
+  ConfigurationError;
 - every new or changed belongs-to id pointing at a tenant model must exist in the context's
   organization (else InvalidInput naming the field); with no organization in the context such a
   reference is PolicyDenied, whichever model holds it.
@@ -26,7 +28,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import InstanceState, Session, UOWTransaction
 
-from bast.context import SESSION_CONTEXT_KEY, Context, current_context
+from bast._context import SESSION_CONTEXT_KEY, Context, current_context
 from bast.db import BastSession
 from bast.errors import BastError, ConfigurationError, InvalidInput, MissingContextError, PolicyDenied
 from bast.models.base import Model
@@ -124,6 +126,10 @@ async def _undo_save(session: AsyncSession, obj: Model, was_attached: bool) -> N
 
 def _before_flush(session: Session, flush_context: UOWTransaction, instances: Iterable[Any] | None) -> None:
     ctx: Context | None = session.info.get(SESSION_CONTEXT_KEY)
+    if ctx is not None and ctx.read_only:
+        if session.new or session.deleted or any(session.is_modified(obj) for obj in session.dirty):
+            raise ctx.refuse_write()
+        return
     deleted = set(session.deleted)
     for obj in deleted:
         if isinstance(obj, Model) and not type(obj).__bast__.global_model:

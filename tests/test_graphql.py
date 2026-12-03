@@ -14,7 +14,7 @@ from pydantic import SecretStr
 from sqlalchemy import update
 
 from bast import Action, Bast, Context, Settings, policy, run_action, scope
-from bast import db as bast_db
+from bast.database import engine as bast_db
 from bast import graphql as graphql_door
 from bast import policies
 from bast.actions import registry as action_registry
@@ -386,11 +386,11 @@ async def test_has_many_relation_is_capped(app: Bast, client: httpx.AsyncClient,
 async def test_query_depth_is_limited(client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[object] = []
 
-    async def spy(headers: Any, settings: Settings) -> Any:
+    async def spy(spec: Any, headers: Any) -> Any:
         calls.append(headers)
         raise AssertionError("must not run")
 
-    monkeypatch.setattr(graphql_door, "resolve_request", spy)
+    monkeypatch.setattr(graphql_door, "run_caller_steps", spy)
     deep = "{ orders { items { items { " + "order { items { " * 5 + "sku" + " } }" * 5 + " } } } }"
     body = await gql(client, deep)
     assert body["data"] is None
@@ -558,13 +558,13 @@ async def test_root_fields_and_aliases_are_capped(
     """I-5: more than `graphql_max_root_fields` root selections (aliases and fragments included)
     are refused before anything runs."""
     calls: list[object] = []
-    real = graphql_door.resolve_request
+    real = graphql_door.run_caller_steps
 
-    async def spy(headers: Any, settings: Settings) -> Any:
+    async def spy(spec: Any, headers: Any) -> Any:
         calls.append(headers)
-        return await real(headers, settings)
+        return await real(spec, headers)
 
-    monkeypatch.setattr(graphql_door, "resolve_request", spy)
+    monkeypatch.setattr(graphql_door, "run_caller_steps", spy)
     limit = app.settings.graphql_max_root_fields
     assert limit == 20
     allowed = "{ " + " ".join(f"p{i}: ping" for i in range(limit)) + " }"

@@ -14,7 +14,7 @@ import pytest
 from pydantic import BaseModel, SecretStr
 
 from bast import Action, Bast, Context, Settings
-from bast import db as bast_db
+from bast.database import engine as bast_db
 from bast.auth import Membership, User, hash_password, issue_access_token
 from bast._context import context, system
 from bast.errors import ConfigurationError

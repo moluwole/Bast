@@ -16,7 +16,9 @@ the app for migrations):
    each guarded by its registered policy. Importing a module that declares an action is enough
    to serve it; mark actions only code may run with `internal = True`.
 6. The doors are generated from `specs` (a name or route clash is a `ConfigurationError`), the
-   database engine is created (it connects on first use) and the routes are mounted: REST under
+   database engine is created (it connects on first use), the feature hooks (`bast.hooks`: the
+   database session and record loader, the caller step resolving credentials and organization,
+   the audit log) are installed process-wide, and the routes are mounted: REST under
    `/api` (see `bast.rest`), GraphQL at `POST /graphql` (see `bast.graphql`), `GET /health`.
 
 On shutdown the engine's connections are closed.
@@ -35,10 +37,14 @@ from starlette.responses import Response
 from starlette.routing import BaseRoute, Route
 from starlette.types import Receive, Scope, Send
 
-from bast import actions, db, policies
+from bast import actions, hooks, policies
 from bast.actions import ActionSpec
+from bast.audit import DatabaseAuditSink
+from bast.auth.request import RequestCallerStep
 from bast.crud import generate_crud
 from bast.doors import served
+from bast.database import Database, DatabaseRecords, DatabaseSessions
+from bast.database import configure as configure_database
 from bast.errors import ConfigurationError
 from bast.graphql import PATH as GRAPHQL_PATH
 from bast.graphql import GraphQLApp, build_schema
@@ -47,6 +53,8 @@ from bast.rest import build_routes, http_exception_handler, json_response, unhan
 from bast.settings import Settings, configure_settings, get_settings
 
 MIN_SECRET_KEY_BYTES: Final = 32
+FEATURES: Final = frozenset({"database", "auth", "organizations", "audit", "mail"})
+"""The feature modules; every app has all of them on for now."""
 
 
 class Bast:
@@ -56,7 +64,7 @@ class Bast:
     specs: tuple[ActionSpec, ...]
     """Every action this app serves (non-internal), collected once at build; each door is generated from these."""
     graphql_schema: strawberry.Schema
-    database: db.Database
+    database: Database
 
     def __init__(self, *, modules: list[str], settings: Settings | None = None) -> None:
         self.settings = settings if settings is not None else get_settings()
@@ -80,7 +88,16 @@ class Bast:
         self.graphql_schema = build_schema(self.specs, max_depth=self.settings.graphql_max_depth)
         routes = self._routes()
 
-        self.database = db.configure(database_url)
+        self.database = configure_database(database_url)
+        hooks.install(
+            hooks.Hooks(
+                features=FEATURES,
+                session=DatabaseSessions(),
+                records=DatabaseRecords(),
+                callers=(RequestCallerStep(self.settings),),
+                audit=DatabaseAuditSink(),
+            )
+        )
         self._starlette = Starlette(
             routes=routes,
             exception_handlers={HTTPException: http_exception_handler, Exception: unhandled_exception_handler},

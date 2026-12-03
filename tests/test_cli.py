@@ -10,7 +10,7 @@ from click.testing import CliRunner, Result
 from sqlalchemy import create_engine, inspect
 
 from bast import cli
-from bast import db as bast_db
+from bast.database import engine as bast_db
 
 APP_MODULE = "tests.apps.minishop"
 

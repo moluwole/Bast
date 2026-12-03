@@ -6,7 +6,7 @@ from sqlalchemy import text
 
 from bast import events, on
 from bast._context import context, system
-from bast.db import Database
+from bast.database import Database
 from bast.errors import ConfigurationError
 from bast.events import dispatch
 

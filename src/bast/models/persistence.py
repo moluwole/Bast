@@ -28,8 +28,9 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import InstanceState, Session, UOWTransaction
 
-from bast._context import SESSION_CONTEXT_KEY, Context, current_context
-from bast.db import BastSession
+from bast._context import Context, current_context
+from bast.database.engine import BastSession
+from bast.database.session import SESSION_CONTEXT_KEY
 from bast.errors import BastError, ConfigurationError, InvalidInput, MissingContextError, PolicyDenied
 from bast.models.base import Model
 from bast.settings import get_settings

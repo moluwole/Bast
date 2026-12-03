@@ -11,7 +11,7 @@ from bast import Action, Context, run_action
 from bast.actions import spec_for
 from bast.audit import AuditEntry
 from bast._context import Actor, context, system
-from bast.db import Database
+from bast.database import Database
 from bast.errors import InvalidInput, NotFound, PolicyDenied
 from bast.policies import policy
 from bast.tenancy import Organization

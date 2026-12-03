@@ -1,27 +1,80 @@
-"""Bast 2.0: define your domain once, serve it as REST, GraphQL and AI tools."""
+"""Bast 2.0: define your domain once, serve it as REST, GraphQL and AI tools.
 
-from bast.actions import Action, ActionSpec
-from bast.app import Bast
-from bast.audit import AuditEntry
-from bast._context import Actor, Context, context, system
-from bast.errors import (
-    BastError,
-    ConfigurationError,
-    InvalidInput,
-    MissingContextError,
-    NotFound,
-    PolicyDenied,
-    RelationNotLoaded,
-    Unauthenticated,
-)
-from bast.events import on
-from bast.models import HasMany, Model, field
-from bast.models.query import Page, Query
-from bast.pipeline import run_action
-from bast.policies import policy, scope
-from bast.settings import Settings
+The names below are loaded on first use (module `__getattr__`), so `import bast` costs only the
+kernel: a feature module's code (SQLAlchemy behind `Model`, for example) is imported only when an
+app uses one of its names.
+"""
+
+import importlib
+from typing import TYPE_CHECKING, Any, Final
+
+if TYPE_CHECKING:
+    from bast._context import Actor, Context, context, system
+    from bast.actions import Action, ActionSpec
+    from bast.app import Bast
+    from bast.audit import AuditEntry
+    from bast.errors import (
+        BastError,
+        ConfigurationError,
+        InvalidInput,
+        MissingContextError,
+        NotFound,
+        PolicyDenied,
+        RelationNotLoaded,
+        Unauthenticated,
+    )
+    from bast.events import on
+    from bast.models import HasMany, Model, field
+    from bast.models.query import Page, Query
+    from bast.pipeline import run_action
+    from bast.policies import policy, scope
+    from bast.settings import Settings
 
 __version__ = "2.0.0.dev0"
+
+# Each public name and the module it comes from.
+_EXPORTS: Final[dict[str, str]] = {
+    "Action": "bast.actions",
+    "ActionSpec": "bast.actions",
+    "Actor": "bast._context",
+    "AuditEntry": "bast.audit",
+    "Bast": "bast.app",
+    "BastError": "bast.errors",
+    "ConfigurationError": "bast.errors",
+    "Context": "bast._context",
+    "HasMany": "bast.models",
+    "InvalidInput": "bast.errors",
+    "MissingContextError": "bast.errors",
+    "Model": "bast.models",
+    "NotFound": "bast.errors",
+    "Page": "bast.models.query",
+    "PolicyDenied": "bast.errors",
+    "Query": "bast.models.query",
+    "RelationNotLoaded": "bast.errors",
+    "Settings": "bast.settings",
+    "Unauthenticated": "bast.errors",
+    "context": "bast._context",
+    "field": "bast.models",
+    "on": "bast.events",
+    "policy": "bast.policies",
+    "run_action": "bast.pipeline",
+    "scope": "bast.policies",
+    "system": "bast._context",
+}
+
+
+def __getattr__(name: str) -> Any:
+    module = _EXPORTS.get(name)
+    if module is None:
+        raise AttributeError(f"module 'bast' has no attribute {name!r}")
+    value = getattr(importlib.import_module(module), name)
+    globals()[name] = value  # later lookups skip this function
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted([*globals(), *_EXPORTS])
+
 
 __all__ = [
     "Action",

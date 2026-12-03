@@ -15,7 +15,8 @@ from typing import Any, Final, Literal, Self
 from uuid import UUID
 
 from bast._context import Actor, current_context
-from bast.db import get_database
+from bast.database.engine import get_database
+from bast.hooks import AuditRecord
 from bast.models.base import Model
 from bast.models.query import Query
 from bast.tenancy import Organization
@@ -118,3 +119,19 @@ async def record(
     async with get_database().session() as session:
         session.add(entry)
         await session.commit()
+
+
+class DatabaseAuditSink:
+    """The audit hook (`bast.hooks.AuditSink`) of the `audit` feature: entries in `bast_audit_entries`."""
+
+    async def record(self, entry: AuditRecord) -> None:
+        await record(
+            ctx_actor=entry.actor,
+            organization_id=entry.organization_id,
+            action=entry.action,
+            via=entry.via,
+            record_id=entry.record_id,
+            inputs=entry.inputs,
+            outcome=entry.outcome,
+            error=entry.error,
+        )

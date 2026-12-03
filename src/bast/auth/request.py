@@ -6,13 +6,17 @@ from collections.abc import Iterable, Mapping
 from contextlib import AbstractAsyncContextManager
 from typing import Final, cast
 
+from starlette.datastructures import Headers as RequestHeaders
+
+from bast.actions import ActionSpec
 from bast.auth.models import ApiKey, Membership, User
 from bast.auth.tokens import decode_access_token, hash_token, parse_api_key
 from bast._context import ANONYMOUS, Actor, Context, open_context, system
-from bast.errors import InvalidInput, PolicyDenied, Unauthenticated
+from bast.doors import API_KEY_HEADER
+from bast.errors import InvalidInput, Unauthenticated
+from bast.hooks import Caller, CallerDenied
 from bast.settings import Settings
 
-API_KEY_HEADER: Final = "x-api-key"
 _ORG_ID_RE: Final = re.compile(r"[0-9]{1,18}")
 _AUTH_ACTOR: Final = system("auth")
 
@@ -20,12 +24,19 @@ _AUTH_ACTOR: Final = system("auth")
 Headers = Mapping[str, str] | Iterable[tuple[str, str]]
 
 
-class CallerDenied(PolicyDenied):
-    """PolicyDenied for a caller whose credentials were valid: `actor` is who they are."""
+__all__ = ["API_KEY_HEADER", "CallerDenied", "Headers", "RequestCallerStep", "resolve_request"]
 
-    def __init__(self, message: str, actor: Actor) -> None:
-        super().__init__(message)
-        self.actor = actor
+
+class RequestCallerStep:
+    """The caller step (`bast.hooks.CallerStep`) resolving credentials and the organization header
+    together, with `resolve_request`. The caller it is given is replaced, not refined."""
+
+    def __init__(self, settings: Settings) -> None:
+        self._settings = settings
+
+    async def resolve(self, spec: ActionSpec, headers: RequestHeaders, caller: Caller) -> Caller:
+        actor, organization_id = await resolve_request(headers, self._settings)
+        return Caller(actor, organization_id)
 
 
 async def resolve_request(headers: Headers, settings: Settings) -> tuple[Actor, int | None]:

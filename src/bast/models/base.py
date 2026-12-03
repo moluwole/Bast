@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Self, cast, get
 from pydantic import BaseModel
 from sqlalchemy import Column, ForeignKey, Table, UniqueConstraint, func
 
+from bast._naming import snake_case
 from bast.errors import ConfigurationError
 from bast.models import registry
 from bast.models.fields import (
@@ -188,11 +189,6 @@ class HasMany[T: Model]:
 
 
 # --- declaration -------------------------------------------------------------------------------
-
-
-def snake_case(name: str) -> str:
-    name = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", name)
-    return re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name).lower()
 
 
 def pluralize(word: str) -> str:

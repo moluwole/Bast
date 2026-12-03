@@ -10,7 +10,7 @@ from bast.actions import ActionSpec, registry
 from bast.audit import AuditEntry
 from bast._context import Actor, context, system
 from bast.crud import generate_crud
-from bast.db import Database
+from bast.database import Database
 from bast.errors import ConfigurationError, InvalidInput, NotFound, PolicyDenied
 from bast import Model, field
 from bast.models import registry as models_registry

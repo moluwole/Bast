@@ -17,7 +17,7 @@ else is `not_found` (a route never reveals what an id looks like). POST and PATC
 object body (an empty body is `{}`); GET and DELETE take query parameters, each at most once. The
 URL's id may not also be sent as input.
 
-Every handler: `resolve_request` -> `run_action(..., via="rest")` -> JSON. For actions whose
+Every handler: `resolve_caller` (the installed caller steps) -> `run_action(..., via="rest")` -> JSON. For actions whose
 policy is "public" the organization header is ignored (ruling R14): credentials are still
 resolved, but the action runs in no organization. A `BastError` becomes the standard error body
 and status; anything else is logged on the `bast.rest` logger and answered with a generic 500.
@@ -150,12 +150,14 @@ async def handle(route: RestRoute, request: Request, settings: Settings) -> Resp
     try:
         record_id = _record_id(route, request)
         try:
-            actor, organization_id = await resolve_caller(route.spec, request.headers, settings)
+            caller = await resolve_caller(route.spec, request.headers, settings)
         except BastError as exc:
             await audit_refused_caller(route.spec, request.headers, settings, exc, "rest")
             raise
         raw = await _read_input(route, request, record_id)
-        result = await run_action(route.spec, raw, actor=actor, organization_id=organization_id, via="rest")
+        result = await run_action(
+            route.spec, raw, actor=caller.actor, organization_id=caller.organization_id, via="rest"
+        )
         if route.status == 204:
             return Response(status_code=204)
         return json_response(to_jsonable(result), route.status)

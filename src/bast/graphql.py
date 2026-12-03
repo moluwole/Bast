@@ -48,7 +48,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Annotated, Any, Final, Literal, NewType, Optional, Union, cast, get_args, get_origin
+from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, NewType, Optional, Union, cast, get_args, get_origin
 
 import strawberry
 from cross_web import HTTPException as StrawberryHTTPException
@@ -74,24 +74,28 @@ from strawberry.types import ExecutionContext, ExecutionResult
 from strawberry.types.field import StrawberryField
 
 from bast import policies
-from bast.actions import ActionSpec
-from bast.auth.request import resolve_request
 from bast._context import Actor, open_context
+from bast._lazy import is_model_class, page_class
+from bast._naming import snake_case
+from bast.actions import ActionSpec
 from bast.doors import (
     audit_refused_caller,
     error_details,
     has_organization,
     is_public,
+    run_caller_steps,
     served,
     without_organization,
 )
 from bast.errors import BastError, ConfigurationError, InvalidInput
-from bast.models.base import Model, Relation, snake_case
-from bast.models.fields import is_json_dict
-from bast.models.query import Page
+from bast.hooks import Caller
 from bast.pipeline import run_action
 from bast.serialization import to_jsonable
 from bast.settings import Settings
+
+if TYPE_CHECKING:
+    from bast.models.base import Model, Relation
+    from bast.models.query import Page
 
 logger = logging.getLogger("bast.graphql")
 
@@ -202,7 +206,7 @@ class _Row:
 
     __slots__ = ("record", "caller", "values")
 
-    def __init__(self, record: Model, caller: _Caller) -> None:
+    def __init__(self, record: "Model", caller: _Caller) -> None:
         self.record = record
         self.caller = caller
         self.values = cast(dict[str, Any], to_jsonable(record))
@@ -233,12 +237,12 @@ class _Output:
         if value is None:
             return None
         if self.kind == "model":
-            return _Row(cast(Model, value), caller)
+            return _Row(cast("Model", value), caller)
         if self.kind == "page":
-            page = cast(Page[Model], value)
+            page = cast("Page[Model]", value)
             return _PageRow([_Row(item, caller) for item in page.items], page.next_cursor)
         if self.kind == "models":
-            return [_Row(item, caller) for item in cast(list[Model], value)]
+            return [_Row(item, caller) for item in cast("list[Model]", value)]
         return to_jsonable(value)
 
 
@@ -337,7 +341,7 @@ class _Schema(strawberry.Schema):
 class _RequestContext:
     """Per-request state: the caller, resolved at most once per request per header variant.
 
-    Usually that is one `resolve_request` call. Only a request that sends the organization header
+    Usually that is one run of the caller steps. Only a request that sends the organization header
     and also calls a "public" action needs a second (without the header, ruling R14), so public
     actions see exactly what REST shows them.
     """
@@ -345,7 +349,7 @@ class _RequestContext:
     def __init__(self, request: Request, settings: Settings) -> None:
         self.request = request
         self._settings = settings
-        self._resolved: dict[bool, tuple[Actor, int | None] | BastError] = {}
+        self._resolved: dict[bool, Caller | BastError] = {}
         self._resolve_lock = asyncio.Lock()
         self.nested_lock = asyncio.Lock()
         """Relation fields load one at a time, so a request holds at most one extra connection."""
@@ -365,7 +369,7 @@ class _RequestContext:
             if stripped not in self._resolved:
                 try:
                     source = without_organization(headers, self._settings) if stripped else headers
-                    self._resolved[stripped] = await resolve_request(source, self._settings)
+                    self._resolved[stripped] = await run_caller_steps(spec, source)
                 except BastError as exc:
                     self._resolved[stripped] = exc
             outcome = self._resolved[stripped]
@@ -373,8 +377,7 @@ class _RequestContext:
             # Each refused root field is its own attempt, so each is audited (mutations only).
             await audit_refused_caller(spec, headers, self._settings, outcome, "graphql")
             raise outcome
-        actor, organization_id = outcome
-        return _Caller(actor, None if is_public(spec) else organization_id)
+        return _Caller(outcome.actor, None if is_public(spec) else outcome.organization_id)
 
 
 class GraphQLApp(GraphQL[_RequestContext, None]):
@@ -433,15 +436,15 @@ def _check_name(name: str, what: str) -> str:
 class _Builder:
     def __init__(self, specs: tuple[ActionSpec, ...]) -> None:
         self.specs = specs
-        self.get_specs: dict[type[Model], ActionSpec] = {}
-        self.list_specs: dict[type[Model], ActionSpec] = {}
+        self.get_specs: dict[type["Model"], ActionSpec] = {}
+        self.list_specs: dict[type["Model"], ActionSpec] = {}
         for spec in specs:
             if spec.resource is not None and spec.crud_op == "get":
                 self.get_specs[spec.resource] = spec
             elif spec.resource is not None and spec.crud_op == "list":
                 self.list_specs[spec.resource] = spec
-        self.object_classes: dict[type[Model], type] = {}
-        self.page_classes: dict[type[Model], type] = {}
+        self.object_classes: dict[type["Model"], type] = {}
+        self.page_classes: dict[type["Model"], type] = {}
         self.type_names: dict[str, str] = {}
 
     # types
@@ -454,7 +457,7 @@ class _Builder:
         self.type_names[name] = owner
         return name
 
-    def object_class(self, model: type[Model]) -> type:
+    def object_class(self, model: "type[Model]") -> type:
         cls = self.object_classes.get(model)
         if cls is None:
             name = self._claim_type_name(model.__name__, f"model {model.__name__}")
@@ -462,7 +465,7 @@ class _Builder:
             self.object_classes[model] = cls
         return cls
 
-    def page_class(self, model: type[Model]) -> type:
+    def page_class(self, model: "type[Model]") -> type:
         cls = self.page_classes.get(model)
         if cls is None:
             name = self._claim_type_name(f"{model.__name__}Page", f"the page of {model.__name__}")
@@ -475,12 +478,13 @@ class _Builder:
         if annotation is None or annotation is type(None):
             return bool, _Output("none")
         tp, nullable = _unwrap_optional(annotation)
-        if isinstance(tp, type) and issubclass(tp, Model):
+        if is_model_class(tp):
             return _nullable(self.object_class(tp), nullable), _Output("model")
         args = get_args(tp)
-        if get_origin(tp) is Page and len(args) == 1 and isinstance(args[0], type) and issubclass(args[0], Model):
+        origin = get_origin(tp)
+        if origin is not None and origin is page_class() and len(args) == 1 and is_model_class(args[0]):
             return _nullable(self.page_class(args[0]), nullable), _Output("page")
-        if get_origin(tp) is list and len(args) == 1 and isinstance(args[0], type) and issubclass(args[0], Model):
+        if origin is list and len(args) == 1 and is_model_class(args[0]):
             return _nullable(list[self.object_class(args[0])], nullable), _Output("models")
         return _nullable(_value_type(tp), nullable), _Output("value")
 
@@ -495,7 +499,9 @@ class _Builder:
         for cls in [*self.object_classes.values(), *self.page_classes.values()]:
             strawberry.type(cls, name=cls.__name__, description=cls.__doc__)
 
-    def _model_fields(self, model: type[Model]) -> None:
+    def _model_fields(self, model: "type[Model]") -> None:
+        from bast.models.fields import is_json_dict  # a model exists, so the model layer is loaded
+
         cls = self.object_classes[model]
         annotations: dict[str, Any] = {}
         names: dict[str, str] = {}
@@ -523,7 +529,7 @@ class _Builder:
             setattr(cls, relation.name, self._relation_field(relation, target, graphql_name))
         cls.__annotations__ = annotations
 
-    def _relation_field(self, relation: Relation, target: type[Model], graphql_name: str) -> StrawberryField:
+    def _relation_field(self, relation: "Relation", target: "type[Model]", graphql_name: str) -> StrawberryField:
         target_cls = self.object_class(target)
         get_spec = self.get_specs.get(target)
         list_spec = self.list_specs.get(target)
@@ -534,7 +540,7 @@ class _Builder:
                 await policies.check(list_spec.policy, actor, None)
             elif many:
                 assert get_spec is not None
-                for record in cast(list[Model], loaded):
+                for record in cast("list[Model]", loaded):
                     await policies.check(get_spec.policy, actor, record)
             elif get_spec is not None:
                 await policies.check(get_spec.policy, actor, loaded)
@@ -565,8 +571,8 @@ class _Builder:
                             return None
                         await authorize(caller.actor, loaded)
                         if many:
-                            return [_Row(record, caller) for record in cast(list[Model], loaded)]
-                        return _Row(cast(Model, loaded), caller)
+                            return [_Row(record, caller) for record in cast("list[Model]", loaded)]
+                        return _Row(cast("Model", loaded), caller)
             except Exception as exc:
                 raise _as_graphql_error(exc, f"relation {relation.name}") from None
 

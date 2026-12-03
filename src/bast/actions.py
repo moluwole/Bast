@@ -15,6 +15,8 @@ the Context; a parameter typed as a Model (or `Model | None`) becomes the input 
 becomes a validated input field with its default. Input models forbid unknown fields.
 """
 
+from __future__ import annotations
+
 import inspect
 import re
 import sys
@@ -23,16 +25,20 @@ import typing
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, ClassVar, Literal, Union, get_args, get_origin
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeGuard, Union, get_args, get_origin
 
 from pydantic import BaseModel, ConfigDict, create_model
 
+from bast._lazy import is_model_class
+from bast._naming import snake_case
 from bast.errors import ConfigurationError
-from bast.models.base import Model, snake_case
+
+if TYPE_CHECKING:
+    from bast.models.base import Model
 
 type CrudOp = Literal["list", "get", "create", "update", "delete"]
 
-registry: dict[str, "ActionSpec"] = {}
+registry: dict[str, ActionSpec] = {}
 """Every declared action's spec, by action name."""
 
 
@@ -42,7 +48,7 @@ class ActionSpec:
 
     name: str
     description: str
-    action_cls: type["Action"]
+    action_cls: type[Action]
     input_model: type[BaseModel]
     output_type: Any
     record_params: dict[str, type[Model]]
@@ -197,8 +203,8 @@ def _type_hints(cls: type, handle: Any) -> dict[str, Any]:
         raise ConfigurationError(f"{cls.__name__}.handle has annotations that cannot be resolved: {exc}") from exc
 
 
-def _is_model(tp: Any) -> bool:
-    return isinstance(tp, type) and issubclass(tp, Model)
+def _is_model(tp: Any) -> TypeGuard[type[Model]]:
+    return is_model_class(tp)
 
 
 def _mentions_model(annotation: Any) -> bool:

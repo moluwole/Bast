@@ -7,7 +7,7 @@ import pytest
 
 from bast import HasMany, Model, field
 from bast._context import context, system
-from bast.db import Database
+from bast.database import Database
 from bast.errors import ConfigurationError
 from bast.models import registry
 from bast.tenancy import Organization

@@ -4,17 +4,19 @@ what an error may show.
 
 import asyncio
 from collections.abc import Iterable
-from typing import Any
+from typing import Any, Final
 
 from starlette.datastructures import Headers
 
-from bast import audit
-from bast._context import ANONYMOUS, Actor, Via
+from bast._context import ANONYMOUS, Via
 from bast.actions import ActionSpec
-from bast.auth.request import API_KEY_HEADER, CallerDenied, resolve_request
 from bast.errors import BastError, PolicyDenied, Unauthenticated
+from bast.hooks import AuditRecord, Caller, CallerDenied, get_hooks
 from bast.serialization import to_jsonable
 from bast.settings import Settings
+
+API_KEY_HEADER: Final = "x-api-key"
+"""The header an API key arrives in (lower case; header names are case-insensitive)."""
 
 
 def served(specs: Iterable[ActionSpec]) -> tuple[ActionSpec, ...]:
@@ -36,17 +38,26 @@ def has_organization(headers: Headers, settings: Settings) -> bool:
     return settings.organization_header.lower() in headers
 
 
-async def resolve_caller(spec: ActionSpec, headers: Headers, settings: Settings) -> tuple[Actor, int | None]:
-    """The actor and organization `spec` runs for.
+async def resolve_caller(spec: ActionSpec, headers: Headers, settings: Settings) -> Caller:
+    """The caller (actor and organization) `spec` runs for.
 
     Ruling R14: for a "public" action the organization header is ignored (credentials are still
     resolved) and the action runs in no organization. Starlette's `Headers` keeps duplicates, so
-    `resolve_request` can refuse an ambiguous request.
+    a caller step can refuse an ambiguous request.
     """
     if is_public(spec):
-        actor, _ = await resolve_request(without_organization(headers, settings), settings)
-        return actor, None
-    return await resolve_request(headers, settings)
+        caller = await run_caller_steps(spec, without_organization(headers, settings))
+        return Caller(caller.actor, None)
+    return await run_caller_steps(spec, headers)
+
+
+async def run_caller_steps(spec: ActionSpec, headers: Headers) -> Caller:
+    """Fold the installed caller steps over `headers`, starting from an anonymous caller in no
+    organization (which is who calls when no step is installed)."""
+    caller = Caller()
+    for step in get_hooks().callers:
+        caller = await step.resolve(spec, headers, caller)
+    return caller
 
 
 async def audit_refused_caller(
@@ -58,9 +69,10 @@ async def audit_refused_caller(
     caller is not a member of), and an Unauthenticated when credentials were presented (a bad token
     or API key). The actor is who the caller turned out to be, else anonymous; no organization was
     entered, so the entry has none, and its inputs hold only the organization claimed by the header.
-    The request's own inputs were never read.
+    The request's own inputs were never read. Written through the audit hook; nothing without one.
     """
-    if not (spec.mutates or spec.audit_reads):
+    sink = get_hooks().audit
+    if sink is None or not (spec.mutates or spec.audit_reads):
         return
     if isinstance(exc, PolicyDenied):
         error = "PolicyDenied"
@@ -69,8 +81,8 @@ async def audit_refused_caller(
     else:
         return
     actor = exc.actor if isinstance(exc, CallerDenied) else ANONYMOUS
-    write = audit.record(
-        ctx_actor=actor,
+    entry = AuditRecord(
+        actor=actor,
         organization_id=None,
         action=spec.name,
         via=via,
@@ -79,7 +91,7 @@ async def audit_refused_caller(
         outcome="denied",
         error=error,
     )
-    await asyncio.shield(write)  # cancelling the request must not lose the entry
+    await asyncio.shield(sink.record(entry))  # cancelling the request must not lose the entry
 
 
 def error_details(exc: BastError) -> Any:

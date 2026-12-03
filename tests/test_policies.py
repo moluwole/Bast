@@ -6,7 +6,7 @@ import pytest
 
 from bast import policies
 from bast._context import ANONYMOUS, Actor, context, system
-from bast.db import Database
+from bast.database import Database
 from bast.errors import ConfigurationError, PolicyDenied
 from bast.models.query import Query
 from bast.policies import apply_scopes, check, ensure_registered, policy, scope

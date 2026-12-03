@@ -5,10 +5,14 @@ from pathlib import Path
 import pytest
 from pydantic import SecretStr
 
-from bast import db as bast_db
+from bast.database import engine as bast_db
 from bast import settings as bast_settings
-from bast import actions, events, mail, policies
+from bast import actions, events, hooks, mail, policies
 from bast import auth as _auth  # noqa: F401  # registers the built-in auth actions before any snapshot
+from bast.app import FEATURES
+from bast.audit import DatabaseAuditSink
+from bast.auth.request import RequestCallerStep
+from bast.database import DatabaseRecords, DatabaseSessions
 from bast.models import registry
 
 
@@ -38,11 +42,36 @@ def settings(monkeypatch: pytest.MonkeyPatch) -> bast_settings.Settings:
     return test_settings
 
 
+@pytest.fixture(autouse=True)
+def installed_hooks() -> Iterator[None]:
+    """Every test starts with no hooks installed (a kernel-only process), and hooks a test installs
+    (directly or by building a `Bast`) never leak into the next one."""
+    saved = hooks.get_hooks()
+    hooks.install(hooks.Hooks())
+    try:
+        yield
+    finally:
+        hooks.install(saved)
+
+
 @pytest.fixture
-async def database(tmp_path: Path) -> AsyncIterator[bast_db.Database]:
-    """Configure the Database and create every registered model's table; drop them afterwards."""
+async def database(tmp_path: Path, settings: bast_settings.Settings) -> AsyncIterator[bast_db.Database]:
+    """Configure the Database and create every registered model's table; drop them afterwards.
+
+    Installs the hooks `Bast(...)` installs (database sessions and records, the caller step, the
+    audit log), so `bast.context()` and `run_action` work without building an app."""
     url = os.environ.get("TEST_DATABASE_URL") or f"sqlite+aiosqlite:///{tmp_path}/test.db"
     database = bast_db.configure(url)
+    previous = hooks.get_hooks()
+    hooks.install(
+        hooks.Hooks(
+            features=FEATURES,
+            session=DatabaseSessions(),
+            records=DatabaseRecords(),
+            callers=(RequestCallerStep(settings),),
+            audit=DatabaseAuditSink(),
+        )
+    )
     try:
         registry.configure()
         async with database.engine.begin() as conn:
@@ -53,6 +82,7 @@ async def database(tmp_path: Path) -> AsyncIterator[bast_db.Database]:
             await conn.run_sync(registry.metadata.drop_all)
         await database.engine.dispose()
         bast_db.reset()
+        hooks.install(previous)
 
 
 @pytest.fixture(autouse=True)

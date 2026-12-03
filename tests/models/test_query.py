@@ -8,7 +8,7 @@ import pytest
 from sqlalchemy import insert, select
 
 from bast._context import context, system
-from bast.db import Database
+from bast.database import Database
 from bast.errors import (
     InvalidInput,
     MissingContextError,

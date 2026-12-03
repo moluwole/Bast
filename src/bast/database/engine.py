@@ -33,7 +33,7 @@ def configure(url: str) -> Database:
 
 def get_database() -> Database:
     if _database is None:
-        raise ConfigurationError("Database is not configured; call bast.db.configure(url)")
+        raise ConfigurationError("Database is not configured; call bast.database.configure(url)")
     return _database
 
 

@@ -20,7 +20,7 @@ import pytest
 from pydantic import SecretStr
 
 from bast import Bast, Settings, actions, events, policies
-from bast import db as bast_db
+from bast.database import engine as bast_db
 from bast import mail
 from bast import settings as bast_settings
 from bast.mail import ConsoleMailer, configure_mailer

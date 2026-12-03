@@ -1,0 +1,115 @@
+"""The points where feature modules plug into the kernel's pipeline.
+
+The kernel (settings, `Context`, actions, policies, the pipeline and the doors) knows nothing about
+databases, accounts, organizations or the audit log. Each of those is a module that installs a
+hook here:
+
+- `session`: opens a session and transaction for a context (`database`);
+- `records`: loads an action's record parameters (`database`);
+- `callers`: turn a request's headers into the caller, run in order by the doors (`auth`, then
+  `organizations`);
+- `audit`: records what actions did (`audit`).
+
+A hook left `None` (or no caller steps) means the feature is off: contexts have no session, actions
+take no record parameters, every request is anonymous in no organization, nothing is audited.
+
+The installed hooks are process-wide, like the settings: `install(hooks)` replaces them,
+`get_hooks()` reads them (an empty `Hooks()` until something is installed).
+"""
+
+from collections.abc import Mapping
+from contextlib import AbstractAsyncContextManager
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Literal, Protocol
+
+from bast._context import ANONYMOUS, Actor
+from bast.errors import PolicyDenied
+
+if TYPE_CHECKING:
+    from starlette.datastructures import Headers
+
+    from bast._context import Context
+    from bast.actions import ActionSpec
+
+
+@dataclass(frozen=True)
+class Caller:
+    """Who a request is from, and which organization it acts in."""
+
+    actor: Actor = ANONYMOUS
+    organization_id: int | None = None
+
+
+class CallerDenied(PolicyDenied):
+    """PolicyDenied for a caller whose credentials were valid: `actor` is who they are."""
+
+    def __init__(self, message: str, actor: Actor) -> None:
+        super().__init__(message)
+        self.actor = actor
+
+
+class CallerStep(Protocol):
+    async def resolve(self, spec: "ActionSpec", headers: "Headers", caller: Caller) -> Caller:
+        """The caller after this step (steps run in order, each given the previous one's result).
+
+        May raise `Unauthenticated`, `PolicyDenied` (`CallerDenied` when the credentials were
+        valid) or `InvalidInput`.
+        """
+        ...
+
+
+class SessionProvider(Protocol):
+    def scope(self, ctx: "Context", *, read_only: bool, audit_writes: bool) -> AbstractAsyncContextManager[None]:
+        """Open a session and transaction for `ctx` and set `ctx.session`; commit on a clean exit,
+        roll back on error. `read_only` refuses every write; `audit_writes` records one audit
+        entry (through the audit hook) once the transaction has ended, if anything was written."""
+        ...
+
+
+class RecordLoader(Protocol):
+    async def load(self, spec: "ActionSpec", ids: Mapping[str, int]) -> dict[str, Any]:
+        """The record of each record parameter in `ids` (parameter name -> id), loaded in the
+        current context; one that is not there is NotFound."""
+        ...
+
+
+@dataclass(frozen=True)
+class AuditRecord:
+    """One audit entry, as the pipeline, the doors and contexts hand it to the audit hook."""
+
+    actor: Actor
+    organization_id: int | None
+    action: str
+    via: str
+    record_id: int | None
+    inputs: Mapping[str, Any]
+    outcome: Literal["succeeded", "denied", "failed"]
+    error: str | None = None
+
+
+class AuditSink(Protocol):
+    async def record(self, entry: AuditRecord) -> None:
+        """Write `entry` durably (independently of any action's transaction)."""
+        ...
+
+
+@dataclass
+class Hooks:
+    features: frozenset[str] = frozenset()
+    session: SessionProvider | None = None
+    records: RecordLoader | None = None
+    callers: tuple[CallerStep, ...] = ()
+    audit: AuditSink | None = None
+
+
+_hooks: Hooks = Hooks()
+
+
+def install(hooks: Hooks) -> None:
+    """Make `hooks` the process-wide hooks (replacing whatever was installed)."""
+    global _hooks
+    _hooks = hooks
+
+
+def get_hooks() -> Hooks:
+    return _hooks

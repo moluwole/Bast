@@ -233,13 +233,16 @@ What it says, counted from the table:
 - **p99: Bast is ahead in all 8 rows**, by 10% (rung 2 list) to 42% (rung 5 approve); none level.
 - Ahead on both measures: 5 of 8 rows (rung 3 list and approve, rung 4 list and approve, rung 5 list). Rung 5 approve
   is level on requests/s and ahead on p99. Rung 2 is ahead on p99 only.
+- The "change" columns are differences of the unrounded ratios, so a cell can differ by 0.01 from the difference of the
+  two rounded ratios shown (rung 4 list and rung 5 list: +0.39 here, +0.40 from the rounded figures).
 - Against step 1, Bast's requests/s rose 13% to 20% at rungs 3 to 5 (rung 3 list +15.0%, approve +13.0%; rung 4 list
   +15.3%, approve +14.6%; rung 5 list +13.6%, approve +19.9%) and its p99 fell 30% to 45% (rung 5 approve 257.1 to
   140.6 ms). Rung 2 did not move beyond noise (list 1,941 to 1,925, approve 1,746
-  to 1,698; -0.8% and -2.7%), so **the rung 2 gap is unchanged and is not a caller-resolution gap**: nothing in
+  to 1,698; -0.8% and -2.7%), but its p99 fell 17.8% (list) and 32.2% (approve) against step 1 with no relevant
+  code change, so p99 noise is large and rung 2 "ahead on p99" is weak evidence. So **the rung 2 gap is unchanged and is not a caller-resolution gap**: nothing in
   rung 2 resolves a caller, and Bast was behind there in Phase 1 and step 1 as well.
 - FastAPI's own drift between this run and the step-1 run: requests/s moved by at most 3.4% (rung 5 list +3.4%,
-  1,217 to 1,259; rung 3 approve -3.1%, 1,236 to 1,198; the rest within 1.2%). p99 moved more: rung 3 list -16.9%
+  1,217 to 1,259; rung 3 approve -3.1%, 1,236 to 1,198; rung 5 approve -2.3%, 895 to 875; the rest within 1.2%). p99 moved more: rung 3 list -16.9%
   (183.9 to 152.9 ms), rung 2 list -7.5%, rung 2 approve -4.6%, rung 3 approve +3.7%, the rest within 3.8%. So the
   requests/s ratios are only slightly flattered or hurt by FastAPI drift, while part of the p99 ratio improvement at
   rung 3 list is FastAPI getting faster (-16.9%), not Bast. Even so, Bast's own p99 fell at every rung

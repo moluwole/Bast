@@ -21,10 +21,16 @@ from bast.errors import ConfigurationError
 def load_features(config_package: str = "config") -> tuple[str, ...]:
     """The `features` of `<config_package>.app`, found on `sys.path` or in the working directory;
     `()` when there is no such module. They must be a list or tuple of names."""
+    features = find_features(config_package)
+    return () if features is None else features
+
+
+def find_features(config_package: str = "config") -> tuple[str, ...] | None:
+    """As `load_features`, but `None` when there is no `<config_package>.app` to read."""
     importlib.invalidate_caches()  # a config package created since the last import is found
     with _working_directory_importable():
         if not _exists(config_package) or not _exists(f"{config_package}.app"):
-            return ()
+            return None
         app_config = importlib.import_module(f"{config_package}.app")
     features: object = getattr(app_config, "features", ())
     if not isinstance(features, list | tuple) or not all(

@@ -166,6 +166,37 @@ def test_no_config_means_kernel_only(tmp_path: Path, monkeypatch: pytest.MonkeyP
     assert Bast(settings=Settings()).features == frozenset()
 
 
+def test_app_modules_without_config_warn_every_feature_is_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, fresh_process: None
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    with caplog.at_level(logging.WARNING, logger="bast"):
+        assert Bast(modules=["tests.apps.bare"], settings=Settings()).features == frozenset()
+    (record,) = [r for r in caplog.records if "config/app.py" in r.getMessage()]
+    assert str(tmp_path) in record.getMessage()
+    assert "every feature is off" in record.getMessage()
+
+
+def test_no_warning_when_config_is_found_or_features_given(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, fresh_process: None
+) -> None:
+    _write_config(tmp_path, "features = []\n")
+    monkeypatch.chdir(tmp_path)
+    with caplog.at_level(logging.WARNING, logger="bast"):
+        Bast(modules=["tests.apps.bare"], settings=Settings())
+        Bast(modules=["tests.apps.bare"], features=[], settings=Settings())
+    assert "config/app.py" not in caplog.text
+
+
+def test_no_warning_without_app_modules(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, fresh_process: None
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    with caplog.at_level(logging.WARNING, logger="bast"):
+        Bast(settings=Settings())
+    assert "config/app.py" not in caplog.text
+
+
 def test_config_without_features_means_kernel_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _write_config(tmp_path, "name = 'shop'\n")
     monkeypatch.chdir(tmp_path)

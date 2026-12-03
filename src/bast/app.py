@@ -30,6 +30,8 @@ On shutdown the database engine's connections (if any) are closed.
 """
 
 import importlib
+import logging
+import os
 import pkgutil
 import sys
 from collections.abc import AsyncGenerator, Iterable, Sequence
@@ -46,7 +48,7 @@ from starlette.types import Receive, Scope, Send
 
 from bast import actions, policies
 from bast.actions import ActionSpec, runs_with
-from bast.config import load_features
+from bast.config import find_features
 from bast.doors import served
 from bast.errors import ConfigurationError
 from bast.graphql import PATH as GRAPHQL_PATH
@@ -58,6 +60,24 @@ from bast.settings import Settings, configure_settings, get_settings
 if TYPE_CHECKING:
     from bast.database.engine import Database
     from bast.models.base import Model
+
+
+logger = logging.getLogger("bast")
+
+
+def _configured_features(modules: Sequence[str]) -> tuple[str, ...]:
+    """The features of `config/app.py`; an app with its own modules but no such file is warned
+    that every feature is off (it is usually started from the wrong directory)."""
+    features = find_features()
+    if features is not None:
+        return features
+    if modules:
+        logger.warning(
+            "No config/app.py found (searched %s and sys.path): every feature is off. "
+            "Start the app from the project directory, or pass features=[...] to Bast().",
+            os.getcwd(),
+        )
+    return ()
 
 
 class Bast:
@@ -78,7 +98,7 @@ class Bast:
         settings: Settings | None = None,
     ) -> None:
         self.settings = settings if settings is not None else get_settings()
-        self.features = resolve(load_features() if features is None else features, self.settings)
+        self.features = resolve(_configured_features(modules) if features is None else features, self.settings)
         configure_settings(self.settings)
         self._database: Database | None = None
 

@@ -153,7 +153,7 @@ What it says, plainly:
 
 - **Bast is still behind on requests/s in all 8 rows**, by 4% to 19%. It is ahead on p99 in 4 of 8 rows
   (rung 2 approve, rung 3 list and approve, rung 4 approve; the rung 3 margins are under 1%, so those are ties) and
-  level within 1% in a fifth (rung 2 list), and ahead on both in none. Phase 1 had it behind on both in every row from rung 3 up.
+  level within about 1% in a fifth (rung 2 list, p99 ratio 1.01), and ahead on both in none. Phase 1 had it behind on both in every row from rung 3 up.
 - Rungs 3 to 5 moved the most: the requests/s ratio went from 0.64-0.78 to 0.81-0.96 (+0.12 to +0.30), and the p99
   ratio from 1.13-1.67 to 0.95-1.17. The largest remaining gaps are **rung 5 approve (0.81, 19% fewer requests/s,
   p99 8% higher)** and the rung 4 list (p99 17% higher).
@@ -161,7 +161,7 @@ What it says, plainly:
   at 0.96. Bast's own rung 2 list number fell 4% (2,029 to 1,941) while FastAPI's rose 2%; that is the size of the
   run-to-run noise of this setup, so read rung 2 as unchanged, not as a regression.
 - FastAPI's own numbers drifted between the two runs: requests/s by up to about 7% (rung 5 list 1,312 to 1,217), p99
-  by more (rung 4 list 157.5 to 183.3 ms, +16%). Part of the rise in the ratios, for instance the rung 5 list's +0.30, is
+  by more (largest moves: rung 3 list 143.7 to 183.9 ms, +28%; rung 5 list 154.6 to 192.8 ms, +25%). Part of the rise in the ratios, for instance the rung 5 list's +0.30, is
   FastAPI slowing down, not Bast speeding up. The p99 ratios carry more noise than the requests/s ratios; read them
   as direction, not size. The FastAPI version also differs: 0.165.1 in this run, 0.165.0 in Phase 1 (Starlette and the
   rest as in Phase 1).
@@ -198,7 +198,7 @@ shares were taken the same way but over a different sample set, so compare the o
 
 Bast is behind on requests/s in every row (4-19%, widest at rung 5 approve) and ahead on both measures in none. Step 1
 closed about half to nine tenths of the Phase 1 requests/s gap at rungs 3 to 5, and p99 is now ahead in 4
-of 8 rows (level in a fifth), so the owner can weigh whether approach C (one session per request) is worth its cost; on these numbers
+of 8 rows (level, within about 1%, in a fifth), so the owner can weigh whether approach C (one session per request) is worth its cost; on these numbers
 it is still the only listed lever for "faster at every rung".
 
 ## Caller resolution, step 2 (one session per request)
@@ -278,13 +278,16 @@ order and size, not in decimals.
 
 ### Verdict
 
-**Gap remains at rung 2 (requests/s: list 0.85, approve 0.93); no gap at rungs 3-5.**
+**Gap remains at rung 2 (requests/s: list 0.85, approve 0.93); rungs 3-5 are level or ahead within single-run noise.**
 
 (Brief's wording: "gap remains at rungs …" or "no gap at rungs 2–5". The first applies, at rung 2 only. Rung 5 approve
-is level on requests/s, not ahead, so "no gap" at rung 5 means level on requests/s and ahead on p99.) Rungs 3 to 5, the
-rungs the caller work targets, went from behind on requests/s in every row to ahead in 5 and level in 1 of 6, and
-ahead on p99 in all 6. Rung 2, where there is no caller step, is still behind on requests/s (15% on the list, 7% on
-approve) though ahead on p99; closing it is outside this plan.
+is level on requests/s, not ahead, and ahead on p99.) Rungs 3 to 5, the
+rungs the caller work targets, went from behind on requests/s in every row to level or ahead within single-run noise
+in all 6 (the leads are +2.7% to +6.5%, rung 5 approve 0.997), and ahead on p99 in all 6. The p99 gains at rungs 3-5
+(Bast's own p99 30-45% lower than in step 1) are of the same order as the unexplained rung 2 p99 swing between the
+same two runs (-17.8% list, -32.2% approve, with no relevant code change), so read them as direction, not size. Rung
+2, where there is no caller step, is still behind on requests/s (15% on the list, 7% on approve) though ahead on p99;
+closing it is outside this plan.
 
 ## 0001 baseline (history): Bast vs FastAPI on the shop
 

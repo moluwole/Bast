@@ -2,7 +2,6 @@
 run (Review Focus 2), signed envelopes, progress, and what the status shows."""
 
 import asyncio
-import json
 from dataclasses import replace
 
 import pytest
@@ -17,12 +16,12 @@ from bast.errors import ConfigurationError
 from bast.hooks import get_hooks
 from bast.jobs import run_pending
 from bast.jobs.envelope import Envelope, JobStatus, sign, verify
-from bast.jobs.runner import backoff
+from bast.jobs.runner import backoff, run_one
 from bast.jobs.runtime import runtime
 from bast.organizations import Membership, Organization
 from bast.pipeline import run_action
 from bast.settings import configure_settings, get_settings
-from tests.jobs.conftest import SYSTEM, Build, Clock, audit_entries, driver, make_user, shop
+from tests.jobs.conftest import SYSTEM, Build, Clock, audit_entries, both_drivers, make_user, queued, shop, tamper
 
 
 async def status_of(job_id: str) -> JobStatus:
@@ -34,6 +33,7 @@ async def status_of(job_id: str) -> JobStatus:
 # --- retries ------------------------------------------------------------------------------------
 
 
+@both_drivers
 async def test_a_job_that_fails_twice_then_succeeds_is_retried_with_backoff(build: Build, clock: Clock) -> None:
     await build()
     shop().controls.failures = 2
@@ -62,6 +62,7 @@ async def test_a_job_that_fails_twice_then_succeeds_is_retried_with_backoff(buil
     assert await runtime().driver.parked() == []
 
 
+@both_drivers
 async def test_retries_exhausted_park_the_job_as_failed_with_the_error_class_only(build: Build) -> None:
     await build()
     job_id = await shop().AlwaysFails.dispatch()
@@ -70,7 +71,7 @@ async def test_retries_exhausted_park_the_job_as_failed_with_the_error_class_onl
     assert (status.state, status.attempts, status.error) == ("failed", 3, "RuntimeError")
     assert "secret detail" not in repr(status)
     assert [s.id for s in await runtime().driver.parked()] == [job_id]
-    assert driver().queued() == []
+    assert await queued() == []
     assert [e.outcome for e in await audit_entries(via="job")] == ["failed"] * 3
 
 
@@ -81,6 +82,7 @@ async def test_backoff_doubles_and_is_capped_at_an_hour(build: Build) -> None:
     assert backoff(spec, 20) == 3600.0
 
 
+@both_drivers
 async def test_a_job_over_its_time_limit_times_out_is_audited_and_retried(build: Build) -> None:
     await build()
     job_id = await shop().Slow.dispatch()
@@ -90,6 +92,7 @@ async def test_a_job_over_its_time_limit_times_out_is_audited_and_retried(build:
     assert [(e.outcome, e.error) for e in await audit_entries(via="job")] == [("failed", "TimeoutError")] * 2
 
 
+@both_drivers
 async def test_a_parked_job_can_be_queued_again_with_its_attempts_reset(build: Build) -> None:
     await build()
     job_id = await shop().AlwaysFails.dispatch()
@@ -100,6 +103,46 @@ async def test_a_parked_job_can_be_queued_again_with_its_attempts_reset(build: B
     assert (status.state, status.attempts, status.error) == ("queued", 0, None)
     assert await runtime().driver.parked() == []
     assert await run_pending() == 3
+
+
+@both_drivers
+async def test_a_job_whose_worker_died_is_delivered_again_after_the_visibility_timeout(
+    build: Build, clock: Clock
+) -> None:
+    """Review Focus 3: reserved, never acknowledged; delivered again once its time limit and the
+    visibility margin have passed, its attempt one higher."""
+    await build()
+    job_id = await shop().RecordRun.dispatch(label="x")
+    jobs = runtime()
+    taken = await jobs.driver.reserve(["default"], wait=0)
+    assert taken is not None and (taken.job_id, taken.attempt) == (job_id, 0)
+    # The worker dies here: no ack, retry or park.
+    visibility = taken.timeout + get_settings().job_visibility_margin
+    clock.advance(visibility - 0.01)
+    assert await jobs.driver.reserve(["default"], wait=0) is None  # still in flight
+    clock.advance(0.01)
+    again = await jobs.driver.reserve(["default"], wait=0)
+    assert again is not None and (again.job_id, again.attempt) == (job_id, 1)
+    assert verify(again)  # the delivery state is not signed
+    await run_one(jobs.driver, again, clock=jobs.clock)
+    status = await status_of(job_id)
+    assert (status.state, status.attempts) == ("succeeded", 2)
+    assert len(shop().runs) == 1
+    assert await jobs.driver.reserve(["default"], wait=0) is None
+
+
+@both_drivers
+async def test_a_read_only_job_cannot_write_and_its_attempt_is_audited_failed(build: Build) -> None:
+    await build()
+    job_id = await shop().ReadOnlyWriter.dispatch(email="nobody@x.io")
+    assert await run_pending() == 1
+    assert len(shop().runs) == 1  # it ran, and its write was refused
+    async with context(actor=SYSTEM, org=None):
+        assert list(await User.where(email="nobody@x.io").get()) == []
+    status = await status_of(job_id)
+    assert (status.state, status.attempts, status.error) == ("failed", 1, "ConfigurationError")
+    entries = await audit_entries(via="job")
+    assert [(e.action, e.outcome, e.error) for e in entries] == [("read_only_writer", "failed", "ConfigurationError")]
 
 
 # --- the actor, looked up again when the job runs -----------------------------------------------
@@ -116,10 +159,11 @@ async def assert_denied_once(job_id: str, error: str) -> None:
     status = await status_of(job_id)
     assert (status.state, status.attempts, status.error) == ("denied", 1, error)
     assert [s.id for s in await runtime().driver.parked()] == [job_id]
-    assert driver().queued() == []
+    assert await queued() == []
     assert shop().runs == []
 
 
+@both_drivers
 async def test_a_user_deactivated_before_the_job_runs_is_denied_and_not_retried(build: Build) -> None:
     await build()
     ada = await make_user("ada@x.io")
@@ -137,6 +181,7 @@ async def test_a_user_deactivated_before_the_job_runs_is_denied_and_not_retried(
     ]
 
 
+@both_drivers
 async def test_a_role_taken_away_before_the_job_runs_is_denied_by_its_policy(build: Build) -> None:
     await build()
     ada = await make_user("ada@x.io")
@@ -150,6 +195,7 @@ async def test_a_role_taken_away_before_the_job_runs_is_denied_by_its_policy(bui
     assert [(e.outcome, e.error) for e in await audit_entries(via="job")] == [("denied", "PolicyDenied")]
 
 
+@both_drivers
 async def test_a_member_removed_before_the_job_runs_is_denied_and_not_retried(build: Build) -> None:
     await build(["database", "auth", "organizations", "audit", "jobs"])
     async with context(actor=SYSTEM, org=None):
@@ -173,6 +219,7 @@ async def test_a_member_removed_before_the_job_runs_is_denied_and_not_retried(bu
     assert [(e.actor_id, e.organization_id, e.outcome) for e in entries] == [(ada.id, org.id, "denied")]
 
 
+@both_drivers
 async def test_a_member_still_in_the_organization_runs_there(build: Build) -> None:
     await build(["database", "auth", "organizations", "audit", "jobs"])
     async with context(actor=SYSTEM, org=None):
@@ -190,6 +237,7 @@ async def test_a_member_still_in_the_organization_runs_there(build: Build) -> No
     assert (ran.actor, ran.organization_id) == (ada, org.id)
 
 
+@both_drivers
 async def test_an_actor_this_app_cannot_check_parks_the_job_as_failed_without_retries(build: Build) -> None:
     await build()  # no `organizations`: a reference to an organization cannot be checked
     jobs = runtime()
@@ -204,13 +252,14 @@ async def test_an_actor_this_app_cannot_check_parks_the_job_as_failed_without_re
     assert await run_pending() == 1
     status = await status_of("handmade")
     assert (status.state, status.attempts, status.error) == ("failed", 1, "ConfigurationError")
-    assert driver().queued() == [] and shop().runs == []
+    assert await queued() == [] and shop().runs == []
     assert [(e.outcome, e.error) for e in await audit_entries(via="job")] == [("failed", "ConfigurationError")]
 
 
 # --- failures that the same inputs would repeat -----------------------------------------------
 
 
+@both_drivers
 async def test_a_record_deleted_before_the_job_runs_fails_without_retries(build: Build) -> None:
     await build()
     ada = await make_user("ada@x.io", roles=())
@@ -221,13 +270,14 @@ async def test_a_record_deleted_before_the_job_runs_fails_without_retries(build:
     status = await status_of(job_id)
     assert (status.state, status.attempts, status.error) == ("failed", 1, "NotFound")
     assert [s.id for s in await runtime().driver.parked()] == [job_id]
-    assert driver().queued() == [] and shop().runs == []
+    assert await queued() == [] and shop().runs == []
     entries = await audit_entries(via="job")
     assert [(e.action, e.outcome, e.error, e.record_id) for e in entries] == [
         ("touch_user", "failed", "NotFound", int(ada.id or 0))
     ]
 
 
+@both_drivers
 async def test_inputs_that_no_longer_validate_fail_without_retries(build: Build) -> None:
     await build()
     jobs = runtime()
@@ -242,7 +292,7 @@ async def test_inputs_that_no_longer_validate_fail_without_retries(build: Build)
     assert await run_pending() == 1
     status = await status_of("stale")
     assert (status.state, status.attempts, status.error) == ("failed", 1, "InvalidInput")
-    assert driver().queued() == [] and shop().runs == []
+    assert await queued() == [] and shop().runs == []
     entries = await audit_entries(via="job")
     assert [(e.action, e.actor_id, e.outcome, e.error) for e in entries] == [
         ("record_run", "dispatch", "failed", "InvalidInput")
@@ -282,11 +332,6 @@ def test_an_envelope_of_the_wrong_shape_is_refused(change: dict[str, object]) ->
 
 
 
-def tamper(job_id: str, change: dict[str, object]) -> None:
-    stored = driver()._ready  # pyright: ignore[reportPrivateUsage]  # someone who can write to the queue
-    stored[job_id] = json.dumps({**json.loads(stored[job_id]), **change})
-
-
 async def assert_rejected(job_id: str) -> None:
     assert await run_pending() == 1
     status = await status_of(job_id)
@@ -296,31 +341,35 @@ async def assert_rejected(job_id: str) -> None:
     assert await audit_entries(via="job") == []
 
 
+@both_drivers
 async def test_envelopes_are_signed_when_app_key_is_set(build: Build) -> None:
     await build()
     await shop().RecordRun.dispatch(label="x")
-    [envelope] = driver().queued()
+    [envelope] = await queued()
     assert envelope.signature is not None and verify(envelope)
     assert not verify(replace(envelope, signature=None))
 
 
+@both_drivers
 async def test_an_envelope_whose_inputs_were_changed_is_rejected_and_not_run(build: Build) -> None:
     await build()
     job_id = await shop().RecordRun.dispatch(label="x")
-    tamper(job_id, {"inputs": {"label": "changed"}})
+    await tamper(job_id, {"inputs": {"label": "changed"}})
     await assert_rejected(job_id)
 
 
+@both_drivers
 async def test_an_envelope_whose_actor_was_changed_is_rejected_and_not_run(build: Build) -> None:
     await build()
     ada = await make_user("ada@x.io", roles=())
     await shop().RecordRun.dispatch(label="x", actor=ada)
-    [envelope] = driver().queued()
-    tamper(envelope.job_id, {"actor": {"type": "system", "id": "root", "organization_id": None}})
+    [envelope] = await queued()
+    await tamper(envelope.job_id, {"actor": {"type": "system", "id": "root", "organization_id": None}})
     await assert_rejected(envelope.job_id)
     assert (await status_of(envelope.job_id)).queued_by == ActorRef(type="user", id=ada.id, organization_id=None)
 
 
+@both_drivers
 async def test_a_rejected_envelope_never_writes_a_status_from_its_own_content(build: Build) -> None:
     await build(["database", "auth", "organizations", "audit", "jobs"])
     jobs = runtime()
@@ -342,13 +391,15 @@ async def test_a_rejected_envelope_never_writes_a_status_from_its_own_content(bu
     assert shop().runs == [] and await audit_entries(via="job") == []
 
 
+@both_drivers
 async def test_an_envelope_without_a_signature_is_rejected_when_app_key_is_set(build: Build) -> None:
     await build()
     job_id = await shop().RecordRun.dispatch(label="x")
-    tamper(job_id, {"signature": None})
+    await tamper(job_id, {"signature": None})
     await assert_rejected(job_id)
 
 
+@both_drivers
 async def test_rotating_app_key_rejects_the_envelopes_signed_with_the_old_one(build: Build) -> None:
     await build()
     job_id = await shop().RecordRun.dispatch(label="x")
@@ -356,20 +407,22 @@ async def test_rotating_app_key_rejects_the_envelopes_signed_with_the_old_one(bu
     await assert_rejected(job_id)
 
 
+@both_drivers
 async def test_the_delivery_state_is_not_signed(build: Build) -> None:
     await build()
     job_id = await shop().RecordRun.dispatch(label="x")
-    tamper(job_id, {"attempt": 1, "not_before": 0})
+    await tamper(job_id, {"attempt": 1, "not_before": 0})
     assert await run_pending() == 1
     assert (await status_of(job_id)).state == "succeeded"
 
 
+@both_drivers
 async def test_without_app_key_envelopes_are_unsigned_and_run(build: Build) -> None:
     await build(["database", "audit", "jobs"], app_key=None)
     job_id = await shop().RecordRun.dispatch(label="outside")
     async with context(actor=SYSTEM, org=None):
         await shop().RecordRun.dispatch(label="inside")
-    assert [e.signature for e in driver().queued()] == [None, None]
+    assert [e.signature for e in await queued()] == [None, None]
     assert await run_pending() == 2
     assert [(r.actor.id, r.inputs["label"]) for r in shop().runs] == [("dispatch", "outside"), ("test", "inside")]
     assert (await status_of(job_id)).state == "succeeded"
@@ -378,6 +431,7 @@ async def test_without_app_key_envelopes_are_unsigned_and_run(build: Build) -> N
 # --- progress and status ------------------------------------------------------------------------
 
 
+@both_drivers
 async def test_progress_is_visible_in_the_status_while_the_job_runs(build: Build) -> None:
     await build()
     job_id = await shop().ImportRows.dispatch()
@@ -401,6 +455,7 @@ async def test_progress_outside_a_running_job_is_a_configuration_error_with_jobs
             await ctx.progress(1)
 
 
+@both_drivers
 async def test_a_finished_status_expires_after_the_retention(build: Build, clock: Clock) -> None:
     await build()
     job_id = await shop().RecordRun.dispatch(label="x")
@@ -411,6 +466,7 @@ async def test_a_finished_status_expires_after_the_retention(build: Build, clock
     assert await runtime().driver.get_status(job_id) is None
 
 
+@both_drivers
 async def test_a_queued_status_does_not_expire(build: Build, clock: Clock) -> None:
     await build()
     job_id = await shop().RecordRun.dispatch(label="x", delay=10 * 86_400)

@@ -76,17 +76,29 @@ def runtime() -> JobsRuntime:
 
 
 def build_runtime(settings: Settings) -> JobsRuntime:
-    """The runtime for `settings.queue_driver`."""
-    if settings.queue_driver != "memory":
-        raise ConfigurationError("QUEUE_DRIVER=redis is not available yet: set QUEUE_DRIVER=memory")
-    from bast.jobs.drivers.memory import MemoryDriver
-
+    """The runtime for `settings.queue_driver`: Redis at `REDIS_URL` (closed by `close`), or the
+    in-process queue."""
     clock = time.time
-    driver = MemoryDriver(
-        status_retention=settings.job_status_retention,
-        visibility_margin=settings.job_visibility_margin,
-        clock=clock,
-    )
+    driver: QueueDriver
+    if settings.queue_driver == "redis":
+        if settings.redis_url is None:
+            raise ConfigurationError("QUEUE_DRIVER=redis needs REDIS_URL: set it in the environment or .env")
+        from bast.jobs.drivers.redis import RedisDriver
+
+        driver = RedisDriver(
+            settings.redis_url.get_secret_value(),
+            status_retention=settings.job_status_retention,
+            visibility_margin=settings.job_visibility_margin,
+            clock=clock,
+        )
+    else:
+        from bast.jobs.drivers.memory import MemoryDriver
+
+        driver = MemoryDriver(
+            status_retention=settings.job_status_retention,
+            visibility_margin=settings.job_visibility_margin,
+            clock=clock,
+        )
     return JobsRuntime(driver, clock=clock)
 
 

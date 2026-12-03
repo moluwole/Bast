@@ -140,3 +140,19 @@ async def test_progress_outside_a_running_job_names_the_problem() -> None:
     ctx = Context(actor=Actor(type="anonymous", id=None), organization_id=None)
     with pytest.raises(ConfigurationError, match="progress is only available inside a running job"):
         await ctx.progress(1, 10, "step")
+
+
+async def test_queue_driver_redis_builds_the_redis_driver_from_redis_url_and_closes_it(
+    fresh_process: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    from bast.jobs.drivers.redis import RedisDriver
+    from bast.jobs.runtime import JobsRuntime
+
+    app = Bast(features=["jobs"], settings=Settings(queue_driver="redis", redis_url=SecretStr(SECRET_URL)))
+    runtime = get_hooks().jobs
+    assert isinstance(runtime, JobsRuntime) and isinstance(runtime.driver, RedisDriver)
+    assert get_hooks().shutdown == (runtime.close,)
+    assert "hunter2" not in repr(runtime.driver) and "hunter2" not in str(vars(runtime.driver))
+    await _run_lifespan(app)  # closes its connection pool (it never connected)
+    assert runtime.driver.closed
+    assert "hunter2" not in caplog.text

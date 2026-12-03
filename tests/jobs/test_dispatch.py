@@ -15,9 +15,12 @@ from bast.hooks import get_hooks
 from bast.jobs import run_pending
 from bast.jobs.runtime import runtime
 from bast.pipeline import run_action
-from tests.jobs.conftest import SYSTEM, Build, Clock, audit_entries, driver, make_user, shop
+from tests.jobs.conftest import (
+    SYSTEM, Build, Clock, audit_entries, both_drivers, driver, make_user, nothing_stored, queued, shop,
+)  # fmt: skip
 
 
+@both_drivers
 async def test_a_job_queued_by_an_action_that_then_fails_is_never_queued(build: Build) -> None:
     await build()
     ada = await make_user("ada@x.io")
@@ -25,12 +28,12 @@ async def test_a_job_queued_by_an_action_that_then_fails_is_never_queued(build: 
         await run_action(
             registry["place_order"], {"label": "x", "fail": True}, actor=ada, organization_id=None, via="internal"
         )
-    assert driver().queued() == []
-    assert driver()._statuses == {}  # pyright: ignore[reportPrivateUsage]  # no status written either
+    assert await nothing_stored()  # no job, and no status either
     assert await run_pending() == 0
     assert shop().runs == []
 
 
+@both_drivers
 async def test_a_job_queued_by_a_rolled_back_context_is_never_queued(build: Build) -> None:
     await build()
     job_ids: list[str] = []
@@ -40,9 +43,10 @@ async def test_a_job_queued_by_a_rolled_back_context_is_never_queued(build: Buil
             raise RuntimeError("roll back")
     assert len(job_ids) == 1  # the id was handed out
     assert await runtime().driver.get_status(job_ids[0]) is None
-    assert driver().queued() == []
+    assert await queued() == []
 
 
+@both_drivers
 async def test_a_job_queued_by_a_successful_action_runs_as_the_queuing_user(build: Build) -> None:
     await build()
     ada = await make_user("ada@x.io")
@@ -64,18 +68,20 @@ async def test_a_job_queued_by_a_successful_action_runs_as_the_queuing_user(buil
     ]
     done = await runtime().driver.get_status(job_id)
     assert done is not None and (done.state, done.attempts, done.error) == ("succeeded", 1, None)
-    assert driver().queued() == []
+    assert await queued() == []
 
 
+@both_drivers
 async def test_a_policy_refusal_at_dispatch_reaches_the_caller_and_queues_nothing(build: Build) -> None:
     await build()
     reader = await make_user("reader@x.io", roles=())
     with pytest.raises(PolicyDenied):
         await run_action(registry["place_order"], {"label": "x"}, actor=reader, organization_id=None, via="internal")
-    assert driver().queued() == []
+    assert await queued() == []
     assert await run_pending() == 0
 
 
+@both_drivers
 async def test_record_parameters_are_loaded_for_the_policy_at_dispatch(build: Build) -> None:
     await build()
     ada = await make_user("ada@x.io")
@@ -96,13 +102,14 @@ async def test_invalid_inputs_raise_at_dispatch(build: Build, inputs: dict[str, 
     with pytest.raises(InvalidInput):
         async with context(actor=SYSTEM, org=None):
             await shop().RecordRun.dispatch(**inputs)
-    assert driver().queued() == []
+    assert await queued() == []
 
 
+@both_drivers
 async def test_outside_a_context_a_job_is_queued_at_once_as_a_system_actor(build: Build, clock: Clock) -> None:
     await build()
     job_id = await shop().RecordRun.dispatch(label="now")
-    [envelope] = driver().queued()
+    [envelope] = await queued()
     assert (envelope.job_id, envelope.actor, envelope.enqueued_at) == (
         job_id,
         ActorRef(type="system", id="dispatch", organization_id=None),
@@ -129,6 +136,7 @@ async def test_inside_a_context_the_actor_cannot_be_chosen(build: Build) -> None
             await shop().RecordRun.dispatch(label="x", actor=ada)
 
 
+@both_drivers
 async def test_a_delayed_job_waits_for_the_clock(build: Build, clock: Clock) -> None:
     await build()
     await shop().RecordRun.dispatch(label="later", delay=60)
@@ -139,6 +147,7 @@ async def test_a_delayed_job_waits_for_the_clock(build: Build, clock: Clock) -> 
     assert await run_pending() == 1
 
 
+@both_drivers
 async def test_a_failed_push_after_commit_is_logged_without_the_inputs(
     build: Build, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -1,6 +1,8 @@
-"""Apps with the `jobs` feature on the in-process queue (tests/apps/jobshop.py), a clock the
-tests move by hand, and helpers to read what the jobs did."""
+"""Apps with the `jobs` feature (tests/apps/jobshop.py) on the in-process queue, or on Redis for
+tests marked `both_drivers`; a clock the tests move by hand; and helpers to read what the jobs did
+and what the queue holds, whichever driver holds it."""
 
+import json
 import os
 import sys
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
@@ -17,9 +19,12 @@ from bast.audit import AuditEntry
 from bast.auth import User, hash_password
 from bast.auth.models import UserRole
 from bast.database import engine as bast_db
+from bast.jobs.drivers import QueueDriver
 from bast.jobs.drivers.memory import MemoryDriver
+from bast.jobs.envelope import Envelope
 from bast.jobs.runtime import JobsRuntime, runtime
 from bast.models import registry
+from tests.conftest import REDIS_PREFIX
 
 APP_MODULE = "tests.apps.jobshop"
 SECRET = SecretStr("jobs-tests-secret-key-at-least-32-bytes-long")
@@ -27,6 +32,9 @@ JOBS = ("database", "auth", "audit", "jobs")
 SYSTEM = system("test")
 
 type Build = Callable[..., Awaitable[Bast]]
+
+both_drivers = pytest.mark.parametrize("queue_driver", ["memory", "redis"], indirect=True)
+"""Run the test on the in-process queue and on Redis (skipped without `TEST_REDIS_URL`)."""
 
 
 class Clock:
@@ -48,10 +56,20 @@ def clock() -> Clock:
 
 
 @pytest.fixture
-async def build(tmp_path: Path, fresh_process: None, clock: Clock) -> AsyncIterator[Build]:
+def queue_driver(request: pytest.FixtureRequest) -> str:
+    """The queue the job shop runs on: "memory" unless the test is marked `both_drivers`."""
+    name: str = getattr(request, "param", "memory")
+    if name == "redis":
+        request.getfixturevalue("redis_url")
+    return name
+
+
+@pytest.fixture
+async def build(tmp_path: Path, fresh_process: None, clock: Clock, queue_driver: str) -> AsyncIterator[Build]:
     """Build the job shop with `features` (database, auth, audit and jobs by default) and its
-    tables; the jobs runtime and its queue run on `clock`."""
+    tables, on `queue_driver`; the jobs runtime and its queue run on `clock`."""
     apps: list[Bast] = []
+    redis_url = os.environ.get("TEST_REDIS_URL") if queue_driver == "redis" else None
 
     async def _build(features: Iterable[str] = JOBS, *, app_key: SecretStr | None = SECRET) -> Bast:
         sys.modules.pop(APP_MODULE, None)
@@ -59,20 +77,45 @@ async def build(tmp_path: Path, fresh_process: None, clock: Clock) -> AsyncItera
         app = Bast(
             modules=[APP_MODULE],
             features=features,
-            settings=Settings(database_url=url, app_key=app_key, queue_driver="memory"),
+            settings=Settings(
+                database_url=url,
+                app_key=app_key,
+                queue_driver="redis" if redis_url else "memory",
+                redis_url=SecretStr(redis_url) if redis_url else None,
+            ),
         )
         apps.append(app)
         if "jobs" in app.features:
             jobs = runtime()
             jobs.clock = clock
-            driver(jobs).clock = clock
+            if redis_url:
+                from bast.jobs.drivers.redis import RedisDriver
+
+                built = jobs.driver
+                assert isinstance(built, RedisDriver)  # what QUEUE_DRIVER=redis builds
+                jobs.driver = RedisDriver(
+                    redis_url,
+                    prefix=REDIS_PREFIX,
+                    status_retention=app.settings.job_status_retention,
+                    visibility_margin=app.settings.job_visibility_margin,
+                    clock=clock,
+                )
+                await built.close()
+            else:
+                memory = jobs.driver
+                assert isinstance(memory, MemoryDriver)
+                memory.clock = clock
+            runtimes.append(jobs)
         async with app.database.engine.begin() as conn:
             await conn.run_sync(registry.metadata.create_all)
         return app
 
+    runtimes: list[JobsRuntime] = []
     try:
         yield _build
     finally:
+        for jobs in runtimes:
+            await jobs.close()
         for app in apps:
             async with app.database.engine.begin() as conn:
                 await conn.run_sync(registry.metadata.drop_all)
@@ -80,10 +123,48 @@ async def build(tmp_path: Path, fresh_process: None, clock: Clock) -> AsyncItera
         bast_db.reset()
 
 
-def driver(jobs: JobsRuntime | None = None) -> MemoryDriver:
-    queue = (jobs or runtime()).driver
-    assert isinstance(queue, MemoryDriver)
-    return queue
+def driver() -> QueueDriver:
+    return runtime().driver
+
+
+async def queued() -> list[Envelope]:
+    """Every job waiting to run, due or not."""
+    queue = driver()
+    if isinstance(queue, MemoryDriver):
+        return queue.queued()
+    from bast.jobs.drivers.redis import RedisDriver
+
+    assert isinstance(queue, RedisDriver)
+    return await queue.queued()
+
+
+async def nothing_stored() -> bool:
+    """Whether the queue holds no job and no status at all."""
+    queue = driver()
+    if isinstance(queue, MemoryDriver):
+        return queue.queued() == [] and queue._statuses == {}  # pyright: ignore[reportPrivateUsage]
+    from bast.jobs.drivers.redis import RedisDriver
+
+    assert isinstance(queue, RedisDriver)
+    return [key async for key in queue.redis.scan_iter(match=f"{queue.prefix}*")] == []
+
+
+async def tamper(job_id: str, change: dict[str, Any]) -> None:
+    """Change the stored envelope of a waiting job, as someone who can write to the queue could."""
+    queue = driver()
+    if isinstance(queue, MemoryDriver):
+        stored = queue._ready  # pyright: ignore[reportPrivateUsage]
+        stored[job_id] = json.dumps({**json.loads(stored[job_id]), **change})
+        return
+    from bast.jobs.drivers.redis import RedisDriver
+
+    assert isinstance(queue, RedisDriver)
+    key = queue.job_key(job_id)
+    text = await queue.redis.hget(key, "envelope")  # pyright: ignore[reportGeneralTypeIssues]
+    await queue.redis.hset(key, "envelope", json.dumps({**json.loads(text), **change}))  # pyright: ignore[reportGeneralTypeIssues]
+    delivery = {name: str(value) for name, value in change.items() if name in ("attempt", "not_before")}
+    if delivery:  # the driver keeps a job's delivery state beside its envelope
+        await queue.redis.hset(key, mapping=delivery)  # pyright: ignore[reportGeneralTypeIssues]
 
 
 def shop() -> ModuleType:

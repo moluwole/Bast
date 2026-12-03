@@ -35,6 +35,10 @@ type JobState = Literal["queued", "running", "retrying", "succeeded", "failed", 
 FINISHED: Final[frozenset[str]] = frozenset({"succeeded", "failed", "denied"})
 """The states a job ends in."""
 
+REJECTED: Final = "EnvelopeRejected"
+"""The error of a job whose envelope was refused: a signature missing or wrong, or (in a driver)
+stored content that is not an envelope at all."""
+
 _KEY_LABEL: Final = b"bast.jobs"
 _UNSIGNED: Final = frozenset({"attempt", "not_before", "signature"})
 _FIELDS: Final = frozenset(

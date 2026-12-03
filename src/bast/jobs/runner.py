@@ -33,13 +33,12 @@ from bast.actions import ActionSpec, registry
 from bast.actors import resolve_actor
 from bast.errors import ConfigurationError, InvalidInput, NotFound, PolicyDenied, Unauthenticated
 from bast.jobs.drivers import QueueDriver
-from bast.jobs.envelope import Envelope, JobStatus, verify
+from bast.jobs.envelope import REJECTED, Envelope, JobStatus, verify
 from bast.jobs.job import Job
 from bast.jobs.runtime import running_job
 from bast.pipeline import record_audit, run_action
 
 MAX_BACKOFF: Final = 3600.0
-REJECTED: Final = "EnvelopeRejected"
 
 
 async def run_one(driver: QueueDriver, envelope: Envelope, *, clock: Callable[[], float] = time.time) -> None:

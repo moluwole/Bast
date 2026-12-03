@@ -113,6 +113,18 @@ class ImportRows(Job):
         await controls.release.wait()
 
 
+class ReadOnlyWriter(Job):
+    """Declare that it only reads, then try to write."""
+
+    policy = "jobs.anyone"
+    mutates = False
+    retries = 0
+
+    async def handle(self, ctx: Context, email: str) -> None:
+        runs.append(Run("read_only_writer", ctx.actor, ctx.organization_id, ctx.via, {"email": email}))
+        await User(email=email, password_hash="x", name="Nobody", is_active=True).save()
+
+
 class PlaceOrder(Action):
     """Queue a `RecordRun`, then fail if asked to."""
 

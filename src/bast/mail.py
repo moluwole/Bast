@@ -2,6 +2,11 @@
 
 `get_mailer()` returns the mailer chosen by `settings.mail_backend`, built once per settings
 object. `configure_mailer(m)` installs a mailer of your own (pass None to go back to settings).
+
+Actions send mail with `send_after_commit(ctx, to, subject, body)`: the message travels as the
+built-in event `MAIL_EVENT`, so it goes out only once the action has committed (never for a
+rolled-back action, and never while the action holds a database transaction). A delivery failure
+is logged, never raised: the action has already succeeded.
 """
 
 import asyncio
@@ -12,7 +17,9 @@ from dataclasses import dataclass, field
 from email.message import EmailMessage
 from typing import Protocol
 
+from bast.context import Context
 from bast.errors import ConfigurationError
+from bast.events import register_builtin
 from bast.settings import Settings, get_settings
 
 logger = logging.getLogger("bast.mail")
@@ -31,14 +38,22 @@ class Message:
 
 @dataclass
 class ConsoleMailer:
-    """Logs each message (body included: development only) and keeps it in `outbox`."""
+    """Delivers nothing: keeps each message in `outbox` (tests, development) and logs only its
+    recipient and subject, never the body (bodies carry reset and invitation tokens). The first
+    message sent warns that mail is not being delivered."""
 
     outbox: list[Message] = field(default_factory=lambda: [])
+    _warned: bool = field(default=False, repr=False)
 
     async def send(self, to: str, subject: str, body: str) -> None:
-        message = Message(to=to, subject=subject, body=body)
-        self.outbox.append(message)
-        logger.info("Mail to %s: %s\n%s", to, subject, body)
+        if not self._warned:
+            self._warned = True
+            logger.warning(
+                "Mail is not being delivered: the console mail backend only records messages "
+                "(set BAST_MAIL_BACKEND=smtp to send them)"
+            )
+        self.outbox.append(Message(to=to, subject=subject, body=body))
+        logger.info("Mail to %s: %s", to, subject)
 
 
 @dataclass
@@ -75,6 +90,24 @@ class SmtpMailer:
             if self.user is not None:
                 smtp.login(self.user, self.password or "")
             smtp.send_message(message)
+
+
+MAIL_EVENT = "bast.mail.send"
+
+
+def send_after_commit(ctx: Context, to: str, subject: str, body: str) -> None:
+    """Queue a message on `ctx`; it is delivered after the context commits."""
+    ctx.emit(MAIL_EVENT, Message(to=to, subject=subject, body=body))
+
+
+async def _deliver(message: Message) -> None:
+    try:
+        await get_mailer().send(message.to, message.subject, message.body)
+    except Exception:
+        logger.exception("Could not send mail %r to %s", message.subject, message.to)
+
+
+register_builtin(MAIL_EVENT, _deliver)
 
 
 _configured: Mailer | None = None

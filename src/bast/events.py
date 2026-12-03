@@ -13,17 +13,34 @@ logger = logging.getLogger("bast.events")
 Handler = Callable[[Any], Awaitable[None]]
 
 _handlers: dict[str, list[Handler]] = {}
+_builtin_handlers: dict[str, list[Handler]] = {}
 
 
 @contextmanager
 def _registry_snapshot() -> Generator[None]:
-    """Restore the handler registry on exit (test isolation)."""
+    """Restore the handler registry on exit (test isolation); built-in handlers always survive."""
     saved = {name: list(fns) for name, fns in _handlers.items()}
     try:
         yield
     finally:
         _handlers.clear()
         _handlers.update(saved)
+        for name, fns in _builtin_handlers.items():
+            registered = _handlers.setdefault(name, [])
+            for fn in fns:
+                if fn not in registered:
+                    registered.insert(0, fn)
+
+
+def register_builtin(name: str, handler: Handler) -> None:
+    """Framework-internal: register a built-in handler (e.g. auth mail); it survives test snapshots."""
+    if not inspect.iscoroutinefunction(handler):
+        raise ConfigurationError(f"Event handler for {name!r} must be an async function")
+    builtins = _builtin_handlers.setdefault(name, [])
+    if handler in builtins:
+        return
+    builtins.append(handler)
+    _handlers.setdefault(name, []).append(handler)
 
 
 def on[F: Handler](name: str) -> Callable[[F], F]:

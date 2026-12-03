@@ -13,7 +13,6 @@ in mail); the database stores their sha256 hashes, and passwords only as argon2 
 """
 
 import asyncio
-import logging
 import re
 from datetime import UTC, datetime, timedelta
 from functools import cache
@@ -28,12 +27,10 @@ from bast.auth.passwords import hash_password, verify_password
 from bast.auth.tokens import hash_token, issue_access_token, new_api_key, new_opaque_token
 from bast.context import Context, context, system
 from bast.errors import InvalidInput, PolicyDenied, Unauthenticated
-from bast.mail import get_mailer
+from bast.mail import send_after_commit
 from bast.models.base import Model
 from bast.settings import get_settings
 from bast.tenancy import Organization
-
-logger = logging.getLogger("bast.auth")
 
 MIN_PASSWORD_LENGTH: Final = 12
 PASSWORD_RESET_TTL: Final = timedelta(hours=1)
@@ -55,8 +52,24 @@ def _normalise_email(value: str) -> str:
 Email = Annotated[str, Field(max_length=320), AfterValidator(_normalise_email)]
 NewPassword = Annotated[str, Field(min_length=MIN_PASSWORD_LENGTH, max_length=1024)]
 Password = Annotated[str, Field(min_length=1, max_length=1024)]
-Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
-Role = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)]
+_ROLE_RE: Final = re.compile(r"[a-z][a-z0-9_-]{0,63}")
+
+
+def _printable(value: str) -> str:
+    if not value.isprintable():
+        raise ValueError("Must not contain control characters or line breaks")
+    return value
+
+
+def _role(value: str) -> str:
+    role = value.lower()
+    if not _ROLE_RE.fullmatch(role):
+        raise ValueError("Must be a role name: a letter, then letters, digits, '_' or '-' (at most 64)")
+    return role
+
+
+Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200), AfterValidator(_printable)]
+Role = Annotated[str, Field(max_length=64), AfterValidator(_role)]
 Token = Annotated[str, Field(min_length=1, max_length=512)]
 
 
@@ -118,7 +131,11 @@ def _require_organization(ctx: Context) -> int:
 
 
 def _check_grantable(ctx: Context, role: str) -> None:
-    """Only an owner may hand out the owner role."""
+    """An owner may grant any role; an admin any role except "owner".
+
+    Roles are plain names (lower case, see `Role`), so the wildcard "*" can never be granted.
+    An app that defines roles ranking above "admin" must guard them with its own policy.
+    """
     if role == "owner" and not ctx.actor.has_role("owner"):
         raise PolicyDenied("Only an owner can grant the owner role")
 
@@ -140,7 +157,11 @@ async def _unique_slug(name: str) -> str:
 
 
 class Register(Action):
-    """Create an account and a new organization owned by it; returns access and refresh tokens."""
+    """Create an account and a new organization owned by it; returns access and refresh tokens.
+
+    An email that is already registered is refused, which reveals that the account exists
+    (accepted for now; rate limiting is outside Core's scope).
+    """
 
     policy = "public"
     path = "/auth/register"
@@ -240,11 +261,7 @@ class RequestPasswordReset(Action):
             "Someone asked to reset the password of your account. If it was you, use this reset\n"
             f"token: {plaintext}\n\nIt expires in one hour. If it was not you, ignore this email."
         )
-        try:
-            await get_mailer().send(email, "Reset your password", body)
-        except Exception:
-            # The answer must not differ for existing accounts, so a mail failure is only logged.
-            logger.exception("Could not send the password reset email")
+        send_after_commit(ctx, email, "Reset your password", body)
         return {"ok": True}
 
 
@@ -296,7 +313,7 @@ class InviteMember(Action):
             f"You have been invited to join {organization.name} as {role}. To accept, use this invitation\n"
             f"token: {plaintext}\n\nIt expires in 7 days."
         )
-        await get_mailer().send(email, f"You are invited to join {organization.name}", body)
+        send_after_commit(ctx, email, f"You are invited to join {organization.name}", body)
         return {
             "id": invitation.id,
             "email": email,
@@ -319,6 +336,8 @@ class AcceptInvitation(Action):
         if invitation is None or invitation.accepted_at is not None or invitation.expires_at <= now:
             raise InvalidInput("Invalid or expired invitation", details={"token": "Invalid or expired"})
         user = await User.where(email=invitation.email).first()
+        if user is not None and not user.is_active:
+            raise InvalidInput("This account is disabled", details={"token": "Account disabled"})
         if user is None:
             if password is None or name is None:
                 given = (("password", password), ("name", name))

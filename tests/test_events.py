@@ -4,7 +4,7 @@ from typing import Any
 import pytest
 from sqlalchemy import text
 
-from bast import on
+from bast import events, on
 from bast.context import context, system
 from bast.db import Database
 from bast.errors import ConfigurationError
@@ -93,3 +93,11 @@ async def test_registry_isolated_between_tests_b() -> None:
     from bast import events
 
     assert events._handlers.get("leak") in (None, [])  # pyright: ignore[reportPrivateUsage]
+
+
+def test_builtin_handlers_survive_registry_snapshots() -> None:
+    from bast.mail import MAIL_EVENT, _deliver  # pyright: ignore[reportPrivateUsage]
+
+    with events._registry_snapshot():  # pyright: ignore[reportPrivateUsage]
+        events._handlers.clear()  # pyright: ignore[reportPrivateUsage]
+    assert events._handlers[MAIL_EVENT] == [_deliver]  # pyright: ignore[reportPrivateUsage]

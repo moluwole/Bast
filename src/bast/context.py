@@ -27,7 +27,9 @@ class Actor:
     roles: frozenset[str] = frozenset()
 
     def has_role(self, role: str) -> bool:
-        return "*" in self.roles or role in self.roles
+        """True if the actor holds `role`. The wildcard "*" counts only for system actors, so a
+        user or API key that somehow holds "*" (e.g. a legacy row) gains nothing from it."""
+        return role in self.roles or (self.type == "system" and "*" in self.roles)
 
 
 ANONYMOUS = Actor(type="anonymous", id=None)

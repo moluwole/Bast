@@ -1,0 +1,453 @@
+"""The generated GraphQL door (tests/apps/minishop.py served at /graphql)."""
+
+import logging
+import os
+import sys
+from collections.abc import AsyncIterator
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from pydantic import SecretStr
+from sqlalchemy import update
+
+from bast import Action, Bast, Context, Settings, policy, run_action, scope
+from bast import db as bast_db
+from bast import policies
+from bast.actions import registry as action_registry
+from bast.auth import Membership, User, hash_password, issue_access_token
+from bast.context import Actor, context, current_context, system
+from bast.errors import ConfigurationError
+from bast.models import registry
+from bast.models.query import Query
+from bast.tenancy import Organization
+from tests.support import shop_actions as _shop_actions  # noqa: F401  # registers once, outside any snapshot
+from tests.support.shop_models import Customer, Order
+
+SYSTEM = system("test")
+SECRET = SecretStr("graphql-tests-secret-key-at-least-32-bytes")
+APP_MODULE = "tests.apps.minishop"
+
+
+def _settings(tmp_path: Path, **overrides: Any) -> Settings:
+    url = os.environ.get("BAST_TEST_DATABASE_URL") or f"sqlite+aiosqlite:///{tmp_path}/graphql.db"
+    return Settings(database_url=url, secret_key=SECRET, **overrides)
+
+
+def _fresh_import() -> None:
+    sys.modules.pop(APP_MODULE, None)
+
+
+@pytest.fixture
+async def app(tmp_path: Path) -> AsyncIterator[Bast]:
+    _fresh_import()
+    built = Bast(modules=[APP_MODULE], settings=_settings(tmp_path))
+    engine = built.database.engine
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(registry.metadata.create_all)
+        yield built
+    finally:
+        async with engine.begin() as conn:
+            await conn.run_sync(registry.metadata.drop_all)
+        await engine.dispose()
+        bast_db.reset()
+
+
+@pytest.fixture
+async def client(app: Bast) -> AsyncIterator[httpx.AsyncClient]:
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+        yield c
+
+
+async def make_member(email: str, role: str = "owner") -> tuple[int, dict[str, str]]:
+    """An organization and a member of it; returns (organization id, auth headers)."""
+    async with context(actor=SYSTEM, org=None):
+        org = Organization(name=email, slug=email.split("@")[0])
+        await org.save()
+        user = User(email=email, password_hash=hash_password("correct horse battery"), name="Member")
+        await user.save()
+        await Membership(user_id=user.id, organization_id=org.id, role=role).save()
+    token = issue_access_token(user.id)
+    return org.id, {"Authorization": f"Bearer {token}", "X-Organization": str(org.id)}
+
+
+async def add_member(org: int, email: str, role: str) -> dict[str, str]:
+    """Another member of an existing organization; returns their auth headers."""
+    async with context(actor=SYSTEM, org=None):
+        user = User(email=email, password_hash=hash_password("correct horse battery"), name="Member")
+        await user.save()
+        await Membership(user_id=user.id, organization_id=org, role=role).save()
+    return {"Authorization": f"Bearer {issue_access_token(user.id)}", "X-Organization": str(org)}
+
+
+async def make_order(org: int, total: str = "12.50", name: str = "Ada", nickname: str | None = None) -> int:
+    async with context(actor=SYSTEM, org=org):
+        customer = Customer(name=name, email=f"{name.lower()}@x.io", nickname=nickname)
+        await customer.save()
+        order = Order(customer_id=customer.id, total=Decimal(total))
+        await order.save()
+        return order.id
+
+
+async def gql(
+    client: httpx.AsyncClient, query: str, headers: dict[str, str] | None = None, **variables: Any
+) -> dict[str, Any]:
+    response = await client.post("/graphql", json={"query": query, "variables": variables}, headers=headers or {})
+    assert response.status_code == 200, response.text
+    body: dict[str, Any] = response.json()
+    return body
+
+
+def codes(body: dict[str, Any]) -> list[str]:
+    return [error["extensions"]["code"] for error in body.get("errors") or []]
+
+
+# --- queries and mutations ------------------------------------------------------------------------
+
+
+async def test_query_list_and_get(client: httpx.AsyncClient) -> None:
+    org, auth = await make_member("owner@shop.io")
+    first = await make_order(org, "12.5", name="Ada")
+    await make_order(org, "3", name="Bob")
+
+    listed = await gql(
+        client,
+        "{ orders(first: 1) { items { id total status customerId organizationId createdAt } nextCursor } }",
+        auth,
+    )
+    assert "errors" not in listed, listed
+    page = listed["data"]["orders"]
+    assert page["items"] == [
+        {
+            "id": first,
+            "total": "12.50",
+            "status": "pending",
+            "customerId": page["items"][0]["customerId"],
+            "organizationId": org,
+            "createdAt": page["items"][0]["createdAt"],
+        }
+    ]
+    assert page["items"][0]["createdAt"].endswith("Z")
+    cursor = page["nextCursor"]
+    assert isinstance(cursor, str)
+    rest = await gql(client, "query($after: String) { orders(after: $after) { items { total } nextCursor } }", auth, after=cursor)
+    assert rest["data"]["orders"] == {"items": [{"total": "3.00"}], "nextCursor": None}
+
+    filtered = await gql(client, '{ customers(name: "Bob") { items { name email nickname } } }', auth)
+    assert filtered["data"]["customers"]["items"] == [{"name": "Bob", "email": "bob@x.io", "nickname": None}]
+
+    fetched = await gql(client, "query($id: Int!) { order(id: $id) { id total } }", auth, id=first)
+    assert fetched["data"]["order"] == {"id": first, "total": "12.50"}
+
+    counted = await gql(client, "{ countOrders }", auth)
+    assert counted["data"] == {"countOrders": 2}
+
+
+async def test_mutation_resource_action(client: httpx.AsyncClient) -> None:
+    org, auth = await make_member("owner@shop.io")
+    order_id = await make_order(org)
+
+    approved = await gql(
+        client,
+        "mutation($id: Int!) { approveOrder(orderId: $id, note: \"fine\") { id status } }",
+        auth,
+        id=order_id,
+    )
+    assert "errors" not in approved, approved
+    assert approved["data"]["approveOrder"] == {"id": order_id, "status": "approved"}
+
+    created = await gql(client, 'mutation { createCustomer(name: "Cy", email: "cy@x.io") { id name nickname } }', auth)
+    customer_id = created["data"]["createCustomer"]["id"]
+    assert created["data"]["createCustomer"]["nickname"] is None
+
+    patched = await gql(
+        client, 'mutation($id: Int!) { updateCustomer(id: $id, nickname: "Cee") { name nickname } }', auth, id=customer_id
+    )
+    assert patched["data"]["updateCustomer"] == {"name": "Cy", "nickname": "Cee"}
+
+    checkout = await gql(
+        client, 'mutation($id: Int!) { checkout(customerId: $id, total: "3.10") { total customer { name } } }', auth, id=customer_id
+    )
+    assert "errors" not in checkout, checkout
+    assert checkout["data"]["checkout"] == {"total": "3.10", "customer": {"name": "Cy"}}
+
+    # (Cy now has an order, so delete a customer without one.)
+    spare = await gql(client, 'mutation { createCustomer(name: "Di", email: "di@x.io") { id } }', auth)
+    spare_id = spare["data"]["createCustomer"]["id"]
+    deleted = await gql(client, "mutation($id: Int!) { deleteCustomer(id: $id) }", auth, id=spare_id)
+    assert deleted["data"] == {"deleteCustomer": True}
+    gone = await gql(client, "query($id: Int!) { customer(id: $id) { id } }", auth, id=spare_id)
+    assert codes(gone) == ["not_found"]
+
+    # Mutations are audited like any other door, with via="graphql".
+    async with context(actor=SYSTEM, org=None):
+        from bast.audit import AuditEntry
+
+        vias = {entry.via for entry in await AuditEntry.query().get()}
+    assert vias == {"graphql"}
+
+
+async def test_error_extensions_code(client: httpx.AsyncClient) -> None:
+    org, auth = await make_member("viewer@shop.io", role="viewer")
+    order_id = await make_order(org)
+
+    denied = await gql(client, "mutation($id: Int!) { approveOrder(orderId: $id) { id } }", auth, id=order_id)
+    assert denied["data"] is None
+    assert denied["errors"][0]["message"] == "You are not allowed to do this"
+    assert denied["errors"][0]["extensions"] == {"code": "forbidden"}
+    assert denied["errors"][0]["path"] == ["approveOrder"]
+
+    _, owner = await make_member("owner@shop.io")
+    invalid = await gql(client, 'mutation { checkout(customerId: 1, total: "lots") { id } }', owner)
+    assert codes(invalid) == ["validation_error"]
+    details = invalid["errors"][0]["extensions"]["details"]
+    assert [d["loc"] for d in details] == [["total"]]
+
+    unauthenticated = await gql(client, "{ countOrders }", {"Authorization": "Bearer nope"})
+    assert codes(unauthenticated) == ["unauthenticated"]
+
+    anonymous = await gql(client, "{ customers { items { id } } }")
+    assert codes(anonymous) == ["forbidden"]
+
+    # Another organization's record is not found, never forbidden.
+    other_org, _ = await make_member("other@shop.io")
+    theirs = await make_order(other_org)
+    hidden = await gql(client, "query($id: Int!) { order(id: $id) { id } }", owner, id=theirs)
+    assert codes(hidden) == ["not_found"]
+
+    # Errors in the query itself.
+    syntax = await gql(client, "{ orders(", owner)
+    assert codes(syntax) == ["bad_request"]
+    unknown = await gql(client, "{ nothingHere }", owner)
+    assert codes(unknown) == ["bad_request"]
+
+
+async def test_unhandled_exception_is_masked_and_logged(
+    client: httpx.AsyncClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.ERROR, logger="bast.graphql"):
+        body = await gql(client, "{ explode }")
+    assert body["errors"] == [
+        {
+            "message": "Internal server error",
+            "locations": [{"line": 1, "column": 3}],
+            "path": ["explode"],
+            "extensions": {"code": "internal_error"},
+        }
+    ]
+    assert body["data"] is None
+    logged = [r for r in caplog.records if r.name == "bast.graphql"]
+    assert logged and logged[0].exc_info is not None
+    assert "secret-detail-1234" in str(logged[0].exc_info[1])
+
+
+async def test_public_action_ignores_org_header(client: httpx.AsyncClient) -> None:
+    org, auth = await make_member("owner@shop.io")
+    anon = await gql(client, "{ ping }", {"X-Organization": str(org)})
+    assert anon["data"]["ping"] == {"reply": "pong", "organization_id": None, "actor": "anonymous"}
+    signed = await gql(client, '{ ping(message: "hi") countOrders }', auth)
+    assert signed["data"] == {"ping": {"reply": "hi", "organization_id": None, "actor": "user"}, "countOrders": 0}
+    bad = await gql(client, "{ ping }", {"Authorization": "Bearer nope"})
+    assert codes(bad) == ["unauthenticated"]
+
+    login = await gql(
+        client,
+        'mutation { login(email: "owner@shop.io", password: "correct horse battery") }',
+        {"X-Organization": "999"},
+    )
+    assert "errors" not in login, login
+    assert set(login["data"]["login"]) >= {"access_token", "refresh_token"}
+
+
+async def test_duplicate_org_header_is_rejected(client: httpx.AsyncClient) -> None:
+    org, auth = await make_member("owner@shop.io")
+    headers = [("Authorization", auth["Authorization"]), ("X-Organization", str(org)), ("x-organization", str(org))]
+    response = await client.post("/graphql", json={"query": "{ countOrders }"}, headers=headers)
+    assert codes(response.json()) == ["validation_error"]
+
+
+# --- nested relations (Review Focus 4) ------------------------------------------------------------
+
+
+async def test_nested_relation_respects_org_scope(client: httpx.AsyncClient) -> None:
+    org, auth = await make_member("owner@shop.io")
+    other_org, _ = await make_member("other@shop.io")
+    order_id = await make_order(org)
+    async with context(actor=SYSTEM, org=other_org):
+        foreign = Customer(name="Mallory", email="m@evil.io")
+        await foreign.save()
+    # Smuggle the other organization's customer onto this order behind the framework's back.
+    async with context(actor=SYSTEM, org=org):
+        ctx = current_context()
+        await ctx.session.execute(update(Order.__table__).where(Order.__table__.c.id == order_id).values(customer_id=foreign.id))
+
+    body = await gql(client, "query($id: Int!) { order(id: $id) { id customerId customer { name email } } }", auth, id=order_id)
+    assert "errors" not in body, body
+    assert body["data"]["order"] == {"id": order_id, "customerId": foreign.id, "customer": None}
+    assert "Mallory" not in str(body)
+
+    listed = await gql(client, "{ orders { items { customer { name } } } }", auth)
+    assert listed["data"]["orders"]["items"] == [{"customer": None}]
+
+
+async def test_nested_relation_respects_policy_scope(client: httpx.AsyncClient) -> None:
+    org, owner = await make_member("owner@shop.io")
+    viewer = await add_member(org, "viewer@shop.io", "viewer")
+    secret_order = await make_order(org, name="Vip", nickname="secret")
+    plain_order = await make_order(org, name="Ada")
+
+    @scope(Customer)
+    def _hide_vips(actor: Actor, query: Query[Customer]) -> Query[Customer]:
+        return query if "owner" in actor.roles else query.where(nickname__isnull=True)
+
+    query = "query($id: Int!) { order(id: $id) { customer { name } } }"
+    assert (await gql(client, query, owner, id=secret_order))["data"]["order"] == {"customer": {"name": "Vip"}}
+    hidden = await gql(client, query, viewer, id=secret_order)
+    assert "errors" not in hidden, hidden
+    assert hidden["data"]["order"] == {"customer": None}
+    visible = await gql(client, query, viewer, id=plain_order)
+    assert visible["data"]["order"] == {"customer": {"name": "Ada"}}
+
+
+async def test_nested_relation_checks_target_get_policy(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    org, owner = await make_member("owner@shop.io")
+    viewer = await add_member(org, "viewer@shop.io", "viewer")
+    order_id = await make_order(org)
+
+    def owners_only(actor: Actor, record: Any | None) -> bool:
+        return "owner" in actor.roles
+
+    monkeypatch.setitem(policies._policies, "customers.get", owners_only)  # pyright: ignore[reportPrivateUsage]
+    query = "query($id: Int!) { order(id: $id) { id customer { name } } }"
+    assert (await gql(client, query, owner, id=order_id))["data"]["order"]["customer"] == {"name": "Ada"}
+    denied = await gql(client, query, viewer, id=order_id)
+    assert denied["data"]["order"] == {"id": order_id, "customer": None}
+    assert codes(denied) == ["forbidden"]
+    assert denied["errors"][0]["path"] == ["order", "customer"]
+
+
+# --- transport ------------------------------------------------------------------------------------
+
+
+async def test_transport_rules(client: httpx.AsyncClient) -> None:
+    # Queries over GET are not served (no caching of authenticated data, no side effects via links).
+    got = await client.get("/graphql", params={"query": "{ ping }"})
+    assert got.status_code == 405
+    # No GraphiQL by default.
+    page = await client.get("/graphql", headers={"Accept": "text/html"})
+    assert page.status_code == 405
+    # Only JSON bodies: a form or text/plain post (a cross-site form) is refused.
+    form = await client.post("/graphql", content=b"query={ ping }", headers={"Content-Type": "text/plain"})
+    assert form.status_code == 400
+    assert form.json()["error"]["code"] == "bad_request"
+    broken = await client.post("/graphql", content=b"{not json", headers={"Content-Type": "application/json"})
+    assert broken.status_code == 400
+    # No batching.
+    batch = await client.post("/graphql", json=[{"query": "{ ping }"}, {"query": "{ ping }"}])
+    assert batch.status_code == 400
+    # Introspection stays on.
+    introspected = await gql(client, "{ __schema { queryType { name } mutationType { name } } }")
+    assert introspected["data"]["__schema"] == {"queryType": {"name": "Query"}, "mutationType": {"name": "Mutation"}}
+
+
+async def test_graphql_ide_setting(tmp_path: Path) -> None:
+    _fresh_import()
+    built = Bast(modules=[APP_MODULE], settings=_settings(tmp_path, graphql_ide=True))
+    try:
+        transport = httpx.ASGITransport(app=built)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+            page = await c.get("/graphql", headers={"Accept": "text/html"})
+            query = await c.get("/graphql", params={"query": "{ ping }"})
+        assert page.status_code == 200 and "graphiql" in page.text.lower()
+        # Serving the IDE does not enable queries over GET.
+        assert query.status_code >= 400 and "pong" not in query.text, query.text
+    finally:
+        await built.database.engine.dispose()
+        bast_db.reset()
+
+
+# --- the schema -----------------------------------------------------------------------------------
+
+
+def test_schema_shape(app: Bast) -> None:
+    sdl = app.graphql_schema.as_str()
+    for expected in (
+        "type Order {",
+        "total: String!",
+        "createdAt: DateTime!",
+        "customer: Customer",
+        "type OrderPage {",
+        "items: [Order!]!",
+        "nextCursor: String",
+        "orders(first: Int, after: String, customerId: Int, total: String, status: String): OrderPage!",
+        "order(id: Int!): Order!",
+        "countOrders: Int!",
+        "approveOrder(orderId: Int!, note: String): Order!",
+        "createOrderNote(orderId: Int!, text: String!): String!",
+        "checkout(customerId: Int!, total: String!): Order!",
+        "deleteCustomer(id: Int!): Boolean!",
+        "ping(message: String): JSON!",
+        "login(email: String!, password: String!): JSON!",
+    ):
+        assert expected in sdl, expected
+    # Order exposes no create; OrderItem exposes nothing, so Order has no `items` relation.
+    assert "createOrder(" not in sdl and "OrderItem" not in sdl
+    # createOrderNote does not mutate, so it is a query; approveOrder is a mutation.
+    query_block = sdl.split("type Query {")[1].split("}")[0]
+    assert "createOrderNote" in query_block and "approveOrder" not in query_block
+
+
+def test_name_collision_fails_app_build(tmp_path: Path) -> None:
+    _fresh_import()
+
+    class Orders(Action):
+        """Clash with the generated list query."""
+
+        policy = "public"
+        mutates = False
+
+        async def handle(self, ctx: Context) -> int:
+            return 0
+
+    with pytest.raises(ConfigurationError, match="orders"):
+        Bast(modules=[APP_MODULE], settings=_settings(tmp_path))
+    bast_db.reset()
+
+
+# --- internal actions (ruling R15) ----------------------------------------------------------------
+
+
+async def test_internal_action_is_not_exposed(app: Bast, client: httpx.AsyncClient) -> None:
+    class Recalculate(Action):
+        """Recalculate something; only ever called from code."""
+
+        policy = "internal.recalculate"
+        internal = True
+
+        async def handle(self, ctx: Context) -> int:
+            return 42
+
+    policy("internal.recalculate")(lambda actor, record: True)
+    spec = action_registry["recalculate"]
+    assert spec.internal
+    rebuilt = Bast(modules=[APP_MODULE], settings=app.settings)
+    assert "recalculate" not in {s.name for s in rebuilt.specs}
+    transport = httpx.ASGITransport(app=rebuilt)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+        assert (await c.post("/api/recalculate", json={})).status_code == 404
+        body = (await c.post("/graphql", json={"query": "mutation { recalculate }"})).json()
+        assert codes(body) == ["bad_request"]
+    assert "recalculate" not in rebuilt.graphql_schema.as_str()
+    # Still an action: code can run it.
+    assert await run_action(spec, {}, actor=SYSTEM, organization_id=None, via="internal") == 42
+    await rebuilt.database.engine.dispose()
+
+
+def test_internal_flag_defaults_off() -> None:
+    assert not action_registry["approve_order"].internal

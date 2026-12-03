@@ -54,6 +54,8 @@ class ActionSpec:
     path: str | None
     crud_op: CrudOp | None = None
     """For generated CRUD actions: which operation this is (doors route and name by it)."""
+    internal: bool = False
+    """Never exposed by a door (REST, GraphQL); callable from code via `run_action`."""
 
 
 class Action:
@@ -75,6 +77,8 @@ class Action:
     mutates: ClassVar[bool] = True
     audit_reads: ClassVar[bool] = False
     path: ClassVar[str | None] = None
+    internal: ClassVar[bool] = False
+    """True for actions only code may run: no door (REST, GraphQL) exposes them."""
     name: ClassVar[str | None] = None
     crud_op: ClassVar[CrudOp | None] = None
     resource: ClassVar[type[Model] | None] = None
@@ -180,6 +184,7 @@ def _build_spec(cls: type[Action]) -> ActionSpec:
         audit_reads=bool(cls.audit_reads),
         path=cls.path,
         crud_op=cls.__dict__.get("crud_op"),
+        internal=bool(cls.internal),
     )
 
 

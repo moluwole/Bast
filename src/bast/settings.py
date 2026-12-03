@@ -24,6 +24,8 @@ class Settings(BaseSettings):
     smtp_user: str | None = None
     smtp_password: SecretStr | None = None
     mail_from: str | None = None
+    graphql_ide: bool = False
+    """Serve GraphiQL at GET /graphql (off by default; introspection is always on)."""
 
 
 _settings: Settings | None = None

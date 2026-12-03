@@ -1,0 +1,592 @@
+"""The GraphQL door: a schema generated from ActionSpecs, served at `POST /graphql`.
+
+Naming (fields and arguments are camelCase: `customer_id` -> `customerId`):
+
+    list    Query     <plural>(first, after, <filters>): <Type>Page!   (`OrderPage { items, nextCursor }`)
+    get     Query     <singular>(id): <Type>!
+    other actions that do not mutate         Query     <camel name>(<inputs>)
+    every mutating action                    Mutation  <camel name>(<inputs>)
+
+`id` fills the first record parameter of the generated get/update/delete; other actions take
+their record parameters as `<param>Id`. Two fields or types with the same name are a
+`ConfigurationError` when the schema is built.
+
+Types: a model is an object type named after it, with its output fields (`Decimal` as `String`,
+datetimes as `DateTime` in the REST spelling, JSON dicts as `JSON`, `Literal` as `String`), plus a
+field per relation whose target model is itself served through `get` or `list`: belongs-to as a
+nullable object, has-many as a list. An action returning `None` answers `true`; results that are
+not models, pages or scalars are `JSON`.
+
+Every action field: the request's caller (resolved at most once per request, see
+`_RequestContext`) -> `run_action(..., via="graphql")`. Relation fields load through
+`Model.related()` inside a read-only context for the same actor and organization as the field that
+produced the parent, so organization scoping and policy scopes apply exactly as they do to a
+top-level query; the target's own `get` (or `list`) policy is checked too. A record hidden by
+either scope resolves to `null`.
+
+Errors: a `BastError` becomes a GraphQL error with its message and `extensions.code` (and
+`extensions.details` for `validation_error`); errors in the request itself (syntax, unknown
+fields, bad variables) get code `bad_request`; anything else is logged on the `bast.graphql`
+logger and shown only as "Internal server error" with code `internal_error`.
+
+Transport: POST with a JSON body only (no GET queries, no batching, no multipart); GraphiQL only
+when `Settings.graphql_ide` is set; introspection is on. GraphQL answers 200 even when a field
+fails: the errors are in the body.
+"""
+
+import asyncio
+import inspect
+import logging
+import re
+import types
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from datetime import date, datetime
+from decimal import Decimal
+from typing import Annotated, Any, Final, Literal, NewType, Optional, Union, cast, get_args, get_origin
+
+import strawberry
+from graphql import GraphQLError
+from starlette.requests import Request
+from starlette.responses import Response
+from starlette.types import Receive, Scope, Send
+from strawberry.asgi import GraphQL
+from strawberry.http import GraphQLHTTPResponse
+from cross_web import HTTPException as StrawberryHTTPException
+from strawberry.scalars import JSON
+from strawberry.schema.config import StrawberryConfig
+from strawberry.types.scalar import ScalarDefinition
+from strawberry.types import ExecutionContext, ExecutionResult
+from strawberry.types.field import StrawberryField
+
+from bast import policies
+from bast.actions import ActionSpec
+from bast.auth.request import resolve_request
+from bast.context import Actor, context
+from bast.doors import error_details, has_organization, is_public, without_organization
+from bast.errors import BastError, ConfigurationError, InvalidInput
+from bast.models.base import Model, Relation, snake_case
+from bast.models.fields import is_json_dict
+from bast.models.query import Page
+from bast.pipeline import run_action
+from bast.serialization import to_jsonable
+from bast.settings import Settings
+
+logger = logging.getLogger("bast.graphql")
+
+PATH: Final = "/graphql"
+_INTERNAL_MESSAGE: Final = "Internal server error"
+_NAME_RE: Final = re.compile(r"[_A-Za-z][_0-9A-Za-z]*")
+_RESERVED_TYPE_NAMES: Final = frozenset(
+    {"Query", "Mutation", "Subscription", "String", "Int", "Float", "Boolean", "ID", "DateTime", "Date", "JSON"}
+)
+
+
+def camel(name: str) -> str:
+    """`customer_id` -> `customerId`."""
+    head, *rest = name.split("_")
+    return head + "".join(part[:1].upper() + part[1:] for part in rest)
+
+
+# --- scalars --------------------------------------------------------------------------------------
+
+
+def _passthrough_text(value: object) -> str:
+    if isinstance(value, datetime | date):
+        return cast(str, to_jsonable(value))
+    if isinstance(value, str):  # already in its JSON spelling (see `_Row`)
+        return value
+    raise TypeError(f"Expected a date or datetime, got {type(value).__name__}")
+
+
+def _parse_text(value: object) -> str:
+    """Inputs stay strings: the action's input model parses and validates them."""
+    if not isinstance(value, str):
+        raise ValueError("Expected an ISO-8601 string")
+    return value
+
+
+DateTimeScalar = NewType("DateTimeScalar", str)
+DateScalar = NewType("DateScalar", str)
+
+_SCALARS: Final[dict[object, ScalarDefinition]] = {
+    DateTimeScalar: strawberry.scalar(
+        name="DateTime",
+        description="An ISO-8601 date and time with its offset (UTC as `Z`).",
+        serialize=_passthrough_text,
+        parse_value=_parse_text,
+    ),
+    DateScalar: strawberry.scalar(
+        name="Date", description="An ISO-8601 date.", serialize=_passthrough_text, parse_value=_parse_text
+    ),
+}
+
+
+def _strip_annotated(tp: Any) -> Any:
+    while get_origin(tp) is Annotated:
+        tp = get_args(tp)[0]
+    return tp
+
+
+def _unwrap_optional(tp: Any) -> tuple[Any, bool]:
+    tp = _strip_annotated(tp)
+    origin = get_origin(tp)
+    if origin is Union or origin is types.UnionType:
+        args = get_args(tp)
+        rest = [arg for arg in args if arg is not type(None)]
+        if len(rest) == 1 and len(rest) < len(args):
+            return _strip_annotated(rest[0]), True
+    return tp, False
+
+
+def _value_type(tp: Any) -> Any:
+    """The GraphQL type (as a Strawberry annotation) of a non-model value; JSON when nothing fits."""
+    if tp is bool or tp is int or tp is float or tp is str:
+        return tp
+    if tp is Decimal:
+        return str
+    if tp is datetime:
+        return DateTimeScalar
+    if tp is date:
+        return DateScalar
+    if get_origin(tp) is Literal and all(isinstance(value, str) for value in get_args(tp)):
+        return str
+    if get_origin(tp) is list:
+        args = get_args(tp)
+        if len(args) == 1:
+            inner, nullable = _unwrap_optional(args[0])
+            item = _value_type(inner)
+            return list[Optional[item]] if nullable else list[item]  # noqa: UP045
+    return JSON
+
+
+def _nullable(tp: Any, nullable: bool) -> Any:
+    return Optional[tp] if nullable else tp  # noqa: UP045  (Strawberry needs a runtime type here)
+
+
+# --- runtime values -------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _Caller:
+    actor: Actor
+    organization_id: int | None
+
+
+class _Row:
+    """A model instance as GraphQL reads it: its output fields in their JSON spelling (read by
+    `_read_field`), plus the record and caller its relation fields load with."""
+
+    __slots__ = ("record", "caller", "values")
+
+    def __init__(self, record: Model, caller: _Caller) -> None:
+        self.record = record
+        self.caller = caller
+        self.values = cast(dict[str, Any], to_jsonable(record))
+
+
+def _read_field(root: Any, name: str) -> object:
+    """Strawberry's default resolver: a `_Row`'s fields come from its values, never its attributes."""
+    if isinstance(root, _Row):
+        return root.values[name]
+    return getattr(root, name)
+
+
+@dataclass(frozen=True)
+class _PageRow:
+    items: list[_Row]
+    next_cursor: str | None
+
+
+@dataclass(frozen=True)
+class _Output:
+    """How an action's result becomes a GraphQL value."""
+
+    kind: Literal["model", "page", "models", "none", "value"]
+
+    def present(self, value: Any, caller: _Caller) -> Any:
+        if self.kind == "none":
+            return True
+        if value is None:
+            return None
+        if self.kind == "model":
+            return _Row(cast(Model, value), caller)
+        if self.kind == "page":
+            page = cast(Page[Model], value)
+            return _PageRow([_Row(item, caller) for item in page.items], page.next_cursor)
+        if self.kind == "models":
+            return [_Row(item, caller) for item in cast(list[Model], value)]
+        return to_jsonable(value)
+
+
+# --- errors ---------------------------------------------------------------------------------------
+
+
+def _client_error(exc: BastError) -> GraphQLError:
+    extensions: dict[str, Any] = {"code": exc.code}
+    if isinstance(exc, InvalidInput):
+        extensions["details"] = error_details(exc)
+    return GraphQLError(exc.message, extensions=extensions)
+
+
+def _internal_error() -> GraphQLError:
+    return GraphQLError(_INTERNAL_MESSAGE, extensions={"code": "internal_error"})
+
+
+def _as_graphql_error(exc: Exception, where: str) -> GraphQLError:
+    """A resolver's exception as the error the client may see (logging what it may not)."""
+    if isinstance(exc, BastError) and exc.status < 500:
+        return _client_error(exc)
+    logger.error("Unhandled error in %s", where, exc_info=exc)
+    return _internal_error()
+
+
+def _format_error(error: GraphQLError) -> dict[str, Any]:
+    formatted = dict(error.formatted)
+    code = (error.extensions or {}).get("code")
+    if code is not None:
+        return formatted
+    if error.path is None:
+        # The request itself is wrong (syntax, validation, variables): GraphQL's message is about
+        # the query, never about the server.
+        formatted["extensions"] = {"code": "bad_request"}
+        return formatted
+    formatted["message"] = _INTERNAL_MESSAGE
+    formatted["extensions"] = {"code": "internal_error"}
+    return formatted
+
+
+class _Schema(strawberry.Schema):
+    def process_errors(self, errors: list[GraphQLError], execution_context: ExecutionContext | None = None) -> None:
+        """Log only errors that escaped every resolver (the resolvers log their own)."""
+        for error in errors:
+            original = error.original_error
+            if error.path is not None and original is not None and not isinstance(original, GraphQLError):
+                logger.error("Unhandled error at %s", ".".join(str(key) for key in error.path), exc_info=original)
+
+
+# --- the request ----------------------------------------------------------------------------------
+
+
+class _RequestContext:
+    """Per-request state: the caller, resolved at most once per request per header variant.
+
+    Usually that is one `resolve_request` call. Only a request that sends the organization header
+    and also calls a "public" action needs a second (without the header, ruling R14), so public
+    actions see exactly what REST shows them.
+    """
+
+    def __init__(self, request: Request, settings: Settings) -> None:
+        self.request = request
+        self._settings = settings
+        self._resolved: dict[bool, tuple[Actor, int | None] | BastError] = {}
+        self._resolve_lock = asyncio.Lock()
+        self.nested_lock = asyncio.Lock()
+        """Relation fields load one at a time, so a request holds at most one extra connection."""
+
+    async def caller(self, spec: ActionSpec) -> _Caller:
+        headers = self.request.headers
+        stripped = is_public(spec) and has_organization(headers, self._settings)
+        async with self._resolve_lock:
+            if stripped not in self._resolved:
+                try:
+                    source = without_organization(headers, self._settings) if stripped else headers
+                    self._resolved[stripped] = await resolve_request(source, self._settings)
+                except BastError as exc:
+                    self._resolved[stripped] = exc
+            outcome = self._resolved[stripped]
+        if isinstance(outcome, BastError):
+            raise outcome
+        actor, organization_id = outcome
+        return _Caller(actor, None if is_public(spec) else organization_id)
+
+
+class GraphQLApp(GraphQL[_RequestContext, None]):
+    """Strawberry's ASGI view with Bast's transport rules and error format."""
+
+    def __init__(self, schema: strawberry.Schema, settings: Settings) -> None:
+        super().__init__(
+            schema,
+            graphql_ide="graphiql" if settings.graphql_ide else None,
+            allow_queries_via_get=False,
+            multipart_uploads_enabled=False,
+        )
+        self._settings = settings
+
+    async def get_context(self, request: Any, response: Any) -> _RequestContext:
+        return _RequestContext(cast(Request, request), self._settings)
+
+    async def process_result(self, request: Request, result: ExecutionResult) -> GraphQLHTTPResponse:
+        response: GraphQLHTTPResponse = {"data": result.data}
+        if result.errors:
+            response["errors"] = [_format_error(error) for error in result.errors]
+        return response
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":  # no subscriptions: nothing is served over websockets
+            return
+        response: Response
+        try:
+            response = await self.run(Request(scope, receive))
+        except StrawberryHTTPException as exc:
+            from bast.rest import error_body, json_response
+
+            code = {404: "not_found", 405: "method_not_allowed"}.get(exc.status_code, "bad_request")
+            response = json_response(error_body(code, exc.reason), exc.status_code)
+        await response(scope, receive, send)
+
+
+# --- building the schema --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _Arg:
+    param: str  # the resolver's Python parameter
+    field: str  # the action input field
+    graphql_name: str
+    annotation: Any
+    optional: bool
+
+
+def _check_name(name: str, what: str) -> str:
+    if not _NAME_RE.fullmatch(name) or name.startswith("__"):
+        raise ConfigurationError(f"GraphQL: {what} {name!r} is not a valid GraphQL name")
+    return name
+
+
+class _Builder:
+    def __init__(self, specs: tuple[ActionSpec, ...]) -> None:
+        self.specs = specs
+        self.get_specs: dict[type[Model], ActionSpec] = {}
+        self.list_specs: dict[type[Model], ActionSpec] = {}
+        for spec in specs:
+            if spec.resource is not None and spec.crud_op == "get":
+                self.get_specs[spec.resource] = spec
+            elif spec.resource is not None and spec.crud_op == "list":
+                self.list_specs[spec.resource] = spec
+        self.object_classes: dict[type[Model], type] = {}
+        self.page_classes: dict[type[Model], type] = {}
+        self.type_names: dict[str, str] = {}
+
+    # types
+
+    def _claim_type_name(self, name: str, owner: str) -> str:
+        _check_name(name, "type name")
+        if name in _RESERVED_TYPE_NAMES or name in self.type_names:
+            other = self.type_names.get(name, "GraphQL itself")
+            raise ConfigurationError(f"GraphQL type name clash: {name} ({owner} and {other})")
+        self.type_names[name] = owner
+        return name
+
+    def object_class(self, model: type[Model]) -> type:
+        cls = self.object_classes.get(model)
+        if cls is None:
+            name = self._claim_type_name(model.__name__, f"model {model.__name__}")
+            cls = type(name, (), {"__doc__": f"A {model.__name__} record."})
+            self.object_classes[model] = cls
+        return cls
+
+    def page_class(self, model: type[Model]) -> type:
+        cls = self.page_classes.get(model)
+        if cls is None:
+            name = self._claim_type_name(f"{model.__name__}Page", f"the page of {model.__name__}")
+            cls = type(name, (), {"__doc__": f"One page of {model.__name__} records; pass `nextCursor` as `after` for the next."})
+            self.page_classes[model] = cls
+        return cls
+
+    def output(self, annotation: Any) -> tuple[Any, _Output]:
+        """(GraphQL type, presenter) for an action's return annotation."""
+        if annotation is None or annotation is type(None):
+            return bool, _Output("none")
+        tp, nullable = _unwrap_optional(annotation)
+        if isinstance(tp, type) and issubclass(tp, Model):
+            return _nullable(self.object_class(tp), nullable), _Output("model")
+        args = get_args(tp)
+        if get_origin(tp) is Page and len(args) == 1 and isinstance(args[0], type) and issubclass(args[0], Model):
+            return _nullable(self.page_class(args[0]), nullable), _Output("page")
+        if get_origin(tp) is list and len(args) == 1 and isinstance(args[0], type) and issubclass(args[0], Model):
+            return _nullable(list[self.object_class(args[0])], nullable), _Output("models")
+        return _nullable(_value_type(tp), nullable), _Output("value")
+
+    def finish_types(self) -> None:
+        """Give every object and page class its fields, then hand them to Strawberry."""
+        for model in list(self.object_classes):
+            self._model_fields(model)
+        for model, cls in self.page_classes.items():
+            item = self.object_class(model)
+            cls.__annotations__ = {"items": list[item], "next_cursor": Optional[str]}  # noqa: UP045
+            cls.next_cursor = strawberry.field(name="nextCursor")  # pyright: ignore[reportAttributeAccessIssue]
+        for cls in [*self.object_classes.values(), *self.page_classes.values()]:
+            strawberry.type(cls, name=cls.__name__, description=cls.__doc__)
+
+    def _model_fields(self, model: type[Model]) -> None:
+        cls = self.object_classes[model]
+        annotations: dict[str, Any] = {}
+        names: dict[str, str] = {}
+
+        def claim(graphql_name: str, python_name: str) -> None:
+            _check_name(graphql_name, f"field of {model.__name__}")
+            if graphql_name in names:
+                raise ConfigurationError(
+                    f"GraphQL field name clash on {model.__name__}: {graphql_name} ({python_name} and {names[graphql_name]})"
+                )
+            names[graphql_name] = python_name
+
+        for name, info in model.output_model().model_fields.items():
+            tp, nullable = _unwrap_optional(info.annotation)
+            graphql_name = camel(name)
+            claim(graphql_name, name)
+            annotations[name] = _nullable(_value_type(tp) if not is_json_dict(tp) else JSON, nullable)
+            setattr(cls, name, strawberry.field(name=graphql_name))
+        for relation in model.__bast__.relations.values():
+            target = relation.target
+            if target is None or (target not in self.get_specs and target not in self.list_specs):
+                continue
+            graphql_name = camel(relation.name)
+            claim(graphql_name, relation.name)
+            setattr(cls, relation.name, self._relation_field(relation, target, graphql_name))
+        cls.__annotations__ = annotations
+
+    def _relation_field(self, relation: Relation, target: type[Model], graphql_name: str) -> StrawberryField:
+        target_cls = self.object_class(target)
+        get_spec = self.get_specs.get(target)
+        list_spec = self.list_specs.get(target)
+        many = relation.kind == "has_many"
+
+        async def authorize(actor: Actor, loaded: Any) -> None:
+            if many and list_spec is not None:
+                await policies.check(list_spec.policy, actor, None)
+            elif many:
+                assert get_spec is not None
+                for record in cast(list[Model], loaded):
+                    await policies.check(get_spec.policy, actor, record)
+            elif get_spec is not None:
+                await policies.check(get_spec.policy, actor, loaded)
+            else:
+                assert list_spec is not None
+                await policies.check(list_spec.policy, actor, None)
+
+        async def resolve(root: Any, info: strawberry.Info) -> Any:
+            row = cast(_Row, root)
+            caller = row.caller
+            request = cast(_RequestContext, info.context)
+            try:
+                async with request.nested_lock:
+                    # The parent's context is closed: read in a new one for the same actor and
+                    # organization, so org scoping and policy scopes apply as at the top level.
+                    async with context(actor=caller.actor, org=caller.organization_id, via="graphql"):
+                        loaded = await row.record.related(relation.name)
+                        if loaded is None:
+                            return None
+                        await authorize(caller.actor, loaded)
+                        if many:
+                            return [_Row(record, caller) for record in cast(list[Model], loaded)]
+                        return _Row(cast(Model, loaded), caller)
+            except Exception as exc:
+                raise _as_graphql_error(exc, f"relation {relation.name}") from None
+
+        returns: Any = list[target_cls] if many else Optional[target_cls]  # noqa: UP045
+        resolve.__annotations__ = {"root": Any, "info": strawberry.Info, "return": returns}
+        return strawberry.field(resolver=resolve, name=graphql_name)
+
+    # root fields
+
+    def root_field_name(self, spec: ActionSpec) -> str:
+        if spec.crud_op == "list" and spec.resource is not None:
+            name = camel(spec.resource.__bast__.plural)
+        elif spec.crud_op == "get" and spec.resource is not None:
+            name = camel(snake_case(spec.resource.__name__))
+        else:
+            name = camel(spec.name)
+        return _check_name(name, f"field name of action {spec.name}")
+
+    def arguments(self, spec: ActionSpec) -> list[_Arg]:
+        first = next(iter(spec.record_params), None)
+        id_field = f"{first}_id" if first is not None and spec.crud_op in ("get", "update", "delete") else None
+        args: list[_Arg] = []
+        seen: dict[str, str] = {}
+        for index, (name, info) in enumerate(spec.input_model.model_fields.items()):
+            graphql_name = _check_name("id" if name == id_field else camel(name), f"argument of {spec.name}")
+            if graphql_name in seen:
+                raise ConfigurationError(
+                    f"GraphQL argument name clash on {spec.name}: {graphql_name} ({name} and {seen[graphql_name]})"
+                )
+            seen[graphql_name] = name
+            tp, nullable = _unwrap_optional(info.annotation)
+            optional = nullable or not info.is_required()
+            args.append(_Arg(f"arg{index}", name, graphql_name, _nullable(_value_type(tp), optional), optional))
+        return args
+
+    def action_field(self, spec: ActionSpec) -> StrawberryField:
+        returns, output = self.output(spec.output_type)
+        args = self.arguments(spec)
+
+        async def resolve(info: strawberry.Info, **kwargs: Any) -> Any:
+            raw = {arg.field: kwargs[arg.param] for arg in args if arg.param in kwargs}
+            request = cast(_RequestContext, info.context)
+            try:
+                caller = await request.caller(spec)
+                result = await run_action(
+                    spec, raw, actor=caller.actor, organization_id=caller.organization_id, via="graphql"
+                )
+                return output.present(result, caller)
+            except Exception as exc:
+                raise _as_graphql_error(exc, f"action {spec.name}") from None
+
+        params = [inspect.Parameter("info", inspect.Parameter.KEYWORD_ONLY, annotation=strawberry.Info)]
+        for arg in args:
+            params.append(
+                inspect.Parameter(
+                    arg.param,
+                    inspect.Parameter.KEYWORD_ONLY,
+                    default=strawberry.UNSET if arg.optional else inspect.Parameter.empty,
+                    annotation=Annotated[arg.annotation, strawberry.argument(name=arg.graphql_name)],
+                )
+            )
+        resolve.__signature__ = inspect.Signature(params, return_annotation=returns)  # pyright: ignore[reportFunctionMemberAccess]
+        resolve.__annotations__ = {p.name: p.annotation for p in params} | {"return": returns}
+        return strawberry.field(resolver=resolve, name=self.root_field_name(spec), description=spec.description)
+
+
+def _root_type(name: str, fields: Mapping[str, StrawberryField]) -> type:
+    namespace: dict[str, Any] = {"__annotations__": {}}
+    namespace.update({f"field_{index}": field for index, field in enumerate(fields.values())})
+    return strawberry.type(type(name, (), namespace), name=name)
+
+
+def _health() -> str:
+    return "ok"
+
+
+def build_schema(specs: Iterable[ActionSpec]) -> strawberry.Schema:
+    """The GraphQL schema serving `specs` (internal actions excluded); see the module docstring."""
+    served = tuple(spec for spec in specs if not spec.internal)
+    builder = _Builder(served)
+    for model in [*builder.get_specs, *builder.list_specs]:
+        builder.object_class(model)  # every served model has a type, so relations can point at it
+    roots: dict[str, dict[str, StrawberryField]] = {"Query": {}, "Mutation": {}}
+    owners: dict[tuple[str, str], str] = {}
+    for spec in served:
+        root = "Mutation" if spec.mutates else "Query"
+        field = builder.action_field(spec)
+        name = cast(str, field.graphql_name)
+        if (root, name) in owners:
+            raise ConfigurationError(
+                f"GraphQL field name clash: {root}.{name} ({spec.name} and {owners[(root, name)]})"
+            )
+        owners[(root, name)] = spec.name
+        roots[root][name] = field
+    builder.finish_types()
+    if not roots["Query"]:  # GraphQL requires a query type
+        roots["Query"]["health"] = cast(StrawberryField, strawberry.field(resolver=_health, name="health"))
+    query = _root_type("Query", roots["Query"])
+    mutation = _root_type("Mutation", roots["Mutation"]) if roots["Mutation"] else None
+    return _Schema(query=query, mutation=mutation, config=StrawberryConfig(scalar_map=_SCALARS, default_resolver=_read_field))
+
+
+def build_app(specs: Iterable[ActionSpec], settings: Settings) -> GraphQLApp:
+    """The ASGI app serving `build_schema(specs)` (mount it at `PATH`)."""
+    return GraphQLApp(build_schema(specs), settings)
+
+
+__all__: list[str] = ["PATH", "GraphQLApp", "build_app", "build_schema", "camel"]

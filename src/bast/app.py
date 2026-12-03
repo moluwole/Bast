@@ -10,10 +10,14 @@ the app for migrations):
 2. `bast.auth` and every module in `modules` are imported, registering models, actions,
    policies and event handlers; then the model registry is configured (relations mapped).
 3. CRUD actions are generated for every model with `Meta.expose`.
-4. `specs` is every registered action. Every policy they name must be registered (one
-   `ConfigurationError` lists all that are missing).
-5. The database engine is created (it connects on first use) and the routes are built: REST under
-   `/api` (see `bast.rest`), `GET /health`.
+4. Every policy a registered action names must be registered (one `ConfigurationError` lists all
+   that are missing).
+5. `specs` is what the app exposes: **every imported action that is not `internal`** (ruling R15),
+   each guarded by its registered policy. Importing a module that declares an action is enough
+   to serve it; mark actions only code may run with `internal = True`.
+6. The doors are generated from `specs` (a name or route clash is a `ConfigurationError`), the
+   database engine is created (it connects on first use) and the routes are mounted: REST under
+   `/api` (see `bast.rest`), GraphQL at `POST /graphql` (see `bast.graphql`), `GET /health`.
 
 On shutdown the engine's connections are closed.
 """
@@ -23,6 +27,7 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from typing import Final
 
+import strawberry
 from starlette.applications import Starlette
 from starlette.exceptions import HTTPException
 from starlette.requests import Request
@@ -33,7 +38,10 @@ from starlette.types import Receive, Scope, Send
 from bast import actions, db, policies
 from bast.actions import ActionSpec
 from bast.crud import generate_crud
+from bast.doors import served
 from bast.errors import ConfigurationError
+from bast.graphql import PATH as GRAPHQL_PATH
+from bast.graphql import GraphQLApp, build_schema
 from bast.models import registry as models_registry
 from bast.rest import build_routes, http_exception_handler, json_response, unhandled_exception_handler
 from bast.settings import Settings, configure_settings, get_settings
@@ -46,7 +54,8 @@ class Bast:
 
     settings: Settings
     specs: tuple[ActionSpec, ...]
-    """Every action this app serves, collected once at build; each door is generated from these."""
+    """Every action this app serves (non-internal), collected once at build; each door is generated from these."""
+    graphql_schema: strawberry.Schema
     database: db.Database
 
     def __init__(self, *, modules: list[str], settings: Settings | None = None) -> None:
@@ -62,9 +71,11 @@ class Bast:
             if model.__bast__.expose:
                 generate_crud(model)
 
-        self.specs = tuple(actions.registry.values())
-        policies.ensure_registered(spec.policy for spec in self.specs)
-        routes = self._routes()  # route clashes are configuration errors too, before any side effect
+        policies.ensure_registered(spec.policy for spec in actions.registry.values())
+        self.specs = served(actions.registry.values())
+        # Route and name clashes are configuration errors too, raised before any side effect.
+        self.graphql_schema = build_schema(self.specs)
+        routes = self._routes()
 
         self.database = db.configure(self.settings.database_url)
         self._starlette = Starlette(
@@ -75,7 +86,12 @@ class Bast:
         self._starlette.router.redirect_slashes = False
 
     def _routes(self) -> list[BaseRoute]:
-        return [Route("/health", _health, methods=["GET"]), *build_routes(self.specs, self.settings)]
+        graphql_methods = ["GET", "POST"] if self.settings.graphql_ide else ["POST"]
+        return [
+            Route("/health", _health, methods=["GET"]),
+            *build_routes(self.specs, self.settings),
+            Route(GRAPHQL_PATH, GraphQLApp(self.graphql_schema, self.settings), methods=graphql_methods),
+        ]
 
     @asynccontextmanager
     async def _lifespan(self, app: Starlette) -> AsyncGenerator[None]:

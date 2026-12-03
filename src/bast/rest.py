@@ -30,15 +30,13 @@ from dataclasses import dataclass
 from typing import Any, Final, cast
 
 import orjson
-from starlette.datastructures import Headers
 from starlette.exceptions import HTTPException
 from starlette.requests import Request
 from starlette.responses import Response
 from starlette.routing import Route
 
 from bast.actions import ActionSpec
-from bast.auth.request import resolve_request
-from bast.context import Actor
+from bast.doors import error_details, resolve_caller, served
 from bast.errors import BastError, ConfigurationError, InvalidInput, NotFound
 from bast.pipeline import run_action
 from bast.serialization import to_jsonable
@@ -68,9 +66,10 @@ class RestRoute:
 
 
 def plan_routes(specs: Iterable[ActionSpec]) -> list[RestRoute]:
-    """The route of every spec; `ConfigurationError` if two of them could match the same request."""
+    """The route of every served (non-internal) spec; `ConfigurationError` if two of them could match
+    the same request."""
     planned: list[RestRoute] = []
-    for spec in specs:
+    for spec in served(specs):
         route = _route_for(spec)
         for other in planned:
             if other.method == route.method and _overlap(other.path, route.path):
@@ -150,7 +149,7 @@ async def handle(route: RestRoute, request: Request, settings: Settings) -> Resp
     """Run `route`'s action for `request` and answer with its JSON result or the error body."""
     try:
         record_id = _record_id(route, request)
-        actor, organization_id = await _resolve(route.spec, request, settings)
+        actor, organization_id = await resolve_caller(route.spec, request.headers, settings)
         raw = await _read_input(route, request, record_id)
         result = await run_action(route.spec, raw, actor=actor, organization_id=organization_id, via="rest")
         if route.status == 204:
@@ -170,17 +169,6 @@ def _record_id(route: RestRoute, request: Request) -> int | None:
     if not _ID_RE.fullmatch(value):
         raise NotFound()
     return int(value)
-
-
-async def _resolve(spec: ActionSpec, request: Request, settings: Settings) -> tuple[Actor, int | None]:
-    if spec.policy == "public":
-        # Ruling R14: a public action runs in no organization, so its header is not even read.
-        header = settings.organization_header.lower().encode("latin-1")
-        headers = Headers(raw=[(name, value) for name, value in request.headers.raw if name.lower() != header])
-        actor, _ = await resolve_request(headers, settings)
-        return actor, None
-    # Starlette's Headers keeps duplicates, so resolve_request can refuse an ambiguous request.
-    return await resolve_request(request.headers, settings)
 
 
 async def _read_input(route: RestRoute, request: Request, record_id: int | None) -> dict[str, Any]:
@@ -233,11 +221,7 @@ def error_response(exc: BastError, *, action: str | None = None) -> Response:
     if exc.status >= 500:
         logger.error("Server error in action %s", action, exc_info=exc)
         return internal_error_response()
-    try:
-        details = to_jsonable(getattr(exc, "details", None))
-    except TypeError:
-        details = None
-    return json_response(error_body(exc.code, exc.message, details), exc.status)
+    return json_response(error_body(exc.code, exc.message, error_details(exc)), exc.status)
 
 
 def internal_error_response() -> Response:

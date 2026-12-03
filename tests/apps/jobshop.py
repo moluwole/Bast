@@ -54,6 +54,16 @@ class RecordRun(Job):
         runs.append(Run("record_run", ctx.actor, ctx.organization_id, ctx.via, {"label": label}))
 
 
+class RecordElsewhere(Job):
+    """Record who ran it, from another queue."""
+
+    policy = "jobs.anyone"
+    queue = "other"
+
+    async def handle(self, ctx: Context, label: str) -> None:
+        runs.append(Run("record_elsewhere", ctx.actor, ctx.organization_id, ctx.via, {"label": label}))
+
+
 class TouchUser(Job):
     """Record the user it was given."""
 

@@ -19,7 +19,7 @@ nobody learns from the answer which ids exist.
 from datetime import UTC, datetime
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from bast import policies
 from bast._context import Actor, Context
@@ -62,8 +62,27 @@ class JobStatusOut(BaseModel):
     finished_at: datetime | None
 
 
-def _time(seconds: float | None) -> datetime | None:
-    return None if seconds is None else datetime.fromtimestamp(seconds, UTC)
+MAX_JOB_ID_LENGTH = 128
+"""A longer id is no job's (ids are 22 characters): NotFound without a lookup."""
+
+
+def _time(seconds: float) -> datetime:
+    return datetime.fromtimestamp(seconds, UTC)
+
+
+def _present(status: JobStatus) -> JobStatusOut:
+    return JobStatusOut(
+        id=status.id,
+        name=status.name,
+        state=status.state,
+        attempts=status.attempts,
+        done=status.done,
+        total=status.total,
+        note=status.note,
+        error=status.error,
+        created_at=_time(status.created_at),
+        finished_at=None if status.finished_at is None else _time(status.finished_at),
+    )
 
 
 async def _may_read(ctx: Context, status: JobStatus) -> bool:
@@ -71,7 +90,7 @@ async def _may_read(ctx: Context, status: JobStatus) -> bool:
     if "auth" not in features:
         return True
     queuer = status.queued_by
-    if queuer.type in _QUEUER_TYPES and ref_of(ctx.actor, ctx.organization_id) == queuer:
+    if queuer.type in _QUEUER_TYPES and queuer.id is not None and ref_of(ctx.actor, ctx.organization_id) == queuer:
         return True
     if "organizations" in features and status.organization_id is not None:
         if ctx.organization_id == status.organization_id:
@@ -93,21 +112,15 @@ class JobStatusQuery(Action):
     path = "/jobs/status"
 
     async def handle(self, ctx: Context, job_id: str) -> JobStatusOut:
+        if len(job_id) > MAX_JOB_ID_LENGTH:
+            raise NotFound()
         try:
             status = await runtime().driver.get_status(job_id)
         except ValueError:
             status = None  # stored, but not a status: the same as no job
         if status is None or not await _may_read(ctx, status):
             raise NotFound()
-        return JobStatusOut(
-            id=status.id,
-            name=status.name,
-            state=status.state,
-            attempts=status.attempts,
-            done=status.done,
-            total=status.total,
-            note=status.note,
-            error=status.error,
-            created_at=_time(status.created_at),  # pyright: ignore[reportArgumentType]
-            finished_at=_time(status.finished_at),
-        )
+        try:
+            return _present(status)
+        except (TypeError, ValueError, ValidationError, OverflowError, OSError):
+            raise NotFound() from None  # a status of the wrong types: the same as no job

@@ -194,7 +194,48 @@ Commands that need a module (migrations, worker) say which module to switch on w
 - **In CI:** the ladder runs on every PR that touches the kernel or a module and fails on a regression beyond a set tolerance against the last recorded results.
 - **How:** profile each rung, fix what profiling shows; the kernel split is expected to deliver most of the bare-level win. Rust (PyO3) only for hot spots profiling identifies, behind the same public API.
 
-### 10. What changes in 0001
+### 10. Settled after builder review (Claude's calls, owner may override)
+
+**Auth without organizations.**
+- With `auth` on and `organizations` off, roles are **global**: a user has a set of roles that apply everywhere (a `user_roles` table owned by `auth`), and API keys are global keys carrying one role.
+- With `organizations` on, roles come from memberships exactly as in 0001, and global roles are not used.
+- Tenant-scoped models only get an `organization_id` column when `organizations` is on.
+- Turning `organizations` on later is a migration: `panther migration:create` adds the columns, and a documented backfill command (`panther organizations:backfill --name ...`) creates one organization, assigns every existing row to it, and turns each user's global roles into a membership in it.
+
+**Who a job runs as.**
+- Jobs are **internal by default**: not served over REST or GraphQL. A project can expose a separate action whose only work is to queue the job; that action is the door, with its own policy.
+- The job's **policy is checked twice**: when it is queued (by the queuing actor, refusing early) and again when each attempt runs.
+- At run time the **actor is looked up again** from the stored reference (user id or API key id, plus organization). A user who has been deactivated, has lost a role, or whose key was revoked between queueing and running is denied, and the attempt is parked as denied, not retried. This applies to retries and to `jobs:retry` too.
+- **Scheduled jobs** run as a system actor named after the schedule entry (`system("schedule:weekly-sales")`). An entry may name an organization; one that needs to run per organization says so, and the scheduler queues one job per organization.
+
+**Transactions in jobs.**
+- By default a job is one transaction, like an action.
+- A job can opt into **chunked commits** (`async for batch in ctx.chunks(rows, size=500)`). Each chunk commits on its own, progress reflects committed work, and a retry resumes from the last committed chunk (the job records a checkpoint).
+- Audit writes **one entry per attempt**, with the chunk count in its outcome.
+- A job queued from inside a chunk is queued when that chunk commits.
+
+**Job status access and storage.**
+- Job ids are random and unguessable.
+- Status and progress can be read by the actor who queued the job. With `organizations` on, members of that organization holding the `jobs.view` permission can read it too. Scheduled jobs are readable only by `jobs.view` holders.
+- Without `auth`, anyone holding the id can read it; the id is the secret, and the docs say so.
+- Status lives in Redis and is kept 7 days after a job finishes (`config/queue.py`).
+
+**What a mail message carries (fixed before the transport interface is published).**
+- One or more `to` recipients, plus `cc`, `bcc` and `reply_to`.
+- `from`: a per-mailer default, which a message can override.
+- A text body, an HTML body, or both.
+- Attachments, given as bytes or as a storage file.
+- Headers, plus provider tags/metadata as a plain mapping that transports may ignore.
+
+**Benchmark rung 6.**
+- The FastAPI app queues with **Celery on Redis**: what the owner's team uses, and durable like Bast's queue. In-process `BackgroundTasks` would be a different, non-durable feature, so it is not a fair match.
+- Two numbers are recorded: the request's own latency and throughput (queueing included), and **job throughput**, measured as jobs completed per second by one worker process on each side.
+
+**Uploads.**
+- **Direct upload is the main path.** An action issues a pre-signed upload link (`storage.upload_link(...)`), the client uploads straight to Spaces/S3, and the action that uses the file receives a typed file reference that Bast checks exists and belongs to the caller's organization. This keeps large import files out of the app's memory, so the storage module issues upload links as well as download links.
+- **Small uploads through the app** are also accepted: REST takes multipart, and GraphQL follows the multipart request convention. These are capped by a size limit in `config/storage.py`, 10 MB by default.
+
+### 11. What changes in 0001
 
 - Its always-on guarantees (auth, organizations, audit) become **"when the module is on"**. With each module on, 0001's guarantees and tests stand unchanged.
 - The anti-goal "an action that mutates data without an audit entry" now reads "…when `audit` is on".

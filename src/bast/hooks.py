@@ -9,7 +9,9 @@ hook here:
 - `callers`: turn a request's headers into the caller, run in order by the doors (`auth`, then
   `organizations`);
 - `audit`: records what actions did (`audit`);
-- `jobs`: the running job's progress reporting (`jobs`), and `actors`: who a queued job runs as;
+- `jobs`: the running job's progress reporting (`jobs`);
+- `actors`: looking a stored actor reference up again, for who a queued job runs as (`auth`, then
+  `organizations` extends it);
 - `shutdown`: callbacks the app's lifespan awaits on shutdown, last registered first (a module
   that holds a connection closes it there).
 
@@ -33,6 +35,7 @@ if TYPE_CHECKING:
 
     from bast._context import Context
     from bast.actions import ActionSpec
+    from bast.actors import ActorRef
 
 
 @dataclass(frozen=True)
@@ -147,10 +150,13 @@ class JobRuntime(Protocol):
 
 
 class ActorResolver(Protocol):
-    """Turns a queued job's recorded caller back into the caller it runs as (the `jobs` feature)."""
+    """Looks a stored actor reference up again (see `bast.actors`): installed by `auth`, extended by
+    `organizations`; a queued job runs as what it returns."""
 
-    async def resolve(self, caller: Caller) -> Caller:
-        """Return the caller to run as, or raise `CallerDenied` when it may no longer act."""
+    async def resolve(self, ref: "ActorRef") -> Actor:
+        """The actor `ref` stands for now, with its roles as they are now. Raises `Unauthenticated`
+        (the account is gone or inactive, the key is gone) or `PolicyDenied` (no longer a member of
+        the organization, or the key belongs to another one)."""
         ...
 
 

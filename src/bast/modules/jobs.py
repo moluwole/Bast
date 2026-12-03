@@ -29,7 +29,7 @@ class JobsModule(Module):
 
     @override
     def install(self, app: "Bast", hooks: Hooks) -> None:
-        # `hooks.jobs` and `hooks.actors` are filled in as the queue and the worker arrive.
+        # `hooks.jobs` is filled in as the worker arrives (`hooks.actors` is the `auth` feature's).
         hooks.shutdown = (*hooks.shutdown, _close)
 
 

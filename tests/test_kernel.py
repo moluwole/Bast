@@ -15,6 +15,7 @@ KERNEL = [
     "bast",
     "bast._context",
     "bast.hooks",
+    "bast.actors",
     "bast.actions",
     "bast.policies",
     "bast.pipeline",

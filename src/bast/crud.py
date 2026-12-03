@@ -19,7 +19,7 @@ non-nullable field is rejected by validation.
 
 import inspect
 from collections.abc import Awaitable, Callable
-from typing import Annotated, Any
+from typing import Any
 
 from pydantic import Field
 
@@ -115,7 +115,7 @@ def _make_handle(model: type[Model], op: CrudOp, singular: str) -> Callable[...,
     handle: Callable[..., Awaitable[Any]]
 
     if op == "list":
-        filters = [spec for spec in _filter_fields(model) if spec.name not in ("first", "after")]
+        filters = _filter_fields(model)
         params = [_param("first", int | None, None), _param("after", str | None, None)]
         params += [_param(spec.name, spec.python_type | None, None) for spec in filters]
         returns = Page[model]
@@ -154,9 +154,9 @@ def _make_handle(model: type[Model], op: CrudOp, singular: str) -> Callable[...,
         params = [_param(singular, model)]
         for spec in fields:
             annotation: Any = spec.python_type | None if spec.nullable else spec.python_type
-            params.append(
-                _param(spec.name, Annotated[annotation, Field(exclude_if=_is_unset)], _UNSET)
-            )
+            # A FieldInfo as the default: pydantic uses it as the field (factory default, so no
+            # non-serialisable default reaches the JSON schema).
+            params.append(_param(spec.name, annotation, Field(default_factory=_new_unset, exclude_if=_is_unset)))
         returns = model
 
         async def update_handle(self: Action, ctx: Context, **kwargs: Any) -> Any:
@@ -178,12 +178,18 @@ def _make_handle(model: type[Model], op: CrudOp, singular: str) -> Callable[...,
         handle = delete_handle
 
     clash = {p.name for p in params} & {"self", "ctx"}
+    if op == "list":
+        clash |= {spec.name for spec in fields} & {"first", "after"}
     if clash:
-        raise ConfigurationError(f"{model.__name__}: field(s) {', '.join(sorted(clash))} clash with CRUD parameters")
+        raise ConfigurationError(f"{model.__name__}: field(s) {', '.join(sorted(clash))} clash with reserved CRUD parameter names")
     handle.__signature__ = inspect.Signature(base + params, return_annotation=returns)  # pyright: ignore[reportFunctionMemberAccess]
     handle.__annotations__ = {p.name: p.annotation for p in base[1:] + params} | {"return": returns}
     handle.__qualname__ = handle.__name__ = f"{op}_{singular}"
     return handle
+
+
+def _new_unset() -> Any:
+    return _UNSET
 
 
 def _is_unset(value: Any) -> bool:

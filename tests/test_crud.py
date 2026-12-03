@@ -12,6 +12,8 @@ from bast.context import Actor, context, system
 from bast.crud import generate_crud
 from bast.db import Database
 from bast.errors import ConfigurationError, InvalidInput, NotFound, PolicyDenied
+from bast import Model
+from bast.models import registry as models_registry
 from bast.models.query import Page
 from bast.policies import _policies, ensure_registered, policy  # pyright: ignore[reportPrivateUsage]
 from bast.tenancy import Organization
@@ -206,3 +208,30 @@ def test_missing_crud_policy_fails_ensure_registered() -> None:
     with pytest.raises(ConfigurationError, match="customers.create"):
         del _policies["customers.create"]
         ensure_registered(names)
+
+
+def test_input_schemas_emit_no_warnings() -> None:
+    import warnings
+
+    for model in (Customer, Order):
+        for spec in generate_crud(model):
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                spec.input_model.model_json_schema()
+    update = by_name(generate_crud(Customer))["update_customer"].input_model.model_json_schema()
+    assert update["required"] == ["customer_id"]
+
+
+def test_reserved_filter_names_are_a_configuration_error() -> None:
+    class Paged(Model):
+        first: str
+
+        class Meta:
+            expose = ["list"]
+
+    try:
+        with pytest.raises(ConfigurationError, match="first"):
+            generate_crud(Paged)
+    finally:
+        models_registry.models.pop("Paged", None)
+        models_registry.metadata.remove(models_registry.metadata.tables[Paged.__bast__.table_name])

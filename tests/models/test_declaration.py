@@ -300,3 +300,37 @@ async def test_round_trip_through_database(database: Database) -> None:
         assert loaded.created_at.utcoffset().total_seconds() == 0
         dumped = Order.output_model().model_validate(loaded).model_dump(mode="json")
         assert dumped["total"] == "9.50"
+
+
+def test_registry_snapshot_sets_models_aside_and_restores_them() -> None:
+    """Test isolation for a second app whose models reuse names (the e2e shop): `keep` sets the
+    rest aside with their tables; everything declared inside is forgotten on exit."""
+    original_customer = registry.models["Customer"]
+    original_table = registry.metadata.tables["customers"]
+    before_models = dict(registry.models)
+    before_tables = dict(registry.metadata.tables)
+
+    with registry._registry_snapshot(keep=lambda model: model.__module__.startswith("bast.")):  # pyright: ignore[reportPrivateUsage]
+        assert "Customer" not in registry.models and "customers" not in registry.metadata.tables
+        assert "Organization" in registry.models and "organizations" in registry.metadata.tables
+
+        class Customer(Model):  # the same name and table as the shared test model
+            nickname: str
+
+        assert registry.models["Customer"] is Customer
+        assert registry.metadata.tables["customers"] is Customer.__table__
+
+    assert registry.models == before_models and registry.models["Customer"] is original_customer
+    assert dict(registry.metadata.tables) == before_tables
+    assert registry.metadata.tables["customers"] is original_table
+
+
+def test_registry_snapshot_without_keep_forgets_new_models() -> None:
+    with registry._registry_snapshot():  # pyright: ignore[reportPrivateUsage]
+        class DeclSnapshotOnly(Model):
+            title: str
+
+        assert "DeclSnapshotOnly" in registry.models
+    assert "DeclSnapshotOnly" not in registry.models
+    assert "decl_snapshot_onlies" not in registry.metadata.tables
+    assert "Customer" in registry.models

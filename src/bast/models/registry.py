@@ -7,6 +7,8 @@ test fixture call `configure()` once all models are imported; it is
 idempotent and only maps models declared since the last call.
 """
 
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Final, NoReturn
 
 from sqlalchemy import ForeignKeyConstraint, MetaData
@@ -74,6 +76,33 @@ def unregister(name: str) -> None:
     model = models.pop(name, None)
     if model is not None and model.__table__.name in metadata.tables:
         metadata.remove(model.__table__)
+
+
+@contextmanager
+def _registry_snapshot(*, keep: "Callable[[type[Model]], bool] | None" = None) -> Generator[None]:
+    """Restore the declared models and their tables on exit (test isolation).
+
+    With `keep`, every model it rejects is set aside, with its table, until exit: a second set of
+    models reusing those names and table names (another app's) can then be declared and mapped in
+    between. Models declared inside are forgotten on exit, like `unregister`: one that was mapped
+    stays mapped (SQLAlchemy cannot unmap a class), but its name and table name are free again.
+    """
+    saved_models = dict(models)
+    saved_tables = dict(metadata.tables)
+    if keep is not None:
+        for name, model in saved_models.items():
+            if not keep(model):
+                unregister(name)
+    try:
+        yield
+    finally:
+        for table in [table for key, table in metadata.tables.items() if saved_tables.get(key) is not table]:
+            metadata.remove(table)
+        for key, table in saved_tables.items():
+            if key not in metadata.tables:
+                metadata._add_table(table.name, table.schema, table)  # pyright: ignore[reportPrivateUsage]
+        models.clear()
+        models.update(saved_models)
 
 
 def resolve(name: str) -> type["Model"]:

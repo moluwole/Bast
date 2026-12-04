@@ -286,3 +286,34 @@ async def test_features_and_schedule_come_from_the_config_package(
     finally:
         for name in [n for n in sys.modules if n == "acme_project" or n.startswith("acme_project.")]:
             del sys.modules[name]
+
+
+ONE_ENTRY = "schedule = [Schedule('weekly-sales', RecordRun, daily('06:00'), inputs={'label': 'x'})]\n"
+
+
+async def test_a_status_retention_shorter_than_the_catch_up_hour_is_refused_with_a_schedule(
+    schedule_config: Callable[[str], None], build: Build, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    schedule_config(_app_schedule(ONE_ENTRY))
+    monkeypatch.setenv("JOB_STATUS_RETENTION", "300")
+    with pytest.raises(ConfigurationError) as raised:
+        await build(config_package="config")
+    message = str(raised.value)
+    assert "JOB_STATUS_RETENTION" in message and "3600" in message
+
+
+async def test_a_status_retention_of_an_hour_is_accepted_with_a_schedule(
+    schedule_config: Callable[[str], None], build: Build, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    schedule_config(_app_schedule(ONE_ENTRY))
+    monkeypatch.setenv("JOB_STATUS_RETENTION", "3600")
+    await build(config_package="config")
+    assert len(runtime().schedule) == 1
+
+
+async def test_a_short_status_retention_is_fine_without_a_schedule(
+    schedule_config: Callable[[str], None], build: Build, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("JOB_STATUS_RETENTION", "300")
+    await build(config_package="config")
+    assert runtime().schedule == ()

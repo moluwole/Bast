@@ -319,3 +319,68 @@ def test_missing_httpx_names_extra(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(ConfigurationError) as info:
         transport_factory("ses")({"key": KEY, "secret": SECRET, "region": "us-east-1"})
     assert str(info.value) == "the ses transport needs bast[ses]: pip install 'bast[ses]'"
+
+
+async def test_ses_from_address_is_7bit_ascii_with_an_encoded_display_name() -> None:
+    from email.utils import parseaddr
+
+    backend = Backend(OK)
+    transport = build(backend.client())
+    await transport.send(SIMPLE, sender="Café ☕ <s@example.com>")
+    await transport.close()
+    sent = json.loads(backend.requests[0].content)["FromEmailAddress"]
+    assert sent.isascii()
+    assert "=?utf-8?" in sent.lower()
+    from email.header import decode_header, make_header
+
+    name, address = parseaddr(sent)
+    assert str(make_header(decode_header(name))) == "Café ☕"
+    assert address == "s@example.com"
+
+
+async def test_ses_from_address_without_a_name_is_the_bare_address() -> None:
+    backend = Backend(OK)
+    transport = build(backend.client())
+    await transport.send(SIMPLE, sender="s@example.com")
+    await transport.close()
+    assert json.loads(backend.requests[0].content)["FromEmailAddress"] == "s@example.com"
+
+
+async def test_ses_domains_are_idna_encoded_in_the_from_and_every_destination_address() -> None:
+    backend = Backend(OK)
+    transport = build(backend.client())
+    message = Message(
+        to=("Zoë <user@bücher.de>",), cc=("c@bücher.de",), bcc=("b@bücher.de",),
+        reply_to=("r@bücher.de",), subject="Hi", text="x",
+    )
+    await transport.send(message, sender="Shop <shop@bücher.de>")
+    await transport.close()
+    body = json.loads(backend.requests[0].content)
+    assert body["FromEmailAddress"] == "Shop <shop@xn--bcher-kva.de>"
+    assert body["Destination"] == {
+        "ToAddresses": ["user@xn--bcher-kva.de"],
+        "CcAddresses": ["c@xn--bcher-kva.de"],
+        "BccAddresses": ["b@xn--bcher-kva.de"],
+    }
+    assert body["ReplyToAddresses"] == ["r@xn--bcher-kva.de"]
+    assert body["FromEmailAddress"].isascii()
+
+
+async def test_ses_drops_tags_it_cannot_carry_and_sends_the_rest(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG, logger="bast.mail")
+    backend = Backend(OK)
+    transport = build(backend.client())
+    message = Message(to=("a@example.com",), subject="Hi", text="x", tags={"order id": "a/b", "tier": "pro_plan-1", "é": "v"})
+    result = await transport.send(message, sender="n@example.com")
+    await transport.close()
+    assert isinstance(result, Sent)
+    assert json.loads(backend.requests[0].content)["EmailTags"] == [{"Name": "tier", "Value": "pro_plan-1"}]
+    assert "order id" in caplog.text and "a/b" not in caplog.text
+
+
+async def test_ses_sends_no_email_tags_when_none_are_valid() -> None:
+    backend = Backend(OK)
+    transport = build(backend.client())
+    await transport.send(Message(to=("a@example.com",), subject="Hi", text="x", tags={"bad tag": "v"}), sender="n@example.com")
+    await transport.close()
+    assert "EmailTags" not in json.loads(backend.requests[0].content)

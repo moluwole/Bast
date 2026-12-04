@@ -13,7 +13,8 @@ SECRET = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"
 def test_sigv4_matches_aws_example() -> None:
     """AWS's "post-vanilla" case from the Signature Version 4 test suite (credential scope
     20150830/us-east-1/service, signed headers host;x-amz-date, empty body):
-    https://docs.aws.amazon.com/general/latest/gr/signature-v4-test-suite.html
+    https://docs.aws.amazon.com/general/latest/gr/signature-v4-test-suite.html (also in aws-c-auth,
+    tests/aws-signing-test-suite/v4/post-vanilla/)
     The suite's requests carry no X-Amz-Content-Sha256 header, so it is switched off here."""
     added = sign_request(
         method="POST",

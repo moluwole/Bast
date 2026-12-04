@@ -10,11 +10,13 @@ or in a log line."""
 from __future__ import annotations
 
 import base64
+import dataclasses
 import json
+import logging
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
-from email.utils import parseaddr
+from email.utils import formataddr, parseaddr
 from typing import TYPE_CHECKING, Any
 
 from bast.errors import ConfigurationError
@@ -27,9 +29,13 @@ from bast.mail.transports.http import HttpSession, require_httpx
 if TYPE_CHECKING:
     import httpx
 
+logger = logging.getLogger("bast.mail")
+
 SERVICE = "ses"
 _PATH = "/v2/email/outbound-emails"
 _REGION = re.compile(r"[a-z0-9-]+")
+# SES tag names and values: ASCII letters, digits, underscores and dashes, at most 256 characters.
+_TAG = re.compile(r"[A-Za-z0-9_-]{1,256}")
 _SIGNATURE = re.compile(r"[0-9a-fA-F]{64}")
 
 # Errors SES names that are worth retrying whatever the status; every other 4xx is permanent
@@ -64,8 +70,29 @@ def _error_code(response: httpx.Response) -> str | None:
     return raw.split(":", 1)[0].rpartition("#")[2] or None
 
 
+def _ascii_address(value: str, *, keep_name: bool = False) -> str:
+    """The address with its domain in Punycode (IDNA); with `keep_name`, the display name too as an
+    RFC 2047 encoded word, so the result is 7-bit ASCII. Without a name it is the bare address."""
+    name, address = parseaddr(value)
+    address = address or value
+    local, at, domain = address.rpartition("@")
+    if at:
+        try:
+            domain = domain.encode("idna").decode("ascii")
+        except UnicodeError:
+            pass  # not encodable: SES refuses it with a permanent error
+        address = f"{local}@{domain}"
+    if keep_name and name:
+        return formataddr((name, address), charset="utf-8")
+    return address
+
+
+def _wire(addresses: Sequence[str]) -> tuple[str, ...]:
+    return tuple(_ascii_address(a, keep_name=True) for a in addresses)
+
+
 def _address(value: str) -> str:
-    return parseaddr(value)[1] or value
+    return _ascii_address(value)
 
 
 class SesTransport:
@@ -105,19 +132,28 @@ class SesTransport:
         return f"SesTransport(region={self.region!r}, url={self.url!r})"
 
     async def send(self, message: Message, *, sender: str) -> Sent:
-        raw = build_mime(message, sender=sender)
+        mime_message = dataclasses.replace(
+            message, to=_wire(message.to), cc=_wire(message.cc), reply_to=_wire(message.reply_to)
+        )
+        raw = build_mime(mime_message, sender=_ascii_address(sender, keep_name=True))
         destination: dict[str, list[str]] = {"ToAddresses": [_address(a) for a in message.to]}
         if message.cc:
             destination["CcAddresses"] = [_address(a) for a in message.cc]
         if message.bcc:
             destination["BccAddresses"] = [_address(a) for a in message.bcc]
-        payload: dict[str, Any] = {"FromEmailAddress": sender, "Destination": destination}
+        payload: dict[str, Any] = {"FromEmailAddress": _ascii_address(sender, keep_name=True), "Destination": destination}
         if message.reply_to:
             payload["ReplyToAddresses"] = [_address(a) for a in message.reply_to]
         data = raw.as_bytes(policy=raw.policy.clone(linesep="\r\n"))  # the line ends SMTP sends
         payload["Content"] = {"Raw": {"Data": base64.b64encode(data).decode("ascii")}}
-        if message.tags:
-            payload["EmailTags"] = [{"Name": name, "Value": value} for name, value in message.tags.items()]
+        tags: list[dict[str, str]] = []
+        for name, value in message.tags.items():
+            if _TAG.fullmatch(name) and _TAG.fullmatch(value):
+                tags.append({"Name": name, "Value": value})
+            else:
+                logger.debug("SES cannot carry the tag %r; sending without it", name)  # tags are optional metadata
+        if tags:
+            payload["EmailTags"] = tags
         body = json.dumps(payload, separators=(",", ":")).encode("utf-8")  # the exact bytes that are signed
         headers = {"Content-Type": "application/json"}
         headers.update(

@@ -3,7 +3,7 @@ a retryable or permanent failure.
 
 A transport is built by a `TransportFactory` from its configuration mapping. Names resolve in
 this order: transports registered with `register_transport`, the built-ins (`console`,
-`memory`), then Python entry points in the group `bast.mail.transports`, so a separate package
+`memory`, `smtp`, `mailgun`, `resend`), then Python entry points in the group `bast.mail.transports`, so a separate package
 can add a transport with no change to Bast.
 """
 
@@ -61,12 +61,16 @@ def register_transport(name: str, factory: TransportFactory) -> None:
 def _built_in() -> dict[str, TransportFactory]:
     from bast.mail.transports.console import ConsoleTransport
     from bast.mail.transports.memory import MemoryTransport
+    from bast.mail.transports.mailgun import mailgun_factory
+    from bast.mail.transports.resend import resend_factory
     from bast.mail.transports.smtp import smtp_factory
 
     return {
         "console": lambda config: ConsoleTransport(),
         "memory": lambda config: MemoryTransport(),
         "smtp": smtp_factory,
+        "mailgun": mailgun_factory,
+        "resend": resend_factory,
     }
 
 

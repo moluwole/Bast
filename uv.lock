@@ -200,6 +200,7 @@ all = [
     { name = "alembic" },
     { name = "argon2-cffi" },
     { name = "asyncpg" },
+    { name = "httpx" },
     { name = "pyjwt" },
     { name = "redis" },
     { name = "sqlalchemy", extra = ["asyncio"] },
@@ -234,10 +235,19 @@ dev = [
 jobs = [
     { name = "redis" },
 ]
+mailgun = [
+    { name = "httpx" },
+]
 postgres = [
     { name = "alembic" },
     { name = "asyncpg" },
     { name = "sqlalchemy", extra = ["asyncio"] },
+]
+resend = [
+    { name = "httpx" },
+]
+ses = [
+    { name = "httpx" },
 ]
 sqlite = [
     { name = "aiosqlite" },
@@ -255,12 +265,15 @@ requires-dist = [
     { name = "bast", extras = ["database"], marker = "extra == 'auth'" },
     { name = "bast", extras = ["database"], marker = "extra == 'postgres'" },
     { name = "bast", extras = ["database"], marker = "extra == 'sqlite'" },
-    { name = "bast", extras = ["postgres", "sqlite", "auth", "jobs"], marker = "extra == 'all'" },
+    { name = "bast", extras = ["postgres", "sqlite", "auth", "jobs", "mailgun", "resend", "ses"], marker = "extra == 'all'" },
     { name = "click", specifier = ">=8.5" },
     { name = "cross-web", specifier = ">=0.9" },
     { name = "fastapi", marker = "extra == 'bench'", specifier = ">=0.115" },
     { name = "granian", specifier = ">=2.8" },
     { name = "httpx", marker = "extra == 'dev'", specifier = ">=0.29" },
+    { name = "httpx", marker = "extra == 'mailgun'", specifier = ">=0.28" },
+    { name = "httpx", marker = "extra == 'resend'", specifier = ">=0.28" },
+    { name = "httpx", marker = "extra == 'ses'", specifier = ">=0.28" },
     { name = "orjson", specifier = ">=3.13" },
     { name = "pydantic", specifier = ">=2.14" },
     { name = "pydantic-settings", specifier = ">=2.16" },
@@ -274,7 +287,7 @@ requires-dist = [
     { name = "starlette", specifier = ">=1.10" },
     { name = "strawberry-graphql", specifier = ">=0.343,<0.350" },
 ]
-provides-extras = ["database", "auth", "postgres", "sqlite", "jobs", "all", "bench", "dev"]
+provides-extras = ["database", "auth", "postgres", "sqlite", "jobs", "mailgun", "resend", "ses", "all", "bench", "dev"]
 
 [[package]]
 name = "certifi"

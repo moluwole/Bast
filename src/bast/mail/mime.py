@@ -8,6 +8,10 @@ from bast.mail.message import Message, check_attachment
 from bast.mail.transport import PermanentMailError
 
 _DEFAULT_TYPE = ("application", "octet-stream")
+# What the `email` header parser raises, on some CPython patch releases, for a value it should refuse:
+# 3.12.3 (Ubuntu 24.04's system Python) IndexError on an empty domain ("shop@", "<x@"); every 3.12
+# AttributeError or UnboundLocalError on an unterminated domain literal ("a@[").
+_PARSER_CRASHES = (IndexError, AttributeError, UnboundLocalError)
 
 
 def _content_type(value: str) -> tuple[str, str]:
@@ -34,8 +38,8 @@ def build_mime(message: Message, *, sender: str) -> EmailMessage:
     and tags are not written: both belong to the envelope or the provider, not the message.
     `Date` and `Message-ID` (domain of the sender) are added unless `message.headers` has them.
 
-    A message the `email` package refuses (a ValueError: a header it will not write) is a
-    `PermanentMailError`, so a queued job is parked rather than retried."""
+    A message the `email` package refuses (a ValueError: a header it will not write, or one its parser
+    crashes on) is a `PermanentMailError`, so a queued job is parked rather than retried."""
     check_attachments(message)
     try:
         return _build(message, sender=sender)
@@ -43,24 +47,35 @@ def build_mime(message: Message, *, sender: str) -> EmailMessage:
         raise PermanentMailError(f"The message could not be built as MIME ({type(error).__name__})") from None
 
 
-def _build(message: Message, *, sender: str) -> EmailMessage:
-    mime = EmailMessage()
-    mime["From"] = sender
-    mime["To"] = ", ".join(message.to)
-    if message.cc:
-        mime["Cc"] = ", ".join(message.cc)
-    if message.reply_to:
-        mime["Reply-To"] = ", ".join(message.reply_to)
-    mime["Subject"] = message.subject
-    for name, value in message.headers.items():
+def _set(mime: EmailMessage, name: str, value: str) -> None:
+    """`mime[name] = value`, with a parser crash (`_PARSER_CRASHES`) made the ValueError it should be."""
+    try:
         mime[name] = value
-    if mime["Date"] is None:
-        mime["Date"] = formatdate(usegmt=True)
-    if mime["Message-ID"] is None:
+    except _PARSER_CRASHES:
+        raise ValueError(f"The {name} header could not be parsed") from None
+
+
+def _build(message: Message, *, sender: str) -> EmailMessage:
+    domain = None
+    if not any(name.lower() == "message-id" for name in message.headers):
+        # Checked before any header is parsed, so a sender with no domain is this refusal on every Python.
         local, at, domain = parseaddr(sender)[1].rpartition("@")
         if not (local and at and domain):  # make_msgid would fall back to this host's name, which a message must not reveal
             raise PermanentMailError("The sender address has no domain to make the Message-ID from")
-        mime["Message-ID"] = make_msgid(domain=domain)
+    mime = EmailMessage()
+    _set(mime, "From", sender)
+    _set(mime, "To", ", ".join(message.to))
+    if message.cc:
+        _set(mime, "Cc", ", ".join(message.cc))
+    if message.reply_to:
+        _set(mime, "Reply-To", ", ".join(message.reply_to))
+    _set(mime, "Subject", message.subject)
+    for name, value in message.headers.items():
+        _set(mime, name, value)
+    if mime["Date"] is None:
+        _set(mime, "Date", formatdate(usegmt=True))
+    if domain is not None:
+        _set(mime, "Message-ID", make_msgid(domain=domain))
     if message.text is not None:
         mime.set_content(message.text)
         if message.html is not None:

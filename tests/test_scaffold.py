@@ -208,8 +208,9 @@ def test_create_points_out_a_policy_that_is_also_a_model_operations(new_project:
     assert f"NOTE: '{note}' is also the policy" in result.stderr
 
 
-def test_create_says_nothing_for_a_policy_that_is_not_a_model_operations(new_project: Path) -> None:
-    result = runner.invoke(main, ["create:action", "ApproveOrder"])
+@pytest.mark.parametrize("name", ["ApproveOrder", "List"])  # a one-word name is never a model's policy
+def test_create_says_nothing_for_a_policy_that_is_not_a_model_operations(new_project: Path, name: str) -> None:
+    result = runner.invoke(main, ["create:policy", name])
     assert result.exit_code == 0, result.output
     assert "NOTE" not in result.stderr
 

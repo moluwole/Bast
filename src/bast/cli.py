@@ -564,7 +564,7 @@ def _create(kind: str, name: str, *, keep_existing: bool = False) -> None:
     target.write_text(text, encoding="utf-8")
     click.echo(f"Created {relative}")
     noun, _, operation = policy_name.rpartition(".")
-    if kind == "policy" and operation in _CRUD_OPERATIONS:
+    if kind == "policy" and noun and operation in _CRUD_OPERATIONS:  # a model's are always dotted
         click.echo(
             f"NOTE: {policy_name!r} is also the policy of the {operation} operation of a model whose plural is "
             f"{noun!r}: if there is one, this stub guards that endpoint too.",
@@ -598,7 +598,7 @@ def create_action(name: str) -> None:
     "orders.list" (a last word ending in -s, other than -ss, -us or -is, is taken as already plural;
     a model named like a plural, such as Series, needs Meta.plural set to match). A one-word NAME has no
     noun and names the policy after itself: Ping is "ping". A name that would be a built-in policy's
-    (public, authenticated, members.invite, api_keys.create, roles.assign, jobs.view, jobs.status) is
+    (public, authenticated, members.invite, api_keys.create, roles.assign, jobs.view, jobs.status, mail.send) is
     refused, and a name that is also a model operation's policy (orders.list) is pointed out.
     """
     _create("action", name)
@@ -615,7 +615,7 @@ def create_policy(name: str) -> None:
     "orders.list" (a last word ending in -s, other than -ss, -us or -is, is taken as already plural;
     a model named like a plural, such as Series, needs Meta.plural set to match). A one-word NAME has no
     noun and names the policy after itself: Ping is "ping". A name that would be a built-in policy's
-    (public, authenticated, members.invite, api_keys.create, roles.assign, jobs.view, jobs.status) is
+    (public, authenticated, members.invite, api_keys.create, roles.assign, jobs.view, jobs.status, mail.send) is
     refused, and a name that is also a model operation's policy (orders.list) is pointed out.
     """
     _create("policy", name)

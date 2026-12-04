@@ -352,7 +352,7 @@ def test_malformed_database_url_is_a_clean_error(
 ) -> None:
     _restart(monkeypatch, DATABASE_URL=f"not-a-url-{PASSWORD}")
     result = invoke("--app", "shopapp:app", *command_args)
-    _assert_clean_failure(result, "ArgumentError", code=2)  # an app that cannot be built: usage error
+    _assert_clean_failure(result, "DATABASE_URL could not be read", code=2)  # an app that cannot be built: usage error
 
 
 def test_failing_migration_reports_the_sql_error(project: Path) -> None:

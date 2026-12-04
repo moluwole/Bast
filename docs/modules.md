@@ -78,7 +78,10 @@ each of them, on every change. Everything else is **best-effort**.
   not include `mssql` or `oracle`.
 - A URL whose scheme is in the table gets the friendly message when its driver is missing
   (`'database' needs: pip install 'Bast[mysql]' (DATABASE_URL uses asyncmy)`). Any other scheme
-  is passed to SQLAlchemy as it is, with no such check.
+  is passed to SQLAlchemy as it is. If SQLAlchemy has no dialect for it, or the driver is synchronous
+  (`sqlite://`, `postgresql://`), start-up stops with a message that names the scheme, never the URL, and
+  what to change (`no SQLAlchemy dialect for 'cockroachdb+asyncpg': install sqlalchemy-cockroachdb`;
+  `'sqlite' is synchronous ...: use sqlite+aiosqlite://`).
 - Best-effort means the code is written to work there, but nothing tests it: you may meet a bug
   that the supported databases do not have. Bug reports are welcome.
 - A MySQL or MariaDB URL with no `charset` gets `charset=utf8mb4` (the app, workers and

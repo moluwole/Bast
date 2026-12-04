@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Final
 
 from sqlalchemy import event
+from sqlalchemy.exc import ArgumentError, InvalidRequestError, NoSuchModuleError
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import Session
@@ -58,6 +59,57 @@ def connection_url(url: "str | URL") -> URL:
                 f"MariaDB: use charset={MYSQL_CHARSET}, or leave it out"
             )
     return parsed
+
+
+ASYNC_SCHEMES: Final[dict[str, str]] = {
+    "postgresql": "postgresql+asyncpg",
+    "mysql": "mysql+asyncmy",
+    "mariadb": "mariadb+asyncmy",
+    "mssql": "mssql+aioodbc",
+    "sqlite": "sqlite+aiosqlite",
+    "oracle": "oracle+oracledb",
+}
+"""The async scheme Bast suggests for each database a synchronous or unknown-driver URL names."""
+
+DIALECT_PACKAGES: Final[dict[str, str]] = {"cockroachdb": "sqlalchemy-cockroachdb"}
+"""Third-party SQLAlchemy dialects: the package that provides each."""
+
+
+def create_engine(url: "str | URL", **options: Any) -> AsyncEngine:
+    """`create_async_engine(connection_url(url), **options)` (the engine and the migration environment), with a
+    URL it cannot use refused as a ConfigurationError that names the scheme and what to change, never the URL."""
+    try:
+        target = connection_url(url)
+    except ArgumentError:
+        raise ConfigurationError("DATABASE_URL could not be read as a database URL (dialect+driver://...)") from None
+    scheme = target.drivername
+    backend = target.get_backend_name()
+    try:
+        return create_async_engine(target, **options)
+    except NoSuchModuleError:
+        package = DIALECT_PACKAGES.get(backend)
+        if package is not None:
+            hint = f"install {package}"
+        elif backend in ASYNC_SCHEMES:
+            hint = f"use {ASYNC_SCHEMES[backend]}://"
+        else:
+            hint = "install the package that provides it, or check the spelling"
+        raise ConfigurationError(f"DATABASE_URL: no SQLAlchemy dialect for '{scheme}': {hint}") from None
+    except InvalidRequestError as exc:
+        if "async driver" not in str(exc):
+            raise
+        suggestion = ASYNC_SCHEMES.get(backend)
+        hint = f"use {suggestion}://" if suggestion else "use the dialect's async driver"
+        raise ConfigurationError(f"DATABASE_URL: '{scheme}' is synchronous, and Bast needs an async driver: {hint}") from None
+    except ImportError as exc:
+        if scheme == backend and backend in ASYNC_SCHEMES:  # no driver named: SQLAlchemy's default is synchronous
+            raise ConfigurationError(
+                f"DATABASE_URL: '{scheme}' is synchronous, and Bast needs an async driver: use {ASYNC_SCHEMES[backend]}://"
+            ) from None
+        hint = f"use {ASYNC_SCHEMES[backend]}:// (async)" if backend in ASYNC_SCHEMES else "install its driver"
+        raise ConfigurationError(
+            f"DATABASE_URL: the driver for '{scheme}' is not installed ({exc.name or 'unknown module'}): {hint}"
+        ) from None
 
 
 def _refuse_unencoded_odbc_password(raw: str) -> None:
@@ -150,8 +202,12 @@ class BastSession(Session):
 class Database:
     def __init__(self, url: str, settings: Settings | None = None) -> None:
         self.url = url
-        options = engine_options(make_url(url), settings or get_settings())
-        self.engine: AsyncEngine = create_async_engine(connection_url(url), **options)
+        try:
+            parsed = make_url(url)
+        except ArgumentError:
+            raise ConfigurationError("DATABASE_URL could not be read as a database URL (dialect+driver://...)") from None
+        options = engine_options(parsed, settings or get_settings())
+        self.engine: AsyncEngine = create_engine(url, **options)
         if self.engine.dialect.name in MYSQL_FAMILY:
             event.listen(self.engine.sync_engine, "connect", _set_strict_sql_mode)
         timeout = (settings or get_settings()).database_lock_timeout

@@ -54,7 +54,7 @@ def test_other_databases_are_left_alone(url: str) -> None:
 def test_the_engine_and_the_migration_environment_use_it() -> None:
     database = Database("mysql+asyncmy://u:p@127.0.0.1:1/db", Settings())
     assert database.engine.url.query["charset"] == "utf8mb4"
-    assert "connection_url(" in ENV_TEMPLATE.read_text(encoding="utf-8")
+    assert "create_engine(database_url" in ENV_TEMPLATE.read_text(encoding="utf-8")  # which uses connection_url
 
 
 @pytest.mark.parametrize("special", ["&", ";", "#"])

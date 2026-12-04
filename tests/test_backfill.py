@@ -178,14 +178,17 @@ def _columns(table: str) -> dict[str, dict[str, Any]]:
 
 
 def _uniques(table: str) -> set[str]:
-    """The unique constraints' names. SQLAlchemy does not reflect them on SQL Server, which backs each
-    with a unique index of the same name: there, the unique indexes."""
+    """The unique constraints' names. SQLAlchemy does not reflect them on SQL Server: there they are read
+    from `sys.key_constraints` (type UQ), so a plain unique index does not count."""
 
     def names(conn: Connection) -> set[str]:
-        inspector = inspect(conn)
         if conn.dialect.name == "mssql":
-            return {str(i["name"]) for i in inspector.get_indexes(table) if i["unique"]}
-        return {str(u["name"]) for u in inspector.get_unique_constraints(table)}
+            rows = conn.execute(
+                text("SELECT name FROM sys.key_constraints WHERE type = 'UQ' AND parent_object_id = OBJECT_ID(:t)"),
+                {"t": table},
+            )
+            return {str(row[0]) for row in rows}
+        return {str(u["name"]) for u in inspect(conn).get_unique_constraints(table)}
 
     return _in_database(_url(), names)
 
@@ -469,8 +472,16 @@ def test_backfill_server_defaults_follow_the_live_database(project_db: Path) -> 
     source = _written_backfill(project_db).read_text()
     assert "server_default=_utc_now()" in source
     assert "sa.text('now()')" not in source
-    assert "'mssql': 'SYSUTCDATETIME()'" in source
-    assert "'mysql': 'UTC_TIMESTAMP(6)'" in source
+    for dialect, sql in {
+        "postgresql": "now()",
+        "sqlite": "CURRENT_TIMESTAMP",
+        "mysql": "UTC_TIMESTAMP(6)",
+        "mariadb": "UTC_TIMESTAMP(6)",
+        "mssql": "SYSUTCDATETIME()",
+        "oracle": "CURRENT_TIMESTAMP",
+    }.items():
+        assert f"{dialect!r}: {sql!r}" in source, dialect
+    assert 'UTC_NOW_SQL.get(op.get_bind().dialect.name, "CURRENT_TIMESTAMP")' in source  # any other dialect
 
 
 def test_backfill_migration_imports_nothing_from_bast(project_db: Path) -> None:

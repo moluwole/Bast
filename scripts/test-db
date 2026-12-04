@@ -114,12 +114,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl gnupg ca-c
  && curl -fsSL https://packages.microsoft.com/config/debian/12/prod.list > /etc/apt/sources.list.d/mssql-release.list \
  && apt-get update && ACCEPT_EULA=Y apt-get install -y --no-install-recommends msodbcsql18 \
  && rm -rf /var/lib/apt/lists/*
-RUN pip install --no-cache-dir uv
+# uv as CI pins it; /cache (a named volume: the venv and uv's cache) is writable by the caller's uid.
+RUN pip install --no-cache-dir uv==0.11.21 && mkdir -m 1777 /cache
 DOCKERFILE
     root=$(cd "$(dirname "$0")/.." && pwd)
     # The runner joins the database container's network namespace, so the database is on its own port.
     docker run --rm --init --name "bast-test-runner-$db" --platform linux/amd64 --network "container:$name" \
-      -v "$root:/src" -w /src -v bast-test-runner-venv:/venv -e UV_PROJECT_ENVIRONMENT=/venv \
+      --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$root:/src" -w /src \
+      -v bast-test-runner-cache:/cache -e UV_PROJECT_ENVIRONMENT=/cache/venv -e UV_CACHE_DIR=/cache/uv \
       -e PYTHONDONTWRITEBYTECODE=1 -e TEST_DATABASE_URL="$(url_for "$port")" -e TEST_REDIS_URL \
       bast-test-runner sh -c 'uv sync --quiet --locked --extra dev --extra "$0" && uv run pytest -p no:cacheprovider "$@"' \
       "$extra" "$@"

@@ -352,11 +352,16 @@ async def test_organization_ids_are_read_as_ids_only_in_pages(build: Build, monk
     assert len(ids) == 5
     assert sorted(e.organization_id or 0 for e in await queued()) == org_ids
     assert len(statements) == 3  # 2 + 2 + 1
+    mssql = app.database.engine.dialect.name == "mssql"
     for statement in statements:
-        # The page size is LIMIT n, or SQL Server's TOP n.
-        selected = re.sub(r"^select top \S+ ", "select ", statement.split(" from ")[0])
+        # The page size: SQL Server's TOP n, LIMIT n everywhere else.
+        selected = statement.split(" from ")[0]
+        if mssql:
+            assert selected.startswith("select top "), statement
+            selected = re.sub(r"^select top \S+ ", "select ", selected)
+        else:
+            assert " limit " in statement, statement
         assert selected == "select organizations.id", statement
-        assert " limit " in statement or statement.startswith("select top "), statement
 
 
 async def test_per_organization_fires_are_queued_concurrently_up_to_the_limit(

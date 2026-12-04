@@ -17,7 +17,7 @@ from datetime import timedelta
 
 import pytest
 
-from bast.storage.disk import Disk, StoredFile
+from bast.storage.base import Disk, StoredFile
 
 _TRAVERSAL_PATHS = (
     "../escape.txt",

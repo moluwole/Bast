@@ -14,7 +14,7 @@ from bast import hooks
 from bast._context import context, system
 from bast.settings import Settings
 from bast.storage import disk
-from bast.storage.disk import Disk
+from bast.storage.base import Disk
 from bast.storage.disks import Disks, ScopedDisk, build_disks
 from bast.storage.local import LocalDisk
 from bast.storage.routes import storage_routes
@@ -80,6 +80,7 @@ async def test_named_disk_is_scoped_too(root: Path, tmp_path: Path) -> None:
 
 
 ESCAPES = [
+    "",
     "../org-2/secret.txt",
     "a/../../org-2/secret.txt",
     "/org-2/secret.txt",
@@ -241,3 +242,27 @@ async def test_the_view_hands_the_driver_prefixed_paths() -> None:
     await view.download_link("org-3/c.txt")
     view.stream("d.txt")
     assert trusting.paths == ["org-12/a/b.txt", "org-12/org-3/c.txt", "org-12/d.txt"]
+
+
+LOOK_ALIKES = ["\uff0e\uff0e/org-2/secret.txt", "\u2025/org-2/secret.txt", "..\u2215org-2\u2215secret.txt"]
+"""Fullwidth full stops, a two-dot leader and division slashes: ordinary characters to a disk."""
+
+
+@pytest.mark.parametrize("path", LOOK_ALIKES)
+async def test_look_alike_dots_and_slashes_stay_in_the_organization(disks: Disks, root: Path, path: str) -> None:
+    await disk().for_organization(2).put("secret.txt", b"org two")
+    async with context(actor=ACTOR, org=1):
+        scoped = disk()
+        await scoped.put(path, b"org one")
+        assert await scoped.read(path) == b"org one"
+        await scoped.delete(path)
+    stored = [p.relative_to(root / "files").as_posix() for p in (root / "files").rglob("*") if p.is_file()]
+    assert stored == ["org-2/secret.txt"]
+    assert (root / "files" / "org-2" / "secret.txt").read_bytes() == b"org two"
+
+
+@pytest.mark.parametrize("path", LOOK_ALIKES)
+async def test_look_alikes_reach_the_driver_under_the_prefix(path: str) -> None:
+    trusting = _TrustingDisk()
+    await ScopedDisk(trusting).for_organization(1).read(path)  # type: ignore[arg-type]
+    assert trusting.paths == ["org-1/" + path]

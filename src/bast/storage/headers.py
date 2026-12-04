@@ -7,7 +7,7 @@ import re
 from typing import Final
 from urllib.parse import quote
 
-from bast.storage.disk import check_content_type
+from bast.storage.base import check_content_type
 
 INLINE_TYPES: Final = frozenset(
     {"image/png", "image/jpeg", "image/gif", "image/webp", "image/avif", "application/pdf", "text/plain"}

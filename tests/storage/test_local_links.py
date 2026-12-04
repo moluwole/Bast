@@ -629,7 +629,7 @@ async def test_only_allowlisted_charsets_are_sent(
 
 
 def test_content_type_length_is_capped() -> None:
-    from bast.storage.disk import check_content_type
+    from bast.storage.base import check_content_type
 
     check_content_type("a/" + "b" * 253)  # 255 characters
     with pytest.raises(ValueError):

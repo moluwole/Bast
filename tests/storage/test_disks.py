@@ -183,6 +183,19 @@ def test_missing_driver_named(entry: dict[str, Any]) -> None:
         build({"local": entry})
 
 
+@pytest.mark.parametrize("root", ["", "   ", "\t\n"])
+def test_empty_storage_root_named(root: str) -> None:
+    with pytest.raises(ConfigurationError, match="STORAGE_ROOT"):
+        build(storage_root=root)
+
+
+@pytest.mark.parametrize("root", ["", "   ", "\t\n"])
+def test_empty_disk_root_named(root: str) -> None:
+    with pytest.raises(ConfigurationError, match="'root'") as info:
+        build({"local": {"driver": "local", "root": root}})
+    assert "'local'" in str(info.value)
+
+
 def test_local_disk_needs_a_root() -> None:
     with pytest.raises(ConfigurationError, match="'root'") as info:
         build({"local": {"driver": "local"}})
@@ -252,6 +265,15 @@ def test_local_disks_need_app_key(tmp_path: Path) -> None:
     with pytest.raises(ConfigurationError) as info:
         build(storage_root=str(tmp_path), key=None)
     assert "APP_KEY" in str(info.value) and "32 bytes" in str(info.value)
+
+
+def test_spaces_without_app_key_says_the_local_disk_is_built_too(tmp_path: Path) -> None:
+    needs_s3()
+    with pytest.raises(ConfigurationError) as info:
+        build(storage_disk="spaces", storage_root=str(tmp_path), key=None, **SPACES)
+    message = str(info.value)
+    assert "APP_KEY" in message and "32 bytes" in message
+    assert "STORAGE_DISK=spaces" in message and "local disk is built as well" in message
 
 
 def test_s3_only_disks_need_no_app_key() -> None:

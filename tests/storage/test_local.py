@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from bast.storage.disk import Disk
+from bast.storage.base import Disk
 from bast.storage.local import LocalDisk
 from bast.storage.testing import DiskContract
 

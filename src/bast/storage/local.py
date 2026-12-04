@@ -45,7 +45,7 @@ from typing import IO, Final
 from urllib.parse import quote, urlencode
 
 from bast.errors import ConfigurationError
-from bast.storage.disk import (
+from bast.storage.base import (
     DEFAULT_LINK_LIFETIME,
     StoredFile,
     UploadLink,

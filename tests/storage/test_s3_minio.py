@@ -17,7 +17,7 @@ import httpx
 import pytest
 from botocore.session import get_session
 
-from bast.storage.disk import Disk
+from bast.storage.base import Disk
 from bast.storage.s3 import S3Disk
 from bast.storage.testing import DiskContract
 

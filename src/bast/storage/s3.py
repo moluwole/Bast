@@ -62,7 +62,7 @@ from typing import Any, Final
 
 from bast.errors import ConfigurationError
 from bast._net import is_safe_endpoint
-from bast.storage.disk import (
+from bast.storage.base import (
     DEFAULT_LINK_LIFETIME,
     StoredFile,
     UploadLink,

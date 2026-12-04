@@ -49,7 +49,7 @@ from pydantic import SecretStr
 from bast._net import is_safe_endpoint
 from bast.errors import ConfigurationError
 from bast.settings import Settings
-from bast.storage.disk import DEFAULT_LINK_LIFETIME, Disk, StoredFile, UploadLink
+from bast.storage.base import DEFAULT_LINK_LIFETIME, Disk, StoredFile, UploadLink
 from bast.storage.local import LocalDisk
 from bast.storage.paths import clean_path
 
@@ -234,7 +234,14 @@ def build_disks(settings: Settings, config: dict[str, dict[str, Any]] | None, *,
                 f"{_setting(default)} names no disk: without {WHERE} it is local or spaces "
                 f"(or define the disk in {WHERE})"
             )
-        built: dict[str, Disk] = {"local": _local("local", {"root": settings.storage_root}, settings, key)}
+        if not settings.storage_root.strip():
+            raise ConfigurationError("STORAGE_ROOT is empty: set it to the directory the local disk stores files in")
+        note = (
+            " (with STORAGE_DISK=spaces the local disk is built as well, and needs APP_KEY to sign its links)"
+            if default == "spaces"
+            else ""
+        )
+        built: dict[str, Disk] = {"local": _local("local", {"root": settings.storage_root}, settings, key, key_note=note)}
         if default == "spaces":
             built["spaces"] = _spaces(settings)
         return Disks(built, default)
@@ -284,7 +291,9 @@ def _check_options(name: str, options: Mapping[str, Any], known: frozenset[str])
         )
 
 
-def _local(name: str, options: Mapping[str, Any], settings: Settings, key: bytes | None) -> LocalDisk:
+def _local(
+    name: str, options: Mapping[str, Any], settings: Settings, key: bytes | None, *, key_note: str = ""
+) -> LocalDisk:
     from bast.modules.auth import MIN_APP_KEY_BYTES
 
     _check_options(name, options, _LOCAL_OPTIONS)
@@ -293,13 +302,15 @@ def _local(name: str, options: Mapping[str, Any], settings: Settings, key: bytes
         raise ConfigurationError(f"{WHERE}: disk {name!r} (driver local) needs 'root', the directory to store files in")
     if not isinstance(root, str | PathLike):
         raise ConfigurationError(f"{WHERE}: the 'root' of disk {name!r} must be a path")
+    if not str(root).strip():  # pyright: ignore[reportUnknownArgumentType]
+        raise ConfigurationError(f"{WHERE}: the 'root' of disk {name!r} is empty: set it to the directory to store files in")
     url: object = options.get("url", settings.app_url)
     if not isinstance(url, str):
         raise ConfigurationError(f"{WHERE}: the 'url' of disk {name!r} must be a URL string")
     if key is None:
         raise ConfigurationError(
             f"The local storage disk {name!r} signs its links with APP_KEY: set an APP_KEY of at least "
-            f"{MIN_APP_KEY_BYTES} bytes (run `panther generate:key`, or set it in the environment or .env)"
+            f"{MIN_APP_KEY_BYTES} bytes (run `panther generate:key`, or set it in the environment or .env){key_note}"
         )
     directory = Path(root).expanduser().resolve()  # pyright: ignore[reportUnknownArgumentType]
     return LocalDisk(name, directory, base_url=url, key=key)

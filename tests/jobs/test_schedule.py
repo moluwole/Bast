@@ -231,7 +231,7 @@ async def test_app_refuses_to_start_on_bad_schedule(
         _app_schedule("schedule = [Schedule('weekly-sales', RecordRun, '61 * * * *', inputs={'label': 'x'})]\n")
     )
     with pytest.raises(ConfigurationError, match=r"'weekly-sales'.*minute"):
-        await build()
+        await build(config_package="config")
 
 
 async def test_app_exposes_checked_schedule(schedule_config: Callable[[str], None], build: Build) -> None:
@@ -241,7 +241,7 @@ async def test_app_exposes_checked_schedule(schedule_config: Callable[[str], Non
             " Schedule('slow', SlowOk, '*/5 * * * *')]\n"
         )
     )
-    await build()
+    await build(config_package="config")
     module = shop()
     assert runtime().schedule == (
         Schedule("weekly-sales", module.RecordRun, daily("06:00"), inputs={"label": "x"}),
@@ -252,5 +252,37 @@ async def test_app_exposes_checked_schedule(schedule_config: Callable[[str], Non
 async def test_app_without_schedule_file_has_none(
     schedule_config: Callable[[str], None], build: Build
 ) -> None:
-    await build()
+    await build(config_package="config")
     assert runtime().schedule == ()
+
+
+async def test_features_given_in_code_never_import_a_working_directory_schedule(
+    schedule_config: Callable[[str], None], build: Build
+) -> None:
+    schedule_config("raise RuntimeError('config/schedule.py was imported')\n")
+    await build()  # features in code, no config_package
+    assert runtime().schedule == ()
+    assert "config.schedule" not in sys.modules
+
+
+async def test_features_and_schedule_come_from_the_config_package(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, build: Build
+) -> None:
+    package = tmp_path / "acme_project" / "config"
+    package.mkdir(parents=True)
+    (tmp_path / "acme_project" / "__init__.py").write_text("")
+    (package / "__init__.py").write_text("")
+    (package / "app.py").write_text('features = ["database", "auth", "audit", "jobs"]\n')
+    (package / "schedule.py").write_text(
+        _app_schedule("schedule = [Schedule('sweep', SlowOk, '*/5 * * * *')]\n")
+    )
+    (tmp_path / "elsewhere").mkdir()
+    monkeypatch.chdir(tmp_path / "elsewhere")  # the working directory has no config package
+    monkeypatch.syspath_prepend(str(tmp_path))
+    try:
+        app = await build(None, config_package="acme_project.config")
+        assert app.features == frozenset({"database", "auth", "audit", "jobs"})
+        assert runtime().schedule == (Schedule("sweep", shop().SlowOk, "*/5 * * * *"),)
+    finally:
+        for name in [n for n in sys.modules if n == "acme_project" or n.startswith("acme_project.")]:
+            del sys.modules[name]

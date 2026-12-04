@@ -31,7 +31,8 @@ class JobsModule(Module):
 
         # Who a job runs as is looked up through `hooks.actors` (the `auth` feature's).
         # A bad schedule stops the app here, before the queue driver is built.
-        schedule = check_schedule(load_schedule(), app.features)
+        package = app.config_package  # None: features given in code, so no schedule file is imported
+        schedule = check_schedule(load_schedule(package) if package is not None else (), app.features)
         runtime = build_runtime(app.settings)
         runtime.schedule = schedule
         hooks.jobs = runtime

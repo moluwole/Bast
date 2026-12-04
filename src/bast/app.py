@@ -7,7 +7,9 @@ the app for migrations):
 
 1. settings: the given ones, else `get_settings()` (the environment and `.env`).
 2. features: the given ones, else `features` in the project's `config/app.py` (none without one:
-   a kernel-only app). `bast.modules.resolve` checks them (known names, dependencies, installed
+   a kernel-only app); `config_package` names another package to read (`"myshop.config"`), and is
+   where the `jobs` feature reads `config/schedule.py` from. Features given in code without a
+   `config_package` read no schedule (no file is imported from the working directory). `bast.modules.resolve` checks them (known names, dependencies, installed
    packages, the settings each module needs); any problem is a `ConfigurationError`. The settings
    then become the process-wide settings.
 3. The enabled modules' packages are imported (`bast.auth` registers the built-in account models,
@@ -66,10 +68,10 @@ if TYPE_CHECKING:
 logger = logging.getLogger("bast")
 
 
-def _configured_features(modules: Sequence[str]) -> tuple[str, ...]:
-    """The features of `config/app.py`; an app with its own modules but no such file is warned
-    that every feature is off (it is usually started from the wrong directory)."""
-    features = find_features()
+def _configured_features(modules: Sequence[str], config_package: str = "config") -> tuple[str, ...]:
+    """The features of `<config_package>/app.py`; an app with its own modules but no such file is
+    warned that every feature is off (it is usually started from the wrong directory)."""
+    features = find_features(config_package)
     if features is not None:
         return features
     if modules:
@@ -90,6 +92,10 @@ class Bast:
     specs: tuple[ActionSpec, ...]
     """Every action this app serves, collected once at build; each door is generated from these."""
     graphql_schema: strawberry.Schema
+    config_package: str | None
+    """The package `config/schedule.py` is read from (with the `jobs` feature): the one the features
+    came from, or the one given; None when the features were given in code without one, and then
+    no schedule is read."""
 
     def __init__(
         self,
@@ -97,9 +103,15 @@ class Bast:
         modules: Sequence[str] = (),
         features: Iterable[str] | None = None,
         settings: Settings | None = None,
+        config_package: str | None = None,
     ) -> None:
         self.settings = settings if settings is not None else get_settings()
-        self.features = resolve(_configured_features(modules) if features is None else features, self.settings)
+        if features is None:
+            self.config_package = config_package or "config"
+            features = _configured_features(modules, self.config_package)
+        else:
+            self.config_package = config_package
+        self.features = resolve(features, self.settings)
         configure_settings(self.settings)
         self._database: Database | None = None
 

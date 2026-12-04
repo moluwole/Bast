@@ -38,6 +38,7 @@ app = Bast(
     modules=["tests.apps.jobshop"],
     features=("database", "auth", "audit", "jobs"),
     settings=Settings(),
+    config_package="config",  # the schedule, when a test writes one
 )
 if os.environ.get("QUEUE_DRIVER") == "redis" and os.environ.get("TEST_QUEUE_PREFIX"):
     from bast.jobs.drivers.redis import RedisDriver

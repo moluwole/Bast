@@ -11,7 +11,7 @@ examples/shop/
   actions.py   ApproveOrder, Checkout, QueueCustomerImport and the ImportCustomers and CountPendingOrders jobs
   app.py       app = create_app()  (and the create_app factory)
   config/app.py   features = ["database", "auth", "organizations", "audit", "jobs", "mail"]
-  config/schedule.py   one recurring job: CountPendingOrders, every minute in each organization
+  config/schedule.py   one recurring job: CountPendingOrders, hourly in each organization
   .env.example    the settings it reads
 ```
 
@@ -128,7 +128,8 @@ In a second terminal (same environment variables):
 panther worker              # "Worker serving default (concurrency 4)"
 ```
 
-In a third, with `TOKEN` and the organization from the walk-through below (an owner's token):
+In a third, with `TOKEN` and the organization from the
+[quickstart walk-through](../../docs/quickstart.md) (an owner's token):
 
 ```sh
 curl -s localhost:8000/api/customers/import -H "Authorization: Bearer $TOKEN" -H "X-Organization: 1" \
@@ -153,28 +154,27 @@ worker is a separate process that cannot see it): that setting is for tests, whe
 ## Recurring jobs
 
 `config/schedule.py` has one entry: `CountPendingOrders`, a small job that counts the orders still
-waiting for approval, queued every minute in each organization (full reference:
+waiting for approval, queued at the top of every hour in each organization (full reference:
 [`docs/modules.md`](../../docs/modules.md#recurring-jobs)). `panther scheduler` queues it and a
 worker runs it, as the system actor `schedule:pending-orders`.
 
-Bast looks for `config/schedule.py` as a top-level `config` package, and the shop's lives inside
-`examples/shop`, so put that directory on `PYTHONPATH` for the scheduler and the worker. With the
-Redis, environment variables and tables from Background jobs above, and the app running, start a
-worker in one terminal and the scheduler in another (same environment variables, from the
-repository root):
+`create_app` reads the schedule from the shop's own `config` package (`examples/shop/config`),
+as it reads the features, so nothing needs to be on `PYTHONPATH`. With the Redis, environment
+variables and tables from Background jobs above, and the app running, start a worker in one
+terminal and the scheduler in another (same environment variables, from the repository root):
 
 ```sh
-export PYTHONPATH=examples/shop
-panther worker              # terminal 2
+panther worker              # terminal 2 (APP_MODULE=examples.shop.app:app, as above)
 panther scheduler           # terminal 3
-# pending-orders */1 * * * * UTC 2026-12-04T09:31:00Z
-# Scheduler serving 1 entries
-# queued pending-orders as job <job_id>          (at the start of each minute, once per organization)
+# pending-orders 0 * * * * UTC 2026-12-04T10:00:00Z
+# Scheduler serving 1 entry                      (stderr)
+# queued pending-orders as job <job_id>          (at the top of each hour, once per organization)
 ```
 
 The first line is the entry: name, cron, time zone and its next fire (UTC). The worker prints
-`count_pending_orders <job_id> succeeded attempts=1` for each. Place an order (see the walk-through
-below), wait for the next minute, then read the job's status as an owner of that organization:
+`count_pending_orders <job_id> succeeded attempts=1` for each. Place an order (see the
+[quickstart walk-through](../../docs/quickstart.md)), wait for the next hour, then read the job's
+status as an owner of that organization:
 
 ```sh
 curl -s localhost:8000/api/jobs/status -H "Authorization: Bearer $TOKEN" -H "X-Organization: 1" \
@@ -184,7 +184,7 @@ curl -s localhost:8000/api/jobs/status -H "Authorization: Bearer $TOKEN" -H "X-O
 
 Nobody queued a scheduled job, so only owners and admins of its organization can read its status;
 a manager or clerk gets `not_found`. A second `panther scheduler` in another terminal changes
-nothing: each minute's job is queued once. Stop each process with Ctrl-C.
+nothing: each hour's job is queued once in each organization. Stop each process with Ctrl-C.
 
 ## Audit
 

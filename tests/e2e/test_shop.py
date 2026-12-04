@@ -417,19 +417,20 @@ async def test_customer_import_runs_as_a_job(door: Door, outbox: ConsoleMailer) 
 async def test_the_shops_schedule_counts_pending_orders_in_each_organization(door: Door, outbox: ConsoleMailer) -> None:
     import time
 
-    from bast.config import load_features, load_schedule
     from bast.jobs import run_pending
-    from bast.jobs.schedule import check_schedule
+    from bast.jobs.runtime import runtime
     from bast.jobs.scheduler import run_due
 
     acme = await open_shop(door, outbox, "acme")
     await place_order(door, acme, "50.00")
     await place_order(door, acme, "70.00")
-    entries = check_schedule(load_schedule("examples.shop.config"), frozenset(load_features("examples.shop.config")))
-    assert [(e.name, e.per_organization) for e in entries] == [("pending-orders", True)]
+    # What `panther --app examples.shop.app:app scheduler` serves: the schedule `create_app` read
+    # from the shop's own config package, with no PYTHONPATH.
+    entries = runtime().schedule
+    assert [(e.name, e.cron, e.per_organization) for e in entries] == [("pending-orders", "0 * * * *", True)]
 
-    now = time.time()
-    (job_id,) = await run_due(entries, since=now - 120, until=now - 60)  # one whole minute: one fire
+    top_of_hour = time.time() // 3600 * 3600
+    (job_id,) = await run_due(entries, since=top_of_hour - 60, until=top_of_hour)  # one fire
     assert await run_pending() == 1
     status = (await door.call("job_status", acme.owner, job_id=job_id)).ok()
     assert (status["state"], status["note"]) == ("succeeded", "2 orders waiting for approval")

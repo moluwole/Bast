@@ -1,0 +1,406 @@
+# Actions
+
+!!! note "Where we are in the notes app"
+    **Start:** the end of [Models](models.md): notebooks and notes are in the database, exposed for
+    listing, reading and updating, and every policy lets any signed-in user through. **End of this
+    page:** notes are created through a `CreateNote` action that records the author; `PinNote` pins
+    a note and emits an event; `CountNotes` answers a read-only question. The complete files are
+    under [The notes app so far](#the-notes-app-so-far).
+
+An **action** is one thing your API can do, such as "create a note", "pin a note" or "check out a
+basket". You write it once, as a class with a `handle` method. Bast then:
+
+- serves it over REST and GraphQL,
+- validates its input from the method's parameters,
+- loads any records it takes,
+- checks its policy,
+- runs it in a transaction,
+- audits it, and
+- delivers its events after the commit.
+
+These are the steps from [How a request reaches your code](project-structure.md#how-a-request-reaches-your-code).
+
+The model operations from the last guide (`list`, `get`, `create`, ...) are actions too: Bast
+generates them from `expose`. You write your own actions for everything else, which in a real app
+is most of the interesting work.
+
+## Generating an action
+
+```sh
+panther create:action PinNote
+```
+
+```text
+Created actions/pin_note.py
+Created policies/pin_note.py
+```
+
+The command writes the action, and a policy for it named from the class name. The first word is
+the verb, and the rest is the noun made plural: `PinNote` → `notes.pin`. The generated policy lets
+any signed-in caller through:
+
+```python
+# policies/pin_note.py
+"""The "notes.pin" policy: who may do what. Registered when the app starts."""
+
+from typing import Any
+
+from bast import Actor, policy
+
+
+@policy("notes.pin")
+def pin_note(actor: Actor, record: Any | None = None) -> bool:
+    """Allow any signed-in caller; tighten this (roles, ownership of `record`) before shipping."""
+    return actor.type != "anonymous"
+```
+
+If `policies/pin_note.py` already exists, the command keeps it and says so. Now replace the
+generated action with the real one:
+
+```python
+# actions/pin_note.py
+from bast import Action, Context
+
+from models.notes import Note
+
+
+class PinNote(Action):
+    """Pin a note to the top of its notebook."""
+
+    policy = "notes.pin"
+
+    async def handle(self, ctx: Context, note: Note) -> Note:
+        note.pinned = True
+        await note.save()
+        ctx.emit("note.pinned", note)
+        return note
+```
+
+## Anatomy of an action
+
+Every action has three parts. Bast checks all three when the app starts:
+
+1. **A docstring.** It becomes the action's description in the API, and it is required.
+2. **`policy`**, the name of the rule that decides who may run it. It can be one of your own,
+   or the built-in `"public"` (anyone) or `"authenticated"` (anyone signed in). Every name must be
+   registered; see [Policies](policies.md).
+3. **`async def handle(self, ctx: Context, ...) -> ReturnType`.** It must be `async`, its first
+   parameter after `self` must be `ctx`, and every parameter, plus the return, must have a type
+   annotation.
+
+Here are the notes app's other two actions. Both live in `actions/notes.py`:
+
+```python
+# actions/notes.py
+import logging
+from typing import Annotated
+
+from pydantic import Field
+
+import bast
+from bast import Action, Context, InvalidInput
+
+from models.notes import Note, Notebook
+
+log = logging.getLogger("notes")
+
+
+class CreateNote(Action):
+    """Write a new note in a notebook. The caller becomes its author."""
+
+    policy = "notes.create"
+    path = "/notes"
+
+    async def handle(
+        self,
+        ctx: Context,
+        notebook: Notebook,
+        title: Annotated[str, Field(min_length=1, max_length=200)],
+        body: str = "",
+    ) -> Note:
+        if await Note.where(notebook_id=notebook.id, title=title).count():
+            raise InvalidInput("This notebook already has a note with that title")
+        note = Note(notebook_id=notebook.id, title=title, body=body, author_id=ctx.actor.id)
+        await note.save()
+        return note
+
+
+class CountNotes(Action):
+    """How many notes the caller can see."""
+
+    policy = "notes.count"
+    mutates = False
+
+    async def handle(self, ctx: Context) -> dict[str, int]:
+        return {"notes": await Note.query().count()}
+
+
+@bast.on("note.pinned")
+async def log_pin(note: Note) -> None:
+    log.warning("note %s was pinned", note.id)
+```
+
+Register the two new policy names the same way as the others, at the end of `policies/notes.py`:
+
+```python
+policy("notes.create")(signed_in)
+policy("notes.count")(signed_in)
+```
+
+Why a `CreateNote` action rather than `"create"` in `Note`'s `expose`? A generated `create` fills a
+note only from the request body. It cannot set `author_id` from the caller, and it cannot check for
+a duplicate title. An action can do both. Because `create` is not exposed, the action can take the
+path `POST /api/notes` for itself.
+
+Restart the server and use them:
+
+```sh
+curl -s localhost:8000/api/notes "${AUTH[@]}" -d '{"notebook_id":1,"title":"Plan the week","body":"Mon: write docs"}'
+```
+
+```json
+{"id":1,"notebook_id":1,"title":"Plan the week","body":"Mon: write docs","pinned":false,"author_id":"1","created_at":"...","updated_at":"..."}
+```
+
+```sh
+curl -s -X POST localhost:8000/api/notes/1/pin "${AUTH[@]}"
+```
+
+```json
+{"id":1,"notebook_id":1,"title":"Plan the week","body":"Mon: write docs","pinned":true,"author_id":"1","created_at":"...","updated_at":"..."}
+```
+
+The server log shows the event handler ran after the pin was committed:
+
+```text
+note 1 was pinned
+```
+
+```sh
+curl -s -X POST localhost:8000/api/count-notes "${AUTH[@]}"
+```
+
+```json
+{"notes":1}
+```
+
+## Inputs
+
+Every parameter of `handle` after `ctx` is an input. Bast builds a pydantic model from them, and
+validates each request against it before your code runs:
+
+- **The type is the rule.** `str`, `int`, `bool`, `Decimal`, `datetime`, `Literal[...]`,
+  `list[...]`, a pydantic `BaseModel` for nested objects, and anything else pydantic can validate.
+- **Extra limits use `Annotated`.** For example
+  `title: Annotated[str, Field(min_length=1, max_length=200)]`.
+- **A default makes the input optional.** `body: str = ""`.
+- **Unknown fields are refused**, so a client cannot slip in `"pinned": true`:
+
+```json
+{"error":{"code":"validation_error","message":"Invalid input","details":[{"type":"extra_forbidden","loc":["pinned"],"msg":"Extra inputs are not permitted"}]}}
+```
+
+```json
+{"error":{"code":"validation_error","message":"Invalid input","details":[{"type":"string_too_short","loc":["title"],"msg":"String should have at least 1 character"}]}}
+```
+
+The error never echoes back the values that were sent.
+
+### Record parameters
+
+A parameter typed as a model, such as `notebook: Notebook`, is a **record parameter**:
+
+- **Clients send its id**, as `notebook_id`.
+- **Bast loads the row** before the policy runs, and passes your code the loaded object.
+- **A missing id is a 404.** The same goes for an id in another organization, or one a scope
+  hides. Your code never runs:
+  ```json
+  {"error":{"code":"not_found","message":"Notebook not found","details":null}}
+  ```
+- **`notebook: Notebook | None = None` makes the record optional.**
+
+The **first** record parameter is the record the policy receives, so `notes.pin` gets the note
+being pinned. Bast loads any further record parameters with the same organization and scope rules,
+but does not check a policy for them. When a second record needs its own rule, check it yourself:
+
+```python
+from bast import policies
+
+await policies.check("notebooks.get", ctx.actor, other_notebook)   # raises PolicyDenied if refused
+```
+
+## What an action returns
+
+The return annotation is part of the API: GraphQL uses it for the field's type. Bast turns the
+returned value into JSON like this:
+
+| Return | JSON |
+|---|---|
+| a model | the record, without hidden fields |
+| a list of models, or a `Page` (`await query.paginate(...)`) | a list, or `{"items": [...], "next_cursor": ...}` |
+| `dict`, `list`, `str`, `int`, `bool` | as is |
+| a pydantic `BaseModel` | its JSON form |
+| `Decimal`, `datetime`, `date` | `"13.50"`, `"2026-12-04T21:57:06.657121Z"`, `"2026-12-04"` |
+| `None` | REST: `null`; GraphQL: `true` |
+
+Anything else is a programming error: the call fails with a 500, and the transaction rolls back.
+
+## Routes
+
+Every action that is not `internal` gets a REST route and a GraphQL field. Bast picks them from the
+class:
+
+| The action | REST route | Example |
+|---|---|---|
+| sets `path` | `POST /api<path>` | `CreateNote`, `path = "/notes"` → `POST /api/notes` |
+| has a record parameter | `POST /api/<plural>/{id}/<verb>` | `PinNote(note: Note)` → `POST /api/notes/{id}/pin` |
+| anything else | `POST /api/<kebab-name>` | `CountNotes` → `POST /api/count-notes` |
+
+- **The name** is the class name in `snake_case` (`count_notes`) unless you set `name`.
+- **The verb** is the class name with the model's name taken out: `PinNote` → `pin`,
+  `CreateOrderNote` → `create-note`.
+- **The id is in the URL.** For a record route, `{id}` fills the first record parameter.
+- **The body** is a JSON object with the other inputs. An empty body counts as `{}`.
+
+Over GraphQL, the field name is the action name in camelCase, and arguments are camelCase too.
+Record parameters become `noteId`, `notebookId` and so on:
+
+```sh
+curl -s localhost:8000/graphql "${AUTH[@]}" -d '{"query":"mutation { pinNote(noteId: 1) { id title pinned } }"}'
+```
+
+```json
+{"data":{"pinNote":{"id":1,"title":"Plan the week","pinned":true}}}
+```
+
+An action is a **mutation** unless it sets `mutates = False`; then it is a **query**:
+
+```sh
+curl -s localhost:8000/graphql "${AUTH[@]}" -d '{"query":"{ countNotes }"}'
+```
+
+```json
+{"data":{"countNotes":{"notes":1}}}
+```
+
+If two actions would answer the same method and path, the app refuses to start and names both.
+
+### `mutates = False`
+
+Set `mutates = False` on an action that only reads. Then:
+
+- it runs in a read-only context, and any write fails;
+- it is a GraphQL query, not a mutation;
+- it is not audited, unless you also set `audit_reads = True` (for reads you must be able to
+  account for, such as downloading an invoice).
+
+REST still calls it with `POST`.
+
+## Action attributes
+
+| Attribute | Default | Meaning |
+|---|---|---|
+| `policy` | required | The policy name that guards the action |
+| `mutates` | `True` | `False` for a read-only action: read-only context, GraphQL query, not audited |
+| `audit_reads` | `False` | Audit a `mutates = False` action anyway |
+| `path` | none | A fixed REST path: `POST /api<path>`. No `{}` placeholders |
+| `name` | `snake_case` of the class | The action's name: REST path, GraphQL field and audit log |
+| `graphql_name` | camelCase of `name` | The GraphQL field name |
+| `internal` | `False` | No REST route and no GraphQL field. Callable only from your code |
+| `requires` | `()` | Features the action needs; without them it is not served |
+| `excluded_by` | `()` | Features that switch the action off |
+
+To share code between actions, write a base class with `abstract=True`. It is not served itself:
+
+```python
+class NoteAction(Action, abstract=True):
+    """Shared helpers for note actions."""
+```
+
+## The context object
+
+`ctx`, the first argument of `handle`, describes the call:
+
+| Member | What it is |
+|---|---|
+| `ctx.actor` | Who is calling: an `Actor` with `type` (`"user"`, `"api_key"`, `"system"`, `"anonymous"`), `id` and `has_role(...)`. See [The actor](policies.md#the-actor) |
+| `ctx.organization_id` | The organization the call acts in, or `None` without the `organizations` feature |
+| `ctx.via` | How the call arrived: `"rest"`, `"graphql"`, `"job"` or `"internal"` |
+| `ctx.label` | The action's name |
+| `ctx.features` | The features that are on |
+| `ctx.emit(name, payload)` | Queue an event, delivered after the commit |
+| `ctx.session` | The SQLAlchemy `AsyncSession`, for queries the model API cannot express |
+| `await ctx.progress(done, total, note)` | Report progress, inside a [job](modules.md#progress-and-status) only |
+
+Models use the current context automatically, so you never pass `ctx` to `Note.where(...)`.
+
+## Errors
+
+Raise one of Bast's errors to refuse a call. The transaction rolls back, the call is audited as
+failed or denied, and the caller gets the matching response:
+
+| Raise | Status | `code` |
+|---|---|---|
+| `InvalidInput("message", details=...)` | 422 | `validation_error` |
+| `NotFound("message")` | 404 | `not_found` |
+| `PolicyDenied("message")` | 403 | `forbidden` |
+| `Unauthenticated("message")` | 401 | `unauthenticated` |
+
+All four import from `bast`. Over REST the body is always the same shape:
+
+```json
+{"error":{"code":"validation_error","message":"This notebook already has a note with that title","details":null}}
+```
+
+Over GraphQL the HTTP status is 200. The failed field is `null`, and the error carries the code.
+Other fields in the same request still answer:
+
+```json
+{"data":{"pinNote":null},"errors":[{"message":"Note not found","locations":[{"line":1,"column":12}],"path":["pinNote"],"extensions":{"code":"not_found"}}]}
+```
+
+Any other exception is a bug as far as the caller is concerned. They get `500 internal_error` with
+the message `Internal server error`, and the details go to your server log, never to the client.
+One more status comes from the database: when a statement waits for a lock longer than
+`DATABASE_LOCK_TIMEOUT`, or SQLite is busy, the caller gets `503 busy` with `Retry-After: 1`.
+
+## Transactions and events
+
+Each call runs in **one transaction**. If `handle` returns, everything it wrote commits together.
+If it raises, nothing it wrote is kept.
+
+`ctx.emit("note.pinned", note)` queues an event. Events are delivered **only after the transaction
+commits**, so a handler never sees work that is rolled back. Subscribe with `@bast.on`:
+
+```python
+@bast.on("note.pinned")
+async def log_pin(note: Note) -> None:
+    log.warning("note %s was pinned", note.id)
+```
+
+- Handlers must be `async`. They run one at a time, in the order they were registered.
+- A handler that raises is logged on the `bast.events` logger, and does not affect the caller.
+- A handler runs **after** the call's context has closed. To read or write the database, open one
+  with `bast.context(...)`, as in [The context rule](models.md#the-context-rule). Relations on the
+  payload are not loaded.
+- Put handlers in a package listed in `Bast(modules=[...])`, such as `actions/`, or they are never
+  registered.
+
+For slow work, such as sending email, resizing images or calling another service, do not do it in
+the request. Queue a [job](modules.md#jobs) instead. A job is an action that runs later, in a
+worker, with retries.
+
+## The notes app so far
+
+```text
+notes/
+├── models/notes.py        Notebook, Note (from Models)
+├── actions/notes.py       CreateNote, CountNotes, log_pin (above)
+├── actions/pin_note.py    PinNote (above)
+├── actions/ping.py        from Your project
+├── policies/notes.py      signed_in for notebooks.*, notes.list/get/update/create/count
+└── policies/pin_note.py   notes.pin (generated)
+```
+
+**Next:** [Policies](policies.md) replaces "anyone signed in" with real rules. Ada sees and edits
+only her own notes, and a pinned note is locked.

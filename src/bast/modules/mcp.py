@@ -12,10 +12,18 @@ if TYPE_CHECKING:
 class McpModule(Module):
     @override
     def install(self, app: "Bast", hooks: Hooks) -> None:
+        from starlette.routing import Route
+
         from bast import actions
+        from bast.mcp import PATH
+        from bast.mcp.door import build_mcp_app
         from bast.mcp.tools import check_tools
 
-        check_tools(actions.registry.values(), app.features)  # a marked action that is not served stops startup here
+        tools = check_tools(actions.registry.values(), app.features)  # a marked action that is not served stops startup here
+        door = build_mcp_app(tools, app.settings)
+        # A `Route`, not a `Mount` (which would redirect /mcp to /mcp/), with every method: the SDK answers them.
+        hooks.routes = (*hooks.routes, Route(PATH, endpoint=door))
+        hooks.lifespans = (*hooks.lifespans, door.lifespan)  # the SDK's session manager runs while the app does
 
 
 MODULE: Final = McpModule(name="mcp", packages=(("mcp", "mcp"),), imports=("bast.mcp",))

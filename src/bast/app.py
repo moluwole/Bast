@@ -27,9 +27,10 @@ the app for migrations):
    pipeline hooks of `bast.hooks`: sessions, records, caller steps, the audit log, the mail
    handler), and the routes are mounted: REST under `/api` (see `bast.rest`), GraphQL at
    `POST /graphql` (see `bast.graphql`), `GET /health`, and the routes modules add outside the
-   action pipeline (`Hooks.routes`: the storage feature's signed links).
+   action pipeline (`Hooks.routes`: the storage feature's signed links, the MCP door at `/mcp`).
 
-On shutdown the modules' shutdown callbacks run (last registered first), then the database
+On startup the modules' lifespans (`Hooks.lifespans`) are entered; on shutdown they are exited (last
+first), then the modules' shutdown callbacks run (last registered first), then the database
 engine's connections (if any) are closed.
 """
 
@@ -39,7 +40,7 @@ import os
 import pkgutil
 import sys
 from collections.abc import AsyncGenerator, Iterable, Sequence
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from typing import TYPE_CHECKING, cast
 
 import strawberry
@@ -174,7 +175,12 @@ class Bast:
                 await self._database.engine.dispose()
                 raise
         try:
-            yield
+            # The modules' lifespans (`Hooks.lifespans`), entered in order and exited last first, before
+            # the shutdown callbacks: the MCP door's session manager runs in one.
+            async with AsyncExitStack() as lifespans:
+                for lifespan in self._hooks.lifespans:
+                    await lifespans.enter_async_context(lifespan())
+                yield
         finally:
             for callback in reversed(self._hooks.shutdown):
                 try:

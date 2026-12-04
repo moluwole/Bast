@@ -510,7 +510,12 @@ def _pascal_case(name: str) -> str:
     return pascal
 
 
-_BUILT_IN_POLICIES = frozenset({"public", "authenticated"})
+# Every built-in policy (bast.policies._BUILTINS once every feature is imported), listed here because the
+# CLI must not import the features; tests/test_scaffold.py fails if the two ever differ.
+_BUILT_IN_POLICIES = frozenset(
+    {"public", "authenticated", "members.invite", "api_keys.create", "roles.assign", "jobs.view", "jobs.status", "mail.send"}
+)
+_CRUD_OPERATIONS = ("list", "get", "create", "update", "delete")
 
 
 def _already_plural(noun: str) -> bool:
@@ -531,8 +536,8 @@ def _create(kind: str, name: str, *, keep_existing: bool = False) -> None:
     """Write the file for `kind`; an existing file is an error, or left alone with `keep_existing`."""
     class_name = _pascal_case(name)
     snake = snake_case(class_name)
-    policy_name = _policy_name(snake)
-    if kind != "model" and policy_name in _BUILT_IN_POLICIES:
+    policy_name = "" if kind == "model" else _policy_name(snake)  # a model has no one policy
+    if policy_name in _BUILT_IN_POLICIES:
         raise click.UsageError(f"{name!r} would name its policy {policy_name!r}, a built-in policy; pick another name.")
     directory = Path.cwd() / _CREATE_DIRECTORIES[kind]
     target = directory / f"{snake}.py"
@@ -558,6 +563,13 @@ def _create(kind: str, name: str, *, keep_existing: bool = False) -> None:
     )
     target.write_text(text, encoding="utf-8")
     click.echo(f"Created {relative}")
+    noun, _, operation = policy_name.rpartition(".")
+    if kind == "policy" and operation in _CRUD_OPERATIONS:
+        click.echo(
+            f"NOTE: {policy_name!r} is also the policy of the {operation} operation of a model whose plural is "
+            f"{noun!r}: if there is one, this stub guards that endpoint too.",
+            err=True,
+        )
 
 
 def _project_features() -> tuple[str, ...]:
@@ -583,8 +595,11 @@ def create_action(name: str) -> None:
 
     The policy is named "<plural noun>.<verb>", as a model's are "<Meta.plural>.<operation>": the first
     word of NAME is the verb and the rest the noun, so ApproveOrder is "orders.approve" and ListOrders
-    "orders.list" (a last word ending in -s, other than -ss, -us or -is, is taken as already plural).
-    A one-word NAME has no noun and names the policy after itself: Ping is "ping".
+    "orders.list" (a last word ending in -s, other than -ss, -us or -is, is taken as already plural;
+    a model named like a plural, such as Series, needs Meta.plural set to match). A one-word NAME has no
+    noun and names the policy after itself: Ping is "ping". A name that would be a built-in policy's
+    (public, authenticated, members.invite, api_keys.create, roles.assign, jobs.view, jobs.status) is
+    refused, and a name that is also a model operation's policy (orders.list) is pointed out.
     """
     _create("action", name)
     _create("policy", name, keep_existing=True)
@@ -597,8 +612,11 @@ def create_policy(name: str) -> None:
 
     The policy is named "<plural noun>.<verb>", as a model's are "<Meta.plural>.<operation>": the first
     word of NAME is the verb and the rest the noun, so ApproveOrder is "orders.approve" and ListOrders
-    "orders.list" (a last word ending in -s, other than -ss, -us or -is, is taken as already plural).
-    A one-word NAME has no noun and names the policy after itself: Ping is "ping".
+    "orders.list" (a last word ending in -s, other than -ss, -us or -is, is taken as already plural;
+    a model named like a plural, such as Series, needs Meta.plural set to match). A one-word NAME has no
+    noun and names the policy after itself: Ping is "ping". A name that would be a built-in policy's
+    (public, authenticated, members.invite, api_keys.create, roles.assign, jobs.view, jobs.status) is
+    refused, and a name that is also a model operation's policy (orders.list) is pointed out.
     """
     _create("policy", name)
 

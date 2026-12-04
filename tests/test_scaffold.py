@@ -184,6 +184,8 @@ def test_create_refuses_to_overwrite(new_project: Path) -> None:
         ("ListOrderItems", "order_items.list"),
         ("UpdateAddress", "addresses.update"),
         ("UpdateStatus", "statuses.update"),
+        ("ListAnalysis", "analysises.list"),  # -is is singular, pluralised as an Analysis model's default
+        ("ListNews", "news.list"),  # -s is taken as plural: a News model needs Meta.plural = "news" to match
     ],
 )
 def test_create_policy_names_the_noun_then_the_verb(new_project: Path, name: str, expected: str) -> None:
@@ -193,13 +195,45 @@ def test_create_policy_names_the_noun_then_the_verb(new_project: Path, name: str
     assert f'@policy("{expected}")' in written.read_text()
 
 
-@pytest.mark.parametrize("name", ["Public", "Authenticated"])
-def test_create_refuses_a_built_in_policy_name(new_project: Path, name: str) -> None:
+def test_create_action_names_its_policy_as_the_stub_does(new_project: Path) -> None:
+    assert runner.invoke(main, ["create:action", "ApproveOrder"]).exit_code == 0
+    assert 'policy = "orders.approve"' in (new_project / "actions" / "approve_order.py").read_text()
+    assert '@policy("orders.approve")' in (new_project / "policies" / "approve_order.py").read_text()
+
+
+@pytest.mark.parametrize(("name", "note"), [("ListOrders", "orders.list"), ("DeleteOrderNote", "order_notes.delete")])
+def test_create_points_out_a_policy_that_is_also_a_model_operations(new_project: Path, name: str, note: str) -> None:
     result = runner.invoke(main, ["create:action", name])
+    assert result.exit_code == 0, result.output
+    assert f"NOTE: '{note}' is also the policy" in result.stderr
+
+
+def test_create_says_nothing_for_a_policy_that_is_not_a_model_operations(new_project: Path) -> None:
+    result = runner.invoke(main, ["create:action", "ApproveOrder"])
+    assert result.exit_code == 0, result.output
+    assert "NOTE" not in result.stderr
+
+
+@pytest.mark.parametrize("command", ["create:action", "create:policy"])
+@pytest.mark.parametrize(
+    "name", ["Public", "Authenticated", "InviteMember", "CreateApiKeys", "AssignRoles", "ViewJobs", "StatusJob"]
+)
+def test_create_refuses_a_built_in_policy_name(new_project: Path, command: str, name: str) -> None:
+    result = runner.invoke(main, [command, name])
     assert result.exit_code != 0
     assert "built-in policy" in result.output
-    assert list((new_project / "actions").iterdir()) == [new_project / "actions" / "__init__.py"]
-    assert list((new_project / "policies").iterdir()) == [new_project / "policies" / "__init__.py"]
+    for folder in ("actions", "policies"):
+        assert [p.name for p in (new_project / folder).iterdir()] in ([], ["__init__.py"])
+
+
+def test_the_cli_knows_every_built_in_policy() -> None:
+    import bast.auth.policies  # noqa: F401  # each of these registers built-in policies
+    import bast.jobs.actions  # noqa: F401
+    import bast.mail.job  # noqa: F401
+    from bast.cli import _BUILT_IN_POLICIES  # pyright: ignore[reportPrivateUsage]
+    from bast.policies import _BUILTINS  # pyright: ignore[reportPrivateUsage]
+
+    assert _BUILT_IN_POLICIES == set(_BUILTINS)
 
 
 def test_create_rejects_unusable_names(new_project: Path) -> None:

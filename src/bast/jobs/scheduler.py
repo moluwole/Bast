@@ -20,7 +20,7 @@ at once.
 import asyncio
 import logging
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Final
 
@@ -60,19 +60,20 @@ type Report = Callable[[str, str], None]
 
 class _Pass:
     """What one pass shares between its entries: where to report, when it is out of time, and
-    the earliest fire left for the next pass."""
+    each entry's earliest fire left for the next pass."""
 
     def __init__(self, report: Report, budget: float | None) -> None:
         self.report = report
         self.deadline = None if budget is None else time.monotonic() + budget
-        self.retry_from: datetime | None = None
+        self.retry_from: dict[str, datetime] = {}
 
     def out_of_time(self) -> bool:
         return self.deadline is not None and time.monotonic() >= self.deadline
 
-    def unfinished(self, fire: datetime) -> None:
-        if self.retry_from is None or fire < self.retry_from:
-            self.retry_from = fire
+    def unfinished(self, entry: Schedule, fire: datetime) -> None:
+        earliest = self.retry_from.get(entry.name)
+        if earliest is None or fire < earliest:
+            self.retry_from[entry.name] = fire
 
 
 def _ignore(message: str) -> None:
@@ -127,7 +128,7 @@ async def _fire(entry: Schedule, fire: datetime, organization: int | None, run: 
     except Exception as exc:
         # Never the inputs or str(exc): it can hold the queue's URL.
         logger.error("schedule entry %r: a fire was not queued (%s)", entry.name, type(exc).__name__)
-        run.unfinished(fire)
+        run.unfinished(entry, fire)
         try:
             await jobs.driver.release(key)
         except Exception as release_exc:
@@ -152,7 +153,7 @@ async def _fan_out(entry: Schedule, fires: list[datetime], run: _Pass) -> None:
                         entry.name,
                         reached,
                     )
-                    run.unfinished(fires[0])
+                    run.unfinished(entry, fires[0])
                     return
                 batch = ids[start : start + FANOUT_CONCURRENCY]
                 results = await asyncio.gather(
@@ -180,14 +181,14 @@ async def _run_entry(entry: Schedule, since: datetime, start: datetime, end: dat
         for fire in fires:
             if run.out_of_time():
                 logger.warning("schedule entry %r: out of time this pass; the next pass continues", entry.name)
-                run.unfinished(fire)
+                run.unfinished(entry, fire)
                 return
             await _fire(entry, fire, entry.organization, run)
     except Exception as exc:
         # The class only: the message can hold a database or queue URL.
         logger.error("schedule entry %r: skipped this pass (%s)", entry.name, type(exc).__name__)
         if fires:
-            run.unfinished(fires[0])
+            run.unfinished(entry, fires[0])
 
 
 def _log_dropped(entry: Schedule, since: datetime, start: datetime) -> None:
@@ -204,16 +205,37 @@ def _log_dropped(entry: Schedule, since: datetime, start: datetime) -> None:
 
 
 async def _due(
-    entries: Sequence[Schedule], since: float, until: float, report: Report, budget: float | None = None
-) -> float | None:
-    """Queue the fires of `entries` in `(since, until]` (since held to the catch-up limit), each
-    entry concurrently on `budget` seconds; the epoch second to start the next pass from when a
-    fire was left unqueued (failed, skipped or out of time), else None."""
-    start = datetime.fromtimestamp(max(since, until - MAX_CATCH_UP_MINUTES * 60), UTC)
-    asked, end = datetime.fromtimestamp(since, UTC), datetime.fromtimestamp(until, UTC)
+    entries: Sequence[Schedule],
+    since: Mapping[str, float],
+    until: float,
+    report: Report,
+    budget: float | None = None,
+) -> dict[str, float]:
+    """Queue the fires of each entry in `(since[name], until]` (held to the catch-up limit), the
+    entries concurrently, each on `budget` seconds; where each entry's next window starts: `until`,
+    or just before its earliest fire left unqueued (failed, skipped or out of time)."""
+    end = datetime.fromtimestamp(until, UTC)
+    cut = until - MAX_CATCH_UP_MINUTES * 60
     run = _Pass(report, budget)
-    await asyncio.gather(*(_run_entry(entry, asked, start, end, run) for entry in entries))
-    return None if run.retry_from is None else run.retry_from.timestamp() - 1  # the window's start is exclusive
+    await asyncio.gather(
+        *(
+            _run_entry(
+                entry,
+                datetime.fromtimestamp(since[entry.name], UTC),
+                datetime.fromtimestamp(max(since[entry.name], cut), UTC),
+                end,
+                run,
+            )
+            for entry in entries
+        )
+    )
+    # The window's start is exclusive: a second before the fire takes the fire in.
+    return {entry.name: _retry(run, entry, until) for entry in entries}
+
+
+def _retry(run: _Pass, entry: Schedule, until: float) -> float:
+    fire = run.retry_from.get(entry.name)
+    return until if fire is None else fire.timestamp() - 1
 
 
 async def run_due(
@@ -223,17 +245,20 @@ async def run_due(
     queued yet; the ids of the jobs queued here. `since` is held to the catch-up limit; with
     `budget`, each entry stops starting new fires after that many seconds."""
     ids: list[str] = []
-    await _due(entries, since, until, lambda name, job_id: ids.append(job_id), budget)
+    windows = {entry.name: since for entry in entries}
+    await _due(entries, windows, until, lambda name, job_id: ids.append(job_id), budget)
     return ids
 
 
 async def serve(*, stop: asyncio.Event, report: Callable[[str], None] = _ignore) -> None:
     """Run a pass once a minute on the runtime's clock until `stop` is set; each job is passed to
     `report` as it is queued. A fire left unqueued (a failed queue, a skipped entry, an entry out of
-    time) is tried again by the next pass: the window does not move past it (the claims keep the
-    fires already queued from being queued again). A pass that fails is logged and tried again."""
+    time) is tried again by the next pass: that entry's window does not move past it (the claims
+    keep the fires already queued from being queued again). A pass that fails is logged and tried
+    again."""
     jobs = runtime()
-    last = jobs.clock() // 60 * 60 - 60  # one minute back, so the current minute is evaluated
+    first = jobs.clock() // 60 * 60 - 60  # one minute back, so the current minute is evaluated
+    last = {entry.name: first for entry in jobs.schedule}
 
     def queued(name: str, job_id: str) -> None:
         report(f"queued {name} as job {job_id}")
@@ -241,8 +266,7 @@ async def serve(*, stop: asyncio.Event, report: Callable[[str], None] = _ignore)
     while not stop.is_set():
         now = jobs.clock()
         try:
-            retry_from = await _due(jobs.schedule, last, now, queued, PASS_BUDGET)
-            last = now if retry_from is None else min(now, retry_from)
+            last = await _due(jobs.schedule, last, now, queued, PASS_BUDGET)
         except Exception as exc:
             logger.error("scheduler pass failed, retrying next minute (%s)", type(exc).__name__)
         try:

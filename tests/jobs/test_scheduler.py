@@ -463,3 +463,42 @@ async def test_serve_retries_a_fire_whose_queue_failed(
         await asyncio.wait_for(task, timeout=2)
     assert sorted(str(e.actor.id) for e in await queued()) == ["schedule:a", "schedule:b"]
     assert len(reports) == 2 and " b " in reports[1]
+
+
+async def test_serve_keeps_each_entrys_window_apart(
+    build: Build, clock: Clock, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    await build()
+    from bast.jobs import scheduler
+
+    real = scheduler.queue_as
+
+    async def b_is_down(job: type, inputs: dict[str, object], ref: ActorRef) -> str:  # pyright: ignore[reportMissingTypeArgument,reportUnknownParameterType]
+        if ref.id == "schedule:b":
+            raise ConnectionError("down")
+        return await real(job, inputs, ref)  # pyright: ignore[reportUnknownArgumentType]
+
+    monkeypatch.setattr(scheduler, "queue_as", b_is_down)
+    clock.now = epoch(2026, 12, 7, 3, 0, 59) + 0.9
+    runtime().schedule = (entry("a"), entry("b"))  # 03:00 daily
+    stop = asyncio.Event()
+    reports: list[str] = []
+    with caplog.at_level(logging.DEBUG, logger="bast.jobs"):
+        task = asyncio.create_task(serve(stop=stop, report=reports.append))
+        try:
+            for _ in range(100):
+                if reports:
+                    break
+                await asyncio.sleep(0.01)
+            clock.now = epoch(2026, 12, 7, 4, 1, 59) + 0.9  # past the catch-up limit for B's 03:00 fire
+            for _ in range(100):
+                if "dropped" in caplog.text:
+                    break
+                await asyncio.sleep(0.01)
+        finally:
+            stop.set()
+            await asyncio.wait_for(task, timeout=2)
+    dropped = [r.getMessage() for r in caplog.records if "dropped" in r.getMessage()]
+    # B's failed 03:00 fire is given up; A's 03:00 fire was queued, so A dropped nothing.
+    assert dropped == ["schedule entry 'b': 1 fires older than the 60-minute catch-up were dropped"]
+    assert [str(e.actor.id) for e in await queued()] == ["schedule:a"]

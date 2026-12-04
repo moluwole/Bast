@@ -36,7 +36,7 @@ imported. With no features, Bast is a plain action server, with no database and 
 | `organizations` | tenancy: every record and role belongs to an organization | `auth` |
 | `audit` | one audit entry per mutating action | `database` |
 | `jobs` | background jobs, progress, schedules | `REDIS_URL` and `Bast[jobs]`, or `QUEUE_DRIVER=memory` |
-| `mail` | outgoing mail through named mailers | nothing for the console mailer; a from address and credentials to deliver |
+| `mail` | outgoing mail through named mailers | nothing for the console mailer; a from address and credentials to deliver. With `jobs` on too (mail is then sent from the queue): `APP_KEY` (32+ bytes) and `Bast[jobs]`, because queued mail is signed and encrypted with the key |
 | `storage` | files on named disks with expiring links | `APP_KEY` for the local disk; `Bast[s3]` for S3-compatible disks |
 
 Order in the list does not matter. Bast always loads features in dependency order. Each feature's
@@ -243,6 +243,19 @@ URL-special characters must be percent-encoded (`urllib.parse.quote_plus`). Per-
 such as SQL Server's snapshot-isolation requirement and MySQL's `utf8mb4`, are in
 [Database notes](modules.md#database-notes).
 
+On PostgreSQL and SQL Server, set `DATABASE_LOCK_TIMEOUT`. Those two databases let a statement
+wait for a lock for ever, so one stuck transaction can hang every request behind it. Until you set
+it, the app logs this at start-up (the walkthrough uses SQLite, so you will not see it there):
+
+```text
+WARNING bast.database: DATABASE_LOCK_TIMEOUT is not set: on PostgreSQL a statement waits for a lock with no limit, so a stuck transaction can hang requests. Set it (in seconds) to bound lock waits
+```
+
+The app still starts. A few seconds suits most apps: `DATABASE_LOCK_TIMEOUT=5`. A statement that
+waits longer than that fails, and the caller gets `503 busy` with `Retry-After: 1`. MySQL, MariaDB
+and SQLite have their own defaults, so they print no warning. See [Connection
+settings](modules.md#connection-settings) for what the setting does on each database.
+
 ## Other configuration files
 
 Some features read a second file from `config/`, next to `app.py`. Each is plain Python that
@@ -312,11 +325,18 @@ see, and the fix for each:
 | `APP_KEY must be at least 32 bytes long` | `panther generate:key --force` |
 | `'auth' needs: pip install 'Bast[auth]'` | Install the extra it names (each feature names its own) |
 | `'jobs' needs REDIS_URL (or QUEUE_DRIVER=memory)` | Set `REDIS_URL`, or use the memory queue for development |
+| `'mail' with 'jobs' needs APP_KEY: queued mail is signed and encrypted with it` | `panther generate:key` |
+| `'mail' with 'jobs' needs an APP_KEY of at least 32 bytes` | `panther generate:key --force` |
+| `'mail' with 'jobs' needs: pip install 'Bast[jobs]'` | Install the extra: queued mail is encrypted with `cryptography` |
 | `<Model> needs the 'database' feature` | A model exists but `database` is off: add it |
 | `Unregistered policies: ...` | Register each named policy; see [Policies](policies.md) |
 
-One warning does not stop the app. `DATABASE_URL is set but the 'database' feature is off: nothing
-will use it` means the URL is ignored: either add `database` or remove the URL.
+Two warnings do not stop the app:
+
+- `DATABASE_URL is set but the 'database' feature is off: nothing will use it` means the URL is
+  ignored. Either add `database` or remove the URL.
+- `DATABASE_LOCK_TIMEOUT is not set: on PostgreSQL ...` (or SQL Server) means lock waits have no
+  limit. Set `DATABASE_LOCK_TIMEOUT`; see [Databases](#databases).
 
 ## The notes app so far
 

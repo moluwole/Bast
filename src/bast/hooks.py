@@ -97,7 +97,10 @@ class SessionProvider(Protocol):
         context running on it, and no action has finished on it yet), `ctx` runs on that session
         instead: it begins the transaction if none is open, and on error rolls it back.
         "continue" (the caller lookup) leaves it open on a clean exit; "finish" (the action)
-        commits it and ends the request session's joining. Otherwise, as without it."""
+        commits it and ends the request session's joining. "follow_up" (a failed action's follow-up)
+        runs on it only while it is between transactions (the action's has just been rolled back),
+        in a transaction of its own that it commits: no second connection while the request holds
+        one. Otherwise, as without it."""
         ...
 
     def request(self) -> AbstractAsyncContextManager[None]:

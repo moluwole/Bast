@@ -299,6 +299,8 @@ async def _run_follow_up(follow_up: FollowUp, via: Via, limit: float, emitted: l
                 defer_events=True,
                 read_only=False,
                 audit_writes=False,
+                # Inside a REST request: on the request's session, rolled back and idle by now (one connection).
+                join_request="follow_up",
             ) as own:
                 await follow_up.work(own)
     except BaseException as failure:

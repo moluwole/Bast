@@ -10,7 +10,7 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class FollowUp:
-    """Work an error carries out of a failing action (see `BastError.after_rollback`)."""
+    """Framework-internal: work an error carries out of a failing action (see `BastError.after_rollback`)."""
 
     work: "Callable[[Context], Awaitable[None]]"
     actor: "Actor"
@@ -32,7 +32,8 @@ class BastError(Exception):
     def after_rollback(
         self, work: "Callable[[Context], Awaitable[None]]", *, actor: "Actor", label: str, org: int | None = None
     ) -> Self:
-        """Carry `work` out of the action: once the pipeline has rolled the action's context back, it runs
+        """Framework-internal: not public API, and it may change without notice (Bast's own `Refresh` is its
+        only caller). Carry `work` out of the action: once the pipeline has rolled the action's context back, it runs
         `work` in a context of its own (for `actor` in `org`, committed), then audits the action. For what
         must outlast a refusal (Refresh revokes a reused token's family): the action's own writes never do.
 
@@ -51,7 +52,8 @@ class BastError(Exception):
         - It runs once per raised error, however many pipelines the error passes through. In a nested pipeline
           (an action that runs another through `run_action`) it runs when the inner action fails, while the
           outer action's transaction is still open: it must not need rows that transaction has locked.
-        - While it runs it holds a pooled connection of its own (inside a REST request, a second one)."""
+        - Inside a REST request it runs on the request's own connection (the rollback has just freed it), in a
+          transaction of its own; elsewhere the action's session is already closed, and it opens its own."""
         self.follow_ups.append(FollowUp(work, actor, label, org))
         return self
 

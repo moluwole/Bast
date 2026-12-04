@@ -194,20 +194,17 @@ the scan.
   from the client. Jobs go through the usual job retries.
 - **Oracle (best-effort)** has no row-lock or lock-timeout settings from Bast and no transactional DDL.
 
-### Refusals, follow-up work and the pool
+### Refusals that leave work behind
 
-An error can carry work that must outlast the rollback (`BastError.after_rollback`): refreshing a
-reused token revokes its token family, for example. That work runs once the action has rolled back,
-in a connection of its own. What this means for you:
+Some refusals must still change something once the action has rolled back: refreshing a reused
+token is refused, and the token's whole family is revoked all the same. Bast runs that work (a
+follow-up) right after the rollback, in a transaction of its own. It is internal to Bast's own
+actions for now, not an API for yours. What it means for you:
 
-- **Size the pool for it.** A REST request holds one connection for its whole life, so the follow-up
-  takes a second one. Allow one extra connection per request that may be refusing at the same time.
-- **Nested actions.** When an action runs another action in its own code and the inner one fails, its
-  follow-ups run at once, while the outer transaction is still open. They must not need rows that
-  transaction has locked, or they wait for it.
-- **Make them safe to run twice.** A job whose action fails is retried, and each try runs them again.
-- **They share one time budget:** what is left of the action's time limit, but at least 5 seconds and
-  at most 30.
+- **No extra connection.** On the REST door the follow-up runs on the request's own connection,
+  which the rollback has just freed. Size the pool for your requests, nothing more.
+- **It has a time budget:** what is left of the action's time limit, but at least 5 seconds and at
+  most 30.
 - **`JOB_VISIBILITY_MARGIN` must be at least 10** (the default is 30). A job past its limit may
   still spend those 5 seconds on follow-ups and its audit entry before the queue hands it out again;
   a lower value is refused at start-up.

@@ -23,7 +23,9 @@ a request that runs no SQL checks out none. An audit entry written while the ses
 transactions (`write_session`) is committed in a transaction of its own on it, so it still comes
 after the action's transaction has ended (ruling R11). Once that entry is written the pipeline
 releases the session (`release_request`), before dispatching the action's events: an event
-handler never holds the request's connection, nor needs a second one. Any other context, and any context while
+handler never holds the request's connection, nor needs a second one. A failed action's follow-ups
+(`join_request="follow_up"`) run on it too, each in a transaction of its own, once the action's
+transaction has been rolled back: a refusal never waits for a second connection while it holds one. Any other context, and any context while
 another one owns the session (one opened inside an action's `handle`), opens its own session.
 
 `translate_error` turns a unique, foreign-key or check violation, or a value the database
@@ -178,7 +180,9 @@ class DatabaseSessions:
     ) -> AsyncGenerator[None]:
         joined = None if join_request is None else _request.get()
         try:
-            if joined is not None and joined.joinable():
+            if joined is not None and (
+                joined.between_transactions() if join_request == "follow_up" else joined.joinable()
+            ):
                 assert join_request is not None
                 async with _joined(joined, ctx, join_request):
                     yield
@@ -207,7 +211,8 @@ async def _joined(state: _RequestSession, ctx: Context, join: RequestJoin) -> As
     """Run `ctx` on the request session: in its open transaction, else a new one. On error the
     transaction is rolled back. On a clean exit "continue" flushes (so a change `ctx` made is
     checked against `ctx`'s rules, as its own commit would) and leaves the transaction open;
-    "finish" commits it. After either every object is expunged, as closing the context's own
+    "finish" and "follow_up" commit it ("follow_up" starts between transactions: its transaction
+    is its own). After either every object is expunged, as closing the context's own
     session would: the caller lookup's records are never handed to the action as its own (it
     loads fresh instances), and the action's records (event payloads, the result) are detached,
     so nothing left dirty in them can be flushed later by another transaction on the session."""
@@ -220,7 +225,7 @@ async def _joined(state: _RequestSession, ctx: Context, join: RequestJoin) -> As
         # SQLAlchemy fewer), and a context that runs none costs no transaction at all.
         try:
             yield
-            if join == "finish":
+            if join != "continue":
                 await session.commit()
             else:
                 await session.flush()
@@ -230,8 +235,9 @@ async def _joined(state: _RequestSession, ctx: Context, join: RequestJoin) -> As
             raise
     finally:
         session.info[SESSION_CONTEXT_KEY] = previous
-        if join == "finish":
-            state.finished = True
+        if join != "continue":
+            if join == "finish":
+                state.finished = True
             session.expunge_all()
 
 

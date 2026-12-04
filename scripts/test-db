@@ -62,6 +62,8 @@ case $db in
     sqlcmd=(/opt/mssql-tools18/bin/sqlcmd -C -S 127.0.0.1 -U sa -P "$MSSQL_PASSWORD" -b)
     ready=("${sqlcmd[@]}" -Q "SELECT 1")
     extra=mssql
+    # TrustServerCertificate=yes: the container's TLS certificate is self-signed, and ODBC Driver 18 verifies
+    # by default. It turns the verification off, so it is for this throwaway container only, never production.
     url_for() {
       echo "mssql+aioodbc://sa:$MSSQL_PASSWORD@127.0.0.1:$1/bast_test?driver=ODBC+Driver+18+for+SQL+Server&TrustServerCertificate=yes"
     }

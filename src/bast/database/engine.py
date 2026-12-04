@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Final
 
 from sqlalchemy import event
-from sqlalchemy.exc import ArgumentError, InvalidRequestError, NoSuchModuleError
+from sqlalchemy.exc import ArgumentError, DBAPIError, InvalidRequestError, NoSuchModuleError
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import Session
@@ -130,6 +130,21 @@ def _refuse_unencoded_odbc_password(raw: str) -> None:
             raise ConfigurationError(_UNENCODED_PASSWORD)
 
 
+TLS_HINT: Final = (
+    "SQL Server's TLS certificate could not be verified (ODBC Driver 18 encrypts and verifies it by default). "
+    "Give the server a certificate the machine trusts. For a local development container only, add "
+    "TrustServerCertificate=yes to DATABASE_URL: it turns the verification off, so never in production"
+)
+
+
+def tls_hint(exc: BaseException) -> str | None:
+    """TLS_HINT when `exc` (a failed connect) is the ODBC driver refusing the server's certificate; else None."""
+    text = str(getattr(exc, "orig", None) or exc)
+    if "certificate verify failed" in text or "SSL Provider" in text:
+        return TLS_HINT
+    return None
+
+
 def engine_options(url: URL, settings: Settings) -> dict[str, Any]:
     """The `create_async_engine` options for `url`: pool sizing and pre-ping for server databases
     (SQLite keeps its own pool). MySQL/MariaDB strictness is a `connect` listener on the engine (`Database`)."""
@@ -228,8 +243,14 @@ class Database:
         the process at start-up instead of failing each request. Elsewhere it does nothing."""
         if self.engine.dialect.name != "mssql":
             return
-        async with self.engine.connect():
-            pass
+        try:
+            async with self.engine.connect():
+                pass
+        except DBAPIError as exc:
+            hint = tls_hint(exc)
+            if hint is None:
+                raise
+            raise ConfigurationError(hint) from None
 
     def session(self, bind: AsyncConnection | None = None) -> AsyncSession:
         """A new session; bound to `bind` (one connection kept across its transactions) if given."""

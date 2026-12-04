@@ -88,6 +88,10 @@ each of them, on every change. Everything else is **best-effort**.
   `panther migration:*` alike). One that names another charset (`utf8`, `utf8mb3`, `latin1`, ...) is
   refused at start-up: Bast's columns are `utf8mb4`, and a connection in another charset would store or
   compare text differently.
+- SQL Server: ODBC Driver 18 encrypts the connection and verifies the server's TLS certificate. A local
+  development container (as `scripts/test-db` starts) has a self-signed one, so its URL needs
+  `&TrustServerCertificate=yes`. That turns the verification off: never use it in production; give the
+  server a certificate the machine trusts instead. Without it, start-up stops with a message saying so.
 - On SQL Server, percent-encode a password that has `&`, `;` or `#` in it (`urllib.parse.quote_plus`), in
   the URL or in `odbc_connect`. Unencoded, the URL and the ODBC driver read it differently, so Bast refuses
   it at start-up.

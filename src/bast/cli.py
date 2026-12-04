@@ -147,8 +147,12 @@ class DatabaseUnreachable(click.ClickException):
     """The database connection could not be established (raised by the migration environment)."""
 
     def __init__(self, exc: Exception) -> None:
+        from bast.database.engine import tls_hint  # SQLAlchemy is loaded: the environment raised this
+
+        hint = tls_hint(exc)
         super().__init__(
             f"Could not reach the database: {type(exc).__name__} (details withheld: they may contain the database URL)"
+            + (f". {hint}" if hint else "")
         )
 
 

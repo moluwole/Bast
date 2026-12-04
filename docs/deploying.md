@@ -1,8 +1,9 @@
 # Deploying
 
-This page is what changes between running Bast on your laptop and running it for real users. Every
-command here was run, in order, against PostgreSQL 16 and Redis 7, with the reference shop and the
-`database`, `auth`, `organizations`, `audit`, `jobs`, `mail` and `storage` features on.
+This page is what changes between running Bast on your laptop and running it for real users. The
+app, worker and scheduler commands and the migrations below were run, in order, against PostgreSQL
+16 and Redis 7, with the reference shop and every feature on, and a job queued through the API ran
+to completion; the output shown is what they printed.
 
 A deployed Bast app is up to three kinds of process, all started from the same code and the same
 settings:
@@ -23,7 +24,7 @@ platform and keep secrets out of files you deploy. Every process needs the same 
 |---|---|
 | `APP_KEY` | At least 32 random bytes (`panther generate:key` writes one). It signs access tokens, jobs and local storage links. Keep it secret and stable: rotating it invalidates every access token (clients must use their refresh token), every job still queued (drain the queue first) and every local storage link already handed out. |
 | `DATABASE_URL` | A server database, such as `postgresql+asyncpg://user:password@host/dbname`, with `pip install "Bast[postgres]"`. SQLite allows a single writer: it is for development and tests. |
-| `APP_MODULE` | Where your app is, such as `app:app` (the default) or `shop.app:app`. |
+| `APP_MODULE` | Where your app is, such as `app:app` (the default) or `shop.app:app`. This one is read by the `panther` command itself, not from `.env`: set it as a real environment variable, or pass `--app shop.app:app`. |
 | `QUEUE_DRIVER`, `REDIS_URL` | With the `jobs` feature: `redis` (the default) and a URL with a password, such as `redis://:PASSWORD@host:6379/0`. `memory` is for tests; `panther worker` refuses it. |
 | `APP_URL` | With the `storage` feature's local disk: where users reach the app (`https://api.example.com`). Local download and upload links point there. Bast warns at start-up while it is still the default. |
 | `MAIL_MAILER`, `MAIL_FROM_ADDRESS` | With the `mail` feature: a real mailer and its credentials. The default, `console`, only logs messages. See [Mail](modules.md#mail). |
@@ -51,7 +52,9 @@ Migrated to head
 ```
 
 Run it from one place (a release step or a one-off job), not from every app process at start-up.
-`panther migration:rollback` undoes the latest migration if a release has to be reverted.
+To revert a release whose migration must be undone, run `panther migration:rollback` while the new
+version's code is still deployed (it needs that version's migration file), then deploy the previous
+version.
 
 ## The app
 
@@ -101,9 +104,11 @@ Worker serving default, mail (concurrency 4)
   process manager a stop timeout longer than your longest job's `timeout`.
 - Delivery is at least once: a job whose worker dies is run again. Write jobs that can safely run
   twice.
-- The queue needs one Redis or Valkey 7+ server, not a cluster. Keep it private: jobs are signed
-  but not encrypted, so their inputs sit in it as plain JSON. The clocks of worker hosts must agree to well within
-  `JOB_VISIBILITY_MARGIN` (30 seconds by default).
+- The queue needs one Redis or Valkey 7+ server, not a cluster. Keep it private and give it a
+  password: jobs are signed with `APP_KEY` but not encrypted (queued mail excepted), so their
+  inputs sit in it as plain JSON. Without an `APP_KEY` nothing is signed, and anyone who can write
+  to Redis can run any job as a system actor with every role. The clocks of worker hosts must
+  agree to well within `JOB_VISIBILITY_MARGIN` (30 seconds by default).
 
 `panther jobs:failed` lists jobs that failed for good, and `panther jobs:retry JOB_ID` queues one
 again. More in [Jobs](modules.md#jobs).

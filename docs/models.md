@@ -3,8 +3,9 @@
 !!! note "Where we are in the notes app"
     **Start:** the end of [Configuration](configuration.md): `database` and `auth` are on, the
     database is migrated, and `$TOKEN` holds Ada's access token. **End of this page:** notebooks
-    and notes are stored in the database and served over REST and GraphQL. The complete files are
-    under [The notes app so far](#the-notes-app-so-far).
+    and notes are stored in the database and served over REST and GraphQL. Arriving here first?
+    Follow [Your project](project-structure.md#your-first-endpoint) and [Configuration](configuration.md#turning-on-the-database-and-sign-in)
+    (about five minutes) to get to the start.
 
 A **model** is a Python class that describes one database table. From that one class, Bast derives
 the table and its migrations, the validation of incoming data, the JSON it returns, and, if you ask
@@ -49,7 +50,12 @@ hand-written class in any file under `models/` is the same thing.
 ## Defining a model
 
 The notes app has notebooks, and notes that belong to a notebook. Both go in one file,
-`models/notes.py`:
+`models/notes.py`, so **delete the generated `models/notebook.py`** first. Two classes named
+`Notebook` stop the app:
+
+```text
+ConfigurationError: A model named 'Notebook' is already declared
+```
 
 ```python
 # models/notes.py
@@ -164,8 +170,8 @@ becomes `order_items`, and `Category` becomes `categories`. `class Meta` changes
 | Option | Meaning |
 |---|---|
 | `expose` | Which operations to serve over the API: any of `list`, `get`, `create`, `update`, `delete`. Default: none |
-| `plural` | The plural used in URLs, action names and policy names (default: the table name) |
-| `table` | The table name, if it should differ from `plural` |
+| `plural` | The plural used in URLs, action names and policy names (default: the class name in `snake_case`, made plural) |
+| `table` | The table name (default: `plural`). Changing only `table` keeps URLs and policy names as they were |
 | `global_model` | `True` to skip `organization_id`: one shared table for every organization |
 | `requires` | Features the model needs; without them it does not exist |
 | `excluded_by` | Features that remove the model |
@@ -277,12 +283,16 @@ when you need it:
 
 ```python
 notebook = await note.related("notebook")   # one Notebook
-notes = await notebook.related("notes")     # a list of Note, ordered by id
+notes = await notebook.related("notes")     # a list of Note, ordered by id: at most MAX_PAGE_SIZE (100)
 ```
 
 In GraphQL, relation fields (`notebook { name }`, `notes { title }`) are available when the target
 model is itself exposed with `get` or `list`. One request may load at most
 `GRAPHQL_MAX_RELATION_LOADS` related records (default 2000).
+
+`related()` on a has-many returns at most `MAX_PAGE_SIZE` rows (100 by default) and does not
+say when there are more. For a relation that can grow large, page through it with a query instead:
+`await Note.where(notebook_id=notebook.id).paginate(first=100, after=cursor)`.
 
 Many-to-many relations have no special syntax. Use a join model with two belongs-to fields, for
 example `NoteTag` with `note: Note` and `tag: Tag`.
@@ -316,7 +326,7 @@ chained `where`s) are combined with AND. These lookups are available:
 | `title="Plan"` | equals; `title=None` means `IS NULL` |
 | `id__in=[1, 2, 3]` | one of |
 | `created_at__gt=...`, `__gte`, `__lt`, `__lte` | comparisons |
-| `title__contains="plan"` | substring, **case-insensitive**; `%`, `_` and `[` are matched literally |
+| `title__contains="plan"` | substring, **case-insensitive** (on SQLite, for ASCII letters only); `%`, `_` and `[` are matched literally |
 | `due__isnull=True` | `IS NULL` / `IS NOT NULL` |
 
 `order_by("-updated_at", "title")` sorts in descending order when the name starts with `-`. Empty
@@ -338,17 +348,16 @@ import asyncio
 
 import bast
 from app import app  # building the app connects the database and registers the models
-from models.notes import Notebook, Note
+from models.notes import Notebook
 
 
 async def main() -> None:
     async with bast.context(actor=bast.system("script"), org=None, label="count notebooks"):
         print(await Notebook.query().count(), "notebook(s)")
-        work = await Notebook.where(name="Work").first_or_fail()
-        await Note(notebook_id=work.id, title="Groceries", body="tea, milk").save()
-        notes = await work.related("notes")
-        print([n.title for n in notes])
-        print(await Note.where(title__contains="GROC").count(), "match")
+        work = await Notebook.where(name="WORK").first()
+        print(work)  # None: an exact match is case-sensitive
+        work = await Notebook.where(name__contains="wor").first_or_fail()
+        print(work.name, await work.related("notes"))
 
 
 asyncio.run(main())
@@ -356,8 +365,8 @@ asyncio.run(main())
 
 ```text
 1 notebook(s)
-['Groceries']
-1 match
+None
+Work []
 ```
 
 - `actor` is who is acting. `bast.system("name")` is a trusted system actor: scopes do not

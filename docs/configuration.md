@@ -197,8 +197,9 @@ settings (`APP_KEY`, `REDIS_URL`, `MAIL_PASSWORD`, `MAILGUN_SECRET`, `RESEND_KEY
 `SPACES_SECRET`) are `SecretStr` values, so they never show up in logs or tracebacks by accident.
 Call `.get_secret_value()` only where the real value is needed.
 
-Only the settings listed above exist. Bast ignores other names in `.env`, so your app's own
-settings (an API key for a payment provider, say) can live there too. Read those with your own
+Bast reads only its own settings: the ones above, plus the mail and storage ones in the pages
+they link to. It ignores other names in `.env`, so your app's own settings (an API key for a
+payment provider, say) can live there too. Read those with your own
 pydantic-settings class or `python-dotenv`.
 
 ### `APP_KEY`
@@ -283,7 +284,7 @@ from bast import Bast, Settings
 # features from code instead of config/app.py
 app = Bast(modules=["models", "policies", "actions"], features=["database"])
 
-# settings from code instead of the environment (tests)
+# settings from code (tests); fields you do not pass are still read from the environment and .env
 app = Bast(modules=[...], settings=Settings(database_url="sqlite+aiosqlite:///:memory:"))
 
 # a config package somewhere other than ./config (an app inside a package)
@@ -316,5 +317,19 @@ see, and the fix for each:
 
 One warning does not stop the app. `DATABASE_URL is set but the 'database' feature is off: nothing
 will use it` means the URL is ignored: either add `database` or remove the URL.
+
+## The notes app so far
+
+```text
+notes/
+├── app.py
+├── config/app.py      features: list[str] = ["database", "auth"]
+├── .env               DATABASE_URL=sqlite+aiosqlite:///notes.db (plus the generated APP_KEY)
+├── actions/ping.py    policy = "public"
+├── migrations/        the initial migration: auth's tables
+└── notes.db
+```
+
+Ada is registered, and `$TOKEN` and `$AUTH` hold her access token.
 
 **Next:** [Models](models.md) gives the notes app its tables.

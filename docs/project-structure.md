@@ -81,7 +81,8 @@ app = Bast(modules=["models", "policies", "actions"])
 ```
 
 This is the whole application. `Bast(modules=[...])` imports each package you list, **and every
-`.py` file inside it, at any depth**. Importing a file registers what it defines: a class that
+`.py` file inside it, including in subfolders that are packages** (folders with an `__init__.py`).
+A subfolder without an `__init__.py` is skipped silently, so give every subfolder one. Importing a file registers what it defines: a class that
 subclasses `Model` or `Action` registers itself, and so does a function decorated with `@policy`,
 `@scope` or `@bast.on`. That is why there is no routes file and no registry to keep up to date:
 drop `actions/archive_note.py` into `actions/` and it is served at the next start.
@@ -92,8 +93,9 @@ the three packages, or add your own package to the list (`modules=["models", "po
 "events"]`).
 
 `panther run` serves `app:app` by default: the `app` object in `app.py`, found from the directory
-you run it in. To serve another object, pass `--app module:attr` or set `APP_MODULE`. For example,
-the reference shop is `APP_MODULE=shop.app:app`. `panther run` also takes `--host` (default
+you run it in. To serve another object, set `APP_MODULE=module:attr` or pass `--app` *before* the
+command: `panther --app shop.app:app run`. `--app` belongs to `panther` itself, so every command
+that loads the app (migrations, workers) takes it the same way. `panther run` also takes `--host` (default
 `127.0.0.1`), `--port` (default `8000`) and `--reload`.
 
 Once running, the app answers on three kinds of path:
@@ -172,7 +174,8 @@ nothing.
 ## How a request reaches your code
 
 Every call, whether it comes in over REST or GraphQL, goes through the same steps in the same
-order. When a step refuses, the later steps do not run:
+order. When a step refuses, your code does not run, nothing is written, and no events are
+delivered:
 
 1. **The caller is identified** from the `Authorization: Bearer` token or the `X-API-Key` header.
    No credentials means the anonymous caller. Credentials that are present but invalid are
@@ -185,8 +188,10 @@ order. When a step refuses, the later steps do not run:
 4. **The policy decides.** If it says no, the call is refused with `403 forbidden`.
 5. **Your code runs**: the action's `handle` method, inside a database transaction.
 6. **The transaction commits**, or rolls back if anything raised.
-7. **The call is audited**, if the `audit` feature is on: one entry, whether it succeeded, was
-   denied or failed.
+7. **The call is audited**, if the `audit` feature is on and the action changes data (or sets
+   `audit_reads`). One entry records whether it succeeded, was denied (steps 1 and 4) or failed
+   (step 5). Calls refused at step 2 or 3 are not audited, because nothing was attempted. See
+   [When access is refused](policies.md#when-access-is-refused).
 8. **Events are delivered** to their handlers, only after a successful commit.
 
 The guides refer back to these steps. For example, "only the first record goes to the policy"

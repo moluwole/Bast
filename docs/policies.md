@@ -3,8 +3,9 @@
 !!! note "Where we are in the notes app"
     **Start:** the end of [Actions](actions.md): notes are created with an author, pinned and counted,
     and every policy lets any signed-in user through. **End of this page:** people see and edit only
-    their own notes, a pinned note is locked, and the rules have tests. The complete file is under
-    [The notes app so far](#the-notes-app-so-far).
+    their own notes, a pinned note is locked, and the rules have tests. Arriving here first? The
+    start state is the end of [Actions](actions.md): `actions/notes.py` and `actions/pin_note.py`
+    are there in full, and the models and first policies are in [Models](models.md#defining-a-model).
 
 A **policy** is a named rule that answers one question: *may this caller do this, to this record?*
 Every action names a policy, and so does every model operation you expose. Bast checks the policy
@@ -85,7 +86,7 @@ Names are just strings, but sticking to one pattern keeps them easy to find:
 
 | Member | Meaning |
 |---|---|
-| `actor.type` | `"user"` (signed in with a token), `"api_key"` (an `X-API-Key` header), `"system"` (your own code, `bast.system("name")`), or `"anonymous"` (no credentials) |
+| `actor.type` | `"user"` (signed in with a token), `"api_key"` (an `X-API-Key` header), `"system"` (your own code, `bast.system("name")`), `"anonymous"` (no credentials), or `"agent"` (reserved for the coming AI tool surface) |
 | `actor.id` | The user's or API key's id, as a string (`"1"`). `None` when anonymous |
 | `actor.roles` | The caller's roles |
 | `actor.has_role("manager")` | Whether the caller holds that role. A system actor holds every role |
@@ -132,8 +133,8 @@ for name in ["notebooks.list", "notebooks.get", "notebooks.create", "notes.list"
 
 
 def owns(actor: Actor, note: Note | None) -> bool:
-    """The note's author."""
-    return note is not None and note.author_id == actor.id
+    """The note's author (never an anonymous caller, who has no id)."""
+    return signed_in(actor) and note is not None and note.author_id == actor.id
 
 
 policy("notes.get")(owns)
@@ -148,7 +149,9 @@ def can_edit(actor: Actor, note: Note | None) -> bool:
 
 @scope(Note)
 def own_notes_only(actor: Actor, query: Query[Note]) -> Query[Note]:
-    """People see only the notes they wrote."""
+    """People see only the notes they wrote; anonymous callers see none."""
+    if actor.type == "anonymous":
+        return query.where(id__in=[])
     return query.where(author_id=actor.id)
 ```
 
@@ -201,12 +204,18 @@ curl -s localhost:8000/api/notes -H "Authorization: Bearer $BOB"
 
 `POST /api/count-notes` answers `{"notes":0}` for Bob, and pinning Ada's note is a 404 as well.
 
-!!! warning "Anonymous callers"
-    An anonymous caller's `actor.id` is `None`, and `where(author_id=None)` means
-    `author_id IS NULL`. So this scope would show an anonymous caller every note *without* an author.
-    Here that never happens, because every `notes.*` policy refuses anonymous callers first. But if
-    an action on notes is `public`, return an empty query for them instead:
-    `query.where(id__in=[])`.
+!!! warning "Rules that compare ids must handle anonymous callers"
+    An anonymous caller's `actor.id` is `None`. Without the anonymous checks above:
+
+    - `where(author_id=None)` means `author_id IS NULL`, so the scope would *reveal* every note that
+      has no author (one saved by a script, say) to anyone without a token.
+    - `note.author_id == actor.id` would be `None == None`, so `owns` would then *allow* reading,
+      editing and pinning those notes.
+
+    Records are loaded before the policy runs. A row that the scope wrongly reveals is therefore
+    protected only by the policy, so write both defensively. That is why `owns` starts with
+    `signed_in(actor)`, and why the scope returns `query.where(id__in=[])` (no rows) for anonymous
+    callers.
 
 ## When access is refused
 
@@ -274,9 +283,12 @@ def test_others_cannot_edit() -> None:
     assert not can_edit(bob, Note(notebook_id=1, title="Plan", author_id="1"))
 ```
 
+Run it from the project directory with `python -m pytest`, which puts the project on the import
+path (plain `pytest` would fail with `No module named 'models'`):
+
 ```sh
 pip install pytest
-pytest tests/test_policies.py
+python -m pytest -q tests/test_policies.py
 ```
 
 ```text

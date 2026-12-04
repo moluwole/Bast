@@ -4,8 +4,10 @@
     **Start:** the end of [Models](models.md): notebooks and notes are in the database, exposed for
     listing, reading and updating, and every policy lets any signed-in user through. **End of this
     page:** notes are created through a `CreateNote` action that records the author; `PinNote` pins
-    a note and emits an event; `CountNotes` answers a read-only question. The complete files are
-    under [The notes app so far](#the-notes-app-so-far).
+    a note and emits an event; `CountNotes` answers a read-only question. Arriving here first? The
+    start state is `models/notes.py` from [Defining a model](models.md#defining-a-model) and
+    `policies/notes.py` from [Exposing a model](models.md#exposing-a-model-over-the-api), on top of
+    [Configuration](configuration.md#turning-on-the-database-and-sign-in).
 
 An **action** is one thing your API can do, such as "create a note", "pin a note" or "check out a
 basket". You write it once, as a class with a `handle` method. Bast then:
@@ -84,9 +86,9 @@ Every action has three parts. Bast checks all three when the app starts:
 2. **`policy`**, the name of the rule that decides who may run it. It can be one of your own,
    or the built-in `"public"` (anyone) or `"authenticated"` (anyone signed in). Every name must be
    registered; see [Policies](policies.md).
-3. **`async def handle(self, ctx: Context, ...) -> ReturnType`.** It must be `async`, its first
-   parameter after `self` must be `ctx`, and every parameter, plus the return, must have a type
-   annotation.
+3. **`async def handle(self, ctx: Context, ...) -> ReturnType`.** It must be `async`. The first
+   parameter after `self` receives the context; call it `ctx`. Every other parameter, and the
+   return, must have a type annotation.
 
 Here are the notes app's other two actions. Both live in `actions/notes.py`:
 
@@ -323,9 +325,9 @@ class NoteAction(Action, abstract=True):
 
 | Member | What it is |
 |---|---|
-| `ctx.actor` | Who is calling: an `Actor` with `type` (`"user"`, `"api_key"`, `"system"`, `"anonymous"`), `id` and `has_role(...)`. See [The actor](policies.md#the-actor) |
+| `ctx.actor` | Who is calling: an `Actor` with `type`, `id` and `has_role(...)`. See [The actor](policies.md#the-actor) |
 | `ctx.organization_id` | The organization the call acts in, or `None` without the `organizations` feature |
-| `ctx.via` | How the call arrived: `"rest"`, `"graphql"`, `"job"` or `"internal"` |
+| `ctx.via` | How the call arrived: `"rest"`, `"graphql"`, `"job"`, `"internal"` or `"tool"` |
 | `ctx.label` | The action's name |
 | `ctx.features` | The features that are on |
 | `ctx.emit(name, payload)` | Queue an event, delivered after the commit |

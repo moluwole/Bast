@@ -46,6 +46,8 @@ PASSWORD_RESET_TTL: Final = timedelta(hours=1)
 _AUTH_ACTOR: Final = system("auth")
 _BAD_CREDENTIALS: Final = "Invalid email or password"
 _BAD_REFRESH: Final = "Invalid or expired refresh token"
+REVOKE_BATCH: Final = 1000
+"""Refresh tokens revoked per UPDATE, at most: SQL Server takes at most 2100 parameters a statement."""
 
 
 def _normalise_email(value: str) -> str:
@@ -149,22 +151,26 @@ async def token_row_id(ctx: Context, model: type[Model], token_hash: str) -> int
 
 
 async def _revoke_refresh_tokens(ctx: Context, user_id: int) -> None:
-    """Revoke every live refresh token of `user_id`.
+    """Revoke every live refresh token of `user_id` (unrevoked and not yet expired).
 
     The live ids are read first and the update goes by id: an `UPDATE ... WHERE user_id = ...` makes
-    InnoDB (MySQL, MariaDB) lock every row it scans, including already-revoked ones, and the reuse
-    path of `Refresh` runs this in a second transaction while the first still holds the lock on the
-    revoked token it is refusing (a lock wait until timeout). A revoked row is never in `ids`.
+    InnoDB (MySQL, MariaDB) lock every row it scans, including already-revoked ones. The ids go in
+    batches of at most REVOKE_BATCH a statement (SQL Server takes at most 2100 parameters). A revoked
+    row is never in `ids`, nor an expired one (it can no longer refresh).
 
-    A token issued concurrently with reuse detection can survive it (it was not live when the ids were
-    read); that is no worse than before, when the same race existed between the statement and the commit."""
+    A token issued concurrently can be missed (it was not live when the ids were read; on MySQL and
+    MariaDB a snapshot can be older still): this is cleanup. What refuses such a token is the session
+    marker (`_sign_out_everywhere`)."""
     table = RefreshToken.__table__
-    ids = (
-        await ctx.session.execute(select(table.c.id).where(table.c.user_id == user_id, table.c.revoked_at.is_(None)))
-    ).scalars().all()
-    if ids:
+    now = utcnow()
+    live = select(table.c.id).where(
+        table.c.user_id == user_id, table.c.revoked_at.is_(None), table.c.expires_at > now
+    )
+    ids = (await ctx.session.execute(live)).scalars().all()
+    for start in range(0, len(ids), REVOKE_BATCH):
+        batch = ids[start : start + REVOKE_BATCH]
         await ctx.session.execute(
-            update(table).where(table.c.id.in_(ids), table.c.revoked_at.is_(None)).values(revoked_at=utcnow())
+            update(table).where(table.c.id.in_(batch), table.c.revoked_at.is_(None)).values(revoked_at=now)
         )
 
 

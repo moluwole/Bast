@@ -143,5 +143,4 @@ SIGTERM. More in [Recurring jobs](modules.md#recurring-jobs).
 - [ ] With `storage`: `APP_URL` is the public address; with `mail`: a real mailer is set.
 - [ ] Your process manager restarts crashed processes and gives workers time to finish on stop.
 
-For everything Bast does not do yet, see the known limitations in the
-[README](https://github.com/moluwole/Bast#known-limitations).
+For everything Bast does not do yet, see [Known limitations](limitations.md).

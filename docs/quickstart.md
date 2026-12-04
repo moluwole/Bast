@@ -221,5 +221,4 @@ Listing is paginated: `GET /api/orders?first=25` returns `{"items": [...], "next
 
 - [`docs/modules.md`](modules.md): the features you can switch on, what each needs and gives.
 - [`examples/shop/README.md`](../examples/shop/README.md): the model, roles, policies, actions and audit.
-- [`design/`](../design/): how it fits together and why.
 - [`bench/RESULTS.md`](../bench/RESULTS.md): a first performance baseline.

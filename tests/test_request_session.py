@@ -1,4 +1,4 @@
-"""One database session per REST request (design 0003, step 2: approach C).
+"""One database session per REST request.
 
 A REST request checks out one connection: the caller lookups and the action share one transaction,
 and the audit entry is written in a second transaction on the same session, after the action's

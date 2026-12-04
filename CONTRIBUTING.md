@@ -17,7 +17,7 @@ Do not paste secrets: `APP_KEY`, database URLs with passwords, or tokens.
 
 Open an issue that describes the problem you want solved before describing a solution. Explain who hits it and how often, what you do today instead, and how other frameworks handle it, if you know.
 
-A large change, such as a new module or a change to what Bast guarantees, needs a design document first (see [Design documents](#design-documents)).
+A large change, such as a new module or a change to what Bast guarantees, needs agreement on its design first (see [Design discussion](#design-discussion)).
 
 ## Setting up
 
@@ -84,9 +84,9 @@ Pull requests that change `src/bast/` or `bench/` also run the benchmark ladder 
 - Use the body, if needed, to say why the change was made.
 - Reference issues as `#123`.
 
-### Design documents
+### Design discussion
 
-Changes that decide how Bast works, not just how one piece of code works, are written up in [`design/`](design/) as a numbered document (`NNNN-short-name.md`) before they are built. A design document records the problem, the options considered, what was decided and why, and what stays open. Open the design as its own pull request, and list it in `design/README.md`.
+Changes that decide how Bast works, not just how one piece of code works, are agreed before they are built. Open an issue that records the problem, the options considered, what you propose and why, and what stays open, and wait for a maintainer to agree before you open the pull request. The pull request description then says what was decided and why.
 
 ## Review
 

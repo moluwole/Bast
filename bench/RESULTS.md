@@ -128,7 +128,7 @@ and writing the audit row without a session of its own). Nothing has been tuned 
 
 ## Caller resolution, step 1 (one lookup, one query)
 
-Step 1 of design 0003 (commit `2527944`): the user, the membership and the `X-Organization` check are resolved in one
+Step 1 of the request-session work (commit `2527944`): the user, the membership and the `X-Organization` check are resolved in one
 lookup session with one query, instead of two serial ORM queries. The ladder was re-run at rungs 2 to 5 the way Phase 1
 ran it (same Docker Desktop VM and laptop, `python -m bench.ladder.run --runs 3 --duration 15 --connections 64
 --rungs 2-5`, 3 runs of 15 s per endpoint and app, medians). Raw numbers: `bench/ladder/results-caller-step1.json`;
@@ -293,7 +293,7 @@ closing it is outside this plan.
 
 Rung 2 (`database` only: no caller step, no audit log) was 15% (list) and 7% (approve) behind FastAPI after step 2.
 Nothing in rung 2 resolves a caller, so the gap was somewhere else. This section says where it was, what changed, and
-what the ladder shows now. The design and the A/B numbers are in design 0003's amendment and the PR description.
+what the ladder shows now. The A/B numbers are in the PR description.
 
 ### Where the gap was
 
@@ -324,7 +324,7 @@ what the ladder shows now. The design and the A/B numbers are in design 0003's a
   `release_request`, and no final close of a request session that is already closed.
 - **Session.** No explicit BEGIN: the transaction begins with the first statement. A session with no transaction
   closes without a greenlet bridge.
-- **Connection pinning (behaviour change; design 0003 amendment).** The request session holds one connection for the
+- **Connection pinning (behaviour change).** The request session holds one connection for the
   whole request only when an audit hook is installed, so that the audit entry follows the action on the same
   connection. Without an audit hook, the transaction takes the connection with its first statement and returns it at
   commit, as FastAPI's session-per-request does. Either way a request still checks out at most one connection.

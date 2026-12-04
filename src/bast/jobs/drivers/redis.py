@@ -12,7 +12,8 @@ Keys (under `prefix`, "bast:jobs:" by default):
   rewritten), its delivery state beside it (`attempt`, `not_before`, which the signature does not
   cover, and `delivery`, counted up on every take and never reset), what routing needs (`queue`, `timeout`), its status (`status`, `status_expires`), and, while
   it is parked, its parked status (`parked`);
-- `parked`: a sorted set of the ids of parked jobs, scored by when they were parked.
+- `parked`: a sorted set of the ids of parked jobs, scored by when they were parked;
+- `claim:{key}`: a claim (`SET NX PX`), expiring on the server's clock.
 
 Every change that touches more than one key is one Lua script, so it is atomic: above all, moving
 the due delayed jobs and the expired in-flight ones back to their queues, then taking the next job
@@ -500,6 +501,15 @@ class RedisDriver:
             args=[job_id, self.prefix, _number(self.clock()), "" if status is None else _dump_status(status)],
         )
         return bool(requeued)
+
+    async def claim(self, key: str, *, ttl: float) -> bool:
+        client: Any = self.redis
+        claimed = await client.set(f"{self.prefix}claim:{key}", "1", nx=True, px=max(1, math.ceil(ttl * 1000)))
+        return bool(claimed)
+
+    async def release(self, key: str) -> None:
+        client: Any = self.redis
+        await client.delete(f"{self.prefix}claim:{key}")
 
     async def close(self) -> None:
         self.closed = True  # a waiting `reserve` gives up

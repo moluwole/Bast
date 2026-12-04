@@ -1,6 +1,7 @@
 """Both queue drivers hold the same contract: settling a job is fenced on its delivery, so a worker
 whose job was delivered again to another one (it ran past its deadline) changes nothing."""
 
+import asyncio
 from collections.abc import AsyncIterator
 from dataclasses import replace
 
@@ -150,3 +151,28 @@ async def test_a_stale_status_write_changes_nothing(queue: QueueDriver, clock: C
     assert await queue.get_status("job-1") == succeeded
     clock.advance(3600)
     assert await queue.get_status("job-1") is None  # and it still expires
+
+
+async def test_claim_is_first_caller_only(queue: QueueDriver) -> None:
+    assert await queue.claim("a", ttl=60) is True
+    assert await queue.claim("a", ttl=60) is False
+    assert await queue.claim("b", ttl=60) is True
+
+
+async def test_claim_expires(queue: QueueDriver, clock: Clock) -> None:
+    if isinstance(queue, MemoryDriver):
+        assert await queue.claim("a", ttl=60) is True
+        clock.advance(59)
+        assert await queue.claim("a", ttl=60) is False
+        clock.advance(2)
+    else:  # Redis expires the key on its own clock
+        assert await queue.claim("a", ttl=0.2) is True
+        await asyncio.sleep(0.3)
+    assert await queue.claim("a", ttl=60) is True
+
+
+async def test_release_forgets_a_claim(queue: QueueDriver) -> None:
+    assert await queue.claim("a", ttl=60) is True
+    await queue.release("a")
+    assert await queue.claim("a", ttl=60) is True
+    await queue.release("never-claimed")  # nothing to forget, no error

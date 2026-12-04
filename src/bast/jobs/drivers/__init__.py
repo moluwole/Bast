@@ -76,6 +76,16 @@ class QueueDriver(Protocol):
         existing status goes back to `queued`; none is built from the (unchecked) envelope."""
         ...
 
+    async def claim(self, key: str, *, ttl: float) -> bool:
+        """True for the first caller of `key`, and False for every other until `ttl` seconds pass
+        (on the driver's clock; Redis expires it on the server's): one of several schedulers wins
+        a fire. A claim is independent of jobs and statuses."""
+        ...
+
+    async def release(self, key: str) -> None:
+        """Forget the claim of `key`: the next `claim` of it is True (nothing to forget is fine)."""
+        ...
+
     async def close(self) -> None:
         """Release what the driver holds."""
         ...

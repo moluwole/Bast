@@ -31,6 +31,7 @@ class MemoryDriver:
         self._parked: dict[str, tuple[str, JobStatus]] = {}
         self._statuses: dict[str, tuple[JobStatus, float | None]] = {}  # job id -> (status, expires at)
         self._deliveries: dict[str, int] = {}  # job id -> the last delivery given out (never goes down)
+        self._claims: dict[str, float] = {}  # key -> when the claim expires
         self._pushed = asyncio.Event()
 
     def queued(self) -> list[Envelope]:
@@ -165,6 +166,18 @@ class MemoryDriver:
             self._store_status(replace(existing, state="queued", attempts=0, error=None, finished_at=None))
         await self.push(envelope)
         return True
+
+    async def claim(self, key: str, *, ttl: float) -> bool:
+        now = self.clock()
+        expires = self._claims.get(key)
+        if expires is not None and expires > now:
+            return False
+        self._claims = {k: e for k, e in self._claims.items() if e > now}  # forget the expired
+        self._claims[key] = now + ttl
+        return True
+
+    async def release(self, key: str) -> None:
+        self._claims.pop(key, None)
 
     async def close(self) -> None:
         self._pushed.set()  # wake a waiting `reserve`

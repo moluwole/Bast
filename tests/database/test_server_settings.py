@@ -288,7 +288,7 @@ async def test_the_worker_closes_its_work_and_names_no_redis_on_a_database_refus
 
 
 def test_panther_run_stops_with_one_clean_line_when_the_server_check_refuses(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fresh_process: None
 ) -> None:
     """QA: `panther run` printed a lifespan traceback (two for TLS); it now checks before serving, as the
     worker and scheduler do, and prints the refusal as one error line."""

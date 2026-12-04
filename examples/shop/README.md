@@ -156,8 +156,9 @@ worker is a separate process that cannot see it): that setting is for tests, whe
 The shop mails password resets and invitations through the `mail` feature (full reference:
 [`docs/modules.md`](../../docs/modules.md#mail)). `config/mail.py` defines one mailer, `console`,
 which is the default (`MAIL_MAILER` unset) and delivers nothing: it records each message and logs
-its recipients and subject at INFO level (not shown by default; turn it on with
-`logging.getLogger("bast.mail").setLevel(logging.INFO)`). The file also
+its recipients and subject at INFO level (not shown by default: Bast sets up no log handler, and Python's default shows only warnings). To see
+it, put `import logging` and `logging.basicConfig(level=logging.INFO)` at the top of
+`examples/shop/app.py`, which both the app and the worker import, then restart them. The file also
 holds a commented failover example (Mailgun, then SMTP) for a real shop.
 
 With `QUEUE_DRIVER=redis` and the worker from "Background jobs" above running, a password reset

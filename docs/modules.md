@@ -564,8 +564,8 @@ sets no cap (the provider has its own). If Redis is down at the moment a committ
 its mail, the failure is logged and the mail is lost, as for any job.
 
 What is never logged: a body, an attachment, an API key, a password, a URL holding credentials, or
-a raw response body. A log line holds at most the recipients and the subject, and a failure line
-names the provider, the HTTP status and the provider's error code. It can also carry a short excerpt
+a raw response body. A log line holds at most the recipients and the subject, and an HTTP
+provider's failure line names the provider, the HTTP status and the provider's error code. It can also carry a short excerpt
 of the provider's own JSON error text, capped at 200 characters with known keys and secrets masked.
 
 Two things to know about queued mail. Mail jobs are not audited (`mutates = False`): sending mail

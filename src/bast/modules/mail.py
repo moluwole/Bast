@@ -1,11 +1,9 @@
-"""The `mail` feature: outgoing mail, sent after the action that queued it commits."""
+"""The `mail` feature: named mailers (built and checked at startup), and mail sent after the action that queued it commits."""
 
 from typing import TYPE_CHECKING, Final, override
 
-from bast.errors import ConfigurationError
 from bast.hooks import Hooks
 from bast.modules import Module
-from bast.settings import Settings
 
 if TYPE_CHECKING:
     from bast.app import Bast
@@ -13,16 +11,14 @@ if TYPE_CHECKING:
 
 class MailModule(Module):
     @override
-    def check(self, settings: Settings) -> None:
-        if settings.mail_mailer == "smtp" and (not settings.mail_host or not settings.mail_from_address):
-            raise ConfigurationError(
-                "MAIL_MAILER=smtp needs MAIL_HOST and MAIL_FROM_ADDRESS (set them in the environment or .env)"
-            )
-
-    @override
     def install(self, app: "Bast", hooks: Hooks) -> None:
+        from bast.config import load_mail_config
         from bast.mail import register_handler
+        from bast.mail.mailers import build_mailers
 
+        mailers = build_mailers(app.settings, load_mail_config())  # a bad mailer stops startup here
+        hooks.mail = mailers
+        hooks.shutdown = (*hooks.shutdown, mailers.close)
         register_handler()
 
 

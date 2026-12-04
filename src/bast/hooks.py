@@ -12,6 +12,7 @@ hook here:
 - `jobs`: the running job's progress reporting (`jobs`);
 - `actors`: looking a stored actor reference up again, for who a queued job runs as (`auth`, then
   `organizations` extends it);
+- `mail`: the named mailers (`mail`);
 - `shutdown`: callbacks the app's lifespan awaits on shutdown, last registered first (a module
   that holds a connection closes it there).
 
@@ -36,6 +37,7 @@ if TYPE_CHECKING:
     from bast._context import Context
     from bast.actions import ActionSpec
     from bast.actors import ActorRef
+    from bast.mail.mailers import Mailers
 
 
 @dataclass(frozen=True)
@@ -169,6 +171,7 @@ class Hooks:
     audit: AuditSink | None = None
     jobs: JobRuntime | None = None
     actors: ActorResolver | None = None
+    mail: "Mailers | None" = None
     shutdown: tuple[Callable[[], Awaitable[None]], ...] = ()
 
 

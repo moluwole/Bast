@@ -11,6 +11,7 @@ its body, and an `httpx` exception, which holds the request, is never chained to
 
 from __future__ import annotations
 
+import asyncio
 import re
 from collections.abc import Callable, Mapping, Sequence
 from types import ModuleType
@@ -128,7 +129,12 @@ def classify_exception(provider: str, error: Exception) -> MailError:
 class HttpSession:
     """The one `httpx.AsyncClient` a transport owns: created on first use, closed by `close()`.
 
-    `client` is for tests: pass a client built on an `httpx.MockTransport`."""
+    An `httpx.AsyncClient` (its pooled connections) belongs to the event loop that first used it, so
+    the session remembers that loop and, used from another one (a worker's `asyncio.run`, a test), drops
+    the client and makes a new one rather than failing with "Event loop is closed". The dropped
+    client's connections die with their loop: they are not awaited from this one.
+
+    `client` is for tests: pass a client built on an `httpx.MockTransport`; it is used as given."""
 
     def __init__(
         self,
@@ -145,6 +151,8 @@ class HttpSession:
         self._timeout = timeout
         self._secrets = tuple(secrets)
         self._client = client
+        self._owned = client is None
+        self._loop: asyncio.AbstractEventLoop | None = None
         self._error_code = error_code
         self._code_kinds = code_kinds
         self._redact = tuple(redact)
@@ -152,11 +160,10 @@ class HttpSession:
     async def post(self, url: str, *, id_field: str = "id", **request: Any) -> Sent:
         """POST and map the outcome: `Sent`, or a raised `MailError` (never chained to an httpx error)."""
         httpx = require_httpx(self._provider.lower(), self._provider.lower())
-        if self._client is None:
-            self._client = httpx.AsyncClient(timeout=self._timeout)
+        client = self._client_for_this_loop(httpx)
         outcome: Sent | MailError
         try:
-            response = await self._client.post(url, **request)
+            response = await client.post(url, **request)
         except (httpx.RequestError, httpx.InvalidURL) as error:
             outcome = classify_exception(self._provider, error)
         else:
@@ -168,8 +175,22 @@ class HttpSession:
             raise outcome  # outside the except block: no __context__ holding the request
         return outcome
 
+    def _client_for_this_loop(self, httpx: ModuleType) -> httpx.AsyncClient:
+        loop = asyncio.get_running_loop()
+        if self._owned:
+            if self._client is not None and self._loop is not loop:
+                self._client = None  # made on another loop: that loop's connections are not ours to use
+            if self._client is None:
+                self._client = httpx.AsyncClient(timeout=self._timeout)
+                self._loop = loop
+        assert self._client is not None  # an injected client, or the one just made
+        return self._client
+
     async def close(self) -> None:
         client, self._client = self._client, None
-        if client is not None:
-            await client.aclose()
+        if client is None:
+            return
+        if self._owned and self._loop is not asyncio.get_running_loop():
+            return  # its loop is not this one (and may be closed): nothing here can close its connections
+        await client.aclose()
 

@@ -17,12 +17,15 @@ import smtplib
 import ssl
 from dataclasses import dataclass, field
 from email.message import EmailMessage
-from typing import Final, Protocol
+from typing import TYPE_CHECKING, Final, Protocol
 
 from bast._context import Context
 from bast.errors import ConfigurationError
 from bast.events import register_builtin
 from bast.settings import Settings, get_settings
+
+if TYPE_CHECKING:
+    from bast.mail.mailers import Mailers
 
 logger = logging.getLogger("bast.mail")
 
@@ -141,11 +144,43 @@ def configure_mailer(mailer: Mailer | None) -> None:
     _configured = mailer
 
 
+class _InstalledMailer(ConsoleMailer):
+    """The legacy `Mailer` view of the installed `Mailers` (until `send` takes a `Message`): delivers
+    through the default mailer; for a console transport it also keeps the legacy `outbox`."""
+
+    def __init__(self, mailers: "Mailers") -> None:
+        super().__init__()
+        self.mailers = mailers
+
+    async def send(self, to: str, subject: str, body: str) -> None:
+        from bast.mail.message import Message as MailMessage
+        from bast.mail.transports.console import ConsoleTransport
+
+        mailer = self.mailers.get()
+        await mailer.transport.send(
+            MailMessage(to=(to,), subject=subject, text=body), sender=mailer.sender or "noreply@localhost"
+        )
+        if isinstance(mailer.transport, ConsoleTransport):
+            self.outbox.append(Message(to=to, subject=subject, body=body))
+            del self.outbox[:-OUTBOX_LIMIT]
+
+
+_installed: _InstalledMailer | None = None
+
+
 def get_mailer(settings: Settings | None = None) -> Mailer:
-    """The configured mailer, else the one `settings.mail_mailer` names (built once per settings)."""
-    global _cached
+    """The configured mailer; else the installed `hooks.mail` (the `mail` feature's named mailers);
+    else the one `settings.mail_mailer` names (built once per settings)."""
+    global _cached, _installed
     if _configured is not None:
         return _configured
+    from bast.hooks import get_hooks
+
+    mailers = get_hooks().mail
+    if mailers is not None:
+        if _installed is None or _installed.mailers is not mailers:
+            _installed = _InstalledMailer(mailers)
+        return _installed
     settings = settings or get_settings()
     if _cached is not None and _cached[0] is settings:
         return _cached[1]

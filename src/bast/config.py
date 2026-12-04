@@ -13,7 +13,7 @@ import os
 import sys
 from collections.abc import Generator
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from bast.errors import ConfigurationError
 
@@ -62,6 +62,24 @@ def load_schedule(config_package: str = "config") -> "tuple[Schedule, ...]":
             f"{config_package.replace('.', '/')}/schedule.py: schedule must be a list of Schedule entries"
         )
     return tuple(cast("list[Schedule] | tuple[Schedule, ...]", entries))
+
+
+def load_mail_config(config_package: str = "config") -> dict[str, dict[str, Any]] | None:
+    """The `mailers` of `<config_package>.mail` (`config/mail.py`), found like `config/app.py`;
+    `None` when there is no such file. Each mailer is a dict of options with a `transport` name."""
+    importlib.invalidate_caches()
+    with _working_directory_importable():
+        if not _exists(config_package) or not _exists(f"{config_package}.mail"):
+            return None
+        mail_config = importlib.import_module(f"{config_package}.mail")
+    where = f"{config_package.replace('.', '/')}/mail.py"
+    mailers: object = getattr(mail_config, "mailers", None)
+    if not isinstance(mailers, dict):
+        raise ConfigurationError(f"{where}: define mailers, a dict of mailer name to its options, got {mailers!r}")
+    for name, options in cast("dict[object, object]", mailers).items():
+        if not isinstance(name, str) or not isinstance(options, dict):
+            raise ConfigurationError(f"{where}: mailers must map each mailer name to a dict of options (at {name!r})")
+    return cast("dict[str, dict[str, Any]]", mailers)
 
 
 def _exists(module: str) -> bool:

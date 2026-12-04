@@ -355,10 +355,16 @@ async def test_organization_ids_are_read_as_ids_only_in_pages(build: Build, monk
     assert len(ids) == 5
     assert sorted(e.organization_id or 0 for e in await queued()) == org_ids
     assert len(statements) == 3  # 2 + 2 + 1
+    mssql = app.database.engine.dialect.name == "mssql"
     for statement in statements:
+        # The page size: SQL Server's TOP n, LIMIT n everywhere else.
         selected = statement.split(" from ")[0]
+        if mssql:
+            assert selected.startswith("select top "), statement
+            selected = re.sub(r"^select top \S+ ", "select ", selected)
+        else:
+            assert " limit " in statement, statement
         assert selected == "select organizations.id", statement
-        assert " limit " in statement
 
 
 async def test_per_organization_fires_are_queued_concurrently_up_to_the_limit(
@@ -396,7 +402,9 @@ async def test_fires_dropped_by_the_catch_up_limit_are_logged(build: Build, capl
             [entry(cron="*/10 * * * *", inputs={"label": SECRET_INPUT})], since=until - 3 * 3600, until=until
         )
     assert len(ids) == 6
-    [record] = [r for r in caplog.records if r.levelno == logging.WARNING]
+    # Only the scheduler's warnings: a driver may log its own (asyncmy on MariaDB warns about named primary
+    # keys), and the app's start-up warns on PostgreSQL and SQL Server while DATABASE_LOCK_TIMEOUT is unset.
+    [record] = [r for r in caplog.records if r.levelno == logging.WARNING and r.name.startswith("bast.jobs")]
     assert record.getMessage() == "schedule entry 'nightly': 12 fires older than the 60-minute catch-up were dropped"
     assert SECRET_INPUT not in caplog.text
 

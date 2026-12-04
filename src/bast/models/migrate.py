@@ -1,0 +1,180 @@
+"""Alembic hooks shared by the migration environment and `organizations:backfill`.
+
+`render_item` writes Bast's column types as plain SQLAlchemy ones, so migrations do not depend on
+Bast internals, and the timestamps' UTC server default as a per-dialect lookup the migration resolves
+when it runs (a revision written against SQLite or PostgreSQL still gives UTC with microseconds on
+MySQL, MariaDB and SQL Server). `compare_type` stops autogenerate reporting the same column as changed just because
+a database reflects it under another name (MySQL's `TINYINT(1)` for a boolean, `LONGTEXT` for text).
+"""
+
+import sys
+from typing import Any, Literal, cast
+
+from alembic.operations import ops as alembic_ops
+from sqlalchemy import Boolean, DateTime, DefaultClause, Text, types
+from sqlalchemy.dialects import mssql, mysql, oracle, postgresql, sqlite
+from sqlalchemy.engine import Dialect
+
+from bast.database.dialect import _ddl_warning as ddl_warning  # pyright: ignore[reportPrivateUsage]
+from bast.models.fields import UTCDateTime, server_utc_now
+
+_UTC_DATETIME_CODE = (
+    'sa.DateTime(timezone=True).with_variant(mysql.DATETIME(fsp=6), "mysql", "mariadb")'
+    '.with_variant(mssql.DATETIME2(precision=6), "mssql")'
+    '.with_variant(oracle.TIMESTAMP(timezone=True), "oracle")'
+)
+_UTC_DATETIME_IMPORTS = (
+    "from sqlalchemy.dialects import mssql",
+    "from sqlalchemy.dialects import mysql",
+    "from sqlalchemy.dialects import oracle",
+)
+
+
+_UTC_NOW_DIALECTS: tuple[tuple[str, Dialect], ...] = (
+    ("postgresql", postgresql.dialect()),
+    ("sqlite", sqlite.dialect()),
+    ("mysql", mysql.dialect()),
+    ("mariadb", mysql.dialect(is_mariadb=True)),
+    ("mssql", mssql.dialect()),
+    ("oracle", oracle.dialect()),
+)
+
+
+def utc_now_sql() -> dict[str, str]:
+    """`server_utc_now()` as each known dialect writes it: the lookup a migration resolves by the live
+    dialect when it runs (the timestamps' server default, here and in `organizations:backfill`)."""
+    return {name: str(server_utc_now().compile(dialect=dialect)) for name, dialect in _UTC_NOW_DIALECTS}
+
+
+def render_utc_now() -> str:
+    """The code a migration holds for the timestamps' server default: the `utc_now_sql()` lookup, resolved
+    when the migration runs by the live dialect (standard SQL for any other), never the SQL of the
+    database the migration happened to be written against."""
+    return f"sa.text({utc_now_sql()!r}.get(op.get_bind().dialect.name, 'CURRENT_TIMESTAMP'))"
+
+
+def is_utc_now_default(obj: Any) -> bool:
+    """Whether `obj` (a column's server default) is Bast's `server_utc_now()`."""
+    return isinstance(obj, DefaultClause) and isinstance(obj.arg, server_utc_now)
+
+
+def render_item(type_: str, obj: Any, autogen_context: Any) -> str | Literal[False]:
+    """`UTCDateTime` as `DateTime(timezone=True)` plus its MySQL/MariaDB, SQL Server and Oracle variants;
+    the UTC timestamp server default as `render_utc_now()`."""
+    if type_ == "type" and isinstance(obj, UTCDateTime):
+        autogen_context.imports.update(_UTC_DATETIME_IMPORTS)
+        return _UTC_DATETIME_CODE
+    if type_ == "server_default" and is_utc_now_default(obj):
+        return render_utc_now()
+    return False
+
+
+def compare_type(
+    context: Any, inspected_column: Any, metadata_column: Any, inspected_type: Any, metadata_type: Any
+) -> bool | None:
+    """`False` when the database's type is a known equivalent of the model's, `None` to let Alembic decide.
+
+    `True` only for a datetime that is known to have lost microseconds or the time zone (a SQL Server
+    DATETIME2's precision is not reflected, so that one is never reported); every other real difference
+    (a changed length, an integer where text belongs) is left to Alembic's own comparison.
+    """
+    if isinstance(metadata_type, Boolean) and _is_boolean_storage(inspected_type):
+        return False
+    if _is_unbounded_text(metadata_type) and _is_unbounded_text(inspected_type):
+        return False
+    if isinstance(metadata_type, UTCDateTime):
+        return _datetime_verdict(inspected_type, _dialect_name(context))
+    return None
+
+
+def _dialect_name(context: Any) -> str | None:
+    dialect = getattr(context, "dialect", None)
+    return getattr(dialect, "name", None)
+
+
+def _is_boolean_storage(reflected: Any) -> bool:
+    if isinstance(reflected, mysql.TINYINT):
+        return reflected.display_width == 1
+    return isinstance(reflected, mssql.BIT | types.Boolean)
+
+
+def _is_unbounded_text(reflected: Any) -> bool:
+    """`Text`, its dialect spellings (`LONGTEXT`, `CLOB`, ...) and a `VARCHAR`/`NVARCHAR` with no length (`max`)."""
+    if isinstance(reflected, Text | types.CLOB | types.TEXT):
+        return True
+    return isinstance(reflected, types.String) and reflected.length is None
+
+
+def _datetime_verdict(reflected: Any, dialect_name: str | None) -> bool | None:
+    """`UTCDateTime` against a reflected datetime: `False` when equivalent, `True` when the column
+    would lose microseconds or the time zone, `None` when it is no datetime at all."""
+    if not isinstance(reflected, DateTime):
+        return None
+    if isinstance(reflected, mysql.DATETIME):
+        return reflected.fsp != 6
+    if isinstance(reflected, mssql.DATETIME2):
+        precision = cast(int | None, reflected.precision)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+        # SQLAlchemy's SQL Server reflection never passes a DATETIME2 precision (it is None), so a
+        # lower precision cannot be detected there; an explicit one (as in tests) is compared.
+        return precision is not None and precision < 6
+    if isinstance(reflected, mysql.TIMESTAMP | mssql.DATETIMEOFFSET | mssql.SMALLDATETIME | oracle.DATE):
+        return True
+    if dialect_name == "mssql":
+        return True  # a plain SQL Server DATETIME rounds to 3 ms
+    if dialect_name in ("postgresql", "oracle") or isinstance(reflected, postgresql.TIMESTAMP | oracle.TIMESTAMP):
+        return not reflected.timezone  # these reflect the time zone: without it a real change
+    return False
+
+
+def warn_before_ddl(migration_context: Any) -> None:
+    """Make the configured Alembic `MigrationContext` warn before it applies anything to a database whose
+    DDL is not transactional (MySQL, MariaDB, Oracle): when the plan of the run holds at least one revision,
+    `ddl_warning` for the live dialect is printed to stderr first, once per run. Autogenerate plans none,
+    so it prints nothing. The migration environment calls it right after `context.configure(...)`.
+
+    It wraps the context's step planner (`_migrations_fn`, which `run_migrations` calls once): Alembic has
+    no public hook that runs before the first step. If a later Alembic no longer has it, the warning is
+    printed at once, whether or not a revision then runs."""
+    warning = ddl_warning(migration_context.dialect.name)
+    if warning is None:
+        return
+    if not hasattr(migration_context, "_migrations_fn"):
+        print(warning, file=sys.stderr, flush=True)
+        return
+    steps: Any = getattr(migration_context, "_migrations_fn")
+    if steps is None:
+        return
+
+    def planned(heads: Any, context: Any) -> list[Any]:
+        revisions = list(steps(heads, context))
+        if revisions:
+            print(warning, file=sys.stderr, flush=True)
+        return revisions
+
+    migration_context._migrations_fn = planned  # noqa: SLF001
+
+
+def drop_tables_whole(script: Any) -> None:
+    """Remove a revision's `drop_index` operations on tables the same revision drops.
+
+    Alembic writes them before each `drop_table` (the reverse of creating a table, then its indexes).
+    Dropping the table drops its indexes on every database, and MySQL and MariaDB refuse to drop an
+    index a foreign key still needs (error 1553), so an initial migration could not be rolled back there.
+    `script` is the `MigrationScript` Alembic hands `process_revision_directives`; it is changed in place.
+    """
+    for container in (*script.upgrade_ops_list, *script.downgrade_ops_list):
+        container.ops = _without_index_drops_of_dropped_tables(container.ops)
+
+
+def _without_index_drops_of_dropped_tables(operations: list[Any]) -> list[Any]:
+    dropped = {
+        (op.schema, op.table_name) for op in operations if isinstance(op, alembic_ops.DropTableOp)
+    }
+    kept: list[Any] = []
+    for op in operations:
+        if isinstance(op, alembic_ops.ModifyTableOps) and (op.schema, op.table_name) in dropped:
+            op.ops = [inner for inner in op.ops if not isinstance(inner, alembic_ops.DropIndexOp)]
+            if not op.ops:
+                continue
+        kept.append(op)
+    return kept

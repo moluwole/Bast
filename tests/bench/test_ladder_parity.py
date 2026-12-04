@@ -20,7 +20,7 @@ from typing import Any
 import httpx
 import pytest
 from pydantic import SecretStr
-from sqlalchemy import text
+from sqlalchemy import make_url, text
 from sqlalchemy.ext.asyncio import create_async_engine
 from starlette.types import ASGIApp
 
@@ -38,6 +38,8 @@ BIG_ORDER = LIST_ORDERS + 1
 POOL_ORDER = common.APPROVE_FIRST_ID
 MISSING = 987_654
 SEED_UPDATED = "2026-01-01T00:00:00Z"
+LADDER_DATABASES = frozenset({"postgresql", "sqlite"})
+"""Where the ladder's seed SQL runs: the benchmark is Postgres-only by design; SQLite is the default suite."""
 
 
 @dataclass(frozen=True)
@@ -192,6 +194,8 @@ def normalise(request: Request, body: Any) -> Any:
 @pytest.fixture
 async def ladder(rung: int, tmp_path: Path, fresh_process: None) -> AsyncIterator[Ladder]:
     url = os.environ.get("TEST_DATABASE_URL") or f"sqlite+aiosqlite:///{tmp_path}/ladder.db"
+    if rung >= 2 and make_url(url).get_backend_name() not in LADDER_DATABASES:
+        pytest.skip("the benchmark ladder runs on Postgres (and SQLite for the default suite) only")
     settings = Settings(database_url=url if rung >= 2 else None, app_key=SecretStr(APP_KEY))
     app = bast_app.create_app(rung, settings)
     twin = fastapi_app.create_app(rung, database_url=url if rung >= 2 else None, app_key=APP_KEY)

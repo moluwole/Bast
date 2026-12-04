@@ -1,5 +1,7 @@
 # Benchmark: the ladder, Bast vs FastAPI
 
+**The ladder is Postgres-only.** Every number below was measured on PostgreSQL 16 with asyncpg. The ladder's tests run on Postgres and SQLite only (they are skipped on MySQL, MariaDB and SQL Server). Bast supports those databases too, but nothing here says how fast it is on them.
+
 The owner's bar for Bast 2 is to be faster than a typical-team FastAPI app doing the same work **at every
 feature level**. The ladder measures that: five rungs of one shop API, each turning on one more Bast feature, and
 at each rung a parity FastAPI app written the way a typical team writes it (Pydantic models, an async SQLAlchemy ORM

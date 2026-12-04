@@ -3,8 +3,12 @@
 Add a name to `features` to turn that feature on. A feature that needs settings or packages tells
 you which when the app starts.
 
-    "database"       models and the database. Needs DATABASE_URL and `pip install 'Bast[sqlite]'`
-                     or `'Bast[postgres]'`. Migrations: `panther migration:create`, `migration:run`.
+    "database"       models and the database. Needs DATABASE_URL and the driver's extra:
+                       sqlite+aiosqlite:///app.db                   Bast[sqlite]
+                       postgresql+asyncpg://user:pw@host/db         Bast[postgres]
+                       mysql+asyncmy://user:pw@host/db?charset=utf8mb4   Bast[mysql] (mariadb+asyncmy too)
+                       mssql+aioodbc://user:pw@host/db?driver=...   Bast[mssql]
+                     Oracle and others are best-effort. Migrations: `panther migration:create`, `migration:run`.
     "auth"           users, login, tokens and roles. Needs "database", APP_KEY and `pip install 'Bast[auth]'`.
     "organizations"  one organization per tenant, with membership and invitations. Needs "auth".
     "audit"          one audit entry per mutating action. Needs "database".

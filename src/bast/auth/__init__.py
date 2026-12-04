@@ -38,6 +38,7 @@ from bast.auth.policies import MANAGER_ROLES  # importing it registers "members.
 from bast.auth.passwords import hash_password, verify_password
 from bast.auth.request import AuthStep, Headers, resolve_request
 from bast.auth.tokens import (
+    decode_access_claims,
     decode_access_token,
     hash_token,
     issue_access_token,
@@ -64,6 +65,7 @@ __all__ = [
     "ResetPassword",
     "User",
     "UserRole",
+    "decode_access_claims",
     "decode_access_token",
     "hash_password",
     "hash_token",

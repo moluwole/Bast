@@ -24,8 +24,9 @@ callers: the session provider's `translate_error` turns constraint and data erro
 """
 
 import asyncio
-from collections.abc import Callable, Mapping
-from typing import Any, Literal
+import logging
+from collections.abc import Awaitable, Callable, Mapping
+from typing import Any, Final, Literal, cast
 
 from pydantic import ValidationError
 
@@ -34,11 +35,13 @@ from bast._lazy import is_model_instance
 from bast._redaction import redact_hidden
 from bast.actions import ActionSpec, runs_with
 from bast._context import Actor, Context, Via, open_context
-from bast.errors import ConfigurationError, InvalidInput, NotFound, PolicyDenied
+from bast.errors import ConfigurationError, FollowUp, InvalidInput, NotFound, PolicyDenied
 from bast.events import dispatch
 from bast.hooks import AuditRecord, get_hooks
 
 type _Phase = Literal["load", "run"]
+
+logger = logging.getLogger(__name__)
 
 
 def _ensure_available(spec: ActionSpec, features: frozenset[str]) -> None:
@@ -69,6 +72,7 @@ async def run_action(
     With `timeout` (seconds), an action not done in time is cancelled, rolled back, and fails with
     TimeoutError (audited as such): the job worker's time limit."""
     _ensure_available(spec, get_hooks().features)
+    deadline = None if timeout is None else asyncio.get_running_loop().time() + timeout
     try:
         validated = spec.input_model.model_validate(dict(raw_input))
     except ValidationError as exc:
@@ -89,6 +93,7 @@ async def run_action(
     result: Any = None
     events: list[tuple[str, Any]] = []
     opened: Context | None = None
+    leaving = _LeavingFollowUps()
     try:
         try:
             # A non-mutating action runs read-only: it cannot write unaudited. The pipeline audits
@@ -107,6 +112,7 @@ async def run_action(
                     audit_writes=False,
                     join_request="finish",
                 ) as ctx,
+                leaving,  # exits first: sees the error leaving the action, before the rollback
             ):
                 opened = ctx
                 events = ctx.pending_events
@@ -134,18 +140,27 @@ async def run_action(
                 raise
             raise translated from exc
     except PolicyDenied as exc:
-        await record_audit(spec, actor, organization_id, via, record_id, inputs, "denied", type(exc).__name__)
-        await _release_request()
+        name = type(exc).__name__
+
+        async def audit_denied() -> None:
+            await record_audit(spec, actor, organization_id, via, record_id, inputs, "denied", name)
+
+        await _finish_failed(exc, spec.name, leaving.follow_ups, via, deadline, audit_denied)
         raise
     except BaseException as exc:  # CancelledError too: a mutating action never goes unaudited
+        name = type(exc).__name__
         # A job's every attempt is audited, a record gone by the time it runs included.
-        if phase == "run" or via == "job" or not isinstance(exc, NotFound | InvalidInput):
-            # A read-only action that tried to write is audited too, whatever its audit settings.
-            attempted = opened is not None and opened.write_refused
-            await record_audit(
-                spec, actor, organization_id, via, record_id, inputs, "failed", type(exc).__name__, force=attempted
-            )
-        await _release_request()
+        audited = phase == "run" or via == "job" or not isinstance(exc, NotFound | InvalidInput)
+        # A read-only action that tried to write is audited too, whatever its audit settings.
+        attempted = opened is not None and opened.write_refused
+
+        async def audit_failed() -> None:
+            if audited:
+                await record_audit(
+                    spec, actor, organization_id, via, record_id, inputs, "failed", name, force=attempted
+                )
+
+        await _finish_failed(exc, spec.name, leaving.follow_ups, via, deadline, audit_failed)
         raise
     if record_id is None:
         record_id = _record_id(result)
@@ -154,6 +169,171 @@ async def run_action(
     await _release_request()
     await dispatch(events)
     return result
+
+
+FOLLOW_UP_TIMEOUT: Final = 30.0
+"""Seconds the follow-ups of one failed action may take together, at most."""
+
+FOLLOW_UP_FLOOR: Final = 5.0
+"""Seconds the follow-ups of one failed action get at least, even when the action spent its own time
+limit (a job past its limit still revokes what it must). `job_visibility_margin` covers it."""
+
+
+class _LeavingFollowUps:
+    """Records the follow-ups of the error leaving the action's context, when it leaves (before the
+    rollback). Only those run: not those of an error the action caught or converted, and the recorded
+    ones still run if the time limit ends during the rollback and the error becomes a TimeoutError."""
+
+    def __init__(self) -> None:
+        self.follow_ups: list[FollowUp] = []
+
+    async def __aenter__(self) -> None:
+        return None
+
+    async def __aexit__(self, kind: object, error: BaseException | None, traceback: object) -> None:
+        if error is not None:
+            self.follow_ups = _take_follow_ups(error)
+
+
+def _take_follow_ups(error: BaseException) -> list[FollowUp]:
+    """The follow-ups `error` carries, consumed (each runs once, however many pipelines the error passes),
+    and those of the errors inside it when it is an exception group (a TaskGroup child that refused).
+    Never those of an error in its `__cause__`/`__context__`: that one was handled. Anything that is
+    not a FollowUp is ignored."""
+    found: list[FollowUp] = []
+    carried = getattr(error, "follow_ups", None)
+    if isinstance(carried, list):
+        found.extend(item for item in cast(list[object], carried) if isinstance(item, FollowUp))
+        carried.clear()
+    if isinstance(error, BaseExceptionGroup):
+        for inner in cast(BaseExceptionGroup[BaseException], error).exceptions:
+            found.extend(_take_follow_ups(inner))
+    return found
+
+
+async def _finish_failed(
+    exc: BaseException,
+    action: str,
+    follow_ups: list[FollowUp],
+    via: Via,
+    deadline: float | None,
+    audit: Callable[[], Awaitable[None]],
+) -> None:
+    """After a failed action's context has rolled back: the follow-ups recorded when its error left the
+    context, then its audit entry and the release of the request's connection, then the events the
+    follow-ups emitted.
+
+    The audit entry and the release happen whatever the follow-ups do. When one raises a BaseException
+    (a cancellation), or the action's audit write fails, the events of the follow-ups that already
+    committed are still dispatched (shielded) and the error propagates.
+
+    A pending BaseException (that one, or the action's own cancellation) always propagates: a failure to
+    write the action's audit entry is then logged. Otherwise auditing fails closed: the failure to write
+    it is what surfaces."""
+    emitted: list[tuple[str, Any]] = []
+    pending: BaseException | None = None if isinstance(exc, Exception) else exc
+    try:
+        try:
+            # Those recorded as the error left the action, and those of the exact error received: one
+            # raised while the context committed (a flush listener's refusal) left after the recorder had
+            # exited. The recorder consumed what it took, so nothing runs twice; no chain is walked.
+            follow_ups = [*follow_ups, *_take_follow_ups(exc)]
+            await _run_follow_ups(follow_ups, via, deadline, emitted)
+        except BaseException as stopped:
+            pending = stopped
+            raise
+        finally:
+            try:
+                await audit()
+            except Exception:
+                if pending is None:
+                    raise  # auditing fails closed
+                logger.exception("Could not audit failed action %r; %s propagates", action, type(pending).__name__)
+            finally:
+                await _release_request()
+    except BaseException:
+        # A follow-up was cancelled, or the action's audit write failed: the events of the follow-ups
+        # that committed are still dispatched, and the error propagates.
+        if emitted:
+            await asyncio.shield(dispatch(emitted))
+        raise
+    await dispatch(emitted)
+
+
+async def _run_follow_ups(
+    follow_ups: list[FollowUp], via: Via, deadline: float | None, emitted: list[tuple[str, Any]]
+) -> None:
+    """Run each follow-up in a context of its own (committed, its events deferred into `emitted`).
+
+    They share one budget: what is left of the action's time limit, but at least FOLLOW_UP_FLOOR, and at
+    most FOLLOW_UP_TIMEOUT. One that wrote is audited as succeeded; one that fails, whatever it wrote,
+    as failed with its error's class (an audit write that fails is logged, nothing else changes). An
+    Exception is logged and the next follow-up runs. A BaseException (a cancellation) is audited and
+    propagates: the follow-ups after it are skipped, and logged as skipped."""
+    if not follow_ups:
+        return
+    loop = asyncio.get_running_loop()
+    now = loop.time()
+    remaining = FOLLOW_UP_TIMEOUT if deadline is None else deadline - now
+    end = now + min(FOLLOW_UP_TIMEOUT, max(remaining, FOLLOW_UP_FLOOR))
+    for index, follow_up in enumerate(follow_ups):
+        try:
+            await _run_follow_up(follow_up, via, max(0.0, end - loop.time()), emitted)
+        except BaseException as stopped:
+            for skipped in follow_ups[index + 1 :]:
+                logger.error(
+                    "Follow-up %r skipped: an earlier follow-up raised %s", skipped.label, type(stopped).__name__
+                )
+            raise
+
+
+async def _run_follow_up(follow_up: FollowUp, via: Via, limit: float, emitted: list[tuple[str, Any]]) -> None:
+    """One follow-up: an Exception is audited and logged; a BaseException is audited and propagates.
+    A committed one's events go into `emitted` before its audit entry is written."""
+    try:
+        async with asyncio.timeout(limit):
+            async with open_context(
+                actor=follow_up.actor,
+                org=follow_up.org,
+                via=via,
+                label=follow_up.label,
+                defer_events=True,
+                read_only=False,
+                audit_writes=False,
+                # Inside a REST request: on the request's session, rolled back and idle by now (one connection).
+                join_request="follow_up",
+            ) as own:
+                await follow_up.work(own)
+    except BaseException as failure:
+        await _audit_follow_up(follow_up, via, type(failure).__name__)
+        if not isinstance(failure, Exception):
+            raise
+        logger.exception("Follow-up %r of a failed action failed", follow_up.label)
+        return
+    emitted.extend(own.pending_events)
+    if own.wrote:
+        await _audit_follow_up(follow_up, via, None)
+
+
+async def _audit_follow_up(follow_up: FollowUp, via: Via, error: str | None) -> None:
+    sink = get_hooks().audit
+    if sink is None:
+        return
+    entry = AuditRecord(
+        actor=follow_up.actor,
+        organization_id=follow_up.org,
+        action=follow_up.label,
+        via=via,
+        record_id=None,
+        inputs={},
+        outcome="succeeded" if error is None else "failed",
+        error=error,
+    )
+    try:
+        await asyncio.shield(sink.record(entry))  # a cancellation must not lose the entry
+    except Exception:
+        # The action's own error, and the follow-ups after this one, stand.
+        logger.exception("Could not audit follow-up %r", follow_up.label)
 
 
 async def _release_request() -> None:

@@ -18,7 +18,7 @@ class Organization(Model):
     """A tenant: every tenant model's rows belong to one organization."""
 
     name: str
-    slug: str = field(unique=True)
+    slug: str = field(unique=True, max_length=100)
 
     class Meta:
         global_model = True
@@ -32,7 +32,7 @@ class Membership(Model):
     user_id: int
     organization: Organization
     organization_id: int
-    role: str
+    role: str = field(max_length=64)
 
     _bast_unique_together: ClassVar[tuple[tuple[str, ...], ...]] = (("user_id", "organization_id"),)
 
@@ -47,8 +47,8 @@ class Invitation(Model):
     organization: Organization
     organization_id: int
     email: str
-    role: str
-    token_hash: str = field(unique=True, hidden=True)
+    role: str = field(max_length=64)
+    token_hash: str = field(unique=True, hidden=True, max_length=64)
     expires_at: datetime
     accepted_at: datetime | None = None
 

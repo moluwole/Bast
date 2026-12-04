@@ -11,12 +11,16 @@ concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# Read-only token: no job writes to the repository.
+permissions:
+  contents: read
+
 jobs:
   lockfile:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
         with:
           version: "0.11.21"
           enable-cache: true
@@ -28,8 +32,8 @@ jobs:
   typecheck:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
         with:
           version: "0.11.21"
           python-version: "3.12"
@@ -41,8 +45,8 @@ jobs:
   docs:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
         with:
           version: "0.11.21"
           python-version: "3.12"
@@ -54,12 +58,13 @@ jobs:
 
   test-sqlite:
     runs-on: ubuntu-latest
+    timeout-minutes: 30  # a hang fails the job, not six hours later
     strategy:
       matrix:
         python-version: ["3.12", "3.13"]
     services:
       redis:
-        image: redis:7
+        image: redis@sha256:6b645a37f49b0546582468706b32e71a8b7fbb5ba4583d0f9e27a8004716b738  # redis:7 (7.4.12)
         ports:
           - 6379:6379
         options: >-
@@ -70,8 +75,8 @@ jobs:
     env:
       TEST_REDIS_URL: redis://localhost:6379/0
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
         with:
           version: "0.11.21"
           python-version: ${{ matrix.python-version }}
@@ -82,12 +87,13 @@ jobs:
 
   test-postgres:
     runs-on: ubuntu-latest
+    timeout-minutes: 30  # a hang fails the job, not six hours later
     strategy:
       matrix:
         python-version: ["3.12", "3.13"]
     services:
       postgres:
-        image: postgres:16
+        image: postgres@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a  # postgres:16 (16.16)
         env:
           POSTGRES_PASSWORD: postgres
           POSTGRES_DB: bast_test
@@ -99,7 +105,7 @@ jobs:
           --health-timeout 5s
           --health-retries 10
       redis:
-        image: redis:7
+        image: redis@sha256:6b645a37f49b0546582468706b32e71a8b7fbb5ba4583d0f9e27a8004716b738  # redis:7 (7.4.12)
         ports:
           - 6379:6379
         options: >-
@@ -111,8 +117,8 @@ jobs:
       TEST_DATABASE_URL: postgresql+asyncpg://postgres:postgres@localhost:5432/bast_test
       TEST_REDIS_URL: redis://localhost:6379/0
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
         with:
           version: "0.11.21"
           python-version: ${{ matrix.python-version }}
@@ -130,13 +136,174 @@ jobs:
       - run: uv sync --locked --extra dev --extra postgres
       - run: uv run pytest -n auto  # one worker per CPU; tests/conftest.py gives each its own Postgres database and Redis db
 
+  test-mysql:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30  # a hang fails the job, not six hours later
+    strategy:
+      matrix:
+        python-version: ["3.12", "3.13"]
+    services:
+      mysql:
+        image: mysql@sha256:dda33f32f0a2dce4cdbf3ffc3ea4db2a99d8f3fa4f22ad41986995f5b9fa46e5  # mysql:8.4 (8.4.13)
+        env:
+          MYSQL_ROOT_PASSWORD: bast
+          MYSQL_DATABASE: bast_test
+        ports:
+          - 3306:3306
+        # Over TCP: the entrypoint's socket-only bootstrap server must not count as ready.
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -uroot -pbast --silent"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 30
+      redis:
+        image: redis@sha256:6b645a37f49b0546582468706b32e71a8b7fbb5ba4583d0f9e27a8004716b738  # redis:7 (7.4.12)
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      TEST_DATABASE_URL: mysql+asyncmy://root:bast@127.0.0.1:3306/bast_test?charset=utf8mb4
+      TEST_REDIS_URL: redis://localhost:6379/0
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
+        with:
+          version: "0.11.21"
+          python-version: ${{ matrix.python-version }}
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - run: uv sync --locked --extra dev --extra mysql
+      - run: uv run pytest -v  # serial: tests/conftest.py gives xdist workers their own database on Postgres only
+
+  test-mariadb:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30  # a hang fails the job, not six hours later
+    strategy:
+      matrix:
+        python-version: ["3.12", "3.13"]
+    services:
+      mariadb:
+        image: mariadb@sha256:221c31c85c2243416cd7067326bc803694243bcf1d1edd3e655bee3e3124a476  # mariadb:11.4 (11.4.14)
+        env:
+          MARIADB_ROOT_PASSWORD: bast
+          MARIADB_DATABASE: bast_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "healthcheck.sh --connect --innodb_initialized"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 30
+      redis:
+        image: redis@sha256:6b645a37f49b0546582468706b32e71a8b7fbb5ba4583d0f9e27a8004716b738  # redis:7 (7.4.12)
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      TEST_DATABASE_URL: mariadb+asyncmy://root:bast@127.0.0.1:3306/bast_test?charset=utf8mb4
+      TEST_REDIS_URL: redis://localhost:6379/0
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
+        with:
+          version: "0.11.21"
+          python-version: ${{ matrix.python-version }}
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - run: uv sync --locked --extra dev --extra mysql
+      - run: uv run pytest -v  # serial: tests/conftest.py gives xdist workers their own database on Postgres only
+
+  test-mssql:
+    # Pinned: Microsoft's apt repository fails its signature check on newer runner images.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30  # a hang fails the job, not six hours later
+    strategy:
+      matrix:
+        python-version: ["3.12", "3.13"]
+    services:
+      mssql:
+        image: mcr.microsoft.com/mssql/server@sha256:4525e3efac9f3e241cb003bb2ff2a82818b502f37e12049d788b1a9fa7e13b7f  # 2022-latest (2022 CU28, 16.0.4325.4)
+        env:
+          ACCEPT_EULA: "Y"
+          MSSQL_SA_PASSWORD: Bast_Test_2026
+        ports:
+          - 1433:1433
+        options: >-
+          --health-cmd "/opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P Bast_Test_2026 -b -Q 'SELECT 1'"
+          --health-interval 10s
+          --health-timeout 10s
+          --health-retries 30
+      redis:
+        image: redis@sha256:6b645a37f49b0546582468706b32e71a8b7fbb5ba4583d0f9e27a8004716b738  # redis:7 (7.4.12)
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      TEST_DATABASE_URL: mssql+aioodbc://sa:Bast_Test_2026@localhost:1433/bast_test?driver=ODBC+Driver+18+for+SQL+Server&TrustServerCertificate=yes
+      TEST_REDIS_URL: redis://localhost:6379/0
+      # ubuntu-24.04 ships CPython 3.12.3, whose email parser has a bug the other jobs' newer, uv-managed
+      # Python does not: never let uv pick the system interpreter.
+      UV_PYTHON_PREFERENCE: only-managed
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - name: Install the Microsoft ODBC Driver 18 for SQL Server
+        run: |
+          # Microsoft's package signing key: the file must hold exactly one key, with its published
+          # fingerprint, before it is trusted. The apt source is written here, not downloaded.
+          curl -fsSL https://packages.microsoft.com/keys/microsoft.asc -o microsoft.asc
+          gpg --show-keys --with-colons microsoft.asc \
+            | awk -F: '$1=="pub"{n++; want=1; next} want&&$1=="fpr"{fpr=$10; want=0} END{exit !(n==1 && fpr=="BC528686B50D79E339D3721CEB3E94ADBE1229CF")}' \
+            || { echo "unexpected Microsoft signing key" >&2; exit 1; }
+          sudo gpg --dearmor --yes -o /usr/share/keyrings/microsoft-prod.gpg microsoft.asc
+          echo "deb [arch=amd64 signed-by=/usr/share/keyrings/microsoft-prod.gpg] https://packages.microsoft.com/ubuntu/24.04/prod noble main" \
+            | sudo tee /etc/apt/sources.list.d/mssql-release.list
+          sudo apt-get update
+          sudo ACCEPT_EULA=Y apt-get install -y msodbcsql18
+          odbcinst -q -d -n "ODBC Driver 18 for SQL Server"
+      - name: Create the test database
+        # The image has no POSTGRES_DB equivalent. Read committed snapshot isolation (RCSI) is what
+        # Bast requires on SQL Server: readers do not wait on writers, as on Postgres and MySQL.
+        run: >-
+          docker exec ${{ job.services.mssql.id }}
+          /opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P Bast_Test_2026 -b
+          -Q "IF DB_ID('bast_test') IS NULL CREATE DATABASE bast_test;
+          ALTER DATABASE bast_test SET READ_COMMITTED_SNAPSHOT ON"
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
+        with:
+          version: "0.11.21"
+          python-version: ${{ matrix.python-version }}
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - run: uv sync --locked --extra dev --extra mssql
+      - name: Live SQL Server proofs (refresh-token row lock and burst, literal [ in contains, exact emails, revoking thousands of tokens), never skipped
+        shell: bash
+        run: |
+          uv run pytest -v -rs tests/auth/test_refresh_concurrency.py tests/auth/test_refresh_burst.py \
+            tests/auth/test_email_identity.py tests/auth/test_many_tokens.py tests/models/test_nullable_unique.py \
+            "tests/models/test_portable_ordering.py::test_contains_treats_brackets_literally" | tee proofs.txt
+          if grep -q SKIPPED proofs.txt; then echo "a live SQL Server proof was skipped" >&2; exit 1; fi
+      - run: uv run pytest -v  # serial: tests/conftest.py gives xdist workers their own database on Postgres only
+
   # CPython 3.12.3 is Ubuntu 24.04's system Python; its email parser differs from later 3.12 releases
   # (it crashes on some malformed addresses and accepts domain literals), so the address rule runs on it too.
   test-mail-py3123:
     runs-on: ubuntu-latest
+    timeout-minutes: 30  # a hang fails the job, not six hours later
     services:
       redis:
-        image: redis:7
+        image: redis@sha256:6b645a37f49b0546582468706b32e71a8b7fbb5ba4583d0f9e27a8004716b738  # redis:7 (7.4.12)
         ports:
           - 6379:6379
         options: >-
@@ -147,8 +314,8 @@ jobs:
     env:
       TEST_REDIS_URL: redis://localhost:6379/0
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
         with:
           version: "0.11.21"
           python-version: "3.12.3"
@@ -159,6 +326,7 @@ jobs:
 
   test-s3:
     runs-on: ubuntu-latest
+    timeout-minutes: 30  # a hang fails the job, not six hours later
     services:
       minio:
         # The last public MinIO build (the project and its official images are archived), pinned by digest.
@@ -171,8 +339,8 @@ jobs:
     env:
       TEST_S3_URL: http://minioadmin:minioadmin123@127.0.0.1:9000
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
         with:
           version: "0.11.21"
           python-version: "3.12"

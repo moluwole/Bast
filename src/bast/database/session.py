@@ -23,7 +23,9 @@ a request that runs no SQL checks out none. An audit entry written while the ses
 transactions (`write_session`) is committed in a transaction of its own on it, so it still comes
 after the action's transaction has ended (ruling R11). Once that entry is written the pipeline
 releases the session (`release_request`), before dispatching the action's events: an event
-handler never holds the request's connection, nor needs a second one. Any other context, and any context while
+handler never holds the request's connection, nor needs a second one. A failed action's follow-ups
+(`join_request="follow_up"`) run on it too, each in a transaction of its own, once the action's
+transaction has been rolled back: a refusal never waits for a second connection while it holds one. Any other context, and any context while
 another one owns the session (one opened inside an action's `handle`), opens its own session.
 
 `translate_error` turns a unique, foreign-key or check violation, or a value the database
@@ -41,13 +43,13 @@ from dataclasses import dataclass, field
 from typing import Any, Final
 
 from sqlalchemy import TextClause, event
-from sqlalchemy.exc import DataError, IntegrityError
+from sqlalchemy.exc import DataError, DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 from sqlalchemy.orm import ORMExecuteState, Session, UOWTransaction
 
 from bast._context import Context, RequestJoin
 from bast.database.engine import BastSession, get_database
-from bast.errors import BastError, InvalidInput
+from bast.errors import BastError, Busy, InvalidInput
 from bast.hooks import AuditRecord, get_hooks
 
 logger = logging.getLogger("bast.database")
@@ -181,7 +183,9 @@ class DatabaseSessions:
         """A session and transaction for `ctx`, committed on a clean exit; see `SessionProvider.scope`."""
         joined = None if join_request is None else _request.get()
         try:
-            if joined is not None and joined.joinable():
+            if joined is not None and (
+                joined.between_transactions() if join_request == "follow_up" else joined.joinable()
+            ):
                 assert join_request is not None
                 async with _joined(joined, ctx, join_request):
                     yield
@@ -199,10 +203,32 @@ class DatabaseSessions:
             await _audit_exit(ctx, None)
 
     def translate_error(self, exc: BaseException) -> BastError | None:
-        """InvalidInput for a constraint violation or a value the database rejects; else None."""
+        """InvalidInput for a constraint violation or a value the database rejects; Busy for a lock wait that
+        timed out; else None."""
         if isinstance(exc, IntegrityError | DataError):
             return InvalidInput("The request conflicts with existing data or contains an invalid value")
+        if isinstance(exc, DBAPIError) and is_lock_timeout(exc.orig):
+            return Busy()
         return None
+
+
+MYSQL_LOCK_WAIT_TIMEOUT: Final = 1205
+POSTGRES_LOCK_NOT_AVAILABLE: Final = "55P03"
+SQLSERVER_LOCK_TIMEOUT: Final = "(1222)"
+
+
+def is_lock_timeout(orig: BaseException | None) -> bool:
+    """Whether the driver error `orig` is a lock wait that timed out: MySQL/MariaDB 1205, PostgreSQL SQLSTATE
+    55P03 (lock_not_available), SQL Server 1222, SQLite "database is locked" (its busy timeout)."""
+    if orig is None:
+        return False
+    args = getattr(orig, "args", ())
+    if args and args[0] == MYSQL_LOCK_WAIT_TIMEOUT:
+        return True
+    if POSTGRES_LOCK_NOT_AVAILABLE in (getattr(orig, "pgcode", None), getattr(orig, "sqlstate", None)):
+        return True
+    text = str(orig)
+    return SQLSERVER_LOCK_TIMEOUT in text or "database is locked" in text
 
 
 @asynccontextmanager
@@ -210,7 +236,8 @@ async def _joined(state: _RequestSession, ctx: Context, join: RequestJoin) -> As
     """Run `ctx` on the request session: in its open transaction, else a new one. On error the
     transaction is rolled back. On a clean exit "continue" flushes (so a change `ctx` made is
     checked against `ctx`'s rules, as its own commit would) and leaves the transaction open;
-    "finish" commits it. After either every object is expunged, as closing the context's own
+    "finish" and "follow_up" commit it ("follow_up" starts between transactions: its transaction
+    is its own). After either every object is expunged, as closing the context's own
     session would: the caller lookup's records are never handed to the action as its own (it
     loads fresh instances), and the action's records (event payloads, the result) are detached,
     so nothing left dirty in them can be flushed later by another transaction on the session."""
@@ -223,7 +250,7 @@ async def _joined(state: _RequestSession, ctx: Context, join: RequestJoin) -> As
         # SQLAlchemy fewer), and a context that runs none costs no transaction at all.
         try:
             yield
-            if join == "finish":
+            if join != "continue":
                 await session.commit()
             else:
                 await session.flush()
@@ -233,8 +260,9 @@ async def _joined(state: _RequestSession, ctx: Context, join: RequestJoin) -> As
             raise
     finally:
         session.info[SESSION_CONTEXT_KEY] = previous
-        if join == "finish":
-            state.finished = True
+        if join != "continue":
+            if join == "finish":
+                state.finished = True
             session.expunge_all()
 
 

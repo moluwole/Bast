@@ -29,6 +29,7 @@ tables exist is checked when the migration runs, not when it is written: writing
 database.
 """
 
+import re
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -36,26 +37,21 @@ from typing import Any, Literal
 
 from alembic.autogenerate import render_python_code
 from alembic.config import Config
+from alembic.util.exc import CommandError
+import alembic
 from alembic.operations import ops
 from alembic.script import ScriptDirectory
 from alembic.util import rev_id
 from sqlalchemy import Column, Table, UniqueConstraint
-from sqlalchemy.dialects import postgresql, sqlite
+from sqlalchemy.types import TypeEngine
 
+from bast._dialects import NAIVE_UTC
 from bast.models import registry
-from bast.models.fields import UTCDateTime
+from bast.models.migrate import is_utc_now_default, render_item, utc_now_sql
 
 ORGANIZATION_COLUMN = "organization_id"
-_DIALECTS = (sqlite.dialect(), postgresql.dialect())  # the backends Bast supports
 MESSAGE = "organizations backfill"
 PREFERRED_ROLES = ("owner", "admin")
-
-
-def render_item(type_: str, obj: Any, autogen_context: Any) -> str | Literal[False]:
-    """Bast's column types as plain SQLAlchemy ones, as the migration environment writes them."""
-    if type_ == "type" and isinstance(obj, UTCDateTime):
-        return "sa.DateTime(timezone=True)"
-    return False
 
 
 def write_backfill(config: Config, features: frozenset[str], name: str, slug: str) -> Path:
@@ -80,6 +76,8 @@ def write_backfill(config: Config, features: frozenset[str], name: str, slug: st
         organization_slug=slug,
         tenant_tables=tuple(tenant_tables),
         preferred_roles=PREFERRED_ROLES,
+        naive_utc=sorted(NAIVE_UTC),
+        utc_now_sql=utc_now_sql(),
         upgrade=_indent(upgrade),
         downgrade=_indent(downgrade),
     )
@@ -109,7 +107,8 @@ def _bodies(before: dict[str, Table], after: dict[str, Table]) -> tuple[list[str
     up += ["# 3. Every row of every tenant table belongs to it; other tables get the feature's constraints."]
     for table in shared:
         old, new = before[table], after[table]
-        changes = [*_retyped(old, new), *_constraints_added(old, new)]
+        retype = _retyped(old, new)
+        changes = _constraints_added(old, new)
         if table in tenant_tables:
             column = new.c[ORGANIZATION_COLUMN]
             added = ops.AddColumnOp(table, Column(ORGANIZATION_COLUMN, column.type, nullable=True))
@@ -118,9 +117,10 @@ def _bodies(before: dict[str, Table], after: dict[str, Table]) -> tuple[list[str
             )
             up += [f"if {table!r} in existing:", *_render([ops.ModifyTableOps(table, [added])])]
             up += [f"    _assign({table!r}, organization_id)"]
+            up += _guarded(retype, indent=0)
             up += _render([ops.ModifyTableOps(table, [not_null, *changes])])
-        elif changes:
-            up += [f"if {table!r} in existing:", *_render([ops.ModifyTableOps(table, changes)])]
+        elif changes or retype:
+            up += [f"if {table!r} in existing:", *_guarded(retype), *_render([ops.ModifyTableOps(table, changes)])]
     if moves_roles:
         up += ["", "# 4. Every user becomes a member of the organization, keeping an app-wide role."]
         up += ["if 'users' in existing:", "    _memberships_for_users(organization_id, existing)"]
@@ -134,13 +134,15 @@ def _bodies(before: dict[str, Table], after: dict[str, Table]) -> tuple[list[str
     down += ["", "# 3. The organization column and the feature's constraints go."]
     for table in reversed(shared):
         old, new = before[table], after[table]
-        changes = [*_constraints_removed(old, new), *_retyped(new, old)]
+        changes = _constraints_removed(old, new)
+        retype = _retyped(new, old)
         if table in tenant_tables:
             changes.append(ops.DropColumnOp.from_column_and_tablename(None, table, new.c[ORGANIZATION_COLUMN]))
         elif changes and ORGANIZATION_COLUMN in old.c:  # the audit log: its ids would point at nothing
             down += [f"if {table!r} in existing:", f"    _release({table!r}, organization_id)"]
-        if changes:
+        if changes or retype:
             down += [f"if {table!r} in existing:", *_render([ops.ModifyTableOps(table, changes)])]
+            down += _guarded(retype)
     down += ["", "# 2 and 1. The organization, and the module's tables when nothing else is in them."]
     down += ["_delete_organization(organization_id, existing)"]
     down += [f"if all(_empty(table) for table in {tuple(module_tables)!r} if table in existing):"]
@@ -155,38 +157,62 @@ def _create(table: Table) -> list[ops.MigrateOperation]:
     return [ops.CreateTableOp.from_table(table), *(ops.CreateIndexOp.from_index(index) for index in indexes)]
 
 
-def _retyped(old: Table, new: Table) -> list[ops.MigrateOperation]:
+def _retyped(old: Table, new: Table) -> tuple[str, ops.ModifyTableOps] | None:
     """An `organization_id` both tables have but typed differently (the audit log's plain column
-    becomes a foreign key column, `ID_TYPE`), given `new`'s type."""
+    becomes a foreign key column, `ID_TYPE`): the check (source code of a call to the migration's
+    `_differs`, which compares the two types on the live connection's dialect) and the operation
+    that gives `new`'s type."""
     if ORGANIZATION_COLUMN not in old.c or ORGANIZATION_COLUMN not in new.c:
-        return []
+        return None
     before, after = old.c[ORGANIZATION_COLUMN], new.c[ORGANIZATION_COLUMN]
-    if all(before.type.compile(dialect=d) == after.type.compile(dialect=d) for d in _DIALECTS):
+    alter = ops.AlterColumnOp(
+        old.name, ORGANIZATION_COLUMN, existing_type=before.type, existing_nullable=before.nullable, modify_type=after.type
+    )
+    return f"_differs({_type_code(before.type)}, {_type_code(after.type)})", ops.ModifyTableOps(old.name, [alter])
+
+
+def _type_code(type_: TypeEngine[Any]) -> str:
+    """`type_` as Alembic writes it in a migration (`sa.BigInteger().with_variant(...)`)."""
+    column = ops.AddColumnOp("t", Column("c", type_, nullable=True))
+    code = render_python_code(ops.UpgradeOps(ops=[column]), render_item=render_item)
+    match = re.search(r"sa\.Column\('c', (.*), nullable=True\)", code)
+    if match is None:
+        line = next((line.strip() for line in code.splitlines() if "Column" in line), code.strip())
+        raise CommandError(f"Alembic {alembic.__version__} rendered a column type in a form the backfill cannot read: {line!r}")
+    return match.group(1)
+
+
+def _guarded(retype: tuple[str, ops.ModifyTableOps] | None, *, indent: int = 4) -> list[str]:
+    """The retype as lines that run it only when the live database stores the two types differently
+    (SQL Server refuses to alter an indexed column, so an identical type must not be altered at all)."""
+    if retype is None:
         return []
-    return [
-        ops.AlterColumnOp(
-            old.name, ORGANIZATION_COLUMN, existing_type=before.type, existing_nullable=before.nullable, modify_type=after.type
-        )
-    ]
+    check, operation = retype
+    return [" " * indent + f"if {check}:", *_render([operation], indent=indent + 4)]
 
 
 def _constraints_added(old: Table, new: Table) -> list[ops.MigrateOperation]:
-    """Turn `old`'s constraints into `new`'s: its foreign keys, indexes and unique constraints."""
+    """Turn `old`'s constraints into `new`'s: its indexes, foreign keys and unique constraints (the
+    index first: MySQL and MariaDB need one on the column of a foreign key)."""
     return [
-        *(ops.CreateForeignKeyOp.from_constraint(fk) for fk in _missing(new.foreign_key_constraints, old.foreign_key_constraints)),
+        # A unique index on a nullable column (`bast.models.base._unique_key`) becomes one with organization_id.
+        *(ops.DropIndexOp.from_index(index) for index in _missing(old.indexes, new.indexes)),
         *(ops.CreateIndexOp.from_index(index) for index in _missing(new.indexes, old.indexes)),
+        *(ops.CreateForeignKeyOp.from_constraint(fk) for fk in _missing(new.foreign_key_constraints, old.foreign_key_constraints)),
         *(ops.DropConstraintOp.from_constraint(uq) for uq in _missing(_uniques(old), _uniques(new))),
         *(ops.AddConstraintOp.from_constraint(uq) for uq in _missing(_uniques(new), _uniques(old))),
     ]
 
 
 def _constraints_removed(old: Table, new: Table) -> list[ops.MigrateOperation]:
-    """Turn `new`'s constraints back into `old`'s (the reverse of `_constraints_added`)."""
+    """Turn `new`'s constraints back into `old`'s (the reverse of `_constraints_added`: the foreign
+    key goes before its index, which MySQL and MariaDB refuse to drop while a foreign key needs it)."""
     return [
         *(ops.DropConstraintOp.from_constraint(uq) for uq in _missing(_uniques(new), _uniques(old))),
         *(ops.AddConstraintOp.from_constraint(uq) for uq in _missing(_uniques(old), _uniques(new))),
-        *(ops.DropIndexOp.from_index(index) for index in _missing(new.indexes, old.indexes)),
         *(ops.DropConstraintOp.from_constraint(fk) for fk in _missing(new.foreign_key_constraints, old.foreign_key_constraints)),
+        *(ops.DropIndexOp.from_index(index) for index in _missing(new.indexes, old.indexes)),
+        *(ops.CreateIndexOp.from_index(index) for index in _missing(old.indexes, new.indexes)),
     ]
 
 
@@ -201,9 +227,19 @@ def _missing[T: Any](items: "Sequence[T] | set[T]", others: "Sequence[T] | set[T
     return sorted((item for item in items if str(item.name) not in names), key=lambda item: str(item.name))
 
 
+def _render_backfill_item(type_: str, obj: Any, autogen_context: Any) -> str | Literal[False]:
+    """`render_item`, plus the models' UTC server default as `_utc_now()`: the migration is written
+    without a connection, so the SQL is chosen when it runs, by the live dialect."""
+    if type_ == "server_default" and is_utc_now_default(obj):
+        return "_utc_now()"  # the same lookup (UTC_NOW_SQL, written from `utc_now_sql()`), by the live dialect
+    return render_item(type_, obj, autogen_context)
+
+
 def _render(operations: list[ops.MigrateOperation], *, indent: int = 4) -> list[str]:
     """The operations as Alembic writes them (batch mode, for SQLite and Postgres), indented by `indent`."""
-    code = render_python_code(ops.UpgradeOps(ops=operations), render_as_batch=True, render_item=render_item)
+    code = render_python_code(
+        ops.UpgradeOps(ops=operations), render_as_batch=True, render_item=_render_backfill_item
+    )
     lines = [line for line in code.splitlines() if line.strip() and not line.lstrip().startswith("# ###")]
     # Alembic indents the body by 4; continuation lines keep their own indentation relative to it.
     return [" " * indent + line.removeprefix("    ") for line in lines]
@@ -231,6 +267,7 @@ from datetime import UTC, datetime
 
 import sqlalchemy as sa
 from alembic import op
+from sqlalchemy.dialects import mssql, mysql, oracle  # noqa: F401  (the column types below may name them)
 
 revision = {revision!r}
 down_revision = {down_revision!r}
@@ -242,8 +279,28 @@ ORGANIZATION_SLUG = {organization_slug!r}
 TENANT_TABLES = {tenant_tables!r}
 PREFERRED_ROLES = {preferred_roles!r}
 DEFAULT_ROLE = "member"
+# Dialect facts, written when this migration was (it imports nothing from Bast).
+NAIVE_UTC = frozenset({naive_utc!r})  # timestamps are stored as naive UTC
+UTC_NOW_SQL = {utc_now_sql!r}  # the database's current UTC time, per dialect
 """An organization gives each user one role: a user with several app-wide roles keeps the first
 of these they hold, else the first by name. A user with none gets DEFAULT_ROLE."""
+
+
+def _now():
+    """The current UTC time as the live database stores it: naive on MySQL, MariaDB and SQL Server."""
+    now = datetime.now(UTC)
+    return now.replace(tzinfo=None) if op.get_bind().dialect.name in NAIVE_UTC else now
+
+
+def _utc_now():
+    """The timestamp columns' server default: the live database's UTC clock (standard SQL elsewhere)."""
+    return sa.text(UTC_NOW_SQL.get(op.get_bind().dialect.name, "CURRENT_TIMESTAMP"))
+
+
+def _differs(old: sa.types.TypeEngine, new: sa.types.TypeEngine) -> bool:
+    """Whether the live database stores `old` and `new` differently (the dialect is the connection's)."""
+    dialect = op.get_bind().dialect
+    return old.compile(dialect=dialect) != new.compile(dialect=dialect)
 
 
 class BackfillRefused(Exception):
@@ -292,7 +349,7 @@ def _organization_column(table: str) -> sa.ColumnClause[int]:
 
 
 def _insert_organization() -> int:
-    now = datetime.now(UTC)
+    now = _now()
     bind = op.get_bind()
     bind.execute(
         organizations.insert().values(
@@ -322,7 +379,7 @@ def _memberships_for_users(organization_id: int, existing: set[str]) -> None:
     if "user_roles" in existing:
         for user_id, role in bind.execute(sa.select(user_roles.c.user_id, user_roles.c.role)):
             roles.setdefault(user_id, []).append(role)
-    now = datetime.now(UTC)
+    now = _now()
     rows: list[dict[str, object]] = []
     for user_id, held in sorted(roles.items()):
         role = _one_role(held) if held else DEFAULT_ROLE
@@ -358,7 +415,7 @@ def _organization_to_undo(existing: set[str]) -> int:
 
 def _user_roles_from_memberships(organization_id: int) -> None:
     bind = op.get_bind()
-    now = datetime.now(UTC)
+    now = _now()
     rows = [
         {{"user_id": user_id, "role": role, "created_at": now, "updated_at": now}}
         for user_id, role in bind.execute(

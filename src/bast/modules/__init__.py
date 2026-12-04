@@ -60,7 +60,7 @@ class Module:
     driven_by: str = ""
     """What names the driver `drivers` returns (`DATABASE_URL`), for the install message."""
 
-    def drivers(self, settings: Settings) -> tuple[tuple[str, str], ...]:
+    def drivers(self, settings: Settings) -> tuple[tuple[str, str | None], ...]:
         """(import name, install extra) of the packages `settings` call for (a database or queue driver)."""
         return ()
 
@@ -99,6 +99,11 @@ def resolve(features: Iterable[str], settings: Settings) -> frozenset[str]:
             raise ConfigurationError(f"'{mod.name}' needs: pip install 'Bast[{missing[0]}]'")
         for package, extra in mod.drivers(settings):
             if not _installed(package):
+                if extra is None:  # a driver no extra installs (aiomysql: Bast[mysql] has asyncmy)
+                    raise ConfigurationError(
+                        f"'{mod.name}' needs: pip install {package} ({mod.driven_by} uses {package}; "
+                        f"Bast[mysql] installs asyncmy, not {package})"
+                    )
                 raise ConfigurationError(
                     f"'{mod.name}' needs: pip install 'Bast[{extra}]' ({mod.driven_by} uses {package})"
                 )

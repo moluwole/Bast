@@ -110,7 +110,7 @@ features = ["database", "auth", "organizations", "audit", "jobs", "mail", "stora
 
 | Feature | Gives you | Needs |
 |---|---|---|
-| `database` | models, queries, migrations, a transaction per action | `DATABASE_URL`, `Bast[database]` and a driver (`Bast[postgres]` or `Bast[sqlite]`) |
+| `database` | models, queries, migrations, a transaction per action, on PostgreSQL, MySQL/MariaDB, SQL Server or SQLite (others best-effort) | `DATABASE_URL`, `Bast[database]` and a driver (`Bast[postgres]`, `Bast[mysql]`, `Bast[mssql]` or `Bast[sqlite]`) |
 | `auth` | users, login, API keys, roles | `database`, `APP_KEY` (32+ bytes), `Bast[auth]` |
 | `organizations` | tenancy: every record and role belongs to an organization | `auth` |
 | `audit` | one audit entry per mutating action | `database` |

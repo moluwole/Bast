@@ -2,13 +2,24 @@
 
 Real environment variables override `.env`. Every setting is optional: each module checks the ones it needs."""
 
-from typing import Final, Literal
+import math
+from typing import Annotated, Final, Literal
 
-from pydantic import SecretStr
+from pydantic import AfterValidator, Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 DEFAULT_APP_URL: Final = "http://127.0.0.1:8000"
+
+MAX_LOCK_TIMEOUT: Final = 2_147_483
+"""The longest `DATABASE_LOCK_TIMEOUT` (seconds) every supported database accepts: SQL Server's LOCK_TIMEOUT and
+Postgres' lock_timeout are 32-bit milliseconds."""
+
+
+def _lock_timeout(value: float | None) -> float | None:
+    if value is not None and not (math.isfinite(value) and 0 < value <= MAX_LOCK_TIMEOUT):
+        raise ValueError(f"DATABASE_LOCK_TIMEOUT must be a finite number of seconds above 0 and at most {MAX_LOCK_TIMEOUT}")
+    return value
 
 
 class Settings(BaseSettings):
@@ -24,6 +35,19 @@ class Settings(BaseSettings):
     app_key: SecretStr | None = None
     debug: bool = False
     database_url: str | None = None
+    database_pool_size: int = Field(default=5, ge=1)
+    """Connections each server database's pool keeps open (SQLite keeps its own pool)."""
+    database_max_overflow: int = Field(default=10, ge=0)
+    """Extra connections the pool may open under load, beyond `database_pool_size`."""
+    database_pool_recycle: int = Field(default=1800, ge=-1)
+    """Seconds after which a pooled connection is replaced, -1 for never (below MySQL's `wait_timeout` and proxy idle limits)."""
+    database_pool_timeout: float = Field(default=30, gt=0, allow_inf_nan=False)
+    """Seconds a request waits for a pooled connection before it fails (`DATABASE_POOL_TIMEOUT`)."""
+    database_pool_pre_ping: bool = True
+    """Test a pooled connection before use and replace it if the server dropped it."""
+    database_lock_timeout: Annotated[float | None, AfterValidator(_lock_timeout)] = None
+    """Seconds a statement may wait on a lock before it fails (`DATABASE_LOCK_TIMEOUT`); unset: the database's own
+    default (SQL Server waits forever). MySQL and MariaDB round up to whole seconds."""
     access_token_ttl: int = 900
     refresh_token_ttl: int = 2_592_000
     organization_header: str = "X-Organization"
@@ -51,8 +75,9 @@ class Settings(BaseSettings):
     redis_url: SecretStr | None = None
     job_status_retention: int = 604_800
     """Seconds a finished job's status is kept (seven days)."""
-    job_visibility_margin: int = 30
-    """Seconds added to a job's time limit before an unacknowledged job is delivered again."""
+    job_visibility_margin: int = Field(default=30, ge=10)
+    """Seconds added to a job's time limit before an unacknowledged job is delivered again. At least 10: a
+    job past its limit may still run follow-ups for 5 s (`bast.pipeline.FOLLOW_UP_FLOOR`) and be audited."""
     graphql_max_depth: int = 10
     """Deepest GraphQL selection nesting accepted; deeper queries are refused before execution."""
     graphql_max_root_fields: int = 20

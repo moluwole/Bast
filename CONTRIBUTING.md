@@ -9,7 +9,7 @@ Please follow the [Code of Conduct](CODE_OF_CONDUCT.md) in issues, pull requests
 1. Check the open issues first. If the bug is already reported, add your details to that issue.
 2. Open a new issue with a short, specific title.
 3. Say what you ran, what you expected, and what happened instead.
-4. Include the smallest code that reproduces it, the full traceback, your Python version and OS, and which database you used (SQLite or Postgres).
+4. Include the smallest code that reproduces it, the full traceback, your Python version and OS, and which database you used (SQLite, PostgreSQL, MySQL, MariaDB, SQL Server or another).
 
 Do not paste secrets: `APP_KEY`, database URLs with passwords, or tokens.
 
@@ -21,7 +21,7 @@ A large change, such as a new module or a change to what Bast guarantees, needs 
 
 ## Setting up
 
-You need Python 3.12 or newer. Postgres is optional; the test suite uses SQLite by default.
+You need Python 3.12 or newer. A server database is optional; the test suite uses SQLite by default.
 
 ```sh
 git clone https://github.com/moluwole/Bast.git
@@ -40,7 +40,7 @@ pip install -e ".[dev,postgres]"
 
 ## Running the checks
 
-CI runs these and every one must pass before a pull request can merge: the tests on Python 3.12 and 3.13 (with `-n auto`), pyright on 3.12 (its configured `pythonVersion`).
+CI runs these and every one must pass before a pull request can merge: the tests on Python 3.12 and 3.13 (with `-n auto` on SQLite and Postgres, serially on MySQL, MariaDB and SQL Server), pyright on 3.12 (its configured `pythonVersion`).
 
 ```sh
 uv run pytest -q        # the test suite, on a throwaway SQLite database
@@ -50,13 +50,31 @@ uv run pyright          # strict type checking: must report 0 errors
 
 With a pip-installed environment, run `pytest -q` and `pyright` directly.
 
-To run the suite on Postgres 16 as CI does, start a throwaway database and point the tests at it:
+CI also runs the full suite on every officially supported database: Postgres 16, MySQL 8.4, MariaDB 11.4 and SQL Server 2022 (and SQLite, the default). To do the same locally, `scripts/test-db` starts a throwaway Docker container for one of them on a free port and prints the `TEST_DATABASE_URL` to export:
 
 ```sh
-docker run -d --rm --name bast-test-pg -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=bast_test -p 5432:5432 postgres:16
-TEST_DATABASE_URL=postgresql+asyncpg://postgres:postgres@localhost:5432/bast_test uv run pytest -q
-docker stop bast-test-pg
+eval "$(scripts/test-db start mysql)"   # or postgres, mariadb, mssql
+uv run pytest -q
+scripts/test-db stop mysql               # removes the container and its data
 ```
+
+`scripts/test-db` takes a subcommand and a database (`postgres`, `mysql`, `mariadb` or `mssql`):
+
+| Command | What it does |
+|---|---|
+| `scripts/test-db start <database>` | starts the container on a free port (127.0.0.1 only) and prints `export TEST_DATABASE_URL='...'` |
+| `scripts/test-db test <database> [pytest args]` | runs the suite in a Linux container (Python 3.13, with Microsoft's ODBC driver) on the database's network; the container for the database must be started first |
+| `scripts/test-db stop <database>` | removes the container and its data |
+
+The containers are named `bast-test-<database>` and use the same images as CI, pinned by digest. Set `BAST_TEST_PREFIX` (default `bast`) to run a second set alongside, from another checkout or by another person on the same machine: `BAST_TEST_PREFIX=mine scripts/test-db start mysql` names the container `mine-test-mysql`, and the `test` runner's image and cache volume follow the prefix too. Use the same prefix for `start`, `test` and `stop`. The SQL Server URL carries `TrustServerCertificate=yes` because the container's TLS certificate is self-signed; never use that setting in production. Each database needs its driver extra: `--extra postgres` for Postgres, `--extra mysql` for MySQL and MariaDB (`dev` already includes both), and `--extra mssql` for SQL Server. SQL Server also needs Microsoft's ODBC driver installed on your machine (`msodbcsql18`, from Microsoft's package repository or `brew install microsoft/mssql-release/msodbcsql18`); on Apple Silicon its image runs under emulation. Without the driver, run the suite inside a Linux container that has it and shares the database's network (the first run builds the image and installs the dependencies):
+
+```sh
+scripts/test-db start mssql
+scripts/test-db test mssql -q            # any pytest arguments; works for the other databases too
+scripts/test-db stop mssql
+```
+
+The script and CI create the SQL Server test database with `READ_COMMITTED_SNAPSHOT ON` (read committed snapshot isolation), which Bast requires on SQL Server: without it a read waits on another transaction's uncommitted write. On SQL Server the test suite also sets `LOCK_TIMEOUT` to 10 seconds on every connection (SQL Server waits forever by default), so a test that blocks on a lock fails with error 1222 instead of hanging. The benchmark ladder tests run only on Postgres and SQLite and are skipped on the others: the benchmark is Postgres-only by design.
 
 The jobs tests run on the in-process queue always, and on Redis too when `TEST_REDIS_URL` is set (without it the Redis ones are skipped). CI sets `TEST_REDIS_URL=redis://localhost:6379/0` against a `redis:7` service. To do the same locally:
 
@@ -66,7 +84,7 @@ TEST_REDIS_URL=redis://localhost:6379/0 pytest -q
 docker stop bast-test-redis
 ```
 
-The tests use their own `bast:test:` key prefix and delete every key under it before and after each test. Even so, point `TEST_REDIS_URL` at a throwaway Redis rather than one that holds data you care about. Under `pytest -n`, worker *N* uses Redis db *N + 1* and the Postgres database `<name>_gwN` instead of the ones named in the URLs. The worker databases are created on first use and kept, and with `TEST_REDIS_URL` set you can run at most 15 workers (`-n 15`), because Redis has 16 dbs. CI also turns off Postgres's disk syncs (`fsync`, `synchronous_commit`, `full_page_writes`) for speed. That is safe only for a throwaway database. The `dev` extra already includes the `redis` package. It combines with `TEST_DATABASE_URL`.
+The tests use their own `bast:test:` key prefix and delete every key under it before and after each test. Even so, point `TEST_REDIS_URL` at a throwaway Redis rather than one that holds data you care about. Under `pytest -n`, worker *N* uses Redis db *N + 1* and the Postgres database `<name>_gwN` instead of the ones named in the URLs. Only Postgres gets a database per worker: on MySQL, MariaDB and SQL Server the workers would share one database, so run those serially. The worker databases are created on first use and kept, and with `TEST_REDIS_URL` set you can run at most 15 workers (`-n 15`), because Redis has 16 dbs. CI also turns off Postgres's disk syncs (`fsync`, `synchronous_commit`, `full_page_writes`) for speed. That is safe only for a throwaway database. The `dev` extra already includes the `redis` package. It combines with `TEST_DATABASE_URL`.
 
 Pull requests that change `src/bast/` or `bench/` also run the benchmark ladder against FastAPI (`.github/workflows/bench.yml`). It is not a required check, but read its result: a slowdown beyond the tolerance against `bench/ladder/baseline.json` is reported there (see `bench/RESULTS.md`).
 

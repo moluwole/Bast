@@ -82,8 +82,25 @@ features = ["database", "auth", "organizations", "audit", "jobs", "mail", "stora
 ```
 
 The `database` feature needs `DATABASE_URL`. A SQLite file keeps the quickstart free of setup; use
-Postgres for anything real (`pip install "Bast[postgres]"`, or `uv pip install "Bast[postgres]"`, and
-`postgresql+asyncpg://user:pass@host/db`). `panther new` already put `APP_KEY` in `.env` (it signs
+a server database for anything real: PostgreSQL, MySQL, MariaDB or SQL Server, each with its own
+extra and URL:
+
+| Database | Install | `DATABASE_URL` |
+|---|---|---|
+| SQLite (this quickstart) | `pip install "Bast[sqlite,auth]"` | `sqlite+aiosqlite:///shop.db` |
+| PostgreSQL | `pip install "Bast[postgres,auth]"` | `postgresql+asyncpg://user:pass@host/db` |
+| MySQL | `pip install "Bast[mysql,auth]"` | `mysql+asyncmy://user:pass@host/db` |
+| MariaDB | `pip install "Bast[mysql,auth]"` | `mariadb+asyncmy://user:pass@host/db` |
+| SQL Server | `pip install "Bast[mssql,auth]"`, plus Microsoft's ODBC Driver 18 | `mssql+aioodbc://user:pass@host:1433/db?driver=ODBC+Driver+18+for+SQL+Server` (add `&TrustServerCertificate=yes` for a local container only) |
+
+The shop needs `auth` as well as the database's extra. Per database, while you follow along:
+
+- **MySQL, MariaDB (and Oracle):** `panther migration:run` first prints a warning that the database
+  commits each DDL statement, so a migration that fails part-way cannot be rolled back. It is expected.
+- **SQL Server:** the database needs `READ_COMMITTED_SNAPSHOT ON`; `panther run` stops at start-up with
+  the command to run if it is off (see [`docs/modules.md`](modules.md#database-notes)).
+
+The full table, and what each database needs, is in [`docs/modules.md`](modules.md#database). `panther new` already put `APP_KEY` in `.env` (it signs
 access tokens and must be at least 32 bytes; Bast refuses to start without it, and `panther
 generate:key` writes a new one). Add the database to the same file; real environment variables
 override it.
@@ -116,11 +133,17 @@ panther run
 Generating .../migrations/versions/20261203_f9b97e4d09b1_initial.py ...  done
 Created migrations/versions/20261203_f9b97e4d09b1_initial.py
 Migrated to head
+APP_URL is still the default (http://127.0.0.1:8000): the links of local disk 'local' point there. Set APP_URL to where the app is reached
 [INFO] Starting granian (main PID: 41502)
 [INFO] Listening at: http://127.0.0.1:8000
 [INFO] Spawning worker-1 with PID: 41505
+APP_URL is still the default (http://127.0.0.1:8000): the links of local disk 'local' point there. Set APP_URL to where the app is reached
 [INFO] Started worker-1
 ```
+
+The `APP_URL` line is a warning, not an error: the shop's `storage` feature builds file links on that
+address. It is printed by each process that loads the app, so you may see it more often than shown. On
+your machine the default is right; set `APP_URL` in `.env` when the app runs anywhere else.
 
 `migration:create` writes a migration for the difference between your models and the database;
 `migration:run` applies it. Leave the server running and use a second terminal for the rest (it listens
@@ -188,8 +211,9 @@ curl -s -w ' [%{http_code}]\n' -X POST localhost:8000/api/orders/1/approve -H "X
 {"id":1,"customer_id":1,"total":"13.50","status":"approved",...} [200]
 ```
 
-Both attempts were audited: one `denied` and one `succeeded` entry in the `bast_audit_entries` table,
-with the door, the actor and the record.
+Both attempts were audited: the refused one as `denied` and the approval as `succeeded`, in the
+`bast_audit_entries` table, with the door, the actor and the record (the table holds the other entries of
+this walkthrough too).
 
 ## 6. The same thing over GraphQL
 

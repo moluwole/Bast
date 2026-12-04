@@ -38,7 +38,7 @@ and a `.env` with a fresh `APP_KEY`.
 
 | Feature | Needs | Install extra | Settings |
 |---|---|---|---|
-| `database` | `DATABASE_URL` | `Bast[database]`, plus a driver: `Bast[postgres]` or `Bast[sqlite]` | `DATABASE_URL` |
+| `database` | `DATABASE_URL` | `Bast[database]`, plus a driver: `Bast[postgres]`, `Bast[mysql]` (MariaDB too), `Bast[mssql]`, `Bast[sqlite]` or `Bast[oracle]` | `DATABASE_URL`, `DATABASE_POOL_*`, `DATABASE_LOCK_TIMEOUT` |
 | `auth` | `database` | `Bast[auth]` | `APP_KEY` (at least 32 bytes), `ACCESS_TOKEN_TTL`, `REFRESH_TOKEN_TTL` |
 | `organizations` | `auth` | none beyond `auth` | `ORGANIZATION_HEADER` |
 | `audit` | `database` | none beyond `database` | none |
@@ -56,14 +56,278 @@ whatever is on; `.env.example` lists them with their defaults.
 record parameters on actions (an action that takes an `Order` is handed the loaded, policy-checked
 record), and `panther migration:*`.
 
-**Needs:** `DATABASE_URL`, `pip install "Bast[database]"` and the driver for your URL:
+**Needs:** `DATABASE_URL`, `pip install "Bast[database]"` and the driver for your URL (the table below).
 
-- `postgresql+asyncpg://user:password@host/dbname` with `pip install "Bast[postgres]"`
-- `sqlite+aiosqlite:///app.db` with `pip install "Bast[sqlite]"` (development and tests: one writer)
+Bast runs on any async SQLAlchemy database. Four databases (MySQL and MariaDB counted as one) are
+**supported**: the whole test suite runs on each of them, on every change. Everything else is **best-effort**.
 
-Migrations: `panther migration:create -m "message"` writes a migration for the difference between
+| Database | `DATABASE_URL` | Install | Tier |
+|---|---|---|---|
+| PostgreSQL 16 | `postgresql+asyncpg://user:password@host/dbname` | `pip install "Bast[postgres]"` (asyncpg) | supported |
+| MySQL 8.4 | `mysql+asyncmy://user:password@host/dbname?charset=utf8mb4` | `pip install "Bast[mysql]"` (asyncmy, cryptography) | supported |
+| MySQL 8.4, aiomysql driver | `mysql+aiomysql://user:password@host/dbname?charset=utf8mb4` | `pip install "Bast[mysql]"` (installs asyncmy, not aiomysql: add `aiomysql` yourself) | best-effort: the suite runs on asyncmy |
+| MariaDB 11.4 | `mariadb+asyncmy://user:password@host/dbname?charset=utf8mb4` | `pip install "Bast[mysql]"` | supported |
+| SQL Server 2022 | `mssql+aioodbc://user:password@host:1433/dbname?driver=ODBC+Driver+18+for+SQL+Server` | `pip install "Bast[mssql]"` (aioodbc), plus Microsoft's ODBC driver on the machine | supported |
+| SQLite | `sqlite+aiosqlite:///app.db` | `pip install "Bast[sqlite]"` (aiosqlite) | supported, for development and tests: one writer |
+| Oracle | `oracle+oracledb://user:password@host:1521/?service_name=NAME` | `pip install "Bast[oracle]"` (oracledb) | best-effort |
+| CockroachDB, others | the dialect's own async URL | install the dialect and its driver yourself | best-effort |
+
+- Every extra is `database` plus a driver: `postgres` (asyncpg), `sqlite` (aiosqlite), `mysql`
+  (asyncmy and `cryptography`, which MySQL 8's default `caching_sha2_password` login needs),
+  `mssql` (aioodbc) and `oracle` (oracledb). `Bast[all]` has `postgres`, `sqlite` and `mysql`; it does
+  not include `mssql` or `oracle`.
+- A URL whose scheme is in the table gets the friendly message when its driver is missing
+  (`'database' needs: pip install 'Bast[mysql]' (DATABASE_URL uses asyncmy)`). Any other scheme
+  is passed to SQLAlchemy as it is. If SQLAlchemy has no dialect for it, or the driver is synchronous
+  (`sqlite://`, `postgresql://`), start-up stops with a message that names the scheme, never the URL, and
+  what to change (`no SQLAlchemy dialect for 'cockroachdb+asyncpg': install sqlalchemy-cockroachdb`;
+  `'sqlite' is synchronous ...: use sqlite+aiosqlite://`).
+- Best-effort means the code is written to work there, but nothing tests it: you may meet a bug
+  that the supported databases do not have. Bug reports are welcome.
+- A MySQL or MariaDB URL with no `charset` gets `charset=utf8mb4` (the app, workers and
+  `panther migration:*` alike). One that names another charset (`utf8`, `utf8mb3`, `latin1`, ...) is
+  refused at start-up: Bast's columns are `utf8mb4`, and a connection in another charset would store or
+  compare text differently.
+- SQL Server: ODBC Driver 18 encrypts the connection and verifies the server's TLS certificate. A local
+  development container (as `scripts/test-db` starts) has a self-signed one, so its URL needs
+  `&TrustServerCertificate=yes`. That turns the verification off: never use it in production; give the
+  server a certificate the machine trusts instead. Without it, start-up stops with a message saying so.
+- On SQL Server, percent-encode a password that has `&`, `;` or `#` in it (`urllib.parse.quote_plus`), in
+  the URL or in `odbc_connect`. Unencoded, the URL and the ODBC driver read it differently, so Bast refuses
+  it at start-up.
+
+Which versions:
+
+| Database | Tested on | Oldest supported | Why that one |
+|---|---|---|---|
+| PostgreSQL | 16 | 12 | nothing newer is needed; older releases are untested |
+| MySQL | 8.4 | 8.0.13 | the timestamp default is an expression (`DEFAULT (UTC_TIMESTAMP(6))`), new in 8.0.13 |
+| MariaDB | 11.4 | 10.6 | `RETURNING` on inserts (10.5) and expression defaults; 10.6 is the oldest long-term release |
+| SQL Server | 2022 | 2017 | `_SC` collations, filtered indexes and `DATETIME2` need 2012; 2017 is the oldest Microsoft still supports |
+| SQLite | the one bundled with Python 3.12 and 3.13 | 3.35 | `RETURNING` and `DROP COLUMN` |
+
+Between the oldest supported and the tested version the code needs nothing that is missing, but only the
+tested version runs the suite.
+- The tests also run on SQL Server through a Linux container: see
+  [CONTRIBUTING](https://github.com/moluwole/Bast/blob/main/CONTRIBUTING.md#running-the-checks) and `scripts/test-db`.
+
+### Connection settings
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `DATABASE_URL` | none | the database. Required by `database` |
+| `DATABASE_POOL_SIZE` | `5` | connections each process keeps open. At least 1 |
+| `DATABASE_MAX_OVERFLOW` | `10` | extra connections the pool may open under load. At least 0 |
+| `DATABASE_POOL_RECYCLE` | `1800` | seconds before a pooled connection is replaced. `-1` turns it off. Keep it below MySQL's `wait_timeout` and any proxy's idle limit |
+| `DATABASE_POOL_PRE_PING` | `true` | test a pooled connection before each use, and replace it if the server dropped it. It costs one round trip per checkout |
+| `DATABASE_POOL_TIMEOUT` | `30` | seconds a request waits for a free pooled connection before it fails. Above 0 |
+| `DATABASE_LOCK_TIMEOUT` | unset | seconds a statement may wait for a lock before it fails (below) |
+
+The five pool settings apply to every server database. SQLite keeps its own pool and ignores them.
+A bad value (a pool size of `0`, say) stops the app at start-up. The pool is per process: the web app,
+`panther worker` and `panther scheduler` each have their own.
+
+**`DATABASE_LOCK_TIMEOUT`** is off by default. On PostgreSQL and SQL Server, which wait for a lock with no
+limit, the app logs a warning at start-up while it is unset: one stuck transaction can then hang every
+request that needs its rows. Set it in production. It is a finite number of seconds above zero and at most
+`2147483` (a value outside that range stops start-up, saying so). Fractions are allowed (MySQL and MariaDB
+round up). What it sets:
+
+| Database | What Bast sets on every new connection |
+|---|---|
+| PostgreSQL | `lock_timeout` |
+| SQL Server | `LOCK_TIMEOUT` (SQL Server waits forever without it) |
+| MySQL, MariaDB | `innodb_lock_wait_timeout` only, rounded up to whole seconds (at least 1). That covers row locks. Metadata locks follow `lock_wait_timeout`, which Bast does not set |
+| SQLite | `busy_timeout`, in place of the 5 second default |
+| Oracle and others | nothing |
+
+A request whose lock wait times out (MySQL and MariaDB error 1205, PostgreSQL `lock_not_available`, SQL
+Server 1222, SQLite "database is locked") is rolled back and answered as `busy`: REST 503 with
+`Retry-After: 1`, GraphQL error code `busy`, message "The database is busy; try again in a moment". It is
+audited as failed (`Busy`) and logged as a warning, without a traceback. Clients may retry it.
+
+### Strings: types, collation and case
+
+Bast makes a string compare the same way on every database where it can: equal only when it is the
+same text, with the same case and accents, as on PostgreSQL.
+
+- MySQL and MariaDB columns are `utf8mb4` with the `utf8mb4_bin` collation.
+- SQL Server columns are `NVARCHAR`, so any script is stored. A unique or indexed string (and one in a
+  unique key) uses the binary collation `Latin1_General_100_BIN2`, so two values are equal only when they
+  are the same text, as on the other databases. Other text uses `Latin1_General_100_CS_AS_SC` (see below).
+- A `str` with no `max_length` is `TEXT` (on SQL Server `NVARCHAR(MAX)`).
+- MySQL and MariaDB run in strict mode: Bast adds `STRICT_ALL_TABLES` to the server's own modes on
+  every connection, so a value that is too long is an error, never silently cut. This is for the app,
+  workers and scheduler. `panther migration:*` connects plainly and does not set it.
+
+What still differs, because the database's own rules decide it. On SQL Server, "other text" is a
+string that is not unique, not indexed and in no unique key (a `name`, a `note`); unique and indexed
+strings there compare exactly, like the other databases:
+
+| | PostgreSQL, SQLite | MySQL, MariaDB | SQL Server, unique or indexed | SQL Server, other text |
+|---|---|---|---|---|
+| Trailing spaces (`'a'` and `'a '`) | different | equal | equal | equal |
+| Full-width and half-width letters (`ａ` and `a`) | different | different | different | equal |
+| Hiragana and katakana (`あ` and `ア`) | different | different | different | equal |
+| Ignorable characters (`a` with a soft hyphen in it, and `a`) | different | different | different | equal |
+| `ß` and `ss` | different | different | different | equal |
+| Canonically equivalent spellings (`é` as one character, and `e` plus a combining accent) | different | different | different | equal |
+| Sort order (`order_by` on a string) | the database's collation (SQLite: byte order) | `utf8mb4_bin`: by code point | `Latin1_General_100_BIN2`: by UTF-16 code unit | `Latin1_General_100_CS_AS_SC`: dictionary order |
+
+Do not rely on a trailing space to tell two values apart: a unique `email` on MySQL or SQL Server
+treats `ada@example.com` and `ada@example.com ` as one value. On SQL Server, a `where(name=...)` on
+other text matches the variants above too; make the field unique or indexed if it must not.
+
+**`contains` is case-insensitive** on every database. It is `ilike`, with an explicit `ESCAPE '/'`:
+`%`, `_`, `[` and `/` in the search text match themselves. Bast never uses `LIKE BINARY`. PostgreSQL uses
+`ILIKE`. Elsewhere it is `lower(column) LIKE lower(pattern)`, so it works on a case-sensitive column.
+SQLite's `lower()` folds only ASCII letters (`A` to `Z`): `contains="é"` does not find `É` there. The
+other databases fold Unicode.
+
+```python
+await Customer.where(name__contains="ada").get()   # finds "Ada", "ADA" and "Granada"
+```
+
+### A unique or indexed string needs `max_length`
+
+A `str` field that is `unique=True` or `index=True` must have a `max_length`, and the model is refused
+at start-up without one:
+
+```python
+email: str = field(unique=True, max_length=320)    # fine
+slug: str = field(unique=True)                     # ConfigurationError: add max_length
+```
+
+The longest allowed is 768 characters. For a unique field on a tenant model (any model that is not
+`global_model = True`) it is 766. The reason is MySQL's 3072-byte key limit and `utf8mb4`'s 4 bytes a
+character: 768 x 4 = 3072. A tenant model's unique key also holds `organization_id` (8 bytes) once
+`organizations` is on, and `panther organizations:backfill` adds it, so 8 + 766 x 4 = 3072. The cap
+is checked on every database, SQLite and PostgreSQL included, so a project can move between them.
+It is checked even while `organizations` is off, so turning it on later never breaks a model. A plain
+`index=True` on a tenant model, and any field of a global model, may go to 768.
+
+### Ordering by a column that can be null
+
+`order_by` puts nulls last, in either direction, on every database. PostgreSQL, SQLite and Oracle say
+`NULLS LAST`, and on PostgreSQL an index built with the same ordering can serve it. MySQL, MariaDB and
+SQL Server have no `NULLS LAST`, so Bast sorts on a `CASE WHEN col IS NULL ...` key first: an index on
+the column cannot serve that sort. On a large table, sort by a column that is not null, or accept
+the scan.
+
+### Database notes
+
+- **SQL Server needs `READ_COMMITTED_SNAPSHOT ON`.** Without it a read waits for another
+  transaction's uncommitted write, and a request can wait on itself. The web app (as it starts),
+  `panther worker` and `panther scheduler` connect once at start-up and check; with it off they stop
+  there, before serving anything, with this message naming your database:
+
+  ```sql
+  ALTER DATABASE [<db>] SET READ_COMMITTED_SNAPSHOT ON WITH ROLLBACK IMMEDIATE
+  ```
+
+  `ROLLBACK IMMEDIATE` rolls back every open transaction on that database, so run it when it is quiet.
+  `panther migration:*` does **not** make this check: a migration changes the schema and runs no
+  actions or requests, so it never meets the read-waits-on-write problem RCSI prevents, and the database
+  can be migrated before RCSI is turned on. SNAPSHOT isolation is not supported (it fails
+  with SQL Server error 3960): use only the read committed setting.
+- **SQL Server runs its driver calls on threads of its own.** aioodbc blocks a thread for every call,
+  a lock wait included. Each SQL Server engine has a thread for every connection the pool can open
+  (`DATABASE_POOL_SIZE` + `DATABASE_MAX_OVERFLOW`, plus 4), so requests queued on one row lock can never
+  take the thread the lock holder needs to finish.
+- **MySQL and MariaDB: DDL is not transactional.** Each `CREATE`, `ALTER` and `DROP` commits by
+  itself, so a migration that fails part-way leaves a half-applied schema that Alembic cannot roll
+  back. The same holds on Oracle. Back up first. On these databases `panther migration:run`,
+  `migration:rollback` and `migration:reset` print a warning (once, on stderr) before they apply a
+  revision, and `panther organizations:backfill` prints it when it writes its migration. On PostgreSQL,
+  SQLite and SQL Server a failed migration rolls back whole.
+- **CockroachDB (best-effort)** can end a transaction with a serialization error (SQLSTATE `40001`)
+  that the client is expected to retry. Bast does not retry it for you: the request fails, so retry it
+  from the client. Jobs go through the usual job retries.
+- **Oracle (best-effort)** has no row-lock or lock-timeout settings from Bast and no transactional DDL.
+
+### Refusals that leave work behind
+
+Some refusals must still change something once the action has rolled back: refreshing a reused
+token is refused, and the token's whole family is revoked all the same. Bast runs that work (a
+follow-up) right after the rollback, in a transaction of its own. It is internal to Bast's own
+actions for now, not an API for yours. What it means for you:
+
+- **No extra connection.** On the REST door the follow-up runs on the request's own connection,
+  which the rollback has just freed. Size the pool for your requests, nothing more.
+- **It has a time budget:** what is left of the action's time limit, but at least 5 seconds and at
+  most 30.
+- **`JOB_VISIBILITY_MARGIN` must be at least 10** (the default is 30). A job past its limit may
+  still spend those 5 seconds on follow-ups and its audit entry before the queue hands it out again;
+  a lower value is refused at start-up.
+
+### Migrations
+
+`panther migration:create -m "message"` writes a migration for the difference between
 your models and the database, `panther migration:run` applies it, `migration:rollback` undoes the
 latest and `migration:reset` undoes all of them (it asks first).
+
+A migration runs on any supported database, whichever one it was written against: the timestamps'
+default (`created_at`, `updated_at`) is written as a lookup the migration resolves when it runs, so it
+is the database's own UTC clock with microseconds everywhere (`UTC_TIMESTAMP(6)` on MySQL and MariaDB,
+`SYSUTCDATETIME()` on SQL Server).
+
+A unique field that can be null is a unique index rather than a unique constraint: any number of rows may
+leave it empty, on every database. On SQL Server the index is filtered (`WHERE <column> IS NOT NULL`),
+because SQL Server otherwise treats NULL as one value. A tenant model's per-organization key on such a
+field works the same way.
+
+**A database made before this release.** None of this is automatic, and `migration:create` writes nothing
+for it:
+
+- **Unbounded text columns stay as they were.** A `str` with no `max_length` used to be an
+  unbounded `VARCHAR`. Bast now calls the same column `TEXT` and sees no difference, so no migration
+  is written and the column is left alone.
+- **MySQL and MariaDB keep their old collation.** Autogenerate does not compare collations. To
+  get `utf8mb4_bin` on a table, write the change by hand, one table at a time:
+
+  ```sql
+  ALTER TABLE users CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;
+  ```
+
+- **SQL Server:** existing `VARCHAR` columns show up as `NVARCHAR` in the first
+  `migration:create`. Review that migration: it changes the type, and the data with it.
+- **SQL Server keeps the old collation on unique and indexed strings.** Autogenerate does not compare
+  collations, so a table made before this release keeps `Latin1_General_100_CS_AS_SC` on, say,
+  `users.email`, which equates the variants in the table above. Change each such column by hand: drop
+  its unique constraint or index, `ALTER TABLE users ALTER COLUMN email NVARCHAR(320) COLLATE
+  Latin1_General_100_BIN2 NOT NULL`, then create the constraint or index again.
+- **MySQL rollbacks of an old project.** A project's `migrations/env.py` is its own copy. To roll
+  back a migration that creates tables on MySQL or MariaDB (error 1553, "needed in a foreign key
+  constraint"), add the hook that drops tables whole, in `process_revision_directives`:
+
+  ```python
+  from bast.models.migrate import drop_tables_whole
+
+  def process_revision_directives(context_, revision, directives):
+      drop_tables_whole(directives[0])
+      ...   # the rest as before
+  ```
+
+  Or regenerate `env.py` from a new `panther new` project. Then delete the `drop_index` lines
+  that sit above each `drop_table` in the old revisions' `downgrade()`.
+- **The DDL warning in an old project.** For the warning above, add one line to `env.py`, right after
+  `context.configure(...)` in `do_run_migrations`:
+
+  ```python
+  from bast.models.migrate import warn_before_ddl
+
+  warn_before_ddl(context.get_context())
+  ```
+
+- **Old revisions keep the default they were written with.** A revision written before this release
+  against SQLite or PostgreSQL says `server_default=sa.text('CURRENT_TIMESTAMP')` or `sa.text('now()')`.
+  Before running it on MySQL, MariaDB or SQL Server, change those to the database's UTC clock
+  (`UTC_TIMESTAMP(6)`, `SYSUTCDATETIME()`).
+- **A nullable unique field** made before this release is a unique constraint of the same name. Depending
+  on the database, `migration:create` writes a migration that swaps it for the unique index described
+  above, or sees no change. On SQL Server, swap it by hand if the column must hold several empty values:
+  drop the constraint, then `CREATE UNIQUE INDEX uq_<table>_<column> ON <table> (<column>) WHERE <column>
+  IS NOT NULL`.
 
 ## `auth`
 
@@ -91,6 +355,36 @@ curl -s localhost:8000/api/auth/roles -H "Authorization: Bearer $TOKEN" \
 
 (`AssignRole` is `POST /api/auth/roles`.) With `organizations` on, roles come from memberships
 instead and `users:grant` takes `--organization SLUG`.
+
+**Signing out everywhere.** Refresh tokens rotate: each use revokes the token and issues a new one.
+Presenting a rotated token again, while it is of the current session generation and not expired, is
+taken as theft. That, and a password reset, sign the user out everywhere. Any other revoked token (one
+logged out, one revoked by a sign-out, one from before the last sign-out, an expired one) is simply
+refused: replaying an old token cannot sign the user out again, and a client that refreshes a token it
+logged out ends no other session. Every refresh token and access token carries the user's session generation
+(`users.session_generation`) from when it was issued; signing out moves the generation on, and from then
+a token of an older generation is refused: a refresh token no longer refreshes, and an access token is
+refused on the next request, not when it expires. This holds for a token issued while the reset was
+running, and for a login with the old password that raced it: tokens are issued only under a lock on the
+user row, and login first checks that the row still has the password it verified. No clock decides, so
+app hosts whose clocks disagree change nothing. Every live refresh token is also revoked, as cleanup.
+A project made before these columns existed gets them from `panther migration:create`: three nullable
+columns, `users.session_generation`, `refresh_tokens.generation` and `refresh_tokens.revoked_reason`. Run
+the migration before deploying the new code: without the columns, Refresh and Logout fail. Existing rows
+keep NULL: a NULL generation counts as generation 0, and a revoked token whose `revoked_reason` is NULL
+(rotated before the upgrade) counts as rotated, so presenting it again in the current generation signs the
+user out, at most once. Access tokens issued before the upgrade carry no generation and are refused:
+clients refresh.
+
+What a sign-out does **not** end:
+
+- **API keys.** They are not tied to a user's sessions, so a reset leaves them working. To revoke one
+  today, delete its row (a deleted key is refused on its next use), for example in a script:
+  `async with bast.context(actor=bast.system("ops"), org=None): await (await ApiKey.find_or_fail(key_id)).delete()`.
+  A revocation action is planned (ticket 17tnw2bpq0k).
+- **Queued jobs.** A job runs as the actor that queued it, looked up again before each run: it still runs
+  after a sign-out, as long as the user exists, is active (and, with `organizations`, is still a member).
+  To stop a user's jobs, deactivate the account (`users.is_active = false`) or remove the membership.
 
 **Password reset.** With `mail` on, `POST /api/auth/password-reset/request` mails a one-hour reset token and
 always answers `{"ok": true}`, known account or not: the answer's body is identical either way, but

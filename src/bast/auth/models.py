@@ -10,7 +10,7 @@ Memberships and invitations are the `organizations` feature's (`bast.organizatio
 """
 
 from datetime import datetime
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, ClassVar, Literal
 
 from bast.models.base import Model
 from bast.models.fields import field
@@ -24,12 +24,17 @@ class User(Model):
 
     The password is stored only as an argon2 hash, in a hidden field. With `organizations`, a user's
     roles come from their memberships; without it, from app-wide roles.
+
+    `session_generation` signs it out everywhere: every refresh and access token carries the generation
+    it was issued in, and one of another generation is refused. A password reset and refresh-token reuse
+    increment it. NULL (a row from before the column) counts as 0.
     """
 
-    email: str = field(unique=True)
+    email: str = field(unique=True, max_length=320)
     password_hash: str = field(hidden=True)
     name: str
     is_active: bool = True
+    session_generation: int | None = field(default=0, hidden=True, read_only=True)
 
     class Meta:
         global_model = True
@@ -41,9 +46,14 @@ class RefreshToken(Model):
 
     user: User
     user_id: int
-    token_hash: str = field(unique=True, hidden=True)
+    token_hash: str = field(unique=True, hidden=True, max_length=64)
     expires_at: datetime
     revoked_at: datetime | None = None
+    generation: int | None = field(default=0, hidden=True, read_only=True)
+    """The user's `session_generation` when it was issued (NULL, from before the column: 0)."""
+    revoked_reason: Literal["rotated", "logout", "sign_out"] | None = field(default=None, hidden=True, read_only=True)
+    """Why it was revoked: rotated by Refresh, revoked by Logout, or by a sign-out everywhere (a reset, reuse
+    detection). Only a rotated one presented again can be reuse (NULL, from before the column: never)."""
 
     class Meta:
         global_model = True
@@ -55,7 +65,7 @@ class PasswordReset(Model):
 
     user: User
     user_id: int
-    token_hash: str = field(unique=True, hidden=True)
+    token_hash: str = field(unique=True, hidden=True, max_length=64)
     expires_at: datetime
     used_at: datetime | None = None
 
@@ -73,7 +83,7 @@ class ApiKey(Model):
 
     name: str
     organization: "Organization" = field(requires="organizations")
-    prefix: str = field(unique=True)
+    prefix: str = field(unique=True, max_length=16)
     secret_hash: str = field(hidden=True)
     role: str
     last_used_at: datetime | None = None
@@ -88,7 +98,7 @@ class UserRole(Model):
 
     user: User
     user_id: int
-    role: str
+    role: str = field(max_length=64)  # part of a unique key
 
     _bast_unique_together: ClassVar[tuple[tuple[str, ...], ...]] = (("user_id", "role"),)
 

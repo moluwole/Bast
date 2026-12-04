@@ -32,12 +32,15 @@ database = ["sqlalchemy[asyncio]>=2.1,<2.2", "alembic>=1.20"]
 auth = ["Bast[database]", "pyjwt>=2.15", "argon2-cffi>=25.1"]
 postgres = ["Bast[database]", "asyncpg>=0.32"]  # postgresql+asyncpg:// URLs
 sqlite = ["Bast[database]", "aiosqlite>=0.22"]  # sqlite+aiosqlite:// URLs (the quickstart, tests)
+mysql = ["Bast[database]", "asyncmy>=0.2.10", "cryptography>=44"]  # mysql+asyncmy:// and mariadb+asyncmy:// URLs; cryptography is MySQL 8's caching_sha2 auth
+mssql = ["Bast[database]", "aioodbc>=0.5"]  # mssql+aioodbc:// URLs; needs the system ODBC driver (msodbcsql18)
+oracle = ["Bast[database]", "oracledb>=2.4"]  # oracle+oracledb:// URLs (best-effort)
 jobs = ["redis>=5.2", "cryptography>=44"]  # QUEUE_DRIVER=redis (the default); cryptography encrypts queued mail
 mailgun = ["httpx>=0.28"]  # the mailgun mail transport
 resend = ["httpx>=0.28"]  # the resend mail transport
 ses = ["httpx>=0.28", "aiobotocore>=3.0"]  # the ses mail transport; aiobotocore resolves AWS credentials
 s3 = ["aiobotocore>=3.0"]  # the s3 storage disk (S3, DigitalOcean Spaces, Cloudflare R2, MinIO); aiobotocore pins an exact botocore
-all = ["Bast[postgres,sqlite,auth,jobs,mailgun,resend,ses,s3]"]
+all = ["Bast[postgres,sqlite,mysql,auth,jobs,mailgun,resend,ses,s3]"]
 bench = ["fastapi>=0.115"]  # the benchmark apps (bench/run.sh, bench/ladder)
 docs = ["zensical>=0.1.5", "mkdocstrings[python]>=1.0", "sybil>=10.2"]  # the docs site (mkdocs.yml); the API reference is read from source
 dev = [

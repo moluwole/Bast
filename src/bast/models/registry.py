@@ -136,6 +136,12 @@ def resolve(name: str) -> type["Model"]:
         raise ConfigurationError(f"No model named {name!r} is declared") from None
 
 
+def has_tenants() -> bool:
+    """Could any mapped model be scoped to an organization? Only with the `organizations` feature
+    (`ModelInfo.tenant`); before `configure`, assume so."""
+    return _configured is None or "organizations" in _configured
+
+
 def configure(*, features: frozenset[str]) -> None:
     """Build the tables of the models enabled by `features`, resolve their relations and map them.
 

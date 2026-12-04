@@ -70,6 +70,7 @@ async def test_models_are_global_and_crud_works_without_organizations(client: ht
     from tests.support.shop_models import Customer
 
     assert "organization_id" not in Customer.__table__.c
+    assert not registry.has_tenants()  # so the flush skips the organization and reference checks
     ada = await _create(client, "Ada")
     bob = await _create(client, "Bob")
     assert "organization_id" not in ada

@@ -128,6 +128,13 @@ class Query[M: "Model"]:
         items = await self.limit(1).get()
         return items[0] if items else None
 
+    async def _only(self) -> M | None:
+        """The one record the query can match (an id lookup): scoped like any query, but with no
+        ordering to add, since at most one row matches."""
+        ctx = current_context()
+        result = await _execute(ctx.session, self._select(ctx).limit(1))
+        return cast(M | None, result.scalars().first())
+
     async def first_or_fail(self) -> M:
         item = await self.first()
         if item is None:

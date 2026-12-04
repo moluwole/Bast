@@ -5,7 +5,7 @@ import json
 from decimal import Decimal
 
 import pytest
-from sqlalchemy import insert, select
+from sqlalchemy import event, insert, select
 
 from bast._context import context, system
 from bast.database import Database
@@ -81,6 +81,45 @@ async def test_org_scoping(database: Database) -> None:
             await Order.find_or_fail(in_org2)
         # Explicitly filtering on another organization cannot widen the scope.
         assert await Order.where(organization_id=org2).count() == 0
+
+
+async def test_find_by_id_is_one_scoped_lookup_without_ordering(database: Database) -> None:
+    """`find` / `find_or_fail` look a record up by id: the organization filter (and any scope) as
+    for every query, at most one row, and no ORDER BY (ids are unique, so there is nothing to order)."""
+    org1, org2 = await make_org("one"), await make_org("two")
+    (in_org1,) = await make_orders(org1, ["5"])
+    (in_org2,) = await make_orders(org2, ["7"])
+    statements: list[str] = []
+
+    def record(conn: object, cursor: object, statement: str, *rest: object) -> None:
+        statements.append(statement)
+
+    event.listen(database.engine.sync_engine, "before_cursor_execute", record)
+    try:
+        async with context(actor=SYSTEM, org=org1):
+            found = await Order.find(in_org1)
+            assert found is not None and found.id == in_org1
+            with pytest.raises(NotFound, match="^Order not found$"):
+                await Order.find_or_fail(in_org2)
+    finally:
+        event.remove(database.engine.sync_engine, "before_cursor_execute", record)
+    lookups = [s for s in statements if s.lstrip().upper().startswith("SELECT")]
+    assert len(lookups) == 2
+    for sql in lookups:
+        assert "organization_id" in sql and "LIMIT" in sql.upper() and "ORDER BY" not in sql.upper()
+
+
+async def test_flush_checks_still_run_with_organizations(database: Database) -> None:
+    """With `organizations` on the flush keeps checking tenancy: an order may not point at another
+    organization's customer."""
+    from bast.models import registry
+
+    assert registry.has_tenants()
+    org1, org2 = await make_org("one"), await make_org("two")
+    foreign = await make_customer(org2)
+    async with context(actor=SYSTEM, org=org1):
+        with pytest.raises(InvalidInput):
+            await Order(customer_id=foreign, total=Decimal("1")).save()
 
 
 async def test_tenant_query_without_organization_matches_nothing(database: Database) -> None:

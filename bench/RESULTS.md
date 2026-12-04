@@ -485,6 +485,88 @@ The approve gap is Bast's flush listeners: write tracking (`is_modified`) and th
 Those are Core guarantees and were left as they are. Rungs 3–5 are ahead on requests/s in this run, and ahead or
 level on p99.
 
+## Rung 2: the approve path
+
+After "Rung 2: request overhead", rung 2 approve was still 2–4% behind FastAPI on worker CPU. This section narrows it.
+The ladder could not be run cleanly for this work: other sessions kept the Docker VM busy (host load average 3–5).
+So the evidence here is targeted A/B measurements; the ladder run is recorded with that caveat.
+
+### Where the remaining cost was
+
+Counted with cProfile per approve request (call counts are exact even when timings are noisy):
+
+- Bast made fewer Python calls than FastAPI overall (1,962 against 2,008), but about 90 more inside SQLAlchemy.
+- **The record lookup.** `find_or_fail(id)` went through the general query path. `limit(1)` built a second `Query`,
+  an `ORDER BY id` was added to a primary-key lookup, and the rows went through a list. FastAPI runs
+  `WHERE id = … LIMIT 1`.
+- **The flush listeners.** The `before_flush` tenancy and reference checks walk every new and dirty object, even in an
+  app without `organizations`, where no model is tenant-scoped and neither check can apply. The `after_flush` write
+  tracking (`is_modified`) and `save()`'s own flush are the rest.
+
+Switching pieces off one at a time (throwaway experiments, not shipped) could not separate them from the machine's
+noise individually (each within ±10%).
+
+### What changed (behaviour-preserving)
+
+- **`find` / `find_or_fail`** build one statement: the same scoped and tenant-filtered `WHERE`, `LIMIT 1`, and no
+  `ORDER BY` (ids are unique). `find_or_fail` raises the same `NotFound`. A test pins the SQL shape and the scoping.
+- **The `before_flush` listener** returns after its read-only check when the `organizations` feature is off
+  (`registry.has_tenants()`), since no model is then tenant-scoped. With `organizations` on, nothing changes; a test
+  pins that the reference check still refuses another organization's customer.
+
+Not changed, because they are Core guarantees: write tracking after each flush, the tenancy and reference checks with
+`organizations` on, and `save()` flushing so that ids, timestamps and constraint errors appear at `save()`.
+
+### Measured
+
+| measure | before (PR #38, measured at `4b6bae8`) | after (measured at `e3dacf7`; code identical to `acb6629` on master) | FastAPI |
+|---|---|---|---|
+| Python calls per approve (cProfile) | 1,962 | 1,915 | 2,008 |
+| paired in-process CPU, sequential, Bast ÷ FastAPI (median of 200 batch pairs, 3 runs) | 1.033–1.037 | 1.006–1.009 | 1 |
+| server, main-thread CPU per approve (Granian, 64 connections, clean rounds) | 505–512 µs | 496–507 µs | 484–488 µs |
+| server, rung 5 approve main-thread CPU (no-regression check) | 1,083–1,100 µs | 1,057–1,107 µs | 1,084–1,112 µs |
+
+- **Garbage collection is level on approve** (33.0 against 31.2–33.7 µs per request), unlike the list before its fix.
+- **In-process, approve is now level** (within 1%).
+- **Under the server, about 2% of main-thread CPU remains.** It could not be located at this machine's noise level.
+  What is known to remain is the write tracking and `save()`'s flush (one more crossing into SQLAlchemy's greenlet than
+  FastAPI's commit-only path).
+
+### Ladder (disturbed run)
+
+Commit `e3dacf7` (code identical to `acb6629`, its rebase onto master), same command as above, raw numbers in `bench/ladder/results-rung2-approve.json`. The host's load
+average stayed at 3–5 from other sessions throughout, and per-run spreads reach 15–30% (rung 5 approve: Bast 882, 692
+and 746 req/s; FastAPI 873, 760 and 873). Ratios are against the "Ladder after early rendering" run.
+
+| rung | endpoint | Bast req/s | FastAPI req/s | req/s ratio | before | Bast p99 (ms) | FastAPI p99 (ms) | p99 ratio |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 2 | GET /api/orders?first=25 | 2,289 | 2,263 | 1.01 | 1.08 | 117.2 | 109.8 | 1.07 |
+| 2 | POST /api/orders/{id}/approve | 1,758 | 1,794 | 0.98 | 0.91 | 101.0 | 156.8 | 0.64 |
+| 3 | GET /api/orders?first=25 | 1,365 | 1,286 | 1.06 | 1.10 | 168.0 | 193.4 | 0.87 |
+| 3 | POST /api/orders/{id}/approve | 1,085 | 1,135 | 0.96 | 1.10 | 177.0 | 199.2 | 0.89 |
+| 4 | GET /api/orders?first=25 | 1,479 | 1,250 | 1.18 | 1.26 | 180.8 | 159.7 | 1.13 |
+| 4 | POST /api/orders/{id}/approve | 1,230 | 1,061 | 1.16 | 1.07 | 144.6 | 213.9 | 0.68 |
+| 5 | GET /api/orders?first=25 | 1,225 | 1,044 | 1.17 | 1.17 | 167.7 | 233.6 | 0.72 |
+| 5 | POST /api/orders/{id}/approve | 746 | 873 | 0.86 | 1.10 | 209.2 | 250.5 | 0.84 |
+
+- **Do not read this table as a result, in either direction.** Every row moved by more than this branch's code could
+  explain, the favourable rows as much as the unfavourable ones:
+  - in Bast's favour: rung 2 approve 0.91 to 0.98, rung 4 approve 1.07 to 1.16;
+  - against it: rung 3 approve 1.10 to 0.96, rung 5 approve 1.10 to 0.86.
+
+  None of these moves is evidence either way.
+- **What the targeted check covers.** It checked rung 5 approve only, and found this branch level with FastAPI and with
+  PR #38 there. Rung 3 approve was not checked separately. Its path differs from rung 2's only by the caller lookup,
+  which this branch does not touch.
+- **Re-run first.** The ladder should be re-run on a quiet machine (or the CI runner) before any row of this table is
+  quoted.
+
+### Verdict
+
+**Rung 2 approve is level with FastAPI in-process (CPU ratio 1.006–1.009), and about 2% behind on worker CPU under
+the server (496–507 against 484–488 µs).** Rung 2 list is ahead (see above). The remaining approve difference is in
+Core guarantees: write tracking and `save()` flushing.
+
 ## 0001 baseline (history): Bast vs FastAPI on the shop
 
 A first baseline, recorded for this release. Core sets **no performance target**; this exists so

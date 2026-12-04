@@ -1,17 +1,22 @@
 """Alembic hooks shared by the migration environment and `organizations:backfill`.
 
 `render_item` writes Bast's column types as plain SQLAlchemy ones, so migrations do not depend on
-Bast internals. `compare_type` stops autogenerate reporting the same column as changed just because
+Bast internals, and the timestamps' UTC server default as a per-dialect lookup the migration resolves
+when it runs (a revision written against SQLite or PostgreSQL still gives UTC with microseconds on
+MySQL, MariaDB and SQL Server). `compare_type` stops autogenerate reporting the same column as changed just because
 a database reflects it under another name (MySQL's `TINYINT(1)` for a boolean, `LONGTEXT` for text).
 """
 
+import sys
 from typing import Any, Literal, cast
 
 from alembic.operations import ops as alembic_ops
-from sqlalchemy import Boolean, DateTime, Text, types
-from sqlalchemy.dialects import mssql, mysql, oracle, postgresql
+from sqlalchemy import Boolean, DateTime, DefaultClause, Text, types
+from sqlalchemy.dialects import mssql, mysql, oracle, postgresql, sqlite
+from sqlalchemy.engine import Dialect
 
-from bast.models.fields import UTCDateTime
+from bast.database.dialect import ddl_warning
+from bast.models.fields import UTCDateTime, server_utc_now
 
 _UTC_DATETIME_CODE = (
     'sa.DateTime(timezone=True).with_variant(mysql.DATETIME(fsp=6), "mysql", "mariadb")'
@@ -25,11 +30,42 @@ _UTC_DATETIME_IMPORTS = (
 )
 
 
+_UTC_NOW_DIALECTS: tuple[tuple[str, Dialect], ...] = (
+    ("postgresql", postgresql.dialect()),
+    ("sqlite", sqlite.dialect()),
+    ("mysql", mysql.dialect()),
+    ("mariadb", mysql.dialect(is_mariadb=True)),
+    ("mssql", mssql.dialect()),
+    ("oracle", oracle.dialect()),
+)
+
+
+def utc_now_sql() -> dict[str, str]:
+    """`server_utc_now()` as each known dialect writes it: the lookup a migration resolves by the live
+    dialect when it runs (the timestamps' server default, here and in `organizations:backfill`)."""
+    return {name: str(server_utc_now().compile(dialect=dialect)) for name, dialect in _UTC_NOW_DIALECTS}
+
+
+def render_utc_now() -> str:
+    """The code a migration holds for the timestamps' server default: the `utc_now_sql()` lookup, resolved
+    when the migration runs by the live dialect (standard SQL for any other), never the SQL of the
+    database the migration happened to be written against."""
+    return f"sa.text({utc_now_sql()!r}.get(op.get_bind().dialect.name, 'CURRENT_TIMESTAMP'))"
+
+
+def is_utc_now_default(obj: Any) -> bool:
+    """Whether `obj` (a column's server default) is Bast's `server_utc_now()`."""
+    return isinstance(obj, DefaultClause) and isinstance(obj.arg, server_utc_now)
+
+
 def render_item(type_: str, obj: Any, autogen_context: Any) -> str | Literal[False]:
-    """`UTCDateTime` as `DateTime(timezone=True)` plus its MySQL/MariaDB, SQL Server and Oracle variants."""
+    """`UTCDateTime` as `DateTime(timezone=True)` plus its MySQL/MariaDB, SQL Server and Oracle variants;
+    the UTC timestamp server default as `render_utc_now()`."""
     if type_ == "type" and isinstance(obj, UTCDateTime):
         autogen_context.imports.update(_UTC_DATETIME_IMPORTS)
         return _UTC_DATETIME_CODE
+    if type_ == "server_default" and is_utc_now_default(obj):
+        return render_utc_now()
     return False
 
 
@@ -88,6 +124,30 @@ def _datetime_verdict(reflected: Any, dialect_name: str | None) -> bool | None:
     if dialect_name in ("postgresql", "oracle") or isinstance(reflected, postgresql.TIMESTAMP | oracle.TIMESTAMP):
         return not reflected.timezone  # these reflect the time zone: without it a real change
     return False
+
+
+def warn_before_ddl(migration_context: Any) -> None:
+    """Make the configured Alembic `MigrationContext` warn before it applies anything to a database whose
+    DDL is not transactional (MySQL, MariaDB, Oracle): when the plan of the run holds at least one revision,
+    `ddl_warning` for the live dialect is printed to stderr first, once per run. Autogenerate plans none,
+    so it prints nothing. The migration environment calls it right after `context.configure(...)`.
+
+    It wraps the context's step planner (`_migrations_fn`, which `run_migrations` calls once): Alembic has
+    no public hook that runs before the first step."""
+    steps = migration_context._migrations_fn  # noqa: SLF001
+    if steps is None:
+        return
+    warning = ddl_warning(migration_context.dialect.name)
+    if warning is None:
+        return
+
+    def planned(heads: Any, context: Any) -> list[Any]:
+        revisions = list(steps(heads, context))
+        if revisions:
+            print(warning, file=sys.stderr, flush=True)
+        return revisions
+
+    migration_context._migrations_fn = planned  # noqa: SLF001
 
 
 def drop_tables_whole(script: Any) -> None:

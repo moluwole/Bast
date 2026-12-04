@@ -42,16 +42,12 @@ import alembic
 from alembic.operations import ops
 from alembic.script import ScriptDirectory
 from alembic.util import rev_id
-from sqlalchemy import Column, DefaultClause, Table, UniqueConstraint
-from sqlalchemy.dialects import mssql, mysql, oracle, postgresql, sqlite
-from sqlalchemy.engine import Dialect
+from sqlalchemy import Column, Table, UniqueConstraint
 from sqlalchemy.types import TypeEngine
 
-from bast._dialects import NAIVE_UTC, NON_TRANSACTIONAL_DDL
-from bast.database.dialect import DDL_WARNING
+from bast._dialects import NAIVE_UTC
 from bast.models import registry
-from bast.models.fields import server_utc_now
-from bast.models.migrate import render_item
+from bast.models.migrate import is_utc_now_default, render_item, utc_now_sql
 
 ORGANIZATION_COLUMN = "organization_id"
 MESSAGE = "organizations backfill"
@@ -81,9 +77,7 @@ def write_backfill(config: Config, features: frozenset[str], name: str, slug: st
         tenant_tables=tuple(tenant_tables),
         preferred_roles=PREFERRED_ROLES,
         naive_utc=sorted(NAIVE_UTC),
-        non_transactional_ddl=sorted(NON_TRANSACTIONAL_DDL),
-        utc_now_sql=_utc_now_sql(),
-        ddl_warning=DDL_WARNING,
+        utc_now_sql=utc_now_sql(),
         upgrade=_indent(upgrade),
         downgrade=_indent(downgrade),
     )
@@ -201,6 +195,8 @@ def _constraints_added(old: Table, new: Table) -> list[ops.MigrateOperation]:
     """Turn `old`'s constraints into `new`'s: its indexes, foreign keys and unique constraints (the
     index first: MySQL and MariaDB need one on the column of a foreign key)."""
     return [
+        # A unique index on a nullable column (`bast.models.base._unique_key`) becomes one with organization_id.
+        *(ops.DropIndexOp.from_index(index) for index in _missing(old.indexes, new.indexes)),
         *(ops.CreateIndexOp.from_index(index) for index in _missing(new.indexes, old.indexes)),
         *(ops.CreateForeignKeyOp.from_constraint(fk) for fk in _missing(new.foreign_key_constraints, old.foreign_key_constraints)),
         *(ops.DropConstraintOp.from_constraint(uq) for uq in _missing(_uniques(old), _uniques(new))),
@@ -216,6 +212,7 @@ def _constraints_removed(old: Table, new: Table) -> list[ops.MigrateOperation]:
         *(ops.AddConstraintOp.from_constraint(uq) for uq in _missing(_uniques(old), _uniques(new))),
         *(ops.DropConstraintOp.from_constraint(fk) for fk in _missing(new.foreign_key_constraints, old.foreign_key_constraints)),
         *(ops.DropIndexOp.from_index(index) for index in _missing(new.indexes, old.indexes)),
+        *(ops.CreateIndexOp.from_index(index) for index in _missing(old.indexes, new.indexes)),
     ]
 
 
@@ -230,26 +227,11 @@ def _missing[T: Any](items: "Sequence[T] | set[T]", others: "Sequence[T] | set[T
     return sorted((item for item in items if str(item.name) not in names), key=lambda item: str(item.name))
 
 
-_UTC_NOW_DIALECTS: tuple[tuple[str, Dialect], ...] = (
-    ("postgresql", postgresql.dialect()),
-    ("sqlite", sqlite.dialect()),
-    ("mysql", mysql.dialect()),
-    ("mariadb", mysql.dialect(is_mariadb=True)),
-    ("mssql", mssql.dialect()),
-    ("oracle", oracle.dialect()),
-)
-
-
-def _utc_now_sql() -> dict[str, str]:
-    """`server_utc_now()` as each known dialect writes it, for the migration's `UTC_NOW_SQL` literal."""
-    return {name: str(server_utc_now().compile(dialect=dialect)) for name, dialect in _UTC_NOW_DIALECTS}
-
-
 def _render_backfill_item(type_: str, obj: Any, autogen_context: Any) -> str | Literal[False]:
     """`render_item`, plus the models' UTC server default as `_utc_now()`: the migration is written
     without a connection, so the SQL is chosen when it runs, by the live dialect."""
-    if type_ == "server_default" and isinstance(obj, DefaultClause) and isinstance(obj.arg, server_utc_now):
-        return "_utc_now()"
+    if type_ == "server_default" and is_utc_now_default(obj):
+        return "_utc_now()"  # the same lookup (UTC_NOW_SQL, written from `utc_now_sql()`), by the live dialect
     return render_item(type_, obj, autogen_context)
 
 
@@ -281,7 +263,6 @@ Revision ID: {revision}
 Revises: {down_revision}
 Create Date: {created}
 """
-import sys
 from datetime import UTC, datetime
 
 import sqlalchemy as sa
@@ -300,9 +281,7 @@ PREFERRED_ROLES = {preferred_roles!r}
 DEFAULT_ROLE = "member"
 # Dialect facts, written when this migration was (it imports nothing from Bast).
 NAIVE_UTC = frozenset({naive_utc!r})  # timestamps are stored as naive UTC
-NON_TRANSACTIONAL_DDL = frozenset({non_transactional_ddl!r})  # DDL commits as it goes
 UTC_NOW_SQL = {utc_now_sql!r}  # the database's current UTC time, per dialect
-DDL_WARNING = {ddl_warning!r}
 """An organization gives each user one role: a user with several app-wide roles keeps the first
 of these they hold, else the first by name. A user with none gets DEFAULT_ROLE."""
 
@@ -322,13 +301,6 @@ def _differs(old: sa.types.TypeEngine, new: sa.types.TypeEngine) -> bool:
     """Whether the live database stores `old` and `new` differently (the dialect is the connection's)."""
     dialect = op.get_bind().dialect
     return old.compile(dialect=dialect) != new.compile(dialect=dialect)
-
-
-def _warn_about_ddl() -> None:
-    """MySQL, MariaDB and Oracle commit after each DDL statement: say that a failure cannot be rolled back."""
-    name = op.get_bind().dialect.name
-    if name in NON_TRANSACTIONAL_DDL:
-        print(DDL_WARNING.format(dialect=name), file=sys.stderr)
 
 
 class BackfillRefused(Exception):
@@ -361,12 +333,10 @@ user_roles = sa.table(
 
 
 def upgrade() -> None:
-    _warn_about_ddl()
 {upgrade}
 
 
 def downgrade() -> None:
-    _warn_about_ddl()
 {downgrade}
 
 

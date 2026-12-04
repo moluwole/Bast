@@ -33,7 +33,8 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Self, cast, get_args, get_origin
 
 from pydantic import BaseModel, TypeAdapter
-from sqlalchemy import Column, ForeignKey, MetaData, Table, UniqueConstraint
+from sqlalchemy import Column, ForeignKey, Index, MetaData, Table, UniqueConstraint
+from sqlalchemy import and_ as sa_and
 
 from bast._naming import snake_case
 from bast.errors import ConfigurationError, NotFound
@@ -562,9 +563,32 @@ def build_table(model: type[Model], metadata: MetaData) -> Table:
     """
     info = model.__bast__
     together: tuple[tuple[str, ...], ...] = getattr(model, "_bast_unique_together", ())
-    extra = [UniqueConstraint(*columns) for columns in together]
     keyed = {name for columns in together for name in columns}
-    return Table(info.table_name, metadata, *_columns(info.fields, info.tenant, keyed), *extra)
+    keys: list[tuple[str, ...]] = list(together)
+    for spec in info.fields.values():
+        if spec.unique and (spec.nullable or info.tenant):
+            keys.append(("organization_id", spec.name) if info.tenant else (spec.name,))
+    table = Table(info.table_name, metadata, *_columns(info.fields, info.tenant, keyed))
+    for columns in keys:
+        _unique_key(table, columns)
+    return table
+
+
+def _unique_key(table: Table, names: tuple[str, ...]) -> None:
+    """A unique key over `names` of `table`: a unique constraint when every column is NOT NULL, else a
+    unique index that SQL Server filters to the rows where the nullable columns have a value.
+
+    SQL Server's unique constraints and indexes treat NULL as one value (a second row without a value is
+    a duplicate); every other database lets any number of rows have NULL. The filtered index gives SQL
+    Server the same rule. Elsewhere `mssql_where` is ignored: a plain unique index, which behaves as the
+    constraint would. Named as the constraint would be (`uq_<table>_<columns>`)."""
+    columns = [table.c[name] for name in names]
+    nullable = [column for column in columns if column.nullable]
+    if not nullable:
+        table.append_constraint(UniqueConstraint(*columns))
+        return
+    present = sa_and(*(column.isnot(None) for column in nullable))
+    Index(f"uq_{table.name}_{'_'.join(names)}", *columns, unique=True, mssql_where=present)
 
 
 def _columns(fields: dict[str, FieldSpec], tenant: bool, keyed: set[str]) -> list[Any]:
@@ -586,11 +610,10 @@ def _columns(fields: dict[str, FieldSpec], tenant: bool, keyed: set[str]) -> lis
                 nullable=spec.nullable,
                 default=default,
                 index=spec.index,
-                unique=spec.unique and not tenant,
+                # A nullable one, and a tenant model's (unique per organization), is a key of its own (`_unique_key`).
+                unique=spec.unique and not tenant and not spec.nullable,
             )
         )
-        if spec.unique and tenant:
-            items.append(UniqueConstraint("organization_id", spec.name))  # unique per organization
     # Timestamps are generated in Python so every backend stores them in the column type's own
     # format (on SQLite, CURRENT_TIMESTAMP's format would not compare equal to bound values, which
     # breaks cursor pagination); the server default covers rows inserted outside Bast.

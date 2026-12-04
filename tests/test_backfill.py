@@ -454,7 +454,8 @@ def test_backfill_uses_connection_dialect(project_db: Path) -> None:
 
 def test_backfill_warns_on_non_transactional_ddl(project_db: Path) -> None:
     """MySQL, MariaDB and Oracle cannot roll a failed DDL migration back: say so when the backfill is written
-    and again before it runs. Databases with transactional DDL print nothing."""
+    and once before it runs (the migration environment says it, the migration itself no longer does).
+    Databases with transactional DDL print nothing."""
     _set_features(project_db, AUDITED)
     _project_with_rows(project_db)
     _set_features(project_db, AUDITED_WITH)
@@ -462,7 +463,7 @@ def test_backfill_warns_on_non_transactional_ddl(project_db: Path) -> None:
     ran = _ok("migration:run")
     warned = _conn_dialect() in ("mysql", "mariadb")
     for output in (written.output, ran.output):
-        assert ("Alembic cannot roll them back" in output) is warned, output
+        assert output.count("Alembic cannot roll them back") == (1 if warned else 0), output
 
 
 def test_backfill_server_defaults_follow_the_live_database(project_db: Path) -> None:

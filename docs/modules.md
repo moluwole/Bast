@@ -195,9 +195,10 @@ the scan.
   with SQL Server error 3960): use only the read committed setting.
 - **MySQL and MariaDB: DDL is not transactional.** Each `CREATE`, `ALTER` and `DROP` commits by
   itself, so a migration that fails part-way leaves a half-applied schema that Alembic cannot roll
-  back. The same holds on Oracle. Back up first. `panther organizations:backfill` prints a warning for
-  these databases, and its migration prints it again when it runs. Other migrations print none. On PostgreSQL, SQLite and SQL Server
-  a failed migration rolls back whole.
+  back. The same holds on Oracle. Back up first. On these databases `panther migration:run`,
+  `migration:rollback` and `migration:reset` print a warning (once, on stderr) before they apply a
+  revision, and `panther organizations:backfill` prints it when it writes its migration. On PostgreSQL,
+  SQLite and SQL Server a failed migration rolls back whole.
 - **CockroachDB (best-effort)** can end a transaction with a serialization error (SQLSTATE `40001`)
   that the client is expected to retry. Bast does not retry it for you: the request fails, so retry it
   from the client. Jobs go through the usual job retries.
@@ -223,6 +224,16 @@ actions for now, not an API for yours. What it means for you:
 `panther migration:create -m "message"` writes a migration for the difference between
 your models and the database, `panther migration:run` applies it, `migration:rollback` undoes the
 latest and `migration:reset` undoes all of them (it asks first).
+
+A migration runs on any supported database, whichever one it was written against: the timestamps'
+default (`created_at`, `updated_at`) is written as a lookup the migration resolves when it runs, so it
+is the database's own UTC clock with microseconds everywhere (`UTC_TIMESTAMP(6)` on MySQL and MariaDB,
+`SYSUTCDATETIME()` on SQL Server).
+
+A unique field that can be null is a unique index rather than a unique constraint: any number of rows may
+leave it empty, on every database. On SQL Server the index is filtered (`WHERE <column> IS NOT NULL`),
+because SQL Server otherwise treats NULL as one value. A tenant model's per-organization key on such a
+field works the same way.
 
 **A database made before this release.** None of this is automatic, and `migration:create` writes nothing
 for it:
@@ -258,6 +269,24 @@ for it:
 
   Or regenerate `env.py` from a new `panther new` project. Then delete the `drop_index` lines
   that sit above each `drop_table` in the old revisions' `downgrade()`.
+- **The DDL warning in an old project.** For the warning above, add one line to `env.py`, right after
+  `context.configure(...)` in `do_run_migrations`:
+
+  ```python
+  from bast.models.migrate import warn_before_ddl
+
+  warn_before_ddl(context.get_context())
+  ```
+
+- **Old revisions keep the default they were written with.** A revision written before this release
+  against SQLite or PostgreSQL says `server_default=sa.text('CURRENT_TIMESTAMP')` or `sa.text('now()')`.
+  Before running it on MySQL, MariaDB or SQL Server, change those to the database's UTC clock
+  (`UTC_TIMESTAMP(6)`, `SYSUTCDATETIME()`).
+- **A nullable unique field** made before this release is a unique constraint of the same name. Depending
+  on the database, `migration:create` writes a migration that swaps it for the unique index described
+  above, or sees no change. On SQL Server, swap it by hand if the column must hold several empty values:
+  drop the constraint, then `CREATE UNIQUE INDEX uq_<table>_<column> ON <table> (<column>) WHERE <column>
+  IS NOT NULL`.
 
 ## `auth`
 

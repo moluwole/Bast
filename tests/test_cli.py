@@ -147,6 +147,30 @@ def test_an_existing_users_table_gains_sessions_valid_after_through_migration_cr
     assert "No changes" in result.output, result.output
 
 
+DDL_WARNED = "Alembic cannot roll them back"
+
+
+def test_migrations_warn_once_about_non_transactional_ddl_when_a_revision_runs(project: Path) -> None:
+    """MySQL and MariaDB (and Oracle) commit each DDL statement: `migration:run`, `rollback` and `reset`
+    say so once, on stderr, for the live database, and only when a revision is applied. The others never."""
+    warned = make_url(_database_url(project)).get_backend_name() in ("mysql", "mariadb")
+    assert invoke("--app", "shopapp:app", "migration:create", "-m", "initial").exit_code == 0
+    created = invoke("--app", "shopapp:app", "migration:create", "-m", "again")
+    assert DDL_WARNED not in created.output
+    for args, applies in (
+        (["migration:run"], True),
+        (["migration:run"], False),  # nothing left to apply
+        (["migration:rollback"], True),
+        (["migration:run"], True),
+        (["migration:reset", "--yes"], True),
+        (["migration:reset", "--yes"], False),
+    ):
+        result = invoke("--app", "shopapp:app", *args)
+        assert result.exit_code == 0, result.output
+        assert result.stderr.count(DDL_WARNED) == (1 if warned and applies else 0), (args, result.stderr)
+        assert DDL_WARNED not in result.stdout
+
+
 def test_second_migration_create_without_changes_reports_no_changes(project: Path) -> None:
     assert invoke("--app", "shopapp:app", "migration:create", "-m", "initial").exit_code == 0
     assert invoke("--app", "shopapp:app", "migration:run").exit_code == 0

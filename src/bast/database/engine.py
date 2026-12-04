@@ -58,12 +58,16 @@ def connection_url(url: "str | URL") -> URL:
 
     ConfigurationError never shows the URL or its password."""
     raw = url if isinstance(url, str) else url.render_as_string(hide_password=False)
+    unreadable = False
     try:
         _refuse_ambiguous_user_part(raw)
-        _refuse_a_slash_in_the_user_name(raw)
+        if isinstance(url, str):  # a URL object is already parsed: nothing in it is ambiguous
+            _refuse_a_slash_in_the_user_name(raw)
         parsed = make_url(url)
     except (ArgumentError, ValueError):  # not ConfigurationError, which is not a ValueError
-        raise ConfigurationError(_UNREADABLE_URL) from None
+        unreadable = True
+    if unreadable:  # raised outside the `except`, so the exception has no __context__ (the URL text)
+        raise ConfigurationError(_UNREADABLE_URL)
     backend = parsed.get_backend_name()
     if backend == "mssql":
         _refuse_unencoded_odbc_password(raw)
@@ -96,10 +100,7 @@ DIALECT_PACKAGES: Final[dict[str, str]] = {"cockroachdb": "sqlalchemy-cockroachd
 def create_engine(url: "str | URL", **options: Any) -> AsyncEngine:
     """`create_async_engine(connection_url(url), **options)` (the engine and the migration environment), with a
     URL it cannot use refused as a ConfigurationError that names the scheme and what to change, never the URL."""
-    try:
-        target = connection_url(url)
-    except ArgumentError:
-        raise ConfigurationError(_UNREADABLE_URL) from None
+    target = connection_url(url)
     scheme = target.drivername
     backend = target.get_backend_name()
     try:
@@ -175,18 +176,22 @@ def _refuse_ambiguous_user_part(raw: str) -> None:
 
 def _refuse_a_slash_in_the_user_name(raw: str) -> None:
     """Refuse `us/er:pw@h/db`: a `/` in the user name ends the authority early, so SQLAlchemy reads host
-    `us`, no user name, and database `er:pw@h/db` (the password, shown in a connect error). Refused when it
-    finds no user name and an `@` lands in the host, the database or a query key (never a query value, so
-    `h/db?application_name=a/b@c` is fine, as is any URL with a user name). Server databases only.
+    `us`, no user name, and database `er:pw@h/db` (the password, shown in a connect error). With no user
+    name read, refused when an `@` lands in the host, the database or a query key, or the database holds a
+    `:` (the `user:password` shape: `us/er:Zq9?Sec@h/db` is database `er:Zq9`, `us/er:Zq9Sec` has no `@`).
+    Never for an `@` in a query value, so `h/db?application_name=a/b@c` is fine, as is any URL with a user
+    name. Server databases only, and strings only (a `URL` object is already parsed).
 
-    Also refused, as it cannot be told apart: an `@` in the path or a query key of a URL with no user part
-    (`h/db@x`). Residual, accepted: `us/er:pw` with no `@` after it reads as a host and a database name,
-    and nothing is shown that was a password's host part (the password is only in the database name)."""
+    Residual, accepted: a `/` in a user name with no password (`us/er?x=1@h/db`: nothing secret to show).
+    Refused though legitimate: a real database name containing `:` with no user (`h/my:db`); rename it
+    or give the URL a user name."""
     if raw.split("://", 1)[0].split("+", 1)[0] == "sqlite":
         return
     parsed = make_url(raw)
     if parsed.username is not None:
         return
+    if parsed.database and ":" in parsed.database:
+        raise ConfigurationError(_AMBIGUOUS_USER_PART)
     if any("@" in part for part in (parsed.host, parsed.database, *parsed.query) if part):
         raise ConfigurationError(_AMBIGUOUS_USER_PART)
 
@@ -328,10 +333,13 @@ class Database:
 
     def __init__(self, url: str, settings: Settings | None = None) -> None:
         self.url = url
+        unreadable = False
         try:
             parsed = make_url(url)
         except (ArgumentError, ValueError):
-            raise ConfigurationError(_UNREADABLE_URL) from None
+            unreadable = True
+        if unreadable:
+            raise ConfigurationError(_UNREADABLE_URL)
         options = engine_options(parsed, settings or get_settings())
         self.engine: AsyncEngine = create_engine(url, **options)
         executor = options.get("connect_args", {}).get("executor")

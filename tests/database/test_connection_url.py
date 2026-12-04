@@ -194,7 +194,7 @@ def test_a_non_numeric_port_is_one_configuration_error_that_shows_nothing(url: s
             call(url)
         exc = refused.value
         assert url not in str(exc) and "Zq9Sec" not in str(exc) and secret not in str(exc)
-        assert exc.__cause__ is None and exc.__suppress_context__
+        assert exc.__cause__ is None and exc.__context__ is None
 
 
 @pytest.mark.parametrize(
@@ -205,6 +205,12 @@ def test_a_non_numeric_port_is_one_configuration_error_that_shows_nothing(url: s
         "postgresql+asyncpg://us/er:Zq9Sec@h:5432/db",
         "mysql+asyncmy://us/er:Zq9Sec@h/db",
         "mssql+aioodbc://us/er:Zq9Sec@h/db?driver=ODBC+Driver+18+for+SQL+Server",
+        # a `?` or `#` in the password too, and no `@` at all: the database name is `user:password`-shaped
+        "postgresql+asyncpg://us/er:Zq9?Sec@h/db",
+        "postgresql+asyncpg://us/er:Zq9?x=1@h/db",
+        "postgresql+asyncpg://us/er:pZq9?Sec=x@db.internal/app",
+        "postgresql+asyncpg://us/er:Zq9#Sec@h/db",
+        "postgresql+asyncpg://us/er:Zq9Sec",
     ],
 )
 def test_a_slash_in_the_user_name_is_refused(url: str) -> None:
@@ -229,3 +235,10 @@ def test_an_at_in_a_query_value_or_a_file_name_is_not_read_as_a_slash_in_the_use
 def test_an_encoded_slash_in_the_user_name_works() -> None:
     parsed = connection_url(f"postgresql+asyncpg://{quote_plus('us/er')}:{quote_plus('p/w@x')}@h/db")
     assert (parsed.username, parsed.password, parsed.host, parsed.database) == ("us/er", "p/w@x", "h", "db")
+
+
+def test_a_parsed_url_object_is_not_second_guessed() -> None:
+    from sqlalchemy.engine import URL
+
+    url = URL.create("postgresql+asyncpg", host="h", database="d@b")
+    assert connection_url(url).database == "d@b"

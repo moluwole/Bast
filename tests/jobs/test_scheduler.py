@@ -755,3 +755,106 @@ async def test_a_page_read_with_no_budget_left_is_never_started(
     assert "schedule entry 'nightly': out of time this pass after 0 runs; the next pass continues" in caplog.text
     assert "TimeoutError" not in caplog.text
     assert len(await run_due([entry(per_organization=True)], **window)) == 3  # the next pass queues them
+
+
+class SilentServer:
+    """A server that accepts connections and never answers (a database that hangs)."""
+
+    def __init__(self) -> None:
+        self.connected = 0
+        self.server: asyncio.Server | None = None
+
+    async def __aenter__(self) -> int:
+        async def silent(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            self.connected += 1
+            try:
+                while await reader.read(1024):
+                    pass
+            finally:
+                writer.close()
+
+        self.server = await asyncio.start_server(silent, "127.0.0.1", 0)
+        return self.server.sockets[0].getsockname()[1]
+
+    async def __aexit__(self, *exc: object) -> None:
+        assert self.server is not None
+        self.server.close()
+
+
+async def test_a_hung_database_skips_only_the_per_organization_entry_within_the_budget(
+    fresh_process: None, clock: Clock, caplog: pytest.LogCaptureFixture
+) -> None:
+    from bast import Bast, Settings
+    from bast.database import engine as bast_db
+    from tests.jobs.conftest import APP_MODULE, SECRET
+
+    silent = SilentServer()
+    async with silent as port:
+        app = Bast(
+            modules=[APP_MODULE],
+            features=ORGS,
+            settings=Settings(
+                database_url=f"postgresql+asyncpg://app:pw@127.0.0.1:{port}/app", app_key=SECRET, queue_driver="memory"
+            ),
+        )
+        jobs = runtime()
+        jobs.clock = clock
+        jobs.driver.clock = clock  # pyright: ignore[reportAttributeAccessIssue]
+        try:
+            started = asyncio.get_running_loop().time()
+            with caplog.at_level(logging.DEBUG, logger="bast.jobs"):
+                ids = await asyncio.wait_for(
+                    run_due(
+                        [entry("each", per_organization=True), entry("plain")],
+                        since=epoch(2026, 12, 7, 2, 59),
+                        until=epoch(2026, 12, 7, 3, 0),
+                        budget=0.3,
+                    ),
+                    timeout=10,
+                )
+            elapsed = asyncio.get_running_loop().time() - started
+        finally:
+            await jobs.close()
+            await asyncio.wait_for(app.database.engine.dispose(), timeout=5)
+            bast_db.reset()
+    assert silent.connected >= 1  # the read did reach the (silent) database
+    assert elapsed < 1.5, elapsed  # the budget, plus a small margin for the abandoned read's cleanup
+    [envelope] = await asyncio.sleep(0, result=jobs.driver.queued())  # pyright: ignore[reportAttributeAccessIssue]
+    assert ids == [envelope.job_id] and envelope.actor.id == "schedule:plain"
+    assert "schedule entry 'each': skipped this pass (TimeoutError)" in caplog.text
+
+
+async def test_a_read_whose_cleanup_hangs_after_the_timeout_does_not_hold_the_pass(
+    build: Build, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A cancelled read whose session cleanup needs the (hung) network: the pass does not wait for it."""
+    await build(ORGS)
+    from bast.jobs import scheduler
+
+    cleaned = asyncio.Event()
+
+    async def hang_then_slow_cleanup(*args: object, **kwargs: object) -> list[int]:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await asyncio.shield(asyncio.sleep(5))  # a rollback over a connection that never answers
+            cleaned.set()
+        return []
+
+    monkeypatch.setattr(scheduler, "_organization_page", hang_then_slow_cleanup)
+    started = asyncio.get_running_loop().time()
+    with caplog.at_level(logging.DEBUG, logger="bast.jobs"):
+        ids = await asyncio.wait_for(
+            run_due(
+                [entry("each", per_organization=True), entry("plain")],
+                since=epoch(2026, 12, 7, 2, 59),
+                until=epoch(2026, 12, 7, 3, 0),
+                budget=0.2,
+            ),
+            timeout=10,
+        )
+    assert asyncio.get_running_loop().time() - started < 1.5
+    assert not cleaned.is_set()  # still cleaning up, in the background
+    [envelope] = await queued()
+    assert ids == [envelope.job_id] and envelope.actor.id == "schedule:plain"
+    assert "schedule entry 'each': skipped this pass (TimeoutError)" in caplog.text

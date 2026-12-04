@@ -436,7 +436,8 @@ seconds of its own. An entry whose organizations cannot be read, or whose claims
 logged (`schedule entry 'NAME': skipped this pass`, with the error's class only) and tried again
 next pass; the other entries carry on. Each read of organization ids is bounded by the time left in
 the entry's 50 seconds: a read that hangs is logged as `skipped this pass (TimeoutError)`, and the
-scheduler keeps its once-a-minute passes. A `per_organization` entry reads the organization ids 1,000
+scheduler keeps its once-a-minute passes (the hung read gets half a second to clean up, then
+finishes in the background, so even a database that stops answering cannot hold the pass). A `per_organization` entry reads the organization ids 1,000
 at a time and queues up to 32 of its jobs at once; if it runs out of time it logs that and the next
 pass carries on where the claims show it stopped.
 

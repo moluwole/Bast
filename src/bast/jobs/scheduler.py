@@ -58,6 +58,9 @@ PASS_BUDGET: Final = 50.0
 """Seconds each entry may spend in one pass of `serve`; fires it has not reached by then are left
 to the next pass (a minute later)."""
 
+READ_CLEANUP_GRACE: Final = 0.5
+"""Seconds a timed-out organization read is given to clean up before the pass goes on without it."""
+
 _DROPPED_COUNT_WINDOW: Final = timedelta(days=1)
 """How far back dropped fires are counted for the log (beyond it: "at least")."""
 
@@ -189,8 +192,31 @@ async def _fire(entry: Schedule, fire: datetime, organization: int | None, run: 
 
 async def _read_page(entry: Schedule, after: int, run: _Pass) -> list[int]:
     """A page of organization ids, within the time left in the pass: a read that hangs raises
-    TimeoutError (the entry is skipped for the pass, and its fires are tried again by the next)."""
-    return await asyncio.wait_for(_organization_page(entry, after), timeout=run.time_left())
+    TimeoutError (the entry is skipped for the pass, and its fires are tried again by the next).
+
+    The timed-out read is cancelled but not waited for beyond `READ_CLEANUP_GRACE`: its cleanup
+    (rolling back and closing its session) may need the same hung database, and finishes, or
+    fails, in the background."""
+    read = asyncio.ensure_future(_organization_page(entry, after))
+    done, _ = await asyncio.wait({read}, timeout=run.time_left())
+    if read in done:
+        return read.result()
+    read.cancel()
+    await asyncio.wait({read}, timeout=READ_CLEANUP_GRACE)
+    if not read.done():
+        _abandoned.add(read)
+        read.add_done_callback(_forget)
+    raise TimeoutError
+
+
+_abandoned: set[asyncio.Future[list[int]]] = set()
+"""Timed-out reads still cleaning up (held so they are not garbage-collected mid-cleanup)."""
+
+
+def _forget(read: asyncio.Future[list[int]]) -> None:
+    _abandoned.discard(read)
+    if not read.cancelled():
+        read.exception()  # retrieved: its failure was already logged as the entry's TimeoutError
 
 
 async def _fan_out(entry: Schedule, fires: list[datetime], run: _Pass) -> None:

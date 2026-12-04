@@ -1049,7 +1049,9 @@ An upload link is for one path, one content type and one size limit.
 - **Local links:** the body may not be larger than `max_bytes` (`413`, and nothing is stored; any
   earlier file stays). A folder in the way (the path is a folder, or sits under a file) is `409`,
   and so is a second upload to the same path while one is still in progress (each app process
-  keeps its own list). A local upload link **can be used again** until it expires: it is not
+  keeps its own list). The body must arrive before the link expires: an upload still sending at the
+  expiry is ended with `408` (`request_timeout`), nothing is stored, and the path is free for a new
+  link. A local upload link **can be used again** until it expires: it is not
   one-shot. Each upload replaces the file. Keep the lifetime short, or delete the file when you are
   done with it.
 - **S3 links (default): a presigned POST.** Its signed policy allows from 1 to `max_bytes` bytes,

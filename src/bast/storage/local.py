@@ -289,6 +289,10 @@ class LocalDisk:
             return None
         return cleaned
 
+    def seconds_left(self, expires: int) -> float:
+        """Seconds until the Unix time `expires`, by this disk's link clock (negative once past)."""
+        return expires - self._clock()
+
     def _expires(self, expires_in: timedelta) -> int:
         return int(self._clock() + expires_in.total_seconds())
 

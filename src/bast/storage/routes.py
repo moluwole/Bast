@@ -25,9 +25,11 @@ Uploads stream the request body into the disk: a `Content-Type` other than the s
 a 413 that stores nothing and leaves any previous file in place. A folder in the way (the path
 is a folder, or under a file) is a 409, and so is a second upload to a path while one is still in
 flight in this process (it touches nothing, so the first completes as if it were alone; each
-worker process keeps its own list).
+worker process keeps its own list). The body must have arrived by the link's expiry: an upload
+still sending then is a 408 that stores nothing and frees the path for a new link.
 """
 
+import asyncio
 import re
 from collections.abc import AsyncIterator, Mapping
 from typing import Final
@@ -105,7 +107,10 @@ async def _serve(disks: Mapping[str, LocalDisk], uploading: set[tuple[str, str]]
             return _error(409, "conflict", "Another upload to this path is in progress")
         uploading.add(busy)
         try:
-            return await _upload(disk, cleaned, request, content_type=params["content_type"], max_bytes=params["max_bytes"])
+            return await _upload(
+                disk, cleaned, request, content_type=params["content_type"], max_bytes=params["max_bytes"],
+                deadline=int(expires),
+            )
         finally:
             uploading.discard(busy)
     return await _download(disk, cleaned, request, filename=params.get("filename"))
@@ -140,7 +145,13 @@ class _TooLarge(Exception):
     pass
 
 
-async def _upload(disk: LocalDisk, cleaned: str, request: Request, *, content_type: str, max_bytes: str) -> Response:
+class _TooSlow(Exception):
+    pass
+
+
+async def _upload(
+    disk: LocalDisk, cleaned: str, request: Request, *, content_type: str, max_bytes: str, deadline: int
+) -> Response:
     limit = int(max_bytes)  # signed by this app, so a positive integer
     if request.headers.get("content-type") != content_type:
         return _error(400, "bad_request", "The upload's Content-Type must be the one the link was made for")
@@ -150,7 +161,15 @@ async def _upload(disk: LocalDisk, cleaned: str, request: Request, *, content_ty
 
     async def body() -> AsyncIterator[bytes]:
         received = 0
-        async for chunk in request.stream():
+        chunks = aiter(request.stream())
+        while True:
+            try:  # the body must arrive before the link expires
+                async with asyncio.timeout(max(disk.seconds_left(deadline), 0)):
+                    chunk = await anext(chunks)
+            except StopAsyncIteration:
+                return
+            except TimeoutError:
+                raise _TooSlow from None
             received += len(chunk)
             if received > limit:
                 raise _TooLarge
@@ -161,6 +180,8 @@ async def _upload(disk: LocalDisk, cleaned: str, request: Request, *, content_ty
         await disk.put(cleaned, body(), content_type=content_type)
     except _TooLarge:
         return _too_large(limit)
+    except _TooSlow:
+        return _error(408, "request_timeout", "The upload did not finish before its link expired")
     except ValueError:  # the path resolves outside the disk (a symlink)
         return _forbidden()
     except (IsADirectoryError, NotADirectoryError, FileExistsError):  # a folder, or a file where a folder must be

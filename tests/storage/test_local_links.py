@@ -723,3 +723,27 @@ async def test_keyless_link_error_quotes_the_disk_name(tmp_path: Path) -> None:
     disk = LocalDisk("m", tmp_path, url=BASE, signing_key=None)
     with pytest.raises(ConfigurationError, match="disk 'm'"):
         await disk.download_link("a.txt")
+
+
+async def test_a_stalled_upload_ends_at_the_links_expiry(disk: LocalDisk, client: httpx.AsyncClient, tmp_path: Path) -> None:
+    import asyncio
+    import time
+
+    link = await disk.upload_link("slow.txt", content_type="text/plain", max_bytes=100, expires_in=timedelta(seconds=1))
+    never = asyncio.Event()
+
+    async def stalled() -> AsyncIterator[bytes]:
+        yield b"partial "
+        await never.wait()  # the client stops sending
+        yield b"never"
+
+    started = time.monotonic()
+    response = await asyncio.wait_for(client.put(link.url, content=stalled(), headers=dict(link.headers)), 10)
+    assert response.status_code == 408
+    assert response.json()["error"]["code"] == "request_timeout"
+    assert time.monotonic() - started < 5
+    assert not await disk.exists("slow.txt")
+    assert [p.name for p in (tmp_path / "root").rglob("*") if p.name.endswith(".bast-tmp")] == []
+    fresh = await disk.upload_link("slow.txt", content_type="text/plain", max_bytes=100)
+    assert (await client.put(fresh.url, content=b"done", headers=dict(fresh.headers))).status_code == 200
+    assert await disk.read("slow.txt") == b"done"

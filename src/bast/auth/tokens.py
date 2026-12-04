@@ -33,12 +33,23 @@ def _signing_key() -> str:
     return key.get_secret_value()
 
 
-def issue_access_token(user_id: int, *, ttl: int | None = None) -> str:
-    """A signed access token for `user_id`, valid for `ttl` seconds (default `settings.access_token_ttl`)."""
+GENERATION_CLAIM: Final = "gen"
+"""The access token claim holding the user's `session_generation` when it was issued."""
+
+
+def issue_access_token(user_id: int, *, generation: int = 0, ttl: int | None = None) -> str:
+    """A signed access token for `user_id` in session generation `generation`, valid for `ttl` seconds
+    (default `settings.access_token_ttl`)."""
     settings = get_settings()
     now = int(time.time())
     lifetime = settings.access_token_ttl if ttl is None else ttl
-    claims = {"sub": str(user_id), "iat": now, "exp": now + lifetime, "typ": ACCESS_TOKEN_TYPE}
+    claims = {
+        "sub": str(user_id),
+        "iat": now,
+        "exp": now + lifetime,
+        "typ": ACCESS_TOKEN_TYPE,
+        GENERATION_CLAIM: generation,
+    }
     # PyJWT types its key with optional `cryptography` key classes, unknown when that is not installed.
     return jwt.encode(  # pyright: ignore[reportUnknownMemberType]
         claims, _signing_key(), algorithm=ALGORITHM
@@ -47,20 +58,33 @@ def issue_access_token(user_id: int, *, ttl: int | None = None) -> str:
 
 def decode_access_token(token: str) -> int:
     """The user id of a valid access token; `Unauthenticated` for anything else."""
+    return decode_access_claims(token)[0]
+
+
+def decode_access_claims(token: str) -> tuple[int, int]:
+    """(user id, session generation) of a valid access token; `Unauthenticated` for anything else (a token
+    without a generation included: it was issued before generations, and is refused)."""
     try:
         claims: dict[str, Any] = jwt.decode(  # pyright: ignore[reportUnknownMemberType]
             token,
             _signing_key(),
             algorithms=[ALGORITHM],
-            options={"require": ["exp", "iat", "sub"]},
+            options={"require": ["exp", "iat", "sub", GENERATION_CLAIM]},
             leeway=0,
         )
     except jwt.PyJWTError:
         raise Unauthenticated("Invalid or expired access token") from None
     sub = claims.get("sub")
-    if claims.get("typ") != ACCESS_TOKEN_TYPE or not isinstance(sub, str) or not _USER_ID_RE.fullmatch(sub):
+    generation = claims.get(GENERATION_CLAIM)
+    if (
+        claims.get("typ") != ACCESS_TOKEN_TYPE
+        or not isinstance(sub, str)
+        or not _USER_ID_RE.fullmatch(sub)
+        or type(generation) is not int
+        or generation < 0
+    ):
         raise Unauthenticated("Invalid or expired access token")
-    return int(sub)
+    return int(sub), generation
 
 
 def hash_token(token: str) -> str:

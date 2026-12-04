@@ -20,14 +20,15 @@ if TYPE_CHECKING:
 
 
 class User(Model):
-    """An account. `sessions_valid_after` signs it out everywhere: Refresh refuses every refresh token
-    issued at or before it (a password reset and refresh-token reuse set it to now)."""
+    """An account. `session_generation` signs it out everywhere: every refresh and access token carries the
+    generation it was issued in, and one of another generation is refused. A password reset and refresh-token
+    reuse increment it. NULL (a row from before the column) counts as 0."""
 
     email: str = field(unique=True, max_length=320)
     password_hash: str = field(hidden=True)
     name: str
     is_active: bool = True
-    sessions_valid_after: datetime | None = field(default=None, hidden=True, read_only=True)
+    session_generation: int | None = field(default=0, hidden=True, read_only=True)
 
     class Meta:
         global_model = True
@@ -42,6 +43,8 @@ class RefreshToken(Model):
     token_hash: str = field(unique=True, hidden=True, max_length=64)
     expires_at: datetime
     revoked_at: datetime | None = None
+    generation: int | None = field(default=0, hidden=True, read_only=True)
+    """The user's `session_generation` when it was issued (NULL, from before the column: 0)."""
 
     class Meta:
         global_model = True

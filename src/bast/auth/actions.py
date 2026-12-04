@@ -9,9 +9,13 @@ in mail); the database stores their sha256 hashes, and passwords only as argon2 
   runs a password verification, so neither the answer nor its timing reveals which it was.
 - Refresh tokens rotate: each use revokes the presented token and issues a new one. Presenting a
   revoked token again is treated as theft: the user is signed out everywhere.
-- Signing a user out everywhere (reuse detection, a password reset) sets `users.sessions_valid_after`
-  to now, with the user row locked: Refresh refuses every token issued at or before it, including one
-  issued while the sign-out ran. Every live refresh token is also revoked, as cleanup.
+- Every refresh and access token carries the user's `session_generation` from when it was issued.
+  Signing a user out everywhere (reuse detection, a password reset) increments it, with the user row
+  locked: a refresh token or access token of an older generation is refused, including one issued
+  while the sign-out ran. No clock is involved. Every live refresh token is also revoked, as cleanup.
+- Tokens are only ever issued under the user row's lock, stamped with its current generation; Login
+  first checks that the locked row still has the password hash it verified (a reset may have
+  committed meanwhile).
 - A password reset request always answers `{"ok": True}`; mail is sent only to an existing user, at the
   address stored for them (never the one typed in the request).
 """
@@ -27,7 +31,7 @@ from pydantic import AfterValidator, Field, StringConstraints
 from sqlalchemy import CursorResult, Select, select, update
 
 from bast.actions import Action
-from bast.database.dialect import for_update
+from bast.database.dialect import _SQLSERVER_LOCK_HINT, for_update  # pyright: ignore[reportPrivateUsage]
 from bast.auth.models import ApiKey, PasswordReset, RefreshToken, User, UserRole
 from bast.auth.passwords import hash_password, verify_password
 from bast.auth.tokens import hash_token, issue_access_token, new_api_key, new_opaque_token
@@ -107,12 +111,20 @@ async def _verify(password: str, password_hash: str) -> bool:
     return await asyncio.to_thread(verify_password, password, password_hash)
 
 
-async def _issue_tokens(user_id: int) -> dict[str, Any]:
-    """A new access token and a new stored refresh token for `user_id`, in the current context."""
+def generation_of(user: User) -> int:
+    """The user's session generation (NULL, a row from before the column: 0)."""
+    return user.session_generation or 0
+
+
+async def _issue_tokens(user: User) -> dict[str, Any]:
+    """A new access token and a new stored refresh token for `user`, stamped with its current session
+    generation, in the current context. `user` is locked (`locked_user`) or was created in this transaction."""
+    generation = generation_of(user)
     plaintext, token_hash = new_opaque_token()
     expires_at = utcnow() + timedelta(seconds=get_settings().refresh_token_ttl)
-    await RefreshToken(user_id=user_id, token_hash=token_hash, expires_at=expires_at).save()
-    return {"access_token": issue_access_token(user_id), "refresh_token": plaintext, "token_type": "bearer"}
+    await RefreshToken(user_id=user.id, token_hash=token_hash, expires_at=expires_at, generation=generation).save()
+    access = issue_access_token(user.id, generation=generation)
+    return {"access_token": access, "refresh_token": plaintext, "token_type": "bearer"}
 
 
 def locked_lookup(model: type[Model], row_id: int, token_hash: str) -> Select[Any]:
@@ -161,11 +173,14 @@ async def _revoke_refresh_tokens(ctx: Context, user_id: int) -> None:
 
     A token issued concurrently can be missed (it was not live when the ids were read; on MySQL and
     MariaDB a snapshot can be older still): this is cleanup. What refuses such a token is the session
-    marker (`_sign_out_everywhere`)."""
+    generation (`_sign_out_everywhere`). The ids are read in order, so two revocations lock rows in the
+    same order."""
     table = RefreshToken.__table__
     now = utcnow()
-    live = select(table.c.id).where(
-        table.c.user_id == user_id, table.c.revoked_at.is_(None), table.c.expires_at > now
+    live = (
+        select(table.c.id)
+        .where(table.c.user_id == user_id, table.c.revoked_at.is_(None), table.c.expires_at > now)
+        .order_by(table.c.id)
     )
     ids = (await ctx.session.execute(live)).scalars().all()
     for start in range(0, len(ids), REVOKE_BATCH):
@@ -180,24 +195,34 @@ async def locked_user(ctx: Context, user_id: int) -> User | None:
 
     Every path that signs a user out or checks their marker locks the user row last, after any refresh
     token row it locks: Refresh (presented token, then user), reuse detection and ResetPassword (the
-    tokens they revoke, then user). One order, so they never deadlock; and the marker is set only once
-    the lock is held, so it is later than every token a refresh holding that lock issued."""
+    tokens they revoke, then user; Login: the user alone). One order, so they never deadlock. Every token is
+    issued under this lock, and every sign-out increments the generation under it, so a token always carries
+    the generation that was current when it was issued.
+
+    On PostgreSQL the lock is FOR NO KEY UPDATE: it does not block a concurrent insert of a row that
+    references the user (a foreign key takes FOR KEY SHARE), as FOR UPDATE would."""
     table = User.__table__
-    statement = for_update(select(User).where(table.c.id == user_id), table).execution_options(populate_existing=True)
+    statement = (
+        select(User)
+        .where(table.c.id == user_id)
+        .with_for_update(key_share=True)
+        .with_hint(table, _SQLSERVER_LOCK_HINT, dialect_name="mssql")
+        .execution_options(populate_existing=True)
+    )
     return (await ctx.session.execute(statement)).scalars().first()
 
 
 async def _sign_out_everywhere(ctx: Context, user_id: int, *, password_hash: str | None = None) -> bool:
-    """Revoke every live refresh token of `user_id` (cleanup), then lock the user row and set
-    `sessions_valid_after` to now (with `password_hash`, if given): one UPDATE of the user by primary key,
-    in the current transaction. False when the user is gone."""
+    """Revoke every live refresh token of `user_id` (cleanup), then lock the user row and increment its
+    `session_generation` (with `password_hash`, if given): one UPDATE of the user by primary key, in the
+    current transaction. False when the user is gone."""
     await _revoke_refresh_tokens(ctx, user_id)
     user = await locked_user(ctx, user_id)
     if user is None:
         return False
     if password_hash is not None:
         user.password_hash = password_hash
-    user.sessions_valid_after = utcnow()
+    user.session_generation = generation_of(user) + 1
     await user.save()
     return True
 
@@ -261,7 +286,7 @@ class Register(Action):
         organization = Organization(name=organization_name, slug=await _unique_slug(organization_name))
         await organization.save()
         await Membership(user_id=user.id, organization_id=organization.id, role="owner").save()
-        tokens = await _issue_tokens(user.id)
+        tokens = await _issue_tokens(user)
         return {**tokens, "organization_id": organization.id}
 
 
@@ -280,7 +305,7 @@ class RegisterWithoutOrganizations(Action):
 
     async def handle(self, ctx: Context, email: Email, password: NewPassword, name: Name) -> dict[str, Any]:
         user = await _create_user(email, password, name)
-        return await _issue_tokens(user.id)
+        return await _issue_tokens(user)
 
 
 class Login(Action):
@@ -297,10 +322,16 @@ class Login(Action):
         # unknown or odd-shaped address gets the answer a wrong password does.
         user = await User.where(email=email.strip().lower()).first()
         # Verify even for an unknown email, so the response time does not tell whether it exists.
-        verified = await _verify(password, user.password_hash if user is not None else _dummy_hash())
+        verified_hash = user.password_hash if user is not None else _dummy_hash()
+        verified = await _verify(password, verified_hash)
         if user is None or not verified or not user.is_active:
             raise Unauthenticated(_BAD_CREDENTIALS)
-        return await _issue_tokens(user.id)
+        # Issue under the user lock, and only if the row still has the hash just verified: a password reset
+        # that committed during the (slow) verification means this password is no longer the account's.
+        locked = await locked_user(ctx, user.id)
+        if locked is None or locked.password_hash != verified_hash or not locked.is_active:
+            raise Unauthenticated(_BAD_CREDENTIALS)
+        return await _issue_tokens(locked)
 
 
 class Refresh(Action):
@@ -330,12 +361,12 @@ class Refresh(Action):
         now = utcnow()
         if token.expires_at <= now:
             raise Unauthenticated(_BAD_REFRESH)
-        # Locked, so the marker is current (MySQL and MariaDB would otherwise read their snapshot) and a
+        # Locked, so the generation is current (MySQL and MariaDB would otherwise read their snapshot) and a
         # sign-out running now either finished first or waits for this rotation to commit.
         user = await locked_user(ctx, token.user_id)
         if user is None or not user.is_active:
             raise Unauthenticated(_BAD_REFRESH)
-        if user.sessions_valid_after is not None and token.created_at <= user.sessions_valid_after:
+        if (token.generation or 0) != generation_of(user):
             raise Unauthenticated(_BAD_REFRESH)  # issued before the user was signed out everywhere
         table = RefreshToken.__table__
         result = await ctx.session.execute(
@@ -345,7 +376,7 @@ class Refresh(Action):
         # locks; this guard covers those without (SQLite), where the loser simply fails.
         if cast(CursorResult[Any], result).rowcount != 1:
             raise Unauthenticated(_BAD_REFRESH)
-        return await _issue_tokens(user.id)
+        return await _issue_tokens(user)
 
 
 class Logout(Action):

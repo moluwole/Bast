@@ -356,11 +356,16 @@ instead and `users:grant` takes `--organization SLUG`.
 
 **Signing out everywhere.** Refresh tokens rotate: each use revokes the token and issues a new one.
 Presenting a rotated token again is taken as theft. That, and a password reset, sign the user out
-everywhere: `users.sessions_valid_after` is set to the current time, and a refresh token issued at or
-before it no longer refreshes, even one issued while the reset was running. Every live refresh token is
-revoked as well. Access tokens already handed out keep working until they expire (`ACCESS_TOKEN_TTL`).
-A project made before this column existed gets it from `panther migration:create` (a nullable column
-on `users`); run the migration before deploying the new code.
+everywhere. Every refresh token and access token carries the user's session generation
+(`users.session_generation`) from when it was issued; signing out moves the generation on, and from then
+a token of an older generation is refused: a refresh token no longer refreshes, and an access token is
+refused on the next request, not when it expires. This holds for a token issued while the reset was
+running, and for a login with the old password that raced it: tokens are issued only under a lock on the
+user row, and login first checks that the row still has the password it verified. No clock decides, so
+app hosts whose clocks disagree change nothing. Every live refresh token is also revoked, as cleanup.
+A project made before these columns existed gets them from `panther migration:create` (nullable integers
+on `users` and `refresh_tokens`; existing rows count as generation 0); run the migration before deploying
+the new code. Access tokens issued before the upgrade carry no generation and are refused: clients refresh.
 
 **Password reset.** With `mail` on, `POST /api/auth/password-reset/request` mails a one-hour reset token and
 always answers `{"ok": true}`, known account or not: the answer's body is identical either way, but

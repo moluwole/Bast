@@ -12,6 +12,7 @@ from bast.actors import ActorRef
 from bast.auth.models import User
 from bast.auth.request import (
     Headers,
+    account_usable,
     confirm_user,
     invalid_access_token,
     lookup,
@@ -65,7 +66,7 @@ class OrganizationStep:
         if actor.type == "user":
             assert actor.id is not None
             if caller.pending_user_id is not None:
-                role = await _account_and_membership(caller.pending_user_id, org_id)
+                role = await _account_and_membership(caller.pending_user_id, org_id, caller.pending_generation)
             else:
                 async with lookup("organizations.resolve"):
                     membership = await Membership.where(user_id=int(actor.id), organization_id=org_id).first()
@@ -88,24 +89,24 @@ class OrganizationStep:
         return int(value)
 
 
-async def _account_and_membership(user_id: int, org_id: int) -> str | None:
+async def _account_and_membership(user_id: int, org_id: int, generation: int) -> str | None:
     """The user's role in organization `org_id` (None: not a member), with the account checked in
     the same query: `Unauthenticated` if it is gone or inactive."""
     async with lookup("organizations.resolve"):
-        return await _membership_role(user_id, org_id)
+        return await _membership_role(user_id, org_id, generation)
 
 
-async def _membership_role(user_id: int, org_id: int) -> str | None:
+async def _membership_role(user_id: int, org_id: int, generation: int | None) -> str | None:
     """`_account_and_membership`'s one query, in the current lookup."""
     users, memberships = User.__table__, Membership.__table__
     on = and_(memberships.c.user_id == users.c.id, memberships.c.organization_id == org_id)
     statement = (
-        select(users.c.is_active, memberships.c.role)
+        select(users.c.is_active, users.c.session_generation, memberships.c.role)
         .select_from(users.outerjoin(memberships, on))
         .where(users.c.id == user_id)
     )
     rows = await lookup_rows(statement)
-    if not rows or not rows[0].is_active:
+    if not rows or not account_usable(rows[0], generation):
         raise invalid_access_token()
     role: str | None = rows[0].role  # one membership per user and organization: at most one row
     return role
@@ -116,7 +117,7 @@ async def resolve_stored_member(user_id: int, org_id: int) -> Actor:
     `Unauthenticated` if the account is gone or inactive, `CallerDenied` if they are no longer a
     member. One query, in a read-only lookup of its own (`bast.auth.request.stored_actor_lookup`)."""
     async with stored_actor_lookup():
-        role = await _membership_role(user_id, org_id)
+        role = await _membership_role(user_id, org_id, None)  # a stored actor: no token generation
     if role is None:
         raise CallerDenied("You are not a member of this organization", Actor(type="user", id=str(user_id)))
     return Actor(type="user", id=str(user_id), roles=frozenset({role}))

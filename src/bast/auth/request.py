@@ -13,7 +13,7 @@ from bast._context import ANONYMOUS, Actor, Context, current_context, open_conte
 from bast.actions import ActionSpec
 from bast.actors import ActorRef, builtin_actor, check_organizations_enabled
 from bast.auth.models import ApiKey, User, UserRole
-from bast.auth.tokens import decode_access_token, hash_token, parse_api_key
+from bast.auth.tokens import decode_access_claims, hash_token, parse_api_key
 from bast.doors import API_KEY_HEADER, organizations_disabled, user_check_deferred
 from bast.errors import ConfigurationError, InvalidInput, Unauthenticated
 from bast.hooks import Caller, CallerDenied, get_hooks
@@ -144,31 +144,40 @@ def _bearer_token(authorization: str) -> str:
 
 
 async def _resolve_user(token: str, *, defer_user_check: bool) -> Caller:
-    user_id = decode_access_token(token)
+    user_id, generation = decode_access_claims(token)
     if "organizations" in get_hooks().features:
-        pending = Caller(Actor(type="user", id=str(user_id)), None, pending_user_id=user_id)
+        pending = Caller(
+            Actor(type="user", id=str(user_id)), None, pending_user_id=user_id, pending_generation=generation
+        )
         if defer_user_check:
             # The organizations step checks the account, with the membership when it needs one.
             return pending
         return await confirm_user(pending)
     async with lookup("auth.resolve"):
-        roles = await _active_user_roles(user_id)
+        roles = await _active_user_roles(user_id, generation)
     return Caller(Actor(type="user", id=str(user_id), roles=roles), None)
 
 
-async def _active_user_roles(user_id: int) -> frozenset[str]:
+async def _active_user_roles(user_id: int, generation: int | None) -> frozenset[str]:
     """The user's app-wide roles (`UserRole`, organizations off), with the account checked in the
-    same query, in the current lookup: `Unauthenticated` if it is gone or inactive."""
+    same query, in the current lookup: `Unauthenticated` if it is gone, inactive, or signed out of the
+    token's session generation."""
     users, user_roles = User.__table__, UserRole.__table__
     statement = (
-        select(users.c.is_active, user_roles.c.role)
+        select(users.c.is_active, users.c.session_generation, user_roles.c.role)
         .select_from(users.outerjoin(user_roles, user_roles.c.user_id == users.c.id))
         .where(users.c.id == user_id)
     )
     rows = await lookup_rows(statement)
-    if not rows or not rows[0].is_active:
+    if not rows or not account_usable(rows[0], generation):
         raise invalid_access_token()
     return frozenset(row.role for row in rows if row.role is not None)
+
+
+def account_usable(row: Any, generation: int | None) -> bool:
+    """Whether a user row (`is_active`, `session_generation`) may act with an access token of `generation`
+    (None: no access token, a stored actor such as a queued job's; only the account is checked)."""
+    return bool(row.is_active) and (generation is None or (row.session_generation or 0) == generation)
 
 
 async def confirm_user(caller: Caller) -> Caller:
@@ -178,15 +187,16 @@ async def confirm_user(caller: Caller) -> Caller:
     if user_id is None:
         return caller
     async with lookup("auth.resolve"):
-        await _check_account(user_id)
+        await _check_account(user_id, caller.pending_generation)
     return Caller(caller.actor, caller.organization_id)
 
 
-async def _check_account(user_id: int) -> None:
-    """In the current lookup, one query: `Unauthenticated` if the account is gone or inactive."""
+async def _check_account(user_id: int, generation: int | None) -> None:
+    """In the current lookup, one query: `Unauthenticated` if the account is gone, inactive, or signed out of
+    the access token's session generation."""
     users = User.__table__
-    rows = await lookup_rows(select(users.c.is_active).where(users.c.id == user_id))
-    if not rows or not rows[0].is_active:
+    rows = await lookup_rows(select(users.c.is_active, users.c.session_generation).where(users.c.id == user_id))
+    if not rows or not account_usable(rows[0], generation):
         raise invalid_access_token()
 
 
@@ -261,10 +271,10 @@ async def resolve_stored_user(user_id: int) -> Actor:
     from a membership, see `bast.organizations.request.resolve_stored_member`). One query."""
     async with stored_actor_lookup():
         if "organizations" in get_hooks().features:
-            await _check_account(user_id)
+            await _check_account(user_id, None)  # a stored actor: no access token, no generation to check
             roles: frozenset[str] = frozenset()
         else:
-            roles = await _active_user_roles(user_id)
+            roles = await _active_user_roles(user_id, None)
     return Actor(type="user", id=str(user_id), roles=roles)
 
 

@@ -61,6 +61,9 @@ class Caller:
     actor: Actor = ANONYMOUS
     organization_id: int | None = None
     pending_user_id: int | None = None
+    pending_generation: int = 0
+    """The session generation of the pending user's access token: the account check refuses it unless it is
+    the user row's current one (`users.session_generation`)."""
 
 
 class CallerDenied(PolicyDenied):

@@ -153,3 +153,27 @@ def test_api_key_format_and_parse() -> None:
 )
 def test_parse_api_key_rejects_malformed(value: str) -> None:
     assert parse_api_key(value) is None
+
+
+def test_an_access_token_without_a_session_generation_is_refused() -> None:
+    """A token issued before session generations (no `gen` claim), or with a malformed one, is refused."""
+    import time as _time
+
+    import jwt as _jwt
+
+    from bast.auth.tokens import decode_access_claims
+    from bast.settings import get_settings
+
+    key = get_settings().app_key
+    assert key is not None
+    now = int(_time.time())
+    for extra in ({}, {"gen": "1"}, {"gen": -1}, {"gen": True}):
+        token = _jwt.encode(  # pyright: ignore[reportUnknownMemberType]
+            {"sub": "42", "iat": now, "exp": now + 60, "typ": "access", **extra}, key.get_secret_value(), algorithm="HS256"
+        )
+        with pytest.raises(Unauthenticated):
+            decode_access_claims(token)
+    good = _jwt.encode(  # pyright: ignore[reportUnknownMemberType]
+        {"sub": "42", "iat": now, "exp": now + 60, "typ": "access", "gen": 2}, key.get_secret_value(), algorithm="HS256"
+    )
+    assert decode_access_claims(good) == (42, 2)

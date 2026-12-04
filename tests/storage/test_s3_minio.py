@@ -124,7 +124,7 @@ async def test_s3_presigned_download_forces_headers_against_minio(bucket: str) -
         async with httpx.AsyncClient() as http:
             html = await http.get(await disk.download_link("page.html"))
             assert html.status_code == 200 and html.content == b"<script>alert(1)</script>"
-            assert html.headers["content-type"] == "text/html"
+            assert html.headers["content-type"] == "application/octet-stream"
             assert html.headers["content-disposition"] == "attachment"
 
             named = await http.get(await disk.download_link("page.html", filename="Q1 report é.html"))
@@ -134,10 +134,33 @@ async def test_s3_presigned_download_forces_headers_against_minio(bucket: str) -
 
             png = await http.get(await disk.download_link("pic.png"))
             assert png.headers["content-type"] == "image/png"
-            assert "content-disposition" not in png.headers
+            assert png.headers["content-disposition"] == "inline"
 
             tampered = (await disk.download_link("pic.png")).replace("pic.png", "page.html")
             assert (await http.get(tampered)).status_code == 403
+    finally:
+        await disk.close()
+
+
+async def test_s3_download_ignores_headers_the_uploader_chose(bucket: str) -> None:
+    disk = S3Disk("minio", bucket=bucket, **_settings())
+    try:
+        link = await disk.upload_link("u/pic.png", content_type="image/png", max_bytes=100)
+        evil = {
+            "Content-Disposition": 'attachment; filename="evil.html"',
+            "Cache-Control": "public, max-age=31536000",
+            "Content-Encoding": "gzip",
+        }
+        async with httpx.AsyncClient() as http:
+            put = await http.put(link.url, content=b"pixels", headers={**link.headers, **evil})
+            assert put.status_code == 200, put.text
+            got = await http.get(await disk.download_link("u/pic.png"), headers={"Accept-Encoding": "identity"})
+            assert got.content == b"pixels"
+            assert got.headers["content-disposition"] == "inline"
+            assert got.headers["cache-control"] == "private, no-store"
+            assert "content-encoding" not in got.headers or got.headers["content-encoding"] == "identity"
+            named = await http.get(await disk.download_link("u/pic.png", filename="mine.png"))
+            assert named.headers["content-disposition"].startswith('attachment; filename="mine.png"')
     finally:
         await disk.close()
 

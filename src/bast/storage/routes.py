@@ -26,32 +26,21 @@ is a folder, or under a file) is a 409.
 import re
 from collections.abc import AsyncIterator, Mapping
 from typing import Final
-from urllib.parse import quote
 
 from starlette.requests import ClientDisconnect, Request
 from starlette.responses import Response, StreamingResponse
 from starlette.routing import Route
 
 from bast.rest import error_body, json_response
-from bast.storage.disk import check_content_type
+from bast.storage.headers import attachment, response_content_type, served_inline
 from bast.storage.local import LocalDisk
 
 PATH: Final = "/storage/{disk}/{path:path}"
-
-INLINE_TYPES: Final = frozenset(
-    {"image/png", "image/jpeg", "image/gif", "image/webp", "image/avif", "application/pdf", "text/plain"}
-)
-"""Media types served inline (besides every `audio/*` and `video/*`); everything else is an attachment."""
-_INLINE_FAMILIES: Final = ("audio/", "video/")
 
 _GET_PARAMS: Final = frozenset({"expires", "signature", "filename"})
 _PUT_PARAMS: Final = frozenset({"expires", "signature", "content_type", "max_bytes"})
 _DIGITS: Final = re.compile(r"[0-9]{1,15}")
 _EXPIRES: Final = re.compile(r"[1-9][0-9]{0,14}")  # one spelling per value: no leading zeros
-_OCTET_STREAM: Final = "application/octet-stream"
-CHARSETS: Final = frozenset({"utf-8", "us-ascii", "iso-8859-1", "utf-16", "utf-16le", "utf-16be"})
-"""The charsets a `text/*` download is sent with; any other is dropped (no UTF-7 style tricks)."""
-_FALLBACK_UNSAFE: Final = re.compile(r"[^A-Za-z0-9 !#$&'()+,.=@^_`{}~\[\]-]")
 
 
 def storage_routes(disks: Mapping[str, LocalDisk]) -> list[Route]:
@@ -62,39 +51,6 @@ def storage_routes(disks: Mapping[str, LocalDisk]) -> list[Route]:
         return await _serve(served, request)
 
     return [Route(PATH, endpoint, methods=["GET", "PUT"])]  # Starlette adds HEAD to GET
-
-
-def response_content_type(stored: str | None) -> str:
-    """The `Content-Type` a download is sent with: the stored type's lowercased `type/subtype`,
-    plus its `charset` for `text/*` when it is one of `CHARSETS`; `application/octet-stream` when there is none or it does not
-    parse cleanly (`check_content_type`)."""
-    if stored is None:
-        return _OCTET_STREAM
-    try:
-        check_content_type(stored)
-    except ValueError:
-        return _OCTET_STREAM
-    essence, *parameters = (part.strip() for part in stored.split(";"))
-    essence = essence.lower()
-    if essence.startswith("text/"):
-        for parameter in parameters:
-            name, value = parameter.split("=", 1)
-            if name.lower() == "charset" and value.lower() in CHARSETS:
-                return f"{essence}; charset={value.lower()}"
-    return essence
-
-
-def served_inline(content_type: str) -> bool:
-    """Whether a download sent as `content_type` (a `response_content_type` value) may be shown in
-    the browser rather than saved."""
-    essence = content_type.split(";", 1)[0]
-    return essence in INLINE_TYPES or essence.startswith(_INLINE_FAMILIES)
-
-
-def attachment(filename: str) -> str:
-    """A `Content-Disposition: attachment` value for `filename` (RFC 6266 / RFC 8187)."""
-    fallback = _FALLBACK_UNSAFE.sub("_", filename)
-    return f"attachment; filename=\"{fallback}\"; filename*=UTF-8''{quote(filename, safe='')}"
 
 
 def _forbidden() -> Response:

@@ -437,14 +437,14 @@ async def test_s3_download_link_forces_a_safe_type_and_attachment(fake: list[Fak
     assert sign["operation"] == "get_object"
     assert sign["ExpiresIn"] == 300
     assert sign["Params"]["Bucket"] == "my-bucket" and sign["Params"]["Key"] == "f"
-    assert sign["Params"]["ResponseContentType"] == "text/html"
+    assert sign["Params"]["ResponseContentType"] == "application/octet-stream"
     assert sign["Params"]["ResponseContentDisposition"] == "attachment"
 
     stored("image/png")
     await disk.download_link("f")
     params = client.params("generate_presigned_url")[-1]["Params"]
     assert params["ResponseContentType"] == "image/png"
-    assert "ResponseContentDisposition" not in params  # inline-safe, no filename
+    assert params["ResponseContentDisposition"] == "inline"  # inline-safe, no filename: said explicitly
 
     stored("Text/Plain; charset=UTF-7")
     await disk.download_link("f")
@@ -456,9 +456,27 @@ async def test_s3_download_link_forces_a_safe_type_and_attachment(fake: list[Fak
     assert client.params("generate_presigned_url")[-1]["Params"]["ResponseContentType"] == "application/octet-stream"
 
     stored("image/svg+xml")
+    await disk.download_link("f")
+    params = client.params("generate_presigned_url")[-1]["Params"]
+    assert params["ResponseContentType"] == "application/octet-stream"
+    assert params["ResponseContentDisposition"] == "attachment"
+
     await disk.download_link("f", filename="drawing é.svg")
     disposition = client.params("generate_presigned_url")[-1]["Params"]["ResponseContentDisposition"]
     assert disposition == "attachment; filename=\"drawing _.svg\"; filename*=UTF-8''drawing%20%C3%A9.svg"
+    await disk.close()
+
+
+async def test_s3_download_link_overrides_every_header_the_uploader_could_set(fake: list[FakeClient]) -> None:
+    disk = _disk()
+    await disk.exists("warm")
+    for stored in ("image/png", "text/html", "video/mp4"):
+        fake[0].objects["f"] = {"ContentType": stored}
+        await disk.download_link("f")
+        params = fake[0].params("generate_presigned_url")[-1]["Params"]
+        assert params["ResponseCacheControl"] == "private, no-store"
+        assert params["ResponseContentEncoding"] == "identity"
+        assert "ResponseContentDisposition" in params
     await disk.close()
 
 
@@ -555,6 +573,50 @@ def test_bast_storage_imports_without_aiobotocore() -> None:
     )
     result = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
+
+
+def test_s3_import_loads_no_mail_and_no_routes() -> None:
+    code = (
+        "import sys, bast.storage.s3\n"
+        "bad = [m for m in sys.modules if m.startswith('bast.mail') or m == 'bast.storage.routes' or m == 'starlette']\n"
+        "assert not bad, bad\n"
+    )
+    result = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+
+
+def test_header_rules_and_endpoint_check_live_in_neutral_modules() -> None:
+    from bast._net import is_safe_endpoint
+    from bast.mail.transports.http import is_safe_endpoint as mail_one
+    from bast.storage import headers, routes
+
+    assert mail_one is is_safe_endpoint
+    assert routes.response_content_type is headers.response_content_type
+    assert routes.served_inline is headers.served_inline
+    assert routes.attachment is headers.attachment
+    assert headers.INLINE_TYPES and headers.CHARSETS
+
+
+async def test_s3_close_waits_for_a_client_being_made(monkeypatch: pytest.MonkeyPatch) -> None:
+    made: list[FakeClient] = []
+
+    class SlowContext(FakeContext):
+        async def __aenter__(self) -> FakeClient:
+            await asyncio.sleep(0.05)
+            return await super().__aenter__()
+
+    def create_client(**settings: Any) -> SlowContext:
+        client = FakeClient()
+        made.append(client)
+        return SlowContext(client)
+
+    monkeypatch.setattr(s3_module, "_create_client", create_client)
+    disk = _disk()
+    using = asyncio.create_task(disk.exists("a"))
+    await asyncio.sleep(0.01)
+    await disk.close()  # while the client is being made
+    await using
+    assert made[0].exited  # not leaked: close waited, then closed it
 
 
 def test_s3_client_per_event_loop(fake: list[FakeClient]) -> None:

@@ -29,9 +29,11 @@ A file stored without a content type is sent as `binary/octet-stream` (what S3 i
 reads back as no content type; a file stored with that exact type reads back the same way.
 
 Download links are presigned `GetObject` URLs. They override the response headers the way the local
-disk's links do: `ResponseContentType` is the stored type normalised by
-`bast.storage.routes.response_content_type`, and `ResponseContentDisposition` is `attachment`
-(with the RFC 6266 filename) unless the type is on the inline allowlist and no filename is given. S3
+disk's links do, and sign every one so a holder of an upload link cannot choose them:
+`ResponseContentType` is the stored type normalised by `bast.storage.headers.response_content_type`
+when it is on the inline allowlist and `application/octet-stream` otherwise, `ResponseContentDisposition`
+is `attachment` (with the RFC 6266 filename) unless the type is inline-safe and no filename is given
+(then `inline`), `ResponseCacheControl` is `private, no-store` and `ResponseContentEncoding` is `identity`. S3
 cannot add `X-Content-Type-Options: nosniff` to such a response; the forced safe type and the
 attachment disposition are what keep a stored HTML or SVG file from running on your origin. Upload
 links are presigned `PutObject` URLs with the content type signed; S3 cannot cap the size of a
@@ -59,7 +61,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Final
 
 from bast.errors import ConfigurationError
-from bast.mail.transports.http import is_safe_endpoint
+from bast._net import is_safe_endpoint
 from bast.storage.disk import (
     DEFAULT_LINK_LIFETIME,
     StoredFile,
@@ -69,7 +71,7 @@ from bast.storage.disk import (
     check_link_lifetime,
 )
 from bast.storage.paths import clean_path
-from bast.storage.routes import attachment, response_content_type, served_inline
+from bast.storage.headers import attachment, response_content_type, served_inline
 
 logger = logging.getLogger("bast.storage")
 
@@ -248,11 +250,14 @@ class S3Disk:
             return self._client
 
     async def close(self) -> None:
-        context, self._client, self._context = self._context, None, None
-        if context is None or self._loop is not asyncio.get_running_loop():
-            return  # nothing made, or its loop is not this one (and may be closed)
-        with contextlib.suppress(Exception):
-            await context.__aexit__(None, None, None)
+        if self._loop is not asyncio.get_running_loop() or self._lock is None:
+            self._client = self._context = None  # its loop is not this one (and may be closed)
+            return
+        async with self._lock:  # not while a client is being made
+            context, self._client, self._context = self._context, None, None
+            if context is not None:
+                with contextlib.suppress(Exception):
+                    await context.__aexit__(None, None, None)
 
     async def _run[T](self, path: str, work: Callable[[Any], Awaitable[T]]) -> T:
         """Run `work(client)`; a failure is re-raised as `_translate` makes it, outside the `except`
@@ -413,11 +418,20 @@ class S3Disk:
         except FileNotFoundError:
             stored = None  # not uploaded yet: the safest defaults below
         served = response_content_type(stored)
-        params: dict[str, Any] = {"Bucket": self._bucket, "Key": key, "ResponseContentType": served}
-        if filename is not None:
-            params["ResponseContentDisposition"] = attachment(filename)
-        elif not served_inline(served):
-            params["ResponseContentDisposition"] = "attachment"
+        inline = served_inline(served)
+        if not inline:
+            served = "application/octet-stream"
+        # Every header an uploader could have stored with the object is overridden by the link.
+        params: dict[str, Any] = {
+            "Bucket": self._bucket,
+            "Key": key,
+            "ResponseContentType": served,
+            "ResponseCacheControl": "private, no-store",
+            "ResponseContentEncoding": "identity",
+            "ResponseContentDisposition": (
+                attachment(filename) if filename is not None else "inline" if inline else "attachment"
+            ),
+        }
         url = await self._run(
             key,
             lambda client: client.generate_presigned_url(

@@ -104,8 +104,17 @@ jobs:
 
   test-s3:
     runs-on: ubuntu-latest
+    services:
+      minio:
+        # The last public MinIO build (the project and its official images are archived), pinned by digest.
+        image: bitnamilegacy/minio@sha256:451fe6858cb770cc9d0e77ba811ce287420f781c7c1b806a386f6896471a349c
+        env:
+          MINIO_ROOT_USER: minioadmin
+          MINIO_ROOT_PASSWORD: minioadmin123
+        ports:
+          - 9000:9000
     env:
-      TEST_S3_URL: http://minioadmin:minioadmin@127.0.0.1:9000
+      TEST_S3_URL: http://minioadmin:minioadmin123@127.0.0.1:9000
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
@@ -114,17 +123,16 @@ jobs:
           python-version: "3.12"
           enable-cache: true
           cache-dependency-glob: uv.lock
-      - name: Start MinIO
+      - name: Wait for MinIO
         run: |
-          curl -sSfL -o "$RUNNER_TEMP/minio" https://dl.min.io/server/minio/release/linux-amd64/minio
-          chmod +x "$RUNNER_TEMP/minio"
-          MINIO_ROOT_USER=minioadmin MINIO_ROOT_PASSWORD=minioadmin \
-            "$RUNNER_TEMP/minio" server "$RUNNER_TEMP/minio-data" --address 127.0.0.1:9000 > "$RUNNER_TEMP/minio.log" 2>&1 &
-          for i in $(seq 1 30); do
+          for _ in $(seq 1 60); do
             curl -sf http://127.0.0.1:9000/minio/health/live && exit 0
             sleep 1
           done
-          cat "$RUNNER_TEMP/minio.log"
+          echo "MinIO did not become healthy" >&2
           exit 1
       - run: uv sync --locked --extra dev
-      - run: uv run pytest -v -m s3
+      - name: Run the S3 tests (none may be skipped)
+        run: |
+          uv run pytest -v -m s3 -rs | tee s3.log
+          ! grep -E "SKIPPED|skipped" s3.log

@@ -13,7 +13,7 @@ import pytest
 from pydantic import SecretStr
 
 from bast import Bast, Settings, events, hooks
-from bast._context import Actor, context, open_context, system
+from bast._context import ANONYMOUS, Actor, context, open_context, system
 from bast.database import engine as bast_db
 from bast.errors import PolicyDenied
 from bast.models import registry
@@ -161,3 +161,30 @@ async def test_a_public_rest_action_without_an_organization_reads_nothing(app: B
     assert response.status_code == 403
     assert response.json()["error"]["code"] == "forbidden"
     assert "organization two" not in response.text
+
+
+@pytest.mark.parametrize("via", ["internal", "job", "rest"])
+async def test_an_anonymous_actor_without_an_organization_is_refused_everywhere(with_organizations: Disks, via: Any) -> None:
+    async with open_context(
+        actor=ANONYMOUS, org=None, via=via, label="t", defer_events=False, read_only=False, audit_writes=False
+    ):
+        with pytest.raises(PolicyDenied, match="organization"):
+            disk()
+        assert disk(unscoped=True).organization_id is None  # the explicit way out still works
+
+
+async def test_bast_context_with_the_anonymous_actor_is_refused(with_organizations: Disks) -> None:
+    async with context(actor=ANONYMOUS, org=None):
+        with pytest.raises(PolicyDenied):
+            disk()
+
+
+async def test_an_anonymous_actor_in_an_organization_is_scoped(with_organizations: Disks, root: Path) -> None:
+    async with context(actor=ANONYMOUS, org=4):
+        await disk().put("a.txt", b"a")
+    assert (root / "files" / "org-4" / "a.txt").read_bytes() == b"a"
+
+
+async def test_an_anonymous_actor_without_organizations_is_not_refused(without_organizations: Disks) -> None:
+    async with context(actor=ANONYMOUS, org=None):
+        assert disk().organization_id is None

@@ -1111,10 +1111,21 @@ raises `PolicyDenied` (a `403` in an action) instead of handing out the whole di
 - with no context at all: an event handler (handlers run after the commit, with no context) or a
   bare script;
 - in a context that came through a door (REST, GraphQL, a tool) without an organization, such as a
-  public action or a request with no organization header.
+  public action or a request with no organization header;
+- in any context acting as the anonymous actor without an organization: `bast.context(actor=ANONYMOUS)`,
+  or a job queued anonymously (from a public action, say) with no organization.
 
 A context your own code opens with `bast.context(...)` (usually with a system actor), and a job
-queued with no organization, get the whole disk: paths as given, every organization's files.
+queued with no organization by anyone but the anonymous actor, get the whole disk: paths as given,
+every organization's files. Two rules follow:
+
+- **Never take the organization from request input.** The id you pass to `for_organization(id)`, or
+  the `org` of a context you open, must come from something your code trusts (a record loaded in
+  the caller's organization, an event payload your code built), never from a field or header a
+  client sent.
+- **A job queued from a request without an organization runs unscoped** (when the caller is signed
+  in, but has no organization: a user without one, an API key acting globally). Such a job reaches
+  every organization's files, so it must not take paths from client input.
 Code that means to reach past the scoping says so:
 
 ```python

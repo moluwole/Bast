@@ -37,9 +37,13 @@ a job queued in organization 1 (or by a `per_organization` schedule entry) write
 
 With the `organizations` feature on, `disk()` fails closed (PolicyDenied) where it cannot tell
 whose files are meant: with no context at all (event handlers, which run after the commit with
-none, and bare scripts), and in a context that came through a door (REST, GraphQL, a tool) without
-an organization, such as a public action. A context code opens itself (`bast.context(...)`, usually
-with a system actor) or a job queued with no organization gets the disk itself, unscoped. The explicit ways out:
+none, and bare scripts), in a context that came through a door (REST, GraphQL, a tool) without
+an organization, such as a public action, and in any context acting as the anonymous actor without
+an organization (a `bast.context(actor=ANONYMOUS)`, a job queued anonymously). A context code opens
+itself (`bast.context(...)`, usually with a system actor) or a job queued with no organization by
+anyone else gets the disk itself, unscoped. Never take the id for `for_organization(id)`, or the
+organization of a context you open, from request input; and a job queued from a request without an
+organization runs unscoped, so it must not take paths from client input. The explicit ways out:
 `disk(name, unscoped=True)` is the whole disk, paths as given, and `.for_organization(id)` on it is
 one organization's view. So an event handler uses `disk(unscoped=True).for_organization(payload_org)`
 or opens a `bast.context(...)` in the organization. A view cannot be switched to another
@@ -233,8 +237,8 @@ def disk(name: str | None = None, *, unscoped: bool = False) -> DiskView:
     """The disk `name` (the default, `STORAGE_DISK`, for None). Inside a context acting in an
     organization, that organization's view. With the `organizations` feature on, it fails closed:
     PolicyDenied with no context at all (an event handler, a script) or in a context that came
-    through a door (REST, GraphQL, a tool) without an organization. Other contexts without an
-    organization (system code, jobs) get the disk itself, unscoped. `unscoped=True` always returns
+    through a door (REST, GraphQL, a tool) or acting as the anonymous actor, without an organization.
+    Other contexts without an organization (system code, jobs queued by it) get the disk itself, unscoped. `unscoped=True` always returns
     the disk itself, for code that means it (and `.for_organization(id)` on it is one organization's
     view). See the module docstring."""
     from bast._context import current_context
@@ -260,7 +264,7 @@ def disk(name: str | None = None, *, unscoped: bool = False) -> DiskView:
         return chosen
     if ctx.organization_id is not None:
         return chosen.for_organization(ctx.organization_id)
-    if organizations and ctx.via in DOORS:
+    if organizations and (ctx.via in DOORS or ctx.actor.type == "anonymous"):
         raise PolicyDenied("This needs an organization: files belong to one, and this request names none")
     return chosen
 

@@ -1,0 +1,375 @@
+# Configuration
+
+!!! note "Where we are in the notes app"
+    **Start:** the project from [Your project](project-structure.md#your-first-endpoint): `panther
+    new notes` plus a public `Ping` action. **End of this page:** the `database` and `auth` features
+    are on, the database is migrated, and you have registered a user and hold an access token.
+
+A Bast app is configured in two places:
+
+- **Features**, in `config/app.py`: *what the app is made of*. Each feature is a list entry, such as
+  `"database"` or `"auth"`. This file is code, and it is committed.
+- **Settings**, in environment variables or `.env`: *how this copy of the app connects and
+  behaves*. Examples are the database URL, the signing key and token lifetimes. Settings change
+  from one machine or environment to the next, and secrets live here.
+
+When the app starts, Bast reads both and checks them against each other. If something is missing,
+such as a feature that needs another feature, a setting or a package, the app stops with a message
+that names the fix. Problems never wait until the first request.
+
+## Features
+
+`config/app.py` defines one list:
+
+```python
+# config/app.py
+features: list[str] = ["database", "auth"]
+```
+
+Every feature is **off by default**, and a feature that is off costs nothing: its code is not even
+imported. With no features, Bast is a plain action server, with no database and nobody signed in.
+
+| Feature | Gives you | Needs |
+|---|---|---|
+| `database` | models, queries, migrations, one transaction per action | `DATABASE_URL` and the driver's extra (see [Databases](#databases)) |
+| `auth` | users, register/login, refresh tokens, API keys, roles | `database`, `APP_KEY` (32+ bytes), `Bast[auth]` |
+| `organizations` | tenancy: every record and role belongs to an organization | `auth` |
+| `audit` | one audit entry per mutating action | `database` |
+| `jobs` | background jobs, progress, schedules | `REDIS_URL` and `Bast[jobs]`, or `QUEUE_DRIVER=memory` |
+| `mail` | outgoing mail through named mailers | nothing for the console mailer; a from address and credentials to deliver. With `jobs` on too (mail is then sent from the queue): `APP_KEY` (32+ bytes) and `Bast[jobs]`, because queued mail is signed and encrypted with the key |
+| `storage` | files on named disks with expiring links | `APP_KEY` for the local disk; `Bast[s3]` for S3-compatible disks |
+
+Order in the list does not matter. Bast always loads features in dependency order. Each feature's
+full story is in [Features](modules.md).
+
+### Turning on the database and sign-in
+
+The notes app needs somewhere to keep notes and a way to know who wrote them, so it needs
+`database` and `auth`. Suppose you add only `auth` first:
+
+```python
+features: list[str] = ["auth"]
+```
+
+`panther run` stops at start-up and names the fix:
+
+```text
+Error: Importing app module 'app' failed: ConfigurationError: 'auth' needs 'database': add it to features in config/app.py
+```
+
+Add `database` too:
+
+```python
+features: list[str] = ["database", "auth"]
+```
+
+```text
+Error: Importing app module 'app' failed: ConfigurationError: DATABASE_URL is not set: the 'database' feature needs it (set it in the environment or .env)
+```
+
+Set the database URL in `.env`. A SQLite file needs no server, which suits development:
+
+```sh
+echo 'DATABASE_URL=sqlite+aiosqlite:///notes.db' >> .env
+```
+
+The `auth` feature brings its own tables: users, refresh tokens, API keys and roles. Create them
+with a migration ([Models](models.md#migrations) explains migrations), and start the server:
+
+```sh
+panther migration:create -m initial
+panther migration:run
+panther run
+```
+
+```text
+Created migrations/versions/20261204_af9b2362f58d_initial.py
+Migrated to head
+[INFO] Starting granian (main PID: 19663)
+[INFO] Listening at: http://127.0.0.1:8000
+```
+
+(Output on these pages is trimmed to the lines that matter. Here, Alembic's own `Generating ...`
+line and the worker start-up lines are left out.)
+
+Register a user. Without the `organizations` feature, registering takes an email, a password and a
+name, and answers with tokens:
+
+```sh
+curl -s localhost:8000/api/auth/register -H 'content-type: application/json' \
+  -d '{"email":"ada@example.com","password":"correct horse battery","name":"Ada"}'
+```
+
+```json
+{"access_token":"eyJhbGciOi...","refresh_token":"QdhdI5wy...","token_type":"bearer"}
+```
+
+Keep the access token in a shell variable, because the guides that follow send it with every call:
+
+```sh
+TOKEN=$(curl -s localhost:8000/api/auth/login -H 'content-type: application/json' \
+  -d '{"email":"ada@example.com","password":"correct horse battery"}' | jq -r .access_token)
+AUTH=(-H "Authorization: Bearer $TOKEN" -H 'content-type: application/json')
+```
+
+An access token lasts 15 minutes (`ACCESS_TOKEN_TTL`), which is shorter than reading the next
+pages. When a call answers `401`, run the two lines above again to get a fresh token, or exchange
+the refresh token at `POST /api/auth/refresh`. A token that is wrong or expired is refused before
+any of your code runs:
+
+```text
+{"error":{"code":"unauthenticated","message":"Invalid or expired access token","details":null}} [401]
+```
+
+## Settings
+
+Every setting is an environment variable. Bast reads it from the process environment and from a
+`.env` file in the directory the app starts in:
+
+- **A real environment variable wins** over the same name in `.env`. In production, set real
+  variables (or your platform's secrets) and leave `.env` out entirely.
+- Names are plain, with no prefix: `DATABASE_URL`, not `BAST_DATABASE_URL`. Case does not matter.
+- `.env` accepts comments, quotes and `export NAME=value` lines.
+- Every setting is optional at this level. Each feature checks the settings it needs when the app
+  starts.
+
+`.env.example` in your project lists nearly every setting with its default (`DATABASE_POOL_TIMEOUT`
+and `SPACES_PATH_STYLE` are not in it). The tables below explain them all.
+
+### General
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `APP_NAME` | `Bast` | The app's name. Bast itself does not use it yet; your code can read it |
+| `APP_KEY` | none | Signs access tokens, signed links and job envelopes. At least 32 bytes. See [`APP_KEY`](#app_key) |
+| `DEBUG` | `false` | Reserved: nothing in Bast reads it yet, so it changes nothing. Error details are never sent to clients either way |
+
+### Database
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `DATABASE_URL` | none | Which database to use; see [Databases](#databases) |
+| `DATABASE_POOL_SIZE` | `5` | Connections each process keeps open (not SQLite) |
+| `DATABASE_MAX_OVERFLOW` | `10` | Extra connections opened under load, beyond the pool |
+| `DATABASE_POOL_RECYCLE` | `1800` | Seconds before a pooled connection is replaced; `-1` for never |
+| `DATABASE_POOL_TIMEOUT` | `30` | Seconds a request waits for a free connection before it fails |
+| `DATABASE_POOL_PRE_PING` | `true` | Test a pooled connection before use, and replace it if the server dropped it |
+| `DATABASE_LOCK_TIMEOUT` | none | Seconds a statement may wait for a lock before it fails with `503 busy`; unset means the database's own default |
+
+### Sign-in, organizations and lists
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `ACCESS_TOKEN_TTL` | `900` | Seconds an access token is valid (15 minutes) |
+| `REFRESH_TOKEN_TTL` | `2592000` | Seconds a refresh token is valid (30 days) |
+| `ORGANIZATION_HEADER` | `X-Organization` | The request header that names the organization (`organizations` feature) |
+| `DEFAULT_PAGE_SIZE` | `25` | Items per page when a list call does not say |
+| `MAX_PAGE_SIZE` | `100` | The most items one page may hold |
+
+### Jobs, mail, storage and GraphQL
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `QUEUE_DRIVER` | `redis` | `redis` (shared with `panther worker`) or `memory` (this process only) |
+| `REDIS_URL` | none | The Redis server for `QUEUE_DRIVER=redis` |
+| `JOB_STATUS_RETENTION` | `604800` | Seconds a finished job's status can be read (7 days) |
+| `JOB_VISIBILITY_MARGIN` | `30` | Seconds after a job's time limit before it is handed out again (at least 10) |
+| `MAIL_MAILER` | `console` | The default mailer; see [Mail](modules.md#mail) for the `MAIL_*`, `MAILGUN_*`, `RESEND_KEY` and `SES_*` settings |
+| `MAIL_FROM_ADDRESS` | none | The default from address |
+| `APP_URL` | `http://127.0.0.1:8000` | Where the app is reached; local storage links point here |
+| `STORAGE_DISK` | `local` | The default disk; see [Storage](modules.md#storage) for `STORAGE_ROOT` and the `SPACES_*` settings |
+| `UPLOAD_MAX_BYTES` | `10485760` | The largest file an upload link may allow (10 MB) |
+| `GRAPHQL_MAX_DEPTH` | `10` | Deepest selection nesting a GraphQL query may have |
+| `GRAPHQL_MAX_ROOT_FIELDS` | `20` | Most root fields in one GraphQL operation |
+| `GRAPHQL_MAX_RELATION_LOADS` | `2000` | Most relation fields one GraphQL request may load |
+| `GRAPHQL_IDE` | `false` | Serve the GraphiQL page at `GET /graphql` |
+
+### Reading settings in your code
+
+Use `get_settings()`. It returns the same settings the app uses, from the environment and `.env`
+together:
+
+```python
+from bast.settings import get_settings
+
+settings = get_settings()
+settings.access_token_ttl          # 900
+settings.app_key.get_secret_value() if settings.app_key else None
+```
+
+Do not read settings with `os.environ`: it does not see values that come from `.env`. Secret
+settings (`APP_KEY`, `REDIS_URL`, `MAIL_PASSWORD`, `MAILGUN_SECRET`, `RESEND_KEY`, `SES_SECRET` and
+`SPACES_SECRET`) are `SecretStr` values, so they never show up in logs or tracebacks by accident.
+Call `.get_secret_value()` only where the real value is needed.
+
+`DATABASE_URL` is the exception: it usually holds a password but is a plain string, so nothing
+masks it. Never log or print it (or `get_settings()` as a whole). Keep it in the environment or
+your platform's secret store, and give the app a database user with only the rights it needs.
+
+Bast reads only its own settings: the ones above, plus the mail and storage ones in the pages
+they link to. It ignores other names in `.env`, so your app's own settings (an API key for a
+payment provider, say) can live there too. Read those with your own
+pydantic-settings class or `python-dotenv`.
+
+### `APP_KEY`
+
+`panther new` writes a random `APP_KEY` into `.env`. It must be at least 32 bytes, and it must stay
+the same across restarts and across every process of one app (servers, workers, the scheduler).
+It signs:
+
+- access tokens
+- local-disk download and upload links (`storage`)
+- queued jobs (`jobs`)
+
+To write a new one:
+
+```sh
+panther generate:key          # only if APP_KEY is empty
+panther generate:key --force  # replace an existing key
+```
+
+Replacing the key invalidates everything signed with the old one: access tokens are refused at
+their next use, and old links stop working. It does **not** sign anyone out. Refresh tokens are not
+signed with `APP_KEY`, so each client refreshes and carries on. Bast has no switch that ends every
+user's sessions at once; a password reset signs one user out everywhere (see [`auth`](modules.md#auth)).
+Jobs signed with the old key need care; see [Signed jobs, and rotating
+`APP_KEY`](modules.md#signed-jobs-and-rotating-app_key).
+
+## Databases
+
+The scheme at the front of `DATABASE_URL` picks the database and its async driver. The driver is
+an extra you install alongside Bast:
+
+| Database | `DATABASE_URL` | Install |
+|---|---|---|
+| SQLite | `sqlite+aiosqlite:///app.db` | `pip install 'Bast[sqlite]'` |
+| PostgreSQL | `postgresql+asyncpg://user:password@host/dbname` | `pip install 'Bast[postgres]'` |
+| MySQL | `mysql+asyncmy://user:password@host/dbname?charset=utf8mb4` | `pip install 'Bast[mysql]'` |
+| MariaDB | `mariadb+asyncmy://user:password@host/dbname?charset=utf8mb4` | `pip install 'Bast[mysql]'` |
+| SQL Server | `mssql+aioodbc://user:password@host:1433/dbname?driver=ODBC+Driver+18+for+SQL+Server` | `pip install 'Bast[mssql]'` and Microsoft's ODBC Driver 18 |
+| Oracle (best-effort) | `oracle+oracledb://user:password@host:1521/?service_name=NAME` | `pip install 'Bast[oracle]'` |
+
+Bast is not on PyPI yet, so while you install from a checkout, the extra goes on the editable
+install instead: `pip install -e ".[postgres]"` from the checkout.
+
+SQLite is fine for development and small single-server apps. PostgreSQL, MySQL 8.0.13+, MariaDB
+10.6+ and SQL Server 2017+ are supported for production. A password that contains `@` or other
+URL-special characters must be percent-encoded (`urllib.parse.quote_plus`). Per-database notes,
+such as SQL Server's snapshot-isolation requirement and MySQL's `utf8mb4`, are in
+[Database notes](modules.md#database-notes).
+
+On PostgreSQL and SQL Server, set `DATABASE_LOCK_TIMEOUT`. Those two databases let a statement
+wait for a lock for ever, so one stuck transaction can hang every request behind it. Until you set
+it, the app logs this at start-up (the walkthrough uses SQLite, so you will not see it there):
+
+```text
+WARNING bast.database: DATABASE_LOCK_TIMEOUT is not set: on PostgreSQL a statement waits for a lock with no limit, so a stuck transaction can hang requests. Set it (in seconds) to bound lock waits
+```
+
+The app still starts. A few seconds suits most apps: `DATABASE_LOCK_TIMEOUT=5`. A statement that
+waits longer than that fails, and the caller gets `503 busy` with `Retry-After: 1`. MySQL, MariaDB
+and SQLite have their own defaults, so they print no warning. See [Connection
+settings](modules.md#connection-settings) for what the setting does on each database.
+
+## Other configuration files
+
+Some features read a second file from `config/`, next to `app.py`. Each is plain Python that
+defines one name. Read settings in them with `get_settings()`, never `os.environ`.
+
+| File | Defines | Feature | Full reference |
+|---|---|---|---|
+| `config/mail.py` | `mailers`: named mailers (SMTP, Mailgun, Resend, SES, failover, your own) | `mail` | [Mailers](modules.md#mailers) |
+| `config/storage.py` | `disks`: named disks (local, S3-compatible) | `storage` | [Disks](modules.md#disks-and-configstoragepy) |
+| `config/schedule.py` | `schedule`: jobs that run on a timetable | `jobs` | [Recurring jobs](modules.md#recurring-jobs) |
+
+For example, two disks:
+
+```python
+# config/storage.py
+from bast.settings import get_settings
+
+settings = get_settings()
+
+disks = {
+    "local": {"driver": "local", "root": "storage"},
+    "media": {"driver": "s3", "bucket": "my-app-media", "region": "nyc3",
+              "endpoint": "https://nyc3.digitaloceanspaces.com",
+              "key": settings.spaces_key, "secret": settings.spaces_secret},
+}
+```
+
+Without these files, each feature uses its defaults: the console mailer, the local disk, and no
+schedule.
+
+## Configuring in code
+
+`Bast(...)` takes three optional arguments that override the files. They are mostly useful in
+tests and in apps laid out as a package:
+
+```python
+from bast import Bast, Settings
+
+# features from code instead of config/app.py
+app = Bast(modules=["models", "policies", "actions"], features=["database"])
+
+# settings from code (tests); fields you do not pass are still read from the environment and .env
+app = Bast(modules=[...], settings=Settings(database_url="sqlite+aiosqlite:///:memory:"))
+
+# a config package somewhere other than ./config (an app inside a package)
+app = Bast(modules=["myshop.models", ...], config_package="myshop.config")
+```
+
+An app given `features=[...]` reads no `config/` package at all, unless you also pass
+`config_package`.
+
+## Start-up errors
+
+When a check fails, `panther run` exits with an error. The real output starts with a `Usage:` line
+and a `Try '... --help'` line; the pages leave those out. These are the errors you are most likely to
+see, and the fix for each:
+
+| Message (abridged) | Fix |
+|---|---|
+| `'auth' needs 'database': add it to features in config/app.py` | Add the named feature. `organizations` needs `auth`; `audit` needs `database` |
+| `Unknown feature 'x': the features are database, auth, ...` | Fix the spelling in `features` |
+| `features must be a list of feature names` | Use a list of strings: `["database"]`, not `"database"` |
+| `DATABASE_URL is not set: the 'database' feature needs it` | Set `DATABASE_URL` in `.env` or the environment |
+| `'database' needs: pip install 'Bast[sqlite]' (DATABASE_URL uses aiosqlite)` | Install the driver the URL names |
+| `DATABASE_URL: '...' is synchronous, and Bast needs an async driver` | Use the async scheme from [Databases](#databases), e.g. `sqlite+aiosqlite://` |
+| `DATABASE_URL names a charset other than utf8mb4` | On MySQL/MariaDB use `charset=utf8mb4`, or leave it out |
+| `APP_KEY is not set: it signs access tokens` | `panther generate:key` |
+| `APP_KEY must be at least 32 bytes long` | If the line is empty (`APP_KEY=`), `panther generate:key`. If it holds a short key, `panther generate:key --force` |
+| `'auth' needs: pip install 'Bast[auth]'` | Install the extra it names (each feature names its own) |
+| `'jobs' needs REDIS_URL (or QUEUE_DRIVER=memory)` | Set `REDIS_URL`, or use the memory queue for development |
+| `'mail' with 'jobs' needs APP_KEY: queued mail is signed and encrypted with it` | `panther generate:key` |
+| `'mail' with 'jobs' needs an APP_KEY of at least 32 bytes` | `panther generate:key --force` |
+| `'mail' with 'jobs' needs: pip install 'Bast[jobs]'` | Install the extra: queued mail is encrypted with `cryptography` |
+| `<Model> needs the 'database' feature` | A model exists but `database` is off: add it |
+| `Unregistered policies: ...` | Register each named policy; see [Policies](policies.md) |
+
+Three warnings do not stop the app:
+
+- `No config/app.py found (searched ... and sys.path): every feature is off` means the app was
+  started from the wrong directory, so it found no feature list and runs with every feature off.
+  Start it from the project directory.
+
+- `DATABASE_URL is set but the 'database' feature is off: nothing will use it` means the URL is
+  ignored. Either add `database` or remove the URL.
+- `DATABASE_LOCK_TIMEOUT is not set: on PostgreSQL ...` (or SQL Server) means lock waits have no
+  limit. Set `DATABASE_LOCK_TIMEOUT`; see [Databases](#databases).
+
+## The notes app so far
+
+```text
+notes/
+├── app.py
+├── config/app.py      features: list[str] = ["database", "auth"]
+├── .env               DATABASE_URL=sqlite+aiosqlite:///notes.db (plus the generated APP_KEY)
+├── actions/ping.py    policy = "public"
+├── migrations/        the initial migration: auth's tables
+└── notes.db
+```
+
+Ada is registered, and `$TOKEN` and `$AUTH` hold her access token.
+
+**Next:** [Models](models.md) gives the notes app its tables.

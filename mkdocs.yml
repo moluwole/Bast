@@ -11,6 +11,12 @@ nav:
   - Home: index.md
   - Quickstart: quickstart.md
   - Concepts: concepts.md
+  - Building an app:
+      - Your project: project-structure.md
+      - Configuration: configuration.md
+      - Models: models.md
+      - Actions: actions.md
+      - Policies: policies.md
   - Features: modules.md
   - AI safety: ai-safety.md
   - Deploying: deploying.md

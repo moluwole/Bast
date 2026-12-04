@@ -11,7 +11,7 @@ from typing import Any
 from bast import Action, Context, Job, policy
 from bast._context import Actor, Via
 from bast.auth import User
-from bast.errors import NotRetryable
+from bast.errors import InvalidInput, NotFound, NotRetryable, PolicyDenied
 
 
 @dataclass(frozen=True)
@@ -116,6 +116,35 @@ class AlwaysFails(Job):
     async def handle(self, ctx: Context) -> None:
         runs.append(Run("always_fails", ctx.actor, ctx.organization_id, ctx.via, {}))
         raise RuntimeError("the secret detail of a failure")
+
+
+class RefusesInAGroup(Job):
+    """A TaskGroup child refuses, so an exception group leaves the job: with NotFound (`not_found`),
+    InvalidInput (`invalid`), InvalidInput inside nested groups (`nested`), PolicyDenied (`denied`), two
+    refusals (`several`), or an error that is not a refusal (`plain`)."""
+
+    policy = "jobs.anyone"
+    retries = 2
+    backoff = 0
+
+    async def handle(self, ctx: Context, shape: str) -> None:
+        runs.append(Run("refuses_in_a_group", ctx.actor, ctx.organization_id, ctx.via, {"shape": shape}))
+
+        async def child() -> None:
+            if shape == "not_found":
+                raise NotFound("gone")
+            if shape == "invalid":
+                raise InvalidInput("wrong")
+            if shape == "nested":
+                raise ExceptionGroup("inner", [ExceptionGroup("innermost", [InvalidInput("wrong")])])
+            if shape == "plain":
+                raise RuntimeError("not a refusal")
+            if shape == "denied":
+                raise PolicyDenied("not allowed")
+            raise ExceptionGroup("several", [NotFound("gone"), InvalidInput("wrong")])
+
+        async with asyncio.TaskGroup() as group:
+            group.create_task(child())
 
 
 class Refused(Exception, NotRetryable):

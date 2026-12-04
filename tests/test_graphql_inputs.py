@@ -6,17 +6,21 @@ dict REST would have sent, so `run_action` validates it exactly as for REST.
 """
 
 import os
+import subprocess
 import sys
+import types
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Annotated, Any, Literal, NotRequired, TypedDict
+from typing import Annotated, Any, Literal, NotRequired, TypedDict, cast
 
 import httpx
 import pytest
 from pydantic import (
+    ModelWrapValidatorHandler,
+    model_validator,
     AliasChoices,
     AliasGenerator,
     AliasPath,
@@ -745,3 +749,630 @@ async def test_default_config_keeps_the_typed_dict_typed(inherit_client: httpx.A
     assert codes(invalid) == ["validation_error"]
     assert invalid["errors"][0]["extensions"]["details"] == rest_details
     assert sorted(tuple(d["loc"]) for d in rest_details) == [("other", "first_plain", "unit_price"), ("plain", 0, "unit_price")]
+
+
+# --- cycles of required input objects -------------------------------------------------------------
+#
+# GraphQL refuses an input object that cannot be given a finite value: one reaching itself through
+# fields that are each a non-null input object (a list, even non-null, can be empty; a nullable
+# field can be null). The field closing such a cycle is `JSON` (still non-null) instead.
+
+
+class CycleA(BaseModel):
+    """Reaches itself through `CycleB.a`."""
+
+    name: str = Field(validation_alias="title")
+    b: "CycleB"
+
+
+class CycleB(BaseModel):
+    a: CycleA
+    note: str | None = None
+
+
+class Chain(BaseModel):
+    label: str
+    next: "Chain"
+
+
+class Ping(BaseModel):
+    pong: "Pong"
+
+
+class Pong(BaseModel):
+    ping: Ping | None = None  # the nullable link: a finite value exists
+
+
+class Branch(BaseModel):
+    label: str
+    children: list["Branch"]  # an empty list ends it
+
+
+CycleA.model_rebuild()  # resolve the forward references, as an app would before using them
+Ping.model_rebuild()
+
+
+class IntoCycle(BaseModel):
+    """Not on the cycle itself, only pointing into it."""
+
+    a: CycleA
+
+
+class AaaInto(BaseModel):
+    """Points into the A/B cycle from the other side, and its type name sorts before both."""
+
+    b: CycleB
+
+
+class Tri1(BaseModel):
+    to2: "Tri2"
+
+
+class Tri2(BaseModel):
+    to3: "Tri3"
+    back1: Tri1  # a second cycle through the same types
+
+
+class Tri3(BaseModel):
+    to1: Tri1
+
+
+Tri1.model_rebuild()
+Tri2.model_rebuild()
+
+
+class Knot(BaseModel):
+    """A required cycle with a finite value after all: `{"title": ...}` without `loop` is a leaf."""
+
+    label: str = Field(validation_alias="title")
+    loop: "Loop"
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def leaf(cls, data: Any, handler: ModelWrapValidatorHandler["Knot"]) -> "Knot":
+        if isinstance(data, dict) and "loop" not in data and isinstance(data.get("title"), str):  # pyright: ignore[reportUnknownMemberType]
+            return cls.model_construct(label=cast(str, data["title"]))
+        return handler(data)
+
+
+class Loop(BaseModel):
+    knot: Knot
+
+
+Knot.model_rebuild()
+
+
+def test_a_required_cycle_is_closed_by_a_json_field() -> None:
+    class Loop(Action):
+        """Loop."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context, a: CycleA, into: IntoCycle | None = None) -> None:
+            return None
+
+    sdl = sdl_for(Loop)
+    assert "loop(a: CycleAInput!, into: IntoCycleInput): Boolean" in sdl
+    assert "  b: CycleBInput!\n" in block(sdl, "input CycleAInput") + "\n"
+    cycle_b = block(sdl, "input CycleBInput") + "\n"
+    assert "  a: JSON!\n" in cycle_b and "  note: String\n" in cycle_b
+    assert "  a: CycleAInput!\n" in block(sdl, "input IntoCycleInput") + "\n"
+    assert sdl_for(Loop) == sdl
+
+
+def test_the_closing_field_does_not_depend_on_the_actions() -> None:
+    class LoopFromA(Action):
+        """Enters the cycle at `CycleA`."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context, a: CycleA) -> None:
+            return None
+
+    class LoopFromB(Action):
+        """Enters the cycle at `CycleB`."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context, b: CycleB) -> None:
+            return None
+
+    # Walked from the types sorted by name: `CycleAInput` first, so `CycleBInput.a` closes it,
+    # whichever end an action enters at (entered at `CycleB` only, `CycleAInput` is then unused).
+    for sdl in (sdl_for(LoopFromA), sdl_for(LoopFromB), sdl_for(LoopFromA, LoopFromB)):
+        assert "  a: JSON!\n" in block(sdl, "input CycleBInput") + "\n"
+    assert "  b: CycleBInput!\n" in block(sdl_for(LoopFromA), "input CycleAInput") + "\n"
+    assert "input CycleAInput" not in sdl_for(LoopFromB)
+    both = sdl_for(LoopFromA, LoopFromB)
+    assert "  b: CycleBInput!\n" in block(both, "input CycleAInput") + "\n"
+    reordered = sdl_for(LoopFromB, LoopFromA)  # root fields follow the actions; the input types do not
+    for header in ("input CycleAInput", "input CycleBInput"):
+        assert block(reordered, header) == block(both, header)
+    assert reordered.split("type Mutation", 1)[0] == both.split("type Mutation", 1)[0]
+
+
+def test_an_unrelated_type_pointing_into_the_cycle_does_not_move_the_closing_field() -> None:
+    class UsesA(Action):
+        """Uses A."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context, a: CycleA) -> None:
+            return None
+
+    class UsesAaaInto(Action):
+        """`AaaIntoInput` sorts first and enters the cycle at `CycleB`."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context, into: AaaInto) -> None:
+            return None
+
+    for sdl in (sdl_for(UsesA), sdl_for(UsesA, UsesAaaInto), sdl_for(UsesAaaInto, UsesA)):
+        assert "  b: CycleBInput!\n" in block(sdl, "input CycleAInput") + "\n"
+        assert "  a: JSON!\n" in block(sdl, "input CycleBInput") + "\n"
+    assert "  b: CycleBInput!\n" in block(sdl_for(UsesA, UsesAaaInto), "input AaaIntoInput") + "\n"
+
+
+def test_a_required_self_reference_is_json() -> None:
+    class Follow(Action):
+        """Follow."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context, chain: Chain) -> None:
+            return None
+
+    sdl = sdl_for(Follow)
+    assert "follow(chain: ChainInput!): Boolean" in sdl
+    chain = block(sdl, "input ChainInput") + "\n"
+    assert "  label: String!\n" in chain and "  next: JSON!\n" in chain
+
+
+def test_cycles_a_finite_value_can_end_stay_typed() -> None:
+    class Bounce(Action):
+        """Bounce."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context, ping: Ping, branch: Branch) -> None:
+            return None
+
+    sdl = sdl_for(Bounce)
+    assert "bounce(ping: PingInput!, branch: BranchInput!): Boolean" in sdl
+    assert "  pong: PongInput!\n" in block(sdl, "input PingInput") + "\n"
+    assert "  ping: PingInput\n" in block(sdl, "input PongInput") + "\n"
+    assert "  children: [BranchInput!]!\n" in block(sdl, "input BranchInput") + "\n"
+    assert "JSON" not in sdl
+
+
+def test_the_schema_with_cycles_is_the_same_under_every_hash_seed() -> None:
+    """Stability, not a probe for one mechanism: two overlapping cycles, a self-reference and types
+    pointing into a cycle from either side, built in separate interpreters with different seeds."""
+    script = (
+        "from bast import Action, Context\n"
+        "from bast import graphql as g\n"
+        "from bast.actions import spec_for\n"
+        "from tests.test_graphql_inputs import AaaInto, Chain, CycleA, IntoCycle, Tri1, Tri3\n"
+        "class Seeded(Action):\n"
+        "    'Seeded.'\n"
+        "    policy = 'public'\n"
+        "    async def handle(self, ctx: Context, into: IntoCycle, tri: Tri3, aaa: AaaInto, chain: Chain, a: CycleA, tri1: Tri1) -> None:\n"
+        "        return None\n"
+        "print(g.build_schema([spec_for(Seeded)]))\n"
+    )
+    root = Path(__file__).resolve().parent.parent
+    outputs: set[str] = set()
+    for seed in ("0", "1", "12345"):
+        env = {**os.environ, "PYTHONHASHSEED": seed}
+        done = subprocess.run([sys.executable, "-c", script], cwd=root, env=env, capture_output=True, text=True, check=False)
+        assert done.returncode == 0, done.stderr
+        outputs.add(done.stdout)
+    assert len(outputs) == 1
+    [sdl] = outputs
+    assert "  a: JSON!\n" in block(sdl, "input CycleBInput") + "\n"
+    # Walked from `Tri1Input`, the smallest name in its component, whichever type the action names.
+    assert "  to2: Tri2Input!\n" in block(sdl, "input Tri1Input") + "\n"
+    tri2 = block(sdl, "input Tri2Input") + "\n"
+    assert "  to3: Tri3Input!\n" in tri2 and "  back1: JSON!\n" in tri2
+    assert "  to1: JSON!\n" in block(sdl, "input Tri3Input") + "\n"
+
+
+@pytest.fixture
+async def cycle_client(tmp_path: Path) -> AsyncIterator[httpx.AsyncClient]:
+    received.clear()
+
+    class TakeCycle(Action):
+        """Take a value of a required cycle (none is finite: every value is invalid)."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context, a: CycleA, chain: Chain | None = None) -> int:
+            received.append({"a": a, "chain": chain})
+            return 1
+
+    sys.modules.pop(APP_MODULE, None)
+    app = Bast(modules=[APP_MODULE], features=ALL_FEATURES, settings=_settings(tmp_path))
+    engine = app.database.engine
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(registry.metadata.create_all)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as c:
+            yield c
+    finally:
+        async with engine.begin() as conn:
+            await conn.run_sync(registry.metadata.drop_all)
+        await engine.dispose()
+        bast_db.reset()
+
+
+TAKE_CYCLE = "mutation($a: CycleAInput!, $chain: ChainInput) { takeCycle(a: $a, chain: $chain) }"
+
+
+async def test_a_json_closing_field_behaves_as_over_rest(cycle_client: httpx.AsyncClient) -> None:
+    client = cycle_client
+    # Inside the JSON field the client writes REST keys (`title`, not `name`), as it would over REST.
+    for inner, chain in (
+        ({"title": 1, "b": {"a": {"title": "deep"}}}, {"label": "x", "next": {"label": 2}}),
+        ({"name": "not a REST key"}, None),
+        ("not an object", {"label": "x", "next": ["not an object"]}),
+    ):
+        graphql_a = {"name": "top", "b": {"a": inner, "note": "n"}}
+        rest_a = {"title": "top", "b": {"a": inner, "note": "n"}}
+        rest_body: dict[str, Any] = {"a": rest_a} if chain is None else {"a": rest_a, "chain": chain}
+        rest = await client.post("/api/take-cycle", json=rest_body)
+        assert rest.status_code == 422, rest.text
+        rest_details = rest.json()["error"]["details"]
+        body = await gql(client, TAKE_CYCLE, a=graphql_a, chain=chain)
+        assert codes(body) == ["validation_error"], body
+        assert body["errors"][0]["extensions"]["details"] == rest_details
+        assert any(tuple(d["loc"][:3]) == ("a", "b", "a") for d in rest_details), rest_details
+    assert received == []
+
+
+@pytest.fixture
+async def knot_client(tmp_path: Path) -> AsyncIterator[httpx.AsyncClient]:
+    received.clear()
+
+    class TakeKnot(Action):
+        """Take a knot (a required cycle a finite value fills)."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context, knot: Knot) -> str:
+            received.append(knot)
+            return f"{knot.label}/{knot.loop.knot.label}"
+
+    sys.modules.pop(APP_MODULE, None)
+    app = Bast(modules=[APP_MODULE], features=ALL_FEATURES, settings=_settings(tmp_path))
+    engine = app.database.engine
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(registry.metadata.create_all)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as c:
+            yield c
+    finally:
+        async with engine.begin() as conn:
+            await conn.run_sync(registry.metadata.drop_all)
+        await engine.dispose()
+        bast_db.reset()
+
+
+async def test_a_json_closing_field_reaches_the_action_as_over_rest(knot_client: httpx.AsyncClient) -> None:
+    client = knot_client
+    introspect = '{ __type(name: "LoopInput") { inputFields { name type { kind ofType { name } } } } }'
+    schema = await gql(client, introspect)
+    assert schema["data"]["__type"]["inputFields"] == [{"name": "knot", "type": {"kind": "NON_NULL", "ofType": {"name": "JSON"}}}]
+    # The JSON field carries the leaf with its REST key (`title`), as the REST body does.
+    body = await gql(
+        client, "mutation($knot: KnotInput!) { takeKnot(knot: $knot) }", knot={"label": "top", "loop": {"knot": {"title": "leaf"}}}
+    )
+    rest = await client.post("/api/take-knot", json={"knot": {"title": "top", "loop": {"knot": {"title": "leaf"}}}})
+    assert rest.status_code == 200, rest.text
+    assert body == {"data": {"takeKnot": "top/leaf"}}, body
+    over_graphql, over_rest = received
+    assert (over_graphql.label, over_graphql.loop.knot.label) == (over_rest.label, over_rest.loop.knot.label) == ("top", "leaf")
+
+
+# --- string forward references Pydantic has not resolved yet ---------------------------------------
+#
+# A model annotated with a string naming a class defined after it stays incomplete until it is
+# rebuilt (Pydantic does that lazily, at its first validation). The schema resolves it as Pydantic
+# would, so the field is typed whether or not the app happened to rebuild the model. Each test runs
+# the classes in a fresh module, so no other test can have rebuilt them first.
+
+FORWARD_SOURCE = '''
+from typing import TypedDict
+
+from pydantic import BaseModel, Field
+
+from bast import Action, Context
+
+received = []
+
+
+class Basket(TypedDict):
+    """A TypedDict whose key names a model defined after it."""
+
+    order: "Order"
+
+
+class Order(BaseModel):
+    """Names `Customer` before it exists, and is never rebuilt."""
+
+    reference: str = Field(validation_alias="ref", min_length=2)
+    customer: "Customer"
+    gift: "Customer | None" = None
+
+
+class Customer(BaseModel):
+    name: str = Field(min_length=1)
+    last_order: Order | None = None
+
+
+class Alpha(BaseModel):
+    """A required cycle through a forward reference: `Alpha.beta` -> `Beta.alpha` -> `Alpha`."""
+
+    beta: "Beta"
+
+
+class Beta(BaseModel):
+    alpha: Alpha
+
+
+class Dangling(BaseModel):
+    """Names a class that does not exist anywhere."""
+
+    label: str
+    ghost: "Nowhere"
+    maybe: "Nowhere | None" = None
+
+
+class TakeOrder(Action):
+    """Take an order (and report what the action received)."""
+
+    policy = "public"
+
+    async def handle(self, ctx: Context, order: Order, basket: Basket | None = None) -> str:
+        received.append((order, basket))
+        return order.customer.name
+
+
+class Spin(Action):
+    """Spin."""
+
+    policy = "public"
+
+    async def handle(self, ctx: Context, alpha: Alpha) -> None:
+        return None
+
+
+class Dangle(Action):
+    """Dangle."""
+
+    policy = "public"
+
+    async def handle(self, ctx: Context, dangling: Dangling | None = None) -> int:
+        return 0
+
+
+class Partial(BaseModel):
+    """One reference that resolves (later) and one that never does."""
+
+    good: "LaterNG"
+    bad: "Nowhere"
+
+
+class Unparametrizable(BaseModel):
+    """Names `LaterNG[int]`, but `LaterNG` (defined after the action) is not generic."""
+
+    value: "LaterNG[int]"
+
+
+class Odds(Action):
+    """Odds."""
+
+    policy = "public"
+
+    async def handle(self, ctx: Context, partial: Partial | None = None, odd: Unparametrizable | None = None) -> int:
+        return 0
+
+
+class LaterNG(BaseModel):
+    v: int
+'''
+
+_forward_modules = iter(range(1_000_000))
+
+
+def forward_module(monkeypatch: pytest.MonkeyPatch) -> Any:
+    """`FORWARD_SOURCE` run as a new module (so its models have never been rebuilt)."""
+    name = f"tests._forward_refs_{next(_forward_modules)}"
+    module = types.ModuleType(name)
+    monkeypatch.setitem(sys.modules, name, module)
+    exec(FORWARD_SOURCE, module.__dict__)  # noqa: S102
+    assert not module.Order.__pydantic_complete__ and not module.Alpha.__pydantic_complete__
+    return module
+
+
+def test_mutually_referencing_models_are_typed_without_a_rebuild(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = forward_module(monkeypatch)
+    sdl = sdl_for(module.TakeOrder)
+    assert "takeOrder(order: OrderInput!, basket: BasketInput): String" in sdl
+    order = block(sdl, "input OrderInput") + "\n"
+    assert "  customer: CustomerInput!\n" in order and "  gift: CustomerInput\n" in order
+    assert "  lastOrder: OrderInput\n" in block(sdl, "input CustomerInput") + "\n"
+    assert "JSON" not in sdl
+
+
+def test_a_typed_dict_key_naming_a_later_model_is_typed(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = forward_module(monkeypatch)
+    sdl = sdl_for(module.TakeOrder)
+    assert "  order: OrderInput!\n" in block(sdl, "input BasketInput") + "\n"
+    assert "  customer: CustomerInput!\n" in block(sdl, "input OrderInput") + "\n"
+
+
+def test_a_required_cycle_through_a_forward_reference_is_closed_by_the_name_rule(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = forward_module(monkeypatch)
+    sdl = sdl_for(module.Spin)
+    # `AlphaInput` has the smallest name: walked from it, `BetaInput.alpha` closes the cycle.
+    assert "  beta: BetaInput!\n" in block(sdl, "input AlphaInput") + "\n"
+    assert "  alpha: JSON!\n" in block(sdl, "input BetaInput") + "\n"
+
+
+async def test_an_unresolvable_reference_stays_json(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    module = forward_module(monkeypatch)
+    sdl = sdl_for(module.Dangle)
+    dangling = block(sdl, "input DanglingInput") + "\n"
+    assert "  label: String!\n" in dangling and "  ghost: JSON!\n" in dangling and "  maybe: JSON\n" in dangling
+    assert not module.Dangling.__pydantic_complete__  # the failed rebuild left it as it was
+    sys.modules.pop(APP_MODULE, None)
+    app = Bast(modules=[APP_MODULE], features=ALL_FEATURES, settings=_settings(tmp_path))  # starts all the same
+    try:
+        assert "input DanglingInput {" in str(app.graphql_schema)
+    finally:
+        await app.database.engine.dispose()
+        bast_db.reset()
+
+
+class Odd(BaseModel):
+    opaque: "Opaque"  # resolves (later), but to a type Pydantic cannot validate
+
+
+class Opaque:
+    """A plain class: Pydantic has no schema for it."""
+
+
+def test_a_reference_to_a_type_pydantic_cannot_validate_does_not_crash() -> None:
+    """An action using `Odd` is refused when it is defined; describing the class directly must
+    still not raise. The failed rebuild leaves the model incomplete, but Pydantic has already
+    swapped the resolved `Opaque` into the field, a type with no GraphQL shape: so `JSON`."""
+    fields = graphql_door._model_fields(Odd)  # pyright: ignore[reportPrivateUsage]
+    assert not Odd.__pydantic_complete__ and list(fields) == ["opaque"]
+    builder = graphql_door._Builder(())  # pyright: ignore[reportPrivateUsage]
+    assert builder.input_type(fields["opaque"].annotation) is graphql_door.JSON
+
+
+def test_one_missing_name_leaves_every_unresolved_reference_of_the_model_json(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pydantic resolves a model's forward references all at once: one name it cannot find keeps
+    the others unresolved too (it cannot validate the model either)."""
+    module = forward_module(monkeypatch)
+    partial = block(sdl_for(module.Odds), "input PartialInput") + "\n"
+    assert "  good: JSON!\n" in partial and "  bad: JSON!\n" in partial
+
+
+def test_a_rebuild_raising_anything_leaves_the_field_json(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`LaterNG[int]` raises a plain `TypeError` when Pydantic evaluates it: the schema (and so the
+    app) still builds, the field stays `JSON`."""
+    module = forward_module(monkeypatch)
+    sdl = sdl_for(module.Odds)
+    assert "  value: JSON!\n" in block(sdl, "input UnparametrizableInput") + "\n"
+
+
+def test_a_rebuild_refusing_the_namespace_argument_leaves_the_fields_json(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Should a Pydantic release drop the private `_types_namespace` argument, the field falls back to
+    `JSON`, and the rebuild is not retried without it (that would resolve names in Bast's frame)."""
+    module = forward_module(monkeypatch)
+    calls: list[dict[str, Any]] = []
+
+    def refuse(**kwargs: Any) -> None:
+        calls.append(kwargs)
+        raise TypeError("model_rebuild() got an unexpected keyword argument '_types_namespace'")
+
+    monkeypatch.setattr(module.Order, "model_rebuild", refuse)
+    order = block(sdl_for(module.TakeOrder), "input OrderInput") + "\n"
+    assert "  customer: JSON!\n" in order and "  gift: JSON\n" in order
+    assert calls and all(call.get("_types_namespace") == {} for call in calls)  # never without it
+
+
+def test_a_local_class_named_before_it_exists_stays_json() -> None:
+    """Pydantic keeps the namespace of the function a model is defined in as it was then, so a
+    local class defined after it cannot be found later (Pydantic itself cannot validate the model
+    until it is rebuilt where that name exists): the field stays `JSON`."""
+
+    class Early(BaseModel):
+        late: "Late"
+
+    class Late(BaseModel):
+        value: int
+
+    class Hold(Action):
+        """Hold."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context, early: Early) -> None:
+            return None
+
+    assert Late.model_fields  # defined, but after `Early`
+    sdl = sdl_for(Hold)
+    assert "  late: JSON!\n" in block(sdl, "input EarlyInput") + "\n"
+
+
+def test_forward_references_give_the_same_schema_on_every_build(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = forward_module(monkeypatch)
+    first = sdl_for(module.TakeOrder, module.Spin, module.Dangle)
+    assert sdl_for(module.TakeOrder, module.Spin, module.Dangle) == first
+    reordered = sdl_for(module.Dangle, module.Spin, module.TakeOrder)
+    assert reordered.split("type Mutation", 1)[0] == first.split("type Mutation", 1)[0]
+    script = (
+        "import sys, types\n"
+        "from bast import graphql as g\n"
+        "from bast.actions import spec_for\n"
+        "from tests.test_graphql_inputs import FORWARD_SOURCE\n"
+        "module = types.ModuleType('forward'); sys.modules['forward'] = module\n"
+        "exec(FORWARD_SOURCE, module.__dict__)\n"
+        "print(g.build_schema([spec_for(module.TakeOrder), spec_for(module.Spin), spec_for(module.Dangle)]))\n"
+    )
+    root = Path(__file__).resolve().parent.parent
+    outputs: set[str] = set()
+    for seed in ("0", "1", "12345"):
+        env = {**os.environ, "PYTHONHASHSEED": seed}
+        done = subprocess.run([sys.executable, "-c", script], cwd=root, env=env, capture_output=True, text=True, check=False)
+        assert done.returncode == 0, done.stderr
+        outputs.add(done.stdout)
+    assert outputs == {first + "\n"}
+
+
+@pytest.fixture
+async def forward_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[tuple[httpx.AsyncClient, Any]]:
+    module = forward_module(monkeypatch)
+    sys.modules.pop(APP_MODULE, None)
+    app = Bast(modules=[APP_MODULE], features=ALL_FEATURES, settings=_settings(tmp_path))
+    engine = app.database.engine
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(registry.metadata.create_all)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as c:
+            yield c, module
+    finally:
+        async with engine.begin() as conn:
+            await conn.run_sync(registry.metadata.drop_all)
+        await engine.dispose()
+        bast_db.reset()
+
+
+TAKE_ORDER = "mutation($order: OrderInput!, $basket: BasketInput) { takeOrder(order: $order, basket: $basket) }"
+
+
+async def test_forward_referenced_inputs_behave_as_over_rest(forward_client: tuple[httpx.AsyncClient, Any]) -> None:
+    client, module = forward_client
+    graphql_order = {"reference": "r1", "customer": {"name": "Ada", "lastOrder": {"reference": "r0", "customer": {"name": "Bo"}}}}
+    rest_order = {"ref": "r1", "customer": {"name": "Ada", "last_order": {"ref": "r0", "customer": {"name": "Bo"}}}}
+    body = await gql(client, TAKE_ORDER, order=graphql_order, basket={"order": {"reference": "r2", "customer": {"name": "Cy"}}})
+    assert body == {"data": {"takeOrder": "Ada"}}, body
+    rest = await client.post(
+        "/api/take-order", json={"order": rest_order, "basket": {"order": {"ref": "r2", "customer": {"name": "Cy"}}}}
+    )
+    assert rest.status_code == 200, rest.text
+    (over_graphql, graphql_basket), (over_rest, rest_basket) = module.received
+    assert over_graphql == over_rest and graphql_basket == rest_basket
+    assert isinstance(over_graphql.customer, module.Customer) and over_graphql.customer.last_order.reference == "r0"
+
+    invalid = await gql(client, TAKE_ORDER, order={"reference": "x", "customer": {"name": "", "lastOrder": None}})
+    rest_invalid = await client.post("/api/take-order", json={"order": {"ref": "x", "customer": {"name": "", "last_order": None}}})
+    assert rest_invalid.status_code == 422, rest_invalid.text
+    rest_details = rest_invalid.json()["error"]["details"]
+    assert codes(invalid) == ["validation_error"]
+    assert invalid["errors"][0]["extensions"]["details"] == rest_details
+    assert sorted(tuple(d["loc"]) for d in rest_details) == [("order", "customer", "name"), ("order", "ref")]

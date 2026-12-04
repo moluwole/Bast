@@ -24,7 +24,7 @@ from bast.actions import registry as actions, spec_for
 from bast.audit import AuditEntry
 from bast.auth import RefreshToken, User, decode_access_token
 from bast.database import engine as bast_db
-from bast.errors import NotFound, Unauthenticated
+from bast.errors import BastError, NotFound, PolicyDenied, Unauthenticated
 from bast.models import registry
 from bast.pipeline import run_action
 from tests.conftest import ALL_FEATURES
@@ -34,6 +34,10 @@ APP_MODULE = "tests.apps.minishop"
 PASSWORD = "correct horse battery staple"
 FOLLOW_UPS: list[str] = []
 SEEN: list[Any] = []
+
+
+async def _raise(error: BaseException) -> None:
+    raise error
 
 
 async def _write_user(name: str) -> None:
@@ -219,6 +223,42 @@ async def app(tmp_path: Path, fresh_process: None) -> AsyncIterator[Bast]:
                 raise Unauthenticated("refused").after_rollback(
                     _counting("grouped"), actor=system("test-follow-up"), label="test.grouped"
                 )
+
+            async with asyncio.TaskGroup() as group:
+                group.create_task(child())
+            return {}
+
+    class RefusesInGroups(Action):
+        """What leaves the action is an exception group, shaped by `shape`: one refusal from a TaskGroup
+        child (`not_found`, `denied`), one through nested TaskGroups (`nested`), two refusals (`several`),
+        or one error that is not a refusal (`plain`). Each refusal carries a follow-up of its own."""
+
+        policy = "public"
+        path = "/refuses-in-groups"
+
+        async def handle(self, ctx: Context, shape: str) -> dict[str, Any]:
+            def refusal(kind: type[BastError], name: str) -> BastError:
+                return kind("refused").after_rollback(_counting(name), actor=system("test-follow-up"), label=f"test.{name}")
+
+            async def child() -> None:
+                if shape == "not_found":
+                    raise refusal(NotFound, "grouped-not-found")
+                if shape == "denied":
+                    raise refusal(PolicyDenied, "grouped-denied")
+                if shape == "nested":
+                    async with asyncio.TaskGroup() as inner:
+                        inner.create_task(_raise(refusal(Unauthenticated, "grouped-nested")))
+                if shape == "several":
+                    raise ExceptionGroup(
+                        "several", [refusal(NotFound, "grouped-first"), refusal(Unauthenticated, "grouped-second")]
+                    )
+                if shape == "plain":
+                    raise RuntimeError("not a refusal")
+                if shape == "caused":
+                    try:
+                        raise LookupError("the refusal's own cause")
+                    except LookupError as cause:
+                        raise refusal(NotFound, "grouped-caused") from cause
 
             async with asyncio.TaskGroup() as group:
                 group.create_task(child())
@@ -538,11 +578,80 @@ async def test_an_error_converted_in_an_except_block_runs_only_its_own_follow_up
 
 
 async def test_a_refusal_inside_an_exception_group_runs_its_follow_ups(app: Bast) -> None:
-    """Probe F: a TaskGroup child refuses; the group leaves the action, the refusal's follow-up runs."""
-    with pytest.raises(ExceptionGroup):
+    """Probe F: a TaskGroup child refuses; the refusal leaves the pipeline (the group as its context) and
+    its follow-up runs once."""
+    with pytest.raises(Unauthenticated) as raised:
         await _internal("refuses_in_a_task_group")
+    assert isinstance(raised.value.__context__, ExceptionGroup)
     assert FOLLOW_UPS == ["grouped"]
-    assert ("test.grouped", "succeeded", None) in await _audit()
+    assert await _audit() == [
+        ("test.grouped", "succeeded", None),
+        ("refuses_in_a_task_group", "failed", "Unauthenticated"),
+    ]
+
+
+# --- a refusal inside an exception group answers as itself, on every door -------------------------
+
+GROUPED: dict[str, tuple[int, str, str, str, list[str]]] = {
+    # shape: (REST status, error code, audit outcome, audited error, follow-ups that ran)
+    "not_found": (404, "not_found", "failed", "NotFound", ["grouped-not-found"]),
+    "denied": (403, "forbidden", "denied", "PolicyDenied", ["grouped-denied"]),
+    "nested": (401, "unauthenticated", "failed", "Unauthenticated", ["grouped-nested"]),
+    "several": (500, "internal_error", "failed", "ExceptionGroup", ["grouped-first", "grouped-second"]),
+    "plain": (500, "internal_error", "failed", "ExceptionGroup", []),
+}
+
+
+def _grouped_audit(shape: str) -> list[tuple[str, str, str | None]]:
+    _, _, outcome, error, ran = GROUPED[shape]
+    return [*((f"test.{name}", "succeeded", None) for name in ran), ("refuses_in_groups", outcome, error)]
+
+
+@pytest.mark.parametrize("shape", list(GROUPED))
+async def test_a_grouped_refusal_answers_with_its_own_status_on_the_rest_door(client: httpx.AsyncClient, shape: str) -> None:
+    """One refusal, however deeply grouped, answers as itself; several leaves, or one that is not a
+    refusal, stay an unexpected error. Each follow-up runs once either way."""
+    status, code, *_ = GROUPED[shape]
+    response = await client.post("/api/refuses-in-groups", json={"shape": shape})
+    assert (response.status_code, response.json()["error"]["code"]) == (status, code)
+    assert FOLLOW_UPS == GROUPED[shape][4]
+    assert await _audit() == _grouped_audit(shape)
+
+
+@pytest.mark.parametrize("shape", list(GROUPED))
+async def test_a_grouped_refusal_answers_with_its_own_code_on_the_graphql_door(client: httpx.AsyncClient, shape: str) -> None:
+    _, code, *_ = GROUPED[shape]
+    response = await client.post(
+        "/graphql",
+        json={"query": "mutation($shape: String!) { refusesInGroups(shape: $shape) }", "variables": {"shape": shape}},
+    )
+    assert response.status_code == 200, response.text
+    assert [error["extensions"]["code"] for error in response.json()["errors"]] == [code]
+    assert FOLLOW_UPS == GROUPED[shape][4]
+    assert await _audit() == _grouped_audit(shape)
+
+
+@pytest.mark.parametrize(
+    ("shape", "raised"),
+    [("not_found", NotFound), ("denied", PolicyDenied), ("nested", Unauthenticated), ("several", ExceptionGroup), ("plain", ExceptionGroup)],
+)
+async def test_a_grouped_refusal_raises_as_itself_on_the_internal_door(app: Bast, shape: str, raised: type[Exception]) -> None:
+    with pytest.raises(raised) as caught:
+        await _internal("refuses_in_groups", {"shape": shape})
+    if raised is not ExceptionGroup:
+        assert isinstance(caught.value.__context__, ExceptionGroup)  # the group stays visible
+    assert FOLLOW_UPS == GROUPED[shape][4]
+    assert await _audit() == _grouped_audit(shape)
+
+
+async def test_a_grouped_refusal_keeps_its_own_cause(app: Bast) -> None:
+    """The unwrap does not overwrite the refusal's `__cause__`: the group is its `__context__` instead."""
+    with pytest.raises(NotFound) as caught:
+        await _internal("refuses_in_groups", {"shape": "caused"})
+    assert isinstance(caught.value.__cause__, LookupError)
+    assert str(caught.value.__cause__) == "the refusal's own cause"
+    assert isinstance(caught.value.__context__, ExceptionGroup)
+    assert FOLLOW_UPS == ["grouped-caused"]
 
 
 async def test_a_cancellation_during_a_follow_up_s_audit_keeps_its_events_and_logs_the_skipped(

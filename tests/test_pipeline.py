@@ -12,7 +12,8 @@ from bast.actions import spec_for
 from bast.audit import AuditEntry
 from bast._context import Actor, context, system
 from bast.database import Database
-from bast.errors import ConfigurationError, InvalidInput, NotFound, PolicyDenied
+from bast.errors import ConfigurationError, InvalidInput, NotFound, PolicyDenied, Unauthenticated
+from bast.pipeline import _sole_refusal  # pyright: ignore[reportPrivateUsage]
 from bast.policies import policy
 from bast.organizations import Organization
 from tests.support.shop_actions import ApproveOrder, Checkout, CountOrders
@@ -476,3 +477,18 @@ async def test_action_excluded_by_an_enabled_feature_is_refused(settings: Settin
         await run_action(
             spec_for(AssignRole), {"user_id": 1, "role": "editor"}, actor=SYSTEM, organization_id=None, via="internal"
         )
+
+
+# --- a refusal inside an exception group (a TaskGroup child that refused) --------------------------
+
+
+def test_the_sole_refusal_of_a_group_is_its_only_leaf_when_that_is_a_bast_error() -> None:
+    gone = NotFound("gone")
+    assert _sole_refusal(ExceptionGroup("one", [gone])) is gone
+    assert _sole_refusal(ExceptionGroup("outer", [ExceptionGroup("inner", [gone])])) is gone
+    # Never "the first of many", nor a leaf that is not a refusal, nor an error that is no group.
+    assert _sole_refusal(ExceptionGroup("two", [gone, Unauthenticated("no")])) is None
+    assert _sole_refusal(ExceptionGroup("outer", [ExceptionGroup("a", [gone]), ExceptionGroup("b", [NotFound("x")])])) is None
+    assert _sole_refusal(ExceptionGroup("plain", [RuntimeError("boom")])) is None
+    assert _sole_refusal(BaseExceptionGroup("cancelled", [asyncio.CancelledError()])) is None
+    assert _sole_refusal(gone) is None

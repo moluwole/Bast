@@ -20,6 +20,10 @@ every door enforces the same rules without you wiring them up again.
   call it with `curl`, about ten minutes.
 - [Concepts](concepts.md): how one definition serves every door, and the rules every action runs
   under.
+- **Building an app**, a guide that grows one small notes app from `panther new` to a working API:
+  [Your project](project-structure.md) (what `panther new` writes, file by file),
+  [Configuration](configuration.md), [Models](models.md), [Actions](actions.md) and
+  [Policies](policies.md).
 - [Features](modules.md): the opt-in features (database, auth, organizations, audit, jobs, mail,
   storage, mcp), what each needs and gives, and the `panther` commands.
 - [AI safety](ai-safety.md): what an agent can do through the tool door, and which actions to keep off it.

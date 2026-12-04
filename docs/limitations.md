@@ -26,7 +26,13 @@ Bast 2 is a first release. Know these before you depend on it:
   missing required field) is `bad_request`; a Decimal field is a `String` there, so a JSON number such as
   `1.5` is refused while REST accepts it. A model with `extra="allow"`, or a before-validator that
   accepts other shapes, only receives the declared shape over GraphQL. A few aliasing configurations
-  keep the field as `JSON`.
+  keep the field as `JSON`, and so does the field closing a cycle of required object fields (such
+  as `next: "Chain"` on `Chain`, which GraphQL cannot type): its value is written with REST keys.
+  A string forward reference is resolved when the schema is built, as Pydantic resolves it at the
+  model's first validation (rebuilding the model). If any of a model's references cannot be
+  resolved, all of its references not resolved yet stay `JSON` (Pydantic cannot validate that model
+  either). A model defined in a function that names a local class defined after it stays `JSON`
+  for that field, unless a class of that name exists at module level, which is then used.
 - Mail is sent through named mailers (`config/mail.py`, `MAIL_MAILER`). Without the `jobs` feature it is
   sent in the request after the commit: a slow provider shows up as request latency, and a failed
   send is logged, not raised. With `jobs` it is queued on the `mail` queue (which `panther worker`

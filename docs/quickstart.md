@@ -243,6 +243,8 @@ Listing is paginated: `GET /api/orders?first=25` returns `{"items": [...], "next
 
 ## Next
 
+- [Your project](project-structure.md): what `panther new` wrote, file by file, and the start of the
+  Building an app guide (configuration, models, actions, policies).
 - [`docs/modules.md`](modules.md): the features you can switch on, what each needs and gives.
 - [`examples/shop/README.md`](https://github.com/moluwole/Bast/blob/main/examples/shop/README.md): the model, roles, policies, actions and audit.
 - [`bench/RESULTS.md`](https://github.com/moluwole/Bast/blob/main/bench/RESULTS.md): a first performance baseline.

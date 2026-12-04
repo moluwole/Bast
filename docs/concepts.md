@@ -98,6 +98,9 @@ From that, with no further code:
 
 That list is the shop with every feature switched on (the jobs feature is in [Features](modules.md#jobs)). Each of those pieces is optional.
 
+Each building block has its own guide: [Models](models.md), [Actions](actions.md) and
+[Policies](policies.md).
+
 ## Features are opt-in
 
 Bast is a small kernel (actions, policies, the pipeline, REST and GraphQL, events) plus feature
@@ -123,7 +126,8 @@ With no features Bast is a plain action server: no database, nobody signed in. A
 off costs nothing (it is not even imported). A feature that is missing something it needs stops
 the app at start-up with a message naming the fix, never at the first request. Settings are plain
 environment variables (`DATABASE_URL`, `APP_KEY`, ...) read from the environment and a `.env` file.
-Each feature, its settings and the `panther` commands are in [Features](modules.md).
+Each feature, its settings and the `panther` commands are in [Features](modules.md); how features and
+settings fit together is in [Configuration](configuration.md).
 
 (Snippets are abridged from the real files in [`examples/shop`](https://github.com/moluwole/Bast/tree/main/examples/shop), which also hold
 the role table and the checkout action.)

@@ -508,7 +508,9 @@ def test_the_scheduler_runs_without_sqlalchemy(tmp_path: Path) -> None:
         [sys.executable, "nosa.py"], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60
     )
     assert done.returncode == 0, done.stdout + done.stderr
-    assert "QUEUED 1" in done.stdout
+    # The current minute's fire, and the next minute's too if the run crossed a minute boundary.
+    queued_count = re.search(r"^QUEUED (\d+)$", done.stdout, re.M)
+    assert queued_count is not None and int(queued_count.group(1)) >= 1, done.stdout
     assert "Scheduler serving 1 entry\n" in done.stderr
 
 

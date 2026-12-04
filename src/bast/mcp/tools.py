@@ -1,8 +1,10 @@
 """Which marked actions the app serves as tools, checked at startup."""
 
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from typing import Final
+
+from mcp.types import Tool, ToolAnnotations
 
 from bast.actions import ActionSpec, runs_with
 from bast.errors import ConfigurationError
@@ -38,3 +40,30 @@ def check_tools(specs: Iterable[ActionSpec], features: frozenset[str]) -> tuple[
                 "characters from A-Z, a-z, 0-9, _, . and - (set a `name`)"
             )
     return served
+
+
+def tool_definitions(specs: Sequence[ActionSpec]) -> list[Tool]:
+    """What `tools/list` tells a client about each marked action in `specs`, in order: its name, its
+    `tool_description` (else its docstring), its input model's JSON Schema, and the hints Bast knows."""
+    return [
+        Tool(
+            name=spec.name,
+            description=spec.tool_description or spec.description,
+            input_schema=spec.input_model.model_json_schema(),
+            annotations=_hints(spec),
+        )
+        for spec in specs
+        if spec.tool
+    ]
+
+
+def _hints(spec: ActionSpec) -> ToolAnnotations | None:
+    """Read-only when the action does not mutate; destructive for a generated delete, additive for a
+    generated create; nothing for the rest (Bast does not know)."""
+    if not spec.mutates:
+        return ToolAnnotations(read_only_hint=True)
+    if spec.crud_op == "delete":
+        return ToolAnnotations(destructive_hint=True)
+    if spec.crud_op == "create":
+        return ToolAnnotations(destructive_hint=False)
+    return None

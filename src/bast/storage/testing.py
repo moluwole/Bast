@@ -8,7 +8,9 @@ they run in strict mode too::
         def make_disk(self) -> Disk:
             return MyDisk("test", bucket=fresh_bucket())
 
-`make_disk` is called once per test and must return a disk over empty, isolated storage.
+`make_disk` is called once per test and must return a disk over empty, isolated storage. Every
+`upload_link` call passes `size=` (the exact file size), so a disk that needs it (an S3 disk with
+`presigned_post=False`) runs the suite too.
 """
 
 import asyncio
@@ -167,7 +169,7 @@ class DiskContract:
                 with pytest.raises(ValueError):
                     await disk.put("bad.txt", b"x", content_type=bad)
                 with pytest.raises(ValueError):
-                    await disk.upload_link("bad.txt", content_type=bad, max_bytes=10)
+                    await disk.upload_link("bad.txt", content_type=bad, max_bytes=10, size=1)
             assert not await disk.exists("bad.txt")
             for good in ("text/plain; charset=utf-8", "text/plain;charset=utf-8", "multipart/mixed; boundary=a-b_c.d",
                          "application/vnd.api+json", "text/plain; a=b; c=d", "image/svg+xml"):
@@ -269,7 +271,7 @@ class DiskContract:
                 with pytest.raises(ValueError):
                     await disk.download_link(bad)
                 with pytest.raises(ValueError):
-                    await disk.upload_link(bad, content_type="text/plain", max_bytes=10)
+                    await disk.upload_link(bad, content_type="text/plain", max_bytes=10, size=1)
         finally:
             await disk.close()
 
@@ -303,7 +305,7 @@ class DiskContract:
         try:
             for template in ("${filename}", "a/${filename}", "a/$x", "a/{b}"):
                 with pytest.raises(ValueError):
-                    await disk.upload_link(template, content_type="text/plain", max_bytes=10)
+                    await disk.upload_link(template, content_type="text/plain", max_bytes=10, size=1)
                 with pytest.raises(ValueError):
                     await disk.put(template, b"x")
         finally:
@@ -337,12 +339,12 @@ class DiskContract:
         try:
             with pytest.raises(ValueError):
                 await disk.upload_link(
-                    "a.txt", expires_in=timedelta(days=7, seconds=1), content_type="text/plain", max_bytes=10
+                    "a.txt", expires_in=timedelta(days=7, seconds=1), content_type="text/plain", max_bytes=10, size=1
                 )
             with pytest.raises(ValueError):
-                await disk.upload_link("a.txt", expires_in=timedelta(0), content_type="text/plain", max_bytes=10)
+                await disk.upload_link("a.txt", expires_in=timedelta(0), content_type="text/plain", max_bytes=10, size=1)
             with pytest.raises(ValueError):
-                await disk.upload_link("a.txt", content_type="text/plain", max_bytes=0)
+                await disk.upload_link("a.txt", content_type="text/plain", max_bytes=0, size=1)
         finally:
             await disk.close()
 
@@ -352,11 +354,11 @@ class DiskContract:
         ceiling = get_settings().upload_max_bytes
         disk = self.make_disk()
         try:
-            await disk.upload_link("ceiling.txt", content_type="text/plain", max_bytes=ceiling)
+            await disk.upload_link("ceiling.txt", content_type="text/plain", max_bytes=ceiling, size=1)
             with pytest.raises(ValueError, match="UPLOAD_MAX_BYTES"):
-                await disk.upload_link("ceiling.txt", content_type="text/plain", max_bytes=ceiling + 1)
+                await disk.upload_link("ceiling.txt", content_type="text/plain", max_bytes=ceiling + 1, size=1)
             with pytest.raises(ValueError, match="UPLOAD_MAX_BYTES"):
-                await disk.upload_link("ceiling.txt", content_type="text/plain", max_bytes=0)
+                await disk.upload_link("ceiling.txt", content_type="text/plain", max_bytes=0, size=1)
         finally:
             await disk.close()
 

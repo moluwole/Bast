@@ -85,6 +85,17 @@ class TestS3DiskMinio(DiskContract):
         return S3Disk("minio", bucket=self.make_bucket(), **_settings())
 
 
+class TestS3DiskPutLinksMinio(DiskContract):
+    """The S3 disk with `presigned_post=False` (what R2 needs) passes the suite too."""
+
+    @pytest.fixture(autouse=True)
+    def _bucket(self, make_bucket: Any) -> None:
+        self.make_bucket = make_bucket
+
+    def make_disk(self) -> Disk:
+        return S3Disk("minio", bucket=self.make_bucket(), presigned_post=False, **_settings())
+
+
 class TestDiskViewMinio(DiskContract):
     """An organization's view over the S3 disk passes the same suite."""
 

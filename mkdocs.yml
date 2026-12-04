@@ -11,6 +11,7 @@ nav:
   - Home: index.md
   - Quickstart: quickstart.md
   - Features: modules.md
+  - Deploying: deploying.md
   - API reference:
       - reference/index.md
       - The kernel: reference/bast.md

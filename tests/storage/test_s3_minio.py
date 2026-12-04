@@ -319,3 +319,17 @@ async def test_the_settings_spaces_disk_against_minio(bucket: str, tmp_path: Any
         assert await spaces.read("b.txt") == b"hi"
     finally:
         await built.close()
+
+
+async def test_a_view_post_link_cannot_reach_another_key_under_its_prefix(bucket: str) -> None:
+    driver = S3Disk("minio", bucket=bucket, **_settings())
+    view = DiskView(driver).for_organization(1)
+    try:
+        link = await view.upload_link("avatars/me.txt", content_type="text/plain", max_bytes=10)
+        async with httpx.AsyncClient() as http:
+            for other in ("org-1/avatars/other-user.txt", "org-2/secret.txt", "org-1/avatars/me.txt.x"):
+                assert (await _post(http, link, b"x", key=other)).status_code == 403
+        assert not await driver.exists("org-1/avatars/other-user.txt")
+        assert not await driver.exists("org-2/secret.txt")
+    finally:
+        await driver.close()

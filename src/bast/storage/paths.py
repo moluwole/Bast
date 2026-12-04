@@ -13,6 +13,8 @@ ways by two layers:
   path is exactly the path the caller gave, never one a later layer might decode again. A lone `%`
   (`50% off.txt`) is allowed;
 - text that is not valid UTF-8 (lone surrogates);
+- `$`, `{` and `}`: S3's presigned POST reads `${filename}` in a key as "any key starting with
+  what comes before it", which would let one upload link write to other paths under its prefix;
 - a path ending in `.bast-tmp` (`RESERVED_SUFFIX`), the suffix the local disk gives its in-flight
   writes; every disk refuses it, so a path that works on one disk works on all.
 
@@ -46,6 +48,8 @@ def clean_path(path: str) -> str:
         raise ValueError("a storage path cannot contain control characters")
     if _PERCENT_ESCAPE.search(path):
         raise ValueError("a storage path cannot contain percent-encoded characters")
+    if any(char in "${}" for char in path):
+        raise ValueError("a storage path cannot contain '$', '{' or '}'")
     if path.startswith("/"):
         raise ValueError("a storage path must be relative, not start with '/'")
     for segment in path.split("/"):

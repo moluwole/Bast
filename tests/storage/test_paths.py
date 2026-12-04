@@ -81,3 +81,9 @@ def test_clean_path_requires_a_string() -> None:
 def test_the_temp_suffix_is_reserved(path: str) -> None:
     with pytest.raises(ValueError, match="bast-tmp"):
         clean_path(path)
+
+
+@pytest.mark.parametrize("path", ["${filename}", "a/${filename}", "a$b", "a{b", "a}b"])
+def test_dollar_and_braces_are_refused(path: str) -> None:
+    with pytest.raises(ValueError, match=r"\$"):
+        clean_path(path)

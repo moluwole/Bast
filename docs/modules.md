@@ -715,8 +715,9 @@ link = await disk().upload_link("avatars/ada.png", content_type="image/png", max
 `disk()` is the default disk (`STORAGE_DISK`). `disk("media")` is the disk named `media`. A put
 replaces any file at the path, and a put that fails leaves no half-written file. A path is a
 relative path like `reports/q1.csv`. Bast refuses `..`, a leading `/`, a backslash, an empty
-segment, a control character, a percent-escape (`%2e`) and a path ending in `.bast-tmp` (the local
-disk's in-progress writes), with `ValueError`, on every disk.
+segment, a control character, a percent-escape (`%2e`), `$`, `{` and `}` (S3 would read `${filename}`
+in an upload link as "any key with this prefix"), and a path ending in `.bast-tmp` (the local disk's
+in-progress writes), with `ValueError`, on every disk.
 
 The interface every disk implements is the `Disk` protocol in `bast.storage.base`. `bast.storage.disk`
 is the `disk()` function (so `from bast.storage import disk` gives you the function, and

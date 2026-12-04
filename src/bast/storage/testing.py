@@ -297,6 +297,18 @@ class DiskContract:
         finally:
             await disk.close()
 
+    async def test_upload_links_never_take_a_key_template(self) -> None:
+        """`${filename}` would turn an S3 POST policy's exact key into a prefix: refused everywhere."""
+        disk = self.make_disk()
+        try:
+            for template in ("${filename}", "a/${filename}", "a/$x", "a/{b}"):
+                with pytest.raises(ValueError):
+                    await disk.upload_link(template, content_type="text/plain", max_bytes=10)
+                with pytest.raises(ValueError):
+                    await disk.put(template, b"x")
+        finally:
+            await disk.close()
+
     async def test_a_refused_path_writes_nothing(self) -> None:
         disk = self.make_disk()
         try:

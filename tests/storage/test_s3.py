@@ -832,3 +832,18 @@ async def test_s3_put_link_size_error_quotes_the_disk_name(fake: list[FakeClient
     with pytest.raises(ValueError, match="disk 'm'"):
         await disk.upload_link("a", content_type="text/plain", max_bytes=1)
     await disk.close()
+
+
+@pytest.mark.parametrize("path", ["a.txt", "org-1/avatars/photo.png", "x/y z/€.bin"])
+@pytest.mark.parametrize("acl", [None, "private"])
+async def test_every_post_policy_names_the_exact_key(path: str, acl: str | None) -> None:
+    import base64
+    import json
+
+    disk = S3Disk("s", bucket="b", region="us-east-1", key="k", secret="s", acl=acl)
+    link = await disk.upload_link(path, content_type="text/plain", max_bytes=10)
+    conditions = json.loads(base64.b64decode(link.fields["policy"]))["conditions"]
+    assert {"key": path} in conditions
+    assert not [c for c in conditions if isinstance(c, list) and c[0] == "starts-with"]
+    assert link.fields["key"] == path
+    await disk.close()

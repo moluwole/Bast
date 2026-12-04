@@ -1,4 +1,11 @@
-# Bast
+---
+title: Bast
+---
+
+<h1 class="bast-hero">
+  <img src="assets/brand/bast-horizontal-full-color.svg#only-light" alt="Bast">
+  <img src="assets/brand/bast-horizontal-dark-background.svg#only-dark" alt="Bast">
+</h1>
 
 Bast 2 is an async Python framework. You define your models, actions and policies once, and Bast
 serves them as a REST API and a GraphQL API through one pipeline (an AI tool surface for agents

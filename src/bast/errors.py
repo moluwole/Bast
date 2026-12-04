@@ -44,8 +44,11 @@ class BastError(Exception):
           error stands. A cancellation propagates after the action's own audit entry is written; the
           follow-ups after it are skipped (and logged as skipped).
         - The events it emits are dispatched after the action is audited and its request connection released.
-        - It runs once per raised error, however many pipelines the error passes through (it is found in the
-          error's chain too, when a time limit turns the refusal into a TimeoutError). In a nested pipeline
+        - Only the follow-ups of the error that leaves the action run, recorded as it leaves (and those of
+          the errors inside it, for an exception group). An error the action catches runs none; one it
+          converts in an `except` block runs none either: only the new error's own follow-ups run. If the
+          time limit ends during the rollback, the recorded follow-ups still run (under the floor).
+        - It runs once per raised error, however many pipelines the error passes through. In a nested pipeline
           (an action that runs another through `run_action`) it runs when the inner action fails, while the
           outer action's transaction is still open: it must not need rows that transaction has locked.
         - While it runs it holds a pooled connection of its own (inside a REST request, a second one)."""

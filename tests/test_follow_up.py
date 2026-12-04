@@ -23,7 +23,7 @@ from bast.actions import registry as actions, spec_for
 from bast.audit import AuditEntry
 from bast.auth import RefreshToken, User, decode_access_token
 from bast.database import engine as bast_db
-from bast.errors import Unauthenticated
+from bast.errors import NotFound, Unauthenticated
 from bast.models import registry
 from bast.pipeline import run_action
 from tests.conftest import ALL_FEATURES
@@ -170,6 +170,69 @@ async def app(tmp_path: Path, fresh_process: None) -> AsyncIterator[Bast]:
                 await _write_user("late")
 
             raise Unauthenticated("refused").after_rollback(follow_up, actor=system("test-follow-up"), label="test.late")
+
+    def _counting(name: str) -> Any:
+        async def follow_up(own: Context) -> None:
+            FOLLOW_UPS.append(name)
+            await _write_user(name)
+
+        return follow_up
+
+    class RecoversThenTimesOut(Action):
+        """Probe A: catches its own refusal and recovers; its time limit then ends in the fallback."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context) -> dict[str, Any]:
+            try:
+                raise Unauthenticated("refused").after_rollback(
+                    _counting("caught"), actor=system("test-follow-up"), label="test.caught"
+                )
+            except Unauthenticated:
+                await asyncio.sleep(30)  # the fallback, cut short by the time limit
+            return {}
+
+    class ConvertsTheRefusal(Action):
+        """Probe C: turns a refusal into another error inside the except block."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context, carry: bool) -> dict[str, Any]:
+            try:
+                raise Unauthenticated("refused").after_rollback(
+                    _counting("original"), actor=system("test-follow-up"), label="test.original"
+                )
+            except Unauthenticated:
+                converted = NotFound("gone")
+                if carry:
+                    converted.after_rollback(_counting("converted"), actor=system("test-follow-up"), label="test.converted")
+                raise converted from None
+
+    class RefusesInATaskGroup(Action):
+        """Probe F: the refusal leaves the action inside an ExceptionGroup."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context) -> dict[str, Any]:
+            async def child() -> None:
+                raise Unauthenticated("refused").after_rollback(
+                    _counting("grouped"), actor=system("test-follow-up"), label="test.grouped"
+                )
+
+            async with asyncio.TaskGroup() as group:
+                group.create_task(child())
+            return {}
+
+    class Hangs(Action):
+        """Never finishes on its own: cancelled by the test."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context) -> dict[str, Any]:
+            await _write_user("hanging")
+            FOLLOW_UPS.append("hanging")
+            await asyncio.sleep(30)
+            return {}
 
     @events.on("test.followed_up")
     async def seen(payload: Any) -> None:  # pyright: ignore[reportUnusedFunction]
@@ -425,3 +488,90 @@ def test_redelivery_waits_longer_than_a_follow_up_may_run() -> None:
         Settings(job_visibility_margin=9)
     assert Settings(job_visibility_margin=10).job_visibility_margin == 10
     assert pipeline.FOLLOW_UP_FLOOR + 5 <= 10
+
+
+async def test_a_refusal_the_action_caught_runs_no_follow_up(app: Bast) -> None:
+    """Probe A: the action recovered from its refusal; its time limit then ends elsewhere."""
+    with pytest.raises(TimeoutError):
+        await _internal("recovers_then_times_out", timeout=0.3)
+    assert FOLLOW_UPS == []
+    assert all(action != "test.caught" for action, _, _ in await _audit())
+
+
+@pytest.mark.parametrize("carry", [False, True])
+async def test_an_error_converted_in_an_except_block_runs_only_its_own_follow_ups(app: Bast, carry: bool) -> None:
+    """Probe C: the follow-ups that run are those of the error leaving the action, never of one it handled."""
+    with pytest.raises(NotFound):
+        await _internal("converts_the_refusal", {"carry": carry})
+    assert FOLLOW_UPS == (["converted"] if carry else [])
+
+
+async def test_a_refusal_inside_an_exception_group_runs_its_follow_ups(app: Bast) -> None:
+    """Probe F: a TaskGroup child refuses; the group leaves the action, the refusal's follow-up runs."""
+    with pytest.raises(ExceptionGroup):
+        await _internal("refuses_in_a_task_group")
+    assert FOLLOW_UPS == ["grouped"]
+    assert ("test.grouped", "succeeded", None) in await _audit()
+
+
+async def test_a_cancellation_during_a_follow_up_s_audit_keeps_its_events_and_logs_the_skipped(
+    app: Bast, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from bast.hooks import get_hooks
+
+    sink = get_hooks().audit
+    assert sink is not None
+    real = sink.record
+    auditing = asyncio.Event()
+
+    async def slow_for_first(entry: Any) -> None:
+        if entry.action == "test.first":
+            auditing.set()
+            await asyncio.sleep(1)
+        await real(entry)
+
+    monkeypatch.setattr(sink, "record", slow_for_first)
+    task = asyncio.create_task(_internal("two_follow_ups", {"mode": "plain"}))
+    await asyncio.wait_for(auditing.wait(), timeout=10)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert SEEN and len(SEEN) == 1  # the first follow-up committed: its event is dispatched
+    skipped = [r.getMessage() for r in caplog.records if "skipped" in r.getMessage()]
+    assert any("test.second" in m for m in skipped) and any("test.third" in m for m in skipped), skipped
+    assert FOLLOW_UPS == ["first"]
+
+
+def _failing_for(monkeypatch: pytest.MonkeyPatch, action: str) -> None:
+    from bast.hooks import get_hooks
+
+    sink = get_hooks().audit
+    assert sink is not None
+    real = sink.record
+
+    async def fails(entry: Any) -> None:
+        if entry.action == action:
+            raise RuntimeError("audit store down")
+        await real(entry)
+
+    monkeypatch.setattr(sink, "record", fails)
+
+
+async def test_a_pending_cancellation_propagates_when_the_action_s_audit_fails(
+    app: Bast, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    _failing_for(monkeypatch, "hangs")
+    task = asyncio.create_task(_internal("hangs"))
+    while "hanging" not in FOLLOW_UPS:
+        await asyncio.sleep(0.01)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert any("hangs" in r.getMessage() and r.levelname == "ERROR" for r in caplog.records)
+
+
+async def test_an_ordinary_error_s_failed_audit_still_surfaces(app: Bast, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Auditing fails closed: when the action raised an ordinary error, a failed audit write is what surfaces."""
+    _failing_for(monkeypatch, "failing_follow_up")
+    with pytest.raises(RuntimeError, match="audit store down"):
+        await _internal("failing_follow_up")

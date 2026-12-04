@@ -6,6 +6,7 @@ on databases they do not concern."""
 from typing import Any
 
 import pytest
+from pydantic import ValidationError
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DBAPIError
@@ -65,16 +66,44 @@ def test_sqlite_keeps_its_pool(url: str) -> None:
     Database(url, Settings(database_pool_size=7))  # builds: SQLite's pool takes no size options
 
 
-@pytest.mark.parametrize("url", ["mysql+asyncmy://u@h/db", "mysql+aiomysql://u@h/db", "mariadb+asyncmy://u@h/db"])
-def test_mysql_family_connects_with_strict_sql_mode(url: str) -> None:
-    init = engine_options(make_url(url), Settings())["connect_args"]["init_command"]
-    assert "STRICT_ALL_TABLES" in init
-    assert "@@SESSION.sql_mode" in init  # the server's other modes are kept, not replaced
-
-
-@pytest.mark.parametrize("url", ["postgresql+asyncpg://u@h/db", "sqlite+aiosqlite://", "mssql+aioodbc://u@h/db"])
-def test_other_databases_get_no_sql_mode(url: str) -> None:
+@pytest.mark.parametrize(
+    "url", ["mysql+asyncmy://u@h/db", "mysql+aiomysql://u@h/db", "mariadb+asyncmy://u@h/db", "postgresql+asyncpg://u@h/db"]
+)
+def test_options_never_set_init_command(url: str) -> None:
+    """Strict mode is a connect listener, so a URL's own `init_command` is never overridden."""
     assert "connect_args" not in engine_options(make_url(url), Settings())
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("database_pool_size", 0),
+        ("database_max_overflow", -1),
+        ("database_pool_recycle", -2),
+    ],
+)
+def test_pool_settings_refuse_nonsense(field: str, value: int) -> None:
+    with pytest.raises(ValidationError, match=field):
+        Settings(**{field: value})
+
+
+def test_pool_settings_accept_the_edges() -> None:
+    settings = Settings(database_pool_size=1, database_max_overflow=0, database_pool_recycle=-1)
+    assert (settings.database_pool_size, settings.database_max_overflow, settings.database_pool_recycle) == (1, 0, -1)
+
+
+async def test_urls_own_init_command_and_strict_mode_both_apply(database: Database) -> None:
+    if dialect_name(database.engine) not in ("mysql", "mariadb"):
+        pytest.skip("MySQL/MariaDB only")
+    own = "SET time_zone = '+01:00', SESSION sql_mode = ''"  # a user's command, even one emptying the mode
+    url = make_url(database.url).update_query_dict({"init_command": own}).render_as_string(hide_password=False)
+    engine = Database(url, Settings()).engine
+    try:
+        async with engine.connect() as conn:
+            assert await conn.scalar(text("SELECT @@SESSION.time_zone")) == "+01:00"
+            assert await conn.scalar(text("SELECT @@SESSION.sql_mode")) == "STRICT_ALL_TABLES"
+    finally:
+        await engine.dispose()
 
 
 async def test_mysql_session_is_strict(database: Database) -> None:

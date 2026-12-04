@@ -2,6 +2,7 @@
 
 from typing import Any, Final
 
+from sqlalchemy import event
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import Session
@@ -14,13 +15,13 @@ MYSQL_FAMILY: Final = frozenset({"mysql", "mariadb"})
 STRICT_SQL_MODE: Final = (
     "SET SESSION sql_mode = CONCAT_WS(',', NULLIF(@@SESSION.sql_mode, ''), 'STRICT_ALL_TABLES')"
 )
-"""Run on every new MySQL/MariaDB connection: the server's own modes stay, strictness is appended,
+"""Run by a `connect` listener on every new MySQL/MariaDB connection: the server's own modes stay, strictness is appended,
 so an overlong value is refused instead of silently truncated."""
 
 
 def engine_options(url: URL, settings: Settings) -> dict[str, Any]:
     """The `create_async_engine` options for `url`: pool sizing and pre-ping for server databases
-    (SQLite keeps its own pool), and a strict `sql_mode` for every new MySQL/MariaDB connection."""
+    (SQLite keeps its own pool). MySQL/MariaDB strictness is a `connect` listener on the engine (`Database`)."""
     backend = url.get_backend_name()
     if backend == "sqlite":
         return {}
@@ -30,9 +31,16 @@ def engine_options(url: URL, settings: Settings) -> dict[str, Any]:
         "pool_recycle": settings.database_pool_recycle,
         "pool_pre_ping": settings.database_pool_pre_ping,
     }
-    if backend in MYSQL_FAMILY:
-        options["connect_args"] = {"init_command": STRICT_SQL_MODE}
     return options
+
+
+def _set_strict_sql_mode(dbapi_connection: Any, _record: Any) -> None:
+    """`connect` listener: runs on every new MySQL/MariaDB DBAPI connection, after any `init_command` of the URL."""
+    cursor = dbapi_connection.cursor()
+    try:
+        cursor.execute(STRICT_SQL_MODE)
+    finally:
+        cursor.close()
 
 
 class BastSession(Session):
@@ -44,6 +52,8 @@ class Database:
         self.url = url
         options = engine_options(make_url(url), settings or get_settings())
         self.engine: AsyncEngine = create_async_engine(url, **options)
+        if self.engine.dialect.name in MYSQL_FAMILY:
+            event.listen(self.engine.sync_engine, "connect", _set_strict_sql_mode)
         self._sessions = async_sessionmaker(
             self.engine, expire_on_commit=False, sync_session_class=BastSession
         )

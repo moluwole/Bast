@@ -253,7 +253,7 @@ Bast is not on PyPI yet, so while you install from a checkout, the extra goes on
 install instead: `pip install -e ".[postgres]"` from the checkout.
 
 SQLite is fine for development and small single-server apps. PostgreSQL, MySQL 8.0.13+, MariaDB
-10.6+ and SQL Server 2017+ are supported for production. A password that contains `@` or other
+10.6+ and SQL Server 2017+ are supported for production. A user name or password that contains `@`, `/` or other
 URL-special characters must be percent-encoded (`urllib.parse.quote_plus`). Per-database notes,
 such as SQL Server's snapshot-isolation requirement and MySQL's `utf8mb4`, are in
 [Database notes](modules.md#database-notes).

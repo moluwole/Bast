@@ -92,7 +92,7 @@ Names are just strings, but sticking to one pattern keeps them easy to find:
 
 | Member | Meaning |
 |---|---|
-| `actor.type` | `"user"` (signed in with a token), `"api_key"` (an `X-API-Key` header), `"system"` (your own code, `bast.system("name")`), `"anonymous"` (no credentials), or `"agent"` (reserved for the coming AI tool surface) |
+| `actor.type` | `"user"` (signed in with a token), `"api_key"` (an `X-API-Key` header), `"system"` (your own code, `bast.system("name")`), `"anonymous"` (no credentials), or `"agent"` (reserved and unused: a tool call over [MCP](modules.md#mcp) keeps the caller's own actor type, `"user"` or `"api_key"`) |
 | `actor.id` | The user's or API key's id, as a string (`"1"`). `None` when anonymous |
 | `actor.roles` | The caller's roles |
 | `actor.has_role("manager")` | Whether the caller holds that role. A system actor holds every role |
@@ -399,6 +399,6 @@ notes/
 Each of `models/`, `actions/` and `policies/` also keeps the `__init__.py` that `panther new` wrote.
 
 From here, [Features](modules.md) shows what else you can turn on: `organizations` for teams,
-`audit` for a record of every change, `jobs` for background work, `mail` and `storage`. The
+`audit` for a record of every change, `jobs` for background work, `mail` and `storage`, and `mcp` to offer actions to AI agents as tools. The
 [reference shop](https://github.com/moluwole/Bast/tree/main/examples/shop) is a larger app built
 the same way.

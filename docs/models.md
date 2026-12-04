@@ -174,6 +174,7 @@ becomes `order_items`, and `Category` becomes `categories`. `class Meta` changes
 | Option | Meaning |
 |---|---|
 | `expose` | Which operations to serve over the API: any of `list`, `get`, `create`, `update`, `delete`. Default: none |
+| `tools` | Which of the `expose`d operations are also offered as tools to AI agents over MCP (see [mcp](modules.md#mcp)). A subset of `expose`: naming an operation that is not exposed is a configuration error. Default: none |
 | `plural` | The plural used in URLs, action names and policy names (default: the class name in `snake_case`, made plural) |
 | `table` | The table name (default: `plural`). Changing only `table` keeps URLs and policy names as they were |
 | `global_model` | `True` to skip `organization_id`: one shared table for every organization |

@@ -38,6 +38,7 @@ imported. With no features, Bast is a plain action server, with no database and 
 | `jobs` | background jobs, progress, schedules | `REDIS_URL` and `Bast[jobs]`, or `QUEUE_DRIVER=memory` |
 | `mail` | outgoing mail through named mailers | nothing for the console mailer; a from address and credentials to deliver. With `jobs` on too (mail is then sent from the queue): `APP_KEY` (32+ bytes) and `Bast[jobs]`, because queued mail is signed and encrypted with the key |
 | `storage` | files on named disks with expiring links | `APP_KEY` for the local disk; `Bast[s3]` for S3-compatible disks |
+| `mcp` | actions marked `tool = True` served to AI agents as tools at `/mcp` ([details](modules.md#mcp)) | `Bast[mcp]`, and an ASGI server that runs the app's lifespan |
 
 Order in the list does not matter. Bast always loads features in dependency order. Each feature's
 full story is in [Features](modules.md).

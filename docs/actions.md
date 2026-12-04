@@ -315,9 +315,14 @@ REST still calls it with `POST`.
 | `path` | none | A fixed REST path: `POST /api<path>`. No `{}` placeholders |
 | `name` | `snake_case` of the class | The action's name: REST path, GraphQL field and audit log |
 | `graphql_name` | camelCase of `name` | The GraphQL field name |
-| `internal` | `False` | No REST route and no GraphQL field. Callable only from your code |
+| `internal` | `False` | No REST route and no GraphQL field. Callable only from your code, so it cannot also be a tool |
+| `tool` | `False` | `True` to offer the action as a tool to AI agents over MCP at `/mcp`, through the same pipeline as REST (needs the `mcp` feature; see [mcp](modules.md#mcp)) |
+| `tool_description` | none | The tool's description for the agent (default: the action's docstring) |
 | `requires` | `()` | Features the action needs; without them it is not served |
 | `excluded_by` | `()` | Features that switch the action off |
+
+Marking is inherited: a subclass of an action marked `tool = True` is a tool too, and inherits its
+`tool_description` unless it sets its own.
 
 To share code between actions, write a base class with `abstract=True`. It is not served itself:
 

@@ -1681,7 +1681,7 @@ Illustrative: an MCP client runs the initialize handshake and builds these calls
 A client error comes back as a **tool error** (`isError: true`) whose text is the REST error body, with
 REST's code and safe details: `validation_error` for a bad argument, `not_found` (also for an unknown tool
 name or another organization's record), `forbidden`, `unauthenticated`, and the rest. `busy` is returned
-as it is, so a client may retry. Any other server-side error is `internal_error` with the message
+as it is, with `{"retry_after": N}` in `details` (the seconds REST sends as `Retry-After`), so a client may retry. Any other server-side error is `internal_error` with the message
 "Internal server error": its real message is logged on the `bast.mcp` logger and never sent. A request that
 is not valid MCP at all is the SDK's protocol error, not a tool error.
 

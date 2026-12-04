@@ -19,8 +19,8 @@ are emitted. Nothing is skipped or weakened because the caller is an agent.
 
 So the worst case is bounded: **an agent can do what the person whose credentials it holds could already do**,
 and nothing more. It cannot reach another organization's records, call an action that is not marked as a
-tool, or get past a policy. Its calls are recorded with `via = "tool"`, so you can tell them from the same
-user's REST calls.
+tool, or get past a policy. Its calls are audited with `via = "tool"` when the `audit` feature is on and the action changes data
+(or sets `audit_reads`), so you can tell them from the same user's REST calls.
 
 What this does not do:
 

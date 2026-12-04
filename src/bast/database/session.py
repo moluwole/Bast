@@ -43,13 +43,13 @@ from dataclasses import dataclass, field
 from typing import Any, Final
 
 from sqlalchemy import TextClause, event
-from sqlalchemy.exc import DataError, IntegrityError
+from sqlalchemy.exc import DataError, DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 from sqlalchemy.orm import ORMExecuteState, Session, UOWTransaction
 
 from bast._context import Context, RequestJoin
 from bast.database.engine import BastSession, get_database
-from bast.errors import BastError, InvalidInput
+from bast.errors import BastError, Busy, InvalidInput
 from bast.hooks import AuditRecord, get_hooks
 
 logger = logging.getLogger("bast.database")
@@ -200,10 +200,32 @@ class DatabaseSessions:
             await _audit_exit(ctx, None)
 
     def translate_error(self, exc: BaseException) -> BastError | None:
-        """InvalidInput for a constraint violation or a value the database rejects; else None."""
+        """InvalidInput for a constraint violation or a value the database rejects; Busy for a lock wait that
+        timed out; else None."""
         if isinstance(exc, IntegrityError | DataError):
             return InvalidInput("The request conflicts with existing data or contains an invalid value")
+        if isinstance(exc, DBAPIError) and is_lock_timeout(exc.orig):
+            return Busy()
         return None
+
+
+MYSQL_LOCK_WAIT_TIMEOUT: Final = 1205
+POSTGRES_LOCK_NOT_AVAILABLE: Final = "55P03"
+SQLSERVER_LOCK_TIMEOUT: Final = "(1222)"
+
+
+def is_lock_timeout(orig: BaseException | None) -> bool:
+    """Whether the driver error `orig` is a lock wait that timed out: MySQL/MariaDB 1205, PostgreSQL SQLSTATE
+    55P03 (lock_not_available), SQL Server 1222, SQLite "database is locked" (its busy timeout)."""
+    if orig is None:
+        return False
+    args = getattr(orig, "args", ())
+    if args and args[0] == MYSQL_LOCK_WAIT_TIMEOUT:
+        return True
+    if POSTGRES_LOCK_NOT_AVAILABLE in (getattr(orig, "pgcode", None), getattr(orig, "sqlstate", None)):
+        return True
+    text = str(orig)
+    return SQLSERVER_LOCK_TIMEOUT in text or "database is locked" in text
 
 
 @asynccontextmanager

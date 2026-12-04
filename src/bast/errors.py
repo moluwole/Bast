@@ -93,6 +93,18 @@ class InvalidInput(BastError):
         self.details: Any = details
 
 
+class Busy(BastError):
+    """The database could not give the request a lock in time (`DATABASE_LOCK_TIMEOUT`, or a busy SQLite):
+    nothing was changed, and the same request may well succeed in a moment. REST answers 503 with
+    `Retry-After`; it is not logged as a server error."""
+
+    code = "busy"
+    status = 503
+    default_message = "The database is busy; try again in a moment"
+    retry_after: int = 1
+    """Seconds a client should wait before it retries (the `Retry-After` header)."""
+
+
 class MissingContextError(BastError):
     code = "internal_error"
     status = 500

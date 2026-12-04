@@ -133,6 +133,11 @@ request that needs its rows. Set it in production. It is a number of seconds abo
 | SQLite | `busy_timeout`, in place of the 5 second default |
 | Oracle and others | nothing |
 
+A request whose lock wait times out (MySQL and MariaDB error 1205, PostgreSQL `lock_not_available`, SQL
+Server 1222, SQLite "database is locked") is rolled back and answered as `busy`: REST 503 with
+`Retry-After: 1`, GraphQL error code `busy`, message "The database is busy; try again in a moment". It is
+audited as failed (`Busy`) and logged as a warning, without a traceback. Clients may retry it.
+
 ### Strings: types, collation and case
 
 Bast makes a string compare the same way on every database where it can: equal only when it is the

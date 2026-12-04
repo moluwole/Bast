@@ -73,9 +73,9 @@ def _create_temp(directory: Path) -> tuple[int, Path]:
 
 
 class LocalDisk:
-    """Files under `root`, with links served by Bast itself at `{base_url}/storage/{name}/{path}`.
+    """Files under `root`, with links served by Bast itself at `{url}/storage/{name}/{path}`.
 
-    `key` signs those links (`bast.storage.links.storage_key()` derives it from APP_KEY); without
+    `signing_key` signs those links (`bast.storage.links.storage_key()` derives it from APP_KEY); without
     one the disk still stores files, but `download_link`/`upload_link` raise ConfigurationError and
     the routes refuse every link. `clock` (Unix seconds) sets and checks link expiry.
     """
@@ -85,16 +85,16 @@ class LocalDisk:
         name: str,
         root: Path,
         *,
-        base_url: str,
-        key: bytes | None,
+        url: str,
+        signing_key: bytes | None,
         clock: Callable[[], float] = time.time,
     ) -> None:
-        if key is not None and len(key) < MIN_KEY_BYTES:
+        if signing_key is not None and len(signing_key) < MIN_KEY_BYTES:
             raise ValueError(f"a link-signing key must be at least {MIN_KEY_BYTES} bytes")
         self.name = name
         self._root = Path(root)
-        self._base_url = base_url.rstrip("/")
-        self._key = key  # signs local links; never shown in repr
+        self._base_url = url.rstrip("/")
+        self._key = signing_key  # signs local links; never shown in repr
         self._clock = clock
 
     def __repr__(self) -> str:

@@ -15,7 +15,7 @@ from bast._context import context, system
 from bast.settings import Settings
 from bast.storage import disk
 from bast.storage.base import Disk
-from bast.storage.disks import Disks, ScopedDisk, build_disks
+from bast.storage.disks import Disks, DiskView, build_disks
 from bast.storage.local import LocalDisk
 from bast.storage.routes import storage_routes
 from bast.storage.testing import DiskContract
@@ -33,7 +33,7 @@ class TestOrganizationScopedLocalDisk(DiskContract):
         self.root = tmp_path / "disk"
 
     def make_disk(self) -> Disk:
-        return ScopedDisk(LocalDisk("local", self.root, base_url=BASE, key=KEY)).for_organization(7)
+        return DiskView(LocalDisk("local", self.root, url=BASE, signing_key=KEY)).for_organization(7)
 
 
 @pytest.fixture
@@ -221,7 +221,7 @@ class _TrustingDisk:
 @pytest.mark.parametrize("path", ESCAPES)
 async def test_the_view_refuses_escapes_before_the_driver_sees_them(path: str) -> None:
     trusting = _TrustingDisk()
-    view = ScopedDisk(trusting).for_organization(1)  # type: ignore[arg-type]
+    view = DiskView(trusting).for_organization(1)  # type: ignore[arg-type]
     calls = [
         lambda: view.put(path, b"x"), lambda: view.read(path), lambda: view.exists(path), lambda: view.size(path),
         lambda: view.info(path), lambda: view.delete(path), lambda: view.download_link(path),
@@ -237,7 +237,7 @@ async def test_the_view_refuses_escapes_before_the_driver_sees_them(path: str) -
 
 async def test_the_view_hands_the_driver_prefixed_paths() -> None:
     trusting = _TrustingDisk()
-    view = ScopedDisk(trusting).for_organization(12)  # type: ignore[arg-type]
+    view = DiskView(trusting).for_organization(12)  # type: ignore[arg-type]
     await view.read("a/b.txt")
     await view.download_link("org-3/c.txt")
     view.stream("d.txt")
@@ -264,5 +264,5 @@ async def test_look_alike_dots_and_slashes_stay_in_the_organization(disks: Disks
 @pytest.mark.parametrize("path", LOOK_ALIKES)
 async def test_look_alikes_reach_the_driver_under_the_prefix(path: str) -> None:
     trusting = _TrustingDisk()
-    await ScopedDisk(trusting).for_organization(1).read(path)  # type: ignore[arg-type]
+    await DiskView(trusting).for_organization(1).read(path)  # type: ignore[arg-type]
     assert trusting.paths == ["org-1/" + path]

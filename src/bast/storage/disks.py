@@ -26,7 +26,7 @@ or log line shows an option's value; a disk name, driver or STORAGE_DISK value i
 when it is name-shaped.
 
 Organization scoping: `disk()` inside a context acting in an organization returns that
-organization's view (`ScopedDisk`), which stores every path under `org-<id>/` and gives out links
+organization's view (`DiskView`), which stores every path under `org-<id>/` and gives out links
 only to paths there. A path is cleaned (`bast.storage.paths.clean_path`) before the prefix is added,
 so `..`, a leading `/`, backslashes, control characters and percent-escapes are refused, and
 `org-2/x` in organization 1 is `org-1/org-2/x`. Outside any organization (system code, jobs)
@@ -77,7 +77,7 @@ _S3_OPTIONS: Final[dict[str, tuple[type, ...]]] = {
 _SPACES_REGION: Final = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 
 
-class ScopedDisk:
+class DiskView:
     """A disk as code acting in one organization sees it (or, with `organization_id` None, the disk
     itself, paths used as given). It is a `Disk`: paths, the `StoredFile`s it returns and its links
     are in the view's terms, stored under `org-<id>/`.
@@ -94,14 +94,14 @@ class ScopedDisk:
         self._prefix = "" if organization_id is None else f"org-{organization_id}/"
 
     def __repr__(self) -> str:
-        return f"ScopedDisk({self._disk!r}, organization_id={self.organization_id!r})"
+        return f"DiskView({self._disk!r}, organization_id={self.organization_id!r})"
 
-    def for_organization(self, organization_id: int) -> "ScopedDisk":
+    def for_organization(self, organization_id: int) -> "DiskView":
         """The view of organization `organization_id` (a positive int), for system code. A view that
         is already scoped returns itself for its own organization and refuses any other (ValueError)."""
         _check_organization_id(organization_id)
         if self.organization_id is None:
-            return ScopedDisk(self._disk, organization_id)
+            return DiskView(self._disk, organization_id)
         if organization_id != self.organization_id:
             raise ValueError(
                 f"this disk is scoped to organization {self.organization_id} and cannot reach organization {organization_id}"
@@ -170,7 +170,7 @@ class Disks:
     releases them."""
 
     def __init__(self, disks: Mapping[str, Disk], default: str) -> None:
-        self._disks = {name: ScopedDisk(built) for name, built in disks.items()}
+        self._disks = {name: DiskView(built) for name, built in disks.items()}
         self._local = {name: built for name, built in disks.items() if isinstance(built, LocalDisk)}
         self._all = dict(disks)
         self.default = default
@@ -182,7 +182,7 @@ class Disks:
     def names(self) -> tuple[str, ...]:
         return tuple(self._disks)
 
-    def get(self, name: str | None = None) -> ScopedDisk:
+    def get(self, name: str | None = None) -> DiskView:
         """The disk `name` (unscoped), or the default (`STORAGE_DISK`) for None."""
         key = self.default if name is None else name
         try:
@@ -203,7 +203,7 @@ class Disks:
                 logger.error("Could not close the %r storage disk (%s)", name, type(error).__name__)
 
 
-def disk(name: str | None = None) -> ScopedDisk:
+def disk(name: str | None = None) -> DiskView:
     """The disk `name` (the default, `STORAGE_DISK`, for None). Inside a context acting in an
     organization, that organization's view; otherwise the disk itself (see the module docstring)."""
     from bast._context import current_context
@@ -313,7 +313,7 @@ def _local(
             f"{MIN_APP_KEY_BYTES} bytes (run `panther generate:key`, or set it in the environment or .env){key_note}"
         )
     directory = Path(root).expanduser().resolve()  # pyright: ignore[reportUnknownArgumentType]
-    return LocalDisk(name, directory, base_url=url, key=key)
+    return LocalDisk(name, directory, url=url, signing_key=key)
 
 
 def _s3(name: str, options: Mapping[str, Any]) -> Disk:

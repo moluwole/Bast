@@ -17,7 +17,7 @@ from bast.config import load_storage_config
 from bast.errors import ConfigurationError
 from bast.settings import Settings
 from bast.storage import disk
-from bast.storage.disks import Disks, ScopedDisk, build_disks
+from bast.storage.disks import Disks, DiskView, build_disks
 from bast.storage.links import storage_key
 from bast.storage.local import LocalDisk
 from bast.storage.routes import PATH
@@ -32,7 +32,7 @@ def build(config: dict[str, dict[str, Any]] | None = None, *, key: bytes | None 
     return build_disks(Settings(**settings), config, key=key)
 
 
-def inner(scoped: ScopedDisk) -> Any:
+def inner(scoped: DiskView) -> Any:
     return scoped._disk  # pyright: ignore[reportPrivateUsage]
 
 

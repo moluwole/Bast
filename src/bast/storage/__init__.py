@@ -14,7 +14,7 @@ is the test suite any disk can run. Importing this package needs no optional ext
 """
 
 from bast.storage.base import Disk, StoredFile, UploadLink
-from bast.storage.disks import disk
+from bast.storage.disks import DiskView, disk
 from bast.storage.paths import clean_path
 
-__all__ = ["Disk", "StoredFile", "UploadLink", "clean_path", "disk"]
+__all__ = ["Disk", "DiskView", "StoredFile", "UploadLink", "clean_path", "disk"]

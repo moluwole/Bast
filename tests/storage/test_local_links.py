@@ -41,12 +41,12 @@ def clock() -> Clock:
 
 @pytest.fixture
 def disk(tmp_path: Path, clock: Clock) -> LocalDisk:
-    return LocalDisk("local", tmp_path / "root", base_url=BASE, key=KEY, clock=clock)
+    return LocalDisk("local", tmp_path / "root", url=BASE, signing_key=KEY, clock=clock)
 
 
 @pytest.fixture
 async def client(disk: LocalDisk, tmp_path: Path, clock: Clock) -> AsyncIterator[httpx.AsyncClient]:
-    other = LocalDisk("other", tmp_path / "other", base_url=BASE, key=KEY, clock=clock)
+    other = LocalDisk("other", tmp_path / "other", url=BASE, signing_key=KEY, clock=clock)
     app = Starlette(routes=storage_routes({"local": disk, "other": other}))
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=BASE) as c:
         yield c
@@ -132,7 +132,7 @@ def test_storage_key_derives_from_app_key(settings: Any, monkeypatch: pytest.Mon
 
 
 async def test_links_without_a_key_are_a_configuration_error(tmp_path: Path) -> None:
-    disk = LocalDisk("local", tmp_path, base_url=BASE, key=None)
+    disk = LocalDisk("local", tmp_path, url=BASE, signing_key=None)
     with pytest.raises(ConfigurationError, match="APP_KEY"):
         await disk.download_link("a.txt")
     with pytest.raises(ConfigurationError, match="APP_KEY"):
@@ -141,7 +141,7 @@ async def test_links_without_a_key_are_a_configuration_error(tmp_path: Path) -> 
 
 def test_a_short_key_is_refused(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="32 bytes"):
-        LocalDisk("local", tmp_path, base_url=BASE, key=b"short")
+        LocalDisk("local", tmp_path, url=BASE, signing_key=b"short")
 
 
 async def test_download_link_shape(disk: LocalDisk) -> None:
@@ -165,7 +165,7 @@ async def test_upload_link_shape(disk: LocalDisk) -> None:
 
 
 async def test_base_url_trailing_slash_is_not_doubled(tmp_path: Path) -> None:
-    disk = LocalDisk("local", tmp_path, base_url=BASE + "/", key=KEY)
+    disk = LocalDisk("local", tmp_path, url=BASE + "/", signing_key=KEY)
     assert (await disk.download_link("a.txt")).startswith(f"{BASE}/storage/local/a.txt?")
 
 
@@ -381,8 +381,8 @@ async def test_link_response_does_not_reveal_existence(disk: LocalDisk, client: 
 
 
 async def test_disk_without_key_refuses_every_link(tmp_path: Path) -> None:
-    keyed = LocalDisk("local", tmp_path, base_url=BASE, key=KEY)
-    keyless = LocalDisk("local", tmp_path, base_url=BASE, key=None)
+    keyed = LocalDisk("local", tmp_path, url=BASE, signing_key=KEY)
+    keyless = LocalDisk("local", tmp_path, url=BASE, signing_key=None)
     await keyed.put("a.txt", b"x")
     app = Starlette(routes=storage_routes({"local": keyless}))
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=BASE) as c:

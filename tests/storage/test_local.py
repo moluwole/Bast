@@ -21,11 +21,11 @@ class TestLocalDisk(DiskContract):
         self.root = tmp_path / "disk"
 
     def make_disk(self) -> Disk:
-        return LocalDisk("local", self.root, base_url=BASE, key=KEY)
+        return LocalDisk("local", self.root, url=BASE, signing_key=KEY)
 
 
 def _disk(tmp_path: Path) -> LocalDisk:
-    return LocalDisk("local", tmp_path / "root", base_url=BASE, key=KEY)
+    return LocalDisk("local", tmp_path / "root", url=BASE, signing_key=KEY)
 
 
 def _files_under(root: Path) -> list[str]:
@@ -99,7 +99,7 @@ async def test_local_symlink_escape_refused(tmp_path: Path) -> None:
     os.symlink(outside, root / "files" / "link")
     os.symlink(outside / "secret.txt", root / "files" / "file-link")
     os.symlink(root / "meta", root / "files" / "meta-link")  # into the sidecar directory
-    disk = LocalDisk("local", root, base_url=BASE, key=KEY)
+    disk = LocalDisk("local", root, url=BASE, signing_key=KEY)
 
     for operation in (
         lambda: disk.read("link/secret.txt"),
@@ -127,7 +127,7 @@ async def test_local_symlink_inside_the_files_directory_is_allowed(tmp_path: Pat
     root = tmp_path / "root"
     (root / "files" / "real").mkdir(parents=True)
     os.symlink(root / "files" / "real", root / "files" / "alias")
-    disk = LocalDisk("local", root, base_url=BASE, key=KEY)
+    disk = LocalDisk("local", root, url=BASE, signing_key=KEY)
     await disk.put("alias/x.txt", b"ok")
     assert await disk.read("real/x.txt") == b"ok"
 
@@ -186,7 +186,7 @@ async def test_local_a_252_byte_final_segment_stores_with_its_content_type(tmp_p
 
 async def test_local_look_alike_paths_with_content_types_coexist_in_either_order(tmp_path: Path) -> None:
     for first, second in ((("a", "a.json/b")), ("a.json/b", "a")):
-        disk = LocalDisk("local", tmp_path / f"root-{first[0]}", base_url=BASE, key=KEY)
+        disk = LocalDisk("local", tmp_path / f"root-{first[0]}", url=BASE, signing_key=KEY)
         await disk.put(first, b"1", content_type="text/plain")
         await disk.put(second, b"2", content_type="application/json")
         assert (await disk.info(first)).content_type == "text/plain"

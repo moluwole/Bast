@@ -20,6 +20,12 @@ if TYPE_CHECKING:
 
 
 class User(Model):
+    """An account that signs in with an email and a password (the `auth` feature).
+
+    The password is stored only as an argon2 hash, in a hidden field. With `organizations`, a user's
+    roles come from their memberships; without it, from app-wide roles.
+    """
+
     email: str = field(unique=True)
     password_hash: str = field(hidden=True)
     name: str

@@ -1,0 +1,16 @@
+# API reference
+
+These pages are generated from the docstrings and type hints in Bast's source. They cover what
+`bast` and each feature package export (their `__all__`): that is Bast's public API. Anything else
+is internal and may change without notice.
+
+- [The kernel](bast.md): `bast`: actions, models and queries, policies, contexts, errors, settings.
+- [Auth](auth.md): `bast.auth`
+- [Organizations](organizations.md): `bast.organizations`
+- [Database](database.md): `bast.database`
+- [Jobs](jobs.md): `bast.jobs`
+- [Mail](mail.md): `bast.mail`
+- [Storage](storage.md): `bast.storage`
+
+For how the pieces fit together, start with the [quickstart](../quickstart.md) and the
+[features](../modules.md).

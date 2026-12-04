@@ -69,6 +69,7 @@ class AuthStep:
         self._settings = settings
 
     async def resolve(self, spec: ActionSpec, headers: RequestHeaders, caller: Caller) -> Caller:
+        """Who is calling, from the request's headers (see the class docstring)."""
         return await self.resolve_headers(headers, caller)
 
     async def resolve_headers(self, headers: Headers, caller: Caller) -> Caller:

@@ -1,0 +1,56 @@
+# Auth
+
+Import these from `bast.auth` (the `auth` feature).
+
+::: bast.auth.models.ApiKey
+
+::: bast.auth.actions.AssignRole
+
+::: bast.auth.request.AuthStep
+
+::: bast.auth.actions.CreateApiKey
+
+::: bast.auth.actions.Login
+
+::: bast.auth.actions.Logout
+
+::: bast.auth.models.PasswordReset
+
+::: bast.auth.actions.Refresh
+
+::: bast.auth.models.RefreshToken
+
+::: bast.auth.actions.Register
+
+::: bast.auth.actions.RegisterWithoutOrganizations
+
+::: bast.auth.actions.RequestPasswordReset
+
+::: bast.auth.actions.ResetPassword
+
+::: bast.auth.models.User
+
+::: bast.auth.models.UserRole
+
+::: bast.auth.tokens.decode_access_token
+
+::: bast.auth.passwords.hash_password
+
+::: bast.auth.tokens.hash_token
+
+::: bast.auth.tokens.issue_access_token
+
+::: bast.auth.tokens.new_api_key
+
+::: bast.auth.tokens.new_opaque_token
+
+::: bast.auth.tokens.parse_api_key
+
+::: bast.auth.request.resolve_request
+
+::: bast.auth.passwords.verify_password
+
+## Constants
+
+- `MANAGER_ROLES` = `('owner', 'admin')`
+- `Headers` = `collections.abc.Mapping[str, str] | collections.abc.Iterable[tuple[str, str]]`

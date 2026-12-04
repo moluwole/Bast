@@ -47,8 +47,9 @@ class Settings(BaseSettings):
     redis_url: SecretStr | None = None
     job_status_retention: int = 604_800
     """Seconds a finished job's status is kept (seven days)."""
-    job_visibility_margin: int = 30
-    """Seconds added to a job's time limit before an unacknowledged job is delivered again."""
+    job_visibility_margin: int = Field(default=30, ge=10)
+    """Seconds added to a job's time limit before an unacknowledged job is delivered again. At least 10: a
+    job past its limit may still run follow-ups for 5 s (`bast.pipeline.FOLLOW_UP_FLOOR`) and be audited."""
     graphql_max_depth: int = 10
     """Deepest GraphQL selection nesting accepted; deeper queries are refused before execution."""
     graphql_max_root_fields: int = 20

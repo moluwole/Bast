@@ -37,14 +37,18 @@ class BastError(Exception):
         must outlast a refusal (Refresh revokes a reused token's family): the action's own writes never do.
 
         - `work` must be idempotent: a job whose action fails is retried, and each attempt runs it again.
-        - It runs within the action's remaining time limit, or `bast.pipeline.FOLLOW_UP_TIMEOUT` when
-          the action has none.
+        - The follow-ups of one failed action share one time budget: what is left of the action's time
+          limit, but at least `bast.pipeline.FOLLOW_UP_FLOOR` (5 s) and at most `FOLLOW_UP_TIMEOUT` (30 s).
         - It is audited as `label` (with the action's door): succeeded when it wrote, failed (with the
-          error's class) whenever it fails. An Exception is logged and the action's error stands; a
-          cancellation propagates, after the action's own audit entry is written.
+          error's class) whenever it fails. An Exception is logged and the next follow-up runs; the action's
+          error stands. A cancellation propagates after the action's own audit entry is written; the
+          follow-ups after it are skipped (and logged as skipped).
         - The events it emits are dispatched after the action is audited and its request connection released.
-        - It runs once per raised error, however many pipelines the error passes through. While it runs it
-          holds a pooled connection of its own (inside a REST request, a second one)."""
+        - It runs once per raised error, however many pipelines the error passes through (it is found in the
+          error's chain too, when a time limit turns the refusal into a TimeoutError). In a nested pipeline
+          (an action that runs another through `run_action`) it runs when the inner action fails, while the
+          outer action's transaction is still open: it must not need rows that transaction has locked.
+        - While it runs it holds a pooled connection of its own (inside a REST request, a second one)."""
         self.follow_ups.append(FollowUp(work, actor, label, org))
         return self
 

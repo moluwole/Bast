@@ -126,6 +126,51 @@ async def app(tmp_path: Path, fresh_process: None) -> AsyncIterator[Bast]:
 
             raise Unauthenticated("refused").after_rollback(follow_up, actor=system("test-follow-up"), label="test.emitting")
 
+    class TwoFollowUps(Action):
+        """Refuse with two follow-ups, each writing and emitting; `mode` slows or stalls them."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context, mode: str) -> dict[str, Any]:
+            async def first(own: Context) -> None:
+                FOLLOW_UPS.append("first")
+                await _write_user("first")
+                own.emit("test.followed_up", "first")
+                if mode == "slow":
+                    await asyncio.sleep(0.25)
+
+            async def second(own: Context) -> None:
+                FOLLOW_UPS.append("second")
+                await _write_user("second")
+                if mode == "slow":
+                    await asyncio.sleep(0.25)
+                if mode == "stall":
+                    await asyncio.sleep(30)
+
+            async def third(own: Context) -> None:
+                FOLLOW_UPS.append("third")
+
+            raise (
+                Unauthenticated("refused")
+                .after_rollback(first, actor=system("test-follow-up"), label="test.first")
+                .after_rollback(second, actor=system("test-follow-up"), label="test.second")
+                .after_rollback(third, actor=system("test-follow-up"), label="test.third")
+            )
+
+    class LateRefusal(Action):
+        """Refuse with almost all of its time limit spent; the follow-up is quick."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context, spend: float, pause: float = 0.0) -> dict[str, Any]:
+            await asyncio.sleep(spend)
+
+            async def follow_up(own: Context) -> None:
+                await asyncio.sleep(pause)
+                await _write_user("late")
+
+            raise Unauthenticated("refused").after_rollback(follow_up, actor=system("test-follow-up"), label="test.late")
+
     @events.on("test.followed_up")
     async def seen(payload: Any) -> None:  # pyright: ignore[reportUnusedFunction]
         SEEN.append(await _audit())
@@ -283,9 +328,100 @@ async def test_follow_ups_run_under_their_own_limit(app: Bast, monkeypatch: pyte
     assert ("test.slow", "failed", "TimeoutError") in await _audit()
 
 
-async def test_follow_ups_run_under_the_action_s_remaining_timeout(app: Bast) -> None:
+async def test_follow_ups_get_at_least_the_floor_past_the_action_s_time_limit(app: Bast) -> None:
+    """An action with a time limit: its follow-ups get what is left of it, but never less than
+    FOLLOW_UP_FLOOR (a token revocation must not be lost to a spent budget)."""
     started = time.monotonic()
     with pytest.raises(Unauthenticated):
         await _internal("slow_follow_up", {"seconds": 30}, timeout=1)
-    assert time.monotonic() - started < 5
+    elapsed = time.monotonic() - started
+    assert pipeline.FOLLOW_UP_FLOOR <= elapsed < pipeline.FOLLOW_UP_FLOOR + 3, elapsed
     assert ("test.slow", "failed", "TimeoutError") in await _audit()
+
+
+async def test_a_job_refusing_with_its_budget_spent_still_completes_a_quick_follow_up(app: Bast) -> None:
+    with pytest.raises(Unauthenticated):
+        await run_action(actions["late_refusal"], {"spend": 0.4, "pause": 0.3}, actor=SYSTEM, organization_id=None, via="job", timeout=0.5)
+    assert ("test.late", "succeeded", None) in await _audit()
+    assert "late" in await _names()
+
+
+async def test_the_follow_ups_of_one_action_share_one_budget(app: Bast, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(pipeline, "FOLLOW_UP_TIMEOUT", 0.3)
+    started = time.monotonic()
+    with pytest.raises(Unauthenticated):
+        await _internal("two_follow_ups", {"mode": "slow"})
+    assert time.monotonic() - started < 0.45  # 0.25 + 0.25 would pass a per-follow-up limit
+    assert ("test.second", "failed", "TimeoutError") in await _audit()
+
+
+async def test_a_failing_audit_write_for_one_follow_up_changes_nothing_else(
+    app: Bast, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bast.hooks import get_hooks
+
+    sink = get_hooks().audit
+    assert sink is not None
+    real = sink.record
+
+    async def fails_for_first(entry: Any) -> None:
+        if entry.action == "test.first":
+            raise RuntimeError("audit store hiccup")
+        await real(entry)
+
+    monkeypatch.setattr(sink, "record", fails_for_first)
+    with pytest.raises(Unauthenticated):
+        await _internal("two_follow_ups", {"mode": "plain"})
+    assert FOLLOW_UPS == ["first", "second", "third"]
+    assert ("two_follow_ups", "failed", "Unauthenticated") in await _audit()
+    FOLLOW_UPS.clear()
+    response = await client.post("/api/two-follow-ups", json={"mode": "plain"})
+    assert response.status_code == 401  # not a 500
+    assert FOLLOW_UPS == ["first", "second", "third"]
+
+
+async def test_a_cancelled_follow_up_keeps_the_events_of_those_before_it(app: Bast, caplog: pytest.LogCaptureFixture) -> None:
+    task = asyncio.create_task(_internal("two_follow_ups", {"mode": "stall"}))
+    while "second" not in FOLLOW_UPS:
+        await asyncio.sleep(0.01)
+    await asyncio.sleep(0.1)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert len(SEEN) == 1  # the first follow-up committed: its event is dispatched
+    assert "third" not in FOLLOW_UPS
+    assert any("test.third" in record.getMessage() for record in caplog.records)  # skipped, and said so
+    assert ("two_follow_ups", "failed", "Unauthenticated") in await _audit()
+
+
+async def test_follow_ups_survive_a_time_limit_that_ends_during_the_rollback(
+    app: Bast, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The action refuses just inside its limit, the rollback is slow, and the limit turns the refusal
+    into a TimeoutError: the refusal's follow-ups still run (under the floor), found in the chain."""
+    from sqlalchemy.ext.asyncio.session import AsyncSessionTransaction
+
+    real = AsyncSessionTransaction.__aexit__
+
+    async def slow_exit(self: AsyncSessionTransaction, *exc: Any) -> None:
+        if exc[0] is not None:  # rolling back
+            await asyncio.sleep(0.5)
+        await real(self, *exc)
+
+    monkeypatch.setattr(AsyncSessionTransaction, "__aexit__", slow_exit)
+    with pytest.raises(TimeoutError):
+        await run_action(actions["late_refusal"], {"spend": 0.1}, actor=SYSTEM, organization_id=None, via="job", timeout=0.3)
+    audit = await _audit()
+    assert ("test.late", "succeeded", None) in audit
+    assert ("late_refusal", "failed", "TimeoutError") in audit
+
+
+def test_redelivery_waits_longer_than_a_follow_up_may_run() -> None:
+    """A job past its limit may still run follow-ups for FOLLOW_UP_FLOOR seconds: the visibility margin
+    must cover that and the audit, so the job is not delivered again meanwhile."""
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        Settings(job_visibility_margin=9)
+    assert Settings(job_visibility_margin=10).job_visibility_margin == 10
+    assert pipeline.FOLLOW_UP_FLOOR + 5 <= 10

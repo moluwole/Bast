@@ -24,6 +24,7 @@ callers: the session provider's `translate_error` turns constraint and data erro
 """
 
 import asyncio
+import logging
 from collections.abc import Callable, Mapping
 from typing import Any, Literal
 
@@ -32,12 +33,14 @@ from pydantic import ValidationError
 from bast import policies
 from bast._lazy import is_model_instance
 from bast.actions import ActionSpec, runs_with
-from bast._context import Actor, Context, Via, open_context
-from bast.errors import ConfigurationError, InvalidInput, NotFound, PolicyDenied
+from bast._context import Actor, Context, Via, context, open_context
+from bast.errors import BastError, ConfigurationError, InvalidInput, NotFound, PolicyDenied
 from bast.events import dispatch
 from bast.hooks import AuditRecord, get_hooks
 
 type _Phase = Literal["load", "run"]
+
+logger = logging.getLogger(__name__)
 
 
 def _ensure_available(spec: ActionSpec, features: frozenset[str]) -> None:
@@ -133,10 +136,12 @@ async def run_action(
                 raise
             raise translated from exc
     except PolicyDenied as exc:
+        await _run_follow_ups(exc)
         await record_audit(spec, actor, organization_id, via, record_id, inputs, "denied", type(exc).__name__)
         await _release_request()
         raise
     except BaseException as exc:  # CancelledError too: a mutating action never goes unaudited
+        await _run_follow_ups(exc)
         # A job's every attempt is audited, a record gone by the time it runs included.
         if phase == "run" or via == "job" or not isinstance(exc, NotFound | InvalidInput):
             # A read-only action that tried to write is audited too, whatever its audit settings.
@@ -153,6 +158,20 @@ async def run_action(
     await _release_request()
     await dispatch(events)
     return result
+
+
+async def _run_follow_ups(exc: BaseException) -> None:
+    """The work a failing action's error carries (`BastError.after_rollback`), each in a context of its
+    own: the action's context has been rolled back by now, so it holds no locks and nothing it wrote is
+    kept. A failing piece is logged (its context audits it as failed); the action's error stands."""
+    if not isinstance(exc, BastError):
+        return
+    for follow_up in exc.follow_ups:
+        try:
+            async with context(actor=follow_up.actor, org=follow_up.org, label=follow_up.label) as own:
+                await follow_up.work(own)
+        except Exception:
+            logger.exception("Follow-up %r of a failed action failed", follow_up.label)
 
 
 async def _release_request() -> None:

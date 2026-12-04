@@ -1,6 +1,21 @@
 """Framework errors. Each carries a stable machine `code` and an HTTP `status`."""
 
-from typing import Any
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Self
+
+if TYPE_CHECKING:
+    from bast._context import Actor, Context
+
+
+@dataclass(frozen=True)
+class FollowUp:
+    """Work an error carries out of a failing action (see `BastError.after_rollback`)."""
+
+    work: "Callable[[Context], Awaitable[None]]"
+    actor: "Actor"
+    label: str
+    org: int | None = None
 
 
 class BastError(Exception):
@@ -10,8 +25,19 @@ class BastError(Exception):
     def __init__(self, message: str = "") -> None:
         super().__init__(message or self.default_message)
         self.message: str = message or self.default_message
+        self.follow_ups: list[FollowUp] = []
 
     default_message: str = "Internal error"
+
+    def after_rollback(
+        self, work: "Callable[[Context], Awaitable[None]]", *, actor: "Actor", label: str, org: int | None = None
+    ) -> Self:
+        """Carry `work` out of the action: once the pipeline has rolled the action's context back, it runs
+        `work` in a context of its own (for `actor` in `org`, committed, audited as `label` when it
+        writes), then audits the action. For what must outlast a refusal (Refresh revokes a reused
+        token's family): the action's own writes never do. A failing `work` is logged; the error stands."""
+        self.follow_ups.append(FollowUp(work, actor, label, org))
+        return self
 
 
 class Unauthenticated(BastError):

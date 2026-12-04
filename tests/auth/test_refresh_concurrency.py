@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from bast._context import context, current_context, system
+from bast._context import Context, context, system
 from bast.auth import RefreshToken, decode_access_token, hash_token
 from bast.auth import actions as auth_actions
 from bast.auth.actions import Refresh, locked_lookup
@@ -94,14 +94,22 @@ async def test_reuse_detection_releases_its_row_lock_before_revoking_the_family(
     one included, so it waited forever on the lock its own request still held."""
     first = await register()
     assert await _refresh(first["refresh_token"])  # rotates: the token is now revoked
-    revoke_family = auth_actions._revoke_family  # pyright: ignore[reportPrivateUsage]
+    locked = auth_actions.locked_by_hash
+    revoke = auth_actions._revoke_refresh_tokens  # pyright: ignore[reportPrivateUsage]
+    action_contexts: list[Context] = []
     open_transactions: list[bool] = []
 
-    async def revoke_family_and_record(user_id: int) -> None:
-        open_transactions.append(current_context().session.in_transaction())
-        await revoke_family(user_id)
+    async def locked_and_remembered(ctx: Context, model: Any, token_hash: str) -> Any:
+        action_contexts.append(ctx)
+        return await locked(ctx, model, token_hash)
 
-    monkeypatch.setattr(auth_actions, "_revoke_family", revoke_family_and_record)
+    async def revoke_and_record(own: Context, user_id: int) -> None:
+        assert own is not action_contexts[-1]  # a context of its own
+        open_transactions.append(action_contexts[-1].session.in_transaction())
+        await revoke(own, user_id)
+
+    monkeypatch.setattr(auth_actions, "locked_by_hash", locked_and_remembered)
+    monkeypatch.setattr(auth_actions, "_revoke_refresh_tokens", revoke_and_record)
 
     assert isinstance(await _refresh(first["refresh_token"]), Unauthenticated)
     assert open_transactions == [False]

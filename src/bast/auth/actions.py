@@ -26,7 +26,7 @@ from bast.database.dialect import for_update
 from bast.auth.models import ApiKey, PasswordReset, RefreshToken, User, UserRole
 from bast.auth.passwords import hash_password, verify_password
 from bast.auth.tokens import hash_token, issue_access_token, new_api_key, new_opaque_token
-from bast._context import Context, context, system
+from bast._context import Context, system
 from bast._naming import slugify
 from bast.hooks import get_hooks
 from bast.errors import InvalidInput, NotFound, PolicyDenied, Unauthenticated
@@ -145,15 +145,6 @@ async def _revoke_refresh_tokens(ctx: Context, user_id: int) -> None:
         )
 
 
-async def _revoke_family(user_id: int) -> None:
-    """Revoke every refresh token of `user_id` in its own transaction, so it survives the failing action.
-
-    The caller must hold no lock on those rows (end its transaction first): this is a second
-    connection, and it would wait on the caller's lock until the caller's transaction ends."""
-    async with context(actor=_AUTH_ACTOR, org=None, label="auth.revoke_refresh_tokens") as own:
-        await _revoke_refresh_tokens(own, user_id)
-
-
 def require_organization(ctx: Context) -> int:
     if ctx.organization_id is None:
         header = get_settings().organization_header
@@ -264,14 +255,18 @@ class Refresh(Action):
             raise Unauthenticated(_BAD_REFRESH)
         if token.revoked_at is not None:
             # A revoked token presented again: assume it was stolen and sign the user out everywhere.
-            # The revocation runs in a transaction of its own so it survives this refusal, and this
-            # transaction ends first: it holds the token's row lock, and the revocation's UPDATE may
-            # read that row (SQL Server scans and U-locks the rows it reads), waiting forever on a
-            # lock its own request holds. Ending it loses nothing: the refusal rolls it back anyway.
+            # The refusal carries the revocation: the pipeline runs it once this action's transaction
+            # has rolled back (so it survives the refusal), in a context of its own. This transaction
+            # holds the token's row lock until then; revoking from a second connection while it is
+            # held would wait on it (SQL Server's UPDATE reads and U-locks that row), forever.
             user_id = token.user_id
-            await ctx.session.rollback()
-            await _revoke_family(user_id)
-            raise Unauthenticated(_BAD_REFRESH)
+
+            async def revoke_family(own: Context) -> None:
+                await _revoke_refresh_tokens(own, user_id)
+
+            raise Unauthenticated(_BAD_REFRESH).after_rollback(
+                revoke_family, actor=_AUTH_ACTOR, label="auth.revoke_refresh_tokens"
+            )
         now = utcnow()
         if token.expires_at <= now:
             raise Unauthenticated(_BAD_REFRESH)

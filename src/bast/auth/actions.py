@@ -102,10 +102,12 @@ async def _issue_tokens(user_id: int) -> dict[str, Any]:
     return {"access_token": issue_access_token(user_id), "refresh_token": plaintext, "token_type": "bearer"}
 
 
-def locked_lookup(model: type[Model], row_id: int) -> Select[Any]:
-    """The statement that reads the row of `model` with this primary key and locks it until the action ends."""
+def locked_lookup(model: type[Model], row_id: int, token_hash: str) -> Select[Any]:
+    """The statement that reads the row of `model` with this primary key, if it still has this token hash,
+    locks it until the action ends, and refreshes any copy of it the session already holds."""
     table = model.__table__
-    return for_update(select(model).where(table.c.id == row_id), table)
+    statement = select(model).where(table.c.id == row_id, table.c.token_hash == token_hash)
+    return for_update(statement, table).execution_options(populate_existing=True)
 
 
 async def locked_by_hash[M: Model](ctx: Context, model: type[M], token_hash: str) -> M | None:
@@ -115,14 +117,25 @@ async def locked_by_hash[M: Model](ctx: Context, model: type[M], token_hash: str
     the unique `token_hash` index takes a next-key lock on MariaDB (the record and the gap before it):
     the winner of a concurrent refresh then inserts its new token into that gap while the loser is
     queued for the same lock, and InnoDB reports a deadlock (1213). A primary-key lock covers the row
-    alone, and new rows are appended after it. The locking read returns the latest committed row."""
-    table = model.__table__
-    found = await ctx.session.execute(select(table.c.id).where(table.c.token_hash == token_hash))
-    row_id = found.scalar_one_or_none()
+    alone, and new rows are appended after it.
+
+    The locking read returns the latest committed row (a row deleted or re-hashed since the lookup is
+    missing), replacing any older copy the session holds. Only it is current: on MySQL and MariaDB
+    (REPEATABLE READ) the transaction's snapshot starts at the unlocked lookup, so a later plain read in
+    the same action sees the database as it was then. Read anything that must be current after the lock
+    with a lock too, or re-read it with `populate_existing`."""
+    row_id = await token_row_id(ctx, model, token_hash)
     if row_id is None:
         return None
-    result = await ctx.session.execute(locked_lookup(model, row_id))
+    result = await ctx.session.execute(locked_lookup(model, row_id, token_hash))
     return result.scalars().first()
+
+
+async def token_row_id(ctx: Context, model: type[Model], token_hash: str) -> int | None:
+    """The id of the row of `model` with this token hash, read without a lock (step one of `locked_by_hash`)."""
+    table = model.__table__
+    found = await ctx.session.execute(select(table.c.id).where(table.c.token_hash == token_hash))
+    return found.scalar_one_or_none()
 
 
 async def _revoke_refresh_tokens(ctx: Context, user_id: int) -> None:
@@ -292,12 +305,15 @@ class Logout(Action):
     path = "/auth/logout"
 
     async def handle(self, ctx: Context, refresh_token: Token) -> dict[str, Any]:
-        table = RefreshToken.__table__
-        await ctx.session.execute(
-            update(table)
-            .where(table.c.token_hash == hash_token(refresh_token), table.c.revoked_at.is_(None))
-            .values(revoked_at=utcnow())
-        )
+        # Found by hash without a lock, then updated by primary key, as `locked_by_hash` does: an UPDATE
+        # through the unique `token_hash` index takes a next-key lock on MariaDB, and a refresh rotating
+        # this token deadlocks on it when its new token's hash sorts just before this one.
+        row_id = await token_row_id(ctx, RefreshToken, hash_token(refresh_token))
+        if row_id is not None:
+            table = RefreshToken.__table__
+            await ctx.session.execute(
+                update(table).where(table.c.id == row_id, table.c.revoked_at.is_(None)).values(revoked_at=utcnow())
+            )
         return {"ok": True}
 
 

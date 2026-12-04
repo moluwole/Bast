@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
 # Throwaway databases for running the test suite locally, one Docker container per database.
 #
-#   scripts/test-db start <postgres|mysql|mariadb|mssql>   start it on a free port, print the URL to export
-#   scripts/test-db stop  <postgres|mysql|mariadb|mssql>   remove it (and its data)
-#   scripts/test-db test  <postgres|mysql|mariadb|mssql> [pytest args]
+#   scripts/test-db start <database>   start it on a free port, print the URL to export
+#   scripts/test-db stop  <database>   remove it (and its data)
+#   scripts/test-db test  <database> [pytest args]
 #       run the suite inside a linux/amd64 Python container (with Microsoft's ODBC driver) that
 #       shares the started database's network: SQL Server without installing msodbcsql18 locally.
 #       TEST_REDIS_URL is passed through; it must be reachable from inside the database's network.
+#
+# <database> is postgres, mysql, mariadb or mssql (the versions CI runs on every change), or one of
+# postgres-oldest, mysql-oldest, mariadb-oldest, mssql-oldest (the oldest versions Bast supports, as the
+# weekly oldest-databases workflow runs them).
 #
 # Then:  export TEST_DATABASE_URL=<printed url>; uv run pytest -q
 #
@@ -19,6 +23,7 @@ set -euo pipefail
 
 usage() {
   echo "usage: $0 start|stop|test postgres|mysql|mariadb|mssql [pytest args]" >&2
+  echo "       (or postgres-oldest|mysql-oldest|mariadb-oldest|mssql-oldest for the oldest supported versions)" >&2
   exit 2
 }
 
@@ -69,6 +74,47 @@ case $db in
       echo "mssql+aioodbc://sa:$MSSQL_PASSWORD@127.0.0.1:$1/bast_test?driver=ODBC+Driver+18+for+SQL+Server&TrustServerCertificate=yes"
     }
     ;;
+  # The oldest supported versions, pinned by digest as in the oldest-databases workflow.
+  postgres-oldest)
+    image=postgres@sha256:2f2a8c2a7d10862e7fba2602e304523554f9df8244c632dafe2628ccb398fb5c  # postgres:12 (12.22), as the oldest-databases workflow
+    port=5432
+    # These digests are the amd64 images (Docker warns on Apple Silicon without the flag).
+    args=(--platform linux/amd64 -e POSTGRES_PASSWORD="$PASSWORD" -e POSTGRES_DB=bast_test)
+    ready=(pg_isready -h 127.0.0.1 -U postgres -d bast_test)
+    extra=postgres
+    url_for() { echo "postgresql+asyncpg://postgres:$PASSWORD@127.0.0.1:$1/bast_test"; }
+    ;;
+  mysql-oldest)
+    image=mysql@sha256:196c04e1944c5e4ea3ab86ae5f78f697cf18ee43865f25e334a6ffb1dbea81e6  # mysql:8.0.13, as the oldest-databases workflow
+    port=3306
+    # 8.0.13 is published for amd64 only (it runs under emulation on Apple Silicon).
+    args=(--platform linux/amd64 -e MYSQL_ROOT_PASSWORD="$PASSWORD" -e MYSQL_DATABASE=bast_test)
+    ready=(mysqladmin ping -h 127.0.0.1 -uroot -p"$PASSWORD" --silent)
+    extra=mysql
+    url_for() { echo "mysql+asyncmy://root:$PASSWORD@127.0.0.1:$1/bast_test?charset=utf8mb4"; }
+    ;;
+  mariadb-oldest)
+    image=mariadb@sha256:75079c0fb96894284d00d035bc4bef94234814f6f6c28b79877bc69d3285d760  # mariadb:10.6 (10.6.28), as the oldest-databases workflow
+    port=3306
+    # As above, the amd64 image.
+    args=(--platform linux/amd64 -e MARIADB_ROOT_PASSWORD="$PASSWORD" -e MARIADB_DATABASE=bast_test)
+    ready=(healthcheck.sh --connect --innodb_initialized)
+    extra=mysql
+    url_for() { echo "mariadb+asyncmy://root:$PASSWORD@127.0.0.1:$1/bast_test?charset=utf8mb4"; }
+    ;;
+  mssql-oldest)
+    image=mcr.microsoft.com/mssql/server@sha256:5f6fd78f8752390dbd3584b91dee463f1f4b2b30beef9af3fd35753d32940c52  # 2017-latest (2017 CU31, 14.0.3570.2), as the oldest-databases workflow
+    port=1433
+    args=(--platform linux/amd64 -e ACCEPT_EULA=Y -e MSSQL_SA_PASSWORD="$MSSQL_PASSWORD")
+    # The 2017 image only has the old tools, at /opt/mssql-tools (no mssql-tools18, so no -C flag).
+    sqlcmd=(/opt/mssql-tools/bin/sqlcmd -S 127.0.0.1 -U sa -P "$MSSQL_PASSWORD" -b)
+    ready=("${sqlcmd[@]}" -Q "SELECT 1")
+    extra=mssql
+    # The ODBC driver is on the client side, so the URL is the same as for mssql.
+    url_for() {
+      echo "mssql+aioodbc://sa:$MSSQL_PASSWORD@127.0.0.1:$1/bast_test?driver=ODBC+Driver+18+for+SQL+Server&TrustServerCertificate=yes"
+    }
+    ;;
   *) usage ;;
 esac
 
@@ -99,7 +145,7 @@ case $action in
       echo "$name did not become ready; see: docker logs $name" >&2
       exit 1
     fi
-    if [[ $db == mssql ]]; then
+    if [[ $db == mssql || $db == mssql-oldest ]]; then
       # The image has no POSTGRES_DB equivalent: create the test database, with read committed
       # snapshot isolation (RCSI), which Bast requires on SQL Server: readers do not wait on writers.
       docker exec "$name" "${sqlcmd[@]}" -Q "IF DB_ID('bast_test') IS NULL CREATE DATABASE bast_test" >/dev/null

@@ -1,0 +1,283 @@
+name: Oldest databases
+
+# The full suite on the oldest database versions Bast says it supports (docs/modules.md). ci.yml runs the newest
+# ones on every change; the old ones rarely break and cost runner time, so they run once a week instead.
+# A separate workflow on purpose: it is not a required check, and a red week never blocks a merge.
+# It also runs on a pull request that changes this file or scripts/test-db, so that change proves itself.
+on:
+  schedule:
+    - cron: "17 4 * * 1"  # Mondays, 04:17 UTC
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/oldest-databases.yml
+      - scripts/test-db
+
+concurrency:
+  group: oldest-databases-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Read-only token: no job writes to the repository.
+permissions:
+  contents: read
+
+# The images below are amd64 only (MySQL 8.0.13 has no arm64 build), which is what the runners are. Each is pinned
+# by digest, as in ci.yml; scripts/test-db runs the same ones locally (`scripts/test-db start mysql-oldest`).
+# One Python leg: 3.12 is the oldest supported Python, and the database is what changes here.
+jobs:
+  test-postgres-oldest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30  # a hang fails the job, not six hours later
+    services:
+      postgres:
+        image: postgres@sha256:2f2a8c2a7d10862e7fba2602e304523554f9df8244c632dafe2628ccb398fb5c  # postgres:12 (12.22, the last 12 release)
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: bast_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis@sha256:6b645a37f49b0546582468706b32e71a8b7fbb5ba4583d0f9e27a8004716b738  # redis:7 (7.4.12)
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgresql+asyncpg://postgres:postgres@localhost:5432/bast_test
+      TEST_REDIS_URL: redis://localhost:6379/0
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
+        with:
+          version: "0.11.21"
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      # The fixtures create and drop every table for each test, so the suite waits mostly on disk syncs.
+      # The data is thrown away with the container: skip them (about a quarter off the run).
+      - name: Turn off Postgres durability
+        run: >-
+          docker exec ${{ job.services.postgres.id }} psql -U postgres -q
+          -c "ALTER SYSTEM SET fsync = off"
+          -c "ALTER SYSTEM SET synchronous_commit = off"
+          -c "ALTER SYSTEM SET full_page_writes = off"
+          -c "SELECT pg_reload_conf()"
+      - run: uv sync --locked --extra dev --extra postgres
+      - run: uv run pytest -n auto  # one worker per CPU; tests/conftest.py gives each its own Postgres database and Redis db
+
+  test-mysql-oldest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30  # a hang fails the job, not six hours later
+    services:
+      mysql:
+        image: mysql@sha256:196c04e1944c5e4ea3ab86ae5f78f697cf18ee43865f25e334a6ffb1dbea81e6  # mysql:8.0.13 (amd64 only)
+        env:
+          MYSQL_ROOT_PASSWORD: bast
+          MYSQL_DATABASE: bast_test
+        ports:
+          - 3306:3306
+        # Over TCP: the entrypoint's socket-only bootstrap server must not count as ready.
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -uroot -pbast --silent"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 30
+      redis:
+        image: redis@sha256:6b645a37f49b0546582468706b32e71a8b7fbb5ba4583d0f9e27a8004716b738  # redis:7 (7.4.12)
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      TEST_DATABASE_URL: mysql+asyncmy://root:bast@127.0.0.1:3306/bast_test?charset=utf8mb4
+      TEST_REDIS_URL: redis://localhost:6379/0
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
+        with:
+          version: "0.11.21"
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - run: uv sync --locked --extra dev --extra mysql
+      - run: uv run pytest -v  # serial: tests/conftest.py gives xdist workers their own database on Postgres only
+
+  test-mariadb-oldest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30  # a hang fails the job, not six hours later
+    services:
+      mariadb:
+        image: mariadb@sha256:75079c0fb96894284d00d035bc4bef94234814f6f6c28b79877bc69d3285d760  # mariadb:10.6 (10.6.28)
+        env:
+          MARIADB_ROOT_PASSWORD: bast
+          MARIADB_DATABASE: bast_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "healthcheck.sh --connect --innodb_initialized"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 30
+      redis:
+        image: redis@sha256:6b645a37f49b0546582468706b32e71a8b7fbb5ba4583d0f9e27a8004716b738  # redis:7 (7.4.12)
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      TEST_DATABASE_URL: mariadb+asyncmy://root:bast@127.0.0.1:3306/bast_test?charset=utf8mb4
+      TEST_REDIS_URL: redis://localhost:6379/0
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
+        with:
+          version: "0.11.21"
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - run: uv sync --locked --extra dev --extra mysql
+      - run: uv run pytest -v  # serial: tests/conftest.py gives xdist workers their own database on Postgres only
+
+  test-mssql-oldest:
+    # Pinned: Microsoft's apt repository fails its signature check on newer runner images.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30  # a hang fails the job, not six hours later
+    services:
+      mssql:
+        image: mcr.microsoft.com/mssql/server@sha256:5f6fd78f8752390dbd3584b91dee463f1f4b2b30beef9af3fd35753d32940c52  # 2017-latest (2017 CU31, 14.0.3570.2)
+        env:
+          ACCEPT_EULA: "Y"
+          MSSQL_SA_PASSWORD: Bast_Test_2026
+        ports:
+          - 1433:1433
+        # The 2017 image has only the old tools, in /opt/mssql-tools: no mssql-tools18, and no -C flag.
+        options: >-
+          --health-cmd "/opt/mssql-tools/bin/sqlcmd -S localhost -U sa -P Bast_Test_2026 -b -Q 'SELECT 1'"
+          --health-interval 10s
+          --health-timeout 10s
+          --health-retries 30
+      redis:
+        image: redis@sha256:6b645a37f49b0546582468706b32e71a8b7fbb5ba4583d0f9e27a8004716b738  # redis:7 (7.4.12)
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      # The ODBC driver is on the runner (the client), not in the image, so this URL is the one ci.yml uses.
+      TEST_DATABASE_URL: mssql+aioodbc://sa:Bast_Test_2026@localhost:1433/bast_test?driver=ODBC+Driver+18+for+SQL+Server&TrustServerCertificate=yes
+      TEST_REDIS_URL: redis://localhost:6379/0
+      # ubuntu-24.04 ships CPython 3.12.3, whose email parser has a bug the other jobs' newer, uv-managed
+      # Python does not: never let uv pick the system interpreter.
+      UV_PYTHON_PREFERENCE: only-managed
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - name: Install the Microsoft ODBC Driver 18 for SQL Server
+        run: |
+          # Microsoft's package signing key: the file must hold exactly one key, with its published
+          # fingerprint, before it is trusted. The apt source is written here, not downloaded.
+          curl -fsSL https://packages.microsoft.com/keys/microsoft.asc -o microsoft.asc
+          gpg --show-keys --with-colons microsoft.asc \
+            | awk -F: '$1=="pub"{n++; want=1; next} want&&$1=="fpr"{fpr=$10; want=0} END{exit !(n==1 && fpr=="BC528686B50D79E339D3721CEB3E94ADBE1229CF")}' \
+            || { echo "unexpected Microsoft signing key" >&2; exit 1; }
+          sudo gpg --dearmor --yes -o /usr/share/keyrings/microsoft-prod.gpg microsoft.asc
+          echo "deb [arch=amd64 signed-by=/usr/share/keyrings/microsoft-prod.gpg] https://packages.microsoft.com/ubuntu/24.04/prod noble main" \
+            | sudo tee /etc/apt/sources.list.d/mssql-release.list
+          sudo apt-get update
+          sudo ACCEPT_EULA=Y apt-get install -y msodbcsql18
+          odbcinst -q -d -n "ODBC Driver 18 for SQL Server"
+      - name: Create the test database
+        # The image has no POSTGRES_DB equivalent. Read committed snapshot isolation (RCSI) is what
+        # Bast requires on SQL Server: readers do not wait on writers, as on Postgres and MySQL.
+        run: >-
+          docker exec ${{ job.services.mssql.id }}
+          /opt/mssql-tools/bin/sqlcmd -S localhost -U sa -P Bast_Test_2026 -b
+          -Q "IF DB_ID('bast_test') IS NULL CREATE DATABASE bast_test;
+          ALTER DATABASE bast_test SET READ_COMMITTED_SNAPSHOT ON"
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
+        with:
+          version: "0.11.21"
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - run: uv sync --locked --extra dev --extra mssql
+      - name: Live SQL Server proofs (refresh-token row lock and burst, literal [ in contains, exact emails, revoking thousands of tokens), never skipped
+        shell: bash
+        run: |
+          uv run pytest -v -rs tests/auth/test_refresh_concurrency.py tests/auth/test_refresh_burst.py \
+            tests/auth/test_email_identity.py tests/auth/test_many_tokens.py tests/models/test_nullable_unique.py \
+            "tests/models/test_portable_ordering.py::test_contains_treats_brackets_literally" | tee proofs.txt
+          if grep -q SKIPPED proofs.txt; then echo "a live SQL Server proof was skipped" >&2; exit 1; fi
+      - run: uv run pytest -v  # serial: tests/conftest.py gives xdist workers their own database on Postgres only
+
+  # SQLite is not a server, it is the library inside Python, and every Python the other jobs use bundles a recent
+  # one. So this job builds SQLite 3.35.5 (the oldest supported: RETURNING and DROP COLUMN) and points the
+  # system Python of a Debian container at it with LD_LIBRARY_PATH: that Python links libsqlite3 dynamically.
+  # A uv-managed Python links its own SQLite statically and would ignore all this, so uv may only use the system one.
+  test-sqlite-oldest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30  # a hang fails the job, not six hours later
+    # python:3.12-bookworm (a multi-arch index, by digest). The full image, not slim: it has the compiler to build SQLite.
+    container: python@sha256:5f0cc9bc924d72614831d2b1575de5d7c4114609a0d42ca60dfc2f0abca10dd6
+    services:
+      redis:
+        image: redis@sha256:6b645a37f49b0546582468706b32e71a8b7fbb5ba4583d0f9e27a8004716b738  # redis:7 (7.4.12)
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      # Inside a container job the service is reached by its name, not localhost.
+      TEST_REDIS_URL: redis://redis:6379/0
+      LD_LIBRARY_PATH: /opt/sqlite/lib
+      UV_PYTHON_PREFERENCE: only-system
+      UV_PYTHON: /usr/local/bin/python3.12
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - name: Build SQLite 3.35.5
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The tarball must match the checksum pinned here (sqlite.org does not publish one for old releases).
+          curl -fsSL https://www.sqlite.org/2021/sqlite-autoconf-3350500.tar.gz -o "$RUNNER_TEMP/sqlite.tar.gz"
+          echo "f52b72a5c319c3e516ed7a92e123139a6e87af08a2dc43d7757724f6132e6db0  $RUNNER_TEMP/sqlite.tar.gz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/sqlite-src"
+          tar -xzf "$RUNNER_TEMP/sqlite.tar.gz" -C "$RUNNER_TEMP/sqlite-src" --strip-components=1
+          cd "$RUNNER_TEMP/sqlite-src"
+          # Python's _sqlite3 module calls sqlite3_deserialize, which SQLite leaves out unless asked.
+          ./configure --prefix=/opt/sqlite CFLAGS="-O2 -DSQLITE_ENABLE_DESERIALIZE -DSQLITE_ENABLE_COLUMN_METADATA"
+          make -j"$(nproc)"
+          make install
+      - name: Python must be running on SQLite 3.35.5, never a newer one
+        shell: bash
+        run: |
+          version=$(/usr/local/bin/python3.12 -c "import sqlite3; print(sqlite3.sqlite_version)")
+          echo "sqlite3.sqlite_version = $version"
+          [ "$version" = "3.35.5" ] || { echo "expected SQLite 3.35.5, got $version" >&2; exit 1; }
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
+        with:
+          version: "0.11.21"
+      - run: uv sync --locked --extra dev --extra postgres
+      - name: The project's own environment sees SQLite 3.35.5 too
+        shell: bash
+        run: |
+          version=$(uv run python -c "import sqlite3; print(sqlite3.sqlite_version)")
+          [ "$version" = "3.35.5" ] || { echo "expected SQLite 3.35.5, got $version" >&2; exit 1; }
+      - run: uv run pytest -n auto  # no TEST_DATABASE_URL: the default is SQLite

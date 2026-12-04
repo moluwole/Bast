@@ -154,7 +154,7 @@ queued by signed-in users). With `QUEUE_DRIVER=redis` (the default) it needs `RE
 |---|---|---|
 | `QUEUE_DRIVER` | `redis` | `redis` (shared by the app and its workers) or `memory` (this process only; nothing runs the jobs except `run_pending`) |
 | `REDIS_URL` | none | for example `redis://localhost:6379/0`; kept secret in logs and errors |
-| `JOB_STATUS_RETENTION` | `604800` | seconds a finished job's status can be read (seven days) |
+| `JOB_STATUS_RETENTION` | `604800` | seconds a finished job's status can be read (seven days); at least `3600` when `config/schedule.py` has entries (startup refuses less) |
 | `JOB_VISIBILITY_MARGIN` | `30` | seconds added to a job's time limit before a job nobody settled is handed out again |
 
 Redis 7 (or Valkey 7 or 8), a single server: not a cluster.
@@ -408,8 +408,11 @@ the entry, not at the first fire. `panther scheduler` also refuses to start when
 start it prints one line per entry (name, cron, time zone, next fire in UTC; `-` when it has none
 within a year) and `Scheduler serving N entries` (`1 entry`) to stderr, then `queued NAME as job
 ID` for each job it queues, as it queues it. With no entries it stops with `config/schedule.py has no entries: nothing to
-schedule`. `SIGTERM` or `SIGINT` stops it after the current pass; a second signal quits at once.
-If Redis cannot be reached at start it stops with the same withheld-details message as the worker.
+schedule`; in an app that gives its features in code without a `config_package`, no schedule is
+read, and it says so (`config/schedule.py was not read: ...`). `SIGTERM` or `SIGINT` stops it after
+the current pass, or while it is still connecting to Redis at start (exit 0); a second signal quits
+at once (exit 130). If Redis cannot be reached at start it stops with the same withheld-details
+message as the worker.
 
 **Once per fire.** The scheduler wakes every minute. For each fire it first claims it in Redis,
 under the entry name and the fire's UTC minute (and the organization, for `per_organization`),
@@ -426,18 +429,27 @@ That is at most once, not exactly once:
   tries that fire again (a minute later, and on each pass after, for as long as the fire is within
   the 60-minute catch-up); another scheduler may queue it first.
 - If the queue fails after the job was in fact written (a timeout, for example), the claim is
-  released too, and in rare cases that fire is queued again. Write scheduled jobs so that a
-  repeat is harmless, as with any job.
+  released too and the fire is tried again, but it is not queued twice: a fire's job id is derived
+  from its claim (with a key derived from `APP_KEY`), and the queue refuses an id it already holds
+  (waiting, running, parked, or finished with its status kept). Without an `APP_KEY` of at least
+  32 bytes the ids are random, and in rare cases such a fire is queued again. The id is refused
+  only while the job or its finished status is kept, so with a schedule `JOB_STATUS_RETENTION`
+  must be at least `3600` (the catch-up hour): the app refuses to start with less. The retry is
+  printed as `already queued NAME as job ID`. Write scheduled jobs so that a repeat is
+  harmless, as with any job.
 - Fires missed while no scheduler runs are not made up. A scheduler that starts part-way through a
   minute queues that minute's fires (it counts as running then), but none from before it started.
   A running scheduler that slept through some minutes (a stalled host, failed passes) catches up on
   at most the last 60 minutes, and logs a warning naming each entry and how many older fires it
-  dropped.
+  dropped (only fires that were never queued are counted).
 
 **One entry never holds up another.** Each pass runs the entries side by side, each with up to 50
 seconds of its own. An entry whose organizations cannot be read, or whose claims or queue fail, is
 logged (`schedule entry 'NAME': skipped this pass`, with the error's class only) and tried again
-next pass; the other entries carry on. A `per_organization` entry reads the organization ids 1,000
+next pass; the other entries carry on. Each read of organization ids is bounded by the time left in
+the entry's 50 seconds: a read that hangs is logged as `skipped this pass (TimeoutError)`, and the
+scheduler keeps its once-a-minute passes (the hung read gets half a second to clean up, then
+finishes in the background, so even a database that stops answering cannot hold the pass). A `per_organization` entry reads the organization ids 1,000
 at a time and queues up to 32 of its jobs at once; if it runs out of time it logs that and the next
 pass carries on where the claims show it stopped.
 

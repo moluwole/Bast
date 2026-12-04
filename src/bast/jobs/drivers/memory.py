@@ -38,9 +38,23 @@ class MemoryDriver:
         """Every job waiting to run, due or not (for tests and scripts)."""
         return [Envelope.from_json(text) for text in self._ready.values()]
 
-    async def push(self, envelope: Envelope, *, status: JobStatus | None = None) -> None:
+    async def push(self, envelope: Envelope, *, status: JobStatus | None = None) -> bool:
+        if self._exists(envelope.job_id):  # no await before the change below: atomic in one event loop
+            return False
         if status is not None:
             self._store_status(status)
+        self._queue(envelope)
+        return True
+
+    def _exists(self, job_id: str) -> bool:
+        """Whether the job exists: waiting, in flight, parked, or finished with its status kept."""
+        status = self._status(job_id)
+        return (
+            job_id in self._ready or job_id in self._in_flight or job_id in self._parked
+            or (status is not None and status.state in FINISHED)
+        )  # fmt: skip
+
+    def _queue(self, envelope: Envelope) -> None:
         self._ready[envelope.job_id] = envelope.to_json()
         self._pushed.set()
 
@@ -164,7 +178,7 @@ class MemoryDriver:
         existing = self._status(job_id)
         if existing is not None:
             self._store_status(replace(existing, state="queued", attempts=0, error=None, finished_at=None))
-        await self.push(envelope)
+        self._queue(envelope)
         return True
 
     async def claim(self, key: str, *, ttl: float) -> bool:

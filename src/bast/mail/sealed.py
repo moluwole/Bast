@@ -2,7 +2,7 @@
 nothing of it, not even a password reset token in its body.
 
 AES-256-GCM (`cryptography`, installed with `bast[jobs]`) with a key derived from APP_KEY under the
-label "bast.mail" (`bast.jobs.envelope.derive_key`, as the envelope signing key is under "bast.jobs"),
+label "bast.mail" (`bast.jobs.envelope.derived_key`, as the envelope signing key is under "bast.jobs"),
 a random 96-bit nonce per message and the associated data b"bast.mail.send", so a ciphertext made for
 anything else does not open here. The text stored is base64 of nonce + ciphertext + tag.
 
@@ -16,7 +16,7 @@ import os
 from typing import Any, Final
 
 from bast.errors import ConfigurationError
-from bast.jobs.envelope import derive_key
+from bast.jobs.envelope import derived_key
 
 KEY_LABEL: Final = b"bast.mail"
 ASSOCIATED_DATA: Final = b"bast.mail.send"
@@ -29,7 +29,7 @@ def _cipher() -> Any:
         from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     except ImportError:
         raise ConfigurationError("Queued mail is encrypted with 'cryptography': pip install 'Bast[jobs]'") from None
-    key = derive_key(KEY_LABEL)
+    key = derived_key(KEY_LABEL)
     if key is None:
         raise ConfigurationError("Queued mail is encrypted with a key from APP_KEY: set APP_KEY (panther generate:key)")
     return AESGCM(key)

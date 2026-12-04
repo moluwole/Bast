@@ -132,11 +132,13 @@ async def _hand_over(outgoing: Outgoing) -> None:
         from bast.mail.job import SendMail
         from bast.mail.sealed import seal
 
-        await queue_as(
+        queued = await queue_as(
             SendMail,
             {"message": seal(outgoing.message.to_json()), "mailer": outgoing.mailer},
             ref_of(system("mail"), None),
         )
+        if not queued.queued:  # a random id that already existed: the mail is not queued, so say so
+            raise RuntimeError(f"The mail job was not queued: a job with id {queued.job_id} already exists")
     else:
         await deliver(outgoing.message, outgoing.mailer)
 

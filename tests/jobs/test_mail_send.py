@@ -200,7 +200,9 @@ async def test_unknown_mailer_refused_at_send_with_jobs(build: Build) -> None:
 @both_drivers
 async def test_a_queued_message_that_is_malformed_parks_without_retry(build: Build) -> None:
     await build_mail(build)
-    job_id = await queue_as(SendMail, {"message": seal({"to": "a@example.com"}), "mailer": "memory"}, ref_of(system("mail"), None))
+    queued_job = await queue_as(SendMail, {"message": seal({"to": "a@example.com"}), "mailer": "memory"}, ref_of(system("mail"), None))
+    assert queued_job.queued
+    job_id = queued_job.job_id
     assert await run_mail() == 1
     status = await status_of(job_id)
     assert (status.state, status.attempts, status.error) == ("failed", 1, "InvalidInput")
@@ -211,7 +213,9 @@ async def test_a_queued_message_that_is_malformed_parks_without_retry(build: Bui
 async def test_a_queued_mailer_that_no_longer_exists_parks_without_retry(build: Build) -> None:
     await build_mail(build)
     message = seal(Message(to=("a@example.com",), subject="Hi", text="Body").to_json())
-    job_id = await queue_as(SendMail, {"message": message, "mailer": "gone"}, ref_of(system("mail"), None))
+    queued_job = await queue_as(SendMail, {"message": message, "mailer": "gone"}, ref_of(system("mail"), None))
+    assert queued_job.queued
+    job_id = queued_job.job_id
     assert await run_mail() == 1
     status = await status_of(job_id)
     assert (status.state, status.attempts, status.error) == ("failed", 1, "ConfigurationError")
@@ -471,7 +475,9 @@ async def test_a_ciphertext_that_does_not_decrypt_parks_at_once_and_is_never_log
     raw[-1] ^= 1  # one bit of the tag
     forged = base64.b64encode(bytes(raw)).decode()
     with caplog.at_level(logging.DEBUG):
-        job_id = await queue_as(SendMail, {"message": forged, "mailer": "memory"}, ref_of(system("mail"), None))
+        queued_job = await queue_as(SendMail, {"message": forged, "mailer": "memory"}, ref_of(system("mail"), None))
+        assert queued_job.queued
+        job_id = queued_job.job_id
         assert await run_mail() == 1
     status = await status_of(job_id)
     assert (status.state, status.attempts) == ("failed", 1)  # retries = 5, none used
@@ -558,3 +564,30 @@ def test_mail_with_jobs_without_cryptography_names_the_extra(fresh_process: None
             features=["jobs", "mail"],
             settings=Settings(app_key=SecretStr("k" * 32), queue_driver="memory", mail_mailer="memory"),
         )
+
+
+async def test_a_refused_push_is_an_error_never_a_silently_lost_mail(build: Build, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    """`queue_as` reports a push the queue refused (a job with that id already existed) as
+    `queued=False`: the mail was not queued, so `send` must not pretend it was."""
+    await build_mail(build)
+
+    async def refused(envelope: Any) -> bool:
+        return False
+
+    monkeypatch.setattr(runtime(), "enqueue", refused)
+    with pytest.raises(RuntimeError, match="not queued"):
+        await send("a@example.com", "Hi", f"token {TOKEN}")  # outside any action: raised
+
+    class Notify(Action):
+        """Send a message the queue refuses."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context) -> str:
+            await send("a@example.com", "Hi there", f"token {TOKEN}")
+            return "done"
+
+    with caplog.at_level(logging.DEBUG):
+        assert await run_action(spec_for(Notify), {}, actor=SYSTEM, organization_id=None, via="internal") == "done"
+    assert "Could not send mail 'Hi there' to 1 recipient(s)" in caplog.text  # after commit: logged
+    assert TOKEN not in caplog.text

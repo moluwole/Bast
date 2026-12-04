@@ -3,14 +3,18 @@ a fire left unqueued is retried, and one entry never holds up another."""
 
 import asyncio
 import logging
+import re
+import secrets
+from collections.abc import Callable
 from datetime import UTC, datetime
 
 import httpx
 import pytest
+from pydantic import SecretStr
 
 from bast._context import context
 from bast.auth import issue_access_token
-from bast.jobs.envelope import ActorRef
+from bast.jobs.envelope import ActorRef, Envelope, JobStatus
 from bast.jobs.scheduler import CLAIM_TTL, MAX_CATCH_UP_MINUTES, run_due, serve
 from bast.jobs.schedule import Schedule
 from bast.jobs.runtime import runtime
@@ -137,10 +141,10 @@ async def test_queue_failure_releases_claim_and_continues(
 
     real = scheduler.queue_as
 
-    async def flaky(job: type, inputs: dict[str, object], ref: ActorRef) -> str:  # pyright: ignore[reportMissingTypeArgument,reportUnknownParameterType]
+    async def flaky(job: type, inputs: dict[str, object], ref: ActorRef, **kw: object) -> str:  # pyright: ignore[reportMissingTypeArgument,reportUnknownParameterType]
         if ref.id == "schedule:first":  # the entries run concurrently: fail by name, not by call order
             raise ConnectionError("redis://:hunter2@cache.internal:6379 refused")
-        return await real(job, inputs, ref)  # pyright: ignore[reportUnknownArgumentType]
+        return await real(job, inputs, ref, **kw)  # pyright: ignore[reportUnknownArgumentType,reportArgumentType]
 
     monkeypatch.setattr(scheduler, "queue_as", flaky)
     entries = [
@@ -302,10 +306,10 @@ async def test_a_slow_entry_does_not_delay_the_others_and_jobs_are_reported_as_q
     real = scheduler.queue_as
     release = asyncio.Event()
 
-    async def slow_for_first(job: type, inputs: dict[str, object], ref: ActorRef) -> str:  # pyright: ignore[reportMissingTypeArgument,reportUnknownParameterType]
+    async def slow_for_first(job: type, inputs: dict[str, object], ref: ActorRef, **kw: object) -> str:  # pyright: ignore[reportMissingTypeArgument,reportUnknownParameterType]
         if ref.id == "schedule:slow":
             await release.wait()
-        return await real(job, inputs, ref)  # pyright: ignore[reportUnknownArgumentType]
+        return await real(job, inputs, ref, **kw)  # pyright: ignore[reportUnknownArgumentType,reportArgumentType]
 
     monkeypatch.setattr(scheduler, "queue_as", slow_for_first)
     clock.now = epoch(2026, 12, 7, 3, 0, 20)
@@ -368,13 +372,13 @@ async def test_per_organization_fires_are_queued_concurrently_up_to_the_limit(
     running = 0
     most = 0
 
-    async def counting(job: type, inputs: dict[str, object], ref: ActorRef) -> str:  # pyright: ignore[reportMissingTypeArgument,reportUnknownParameterType]
+    async def counting(job: type, inputs: dict[str, object], ref: ActorRef, **kw: object) -> str:  # pyright: ignore[reportMissingTypeArgument,reportUnknownParameterType]
         nonlocal running, most
         running += 1
         most = max(most, running)
         await asyncio.sleep(0.005)
         running -= 1
-        return await real(job, inputs, ref)  # pyright: ignore[reportUnknownArgumentType]
+        return await real(job, inputs, ref, **kw)  # pyright: ignore[reportUnknownArgumentType,reportArgumentType]
 
     monkeypatch.setattr(scheduler, "queue_as", counting)
     ids = await run_due(
@@ -425,6 +429,13 @@ async def test_many_organizations_on_a_slow_queue_stay_within_the_pass_budget(
     assert each == org_ids and len(first) + len(second) == 2_001
 
 
+async def wait_until(condition: Callable[[], bool], timeout: float = 2.0) -> None:
+    deadline = asyncio.get_running_loop().time() + timeout
+    while not condition():
+        assert asyncio.get_running_loop().time() < deadline, "timed out waiting"
+        await asyncio.sleep(0.01)
+
+
 async def test_serve_retries_a_fire_whose_queue_failed(
     build: Build, clock: Clock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -433,36 +444,38 @@ async def test_serve_retries_a_fire_whose_queue_failed(
 
     real = scheduler.queue_as
     failures = 1
+    calls: list[str] = []
 
-    async def flaky_for_b(job: type, inputs: dict[str, object], ref: ActorRef) -> str:  # pyright: ignore[reportMissingTypeArgument,reportUnknownParameterType]
+    async def flaky_for_b(job: type, inputs: dict[str, object], ref: ActorRef, **kw: object) -> str:  # pyright: ignore[reportMissingTypeArgument,reportUnknownParameterType]
         nonlocal failures
+        calls.append(str(ref.id))
         if ref.id == "schedule:b" and failures:
             failures -= 1
             raise ConnectionError("down")
-        return await real(job, inputs, ref)  # pyright: ignore[reportUnknownArgumentType]
+        return await real(job, inputs, ref, **kw)  # pyright: ignore[reportUnknownArgumentType,reportArgumentType]
 
     monkeypatch.setattr(scheduler, "queue_as", flaky_for_b)
-    clock.now = epoch(2026, 12, 7, 3, 0, 59) + 0.9  # the pass sleeps 0.1s (real) to the next minute
+    # The clock stands still near the end of 03:00: serve wakes every 0.1s (real) but must not run
+    # another pass until the clock's minute moves.
+    clock.now = epoch(2026, 12, 7, 3, 0, 59) + 0.9
     runtime().schedule = (entry("a"), entry("b"))  # 03:00 daily
     stop = asyncio.Event()
     reports: list[str] = []
     task = asyncio.create_task(serve(stop=stop, report=reports.append))
     try:
-        for _ in range(100):
-            if reports:
-                break
-            await asyncio.sleep(0.01)
-        assert len(reports) == 1 and " a " in reports[0]
-        clock.now = epoch(2026, 12, 7, 3, 1, 59) + 0.9  # a minute later: B's 03:00 fire is retried
-        for _ in range(100):
-            if len(reports) == 2:
-                break
-            await asyncio.sleep(0.01)
+        await wait_until(lambda: len(reports) == 1)
+        assert " a " in reports[0]
+        await asyncio.sleep(0.35)  # several wake-ups, same minute
+        assert calls.count("schedule:b") == 1 and len(reports) == 1  # no retry before the minute moves
+        clock.now = epoch(2026, 12, 7, 3, 1, 59) + 0.9  # the minute moves: B's 03:00 fire is retried
+        await wait_until(lambda: len(reports) == 2)
+        await asyncio.sleep(0.35)
+        assert calls.count("schedule:b") == 2 and len(reports) == 2  # exactly one retry
     finally:
         stop.set()
         await asyncio.wait_for(task, timeout=2)
     assert sorted(str(e.actor.id) for e in await queued()) == ["schedule:a", "schedule:b"]
-    assert len(reports) == 2 and " b " in reports[1]
+    assert " b " in reports[1]
 
 
 async def test_serve_keeps_each_entrys_window_apart(
@@ -473,10 +486,10 @@ async def test_serve_keeps_each_entrys_window_apart(
 
     real = scheduler.queue_as
 
-    async def b_is_down(job: type, inputs: dict[str, object], ref: ActorRef) -> str:  # pyright: ignore[reportMissingTypeArgument,reportUnknownParameterType]
+    async def b_is_down(job: type, inputs: dict[str, object], ref: ActorRef, **kw: object) -> str:  # pyright: ignore[reportMissingTypeArgument,reportUnknownParameterType]
         if ref.id == "schedule:b":
             raise ConnectionError("down")
-        return await real(job, inputs, ref)  # pyright: ignore[reportUnknownArgumentType]
+        return await real(job, inputs, ref, **kw)  # pyright: ignore[reportUnknownArgumentType,reportArgumentType]
 
     monkeypatch.setattr(scheduler, "queue_as", b_is_down)
     clock.now = epoch(2026, 12, 7, 3, 0, 59) + 0.9
@@ -502,3 +515,393 @@ async def test_serve_keeps_each_entrys_window_apart(
     # B's failed 03:00 fire is given up; A's 03:00 fire was queued, so A dropped nothing.
     assert dropped == ["schedule entry 'b': 1 fires older than the 60-minute catch-up were dropped"]
     assert [str(e.actor.id) for e in await queued()] == ["schedule:a"]
+
+
+async def test_the_dropped_count_counts_only_fires_never_queued(
+    build: Build, clock: Clock, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """B's 03:00 fire always fails; its 03:01 .. 03:30 fires are queued while the window waits on
+    03:00. When 03:00 falls past the catch-up limit, only it was never queued: one fire dropped."""
+    await build()
+    from bast.jobs import scheduler
+
+    queue = driver()
+    real_claim, real_queue = queue.claim, scheduler.queue_as
+    claimed: list[str] = []
+
+    async def claim(key: str, *, ttl: float) -> bool:
+        claimed.append(key)
+        return await real_claim(key, ttl=ttl)
+
+    async def fails_at_three(job: type, inputs: dict[str, object], ref: ActorRef, **kw: object) -> str:  # pyright: ignore[reportMissingTypeArgument,reportUnknownParameterType]
+        if claimed[-1].endswith("T03:00Z"):  # one entry, fires in order: the last claim is this fire's
+            raise ConnectionError("down")
+        return await real_queue(job, inputs, ref, **kw)  # pyright: ignore[reportUnknownArgumentType,reportArgumentType]
+
+    monkeypatch.setattr(queue, "claim", claim)
+    monkeypatch.setattr(scheduler, "queue_as", fails_at_three)
+    clock.now = epoch(2026, 12, 7, 3, 0, 59) + 0.9
+    runtime().schedule = (entry("b", cron="* * * * *"),)
+    stop = asyncio.Event()
+    reports: list[str] = []
+    with caplog.at_level(logging.DEBUG, logger="bast.jobs"):
+        task = asyncio.create_task(serve(stop=stop, report=reports.append))
+        try:
+            await wait_until(lambda: "not queued" in caplog.text)
+            clock.now = epoch(2026, 12, 7, 3, 30, 59) + 0.9
+            await wait_until(lambda: len(reports) == 30)  # 03:01 .. 03:30
+            clock.now = epoch(2026, 12, 7, 4, 5, 59) + 0.9  # 03:00 .. 03:05 are past the catch-up limit
+            await wait_until(lambda: "dropped" in caplog.text)
+        finally:
+            stop.set()
+            await asyncio.wait_for(task, timeout=2)
+    dropped = [r.getMessage() for r in caplog.records if "dropped" in r.getMessage()]
+    assert dropped == ["schedule entry 'b': 1 fires older than the 60-minute catch-up were dropped"]
+
+
+async def test_out_of_time_counts_the_runs_it_reached(
+    build: Build, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    await build(ORGS)
+    from bast.jobs import scheduler
+
+    await make_organizations(3)
+    monkeypatch.setattr(scheduler, "FANOUT_CONCURRENCY", 1)
+    checks = 0
+
+    def out_of_time(self: object) -> bool:
+        nonlocal checks
+        checks += 1
+        return checks > 5  # one check before the page, then one per run: out of time after four runs
+
+    monkeypatch.setattr(scheduler._Pass, "out_of_time", out_of_time)  # pyright: ignore[reportPrivateUsage]
+    with caplog.at_level(logging.DEBUG, logger="bast.jobs"):
+        ids = await run_due(
+            [entry(cron="* * * * *", per_organization=True)],
+            since=epoch(2026, 12, 7, 2, 58),
+            until=epoch(2026, 12, 7, 3, 0),
+        )
+    assert len(ids) == 4
+    assert (
+        "schedule entry 'nightly': out of time this pass after 4 runs; the next pass continues" in caplog.text
+    ), caplog.text
+
+
+async def test_a_hung_organization_read_skips_only_that_entry_and_keeps_the_cadence(
+    build: Build, clock: Clock, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    await build(ORGS)
+    from bast.jobs import scheduler
+
+    reads = 0
+
+    async def hang(*args: object, **kwargs: object) -> list[int]:
+        nonlocal reads
+        reads += 1
+        await asyncio.Event().wait()  # never answers
+        return []
+
+    monkeypatch.setattr(scheduler, "_organization_page", hang)
+    monkeypatch.setattr(scheduler, "PASS_BUDGET", 0.2)
+    clock.now = epoch(2026, 12, 7, 3, 0, 59) + 0.9
+    runtime().schedule = (entry("each", cron="* * * * *", per_organization=True), entry("plain", cron="* * * * *"))
+    stop = asyncio.Event()
+    reports: list[str] = []
+    with caplog.at_level(logging.DEBUG, logger="bast.jobs"):
+        task = asyncio.create_task(serve(stop=stop, report=reports.append))
+        try:
+            await wait_until(lambda: "TimeoutError" in caplog.text)
+            assert len(reports) == 1 and "plain" in reports[0]  # queued in the same pass
+            clock.now = epoch(2026, 12, 7, 3, 1, 59) + 0.9  # the next minute's pass runs
+            await wait_until(lambda: reads == 2 and len(reports) == 2)
+        finally:
+            stop.set()
+            await asyncio.wait_for(task, timeout=2)
+    assert "schedule entry 'each': skipped this pass (TimeoutError)" in caplog.text
+
+
+@both_drivers
+async def test_a_queue_that_timed_out_after_writing_never_queues_the_fire_twice(
+    build: Build, clock: Clock, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    await build()
+    queue = driver()
+    real = queue.push
+    pushed: list[tuple[str, bool]] = []
+
+    async def wrote_then_timed_out(envelope: Envelope, *, status: JobStatus | None = None) -> bool:
+        stored = await real(envelope, status=status)
+        pushed.append((envelope.job_id, stored))
+        if len(pushed) == 1:
+            raise TimeoutError  # the job was written; the reply never came
+        return stored
+
+    monkeypatch.setattr(queue, "push", wrote_then_timed_out)
+    clock.now = epoch(2026, 12, 7, 3, 0, 59) + 0.9
+    runtime().schedule = (entry(),)
+    stop = asyncio.Event()
+    reports: list[str] = []
+    with caplog.at_level(logging.DEBUG, logger="bast.jobs"):
+        task = asyncio.create_task(serve(stop=stop, report=reports.append))
+        try:
+            await wait_until(lambda: len(pushed) == 1)
+            clock.now = epoch(2026, 12, 7, 3, 1, 59) + 0.9  # the next pass tries the fire again
+            await wait_until(lambda: len(reports) == 1)
+        finally:
+            stop.set()
+            await asyncio.wait_for(task, timeout=2)
+    [(job_id, stored), (again, stored_again)] = pushed
+    assert (again, stored, stored_again) == (job_id, True, False)  # the same id; the second push stored nothing
+    assert reports == [f"already queued nightly as job {job_id}"]
+    assert f"schedule entry 'nightly': already queued as job {job_id}" in caplog.text
+    assert [e.job_id for e in await queued()] == [job_id]  # queued once
+
+
+async def test_a_scheduled_job_id_is_derived_from_its_fire(build: Build) -> None:
+    await build()
+    from bast.jobs import scheduler
+
+    first = scheduler.job_id_for("schedule:nightly@2026-12-07T03:00Z")
+    assert first == scheduler.job_id_for("schedule:nightly@2026-12-07T03:00Z")
+    assert first != scheduler.job_id_for("schedule:nightly@2026-12-08T03:00Z")
+    assert len(first) == len(secrets.token_urlsafe(16)) == 22
+    assert re.fullmatch(r"[A-Za-z0-9_-]{22}", first)
+
+
+async def test_without_app_key_a_scheduled_job_id_is_random(build: Build) -> None:
+    await build(("database", "jobs"), app_key=None)  # no auth: no APP_KEY needed
+    from bast.jobs import scheduler
+
+    key = "schedule:nightly@2026-12-07T03:00Z"
+    assert scheduler.job_id_for(key) != scheduler.job_id_for(key)
+    assert len(scheduler.job_id_for(key)) == 22
+
+
+@pytest.mark.parametrize("weak", ["", "8-bytes!"])
+async def test_an_empty_or_short_app_key_gives_random_scheduled_job_ids(build: Build, weak: str) -> None:
+    await build(("database", "jobs"), app_key=SecretStr(weak))  # no auth: nothing refuses the key at startup
+    from bast.jobs import scheduler
+
+    key = "schedule:nightly@2026-12-07T03:00Z"
+    assert scheduler.job_id_for(key) != scheduler.job_id_for(key)
+
+
+async def test_a_32_byte_app_key_gives_the_same_scheduled_job_id(build: Build) -> None:
+    await build(("database", "jobs"), app_key=SecretStr("k" * 32))
+    from bast.jobs import scheduler
+
+    key = "schedule:nightly@2026-12-07T03:00Z"
+    assert scheduler.job_id_for(key) == scheduler.job_id_for(key)
+
+
+@pytest.mark.parametrize("weak", ["", "8-bytes!"])
+async def test_an_empty_or_short_app_key_signs_nothing_as_if_unset(build: Build, weak: str) -> None:
+    await build(("database", "jobs"), app_key=SecretStr(weak))
+    from bast.jobs.envelope import derived_key
+
+    assert derived_key(b"bast.jobs") is None and derived_key(b"bast.schedule") is None
+    await run_due([entry()], since=epoch(2026, 12, 7, 2, 59), until=epoch(2026, 12, 7, 3, 0))
+    [envelope] = await queued()
+    assert envelope.signature is None
+
+
+async def test_queue_as_takes_a_job_id(build: Build) -> None:
+    await build()
+    from bast.jobs.job import queue_as
+
+    ref = ActorRef(type="system", id="schedule:x", organization_id=None)
+    first = await queue_as(shop().ScheduledTick, {}, ref, job_id="given-id-0123456789abc")
+    assert (first.job_id, first.queued) == ("given-id-0123456789abc", True)
+    second = await queue_as(shop().ScheduledTick, {"label": "other"}, ref, job_id="given-id-0123456789abc")
+    assert (second.job_id, second.queued) == ("given-id-0123456789abc", False)  # already queued: nothing stored
+    assert [e.job_id for e in await queued()] == ["given-id-0123456789abc"]
+    random = await queue_as(shop().ScheduledTick, {}, ref)
+    assert random.queued is True and random.job_id != first.job_id
+
+
+async def test_out_of_time_at_a_page_boundary_is_logged_as_out_of_time(
+    build: Build, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The budget ends just as the first page is done: the next page is not read (a read with no
+    time left would time out), and the warning says how far the entry got."""
+    await build(ORGS)
+    from bast.jobs import scheduler
+
+    await make_organizations(4)
+    monkeypatch.setattr(scheduler, "ORGANIZATION_PAGE", 2)
+    monkeypatch.setattr(scheduler, "FANOUT_CONCURRENCY", 2)
+    checks = 0
+
+    def out_of_time(self: object) -> bool:
+        nonlocal checks
+        checks += 1
+        return checks > 2  # before the first page, its one batch, then the budget is spent
+
+    def time_left(self: object) -> float:
+        return 0.0 if checks >= 2 else 50.0
+
+    monkeypatch.setattr(scheduler._Pass, "out_of_time", out_of_time)  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(scheduler._Pass, "time_left", time_left)  # pyright: ignore[reportPrivateUsage]
+    with caplog.at_level(logging.DEBUG, logger="bast.jobs"):
+        ids = await run_due(
+            [entry(per_organization=True)], since=epoch(2026, 12, 7, 2, 59), until=epoch(2026, 12, 7, 3, 0), budget=50
+        )
+    assert len(ids) == 2
+    assert "schedule entry 'nightly': out of time this pass after 2 runs; the next pass continues" in caplog.text
+    assert "TimeoutError" not in caplog.text
+
+
+async def test_a_page_read_with_no_budget_left_is_never_started(
+    build: Build, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    await build(ORGS)
+    from bast.jobs import scheduler
+
+    await make_organizations(3)
+    reads = 0
+    real = scheduler._organization_page  # pyright: ignore[reportPrivateUsage]
+
+    async def counted(entry: Schedule, after: int) -> list[int]:
+        nonlocal reads
+        reads += 1
+        return await real(entry, after)
+
+    monkeypatch.setattr(scheduler, "_organization_page", counted)
+    window = {"since": epoch(2026, 12, 7, 2, 59), "until": epoch(2026, 12, 7, 3, 0)}
+    with caplog.at_level(logging.DEBUG, logger="bast.jobs"):
+        assert await run_due([entry(per_organization=True)], **window, budget=0) == []
+    assert reads == 0
+    assert "schedule entry 'nightly': out of time this pass after 0 runs; the next pass continues" in caplog.text
+    assert "TimeoutError" not in caplog.text
+    assert len(await run_due([entry(per_organization=True)], **window)) == 3  # the next pass queues them
+
+
+class SilentServer:
+    """A server that accepts connections and never answers (a database that hangs)."""
+
+    def __init__(self) -> None:
+        self.connected = 0
+        self.server: asyncio.Server | None = None
+
+    async def __aenter__(self) -> int:
+        async def silent(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            self.connected += 1
+            try:
+                while await reader.read(1024):
+                    pass
+            finally:
+                writer.close()
+
+        self.server = await asyncio.start_server(silent, "127.0.0.1", 0)
+        return self.server.sockets[0].getsockname()[1]
+
+    async def __aexit__(self, *exc: object) -> None:
+        assert self.server is not None
+        self.server.close()
+
+
+async def test_a_hung_database_skips_only_the_per_organization_entry_within_the_budget(
+    fresh_process: None, clock: Clock, caplog: pytest.LogCaptureFixture
+) -> None:
+    from bast import Bast, Settings
+    from bast.database import engine as bast_db
+    from tests.jobs.conftest import APP_MODULE, SECRET
+
+    silent = SilentServer()
+    async with silent as port:
+        app = Bast(
+            modules=[APP_MODULE],
+            features=ORGS,
+            settings=Settings(
+                database_url=f"postgresql+asyncpg://app:pw@127.0.0.1:{port}/app", app_key=SECRET, queue_driver="memory"
+            ),
+        )
+        jobs = runtime()
+        jobs.clock = clock
+        jobs.driver.clock = clock  # pyright: ignore[reportAttributeAccessIssue]
+        try:
+            started = asyncio.get_running_loop().time()
+            with caplog.at_level(logging.DEBUG, logger="bast.jobs"):
+                ids = await asyncio.wait_for(
+                    run_due(
+                        [entry("each", per_organization=True), entry("plain")],
+                        since=epoch(2026, 12, 7, 2, 59),
+                        until=epoch(2026, 12, 7, 3, 0),
+                        budget=0.3,
+                    ),
+                    timeout=10,
+                )
+            elapsed = asyncio.get_running_loop().time() - started
+        finally:
+            await jobs.close()
+            await asyncio.wait_for(app.database.engine.dispose(), timeout=5)
+            bast_db.reset()
+    assert silent.connected >= 1  # the read did reach the (silent) database
+    assert elapsed < 1.5, elapsed  # the budget, plus a small margin for the abandoned read's cleanup
+    [envelope] = await asyncio.sleep(0, result=jobs.driver.queued())  # pyright: ignore[reportAttributeAccessIssue]
+    assert ids == [envelope.job_id] and envelope.actor.id == "schedule:plain"
+    assert "schedule entry 'each': skipped this pass (TimeoutError)" in caplog.text
+
+
+async def test_a_read_whose_cleanup_hangs_after_the_timeout_does_not_hold_the_pass(
+    build: Build, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A cancelled read whose session cleanup needs the (hung) network: the pass does not wait for it."""
+    await build(ORGS)
+    from bast.jobs import scheduler
+
+    cleaned = asyncio.Event()
+
+    async def hang_then_slow_cleanup(*args: object, **kwargs: object) -> list[int]:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await asyncio.shield(asyncio.sleep(5))  # a rollback over a connection that never answers
+            cleaned.set()
+        return []
+
+    monkeypatch.setattr(scheduler, "_organization_page", hang_then_slow_cleanup)
+    started = asyncio.get_running_loop().time()
+    with caplog.at_level(logging.DEBUG, logger="bast.jobs"):
+        ids = await asyncio.wait_for(
+            run_due(
+                [entry("each", per_organization=True), entry("plain")],
+                since=epoch(2026, 12, 7, 2, 59),
+                until=epoch(2026, 12, 7, 3, 0),
+                budget=0.2,
+            ),
+            timeout=10,
+        )
+    assert asyncio.get_running_loop().time() - started < 1.5
+    assert not cleaned.is_set()  # still cleaning up, in the background
+    [envelope] = await queued()
+    assert ids == [envelope.job_id] and envelope.actor.id == "schedule:plain"
+    assert "schedule entry 'each': skipped this pass (TimeoutError)" in caplog.text
+
+
+async def test_a_pass_cancelled_during_an_organization_read_cancels_the_read(
+    build: Build, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await build(ORGS)
+    from bast.jobs import scheduler
+
+    started, cancelled = asyncio.Event(), asyncio.Event()
+
+    async def hang(*args: object, **kwargs: object) -> list[int]:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        return []
+
+    monkeypatch.setattr(scheduler, "_organization_page", hang)
+    task = asyncio.create_task(
+        run_due([entry(per_organization=True)], since=epoch(2026, 12, 7, 2, 59), until=epoch(2026, 12, 7, 3, 0), budget=30)
+    )
+    await asyncio.wait_for(started.wait(), timeout=2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.wait_for(cancelled.wait(), timeout=2)  # not left running behind the pass

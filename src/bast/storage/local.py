@@ -295,7 +295,7 @@ class LocalDisk:
     def _link_url(self, method: str, cleaned: str, expires: int, extra: Mapping[str, str]) -> str:
         if self._key is None:
             raise ConfigurationError(
-                f"the {self.name!r} disk's links need APP_KEY (at least {MIN_KEY_BYTES} bytes) to sign them: "
+                f"the links of disk {self.name!r} need APP_KEY (at least {MIN_KEY_BYTES} bytes) to sign them: "
                 "run `panther generate:key`, or set it in the environment or .env"
             )
         signature = sign_link(self._key, method=method, disk=self.name, path=cleaned, expires=expires, extra=extra)

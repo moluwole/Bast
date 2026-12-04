@@ -87,7 +87,7 @@ guard individual fields of a generated create or update.
 |----------------|----------------------------------------|-------------------------------------------------|
 | `ApproveOrder` | `POST /api/orders/{id}/approve`        | `approveOrder(orderId: Int!): Order`            |
 | `Checkout`     | `POST /api/checkout`                   | `checkout(customerId: Int!, items: [JSON!]!): Order` |
-| `OrderInvoiceLink` | `POST /api/orders/{id}/invoice-link` | `orderInvoiceLink(orderId: Int!): JSON`      |
+| `OrderInvoiceLink` | `POST /api/orders/{id}/invoice-link` | query `orderInvoiceLink(orderId: Int!): JSON` (`mutates = False`) |
 | `QueueCustomerImport` | `POST /api/customers/import`    | `queueCustomerImport(customers: [JSON!]!): JSON` |
 | `job_status`   | `POST /api/jobs/status`                | `jobStatus(jobId: String!): JSON`               |
 

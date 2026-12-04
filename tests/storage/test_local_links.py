@@ -717,3 +717,9 @@ async def test_a_file_replaced_mid_download_is_sent_whole_and_consistent(
     assert response.status_code == 200
     assert response.headers["content-length"] == str(len(original))
     assert response.content == original
+
+
+async def test_keyless_link_error_quotes_the_disk_name(tmp_path: Path) -> None:
+    disk = LocalDisk("m", tmp_path, url=BASE, signing_key=None)
+    with pytest.raises(ConfigurationError, match="disk 'm'"):
+        await disk.download_link("a.txt")

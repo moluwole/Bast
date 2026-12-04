@@ -682,10 +682,11 @@ signed with a key derived from it. An `s3` disk needs `pip install "Bast[s3]"`.
 | Setting | Default | Meaning |
 |---|---|---|
 | `STORAGE_DISK` | `local` | the default disk. Without `config/storage.py` it is `local` or `spaces`; with it, the name of one of its disks |
-| `STORAGE_ROOT` | `storage` | the `local` disk's directory (without `config/storage.py`), relative to the working directory when the app starts. Empty is refused |
-| `APP_URL` | `http://127.0.0.1:8000` | where the app is reached. Local links point here |
+| `STORAGE_ROOT` | `storage` | the `local` disk's directory (without `config/storage.py`), relative to the working directory of each process when it starts. Empty is refused. Use an absolute path when a worker or scheduler may start somewhere else than the web app |
+| `APP_URL` | `http://127.0.0.1:8000` | where the app is reached: local links point here. An absolute `http`/`https` URL with a host and no query or fragment, checked at startup. While it is still the default, startup logs a warning (set it in production, or every link points at 127.0.0.1) |
 | `SPACES_KEY`, `SPACES_SECRET`, `SPACES_REGION`, `SPACES_BUCKET` | none | the `spaces` disk (`STORAGE_DISK=spaces`, no `config/storage.py`). All four are required |
 | `SPACES_ENDPOINT` | `https://<region>.digitaloceanspaces.com` | the Spaces endpoint, if it is not the usual one |
+| `SPACES_PATH_STYLE` | `false` | put the bucket in the URL path instead of the host name (for MinIO standing in for Spaces, see [Testing against MinIO](#testing-against-minio)) |
 | `UPLOAD_MAX_BYTES` | `10485760` | the ceiling of every upload link, on every disk: `upload_link(max_bytes=...)` above it is `ValueError`. Must be above zero (checked at startup) |
 
 ### Using a disk
@@ -876,7 +877,7 @@ asyncio.run(main())
 ```
 
 Close a disk only after every use of it has finished. A closed S3 disk stays closed: using it again
-raises `RuntimeError` ("the 'media' s3 disk has been closed") rather than quietly opening a new
+raises `RuntimeError` ("the s3 disk 'media' has been closed") rather than quietly opening a new
 connection that nothing would close. If you build an `S3Disk` yourself, `await disk.close()` it
 the same way.
 
@@ -1129,7 +1130,24 @@ disks = {
 }
 ```
 
-and set `STORAGE_DISK=minio`. When you are done, `docker stop bast-minio` removes it (`--rm`).
+and set `STORAGE_DISK=minio`. Upload links are presigned POSTs, so `max_bytes` is enforced by MinIO
+just as by S3. When you are done, `docker stop bast-minio` removes it (`--rm`).
+
+To try the settings-only `spaces` disk against MinIO instead (no `config/storage.py`), point the
+`SPACES_*` settings at it. MinIO answers bucket host names (`bast-dev.localhost:9000`, the virtual-host
+style Spaces uses) only when it is started with `MINIO_DOMAIN`, so the simplest is path style:
+
+```sh
+STORAGE_DISK=spaces
+SPACES_KEY=minioadmin
+SPACES_SECRET=minioadmin123
+SPACES_REGION=us-east-1
+SPACES_BUCKET=bast-dev
+SPACES_ENDPOINT=http://localhost:9000     # plain http is allowed to localhost only
+SPACES_PATH_STYLE=true                    # or start MinIO with -e MINIO_DOMAIN=localhost and leave this unset
+```
+
+The `spaces` disk signs `acl: private` into upload links; MinIO accepts it.
 Bast's own S3 tests run against MinIO the same way: set
 `TEST_S3_URL=http://minioadmin:minioadmin123@127.0.0.1:9000` and run `pytest -m s3`.
 

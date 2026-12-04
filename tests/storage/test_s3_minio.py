@@ -290,3 +290,32 @@ async def test_s3_unreachable_endpoint_is_an_oserror() -> None:
         assert "a.txt" in str(info.value) and "127.0.0.1" not in str(info.value)
     finally:
         await disk.close()
+
+
+async def test_the_settings_spaces_disk_against_minio(bucket: str, tmp_path: Any) -> None:
+    """STORAGE_DISK=spaces pointed at MinIO with SPACES_PATH_STYLE, as docs/modules.md shows."""
+    from bast.settings import Settings
+    from bast.storage.disks import build_disks
+
+    settings = _settings()
+    built = build_disks(
+        Settings(
+            storage_disk="spaces", storage_root=str(tmp_path), app_url="https://shop.example.com",
+            spaces_key=settings["key"], spaces_secret=settings["secret"], spaces_region="us-east-1",
+            spaces_bucket=bucket, spaces_endpoint=settings["endpoint"], spaces_path_style=True,
+        ),
+        None,
+        key=b"k" * 32,
+    )
+    spaces = built.get()
+    try:
+        await spaces.put("a.txt", b"hello", content_type="text/plain")
+        assert await spaces.read("a.txt") == b"hello"
+        link = await spaces.upload_link("b.txt", content_type="text/plain", max_bytes=5)
+        assert link.fields["acl"] == "private"
+        async with httpx.AsyncClient() as http:
+            assert (await _post(http, link, b"hi")).status_code in (200, 201, 204)
+            assert (await _post(http, link, b"hi", acl="public-read")).status_code == 403
+        assert await spaces.read("b.txt") == b"hi"
+    finally:
+        await built.close()

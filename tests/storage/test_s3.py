@@ -717,7 +717,7 @@ async def test_s3_use_after_close_is_a_clear_error(fake: list[FakeClient]) -> No
         lambda: disk.read("a"), lambda: disk.exists("a"), lambda: disk.put("a", b"x"),
         lambda: disk.download_link("a"), lambda: disk.upload_link("a", content_type="text/plain", max_bytes=1),
     ):
-        with pytest.raises(RuntimeError, match="'spaces' s3 disk has been closed"):
+        with pytest.raises(RuntimeError, match="s3 disk 'spaces' has been closed"):
             await use()
     assert len(fake) == 1 and fake[0].exited  # no new client was made behind the caller's back
     await disk.close()  # still safe to call again
@@ -811,3 +811,24 @@ async def test_s3_presigned_urls_do_not_use_checksum_parameters() -> None:
 def test_s3_timeout_must_be_positive() -> None:
     with pytest.raises(ConfigurationError, match="timeout"):
         S3Disk("s", bucket="b", timeout=0)
+
+
+def test_s3_errors_quote_the_disk_name() -> None:
+    cases = [
+        lambda: S3Disk("m", bucket=""),
+        lambda: S3Disk("m", bucket="b", key="k"),
+        lambda: S3Disk("m", bucket="b", endpoint="http://storage.example.com"),
+        lambda: S3Disk("m", bucket="b", timeout=0),
+        lambda: S3Disk("m", bucket="b", acl="nope"),
+    ]
+    for make in cases:
+        with pytest.raises(ConfigurationError) as info:
+            make()
+        assert "disk 'm'" in str(info.value)
+
+
+async def test_s3_put_link_size_error_quotes_the_disk_name(fake: list[FakeClient]) -> None:
+    disk = S3Disk("m", bucket="b", key="k", secret="s", presigned_post=False)
+    with pytest.raises(ValueError, match="disk 'm'"):
+        await disk.upload_link("a", content_type="text/plain", max_bytes=1)
+    await disk.close()

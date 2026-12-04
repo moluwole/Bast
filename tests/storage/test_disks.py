@@ -531,3 +531,58 @@ def test_the_documented_config_reads_the_apps_settings(
     Bast(features=["storage"], config_package="config", settings=given)
     media = inner(disk())
     assert media._settings["key"] == ACCESS_KEY and media._settings["secret"] == SECRET
+
+
+# --- APP_URL, SPACES_PATH_STYLE, unknown names ------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["127.0.0.1:8000", "ftp://example.com", "https://", "http:///path", "https://example.com/?a=1",
+     "https://example.com/#top", "example.com", "", "javascript:alert(1)"],
+)  # fmt: skip
+def test_app_url_must_be_an_absolute_http_url(tmp_path: Path, url: str) -> None:
+    with pytest.raises(ConfigurationError, match="APP_URL"):
+        build(storage_root=str(tmp_path), app_url=url)
+
+
+@pytest.mark.parametrize("url", ["http://localhost:8000", "https://shop.example.com", "https://example.com/app/"])
+def test_good_app_urls_are_accepted(tmp_path: Path, url: str) -> None:
+    build(storage_root=str(tmp_path), app_url=url)
+
+
+def test_a_local_disks_url_option_is_validated_too(tmp_path: Path) -> None:
+    with pytest.raises(ConfigurationError, match="'url' of disk 'files'"):
+        build({"files": {"driver": "local", "root": str(tmp_path), "url": "https://x.example.com/?q"}}, storage_disk="files")
+
+
+def test_startup_warns_when_local_links_use_the_default_app_url(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.WARNING, logger="bast.storage"):
+        build(storage_root=str(tmp_path))
+    assert "APP_URL" in caplog.text and "disk 'local'" in caplog.text
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="bast.storage"):
+        build(storage_root=str(tmp_path), app_url="https://shop.example.com")
+        build({"files": {"driver": "local", "root": str(tmp_path), "url": "https://cdn.example.com"}}, storage_disk="files")
+    assert caplog.text == ""
+
+
+def test_spaces_path_style_setting(tmp_path: Path) -> None:
+    needs_s3()
+    plain = build(storage_disk="spaces", storage_root=str(tmp_path), **SPACES)
+    assert inner(plain.get())._settings["path_style"] is False
+    path_style = build(
+        storage_disk="spaces", storage_root=str(tmp_path), spaces_endpoint="http://localhost:9000",
+        spaces_path_style=True, **SPACES,
+    )
+    assert inner(path_style.get())._settings["path_style"] is True
+
+
+@pytest.mark.parametrize("name", ["nope", "bad name!", "../etc", "<script>", "x" * 80])
+def test_an_unknown_disk_name_is_echoed_only_when_name_shaped(tmp_path: Path, name: str) -> None:
+    disks = build(storage_root=str(tmp_path))
+    with pytest.raises(ConfigurationError) as info:
+        disks.get(name)
+    shown = name in str(info.value)
+    assert shown == (name == "nope")
+    assert "local" in str(info.value)

@@ -55,12 +55,13 @@ from datetime import timedelta
 from os import PathLike
 from pathlib import Path
 from typing import Any, Final
+from urllib.parse import urlsplit
 
 from pydantic import SecretStr
 
 from bast._net import is_safe_endpoint
 from bast.errors import ConfigurationError, PolicyDenied
-from bast.settings import Settings
+from bast.settings import DEFAULT_APP_URL, Settings
 from bast.storage.base import DEFAULT_LINK_LIFETIME, Disk, StoredFile, UploadLink, check_max_bytes
 from bast.storage.local import LocalDisk
 from bast.storage.paths import clean_path
@@ -207,7 +208,8 @@ class Disks:
         try:
             return self._disks[key]
         except KeyError:
-            raise ConfigurationError(f"Unknown storage disk {key!r} (defined: {', '.join(self._disks)})") from None
+            shown = f" {key!r}" if isinstance(key, str) and DISK_NAME.fullmatch(key) else ""  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise ConfigurationError(f"Unknown storage disk{shown} (defined: {', '.join(self._disks)})") from None
 
     def local_disks(self) -> dict[str, LocalDisk]:
         """The local disks by name: the ones whose links the app serves (`bast.storage.routes`)."""
@@ -359,15 +361,39 @@ def _local(
     if not str(root).strip():  # pyright: ignore[reportUnknownArgumentType]
         raise ConfigurationError(f"{WHERE}: the 'root' of disk {name!r} is empty: set it to the directory to store files in")
     url: object = options.get("url", settings.app_url)
-    if not isinstance(url, str):
-        raise ConfigurationError(f"{WHERE}: the 'url' of disk {name!r} must be a URL string")
+    where = f"{WHERE}: the 'url' of disk {name!r}" if "url" in options else "APP_URL"
+    if not isinstance(url, str) or not _is_app_url(url):
+        raise ConfigurationError(
+            f"{where} must be an absolute http or https URL with a host and no query or fragment, "
+            "such as https://shop.example.com (local links point there)"
+        )
     if key is None:
         raise ConfigurationError(
             f"The local storage disk {name!r} signs its links with APP_KEY: set an APP_KEY of at least "
             f"{MIN_APP_KEY_BYTES} bytes (run `panther generate:key`, or set it in the environment or .env){key_note}"
         )
+    if url == DEFAULT_APP_URL:
+        logger.warning(
+            "APP_URL is still the default (%s): the links of local disk %r point there. Set APP_URL to "
+            "where the app is reached",
+            DEFAULT_APP_URL,
+            name,
+        )
     directory = Path(root).expanduser().resolve()  # pyright: ignore[reportUnknownArgumentType]
     return LocalDisk(name, directory, url=url, signing_key=key)
+
+
+def _is_app_url(url: str) -> bool:
+    """An absolute http(s) URL with a host, and no query or fragment."""
+    try:
+        parts = urlsplit(url)
+        parts.port  # noqa: B018  (raises ValueError for a bad port)
+    except ValueError:
+        return False
+    return (
+        parts.scheme in ("http", "https") and bool(parts.hostname)
+        and not parts.query and not parts.fragment and "?" not in url and "#" not in url
+    )
 
 
 def _s3(name: str, options: Mapping[str, Any]) -> Disk:
@@ -418,6 +444,6 @@ def _spaces(settings: Settings) -> Disk:
         "spaces",
         {
             "bucket": settings.spaces_bucket, "region": region, "endpoint": endpoint, "key": settings.spaces_key,
-            "secret": secret, "acl": "private",
+            "secret": secret, "acl": "private", "path_style": settings.spaces_path_style,
         },
     )

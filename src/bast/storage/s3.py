@@ -219,21 +219,21 @@ class S3Disk:
     ) -> None:
         _require_aiobotocore()
         if not bucket:
-            raise ConfigurationError(f"The {name} s3 disk needs a bucket")
+            raise ConfigurationError(f"The s3 disk {name!r} needs a bucket")
         if (key is None) != (secret is None) or (token is not None and key is None):
             raise ConfigurationError(
-                f"The {name} s3 disk needs both a key and a secret (or neither, to use AWS's credential chain)"
+                f"The s3 disk {name!r} needs both a key and a secret (or neither, to use AWS's credential chain)"
             )
         if endpoint is not None and not is_safe_endpoint(endpoint):
             raise ConfigurationError(
-                f"The {name} s3 disk option 'endpoint' must be an https URL "
+                f"The option 'endpoint' of s3 disk {name!r} must be an https URL "
                 "(plain http only to localhost, 127.0.0.1 or ::1): credentials would travel in the clear"
             )
         if not timeout > 0:
-            raise ConfigurationError(f"The {name} s3 disk option 'timeout' must be positive")
+            raise ConfigurationError(f"The option 'timeout' of s3 disk {name!r} must be positive")
         if acl is not None and acl not in CANNED_ACLS:
             raise ConfigurationError(
-                f"The {name} s3 disk option 'acl' must be a canned ACL ({', '.join(sorted(CANNED_ACLS))}); "
+                f"The option 'acl' of s3 disk {name!r} must be a canned ACL ({', '.join(sorted(CANNED_ACLS))}); "
                 "'private' on Spaces, or leave it unset"
             )
         self.name = name
@@ -258,7 +258,7 @@ class S3Disk:
     def _check_open(self) -> None:
         if self._closed:
             raise RuntimeError(
-                f"the {self.name!r} s3 disk has been closed: close a disk only after every use of it has finished"
+                f"the s3 disk {self.name!r} has been closed: close a disk only after every use of it has finished"
             )
 
     async def _client_for_this_loop(self) -> Any:
@@ -281,7 +281,7 @@ class S3Disk:
                 except _failure_types() as error:
                     failure = type(error).__name__
                 if failure is not None:
-                    raise ConfigurationError(f"The {self.name} s3 disk could not be set up ({failure})")
+                    raise ConfigurationError(f"The s3 disk {self.name!r} could not be set up ({failure})")
                 self._context, self._client = context, client
             return self._client
 
@@ -498,7 +498,7 @@ class S3Disk:
             return await self._post_link(key, expires_in, expires_at, content_type, max_bytes)
         if size is None:
             raise ValueError(
-                f"the {self.name!r} disk signs uploads as PUT (presigned_post=False): give the file's exact size (size=)"
+                f"disk {self.name!r} signs uploads as PUT (presigned_post=False): give the file's exact size (size=)"
             )
         params: dict[str, Any] = {"Bucket": self._bucket, "Key": key, "ContentType": content_type, "ContentLength": size}
         headers = {"Content-Type": content_type}

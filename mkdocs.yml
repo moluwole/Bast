@@ -1,7 +1,7 @@
 # The Bast 2 documentation site, built by Zensical (`uv run zensical build --strict`).
 # Zensical reads this MkDocs-format file; see CONTRIBUTING.md, "Docs".
 site_name: Bast
-site_description: An async Python framework that serves your models and actions as REST and GraphQL through one pipeline.
+site_description: An async Python framework that serves your models and actions as REST, GraphQL and AI tools (MCP) through one pipeline.
 site_url: !ENV [READTHEDOCS_CANONICAL_URL, "https://bast.readthedocs.io/en/latest/"]  # Read the Docs sets it per version
 repo_url: https://github.com/moluwole/Bast
 repo_name: moluwole/Bast
@@ -12,6 +12,7 @@ nav:
   - Quickstart: quickstart.md
   - Concepts: concepts.md
   - Features: modules.md
+  - AI safety: ai-safety.md
   - Deploying: deploying.md
   - Known limitations: limitations.md
   - API reference:
@@ -23,6 +24,7 @@ nav:
       - Jobs: reference/jobs.md
       - Mail: reference/mail.md
       - Storage: reference/storage.md
+      - MCP: reference/mcp.md
 
 theme:
   logo: assets/brand/bast-icon-full-color.svg

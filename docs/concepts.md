@@ -105,7 +105,7 @@ modules, **all off by default**. You switch on the ones a project needs in `conf
 
 ```python
 # config/app.py
-features = ["database", "auth", "organizations", "audit", "jobs", "mail", "storage"]
+features = ["database", "auth", "organizations", "audit", "jobs", "mail", "storage", "mcp"]
 ```
 
 | Feature | Gives you | Needs |
@@ -117,6 +117,7 @@ features = ["database", "auth", "organizations", "audit", "jobs", "mail", "stora
 | `jobs` | background jobs: queue an action, run it in a worker, read its progress, run it on a schedule | `QUEUE_DRIVER=redis` (the default) needs `REDIS_URL` and `Bast[jobs]`; `memory` needs nothing |
 | `mail` | outgoing mail through named mailers (console, SMTP, Mailgun, Resend, SES, failover, or your own transport), retried as jobs on the `mail` queue | nothing for the console mailer; a from address and the mailer's credentials to deliver (`MAIL_MAILER`, `MAIL_FROM_ADDRESS`) |
 | `storage` | files on named disks (local, or S3, DigitalOcean Spaces, R2, MinIO) with expiring download and upload links, kept apart per organization | `APP_KEY` (32+ bytes) for the local disk; `Bast[s3]` for S3-compatible disks |
+| `mcp` | the actions you mark as tools, served to AI clients at `/mcp` under the caller's own rights | `Bast[mcp]` |
 
 With no features Bast is a plain action server: no database, nobody signed in. A feature that is
 off costs nothing (it is not even imported). A feature that is missing something it needs stops

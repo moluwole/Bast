@@ -18,7 +18,7 @@ start with a message naming the fix. It never waits for the first request:
 
 | Mistake | What Bast says (abridged) |
 |---|---|
-| A misspelled feature | `Unknown feature 'databse': the features are database, auth, organizations, audit, jobs, mail, storage` |
+| A misspelled feature | `Unknown feature 'databse': the features are database, auth, organizations, audit, jobs, mail, storage, mcp` |
 | A missing dependency | `'auth' needs 'database': add it to features in config/app.py` |
 | A missing setting | `DATABASE_URL is not set: the 'database' feature needs it` |
 | A weak or missing key | `APP_KEY is not set: it signs access tokens`, `APP_KEY must be at least 32 bytes long` |
@@ -45,6 +45,7 @@ and a `.env` with a fresh `APP_KEY`.
 | `jobs` | nothing (`database` for jobs with record parameters) | `Bast[jobs]` with `QUEUE_DRIVER=redis` (the default); none with `memory` | `QUEUE_DRIVER`, `REDIS_URL`, `JOB_STATUS_RETENTION`, `JOB_VISIBILITY_MARGIN` |
 | `mail` | nothing (a delivering mailer needs a from address) | none for console and SMTP; `Bast[mailgun]`, `Bast[resend]` or `Bast[ses]` for those | `MAIL_MAILER`, `MAIL_FROM_ADDRESS`, `APP_KEY` (with `jobs`), `MAIL_HOST`, `MAIL_PORT`, `MAIL_USERNAME`, `MAIL_PASSWORD`, `MAILGUN_*`, `RESEND_KEY`, `SES_*` |
 | `storage` | nothing (a local disk needs `APP_KEY`, at least 32 bytes) | none for local disks; `Bast[s3]` for S3, Spaces, R2 and MinIO | `STORAGE_DISK`, `STORAGE_ROOT`, `APP_URL`, `APP_KEY`, `SPACES_*`, `UPLOAD_MAX_BYTES` |
+| `mcp` | nothing (`database` and `auth` if tools need records and callers) | `Bast[mcp]` | none |
 
 The kernel's own settings (`APP_NAME`, `DEBUG`, `DEFAULT_PAGE_SIZE`, `MAX_PAGE_SIZE`,
 `GRAPHQL_MAX_DEPTH`, `GRAPHQL_MAX_ROOT_FIELDS`, `GRAPHQL_MAX_RELATION_LOADS`, `GRAPHQL_IDE`) apply
@@ -428,7 +429,7 @@ prints as it runs. The `user_roles` table is dropped. Review the generated migra
 ## `audit`
 
 **Gives you:** one audit entry for every mutating action (create, update, any custom action),
-whether it succeeded, was denied or failed, with the door (`rest` or `graphql`), the actor and the
+whether it succeeded, was denied or failed, with the door (`rest`, `graphql` or `tool`), the actor and the
 record, in the `bast_audit_entries` table. Reads are not audited.
 
 **Redacted from the stored inputs** (the value becomes `"[redacted]"`, the key stays):
@@ -1555,6 +1556,150 @@ Bast's own S3 tests run against MinIO the same way: set
 - With `organizations` on, `disk()` without an organization is refused in event handlers, scripts and
   door contexts; system contexts and jobs without one get the whole disk.
 
+## `mcp`
+
+**Gives you:** the actions you mark as tools, served to AI clients over
+[MCP](https://modelcontextprotocol.io) (the Model Context Protocol) at `/mcp`, next to `/api` and
+`/graphql`. A tool call runs through the same pipeline as a REST call: the same caller, organization,
+policy, transaction, audit entry and events. An agent that connects acts as exactly the person (or
+API key) whose credentials it holds, with no more rights. It works with any MCP client that speaks
+Streamable HTTP; none is special-cased. Read [AI safety](ai-safety.md) before you mark anything.
+
+**Needs:** nothing in `features` beyond `"mcp"`. A tool that reads or writes records needs `database`,
+and callers other than anonymous ones need `auth` (and `organizations` for tenancy), exactly as on REST.
+`pip install "Bast[mcp]"` installs the official MCP SDK; without it, startup stops with
+`'mcp' needs: pip install 'Bast[mcp]'`. There are no settings. The path, `/mcp`, is fixed.
+
+```python
+# config/app.py
+features = ["database", "auth", "organizations", "audit", "mcp"]
+```
+
+With `mcp` off, nothing is imported, mounted or checked.
+
+### Marking tools
+
+**Only actions you mark become tools.** Marking is the only way an action reaches an agent. Set
+`tool = True` on an action, and optionally `tool_description`, the text an AI client reads to decide
+when to call it:
+
+```python
+class ApproveOrder(Action):
+    """Approve a pending order."""
+
+    policy = "orders.approve"
+    tool = True
+    tool_description = "Approve one pending order by its id. The order cannot be un-approved."
+
+    async def handle(self, ctx: Context, order: Order) -> Order:
+        ...
+```
+
+`tool_description` is the tool's description; when it is not set, or is empty, the action's docstring
+is used. Setting `tool_description` without `tool = True` is a startup error, as is `tool = True` on an
+`internal` action. An action that is not marked is invisible to the door, and calling its name is a tool
+error `not_found`.
+
+Generated CRUD actions are marked per model with `Meta.tools`, a subset of `Meta.expose`:
+
+```python
+class Customer(Model):
+    name: str
+    email: str
+
+    class Meta:
+        expose = ["list", "get", "create"]
+        tools = ["list", "get", "create"]   # a subset of expose: an operation not exposed cannot be a tool
+```
+
+Naming an operation in `Meta.tools` that is not in `Meta.expose` stops startup, and so does an
+operation that is not one of `list`, `get`, `create`, `update`, `delete`. Leave an operation out of
+`Meta.tools` and it stays a REST and GraphQL operation only.
+
+### Startup refusals
+
+`Bast(...)` checks the tools when the app is built, so a tool is never silently missing:
+
+| Mistake | What Bast says (abridged) |
+|---|---|
+| A marked action whose feature is off | `Action 'send_receipt' is marked tool = True but is not served: it needs the 'mail' feature (turn 'mail' on or remove tool = True)` |
+| A marked action a feature that is on excludes | `... the 'organizations' feature excludes it (turn 'organizations' off or remove tool = True)` |
+| A tool name MCP does not allow | `... its name is not a valid tool name: use 1 to 128 characters from A-Z, a-z, 0-9, _, . and - (set a name)` |
+| `tool_description` without `tool = True`, or `tool = True` with `internal` | an error naming the action |
+| `Meta.tools` outside `Meta.expose` | an error naming the model and the operation |
+| `mcp` on without its extra | `'mcp' needs: pip install 'Bast[mcp]'` |
+
+### What a tool looks like
+
+`tools/list` answers every marked action, to every caller, with no credentials needed (a tool's name and
+schema are no more secret than a REST route or the GraphQL schema). There is no paging and no hiding of
+tools per caller. Each tool has:
+
+- a **name**: the action's name (`approve_order`, `checkout`; generated ones are `list_customers`,
+  `get_customer`, `create_customer`, `update_customer`, `delete_customer`);
+- a **description**: `tool_description`, else the docstring;
+- an **input schema**: the JSON Schema of the action's input, the same validation REST applies. A record
+  parameter is an id argument named after the parameter (`order_id` for `order: Order`), where REST puts
+  the id in the path. A generated `get`, `update` or `delete` takes the id the same way: `customer_id` for
+  a `Customer`, with the fields to change beside it for `update`;
+- **hints** for the client, set only where Bast knows: `readOnlyHint: true` for an action with
+  `mutates = False`, `destructiveHint: true` for a generated delete, `destructiveHint: false` for a
+  generated create, and nothing for any other action. Hints are advice to the client; they enforce nothing.
+
+A tool's **result** is one text item holding exactly the JSON REST would send (`null` when the action
+returns nothing).
+
+### Connecting a client
+
+Point any Streamable HTTP MCP client at `https://<host>/mcp`. Send the credentials as on REST, in HTTP
+headers on every request:
+
+- `Authorization: Bearer <access token>`, or `X-API-Key: <key>` (not both), and
+- with `organizations` on, the organization header (`X-Organization` unless `ORGANIZATION_HEADER` changes it).
+
+```sh
+curl -s https://shop.example.com/mcp \
+  -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" \
+  -H "Authorization: Bearer $TOKEN" -H "X-Organization: 1" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"approve_order","arguments":{"order_id":7}}}'
+```
+
+Illustrative: an MCP client runs the initialize handshake and builds these calls for you.
+
+- **Only POST is served.** The door is stateless and answers with JSON; there is no event stream and no
+  session. Any other method gets `405` with `Allow: POST`.
+- **The ASGI lifespan must run.** The door starts the SDK's session manager in the app's lifespan. A server
+  started with lifespan events off (`uvicorn --lifespan off`, for instance) answers `/mcp` with a 500 and logs
+  why. Serve the app with them on, which is how ASGI servers run by default.
+- **Host checks are yours.** As with REST, the door does no `Host` header (DNS-rebinding) checking; do it
+  where you terminate requests (your reverse proxy or server) if the app can be reached from a browser's
+  network.
+- Use TLS: the credentials travel in the headers.
+
+### Errors
+
+A client error comes back as a **tool error** (`isError: true`) whose text is the REST error body, with
+REST's code and safe details: `validation_error` for a bad argument, `not_found` (also for an unknown tool
+name or another organization's record), `forbidden`, `unauthenticated`, and the rest. `busy` is returned
+as it is, so a client may retry. Any other server-side error is `internal_error` with the message
+"Internal server error": its real message is logged on the `bast.mcp` logger and never sent. A request that
+is not valid MCP at all is the SDK's protocol error, not a tool error.
+
+### Audit
+
+An audited tool call is an audit entry like any other, with `via = "tool"`, so an agent's changes are told
+apart from a person's REST calls. A refused caller (bad credentials) is audited too. The actor is the
+caller's own: the user or API key, never a separate "agent" actor. Bast has no per-token record yet, so
+the entry does not say which AI client was used.
+
+### Not built yet
+
+A mutating tool runs straight away: there is **no approval step** and no pending requests, and no
+read-only or per-tool permission on a credential. MCP resources and prompts are not served, only tools.
+OAuth sign-in for MCP clients and personal MCP tokens are the next unit; until then a client needs an
+access token or API key, which you create as you would for REST. See [AI safety](ai-safety.md) for what to
+mark and what to keep off the door.
+
 ## The `panther` command
 
 | Command | Does | Needs |
@@ -1584,4 +1729,4 @@ deprecated alias of `panther`.
 
 ## Not here yet
 
-Only the seven features above exist. Notifications and reports are planned but not built.
+Only the eight features above exist. Notifications and reports are planned but not built.

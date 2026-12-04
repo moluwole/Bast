@@ -11,6 +11,7 @@ is internal and may change without notice.
 - [Jobs](jobs.md): `bast.jobs`
 - [Mail](mail.md): `bast.mail`
 - [Storage](storage.md): `bast.storage`
+- [MCP](mcp.md): `bast.mcp`
 
 For how the pieces fit together, start with the [quickstart](../quickstart.md) and the
 [features](../modules.md).

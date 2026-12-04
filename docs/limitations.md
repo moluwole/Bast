@@ -2,8 +2,11 @@
 
 Bast 2 is a first release. Know these before you depend on it:
 
-- Seven features exist (`database`, `auth`, `organizations`, `audit`, `jobs`, `mail`, `storage`).
+- Eight features exist (`database`, `auth`, `organizations`, `audit`, `jobs`, `mail`, `storage`, `mcp`).
   Notifications and reports are planned, not built.
+- The `mcp` tool door has no approval step (a mutating tool runs straight away), serves tools only (no resources
+  or prompts), and has no OAuth sign-in for MCP clients yet: see [`docs/modules.md`](modules.md#mcp) and
+  [AI safety](ai-safety.md).
 - Storage links are secrets that access logs record, and local upload links can be reused until they
   expire: see [`docs/modules.md`](modules.md#storage).
 - Turning `organizations` on in a project that already has rows needs

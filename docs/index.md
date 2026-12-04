@@ -8,8 +8,7 @@ title: Bast
 </h1>
 
 Bast 2 is an async Python framework. You define your models, actions and policies once, and Bast
-serves them as a REST API and a GraphQL API through one pipeline (an AI tool surface for agents
-is coming). Tenancy, authentication, authorization, audit and events are part of that pipeline, so
+serves them as a REST API, a GraphQL API and AI tools (MCP) through one pipeline. Tenancy, authentication, authorization, audit and events are part of that pipeline, so
 every door enforces the same rules without you wiring them up again.
 
 **Status:** `2.0.0.dev0`, under active development. The 1.x series is tagged
@@ -22,7 +21,8 @@ every door enforces the same rules without you wiring them up again.
 - [Concepts](concepts.md): how one definition serves every door, and the rules every action runs
   under.
 - [Features](modules.md): the opt-in features (database, auth, organizations, audit, jobs, mail,
-  storage), what each needs and gives, and the `panther` commands.
+  storage, mcp), what each needs and gives, and the `panther` commands.
+- [AI safety](ai-safety.md): what an agent can do through the tool door, and which actions to keep off it.
 - [Known limitations](limitations.md): what Bast does not do yet.
 - [The reference shop](https://github.com/moluwole/Bast/tree/main/examples/shop): a complete
   app, with its own README.

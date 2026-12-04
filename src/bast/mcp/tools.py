@@ -1,0 +1,40 @@
+"""Which marked actions the app serves as tools, checked at startup."""
+
+import re
+from collections.abc import Iterable
+from typing import Final
+
+from bast.actions import ActionSpec, runs_with
+from bast.errors import ConfigurationError
+
+TOOL_NAME_RE: Final = re.compile(r"[A-Za-z0-9_.-]{1,128}")
+"""What MCP allows in a tool name."""
+
+
+def check_tools(specs: Iterable[ActionSpec], features: frozenset[str]) -> tuple[ActionSpec, ...]:
+    """The tools the app serves, in registry order; `ConfigurationError` when a marked action cannot be
+    served with `features`, or its name is not a valid MCP tool name."""
+    marked = [spec for spec in specs if spec.tool]
+    for spec in marked:
+        if runs_with(spec, features):
+            continue
+        for feature in spec.requires:
+            if feature not in features:
+                raise ConfigurationError(
+                    f"Action {spec.name!r} is marked `tool = True` but is not served: it needs the '{feature}' "
+                    f"feature (turn '{feature}' on or remove `tool = True`)"
+                )
+        for feature in spec.excluded_by:
+            if feature in features:
+                raise ConfigurationError(
+                    f"Action {spec.name!r} is marked `tool = True` but is not served: the '{feature}' feature "
+                    f"excludes it (turn '{feature}' off or remove `tool = True`)"
+                )
+    served = tuple(marked)
+    for spec in served:
+        if not TOOL_NAME_RE.fullmatch(spec.name):
+            raise ConfigurationError(
+                f"Action {spec.name!r} is marked `tool = True` but its name is not a valid tool name: use 1 to 128 "
+                "characters from A-Z, a-z, 0-9, _, . and - (set a `name`)"
+            )
+    return served

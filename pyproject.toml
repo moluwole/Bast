@@ -40,7 +40,8 @@ mailgun = ["httpx>=0.28"]  # the mailgun mail transport
 resend = ["httpx>=0.28"]  # the resend mail transport
 ses = ["httpx>=0.28", "aiobotocore>=3.0"]  # the ses mail transport; aiobotocore resolves AWS credentials
 s3 = ["aiobotocore>=3.0"]  # the s3 storage disk (S3, DigitalOcean Spaces, Cloudflare R2, MinIO); aiobotocore pins an exact botocore
-all = ["Bast[postgres,sqlite,mysql,auth,jobs,mailgun,resend,ses,s3]"]
+mcp = ["mcp>=2.3,<3"]  # the mcp feature: the MCP tool door (the official MCP SDK)
+all = ["Bast[postgres,sqlite,mysql,auth,jobs,mailgun,resend,ses,s3,mcp]"]
 bench = ["fastapi>=0.115"]  # the benchmark apps (bench/run.sh, bench/ladder)
 docs = ["zensical>=0.1.5", "mkdocstrings[python]>=1.0", "sybil>=10.2"]  # the docs site (mkdocs.yml); the API reference is read from source
 dev = [

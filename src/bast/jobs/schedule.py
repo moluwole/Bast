@@ -80,6 +80,7 @@ def _check_entry(entry: Schedule, features: frozenset[str]) -> None:
             entry,
             "name must be lowercase letters, digits, '_', '.' or '-' (at most 64, starting with a letter or digit)",
         )
+    _check_types(entry)
     given = cast(object, entry.job)
     if not (isinstance(given, type) and issubclass(given, Job)):
         raise _error(entry, f"job must be a Job class, got {given!r} (which is not a Job)")
@@ -111,3 +112,21 @@ def _check_entry(entry: Schedule, features: frozenset[str]) -> None:
             for error in exc.errors(include_url=False, include_context=False, include_input=False)
         )
         raise _error(entry, f"inputs are not accepted by {spec.name}: {fields}") from None
+
+
+def _check_types(entry: Schedule) -> None:
+    """The fields' types, before anything reads them (a helper passed uncalled, `inputs=None`)."""
+    cron, zone, inputs = cast(object, entry.cron), cast(object, entry.timezone), cast(object, entry.inputs)
+    organization, each = cast(object, entry.organization), cast(object, entry.per_organization)
+    if not isinstance(cron, str):
+        raise _error(entry, f"cron must be a string (five fields, or a helper such as daily(\"06:00\")), got {cron!r}")
+    if not isinstance(zone, str):
+        raise _error(entry, f"timezone must be a string such as 'Europe/London', got {zone!r}")
+    if not isinstance(inputs, Mapping):
+        raise _error(entry, f"inputs must be a mapping of the job's inputs, got {type(inputs).__name__}")
+    if organization is not None and (
+        isinstance(organization, bool) or not isinstance(organization, int) or organization < 1
+    ):
+        raise _error(entry, f"organization must be a positive organization id, got {organization!r}")
+    if not isinstance(each, bool):
+        raise _error(entry, f"per_organization must be True or False, got {each!r}")

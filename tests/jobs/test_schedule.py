@@ -98,6 +98,30 @@ def test_bad_name_cron_or_timezone_rejected(
         check([Schedule(name, declared.Sweep, cron, timezone=zone)])
 
 
+@pytest.mark.parametrize(
+    ("field", "value", "needle"),
+    [
+        ("cron", daily, r"cron must be a string"),
+        ("cron", None, r"cron must be a string"),
+        ("timezone", None, r"timezone must be a string"),
+        ("inputs", "x", r"inputs must be a mapping"),
+        ("inputs", None, r"inputs must be a mapping"),
+        ("organization", "acme", r"organization must be a positive organization id"),
+        ("organization", True, r"organization must be a positive organization id"),
+        ("organization", 0, r"organization must be a positive organization id"),
+        ("organization", -5, r"organization must be a positive organization id"),
+        ("per_organization", "no", r"per_organization must be True or False"),
+    ],
+)
+def test_mistyped_fields_rejected_naming_the_entry(
+    declared: SimpleNamespace, field: str, value: object, needle: str
+) -> None:
+    given: dict[str, object] = {"cron": "0 * * * *", field: value}
+    entry = Schedule("sweep", declared.Sweep, **given)  # pyright: ignore[reportArgumentType]
+    with pytest.raises(ConfigurationError, match=rf"config/schedule\.py: schedule entry 'sweep': {needle}"):
+        check([entry], ORGS_ON)
+
+
 def test_inputs_validated_against_job(declared: SimpleNamespace) -> None:
     with pytest.raises(ConfigurationError, match=r"'weekly-sales'.*region"):
         check([Schedule("weekly-sales", declared.SendReport, "0 6 * * 1")])

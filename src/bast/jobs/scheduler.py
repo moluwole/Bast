@@ -21,6 +21,7 @@ import asyncio
 import logging
 import time
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Final
 
@@ -58,22 +59,43 @@ type Report = Callable[[str, str], None]
 """Told the entry name and job id of each job as it is queued."""
 
 
+@dataclass(frozen=True)
+class _Window:
+    """Where an entry's next pass starts (`since`, exclusive), and what earlier passes did before
+    it: they tried every fire up to `tried`, and left `unqueued` unqueued. So a fire dropped by the
+    catch-up limit is counted only if it was never queued."""
+
+    since: float
+    tried: float
+    unqueued: frozenset[datetime] = frozenset()
+
+    @classmethod
+    def fresh(cls, since: float) -> "_Window":
+        return cls(since, since)
+
+
 class _Pass:
     """What one pass shares between its entries: where to report, when it is out of time, and
-    each entry's earliest fire left for the next pass."""
+    each entry's fires left for the next pass."""
 
     def __init__(self, report: Report, budget: float | None) -> None:
         self.report = report
         self.deadline = None if budget is None else time.monotonic() + budget
-        self.retry_from: dict[str, datetime] = {}
+        self.left: dict[str, set[datetime]] = {}
 
     def out_of_time(self) -> bool:
         return self.deadline is not None and time.monotonic() >= self.deadline
 
-    def unfinished(self, entry: Schedule, fire: datetime) -> None:
-        earliest = self.retry_from.get(entry.name)
-        if earliest is None or fire < earliest:
-            self.retry_from[entry.name] = fire
+    def unfinished(self, entry: Schedule, *fires: datetime) -> None:
+        self.left.setdefault(entry.name, set()).update(fires)
+
+    def window(self, entry: Schedule, until: float) -> _Window:
+        """Where the entry's next pass starts: `until`, or just before its earliest fire left
+        unqueued (the window's start is exclusive: a second before the fire takes the fire in)."""
+        left = self.left.get(entry.name)
+        if not left:
+            return _Window.fresh(until)
+        return _Window(min(left).timestamp() - 1, until, frozenset(left))
 
 
 def _ignore(message: str) -> None:
@@ -149,11 +171,11 @@ async def _fan_out(entry: Schedule, fires: list[datetime], run: _Pass) -> None:
             for start in range(0, len(ids), FANOUT_CONCURRENCY):
                 if run.out_of_time():
                     logger.warning(
-                        "schedule entry %r: out of time this pass after %d organizations; the next pass continues",
+                        "schedule entry %r: out of time this pass after %d runs; the next pass continues",
                         entry.name,
                         reached,
                     )
-                    run.unfinished(entry, fires[0])
+                    run.unfinished(entry, *fires)  # none is queued in every organization yet
                     return
                 batch = ids[start : start + FANOUT_CONCURRENCY]
                 results = await asyncio.gather(
@@ -165,35 +187,43 @@ async def _fan_out(entry: Schedule, fires: list[datetime], run: _Pass) -> None:
                 reached += len(batch)
 
 
-async def _run_entry(entry: Schedule, since: datetime, start: datetime, end: datetime, run: _Pass) -> None:
-    """Queue the entry's fires in `(start, end]`; `since` is where the pass was asked to start
+async def _run_entry(entry: Schedule, window: _Window, start: datetime, end: datetime, run: _Pass) -> None:
+    """Queue the entry's fires in `(start, end]`; `window` is where the pass was asked to start
     (fires before `start` are dropped). A failure skips this entry for the pass, never the others."""
     fires: list[datetime] = []
+    done: set[datetime] = set()
     try:
-        if since < start:
-            _log_dropped(entry, since, start)
+        if datetime.fromtimestamp(window.since, UTC) < start:
+            _log_dropped(entry, window, start)
         fires = fires_between(entry.parsed, entry.zone, start, end)
         if not fires:
             return
         if entry.per_organization:
             await _fan_out(entry, fires, run)
             return
-        for fire in fires:
+        for index, fire in enumerate(fires):
             if run.out_of_time():
                 logger.warning("schedule entry %r: out of time this pass; the next pass continues", entry.name)
-                run.unfinished(entry, fire)
+                run.unfinished(entry, *fires[index:])
                 return
             await _fire(entry, fire, entry.organization, run)
+            done.add(fire)
     except Exception as exc:
         # The class only: the message can hold a database or queue URL.
         logger.error("schedule entry %r: skipped this pass (%s)", entry.name, type(exc).__name__)
-        if fires:
-            run.unfinished(entry, fires[0])
+        run.unfinished(entry, *(fire for fire in fires if fire not in done))
 
 
-def _log_dropped(entry: Schedule, since: datetime, start: datetime) -> None:
+def _log_dropped(entry: Schedule, window: _Window, start: datetime) -> None:
+    """Log how many fires before `start` were never queued: those an earlier pass left unqueued,
+    and those no pass tried."""
+    since = datetime.fromtimestamp(window.since, UTC)
     counted_from = max(since, start - _DROPPED_COUNT_WINDOW)
-    dropped = len(fires_between(entry.parsed, entry.zone, counted_from, start))
+    dropped = sum(
+        1
+        for fire in fires_between(entry.parsed, entry.zone, counted_from, start)
+        if fire in window.unqueued or fire.timestamp() > window.tried
+    )
     if dropped:
         logger.warning(
             "schedule entry %r: %s%d fires older than the %d-minute catch-up were dropped",
@@ -206,14 +236,14 @@ def _log_dropped(entry: Schedule, since: datetime, start: datetime) -> None:
 
 async def _due(
     entries: Sequence[Schedule],
-    since: Mapping[str, float],
+    windows: Mapping[str, _Window],
     until: float,
     report: Report,
     budget: float | None = None,
-) -> dict[str, float]:
-    """Queue the fires of each entry in `(since[name], until]` (held to the catch-up limit), the
-    entries concurrently, each on `budget` seconds; where each entry's next window starts: `until`,
-    or just before its earliest fire left unqueued (failed, skipped or out of time)."""
+) -> dict[str, _Window]:
+    """Queue the fires of each entry in `(windows[name].since, until]` (held to the catch-up
+    limit), the entries concurrently, each on `budget` seconds; each entry's next window: from
+    `until`, or from just before its earliest fire left unqueued (failed, skipped or out of time)."""
     end = datetime.fromtimestamp(until, UTC)
     cut = until - MAX_CATCH_UP_MINUTES * 60
     run = _Pass(report, budget)
@@ -221,21 +251,15 @@ async def _due(
         *(
             _run_entry(
                 entry,
-                datetime.fromtimestamp(since[entry.name], UTC),
-                datetime.fromtimestamp(max(since[entry.name], cut), UTC),
+                windows[entry.name],
+                datetime.fromtimestamp(max(windows[entry.name].since, cut), UTC),
                 end,
                 run,
             )
             for entry in entries
         )
     )
-    # The window's start is exclusive: a second before the fire takes the fire in.
-    return {entry.name: _retry(run, entry, until) for entry in entries}
-
-
-def _retry(run: _Pass, entry: Schedule, until: float) -> float:
-    fire = run.retry_from.get(entry.name)
-    return until if fire is None else fire.timestamp() - 1
+    return {entry.name: run.window(entry, until) for entry in entries}
 
 
 async def run_due(
@@ -245,7 +269,7 @@ async def run_due(
     queued yet; the ids of the jobs queued here. `since` is held to the catch-up limit; with
     `budget`, each entry stops starting new fires after that many seconds."""
     ids: list[str] = []
-    windows = {entry.name: since for entry in entries}
+    windows = {entry.name: _Window.fresh(since) for entry in entries}
     await _due(entries, windows, until, lambda name, job_id: ids.append(job_id), budget)
     return ids
 
@@ -258,7 +282,7 @@ async def serve(*, stop: asyncio.Event, report: Callable[[str], None] = _ignore)
     again."""
     jobs = runtime()
     first = jobs.clock() // 60 * 60 - 60  # one minute back, so the current minute is evaluated
-    last = {entry.name: first for entry in jobs.schedule}
+    last = {entry.name: _Window.fresh(first) for entry in jobs.schedule}
 
     def queued(name: str, job_id: str) -> None:
         report(f"queued {name} as job {job_id}")

@@ -512,3 +512,73 @@ async def test_serve_keeps_each_entrys_window_apart(
     # B's failed 03:00 fire is given up; A's 03:00 fire was queued, so A dropped nothing.
     assert dropped == ["schedule entry 'b': 1 fires older than the 60-minute catch-up were dropped"]
     assert [str(e.actor.id) for e in await queued()] == ["schedule:a"]
+
+
+async def test_the_dropped_count_counts_only_fires_never_queued(
+    build: Build, clock: Clock, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """B's 03:00 fire always fails; its 03:01 .. 03:30 fires are queued while the window waits on
+    03:00. When 03:00 falls past the catch-up limit, only it was never queued: one fire dropped."""
+    await build()
+    from bast.jobs import scheduler
+
+    queue = driver()
+    real_claim, real_queue = queue.claim, scheduler.queue_as
+    claimed: list[str] = []
+
+    async def claim(key: str, *, ttl: float) -> bool:
+        claimed.append(key)
+        return await real_claim(key, ttl=ttl)
+
+    async def fails_at_three(job: type, inputs: dict[str, object], ref: ActorRef, **kw: object) -> str:  # pyright: ignore[reportMissingTypeArgument,reportUnknownParameterType]
+        if claimed[-1].endswith("T03:00Z"):  # one entry, fires in order: the last claim is this fire's
+            raise ConnectionError("down")
+        return await real_queue(job, inputs, ref, **kw)  # pyright: ignore[reportUnknownArgumentType,reportArgumentType]
+
+    monkeypatch.setattr(queue, "claim", claim)
+    monkeypatch.setattr(scheduler, "queue_as", fails_at_three)
+    clock.now = epoch(2026, 12, 7, 3, 0, 59) + 0.9
+    runtime().schedule = (entry("b", cron="* * * * *"),)
+    stop = asyncio.Event()
+    reports: list[str] = []
+    with caplog.at_level(logging.DEBUG, logger="bast.jobs"):
+        task = asyncio.create_task(serve(stop=stop, report=reports.append))
+        try:
+            await wait_until(lambda: "not queued" in caplog.text)
+            clock.now = epoch(2026, 12, 7, 3, 30, 59) + 0.9
+            await wait_until(lambda: len(reports) == 30)  # 03:01 .. 03:30
+            clock.now = epoch(2026, 12, 7, 4, 5, 59) + 0.9  # 03:00 .. 03:05 are past the catch-up limit
+            await wait_until(lambda: "dropped" in caplog.text)
+        finally:
+            stop.set()
+            await asyncio.wait_for(task, timeout=2)
+    dropped = [r.getMessage() for r in caplog.records if "dropped" in r.getMessage()]
+    assert dropped == ["schedule entry 'b': 1 fires older than the 60-minute catch-up were dropped"]
+
+
+async def test_out_of_time_counts_the_runs_it_reached(
+    build: Build, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    await build(ORGS)
+    from bast.jobs import scheduler
+
+    await make_organizations(3)
+    monkeypatch.setattr(scheduler, "FANOUT_CONCURRENCY", 1)
+    checks = 0
+
+    def out_of_time(self: object) -> bool:
+        nonlocal checks
+        checks += 1
+        return checks > 4  # two fires x three organizations: out of time after four runs
+
+    monkeypatch.setattr(scheduler._Pass, "out_of_time", out_of_time)  # pyright: ignore[reportPrivateUsage]
+    with caplog.at_level(logging.DEBUG, logger="bast.jobs"):
+        ids = await run_due(
+            [entry(cron="* * * * *", per_organization=True)],
+            since=epoch(2026, 12, 7, 2, 58),
+            until=epoch(2026, 12, 7, 3, 0),
+        )
+    assert len(ids) == 4
+    assert (
+        "schedule entry 'nightly': out of time this pass after 4 runs; the next pass continues" in caplog.text
+    ), caplog.text

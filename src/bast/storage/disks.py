@@ -1,0 +1,355 @@
+"""Named disks, built once at startup, and the organization-scoped view code gets from `disk()`.
+
+Without `config/storage.py` the disks come from the settings: `local` (a `LocalDisk` in
+`STORAGE_ROOT`) and, when `STORAGE_DISK=spaces`, `spaces` too (DigitalOcean Spaces, from the
+`SPACES_*` settings). With it, every disk in `disks` is built::
+
+    # config/storage.py
+    import os
+
+    disks = {
+        "local": {"driver": "local", "root": "storage"},
+        "media": {"driver": "s3", "bucket": "media", "region": "nyc3",
+                  "endpoint": "https://nyc3.digitaloceanspaces.com",
+                  "key": os.environ["SPACES_KEY"], "secret": os.environ["SPACES_SECRET"]},
+    }
+
+and `STORAGE_DISK` names the default. Options: `local` takes `root` (required; relative to the
+working directory at startup) and `url` (where its links point; `APP_URL` by default); `s3` takes
+`bucket` (required), `region`, `key`, `secret`, `token`, `endpoint`, `path_style`, `profile` and
+`timeout` (see `bast.storage.s3.S3Disk`; a `SecretStr` is accepted for the credentials). A disk name
+is part of link URLs, so it is 1 to 64 ASCII letters, digits, `_` or `-`, starting with a letter or
+digit. A bad name, a missing, unknown or mistyped option, an unknown driver or default, the `s3`
+extra not installed, or a local disk without an APP_KEY of at least 32 bytes (its links are signed
+with a key derived from it) raises ConfigurationError at startup naming what to add. No error, repr
+or log line shows an option's value; a disk name, driver or STORAGE_DISK value is repeated only
+when it is name-shaped.
+
+Organization scoping: `disk()` inside a context acting in an organization returns that
+organization's view (`ScopedDisk`), which stores every path under `org-<id>/` and gives out links
+only to paths there. A path is cleaned (`bast.storage.paths.clean_path`) before the prefix is added,
+so `..`, a leading `/`, backslashes, control characters and percent-escapes are refused, and
+`org-2/x` in organization 1 is `org-1/org-2/x`. Outside any organization (system code, jobs)
+`disk()` uses paths as given, and `disk().for_organization(id)` is one organization's view. A view
+cannot be switched to another organization.
+"""
+
+import dataclasses
+import importlib
+import logging
+import re
+from collections.abc import AsyncIterable, AsyncIterator, Mapping
+from datetime import timedelta
+from os import PathLike
+from pathlib import Path
+from typing import Any, Final
+
+from pydantic import SecretStr
+
+from bast._net import is_safe_endpoint
+from bast.errors import ConfigurationError
+from bast.settings import Settings
+from bast.storage.disk import DEFAULT_LINK_LIFETIME, Disk, StoredFile, UploadLink
+from bast.storage.local import LocalDisk
+from bast.storage.paths import clean_path
+
+logger = logging.getLogger("bast.storage")
+
+DISK_NAME: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+"""What a disk name may be: it is a URL path segment of every local link."""
+DRIVERS: Final = ("local", "s3")
+WHERE: Final = "config/storage.py"
+SETTINGS_DISKS: Final = ("local", "spaces")
+"""The disks STORAGE_DISK may name without `config/storage.py`."""
+
+_LOCAL_OPTIONS: Final = frozenset({"root", "url"})
+_S3_OPTIONS: Final[dict[str, tuple[type, ...]]] = {
+    "bucket": (str,),
+    "region": (str,),
+    "key": (str, SecretStr),
+    "secret": (str, SecretStr),
+    "token": (str, SecretStr),
+    "endpoint": (str,),
+    "path_style": (bool,),
+    "profile": (str,),
+    "timeout": (int, float),
+}
+_SPACES_REGION: Final = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+
+
+class ScopedDisk:
+    """A disk as code acting in one organization sees it (or, with `organization_id` None, the disk
+    itself, paths used as given). It is a `Disk`: paths, the `StoredFile`s it returns and its links
+    are in the view's terms, stored under `org-<id>/`.
+
+    `close()` does nothing: views share their disk, which `Disks.close()` closes at shutdown.
+    """
+
+    def __init__(self, disk: Disk, organization_id: int | None = None) -> None:
+        if organization_id is not None:
+            _check_organization_id(organization_id)
+        self._disk = disk
+        self.name = disk.name
+        self.organization_id = organization_id
+        self._prefix = "" if organization_id is None else f"org-{organization_id}/"
+
+    def __repr__(self) -> str:
+        return f"ScopedDisk({self._disk!r}, organization_id={self.organization_id!r})"
+
+    def for_organization(self, organization_id: int) -> "ScopedDisk":
+        """The view of organization `organization_id` (a positive int), for system code. A view that
+        is already scoped returns itself for its own organization and refuses any other (ValueError)."""
+        _check_organization_id(organization_id)
+        if self.organization_id is None:
+            return ScopedDisk(self._disk, organization_id)
+        if organization_id != self.organization_id:
+            raise ValueError(
+                f"this disk is scoped to organization {self.organization_id} and cannot reach organization {organization_id}"
+            )
+        return self
+
+    def _path(self, path: str) -> str:
+        return self._prefix + clean_path(path)
+
+    def _seen(self, stored: StoredFile) -> StoredFile:
+        return dataclasses.replace(stored, path=stored.path.removeprefix(self._prefix))
+
+    async def put(
+        self, path: str, data: bytes | AsyncIterable[bytes], *, content_type: str | None = None
+    ) -> StoredFile:
+        return self._seen(await self._disk.put(self._path(path), data, content_type=content_type))
+
+    async def read(self, path: str) -> bytes:
+        return await self._disk.read(self._path(path))
+
+    def stream(self, path: str, *, chunk_size: int = 65536) -> AsyncIterator[bytes]:
+        return self._disk.stream(self._path(path), chunk_size=chunk_size)
+
+    async def exists(self, path: str) -> bool:
+        return await self._disk.exists(self._path(path))
+
+    async def size(self, path: str) -> int:
+        return await self._disk.size(self._path(path))
+
+    async def info(self, path: str) -> StoredFile:
+        return self._seen(await self._disk.info(self._path(path)))
+
+    async def delete(self, path: str) -> None:
+        await self._disk.delete(self._path(path))
+
+    async def download_link(
+        self, path: str, *, expires_in: timedelta = DEFAULT_LINK_LIFETIME, filename: str | None = None
+    ) -> str:
+        return await self._disk.download_link(self._path(path), expires_in=expires_in, filename=filename)
+
+    async def upload_link(
+        self,
+        path: str,
+        *,
+        expires_in: timedelta = DEFAULT_LINK_LIFETIME,
+        content_type: str,
+        max_bytes: int,
+    ) -> UploadLink:
+        return await self._disk.upload_link(
+            self._path(path), expires_in=expires_in, content_type=content_type, max_bytes=max_bytes
+        )
+
+    async def close(self) -> None:
+        return None
+
+
+def _check_organization_id(organization_id: object) -> None:
+    if type(organization_id) is not int:  # not a bool, a str or a float
+        raise TypeError("an organization id must be an int")
+    if organization_id < 1:
+        raise ValueError("an organization id must be positive")
+
+
+class Disks:
+    """Every named disk, and which one is the default. The disks belong to this object: `close()`
+    releases them."""
+
+    def __init__(self, disks: Mapping[str, Disk], default: str) -> None:
+        self._disks = {name: ScopedDisk(built) for name, built in disks.items()}
+        self._local = {name: built for name, built in disks.items() if isinstance(built, LocalDisk)}
+        self._all = dict(disks)
+        self.default = default
+
+    def __repr__(self) -> str:
+        return f"Disks(default={self.default!r}, disks={list(self._disks)!r})"
+
+    @property
+    def names(self) -> tuple[str, ...]:
+        return tuple(self._disks)
+
+    def get(self, name: str | None = None) -> ScopedDisk:
+        """The disk `name` (unscoped), or the default (`STORAGE_DISK`) for None."""
+        key = self.default if name is None else name
+        try:
+            return self._disks[key]
+        except KeyError:
+            raise ConfigurationError(f"Unknown storage disk {key!r} (defined: {', '.join(self._disks)})") from None
+
+    def local_disks(self) -> dict[str, LocalDisk]:
+        """The local disks by name: the ones whose links the app serves (`bast.storage.routes`)."""
+        return dict(self._local)
+
+    async def close(self) -> None:
+        """Close every disk; one that fails to close is logged (by name only) and does not stop the rest."""
+        for name, built in self._all.items():
+            try:
+                await built.close()
+            except Exception as error:
+                logger.error("Could not close the %r storage disk (%s)", name, type(error).__name__)
+
+
+def disk(name: str | None = None) -> ScopedDisk:
+    """The disk `name` (the default, `STORAGE_DISK`, for None). Inside a context acting in an
+    organization, that organization's view; otherwise the disk itself (see the module docstring)."""
+    from bast._context import current_context
+    from bast.errors import MissingContextError
+    from bast.hooks import get_hooks
+
+    disks = get_hooks().storage
+    if disks is None:
+        raise ConfigurationError("This app has no storage: add 'storage' to features in config/app.py")
+    chosen = disks.get(name)
+    try:
+        organization_id = current_context().organization_id
+    except MissingContextError:
+        return chosen
+    return chosen if organization_id is None else chosen.for_organization(organization_id)
+
+
+# --- building ----------------------------------------------------------------------------------------
+
+
+def build_disks(settings: Settings, config: dict[str, dict[str, Any]] | None, *, key: bytes | None) -> Disks:
+    """Build the disks at startup (see the module docstring); ConfigurationError for any problem.
+    `key` signs local disks' links (`bast.storage.links.storage_key()`); None means no usable APP_KEY."""
+    default = settings.storage_disk
+    if config is None:
+        if default not in SETTINGS_DISKS:
+            raise ConfigurationError(
+                f"{_setting(default)} names no disk: without {WHERE} it is local or spaces "
+                f"(or define the disk in {WHERE})"
+            )
+        built: dict[str, Disk] = {"local": _local("local", {"root": settings.storage_root}, settings, key)}
+        if default == "spaces":
+            built["spaces"] = _spaces(settings)
+        return Disks(built, default)
+
+    for name in config:
+        if not isinstance(name, str) or not DISK_NAME.fullmatch(name):  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise ConfigurationError(
+                f"{WHERE}: every disk name must be 1 to 64 ASCII letters, digits, '_' or '-', starting with "
+                "a letter or digit (a disk name is part of link URLs)"
+            )
+    if default not in config:
+        raise ConfigurationError(
+            f"{_setting(default)} names no disk in {WHERE} (defined: {', '.join(config) or 'none'}): "
+            "set STORAGE_DISK to one of them"
+        )
+    built = {}
+    for name, entry in config.items():
+        driver: object = entry.get("driver")
+        options = {option: value for option, value in entry.items() if option != "driver"}
+        if not isinstance(driver, str):
+            raise ConfigurationError(f"{WHERE}: disk {name!r} needs a 'driver': {' or '.join(DRIVERS)}")
+        if driver == "local":
+            built[name] = _local(name, options, settings, key)
+        elif driver == "s3":
+            built[name] = _s3(name, options)
+        else:
+            shown = f" {driver!r}" if DISK_NAME.fullmatch(driver) else ""
+            raise ConfigurationError(
+                f"{WHERE}: disk {name!r} has an unknown driver{shown} (the drivers are {', '.join(DRIVERS)})"
+            )
+    return Disks(built, default)
+
+
+def _setting(default: str) -> str:
+    """`STORAGE_DISK=<value>` when the value is name-shaped (worth repeating), else `STORAGE_DISK`."""
+    return f"STORAGE_DISK={default}" if DISK_NAME.fullmatch(default) else "STORAGE_DISK"
+
+
+def _check_options(name: str, options: Mapping[str, Any], known: frozenset[str]) -> None:
+    unknown = [option for option in options if option not in known]
+    if unknown:
+        shown = ", ".join(
+            repr(option) if isinstance(option, str) and DISK_NAME.fullmatch(option) else "(not a name)" for option in unknown  # pyright: ignore[reportUnnecessaryIsInstance]
+        )
+        raise ConfigurationError(
+            f"{WHERE}: disk {name!r} has an unknown option {shown} (its options are {', '.join(sorted(known))})"
+        )
+
+
+def _local(name: str, options: Mapping[str, Any], settings: Settings, key: bytes | None) -> LocalDisk:
+    from bast.modules.auth import MIN_APP_KEY_BYTES
+
+    _check_options(name, options, _LOCAL_OPTIONS)
+    root: object = options.get("root")
+    if root is None:
+        raise ConfigurationError(f"{WHERE}: disk {name!r} (driver local) needs 'root', the directory to store files in")
+    if not isinstance(root, str | PathLike):
+        raise ConfigurationError(f"{WHERE}: the 'root' of disk {name!r} must be a path")
+    url: object = options.get("url", settings.app_url)
+    if not isinstance(url, str):
+        raise ConfigurationError(f"{WHERE}: the 'url' of disk {name!r} must be a URL string")
+    if key is None:
+        raise ConfigurationError(
+            f"The local storage disk {name!r} signs its links with APP_KEY: set an APP_KEY of at least "
+            f"{MIN_APP_KEY_BYTES} bytes (run `panther generate:key`, or set it in the environment or .env)"
+        )
+    directory = Path(root).expanduser().resolve()  # pyright: ignore[reportUnknownArgumentType]
+    return LocalDisk(name, directory, base_url=url, key=key)
+
+
+def _s3(name: str, options: Mapping[str, Any]) -> Disk:
+    _check_options(name, options, frozenset(_S3_OPTIONS))
+    try:
+        importlib.import_module("aiobotocore.session")
+    except ImportError:
+        raise ConfigurationError(f"The storage disk {name!r} (driver s3) needs: pip install 'bast[s3]'") from None
+    from bast.storage.s3 import S3Disk
+
+    if options.get("bucket") is None:
+        raise ConfigurationError(f"{WHERE}: disk {name!r} (driver s3) needs 'bucket'")
+    arguments: dict[str, Any] = {}
+    for option, value in options.items():
+        if value is None:
+            continue
+        kinds = _S3_OPTIONS[option]
+        if not isinstance(value, kinds) or (bool not in kinds and isinstance(value, bool)):
+            raise ConfigurationError(
+                f"{WHERE}: the {option!r} of disk {name!r} must be {' or '.join(kind.__name__ for kind in kinds)}"
+            )
+        arguments[option] = value.get_secret_value() if isinstance(value, SecretStr) else value
+    return S3Disk(name, **arguments)
+
+
+def _spaces(settings: Settings) -> Disk:
+    """The `spaces` disk from the SPACES_* settings (STORAGE_DISK=spaces without config/storage.py)."""
+    secret = settings.spaces_secret.get_secret_value() if settings.spaces_secret is not None else None
+    required = {
+        "SPACES_KEY": settings.spaces_key,
+        "SPACES_SECRET": secret,
+        "SPACES_BUCKET": settings.spaces_bucket,
+        "SPACES_REGION": settings.spaces_region,
+    }
+    missing = [setting for setting, value in required.items() if not value]
+    if missing:
+        raise ConfigurationError(f"STORAGE_DISK=spaces needs {', '.join(missing)}: set them in the environment or .env")
+    region = settings.spaces_region or ""
+    if not _SPACES_REGION.fullmatch(region):
+        raise ConfigurationError("SPACES_REGION must be a Spaces region name, such as nyc3")
+    endpoint = settings.spaces_endpoint or f"https://{region}.digitaloceanspaces.com"
+    if not is_safe_endpoint(endpoint):
+        raise ConfigurationError(
+            "SPACES_ENDPOINT must be an https URL (plain http only to localhost, 127.0.0.1 or ::1): "
+            "credentials would travel in the clear"
+        )
+    return _s3(
+        "spaces",
+        {"bucket": settings.spaces_bucket, "region": region, "endpoint": endpoint, "key": settings.spaces_key, "secret": secret},
+    )

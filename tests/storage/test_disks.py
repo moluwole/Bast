@@ -1,0 +1,463 @@
+"""Named disks: built at startup from the settings or `config/storage.py`, every problem a
+ConfigurationError naming what to add, secrets never shown; and the `storage` feature that installs them."""
+
+import logging
+import sys
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from pydantic import SecretStr
+
+from bast import hooks
+from bast.app import Bast
+from bast.config import load_storage_config
+from bast.errors import ConfigurationError
+from bast.settings import Settings
+from bast.storage import disk
+from bast.storage.disks import Disks, ScopedDisk, build_disks
+from bast.storage.links import storage_key
+from bast.storage.local import LocalDisk
+from bast.storage.routes import PATH
+
+KEY = b"k" * 32
+SECRET = "very-secret-value-9f8e7d"
+ACCESS_KEY = "AKIAEXAMPLEKEY123"
+SPACES = {"spaces_key": ACCESS_KEY, "spaces_secret": SECRET, "spaces_region": "nyc3", "spaces_bucket": "assets"}
+
+
+def build(config: dict[str, dict[str, Any]] | None = None, *, key: bytes | None = KEY, **settings: Any) -> Disks:
+    return build_disks(Settings(**settings), config, key=key)
+
+
+def inner(scoped: ScopedDisk) -> Any:
+    return scoped._disk  # pyright: ignore[reportPrivateUsage]
+
+
+def needs_s3() -> None:
+    pytest.importorskip("aiobotocore")
+
+
+# --- the default disks, from the settings ----------------------------------------------------------
+
+
+async def test_default_local_disk(tmp_path: Path) -> None:
+    disks = build(storage_root=str(tmp_path / "store"))
+    local = disks.get()
+    assert local.name == "local" and local.organization_id is None
+    assert isinstance(inner(local), LocalDisk)
+    await local.put("a/b.txt", b"hi")
+    assert (tmp_path / "store" / "files" / "a" / "b.txt").read_bytes() == b"hi"
+    assert disks.default == "local"
+    assert disks.names == ("local",)
+
+
+async def test_default_local_disk_root_is_relative_to_the_working_directory_at_startup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    disks = build()
+    monkeypatch.chdir(tmp_path.parent)
+    await disks.get().put("x.txt", b"x")
+    assert (tmp_path / "storage" / "files" / "x.txt").read_bytes() == b"x"
+
+
+async def test_local_links_use_app_url(tmp_path: Path) -> None:
+    disks = build(storage_root=str(tmp_path), app_url="https://shop.example.com/")
+    link = await disks.get().download_link("a.txt")
+    assert link.startswith("https://shop.example.com/storage/local/a.txt?")
+
+
+def test_spaces_from_settings(tmp_path: Path) -> None:
+    needs_s3()
+    from bast.storage.s3 import S3Disk
+
+    disks = build(storage_disk="spaces", storage_root=str(tmp_path), **SPACES)
+    spaces = disks.get()
+    assert spaces.name == "spaces" and disks.default == "spaces"
+    assert isinstance(inner(spaces), S3Disk)
+    settings = inner(spaces)._settings
+    assert settings["endpoint"] == "https://nyc3.digitaloceanspaces.com"
+    assert settings["region"] == "nyc3" and settings["key"] == ACCESS_KEY and settings["secret"] == SECRET
+    assert inner(spaces)._bucket == "assets"
+    assert set(disks.names) == {"local", "spaces"}  # local is still there for development files
+
+
+def test_spaces_endpoint_setting_wins(tmp_path: Path) -> None:
+    needs_s3()
+    disks = build(storage_disk="spaces", storage_root=str(tmp_path), spaces_endpoint="https://ams3.digitaloceanspaces.com", **SPACES)
+    assert inner(disks.get())._settings["endpoint"] == "https://ams3.digitaloceanspaces.com"
+
+
+def test_no_spaces_disk_unless_storage_disk_is_spaces(tmp_path: Path) -> None:
+    disks = build(storage_root=str(tmp_path), **SPACES)
+    assert disks.names == ("local",)
+
+
+@pytest.mark.parametrize(
+    ("missing", "setting"),
+    [("spaces_key", "SPACES_KEY"), ("spaces_secret", "SPACES_SECRET"), ("spaces_bucket", "SPACES_BUCKET"), ("spaces_region", "SPACES_REGION")],
+)
+def test_startup_names_missing_spaces_key(tmp_path: Path, missing: str, setting: str) -> None:
+    given = {name: value for name, value in SPACES.items() if name != missing}
+    with pytest.raises(ConfigurationError, match=setting):
+        build(storage_disk="spaces", storage_root=str(tmp_path), **given)
+
+
+@pytest.fixture
+def no_aiobotocore(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("aiobotocore", "aiobotocore.session", "aiobotocore.config"):
+        monkeypatch.setitem(sys.modules, name, None)
+
+
+def test_startup_names_missing_extra(tmp_path: Path, no_aiobotocore: None) -> None:
+    with pytest.raises(ConfigurationError) as info:
+        build(storage_disk="spaces", storage_root=str(tmp_path), **SPACES)
+    assert "pip install 'bast[s3]'" in str(info.value) and "'spaces'" in str(info.value)
+
+
+def test_startup_names_missing_extra_for_a_config_disk(tmp_path: Path, no_aiobotocore: None) -> None:
+    with pytest.raises(ConfigurationError) as info:
+        build({"local": {"driver": "local", "root": str(tmp_path)}, "media": {"driver": "s3", "bucket": "b"}})
+    assert "pip install 'bast[s3]'" in str(info.value) and "'media'" in str(info.value)
+
+
+def test_local_disks_need_no_extra(tmp_path: Path, no_aiobotocore: None) -> None:
+    assert build(storage_root=str(tmp_path)).names == ("local",)
+
+
+def test_unknown_storage_disk_setting_named(tmp_path: Path) -> None:
+    with pytest.raises(ConfigurationError, match="STORAGE_DISK") as info:
+        build(storage_disk="nas", storage_root=str(tmp_path))
+    assert "local" in str(info.value) and "spaces" in str(info.value)
+
+
+# --- disks from config/storage.py ------------------------------------------------------------------
+
+
+async def test_config_disks(tmp_path: Path) -> None:
+    needs_s3()
+    from bast.storage.s3 import S3Disk
+
+    config = {
+        "uploads": {"driver": "local", "root": str(tmp_path / "uploads")},
+        "exports": {"driver": "local", "root": str(tmp_path / "exports"), "url": "https://files.example.com"},
+        "media": {
+            "driver": "s3", "bucket": "media", "region": "auto", "key": ACCESS_KEY, "secret": SecretStr(SECRET),
+            "endpoint": "http://127.0.0.1:9000", "path_style": True, "timeout": 5,
+        },
+    }
+    disks = build(config, storage_disk="uploads")
+    assert disks.default == "uploads" and disks.names == ("uploads", "exports", "media")
+    await disks.get().put("a.txt", b"a")
+    assert (tmp_path / "uploads" / "files" / "a.txt").read_bytes() == b"a"
+    assert (await disks.get("exports").download_link("a.txt")).startswith("https://files.example.com/storage/exports/a.txt?")
+    media = inner(disks.get("media"))
+    assert isinstance(media, S3Disk)
+    assert media._settings["secret"] == SECRET and media._settings["path_style"] is True and media._settings["timeout"] == 5
+
+
+def test_config_replaces_the_settings_disks(tmp_path: Path) -> None:
+    disks = build({"files": {"driver": "local", "root": str(tmp_path)}}, storage_disk="files", **SPACES)
+    assert disks.names == ("files",)
+
+
+def test_unknown_default_named(tmp_path: Path) -> None:
+    with pytest.raises(ConfigurationError, match="STORAGE_DISK=local") as info:
+        build({"files": {"driver": "local", "root": str(tmp_path)}})
+    assert "files" in str(info.value) and "config/storage.py" in str(info.value)
+
+
+def test_unknown_driver_named(tmp_path: Path) -> None:
+    with pytest.raises(ConfigurationError) as info:
+        build({"local": {"driver": "ftp", "root": str(tmp_path)}})
+    message = str(info.value)
+    assert "'local'" in message and "'ftp'" in message and "local" in message and "s3" in message
+
+
+@pytest.mark.parametrize("entry", [{}, {"driver": 3}, {"root": "x"}])
+def test_missing_driver_named(entry: dict[str, Any]) -> None:
+    with pytest.raises(ConfigurationError, match="'driver'"):
+        build({"local": entry})
+
+
+def test_local_disk_needs_a_root() -> None:
+    with pytest.raises(ConfigurationError, match="'root'") as info:
+        build({"local": {"driver": "local"}})
+    assert "'local'" in str(info.value)
+
+
+def test_s3_disk_needs_a_bucket(tmp_path: Path) -> None:
+    needs_s3()
+    with pytest.raises(ConfigurationError, match="'bucket'") as info:
+        build({"local": {"driver": "local", "root": str(tmp_path)}, "media": {"driver": "s3", "key": ACCESS_KEY, "secret": SECRET}})
+    assert "'media'" in str(info.value)
+
+
+@pytest.mark.parametrize(
+    ("driver", "options"),
+    [("local", {"root": "x", "bukket": "b"}), ("s3", {"bucket": "b", "regoin": "x"})],
+)
+def test_unknown_option_named(driver: str, options: dict[str, Any]) -> None:
+    if driver == "s3":
+        needs_s3()
+    with pytest.raises(ConfigurationError, match="unknown option") as info:
+        build({"local": {"driver": driver, **options}})
+    assert ("'bukket'" if driver == "local" else "'regoin'") in str(info.value)
+
+
+@pytest.mark.parametrize(
+    ("option", "value"),
+    [("bucket", 3), ("region", 3), ("key", 3), ("path_style", "yes"), ("timeout", "30"), ("timeout", True)],
+)
+def test_badly_typed_s3_option_named(option: str, value: Any) -> None:
+    needs_s3()
+    options = {"bucket": "b", option: value}
+    if option == "key":
+        options["secret"] = SECRET
+    with pytest.raises(ConfigurationError, match=f"'{option}'"):
+        build({"local": {"driver": "s3", **options}})
+
+
+@pytest.mark.parametrize("option", ["root", "url"])
+def test_badly_typed_local_option_named(option: str) -> None:
+    options: dict[str, Any] = {"root": "x", option: 3}
+    with pytest.raises(ConfigurationError, match=f"'{option}'"):
+        build({"local": {"driver": "local", **options}})
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["", "a/b", "/a", "a\\b", ".", "..", ".hidden", "a b", "a%2fb", "a?b", "a#b", "a:b", "ünï", "a\x00", "-a", "x" * 65],
+)
+def test_disk_names_are_url_safe_tokens(tmp_path: Path, name: str) -> None:
+    with pytest.raises(ConfigurationError, match="disk name"):
+        build({name: {"driver": "local", "root": str(tmp_path)}}, storage_disk=name)
+
+
+@pytest.mark.parametrize("name", ["local", "uploads_2", "Media-EU", "a", "x" * 64])
+def test_good_disk_names(tmp_path: Path, name: str) -> None:
+    assert build({name: {"driver": "local", "root": str(tmp_path)}}, storage_disk=name).default == name
+
+
+def test_a_non_string_disk_name_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(ConfigurationError, match="disk name"):
+        build({1: {"driver": "local", "root": str(tmp_path)}})  # type: ignore[dict-item]
+
+
+def test_local_disks_need_app_key(tmp_path: Path) -> None:
+    """`key` is None for a missing APP_KEY and for one under 32 bytes (`derived_key`)."""
+    with pytest.raises(ConfigurationError) as info:
+        build(storage_root=str(tmp_path), key=None)
+    assert "APP_KEY" in str(info.value) and "32 bytes" in str(info.value)
+
+
+def test_s3_only_disks_need_no_app_key() -> None:
+    needs_s3()
+    disks = build({"media": {"driver": "s3", "bucket": "b"}}, storage_disk="media", key=None)
+    assert disks.names == ("media",)
+
+
+def test_unknown_disk_requested_by_name(tmp_path: Path) -> None:
+    disks = build(storage_root=str(tmp_path))
+    with pytest.raises(ConfigurationError, match="'nope'") as info:
+        disks.get("nope")
+    assert "local" in str(info.value)
+
+
+async def test_close_closes_every_disk_and_survives_a_failure(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    disks = build({"a": {"driver": "local", "root": str(tmp_path / "a")}, "b": {"driver": "local", "root": str(tmp_path / "b")}}, storage_disk="a")
+    closed: list[str] = []
+
+    async def fail() -> None:
+        closed.append("a")
+        raise RuntimeError("boom")
+
+    async def ok() -> None:
+        closed.append("b")
+
+    inner(disks.get("a")).close = fail
+    inner(disks.get("b")).close = ok
+    with caplog.at_level(logging.ERROR, logger="bast.storage"):
+        await disks.close()
+    assert closed == ["a", "b"]
+    assert "'a'" in caplog.text
+
+
+# --- secrets ---------------------------------------------------------------------------------------
+
+
+def _errors(tmp_path: Path) -> Iterator[str]:
+    """The message of every startup error that has a secret in reach."""
+    broken: list[tuple[dict[str, dict[str, Any]] | None, dict[str, Any]]] = [
+        ({"local": {"driver": "s3", "key": ACCESS_KEY, "secret": SECRET}}, {}),  # missing bucket
+        ({"local": {"driver": "s3", "bucket": "b", "secret": SECRET}}, {}),  # secret without key
+        ({"local": {"driver": "s3", "bucket": "b", "key": ACCESS_KEY, "secret": SECRET, "endpoint": "http://evil.example.com"}}, {}),
+        ({"local": {"driver": "s3", "bucket": "b", "key": ACCESS_KEY, "secret": SECRET, "timeout": -1}}, {}),
+        ({"local": {"driver": "s3", "bucket": "b", "kee": SECRET}}, {}),  # unknown option holding a secret
+        ({"local": {"driver": "s3", "bucket": SECRET.encode()}}, {}),  # badly typed option holding a secret
+        ({SECRET + "/x": {"driver": "local", "root": str(tmp_path)}}, {}),  # ... or as a disk name
+        (None, {"storage_disk": "spaces", "spaces_secret": SECRET, "spaces_region": "nyc3", "spaces_bucket": "b"}),
+        (None, {"storage_disk": "spaces", "spaces_key": ACCESS_KEY, "spaces_secret": SECRET, "spaces_bucket": "b"}),
+        (None, {"storage_disk": "spaces", "spaces_endpoint": "http://evil.example.com", **SPACES}),
+    ]
+    for config, settings in broken:
+        with pytest.raises(ConfigurationError) as info:
+            build(config, storage_root=str(tmp_path), **settings)
+        yield str(info.value)
+
+
+def test_secrets_never_leak(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    needs_s3()
+    with caplog.at_level(logging.DEBUG):
+        messages = list(_errors(tmp_path))
+        disks = build(
+            {"local": {"driver": "local", "root": str(tmp_path)}, "media": {"driver": "s3", "bucket": "b", "key": ACCESS_KEY, "secret": SECRET}},
+        )
+        shown = [repr(disks), str(disks), repr(disks.get("media")), repr(disks.get("media").for_organization(3)), repr(disks.get())]
+        settings = Settings(storage_disk="spaces", **SPACES)
+        shown += [repr(settings), str(settings), repr(build(storage_disk="spaces", storage_root=str(tmp_path), **SPACES))]
+    assert len(messages) == 10
+    for text in [*messages, *shown[:5], shown[-1], caplog.text]:  # SPACES_KEY itself is a plain setting
+        assert ACCESS_KEY not in text
+    for text in [*messages, *shown, caplog.text]:
+        assert SECRET not in text
+        assert repr(SECRET.encode()) not in text
+        assert KEY.decode() not in text
+
+
+# --- load_storage_config ---------------------------------------------------------------------------
+
+
+def _write_storage_config(root: Path, source: str, package: str = "config") -> None:
+    (root / package).mkdir(exist_ok=True)
+    (root / package / "__init__.py").write_text("")
+    (root / package / "storage.py").write_text(source)
+
+
+def _modules(package: str) -> dict[str, Any]:
+    return {n: m for n, m in sys.modules.items() if n == package or n.startswith(f"{package}.")}
+
+
+@pytest.fixture
+def fresh_config_modules() -> Iterator[None]:
+    """No `config` or `storeconf` package imported before the test, and none left behind by it."""
+    saved = {**_modules("config"), **_modules("storeconf")}
+    for name in saved:
+        del sys.modules[name]
+    try:
+        yield
+    finally:
+        for name in [*_modules("config"), *_modules("storeconf")]:
+            del sys.modules[name]
+        sys.modules.update(saved)
+
+
+def test_load_storage_config_none_without_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fresh_config_modules: None) -> None:
+    monkeypatch.chdir(tmp_path)
+    assert load_storage_config() is None
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config" / "__init__.py").write_text("")
+    assert load_storage_config() is None
+
+
+def test_load_storage_config_reads_disks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fresh_config_modules: None) -> None:
+    _write_storage_config(tmp_path, 'disks = {"files": {"driver": "local", "root": "files"}}\n')
+    monkeypatch.chdir(tmp_path)
+    assert load_storage_config() == {"files": {"driver": "local", "root": "files"}}
+    assert str(tmp_path) not in sys.path
+
+
+def test_load_storage_config_reads_another_package(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fresh_config_modules: None) -> None:
+    _write_storage_config(tmp_path, 'disks = {"other": {"driver": "local", "root": "o"}}\n', package="storeconf")
+    monkeypatch.chdir(tmp_path)
+    assert load_storage_config("storeconf") == {"other": {"driver": "local", "root": "o"}}
+
+
+@pytest.mark.parametrize("source", ["x = 1\n", "disks = ['a']\n", "disks = {'a': 1}\n"])
+def test_load_storage_config_rejects_bad_shapes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fresh_config_modules: None, source: str
+) -> None:
+    _write_storage_config(tmp_path, source)
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(ConfigurationError, match=r"config/storage\.py"):
+        load_storage_config()
+
+
+# --- the storage feature ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def store_settings(settings: Settings, tmp_path: Path) -> Settings:
+    return settings.model_copy(update={"storage_root": str(tmp_path / "store"), "app_url": "http://testserver"})
+
+
+async def test_storage_feature_installs_disks_routes_and_shutdown(store_settings: Settings, fresh_process: None) -> None:
+    app = Bast(features=["storage"], settings=store_settings)
+    disks = hooks.get_hooks().storage
+    assert disks is not None and disks.default == "local"
+    assert disks.close in hooks.get_hooks().shutdown
+    assert any(getattr(route, "path", None) == PATH for route in app.routes)
+
+    await disk().put("reports/q1.csv", b"a,b\n", content_type="text/csv")
+    link = await disk().download_link("reports/q1.csv")
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+        response = await client.get(link)
+    assert response.status_code == 200 and response.content == b"a,b\n"
+
+
+async def test_storage_feature_signs_local_links_with_the_storage_key(store_settings: Settings, fresh_process: None) -> None:
+    Bast(features=["storage"], settings=store_settings)
+    local = inner(disk())
+    assert isinstance(local, LocalDisk)
+    assert local._key == storage_key() and local._key is not None
+
+
+@pytest.mark.parametrize("app_key", [None, "too-short-for-a-key"])
+def test_storage_feature_refuses_a_missing_or_short_app_key(store_settings: Settings, fresh_process: None, app_key: str | None) -> None:
+    broken = store_settings.model_copy(update={"app_key": None if app_key is None else SecretStr(app_key)})
+    with pytest.raises(ConfigurationError) as info:
+        Bast(features=["storage"], settings=broken)
+    assert "APP_KEY" in str(info.value) and "32 bytes" in str(info.value)
+
+
+def test_storage_feature_raises_the_startup_error(store_settings: Settings, fresh_process: None) -> None:
+    with pytest.raises(ConfigurationError, match="STORAGE_DISK"):
+        Bast(features=["storage"], settings=store_settings.model_copy(update={"storage_disk": "nas"}))
+
+
+def test_no_storage_feature_no_disks(settings: Settings, fresh_process: None) -> None:
+    Bast(features=[], settings=settings)
+    assert hooks.get_hooks().storage is None
+    with pytest.raises(ConfigurationError, match="'storage'"):
+        disk()
+
+
+def test_bast_reads_config_storage_py_from_the_config_package(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, store_settings: Settings, fresh_config_modules: None, fresh_process: None
+) -> None:
+    _write_storage_config(tmp_path, f'disks = {{"files": {{"driver": "local", "root": {str(tmp_path / "f")!r}}}}}\n')
+    monkeypatch.chdir(tmp_path)
+    Bast(features=["storage"], config_package="config", settings=store_settings.model_copy(update={"storage_disk": "files"}))
+    assert disk().name == "files"
+
+
+def test_bast_reads_config_storage_py_from_another_config_package(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, store_settings: Settings, fresh_config_modules: None, fresh_process: None
+) -> None:
+    _write_storage_config(tmp_path, f'disks = {{"other": {{"driver": "local", "root": {str(tmp_path / "o")!r}}}}}\n', package="storeconf")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    Bast(features=["storage"], config_package="storeconf", settings=store_settings.model_copy(update={"storage_disk": "other"}))
+    assert disk().name == "other"
+
+
+def test_features_given_in_code_without_a_config_package_read_no_storage_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, store_settings: Settings, fresh_config_modules: None, fresh_process: None
+) -> None:
+    _write_storage_config(tmp_path, 'raise RuntimeError("planted config/storage.py was imported")\n')
+    monkeypatch.chdir(tmp_path)
+    Bast(features=["storage"], settings=store_settings)
+    assert disk().name == "local"
+    assert "config.storage" not in sys.modules

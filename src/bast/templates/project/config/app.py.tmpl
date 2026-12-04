@@ -12,6 +12,8 @@ you which when the app starts.
                      needs REDIS_URL and `pip install 'Bast[jobs]'`; QUEUE_DRIVER=memory needs neither.
     "mail"           outgoing email (console by default). With MAIL_MAILER=smtp it needs MAIL_HOST
                      and MAIL_FROM_ADDRESS.
+    "storage"        files on named disks with expiring links (local by default, DigitalOcean Spaces or
+                     any S3-compatible service with `pip install 'Bast[s3]'`). Local disks need APP_KEY.
 """
 
 features: list[str] = []

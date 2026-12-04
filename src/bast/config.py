@@ -84,6 +84,24 @@ def load_mail_config(config_package: str = "config") -> dict[str, dict[str, Any]
     return cast("dict[str, dict[str, Any]]", mailers)
 
 
+def load_storage_config(config_package: str = "config") -> dict[str, dict[str, Any]] | None:
+    """The `disks` of `<config_package>.storage` (`config/storage.py`), found like `config/app.py`;
+    `None` when there is no such file. Each disk is a dict of options with a `driver` name (checked,
+    with the disk names, when the disks are built: `bast.storage.disks.build_disks`)."""
+    importlib.invalidate_caches()
+    with _working_directory_importable():
+        if not _exists(config_package) or not _exists(f"{config_package}.storage"):
+            return None
+        storage_config = importlib.import_module(f"{config_package}.storage")
+    where = f"{config_package.replace('.', '/')}/storage.py"
+    disks: object = getattr(storage_config, "disks", None)
+    if not isinstance(disks, dict):
+        raise ConfigurationError(f"{where}: define disks, a dict of disk name to its options")
+    if not all(isinstance(options, dict) for options in cast("dict[object, object]", disks).values()):
+        raise ConfigurationError(f"{where}: disks must map each disk name to a dict of options")
+    return cast("dict[str, dict[str, Any]]", disks)
+
+
 def _exists(module: str) -> bool:
     if module in sys.modules:
         return sys.modules.get(module) is not None  # None: imports of it are blocked

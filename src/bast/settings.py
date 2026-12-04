@@ -52,6 +52,21 @@ class Settings(BaseSettings):
     """Most relation fields one GraphQL request may load; further ones fail with `bad_request`."""
     graphql_ide: bool = False
     """Serve GraphiQL at GET /graphql (off by default; introspection is always on)."""
+    app_url: str = "http://127.0.0.1:8000"
+    """Where the app is reached: local disks' download and upload links point here."""
+    storage_disk: str = "local"
+    """The default disk: a disk named in `config/storage.py`, or (without that file) `local` or `spaces`."""
+    storage_root: str = "storage"
+    """The `local` disk's directory (without `config/storage.py`), relative to the working directory at startup."""
+    spaces_key: str | None = None
+    """The DigitalOcean Spaces access key (with STORAGE_DISK=spaces and no `config/storage.py`)."""
+    spaces_secret: SecretStr | None = None
+    spaces_region: str | None = None
+    """The Spaces region, such as nyc3; the endpoint is https://<region>.digitaloceanspaces.com unless SPACES_ENDPOINT says otherwise."""
+    spaces_bucket: str | None = None
+    spaces_endpoint: str | None = None
+    upload_max_bytes: int = 10 * 1024 * 1024
+    """The largest file an upload may be (10 MB)."""
 
 
 _settings: Settings | None = None

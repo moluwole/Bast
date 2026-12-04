@@ -744,14 +744,31 @@ async def _check_redis() -> None:
         ) from None
 
 
+async def _reached_redis(stop: asyncio.Event) -> bool:
+    """Check that Redis can be reached, unless `stop` is set first (a signal while the connect
+    hangs): False then, and the check is abandoned, so the command stops cleanly at once."""
+    check = asyncio.ensure_future(_check_redis())
+    stopped = asyncio.ensure_future(stop.wait())
+    try:
+        await asyncio.wait({check, stopped}, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        for task in (check, stopped):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(check, stopped, return_exceptions=True)
+    if stop.is_set():  # signalled while connecting
+        return False
+    check.result()  # raises the check's ClickException
+    return True
+
+
 async def _serve(queues: tuple[str, ...], concurrency: int) -> None:
     from bast.jobs.runtime import runtime
     from bast.jobs.worker import work
 
     stop = asyncio.Event()
     _stop_on_signals(stop, "Stopping: waiting for the running jobs to finish (signal again to quit now)")
-    await _check_redis()
-    if stop.is_set():  # signalled while connecting
+    if not await _reached_redis(stop):
         return
     click.echo(f"Worker serving {', '.join(queues)} (concurrency {concurrency})", err=True)
     await work(runtime(), queues, concurrency=concurrency, stop=stop, report=click.echo)
@@ -780,8 +797,7 @@ def scheduler(ctx: click.Context) -> None:
 async def _run_scheduler() -> None:
     stop = asyncio.Event()
     _stop_on_signals(stop, "Stopping the scheduler (signal again to quit now)")
-    await _check_redis()
-    if stop.is_set():  # signalled while connecting
+    if not await _reached_redis(stop):
         return
     await _schedule(stop)
 

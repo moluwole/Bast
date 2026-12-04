@@ -743,8 +743,13 @@ _MEMORY_COMMAND = "the memory driver keeps jobs in one process, so this command 
 
 def _queue_failure(exc: Exception, spec: str, what: str) -> click.ClickException:
     """A failure while talking to the queue, as one line that never carries the Redis URL."""
-    if isinstance(exc, _database_errors()):
+    sqlalchemy_exc = sys.modules.get("sqlalchemy.exc")
+    if sqlalchemy_exc is not None and isinstance(exc, sqlalchemy_exc.SQLAlchemyError):
         return click.ClickException(f"{what}: {type(exc).__name__} (details withheld: they may contain the database URL)")
+    if isinstance(exc, OSError):  # a socket error: from the database's driver or from Redis
+        return click.ClickException(
+            f"{what}: {type(exc).__name__} (details withheld: they may contain the database or Redis URL)"
+        )
     if isinstance(exc, _withheld_errors()):
         return click.ClickException(f"{what}: {type(exc).__name__} (details withheld: they may contain the Redis URL)")
     return click.ClickException(_mask(f"{what}: {type(exc).__name__}: {exc}", spec))

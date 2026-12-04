@@ -327,3 +327,15 @@ def test_panther_run_stops_with_one_clean_line_when_the_server_check_refuses(
     assert served == []
     assert result.output.strip() == "Error: READ_COMMITTED_SNAPSHOT is off (test)"
     assert "Traceback" not in result.output
+
+
+def test_a_bare_os_error_names_both_urls() -> None:
+    """Cody minor 5: an OSError can come from the database or from Redis."""
+    from sqlalchemy.exc import OperationalError
+
+    from bast import cli
+
+    failure = cli._queue_failure(ConnectionRefusedError("refused"), "app:app", "The worker stopped")  # pyright: ignore[reportPrivateUsage]
+    assert "database or Redis URL" in failure.message
+    failure = cli._queue_failure(OperationalError("x", {}, Exception("boom")), "app:app", "The worker stopped")  # pyright: ignore[reportPrivateUsage]
+    assert "the database URL" in failure.message and "Redis" not in failure.message

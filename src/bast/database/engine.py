@@ -127,19 +127,6 @@ _AMBIGUOUS_USER_PART: Final = (
 )
 
 
-_SECOND_HOST: Final = re.compile(r"@[^/?#=&;@]*/")
-"""After the first `@`: another `@` that a `/` follows (`...@host/db`), even inside a query value."""
-
-
-def _a_later_at_outside_a_query_value(after_first_at: str) -> bool:
-    """Whether the URL after its first `@` holds another unencoded `@` anywhere but in a query value
-    (`key=...@...`): in the host, the path, or a query field with no `=` before it (`?ret@h`)."""
-    head, _, query = after_first_at.partition("?")
-    if "@" in head:
-        return True
-    return any("@" in field.partition("=")[0] for field in re.split(r"[&;]", query))
-
-
 def _an_at_in_a_query_right_after_the_authority(rest: str) -> bool:
     """Whether `rest` (the URL after `://`) has an authority, possibly empty, that `?` follows directly,
     with no `/path` between, and an unencoded `@` after that `?`: `u:a@Sec?r=t@h` is host `Sec` with query
@@ -151,25 +138,21 @@ def _an_at_in_a_query_right_after_the_authority(rest: str) -> bool:
 
 
 def _refuse_ambiguous_user_part(raw: str) -> None:
-    """Refuse a URL whose user part holds more than one unencoded `@`, on every database: two in the
-    authority, or (server databases) any later `@` outside a query value, where a `#`, `/` or `?` in the
-    password ends the authority early for the URL parser (`u:a@Sec/ret@h` connects to host `Sec`, and a
-    connect error would show it). On server databases, an `@` in a query value is refused too when `?`
-    follows the host directly (`u:p@h?application_name=a@b`): that reads the same as a password that holds
-    `?` (`u:a@Sec?r=t@h`). Where the host ends is taken from SQLAlchemy's own parse as well, since its
-    password may hold `/` and `#` and its host `#` (`u:a/b@Sec?r=t@h`, `u:a@Sec#?r=t@h`): no database
-    and a later `@` is refused. With a path (`u:p@h/db?application_name=a@b`) a query value's `@` is fine,
-    and `%40` always is. The parsed host is checked as well (`#` puts the rest into the host)."""
+    """Refuse a URL in which an unencoded `@` makes it ambiguous where the password ends. On every
+    database: two `@` in the authority. On server databases: any `@` after the first one, in the host, the
+    path, or a query value, path or no path. A `#`, `/` or `?` in the password ends it early for the URL
+    parser, so `u:a@Sec/x?r=t@h` is host `Sec`, database `x` and query `r=t@h`, which can't be told apart
+    from `u:p@h/db?application_name=a@b`; a connect error would show the misread parts. `%40` is always
+    fine, and so is a SQLite file name. The parsed host is checked as well (`#` puts the rest into the host)."""
     rest = raw.split("://", 1)[-1]
     authority = re.split(r"[/?#]", rest, maxsplit=1)[0]
     if authority.count("@") > 1:
         raise ConfigurationError(_AMBIGUOUS_USER_PART)
     if raw.split("://", 1)[0].split("+", 1)[0] == "sqlite":
         return  # no user part: an `@` after `:///` is in the file name
-    if _an_at_in_a_query_right_after_the_authority(rest):  # only this catches `scheme://?r=t@h` (a single `@`)
+    if rest.count("@") > 1:  # a later `@` anywhere: the password, or a query value, can't be told apart
         raise ConfigurationError(_AMBIGUOUS_USER_PART)
-    first = rest.find("@")
-    if first != -1 and (_a_later_at_outside_a_query_value(rest[first + 1 :]) or _SECOND_HOST.search(rest, first + 1)):
+    if _an_at_in_a_query_right_after_the_authority(rest):  # only this catches `scheme://?r=t@h` (a single `@`)
         raise ConfigurationError(_AMBIGUOUS_USER_PART)
     try:
         parsed = make_url(raw)
@@ -177,8 +160,10 @@ def _refuse_ambiguous_user_part(raw: str) -> None:
         return  # unreadable: reported where the URL is parsed
     if parsed.host is not None and "@" in parsed.host:
         raise ConfigurationError(_AMBIGUOUS_USER_PART)
+    first = rest.find("@")
     if parsed.database is None and first != -1 and "@" in rest[first + 1 :]:
-        # only this catches a `/` or `#` in the password or host (`u:a/b@Sec?r=t@h`), which the split above misreads
+        # second layer from SQLAlchemy's own parse (a `/` or `#` in the password or host: `u:a/b@Sec?r=t@h`),
+        # should the raw count above ever be narrowed
         raise ConfigurationError(_AMBIGUOUS_USER_PART)
 
 

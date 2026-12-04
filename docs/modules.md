@@ -271,7 +271,8 @@ panther jobs:failed [--limit N]     # ID NAME STATE ERROR ATTEMPTS FINISHED, or 
 panther jobs:retry JOB_ID           # "Queued JOB_ID again with its attempts reset"
 ```
 
-`jobs:retry` of an id that is not parked says `No parked job with that id`. Both commands read the
+`jobs:retry` of an id that is not parked says `No parked job with that id`. An id that starts with `-`
+(about 1 in 64 do) is passed as it is, with no `--` needed. Both commands read the
 Redis queue, so they refuse `QUEUE_DRIVER=memory`.
 
 The `ERROR` is always the class name (`TimeoutError`, `PolicyDenied`), never the message, since a

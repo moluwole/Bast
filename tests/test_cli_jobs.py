@@ -226,6 +226,50 @@ async def test_jobs_failed_lists_a_parked_job_and_jobs_retry_queues_it_again(
     assert code == 0 and job_id not in out
 
 
+DASH_ID = "-MjXtloV-ALUWPOZxhOA1Q"  # an id token_urlsafe drew in CI: about 1 in 64 start with "-"
+
+
+@redis_only
+async def test_jobs_retry_takes_an_id_that_starts_with_a_dash(
+    build: Build, clock: Clock, redis_url: str, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = await build()
+    clock.now = time.time()
+    monkeypatch.setattr("bast.jobs.job.new_job_id", lambda: DASH_ID)
+    assert await dispatch("AlwaysFails") == DASH_ID
+    await run_pending()
+    env = env_for(project, app.settings.database_url or "", redis_url=redis_url)
+
+    code, out = await cli_run(project, env, "jobs:retry", DASH_ID)
+    assert code == 0, out
+    assert f"Queued {DASH_ID} again" in out
+    assert [(e.job_id, e.attempt) for e in await queued()] == [(DASH_ID, 0)]
+
+
+@pytest.mark.parametrize("job_id", [DASH_ID, "-h", "--help-me", "--"])
+def test_jobs_retry_reads_a_leading_dash_as_the_id_not_an_option(
+    fresh_process: None, project: Path, monkeypatch: pytest.MonkeyPatch, job_id: str
+) -> None:
+    env = env_for(project, f"sqlite+aiosqlite:///{project}/w.db", redis_url=None, driver="memory")
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.chdir(project)
+    monkeypatch.syspath_prepend(str(REPO))
+    sys.modules.pop("jobapp", None)
+    result = CliRunner().invoke(cli.main, ["--app", "jobapp:app", "jobs:retry", job_id])
+    sys.modules.pop("jobapp", None)
+    # the id was taken as JOB_ID: the command ran and refused the memory driver, not a usage error
+    assert result.exit_code == 2, result.output
+    assert "use QUEUE_DRIVER=redis" in result.output
+    assert "No such option" not in result.output and "Missing argument" not in result.output
+
+
+def test_jobs_retry_still_shows_its_help() -> None:
+    result = CliRunner().invoke(cli.main, ["jobs:retry", "--help"])
+    assert result.exit_code == 0, result.output
+    assert "Queue the parked job JOB_ID again" in result.output
+
+
 @redis_only
 async def test_jobs_failed_honours_its_limit(build: Build, clock: Clock, redis_url: str, project: Path) -> None:
     app = await build()

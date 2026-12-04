@@ -898,7 +898,21 @@ async def _list_parked(limit: int) -> list[Any]:
     return await runtime().driver.parked(limit)
 
 
-@main.command("jobs:retry")
+class _JobIdCommand(click.Command):
+    """A command whose one argument is a job id, read as an id even when it starts with "-".
+
+    A random job id is URL-safe base64, so about 1 in 64 start with "-" (and an id derived by the
+    scheduler or chosen by the caller can too); click would read `-MjXtloV...` as options. Every
+    argument is an id here, so this puts "--" in front of them, except for `--help` on its own and
+    an explicit `-- JOB_ID`, which already work."""
+
+    def parse_args(self, ctx: click.Context, args: list[str]) -> list[str]:
+        help_alone = len(args) == 1 and args[0] in self.get_help_option_names(ctx)
+        explicit = len(args) > 1 and args[0] == "--"
+        return super().parse_args(ctx, args if help_alone or explicit else ["--", *args])
+
+
+@main.command("jobs:retry", cls=_JobIdCommand)
 @click.argument("job_id")
 @click.pass_context
 def jobs_retry(ctx: click.Context, job_id: str) -> None:

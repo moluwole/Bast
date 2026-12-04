@@ -4,9 +4,10 @@ several schedulers running (`panther scheduler`).
 Each fire has a claim in the queue's store, named by the entry and the fire's UTC minute (and the
 organization, for an entry run per organization). The scheduler that wins the claim queues the job;
 the others skip it. A fire is therefore queued at most once, not exactly once: a scheduler that dies
-between claiming and queuing loses that fire, and a queue that fails after the job was in fact
-written (a timeout) releases its claim, so in rare cases the fire is queued again. A failed queue
-releases its claim and the next pass of `serve` tries that fire again. Fires missed while no
+between claiming and queuing loses that fire. A failed queue releases its claim and the next pass of
+`serve` tries that fire again; a queue that failed after the job was in fact written (a timeout) is
+not queued twice, because a fire's job id is derived from its claim key (`job_id_for`) and the
+queue refuses an id it already holds (only without APP_KEY, where ids are random, could it be). Fires missed while no
 scheduler ran are not backfilled; a running scheduler catches up on at most `MAX_CATCH_UP_MINUTES`
 minutes it slept through, and logs how many older fires it dropped.
 
@@ -19,6 +20,9 @@ at once.
 """
 
 import asyncio
+import base64
+import hashlib
+import hmac
 import logging
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -29,7 +33,8 @@ from typing import Final
 from bast._context import context, current_context, system
 from bast.actors import ref_of
 from bast.jobs.cron import fires_between
-from bast.jobs.job import queue_as
+from bast.jobs.envelope import derived_key
+from bast.jobs.job import new_job_id, queue_as
 from bast.jobs.runtime import runtime
 from bast.jobs.schedule import Schedule
 
@@ -55,6 +60,8 @@ to the next pass (a minute later)."""
 
 _DROPPED_COUNT_WINDOW: Final = timedelta(days=1)
 """How far back dropped fires are counted for the log (beyond it: "at least")."""
+
+_JOB_ID_LABEL: Final = b"bast.schedule"
 
 type Report = Callable[[str, str], None]
 """Told the entry name and job id of each job as it is queued."""
@@ -101,6 +108,18 @@ class _Pass:
         if not left:
             return _Window.fresh(until)
         return _Window(min(left).timestamp() - 1, until, frozenset(left))
+
+
+def job_id_for(key: str) -> str:
+    """The job id of the fire claimed as `key`: the same every time it is queued, so a fire queued
+    again (its queue timed out after the job was written) is not queued twice. HMAC-SHA256 of the
+    key, with a key derived from APP_KEY ("bast.schedule"), URL-safe and as long as a random id;
+    random without APP_KEY."""
+    secret = derived_key(_JOB_ID_LABEL)
+    if secret is None:
+        return new_job_id()
+    digest = hmac.new(secret, key.encode(), hashlib.sha256).digest()
+    return base64.urlsafe_b64encode(digest).decode()[: len(new_job_id())]
 
 
 def _ignore(message: str) -> None:
@@ -151,7 +170,9 @@ async def _fire(entry: Schedule, fire: datetime, organization: int | None, run: 
     if not await jobs.driver.claim(key, ttl=CLAIM_TTL):
         return
     try:
-        job_id = await queue_as(entry.job, entry.inputs, ref_of(system(entry.actor_name), organization))
+        job_id = await queue_as(
+            entry.job, entry.inputs, ref_of(system(entry.actor_name), organization), job_id=job_id_for(key)
+        )
     except Exception as exc:
         # Never the inputs or str(exc): it can hold the queue's URL.
         logger.error("schedule entry %r: a fire was not queued (%s)", entry.name, type(exc).__name__)

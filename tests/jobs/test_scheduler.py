@@ -3,6 +3,8 @@ a fire left unqueued is retried, and one entry never holds up another."""
 
 import asyncio
 import logging
+import re
+import secrets
 from collections.abc import Callable
 from datetime import UTC, datetime
 
@@ -11,7 +13,7 @@ import pytest
 
 from bast._context import context
 from bast.auth import issue_access_token
-from bast.jobs.envelope import ActorRef
+from bast.jobs.envelope import ActorRef, Envelope, JobStatus
 from bast.jobs.scheduler import CLAIM_TTL, MAX_CATCH_UP_MINUTES, run_due, serve
 from bast.jobs.schedule import Schedule
 from bast.jobs.runtime import runtime
@@ -138,10 +140,10 @@ async def test_queue_failure_releases_claim_and_continues(
 
     real = scheduler.queue_as
 
-    async def flaky(job: type, inputs: dict[str, object], ref: ActorRef) -> str:  # pyright: ignore[reportMissingTypeArgument,reportUnknownParameterType]
+    async def flaky(job: type, inputs: dict[str, object], ref: ActorRef, **kw: object) -> str:  # pyright: ignore[reportMissingTypeArgument,reportUnknownParameterType]
         if ref.id == "schedule:first":  # the entries run concurrently: fail by name, not by call order
             raise ConnectionError("redis://:hunter2@cache.internal:6379 refused")
-        return await real(job, inputs, ref)  # pyright: ignore[reportUnknownArgumentType]
+        return await real(job, inputs, ref, **kw)  # pyright: ignore[reportUnknownArgumentType,reportArgumentType]
 
     monkeypatch.setattr(scheduler, "queue_as", flaky)
     entries = [
@@ -303,10 +305,10 @@ async def test_a_slow_entry_does_not_delay_the_others_and_jobs_are_reported_as_q
     real = scheduler.queue_as
     release = asyncio.Event()
 
-    async def slow_for_first(job: type, inputs: dict[str, object], ref: ActorRef) -> str:  # pyright: ignore[reportMissingTypeArgument,reportUnknownParameterType]
+    async def slow_for_first(job: type, inputs: dict[str, object], ref: ActorRef, **kw: object) -> str:  # pyright: ignore[reportMissingTypeArgument,reportUnknownParameterType]
         if ref.id == "schedule:slow":
             await release.wait()
-        return await real(job, inputs, ref)  # pyright: ignore[reportUnknownArgumentType]
+        return await real(job, inputs, ref, **kw)  # pyright: ignore[reportUnknownArgumentType,reportArgumentType]
 
     monkeypatch.setattr(scheduler, "queue_as", slow_for_first)
     clock.now = epoch(2026, 12, 7, 3, 0, 20)
@@ -369,13 +371,13 @@ async def test_per_organization_fires_are_queued_concurrently_up_to_the_limit(
     running = 0
     most = 0
 
-    async def counting(job: type, inputs: dict[str, object], ref: ActorRef) -> str:  # pyright: ignore[reportMissingTypeArgument,reportUnknownParameterType]
+    async def counting(job: type, inputs: dict[str, object], ref: ActorRef, **kw: object) -> str:  # pyright: ignore[reportMissingTypeArgument,reportUnknownParameterType]
         nonlocal running, most
         running += 1
         most = max(most, running)
         await asyncio.sleep(0.005)
         running -= 1
-        return await real(job, inputs, ref)  # pyright: ignore[reportUnknownArgumentType]
+        return await real(job, inputs, ref, **kw)  # pyright: ignore[reportUnknownArgumentType,reportArgumentType]
 
     monkeypatch.setattr(scheduler, "queue_as", counting)
     ids = await run_due(
@@ -483,10 +485,10 @@ async def test_serve_keeps_each_entrys_window_apart(
 
     real = scheduler.queue_as
 
-    async def b_is_down(job: type, inputs: dict[str, object], ref: ActorRef) -> str:  # pyright: ignore[reportMissingTypeArgument,reportUnknownParameterType]
+    async def b_is_down(job: type, inputs: dict[str, object], ref: ActorRef, **kw: object) -> str:  # pyright: ignore[reportMissingTypeArgument,reportUnknownParameterType]
         if ref.id == "schedule:b":
             raise ConnectionError("down")
-        return await real(job, inputs, ref)  # pyright: ignore[reportUnknownArgumentType]
+        return await real(job, inputs, ref, **kw)  # pyright: ignore[reportUnknownArgumentType,reportArgumentType]
 
     monkeypatch.setattr(scheduler, "queue_as", b_is_down)
     clock.now = epoch(2026, 12, 7, 3, 0, 59) + 0.9
@@ -615,3 +617,55 @@ async def test_a_hung_organization_read_skips_only_that_entry_and_keeps_the_cade
             stop.set()
             await asyncio.wait_for(task, timeout=2)
     assert "schedule entry 'each': skipped this pass (TimeoutError)" in caplog.text
+
+
+@both_drivers
+async def test_a_queue_that_timed_out_after_writing_never_queues_the_fire_twice(
+    build: Build, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await build()
+    queue = driver()
+    real = queue.push
+    pushed: list[str] = []
+
+    async def wrote_then_timed_out(envelope: Envelope, *, status: JobStatus | None = None) -> None:
+        await real(envelope, status=status)
+        pushed.append(envelope.job_id)
+        if len(pushed) == 1:
+            raise TimeoutError  # the job was written; the reply never came
+
+    monkeypatch.setattr(queue, "push", wrote_then_timed_out)
+    window = {"since": epoch(2026, 12, 7, 2, 59), "until": epoch(2026, 12, 7, 3, 0)}
+    assert await run_due([entry()], **window) == []  # the claim is released: tried again
+    again = await run_due([entry()], **window)
+    assert again == pushed[:1] == pushed[1:]  # the same id both times
+    assert [e.job_id for e in await queued()] == again  # queued once
+
+
+async def test_a_scheduled_job_id_is_derived_from_its_fire(build: Build) -> None:
+    await build()
+    from bast.jobs import scheduler
+
+    first = scheduler.job_id_for("schedule:nightly@2026-12-07T03:00Z")
+    assert first == scheduler.job_id_for("schedule:nightly@2026-12-07T03:00Z")
+    assert first != scheduler.job_id_for("schedule:nightly@2026-12-08T03:00Z")
+    assert len(first) == len(secrets.token_urlsafe(16)) == 22
+    assert re.fullmatch(r"[A-Za-z0-9_-]{22}", first)
+
+
+async def test_without_app_key_a_scheduled_job_id_is_random(build: Build) -> None:
+    await build(("database", "jobs"), app_key=None)  # no auth: no APP_KEY needed
+    from bast.jobs import scheduler
+
+    key = "schedule:nightly@2026-12-07T03:00Z"
+    assert scheduler.job_id_for(key) != scheduler.job_id_for(key)
+    assert len(scheduler.job_id_for(key)) == 22
+
+
+async def test_queue_as_takes_a_job_id(build: Build) -> None:
+    await build()
+    from bast.jobs.job import queue_as
+
+    ref = ActorRef(type="system", id="schedule:x", organization_id=None)
+    assert await queue_as(shop().ScheduledTick, {}, ref, job_id="given-id-0123456789abc") == "given-id-0123456789abc"
+    assert [e.job_id for e in await queued()] == ["given-id-0123456789abc"]

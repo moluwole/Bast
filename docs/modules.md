@@ -417,18 +417,23 @@ That is at most once, not exactly once:
   tries that fire again (a minute later, and on each pass after, for as long as the fire is within
   the 60-minute catch-up); another scheduler may queue it first.
 - If the queue fails after the job was in fact written (a timeout, for example), the claim is
-  released too, and in rare cases that fire is queued again. Write scheduled jobs so that a
-  repeat is harmless, as with any job.
+  released too and the fire is tried again, but it is not queued twice: a fire's job id is derived
+  from its claim (with a key derived from `APP_KEY`), and the queue refuses an id it already holds
+  (waiting, running, parked, or finished with its status kept). Without `APP_KEY` the ids are
+  random, and in rare cases such a fire is queued again. Write scheduled jobs so that a repeat is
+  harmless, as with any job.
 - Fires missed while no scheduler runs are not made up. A scheduler that starts part-way through a
   minute queues that minute's fires (it counts as running then), but none from before it started.
   A running scheduler that slept through some minutes (a stalled host, failed passes) catches up on
   at most the last 60 minutes, and logs a warning naming each entry and how many older fires it
-  dropped.
+  dropped (only fires that were never queued are counted).
 
 **One entry never holds up another.** Each pass runs the entries side by side, each with up to 50
 seconds of its own. An entry whose organizations cannot be read, or whose claims or queue fail, is
 logged (`schedule entry 'NAME': skipped this pass`, with the error's class only) and tried again
-next pass; the other entries carry on. A `per_organization` entry reads the organization ids 1,000
+next pass; the other entries carry on. Each read of organization ids is bounded by the time left in
+the entry's 50 seconds: a read that hangs is logged as `skipped this pass (TimeoutError)`, and the
+scheduler keeps its once-a-minute passes. A `per_organization` entry reads the organization ids 1,000
 at a time and queues up to 32 of its jobs at once; if it runs out of time it logs that and the next
 pass carries on where the claims show it stopped.
 

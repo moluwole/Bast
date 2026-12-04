@@ -110,8 +110,10 @@ class Job(Action, abstract=True):
         return envelope.job_id
 
 
-async def queue_as(job: type[Job], inputs: Mapping[str, Any], ref: ActorRef) -> str:
-    """Queue `job` at once, to run as `ref` (in its organization, if it names one); return its id.
+async def queue_as(job: type[Job], inputs: Mapping[str, Any], ref: ActorRef, *, job_id: str | None = None) -> str:
+    """Queue `job` at once, to run as `ref` (in its organization, if it names one); return its id:
+    `job_id` if given (a job with that id that already exists is left as it is, and nothing is
+    queued: see `QueueDriver.push`), a random one otherwise.
 
     The inputs are validated now (InvalidInput, and nothing is queued). There is no context and no
     policy check here: the policy is checked when the job runs. A `ref` naming an organization in
@@ -120,7 +122,7 @@ async def queue_as(job: type[Job], inputs: Mapping[str, Any], ref: ActorRef) -> 
     jobs = runtime()
     spec, validated = _prepare(job, inputs)
     check_organizations_enabled(ref)
-    envelope = _envelope(job, spec.name, validated, ref, 0)
+    envelope = _envelope(job, spec.name, validated, ref, 0, job_id=job_id)
     await jobs.enqueue(envelope)
     return envelope.job_id
 
@@ -138,12 +140,15 @@ def _prepare(job: type[Job], inputs: Mapping[str, Any]) -> tuple[ActionSpec, Bas
         raise InvalidInput(details=details) from None
 
 
-def _envelope(job: type[Job], name: str, validated: BaseModel, ref: ActorRef, delay: float) -> Envelope:
-    """The signed envelope of a job queued as `ref`, due in `delay` seconds: the one place one is built."""
+def _envelope(
+    job: type[Job], name: str, validated: BaseModel, ref: ActorRef, delay: float, *, job_id: str | None = None
+) -> Envelope:
+    """The signed envelope of a job queued as `ref`, due in `delay` seconds (with `job_id`, or a
+    random id): the one place one is built."""
     now = runtime().clock()
     return sign(
         Envelope(
-            job_id=secrets.token_urlsafe(16),
+            job_id=job_id if job_id is not None else new_job_id(),
             name=name,
             queue=job.queue,
             inputs=validated.model_dump(mode="json"),
@@ -155,6 +160,11 @@ def _envelope(job: type[Job], name: str, validated: BaseModel, ref: ActorRef, de
             not_before=now + delay,
         )
     )
+
+
+def new_job_id() -> str:
+    """A random job id: 22 URL-safe characters."""
+    return secrets.token_urlsafe(16)
 
 
 def _active_context() -> Context | None:

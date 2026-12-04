@@ -175,11 +175,16 @@ class JobStatus:
         )
 
 
-def _key() -> bytes | None:
+def derived_key(label: bytes) -> bytes | None:
+    """A key for one purpose (`label`), derived from APP_KEY with HMAC-SHA256; None without APP_KEY."""
     app_key = get_settings().app_key
     if app_key is None:
         return None
-    return hmac.new(app_key.get_secret_value().encode(), _KEY_LABEL, hashlib.sha256).digest()
+    return hmac.new(app_key.get_secret_value().encode(), label, hashlib.sha256).digest()
+
+
+def _key() -> bytes | None:
+    return derived_key(_KEY_LABEL)
 
 
 def _signature(envelope: Envelope, key: bytes) -> str:

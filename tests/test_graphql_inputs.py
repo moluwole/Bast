@@ -17,13 +17,16 @@ import httpx
 import pytest
 from pydantic import (
     AliasChoices,
+    AliasGenerator,
     AliasPath,
     BaseModel,
     ConfigDict,
     Field,
     RootModel,
     SecretStr,
+    with_config,
 )
+from pydantic.alias_generators import to_camel
 
 from bast import Action, Bast, Context, Settings
 from bast import graphql as graphql_door
@@ -83,6 +86,27 @@ class Totals(TypedDict):
 class Priced(TypedDict):
     unit_price: Annotated[int, Field(alias="price", gt=0)]
     code: NotRequired[Annotated[str, Field(validation_alias=AliasChoices("sku", "code"), min_length=2)]]
+
+
+@with_config(ConfigDict(alias_generator=to_camel))
+class CamelPriced(TypedDict):
+    unit_price: Annotated[int, Field(gt=0)]
+    sku_code: NotRequired[str]
+
+
+@with_config(ConfigDict(alias_generator=AliasGenerator(validation_alias=str.upper)))
+class Shouted(TypedDict):
+    unit_price: Annotated[int, Field(gt=0)]
+
+
+@with_config(ConfigDict(alias_generator=str.upper, validate_by_alias=False, validate_by_name=True))
+class Named(TypedDict):
+    unit_price: int
+
+
+class Tree(TypedDict):
+    label: str
+    kids: list["Tree"]
 
 
 class Options(TypedDict, total=False):
@@ -331,8 +355,11 @@ async def client(tmp_path: Path) -> AsyncIterator[httpx.AsyncClient]:
             self, ctx: Context, items: list[LineItem], shipment: Shipment | None = None, totals: list[Totals] | None = None,
             options: Options | None = None,
             priced: list[Priced] | None = None,
+            camel_priced: list[CamelPriced] | None = None,
+            shouted: Shouted | None = None,
+            named: Named | None = None,
         ) -> int:
-            received.append({"items": items, "shipment": shipment, "totals": totals, "options": options, "priced": priced})
+            received.append({"items": items, "shipment": shipment, "totals": totals, "options": options, "priced": priced, "generated": (camel_priced, shouted, named)})
             return len(items)
 
     sys.modules.pop(APP_MODULE, None)
@@ -352,8 +379,9 @@ async def client(tmp_path: Path) -> AsyncIterator[httpx.AsyncClient]:
 
 TAKE = (
     "mutation($items: [LineItemInput!]!, $shipment: ShipmentInput, $totals: [TotalsInput!], $options: OptionsInput,"
-    " $priced: [PricedInput!])"
-    " { takeItems(items: $items, shipment: $shipment, totals: $totals, options: $options, priced: $priced) }"
+    " $priced: [PricedInput!], $camelPriced: [CamelPricedInput!], $shouted: ShoutedInput, $named: NamedInput)"
+    " { takeItems(items: $items, shipment: $shipment, totals: $totals, options: $options, priced: $priced,"
+    " camelPriced: $camelPriced, shouted: $shouted, named: $named) }"
 )
 
 
@@ -480,3 +508,50 @@ def test_typed_dict_alias_path_stays_json() -> None:
             return None
 
     assert "takeDeep(deep: JSON!): Boolean" in sdl_for(TakeDeep)
+
+
+async def test_typed_dict_alias_generators_behave_as_over_rest(client: httpx.AsyncClient) -> None:
+    """Keys come from what Pydantic validates: a callable or `AliasGenerator` alias generator, and
+    `validate_by_alias=False`, give the key REST sends."""
+    item = {"sku": "a", "quantity": 1, "unitPrice": "1"}
+    rest_item = {"sku": "a", "quantity": 1, "price": "1"}
+    graphql_values = {
+        "camelPriced": [{"unitPrice": 3, "skuCode": "ab"}, {"unitPrice": 4}],
+        "shouted": {"unitPrice": 5},
+        "named": {"unitPrice": 6},
+    }
+    rest_values = {
+        "camel_priced": [{"unitPrice": 3, "skuCode": "ab"}, {"unitPrice": 4}],
+        "shouted": {"UNIT_PRICE": 5},
+        "named": {"unit_price": 6},
+    }
+    valid = await gql(client, TAKE, items=[item], **graphql_values)
+    assert valid == {"data": {"takeItems": 1}}, valid
+    rest_valid = await client.post("/api/take-items", json={"items": [rest_item], **rest_values})
+    assert rest_valid.status_code == 200, rest_valid.text
+    expected = ([{"unit_price": 3, "sku_code": "ab"}, {"unit_price": 4}], {"unit_price": 5}, {"unit_price": 6})
+    assert received[0]["generated"] == received[1]["generated"] == expected
+
+    invalid = await gql(client, TAKE, items=[item], camelPriced=[{"unitPrice": 0}], shouted={"unitPrice": 0})
+    rest_invalid = await client.post(
+        "/api/take-items", json={"items": [rest_item], "camel_priced": [{"unitPrice": 0}], "shouted": {"UNIT_PRICE": 0}}
+    )
+    assert rest_invalid.status_code == 422, rest_invalid.text
+    rest_details = rest_invalid.json()["error"]["details"]
+    assert codes(invalid) == ["validation_error"]
+    assert invalid["errors"][0]["extensions"]["details"] == rest_details
+    assert sorted(tuple(d["loc"]) for d in rest_details) == [("camel_priced", 0, "unitPrice"), ("shouted", "UNIT_PRICE")]
+
+
+def test_recursive_typed_dict_is_an_input_object() -> None:
+    class Plant(Action):
+        """Plant a tree."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context, tree: Tree) -> None:
+            return None
+
+    sdl = sdl_for(Plant)
+    assert "plant(tree: TreeInput!): Boolean" in sdl
+    assert "  kids: [TreeInput!]!" in block(sdl, "input TreeInput")

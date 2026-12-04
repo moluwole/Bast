@@ -271,9 +271,48 @@ def _rest_key(name: str, info: Any, by_alias: bool) -> Any:
     return _NO_KEY
 
 
+def _typeddict_rest_keys(cls: type) -> dict[str, str] | None:
+    """Key name -> the key REST sends for it, read from the schema Pydantic itself validates the
+    TypedDict with (so `Annotated` aliases, alias generators and the class's config all apply);
+    None when a key has no flat string key (an `AliasPath`) or the schema is not the expected shape.
+    """
+    from pydantic import PydanticUserError, TypeAdapter
+
+    try:
+        schema: Mapping[str, Any] | None = cast(Mapping[str, Any], TypeAdapter(cls).core_schema)
+    except PydanticUserError:  # Pydantic cannot validate it: neither can the action's input model
+        return None
+    definitions: dict[str, Mapping[str, Any]] = {}
+    while schema is not None and schema.get("type") in ("definitions", "definition-ref"):
+        if schema["type"] == "definitions":
+            definitions.update((item["ref"], item) for item in schema["definitions"] if "ref" in item)
+            schema = schema["schema"]
+        else:
+            schema = definitions.get(schema["schema_ref"])
+    if schema is None or schema.get("type") != "typed-dict":
+        return None
+    by_alias = schema.get("config", {}).get("validate_by_alias", True) is not False
+    keys: dict[str, str] = {}
+    for name, field in cast(Mapping[str, Mapping[str, Any]], schema["fields"]).items():
+        alias: Any = field.get("validation_alias") if by_alias else None
+        if alias is None:
+            keys[name] = name
+        elif isinstance(alias, str):
+            keys[name] = alias
+        else:
+            # A path is [key, ...]; choices are [[key, ...], ...]: only a one-key path, or choices
+            # whose first is one, is a flat key REST sends.
+            first: Any = alias[0] if alias and isinstance(alias[0], list) else alias
+            if not (isinstance(first, list) and len(first) == 1 and isinstance(first[0], str)):  # pyright: ignore[reportUnknownArgumentType]
+                return None
+            keys[name] = first[0]
+    return keys
+
+
 def _typeddict_field_info(annotation: Any) -> Any:
     """The Pydantic `FieldInfo` given to a TypedDict key through `Annotated` (merged as Pydantic
-    merges them), looking through `Required` / `NotRequired` / `ReadOnly`; None when there is none."""
+    merges them), looking through `Required` / `NotRequired` / `ReadOnly`; None when there is none.
+    Only its description is read: keys come from `_typeddict_rest_keys`."""
     from pydantic.fields import FieldInfo
 
     tp = annotation
@@ -291,18 +330,16 @@ def _input_fields(cls: type) -> list[_InputField] | None:
         try:
             hints = get_type_hints(cls)
             extras = get_type_hints(cls, include_extras=True)
+            keys = _typeddict_rest_keys(cls)
         except (NameError, TypeError):  # an unresolvable forward reference: leave the value to the action
             return None
+        if keys is None or set(keys) != set(hints):
+            return None
         required: frozenset[str] = getattr(cls, "__required_keys__", frozenset(hints))
-        config: Mapping[str, Any] = getattr(cls, "__pydantic_config__", None) or {}
-        by_alias = config.get("validate_by_alias", True) is not False
         for index, (name, annotation) in enumerate(hints.items()):
             info = _typeddict_field_info(extras.get(name))
-            key = _rest_key(name, info, by_alias)
-            if key is _NO_KEY:
-                return None
             description = None if info is None else info.description
-            fields.append(_InputField(f"f{index}", key, camel(name), annotation, name not in required, description))
+            fields.append(_InputField(f"f{index}", keys[name], camel(name), annotation, name not in required, description))
     else:
         from pydantic import BaseModel
 

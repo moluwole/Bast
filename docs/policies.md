@@ -173,7 +173,15 @@ registers a function that narrows every query on that model for the given actor:
 - **System actors (`bast.system(...)`) bypass scopes**, so scripts and jobs can see everything they
   need.
 
-With the scope in place, a second user, Bob, sees nothing of Ada's:
+With the scope in place, a second user, Bob, sees nothing of Ada's. Restart the server, then register
+Bob and keep his token:
+
+```sh
+curl -s localhost:8000/api/auth/register -H 'content-type: application/json' \
+  -d '{"email":"bob@example.com","password":"another good passphrase","name":"Bob"}' > /dev/null
+BOB=$(curl -s localhost:8000/api/auth/login -H 'content-type: application/json' \
+  -d '{"email":"bob@example.com","password":"another good passphrase"}' | jq -r .access_token)
+```
 
 ```sh
 curl -s localhost:8000/api/notes/1 -H "Authorization: Bearer $BOB"

@@ -38,7 +38,7 @@ import json
 import os
 import secrets
 import time
-from collections.abc import AsyncIterable, AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import IO, Final
@@ -71,6 +71,26 @@ def _create_temp(directory: Path) -> tuple[int, Path]:
             return os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666), temp
         except FileExistsError:
             continue
+
+
+class OpenFile:
+    """A local file opened for a download (`LocalDisk.open_download`): `info`, then `chunks()` once;
+    `close()` releases the handle (`chunks()` closes it when it ends)."""
+
+    def __init__(self, info: StoredFile, handle: IO[bytes], read: Callable[[], Awaitable[bytes]]) -> None:
+        self.info = info
+        self._handle = handle
+        self._read = read
+
+    async def chunks(self) -> AsyncIterator[bytes]:
+        try:
+            while chunk := await self._read():
+                yield chunk
+        finally:
+            self.close()
+
+    def close(self) -> None:
+        self._handle.close()
 
 
 class LocalDisk:
@@ -182,6 +202,22 @@ class LocalDisk:
                 yield chunk
         finally:
             handle.close()
+
+    async def open_download(self, path: str, *, chunk_size: int = 65536) -> "OpenFile":
+        """The file opened once for a download: its size from that open handle (`fstat`), its
+        content type, and its chunks. A put that replaces the file meanwhile changes neither: the
+        handle keeps the file that was opened. `FileNotFoundError` when there is none."""
+        cleaned = self._check(path)
+        target = await self._io(cleaned, self._existing, cleaned)
+        handle = await self._io(cleaned, self._open_read, target)
+        try:
+            size = (await self._io(cleaned, os.fstat, handle.fileno())).st_size
+            content_type = await self._io(cleaned, self._read_content_type, self._meta(cleaned))
+        except BaseException:
+            handle.close()
+            raise
+        info = StoredFile(disk=self.name, path=cleaned, size=size, content_type=content_type)
+        return OpenFile(info, handle, lambda: self._io(cleaned, handle.read, chunk_size))
 
     async def exists(self, path: str) -> bool:
         cleaned = self._check(path)

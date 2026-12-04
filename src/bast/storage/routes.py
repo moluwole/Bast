@@ -8,8 +8,11 @@ is looked at, so a bad, expired, tampered or other-path link (or an unknown disk
 The refusals are byte-identical; their timing is not (an unknown disk is refused before any
 signature is computed), which tells a prober only whether a disk name is served.
 
-Downloads stream the file and always send `X-Content-Type-Options: nosniff` and
-`Referrer-Policy: no-referrer`. The `Content-Type` sent is normalised from the stored one
+Downloads open the file once (its size is taken from that handle, so a put replacing it meanwhile
+cannot make the length and the body disagree), stream it, and always send
+`X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` and
+`Cache-Control: private, no-store`; every type but `application/pdf` (which a browser's PDF viewer
+could not show) also gets `Content-Security-Policy: sandbox; default-src 'none'`. The `Content-Type` sent is normalised from the stored one
 (`response_content_type`): the lowercased `type/subtype`, plus a `charset` for `text/*`; a stored
 type that does not parse cleanly is sent as `application/octet-stream`. Only an allowlist of types that cannot run script on the app's
 origin is served inline (PNG, JPEG, GIF, WebP and AVIF images, PDF, plain text, audio and video);
@@ -29,6 +32,7 @@ import re
 from collections.abc import AsyncIterator, Mapping
 from typing import Final
 
+from starlette.background import BackgroundTask
 from starlette.requests import ClientDisconnect, Request
 from starlette.responses import Response, StreamingResponse
 from starlette.routing import Route
@@ -109,23 +113,27 @@ async def _serve(disks: Mapping[str, LocalDisk], uploading: set[tuple[str, str]]
 
 async def _download(disk: LocalDisk, cleaned: str, request: Request, *, filename: str | None) -> Response:
     try:
-        info = await disk.info(cleaned)
+        opened = await disk.open_download(cleaned)
     except (FileNotFoundError, ValueError):
         return _error(404, "not_found", "Not found")
-    content_type = response_content_type(info.content_type)
+    content_type = response_content_type(opened.info.content_type)
     headers = {
         "Content-Type": content_type,
-        "Content-Length": str(info.size),
+        "Content-Length": str(opened.info.size),
         "X-Content-Type-Options": "nosniff",
         "Referrer-Policy": "no-referrer",
+        "Cache-Control": "private, no-store",
     }
+    if content_type != "application/pdf":  # a sandboxed document cannot show the browser's PDF viewer
+        headers["Content-Security-Policy"] = "sandbox; default-src 'none'"
     if filename is not None:
         headers["Content-Disposition"] = attachment(filename)
     elif not served_inline(content_type):
         headers["Content-Disposition"] = attachment(cleaned.rsplit("/", 1)[-1])
     if request.method == "HEAD":
+        opened.close()
         return Response(headers=headers)
-    return StreamingResponse(disk.stream(cleaned), headers=headers)
+    return StreamingResponse(opened.chunks(), headers=headers, background=BackgroundTask(opened.close))
 
 
 class _TooLarge(Exception):

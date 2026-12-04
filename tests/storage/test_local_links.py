@@ -660,3 +660,60 @@ async def test_a_second_upload_to_a_path_in_flight_is_a_conflict(disk: LocalDisk
     assert leftovers == []
     again = await client.put(link.url, content=b"later", headers=dict(link.headers))  # free once the first is done
     assert again.status_code == 200 and await disk.read("busy.txt") == b"later"
+
+
+SANDBOX = "sandbox; default-src 'none'"
+
+
+@pytest.mark.parametrize("method", ["GET", "HEAD"])
+async def test_downloads_are_never_cached(disk: LocalDisk, client: httpx.AsyncClient, method: str) -> None:
+    await disk.put("a.txt", b"hello", content_type="text/plain")
+    response = await client.request(method, await disk.download_link("a.txt"))
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "private, no-store"
+
+
+@pytest.mark.parametrize(
+    "content_type", ["image/png", "text/plain", "text/html", "image/svg+xml", "video/mp4", "application/json", None]
+)
+@pytest.mark.parametrize("method", ["GET", "HEAD"])
+async def test_downloads_are_sandboxed_except_pdf(
+    disk: LocalDisk, client: httpx.AsyncClient, content_type: str | None, method: str
+) -> None:
+    await disk.put("f", b"x", content_type=content_type)
+    response = await client.request(method, await disk.download_link("f"))
+    assert response.headers["content-security-policy"] == SANDBOX
+
+
+async def test_a_pdf_download_is_not_sandboxed(disk: LocalDisk, client: httpx.AsyncClient) -> None:
+    """Browsers' PDF viewers do not run in a sandboxed document, so a PDF would not display."""
+    await disk.put("a.pdf", b"%PDF-1.4", content_type="application/pdf")
+    for named in (None, "a.pdf"):
+        response = await client.get(await disk.download_link("a.pdf", filename=named))
+        assert "content-security-policy" not in response.headers
+
+
+async def test_a_file_replaced_mid_download_is_sent_whole_and_consistent(
+    disk: LocalDisk, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The route opens the file once and takes the size from that handle, so a put that replaces the
+    file between the headers and the body changes neither the length nor the bytes sent."""
+    from bast.storage import routes
+
+    original = b"the original content, longer than the replacement"
+    await disk.put("doc.txt", original, content_type="text/plain")
+    url = await disk.download_link("doc.txt")
+    real = routes.response_content_type
+
+    def replace_then_answer(stored: str | None) -> str:
+        target = disk._root / "files" / "doc.txt"  # pyright: ignore[reportPrivateUsage]
+        temp = target.with_name("replacement")
+        temp.write_bytes(b"short")
+        temp.replace(target)  # what a put does: a new file renamed over the old one
+        return real(stored)
+
+    monkeypatch.setattr(routes, "response_content_type", replace_then_answer)
+    response = await client.get(url)
+    assert response.status_code == 200
+    assert response.headers["content-length"] == str(len(original))
+    assert response.content == original

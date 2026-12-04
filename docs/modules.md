@@ -941,7 +941,11 @@ Every download, local or S3, is served so that a stored file cannot run script o
   an unknown type) is an **attachment**: the browser saves it.
 - If the link was made with a `filename`, it is always an attachment, with that name (RFC 6266).
   Without one, an attachment is named after the last part of the path.
-- Local downloads also send `Referrer-Policy: no-referrer`. S3 links also force
+- Local downloads also send `Referrer-Policy: no-referrer` and `Cache-Control: private, no-store`,
+  and every type except `application/pdf` gets `Content-Security-Policy: sandbox; default-src 'none'`
+  (so even a file a browser does open runs no script and loads nothing; a PDF is left out because a
+  browser's PDF viewer will not show a sandboxed document). A local download opens the file once,
+  so a put that replaces it during the download does not change what is sent. S3 links also force
   `Cache-Control: private, no-store` and `Content-Encoding: identity`. `identity` has been checked
   on MinIO only, not yet on AWS, R2 or Spaces: if you use one of those, check that a stored
   `Content-Encoding` does not leak into your downloads.

@@ -114,14 +114,18 @@ case $action in
     ;;
   test)
     docker container inspect "$name" >/dev/null 2>&1 || { echo "start it first: $0 start $db" >&2; exit 1; }
-    # Python 3.13 on Debian 12 with uv and the ODBC driver, as CI installs it (libatomic1 for pyright's node) (cached after the first build).
+    # Python 3.13 on Debian 12 with uv and the ODBC driver, as CI installs it: Microsoft's key file must hold
+    # exactly one key, with its published fingerprint, and the apt source line is written here, not downloaded (libatomic1 for pyright's node) (cached after the first build).
     docker build --quiet --platform linux/amd64 -t "$runner" - >/dev/null <<'DOCKERFILE'
-FROM python:3.13-slim-bookworm
+# python:3.13-slim-bookworm, pinned by digest (multi-arch index)
+FROM python@sha256:f0fa218d5b06f9b9235024fa061cde2cb141f726de52134471053d2d9b5324a3
 RUN apt-get update && apt-get install -y --no-install-recommends curl gnupg ca-certificates libatomic1 \
  && curl -fsSL https://packages.microsoft.com/keys/microsoft.asc -o /tmp/microsoft.asc \
- && gpg --show-keys --with-colons /tmp/microsoft.asc | grep -qx 'fpr:::::::::BC528686B50D79E339D3721CEB3E94ADBE1229CF:' \
+ && gpg --show-keys --with-colons /tmp/microsoft.asc \
+    | awk -F: '$1=="pub"{n++; want=1; next} want&&$1=="fpr"{fpr=$10; want=0} END{exit !(n==1 && fpr=="BC528686B50D79E339D3721CEB3E94ADBE1229CF")}' \
  && gpg --dearmor -o /usr/share/keyrings/microsoft-prod.gpg /tmp/microsoft.asc \
- && curl -fsSL https://packages.microsoft.com/config/debian/12/prod.list > /etc/apt/sources.list.d/mssql-release.list \
+ && echo "deb [arch=amd64 signed-by=/usr/share/keyrings/microsoft-prod.gpg] https://packages.microsoft.com/debian/12/prod bookworm main" \
+    > /etc/apt/sources.list.d/mssql-release.list \
  && apt-get update && ACCEPT_EULA=Y apt-get install -y --no-install-recommends msodbcsql18 \
  && rm -rf /var/lib/apt/lists/*
 # uv 0.11.21 (as CI pins it) from Astral's image, by digest; /cache (a named volume: the venv and uv's

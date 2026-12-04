@@ -12,8 +12,8 @@ jobs:
   lockfile:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
         with:
           version: "0.11.21"
           enable-cache: true
@@ -27,8 +27,8 @@ jobs:
       matrix:
         python-version: ["3.12", "3.13"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
         with:
           version: "0.11.21"
           python-version: ${{ matrix.python-version }}
@@ -56,8 +56,8 @@ jobs:
     env:
       TEST_REDIS_URL: redis://localhost:6379/0
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
         with:
           version: "0.11.21"
           python-version: ${{ matrix.python-version }}
@@ -98,8 +98,8 @@ jobs:
       TEST_DATABASE_URL: postgresql+asyncpg://postgres:postgres@localhost:5432/bast_test
       TEST_REDIS_URL: redis://localhost:6379/0
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
         with:
           version: "0.11.21"
           python-version: ${{ matrix.python-version }}
@@ -141,8 +141,8 @@ jobs:
       TEST_DATABASE_URL: mysql+asyncmy://root:bast@127.0.0.1:3306/bast_test?charset=utf8mb4
       TEST_REDIS_URL: redis://localhost:6379/0
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
         with:
           version: "0.11.21"
           python-version: ${{ matrix.python-version }}
@@ -183,8 +183,8 @@ jobs:
       TEST_DATABASE_URL: mariadb+asyncmy://root:bast@127.0.0.1:3306/bast_test?charset=utf8mb4
       TEST_REDIS_URL: redis://localhost:6379/0
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
         with:
           version: "0.11.21"
           python-version: ${{ matrix.python-version }}
@@ -229,15 +229,18 @@ jobs:
       # Python does not: never let uv pick the system interpreter.
       UV_PYTHON_PREFERENCE: only-managed
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
       - name: Install the Microsoft ODBC Driver 18 for SQL Server
         run: |
-          # Microsoft's package signing key, checked against its published fingerprint before it is trusted.
+          # Microsoft's package signing key: the file must hold exactly one key, with its published
+          # fingerprint, before it is trusted. The apt source is written here, not downloaded.
           curl -fsSL https://packages.microsoft.com/keys/microsoft.asc -o microsoft.asc
-          gpg --show-keys --with-colons microsoft.asc | grep -qx 'fpr:::::::::BC528686B50D79E339D3721CEB3E94ADBE1229CF:' \
+          gpg --show-keys --with-colons microsoft.asc \
+            | awk -F: '$1=="pub"{n++; want=1; next} want&&$1=="fpr"{fpr=$10; want=0} END{exit !(n==1 && fpr=="BC528686B50D79E339D3721CEB3E94ADBE1229CF")}' \
             || { echo "unexpected Microsoft signing key" >&2; exit 1; }
           sudo gpg --dearmor --yes -o /usr/share/keyrings/microsoft-prod.gpg microsoft.asc
-          curl -fsSL "https://packages.microsoft.com/config/ubuntu/$(lsb_release -rs)/prod.list" | sudo tee /etc/apt/sources.list.d/mssql-release.list
+          echo "deb [arch=amd64 signed-by=/usr/share/keyrings/microsoft-prod.gpg] https://packages.microsoft.com/ubuntu/24.04/prod noble main" \
+            | sudo tee /etc/apt/sources.list.d/mssql-release.list
           sudo apt-get update
           sudo ACCEPT_EULA=Y apt-get install -y msodbcsql18
           odbcinst -q -d -n "ODBC Driver 18 for SQL Server"
@@ -249,7 +252,7 @@ jobs:
           /opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P Bast_Test_2026 -b
           -Q "IF DB_ID('bast_test') IS NULL CREATE DATABASE bast_test;
           ALTER DATABASE bast_test SET READ_COMMITTED_SNAPSHOT ON"
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
         with:
           version: "0.11.21"
           python-version: ${{ matrix.python-version }}
@@ -280,8 +283,8 @@ jobs:
     env:
       TEST_S3_URL: http://minioadmin:minioadmin123@127.0.0.1:9000
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
         with:
           version: "0.11.21"
           python-version: "3.12"

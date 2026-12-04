@@ -16,7 +16,9 @@ handlers nor anything else after the audit hold its connection.
 
 What is audited (when the action mutates, or opts in with `audit_reads`): a completed action as
 "succeeded"; a PolicyDenied (at any point) as "denied"; any other exception, cancellation
-included, as "failed" with its class name. A non-mutating action that attempts a write is refused
+included, as "failed" with its class name. A refusal (BastError) that leaves the action alone in an
+exception group (a TaskGroup child's) is treated as itself, the group as its cause; a group of several
+errors, or of one that is not a refusal, stays the group. A non-mutating action that attempts a write is refused
 (ConfigurationError) and audited as "failed" even without `audit_reads`. Invalid input and a record that is not found while
 loading are not audited: nothing was attempted yet. Audit entries go to the audit hook (`bast.hooks`); with none installed nothing is audited. Audit
 writes are shielded from cancellation. Database errors escaping the action are never shown to
@@ -35,7 +37,7 @@ from bast._lazy import is_model_instance
 from bast._redaction import redact_hidden
 from bast.actions import ActionSpec, runs_with
 from bast._context import Actor, Context, Via, open_context
-from bast.errors import ConfigurationError, FollowUp, InvalidInput, NotFound, PolicyDenied
+from bast.errors import BastError, ConfigurationError, FollowUp, InvalidInput, NotFound, PolicyDenied
 from bast.events import dispatch
 from bast.hooks import AuditRecord, get_hooks
 
@@ -132,6 +134,10 @@ async def run_action(
                         record_id = _record_id(result)
                     result = rendered
         except Exception as exc:
+            # A TaskGroup child's refusal, alone in its group: the action refused (the group stays its cause).
+            refusal = _sole_refusal(exc)
+            if refusal is not None:
+                raise refusal from exc
             # A unique/foreign-key/check violation or a value the database rejects: the caller's
             # input, but never the database's message, which can quote table names and values.
             provider = get_hooks().session
@@ -209,6 +215,24 @@ def _take_follow_ups(error: BaseException) -> list[FollowUp]:
         for inner in cast(BaseExceptionGroup[BaseException], error).exceptions:
             found.extend(_take_follow_ups(inner))
     return found
+
+
+def _sole_refusal(error: BaseException) -> BastError | None:
+    """The refusal an exception group holds when, flattened through nested groups, it holds exactly one
+    error and that one is a BastError; None otherwise (several errors, another error, or no group)."""
+    if not isinstance(error, BaseExceptionGroup):
+        return None
+    leaves: list[BaseException] = []
+    pending: list[BaseException] = [error]
+    while pending and len(leaves) < 2:
+        current = pending.pop()
+        if isinstance(current, BaseExceptionGroup):
+            pending.extend(cast(BaseExceptionGroup[BaseException], current).exceptions)
+        else:
+            leaves.append(current)
+    if len(leaves) == 1 and isinstance(leaves[0], BastError):
+        return leaves[0]
+    return None
 
 
 async def _finish_failed(

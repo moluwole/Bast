@@ -90,6 +90,30 @@ async def test_retries_exhausted_park_the_job_as_failed_with_the_error_class_onl
     assert [e.outcome for e in await audit_entries(via="job")] == ["failed"] * 3
 
 
+@pytest.mark.parametrize(("shape", "error"), [("not_found", "NotFound"), ("invalid", "InvalidInput")])
+async def test_a_single_refusal_inside_an_exception_group_parks_the_job_like_the_refusal(
+    build: Build, shape: str, error: str
+) -> None:
+    """A TaskGroup child's refusal is the job's error: parked "failed" with its class, not retried."""
+    await build()
+    job_id = await shop().RefusesInAGroup.dispatch(shape=shape)
+    assert await run_pending() == 1
+    status = await status_of(job_id)
+    assert (status.state, status.attempts, status.error) == ("failed", 1, error)
+    assert [s.id for s in await runtime().driver.parked()] == [job_id]
+    assert [(e.outcome, e.error) for e in await audit_entries(via="job")] == [("failed", error)]
+
+
+async def test_several_refusals_inside_an_exception_group_are_retried_like_any_failure(build: Build) -> None:
+    """Never "the first of many": the group itself is the error, retried until the attempts are spent."""
+    await build()
+    job_id = await shop().RefusesInAGroup.dispatch(shape="several")
+    assert await run_pending() == 3  # the first run and two retries (backoff 0: due at once)
+    status = await status_of(job_id)
+    assert (status.state, status.attempts, status.error) == ("failed", 3, "ExceptionGroup")
+    assert [(e.outcome, e.error) for e in await audit_entries(via="job")] == [("failed", "ExceptionGroup")] * 3
+
+
 @both_drivers
 async def test_a_job_that_keeps_abandoning_its_worker_is_parked_once_its_attempts_are_spent(
     build: Build, clock: Clock

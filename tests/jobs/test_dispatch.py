@@ -72,6 +72,32 @@ async def test_a_job_queued_by_a_successful_action_runs_as_the_queuing_user(buil
 
 
 @both_drivers
+async def test_a_read_only_action_cannot_queue_a_job_that_writes(build: Build) -> None:
+    await build()
+    ada = await make_user("ada@x.io")
+    with pytest.raises(ConfigurationError, match="look_up_then_queue is read-only: it cannot queue record_run, which mutates"):
+        await run_action(registry["look_up_then_queue"], {"label": "x"}, actor=ada, organization_id=None, via="rest")
+    assert await nothing_stored()
+    assert await run_pending() == 0
+    # Refused like a write: audited even though the action does not audit its reads.
+    assert [(e.action, e.outcome, e.error) for e in await audit_entries(via="rest")] == [
+        ("look_up_then_queue", "failed", "ConfigurationError")
+    ]
+
+
+@both_drivers
+async def test_a_read_only_action_may_queue_a_read_only_job(build: Build) -> None:
+    await build()
+    ada = await make_user("ada@x.io")
+    job_id = await run_action(
+        registry["look_up_then_queue"], {"label": "x", "read_only_job": True}, actor=ada, organization_id=None,
+        via="rest",
+    )  # fmt: skip
+    status = await runtime().driver.get_status(job_id)
+    assert status is not None and status.state == "queued"
+
+
+@both_drivers
 async def test_a_policy_refusal_at_dispatch_reaches_the_caller_and_queues_nothing(build: Build) -> None:
     await build()
     reader = await make_user("reader@x.io", roles=())

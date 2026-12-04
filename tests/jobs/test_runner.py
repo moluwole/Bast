@@ -103,6 +103,74 @@ async def test_a_job_that_keeps_abandoning_its_worker_is_parked_once_its_attempt
 
 
 @both_drivers
+async def test_a_worker_that_stalls_on_a_job_out_of_attempts_writes_no_second_audit_entry(
+    build: Build, clock: Clock
+) -> None:
+    await build()
+    spec = registry["record_run"]
+    job_id = await shop().RecordRun.dispatch(label="poison")
+    deadline = spec.action_cls.timeout + get_settings().job_visibility_margin
+    for _ in range(4):  # every worker takes it and dies: never settled
+        assert await runtime().driver.reserve(["default"], wait=0) is not None
+        clock.advance(deadline)
+    stalled = await runtime().driver.reserve(["default"], wait=0)  # out of attempts, then stalls
+    assert stalled is not None and stalled.attempt == 4
+    clock.advance(deadline)
+    assert await run_pending() == 1  # another worker takes it again, parks it and audits it
+
+    await run_one(runtime().driver, stalled)  # the stalled worker wakes: its delivery is stale
+
+    status = await status_of(job_id)
+    assert (status.state, status.error) == ("failed", "AttemptsExhausted")
+    assert [(e.action, e.outcome, e.error) for e in await audit_entries(via="job")] == [
+        ("record_run", "failed", "AttemptsExhausted")
+    ]
+    assert shop().runs == []
+
+
+@both_drivers
+async def test_a_job_whose_required_feature_is_off_on_the_worker_is_parked_and_audited_failed(
+    build: Build,
+) -> None:
+    await build()  # no `organizations` here: NeedsOrganizations cannot run
+    jobs = runtime()
+    envelope = sign(
+        Envelope(
+            job_id="elsewhere", name="needs_organizations", queue="default", inputs={"label": "x"},
+            actor=ActorRef(type="user", id="7", organization_id=None), organization_id=None, max_retries=3,
+            timeout=30, enqueued_at=jobs.clock(), not_before=jobs.clock(),
+        )
+    )  # fmt: skip  # queued by an app that has the feature on
+    await jobs.enqueue(envelope)
+    assert await run_pending() == 1
+    status = await status_of("elsewhere")
+    assert (status.state, status.error) == ("failed", "ConfigurationError")
+    assert [s.id for s in await jobs.driver.parked()] == ["elsewhere"]
+    assert await queued() == [] and shop().runs == []
+    entries = await audit_entries(via="job")
+    assert [(e.action, e.actor_type, e.actor_id, e.outcome, e.error) for e in entries] == [
+        ("needs_organizations", "system", "jobs", "failed", "ConfigurationError")
+    ]
+
+
+@both_drivers
+async def test_a_job_whose_required_feature_is_off_parks_cleanly_without_the_audit_feature(build: Build) -> None:
+    await build(["database", "auth", "jobs"])
+    jobs = runtime()
+    envelope = sign(
+        Envelope(
+            job_id="elsewhere", name="needs_organizations", queue="default", inputs={"label": "x"},
+            actor=ActorRef(type="user", id="7", organization_id=None), organization_id=None, max_retries=3,
+            timeout=30, enqueued_at=jobs.clock(), not_before=jobs.clock(),
+        )
+    )  # fmt: skip
+    await jobs.enqueue(envelope)
+    assert await run_pending() == 1
+    status = await status_of("elsewhere")
+    assert (status.state, status.error) == ("failed", "ConfigurationError")
+
+
+@both_drivers
 async def test_a_failing_job_is_logged_with_its_traceback(
     build: Build, caplog: pytest.LogCaptureFixture
 ) -> None:

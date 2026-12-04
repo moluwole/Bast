@@ -196,7 +196,10 @@ job_id = await ImportCustomers.dispatch(customers=rows, delay=60)  # not before 
 - **Inside an action** (or `bast.context()`): the inputs are checked now (`InvalidInput`, nothing
   queued) and so is the job's policy, for the caller (`PolicyDenied`, nothing queued). The job
   runs as that same actor, in that same organization, and is queued only after the action
-  commits: if the action rolls back, the job never existed.
+  commits: if the action rolls back, the job never existed. A read-only action (`mutates = False`)
+  cannot queue a job that writes: `dispatch` raises `ConfigurationError: lookup_customer is
+  read-only: it cannot queue import_customers, which mutates`, nothing is queued, and the action
+  is audited `failed` like any refused write. It may queue a job that is itself `mutates = False`.
 - **Outside any context** (a script): the job is queued at once and runs as a system actor named
   `dispatch`, in no organization, or as the `actor=` you pass. Its policy is checked when it runs.
 - **In an event handler**: handlers run with no context, so a job dispatched there is "outside any
@@ -246,6 +249,7 @@ left the organization, the job does not run.
 | its policy refuses the actor, or the actor is gone | `denied` | no |
 | its inputs no longer validate, or a record it names is gone | `failed` | no |
 | it hits a configuration error (for example a job that is `mutates = False` writes), or the actor cannot be looked up in this app | `failed` (`ConfigurationError`) | no: retrying cannot fix configuration |
+| a feature it `requires` is off in the worker's app | `failed` (`ConfigurationError`), never run; audited as the system actor `jobs` | no: retrying cannot fix configuration |
 | its signature is missing or wrong | `failed` (`EnvelopeRejected`) | no, and it is never run |
 
 A job that is `failed` or `denied` is **parked**: set aside, not run again. List the parked jobs
@@ -339,7 +343,8 @@ A job is run at most `retries` + 1 times. A run that raises an ordinary error or
 missing record, invalid input or a configuration error parks it at once, as the table above says);
 a worker that dies or hangs without settling the job gets it delivered again after its time limit
 plus `JOB_VISIBILITY_MARGIN`, and that counts too: past the limit the job is parked as `failed`
-with the error `AttemptsExhausted`, without running (see `panther jobs:failed`). A failing run is
+with the error `AttemptsExhausted`, without running (see `panther jobs:failed`), and audited once:
+a worker that hung on it and wakes after another worker parked it writes nothing. A failing run is
 logged with its traceback at ERROR on the `bast.jobs` logger (the traceback can hold values, as
 in the REST log; the job's inputs are never logged by Bast itself).
 

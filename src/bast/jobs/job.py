@@ -71,7 +71,9 @@ class Job(Action, abstract=True):
         """Queue the job to run in `delay` seconds; return its id.
 
         The inputs are validated now, and so is `delay` (a finite number, 0 or more): InvalidInput, and nothing is queued. Inside a context (an
-        action, `bast.context()`), the job's policy is checked now for the context's actor (with
+        action, `bast.context()`), a read-only one (an action declared `mutates = False`) cannot
+        queue a job that mutates: ConfigurationError, refused like a write, and nothing is queued.
+        The job's policy is checked now for the context's actor (with
         its record parameters loaded in the context): PolicyDenied here, and nothing is queued. It
         will run as that actor, in that organization, and is queued only once the context commits:
         if it rolls back, the job never existed. Outside any context it is queued at once, to run
@@ -94,6 +96,11 @@ class Job(Action, abstract=True):
         if ctx is not None:
             if actor is not None:
                 raise ConfigurationError("dispatch(actor=...) is only for dispatching outside a context")
+            if ctx.read_only and spec.mutates:
+                ctx.write_refused = True  # audited "failed" like any refused write
+                raise ConfigurationError(
+                    f"{ctx.label} is read-only: it cannot queue {spec.name}, which mutates"
+                )
             records = await load_records(spec, validated)
             first = next(iter(records.values()), None)
             await policies.check(spec.policy, ctx.actor, first)

@@ -285,12 +285,15 @@ jobs:
           version=$(/usr/local/bin/python3.12 -c "import sqlite3; print(sqlite3.sqlite_version)")
           echo "sqlite3.sqlite_version = $version"
           [ "$version" = "3.35.5" ] || { echo "expected SQLite 3.35.5, got $version" >&2; exit 1; }
+      # No cache here: setup-uv would create it in $RUNNER_TEMP as root, and export UV_CACHE_DIR to it.
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
         with:
           version: "0.11.21"
+          enable-cache: false
       # The container runs as root, and root can read files the tests make unreadable (they expect a 500 from a file
       # with mode 0). So everything from here on runs as an ordinary user, as on the runner: only the SQLite build
-      # above and this step are root. uv is copied to a path that user can reach; it owns the workspace and its .venv.
+      # above and this step are root. uv is copied to a path that user can reach; it owns the workspace, its .venv and its own uv cache (UV_CACHE_DIR is set on the shell line, so it wins over
+      # whatever setup-uv exported).
       - name: Create an unprivileged user for the tests
         run: |
           for tool in uv uvx; do
@@ -299,11 +302,11 @@ jobs:
           useradd --create-home --uid 1001 tester
           chown -R tester "$GITHUB_WORKSPACE"
       - run: uv sync --locked --extra dev --extra postgres
-        shell: runuser -u tester -- env HOME=/home/tester bash -e {0}
+        shell: runuser -u tester -- env HOME=/home/tester UV_CACHE_DIR=/home/tester/.cache/uv bash -e {0}
       - name: The project's own environment sees SQLite 3.35.5 too
-        shell: runuser -u tester -- env HOME=/home/tester bash -e {0}
+        shell: runuser -u tester -- env HOME=/home/tester UV_CACHE_DIR=/home/tester/.cache/uv bash -e {0}
         run: |
           version=$(uv run python -c "import sqlite3; print(sqlite3.sqlite_version)")
           [ "$version" = "3.35.5" ] || { echo "expected SQLite 3.35.5, got $version" >&2; exit 1; }
       - run: uv run pytest -n auto  # no TEST_DATABASE_URL: the default is SQLite
-        shell: runuser -u tester -- env HOME=/home/tester bash -e {0}
+        shell: runuser -u tester -- env HOME=/home/tester UV_CACHE_DIR=/home/tester/.cache/uv bash -e {0}

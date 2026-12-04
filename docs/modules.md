@@ -109,7 +109,7 @@ Which versions:
 Between the oldest supported and the tested version the code needs nothing that is missing, but only the
 tested version runs the suite.
 - The tests also run on SQL Server through a Linux container: see
-  [CONTRIBUTING](../CONTRIBUTING.md#running-the-checks) and `scripts/test-db`.
+  [CONTRIBUTING](https://github.com/moluwole/Bast/blob/main/CONTRIBUTING.md#running-the-checks) and `scripts/test-db`.
 
 ### Connection settings
 
@@ -561,7 +561,8 @@ panther jobs:failed [--limit N]     # ID NAME STATE ERROR ATTEMPTS FINISHED, or 
 panther jobs:retry JOB_ID           # "Queued JOB_ID again with its attempts reset"
 ```
 
-`jobs:retry` of an id that is not parked says `No parked job with that id`. Both commands read the
+`jobs:retry` of an id that is not parked says `No parked job with that id`. An id that starts with `-`
+(about 1 in 64 do) is passed as it is, with no `--` needed. Both commands read the
 Redis queue, so they refuse `QUEUE_DRIVER=memory`.
 
 The `ERROR` is always the class name (`TimeoutError`, `PolicyDenied`), never the message, since a
@@ -1016,7 +1017,7 @@ is the `disk()` function (so `from bast.storage import disk` gives you the funct
 `bast.storage.testing.DiskContract`, the test suite the built-in disks pass.
 
 Here it is in an action. This one hands back a download link for an order's invoice (the shop
-example in [`examples/shop`](../examples/shop/README.md) has it):
+example in [`examples/shop`](https://github.com/moluwole/Bast/blob/main/examples/shop/README.md) has it):
 
 ```python
 # examples/shop/actions.py (imports left out: Action, Context, NotFound, disk, timedelta)

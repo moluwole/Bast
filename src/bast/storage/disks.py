@@ -136,31 +136,39 @@ class DiskView:
     async def put(
         self, path: str, data: bytes | AsyncIterable[bytes], *, content_type: str | None = None
     ) -> StoredFile:
+        """Store `data` at `path` in this view, replacing any file there; see `Disk.put`."""
         return self._seen(await self._disk.put(self._path(path), data, content_type=content_type))
 
     async def read(self, path: str) -> bytes:
+        """The whole file at `path` in this view; see `Disk.read`."""
         return await self._disk.read(self._path(path))
 
     async def stream(self, path: str, *, chunk_size: int = 65536) -> AsyncIterator[bytes]:
         # A generator, like the drivers' streams: a bad path is refused on the first iteration.
+        """The file at `path` in this view, in chunks; see `Disk.stream`."""
         async for chunk in self._disk.stream(self._path(path), chunk_size=chunk_size):
             yield chunk
 
     async def exists(self, path: str) -> bool:
+        """True if a file is stored at `path` in this view."""
         return await self._disk.exists(self._path(path))
 
     async def size(self, path: str) -> int:
+        """The size in bytes of the file at `path` in this view; see `Disk.size`."""
         return await self._disk.size(self._path(path))
 
     async def info(self, path: str) -> StoredFile:
+        """The size and content type of the file at `path` in this view; see `Disk.info`."""
         return self._seen(await self._disk.info(self._path(path)))
 
     async def delete(self, path: str) -> None:
+        """Remove the file at `path` in this view; a missing file is not an error."""
         await self._disk.delete(self._path(path))
 
     async def download_link(
         self, path: str, *, expires_in: timedelta = DEFAULT_LINK_LIFETIME, filename: str | None = None
     ) -> str:
+        """An expiring download URL for the file at `path` in this view; see `Disk.download_link`."""
         return await self._disk.download_link(self._path(path), expires_in=expires_in, filename=filename)
 
     async def upload_link(
@@ -172,6 +180,7 @@ class DiskView:
         max_bytes: int,
         size: int | None = None,
     ) -> UploadLink:
+        """An expiring one-file upload link for `path` in this view; see `Disk.upload_link`."""
         cleaned = self._path(path)
         check_max_bytes(max_bytes, size)
         return await self._disk.upload_link(
@@ -179,6 +188,7 @@ class DiskView:
         )
 
     async def close(self) -> None:
+        """Does nothing: views share their disk, which is closed at shutdown."""
         return None
 
 
@@ -364,6 +374,19 @@ def _local(
         raise ConfigurationError(f"{WHERE}: the 'root' of disk {name!r} must be a path")
     if not str(root).strip():  # pyright: ignore[reportUnknownArgumentType]
         raise ConfigurationError(f"{WHERE}: the 'root' of disk {name!r} is empty: set it to the directory to store files in")
+    if not isinstance(root, str):
+        try:
+            empty = Path(root).parts == ()  # pyright: ignore[reportUnknownArgumentType]
+        except TypeError:  # a __fspath__ that returns bytes
+            raise ConfigurationError(f"{WHERE}: the 'root' of disk {name!r} must be a path") from None
+    else:
+        empty = False
+    if empty:
+        # Path("") is Path("."): an empty path is the working directory by accident, not by choice
+        raise ConfigurationError(
+            f"{WHERE}: the 'root' of disk {name!r} is an empty path, which would mean the working directory: "
+            "set it to the directory to store files in (to mean the working directory, give its name, or the string '.')"
+        )
     url: object = options.get("url", settings.app_url)
     where = f"{WHERE}: the 'url' of disk {name!r}" if "url" in options else "APP_URL"
     if not isinstance(url, str) or not _is_app_url(url):

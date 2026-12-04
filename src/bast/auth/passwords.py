@@ -6,6 +6,7 @@ _hasher = PasswordHasher()
 
 
 def hash_password(password: str) -> str:
+    """The argon2 hash of `password`, as stored in `User.password_hash`."""
     return _hasher.hash(password)
 
 

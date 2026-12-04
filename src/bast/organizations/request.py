@@ -50,6 +50,7 @@ class OrganizationStep:
         self._settings = settings
 
     async def resolve(self, spec: ActionSpec, headers: RequestHeaders, caller: Caller) -> Caller:
+        """Which organization the caller acts in, from the organization header (see the class docstring)."""
         return await self.resolve_headers(headers, caller)
 
     async def resolve_headers(self, headers: Headers, caller: Caller) -> Caller:

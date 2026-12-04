@@ -284,6 +284,11 @@ class BastSession(Session):
 
 
 class Database:
+    """The app's database: one async SQLAlchemy engine for `url`, and the sessions made from it.
+
+    The engine's options (pool, driver settings, lock timeout) come from `settings`, by default the app's.
+    """
+
     def __init__(self, url: str, settings: Settings | None = None) -> None:
         self.url = url
         try:
@@ -347,6 +352,11 @@ _database: Database | None = None
 
 
 def configure(url: str, settings: Settings | None = None) -> Database:
+    """Set up the database at `url` (an async SQLAlchemy URL) and return it.
+
+    The `database` feature calls this from `DATABASE_URL` when the app is built. A database configured
+    before is replaced, and its ODBC threads (SQL Server) are shut down.
+    """
     global _database
     if _database is not None:
         _database.close_executor()
@@ -355,6 +365,7 @@ def configure(url: str, settings: Settings | None = None) -> Database:
 
 
 def get_database() -> Database:
+    """The configured database; `ConfigurationError` if `configure()` has not been called."""
     if _database is None:
         raise ConfigurationError("Database is not configured; call bast.database.configure(url)")
     return _database

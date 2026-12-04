@@ -38,6 +38,11 @@ class PermanentMailError(MailError, NotRetryable):
 
 
 class Transport(Protocol):
+    """What a mailer sends through: SMTP, Mailgun, Resend, SES, or your own (`panther create:mailer`).
+
+    `send` raises `RetryableMailError` when trying again may help and `PermanentMailError` when not.
+    """
+
     async def send(self, message: Message, *, sender: str) -> Sent:
         """Deliver `message` from `sender` (the resolved from address). Raises a `MailError`."""
         ...

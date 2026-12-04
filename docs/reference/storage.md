@@ -1,0 +1,17 @@
+# Storage
+
+Import these from `bast.storage` (the `storage` feature).
+
+::: bast.storage.base.Disk
+
+::: bast.storage.disks.DiskView
+
+::: bast.storage.base.StoredFile
+
+::: bast.storage.base.UploadLink
+
+::: bast.storage.paths.clean_path
+
+::: bast.storage.disks.close
+
+::: bast.storage.disks.disk

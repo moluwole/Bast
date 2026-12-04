@@ -20,9 +20,15 @@ if TYPE_CHECKING:
 
 
 class User(Model):
-    """An account. `session_generation` signs it out everywhere: every refresh and access token carries the
-    generation it was issued in, and one of another generation is refused. A password reset and refresh-token
-    reuse increment it. NULL (a row from before the column) counts as 0."""
+    """An account that signs in with an email and a password (the `auth` feature).
+
+    The password is stored only as an argon2 hash, in a hidden field. With `organizations`, a user's
+    roles come from their memberships; without it, from app-wide roles.
+
+    `session_generation` signs it out everywhere: every refresh and access token carries the generation
+    it was issued in, and one of another generation is refused. A password reset and refresh-token reuse
+    increment it. NULL (a row from before the column) counts as 0.
+    """
 
     email: str = field(unique=True, max_length=320)
     password_hash: str = field(hidden=True)

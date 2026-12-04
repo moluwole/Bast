@@ -24,13 +24,20 @@ RequestJoin = Literal["continue", "finish", "follow_up"]
 
 @dataclass(frozen=True)
 class Actor:
+    """Who is acting: a user, an API key, an AI agent, a system task or nobody (`type`), its `id`, and
+    its `roles`.
+
+    The doors build it from the request's credentials; scripts and jobs use `bast.system(name)`.
+    Policies and scopes receive it and ask `has_role`.
+    """
+
     type: ActorType
     id: str | None
     roles: frozenset[str] = frozenset()
 
     def has_role(self, role: str) -> bool:
-        """True if the actor holds `role`. The wildcard "*" counts only for system actors, so a
-        user or API key that somehow holds "*" (e.g. a legacy row) gains nothing from it."""
+        """True if the actor holds `role`. The wildcard `"*"` counts only for system actors, so a
+        user or API key that somehow holds `"*"` (e.g. a legacy row) gains nothing from it."""
         return role in self.roles or (self.type == "system" and "*" in self.roles)
 
 
@@ -38,11 +45,22 @@ ANONYMOUS = Actor(type="anonymous", id=None)
 
 
 def system(name: str) -> Actor:
+    """An actor for system work (scripts, seeds, schedules) named `name`, holding every role.
+
+    Use it with `bast.context(actor=bast.system("seed"), ...)`; audit entries record the name.
+    """
     return Actor(type="system", id=name, roles=frozenset({"*"}))
 
 
 @dataclass
 class Context:
+    """What an action, job or `bast.context()` block runs in: the `actor`, the organization it acts in
+    (`organization_id`), and, with the `database` feature, its database `session`.
+
+    Every `handle(self, ctx, ...)` receives one. Use it to raise events (`emit`) and, in a job, to
+    report progress (`progress`).
+    """
+
     actor: Actor
     organization_id: int | None
     pending_events: list[tuple[str, Any]] = field(default_factory=lambda: [])
@@ -73,6 +91,9 @@ class Context:
         self._session = value
 
     def emit(self, name: str, payload: Any) -> None:
+        """Raise event `name` with `payload`. Handlers run after the action's transaction commits,
+        and not at all if it rolls back.
+        """
         self.pending_events.append((name, payload))
 
     async def progress(self, done: int, total: int | None = None, note: str | None = None) -> None:

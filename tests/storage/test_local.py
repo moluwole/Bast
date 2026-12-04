@@ -217,14 +217,56 @@ async def test_local_delete_removes_the_sidecar(tmp_path: Path) -> None:
     assert _files_under(tmp_path / "root") == []
 
 
-async def test_local_stored_files_follow_the_umask(tmp_path: Path) -> None:
+async def test_local_stored_files_and_sidecars_follow_the_umask(tmp_path: Path) -> None:
+    disk = _disk(tmp_path)
     previous = os.umask(0o027)
     try:
-        disk = _disk(tmp_path)
+        await disk.put("m.txt", b"x", content_type="text/plain")
     finally:
         os.umask(previous)
-    await disk.put("m.txt", b"x", content_type="text/plain")
     assert stat.S_IMODE((tmp_path / "root" / "files" / "m.txt").stat().st_mode) == 0o640
+    assert stat.S_IMODE(_sidecar(tmp_path / "root", "m.txt").stat().st_mode) == 0o640
+
+
+async def test_local_never_touches_the_process_umask(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def forbidden(mask: int) -> int:
+        raise AssertionError("os.umask must not be called")
+
+    monkeypatch.setattr(os, "umask", forbidden)
+    disk = _disk(tmp_path)
+    await disk.put("m.txt", b"x", content_type="text/plain")
+    await disk.delete("m.txt")
+
+
+async def test_local_a_file_vanishing_mid_read_names_only_the_storage_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    disk = _disk(tmp_path)
+    await disk.put("a", b"data")
+    original = disk._existing  # pyright: ignore[reportPrivateUsage]
+
+    def racing(cleaned: str) -> Path:
+        target = original(cleaned)
+        target.unlink()  # a concurrent delete between the check and the use
+        return target
+
+    monkeypatch.setattr(disk, "_existing", racing)
+    root = str(tmp_path)
+
+    for operation in (lambda: disk.read("a"), lambda: disk.size("a"), lambda: disk.info("a")):
+        await disk.put("a", b"data")
+        with pytest.raises(FileNotFoundError) as info:
+            await operation()
+        assert root not in str(info.value)
+        assert root not in repr(info.value)
+        assert info.value.__context__ is None
+
+    await disk.put("a", b"data")
+    with pytest.raises(FileNotFoundError) as info:
+        async for _ in disk.stream("a"):
+            pass
+    assert root not in str(info.value)
+    assert info.value.__context__ is None
 
 
 async def test_local_os_errors_name_only_the_storage_path(tmp_path: Path) -> None:

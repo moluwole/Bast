@@ -12,14 +12,19 @@ Guarantees and limits:
   and `os.replace` moves it into place, so a reader sees the old file or the new one, and a failed
   put leaves nothing behind. They are not crash-durable (no fsync): after a power loss a put that
   returned may be lost.
-- A put renames the content first and the sidecar second. Cancelling a put in the instant between
-  the two renames leaves the new content with the previous sidecar (or none); cancelling during
-  the final `to_thread` call can also leave an unreferenced temp file. Both are harmless leftovers,
-  and a later put to the path repairs the first.
+- A put renames the content first and the sidecar second. Process death between the two renames
+  leaves the new content with the previous content type (or none) until the next put to the path.
+  Cancelling a put (task cancellation) while a blocking step runs in its thread (`_open_temp`,
+  `_write_meta_temp`, or the final `_commit` rename) cannot stop that step: it finishes, and the
+  put's cleanup then removes the temp files it knows about. A temp file created by a step the
+  cancelled put never learned of (`_open_temp`, `_write_meta_temp`) stays behind as an unreferenced
+  `.<random>.bast-tmp` file, and a cancel inside `_commit` can leave the new content with the
+  previous sidecar. These leftovers are harmless; a later put to the path repairs the sidecar.
 - Aliases share files but not sidecars: on a case-insensitive filesystem `DOC.txt` and `doc.txt`,
   and an in-root symlink and its target, are one file, but each spelling has its own sidecar, so
   use one spelling per file.
-- Stored files get mode `0o666` minus the process umask (read once, when the disk is created).
+- Stored files and sidecars are created `0o666` and the kernel applies the process umask; the
+  umask is never read or changed by this module.
 - The containment check and the use are two steps: a process that can write inside `root` can race
   them, so `root` must not be writable by anything you do not trust.
 - OS errors raised here name only the storage path, never the server's absolute path.
@@ -27,10 +32,11 @@ Guarantees and limits:
 
 import asyncio
 import contextlib
+import errno
 import hashlib
 import json
 import os
-import tempfile
+import secrets
 from collections.abc import AsyncIterable, AsyncIterator, Callable
 from datetime import timedelta
 from pathlib import Path
@@ -50,10 +56,14 @@ META_DIR = "meta"
 TEMP_SUFFIX = ".bast-tmp"
 
 
-def _current_umask() -> int:
-    previous = os.umask(0)
-    os.umask(previous)
-    return previous
+def _create_temp(directory: Path) -> tuple[int, Path]:
+    """A new empty temp file in `directory`, created `0o666` so the kernel applies the umask."""
+    while True:
+        temp = directory / f".{secrets.token_hex(8)}{TEMP_SUFFIX}"
+        try:
+            return os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666), temp
+        except FileExistsError:
+            continue
 
 
 class LocalDisk:
@@ -62,7 +72,6 @@ class LocalDisk:
         self._root = Path(root)
         self._base_url = base_url
         self._key = key  # signs local links (Task 2); never shown in repr
-        self._mode = 0o666 & ~_current_umask()
 
     def __repr__(self) -> str:
         return f"LocalDisk(name={self.name!r}, root={str(self._root)!r})"
@@ -92,7 +101,7 @@ class LocalDisk:
         try:
             return await asyncio.to_thread(function, *args)
         except FileNotFoundError:
-            raise
+            failure = FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), cleaned)
         except OSError as error:
             failure = OSError(error.errno, os.strerror(error.errno) if error.errno else "I/O error", cleaned)
         raise failure
@@ -206,21 +215,21 @@ class LocalDisk:
     def _open_read(target: Path) -> IO[bytes]:
         return target.open("rb")
 
-    def _open_temp(self, target: Path) -> tuple[IO[bytes], Path]:
+    @staticmethod
+    def _open_temp(target: Path) -> tuple[IO[bytes], Path]:
         target.parent.mkdir(parents=True, exist_ok=True)
-        descriptor, temp_name = tempfile.mkstemp(dir=target.parent, prefix=".", suffix=TEMP_SUFFIX)
-        os.fchmod(descriptor, self._mode)
-        return os.fdopen(descriptor, "wb"), Path(temp_name)
+        descriptor, temp = _create_temp(target.parent)
+        return os.fdopen(descriptor, "wb"), temp
 
     @staticmethod
     def _write_meta_temp(meta: Path, content_type: str | None) -> Path | None:
         if content_type is None:
             return None
         meta.parent.mkdir(parents=True, exist_ok=True)
-        descriptor, temp_name = tempfile.mkstemp(dir=meta.parent, prefix=".", suffix=TEMP_SUFFIX)
+        descriptor, temp = _create_temp(meta.parent)
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
             json.dump({"content_type": content_type}, handle)
-        return Path(temp_name)
+        return temp
 
     @staticmethod
     def _commit(content_temp: Path, target: Path, meta_temp: Path | None, meta: Path) -> None:

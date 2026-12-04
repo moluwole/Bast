@@ -158,7 +158,8 @@ class DiskContract:
     async def test_content_type_must_be_a_valid_media_type(self) -> None:
         disk = self.make_disk()
         try:
-            for bad in ("", "text", "text/", "/plain", "text/pl ain", "text/plain\r\nX: y", "text/plain\x00"):
+            for bad in ("", "text", "text/", "/plain", "text/pl ain", "text/plain\r\nX: y", "text/plain\x00",
+                        "text/plain; a=\x85b", "text/plain; a=\u2028b", "text/plain; a=\u00e9"):
                 with pytest.raises(ValueError):
                     await disk.put("bad.txt", b"x", content_type=bad)
                 with pytest.raises(ValueError):

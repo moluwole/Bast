@@ -97,11 +97,12 @@ def check_link_lifetime(expires_in: timedelta) -> None:
 
 
 _TOKEN = r"[A-Za-z0-9!#$&^_.+-]+"
-_MEDIA_TYPE = re.compile(rf"^{_TOKEN}/{_TOKEN}(?:[ \t]*;[^\x00-\x08\x0a-\x1f\x7f]*)?$")
+_MEDIA_TYPE = re.compile(rf"{_TOKEN}/{_TOKEN}(?:[ \t]*;[\t\x20-\x7e]*)?")
 
 
 def check_content_type(content_type: str) -> None:
-    """Refuse (`ValueError`) anything but `type/subtype`, optionally followed by `; params`, with no
-    control characters (no header injection through a stored or signed content type)."""
+    """Refuse (`ValueError`) anything but `type/subtype`, optionally followed by `; params` made of visible
+    ASCII and tab only (no control or non-ASCII character: no header injection through a stored or
+    signed content type)."""
     if not _MEDIA_TYPE.fullmatch(content_type):
         raise ValueError("content_type must look like 'type/subtype' or 'type/subtype; parameter=value'")

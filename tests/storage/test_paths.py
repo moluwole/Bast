@@ -75,3 +75,9 @@ def test_clean_path_limit_is_1024_bytes_of_utf8() -> None:
 def test_clean_path_requires_a_string() -> None:
     with pytest.raises(TypeError):
         clean_path(b"a.txt")  # pyright: ignore[reportArgumentType]
+
+
+@pytest.mark.parametrize("path", ["a.bast-tmp", "x/y/.abc.bast-tmp"])
+def test_the_temp_suffix_is_reserved(path: str) -> None:
+    with pytest.raises(ValueError, match="bast-tmp"):
+        clean_path(path)

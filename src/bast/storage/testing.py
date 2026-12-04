@@ -273,6 +273,18 @@ class DiskContract:
         finally:
             await disk.close()
 
+    async def test_the_temp_suffix_is_reserved_on_every_disk(self) -> None:
+        disk = self.make_disk()
+        try:
+            for reserved in ("a.bast-tmp", "dir/.0123abcd.bast-tmp"):
+                with pytest.raises(ValueError, match="bast-tmp"):
+                    await disk.put(reserved, b"x")
+                with pytest.raises(ValueError, match="bast-tmp"):
+                    await disk.download_link(reserved)
+            await disk.put("a.bast-tmp.txt", b"x")  # only the suffix is reserved
+        finally:
+            await disk.close()
+
     async def test_a_refused_path_writes_nothing(self) -> None:
         disk = self.make_disk()
         try:

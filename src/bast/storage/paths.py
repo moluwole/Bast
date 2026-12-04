@@ -12,7 +12,9 @@ ways by two layers:
   double-encoding such as `%252e`. Decision: refuse rather than decode-then-check, so the stored
   path is exactly the path the caller gave, never one a later layer might decode again. A lone `%`
   (`50% off.txt`) is allowed;
-- text that is not valid UTF-8 (lone surrogates).
+- text that is not valid UTF-8 (lone surrogates);
+- a path ending in `.bast-tmp` (`RESERVED_SUFFIX`), the suffix the local disk gives its in-flight
+  writes; every disk refuses it, so a path that works on one disk works on all.
 
 Accepted paths are returned unchanged: after those refusals they are already normalised.
 """
@@ -21,6 +23,7 @@ import re
 import unicodedata
 
 MAX_PATH_BYTES = 1024
+RESERVED_SUFFIX = ".bast-tmp"
 
 _PERCENT_ESCAPE = re.compile(r"%[0-9A-Fa-f]{2}")
 
@@ -52,4 +55,6 @@ def clean_path(path: str) -> str:
             raise ValueError("a storage path cannot contain a '..' segment")
         if segment == ".":
             raise ValueError("a storage path cannot contain a '.' segment")
+    if path.endswith(RESERVED_SUFFIX):
+        raise ValueError(f"a storage path cannot end with {RESERVED_SUFFIX!r} (reserved for writes in progress)")
     return path

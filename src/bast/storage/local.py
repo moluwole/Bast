@@ -4,7 +4,7 @@ Layout under `root`: a file at storage path `a/b.txt` is `root/files/a/b.txt`; i
 when given, is the sidecar `root/meta/<sha256 hex of the storage path>.json`. Every user path is
 joined under `files/`, so no spelling of a path (any case, any Unicode look-alike, `meta/x`, `..`)
 can reach `meta/`, and a long final segment never overflows the file-name limit in the sidecar. The
-suffix `.bast-tmp` (in-flight writes) is the only reserved name, refused at the end of any path.
+suffix `.bast-tmp` (in-flight writes) is the only reserved name: `clean_path` refuses it for every disk.
 Every path is also checked, after resolving symlinks, to stay inside `files/`.
 
 Guarantees and limits:
@@ -55,11 +55,11 @@ from bast.storage.base import (
     check_max_bytes,
 )
 from bast.storage.links import sign_link, verify_link
-from bast.storage.paths import clean_path
+from bast.storage.paths import RESERVED_SUFFIX, clean_path
 
 FILES_DIR = "files"
 META_DIR = "meta"
-TEMP_SUFFIX = ".bast-tmp"
+TEMP_SUFFIX = RESERVED_SUFFIX
 MIN_KEY_BYTES: Final = 32
 
 
@@ -125,10 +125,7 @@ class LocalDisk:
 
     @staticmethod
     def _check(path: str) -> str:
-        cleaned = clean_path(path)
-        if cleaned.rsplit("/", 1)[-1].endswith(TEMP_SUFFIX):
-            raise ValueError(f"a storage path cannot end with {TEMP_SUFFIX!r}")
-        return cleaned
+        return clean_path(path)  # which also refuses the TEMP_SUFFIX of in-flight writes
 
     def _file(self, cleaned: str) -> Path:
         """The file's location; `ValueError` when, with symlinks resolved, it is outside `files/`."""

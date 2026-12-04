@@ -712,7 +712,8 @@ link = await disk().upload_link("avatars/ada.png", content_type="image/png", max
 `disk()` is the default disk (`STORAGE_DISK`). `disk("media")` is the disk named `media`. A put
 replaces any file at the path, and a put that fails leaves no half-written file. A path is a
 relative path like `reports/q1.csv`. Bast refuses `..`, a leading `/`, a backslash, an empty
-segment, a control character and a percent-escape (`%2e`), with `ValueError`.
+segment, a control character, a percent-escape (`%2e`) and a path ending in `.bast-tmp` (the local
+disk's in-progress writes), with `ValueError`, on every disk.
 
 The interface every disk implements is the `Disk` protocol in `bast.storage.base`. `bast.storage.disk`
 is the `disk()` function (so `from bast.storage import disk` gives you the function, and
@@ -1105,6 +1106,9 @@ Bast's own S3 tests run against MinIO the same way: set
 
 ### Limits, in one place
 
+- A file and a folder of the same name (`a`, then `a/b`) depend on the disk: S3 keys are flat, so
+  both exist; on a local disk the second put fails (`a` is a file, so it cannot be a folder), and an
+  upload is a `409`. Do not rely on either.
 - Links are secrets; access logs record them.
 - Local upload links are reusable until they expire.
 - No `Range` requests on local downloads.

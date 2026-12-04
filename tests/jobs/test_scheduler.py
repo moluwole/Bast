@@ -582,3 +582,36 @@ async def test_out_of_time_counts_the_runs_it_reached(
     assert (
         "schedule entry 'nightly': out of time this pass after 4 runs; the next pass continues" in caplog.text
     ), caplog.text
+
+
+async def test_a_hung_organization_read_skips_only_that_entry_and_keeps_the_cadence(
+    build: Build, clock: Clock, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    await build(ORGS)
+    from bast.jobs import scheduler
+
+    reads = 0
+
+    async def hang(*args: object, **kwargs: object) -> list[int]:
+        nonlocal reads
+        reads += 1
+        await asyncio.Event().wait()  # never answers
+        return []
+
+    monkeypatch.setattr(scheduler, "_organization_page", hang)
+    monkeypatch.setattr(scheduler, "PASS_BUDGET", 0.2)
+    clock.now = epoch(2026, 12, 7, 3, 0, 59) + 0.9
+    runtime().schedule = (entry("each", cron="* * * * *", per_organization=True), entry("plain", cron="* * * * *"))
+    stop = asyncio.Event()
+    reports: list[str] = []
+    with caplog.at_level(logging.DEBUG, logger="bast.jobs"):
+        task = asyncio.create_task(serve(stop=stop, report=reports.append))
+        try:
+            await wait_until(lambda: "TimeoutError" in caplog.text)
+            assert len(reports) == 1 and "plain" in reports[0]  # queued in the same pass
+            clock.now = epoch(2026, 12, 7, 3, 1, 59) + 0.9  # the next minute's pass runs
+            await wait_until(lambda: reads == 2 and len(reports) == 2)
+        finally:
+            stop.set()
+            await asyncio.wait_for(task, timeout=2)
+    assert "schedule entry 'each': skipped this pass (TimeoutError)" in caplog.text

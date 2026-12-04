@@ -13,7 +13,8 @@ minutes it slept through, and logs how many older fires it dropped.
 Within a pass the entries run concurrently, each on its own time budget (`PASS_BUDGET`), so a slow
 or failing entry neither delays nor stops the others: an entry that fails is logged and skipped
 for the pass, and an entry out of time leaves the rest of its fires to the next pass. An entry run
-per organization reads the organization ids a page at a time and queues `FANOUT_CONCURRENCY` fires
+per organization reads the organization ids a page at a time, each read bounded by the time left in
+its budget (a read that hangs skips the entry for the pass), and queues `FANOUT_CONCURRENCY` fires
 at once.
 """
 
@@ -85,6 +86,10 @@ class _Pass:
 
     def out_of_time(self) -> bool:
         return self.deadline is not None and time.monotonic() >= self.deadline
+
+    def time_left(self) -> float | None:
+        """Seconds left in the budget (None: no budget)."""
+        return None if self.deadline is None else max(0.0, self.deadline - time.monotonic())
 
     def unfinished(self, entry: Schedule, *fires: datetime) -> None:
         self.left.setdefault(entry.name, set()).update(fires)
@@ -161,11 +166,17 @@ async def _fire(entry: Schedule, fire: datetime, organization: int | None, run: 
     run.report(entry.name, job_id)
 
 
+async def _read_page(entry: Schedule, after: int, run: _Pass) -> list[int]:
+    """A page of organization ids, within the time left in the pass: a read that hangs raises
+    TimeoutError (the entry is skipped for the pass, and its fires are tried again by the next)."""
+    return await asyncio.wait_for(_organization_page(entry, after), timeout=run.time_left())
+
+
 async def _fan_out(entry: Schedule, fires: list[datetime], run: _Pass) -> None:
     """Every fire in every organization, a page of ids at a time, `FANOUT_CONCURRENCY` at once."""
     after: int | None = 0
     reached = 0
-    while after is not None and (ids := await _organization_page(entry, after)):
+    while after is not None and (ids := await _read_page(entry, after, run)):
         after = ids[-1] if len(ids) == ORGANIZATION_PAGE else None  # a short page is the last
         for fire in fires:
             for start in range(0, len(ids), FANOUT_CONCURRENCY):

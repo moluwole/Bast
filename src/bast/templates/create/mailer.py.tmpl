@@ -1,0 +1,84 @@
+"""The "$snake_name" mail transport: delivers a `Message` through $class_name's provider.
+
+This file works as generated: it records what it sends in memory, so `tests/test_${snake_name}_mailer.py`
+passes at once. Replace the body of `send` (the TODO) with real provider calls, keep the error
+rules, and run that test again.
+
+Make the name available in one of two ways, then use it in `config/mail.py`::
+
+    mailers = {
+        "main": {"transport": "$snake_name", "from": "Shop <shop@example.com>", "api_key": "..."},
+    }
+
+1. In your app, once at startup (for example in `app.py`)::
+
+       from bast.mail.transport import register_transport
+       from mailers.$snake_name import make_${snake_name}_transport
+
+       register_transport("$snake_name", make_${snake_name}_transport)
+
+2. From a provider package: publish this module and declare it as an entry point, and installing
+   the package makes `transport: "$snake_name"` work with no change to the app. In its
+   `pyproject.toml`::
+
+       [project.entry-points."bast.mail.transports"]
+       $snake_name = "your_package.$snake_name:make_${snake_name}_transport"
+
+   An entry point never replaces a built-in name (`console`, `memory`, `smtp`, `mailgun`,
+   `resend`, `ses`, `failover`); `register_transport` does.
+
+Errors are how a transport reports failure, never a return value:
+
+- `RetryableMailError`: it may pass (network error, timeout, HTTP 429 or 5xx). A queued mail
+  job retries; a failover mailer tries the next mailer.
+- `PermanentMailError`: trying again cannot help (a refused recipient or sender, any other HTTP
+  4xx). A queued mail job is parked at once.
+
+Never put a message body, an attachment, an API key or a URL holding credentials in an error
+message or a log line.
+"""
+
+from collections.abc import Mapping
+from typing import Any, Literal
+
+from bast.mail import Message, PermanentMailError, RetryableMailError, Sent, Transport
+
+
+class ${class_name}Transport:
+    """Records each message with its resolved sender in `sent`. `fail` makes `send` raise
+    (and record nothing) the way a failing provider would: "retryable" or "permanent"."""
+
+    def __init__(self, options: Mapping[str, Any] | None = None, *, fail: Literal["retryable", "permanent"] | None = None) -> None:
+        self.options = dict(options or {})  # the mailer's entry in config/mail.py, minus "transport" and "from"
+        self.fail = fail
+        self.sent: list[tuple[Message, str]] = []
+
+    async def send(self, message: Message, *, sender: str) -> Sent:
+        if self.fail == "retryable":
+            raise RetryableMailError("the provider is unavailable")
+        if self.fail == "permanent":
+            raise PermanentMailError("the provider refused the recipient")
+        # TODO: replace this in-memory record with the provider call, from `sender`, to
+        # `message.to`, `message.cc` and `message.bcc`, with `message.subject`, `message.text`,
+        # `message.html`, `message.attachments`, `message.headers` and `message.tags`:
+        #
+        #     response = await client.post(...)
+        #     if response.status_code == 429 or response.status_code >= 500:
+        #         raise RetryableMailError(f"the provider answered HTTP {response.status_code}")
+        #     if response.status_code >= 400:
+        #         raise PermanentMailError(f"the provider answered HTTP {response.status_code}")
+        #     return Sent(provider_id=response.json()["id"])
+        #
+        # Catch network errors and timeouts and raise RetryableMailError for them. Do not change `message`.
+        self.sent.append((message, sender))
+        return Sent()
+
+    async def close(self) -> None:
+        """Release connections (a client opened in __init__ or on first use). Safe to call twice."""
+        return None
+
+
+def make_${snake_name}_transport(options: Mapping[str, Any]) -> Transport:
+    """Build the transport from a mailer's options. Raise `bast.errors.ConfigurationError`, naming
+    the option, for a missing or wrong setting, so the app stops at startup."""
+    return ${class_name}Transport(options)

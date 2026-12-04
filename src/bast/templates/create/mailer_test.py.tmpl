@@ -1,0 +1,25 @@
+"""Runs Bast's transport test suite against the "$snake_name" transport: every inherited test
+must pass for it to behave like the built-in transports."""
+
+from typing import Literal
+
+from bast.mail import Message, Transport
+from bast.mail.testing import TransportContract
+
+from mailers.$snake_name import ${class_name}Transport
+
+
+class Test${class_name}(TransportContract):
+    def make_transport(self) -> Transport:
+        return ${class_name}Transport()
+
+    def make_failing_transport(self, kind: Literal["retryable", "permanent"]) -> Transport:
+        return ${class_name}Transport(fail=kind)
+
+    def delivered(self, transport: Transport) -> list[Message]:
+        assert isinstance(transport, ${class_name}Transport)
+        return [message for message, _ in transport.sent]
+
+    def delivered_senders(self, transport: Transport) -> list[str]:
+        assert isinstance(transport, ${class_name}Transport)
+        return [sender for _, sender in transport.sent]

@@ -197,3 +197,62 @@ def test_generated_project_passes_pyright(new_project: Path) -> None:
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert "0 errors" in result.stdout
+
+
+MAILER_NAMES = [("Postmark", "postmark", "PostmarkTransport"), ("sendgrid-eu", "sendgrid_eu", "SendgridEuTransport")]
+
+
+@pytest.mark.parametrize(("name", "snake", "class_name"), MAILER_NAMES)
+def test_create_mailer_writes_transport_and_contract_test(new_project: Path, name: str, snake: str, class_name: str) -> None:
+    result = runner.invoke(main, ["create:mailer", name])
+    assert result.exit_code == 0, result.output
+    assert f"mailers/{snake}.py" in result.output
+    assert f"tests/test_{snake}_mailer.py" in result.output
+    transport = (new_project / "mailers" / f"{snake}.py").read_text()
+    assert f"class {class_name}" in transport
+    assert f"def make_{snake}_transport(options" in transport
+    assert f'register_transport("{snake}", make_{snake}_transport)' in transport
+    assert "bast.mail.transports" in transport  # the entry-point way
+    assert "TODO" in transport
+    test = (new_project / "tests" / f"test_{snake}_mailer.py").read_text()
+    assert "TransportContract" in test
+    assert (new_project / "mailers" / "__init__.py").is_file()
+
+
+def test_create_mailer_refuses_overwrite(new_project: Path) -> None:
+    assert runner.invoke(main, ["create:mailer", "Postmark"]).exit_code == 0
+    for relative in ("mailers/postmark.py", "tests/test_postmark_mailer.py"):
+        (new_project / relative).write_text("# edited")
+    again = runner.invoke(main, ["create:mailer", "Postmark"])
+    assert again.exit_code != 0
+    assert "already exists" in again.output
+    for relative in ("mailers/postmark.py", "tests/test_postmark_mailer.py"):
+        assert (new_project / relative).read_text() == "# edited"
+
+
+def test_create_mailer_writes_nothing_when_only_the_test_exists(new_project: Path) -> None:
+    (new_project / "tests").mkdir()
+    (new_project / "tests" / "test_postmark_mailer.py").write_text("# mine")
+    assert runner.invoke(main, ["create:mailer", "Postmark"]).exit_code != 0
+    assert not (new_project / "mailers" / "postmark.py").exists()
+
+
+@pytest.mark.parametrize("bad", ["memory", "smtp", "9mail", "a.b"])
+def test_create_mailer_rejects_unusable_names(new_project: Path, bad: str) -> None:
+    assert runner.invoke(main, ["create:mailer", bad]).exit_code != 0
+    assert not (new_project / "mailers").exists()
+
+
+def test_the_generated_mailer_test_passes_as_generated(new_project: Path) -> None:
+    assert runner.invoke(main, ["create:mailer", "Postmark"]).exit_code == 0
+    done = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests/test_postmark_mailer.py"],
+        cwd=new_project,
+        env={"PATH": "/usr/bin:/bin", "HOME": str(new_project)},
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "passed" in done.stdout

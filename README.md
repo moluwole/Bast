@@ -119,7 +119,7 @@ features = ["database", "auth", "organizations", "audit", "jobs", "mail"]
 | `organizations` | tenancy: every record and role belongs to an organization | `auth` |
 | `audit` | one audit entry per mutating action | `database` |
 | `jobs` | background jobs: queue an action, run it in a worker, read its progress, run it on a schedule | `QUEUE_DRIVER=redis` (the default) needs `REDIS_URL` and `Bast[jobs]`; `memory` needs nothing |
-| `mail` | outgoing mail, console or SMTP | `MAIL_HOST` and `MAIL_FROM_ADDRESS` for SMTP |
+| `mail` | outgoing mail through named mailers (console, SMTP, Mailgun, Resend, SES, failover, or your own transport), retried as jobs on the `mail` queue | nothing for the console mailer; a from address and the mailer's credentials to deliver (`MAIL_MAILER`, `MAIL_FROM_ADDRESS`) |
 
 With no features Bast is a plain action server: no database, nobody signed in. A feature that is
 off costs nothing (it is not even imported). A feature that is missing something it needs stops
@@ -194,8 +194,8 @@ GraphQL query with `curl`.
 
 Bast 2 is a first release. Know these before you depend on it:
 
-- Six features exist (`database`, `auth`, `organizations`, `audit`, `jobs`, `mail`). Other mail
-  providers, file storage, notifications and reports are planned, not built.
+- Six features exist (`database`, `auth`, `organizations`, `audit`, `jobs`, `mail`). File storage,
+  notifications and reports are planned, not built.
 - Turning `organizations` on in a project that already has rows needs
   `panther organizations:backfill --name NAME` (`panther migration:create` refuses and says so);
   it puts every row and user in one organization.
@@ -209,9 +209,12 @@ Bast 2 is a first release. Know these before you depend on it:
   `create`/`update` still accepts it as input.
 - GraphQL inputs that are lists of objects (such as a checkout's `items`) are untyped JSON; they
   are validated by the action, but the schema does not describe their shape.
-- Mail (invitations, password resets) is sent in the request, after the commit: a slow SMTP
-  server shows up as request latency. A failed send is logged, not raised. Only console and SMTP
-  mailers exist.
+- Mail is sent through named mailers (`config/mail.py`, `MAIL_MAILER`). Without the `jobs` feature it is
+  sent in the request after the commit: a slow provider shows up as request latency, and a failed
+  send is logged, not raised. With `jobs` it is queued on the `mail` queue (which `panther worker`
+  serves by default) and retried, but a queued message, body included, sits in Redis as plain JSON,
+  and mail jobs are not audited. A queued message's attachments are capped at 10 MiB. See
+  [`docs/modules.md`](docs/modules.md#mail).
 - Jobs: rotating `APP_KEY` invalidates every job still queued (each is refused and parked as
   `EnvelopeRejected`); drain the queue first. Delivery is at least once: a job whose worker dies is
   run again, so write jobs that can safely run twice. A job queued from an action is queued after

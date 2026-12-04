@@ -529,3 +529,35 @@ async def test_the_scheduler_refuses_an_organization_that_does_not_exist(build: 
     assert raised.value.message == (
         f"config/schedule.py: schedule entry 'typo': organization {acme.id + 998} does not exist"
     )
+
+
+def _recorded_worker(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, ...]]:
+    """Stub the worker's app and loop so `worker` can be run without Redis; returns the queues served."""
+    served: list[tuple[str, ...]] = []
+
+    async def serve(queues: tuple[str, ...], concurrency: int) -> None:
+        served.append(queues)
+
+    monkeypatch.setattr(cli, "_queue_app", lambda ctx, what: ("jobapp:app", object()))
+    monkeypatch.setattr(cli, "_serve", serve)
+    monkeypatch.setattr(cli, "_run_queue_command", lambda app, spec, work, what: asyncio.run(work))
+    return served
+
+
+def test_a_worker_with_no_queue_serves_default_and_mail(monkeypatch: pytest.MonkeyPatch) -> None:
+    served = _recorded_worker(monkeypatch)
+    result = CliRunner().invoke(cli.main, ["worker"])
+    assert result.exit_code == 0, result.output
+    assert served == [("default", "mail")]
+
+
+def test_the_queue_option_replaces_the_default_queues(monkeypatch: pytest.MonkeyPatch) -> None:
+    served = _recorded_worker(monkeypatch)
+    assert CliRunner().invoke(cli.main, ["worker", "--queue", "default"]).exit_code == 0
+    assert CliRunner().invoke(cli.main, ["worker", "--queue", "other", "--queue", "mail"]).exit_code == 0
+    assert served == [("default",), ("other", "mail")]
+
+
+def test_the_worker_help_names_the_default_queues() -> None:
+    result = CliRunner().invoke(cli.main, ["worker", "--help"])
+    assert "default: default and mail" in " ".join(result.output.split())

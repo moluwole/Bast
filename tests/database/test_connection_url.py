@@ -115,3 +115,24 @@ def test_startup_warns_when_lock_waits_are_unbounded(
     with caplog.at_level(logging.WARNING, logger="bast.database"):
         Bast(features=("database",), settings=settings)
     assert any("DATABASE_LOCK_TIMEOUT" in record.getMessage() for record in caplog.records) is warned
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "mssql+aioodbc://u:a@b;Zq9Secret@h/db",
+        "postgresql+asyncpg://u:a@bZq9Secret@h/db",
+        "mysql+asyncmy://u:a@b@h/db",
+        "sqlite+aiosqlite://u:a@b@h/x.db",
+    ],
+)
+def test_a_second_unencoded_at_in_the_user_part_is_refused_on_every_database(url: str) -> None:
+    """Shadow NF-4: with two `@`, the URL parser and the driver disagree on where the password ends (part
+    of it can become the host, and be shown). Refused, with the percent-encode hint, never echoed."""
+    with pytest.raises(ConfigurationError, match="percent-encode") as refused:
+        connection_url(url)
+    assert "Zq9Secret" not in str(refused.value) and "@h" not in str(refused.value)
+
+
+def test_an_encoded_at_in_the_password_is_fine() -> None:
+    assert connection_url(f"postgresql+asyncpg://u:{quote_plus('a@b')}@h/db").password == "a@b"

@@ -52,6 +52,7 @@ def connection_url(url: "str | URL") -> URL:
 
     ConfigurationError never shows the URL or its password."""
     raw = url if isinstance(url, str) else url.render_as_string(hide_password=False)
+    _refuse_ambiguous_user_part(raw)
     parsed = make_url(url)
     backend = parsed.get_backend_name()
     if backend == "mssql":
@@ -119,6 +120,26 @@ def create_engine(url: "str | URL", **options: Any) -> AsyncEngine:
         ) from None
 
 
+_AMBIGUOUS_USER_PART: Final = (
+    "DATABASE_URL: the user part has more than one unencoded '@', so where the password ends is ambiguous "
+    "(part of it could be read as the host, and shown): percent-encode '@' in the password as %40 "
+    "(urllib.parse.quote_plus)"
+)
+
+
+def _refuse_ambiguous_user_part(raw: str) -> None:
+    """Refuse a URL whose user part (before the host) holds more than one unencoded `@`, on every database."""
+    rest = raw.split("://", 1)[-1]
+    authority = re.split(r"[/?#]", rest, maxsplit=1)[0]
+    if authority.count("@") > 1:
+        raise ConfigurationError(_AMBIGUOUS_USER_PART)
+
+
+def _driver_name(url: URL) -> str | None:
+    """The `+driver` part of the URL's scheme, read without loading the dialect (which may not exist)."""
+    return url.drivername.partition("+")[2] or None
+
+
 def _refuse_unencoded_odbc_password(raw: str) -> None:
     rest = raw.split("://", 1)[-1]
     at, query = rest.find("@"), rest.find("?")
@@ -165,7 +186,7 @@ def engine_options(url: URL, settings: Settings) -> dict[str, Any]:
         "pool_pre_ping": settings.database_pool_pre_ping,
         "pool_timeout": settings.database_pool_timeout,
     }
-    if url.get_driver_name() == "aioodbc":
+    if _driver_name(url) == "aioodbc":
         options["connect_args"] = {"executor": odbc_executor(settings)}
     return options
 

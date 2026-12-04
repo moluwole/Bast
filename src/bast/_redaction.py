@@ -4,8 +4,9 @@ action's models are replaced by `"[redacted]"`, whatever the field is called.
 Key-pattern redaction (`bast.audit.redact`) only knows names such as `password` or `token`; a
 hidden field named anything else (`pin_code`) would otherwise reach the audit hook. "The action's
 models" are its `resource`, its record parameters' models, and every model whose generated input
-model (`Model.input_model()`, create or patch) appears anywhere in its input annotations: as an
-argument, in a list, dict or optional, or inside another pydantic model. Values are redacted by
+model (`Model.input_model()`, create or patch), or a subclass of it, is validated anywhere in the
+action's input: found in the input model's resolved pydantic core schema, so a list, dict,
+optional, type alias, NewType, TypedDict, dataclass or other pydantic model around it is seen. Values are redacted by
 name at any depth of the inputs: a non-hidden key that shares a hidden field's name is redacted
 too (over-redacting is safe; leaking is not).
 
@@ -13,9 +14,7 @@ The kernel imports this module, so it never imports `bast.models` (see `bast._la
 """
 
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, Final, get_args
-
-from pydantic import BaseModel
+from typing import TYPE_CHECKING, Any, Final
 
 from bast._lazy import is_model_class
 
@@ -39,24 +38,40 @@ def _hidden_names_of(model: Any) -> set[str]:
     return {name for name, spec in specs.items() if spec.hidden}
 
 
-def _models_in(annotation: Any, found: set[Any], seen: set[int]) -> None:
-    """Add to `found` every Model reachable from `annotation`: a Model, the Model a tagged input
-    model was built from, through generic arguments and the fields of nested pydantic models."""
-    if id(annotation) in seen:
-        return
-    seen.add(id(annotation))
-    if is_model_class(annotation):
-        found.add(annotation)
-        return
-    if isinstance(annotation, type) and issubclass(annotation, BaseModel):
-        model = annotation.__dict__.get(MODEL_TAG)
+def _linked_model(cls: type) -> Any:
+    """The Model `cls` stands for: itself if it is one, else the Model whose generated input
+    model it is or inherits from (the tag is looked up through the MRO), else None."""
+    if is_model_class(cls):
+        return cls
+    for base in cls.__mro__:
+        model = base.__dict__.get(MODEL_TAG)
         if model is not None:
-            found.add(model)
-        for info in annotation.model_fields.values():
-            _models_in(info.annotation, found, seen)
+            return model
+    return None
+
+
+def _models_in(schema: Any, found: set[Any], seen: set[int]) -> None:
+    """Add to `found` the Model linked to every class in a pydantic core schema.
+
+    The core schema is what pydantic actually validates and dumps: type aliases, NewTypes and
+    forward references are already resolved, and every model, dataclass and TypedDict node carries
+    its concrete class under `cls`, so no annotation form needs a case of its own."""
+    if id(schema) in seen:
         return
-    for arg in get_args(annotation):
-        _models_in(arg, found, seen)
+    seen.add(id(schema))
+    if isinstance(schema, Mapping):
+        for key, value in schema.items():  # pyright: ignore[reportUnknownVariableType]
+            if key == "metadata":  # JSON-schema hooks, not validated types
+                continue
+            if key == "cls" and isinstance(value, type):
+                model = _linked_model(value)
+                if model is not None:
+                    found.add(model)
+                continue
+            _models_in(value, found, seen)
+    elif isinstance(schema, list | tuple):
+        for item in schema:  # pyright: ignore[reportUnknownVariableType]
+            _models_in(item, found, seen)
 
 
 def hidden_field_names(spec: "ActionSpec") -> frozenset[str]:
@@ -67,7 +82,7 @@ def hidden_field_names(spec: "ActionSpec") -> frozenset[str]:
     models: set[Any] = set(spec.record_params.values())
     if spec.resource is not None:
         models.add(spec.resource)
-    _models_in(spec.input_model, models, set())
+    _models_in(spec.input_model.__pydantic_core_schema__, models, set())
     names: set[str] = set()
     for model in models:
         names |= _hidden_names_of(model)

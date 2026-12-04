@@ -142,8 +142,9 @@ record, in the `bast_audit_entries` table. Reads are not audited.
 - any key whose name contains password, passwd, secret, token, authorization, api key
   (`api_key`, `api-key`, `apikey`), credential, cookie, private key or session, in any case;
 - every `field(hidden=True)` of the action's models (its resource, its record parameters, and any
-  model whose `input_model()` it takes), whatever the field is called: as an argument, inside a
-  model input, or nested in a list or dict. Any key with that name is redacted at any depth.
+  model whose `input_model()`, or a subclass of it, it takes), whatever the field is called: as an
+  argument, inside a model input, or nested in a list, dict, type alias, TypedDict or dataclass.
+  Any key with that name is redacted at any depth.
 
 Secrets written inside free-text values are not redacted.
 

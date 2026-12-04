@@ -2,17 +2,19 @@
 argument, inside a model input, nested in lists and dicts, and for record-parameter models; through
 REST, GraphQL and jobs (tests/apps/vaultshop.py)."""
 
+import dataclasses
 import os
 import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Any
+from typing import Any, NewType, TypedDict
 
 import httpx
 import pytest
-from pydantic import BaseModel, SecretStr
+from pydantic import BaseModel, SecretStr, create_model
+from pydantic.dataclasses import dataclass as pydantic_dataclass
 
-from bast import Action, Bast, Context, Model, Settings, field
+from bast import Action, Bast, Context, Model, Settings, field, policy, run_action
 from bast._context import Actor, context, system
 from bast._redaction import hidden_field_names, redact_hidden
 from bast.actions import ActionSpec, spec_for
@@ -152,6 +154,128 @@ def test_non_hidden_fields_and_unrelated_actions_keep_their_values(vault: Any) -
 def test_hidden_names_are_computed_once_per_action(vault: Any) -> None:
     create = by_name(generate_crud(vault))["create_audit_vault"]
     assert hidden_field_names(create) is hidden_field_names(create)
+
+
+def action_taking(annotation: Any, label: str) -> ActionSpec:
+    """The spec of an action whose one input, `x`, is typed `annotation`."""
+
+    async def handle(self: Any, ctx: Context, x: Any) -> None:
+        return None
+
+    handle.__annotations__ = {"ctx": Context, "x": annotation, "return": None}
+    cls = type(f"Take{label}", (Action,), {"__doc__": "Take one input.", "policy": "vaults.take", "handle": handle})
+    return spec_for(cls)
+
+
+def shapes(vault: Any) -> dict[str, tuple[Any, Any]]:
+    """Annotation shapes that hold `vault`'s input model, each with a value pydantic accepts."""
+    vault_input: Any = vault.input_model()
+    vault_patch: Any = vault.input_model(partial=True)
+    one = {"label": "a", "pin_code": "LEAK"}
+
+    class Subclass(vault_input):
+        note: str = ""
+
+    class PatchSubclass(vault_patch):
+        note: str = ""
+
+    derived: Any = create_model("Derived", __base__=vault_input, extra_note=(str, ""))
+    type Batch = list[vault_input]
+    type Listed[T] = list[T]
+    type Nested = dict[str, Batch]
+
+    class Box(TypedDict):
+        v: vault_input
+
+    @dataclasses.dataclass
+    class Holder:
+        v: vault_input
+
+    @pydantic_dataclass
+    class PydanticHolder:
+        v: list[vault_input]
+
+    new_type = NewType("NewVaultInput", vault_input)
+    return {
+        "subclass": (Subclass, {**one, "note": ""}),
+        "patch_subclass": (PatchSubclass, {"pin_code": "LEAK"}),
+        "create_model_base": (derived, one),
+        "type_alias": (Batch, [one]),
+        "generic_type_alias": (Listed[vault_input], [one]),
+        "nested_type_alias": (Nested, {"k": [one]}),
+        "typed_dict": (Box, {"v": one}),
+        "dataclass": (Holder, {"v": one}),
+        "pydantic_dataclass": (PydanticHolder, {"v": [one]}),
+        "new_type": (new_type, one),
+        "alias_of_typed_dict_in_optional": (list[Box] | None, [{"v": one}]),
+    }
+
+
+SHAPES = [
+    "subclass",
+    "patch_subclass",
+    "create_model_base",
+    "type_alias",
+    "generic_type_alias",
+    "nested_type_alias",
+    "typed_dict",
+    "dataclass",
+    "pydantic_dataclass",
+    "new_type",
+    "alias_of_typed_dict_in_optional",
+]
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+def test_hidden_field_is_redacted_whatever_shape_holds_the_input_model(vault: Any, shape: str) -> None:
+    annotation, value = shapes(vault)[shape]
+    spec = action_taking(annotation, shape.title().replace("_", ""))
+    assert hidden_field_names(spec) == frozenset({"pin_code"})
+    dumped = spec.input_model.model_validate({"x": value}).model_dump(mode="json")  # as run_action dumps
+    assert "LEAK" in repr(dumped)
+    audited = redact_hidden(spec, dumped)
+    assert "LEAK" not in repr(audited)
+    assert REDACTED in repr(audited)
+
+
+async def test_a_subclassed_input_model_is_redacted_through_run_action(vault: Any) -> None:
+    from bast.hooks import AuditRecord, get_hooks, install
+
+    vault_input: Any = vault.input_model()
+
+    class KeepInput(vault_input):
+        note: str = ""
+
+    class KeepOne(Action):
+        """Keep one vault given as an extended input model."""
+
+        policy = "vaults.keep_one"
+
+        async def handle(self, ctx: Context, item: KeepInput) -> None:
+            return None
+
+    got: list[AuditRecord] = []
+
+    class Sink:
+        async def record(self, entry: AuditRecord) -> None:
+            got.append(entry)
+
+    policy("vaults.keep_one")(lambda actor, record: True)
+    previous = get_hooks()
+    install(dataclasses.replace(previous, audit=Sink()))
+    try:
+        await run_action(
+            spec_for(KeepOne),
+            {"item": {"label": "a", "pin_code": "E2E-LEAK", "note": "n"}},
+            actor=Actor(type="user", id="1"),
+            organization_id=None,
+            via="internal",
+        )
+    finally:
+        install(previous)
+    [entry] = got
+    assert entry.outcome == "succeeded"
+    assert entry.inputs == {"item": {"label": "a", "pin_code": REDACTED, "note": "n"}}
 
 
 # --- through the doors and the jobs runner ---------------------------------------------------------

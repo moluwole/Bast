@@ -14,6 +14,11 @@ if TYPE_CHECKING:
 DRIVERS: Final[dict[str, tuple[str, str]]] = {
     "postgresql+asyncpg": ("asyncpg", "postgres"),
     "sqlite+aiosqlite": ("aiosqlite", "sqlite"),
+    "mysql+asyncmy": ("asyncmy", "mysql"),
+    "mysql+aiomysql": ("aiomysql", "mysql"),
+    "mariadb+asyncmy": ("asyncmy", "mysql"),
+    "mssql+aioodbc": ("aioodbc", "mssql"),
+    "oracle+oracledb": ("oracledb", "oracle"),
 }
 
 
@@ -38,7 +43,7 @@ class DatabaseModule(Module):
 
         url = app.settings.database_url
         assert url is not None  # check() refused a missing one
-        app.database = configure(url)  # connects on first use
+        app.database = configure(url, app.settings)  # connects on first use
         hooks.session = DatabaseSessions()
         hooks.records = DatabaseRecords()
 

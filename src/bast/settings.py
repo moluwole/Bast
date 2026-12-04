@@ -15,6 +15,14 @@ class Settings(BaseSettings):
     app_key: SecretStr | None = None
     debug: bool = False
     database_url: str | None = None
+    database_pool_size: int = 5
+    """Connections each server database's pool keeps open (SQLite keeps its own pool)."""
+    database_max_overflow: int = 10
+    """Extra connections the pool may open under load, beyond `database_pool_size`."""
+    database_pool_recycle: int = 1800
+    """Seconds after which a pooled connection is replaced (below MySQL's `wait_timeout` and proxy idle limits)."""
+    database_pool_pre_ping: bool = True
+    """Test a pooled connection before use and replace it if the server dropped it."""
     access_token_ttl: int = 900
     refresh_token_ttl: int = 2_592_000
     organization_header: str = "X-Organization"

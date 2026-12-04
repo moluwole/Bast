@@ -103,6 +103,22 @@ def test_missing_driver_names_the_extra(monkeypatch: pytest.MonkeyPatch, url: st
         resolve(["database"], Settings(database_url=url))
 
 
+@pytest.mark.parametrize(
+    ("url", "driver", "extra"),
+    [
+        ("mysql+asyncmy://u@h/db", "asyncmy", "mysql"),
+        ("mysql+aiomysql://u@h/db", "aiomysql", "mysql"),
+        ("mariadb+asyncmy://u@h/db", "asyncmy", "mysql"),
+        ("mssql+aioodbc://u@h/db", "aioodbc", "mssql"),
+        ("oracle+oracledb://u@h/db", "oracledb", "oracle"),
+    ],
+)
+def test_driver_hints_for_new_dialects(monkeypatch: pytest.MonkeyPatch, url: str, driver: str, extra: str) -> None:
+    monkeypatch.setitem(sys.modules, driver, None)
+    with pytest.raises(ConfigurationError, match=rf"pip install 'Bast\[{extra}\]'"):
+        resolve(["database"], Settings(database_url=url))
+
+
 def test_packages_are_checked_before_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(sys.modules, "sqlalchemy", None)
     with pytest.raises(ConfigurationError, match=r"Bast\[database\]"):
@@ -217,3 +233,7 @@ def test_unknown_feature_in_config_is_named(tmp_path: Path, monkeypatch: pytest.
     monkeypatch.chdir(tmp_path)
     with pytest.raises(ConfigurationError, match="'databse'"):
         Bast(settings=Settings())
+
+
+def test_unknown_scheme_passes_through_without_a_hint() -> None:
+    assert resolve(["database"], Settings(database_url="cockroachdb+asyncpg://u@h/db")) == frozenset({"database"})

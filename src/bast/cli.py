@@ -50,7 +50,7 @@ from importlib import resources
 from string import Template
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, quote, quote_plus, unquote, urlsplit
 
 import click
 from granian import Granian
@@ -191,7 +191,30 @@ def _url_secrets(*urls: str | None) -> list[str]:
             password = None
         if password:
             found.update((password, unquote(password)))
+        found.update(_odbc_secrets(url))
     return sorted(found, key=len, reverse=True)
+
+
+_ODBC_PASSWORD = re.compile(r"(?:^|;)\s*(?:PWD|PASSWORD)\s*=\s*(\{(?:[^}]|\}\})*\}|[^;]*)", re.IGNORECASE)
+
+
+def _odbc_secrets(url: str) -> set[str]:
+    """What an `odbc_connect=` query value (SQL Server) hides: the whole value as written, decoded
+    and re-encoded, and the `PWD=` / `Password=` inside it (braced or not)."""
+    try:
+        values = parse_qs(urlsplit(url).query).get("odbc_connect", [])
+    except ValueError:
+        return set()
+    found: set[str] = set()
+    for odbc in values:
+        found.update((odbc, quote(odbc), quote_plus(odbc)))
+        for match in _ODBC_PASSWORD.finditer(odbc):
+            raw = match.group(1)
+            password = raw[1:-1].replace("}}", "}") if raw.startswith("{") else raw
+            for secret in (raw, password):
+                if secret:
+                    found.update((secret, quote(secret), quote_plus(secret)))
+    return found
 
 
 def _hide(text: str, secrets: list[str]) -> str:

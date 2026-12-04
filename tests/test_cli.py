@@ -5,6 +5,7 @@ import sys
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote_plus
 
 import pytest
 from click.testing import CliRunner, Result
@@ -283,6 +284,22 @@ def test_mask_hides_the_database_url_and_password(project: Path, monkeypatch: py
     masked = cli._mask(f"boom at {url}; password={PASSWORD}", "shopapp:app")  # pyright: ignore[reportPrivateUsage]
     assert PASSWORD not in masked
     assert "boom at" in masked
+
+
+def test_odbc_connect_password_masked() -> None:
+    odbc = f"DRIVER={{ODBC Driver 18 for SQL Server}};SERVER=h;DATABASE=d;UID=sa;PWD={PASSWORD}"
+    url = f"mssql+aioodbc:///?odbc_connect={quote_plus(odbc)}"
+    secrets = cli._url_secrets(url)  # pyright: ignore[reportPrivateUsage]
+    for text in (f"boom at {url}", f"driver said {odbc}", f"encoded {quote_plus(odbc)}", f"only PWD={PASSWORD};x"):
+        assert PASSWORD not in cli._hide(text, secrets), text  # pyright: ignore[reportPrivateUsage]
+    assert "boom at" in cli._hide(f"boom at {url}", secrets)  # pyright: ignore[reportPrivateUsage]
+
+
+def test_odbc_connect_password_masked_when_app_is_not_loaded(monkeypatch: pytest.MonkeyPatch) -> None:
+    odbc = f"DRIVER={{x}};SERVER=h;PWD={PASSWORD}"
+    monkeypatch.setenv("DATABASE_URL", f"mssql+aioodbc:///?odbc_connect={quote_plus(odbc)}")
+    described = cli._describe(RuntimeError(f"login failed: {odbc}"))  # pyright: ignore[reportPrivateUsage]
+    assert PASSWORD not in described
 
 
 def test_invalid_settings_list_only_field_names(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:

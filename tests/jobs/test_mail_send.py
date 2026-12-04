@@ -19,11 +19,12 @@ from bast.actions import Action, spec_for
 from bast.actors import ref_of
 from bast.errors import ConfigurationError, InvalidInput
 from bast.jobs import run_pending
-from bast.jobs.envelope import JobStatus
+from bast.jobs.envelope import Envelope, JobStatus
 from bast.jobs.runtime import runtime
 from bast.mail import MAX_QUEUED_ATTACHMENT_BYTES, Attachment, send
 from bast.mail.job import SendMail
 from bast.mail.message import Message
+from bast.mail.sealed import seal, unseal
 from bast.mail.transport import PermanentMailError, RetryableMailError
 from bast.mail.transports.memory import MemoryTransport
 from bast.jobs.job import queue_as
@@ -67,7 +68,7 @@ async def test_send_with_jobs_queues_mail_job(build: Build) -> None:
     assert (envelope.max_retries, envelope.timeout) == (5, 120.0)
     assert set(envelope.inputs) == {"message", "mailer"}  # the message and the mailer's name, nothing else
     assert envelope.inputs["mailer"] == "memory"
-    assert Message.from_json(envelope.inputs["message"]).subject == "Hi"
+    assert Message.from_json(unseal(envelope.inputs["message"])).subject == "Hi"
     assert memory().sent == []  # queued, not delivered
 
     assert await run_mail() == 1
@@ -199,7 +200,7 @@ async def test_unknown_mailer_refused_at_send_with_jobs(build: Build) -> None:
 @both_drivers
 async def test_a_queued_message_that_is_malformed_parks_without_retry(build: Build) -> None:
     await build_mail(build)
-    job_id = await queue_as(SendMail, {"message": {"to": "a@example.com"}, "mailer": "memory"}, ref_of(system("mail"), None))
+    job_id = await queue_as(SendMail, {"message": seal({"to": "a@example.com"}), "mailer": "memory"}, ref_of(system("mail"), None))
     assert await run_mail() == 1
     status = await status_of(job_id)
     assert (status.state, status.attempts, status.error) == ("failed", 1, "InvalidInput")
@@ -209,7 +210,7 @@ async def test_a_queued_message_that_is_malformed_parks_without_retry(build: Bui
 @both_drivers
 async def test_a_queued_mailer_that_no_longer_exists_parks_without_retry(build: Build) -> None:
     await build_mail(build)
-    message = Message(to=("a@example.com",), subject="Hi", text="Body").to_json()
+    message = seal(Message(to=("a@example.com",), subject="Hi", text="Body").to_json())
     job_id = await queue_as(SendMail, {"message": message, "mailer": "gone"}, ref_of(system("mail"), None))
     assert await run_mail() == 1
     status = await status_of(job_id)
@@ -320,6 +321,7 @@ from bast.jobs import run_pending
 from bast.jobs.envelope import Envelope, sign
 from bast.jobs.runtime import runtime
 from bast.mail.message import Message
+from bast.mail.sealed import seal
 
 Bast(
     features=["jobs", "mail"],
@@ -332,7 +334,7 @@ Bast(
 async def main():
     jobs = runtime()
     now = jobs.clock()
-    message = Message(to=("a@example.com",), subject="From a worker", text="Body").to_json()
+    message = seal(Message(to=("a@example.com",), subject="From a worker", text="Body").to_json())
     envelope = sign(Envelope(
         job_id="j1", name="mail.send", queue="mail", inputs={"message": message, "mailer": "memory"},
         actor=ref_of(system("mail"), None), organization_id=None, max_retries=5, timeout=120.0,
@@ -390,3 +392,169 @@ async def test_a_queue_failure_after_commit_is_logged_and_leaks_no_message(
     assert TOKEN not in caplog.text
     assert base64.b64encode(TOKEN.encode()).decode() not in caplog.text
     assert "mail.send" not in caplog.text and '"mailer"' not in caplog.text  # nor the job's inputs
+
+
+# --- queued mail is encrypted (AES-256-GCM, key from APP_KEY) and needs APP_KEY ---------------------------
+
+
+async def stored_text() -> str:
+    """Everything the queue stores, as text: what someone with read access to it could see."""
+    from bast.jobs.drivers.memory import MemoryDriver
+
+    queue = runtime().driver
+    if isinstance(queue, MemoryDriver):
+        return repr(vars(queue))
+    from bast.jobs.drivers.redis import RedisDriver
+
+    assert isinstance(queue, RedisDriver)
+    chunks: list[str] = []
+    async for key in queue.redis.scan_iter(match=f"{queue.prefix}*"):
+        kind = await queue.redis.type(key)  # pyright: ignore[reportGeneralTypeIssues]
+        kind = kind.decode() if isinstance(kind, bytes) else kind
+        if kind == "hash":
+            chunks.append(repr(await queue.redis.hgetall(key)))  # pyright: ignore[reportGeneralTypeIssues]
+        elif kind == "string":
+            chunks.append(repr(await queue.redis.get(key)))
+        elif kind == "list":
+            chunks.append(repr(await queue.redis.lrange(key, 0, -1)))  # pyright: ignore[reportGeneralTypeIssues]
+        elif kind == "zset":
+            chunks.append(repr(await queue.redis.zrange(key, 0, -1)))
+    return "\n".join(chunks)
+
+
+@both_drivers
+async def test_a_queued_password_reset_mail_is_not_readable_in_the_queue(build: Build) -> None:
+    from bast.auth.actions import RequestPasswordReset
+    from tests.jobs.conftest import make_user
+
+    await build_mail(build, mail_from_address="shop@example.com")
+    await make_user("owner@example.com")
+    await run_action(spec_for(RequestPasswordReset), {"email": "owner@example.com"}, actor=SYSTEM, organization_id=None, via="internal")
+    [envelope] = await queued()
+    stored = await stored_text()
+
+    assert await run_mail() == 1
+    [(message, _)] = memory().sent
+    assert message.text is not None
+    token = message.text.split("token: ", 1)[1].split()[0]
+    for secret in (token, "Reset your password", "Someone asked to reset", "owner@example.com"):
+        assert secret not in stored
+        assert secret not in json.dumps(envelope.inputs)
+    status = await status_of(envelope.job_id)
+    assert token not in repr(status)
+
+
+@both_drivers
+async def test_a_mail_job_round_trips_through_the_encrypted_inputs(build: Build) -> None:
+    await build_mail(build)
+    attachment = Attachment(filename="a.txt", content=TOKEN.encode(), content_type="text/plain")
+    await send("a@example.com", "Hi", f"token {TOKEN}", html=f"<p>{TOKEN}</p>", attachments=[attachment], tags={"k": "v"})
+    [envelope] = await queued()
+    assert set(envelope.inputs) == {"message", "mailer"}
+    assert isinstance(envelope.inputs["message"], str)  # the ciphertext, not the message's fields
+    assert TOKEN not in json.dumps(envelope.inputs) and base64.b64encode(TOKEN.encode()).decode() not in json.dumps(envelope.inputs)
+
+    assert await run_mail() == 1
+    [(message, _)] = memory().sent
+    assert (message.text, message.html, message.attachments, message.tags) == (
+        f"token {TOKEN}", f"<p>{TOKEN}</p>", (attachment,), {"k": "v"}
+    )
+
+
+@both_drivers
+async def test_a_ciphertext_that_does_not_decrypt_parks_at_once_and_is_never_logged(
+    build: Build, caplog: pytest.LogCaptureFixture
+) -> None:
+    await build_mail(build)
+    good = seal(Message(to=("a@example.com",), subject="Hi", text="Body").to_json())
+    raw = bytearray(base64.b64decode(good))
+    raw[-1] ^= 1  # one bit of the tag
+    forged = base64.b64encode(bytes(raw)).decode()
+    with caplog.at_level(logging.DEBUG):
+        job_id = await queue_as(SendMail, {"message": forged, "mailer": "memory"}, ref_of(system("mail"), None))
+        assert await run_mail() == 1
+    status = await status_of(job_id)
+    assert (status.state, status.attempts) == ("failed", 1)  # retries = 5, none used
+    assert memory().sent == []
+    assert forged not in caplog.text and forged[:24] not in caplog.text
+
+
+@both_drivers
+async def test_a_tampered_queued_mail_is_refused(build: Build) -> None:
+    from tests.jobs.conftest import tamper
+
+    await build_mail(build)
+    await send("a@example.com", "Hi", "Body")
+    [envelope] = await queued()
+    raw = bytearray(base64.b64decode(envelope.inputs["message"]))
+    raw[20] ^= 1
+    await tamper(envelope.job_id, {"inputs": {**envelope.inputs, "message": base64.b64encode(bytes(raw)).decode()}})
+    assert await run_mail() == 1
+    [parked] = await runtime().driver.parked()
+    assert (parked.state, parked.error) == ("failed", "EnvelopeRejected")
+    assert memory().sent == []
+
+
+def test_ciphertext_is_bound_to_app_key_and_purpose(monkeypatch: pytest.MonkeyPatch) -> None:
+    from bast import settings as settings_module
+
+    def use_key(key: str) -> None:
+        monkeypatch.setattr(settings_module, "_settings", Settings(app_key=SecretStr(key)))
+
+    use_key("k" * 32)
+    data = {"subject": "Hi", "text": TOKEN}
+    sealed = seal(data)
+    assert unseal(sealed) == data
+    assert seal(data) != sealed  # a fresh nonce every time
+    use_key("j" * 32)
+    with pytest.raises(ValueError):
+        unseal(sealed)
+    with pytest.raises(ValueError):
+        unseal("not base64!")
+    with pytest.raises(ValueError):
+        unseal(base64.b64encode(b"short").decode())
+
+
+@pytest.mark.parametrize("app_key", [None, "", "x" * 31])
+def test_mail_with_jobs_needs_an_app_key_of_32_bytes(fresh_process: None, app_key: str | None) -> None:
+    with pytest.raises(ConfigurationError, match="APP_KEY") as info:
+        Bast(
+            features=["jobs", "mail"],
+            settings=Settings(app_key=None if app_key is None else SecretStr(app_key), queue_driver="memory", mail_mailer="memory"),
+        )
+    assert "panther generate:key" in str(info.value)
+
+
+def test_mail_without_jobs_needs_no_app_key(fresh_process: None) -> None:
+    app = Bast(features=["mail"], settings=Settings(app_key=None, mail_mailer="memory"))
+    assert "mail" in app.features
+
+
+@both_drivers
+async def test_an_unsigned_mail_job_is_rejected_and_nothing_is_sent(build: Build) -> None:
+    from dataclasses import replace
+
+    await build_mail(build)
+    jobs = runtime()
+    now = jobs.clock()
+    message = seal(Message(to=("victim@example.com",), subject="Hi", text="Body", sender="ceo@example.com").to_json())
+    envelope = Envelope(
+        job_id="unsigned-1", name="mail.send", queue="mail", inputs={"message": message, "mailer": "memory"},
+        actor=ref_of(system("mail"), None), organization_id=None, max_retries=5, timeout=120.0,
+        enqueued_at=now, not_before=now,
+    )
+    await jobs.enqueue(replace(envelope, signature=None))
+    assert await run_mail() == 1
+    status = await status_of("unsigned-1")
+    assert (status.state, status.error) == ("failed", "EnvelopeRejected")
+    assert memory().sent == []
+
+
+def test_mail_with_jobs_without_cryptography_names_the_extra(fresh_process: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "cryptography", None)  # import fails as if it were not installed
+    monkeypatch.setitem(sys.modules, "cryptography.hazmat.primitives.ciphers.aead", None)
+    with pytest.raises(ConfigurationError, match=r"Bast\[jobs\]"):
+        Bast(
+            features=["jobs", "mail"],
+            settings=Settings(app_key=SecretStr("k" * 32), queue_driver="memory", mail_mailer="memory"),
+        )

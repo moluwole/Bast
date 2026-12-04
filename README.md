@@ -212,8 +212,8 @@ Bast 2 is a first release. Know these before you depend on it:
 - Mail is sent through named mailers (`config/mail.py`, `MAIL_MAILER`). Without the `jobs` feature it is
   sent in the request after the commit: a slow provider shows up as request latency, and a failed
   send is logged, not raised. With `jobs` it is queued on the `mail` queue (which `panther worker`
-  serves by default) and retried, but a queued message, body included, sits in Redis as plain JSON,
-  and mail jobs are not audited. A queued message's attachments are capped at 10 MiB. See
+  serves by default) and retried; the queued message is encrypted with a key from `APP_KEY` (which
+  `mail` with `jobs` therefore requires), and mail jobs are not audited. A queued message's attachments are capped at 10 MiB. See
   [`docs/modules.md`](docs/modules.md#mail).
 - Jobs: rotating `APP_KEY` invalidates every job still queued (each is refused and parked as
   `EnvelopeRejected`); drain the queue first. Delivery is at least once: a job whose worker dies is
@@ -221,7 +221,7 @@ Bast 2 is a first release. Know these before you depend on it:
   the commit; if Redis is down at that moment the job is lost and the failure is logged. A read-only
   action (`mutates = False`) cannot queue a job that writes (`ConfigurationError`, audited like a
   refused write); it may queue a job that is itself `mutates = False`. Jobs are
-  signed, not encrypted: their inputs sit in Redis as plain JSON, and the status records are not
+  signed, not encrypted (mail jobs excepted): their inputs sit in Redis as plain JSON, and the status records are not
   signed (only the jobs themselves are). Without `APP_KEY` nothing is signed: anyone who can write to Redis can run any job as a system actor with every role, so keep Redis private. A job queued from an event handler runs as the system actor `dispatch` (every role, no organization), not as the user whose action raised the event. `QUEUE_DRIVER=memory` keeps jobs in the process that queued
   them and runs nothing by itself: only `run_pending()` (tests and scripts) runs them. It is not for production, and `panther worker` refuses it. The Redis
   queue needs one Redis or Valkey 7+ server, not a cluster, and the clocks of worker hosts must

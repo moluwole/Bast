@@ -43,7 +43,7 @@ and a `.env` with a fresh `APP_KEY`.
 | `organizations` | `auth` | none beyond `auth` | `ORGANIZATION_HEADER` |
 | `audit` | `database` | none beyond `database` | none |
 | `jobs` | nothing (`database` for jobs with record parameters) | `Bast[jobs]` with `QUEUE_DRIVER=redis` (the default); none with `memory` | `QUEUE_DRIVER`, `REDIS_URL`, `JOB_STATUS_RETENTION`, `JOB_VISIBILITY_MARGIN` |
-| `mail` | nothing (a delivering mailer needs a from address) | none for console and SMTP; `Bast[mailgun]`, `Bast[resend]` or `Bast[ses]` for those | `MAIL_MAILER`, `MAIL_FROM_ADDRESS`, `MAIL_HOST`, `MAIL_PORT`, `MAIL_USERNAME`, `MAIL_PASSWORD`, `MAILGUN_*`, `RESEND_KEY`, `SES_*` |
+| `mail` | nothing (a delivering mailer needs a from address) | none for console and SMTP; `Bast[mailgun]`, `Bast[resend]` or `Bast[ses]` for those | `MAIL_MAILER`, `MAIL_FROM_ADDRESS`, `APP_KEY` (with `jobs`), `MAIL_HOST`, `MAIL_PORT`, `MAIL_USERNAME`, `MAIL_PASSWORD`, `MAILGUN_*`, `RESEND_KEY`, `SES_*` |
 
 The kernel's own settings (`APP_NAME`, `DEBUG`, `DEFAULT_PAGE_SIZE`, `MAX_PAGE_SIZE`,
 `GRAPHQL_MAX_DEPTH`, `GRAPHQL_MAX_ROOT_FIELDS`, `GRAPHQL_MAX_RELATION_LOADS`, `GRAPHQL_IDE`) apply
@@ -459,7 +459,8 @@ therefore has no reader through `job_status`; have it write what you need to rea
 
 **Needs:** nothing to start: `MAIL_MAILER` defaults to `console`, which records messages and logs
 their recipients and subject (never the body) and delivers nothing. Real delivery needs a mailer
-(below) and a from address.
+(below) and a from address. With `jobs` on as well, it needs `APP_KEY` (at least 32 bytes): queued
+mail is signed and encrypted with it (see [Retries](#retries-jobs-and-the-mail-queue)).
 
 ### Sending
 
@@ -583,10 +584,15 @@ a raw response body. A log line holds at most the recipients and the subject, an
 provider's failure line names the provider, the HTTP status and the provider's error code. It can also carry a short excerpt
 of the provider's own JSON error text, capped at 200 characters with known keys and secrets masked.
 
-Two things to know about queued mail. Mail jobs are not audited (`mutates = False`): sending mail
-changes no data, the action that sent it is audited, and an audit row would store reset tokens. And
-a queued message, body and attachments included, sits in Redis as plain JSON for the life of the
-job: jobs are signed, not encrypted, so keep Redis private.
+Three things to know about queued mail. Mail jobs are not audited (`mutates = False`): sending mail
+changes no data, the action that sent it is audited, and an audit row would store reset tokens.
+The queued message is encrypted: the job's inputs are the mailer's name and the message (body,
+addresses, attachments) as AES-256-GCM ciphertext under a key derived from `APP_KEY`, so someone who
+can read Redis cannot read a reset token or a body, and a parked mail job keeps only ciphertext. A
+ciphertext that does not decrypt parks the job at once, with no retries. And so `mail` with `jobs`
+needs `APP_KEY` (at least 32 bytes; `panther generate:key`) and `Bast[jobs]` (which installs
+`cryptography`): startup stops without them. Rotating `APP_KEY` leaves queued mail unreadable as
+well as unsigned, so drain the `mail` queue first.
 
 ### Writing a transport
 

@@ -1,9 +1,10 @@
 """`SendMail`: a message sent by a worker, as a job on the `mail` queue (see `bast.mail.sending`).
 
-It runs as the system actor "mail" in no organization. Its inputs are the message as JSON and the
-mailer's name, and a failed run is retried by the job engine with backoff, except a refusal for good
+It runs as the system actor "mail" in no organization. Its inputs are the message, encrypted
+(`bast.mail.sealed`: AES-256-GCM keyed from APP_KEY, so the queue never holds a body or a reset token
+in clear), and the mailer's name, and a failed run is retried by the job engine with backoff, except a refusal for good
 (`PermanentMailError`, which is `NotRetryable`) and a message or mailer that no longer holds up
-(`InvalidInput`, `ConfigurationError`), which park the job at once.
+or does not decrypt (`InvalidInput`, `ConfigurationError`), which park the job at once.
 """
 
 from typing import Any
@@ -12,6 +13,7 @@ from bast._context import Actor, Context
 from bast.errors import InvalidInput
 from bast.jobs.job import Job
 from bast.mail.message import Message
+from bast.mail.sealed import unseal
 from bast.mail.sending import deliver
 from bast.policies import register_builtin
 
@@ -38,9 +40,9 @@ class SendMail(Job):
     """It changes no data of the app, and a mutating action's inputs are written to the audit log: the
     message (a body that may hold a reset token, attachments) must not be, so its attempts are not audited."""
 
-    async def handle(self, ctx: Context, message: dict[str, Any], mailer: str | None) -> None:
+    async def handle(self, ctx: Context, message: str, mailer: str | None) -> None:
         try:
-            parsed = Message.from_json(message)
-        except ValueError as error:
+            parsed = Message.from_json(unseal(message))
+        except ValueError as error:  # names the problem, never the ciphertext or a field's value
             raise InvalidInput(f"The queued message is malformed: {error}") from None
         await deliver(parsed, mailer)

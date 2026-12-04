@@ -6,8 +6,8 @@ and never while the action holds a database transaction. Outside any context it 
 
 Handing over is the same either way:
 
-- with the `jobs` feature the message is queued as a `SendMail` job on the `mail` queue (run by
-  `panther worker --queue mail`) and retried when the provider fails;
+- with the `jobs` feature the message is queued, encrypted (`bast.mail.sealed`), as a `SendMail` job
+  on the `mail` queue (which `panther worker` serves by default) and retried when the provider fails;
 - without it the transport is called directly, and a failure after a commit is logged (the action
   has already succeeded) while one outside any context is raised.
 
@@ -128,10 +128,11 @@ async def _hand_over(outgoing: Outgoing) -> None:
     if _jobs_on():
         from bast.jobs.job import queue_as
         from bast.mail.job import SendMail
+        from bast.mail.sealed import seal
 
         await queue_as(
             SendMail,
-            {"message": outgoing.message.to_json(), "mailer": outgoing.mailer},
+            {"message": seal(outgoing.message.to_json()), "mailer": outgoing.mailer},
             ref_of(system("mail"), None),
         )
     else:

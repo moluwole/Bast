@@ -287,13 +287,5 @@ async def test_local_os_errors_name_only_the_storage_path(tmp_path: Path) -> Non
         assert info.value.__cause__ is None
 
 
-async def test_local_links_are_not_available_until_signed_links_exist(tmp_path: Path) -> None:
-    disk = _disk(tmp_path)
-    with pytest.raises(NotImplementedError):
-        await disk.download_link("a.txt")
-    with pytest.raises(NotImplementedError):
-        await disk.upload_link("a.txt", content_type="text/plain", max_bytes=10)
-
-
 def test_local_disk_repr_does_not_show_the_key(tmp_path: Path) -> None:
     assert "kkkk" not in repr(_disk(tmp_path))

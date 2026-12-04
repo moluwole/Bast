@@ -37,11 +37,14 @@ import hashlib
 import json
 import os
 import secrets
-from collections.abc import AsyncIterable, AsyncIterator, Callable
-from datetime import timedelta
+import time
+from collections.abc import AsyncIterable, AsyncIterator, Callable, Mapping
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import IO
+from typing import IO, Final
+from urllib.parse import quote, urlencode
 
+from bast.errors import ConfigurationError
 from bast.storage.disk import (
     DEFAULT_LINK_LIFETIME,
     StoredFile,
@@ -49,11 +52,13 @@ from bast.storage.disk import (
     check_content_type,
     check_link_lifetime,
 )
+from bast.storage.links import sign_link, verify_link
 from bast.storage.paths import clean_path
 
 FILES_DIR = "files"
 META_DIR = "meta"
 TEMP_SUFFIX = ".bast-tmp"
+MIN_KEY_BYTES: Final = 32
 
 
 def _create_temp(directory: Path) -> tuple[int, Path]:
@@ -66,12 +71,39 @@ def _create_temp(directory: Path) -> tuple[int, Path]:
             continue
 
 
+def _check_filename(filename: str) -> None:
+    if not filename:
+        raise ValueError("filename cannot be empty")
+    try:
+        filename.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError("filename must be valid UTF-8") from None
+
+
 class LocalDisk:
-    def __init__(self, name: str, root: Path, *, base_url: str, key: bytes) -> None:
+    """Files under `root`, with links served by Bast itself at `{base_url}/storage/{name}/{path}`.
+
+    `key` signs those links (`bast.storage.links.storage_key()` derives it from APP_KEY); without
+    one the disk still stores files, but `download_link`/`upload_link` raise ConfigurationError and
+    the routes refuse every link. `clock` (Unix seconds) sets and checks link expiry.
+    """
+
+    def __init__(
+        self,
+        name: str,
+        root: Path,
+        *,
+        base_url: str,
+        key: bytes | None,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        if key is not None and len(key) < MIN_KEY_BYTES:
+            raise ValueError(f"a link-signing key must be at least {MIN_KEY_BYTES} bytes")
         self.name = name
         self._root = Path(root)
-        self._base_url = base_url
-        self._key = key  # signs local links (Task 2); never shown in repr
+        self._base_url = base_url.rstrip("/")
+        self._key = key  # signs local links; never shown in repr
+        self._clock = clock
 
     def __repr__(self) -> str:
         return f"LocalDisk(name={self.name!r}, root={str(self._root)!r})"
@@ -181,9 +213,13 @@ class LocalDisk:
     async def download_link(
         self, path: str, *, expires_in: timedelta = DEFAULT_LINK_LIFETIME, filename: str | None = None
     ) -> str:
-        self._check(path)
+        cleaned = self._check(path)
         check_link_lifetime(expires_in)
-        raise NotImplementedError("signed local links arrive with the storage routes")
+        if filename is not None:
+            _check_filename(filename)
+        extra = {"filename": filename} if filename is not None else {}
+        expires = self._expires(expires_in)
+        return self._link_url("GET", cleaned, expires, extra)
 
     async def upload_link(
         self,
@@ -193,12 +229,51 @@ class LocalDisk:
         content_type: str,
         max_bytes: int,
     ) -> UploadLink:
-        self._check(path)
+        cleaned = self._check(path)
         check_link_lifetime(expires_in)
         check_content_type(content_type)
         if max_bytes <= 0:
             raise ValueError("max_bytes must be positive")
-        raise NotImplementedError("signed local links arrive with the storage routes")
+        expires = self._expires(expires_in)
+        url = self._link_url("PUT", cleaned, expires, {"content_type": content_type, "max_bytes": str(max_bytes)})
+        return UploadLink(
+            url=url,
+            method="PUT",
+            headers={"Content-Type": content_type},
+            expires_at=datetime.fromtimestamp(expires, tz=UTC),
+        )
+
+    def link_is_valid(
+        self, method: str, path: str, *, expires: int, signature: str, extra: Mapping[str, str]
+    ) -> str | None:
+        """The cleaned path when `signature` is this disk's unexpired signature for `method` on
+        `path` with `extra`; else None (a refused path, no key, a wrong signature or an expired
+        link all look the same)."""
+        if self._key is None:
+            return None
+        try:
+            cleaned = self._check(path)
+        except ValueError:
+            return None
+        valid = verify_link(
+            self._key, signature, method=method, disk=self.name, path=cleaned, expires=expires, extra=extra
+        )
+        if not valid or self._clock() >= expires:
+            return None
+        return cleaned
+
+    def _expires(self, expires_in: timedelta) -> int:
+        return int(self._clock() + expires_in.total_seconds())
+
+    def _link_url(self, method: str, cleaned: str, expires: int, extra: Mapping[str, str]) -> str:
+        if self._key is None:
+            raise ConfigurationError(
+                f"the {self.name!r} disk's links need APP_KEY (at least {MIN_KEY_BYTES} bytes) to sign them: "
+                "run `panther generate:key`, or set it in the environment or .env"
+            )
+        signature = sign_link(self._key, method=method, disk=self.name, path=cleaned, expires=expires, extra=extra)
+        query = urlencode({"expires": str(expires), **extra, "signature": signature})
+        return f"{self._base_url}/storage/{quote(self.name, safe='')}/{quote(cleaned, safe='/')}?{query}"
 
     async def close(self) -> None:
         return None

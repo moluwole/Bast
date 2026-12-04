@@ -13,6 +13,8 @@ hook here:
 - `actors`: looking a stored actor reference up again, for who a queued job runs as (`auth`, then
   `organizations` extends it);
 - `mail`: the named mailers (`mail`);
+- `routes`: extra routes the app serves outside the action pipeline (no caller steps, no session):
+  `storage` mounts its signed-link routes here;
 - `shutdown`: callbacks the app's lifespan awaits on shutdown, last registered first (a module
   that holds a connection closes it there).
 
@@ -33,6 +35,7 @@ from bast.errors import BastError, PolicyDenied
 
 if TYPE_CHECKING:
     from starlette.datastructures import Headers
+    from starlette.routing import BaseRoute
 
     from bast._context import Context
     from bast.actions import ActionSpec
@@ -172,6 +175,7 @@ class Hooks:
     jobs: JobRuntime | None = None
     actors: ActorResolver | None = None
     mail: "Mailers | None" = None
+    routes: tuple["BaseRoute", ...] = ()
     shutdown: tuple[Callable[[], Awaitable[None]], ...] = ()
 
 

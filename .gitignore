@@ -1,74 +1,31 @@
-# EDITOR Configs
-# PyCharm
-.idea
-# VS Code
-.vscode
-
-# Python specific files
-*.pyc
-*.pyo
-
-# Generic files to ignore
-*~
-._*
-*.lock
-*.DS_Store
-*.swp
-*.out
-*.patch
-*.diff
-*.empty
-*.orig
-*.noseids
-*.cprof
-.venv
-venv
-bastenv
-.coverage
-.pip
-coverage.xml
-htmlcov
-nosetests_*.xml
-tags
-
-# Byte-compiled / optimized / DLL files
+# Python
 __pycache__/
 *.py[cod]
-
-# Distribution / packaging
-bin/
-build/
-develop-eggs/
-dist/
-eggs/
-lib/
-lib64/
-parts/
-sdist/
-var/
-*.egg-info/
-.installed.cfg
-*.egg
-build
-dist
-bast.egg-info
-
-*.egg-info
-
-# Installer logs
-pip-log.txt
-pip-delete-this-directory.txt
-# Python build artifacts
-__pycache__/
-*.egg-info/
-.pytest_cache/
-dist/
-build/
 .venv/
+venv/
+
+# Build and packaging
+build/
+dist/
+*.egg-info/
+
+# Tests and tools
+.pytest_cache/
+.coverage
+coverage.xml
+htmlcov/
+
+# Benchmark output (bench/run.sh)
 bench/ladder/results.json
 
-# Local settings: APP_KEY, DATABASE_URL and mail credentials
+# Local settings (APP_KEY, DATABASE_URL, mail credentials) and what running the shop writes
 .env
+*.db
+/storage/
 
-# uv.lock is committed (reproducible dev and CI installs)
-!uv.lock
+# Editors and OS
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store

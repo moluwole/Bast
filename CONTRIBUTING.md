@@ -2,7 +2,7 @@
 
 Thank you for helping. Bast is MIT-licensed. By sending a contribution you agree that it is released under the same [license](LICENSE).
 
-Please follow the [Code of Conduct](CODE_OF_CONDUCT.rst) in issues, pull requests and discussions.
+Please follow the [Code of Conduct](CODE_OF_CONDUCT.md) in issues, pull requests and discussions.
 
 ## Reporting a bug
 

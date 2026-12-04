@@ -86,16 +86,19 @@ guard individual fields of a generated create or update.
 | Action         | REST                                   | GraphQL                                         |
 |----------------|----------------------------------------|-------------------------------------------------|
 | `ApproveOrder` | `POST /api/orders/{id}/approve`        | `approveOrder(orderId: Int!): Order`            |
-| `Checkout`     | `POST /api/checkout`                   | `checkout(customerId: Int!, items: [JSON!]!): Order` |
+| `Checkout`     | `POST /api/checkout`                   | `checkout(customerId: Int!, items: [CheckoutItemInput!]!): Order` |
 | `OrderInvoiceLink` | `POST /api/orders/{id}/invoice-link` | query `orderInvoiceLink(orderId: Int!): JSON` (`mutates = False`) |
-| `QueueCustomerImport` | `POST /api/customers/import`    | `queueCustomerImport(customers: [JSON!]!): JSON` |
+| `QueueCustomerImport` | `POST /api/customers/import`    | `queueCustomerImport(customers: [NewCustomerInput!]!): JSON` |
 | `job_status`   | `POST /api/jobs/status`                | `jobStatus(jobId: String!): JSON`               |
 
 `Checkout` takes a customer and 1 to 100 lines (`{"sku": "TEA", "quantity": 3, "unit_price":
 "4.50"}`; quantity above 0, price at least 0 with two decimals). In one transaction it creates the
 order and its lines, sets the total to the sum of `quantity * unit_price`, and emits
 `order.created`, delivered to `@on("order.created")` handlers after the commit. `ApproveOrder`
-sets the status to `approved` and emits `order.approved`.
+sets the status to `approved` and emits `order.approved`. Over GraphQL a line is a
+`CheckoutItemInput` (`unitPrice` instead of `unit_price`, sent as a string such as `"4.50"`, not a
+number). A constraint failure (such as quantity 0) is a `validation_error` with the same details as
+REST; a missing or unknown field or a wrong scalar type is refused by the schema as `bad_request`.
 
 The generated CRUD routes are `GET/POST /api/customers`, `GET /api/customers/{id}`,
 `GET/POST /api/orders`, `GET/PATCH /api/orders/{id}`; in GraphQL `customers`, `customer`,
@@ -269,6 +272,10 @@ curl -s localhost:8000/api/customers -H "Authorization: Bearer $TOKEN" -H "X-Org
 curl -s localhost:8000/api/checkout -H "Authorization: Bearer $TOKEN" -H "X-Organization: 1" \
   -H 'content-type: application/json' \
   -d '{"customer_id": 1, "items": [{"sku": "TEA", "quantity": 3, "unit_price": "4.50"}]}'
+# The same checkout over GraphQL: object inputs are typed (CheckoutItemInput), with camelCase fields.
+curl -s localhost:8000/graphql -H "Authorization: Bearer $TOKEN" -H "X-Organization: 1" \
+  -H 'content-type: application/json' \
+  -d '{"query": "mutation($items: [CheckoutItemInput!]!) { checkout(customerId: 1, items: $items) { id total } }", "variables": {"items": [{"sku": "TEA", "quantity": 3, "unitPrice": "4.50"}]}}'
 curl -s localhost:8000/graphql -H "Authorization: Bearer $TOKEN" -H "X-Organization: 1" \
   -H 'content-type: application/json' \
   -d '{"query": "{ orders { items { id total status customer { name } } } }"}'

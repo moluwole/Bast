@@ -12,6 +12,7 @@ dist/
 # Tests and tools
 .pytest_cache/
 .coverage
+.coverage.*
 coverage.xml
 htmlcov/
 
@@ -21,7 +22,11 @@ bench/ladder/results.json
 # Local settings (APP_KEY, DATABASE_URL, mail credentials) and what running the shop writes
 .env
 *.db
+*.db-journal
+*.db-wal
+*.db-shm
 /storage/
+examples/shop/storage/
 
 # Editors and OS
 .idea/
@@ -29,3 +34,4 @@ bench/ladder/results.json
 *.swp
 *~
 .DS_Store
+._*

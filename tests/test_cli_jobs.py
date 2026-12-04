@@ -246,28 +246,48 @@ async def test_jobs_retry_takes_an_id_that_starts_with_a_dash(
     assert [(e.job_id, e.attempt) for e in await queued()] == [(DASH_ID, 0)]
 
 
-@pytest.mark.parametrize("job_id", [DASH_ID, "-h", "--help-me", "--"])
+@pytest.fixture
+def requeued(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """The ids `jobs:retry` asks to requeue, with no app or queue behind it (every one is found)."""
+    ids: list[str] = []
+
+    async def requeue(job_id: str) -> bool:
+        ids.append(job_id)
+        return True
+
+    monkeypatch.setattr(cli, "_queue_app", lambda ctx, what: (None, None))
+    monkeypatch.setattr(cli, "_requeue", requeue)
+    monkeypatch.setattr(cli, "_run_queue_command", lambda app, spec, coro, message: asyncio.run(coro))
+    return ids
+
+
+@pytest.mark.parametrize(
+    ("args", "job_id"),
+    [([DASH_ID], DASH_ID), (["-h"], "-h"), (["--help-me"], "--help-me"), (["--", DASH_ID], DASH_ID)],
+)
 def test_jobs_retry_reads_a_leading_dash_as_the_id_not_an_option(
-    fresh_process: None, project: Path, monkeypatch: pytest.MonkeyPatch, job_id: str
+    requeued: list[str], args: list[str], job_id: str
 ) -> None:
-    env = env_for(project, f"sqlite+aiosqlite:///{project}/w.db", redis_url=None, driver="memory")
-    for name, value in env.items():
-        monkeypatch.setenv(name, value)
-    monkeypatch.chdir(project)
-    monkeypatch.syspath_prepend(str(REPO))
-    sys.modules.pop("jobapp", None)
-    result = CliRunner().invoke(cli.main, ["--app", "jobapp:app", "jobs:retry", job_id])
-    sys.modules.pop("jobapp", None)
-    # the id was taken as JOB_ID: the command ran and refused the memory driver, not a usage error
-    assert result.exit_code == 2, result.output
-    assert "use QUEUE_DRIVER=redis" in result.output
-    assert "No such option" not in result.output and "Missing argument" not in result.output
+    result = CliRunner().invoke(cli.main, ["jobs:retry", *args])
+    assert result.exit_code == 0, result.output
+    assert requeued == [job_id]
+    assert f"Queued {job_id} again" in result.output
 
 
-def test_jobs_retry_still_shows_its_help() -> None:
-    result = CliRunner().invoke(cli.main, ["jobs:retry", "--help"])
+@pytest.mark.parametrize("args", [["--help"], ["abc", "--help"], ["--help", "abc"]])
+def test_jobs_retry_still_shows_its_help(requeued: list[str], args: list[str]) -> None:
+    result = CliRunner().invoke(cli.main, ["jobs:retry", *args])
     assert result.exit_code == 0, result.output
     assert "Queue the parked job JOB_ID again" in result.output
+    assert requeued == []
+
+
+@pytest.mark.parametrize("args", [[], ["--"]])
+def test_jobs_retry_without_an_id_is_a_usage_error(requeued: list[str], args: list[str]) -> None:
+    result = CliRunner().invoke(cli.main, ["jobs:retry", *args])
+    assert result.exit_code == 2, result.output
+    assert "Missing argument 'JOB_ID'" in result.output
+    assert requeued == []
 
 
 @redis_only

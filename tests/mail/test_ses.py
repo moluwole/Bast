@@ -1,13 +1,19 @@
 """The SES transport over a recording `httpx.MockTransport`: the transport test suite, the request
 shape and its Signature V4, the raw MIME, error-code classification, secret handling, options."""
 
+import asyncio
 import base64
 import json
 import logging
+import os
+import subprocess
 import sys
+import time
 from datetime import UTC, datetime
 from email import message_from_bytes, policy
 from email.message import EmailMessage
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Literal
 
 import httpx
@@ -384,3 +390,228 @@ async def test_ses_sends_no_email_tags_when_none_are_valid() -> None:
     await transport.send(Message(to=("a@example.com",), subject="Hi", text="x", tags={"bad tag": "v"}), sender="n@example.com")
     await transport.close()
     assert "EmailTags" not in json.loads(backend.requests[0].content)
+
+
+# --- credentials from AWS's standard chain -------------------------------------------------------
+
+CHAIN_KEY = "AKIACHAINKEYID0000"
+CHAIN_SECRET = "chainSECRETvalue/abcdefghijklmnopqrstu"
+CHAIN_TOKEN = "CHAINSESSIONTOKENvalue0123456789"
+
+
+@pytest.fixture
+def aws_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    """No real AWS: no ambient credentials or profile, no instance-metadata lookup, empty temp files."""
+    for name in list(os.environ):
+        if name.startswith("AWS_"):
+            monkeypatch.delenv(name)
+    config, credentials = tmp_path / "config", tmp_path / "credentials"
+    config.write_text("")
+    credentials.write_text("")
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(config))
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(credentials))
+    monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+    return tmp_path
+
+
+def _credential(request: httpx.Request) -> str:
+    """The access key id the request was signed with."""
+    return request.headers["authorization"].split("Credential=", 1)[1].split("/", 1)[0]
+
+
+def chain(client: httpx.AsyncClient, **options: object) -> SesTransport:
+    return SesTransport(None, None, "eu-west-1", client=client, clock=lambda: NOW, **options)  # type: ignore[arg-type]
+
+
+async def test_ses_static_keys_still_work(aws_env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", CHAIN_KEY)
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", CHAIN_SECRET)
+    backend = Backend(OK)
+    transport = build(backend.client())
+    await transport.send(SIMPLE, sender="n@example.com")
+    await transport.close()
+    assert _credential(backend.requests[0]) == KEY  # explicit keys win over the ambient chain
+
+
+async def test_ses_default_chain_from_environment(aws_env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", CHAIN_KEY)
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", CHAIN_SECRET)
+    backend = Backend(OK)
+    transport = chain(backend.client())
+    await transport.send(SIMPLE, sender="n@example.com")
+    await transport.close()
+    request = backend.requests[0]
+    assert _credential(request) == CHAIN_KEY
+    assert "x-amz-security-token" not in request.headers
+    expected = sign_request(
+        method="POST", url=URL, headers={"Content-Type": "application/json"}, body=request.content,
+        key=CHAIN_KEY, secret=CHAIN_SECRET, region="eu-west-1", service="ses", now=NOW,
+    )
+    assert request.headers["authorization"] == expected["Authorization"]
+
+
+async def test_ses_profile_from_aws_config_file(aws_env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (aws_env / "credentials").write_text(
+        f"[mailer]\naws_access_key_id = {CHAIN_KEY}\naws_secret_access_key = {CHAIN_SECRET}\n"
+        "[default]\naws_access_key_id = AKIADEFAULTPROFILE00\naws_secret_access_key = defaultsecret\n"
+    )
+    backend = Backend(OK)
+    transport = chain(backend.client(), profile="mailer")
+    await transport.send(SIMPLE, sender="n@example.com")
+    await transport.close()
+    assert _credential(backend.requests[0]) == CHAIN_KEY
+
+
+async def test_ses_session_token_signed(aws_env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", CHAIN_KEY)
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", CHAIN_SECRET)
+    monkeypatch.setenv("AWS_SESSION_TOKEN", CHAIN_TOKEN)
+    backend = Backend(OK)
+    transport = chain(backend.client())
+    await transport.send(SIMPLE, sender="n@example.com")
+    await transport.close()
+    request = backend.requests[0]
+    assert request.headers["x-amz-security-token"] == CHAIN_TOKEN
+    assert "x-amz-security-token" in request.headers["authorization"]
+
+
+class FakeCredentials:
+    """What aiobotocore's refreshable credentials look like to the transport: a fresh frozen triple
+    each time it is asked, as when the provider re-reads near expiry."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def get_frozen_credentials(self) -> SimpleNamespace:
+        self.calls += 1
+        return SimpleNamespace(
+            access_key=f"AKIAROTATED{self.calls:07d}", secret_key=f"{CHAIN_SECRET}-{self.calls}", token=f"{CHAIN_TOKEN}-{self.calls}"
+        )
+
+
+def fake_session(monkeypatch: pytest.MonkeyPatch, credentials: object, *, seen: list[str | None] | None = None,
+                 delay: float = 0.0) -> None:
+    class FakeSession:
+        def __init__(self, profile: str | None = None) -> None:
+            if seen is not None:
+                seen.append(profile)
+
+        async def get_credentials(self) -> object:
+            if delay:
+                await asyncio.sleep(delay)
+            return credentials
+
+    import aiobotocore.session
+
+    monkeypatch.setattr(aiobotocore.session, "get_session", lambda: FakeSession())
+
+
+async def test_ses_refreshes_expiring_credentials(aws_env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    credentials = FakeCredentials()
+    fake_session(monkeypatch, credentials)
+    backend = Backend(OK)
+    transport = chain(backend.client())
+    await transport.send(SIMPLE, sender="n@example.com")
+    await transport.send(SIMPLE, sender="n@example.com")
+    await transport.close()
+    first, second = backend.requests
+    assert _credential(first) == "AKIAROTATED0000001" and _credential(second) == "AKIAROTATED0000002"
+    assert first.headers["x-amz-security-token"] == f"{CHAIN_TOKEN}-1"
+    assert second.headers["x-amz-security-token"] == f"{CHAIN_TOKEN}-2"
+
+
+async def test_ses_chain_credentials_never_leak(aws_env: Path, monkeypatch: pytest.MonkeyPatch,
+                                                caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG)
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", CHAIN_KEY)
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", CHAIN_SECRET)
+    monkeypatch.setenv("AWS_SESSION_TOKEN", CHAIN_TOKEN)
+
+    def reject(request: httpx.Request) -> httpx.Response:
+        return _error(403, "SignatureDoesNotMatch", message=f"bad {CHAIN_SECRET} {CHAIN_TOKEN}")
+
+    transport = chain(responder(reject))
+    with pytest.raises(PermanentMailError) as rejected:
+        await transport.send(SIMPLE, sender="n@example.com")
+    for text in (repr(transport), str(transport), str(rejected.value), repr(rejected.value)):
+        assert CHAIN_SECRET not in text and CHAIN_TOKEN not in text
+    await transport.close()
+    assert CHAIN_SECRET not in caplog.text and CHAIN_TOKEN not in caplog.text
+
+
+def test_ses_no_credentials_named_at_startup(aws_env: Path) -> None:
+    with pytest.raises(ConfigurationError) as info:
+        transport_factory("ses")({"region": "eu-west-1"})
+    text = str(info.value)
+    assert "SES_KEY" in text and "SES_SECRET" in text and "profile" in text and "role" in text
+
+
+def test_ses_unknown_profile_is_named_at_startup(aws_env: Path) -> None:
+    with pytest.raises(ConfigurationError, match="'ghost'"):
+        transport_factory("ses")({"region": "eu-west-1", "profile": "ghost"})
+
+
+@pytest.mark.parametrize("given", ["key", "secret"])
+def test_ses_one_static_half_is_refused_at_startup(aws_env: Path, given: str) -> None:
+    other = "secret" if given == "key" else "key"
+    with pytest.raises(ConfigurationError, match=f"'{other}'"):
+        transport_factory("ses")({given: "x", "region": "eu-west-1"})
+
+
+def test_ses_startup_with_chain_credentials_builds_a_transport(aws_env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", CHAIN_KEY)
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", CHAIN_SECRET)
+    transport = transport_factory("ses")({"region": "eu-west-1"})
+    assert isinstance(transport, SesTransport)
+    assert CHAIN_SECRET not in repr(transport) and CHAIN_KEY not in repr(transport)
+
+
+async def test_ses_startup_check_works_inside_a_running_loop(aws_env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", CHAIN_KEY)
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", CHAIN_SECRET)
+    assert isinstance(transport_factory("ses")({"region": "eu-west-1"}), SesTransport)
+
+
+def test_ses_startup_resolution_is_bounded(aws_env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from bast.mail.transports import aws_credentials
+
+    fake_session(monkeypatch, FakeCredentials(), delay=30)
+    monkeypatch.setattr(aws_credentials, "STARTUP_TIMEOUT", 0.2)
+    started = time.monotonic()
+    with pytest.raises(ConfigurationError, match="did not finish"):
+        transport_factory("ses")({"region": "eu-west-1"})
+    assert time.monotonic() - started < 5
+
+
+def test_ses_profile_reaches_the_resolver(aws_env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[str | None] = []
+    fake_session(monkeypatch, FakeCredentials(), seen=seen)
+    monkeypatch.setattr("aiobotocore.session.get_session", lambda: _ProfileSession(seen))
+    transport_factory("ses")({"region": "eu-west-1", "profile": "mailer"})
+    assert seen and set(seen) == {"mailer"}
+
+
+class _ProfileSession:
+    def __init__(self, seen: list[str | None]) -> None:
+        self._seen = seen
+
+    def set_config_variable(self, name: str, value: str | None) -> None:
+        assert name == "profile"
+        self._seen.append(value)
+
+    async def get_credentials(self) -> object:
+        return FakeCredentials()
+
+
+def test_missing_aiobotocore_names_extra_only_when_the_chain_is_needed(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "aiobotocore", None)
+    monkeypatch.setitem(sys.modules, "aiobotocore.session", None)
+    assert isinstance(transport_factory("ses")({"key": KEY, "secret": SECRET, "region": "eu-west-1"}), SesTransport)
+    with pytest.raises(ConfigurationError) as info:
+        transport_factory("ses")({"region": "eu-west-1"})
+    assert "bast[ses]" in str(info.value) and "aiobotocore" in str(info.value)
+
+
+def test_importing_bast_mail_does_not_import_aiobotocore() -> None:
+    code = "import sys, bast.mail, bast.mail.transports.ses, bast.mail.mailers; assert 'aiobotocore' not in sys.modules"
+    subprocess.run([sys.executable, "-c", code], check=True)

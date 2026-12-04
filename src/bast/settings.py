@@ -35,6 +35,8 @@ class Settings(BaseSettings):
     ses_key: str | None = None
     ses_secret: SecretStr | None = None
     ses_region: str | None = None
+    ses_profile: str | None = None
+    """The `~/.aws` profile SES takes credentials from when `ses_key`/`ses_secret` are not set (else AWS's default chain)."""
     queue_driver: Literal["redis", "memory"] = "redis"
     """Where the `jobs` feature queues work: Redis (the default) or in this process (tests, scripts)."""
     redis_url: SecretStr | None = None

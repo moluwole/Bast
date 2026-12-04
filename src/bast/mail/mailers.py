@@ -234,10 +234,17 @@ def _settings_options(settings: Settings, name: str) -> tuple[str, dict[str, Any
             _need(name, {"RESEND_KEY": settings.resend_key})
             return name, {"key": _secret(settings.resend_key)}, sender
         case "ses":
-            _need(name, {"SES_KEY": settings.ses_key, "SES_SECRET": settings.ses_secret, "SES_REGION": settings.ses_region})
+            _need(name, {"SES_REGION": settings.ses_region})
+            if settings.ses_key or settings.ses_secret:  # static keys: both; neither means AWS's credential chain
+                _need(name, {"SES_KEY": settings.ses_key, "SES_SECRET": settings.ses_secret})
             return (
                 name,
-                {"key": settings.ses_key, "secret": _secret(settings.ses_secret), "region": settings.ses_region},
+                {
+                    "key": settings.ses_key,
+                    "secret": _secret(settings.ses_secret),
+                    "region": settings.ses_region,
+                    "profile": settings.ses_profile,
+                },
                 sender,
             )
         case _:

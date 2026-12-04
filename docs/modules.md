@@ -498,7 +498,7 @@ names one built-in transport, configured from the environment:
 | `smtp` | `MAIL_HOST`, `MAIL_FROM_ADDRESS` | `MAIL_PORT` (587), `MAIL_USERNAME`, `MAIL_PASSWORD` |
 | `mailgun` | `MAILGUN_DOMAIN`, `MAILGUN_SECRET`, `MAIL_FROM_ADDRESS`; `pip install "Bast[mailgun]"` | `MAILGUN_ENDPOINT` (`https://api.mailgun.net`; the EU is `https://api.eu.mailgun.net`) |
 | `resend` | `RESEND_KEY`, `MAIL_FROM_ADDRESS`; `pip install "Bast[resend]"` | |
-| `ses` | `SES_KEY`, `SES_SECRET`, `SES_REGION`, `MAIL_FROM_ADDRESS`; `pip install "Bast[ses]"` | |
+| `ses` | `SES_REGION`, `MAIL_FROM_ADDRESS`; `pip install "Bast[ses]"`; credentials: `SES_KEY` + `SES_SECRET` (both), or AWS's credential chain (see below) | `SES_PROFILE` (an `~/.aws` profile for the chain) |
 
 `MAIL_FROM_ADDRESS` is the default from address. A delivering mailer with no from address, a
 missing credential or a missing extra stops startup with a message naming what to set or install.
@@ -530,12 +530,23 @@ Options by transport (each also takes `timeout`, in seconds, default 30, except 
 | `smtp` | `host` (required), `port` (587), `username`, `password` |
 | `mailgun` | `domain`, `secret` (required), `endpoint` |
 | `resend` | `key` (required), `endpoint` |
-| `ses` | `key`, `secret`, `region` (required), `token` (a session token), `endpoint` |
+| `ses` | `region` (required); `key` and `secret` (both or neither), `token` (a session token), `profile` (with neither key nor secret), `endpoint` |
 | `failover` | `mailers`: the list of mailer names to try, in order |
 
 SMTP uses implicit TLS on port 465, STARTTLS whenever the server offers it, and refuses to send
 credentials over a connection without TLS. SES is called through the SES v2 API with Bast's own
-request signing (no AWS SDK); the HTTP transports need only `httpx`. A `failover` mailer tries each
+request signing (no AWS SDK); the HTTP transports need only `httpx`.
+
+SES credentials: with `SES_KEY` and `SES_SECRET` (a mailer's `key` and `secret`) Bast signs with
+those. With neither, it reads AWS's standard credential chain through aiobotocore (installed by
+`Bast[ses]`): the `AWS_ACCESS_KEY_ID` family of environment variables, the `~/.aws` profile named
+by `SES_PROFILE` (a mailer's `profile`; else `AWS_PROFILE` or `default`), SSO, web-identity roles
+(IRSA) and the EC2, ECS or Lambda role. Credentials that expire (roles, SSO) are re-read when they
+near expiry, so a long-running app keeps signing with current ones; nothing is cached beyond what
+aiobotocore itself refreshes. At startup Bast resolves the chain once and refuses to start,
+naming `SES_KEY`/`SES_SECRET` or an AWS profile or role, if it finds nothing; that check gives up
+after 10 seconds, so an instance-metadata lookup that stalls off AWS cannot hang startup. Keys,
+secrets and tokens never appear in an error, a log line or a `repr`. A `failover` mailer tries each
 listed mailer in turn and moves on after any failure; if all fail, the error is retryable when any
 failure was retryable, else permanent. It has its own `from` (else `MAIL_FROM_ADDRESS`); each member
 still sends from its own address. A failover that names itself, an unknown mailer or forms a cycle

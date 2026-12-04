@@ -149,7 +149,7 @@ class HttpSession:
     ) -> None:
         self._provider = provider
         self._timeout = timeout
-        self._secrets = tuple(secrets)
+        self._secrets = secrets  # kept, not copied: a transport may add secrets it learns later
         self._client = client
         self._owned = client is None
         self._loop: asyncio.AbstractEventLoop | None = None

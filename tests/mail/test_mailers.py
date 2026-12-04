@@ -4,6 +4,7 @@ the `config/mail.py` loader, and the event-loop lifecycle of the HTTP transports
 import asyncio
 import importlib.metadata
 import json
+import os
 import sys
 import threading
 from collections.abc import Iterator, Mapping
@@ -586,3 +587,41 @@ def test_broken_entry_point_names_mailer_and_transport(monkeypatch: pytest.Monke
     with pytest.raises(ConfigurationError, match=r"'pm'.*'postmark'.*ImportError") as info:
         build({"pm": {"transport": "postmark"}}, mail_mailer="pm")
     assert "SECRET" not in str(info.value)
+
+
+# --- SES credentials: static keys, or AWS's chain -----------------------------------------------------
+
+
+@pytest.fixture
+def no_aws(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    for name in [n for n in os.environ if n.startswith("AWS_")]:
+        monkeypatch.delenv(name)
+    (tmp_path / "config").write_text("")
+    (tmp_path / "credentials").write_text("")
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "config"))
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "credentials"))
+    monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+
+
+def test_ses_without_keys_or_chain_credentials_is_named_at_startup_in_settings_mode(no_aws: None) -> None:
+    with pytest.raises(ConfigurationError) as info:
+        build(mail_mailer="ses", ses_region="eu-west-1", mail_from_address=FROM)
+    assert "SES_KEY" in str(info.value) and "SES_SECRET" in str(info.value) and "profile" in str(info.value)
+
+
+def test_ses_without_keys_or_chain_credentials_is_named_at_startup_in_config_mode(no_aws: None) -> None:
+    with pytest.raises(ConfigurationError, match=r"Mailer 'main'.*SES_KEY.*profile"):
+        build({"main": {"transport": "ses", "region": "eu-west-1", "from": FROM}}, mail_mailer="main")
+
+
+def test_ses_settings_mode_uses_the_chain_and_the_profile(no_aws: None, tmp_path: Any) -> None:
+    (tmp_path / "credentials").write_text("[mailer]\naws_access_key_id = AKIAPROFILEKEY00000\naws_secret_access_key = s3cr3t\n")
+    mailers = build(mail_mailer="ses", ses_region="eu-west-1", ses_profile="mailer", mail_from_address=FROM)
+    assert mailers.get().transport.region == "eu-west-1"  # type: ignore[attr-defined]
+    with pytest.raises(ConfigurationError, match="'ghost'"):
+        build(mail_mailer="ses", ses_region="eu-west-1", ses_profile="ghost", mail_from_address=FROM)
+
+
+def test_ses_settings_mode_one_static_half_is_named(no_aws: None) -> None:
+    with pytest.raises(ConfigurationError, match="SES_SECRET"):
+        build(mail_mailer="ses", ses_key="AK", ses_region="eu-west-1", mail_from_address=FROM)

@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from bast._context import context, system
+from bast._context import context, current_context, system
 from bast.auth import RefreshToken, decode_access_token, hash_token
 from bast.auth import actions as auth_actions
 from bast.auth.actions import Refresh, locked_lookup
@@ -83,6 +83,31 @@ async def test_concurrent_refresh_survives_a_new_token_that_sorts_before_the_old
     winners = [r for r in results if isinstance(r, dict)]
     assert len(winners) == 1, results
     assert winners[0]["refresh_token"] == plaintext
+
+
+async def test_reuse_detection_releases_its_row_lock_before_revoking_the_family(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A request never waits on its own lock. The family is revoked in a transaction of its own (so it
+    survives the refusal); the refusing action's transaction, which holds the presented token's row
+    lock, must have ended first. SQL Server's UPDATE scans and U-locks the rows it reads, the locked
+    one included, so it waited forever on the lock its own request still held."""
+    first = await register()
+    assert await _refresh(first["refresh_token"])  # rotates: the token is now revoked
+    revoke_family = auth_actions._revoke_family  # pyright: ignore[reportPrivateUsage]
+    open_transactions: list[bool] = []
+
+    async def revoke_family_and_record(user_id: int) -> None:
+        open_transactions.append(current_context().session.in_transaction())
+        await revoke_family(user_id)
+
+    monkeypatch.setattr(auth_actions, "_revoke_family", revoke_family_and_record)
+
+    assert isinstance(await _refresh(first["refresh_token"]), Unauthenticated)
+    assert open_transactions == [False]
+    async with context(actor=SYSTEM, org=None):
+        stored = await RefreshToken.where(user_id=decode_access_token(first["access_token"])).get()
+    assert len(stored) == 2 and all(t.revoked_at is not None for t in stored)
 
 
 @pytest.mark.parametrize(

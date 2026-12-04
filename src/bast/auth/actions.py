@@ -146,7 +146,10 @@ async def _revoke_refresh_tokens(ctx: Context, user_id: int) -> None:
 
 
 async def _revoke_family(user_id: int) -> None:
-    """Revoke every refresh token of `user_id` in its own transaction, so it survives the failing action."""
+    """Revoke every refresh token of `user_id` in its own transaction, so it survives the failing action.
+
+    The caller must hold no lock on those rows (end its transaction first): this is a second
+    connection, and it would wait on the caller's lock until the caller's transaction ends."""
     async with context(actor=_AUTH_ACTOR, org=None, label="auth.revoke_refresh_tokens") as own:
         await _revoke_refresh_tokens(own, user_id)
 
@@ -261,7 +264,13 @@ class Refresh(Action):
             raise Unauthenticated(_BAD_REFRESH)
         if token.revoked_at is not None:
             # A revoked token presented again: assume it was stolen and sign the user out everywhere.
-            await _revoke_family(token.user_id)
+            # The revocation runs in a transaction of its own so it survives this refusal, and this
+            # transaction ends first: it holds the token's row lock, and the revocation's UPDATE may
+            # read that row (SQL Server scans and U-locks the rows it reads), waiting forever on a
+            # lock its own request holds. Ending it loses nothing: the refusal rolls it back anyway.
+            user_id = token.user_id
+            await ctx.session.rollback()
+            await _revoke_family(user_id)
             raise Unauthenticated(_BAD_REFRESH)
         now = utcnow()
         if token.expires_at <= now:

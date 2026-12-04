@@ -28,3 +28,26 @@ def test_unparsable_type_rendering_is_a_command_error(monkeypatch: pytest.Monkey
     monkeypatch.setattr(backfill, "render_python_code", lambda *args, **kwargs: "op.something_else()")  # pyright: ignore[reportUnknownLambdaType]
     with pytest.raises(CommandError, match=r"Alembic \d.*op\.something_else"):
         backfill._type_code(fields.ID_TYPE)  # pyright: ignore[reportPrivateUsage]
+
+
+def test_for_update_is_the_one_lock_builder_and_can_share_the_key() -> None:
+    """Cody minor 4: `for_update(..., key_share=True)` is FOR NO KEY UPDATE on PostgreSQL (a referencing
+    insert is not blocked), FOR UPDATE on MySQL and MariaDB, the UPDLOCK hint on SQL Server."""
+    import sqlalchemy as sa
+    from sqlalchemy.dialects import mssql, mysql, postgresql
+
+    table = sa.Table("t", sa.MetaData(), sa.Column("id", sa.Integer, primary_key=True))
+    statement = sa.select(table.c.id)
+    shared = dialect.for_update(statement, table, key_share=True)
+    plain = dialect.for_update(statement, table)
+    assert str(shared.compile(dialect=postgresql.dialect())).endswith("FOR NO KEY UPDATE")
+    assert str(plain.compile(dialect=postgresql.dialect())).endswith("FOR UPDATE")
+    assert str(shared.compile(dialect=mysql.dialect())).endswith("FOR UPDATE")
+    assert "WITH (UPDLOCK, ROWLOCK)" in str(shared.compile(dialect=mssql.dialect()))
+
+
+def test_the_auth_actions_use_no_private_dialect_names() -> None:
+    from pathlib import Path
+
+    source = (Path(dialect.__file__).parents[1] / "auth" / "actions.py").read_text(encoding="utf-8")
+    assert "_SQLSERVER_LOCK_HINT" not in source and "reportPrivateUsage" not in source

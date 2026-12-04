@@ -87,11 +87,14 @@ def _ddl_warning(dialect: str) -> str | None:  # pyright: ignore[reportUnusedFun
     return _DDL_WARNING.format(dialect=dialect)
 
 
-def for_update(statement: Select[Any], table: Table) -> Select[Any]:
+def for_update(statement: Select[Any], table: Table, *, key_share: bool = False) -> Select[Any]:
     """`statement` reading `table`, with its rows locked until the transaction ends: `FOR UPDATE` on
     PostgreSQL, MySQL, MariaDB and Oracle; the table hint `_SQLSERVER_LOCK_HINT` on SQL Server; SQLite has no
-    row locks and ignores both."""
-    return statement.with_for_update().with_hint(table, _SQLSERVER_LOCK_HINT, dialect_name="mssql")
+    row locks and ignores both. The one place Bast builds a row lock.
+
+    `key_share=True`: on PostgreSQL `FOR NO KEY UPDATE`, which does not block a concurrent insert of a row
+    that references the locked one (a foreign key check takes `FOR KEY SHARE`); elsewhere the same lock."""
+    return statement.with_for_update(key_share=key_share).with_hint(table, _SQLSERVER_LOCK_HINT, dialect_name="mssql")
 
 
 def like_contains(text: str, dialect: str) -> str:

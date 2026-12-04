@@ -32,7 +32,7 @@ from pydantic import AfterValidator, Field, StringConstraints
 from sqlalchemy import CursorResult, Select, select, update
 
 from bast.actions import Action
-from bast.database.dialect import _SQLSERVER_LOCK_HINT, for_update  # pyright: ignore[reportPrivateUsage]
+from bast.database.dialect import for_update
 from bast.auth.models import ApiKey, PasswordReset, RefreshToken, User, UserRole
 from bast.auth.passwords import hash_password, verify_password
 from bast.auth.tokens import hash_token, issue_access_token, new_api_key, new_opaque_token
@@ -205,13 +205,8 @@ async def locked_user(ctx: Context, user_id: int) -> User | None:
     On PostgreSQL the lock is FOR NO KEY UPDATE: it does not block a concurrent insert of a row that
     references the user (a foreign key takes FOR KEY SHARE), as FOR UPDATE would."""
     table = User.__table__
-    statement = (
-        select(User)
-        .where(table.c.id == user_id)
-        .with_for_update(key_share=True)
-        .with_hint(table, _SQLSERVER_LOCK_HINT, dialect_name="mssql")
-        .execution_options(populate_existing=True)
-    )
+    statement = for_update(select(User).where(table.c.id == user_id), table, key_share=True)
+    statement = statement.execution_options(populate_existing=True)
     return (await ctx.session.execute(statement)).scalars().first()
 
 

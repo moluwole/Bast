@@ -8,6 +8,7 @@ from typing import Any, Literal
 
 import pytest
 import sqlalchemy as sa
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy import Boolean, DateTime, Index, String, Text, UniqueConstraint
 from sqlalchemy.dialects import mssql, mysql, oracle, postgresql, sqlite
 
@@ -16,7 +17,7 @@ from bast._context import context, system
 from bast.database import Database
 from bast.errors import ConfigurationError
 from bast.models import registry
-from bast.models.fields import UTCDateTime, string_type
+from bast.models.fields import UTCDateTime, column_type, server_utc_now, string_type
 from bast.models.migrate import compare_type, render_item
 from bast.organizations import Organization
 from bast.organizations import backfill
@@ -137,21 +138,139 @@ async def test_timestamps_keep_microseconds(database: Database) -> None:
         assert loaded.created_at.utcoffset().total_seconds() == 0
 
 
-async def test_unique_lowercased_fields_identical(database: Database) -> None:
-    from sqlalchemy.exc import IntegrityError
+async def _with_code_table(database: Database, model: type[Model]) -> None:
+    registry.configure(features=ALL)
+    table = registry.metadata.tables[model.__bast__.table_name]
+    async with database.engine.begin() as conn:
+        await conn.run_sync(table.create)
 
-    async with context(actor=system("t"), org=None) as ctx:
-        ctx.session.add(Organization(name="Acme", slug="acme"))
-        ctx.session.add(User(email="dup@example.com", password_hash="x", name="A"))
-    for build in (
-        lambda: User(email="dup@example.com", password_hash="y", name="B"),
-        lambda: Organization(name="Other", slug="acme"),
-    ):
-        with pytest.raises(IntegrityError):
+
+async def _drop_code_table(database: Database, model: type[Model]) -> None:
+    table = registry.metadata.tables[model.__bast__.table_name]
+    async with database.engine.begin() as conn:
+        await conn.run_sync(table.drop)
+
+
+async def test_string_equality_and_uniqueness_are_case_and_accent_sensitive(database: Database) -> None:
+    """Like Postgres: "ABC" and "abc", "resume" and "resume with accents" are different values everywhere."""
+    with registry._registry_snapshot():  # pyright: ignore[reportPrivateUsage]
+
+        class PortableCode(Model):
+            code: str = field(unique=True, max_length=40)
+
+            class Meta:
+                global_model = True
+
+        await _with_code_table(database, PortableCode)
+        try:
+            values = ["ABC", "abc", "resume", "r\u00e9sum\u00e9", "Resume"]
             async with context(actor=system("t"), org=None) as ctx:
-                ctx.session.add(build())
+                for value in values:
+                    ctx.session.add(PortableCode(code=value))
+            async with context(actor=system("t"), org=None):
+                for value in values:
+                    assert [row.code for row in await PortableCode.where(code=value).get()] == [value]
+            with pytest.raises(IntegrityError):
+                async with context(actor=system("t"), org=None) as ctx:
+                    ctx.session.add(PortableCode(code="abc"))
+        finally:
+            await _drop_code_table(database, PortableCode)
+
+
+async def test_non_ascii_text_round_trips(database: Database) -> None:
+    samples = ["\u0141ukasz", "\u674e", "\U0001f600 ok", "caf\u00e9"]
+    with registry._registry_snapshot():  # pyright: ignore[reportPrivateUsage]
+
+        class PortableName(Model):
+            short: str = field(unique=True, max_length=40)
+            long: str
+
+            class Meta:
+                global_model = True
+
+        await _with_code_table(database, PortableName)
+        try:
+            async with context(actor=system("t"), org=None) as ctx:
+                for sample in samples:
+                    ctx.session.add(PortableName(short=sample, long=sample * 3))
+            async with context(actor=system("t"), org=None):
+                for sample in samples:
+                    [row] = await PortableName.where(short=sample).get()
+                    assert (row.short, row.long) == (sample, sample * 3)
+        finally:
+            await _drop_code_table(database, PortableName)
+
+
+def test_strings_compile_with_portable_collations() -> None:
+    bounded = string_type(max_length=40, indexed=True, model="M", field="f")
+    unbounded = string_type(max_length=None, indexed=False, model="M", field="f")
+    mssql_collation = "Latin1_General_100_CS_AS_SC"
+    assert str(bounded.compile(dialect=mssql.dialect())) == f"NVARCHAR(40) COLLATE {mssql_collation}"
+    assert str(unbounded.compile(dialect=mssql.dialect())) == f"NVARCHAR(max) COLLATE {mssql_collation}"
+    for name in (False, True):
+        dialect = mysql.dialect(is_mariadb=name)
+        assert str(bounded.compile(dialect=dialect)) == "VARCHAR(40) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"
+        assert str(unbounded.compile(dialect=dialect)) == "TEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"
+    assert str(bounded.compile(dialect=postgresql.dialect())) == "VARCHAR(40)"
+    assert str(unbounded.compile(dialect=postgresql.dialect())) == "TEXT"
+    assert str(bounded.compile(dialect=sqlite.dialect())) == "VARCHAR(40)"
+
+
+def test_literal_columns_get_the_same_collations() -> None:
+    literal = column_type(Literal["a", "bcd"], None)
+    assert str(literal.compile(dialect=mssql.dialect())) == "NVARCHAR(3) COLLATE Latin1_General_100_CS_AS_SC"
+    assert str(literal.compile(dialect=mysql.dialect())) == "VARCHAR(3) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"
+
+
+def test_column_type_delegates_to_string_type() -> None:
+    for length in (None, 25):
+        mine = column_type(str, length)
+        theirs = string_type(max_length=length, indexed=False, model="M", field="f")
+        for dialect in (mssql.dialect(), mysql.dialect(), postgresql.dialect()):
+            assert str(mine.compile(dialect=dialect)) == str(theirs.compile(dialect=dialect))
+
+
+def test_indexed_str_over_the_key_limit_is_refused() -> None:
+    with pytest.raises(ConfigurationError) as excinfo:
+
+        class PortableLongKey(Model):
+            code: str = field(unique=True, max_length=769)
+
+    message = str(excinfo.value)
+    assert "PortableLongKey.code" in message and "768" in message
+    assert "PortableLongKey" not in registry.models
+    assert isinstance(string_type(max_length=768, indexed=True, model="M", field="f"), String)
+    assert isinstance(string_type(max_length=5000, indexed=False, model="M", field="f"), String)
+
+
+def test_server_timestamp_defaults_are_utc_per_dialect() -> None:
+    default = server_utc_now()
+    assert str(default.compile(dialect=mysql.dialect())) == "UTC_TIMESTAMP(6)"
+    assert str(default.compile(dialect=mysql.dialect(is_mariadb=True))) == "UTC_TIMESTAMP(6)"
+    assert str(default.compile(dialect=mssql.dialect())) == "SYSUTCDATETIME()"
+    for dialect in (postgresql.dialect(), sqlite.dialect(), oracle.dialect()):
+        assert str(default.compile(dialect=dialect)) == str(sa.func.now().compile(dialect=dialect))
+    registry.configure(features=ALL)
+    created = registry.metadata.tables["users"].c["created_at"]
+    assert isinstance(created.server_default.arg, type(default))  # pyright: ignore[reportUnknownMemberType, reportOptionalMemberAccess, reportAttributeAccessIssue]
+
+
+async def test_audit_error_is_truncated_to_its_column(database: Database) -> None:
+    from bast.audit import AuditEntry, record
+
+    await record(
+        ctx_actor=system("t"),
+        organization_id=None,
+        action="x",
+        via="test",
+        record_id=None,
+        inputs={},
+        outcome="failed",
+        error="pkg." + "E" * 400,
+    )
     async with context(actor=system("t"), org=None):
-        assert [u.email for u in await User.where(email="dup@example.com").get()] == ["dup@example.com"]
+        [entry] = await AuditEntry.where(action="x").get()
+        assert entry.error == ("pkg." + "E" * 400)[:200]
 
 
 def _reflected(name: str) -> Any:
@@ -244,3 +363,47 @@ def test_utc_datetime_column_types_per_dialect() -> None:
     assert str(column.compile(dialect=mysql.dialect(is_mariadb=True))) == "DATETIME(6)"
     assert str(column.compile(dialect=mssql.dialect())) == "DATETIME2(6)"
     assert str(column.compile(dialect=oracle.dialect())) == "TIMESTAMP WITH TIME ZONE"
+
+
+def _ctx(dialect: str) -> Any:
+    return SimpleNamespace(dialect=SimpleNamespace(name=dialect))
+
+
+def test_compare_type_reports_postgres_timestamp_without_time_zone() -> None:
+    reflected = postgresql.TIMESTAMP(timezone=False)
+    assert compare_type(_ctx("postgresql"), None, None, reflected, UTCDateTime()) is not False
+    assert compare_type(_ctx("postgresql"), None, None, postgresql.TIMESTAMP(timezone=True), UTCDateTime()) is False
+
+
+def test_compare_type_reports_seconds_only_mysql_datetime() -> None:
+    assert compare_type(_ctx("mysql"), None, None, mysql.DATETIME(), UTCDateTime()) is True
+    assert compare_type(_ctx("mysql"), None, None, mysql.DATETIME(fsp=3), UTCDateTime()) is True
+    assert compare_type(_ctx("mysql"), None, None, mysql.DATETIME(fsp=6), UTCDateTime()) is False
+
+
+def test_compare_type_accepts_datetime2_as_reflected() -> None:
+    assert compare_type(_ctx("mssql"), None, None, mssql.DATETIME2(), UTCDateTime()) is False
+    assert compare_type(_ctx("mssql"), None, None, mssql.DATETIME2(7), UTCDateTime()) is False
+    assert compare_type(_ctx("mssql"), None, None, mssql.DATETIME2(3), UTCDateTime()) is True
+    assert compare_type(_ctx("mssql"), None, None, sa.DateTime(), UTCDateTime()) is True
+
+
+def test_compare_metadata_with_the_callback_reports_real_changes_only() -> None:
+    from alembic.autogenerate import compare_metadata
+    from alembic.migration import MigrationContext
+
+    engine = sa.create_engine("sqlite://")
+    old = sa.MetaData()
+    sa.Table(
+        "t", old, sa.Column("a", String(50)), sa.Column("b", sa.Integer()), sa.Column("c", String()), sa.Column("d", String(10))
+    )
+    old.create_all(engine)
+    new = sa.MetaData()
+    sa.Table(
+        "t", new, sa.Column("a", String(100)), sa.Column("b", sa.BigInteger()), sa.Column("c", Text()), sa.Column("d", String(10))
+    )
+    with engine.connect() as connection:
+        context_ = MigrationContext.configure(connection, opts={"compare_type": compare_type})
+        diffs = compare_metadata(context_, new)
+    changed = {entry[0][3] for entry in diffs if entry and entry[0][0] == "modify_type"}
+    assert changed == {"a", "b"}

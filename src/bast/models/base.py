@@ -33,7 +33,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Self, cast, get_args, get_origin
 
 from pydantic import BaseModel, TypeAdapter
-from sqlalchemy import Column, ForeignKey, MetaData, Table, UniqueConstraint, func
+from sqlalchemy import Column, ForeignKey, MetaData, Table, UniqueConstraint
 
 from bast._naming import snake_case
 from bast.errors import ConfigurationError, NotFound
@@ -48,6 +48,7 @@ from bast.models.fields import (
     UTCDateTime,
     column_type,
     literal_values,
+    server_utc_now,
     string_type,
     unwrap_optional,
 )
@@ -591,7 +592,7 @@ def _columns(fields: dict[str, FieldSpec], tenant: bool) -> list[Any]:
     # format (on SQLite, CURRENT_TIMESTAMP's format would not compare equal to bound values, which
     # breaks cursor pagination); the server default covers rows inserted outside Bast.
     items.append(
-        Column("created_at", UTCDateTime(), nullable=False, default=_utcnow, server_default=func.now())
+        Column("created_at", UTCDateTime(), nullable=False, default=_utcnow, server_default=server_utc_now())
     )
     items.append(
         Column(
@@ -600,7 +601,7 @@ def _columns(fields: dict[str, FieldSpec], tenant: bool) -> list[Any]:
             nullable=False,
             default=_utcnow,
             onupdate=_utcnow,
-            server_default=func.now(),
+            server_default=server_utc_now(),
         )
     )
     return items

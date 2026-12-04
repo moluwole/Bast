@@ -5,10 +5,10 @@ Bast internals. `compare_type` stops autogenerate reporting the same column as c
 a database reflects it under another name (MySQL's `TINYINT(1)` for a boolean, `LONGTEXT` for text).
 """
 
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from sqlalchemy import Boolean, DateTime, Text, types
-from sqlalchemy.dialects import mssql, mysql, oracle
+from sqlalchemy.dialects import mssql, mysql, oracle, postgresql
 
 from bast.models.fields import UTCDateTime
 
@@ -37,15 +37,15 @@ def compare_type(
 ) -> bool | None:
     """`False` when the database's type is a known equivalent of the model's, `None` to let Alembic decide.
 
-    Never `True`: real differences (a changed length, an integer where text belongs, a timestamp
-    that lost its microseconds) are left to Alembic's own comparison.
+    `True` only for a datetime that lost microseconds or the time zone; every other real difference
+    (a changed length, an integer where text belongs) is left to Alembic's own comparison.
     """
     if isinstance(metadata_type, Boolean) and _is_boolean_storage(inspected_type):
         return False
     if _is_unbounded_text(metadata_type) and _is_unbounded_text(inspected_type):
         return False
-    if isinstance(metadata_type, UTCDateTime) and _is_microsecond_datetime(inspected_type, _dialect_name(context)):
-        return False
+    if isinstance(metadata_type, UTCDateTime):
+        return _datetime_verdict(inspected_type, _dialect_name(context))
     return None
 
 
@@ -67,14 +67,20 @@ def _is_unbounded_text(reflected: Any) -> bool:
     return isinstance(reflected, types.String) and reflected.length is None
 
 
-def _is_microsecond_datetime(reflected: Any, dialect_name: str | None) -> bool:
-    """Whether the database's datetime keeps microseconds, as `UTCDateTime` needs."""
+def _datetime_verdict(reflected: Any, dialect_name: str | None) -> bool | None:
+    """`UTCDateTime` against a reflected datetime: `False` when equivalent, `True` when the column
+    would lose microseconds or the time zone, `None` when it is no datetime at all."""
+    if not isinstance(reflected, DateTime):
+        return None
     if isinstance(reflected, mysql.DATETIME):
-        return reflected.fsp == 6
+        return reflected.fsp != 6
     if isinstance(reflected, mssql.DATETIME2):
-        return reflected.precision == 6  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+        precision = cast(int | None, reflected.precision)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+        return precision is not None and precision < 6  # unspecified reflects as the default, 7
     if isinstance(reflected, mysql.TIMESTAMP | mssql.DATETIMEOFFSET | mssql.SMALLDATETIME | oracle.DATE):
-        return False
+        return True
     if dialect_name == "mssql":
-        return False  # a plain SQL Server DATETIME rounds to 3 ms
-    return isinstance(reflected, DateTime)
+        return True  # a plain SQL Server DATETIME rounds to 3 ms
+    if dialect_name in ("postgresql", "oracle") or isinstance(reflected, postgresql.TIMESTAMP | oracle.TIMESTAMP):
+        return not reflected.timezone  # these reflect the time zone: without it a real change
+    return False

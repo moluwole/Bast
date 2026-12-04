@@ -7,10 +7,12 @@ from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Any, Final, Literal, Union, get_args, get_origin
 
-from sqlalchemy import JSON, BigInteger, Boolean, Date, DateTime, Float, Integer, Numeric, String, Text
+from sqlalchemy import JSON, BigInteger, Boolean, Date, DateTime, Float, Integer, Numeric, String, Text, func
 from sqlalchemy.dialects import mssql, mysql, oracle
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.engine import Dialect
+from sqlalchemy.ext.compiler import compiles
+from sqlalchemy.sql import expression
 from sqlalchemy.types import TypeDecorator, TypeEngine
 
 from bast.errors import ConfigurationError
@@ -200,12 +202,12 @@ _SCALAR_TYPES: Final[dict[Any, TypeEngine[Any]]] = {
 def column_type(python_type: Any, max_length: int | None) -> TypeEngine[Any]:
     """The column type for a (non-optional) field type, or UnsupportedType."""
     if python_type is str:
-        return Text() if max_length is None else String(max_length)
+        return _portable_string(max_length)
     if max_length is not None:
         raise UnsupportedType
     choices = literal_values(python_type)
     if choices is not None:
-        return String(max(len(choice) for choice in choices))
+        return _portable_string(max(len(choice) for choice in choices))
     if is_json_dict(python_type):
         return JSON().with_variant(JSONB(), "postgresql")
     if isinstance(python_type, type) and python_type in _SCALAR_TYPES:
@@ -214,14 +216,66 @@ def column_type(python_type: Any, max_length: int | None) -> TypeEngine[Any]:
 
 
 
-def string_type(*, max_length: int | None, indexed: bool, model: str, field: str) -> TypeEngine[str]:
-    """`Text` for a free-text `str`, `String(max_length)` for a bounded one.
+MYSQL_COLLATION: Final = "utf8mb4_bin"
+MSSQL_COLLATION: Final = "Latin1_General_100_CS_AS_SC"
+MAX_KEY_LENGTH: Final = 768
+"""The longest indexed `str`: MySQL's 3072-byte key limit over utf8mb4's 4 bytes a character."""
 
-    A `str` that is unique, indexed or part of a key must be bounded: MySQL and SQL Server cannot
-    index unbounded text, so the model is refused up front on every database.
+
+def _portable_string(length: int | None) -> TypeEngine[str]:
+    """The one place a string column type is decided.
+
+    Equality and uniqueness are case- and accent-sensitive on every database, as on Postgres:
+    MySQL and MariaDB use `utf8mb4_bin`; SQL Server uses `NVARCHAR` (so non-Latin text survives)
+    with a case- and accent-sensitive collation that handles supplementary characters.
     """
-    if max_length is not None:
-        return String(max_length)
+    base: TypeEngine[str] = Text() if length is None else String(length)
+    return base.with_variant(
+        mysql.TEXT(charset="utf8mb4", collation=MYSQL_COLLATION)
+        if length is None
+        else mysql.VARCHAR(length, charset="utf8mb4", collation=MYSQL_COLLATION),
+        "mysql",
+        "mariadb",
+    ).with_variant(mssql.NVARCHAR(length, collation=MSSQL_COLLATION), "mssql")
+
+
+def string_type(*, max_length: int | None, indexed: bool, model: str, field: str) -> TypeEngine[str]:
+    """`Text` for a free-text `str`, `String(max_length)` for a bounded one (see `_portable_string`).
+
+    A `str` that is unique, indexed or part of a key must be bounded, and no longer than
+    `MAX_KEY_LENGTH`: MySQL and SQL Server cannot index unbounded or very long text, so the model
+    is refused up front on every database.
+    """
     if indexed:
-        raise ConfigurationError(f"{model}.{field}: a unique or indexed str field needs a length: add max_length")
-    return Text()
+        if max_length is None:
+            raise ConfigurationError(f"{model}.{field}: a unique or indexed str field needs a length: add max_length")
+        if max_length > MAX_KEY_LENGTH:
+            raise ConfigurationError(
+                f"{model}.{field}: a unique or indexed str field can be at most {MAX_KEY_LENGTH} characters "
+                f"(MySQL's key length limit); lower max_length"
+            )
+    return _portable_string(max_length)
+
+
+class server_utc_now(expression.FunctionElement[datetime]):  # noqa: N801
+    """The database's current UTC time, for `server_default`: `now()` where that is UTC (it is not
+    on MySQL, MariaDB and SQL Server, whose own clocks follow the server's time zone)."""
+
+    type = DateTime()
+    inherit_cache = True
+
+
+@compiles(server_utc_now)
+def _utc_now_default(element: Any, compiler: Any, **kw: Any) -> str:
+    return compiler.process(func.now(), **kw)
+
+
+@compiles(server_utc_now, "mysql")
+@compiles(server_utc_now, "mariadb")
+def _utc_now_mysql(element: Any, compiler: Any, **kw: Any) -> str:
+    return "UTC_TIMESTAMP(6)"
+
+
+@compiles(server_utc_now, "mssql")
+def _utc_now_mssql(element: Any, compiler: Any, **kw: Any) -> str:
+    return "SYSUTCDATETIME()"

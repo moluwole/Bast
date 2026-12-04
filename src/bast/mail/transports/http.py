@@ -80,12 +80,15 @@ def classify_response(
 
 
 def classify_exception(provider: str, error: Exception) -> MailError:
-    """Network errors and timeouts are worth retrying; an unusable URL is not. Names the class only."""
+    """Network errors, timeouts and undecodable responses are worth retrying; an unusable URL or
+    scheme and a redirect loop are not (the same configuration fails again). Names the class only."""
     import httpx  # the error came from httpx, so it is installed
 
     name = type(error).__name__
     if isinstance(error, httpx.InvalidURL):
         return PermanentMailError(f"{provider} endpoint is not a valid URL")
+    if isinstance(error, (httpx.UnsupportedProtocol, httpx.TooManyRedirects)):
+        return PermanentMailError(f"{provider} request failed: {name}")
     return RetryableMailError(f"{provider} request failed: {name}")
 
 
@@ -108,7 +111,7 @@ class HttpSession:
         outcome: Sent | MailError
         try:
             response = await self._client.post(url, **request)
-        except (httpx.TransportError, httpx.InvalidURL) as error:
+        except (httpx.RequestError, httpx.InvalidURL) as error:
             outcome = classify_exception(self._provider, error)
         else:
             outcome = classify_response(self._provider, response, secrets=self._secrets, id_field=id_field)

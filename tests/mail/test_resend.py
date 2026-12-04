@@ -200,3 +200,21 @@ def test_missing_httpx_names_extra(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(ConfigurationError) as info:
         transport_factory("resend")({"key": KEY})
     assert str(info.value) == "the resend transport needs bast[resend]: pip install 'bast[resend]'"
+
+
+@pytest.mark.parametrize(
+    ("error", "kind"),
+    [(httpx.DecodingError, RetryableMailError), (httpx.TooManyRedirects, PermanentMailError),
+     (httpx.UnsupportedProtocol, PermanentMailError)],
+)
+async def test_resend_other_request_errors_are_classified_without_chaining(error: type[httpx.RequestError], kind: type[Exception]) -> None:
+    def fail(request: httpx.Request) -> httpx.Response:
+        raise error(f"failed, auth was {request.headers['authorization']}", request=request)
+
+    transport = ResendTransport(KEY, client=responder(fail))
+    with pytest.raises(kind) as info:
+        await transport.send(Message(to=("a@example.com",), subject="Hi", text="x"), sender="n@example.com")
+    await transport.close()
+    assert isinstance(info.value, PermanentMailError) == (kind is PermanentMailError)
+    assert KEY not in str(info.value)
+    assert [info.value.__cause__, info.value.__context__] == [None, None]

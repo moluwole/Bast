@@ -196,3 +196,21 @@ def test_missing_httpx_names_extra(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_importing_the_mail_package_does_not_import_httpx() -> None:
     code = "import sys, bast.mail, bast.mail.transport; sys.exit('httpx' in sys.modules)"
     assert subprocess.run([sys.executable, "-c", code]).returncode == 0
+
+
+@pytest.mark.parametrize(
+    ("error", "kind"),
+    [(httpx.DecodingError, RetryableMailError), (httpx.TooManyRedirects, PermanentMailError),
+     (httpx.UnsupportedProtocol, PermanentMailError)],
+)
+async def test_mailgun_other_request_errors_are_classified_without_chaining(error: type[httpx.RequestError], kind: type[Exception]) -> None:
+    def fail(request: httpx.Request) -> httpx.Response:
+        raise error(f"failed, auth was {request.headers['authorization']}", request=request)
+
+    transport = MailgunTransport("mg.example.com", SECRET, client=responder(fail))
+    with pytest.raises(kind) as info:
+        await transport.send(Message(to=("a@example.com",), subject="Hi", text="x"), sender="n@example.com")
+    await transport.close()
+    assert isinstance(info.value, PermanentMailError) == (kind is PermanentMailError)
+    assert SECRET not in str(info.value)
+    assert [info.value.__cause__, info.value.__context__] == [None, None]

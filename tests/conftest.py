@@ -30,6 +30,58 @@ ALL_FEATURES: Final = ("database", "auth", "organizations", "audit", "mail")
 suite proves that with it off nothing changes."""
 
 
+def pytest_configure(config: pytest.Config) -> None:
+    """Under `pytest -n` (pytest-xdist), give each worker its own Postgres database and Redis db.
+
+    The suite shares one `TEST_DATABASE_URL` database (fixtures create and drop every table in it) and
+    one `TEST_REDIS_URL` keyspace (flushed around each Redis test), so parallel workers would wipe each
+    other's state. Each worker rewrites both variables before any test reads them: Postgres gets
+    `<name>_<worker>`, created when missing; Redis gets db `<worker number> + 1`. Serial runs are unchanged."""
+    worker = os.environ.get("PYTEST_XDIST_WORKER")  # gw0, gw1, ... in a worker; unset otherwise
+    if not worker:
+        return
+    number = int(worker.removeprefix("gw"))
+    if database_url := os.environ.get("TEST_DATABASE_URL"):
+        os.environ["TEST_DATABASE_URL"] = _worker_database(database_url, worker)
+    if redis_url := os.environ.get("TEST_REDIS_URL"):
+        os.environ["TEST_REDIS_URL"] = _worker_redis(redis_url, number)
+
+
+def _worker_database(url: str, worker: str) -> str:
+    """`url` naming the database `<name>_<worker>` on the same Postgres server, created if missing."""
+    from sqlalchemy.engine import make_url
+
+    base = make_url(url)
+    if not base.drivername.startswith("postgresql"):
+        return url  # a SQLite file is per test already
+    name = f"{base.database}_{worker}"
+
+    async def create() -> None:
+        import asyncpg  # pyright: ignore[reportMissingTypeStubs]
+
+        conn = await asyncpg.connect(base.set(drivername="postgresql").render_as_string(hide_password=False))
+        try:
+            if not await conn.fetchval("SELECT 1 FROM pg_database WHERE datname = $1", name):
+                await conn.execute(f'CREATE DATABASE "{name}"')
+        finally:
+            await conn.close()
+
+    import asyncio
+
+    asyncio.run(create())
+    return base.set(database=name).render_as_string(hide_password=False)
+
+
+def _worker_redis(url: str, number: int) -> str:
+    """`url` pointing at Redis db `number + 1` (db 0 stays for serial runs)."""
+    from urllib.parse import urlsplit
+
+    db = number + 1
+    if db > 15:
+        raise pytest.UsageError(f"Redis has 16 dbs: run at most 15 xdist workers with TEST_REDIS_URL (-n 15), not {number + 1}")
+    return urlsplit(url)._replace(path=f"/{db}").geturl()
+
+
 @pytest.fixture(autouse=True)
 def configured_models() -> None:
     """Every test starts with the model registry configured for every feature (the 0001 suite's

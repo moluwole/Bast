@@ -43,8 +43,9 @@ pip install -e ".[dev,postgres]"
 CI runs exactly these, on Python 3.12 and 3.13, and every one must pass before a pull request can merge.
 
 ```sh
-uv run pytest -q   # the test suite, on a throwaway SQLite database
-uv run pyright     # strict type checking: must report 0 errors
+uv run pytest -q        # the test suite, on a throwaway SQLite database
+uv run pytest -n auto   # the same, across every CPU (each worker gets its own Postgres database and Redis db)
+uv run pyright          # strict type checking: must report 0 errors
 ```
 
 With a pip-installed environment, run `pytest -q` and `pyright` directly.
@@ -65,7 +66,7 @@ TEST_REDIS_URL=redis://localhost:6379/0 pytest -q
 docker stop bast-test-redis
 ```
 
-The tests use their own `bast:test:` key prefix and delete every key under it before and after each test. Even so, point `TEST_REDIS_URL` at a throwaway Redis rather than one that holds data you care about. The `dev` extra already includes the `redis` package. It combines with `TEST_DATABASE_URL`.
+The tests use their own `bast:test:` key prefix and delete every key under it before and after each test. Even so, point `TEST_REDIS_URL` at a throwaway Redis rather than one that holds data you care about. Under `pytest -n`, worker *N* uses Redis db *N + 1* and the Postgres database `<name>_gwN` (created on first use) instead of the ones named in the URLs. The `dev` extra already includes the `redis` package. It combines with `TEST_DATABASE_URL`.
 
 Pull requests that change `src/bast/` or `bench/` also run the benchmark ladder against FastAPI (`.github/workflows/bench.yml`). It is not a required check, but read its result: a slowdown beyond the tolerance against `bench/ladder/baseline.json` is reported there (see `bench/RESULTS.md`).
 

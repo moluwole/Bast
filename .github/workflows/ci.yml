@@ -35,6 +35,7 @@ jobs:
 
   test-sqlite:
     runs-on: ubuntu-latest
+    timeout-minutes: 30  # a hang fails the job, not six hours later
     strategy:
       matrix:
         python-version: ["3.12", "3.13"]
@@ -63,6 +64,7 @@ jobs:
 
   test-postgres:
     runs-on: ubuntu-latest
+    timeout-minutes: 30  # a hang fails the job, not six hours later
     strategy:
       matrix:
         python-version: ["3.12", "3.13"]
@@ -104,6 +106,7 @@ jobs:
 
   test-mysql:
     runs-on: ubuntu-latest
+    timeout-minutes: 30  # a hang fails the job, not six hours later
     strategy:
       matrix:
         python-version: ["3.12", "3.13"]
@@ -146,6 +149,7 @@ jobs:
 
   test-mariadb:
     runs-on: ubuntu-latest
+    timeout-minutes: 30  # a hang fails the job, not six hours later
     strategy:
       matrix:
         python-version: ["3.12", "3.13"]
@@ -187,6 +191,7 @@ jobs:
 
   test-mssql:
     runs-on: ubuntu-latest
+    timeout-minutes: 30  # a hang fails the job, not six hours later
     strategy:
       matrix:
         python-version: ["3.12", "3.13"]
@@ -225,11 +230,13 @@ jobs:
           sudo ACCEPT_EULA=Y apt-get install -y msodbcsql18
           odbcinst -q -d -n "ODBC Driver 18 for SQL Server"
       - name: Create the test database
-        # The image has no POSTGRES_DB equivalent.
+        # The image has no POSTGRES_DB equivalent. Read committed snapshot isolation (RCSI) is what
+        # Bast requires on SQL Server: readers do not wait on writers, as on Postgres and MySQL.
         run: >-
           docker exec ${{ job.services.mssql.id }}
           /opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P Bast_Test_2026 -b
-          -Q "IF DB_ID('bast_test') IS NULL CREATE DATABASE bast_test"
+          -Q "IF DB_ID('bast_test') IS NULL CREATE DATABASE bast_test;
+          ALTER DATABASE bast_test SET READ_COMMITTED_SNAPSHOT ON"
       - uses: astral-sh/setup-uv@v6
         with:
           version: "0.11.21"

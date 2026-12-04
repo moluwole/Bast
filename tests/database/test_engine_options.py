@@ -121,12 +121,21 @@ async def test_mysql_session_is_strict(database: Database) -> None:
 
 async def test_dropped_connection_is_replaced(database: Database) -> None:
     dialect = dialect_name(database.engine)
-    if dialect not in ("postgresql", "mysql", "mariadb"):
+    if dialect not in ("postgresql", "mysql", "mariadb", "mssql"):
         pytest.skip("needs a server database")
-    pid_sql = "SELECT pg_backend_pid()" if dialect == "postgresql" else "SELECT CONNECTION_ID()"
+    # The server's id of the session (to kill it), and one of the connection (to tell a new one
+    # apart): the same on Postgres and MySQL; SQL Server reuses session ids at once, not connection ids.
+    pid_sql = {"postgresql": "SELECT pg_backend_pid()", "mssql": "SELECT @@SPID"}.get(dialect, "SELECT CONNECTION_ID()")
+    identity_sql = (
+        "SELECT CONVERT(varchar(36), connection_id) FROM sys.dm_exec_connections WHERE session_id = @@SPID"
+        if dialect == "mssql"
+        else pid_sql
+    )
     async with database.session() as session:
         pid = (await session.execute(text(pid_sql))).scalar_one()
-    admin = create_async_engine(database.url, poolclass=NullPool)
+        identity = (await session.execute(text(identity_sql))).scalar_one()
+    # Autocommit: SQL Server refuses KILL inside a transaction.
+    admin = create_async_engine(database.url, poolclass=NullPool, isolation_level="AUTOCOMMIT")
     try:
         async with admin.connect() as conn:
             if dialect == "postgresql":
@@ -137,4 +146,4 @@ async def test_dropped_connection_is_replaced(database: Database) -> None:
         await admin.dispose()
     async with database.session() as session:  # the pooled connection is dead; pre-ping replaces it
         assert (await session.execute(text("SELECT 1"))).scalar_one() == 1
-        assert (await session.execute(text(pid_sql))).scalar_one() != pid
+        assert (await session.execute(text(identity_sql))).scalar_one() != identity

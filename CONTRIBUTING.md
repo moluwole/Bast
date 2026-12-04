@@ -57,7 +57,15 @@ uv run pytest -q
 scripts/test-db stop mysql               # removes the container and its data
 ```
 
-The containers are named `bast-test-<database>` and use the same images as CI. Each database needs its driver extra: `--extra postgres` for Postgres, `--extra mysql` for MySQL and MariaDB (`dev` already includes both), and `--extra mssql` for SQL Server. SQL Server also needs Microsoft's ODBC driver installed on your machine (`msodbcsql18`, from Microsoft's package repository or `brew install microsoft/mssql-release/msodbcsql18`); on Apple Silicon its image runs under emulation. The benchmark ladder tests run only on Postgres and SQLite and are skipped on the others: the benchmark is Postgres-only by design.
+The containers are named `bast-test-<database>` and use the same images as CI. Each database needs its driver extra: `--extra postgres` for Postgres, `--extra mysql` for MySQL and MariaDB (`dev` already includes both), and `--extra mssql` for SQL Server. SQL Server also needs Microsoft's ODBC driver installed on your machine (`msodbcsql18`, from Microsoft's package repository or `brew install microsoft/mssql-release/msodbcsql18`); on Apple Silicon its image runs under emulation. Without the driver, run the suite inside a Linux container that has it and shares the database's network (the first run builds the image and installs the dependencies):
+
+```sh
+scripts/test-db start mssql
+scripts/test-db test mssql -q            # any pytest arguments; works for the other databases too
+scripts/test-db stop mssql
+```
+
+The script and CI create the SQL Server test database with `READ_COMMITTED_SNAPSHOT ON` (read committed snapshot isolation), which Bast requires on SQL Server: without it a read waits on another transaction's uncommitted write. On SQL Server the test suite also sets `LOCK_TIMEOUT` to 10 seconds on every connection (SQL Server waits forever by default), so a test that blocks on a lock fails with error 1222 instead of hanging. The benchmark ladder tests run only on Postgres and SQLite and are skipped on the others: the benchmark is Postgres-only by design.
 
 The jobs tests run on the in-process queue always, and on Redis too when `TEST_REDIS_URL` is set (without it the Redis ones are skipped). CI sets `TEST_REDIS_URL=redis://localhost:6379/0` against a `redis:7` service. To do the same locally:
 

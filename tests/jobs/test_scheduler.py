@@ -3,6 +3,7 @@ a fire left unqueued is retried, and one entry never holds up another."""
 
 import asyncio
 import logging
+import re
 from datetime import UTC, datetime
 
 import httpx
@@ -352,9 +353,10 @@ async def test_organization_ids_are_read_as_ids_only_in_pages(build: Build, monk
     assert sorted(e.organization_id or 0 for e in await queued()) == org_ids
     assert len(statements) == 3  # 2 + 2 + 1
     for statement in statements:
-        selected = statement.split(" from ")[0]
+        # The page size is LIMIT n, or SQL Server's TOP n.
+        selected = re.sub(r"^select top \S+ ", "select ", statement.split(" from ")[0])
         assert selected == "select organizations.id", statement
-        assert " limit " in statement
+        assert " limit " in statement or statement.startswith("select top "), statement
 
 
 async def test_per_organization_fires_are_queued_concurrently_up_to_the_limit(

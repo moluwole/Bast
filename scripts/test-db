@@ -3,6 +3,10 @@
 #
 #   scripts/test-db start <postgres|mysql|mariadb|mssql>   start it on a free port, print the URL to export
 #   scripts/test-db stop  <postgres|mysql|mariadb|mssql>   remove it (and its data)
+#   scripts/test-db test  <postgres|mysql|mariadb|mssql> [pytest args]
+#       run the suite inside a linux/amd64 Python container (with Microsoft's ODBC driver) that
+#       shares the started database's network: SQL Server without installing msodbcsql18 locally.
+#       TEST_REDIS_URL is passed through; it must be reachable from inside the database's network.
 #
 # Then:  export TEST_DATABASE_URL=<printed url>; uv run pytest -q
 #
@@ -13,13 +17,15 @@
 set -euo pipefail
 
 usage() {
-  echo "usage: $0 start|stop postgres|mysql|mariadb|mssql" >&2
+  echo "usage: $0 start|stop|test postgres|mysql|mariadb|mssql [pytest args]" >&2
   exit 2
 }
 
-[[ $# -eq 2 ]] || usage
+[[ $# -ge 2 ]] || usage
 action=$1
 db=$2
+shift 2
+[[ $action == test || $# -eq 0 ]] || usage
 
 PASSWORD=bast
 MSSQL_PASSWORD=Bast_Test_2026
@@ -29,6 +35,7 @@ case $db in
     port=5432
     args=(-e POSTGRES_PASSWORD="$PASSWORD" -e POSTGRES_DB=bast_test)
     ready=(pg_isready -h 127.0.0.1 -U postgres -d bast_test)
+    extra=postgres
     url_for() { echo "postgresql+asyncpg://postgres:$PASSWORD@127.0.0.1:$1/bast_test"; }
     ;;
   mysql)
@@ -37,6 +44,7 @@ case $db in
     args=(-e MYSQL_ROOT_PASSWORD="$PASSWORD" -e MYSQL_DATABASE=bast_test)
     # Over TCP, so the entrypoint's socket-only bootstrap server never counts as ready.
     ready=(mysqladmin ping -h 127.0.0.1 -uroot -p"$PASSWORD" --silent)
+    extra=mysql
     url_for() { echo "mysql+asyncmy://root:$PASSWORD@127.0.0.1:$1/bast_test?charset=utf8mb4"; }
     ;;
   mariadb)
@@ -44,6 +52,7 @@ case $db in
     port=3306
     args=(-e MARIADB_ROOT_PASSWORD="$PASSWORD" -e MARIADB_DATABASE=bast_test)
     ready=(healthcheck.sh --connect --innodb_initialized)
+    extra=mysql
     url_for() { echo "mariadb+asyncmy://root:$PASSWORD@127.0.0.1:$1/bast_test?charset=utf8mb4"; }
     ;;
   mssql)
@@ -52,6 +61,7 @@ case $db in
     args=(--platform linux/amd64 -e ACCEPT_EULA=Y -e MSSQL_SA_PASSWORD="$MSSQL_PASSWORD")
     sqlcmd=(/opt/mssql-tools18/bin/sqlcmd -C -S 127.0.0.1 -U sa -P "$MSSQL_PASSWORD" -b)
     ready=("${sqlcmd[@]}" -Q "SELECT 1")
+    extra=mssql
     url_for() {
       echo "mssql+aioodbc://sa:$MSSQL_PASSWORD@127.0.0.1:$1/bast_test?driver=ODBC+Driver+18+for+SQL+Server&TrustServerCertificate=yes"
     }
@@ -82,8 +92,10 @@ case $action in
       exit 1
     fi
     if [[ $db == mssql ]]; then
-      # The image has no POSTGRES_DB equivalent: create the test database.
+      # The image has no POSTGRES_DB equivalent: create the test database, with read committed
+      # snapshot isolation (RCSI), which Bast requires on SQL Server: readers do not wait on writers.
       docker exec "$name" "${sqlcmd[@]}" -Q "IF DB_ID('bast_test') IS NULL CREATE DATABASE bast_test" >/dev/null
+      docker exec "$name" "${sqlcmd[@]}" -Q "ALTER DATABASE bast_test SET READ_COMMITTED_SNAPSHOT ON" >/dev/null
     fi
     host_port=$(docker port "$name" "$port/tcp" | head -n1 | sed 's/.*://')
     echo "export TEST_DATABASE_URL='$(url_for "$host_port")'"
@@ -91,6 +103,26 @@ case $action in
   stop)
     docker rm -f "$name" >/dev/null
     echo "removed $name" >&2
+    ;;
+  test)
+    docker container inspect "$name" >/dev/null 2>&1 || { echo "start it first: $0 start $db" >&2; exit 1; }
+    # Python 3.13 on Debian 12 with uv and the ODBC driver, as CI installs it (libatomic1 for pyright's node) (cached after the first build).
+    docker build --quiet --platform linux/amd64 -t bast-test-runner - >/dev/null <<'DOCKERFILE'
+FROM python:3.13-slim-bookworm
+RUN apt-get update && apt-get install -y --no-install-recommends curl gnupg ca-certificates libatomic1 \
+ && curl -fsSL https://packages.microsoft.com/keys/microsoft.asc | gpg --dearmor -o /usr/share/keyrings/microsoft-prod.gpg \
+ && curl -fsSL https://packages.microsoft.com/config/debian/12/prod.list > /etc/apt/sources.list.d/mssql-release.list \
+ && apt-get update && ACCEPT_EULA=Y apt-get install -y --no-install-recommends msodbcsql18 \
+ && rm -rf /var/lib/apt/lists/*
+RUN pip install --no-cache-dir uv
+DOCKERFILE
+    root=$(cd "$(dirname "$0")/.." && pwd)
+    # The runner joins the database container's network namespace, so the database is on its own port.
+    docker run --rm --init --name "bast-test-runner-$db" --platform linux/amd64 --network "container:$name" \
+      -v "$root:/src" -w /src -v bast-test-runner-venv:/venv -e UV_PROJECT_ENVIRONMENT=/venv \
+      -e PYTHONDONTWRITEBYTECODE=1 -e TEST_DATABASE_URL="$(url_for "$port")" -e TEST_REDIS_URL \
+      bast-test-runner sh -c 'uv sync --quiet --locked --extra dev --extra "$0" && uv run pytest -p no:cacheprovider "$@"' \
+      "$extra" "$@"
     ;;
   *) usage ;;
 esac

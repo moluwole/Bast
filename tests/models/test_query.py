@@ -106,7 +106,9 @@ async def test_find_by_id_is_one_scoped_lookup_without_ordering(database: Databa
     lookups = [s for s in statements if s.lstrip().upper().startswith("SELECT")]
     assert len(lookups) == 2
     for sql in lookups:
-        assert "organization_id" in sql and "LIMIT" in sql.upper() and "ORDER BY" not in sql.upper()
+        upper = sql.upper()
+        one_row = "LIMIT" in upper or upper.lstrip().startswith("SELECT TOP")  # SQL Server: TOP n
+        assert "organization_id" in sql and one_row and "ORDER BY" not in upper, sql
 
 
 async def test_flush_checks_still_run_with_organizations(database: Database) -> None:

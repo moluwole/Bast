@@ -3,10 +3,12 @@ import sys
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 from types import ModuleType
-from typing import Final, cast
+from typing import Any, Final, cast
 
 import pytest
 from pydantic import SecretStr
+from sqlalchemy import event
+from sqlalchemy.pool import Pool
 
 from bast.database import engine as bast_db
 from bast import settings as bast_settings
@@ -21,6 +23,27 @@ from bast.modules import install_modules
 
 APP_PACKAGES: Final = ("tests.apps.", "bench.ladder.bast_rungs.")
 """The modules `fresh_process` evicts: the test apps' and the benchmark ladder's Bast modules."""
+
+LOCK_TIMEOUT_MS: Final = 10_000
+"""How long a statement may wait on a lock in the test suite on SQL Server, whose default is forever."""
+
+
+def _bounded_lock_waits(dbapi_connection: Any, connection_record: Any) -> None:
+    """Every new SQL Server connection waits at most LOCK_TIMEOUT_MS for a lock (error 1222).
+
+    SQL Server never times a lock wait out by default, so a request that blocked on its own lock hung
+    the job silently; with this the test that does it fails, named. (Postgres, MySQL and MariaDB already
+    time lock waits out; SQLite has no row locks.) Test-only: an app chooses its own lock timeout."""
+    if "odbc" not in type(dbapi_connection).__module__.lower():
+        return
+    cursor = dbapi_connection.cursor()
+    try:
+        cursor.execute(f"SET LOCK_TIMEOUT {LOCK_TIMEOUT_MS}")
+    finally:
+        cursor.close()
+
+
+event.listen(Pool, "connect", _bounded_lock_waits)
 
 REDIS_PREFIX: Final = "bast:test:"
 """The key prefix tests give Redis queue drivers; the `redis_url` fixture deletes its keys."""

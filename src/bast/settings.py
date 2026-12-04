@@ -20,12 +20,23 @@ class Settings(BaseSettings):
     organization_header: str = "X-Organization"
     max_page_size: int = 100
     default_page_size: int = 25
-    mail_mailer: Literal["console", "smtp"] = "console"
+    mail_mailer: str = "console"
+    """The default mailer: a mailer named in `config/mail.py`, or (without that file) one of console,
+    memory, smtp, mailgun, resend, ses, configured by the settings below."""
     mail_host: str | None = None
     mail_port: int = 587
     mail_username: str | None = None
     mail_password: SecretStr | None = None
     mail_from_address: str | None = None
+    mailgun_domain: str | None = None
+    mailgun_secret: SecretStr | None = None
+    mailgun_endpoint: str = "https://api.mailgun.net"
+    resend_key: SecretStr | None = None
+    ses_key: str | None = None
+    ses_secret: SecretStr | None = None
+    ses_region: str | None = None
+    ses_profile: str | None = None
+    """The `~/.aws` profile SES takes credentials from when `ses_key`/`ses_secret` are not set (else AWS's default chain)."""
     queue_driver: Literal["redis", "memory"] = "redis"
     """Where the `jobs` feature queues work: Redis (the default) or in this process (tests, scripts)."""
     redis_url: SecretStr | None = None

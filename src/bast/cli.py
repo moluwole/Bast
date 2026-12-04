@@ -17,7 +17,7 @@ zero-argument factory returning one. The current directory is importable, as wit
   existing row and user into one organization, for a project turning `organizations` on with data
   (`migration:create` refuses to add `organization_id` to existing tables and points here).
 - `panther worker [--queue NAME ...] [--concurrency N]`: runs queued jobs (the `jobs` feature, on
-  `QUEUE_DRIVER=redis`) until SIGTERM or SIGINT, then lets the running ones finish and exits 0; prints
+  `QUEUE_DRIVER=redis`) from the `default` and `mail` queues (`--queue` replaces both) until SIGTERM or SIGINT, then lets the running ones finish and exits 0; prints
   one line per job finished (`<name> <id> <state> attempts=<n>`), never its inputs.
 - `panther scheduler`: queues the recurring jobs of `config/schedule.py` (the `jobs` feature, on
   `QUEUE_DRIVER=redis`) until SIGTERM or SIGINT; prints each entry (name, cron, time zone, next fire in UTC) on
@@ -28,6 +28,10 @@ zero-argument factory returning one. The current directory is importable, as wit
 - `panther create:model|action|policy NAME`: (`create:action` also writes the policy stub) writes `models/`, `actions/` or `policies/<name>.py`
   in the current directory from a template; never overwrites. They need no registration: `Bast`
   imports every file of the listed packages.
+- `panther create:mailer NAME`: writes `mailers/<name>.py` (a mail transport with a working in-memory body
+  and a TODO for the provider calls) and `tests/test_<name>_mailer.py` (the transport test suite run against it),
+  and an empty `tests/__init__.py` if there is none (so plain `pytest` can import `mailers`).
+  A generated mailer must be registered: `register_transport` in app code, or a `bast.mail.transports` entry point.
 
 Commands that need a feature the app has off (`migration:*` need `database`, `users:grant`
 needs `auth`, `organizations:backfill` needs `organizations`, `worker`, `scheduler` and `jobs:*` need `jobs`) exit with code 2 and say which
@@ -492,6 +496,9 @@ def new(name: str) -> None:
 
 
 _CREATE_DIRECTORIES = {"model": "models", "action": "actions", "policy": "policies"}
+DEFAULT_QUEUES = ("default", "mail")
+"""What `panther worker` serves without `--queue`: mail is a built-in queue, and unsent mail is the worse failure."""
+_RESERVED_MAILERS = frozenset({"console", "memory", "smtp", "mailgun", "resend", "ses", "failover"})
 _TEMPLATE_IMPORTS = {"Model", "Action", "Context", "Actor", "policy", "Any"}
 
 
@@ -576,6 +583,33 @@ def create_action(name: str) -> None:
 def create_policy(name: str) -> None:
     """Write policies/<name>.py with the policy for the action or model operation NAME."""
     _create("policy", name)
+
+
+@main.command("create:mailer")
+@click.argument("name")
+def create_mailer(name: str) -> None:
+    """Write mailers/<name>.py (a mail transport) and tests/test_<name>_mailer.py (its test suite)."""
+    class_name = _pascal_case(name)
+    snake = snake_case(class_name)
+    if snake in _RESERVED_MAILERS:
+        raise click.UsageError(f"{snake!r} is a built-in transport name; pick another.")
+    files = (
+        ("mailer.py.tmpl", Path("mailers") / f"{snake}.py"),
+        ("mailer_test.py.tmpl", Path("tests") / f"test_{snake}_mailer.py"),
+    )
+    existing = [str(relative) for _, relative in files if (Path.cwd() / relative).exists()]
+    if existing:
+        raise click.ClickException(f"{', '.join(existing)} already exists; nothing was written.")
+    for template, relative in files:
+        target = Path.cwd() / relative
+        target.parent.mkdir(exist_ok=True)
+        # Both are packages: `mailers` to be imported, and `tests` so that plain `pytest` (rootdir
+        # imports) puts the project, not tests/, on sys.path and the test can import `mailers`.
+        # An existing __init__.py is left as it is.
+        (target.parent / "__init__.py").touch()
+        text = Template(_template("create", template)).substitute(class_name=class_name, snake_name=snake)
+        target.write_text(text, encoding="utf-8")
+        click.echo(f"Created {relative}")
 
 
 @main.command("users:grant")
@@ -706,13 +740,13 @@ async def _check_queue() -> None:
 
 
 @main.command()
-@click.option("--queue", "queues", multiple=True, metavar="NAME", help="A queue to serve (repeatable; default: default).")
+@click.option("--queue", "queues", multiple=True, metavar="NAME", help="A queue to serve (repeatable; default: default and mail).")
 @click.option("--concurrency", default=4, show_default=True, type=click.IntRange(1, 256), help="Jobs to run at once.")
 @click.pass_context
 def worker(ctx: click.Context, queues: tuple[str, ...], concurrency: int) -> None:
     """Run queued jobs until SIGTERM or SIGINT (running jobs finish first)."""
     spec, app = _queue_app(ctx, what=_MEMORY_WORKER)
-    names = tuple(dict.fromkeys(name.strip() for name in queues)) or ("default",)
+    names = tuple(dict.fromkeys(name.strip() for name in queues)) or DEFAULT_QUEUES
     if not all(names):
         raise click.UsageError("--queue needs a name.")
     _run_queue_command(app, spec, _serve(names, concurrency), "The worker stopped")

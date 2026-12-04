@@ -43,7 +43,7 @@ and a `.env` with a fresh `APP_KEY`.
 | `organizations` | `auth` | none beyond `auth` | `ORGANIZATION_HEADER` |
 | `audit` | `database` | none beyond `database` | none |
 | `jobs` | nothing (`database` for jobs with record parameters) | `Bast[jobs]` with `QUEUE_DRIVER=redis` (the default); none with `memory` | `QUEUE_DRIVER`, `REDIS_URL`, `JOB_STATUS_RETENTION`, `JOB_VISIBILITY_MARGIN` |
-| `mail` | nothing | none | `MAIL_MAILER`, `MAIL_HOST`, `MAIL_PORT`, `MAIL_USERNAME`, `MAIL_PASSWORD`, `MAIL_FROM_ADDRESS` |
+| `mail` | nothing (a delivering mailer needs a from address) | none for console and SMTP; `Bast[mailgun]`, `Bast[resend]` or `Bast[ses]` for those | `MAIL_MAILER`, `MAIL_FROM_ADDRESS`, `APP_KEY` (with `jobs`), `MAIL_HOST`, `MAIL_PORT`, `MAIL_USERNAME`, `MAIL_PASSWORD`, `MAILGUN_*`, `RESEND_KEY`, `SES_*` |
 
 The kernel's own settings (`APP_NAME`, `DEBUG`, `DEFAULT_PAGE_SIZE`, `MAX_PAGE_SIZE`,
 `GRAPHQL_MAX_DEPTH`, `GRAPHQL_MAX_ROOT_FIELDS`, `GRAPHQL_MAX_RELATION_LOADS`, `GRAPHQL_IDE`) apply
@@ -90,6 +90,14 @@ curl -s localhost:8000/api/auth/roles -H "Authorization: Bearer $TOKEN" \
 
 (`AssignRole` is `POST /api/auth/roles`.) With `organizations` on, roles come from memberships
 instead and `users:grant` takes `--organization SLUG`.
+
+**Password reset.** With `mail` on, `POST /api/auth/password-reset/request` mails a one-hour reset token and
+always answers `{"ok": true}`, known account or not: the answer's body is identical either way, but
+its timing is not. For a known address the request writes the token and hands the mail over before
+it answers; with `jobs` off it waits on the provider too, so a slow response can tell a known address
+from an unknown one. With `jobs` on, handing over is one Redis write. An account saved with an address the mail module
+cannot send to (one it would now refuse at registration) still signs in but cannot reset its password
+by mail; an admin can change the address.
 
 ## `organizations`
 
@@ -217,12 +225,13 @@ lost. The action has already committed.
 ### Running jobs
 
 ```sh
-panther worker                          # serves the "default" queue, 4 jobs at once
+panther worker                          # serves the "default" and "mail" queues, 4 jobs at once
 panther worker --queue emails --queue default --concurrency 8
 ```
 
-`--queue` can be repeated (earlier queues are served first); `--concurrency` is 1 to 256 (default
-4). The worker prints `Worker serving default (concurrency 4)` to stderr, then one line per
+With no `--queue` a worker serves `default` and `mail` (the queue of the `mail` feature); `--queue`
+can be repeated (earlier queues are served first) and replaces both; `--concurrency` is 1 to 256 (default
+4). The worker prints `Worker serving default, mail (concurrency 4)` to stderr, then one line per
 finished job on stdout:
 
 ```text
@@ -460,15 +469,200 @@ therefore has no reader through `job_status`; have it write what you need to rea
 
 ## `mail`
 
-**Gives you:** outgoing mail (invitations, password resets, and `bast.mail` for your own
-messages), sent after the action that queued it commits.
+**Gives you:** outgoing mail through named mailers: invitations and password resets, and
+`bast.mail.send` for your own messages. Your code never names a provider; configuration does.
 
-**Needs:** nothing to start: `MAIL_MAILER` defaults to `console`, which prints messages to the
-process output. With `MAIL_MAILER=smtp` it needs `MAIL_HOST` and `MAIL_FROM_ADDRESS`; `MAIL_PORT`
-(default 587), `MAIL_USERNAME` and `MAIL_PASSWORD` are optional.
+**Needs:** nothing to start: `MAIL_MAILER` defaults to `console`, which records messages and logs
+their recipients and subject (never the body) and delivers nothing. Real delivery needs a mailer
+(below) and a from address. With `jobs` on as well, it needs `APP_KEY` (at least 32 bytes): queued
+mail is signed and encrypted with it (see [Retries](#retries-jobs-and-the-mail-queue)).
 
-Mail is sent in the request, after the commit: a slow SMTP server shows up as request latency, and
-a failed send is logged, not raised.
+### Sending
+
+```python
+from bast.mail import Attachment, send
+
+await send("ada@example.com", "Welcome", "Hello Ada")
+await send(
+    ["a@example.com", "b@example.com"],
+    "Your receipt",
+    "Thanks for your order.",             # the text body; html="<p>..</p>" for an HTML one, or both
+    html="<p>Thanks for your order.</p>",
+    cc=["accounts@example.com"], bcc=[], reply_to=["help@example.com"],
+    attachments=[Attachment("receipt.pdf", pdf_bytes, "application/pdf")],
+    headers={"X-Order": "1042"}, tags={"campaign": "receipts"},   # tags: provider metadata, may be ignored
+    mailer="billing",                      # a named mailer; the default (MAIL_MAILER) without it
+    sender="Shop <orders@example.com>",    # overrides the mailer's from address
+)
+```
+
+A message needs a recipient and at least one body. `send` raises `InvalidInput` (naming the field,
+never the value) for a bad address, a line break in a header or no body, and `ConfigurationError`
+for an unknown mailer; both before anything is sent. Inside an action `send` returns at once and the
+message goes out once the action commits: never for a rolled-back action, never while it holds a
+database transaction. Outside an action it goes out now.
+
+### Mailers
+
+A mailer is a transport plus its default from address. Without `config/mail.py`, `MAIL_MAILER`
+names one built-in transport, configured from the environment:
+
+| `MAIL_MAILER` | Needs | Optional |
+|---|---|---|
+| `console` (default) | nothing | |
+| `memory` | nothing (keeps messages for tests) | |
+| `smtp` | `MAIL_HOST`, `MAIL_FROM_ADDRESS` | `MAIL_PORT` (587), `MAIL_USERNAME`, `MAIL_PASSWORD` |
+| `mailgun` | `MAILGUN_DOMAIN`, `MAILGUN_SECRET`, `MAIL_FROM_ADDRESS`; `pip install "Bast[mailgun]"` | `MAILGUN_ENDPOINT` (`https://api.mailgun.net`; the EU is `https://api.eu.mailgun.net`) |
+| `resend` | `RESEND_KEY`, `MAIL_FROM_ADDRESS`; `pip install "Bast[resend]"` | |
+| `ses` | `SES_REGION`, `MAIL_FROM_ADDRESS`; `pip install "Bast[ses]"`; credentials: `SES_KEY` + `SES_SECRET` (both), or AWS's credential chain (see below) | `SES_PROFILE` (an `~/.aws` profile for the chain) |
+
+`MAIL_FROM_ADDRESS` is the default from address. A delivering mailer with no from address, a
+from address that is not an address (`shop@example.com` or `Shop <shop@example.com>`; checked by
+the same rule as every recipient), a missing credential or a missing extra stops startup with a
+message naming what to set or install. An empty value counts as unset.
+
+For several mailers, a custom one, or per-mailer options, add `config/mail.py`. It defines
+`mailers`, a dict of name to options; `transport` is required, `from` is that mailer's from address
+(else `MAIL_FROM_ADDRESS`), and the rest are the transport's options. `MAIL_MAILER` then names the
+default among them.
+
+```python
+import os
+
+mailers = {
+    "console": {"transport": "console"},
+    "mailgun": {"transport": "mailgun", "domain": "mg.example.com", "secret": os.environ["MAILGUN_SECRET"],
+                "from": "Shop <shop@example.com>"},
+    "smtp": {"transport": "smtp", "host": "smtp.example.com", "port": 587,
+             "username": "shop", "password": os.environ["SMTP_PASSWORD"], "from": "shop@example.com"},
+    "main": {"transport": "failover", "mailers": ["mailgun", "smtp"]},   # try mailgun, then smtp, each from its own address
+}
+```
+
+Options by transport (each also takes `timeout`, in seconds, default 30, except `console`, `memory` and `failover`):
+
+| Transport | Options |
+|---|---|
+| `console`, `memory` | none |
+| `smtp` | `host` (required), `port` (587), `username`, `password` |
+| `mailgun` | `domain`, `secret` (required), `endpoint` |
+| `resend` | `key` (required), `endpoint` |
+| `ses` | `region` (required); `key` and `secret` (both or neither), `token` (a session token), `profile` (with neither key nor secret), `endpoint` |
+| `failover` | `mailers`: the list of mailer names to try, in order |
+
+An `endpoint` (and `MAILGUN_ENDPOINT`) must be an `https://` URL; plain `http://` is accepted only
+for this machine (`localhost`, `127.0.0.0/8`, `::1`: a local fake), and anything else stops startup,
+since the API key or signature would travel in the clear.
+
+SMTP uses implicit TLS on port 465, STARTTLS whenever the server offers it, and refuses to send
+credentials over a connection without TLS. SES is called through the SES v2 API over `httpx`;
+signing is Bast's own, and aiobotocore is used only to find AWS credentials (when no static keys are
+given). Mailgun and Resend need only `httpx`.
+
+SES credentials: with `SES_KEY` and `SES_SECRET` (a mailer's `key` and `secret`) Bast signs with
+those. With neither, it reads AWS's standard credential chain through aiobotocore (installed by
+`Bast[ses]`): the `AWS_ACCESS_KEY_ID` family of environment variables, the `~/.aws` profile named
+by `SES_PROFILE` (a mailer's `profile`; else `AWS_PROFILE` or `default`), SSO, web-identity roles
+(IRSA) and the EC2, ECS or Lambda role. Credentials that expire (roles, SSO) are re-read when they
+near expiry, so a long-running app keeps signing with current ones; nothing is cached beyond what
+aiobotocore itself refreshes. Precedence: static keys, then `SES_PROFILE` (botocore then ignores
+the `AWS_*` key variables for that profile), then the default chain; a profile together with static
+keys stops startup. Like the HTTP clients, the SES transport is used from one event loop at a time.
+If the chain finds nothing at send time (a metadata lookup that failed quietly) the send is
+retryable, not permanent. At startup Bast resolves the chain once and refuses to start,
+naming `SES_KEY`/`SES_SECRET` or an AWS profile or role, if it finds nothing; that check gives up
+after 10 seconds, so an instance-metadata lookup that stalls off AWS cannot hang startup. Secret
+keys and session tokens never appear in an error, a log line or a `repr` (an access key ID may, when
+SES quotes it: it identifies the key and is not a secret). A `failover` mailer tries each
+listed mailer in turn and moves on after any failure; if all fail, the error is retryable when any
+failure was retryable, else permanent. Each member sends from its own mailer's address (its `from`,
+else `MAIL_FROM_ADDRESS`), since a backup provider would refuse the first one's verified sender; a
+message's own `sender` overrides that for every member. The failover's own `from` (else
+`MAIL_FROM_ADDRESS`) is only a fallback for a member without one, so a failover whose members all
+have a `from`, as in the example above, needs no `MAIL_FROM_ADDRESS`. A failover that names itself,
+an unknown mailer or forms a cycle stops startup.
+
+### Retries: jobs and the `mail` queue
+
+Without the `jobs` feature, mail is sent after the commit, in the request: a slow provider shows up
+as request latency, and a failed send is logged (recipient count and subject, never the body), not
+raised. With `jobs` on, every message is queued as a `mail.send` job on the `mail` queue and a
+worker sends it, so the request never waits on a provider, and a failure is retried with backoff
+(up to 5 retries, starting at 30 seconds). `panther worker` serves `default` and `mail` unless you
+pass `--queue`, which replaces both: `panther worker --queue default` leaves mail unsent, and
+`panther worker --queue mail` runs a worker for mail alone. Nothing sends queued mail but a worker.
+
+A failure is either:
+
+- **Retryable**: a network error, a timeout, HTTP 429 or 5xx, an SMTP 4xx reply (greylisting
+  included). The job is tried again, and a failover mailer moves on to the next mailer.
+- **Permanent**: a refused recipient or sender, bad credentials, any other HTTP 4xx, an SMTP 5xx
+  reply. The job is parked at once, with no retries; `panther jobs:failed` lists it.
+
+A message whose attachments total more than 10 MiB (`MAX_QUEUED_ATTACHMENT_BYTES`) is refused with
+`InvalidInput` when `jobs` is on, because it travels base64-encoded in the job. Sent directly, Bast
+sets no cap (the provider has its own). If Redis is down at the moment a committed action queues
+its mail, the failure is logged and the mail is lost, as for any job.
+
+What is never logged: a body, an attachment, an API key, a password, a secret access key or
+session token, a URL holding credentials, or a raw response body. An AWS access key ID can appear
+when SES echoes it in an error: it is an identifier, not a secret. A log line holds at most the recipients and the subject, and an HTTP
+provider's failure line names the provider, the HTTP status and the provider's error code. It can also carry a short excerpt
+of the provider's own JSON error text, capped at 200 characters with known keys and secrets masked.
+
+Three things to know about queued mail. Mail jobs are not audited (`mutates = False`): sending mail
+changes no data, the action that sent it is audited, and an audit row would store reset tokens.
+The queued message is encrypted: the job's inputs are the mailer's name and the message (body,
+addresses, attachments) as AES-256-GCM ciphertext under a key derived from `APP_KEY`, so someone who
+can read Redis cannot read a reset token or a body, and a parked mail job keeps only ciphertext. A
+ciphertext that does not decrypt parks the job at once, with no retries. And so `mail` with `jobs`
+needs `APP_KEY` (at least 32 bytes; `panther generate:key`) and `Bast[jobs]` (which installs
+`cryptography`): startup stops without them. Rotating `APP_KEY` leaves queued mail unreadable as
+well as unsigned, so drain the `mail` queue first.
+
+### Writing a transport
+
+A transport is one small class (`bast.mail.Transport`): `async send(message, *, sender) -> Sent`
+and `async close()`. It returns `Sent(provider_id=...)` on success and raises
+`RetryableMailError` or `PermanentMailError` for a failure, never a return value.
+
+```sh
+panther create:mailer Postmark
+```
+
+writes `mailers/postmark.py`, a `PostmarkTransport` and a `make_postmark_transport(options)`
+factory, and `tests/test_postmark_mailer.py` (plus an empty `tests/__init__.py` when there is none,
+so plain `pytest` can import `mailers`). The generated transport records messages in memory,
+so its test passes as generated; replace the marked TODO in `send` with the provider calls and
+keep the test passing. The generated test needs `pytest` and `pytest-asyncio` in the project. The test is a subclass of `bast.mail.testing.TransportContract`, the same
+suite the built-in transports pass: it checks every part of a message is delivered, that the two
+failure kinds raise the right errors, that the message is not mutated, that ten concurrent sends
+work, and that `close` can be called twice. It needs a fake backend for your provider (the
+`make_transport`, `make_failing_transport`, `delivered` and `delivered_senders` hooks).
+`create:mailer` never overwrites a file, and refuses the built-in names.
+
+To use it, make the name available and name it in `config/mail.py` (`"transport": "postmark"`):
+
+- in your app: `register_transport("postmark", make_postmark_transport)`
+  (`from bast.mail import register_transport`), before `Bast(...)` is created: the mailers are built,
+  and their transports looked up by name, when the app is; or
+- from a package: declare an entry point in the group `bast.mail.transports` in its
+  `pyproject.toml`, and installing the package makes the name available with no change to the app:
+
+  ```toml
+  [project.entry-points."bast.mail.transports"]
+  postmark = "bast_mail_postmark:make_postmark_transport"
+  ```
+
+Names resolve in that order: registered, built-in, entry point. An entry point never replaces a
+built-in name (a package cannot take over `smtp`); `register_transport` can, since it is your own
+code. A transport must work from any event loop, one after another (the app's, a worker's).
+
+### Password reset and unmailable addresses
+
+Mail checks every address by one rule, and the `Email` input type used by registration and
+invitations uses it too, so every address Bast accepts can be mailed. See the password reset note
+under [`auth`](#auth).
 
 ## The `panther` command
 
@@ -479,6 +673,7 @@ a failed send is logged, not raised.
 | `panther create:model NAME` | write `models/<name>.py` | |
 | `panther create:action NAME` | write `actions/<name>.py` and its policy stub | |
 | `panther create:policy NAME` | write `policies/<name>.py` | |
+| `panther create:mailer NAME` | write `mailers/<name>.py` (a mail transport) and its test | |
 | `panther migration:create -m MSG` | write a migration for the model changes | `database` |
 | `panther migration:run [--to REV]` | apply migrations | `database` |
 | `panther migration:rollback` | undo the latest migration | `database` |
@@ -498,5 +693,4 @@ deprecated alias of `panther`.
 
 ## Not here yet
 
-Only the six features above exist. Mail transports
-other than console and SMTP, file storage, notifications and reports are planned but not built.
+Only the six features above exist. File storage, notifications and reports are planned but not built.

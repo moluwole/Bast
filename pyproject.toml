@@ -32,8 +32,11 @@ database = ["sqlalchemy[asyncio]>=2.1,<2.2", "alembic>=1.20"]
 auth = ["Bast[database]", "pyjwt>=2.15", "argon2-cffi>=25.1"]
 postgres = ["Bast[database]", "asyncpg>=0.32"]  # postgresql+asyncpg:// URLs
 sqlite = ["Bast[database]", "aiosqlite>=0.22"]  # sqlite+aiosqlite:// URLs (the quickstart, tests)
-jobs = ["redis>=5.2"]  # QUEUE_DRIVER=redis (the default)
-all = ["Bast[postgres,sqlite,auth,jobs]"]
+jobs = ["redis>=5.2", "cryptography>=44"]  # QUEUE_DRIVER=redis (the default); cryptography encrypts queued mail
+mailgun = ["httpx>=0.28"]  # the mailgun mail transport
+resend = ["httpx>=0.28"]  # the resend mail transport
+ses = ["httpx>=0.28", "aiobotocore>=3.0"]  # the ses mail transport; aiobotocore resolves AWS credentials (shared with S3 storage later)
+all = ["Bast[postgres,sqlite,auth,jobs,mailgun,resend,ses]"]
 bench = ["fastapi>=0.115"]  # the benchmark apps (bench/run.sh, bench/ladder)
 dev = [
     "Bast[all,bench]",
@@ -60,3 +63,4 @@ venv = ".venv"
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+markers = ["live_mail: sends one real message through a provider sandbox; skipped unless its TEST_* variables are set"]

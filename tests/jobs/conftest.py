@@ -73,7 +73,11 @@ async def build(tmp_path: Path, fresh_process: None, clock: Clock, queue_driver:
     redis_url = os.environ.get("TEST_REDIS_URL") if queue_driver == "redis" else None
 
     async def _build(
-        features: Iterable[str] | None = JOBS, *, app_key: SecretStr | None = SECRET, config_package: str | None = None
+        features: Iterable[str] | None = JOBS,
+        *,
+        app_key: SecretStr | None = SECRET,
+        config_package: str | None = None,
+        **settings: Any,
     ) -> Bast:
         sys.modules.pop(APP_MODULE, None)
         url = os.environ.get("TEST_DATABASE_URL") or f"sqlite+aiosqlite:///{tmp_path}/jobs.db"
@@ -86,6 +90,7 @@ async def build(tmp_path: Path, fresh_process: None, clock: Clock, queue_driver:
                 app_key=app_key,
                 queue_driver="redis" if redis_url else "memory",
                 redis_url=SecretStr(redis_url) if redis_url else None,
+                **settings,
             ),
         )
         apps.append(app)

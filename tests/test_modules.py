@@ -74,10 +74,11 @@ def test_short_app_key_is_refused() -> None:
         resolve(["database", "auth", "organizations"], settings)
 
 
-def test_smtp_mail_needs_host_and_from_address() -> None:
-    with pytest.raises(ConfigurationError, match="MAIL_HOST and MAIL_FROM_ADDRESS"):
-        resolve(["mail"], Settings(mail_mailer="smtp", mail_host="smtp.example.com"))
-    assert resolve(["mail"], Settings(mail_mailer="smtp", mail_host="h", mail_from_address="a@b.c")) == {"mail"}
+def test_smtp_mail_needs_host_at_startup(settings: Settings, fresh_process: None) -> None:
+    """The mailers are checked as the mail module installs, so building the app raises."""
+    with pytest.raises(ConfigurationError, match="MAIL_MAILER=smtp needs MAIL_HOST"):
+        Bast(features=["mail"], settings=settings.model_copy(update={"mail_mailer": "smtp"}))
+    resolve(["mail"], Settings(mail_mailer="smtp"))  # resolve no longer special-cases smtp
     assert resolve(["mail"], Settings()) == {"mail"}  # the console mailer needs nothing
 
 

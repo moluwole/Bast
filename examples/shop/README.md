@@ -125,7 +125,7 @@ panther run                 # the app
 In a second terminal (same environment variables):
 
 ```sh
-panther worker              # "Worker serving default (concurrency 4)"
+panther worker              # "Worker serving default, mail (concurrency 4)"
 ```
 
 In a third, with `TOKEN` and the organization from the
@@ -150,6 +150,30 @@ admins, can read it). Stop the worker with Ctrl-C, and the container with
 With `QUEUE_DRIVER=memory` the job is queued in the app's own process and nothing runs it (a
 worker is a separate process that cannot see it): that setting is for tests, where
 `bast.jobs.run_pending()` runs what is due (`tests/e2e/test_shop.py` does).
+
+## Mail
+
+The shop mails password resets and invitations through the `mail` feature (full reference:
+[`docs/modules.md`](../../docs/modules.md#mail)). `config/mail.py` defines one mailer, `console`,
+which is the default (`MAIL_MAILER` unset) and delivers nothing: it records each message and logs
+its recipients and subject at INFO level (not shown by default: Bast sets up no log handler, and Python's default shows only warnings). To see
+it, put `import logging` and `logging.basicConfig(level=logging.INFO)` at the top of
+`examples/shop/app.py`, which both the app and the worker import, then restart them. The file also
+holds a commented failover example (Mailgun, then SMTP) for a real shop.
+
+With `QUEUE_DRIVER=redis` and the worker from "Background jobs" above running, a password reset
+is queued as a `mail.send` job on the `mail` queue (the worker serves it by default) and the
+worker prints it:
+
+```sh
+curl -s localhost:8000/api/auth/password-reset/request -H 'content-type: application/json' \
+  -d '{"email": "ada@example.com"}'
+# -> {"ok": true}                                  (the same answer for any address)
+# worker output:  mail.send <job_id> succeeded attempts=1
+# worker output:  Mail is not being delivered: the console mail transport only records messages ...   (the one warning shown by default)
+```
+
+Without the worker the job waits in Redis: nothing sends queued mail but a worker.
 
 ## Recurring jobs
 

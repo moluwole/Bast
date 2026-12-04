@@ -847,9 +847,29 @@ The IAM permissions the disk uses, on `arn:aws:s3:::BUCKET/*` unless noted:
 - `s3:DeleteObject` is for `delete`.
 
 The disk keeps one client per event loop and rebuilds it when the disk is used from another loop (a
-worker, a test). The app closes its disks at shutdown. If you build an `S3Disk` yourself, call
-`await disk.close()` only after every use of it has finished, not while requests are still in
-flight.
+worker, a test). The app closes its disks at shutdown: the ASGI lifespan does, and so do the
+`panther` commands. A script that builds the app and uses its disks closes them itself when it is
+done:
+
+```python
+import asyncio
+
+import bast.storage
+from myapp.app import app   # building the app builds its disks
+
+async def main() -> None:
+    try:
+        await bast.storage.disk(unscoped=True).put("exports/all.csv", data, content_type="text/csv")
+    finally:
+        await bast.storage.close()   # every disk of the app, as the app's shutdown does
+
+asyncio.run(main())
+```
+
+Close a disk only after every use of it has finished. A closed S3 disk stays closed: using it again
+raises `RuntimeError` ("the 'media' s3 disk has been closed") rather than quietly opening a new
+connection that nothing would close. If you build an `S3Disk` yourself, `await disk.close()` it
+the same way.
 
 ### DigitalOcean Spaces
 

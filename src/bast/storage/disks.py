@@ -260,6 +260,16 @@ def disk(name: str | None = None, *, unscoped: bool = False) -> DiskView:
     return chosen
 
 
+async def close() -> None:
+    """Close the app's disks, as the app does at shutdown: for a script that built the app (and so
+    its disks) and has finished with them. Without the `storage` feature it does nothing."""
+    from bast.hooks import get_hooks
+
+    disks = get_hooks().storage
+    if disks is not None:
+        await disks.close()
+
+
 # --- building ----------------------------------------------------------------------------------------
 
 

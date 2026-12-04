@@ -14,9 +14,11 @@ refreshing STS credentials). Credentials never appear in the repr, in an error o
 aiobotocore pins an exact botocore version: a project that also installs boto3 resolves the clash by
 installing a matching `aiobotocore[boto3]`.
 
-One client per event loop: made on first use, closed by `close()`, and rebuilt when the disk is used
-from another running loop (a worker's `asyncio.run`, a test), like the mail HTTP transports. The
-dropped client's connections die with their loop and are not awaited from this one.
+One client per event loop: made on first use, and rebuilt when the disk is used from another running
+loop (a worker's `asyncio.run`, a test), like the mail HTTP transports. The dropped client's
+connections die with their loop and are not awaited from this one. `close()` closes the client for
+good: any later use is a RuntimeError saying the disk was closed, so no client is made (and left
+open) behind the caller's back.
 
 Objects are stored under the cleaned path as their key. A put is atomic per object (a single
 `PutObject`, or a multipart upload that completes atomically), so a failed put leaves the previous
@@ -246,13 +248,21 @@ class S3Disk:
         self._context: Any = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._lock: asyncio.Lock | None = None
+        self._closed = False
 
     def __repr__(self) -> str:
         return f"S3Disk(name={self.name!r}, bucket={self._bucket!r})"
 
     # client
 
+    def _check_open(self) -> None:
+        if self._closed:
+            raise RuntimeError(
+                f"the {self.name!r} s3 disk has been closed: close a disk only after every use of it has finished"
+            )
+
     async def _client_for_this_loop(self) -> Any:
+        self._check_open()
         loop = asyncio.get_running_loop()
         if self._loop is not loop:
             self._client = self._context = None  # another loop's connections are not ours to use
@@ -260,6 +270,7 @@ class S3Disk:
             self._loop = loop
         assert self._lock is not None
         async with self._lock:
+            self._check_open()  # closed while this call waited for the lock
             if self._client is None:
                 failure: str | None = None
                 context: Any = None
@@ -275,6 +286,8 @@ class S3Disk:
             return self._client
 
     async def close(self) -> None:
+        """Close the client; from then on every use is a RuntimeError (no client is made again)."""
+        self._closed = True
         if self._loop is not asyncio.get_running_loop() or self._lock is None:
             self._client = self._context = None  # its loop is not this one (and may be closed)
             return

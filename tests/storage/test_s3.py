@@ -709,6 +709,28 @@ def test_s3_close_from_another_loop_drops_the_client(fake: list[FakeClient]) -> 
     assert not fake[0].exited
 
 
+async def test_s3_use_after_close_is_a_clear_error(fake: list[FakeClient]) -> None:
+    disk = _disk()
+    await disk.exists("a")
+    await disk.close()
+    for use in (
+        lambda: disk.read("a"), lambda: disk.exists("a"), lambda: disk.put("a", b"x"),
+        lambda: disk.download_link("a"), lambda: disk.upload_link("a", content_type="text/plain", max_bytes=1),
+    ):
+        with pytest.raises(RuntimeError, match="'spaces' s3 disk has been closed"):
+            await use()
+    assert len(fake) == 1 and fake[0].exited  # no new client was made behind the caller's back
+    await disk.close()  # still safe to call again
+
+
+def test_s3_closed_stays_closed_on_another_loop(fake: list[FakeClient]) -> None:
+    disk = _disk()
+    asyncio.run(disk.close())
+    with pytest.raises(RuntimeError, match="closed"):
+        asyncio.run(disk.exists("a"))
+    assert fake == []
+
+
 async def test_s3_concurrent_first_use_makes_one_client(fake: list[FakeClient]) -> None:
     disk = _disk()
     await asyncio.gather(*(disk.exists(f"f{i}") for i in range(10)))

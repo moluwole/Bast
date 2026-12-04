@@ -92,7 +92,10 @@ curl -s localhost:8000/api/auth/roles -H "Authorization: Bearer $TOKEN" \
 instead and `users:grant` takes `--organization SLUG`.
 
 **Password reset.** With `mail` on, `POST /api/auth/password-reset/request` mails a one-hour reset token and
-always answers `{"ok": true}`, known account or not. An account saved with an address the mail module
+always answers `{"ok": true}`, known account or not: the answer's body is identical either way, but
+its timing is not. For a known address the request writes the token and hands the mail over before
+it answers; with `jobs` off it waits on the provider too, so a slow response can tell a known address
+from an unknown one. With `jobs` on, handing over is one Redis write. An account saved with an address the mail module
 cannot send to (one it would now refuse at registration) still signs in but cannot reset its password
 by mail; an admin can change the address.
 
@@ -540,8 +543,9 @@ for this machine (`localhost`, `127.0.0.0/8`, `::1`: a local fake), and anything
 since the API key or signature would travel in the clear.
 
 SMTP uses implicit TLS on port 465, STARTTLS whenever the server offers it, and refuses to send
-credentials over a connection without TLS. SES is called through the SES v2 API with Bast's own
-request signing (no AWS SDK); the HTTP transports need only `httpx`.
+credentials over a connection without TLS. SES is called through the SES v2 API over `httpx`;
+signing is Bast's own, and aiobotocore is used only to find AWS credentials (when no static keys are
+given). Mailgun and Resend need only `httpx`.
 
 SES credentials: with `SES_KEY` and `SES_SECRET` (a mailer's `key` and `secret`) Bast signs with
 those. With neither, it reads AWS's standard credential chain through aiobotocore (installed by
@@ -555,8 +559,9 @@ keys stops startup. Like the HTTP clients, the SES transport is used from one ev
 If the chain finds nothing at send time (a metadata lookup that failed quietly) the send is
 retryable, not permanent. At startup Bast resolves the chain once and refuses to start,
 naming `SES_KEY`/`SES_SECRET` or an AWS profile or role, if it finds nothing; that check gives up
-after 10 seconds, so an instance-metadata lookup that stalls off AWS cannot hang startup. Keys,
-secrets and tokens never appear in an error, a log line or a `repr`. A `failover` mailer tries each
+after 10 seconds, so an instance-metadata lookup that stalls off AWS cannot hang startup. Secret
+keys and session tokens never appear in an error, a log line or a `repr` (an access key ID may, when
+SES quotes it: it identifies the key and is not a secret). A `failover` mailer tries each
 listed mailer in turn and moves on after any failure; if all fail, the error is retryable when any
 failure was retryable, else permanent. Each member sends from its own mailer's address (its `from`,
 else `MAIL_FROM_ADDRESS`), since a backup provider would refuse the first one's verified sender; a
@@ -587,8 +592,9 @@ A message whose attachments total more than 10 MiB (`MAX_QUEUED_ATTACHMENT_BYTES
 sets no cap (the provider has its own). If Redis is down at the moment a committed action queues
 its mail, the failure is logged and the mail is lost, as for any job.
 
-What is never logged: a body, an attachment, an API key, a password, a URL holding credentials, or
-a raw response body. A log line holds at most the recipients and the subject, and an HTTP
+What is never logged: a body, an attachment, an API key, a password, a secret access key or
+session token, a URL holding credentials, or a raw response body. An AWS access key ID can appear
+when SES echoes it in an error: it is an identifier, not a secret. A log line holds at most the recipients and the subject, and an HTTP
 provider's failure line names the provider, the HTTP status and the provider's error code. It can also carry a short excerpt
 of the provider's own JSON error text, capped at 200 characters with known keys and secrets masked.
 
@@ -625,8 +631,9 @@ work, and that `close` can be called twice. It needs a fake backend for your pro
 
 To use it, make the name available and name it in `config/mail.py` (`"transport": "postmark"`):
 
-- in your app: `register_transport("postmark", make_postmark_transport)`, once at startup
-  (`from bast.mail.transport import register_transport`); or
+- in your app: `register_transport("postmark", make_postmark_transport)`
+  (`from bast.mail import register_transport`), before `Bast(...)` is created: the mailers are built,
+  and their transports looked up by name, when the app is; or
 - from a package: declare an entry point in the group `bast.mail.transports` in its
   `pyproject.toml`, and installing the package makes the name available with no change to the app:
 

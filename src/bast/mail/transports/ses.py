@@ -1,5 +1,6 @@
 """The Amazon SES transport: SES v2 `SendEmail` over HTTP with raw MIME content, signed with Bast's
-own Signature V4 (`bast.mail.sigv4`), over `httpx` (install `bast[ses]`). No AWS SDK.
+own Signature V4 (`bast.mail.sigv4`), over `httpx` (install `bast[ses]`). Signing is Bast's own;
+aiobotocore is used only to find AWS credentials (the chain below), never to call SES.
 
 Credentials are the `key`/`secret` (and `token`) options, or, with neither, AWS's standard chain
 (environment, `~/.aws` profile, EC2/ECS/Lambda roles, IRSA, SSO; `bast.mail.transports.aws_credentials`),

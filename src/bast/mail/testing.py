@@ -1,5 +1,5 @@
-"""The transport test suite: subclass `TransportContract` to prove a transport behaves like the
-built-ins.
+"""The transport test suite: subclass `TransportContract` (implementing its five hooks) to prove a
+transport behaves like the built-ins.
 
 Needs only pytest and pytest-asyncio; the tests are `async def` methods, marked for asyncio so
 they run in strict mode too::
@@ -13,6 +13,9 @@ they run in strict mode too::
 
         def delivered(self, transport):
             return transport.client.messages_seen
+
+        def delivered_senders(self, transport):
+            return transport.client.senders_seen
 """
 
 import asyncio
@@ -26,7 +29,7 @@ from bast.mail.transport import MailError, PermanentMailError, RetryableMailErro
 
 
 class TransportContract:
-    """Base class of the suite. Implement the four hooks below; the inherited tests do the rest."""
+    """Base class of the suite. Implement the five hooks below; the inherited tests do the rest."""
 
     pytestmark = pytest.mark.asyncio
 

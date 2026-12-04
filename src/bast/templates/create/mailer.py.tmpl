@@ -10,12 +10,14 @@ Make the name available in one of two ways, then use it in `config/mail.py`::
         "main": {"transport": "$snake_name", "from": "Shop <shop@example.com>", "api_key": "..."},
     }
 
-1. In your app, once at startup (for example in `app.py`)::
+1. In your app (for example in `app.py`), before `Bast(...)` is created: the mailers are built, and
+   their transports looked up by name, when the app is::
 
-       from bast.mail.transport import register_transport
+       from bast.mail import register_transport
        from mailers.$snake_name import make_${snake_name}_transport
 
        register_transport("$snake_name", make_${snake_name}_transport)
+       app = Bast()
 
 2. From a provider package: publish this module and declare it as an entry point, and installing
    the package makes `transport: "$snake_name"` work with no change to the app. In its

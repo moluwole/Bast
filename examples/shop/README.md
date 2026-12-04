@@ -96,8 +96,9 @@ guard individual fields of a generated create or update.
 order and its lines, sets the total to the sum of `quantity * unit_price`, and emits
 `order.created`, delivered to `@on("order.created")` handlers after the commit. `ApproveOrder`
 sets the status to `approved` and emits `order.approved`. Over GraphQL a line is a
-`CheckoutItemInput` (`unitPrice` instead of `unit_price`); a bad line is still a `validation_error`
-with the same details as REST.
+`CheckoutItemInput` (`unitPrice` instead of `unit_price`, sent as a string such as `"4.50"`, not a
+number). A constraint failure (such as quantity 0) is a `validation_error` with the same details as
+REST; a missing or unknown field or a wrong scalar type is refused by the schema as `bad_request`.
 
 The generated CRUD routes are `GET/POST /api/customers`, `GET /api/customers/{id}`,
 `GET/POST /api/orders`, `GET/PATCH /api/orders/{id}`; in GraphQL `customers`, `customer`,

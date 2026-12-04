@@ -739,7 +739,7 @@ class _Builder:
             return None
         self._claim_type_name(name, f"the input class {cls.__module__}.{cls.__qualname__}")
         own_doc = cls.__dict__.get("__doc__")
-        doc = inspect.cleandoc(own_doc) if isinstance(own_doc, str) and own_doc.strip() else f"A {cls.__name__}, as an action input."
+        doc = inspect.cleandoc(own_doc) if isinstance(own_doc, str) and own_doc.strip() else f"Input for {cls.__name__}."
         input_cls = type(name, (), {"__doc__": doc})
         self.input_classes[cls] = input_cls
         self.input_fields[input_cls] = fields

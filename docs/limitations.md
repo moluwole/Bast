@@ -20,7 +20,8 @@ Bast 2 is a first release. Know these before you depend on it:
 - GraphQL object inputs (a Pydantic model or `TypedDict`, alone or in a list, such as a checkout's
   `items`) are typed as `<Class>Input` with camelCase fields. Their constraints are still checked by
   the action, with the same errors as REST. A value the schema rejects (wrong type, unknown field,
-  missing required field) is `bad_request`. A model with `extra="allow"`, or a before-validator that
+  missing required field) is `bad_request`; a Decimal field is a `String` there, so a JSON number such as
+  `1.5` is refused while REST accepts it. A model with `extra="allow"`, or a before-validator that
   accepts other shapes, only receives the declared shape over GraphQL. A few aliasing configurations
   keep the field as `JSON`.
 - Mail is sent through named mailers (`config/mail.py`, `MAIL_MAILER`). Without the `jobs` feature it is

@@ -7,6 +7,7 @@ is refused before it runs anything. No other database runs the query. The live t
 Server (`TEST_DATABASE_URL`); the rest use a fake driver connection.
 """
 
+import asyncio
 import os
 import warnings
 from pathlib import Path
@@ -136,7 +137,9 @@ async def test_live_sql_server_without_rcsi_is_refused_and_with_it_starts() -> N
                 async with database.session() as session:
                     await session.execute(text("SELECT 1"))
             assert ENABLE.format(name=name) in str(refused.value)
-            assert await _sessions_on(admin, name) == 0  # the refused connection was closed, not leaked
+            # The refused connection was closed, not leaked: SQLAlchemy closes a connection whose connect
+            # event failed. SQL Server may list a closing session for a moment (CI saw one), so wait for it.
+            assert await _no_user_sessions_on(admin, name) == [], "a connection to the refused database is still open"
             async with admin.connect() as conn:
                 await conn.execute(text(ENABLE.format(name=name)))
             async with database.session() as session:  # the check runs again: the first connect failed
@@ -148,12 +151,26 @@ async def test_live_sql_server_without_rcsi_is_refused_and_with_it_starts() -> N
         await admin.dispose()
 
 
-async def _sessions_on(admin: AsyncEngine, name: str) -> int:
+async def _user_sessions_on(admin: AsyncEngine, name: str) -> list[tuple[object, ...]]:
     async with admin.connect() as conn:
-        count = await conn.execute(
-            text("SELECT COUNT(*) FROM sys.dm_exec_sessions WHERE database_id = DB_ID(:name)"), {"name": name}
+        rows = await conn.execute(
+            text(
+                "SELECT session_id, program_name, status FROM sys.dm_exec_sessions "
+                "WHERE database_id = DB_ID(:name) AND is_user_process = 1"
+            ),
+            {"name": name},
         )
-        return int(count.scalar_one())
+        return [tuple(row) for row in rows]
+
+
+async def _no_user_sessions_on(admin: AsyncEngine, name: str, wait: float = 5.0) -> list[tuple[object, ...]]:
+    """The user sessions still on database `name` once they are gone, or after `wait` seconds (then the
+    caller's assertion fails, listing them)."""
+    loop = asyncio.get_running_loop()
+    end = loop.time() + wait
+    while (sessions := await _user_sessions_on(admin, name)) and loop.time() < end:
+        await asyncio.sleep(0.1)
+    return sessions
 
 
 async def _drop_database(admin: AsyncEngine, name: str) -> None:

@@ -154,6 +154,44 @@ def test_a_second_unencoded_at_in_the_user_part_is_refused_on_every_database(url
     assert "Zq9Secret" not in str(refused.value) and "@h" not in str(refused.value)
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        # Shadow NF-4 (round 5): '?' straight after the authority, so `Zq9Sec` reads as the host and the
+        # rest of the password as a query (the driver's error then names it)
+        "postgresql+asyncpg://u:a@Zq9Sec?r=t@localhost",
+        "postgresql+asyncpg://u:a@Zq9Sec?ssl=t@localhost",
+        "mysql+asyncmy://u:a@Zq9Sec?r=t@localhost",
+        "mysql+asyncmy://u:a@Zq9Sec?charset=t@localhost",
+        "mssql+aioodbc://u:a@Zq9Sec?r=t@localhost",
+        "postgresql+asyncpg://u:a@Zq9Sec?r=t&s@localhost",
+        "postgresql+asyncpg://u:a@Zq9Sec?r=t;s@localhost",
+        "postgresql+asyncpg://u:a@Zq9Sec:5432?r=t@localhost",
+        "mysql+asyncmy://u:a@Zq9Sec?init_command=t@localhost",
+        "postgresql+asyncpg://u:a@Zq9Sec?target_session_attrs=any@localhost",
+        "postgresql+asyncpg://u:a@Zq9Sec?command_timeout=1@localhost",
+        "postgresql+asyncpg://u:a@Zq9Sec?r=t#f@localhost",
+        "postgresql+asyncpg://u:a@[::1]?r=t@localhost",
+        # the same shape can't be told apart from a real query value, so that is refused too
+        "postgresql+asyncpg://u:p@h?application_name=a@b",
+        "postgresql+asyncpg://u:p@h:5432?application_name=a@b",
+        "postgresql+asyncpg://u:p@[::1]:5432?application_name=a@b",
+        "mysql+asyncmy://u:p@h?program_name=a@b",
+        "mssql+aioodbc://u:p@h?app=a@b",
+    ],
+)
+def test_an_at_in_a_query_right_after_the_host_is_refused(url: str) -> None:
+    """With no `/path` between the host and `?`, `u:a@Sec?r=t@h` is host `Sec` with query `r=t@h` to the
+    URL parser, though it may be a password `a@Sec?r=t` for host `h`. Refused, with the percent-encode
+    hint, never echoing the URL."""
+    with pytest.raises(ConfigurationError, match="percent-encode") as refused:
+        connection_url(url)
+    message = str(refused.value)
+    assert "%40" in message
+    for part in ("Zq9Sec", "localhost", "r=t", "a@b", "@h", "::1"):
+        assert part not in message
+
+
 def test_an_encoded_at_in_the_password_is_fine() -> None:
     assert connection_url(f"postgresql+asyncpg://u:{quote_plus('a@b')}@h/db").password == "a@b"
 
@@ -163,6 +201,13 @@ def test_an_encoded_at_in_the_password_is_fine() -> None:
     [
         "postgresql+asyncpg://u:p@h/db?application_name=a@b",
         "postgresql+asyncpg://u:p@h/db?ssl=require&application_name=a@b",
+        "postgresql+asyncpg://u:p@h:5432/db?application_name=a@b",
+        "postgresql+asyncpg://u:p@[::1]/db?application_name=a@b",
+        "postgresql+asyncpg://u:p@h?application_name=a%40b",
+        "postgresql+asyncpg://u:p@h:5432?application_name=a%40b",
+        "mssql+aioodbc:///?odbc_connect=DRIVER%3D%7BODBC+Driver+18+for+SQL+Server%7D%3BPWD%3Da%40b",
+        "mssql+aioodbc:///?odbc_connect=DRIVER={ODBC Driver 18 for SQL Server};SERVER=h;UID=u;PWD=a@b",
+        "mssql+aioodbc://?odbc_connect=DRIVER={ODBC Driver 18 for SQL Server};SERVER=h;UID=u;PWD=a@b",
         "mysql+asyncmy://u:p@h/db?charset=utf8mb4&program_name=a@b",
         f"postgresql+asyncpg://u:{quote_plus('a@b/c?d')}@h/db",
         "sqlite+aiosqlite:///x@y@z.db",

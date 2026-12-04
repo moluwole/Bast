@@ -140,18 +140,31 @@ def _a_later_at_outside_a_query_value(after_first_at: str) -> bool:
     return any("@" in field.partition("=")[0] for field in re.split(r"[&;]", query))
 
 
+def _an_at_in_a_query_right_after_the_authority(rest: str) -> bool:
+    """Whether `rest` (the URL after `://`) has a non-empty authority that `?` follows directly, with no
+    `/path` between, and an unencoded `@` after that `?`: `u:a@Sec?r=t@h` is host `Sec` with query `r=t@h`
+    to the URL parser, and can't be told apart from a password `a@Sec?r=t` for host `h`. An empty authority
+    (`mssql+aioodbc://?odbc_connect=...`) has no user part to misread."""
+    authority, *ending = re.split(r"([/?#])", rest, maxsplit=1)
+    return bool(authority) and ending[:1] == ["?"] and "@" in ending[1]
+
+
 def _refuse_ambiguous_user_part(raw: str) -> None:
     """Refuse a URL whose user part holds more than one unencoded `@`, on every database: two in the
     authority, or (server databases) any later `@` outside a query value, where a `#`, `/` or `?` in the
     password ends the authority early for the URL parser (`u:a@Sec/ret@h` connects to host `Sec`, and a
-    connect error would show it). `%40` and a query value such as `application_name=a@b` are fine. The
-    parsed host is checked as well (`#` puts the rest into the host)."""
+    connect error would show it). On server databases, an `@` in a query value is refused too when `?`
+    follows the host directly (`u:p@h?application_name=a@b`): that reads the same as a password that holds
+    `?` (`u:a@Sec?r=t@h`). With a path (`u:p@h/db?application_name=a@b`) a query value's `@` is fine, and
+    `%40` always is. The parsed host is checked as well (`#` puts the rest into the host)."""
     rest = raw.split("://", 1)[-1]
     authority = re.split(r"[/?#]", rest, maxsplit=1)[0]
     if authority.count("@") > 1:
         raise ConfigurationError(_AMBIGUOUS_USER_PART)
     if raw.split("://", 1)[0].split("+", 1)[0] == "sqlite":
         return  # no user part: an `@` after `:///` is in the file name
+    if _an_at_in_a_query_right_after_the_authority(rest):
+        raise ConfigurationError(_AMBIGUOUS_USER_PART)
     first = rest.find("@")
     if first != -1 and (_a_later_at_outside_a_query_value(rest[first + 1 :]) or _SECOND_HOST.search(rest, first + 1)):
         raise ConfigurationError(_AMBIGUOUS_USER_PART)

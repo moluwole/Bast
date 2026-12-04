@@ -8,6 +8,7 @@ cannot keep signing the victim out, and a client that refreshes a token it logge
 user's other sessions.
 """
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -15,7 +16,7 @@ import pytest
 from sqlalchemy import update
 
 from bast._context import context, system
-from bast.auth import RefreshToken, decode_access_token, hash_token
+from bast.auth import RefreshToken, User, decode_access_token, hash_token
 from bast.auth.actions import Login, Logout, Refresh, ResetPassword
 from bast.database import Database
 from bast.errors import Unauthenticated
@@ -115,3 +116,46 @@ async def test_a_revoked_token_with_no_reason_from_an_older_generation_is_a_plai
     assert not await _refreshes(old["refresh_token"])
     assert await _generation(user_id) == 1  # no sign-out
     assert await _refreshes(fresh["refresh_token"])
+
+
+async def _replayed(refresh_token: str) -> Any:
+    try:
+        return await run(Refresh, {"refresh_token": refresh_token})
+    except Unauthenticated as refused:
+        return refused
+
+
+async def test_rotated_tokens_replayed_at_once_sign_the_user_out_once(database: Database) -> None:
+    """Ticket 17tnw2bq15u: four rotated tokens of the current generation replayed together each pass the
+    reuse check, but the sign-out moves the generation on only if it is still the one the check saw
+    (compare-and-set), so it moves once. The family is still revoked."""
+    first = await register()
+    user_id = decode_access_token(first["access_token"])
+    rotated = [first["refresh_token"]]
+    for _ in range(4):
+        rotated.append((await run(Refresh, {"refresh_token": rotated[-1]}))["refresh_token"])
+    live = rotated.pop()
+    assert await _generation(user_id) == 0
+
+    results = await asyncio.wait_for(asyncio.gather(*(_replayed(token) for token in rotated)), timeout=60)
+
+    assert all(isinstance(r, Unauthenticated) for r in results), results
+    assert await _generation(user_id) == 1
+    assert (await _stored(live)).revoked_reason == "sign_out"
+    assert not await _refreshes(live)
+
+
+async def test_reuse_signs_out_a_user_whose_generation_is_null(database: Database) -> None:
+    """A row from before the column has a NULL generation, which counts as 0: the compare-and-set that
+    reuse detection does must match it, or the thief's tokens would stay of the current generation."""
+    first = await register()
+    user_id = decode_access_token(first["access_token"])
+    rotated = await run(Refresh, {"refresh_token": first["refresh_token"]})
+    table = User.__table__
+    async with context(actor=SYSTEM, org=None) as ctx:
+        await ctx.session.execute(update(table).where(table.c.id == user_id).values(session_generation=None))
+    assert await _generation(user_id) is None
+    with pytest.raises(Unauthenticated):
+        await run(Refresh, {"refresh_token": first["refresh_token"]})
+    assert await _generation(user_id) == 1
+    assert not await _refreshes(rotated["refresh_token"])

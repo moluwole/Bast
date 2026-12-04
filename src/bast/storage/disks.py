@@ -374,6 +374,12 @@ def _local(
         raise ConfigurationError(f"{WHERE}: the 'root' of disk {name!r} must be a path")
     if not str(root).strip():  # pyright: ignore[reportUnknownArgumentType]
         raise ConfigurationError(f"{WHERE}: the 'root' of disk {name!r} is empty: set it to the directory to store files in")
+    if not isinstance(root, str) and Path(root).parts == ():  # pyright: ignore[reportUnknownArgumentType]
+        # Path("") is Path("."): an empty path is the working directory by accident, not by choice
+        raise ConfigurationError(
+            f"{WHERE}: the 'root' of disk {name!r} is an empty path, which would mean the working directory: "
+            "set it to the directory to store files in (to mean the working directory, give its name, or the string '.')"
+        )
     url: object = options.get("url", settings.app_url)
     where = f"{WHERE}: the 'url' of disk {name!r}" if "url" in options else "APP_URL"
     if not isinstance(url, str) or not _is_app_url(url):

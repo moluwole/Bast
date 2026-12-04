@@ -9,7 +9,7 @@ from typing import Any
 
 import httpx
 import pytest
-from pydantic import SecretStr
+from pydantic import SecretStr, ValidationError
 
 from bast import hooks
 from bast.app import Bast
@@ -214,6 +214,37 @@ def test_empty_disk_root_named(root: str) -> None:
     with pytest.raises(ConfigurationError, match="'root'") as info:
         build({"local": {"driver": "local", "root": root}})
     assert "'local'" in str(info.value)
+
+
+class _EmptyPathLike:
+    """A path-like that is not a `pathlib.Path`, naming no directory."""
+
+    def __fspath__(self) -> str:
+        return ""
+
+
+@pytest.mark.parametrize("root", [Path(""), Path("."), _EmptyPathLike()])
+def test_empty_path_root_named(root: object) -> None:
+    with pytest.raises(ConfigurationError, match="'root'") as info:
+        build({"local": {"driver": "local", "root": root}})
+    assert "'local'" in str(info.value)
+    assert "working directory" in str(info.value)  # says how to mean it
+
+
+def test_a_string_dot_root_is_an_explicit_choice(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    disks = build({"local": {"driver": "local", "root": "."}})
+    assert inner(disks.get("local"))._root == tmp_path.resolve()  # pyright: ignore[reportPrivateUsage]
+
+
+def test_a_named_directory_root_is_accepted(tmp_path: Path) -> None:
+    build({"local": {"driver": "local", "root": tmp_path}})
+
+
+def test_empty_path_storage_root_is_refused_by_the_settings() -> None:
+    # STORAGE_ROOT is a str setting: a Path (even Path("")) never reaches build_disks.
+    with pytest.raises(ValidationError, match="storage_root"):
+        build(storage_root=Path(""))
 
 
 def test_local_disk_needs_a_root() -> None:

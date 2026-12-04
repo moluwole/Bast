@@ -1,5 +1,6 @@
 """Signed local links: `LocalDisk.download_link` / `upload_link`, and the routes that serve them."""
 
+import os
 from collections.abc import AsyncIterator
 from datetime import timedelta
 from pathlib import Path
@@ -787,6 +788,31 @@ async def test_every_route_response_sends_nosniff_and_no_store(disk: LocalDisk, 
     for response in responses:
         assert response.headers["x-content-type-options"] == "nosniff"
         assert response.headers["cache-control"] == "private, no-store"
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="chmod does not stop root writing, so the upload would not fail")
+async def test_a_failed_upload_leaves_no_file_and_the_link_works_again(disk: LocalDisk, client: httpx.AsyncClient) -> None:
+    link = await disk.upload_link("retry.txt", content_type="text/plain", max_bytes=100)
+    await disk.put("seed.txt", b"seed", content_type="text/plain")  # creates the disk's `files` directory
+    root = disk._root  # pyright: ignore[reportPrivateUsage]
+
+    def everything() -> set[str]:
+        return {str(found.relative_to(root)) for found in root.rglob("*")}
+
+    before = everything()
+    locked = root / "files"
+    locked.chmod(0o500)
+    try:
+        failed = await client.put(link.url, content=b"first", headers=dict(link.headers))
+    finally:
+        locked.chmod(0o755)
+    assert failed.status_code == 500
+    assert everything() == before  # no temp file (or anything else) left behind
+    assert not await disk.exists("retry.txt")
+
+    retried = await client.put(link.url, content=b"second", headers=dict(link.headers))
+    assert retried.status_code == 200  # the path was not left "in flight"
+    assert await disk.read("retry.txt") == b"second"
 
 
 async def test_the_path_is_free_again_after_a_413(disk: LocalDisk, client: httpx.AsyncClient) -> None:

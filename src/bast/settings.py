@@ -15,11 +15,11 @@ class Settings(BaseSettings):
     app_key: SecretStr | None = None
     debug: bool = False
     database_url: str | None = None
-    database_pool_size: int = Field(5, ge=1)
+    database_pool_size: int = Field(default=5, ge=1)
     """Connections each server database's pool keeps open (SQLite keeps its own pool)."""
-    database_max_overflow: int = Field(10, ge=0)
+    database_max_overflow: int = Field(default=10, ge=0)
     """Extra connections the pool may open under load, beyond `database_pool_size`."""
-    database_pool_recycle: int = Field(1800, ge=-1)
+    database_pool_recycle: int = Field(default=1800, ge=-1)
     """Seconds after which a pooled connection is replaced, -1 for never (below MySQL's `wait_timeout` and proxy idle limits)."""
     database_pool_pre_ping: bool = True
     """Test a pooled connection before use and replace it if the server dropped it."""

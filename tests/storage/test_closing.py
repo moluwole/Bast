@@ -37,7 +37,7 @@ def _app(tmp_path: Path) -> tuple[Bast, FakeS3Disk]:
     return app, fake
 
 
-async def test_the_asgi_lifespan_closes_every_disk(tmp_path: Path) -> None:
+async def test_the_asgi_lifespan_closes_every_disk(tmp_path: Path, fresh_process: None) -> None:
     app, fake = _app(tmp_path)
     messages = iter([{"type": "lifespan.startup"}, {"type": "lifespan.shutdown"}])
     sent: list[str] = []
@@ -53,7 +53,7 @@ async def test_the_asgi_lifespan_closes_every_disk(tmp_path: Path) -> None:
     assert fake.closed == 1
 
 
-async def test_panther_commands_close_every_disk(tmp_path: Path) -> None:
+async def test_panther_commands_close_every_disk(tmp_path: Path, fresh_process: None) -> None:
     app, fake = _app(tmp_path)
 
     async def work() -> str:
@@ -63,7 +63,7 @@ async def test_panther_commands_close_every_disk(tmp_path: Path) -> None:
     assert fake.closed == 1
 
 
-async def test_a_script_closes_the_disks_with_bast_storage_close(tmp_path: Path) -> None:
+async def test_a_script_closes_the_disks_with_bast_storage_close(tmp_path: Path, fresh_process: None) -> None:
     _app_built, fake = _app(tmp_path)
     await bast.storage.close()
     assert fake.closed == 1

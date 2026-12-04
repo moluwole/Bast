@@ -1209,7 +1209,8 @@ Bast's own S3 tests run against MinIO the same way: set
   both exist; on a local disk the second put fails (`a` is a file, so it cannot be a folder), and an
   upload is a `409`. Do not rely on either.
 - Links are secrets; access logs record them.
-- Local upload links are reusable until they expire.
+- Local upload links are reusable until they expire; a second upload to a path while one is in
+  progress is a `409` (checked per app process).
 - No `Range` requests on local downloads.
 - Upload `Content-Type` is compared exactly; quoted parameters are refused.
 - Every upload link is held to `max_bytes`, at most `UPLOAD_MAX_BYTES`; S3 enforces it at the provider.

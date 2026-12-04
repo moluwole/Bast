@@ -24,7 +24,7 @@ if TYPE_CHECKING:
         Unauthenticated,
     )
     from bast.events import on
-    from bast.jobs import Job
+    from bast.jobs import Job, Schedule, daily, every_minutes, hourly, monthly, weekly
     from bast.models import HasMany, Model, field
     from bast.models.query import Page, Query
     from bast.pipeline import run_action
@@ -53,15 +53,21 @@ _EXPORTS: Final[dict[str, str]] = {
     "PolicyDenied": "bast.errors",
     "Query": "bast.models.query",
     "RelationNotLoaded": "bast.errors",
+    "Schedule": "bast.jobs",
     "Settings": "bast.settings",
     "Unauthenticated": "bast.errors",
     "context": "bast._context",
+    "daily": "bast.jobs",
+    "every_minutes": "bast.jobs",
     "field": "bast.models",
+    "hourly": "bast.jobs",
+    "monthly": "bast.jobs",
     "on": "bast.events",
     "policy": "bast.policies",
     "run_action": "bast.pipeline",
     "scope": "bast.policies",
     "system": "bast._context",
+    "weekly": "bast.jobs",
 }
 
 
@@ -111,14 +117,20 @@ __all__ = [
     "PolicyDenied",
     "Query",
     "RelationNotLoaded",
+    "Schedule",
     "Settings",
     "Unauthenticated",
     "__version__",
     "context",
+    "daily",
+    "every_minutes",
     "field",
+    "hourly",
+    "monthly",
     "on",
     "policy",
     "run_action",
     "scope",
     "system",
+    "weekly",
 ]

@@ -18,14 +18,15 @@ attempt is audited, via "job"), but no door serves it: only `dispatch` queues it
 import inspect
 import math
 import secrets
+from collections.abc import Mapping
 from typing import Any, ClassVar, Final
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from bast import policies
 from bast._context import Actor, Context, current_context, system
-from bast.actions import Action, runs_with, spec_for
-from bast.actors import ref_of
+from bast.actions import Action, ActionSpec, runs_with, spec_for
+from bast.actors import ActorRef, check_organizations_enabled, ref_of
 from bast.errors import ConfigurationError, InvalidInput, MissingContextError
 from bast.hooks import get_hooks
 from bast.jobs.envelope import Envelope, sign
@@ -83,14 +84,7 @@ class Job(Action, abstract=True):
         if not math.isfinite(delay) or delay < 0:
             raise InvalidInput(f"delay must be a finite number of seconds, 0 or more, not {delay!r}")
         jobs = runtime()
-        spec = spec_for(cls)
-        if not runs_with(spec, get_hooks().features):
-            raise ConfigurationError(f"{spec.name} is not available in this app")
-        try:
-            validated = spec.input_model.model_validate(inputs)
-        except ValidationError as exc:
-            details = exc.errors(include_url=False, include_context=False, include_input=False)
-            raise InvalidInput(details=details) from None
+        spec, validated = _prepare(cls, inputs)
 
         ctx = _active_context()
         if ctx is not None:
@@ -108,26 +102,59 @@ class Job(Action, abstract=True):
         else:
             ref = ref_of(actor if actor is not None else system("dispatch"), None)
 
-        now = jobs.clock()
-        envelope = sign(
-            Envelope(
-                job_id=secrets.token_urlsafe(16),
-                name=spec.name,
-                queue=cls.queue,
-                inputs=validated.model_dump(mode="json"),
-                actor=ref,
-                organization_id=ref.organization_id,
-                max_retries=cls.retries,
-                timeout=cls.timeout,
-                enqueued_at=now,
-                not_before=now + delay,
-            )
-        )
+        envelope = _envelope(cls, spec.name, validated, ref, delay)
         if ctx is not None:
             ctx.emit(QUEUE_EVENT, envelope)
         else:
             await jobs.enqueue(envelope)
         return envelope.job_id
+
+
+async def queue_as(job: type[Job], inputs: Mapping[str, Any], ref: ActorRef) -> str:
+    """Queue `job` at once, to run as `ref` (in its organization, if it names one); return its id.
+
+    The inputs are validated now (InvalidInput, and nothing is queued). There is no context and no
+    policy check here: the policy is checked when the job runs. A `ref` naming an organization in
+    an app without `organizations` is a ConfigurationError.
+    """
+    jobs = runtime()
+    spec, validated = _prepare(job, inputs)
+    check_organizations_enabled(ref)
+    envelope = _envelope(job, spec.name, validated, ref, 0)
+    await jobs.enqueue(envelope)
+    return envelope.job_id
+
+
+def _prepare(job: type[Job], inputs: Mapping[str, Any]) -> tuple[ActionSpec, BaseModel]:
+    """The job's spec, and its inputs validated (InvalidInput); ConfigurationError if the job is
+    not available with the app's features."""
+    spec = spec_for(job)
+    if not runs_with(spec, get_hooks().features):
+        raise ConfigurationError(f"{spec.name} is not available in this app")
+    try:
+        return spec, spec.input_model.model_validate(inputs)
+    except ValidationError as exc:
+        details = exc.errors(include_url=False, include_context=False, include_input=False)
+        raise InvalidInput(details=details) from None
+
+
+def _envelope(job: type[Job], name: str, validated: BaseModel, ref: ActorRef, delay: float) -> Envelope:
+    """The signed envelope of a job queued as `ref`, due in `delay` seconds: the one place one is built."""
+    now = runtime().clock()
+    return sign(
+        Envelope(
+            job_id=secrets.token_urlsafe(16),
+            name=name,
+            queue=job.queue,
+            inputs=validated.model_dump(mode="json"),
+            actor=ref,
+            organization_id=ref.organization_id,
+            max_retries=job.retries,
+            timeout=job.timeout,
+            enqueued_at=now,
+            not_before=now + delay,
+        )
+    )
 
 
 def _active_context() -> Context | None:

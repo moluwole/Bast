@@ -1,0 +1,275 @@
+"""The scheduler: queues the fires of the `config/schedule.py` entries, at most once each, even with
+several schedulers running (`panther scheduler`).
+
+Each fire has a claim in the queue's store, named by the entry and the fire's UTC minute (and the
+organization, for an entry run per organization). The scheduler that wins the claim queues the job;
+the others skip it. A fire is therefore queued at most once, not exactly once: a scheduler that dies
+between claiming and queuing loses that fire, and a queue that fails after the job was in fact
+written (a timeout) releases its claim, so in rare cases the fire is queued again. A failed queue
+releases its claim and the next pass of `serve` tries that fire again. Fires missed while no
+scheduler ran are not backfilled; a running scheduler catches up on at most `MAX_CATCH_UP_MINUTES`
+minutes it slept through, and logs how many older fires it dropped.
+
+Within a pass the entries run concurrently, each on its own time budget (`PASS_BUDGET`), so a slow
+or failing entry neither delays nor stops the others: an entry that fails is logged and skipped
+for the pass, and an entry out of time leaves the rest of its fires to the next pass. An entry run
+per organization reads the organization ids a page at a time and queues `FANOUT_CONCURRENCY` fires
+at once.
+"""
+
+import asyncio
+import logging
+import time
+from collections.abc import Callable, Mapping, Sequence
+from datetime import UTC, datetime, timedelta
+from typing import Final
+
+from bast._context import context, current_context, system
+from bast.actors import ref_of
+from bast.jobs.cron import fires_between
+from bast.jobs.job import queue_as
+from bast.jobs.runtime import runtime
+from bast.jobs.schedule import Schedule
+
+logger = logging.getLogger("bast.jobs")
+
+MAX_CATCH_UP_MINUTES: Final = 60
+"""The most minutes of missed fires a pass queues; older ones are dropped (and logged)."""
+
+CLAIM_TTL: Final = 10_800
+"""How long a fire's claim lasts (seconds): the catch-up window (an hour) plus two hours for the
+schedulers' clocks to disagree. Schedulers whose clocks are more than two hours apart could queue a
+fire twice."""
+
+FANOUT_CONCURRENCY: Final = 32
+"""How many fires of an entry run per organization are claimed and queued at once."""
+
+ORGANIZATION_PAGE: Final = 1_000
+"""How many organization ids an entry run per organization reads at a time."""
+
+PASS_BUDGET: Final = 50.0
+"""Seconds each entry may spend in one pass of `serve`; fires it has not reached by then are left
+to the next pass (a minute later)."""
+
+_DROPPED_COUNT_WINDOW: Final = timedelta(days=1)
+"""How far back dropped fires are counted for the log (beyond it: "at least")."""
+
+type Report = Callable[[str, str], None]
+"""Told the entry name and job id of each job as it is queued."""
+
+
+class _Pass:
+    """What one pass shares between its entries: where to report, when it is out of time, and
+    each entry's earliest fire left for the next pass."""
+
+    def __init__(self, report: Report, budget: float | None) -> None:
+        self.report = report
+        self.deadline = None if budget is None else time.monotonic() + budget
+        self.retry_from: dict[str, datetime] = {}
+
+    def out_of_time(self) -> bool:
+        return self.deadline is not None and time.monotonic() >= self.deadline
+
+    def unfinished(self, entry: Schedule, fire: datetime) -> None:
+        earliest = self.retry_from.get(entry.name)
+        if earliest is None or fire < earliest:
+            self.retry_from[entry.name] = fire
+
+
+def _ignore(message: str) -> None:
+    return None
+
+
+async def _organization_page(entry: Schedule, after: int) -> list[int]:
+    """The ids of up to `ORGANIZATION_PAGE` organizations with ids above `after`, in order."""
+    # Imported here: an app without a database (and SQLAlchemy) can still run the scheduler.
+    from sqlalchemy import select
+
+    from bast.organizations.models import Organization
+
+    table = Organization.__table__
+    async with context(actor=system(entry.actor_name), org=None, label="scheduler"):
+        statement = select(table.c.id).where(table.c.id > after).order_by(table.c.id).limit(ORGANIZATION_PAGE)
+        result = await current_context().session.execute(statement)
+        return [int(organization) for organization in result.scalars()]
+
+
+async def missing_organizations(entries: Sequence[Schedule]) -> list[tuple[Schedule, int]]:
+    """The entries whose fixed `organization` does not exist, with that id (one ids-only query;
+    none when no entry names an organization)."""
+    wanted = {entry.organization for entry in entries if entry.organization is not None}
+    if not wanted:
+        return []
+    from sqlalchemy import select
+
+    from bast.organizations.models import Organization
+
+    table = Organization.__table__
+    async with context(actor=system("scheduler"), org=None, label="scheduler"):
+        result = await current_context().session.execute(select(table.c.id).where(table.c.id.in_(sorted(wanted))))
+        found = {int(organization) for organization in result.scalars()}
+    return [
+        (entry, entry.organization)
+        for entry in entries
+        if entry.organization is not None and entry.organization not in found
+    ]
+
+
+async def _fire(entry: Schedule, fire: datetime, organization: int | None, run: _Pass) -> None:
+    """Claim and queue one fire; a failed queue releases the claim and leaves the fire to the next pass."""
+    jobs = runtime()
+    key = f"schedule:{entry.name}@{fire:%Y-%m-%dT%H:%MZ}"
+    if organization is not None and entry.per_organization:
+        key += f"#{organization}"
+    if not await jobs.driver.claim(key, ttl=CLAIM_TTL):
+        return
+    try:
+        job_id = await queue_as(entry.job, entry.inputs, ref_of(system(entry.actor_name), organization))
+    except Exception as exc:
+        # Never the inputs or str(exc): it can hold the queue's URL.
+        logger.error("schedule entry %r: a fire was not queued (%s)", entry.name, type(exc).__name__)
+        run.unfinished(entry, fire)
+        try:
+            await jobs.driver.release(key)
+        except Exception as release_exc:
+            logger.error(
+                "schedule entry %r: its claim was not released (%s)", entry.name, type(release_exc).__name__
+            )
+        return
+    run.report(entry.name, job_id)
+
+
+async def _fan_out(entry: Schedule, fires: list[datetime], run: _Pass) -> None:
+    """Every fire in every organization, a page of ids at a time, `FANOUT_CONCURRENCY` at once."""
+    after: int | None = 0
+    reached = 0
+    while after is not None and (ids := await _organization_page(entry, after)):
+        after = ids[-1] if len(ids) == ORGANIZATION_PAGE else None  # a short page is the last
+        for fire in fires:
+            for start in range(0, len(ids), FANOUT_CONCURRENCY):
+                if run.out_of_time():
+                    logger.warning(
+                        "schedule entry %r: out of time this pass after %d organizations; the next pass continues",
+                        entry.name,
+                        reached,
+                    )
+                    run.unfinished(entry, fires[0])
+                    return
+                batch = ids[start : start + FANOUT_CONCURRENCY]
+                results = await asyncio.gather(
+                    *(_fire(entry, fire, organization, run) for organization in batch), return_exceptions=True
+                )
+                for result in results:
+                    if isinstance(result, BaseException):
+                        raise result
+                reached += len(batch)
+
+
+async def _run_entry(entry: Schedule, since: datetime, start: datetime, end: datetime, run: _Pass) -> None:
+    """Queue the entry's fires in `(start, end]`; `since` is where the pass was asked to start
+    (fires before `start` are dropped). A failure skips this entry for the pass, never the others."""
+    fires: list[datetime] = []
+    try:
+        if since < start:
+            _log_dropped(entry, since, start)
+        fires = fires_between(entry.parsed, entry.zone, start, end)
+        if not fires:
+            return
+        if entry.per_organization:
+            await _fan_out(entry, fires, run)
+            return
+        for fire in fires:
+            if run.out_of_time():
+                logger.warning("schedule entry %r: out of time this pass; the next pass continues", entry.name)
+                run.unfinished(entry, fire)
+                return
+            await _fire(entry, fire, entry.organization, run)
+    except Exception as exc:
+        # The class only: the message can hold a database or queue URL.
+        logger.error("schedule entry %r: skipped this pass (%s)", entry.name, type(exc).__name__)
+        if fires:
+            run.unfinished(entry, fires[0])
+
+
+def _log_dropped(entry: Schedule, since: datetime, start: datetime) -> None:
+    counted_from = max(since, start - _DROPPED_COUNT_WINDOW)
+    dropped = len(fires_between(entry.parsed, entry.zone, counted_from, start))
+    if dropped:
+        logger.warning(
+            "schedule entry %r: %s%d fires older than the %d-minute catch-up were dropped",
+            entry.name,
+            "at least " if counted_from > since else "",
+            dropped,
+            MAX_CATCH_UP_MINUTES,
+        )
+
+
+async def _due(
+    entries: Sequence[Schedule],
+    since: Mapping[str, float],
+    until: float,
+    report: Report,
+    budget: float | None = None,
+) -> dict[str, float]:
+    """Queue the fires of each entry in `(since[name], until]` (held to the catch-up limit), the
+    entries concurrently, each on `budget` seconds; where each entry's next window starts: `until`,
+    or just before its earliest fire left unqueued (failed, skipped or out of time)."""
+    end = datetime.fromtimestamp(until, UTC)
+    cut = until - MAX_CATCH_UP_MINUTES * 60
+    run = _Pass(report, budget)
+    await asyncio.gather(
+        *(
+            _run_entry(
+                entry,
+                datetime.fromtimestamp(since[entry.name], UTC),
+                datetime.fromtimestamp(max(since[entry.name], cut), UTC),
+                end,
+                run,
+            )
+            for entry in entries
+        )
+    )
+    # The window's start is exclusive: a second before the fire takes the fire in.
+    return {entry.name: _retry(run, entry, until) for entry in entries}
+
+
+def _retry(run: _Pass, entry: Schedule, until: float) -> float:
+    fire = run.retry_from.get(entry.name)
+    return until if fire is None else fire.timestamp() - 1
+
+
+async def run_due(
+    entries: Sequence[Schedule], *, since: float, until: float, budget: float | None = None
+) -> list[str]:
+    """Queue every fire of `entries` in `(since, until]` (epoch seconds) that no scheduler has
+    queued yet; the ids of the jobs queued here. `since` is held to the catch-up limit; with
+    `budget`, each entry stops starting new fires after that many seconds."""
+    ids: list[str] = []
+    windows = {entry.name: since for entry in entries}
+    await _due(entries, windows, until, lambda name, job_id: ids.append(job_id), budget)
+    return ids
+
+
+async def serve(*, stop: asyncio.Event, report: Callable[[str], None] = _ignore) -> None:
+    """Run a pass once a minute on the runtime's clock until `stop` is set; each job is passed to
+    `report` as it is queued. A fire left unqueued (a failed queue, a skipped entry, an entry out of
+    time) is tried again by the next pass: that entry's window does not move past it (the claims
+    keep the fires already queued from being queued again). A pass that fails is logged and tried
+    again."""
+    jobs = runtime()
+    first = jobs.clock() // 60 * 60 - 60  # one minute back, so the current minute is evaluated
+    last = {entry.name: first for entry in jobs.schedule}
+
+    def queued(name: str, job_id: str) -> None:
+        report(f"queued {name} as job {job_id}")
+
+    while not stop.is_set():
+        now = jobs.clock()
+        try:
+            last = await _due(jobs.schedule, last, now, queued, PASS_BUDGET)
+        except Exception as exc:
+            logger.error("scheduler pass failed, retrying next minute (%s)", type(exc).__name__)
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=60 - jobs.clock() % 60)
+        except TimeoutError:
+            pass

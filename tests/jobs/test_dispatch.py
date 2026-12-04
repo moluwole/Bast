@@ -13,6 +13,8 @@ from bast.actors import ActorRef
 from bast.errors import ConfigurationError
 from bast.hooks import get_hooks
 from bast.jobs import run_pending
+from bast.jobs.envelope import verify
+from bast.jobs.job import queue_as
 from bast.jobs.runtime import runtime
 from bast.pipeline import run_action
 from tests.jobs.conftest import (
@@ -243,3 +245,43 @@ async def test_a_delay_that_is_not_a_finite_non_negative_number_is_refused(build
     with pytest.raises(InvalidInput):
         await shop().RecordRun.dispatch(label="x", delay=delay)
     assert await queued() == []
+
+
+@both_drivers
+async def test_queue_as_uses_the_given_ref(build: Build, clock: Clock) -> None:
+    await build(("database", "auth", "audit", "jobs", "organizations"))
+    ref = ActorRef(type="system", id="schedule:x", organization_id=7)
+    job_id = await queue_as(shop().RecordRun, {"label": "tick"}, ref)
+    [envelope] = await queued()
+    assert (envelope.job_id, envelope.name, envelope.actor, envelope.organization_id) == (
+        job_id, "record_run", ref, 7,
+    )  # fmt: skip
+    assert envelope.inputs == {"label": "tick"}
+    assert (envelope.enqueued_at, envelope.not_before) == (clock.now, clock.now)
+    assert verify(envelope)
+
+
+@both_drivers
+async def test_queue_as_rejects_bad_inputs(build: Build) -> None:
+    await build()
+    ref = ActorRef(type="system", id="schedule:x", organization_id=None)
+    with pytest.raises(InvalidInput):
+        await queue_as(shop().RecordRun, {"label": ["not", "a", "string"]}, ref)
+    with pytest.raises(InvalidInput):
+        await queue_as(shop().RecordRun, {}, ref)
+    assert await queued() == []
+    assert await nothing_stored()
+
+
+async def test_queue_as_refuses_an_organization_when_the_feature_is_off(build: Build) -> None:
+    await build()
+    with pytest.raises(ConfigurationError, match="organizations"):
+        await queue_as(shop().RecordRun, {"label": "x"}, ActorRef(type="system", id="schedule:x", organization_id=7))
+    assert await queued() == []
+
+
+async def test_without_the_jobs_feature_queue_as_is_a_configuration_error(build: Build) -> None:
+    await build(["database", "auth", "audit"])
+    ref = ActorRef(type="system", id="schedule:x", organization_id=None)
+    with pytest.raises(ConfigurationError, match="'jobs' feature"):
+        await queue_as(shop().RecordRun, {"label": "x"}, ref)

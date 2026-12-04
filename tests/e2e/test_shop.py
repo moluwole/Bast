@@ -412,3 +412,26 @@ async def test_customer_import_runs_as_a_job(door: Door, outbox: ConsoleMailer) 
     # Nobody else in the organization sees it, and a clerk may not queue an import.
     assert (await door.call("job_status", shop.clerk, job_id=job_id)).error == "not_found"
     assert (await door.call("queue_import", shop.clerk, customers=people)).error == "forbidden"
+
+
+async def test_the_shops_schedule_counts_pending_orders_in_each_organization(door: Door, outbox: ConsoleMailer) -> None:
+    import time
+
+    from bast.jobs import run_pending
+    from bast.jobs.runtime import runtime
+    from bast.jobs.scheduler import run_due
+
+    acme = await open_shop(door, outbox, "acme")
+    await place_order(door, acme, "50.00")
+    await place_order(door, acme, "70.00")
+    # What `panther --app examples.shop.app:app scheduler` serves: the schedule `create_app` read
+    # from the shop's own config package, with no PYTHONPATH.
+    entries = runtime().schedule
+    assert [(e.name, e.cron, e.per_organization) for e in entries] == [("pending-orders", "0 * * * *", True)]
+
+    top_of_hour = time.time() // 3600 * 3600
+    (job_id,) = await run_due(entries, since=top_of_hour - 60, until=top_of_hour)  # one fire
+    assert await run_pending() == 1
+    status = (await door.call("job_status", acme.owner, job_id=job_id)).ok()
+    assert (status["state"], status["note"]) == ("succeeded", "2 orders waiting for approval")
+    assert (await door.call("job_status", acme.clerk, job_id=job_id)).error == "not_found"

@@ -134,8 +134,9 @@ record, in the `bast_audit_entries` table. Reads are not audited.
 
 **Gives you:** background work. A `Job` is an action that is queued instead of run, and a worker
 runs it later, outside the request. You get `Job.dispatch`, retries with backoff, a time limit,
-progress reporting, a job status you can read over REST and GraphQL, and the `panther worker`,
-`panther jobs:failed` and `panther jobs:retry` commands.
+progress reporting, a job status you can read over REST and GraphQL, recurring jobs declared in
+`config/schedule.py`, and the `panther worker`, `panther scheduler`, `panther jobs:failed` and
+`panther jobs:retry` commands.
 
 **Needs:** nothing in `features` (add `database` if a job takes a record, and `auth` if jobs are
 queued by signed-in users). With `QUEUE_DRIVER=redis` (the default) it needs `REDIS_URL` and
@@ -352,6 +353,99 @@ Delivery is at least once, so write jobs that can safely run twice. In particula
 at its time limit while its transaction is committing may already have committed: its attempt is
 recorded as failed and the job is retried.
 
+### Recurring jobs
+
+Declare them in `config/schedule.py`, next to `config/app.py`, as a list named `schedule`.
+The schedule is read from the same package as the features: `config` by default, or the one given
+as `Bast(config_package="myshop.config")`. An app given `features=[...]` in code reads no schedule
+unless it also passes `config_package` (so no `config/schedule.py` is imported from whatever
+directory the process happens to start in).
+
+```python
+# config/schedule.py
+from bast import Schedule, every_minutes, weekly
+
+from myshop.jobs import SendWeeklySales, SweepExpired
+
+schedule = [
+    Schedule("weekly-sales", SendWeeklySales, weekly("mon", "07:00"), timezone="Europe/London"),
+    Schedule("sweep", SweepExpired, every_minutes(10), inputs={"older_than_days": 30}),
+]
+```
+
+Run `panther scheduler` next to the workers. It queues each entry's job whenever its cron matches;
+a worker runs it like any other job. Each time an entry matches is a **fire**.
+
+| Field | Meaning |
+|---|---|
+| `name` | unique; lowercase letters, digits, `_`, `.`, `-` (at most 64). Names the entry, its claims and its actor |
+| `job` | the `Job` class |
+| `cron` | five fields (minute hour day-of-month month day-of-week; `*`, lists, ranges and steps; `mon` and `jan` names; Vixie rules for day-of-month and day-of-week together), or a helper |
+| `inputs` | the job's inputs, checked when the app starts (default none) |
+| `timezone` | an IANA name such as `Europe/London` (default `UTC`) |
+| `organization` | queue the job in this organization (needs `organizations`) |
+| `per_organization` | queue one job in every organization (needs `organizations`); not together with `organization` |
+
+The helpers return a cron string: `every_minutes(n)`, `hourly(minute=0)`, `daily(at="00:00")`,
+`weekly(day, at="00:00")` (`"mon"` to `"sun"`) and `monthly(day=1, at="00:00")`. A bad entry (an
+unknown job, a cron that does not parse, an unknown time zone, inputs the job refuses, a name
+used twice, a field of the wrong type such as a helper passed uncalled (`daily` for `daily()`),
+`inputs` that are not a mapping, an `organization` that is not a positive id, or a
+`per_organization` that is not `True` or `False`) stops the app at start-up with a message naming
+the entry, not at the first fire. `panther scheduler` also refuses to start when an entry's
+`organization` does not exist, naming the entry and the id.
+
+`panther scheduler` needs `QUEUE_DRIVER=redis`, like the worker, and refuses the memory driver. On
+start it prints one line per entry (name, cron, time zone, next fire in UTC; `-` when it has none
+within a year) and `Scheduler serving N entries` (`1 entry`) to stderr, then `queued NAME as job
+ID` for each job it queues, as it queues it. With no entries it stops with `config/schedule.py has no entries: nothing to
+schedule`. `SIGTERM` or `SIGINT` stops it after the current pass; a second signal quits at once.
+If Redis cannot be reached at start it stops with the same withheld-details message as the worker.
+
+**Once per fire.** The scheduler wakes every minute. For each fire it first claims it in Redis,
+under the entry name and the fire's UTC minute (and the organization, for `per_organization`),
+and only the scheduler that wins the claim queues the job. So running more than one scheduler is
+safe, and is the way to keep fires going when one host is down: each fire is normally queued by
+one of them. Claims last three hours: the 60-minute catch-up below plus two hours of allowance
+for the schedulers' clocks to disagree. Keep the clocks of the hosts running schedulers within two
+hours of each other (NTP does far better); further apart, a fire could be queued twice.
+
+That is at most once, not exactly once:
+
+- A scheduler that dies between claiming a fire and queuing it loses that fire.
+- A queue that fails is logged and its claim released, and the next pass of the same scheduler
+  tries that fire again (a minute later, and on each pass after, for as long as the fire is within
+  the 60-minute catch-up); another scheduler may queue it first.
+- If the queue fails after the job was in fact written (a timeout, for example), the claim is
+  released too, and in rare cases that fire is queued again. Write scheduled jobs so that a
+  repeat is harmless, as with any job.
+- Fires missed while no scheduler runs are not made up. A scheduler that starts part-way through a
+  minute queues that minute's fires (it counts as running then), but none from before it started.
+  A running scheduler that slept through some minutes (a stalled host, failed passes) catches up on
+  at most the last 60 minutes, and logs a warning naming each entry and how many older fires it
+  dropped.
+
+**One entry never holds up another.** Each pass runs the entries side by side, each with up to 50
+seconds of its own. An entry whose organizations cannot be read, or whose claims or queue fail, is
+logged (`schedule entry 'NAME': skipped this pass`, with the error's class only) and tried again
+next pass; the other entries carry on. A `per_organization` entry reads the organization ids 1,000
+at a time and queues up to 32 of its jobs at once; if it runs out of time it logs that and the next
+pass carries on where the claims show it stopped.
+
+**Daylight saving.** Fires follow the entry's time zone. A local time that does not exist (clocks
+going forward) never fires: in `Europe/London`, `30 1 * * *` skips the March night the clocks jump
+from 01:00 to 02:00. A local time that happens twice (clocks going back) fires once if the hour is
+fixed (the same entry fires once the October night 01:30 comes round twice), and in both passes if
+the hour field starts with `*` (`hourly`, `every_minutes`, `*/15 * * * *`), so a frequent entry
+never goes quiet for an hour. Use `UTC` when a schedule must not move.
+
+**Who runs it.** A scheduled job runs as the system actor `schedule:<name>` (`schedule:weekly-sales`),
+which holds every role, so the job's policy passes; the audit trail names it. With `organization`
+or `per_organization` it runs in that organization (a job per organization, for the second);
+otherwise in none. Nobody queued it, so with `auth` on its status is readable only by owners and
+admins (holders of `jobs.view`) of the job's organization. A scheduled job that has no organization
+therefore has no reader through `job_status`; have it write what you need to read.
+
 ## `mail`
 
 **Gives you:** outgoing mail (invitations, password resets, and `bast.mail` for your own
@@ -380,6 +474,7 @@ a failed send is logged, not raised.
 | `panther run [--host H] [--port P] [--reload]` | serve with Granian | |
 | `panther users:grant EMAIL ROLE [--organization SLUG]` | give a user a role | `auth` |
 | `panther worker [--queue NAME ...] [--concurrency N]` | run queued jobs until stopped | `jobs`, `QUEUE_DRIVER=redis` |
+| `panther scheduler` | queue the recurring jobs of `config/schedule.py` until stopped | `jobs`, `QUEUE_DRIVER=redis` |
 | `panther jobs:failed [--limit N]` | list parked jobs | `jobs`, `QUEUE_DRIVER=redis` |
 | `panther jobs:retry JOB_ID` | queue a parked job again | `jobs`, `QUEUE_DRIVER=redis` |
 | `panther organizations:backfill --name NAME [--slug SLUG]` | migration for turning organizations on with data | `organizations` |
@@ -391,5 +486,5 @@ deprecated alias of `panther`.
 
 ## Not here yet
 
-Only the six features above exist. A scheduler (jobs that run on a timetable), mail transports
+Only the six features above exist. Mail transports
 other than console and SMTP, file storage, notifications and reports are planned but not built.

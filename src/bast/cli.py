@@ -19,6 +19,10 @@ zero-argument factory returning one. The current directory is importable, as wit
 - `panther worker [--queue NAME ...] [--concurrency N]`: runs queued jobs (the `jobs` feature, on
   `QUEUE_DRIVER=redis`) until SIGTERM or SIGINT, then lets the running ones finish and exits 0; prints
   one line per job finished (`<name> <id> <state> attempts=<n>`), never its inputs.
+- `panther scheduler`: queues the recurring jobs of `config/schedule.py` (the `jobs` feature, on
+  `QUEUE_DRIVER=redis`) until SIGTERM or SIGINT; prints each entry (name, cron, time zone, next fire in UTC) on
+  start and one line per job queued. Several schedulers may run: each fire is queued at most once
+  (see docs/modules.md, "Once per fire").
 - `panther jobs:failed [--limit N]`: lists the parked jobs; `panther jobs:retry JOB_ID` queues one again.
 - `panther new NAME`: creates a project directory (kernel-only: no features on, a fresh `APP_KEY`).
 - `panther create:model|action|policy NAME`: (`create:action` also writes the policy stub) writes `models/`, `actions/` or `policies/<name>.py`
@@ -26,7 +30,7 @@ zero-argument factory returning one. The current directory is importable, as wit
   imports every file of the listed packages.
 
 Commands that need a feature the app has off (`migration:*` need `database`, `users:grant`
-needs `auth`, `organizations:backfill` needs `organizations`, `worker` and `jobs:*` need `jobs`) exit with code 2 and say which
+needs `auth`, `organizations:backfill` needs `organizations`, `worker`, `scheduler` and `jobs:*` need `jobs`) exit with code 2 and say which
 feature to add to `config/app.py`.
 
 Alembic's configuration is built in memory; no `alembic.ini` is written.
@@ -714,34 +718,88 @@ def worker(ctx: click.Context, queues: tuple[str, ...], concurrency: int) -> Non
     _run_queue_command(app, spec, _serve(names, concurrency), "The worker stopped")
 
 
-async def _serve(queues: tuple[str, ...], concurrency: int) -> None:
-    from bast.jobs.runtime import runtime
-    from bast.jobs.worker import work
-
-    stop = asyncio.Event()
+def _stop_on_signals(stop: asyncio.Event, message: str) -> None:
+    """First SIGTERM or SIGINT sets `stop` (and says `message`); a second quits at once."""
     loop = asyncio.get_running_loop()
 
     def on_signal() -> None:
-        if stop.is_set():  # a second signal: do not wait for the running jobs
+        if stop.is_set():  # a second signal: do not wait
             os._exit(130)
         stop.set()
-        click.echo("Stopping: waiting for the running jobs to finish (signal again to quit now)", err=True)
+        click.echo(message, err=True)
 
     for number in (signal.SIGTERM, signal.SIGINT):
         try:
             loop.add_signal_handler(number, on_signal)
         except NotImplementedError:  # no signal handlers on this platform
             pass
+
+
+async def _check_redis() -> None:
     try:
         await _check_queue()
     except Exception as exc:
         raise click.ClickException(
             f"Could not reach Redis: {type(exc).__name__} (details withheld: they may contain the Redis URL)"
         ) from None
+
+
+async def _serve(queues: tuple[str, ...], concurrency: int) -> None:
+    from bast.jobs.runtime import runtime
+    from bast.jobs.worker import work
+
+    stop = asyncio.Event()
+    _stop_on_signals(stop, "Stopping: waiting for the running jobs to finish (signal again to quit now)")
+    await _check_redis()
     if stop.is_set():  # signalled while connecting
         return
     click.echo(f"Worker serving {', '.join(queues)} (concurrency {concurrency})", err=True)
     await work(runtime(), queues, concurrency=concurrency, stop=stop, report=click.echo)
+
+
+_MEMORY_SCHEDULER = "the memory driver keeps jobs in one process; use QUEUE_DRIVER=redis for the scheduler"
+
+
+@main.command()
+@click.pass_context
+def scheduler(ctx: click.Context) -> None:
+    """Queue the recurring jobs of config/schedule.py until SIGTERM or SIGINT."""
+    from bast.jobs.runtime import runtime
+
+    spec, app = _queue_app(ctx, what=_MEMORY_SCHEDULER)
+    if not runtime().schedule:
+        raise click.ClickException("config/schedule.py has no entries: nothing to schedule")
+    _run_queue_command(app, spec, _run_scheduler(), "The scheduler stopped")
+
+
+async def _run_scheduler() -> None:
+    stop = asyncio.Event()
+    _stop_on_signals(stop, "Stopping the scheduler (signal again to quit now)")
+    await _check_redis()
+    if stop.is_set():  # signalled while connecting
+        return
+    await _schedule(stop)
+
+
+async def _schedule(stop: asyncio.Event) -> None:
+    """Print the entries, then queue their fires until `stop` is set."""
+    from bast.jobs.cron import next_fire
+    from bast.jobs.runtime import runtime
+    from bast.jobs.scheduler import missing_organizations, serve
+
+    jobs = runtime()
+    for entry, organization in await missing_organizations(jobs.schedule):
+        raise click.ClickException(
+            f"config/schedule.py: schedule entry {entry.name!r}: organization {organization} does not exist"
+        )
+    now = datetime.fromtimestamp(jobs.clock(), UTC)
+    for entry in jobs.schedule:
+        following = next_fire(entry.parsed, entry.zone, now)
+        when = following.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ") if following else "-"
+        click.echo(f"{entry.name} {entry.cron} {entry.timezone} {when}")
+    count = len(jobs.schedule)
+    click.echo(f"Scheduler serving {count} {'entry' if count == 1 else 'entries'}", err=True)
+    await serve(stop=stop, report=click.echo)
 
 
 def _clean_field(text: str | None) -> str:

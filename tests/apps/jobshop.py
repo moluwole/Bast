@@ -184,3 +184,12 @@ class PlaceOrder(Action):
         if fail:
             raise RuntimeError("the order could not be placed")
         return job_id
+
+
+class ScheduledTick(Job):
+    """Record a scheduled run."""
+
+    policy = "jobs.anyone"
+
+    async def handle(self, ctx: Context, label: str = "tick") -> None:
+        runs.append(Run("scheduled_tick", ctx.actor, ctx.organization_id, ctx.via, {"label": label}))

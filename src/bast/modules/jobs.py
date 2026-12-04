@@ -25,10 +25,16 @@ class JobsModule(Module):
 
     @override
     def install(self, app: "Bast", hooks: Hooks) -> None:
+        from bast.config import load_schedule
         from bast.jobs.runtime import build_runtime, register_handler
+        from bast.jobs.schedule import check_schedule
 
         # Who a job runs as is looked up through `hooks.actors` (the `auth` feature's).
+        # A bad schedule stops the app here, before the queue driver is built.
+        package = app.config_package  # None: features given in code, so no schedule file is imported
+        schedule = check_schedule(load_schedule(package) if package is not None else (), app.features)
         runtime = build_runtime(app.settings)
+        runtime.schedule = schedule
         hooks.jobs = runtime
         hooks.shutdown = (*hooks.shutdown, runtime.close)
         register_handler()

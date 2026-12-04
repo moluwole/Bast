@@ -11,7 +11,7 @@ from collections.abc import AsyncIterator
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Literal, NotRequired, TypedDict
+from typing import Annotated, Any, Literal, NotRequired, TypedDict
 
 import httpx
 import pytest
@@ -78,6 +78,11 @@ class Node(BaseModel):
 class Totals(TypedDict):
     amount: int
     currency: NotRequired[str]
+
+
+class Priced(TypedDict):
+    unit_price: Annotated[int, Field(alias="price", gt=0)]
+    code: NotRequired[Annotated[str, Field(validation_alias=AliasChoices("sku", "code"), min_length=2)]]
 
 
 class Options(TypedDict, total=False):
@@ -325,8 +330,9 @@ async def client(tmp_path: Path) -> AsyncIterator[httpx.AsyncClient]:
         async def handle(
             self, ctx: Context, items: list[LineItem], shipment: Shipment | None = None, totals: list[Totals] | None = None,
             options: Options | None = None,
+            priced: list[Priced] | None = None,
         ) -> int:
-            received.append({"items": items, "shipment": shipment, "totals": totals, "options": options})
+            received.append({"items": items, "shipment": shipment, "totals": totals, "options": options, "priced": priced})
             return len(items)
 
     sys.modules.pop(APP_MODULE, None)
@@ -345,8 +351,9 @@ async def client(tmp_path: Path) -> AsyncIterator[httpx.AsyncClient]:
 
 
 TAKE = (
-    "mutation($items: [LineItemInput!]!, $shipment: ShipmentInput, $totals: [TotalsInput!], $options: OptionsInput)"
-    " { takeItems(items: $items, shipment: $shipment, totals: $totals, options: $options) }"
+    "mutation($items: [LineItemInput!]!, $shipment: ShipmentInput, $totals: [TotalsInput!], $options: OptionsInput,"
+    " $priced: [PricedInput!])"
+    " { takeItems(items: $items, shipment: $shipment, totals: $totals, options: $options, priced: $priced) }"
 )
 
 
@@ -439,3 +446,37 @@ async def test_rest_and_graphql_give_the_same_details(client: httpx.AsyncClient)
         ("items", 1, "price"),
         ("items", 1, "quantity"),
     ]
+
+
+async def test_typed_dict_aliases_behave_as_over_rest(client: httpx.AsyncClient) -> None:
+    """A Pydantic alias on a TypedDict key (through `Annotated`) is the key REST sends."""
+    item = {"sku": "a", "quantity": 1, "unitPrice": "1"}
+    rest_item = {"sku": "a", "quantity": 1, "price": "1"}
+    valid = await gql(client, TAKE, items=[item], priced=[{"unitPrice": 3, "code": "ab"}, {"unitPrice": 4}])
+    assert valid == {"data": {"takeItems": 1}}, valid
+    rest_valid = await client.post("/api/take-items", json={"items": [rest_item], "priced": [{"price": 3, "sku": "ab"}, {"price": 4}]})
+    assert rest_valid.status_code == 200, rest_valid.text
+    assert received[0]["priced"] == received[1]["priced"] == [{"unit_price": 3, "code": "ab"}, {"unit_price": 4}]
+
+    invalid = await gql(client, TAKE, items=[item], priced=[{"unitPrice": 0, "code": "x"}])
+    rest_invalid = await client.post("/api/take-items", json={"items": [rest_item], "priced": [{"price": 0, "sku": "x"}]})
+    assert rest_invalid.status_code == 422, rest_invalid.text
+    rest_details = rest_invalid.json()["error"]["details"]
+    assert codes(invalid) == ["validation_error"]
+    assert invalid["errors"][0]["extensions"]["details"] == rest_details
+    assert sorted(tuple(d["loc"]) for d in rest_details) == [("priced", 0, "price"), ("priced", 0, "sku")]
+
+
+def test_typed_dict_alias_path_stays_json() -> None:
+    class Deep(TypedDict):
+        value: Annotated[int, Field(validation_alias=AliasPath("a", 0))]
+
+    class TakeDeep(Action):
+        """Take a deep value."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context, deep: Deep) -> None:
+            return None
+
+    assert "takeDeep(deep: JSON!): Boolean" in sdl_for(TakeDeep)

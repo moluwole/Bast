@@ -77,7 +77,6 @@ from typing import (
     get_type_hints,
 )
 
-
 import strawberry
 from cross_web import HTTPException as StrawberryHTTPException
 from graphql import (
@@ -250,34 +249,68 @@ def _is_object_input(tp: Any) -> bool:
     return isinstance(tp, type) and issubclass(tp, BaseModel) and not issubclass(tp, RootModel) and not is_model_class(tp)
 
 
+_NO_KEY: Final = object()
+
+
+def _rest_key(name: str, info: Any, by_alias: bool) -> Any:
+    """The key REST sends for a field with Pydantic `FieldInfo` `info` (None: no alias given):
+    the string `validation_alias`, else the `alias`, else the name (the name when the class does
+    not validate by alias; an `AliasChoices`' first string choice). `_NO_KEY` for an `AliasPath`,
+    which has no flat key."""
+    from pydantic import AliasChoices
+
+    if info is None or not by_alias:
+        return name
+    validation_alias = info.validation_alias
+    if validation_alias is None:
+        return info.alias or name
+    if isinstance(validation_alias, str):
+        return validation_alias
+    if isinstance(validation_alias, AliasChoices) and isinstance(validation_alias.choices[0], str):
+        return validation_alias.choices[0]
+    return _NO_KEY
+
+
+def _typeddict_field_info(annotation: Any) -> Any:
+    """The Pydantic `FieldInfo` given to a TypedDict key through `Annotated` (merged as Pydantic
+    merges them), looking through `Required` / `NotRequired` / `ReadOnly`; None when there is none."""
+    from pydantic.fields import FieldInfo
+
+    tp = annotation
+    while getattr(get_origin(tp), "_name", None) in ("Required", "NotRequired", "ReadOnly"):
+        tp = get_args(tp)[0]
+    if get_origin(tp) is not Annotated or not any(isinstance(item, FieldInfo) for item in getattr(tp, "__metadata__", ())):
+        return None
+    return FieldInfo.from_annotation(tp)
+
+
 def _input_fields(cls: type) -> list[_InputField] | None:
     """The fields of an object input class, or None when they cannot be described (JSON then)."""
     fields: list[_InputField] = []
     if _is_typeddict(cls):
         try:
             hints = get_type_hints(cls)
+            extras = get_type_hints(cls, include_extras=True)
         except (NameError, TypeError):  # an unresolvable forward reference: leave the value to the action
             return None
         required: frozenset[str] = getattr(cls, "__required_keys__", frozenset(hints))
+        config: Mapping[str, Any] = getattr(cls, "__pydantic_config__", None) or {}
+        by_alias = config.get("validate_by_alias", True) is not False
         for index, (name, annotation) in enumerate(hints.items()):
-            fields.append(_InputField(f"f{index}", name, camel(name), annotation, name not in required, None))
+            info = _typeddict_field_info(extras.get(name))
+            key = _rest_key(name, info, by_alias)
+            if key is _NO_KEY:
+                return None
+            description = None if info is None else info.description
+            fields.append(_InputField(f"f{index}", key, camel(name), annotation, name not in required, description))
     else:
-        from pydantic import AliasChoices, BaseModel
+        from pydantic import BaseModel
 
         model = cast(type[BaseModel], cls)
-        by_alias = model.model_config.get("validate_by_alias", True)
+        by_alias = model.model_config.get("validate_by_alias", True) is not False
         for index, (name, info) in enumerate(model.model_fields.items()):
-            key: str | None
-            validation_alias = info.validation_alias
-            if not by_alias:
-                key = name
-            elif validation_alias is None:
-                key = info.alias or name
-            elif isinstance(validation_alias, str):
-                key = validation_alias
-            elif isinstance(validation_alias, AliasChoices) and isinstance(validation_alias.choices[0], str):
-                key = validation_alias.choices[0]
-            else:  # an AliasPath: no flat key REST would send
+            key = _rest_key(name, info, by_alias)
+            if key is _NO_KEY:
                 return None
             fields.append(_InputField(f"f{index}", key, camel(name), info.annotation, not info.is_required(), info.description))
     names = [field.graphql_name for field in fields]

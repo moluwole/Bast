@@ -13,11 +13,13 @@ from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Annotated, Any, Literal, NotRequired, TypedDict
+from typing import Annotated, Any, Literal, NotRequired, TypedDict, cast
 
 import httpx
 import pytest
 from pydantic import (
+    ModelWrapValidatorHandler,
+    model_validator,
     AliasChoices,
     AliasGenerator,
     AliasPath,
@@ -795,6 +797,50 @@ class IntoCycle(BaseModel):
     a: CycleA
 
 
+class AaaInto(BaseModel):
+    """Points into the A/B cycle from the other side, and its type name sorts before both."""
+
+    b: CycleB
+
+
+class Tri1(BaseModel):
+    to2: "Tri2"
+
+
+class Tri2(BaseModel):
+    to3: "Tri3"
+    back1: Tri1  # a second cycle through the same types
+
+
+class Tri3(BaseModel):
+    to1: Tri1
+
+
+Tri1.model_rebuild()
+Tri2.model_rebuild()
+
+
+class Knot(BaseModel):
+    """A required cycle with a finite value after all: `{"title": ...}` without `loop` is a leaf."""
+
+    label: str = Field(validation_alias="title")
+    loop: "Loop"
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def leaf(cls, data: Any, handler: ModelWrapValidatorHandler["Knot"]) -> "Knot":
+        if isinstance(data, dict) and "loop" not in data and isinstance(data.get("title"), str):  # pyright: ignore[reportUnknownMemberType]
+            return cls.model_construct(label=cast(str, data["title"]))
+        return handler(data)
+
+
+class Loop(BaseModel):
+    knot: Knot
+
+
+Knot.model_rebuild()
+
+
 def test_a_required_cycle_is_closed_by_a_json_field() -> None:
     class Loop(Action):
         """Loop."""
@@ -844,6 +890,29 @@ def test_the_closing_field_does_not_depend_on_the_actions() -> None:
     assert reordered.split("type Mutation", 1)[0] == both.split("type Mutation", 1)[0]
 
 
+def test_an_unrelated_type_pointing_into_the_cycle_does_not_move_the_closing_field() -> None:
+    class UsesA(Action):
+        """Uses A."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context, a: CycleA) -> None:
+            return None
+
+    class UsesAaaInto(Action):
+        """`AaaIntoInput` sorts first and enters the cycle at `CycleB`."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context, into: AaaInto) -> None:
+            return None
+
+    for sdl in (sdl_for(UsesA), sdl_for(UsesA, UsesAaaInto), sdl_for(UsesAaaInto, UsesA)):
+        assert "  b: CycleBInput!\n" in block(sdl, "input CycleAInput") + "\n"
+        assert "  a: JSON!\n" in block(sdl, "input CycleBInput") + "\n"
+    assert "  b: CycleBInput!\n" in block(sdl_for(UsesA, UsesAaaInto), "input AaaIntoInput") + "\n"
+
+
 def test_a_required_self_reference_is_json() -> None:
     class Follow(Action):
         """Follow."""
@@ -876,21 +945,23 @@ def test_cycles_a_finite_value_can_end_stay_typed() -> None:
     assert "JSON" not in sdl
 
 
-def test_the_closing_field_does_not_depend_on_hash_seeds() -> None:
+def test_the_schema_with_cycles_is_the_same_under_every_hash_seed() -> None:
+    """Stability, not a probe for one mechanism: two overlapping cycles, a self-reference and types
+    pointing into a cycle from either side, built in separate interpreters with different seeds."""
     script = (
         "from bast import Action, Context\n"
         "from bast import graphql as g\n"
         "from bast.actions import spec_for\n"
-        "from tests.test_graphql_inputs import Chain, CycleA, CycleB, IntoCycle\n"
+        "from tests.test_graphql_inputs import AaaInto, Chain, CycleA, IntoCycle, Tri1, Tri3\n"
         "class Seeded(Action):\n"
-        "    '''Seeded.'''\n"
+        "    'Seeded.'\n"
         "    policy = 'public'\n"
-        "    async def handle(self, ctx: Context, into: IntoCycle, b: CycleB, chain: Chain, a: CycleA) -> None:\n"
+        "    async def handle(self, ctx: Context, into: IntoCycle, tri: Tri3, aaa: AaaInto, chain: Chain, a: CycleA, tri1: Tri1) -> None:\n"
         "        return None\n"
         "print(g.build_schema([spec_for(Seeded)]))\n"
     )
     root = Path(__file__).resolve().parent.parent
-    outputs = set()
+    outputs: set[str] = set()
     for seed in ("0", "1", "12345"):
         env = {**os.environ, "PYTHONHASHSEED": seed}
         done = subprocess.run([sys.executable, "-c", script], cwd=root, env=env, capture_output=True, text=True, check=False)
@@ -898,8 +969,12 @@ def test_the_closing_field_does_not_depend_on_hash_seeds() -> None:
         outputs.add(done.stdout)
     assert len(outputs) == 1
     [sdl] = outputs
-    assert "  b: JSON!\n" not in block(sdl, "input CycleAInput") + "\n"
     assert "  a: JSON!\n" in block(sdl, "input CycleBInput") + "\n"
+    # Walked from `Tri1Input`, the smallest name in its component, whichever type the action names.
+    assert "  to2: Tri2Input!\n" in block(sdl, "input Tri1Input") + "\n"
+    tri2 = block(sdl, "input Tri2Input") + "\n"
+    assert "  to3: Tri3Input!\n" in tri2 and "  back1: JSON!\n" in tri2
+    assert "  to1: JSON!\n" in block(sdl, "input Tri3Input") + "\n"
 
 
 @pytest.fixture
@@ -952,3 +1027,47 @@ async def test_a_json_closing_field_behaves_as_over_rest(cycle_client: httpx.Asy
         assert body["errors"][0]["extensions"]["details"] == rest_details
         assert any(tuple(d["loc"][:3]) == ("a", "b", "a") for d in rest_details), rest_details
     assert received == []
+
+
+@pytest.fixture
+async def knot_client(tmp_path: Path) -> AsyncIterator[httpx.AsyncClient]:
+    received.clear()
+
+    class TakeKnot(Action):
+        """Take a knot (a required cycle a finite value fills)."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context, knot: Knot) -> str:
+            received.append(knot)
+            return f"{knot.label}/{knot.loop.knot.label}"
+
+    sys.modules.pop(APP_MODULE, None)
+    app = Bast(modules=[APP_MODULE], features=ALL_FEATURES, settings=_settings(tmp_path))
+    engine = app.database.engine
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(registry.metadata.create_all)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as c:
+            yield c
+    finally:
+        async with engine.begin() as conn:
+            await conn.run_sync(registry.metadata.drop_all)
+        await engine.dispose()
+        bast_db.reset()
+
+
+async def test_a_json_closing_field_reaches_the_action_as_over_rest(knot_client: httpx.AsyncClient) -> None:
+    client = knot_client
+    introspect = '{ __type(name: "LoopInput") { inputFields { name type { kind ofType { name } } } } }'
+    schema = await gql(client, introspect)
+    assert schema["data"]["__type"]["inputFields"] == [{"name": "knot", "type": {"kind": "NON_NULL", "ofType": {"name": "JSON"}}}]
+    # The JSON field carries the leaf with its REST key (`title`), as the REST body does.
+    body = await gql(
+        client, "mutation($knot: KnotInput!) { takeKnot(knot: $knot) }", knot={"label": "top", "loop": {"knot": {"title": "leaf"}}}
+    )
+    rest = await client.post("/api/take-knot", json={"knot": {"title": "top", "loop": {"knot": {"title": "leaf"}}}})
+    assert rest.status_code == 200, rest.text
+    assert body == {"data": {"takeKnot": "top/leaf"}}, body
+    over_graphql, over_rest = received
+    assert (over_graphql.label, over_graphql.loop.knot.label) == (over_rest.label, over_rest.loop.knot.label) == ("top", "leaf")

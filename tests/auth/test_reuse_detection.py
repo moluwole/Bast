@@ -152,9 +152,7 @@ async def test_reuse_signs_out_a_user_whose_generation_is_null(database: Databas
     first = await register()
     user_id = decode_access_token(first["access_token"])
     rotated = await run(Refresh, {"refresh_token": first["refresh_token"]})
-    table = User.__table__
-    async with context(actor=SYSTEM, org=None) as ctx:
-        await ctx.session.execute(update(table).where(table.c.id == user_id).values(session_generation=None))
+    await _set_generation(user_id, None)
     assert await _generation(user_id) is None
     with pytest.raises(Unauthenticated):
         await run(Refresh, {"refresh_token": first["refresh_token"]})

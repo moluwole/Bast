@@ -121,9 +121,9 @@ def create_engine(url: "str | URL", **options: Any) -> AsyncEngine:
 
 
 _AMBIGUOUS_USER_PART: Final = (
-    "DATABASE_URL: the user part has more than one unencoded '@', so where the password ends is ambiguous "
-    "(part of it could be read as the host, and shown): percent-encode '@' in the password as %40 "
-    "(urllib.parse.quote_plus)"
+    "DATABASE_URL: an unencoded '@' after the user part makes it ambiguous where the password ends (part "
+    "of it could be read as the host, and shown): percent-encode '@' as %40 (urllib.parse.quote_plus) in "
+    "the password and in query values"
 )
 
 
@@ -166,7 +166,7 @@ def _refuse_ambiguous_user_part(raw: str) -> None:
         raise ConfigurationError(_AMBIGUOUS_USER_PART)
     if raw.split("://", 1)[0].split("+", 1)[0] == "sqlite":
         return  # no user part: an `@` after `:///` is in the file name
-    if _an_at_in_a_query_right_after_the_authority(rest):
+    if _an_at_in_a_query_right_after_the_authority(rest):  # only this catches `scheme://?r=t@h` (a single `@`)
         raise ConfigurationError(_AMBIGUOUS_USER_PART)
     first = rest.find("@")
     if first != -1 and (_a_later_at_outside_a_query_value(rest[first + 1 :]) or _SECOND_HOST.search(rest, first + 1)):
@@ -178,7 +178,8 @@ def _refuse_ambiguous_user_part(raw: str) -> None:
     if parsed.host is not None and "@" in parsed.host:
         raise ConfigurationError(_AMBIGUOUS_USER_PART)
     if parsed.database is None and first != -1 and "@" in rest[first + 1 :]:
-        raise ConfigurationError(_AMBIGUOUS_USER_PART)  # no path: the later `@` is in a query after the host
+        # only this catches a `/` or `#` in the password or host (`u:a/b@Sec?r=t@h`), which the split above misreads
+        raise ConfigurationError(_AMBIGUOUS_USER_PART)
 
 
 def _driver_name(url: URL) -> str | None:

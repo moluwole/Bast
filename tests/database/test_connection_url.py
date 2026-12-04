@@ -204,6 +204,7 @@ def test_an_at_in_a_query_right_after_the_host_is_refused(url: str) -> None:
         connection_url(url)
     message = str(refused.value)
     assert "%40" in message
+    assert "query values" in message and "more than one" not in message  # true for a password or a query value
     for part in ("Zq9Sec", "Zq9", "localhost", "r=t", "a@b", "a/b", "a#", "@h", "::1", "odbc_connect"):
         assert part not in message
 

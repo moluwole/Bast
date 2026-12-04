@@ -83,9 +83,17 @@ features = ["database", "auth", "organizations", "audit", "jobs", "mail", "stora
 
 The `database` feature needs `DATABASE_URL`. A SQLite file keeps the quickstart free of setup; use
 a server database for anything real: PostgreSQL, MySQL, MariaDB or SQL Server, each with its own
-extra and URL (`pip install "Bast[postgres]"` with `postgresql+asyncpg://user:pass@host/db`, or
-`Bast[mysql]` with `mysql+asyncmy://user:pass@host/db?charset=utf8mb4`; the full table is in
-[`docs/modules.md`](modules.md#database)). `panther new` already put `APP_KEY` in `.env` (it signs
+extra and URL:
+
+| Database | Install | `DATABASE_URL` |
+|---|---|---|
+| SQLite (this quickstart) | `pip install "Bast[sqlite]"` | `sqlite+aiosqlite:///shop.db` |
+| PostgreSQL | `pip install "Bast[postgres]"` | `postgresql+asyncpg://user:pass@host/db` |
+| MySQL | `pip install "Bast[mysql]"` | `mysql+asyncmy://user:pass@host/db` |
+| MariaDB | `pip install "Bast[mysql]"` | `mariadb+asyncmy://user:pass@host/db` |
+| SQL Server | `pip install "Bast[mssql]"`, plus Microsoft's ODBC Driver 18 | `mssql+aioodbc://user:pass@host:1433/db?driver=ODBC+Driver+18+for+SQL+Server` |
+
+The full table, and what each database needs, is in [`docs/modules.md`](modules.md#database). `panther new` already put `APP_KEY` in `.env` (it signs
 access tokens and must be at least 32 bytes; Bast refuses to start without it, and `panther
 generate:key` writes a new one). Add the database to the same file; real environment variables
 override it.
@@ -118,11 +126,16 @@ panther run
 Generating .../migrations/versions/20261203_f9b97e4d09b1_initial.py ...  done
 Created migrations/versions/20261203_f9b97e4d09b1_initial.py
 Migrated to head
+APP_URL is still the default (http://127.0.0.1:8000): the links of local disk 'local' point there. Set APP_URL to where the app is reached
 [INFO] Starting granian (main PID: 41502)
 [INFO] Listening at: http://127.0.0.1:8000
 [INFO] Spawning worker-1 with PID: 41505
+APP_URL is still the default (http://127.0.0.1:8000): the links of local disk 'local' point there. Set APP_URL to where the app is reached
 [INFO] Started worker-1
 ```
+
+The `APP_URL` line is a warning, not an error: the shop's `storage` feature builds file links on that
+address. On your machine the default is right; set `APP_URL` in `.env` when the app runs anywhere else.
 
 `migration:create` writes a migration for the difference between your models and the database;
 `migration:run` applies it. Leave the server running and use a second terminal for the rest (it listens

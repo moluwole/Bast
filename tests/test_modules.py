@@ -108,7 +108,6 @@ def test_missing_driver_names_the_extra(monkeypatch: pytest.MonkeyPatch, url: st
     ("url", "driver", "extra"),
     [
         ("mysql+asyncmy://u@h/db", "asyncmy", "mysql"),
-        ("mysql+aiomysql://u@h/db", "aiomysql", "mysql"),
         ("mariadb+asyncmy://u@h/db", "asyncmy", "mysql"),
         ("mssql+aioodbc://u@h/db", "aioodbc", "mssql"),
         ("oracle+oracledb://u@h/db", "oracledb", "oracle"),
@@ -118,6 +117,16 @@ def test_driver_hints_for_new_dialects(monkeypatch: pytest.MonkeyPatch, url: str
     monkeypatch.setitem(sys.modules, driver, None)
     with pytest.raises(ConfigurationError, match=rf"pip install 'Bast\[{extra}\]'"):
         resolve(["database"], Settings(database_url=url))
+
+
+def test_aiomysql_says_to_install_aiomysql_itself(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No extra installs aiomysql (Bast[mysql] installs asyncmy): the message names the package (G2, QA H7)."""
+    monkeypatch.setitem(sys.modules, "aiomysql", None)
+    with pytest.raises(ConfigurationError) as refused:
+        resolve(["database"], Settings(database_url="mysql+aiomysql://u@h/db"))
+    message = str(refused.value)
+    assert "pip install aiomysql" in message and "Bast[mysql]" in message and "asyncmy" in message
+    assert "pip install 'Bast[mysql]'" not in message
 
 
 def test_packages_are_checked_before_settings(monkeypatch: pytest.MonkeyPatch) -> None:

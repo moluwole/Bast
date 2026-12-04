@@ -13,12 +13,12 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("bast.database")
 
-# The async driver a DATABASE_URL scheme names: (import name, install extra).
-DRIVERS: Final[dict[str, tuple[str, str]]] = {
+# The async driver a DATABASE_URL scheme names: (import name, install extra; None when no extra installs it).
+DRIVERS: Final[dict[str, tuple[str, str | None]]] = {
     "postgresql+asyncpg": ("asyncpg", "postgres"),
     "sqlite+aiosqlite": ("aiosqlite", "sqlite"),
     "mysql+asyncmy": ("asyncmy", "mysql"),
-    "mysql+aiomysql": ("aiomysql", "mysql"),
+    "mysql+aiomysql": ("aiomysql", None),  # Bast[mysql] installs asyncmy
     "mariadb+asyncmy": ("asyncmy", "mysql"),
     "mssql+aioodbc": ("aioodbc", "mssql"),
     "oracle+oracledb": ("oracledb", "oracle"),
@@ -31,7 +31,7 @@ UNBOUNDED_LOCK_WAITS: Final[dict[str, str]] = {"postgresql": "PostgreSQL", "mssq
 
 class DatabaseModule(Module):
     @override
-    def drivers(self, settings: Settings) -> tuple[tuple[str, str], ...]:
+    def drivers(self, settings: Settings) -> tuple[tuple[str, str | None], ...]:
         if settings.database_url is None:
             return ()
         driver = DRIVERS.get(settings.database_url.split("://", 1)[0])

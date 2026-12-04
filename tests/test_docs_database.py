@@ -9,12 +9,27 @@ from bast.modules.database import DRIVERS
 DOCS = Path(__file__).parent.parent / "docs" / "modules.md"
 
 
+def _database_table_rows() -> list[str]:
+    """The rows of the table of databases in the `database` section (the one with the `DATABASE_URL` column)."""
+    section = DOCS.read_text(encoding="utf-8").split("## `database`", 1)[1].split("\n## ", 1)[0]
+    lines = section.splitlines()
+    start = next(i for i, line in enumerate(lines) if line.startswith("| Database | `DATABASE_URL`"))
+    rows: list[str] = []
+    for line in lines[start + 2 :]:
+        if not line.startswith("|"):
+            break
+        rows.append(line)
+    return rows
+
+
 @pytest.mark.parametrize("scheme", sorted(DRIVERS))
-def test_modules_doc_names_every_driver_scheme(scheme: str) -> None:
-    assert f"{scheme}://" in DOCS.read_text(encoding="utf-8"), f"docs/modules.md does not show {scheme}://"
+def test_modules_doc_names_every_driver_scheme_in_the_database_table(scheme: str) -> None:
+    """Inside a row of the table of databases, in its `DATABASE_URL` cell: not just anywhere in the docs (G1)."""
+    urls = [row.split("|")[2] for row in _database_table_rows()]
+    assert any(f"`{scheme}://" in url for url in urls), f"the database table has no row with {scheme}://"
 
 
-@pytest.mark.parametrize("extra", sorted({extra for _, extra in DRIVERS.values()}))
+@pytest.mark.parametrize("extra", sorted({extra for _, extra in DRIVERS.values() if extra is not None}))
 def test_modules_doc_names_every_driver_extra(extra: str) -> None:
     assert f'Bast[{extra}]' in DOCS.read_text(encoding="utf-8"), f"docs/modules.md does not show Bast[{extra}]"
 

@@ -355,7 +355,11 @@ recorded as failed and the job is retried.
 
 ### Recurring jobs
 
-Declare them in `config/schedule.py`, next to `config/app.py`, as a list named `schedule`:
+Declare them in `config/schedule.py`, next to `config/app.py`, as a list named `schedule`.
+The schedule is read from the same package as the features: `config` by default, or the one given
+as `Bast(config_package="myshop.config")`. An app given `features=[...]` in code reads no schedule
+unless it also passes `config_package` (so no `config/schedule.py` is imported from whatever
+directory the process happens to start in).
 
 ```python
 # config/schedule.py
@@ -385,36 +389,55 @@ a worker runs it like any other job. Each time an entry matches is a **fire**.
 The helpers return a cron string: `every_minutes(n)`, `hourly(minute=0)`, `daily(at="00:00")`,
 `weekly(day, at="00:00")` (`"mon"` to `"sun"`) and `monthly(day=1, at="00:00")`. A bad entry (an
 unknown job, a cron that does not parse, an unknown time zone, inputs the job refuses, a name
-used twice) stops the app at start-up with a message naming the entry, not at the first fire.
+used twice, a field of the wrong type such as a helper passed uncalled (`daily` for `daily()`),
+`inputs` that are not a mapping, an `organization` that is not a positive id, or a
+`per_organization` that is not `True` or `False`) stops the app at start-up with a message naming
+the entry, not at the first fire. `panther scheduler` also refuses to start when an entry's
+`organization` does not exist, naming the entry and the id.
 
 `panther scheduler` needs `QUEUE_DRIVER=redis`, like the worker, and refuses the memory driver. On
 start it prints one line per entry (name, cron, time zone, next fire in UTC; `-` when it has none
-within a year) and `Scheduler serving N entries` to stderr, then `queued NAME as job ID` for each
-job it queues. With no entries it stops with `config/schedule.py has no entries: nothing to
+within a year) and `Scheduler serving N entries` (`1 entry`) to stderr, then `queued NAME as job
+ID` for each job it queues, as it queues it. With no entries it stops with `config/schedule.py has no entries: nothing to
 schedule`. `SIGTERM` or `SIGINT` stops it after the current pass; a second signal quits at once.
 If Redis cannot be reached at start it stops with the same withheld-details message as the worker.
 
 **Once per fire.** The scheduler wakes every minute. For each fire it first claims it in Redis,
 under the entry name and the fire's UTC minute (and the organization, for `per_organization`),
 and only the scheduler that wins the claim queues the job. So running more than one scheduler is
-safe, and is the way to keep fires going when one host is down: a fire is queued by one of them,
-never by two. Claims last two days.
+safe, and is the way to keep fires going when one host is down: each fire is normally queued by
+one of them. Claims last three hours: the 60-minute catch-up below plus two hours of allowance
+for the schedulers' clocks to disagree. Keep the clocks of the hosts running schedulers within two
+hours of each other (NTP does far better); further apart, a fire could be queued twice.
 
 That is at most once, not exactly once:
 
-- A scheduler that dies between claiming a fire and queuing it loses that fire. Bast logs a queue
-  that fails, and releases the claim so another scheduler (or the next pass) can queue it.
+- A scheduler that dies between claiming a fire and queuing it loses that fire.
+- A queue that fails is logged and its claim released, and the next pass of the same scheduler
+  tries that fire again (a minute later, and on each pass after, for as long as the fire is within
+  the 60-minute catch-up); another scheduler may queue it first.
 - If the queue fails after the job was in fact written (a timeout, for example), the claim is
-  released too, and in rare cases another scheduler queues that fire again. Write scheduled jobs
-  so that a repeat is harmless, as with any job.
-- Fires missed while no scheduler runs are not made up. A running scheduler that slept through
-  some minutes (a stalled host, a failed pass) catches up on at most the last 60 minutes.
+  released too, and in rare cases that fire is queued again. Write scheduled jobs so that a
+  repeat is harmless, as with any job.
+- Fires missed while no scheduler runs are not made up. A scheduler that starts part-way through a
+  minute queues that minute's fires (it counts as running then), but none from before it started.
+  A running scheduler that slept through some minutes (a stalled host, failed passes) catches up on
+  at most the last 60 minutes, and logs a warning naming each entry and how many older fires it
+  dropped.
+
+**One entry never holds up another.** Each pass runs the entries side by side, each with up to 50
+seconds of its own. An entry whose organizations cannot be read, or whose claims or queue fail, is
+logged (`schedule entry 'NAME': skipped this pass`, with the error's class only) and tried again
+next pass; the other entries carry on. A `per_organization` entry reads the organization ids 1,000
+at a time and queues up to 32 of its jobs at once; if it runs out of time it logs that and the next
+pass carries on where the claims show it stopped.
 
 **Daylight saving.** Fires follow the entry's time zone. A local time that does not exist (clocks
-going forward) never fires: `30 2 * * *` skips that one night. A local time that happens twice
-(clocks going back) fires once if the hour is fixed (`30 1 * * *`), and in both passes if the
-hour field starts with `*` (`hourly`, `every_minutes`, `*/15 * * * *`), so a frequent entry never
-goes quiet for an hour. Use `UTC` when a schedule must not move.
+going forward) never fires: in `Europe/London`, `30 1 * * *` skips the March night the clocks jump
+from 01:00 to 02:00. A local time that happens twice (clocks going back) fires once if the hour is
+fixed (the same entry fires once the October night 01:30 comes round twice), and in both passes if
+the hour field starts with `*` (`hourly`, `every_minutes`, `*/15 * * * *`), so a frequent entry
+never goes quiet for an hour. Use `UTC` when a schedule must not move.
 
 **Who runs it.** A scheduled job runs as the system actor `schedule:<name>` (`schedule:weekly-sales`),
 which holds every role, so the job's policy passes; the audit trail names it. With `organization`

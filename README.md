@@ -154,7 +154,7 @@ Run `panther worker` to run the queue, and ask `POST /api/jobs/status` (or the G
 [`docs/modules.md`](docs/modules.md#jobs).
 
 Recurring jobs go in `config/schedule.py` (`Schedule("weekly-sales", SendWeeklySales, weekly("mon", "07:00"))`)
-and `panther scheduler` queues them, each fire once even with several schedulers running.
+and `panther scheduler` queues them, each fire at most once even with several schedulers running.
 
 ## Outside actions: `bast.context`
 
@@ -194,8 +194,8 @@ GraphQL query with `curl`.
 
 Bast 2 is a first release. Know these before you depend on it:
 
-- Six features exist (`database`, `auth`, `organizations`, `audit`, `jobs`, `mail`). A scheduler,
-  other mail providers, file storage, notifications and reports are planned, not built.
+- Six features exist (`database`, `auth`, `organizations`, `audit`, `jobs`, `mail`). Other mail
+  providers, file storage, notifications and reports are planned, not built.
 - Turning `organizations` on in a project that already has rows needs
   `panther organizations:backfill --name NAME` (`panther migration:create` refuses and says so);
   it puts every row and user in one organization.
@@ -222,8 +222,10 @@ Bast 2 is a first release. Know these before you depend on it:
   signed (only the jobs themselves are). Without `APP_KEY` nothing is signed: anyone who can write to Redis can run any job as a system actor with every role, so keep Redis private. A job queued from an event handler runs as the system actor `dispatch` (every role, no organization), not as the user whose action raised the event. `QUEUE_DRIVER=memory` keeps jobs in the process that queued
   them and runs nothing by itself: only `run_pending()` (tests and scripts) runs them. It is not for production, and `panther worker` refuses it. The Redis
   queue needs one Redis or Valkey 7+ server, not a cluster, and the clocks of worker hosts must
-  agree to well within `JOB_VISIBILITY_MARGIN` (30 seconds). There are no priorities and no
-  scheduled or repeating jobs.
+  agree to well within `JOB_VISIBILITY_MARGIN` (30 seconds). There are no job priorities.
+  Recurring jobs are queued at most once per fire (see
+  [`docs/modules.md`](docs/modules.md#recurring-jobs)); the hosts running `panther scheduler` must
+  keep their clocks within two hours of each other.
 - There is no rate limiting and no CORS handling; put them in front (a proxy) or add them
   yourself.
 - SQLite is for development and tests (a single writer). Use Postgres in production

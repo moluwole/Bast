@@ -1,4 +1,5 @@
-"""The scheduler: every fire of every entry is queued once, even with several schedulers running."""
+"""The scheduler: every fire of every entry is queued at most once, even with several schedulers running;
+a fire left unqueued is retried, and one entry never holds up another."""
 
 import asyncio
 import logging

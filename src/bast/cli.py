@@ -21,7 +21,8 @@ zero-argument factory returning one. The current directory is importable, as wit
   one line per job finished (`<name> <id> <state> attempts=<n>`), never its inputs.
 - `panther scheduler`: queues the recurring jobs of `config/schedule.py` (the `jobs` feature, on
   `QUEUE_DRIVER=redis`) until SIGTERM or SIGINT; prints each entry (name, cron, time zone, next fire in UTC) on
-  start and one line per job queued. Several schedulers may run: each fire is queued once.
+  start and one line per job queued. Several schedulers may run: each fire is queued at most once
+  (see docs/modules.md, "Once per fire").
 - `panther jobs:failed [--limit N]`: lists the parked jobs; `panther jobs:retry JOB_ID` queues one again.
 - `panther new NAME`: creates a project directory (kernel-only: no features on, a fresh `APP_KEY`).
 - `panther create:model|action|policy NAME`: (`create:action` also writes the policy stub) writes `models/`, `actions/` or `policies/<name>.py`

@@ -26,10 +26,11 @@ zero-argument factory returning one. The current directory is importable, as wit
 - `panther jobs:failed [--limit N]`: lists the parked jobs; `panther jobs:retry JOB_ID` queues one again.
 - `panther new NAME`: creates a project directory (kernel-only: no features on, a fresh `APP_KEY`).
 - `panther create:model|action|policy NAME`: (`create:action` also writes the policy stub) writes `models/`, `actions/` or `policies/<name>.py`
-  in the current directory from a template; never overwrites.
-- `panther create:mailer NAME`: writes `mailers/<name>.py` (a mail transport with a working in-memory body
-  and a TODO for the provider calls) and `tests/test_<name>_mailer.py` (the transport test suite run against it). They need no registration: `Bast`
+  in the current directory from a template; never overwrites. They need no registration: `Bast`
   imports every file of the listed packages.
+- `panther create:mailer NAME`: writes `mailers/<name>.py` (a mail transport with a working in-memory body
+  and a TODO for the provider calls) and `tests/test_<name>_mailer.py` (the transport test suite run against it).
+  A generated mailer must be registered: `register_transport` in app code, or a `bast.mail.transports` entry point.
 
 Commands that need a feature the app has off (`migration:*` need `database`, `users:grant`
 needs `auth`, `organizations:backfill` needs `organizations`, `worker`, `scheduler` and `jobs:*` need `jobs`) exit with code 2 and say which

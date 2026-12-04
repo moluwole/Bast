@@ -58,3 +58,14 @@ def test_require_httpx_names_the_extra(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(__import__("sys").modules, "httpx", None)
     with pytest.raises(ConfigurationError, match=r"the ses transport needs bast\[ses\]: pip install 'bast\[ses\]'"):
         require_httpx("ses", "ses")
+
+
+def test_a_logged_provider_error_is_masked_and_capped(caplog: pytest.LogCaptureFixture) -> None:
+    import logging
+
+    text = error_message(
+        "P", response(401, json={"message": "bad key secret-token " + "y" * 500}), secrets=("secret-token",)
+    )
+    logging.getLogger("bast.mail").error("Mail failed: %s", text)
+    assert "secret-token" not in caplog.text
+    assert len(text.removeprefix("P API returned 401: ")) == 200

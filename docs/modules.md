@@ -564,8 +564,9 @@ sets no cap (the provider has its own). If Redis is down at the moment a committ
 its mail, the failure is logged and the mail is lost, as for any job.
 
 What is never logged: a body, an attachment, an API key, a password, a URL holding credentials, or
-a provider's reply text. A log line holds at most the recipients and the subject; an error names the
-mailer and the error class.
+a raw response body. A log line holds at most the recipients and the subject, and a failure line
+names the provider, the HTTP status and the provider's error code. It can also carry a short excerpt
+of the provider's own JSON error text, capped at 200 characters with known keys and secrets masked.
 
 Two things to know about queued mail. Mail jobs are not audited (`mutates = False`): sending mail
 changes no data, the action that sent it is audited, and an audit row would store reset tokens. And
@@ -585,7 +586,7 @@ panther create:mailer Postmark
 writes `mailers/postmark.py`, a `PostmarkTransport` and a `make_postmark_transport(options)`
 factory, and `tests/test_postmark_mailer.py`. The generated transport records messages in memory,
 so its test passes as generated; replace the marked TODO in `send` with the provider calls and
-keep the test passing. The test is a subclass of `bast.mail.testing.TransportContract`, the same
+keep the test passing. The generated test needs `pytest` and `pytest-asyncio` in the project. The test is a subclass of `bast.mail.testing.TransportContract`, the same
 suite the built-in transports pass: it checks every part of a message is delivered, that the two
 failure kinds raise the right errors, that the message is not mutated, that ten concurrent sends
 work, and that `close` can be called twice. It needs a fake backend for your provider (the

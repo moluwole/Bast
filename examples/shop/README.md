@@ -156,7 +156,8 @@ worker is a separate process that cannot see it): that setting is for tests, whe
 The shop mails password resets and invitations through the `mail` feature (full reference:
 [`docs/modules.md`](../../docs/modules.md#mail)). `config/mail.py` defines one mailer, `console`,
 which is the default (`MAIL_MAILER` unset) and delivers nothing: it records each message and logs
-its recipients and subject, so you can see mail being sent without a provider. The file also
+its recipients and subject at INFO level (not shown by default; turn it on with
+`logging.getLogger("bast.mail").setLevel(logging.INFO)`). The file also
 holds a commented failover example (Mailgun, then SMTP) for a real shop.
 
 With `QUEUE_DRIVER=redis` and the worker from "Background jobs" above running, a password reset
@@ -168,7 +169,7 @@ curl -s localhost:8000/api/auth/password-reset/request -H 'content-type: applica
   -d '{"email": "ada@example.com"}'
 # -> {"ok": true}                                  (the same answer for any address)
 # worker output:  mail.send <job_id> succeeded attempts=1
-# worker output:  Mail is not being delivered: the console mail transport only records messages ...   (once, on stderr)
+# worker output:  Mail is not being delivered: the console mail transport only records messages ...   (the one warning shown by default)
 ```
 
 Without the worker the job waits in Redis: nothing sends queued mail but a worker.

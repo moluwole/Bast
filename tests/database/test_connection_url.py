@@ -178,6 +178,11 @@ def test_a_second_unencoded_at_in_the_user_part_is_refused_on_every_database(url
         "postgresql+asyncpg://u:p@[::1]:5432?application_name=a@b",
         "mysql+asyncmy://u:p@h?program_name=a@b",
         "mssql+aioodbc://u:p@h?app=a@b",
+        # Shadow T2-L1: one '@', and a '#' or '/' then '?' in the password (fails closed: the same shape as F4)
+        "postgresql+asyncpg://u:a#b@h/db",
+        "postgresql+asyncpg://u:a/b#c@h/db",
+        "postgresql+asyncpg://u:a/b?c@h/db",
+        "mysql+asyncmy://u:a#b@h:3306/db",
         # Shadow T2-F4: no user part, one '@' after a '?' or '#', and a port or '#' before it: SQLAlchemy
         # reads the start as user and password and the query's tail as the host
         "mysql+asyncmy://h:3306/db?password=Zq9@Sec",
@@ -226,7 +231,8 @@ def test_a_later_unencoded_at_is_refused_on_server_databases(url: str) -> None:
         connection_url(url)
     message = str(refused.value)
     assert "%40" in message
-    assert "query values" in message and "more than one" not in message  # true for a password or a query value
+    # fits every refused shape: a '#', '/', '?' or '@' in the password, or an '@' in a query value
+    assert "whole password" in message and "quote_plus" in message and "'@' in a query value" in message
     for part in ("Zq9Sec", "Zq9", "localhost", "r=t", "a@b", "a/b", "a#", "@h", "::1", "odbc_connect"):
         assert part not in message
 
@@ -240,6 +246,11 @@ def test_an_encoded_at_in_the_password_is_fine() -> None:
     [
         "postgresql+asyncpg://u:p@h/db?application_name=a%40b",
         "postgresql+asyncpg://u:p%40x@h/db",
+        # the T2-L1 passwords, written as the message says (quote_plus on the whole password)
+        f"postgresql+asyncpg://u:{quote_plus('a#b')}@h/db",
+        f"postgresql+asyncpg://u:{quote_plus('a/b#c')}@h/db",
+        f"postgresql+asyncpg://u:{quote_plus('a/b?c')}@h/db",
+        f"mysql+asyncmy://u:{quote_plus('a#b')}@h:3306/db",
         # no user part and one '@' in a query value, which SQLAlchemy reads as written (Shadow T2-F4)
         "postgresql+asyncpg://h/db?application_name=a@b",
         "postgresql+asyncpg://h/db?application_name=a%40b",

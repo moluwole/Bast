@@ -13,6 +13,23 @@ To upgrade, change the Bast version your project requires (in `pyproject.toml`, 
 yet: the `Bast` package there is 1.x, so until 2.0.0 is published, install from a git checkout as
 the [quickstart](docs/quickstart.md) shows.
 
+## Changes since 2.0.0.dev0
+
+### `DATABASE_URL` needs `@`, `#`, `/` and `?` percent-encoded on server databases
+
+**Likelihood of impact: low.** On PostgreSQL, MySQL, MariaDB and SQL Server, start-up now refuses a
+`DATABASE_URL` in which Bast cannot tell where the password ends. Earlier, such a URL could connect to
+the wrong host, or show part of the password in a connection error. SQLite URLs are not affected.
+
+- A raw `@` in a query value must now be written as `%40`: write
+  `postgresql+asyncpg://u:p@h/db?application_name=a%40b`, not `...application_name=a@b`.
+- A password that contains `#`, `/`, `?` or `@` must be percent-encoded. Encode the whole password with
+  `urllib.parse.quote_plus`: `u:a#b@h/db` becomes `u:a%23b@h/db`.
+- For SQL Server's `odbc_connect`, use three slashes (`mssql+aioodbc:///?odbc_connect=...`).
+
+The error names what to change and never shows the URL. See
+[Database notes](docs/modules.md#database-notes).
+
 ## Upgrading to 2.0 from 1.x
 
 **Likelihood of impact: high.** Bast 2 is a rewrite, not an update. No 1.x application runs on it

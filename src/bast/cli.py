@@ -784,9 +784,13 @@ async def _schedule(stop: asyncio.Event) -> None:
     """Print the entries, then queue their fires until `stop` is set."""
     from bast.jobs.cron import next_fire
     from bast.jobs.runtime import runtime
-    from bast.jobs.scheduler import serve
+    from bast.jobs.scheduler import missing_organizations, serve
 
     jobs = runtime()
+    for entry, organization in await missing_organizations(jobs.schedule):
+        raise click.ClickException(
+            f"config/schedule.py: schedule entry {entry.name!r}: organization {organization} does not exist"
+        )
     now = datetime.fromtimestamp(jobs.clock(), UTC)
     for entry in jobs.schedule:
         following = next_fire(entry.parsed, entry.zone, now)

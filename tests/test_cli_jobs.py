@@ -12,6 +12,7 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 
+import click
 import pytest
 from click.testing import CliRunner
 
@@ -508,3 +509,22 @@ def test_the_scheduler_runs_without_sqlalchemy(tmp_path: Path) -> None:
     assert done.returncode == 0, done.stdout + done.stderr
     assert "QUEUED 1" in done.stdout
     assert "Scheduler serving 1 entry\n" in done.stderr
+
+
+async def test_the_scheduler_refuses_an_organization_that_does_not_exist(build: Build) -> None:
+    await build(("database", "auth", "organizations", "audit", "jobs"))
+    from bast.organizations import Organization
+
+    async with context(actor=SYSTEM, org=None):
+        acme = Organization(name="Acme", slug="acme")
+        await acme.save()
+    tick = shop().ScheduledTick
+    runtime().schedule = (
+        Schedule("fine", tick, "0 3 * * *", organization=acme.id),
+        Schedule("typo", tick, "0 3 * * *", organization=acme.id + 998),
+    )
+    with pytest.raises(click.ClickException) as raised:
+        await asyncio.wait_for(cli._schedule(asyncio.Event()), timeout=10)  # pyright: ignore[reportPrivateUsage]
+    assert raised.value.message == (
+        f"config/schedule.py: schedule entry 'typo': organization {acme.id + 998} does not exist"
+    )

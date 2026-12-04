@@ -93,6 +93,27 @@ async def _organization_page(entry: Schedule, after: int) -> list[int]:
         return [int(organization) for organization in result.scalars()]
 
 
+async def missing_organizations(entries: Sequence[Schedule]) -> list[tuple[Schedule, int]]:
+    """The entries whose fixed `organization` does not exist, with that id (one ids-only query;
+    none when no entry names an organization)."""
+    wanted = {entry.organization for entry in entries if entry.organization is not None}
+    if not wanted:
+        return []
+    from sqlalchemy import select
+
+    from bast.organizations.models import Organization
+
+    table = Organization.__table__
+    async with context(actor=system("scheduler"), org=None, label="scheduler"):
+        result = await current_context().session.execute(select(table.c.id).where(table.c.id.in_(sorted(wanted))))
+        found = {int(organization) for organization in result.scalars()}
+    return [
+        (entry, entry.organization)
+        for entry in entries
+        if entry.organization is not None and entry.organization not in found
+    ]
+
+
 async def _fire(entry: Schedule, fire: datetime, organization: int | None, run: _Pass) -> None:
     """Claim and queue one fire; a failed queue releases the claim and leaves the fire to the next pass."""
     jobs = runtime()

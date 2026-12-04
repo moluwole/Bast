@@ -3,7 +3,7 @@
 
 To deliver, add a mailer with a `from` address, install its extra (`pip install "Bast[mailgun]"`)
 and set `MAIL_MAILER` to its name. Failover tries the mailers in order, so a provider outage does not
-lose mail:
+lose mail; each sends from its own `from`, so this needs no `MAIL_FROM_ADDRESS`:
 
     "mailgun": {"transport": "mailgun", "domain": "mg.example.com", "secret": os.environ["MAILGUN_SECRET"],
                 "from": "Shop <shop@example.com>"},

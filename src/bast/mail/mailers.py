@@ -119,8 +119,9 @@ def _check_from(sender: str, what: str) -> None:
         ) from None
 
 
-def _sender(name: str, entry: Mapping[str, Any], settings: Settings) -> str | None:
-    """The mailer's own `from`, else MAIL_FROM_ADDRESS; a delivering mailer must have one."""
+def _sender(name: str, entry: Mapping[str, Any], settings: Settings, *, required: bool = True) -> str | None:
+    """The mailer's own `from`, else MAIL_FROM_ADDRESS; a delivering mailer must have one (unless not
+    `required`: a failover's is only a fallback). Either is checked to be an address."""
     own = entry.get("from")
     if own is not None and not isinstance(own, str):
         raise ConfigurationError(f"config/mail.py: the 'from' of mailer {name!r} must be an address")
@@ -131,7 +132,7 @@ def _sender(name: str, entry: Mapping[str, Any], settings: Settings) -> str | No
     sender = _address(settings.mail_from_address)
     if sender is not None:
         _check_from(sender, f"MAIL_FROM_ADDRESS (the from address of mailer {name!r})")
-    if sender is None and entry["transport"] not in NON_DELIVERING:
+    if sender is None and required and entry["transport"] not in NON_DELIVERING:
         raise ConfigurationError(
             f"config/mail.py: mailer {name!r} has no sender: add 'from' to it, or set MAIL_FROM_ADDRESS"
         )
@@ -167,8 +168,11 @@ def _build_failover(
         return built[name]
     entry = config[name]
     members = [_build_failover(member, config, built, settings) for member in entry["mailers"]]
-    sender = _sender(name, entry, settings)
-    mailer = Mailer(name, FailoverTransport([(m.name, m.transport) for m in members]), sender)
+    # Its own `from`, else MAIL_FROM_ADDRESS, is only a fallback for members without one: every
+    # delivering member has its own (or startup stopped), so a failover never needs one itself.
+    sender = _sender(name, entry, settings, required=False)
+    transport = FailoverTransport([(m.name, m.transport) for m in members], senders={m.name: m.sender for m in members})
+    mailer = Mailer(name, transport, sender)
     built[name] = mailer
     return mailer
 

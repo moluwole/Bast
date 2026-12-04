@@ -317,3 +317,88 @@ async def test_an_unsafe_attachment_is_invalid_input_at_send(database: Database,
     with pytest.raises(InvalidInput):
         await send("a@example.com", "Hi", "Body", attachments=[Attachment(**attachment)])
     assert memory().sent == []
+
+
+# --- failover: each member sends from its own address ---------------------------------------------------
+
+
+def install_built(config: dict[str, dict[str, Any]], **settings: Any) -> Mailers:
+    from bast.mail.mailers import build_mailers
+    from bast.settings import Settings
+
+    mailers = build_mailers(Settings(**settings), config)
+    hooks.get_hooks().mail = mailers
+    return mailers
+
+
+def transport_of(mailers: Mailers, name: str) -> MemoryTransport:
+    transport = mailers.get(name).transport
+    assert isinstance(transport, MemoryTransport)
+    return transport
+
+
+QUINN_D1 = {
+    "a": {"transport": "memory", "from": "a@example.com"},
+    "b": {"transport": "memory", "from": "b@example.com"},
+    "main": {"transport": "failover", "mailers": ["a", "b"]},
+}
+
+
+async def test_the_failover_member_that_delivers_sends_from_its_own_address(database: Database) -> None:
+    mailers = install_built(QUINN_D1, mail_mailer="main", mail_from_address="default@example.com")
+    transport_of(mailers, "a").fail_with = RetryableMailError("down")
+    await send("x@example.com", "Hi", "Body")
+    assert [sender for _, sender in transport_of(mailers, "b").sent] == ["b@example.com"]
+
+
+async def test_the_first_failover_member_sends_from_its_own_address_too(database: Database) -> None:
+    mailers = install_built(QUINN_D1, mail_mailer="main", mail_from_address="default@example.com")
+    await send("x@example.com", "Hi", "Body")
+    assert [sender for _, sender in transport_of(mailers, "a").sent] == ["a@example.com"]
+
+
+async def test_a_messages_own_sender_wins_for_every_failover_member(database: Database) -> None:
+    mailers = install_built(QUINN_D1, mail_mailer="main", mail_from_address="default@example.com")
+    transport_of(mailers, "a").fail_with = RetryableMailError("down")
+    await send("x@example.com", "Hi", "Body", sender="own@example.com")
+    assert [sender for _, sender in transport_of(mailers, "a").sent] == []
+    assert [sender for _, sender in transport_of(mailers, "b").sent] == ["own@example.com"]
+
+
+async def test_the_failovers_from_is_a_fallback_only_for_members_without_one(database: Database) -> None:
+    config = {
+        "a": {"transport": "memory", "from": "a@example.com"},
+        "bare": {"transport": "memory"},
+        "main": {"transport": "failover", "mailers": ["a", "bare"], "from": "fallback@example.com"},
+    }
+    mailers = install_built(config, mail_mailer="main")
+    transport_of(mailers, "a").fail_with = RetryableMailError("down")
+    await send("x@example.com", "Hi", "Body")
+    assert [sender for _, sender in transport_of(mailers, "bare").sent] == ["fallback@example.com"]
+
+
+async def test_nested_failovers_keep_each_members_own_address(database: Database) -> None:
+    config = {
+        "a": {"transport": "memory", "from": "a@example.com"},
+        "b": {"transport": "memory", "from": "b@example.com"},
+        "c": {"transport": "memory", "from": "c@example.com"},
+        "ab": {"transport": "failover", "mailers": ["a", "b"]},
+        "main": {"transport": "failover", "mailers": ["ab", "c"]},
+    }
+    mailers = install_built(config, mail_mailer="main")
+    transport_of(mailers, "a").fail_with = RetryableMailError("down")
+    await send("x@example.com", "Hi", "Body")
+    assert [sender for _, sender in transport_of(mailers, "b").sent] == ["b@example.com"]
+
+
+def test_a_failover_whose_members_all_have_a_from_starts_without_mail_from_address() -> None:
+    from bast.mail.mailers import build_mailers
+    from bast.settings import Settings
+
+    config = {
+        "mailgun": {"transport": "smtp", "host": "mg.example.com", "from": "Shop <shop@example.com>"},
+        "smtp": {"transport": "smtp", "host": "smtp.example.com", "from": "shop@example.com"},
+        "main": {"transport": "failover", "mailers": ["mailgun", "smtp"]},
+    }
+    mailers = build_mailers(Settings(mail_mailer="main", mail_from_address=None), config)
+    assert mailers.get().sender is None  # it needs none: every member has its own

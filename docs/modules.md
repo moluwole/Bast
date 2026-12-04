@@ -520,7 +520,7 @@ mailers = {
                 "from": "Shop <shop@example.com>"},
     "smtp": {"transport": "smtp", "host": "smtp.example.com", "port": 587,
              "username": "shop", "password": os.environ["SMTP_PASSWORD"], "from": "shop@example.com"},
-    "main": {"transport": "failover", "mailers": ["mailgun", "smtp"]},   # try mailgun, then smtp
+    "main": {"transport": "failover", "mailers": ["mailgun", "smtp"]},   # try mailgun, then smtp, each from its own address
 }
 ```
 
@@ -558,9 +558,12 @@ naming `SES_KEY`/`SES_SECRET` or an AWS profile or role, if it finds nothing; th
 after 10 seconds, so an instance-metadata lookup that stalls off AWS cannot hang startup. Keys,
 secrets and tokens never appear in an error, a log line or a `repr`. A `failover` mailer tries each
 listed mailer in turn and moves on after any failure; if all fail, the error is retryable when any
-failure was retryable, else permanent. It has its own `from` (else `MAIL_FROM_ADDRESS`); each member
-still sends from its own address. A failover that names itself, an unknown mailer or forms a cycle
-stops startup.
+failure was retryable, else permanent. Each member sends from its own mailer's address (its `from`,
+else `MAIL_FROM_ADDRESS`), since a backup provider would refuse the first one's verified sender; a
+message's own `sender` overrides that for every member. The failover's own `from` (else
+`MAIL_FROM_ADDRESS`) is only a fallback for a member without one, so a failover whose members all
+have a `from`, as in the example above, needs no `MAIL_FROM_ADDRESS`. A failover that names itself,
+an unknown mailer or forms a cycle stops startup.
 
 ### Retries: jobs and the `mail` queue
 

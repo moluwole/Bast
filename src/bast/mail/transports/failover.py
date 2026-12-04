@@ -3,7 +3,7 @@
 Configured as `{"transport": "failover", "mailers": ["mailgun", "smtp"]}` in `config/mail.py`.
 """
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 from bast.mail.message import Message
 from bast.mail.transport import MailError, PermanentMailError, RetryableMailError, Sent, Transport
@@ -14,12 +14,20 @@ class FailoverTransport:
 
     When every one failed the error is retryable if any failure was retryable (a later attempt may
     succeed), else permanent. Its message lists the mailer names and error class names only: a
-    provider's own text can hold addresses or credentials, so it is neither quoted nor chained."""
+    provider's own text can hold addresses or credentials, so it is neither quoted nor chained.
 
-    def __init__(self, transports: Sequence[tuple[str, Transport]]) -> None:
+    `senders` maps a member's name to its own mailer's from address. A message with its own `sender`
+    goes from that through every member; otherwise each member sends from its own address (a backup
+    provider would refuse the first one's), and the `sender` given to `send` (the failover's own
+    from, else MAIL_FROM_ADDRESS) is only the fallback for a member without one."""
+
+    def __init__(
+        self, transports: Sequence[tuple[str, Transport]], *, senders: Mapping[str, str | None] | None = None
+    ) -> None:
         if not transports:
             raise ValueError("A failover transport needs at least one transport")
         self._transports = tuple(transports)
+        self._senders = dict(senders or {})
 
     @property
     def transports(self) -> tuple[tuple[str, Transport], ...]:
@@ -31,8 +39,9 @@ class FailoverTransport:
     async def send(self, message: Message, *, sender: str) -> Sent:
         failures: list[tuple[str, MailError]] = []
         for name, transport in self._transports:
+            own = None if message.sender is not None else self._senders.get(name)
             try:
-                return await transport.send(message, sender=sender)
+                return await transport.send(message, sender=own or sender)
             except MailError as error:
                 failures.append((name, error))
         listed = ", ".join(f"{name}: {type(error).__name__}" for name, error in failures)

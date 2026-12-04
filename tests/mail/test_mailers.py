@@ -517,10 +517,10 @@ def test_empty_sender_of_a_non_delivering_mailer_is_none() -> None:
     assert build(mail_mailer="memory", mail_from_address="").get().sender is None
 
 
-def test_failover_with_empty_from_and_no_mail_from_address_is_refused() -> None:
+def test_failover_with_empty_from_and_no_mail_from_address_has_no_fallback_sender() -> None:
     members = {"a": {"transport": "smtp", "host": "h", "from": "a@x.co"}}
-    with pytest.raises(ConfigurationError, match=r"'main'.*'from'"):
-        build({**members, "main": failover("a", **{"from": ""})}, mail_mailer="main", mail_from_address="")
+    mailers = build({**members, "main": failover("a", **{"from": ""})}, mail_mailer="main", mail_from_address="")
+    assert mailers.get().sender is None  # its member sends from its own address
 
 
 # --- fix round 1 ---------------------------------------------------------------------------------
@@ -552,14 +552,13 @@ def test_console_and_memory_need_no_sender() -> None:
     assert mailers.get("c").sender is None and mailers.get("m").sender is None
 
 
-def test_failover_resolves_its_own_sender_like_any_mailer() -> None:
+def test_failover_resolves_its_own_fallback_sender() -> None:
     members = {"a": {"transport": "smtp", "host": "h", "from": "a@x.co"}}
     own = build({**members, "main": failover("a", **{"from": "own@x.co"})}, mail_mailer="main")
     assert own.get().sender == "own@x.co"
     env = build({**members, "main": failover("a")}, mail_mailer="main", mail_from_address="env@x.co")
     assert env.get().sender == "env@x.co"  # not the first member's
-    with pytest.raises(ConfigurationError, match=r"'main'.*'from'"):
-        build({**members, "main": failover("a")}, mail_mailer="main")
+    assert build({**members, "main": failover("a")}, mail_mailer="main").get().sender is None  # a fallback, not required
 
 
 def test_cycle_error_names_the_first_mailer_in_the_cycle() -> None:

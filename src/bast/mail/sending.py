@@ -108,19 +108,21 @@ async def send(
 
 async def deliver(message: Message, mailer: str | None) -> Sent:
     """Send `message` through the mailer `mailer` names (the default for None), from its resolved sender:
-    the message's own, else the mailer's. Raises a `MailError`; a `ConfigurationError` for an unknown
+    the message's own, else the mailer's (a failover's members: each its own, see `FailoverTransport`). Raises a `MailError`; a `ConfigurationError` for an unknown
     mailer or a delivering one with no sender at all (never given one here)."""
     from bast.mail.transports.console import ConsoleTransport
+    from bast.mail.transports.failover import FailoverTransport
     from bast.mail.transports.memory import MemoryTransport
 
     chosen = _installed().get(mailer)
     sender = message.sender if message.sender is not None else chosen.sender
     if sender is None:
-        if not isinstance(chosen.transport, ConsoleTransport | MemoryTransport):
+        # A failover's members send from their own addresses; console and memory deliver nothing.
+        if not isinstance(chosen.transport, ConsoleTransport | MemoryTransport | FailoverTransport):
             raise ConfigurationError(
                 f"The {chosen.name!r} mailer has no from address: set MAIL_FROM_ADDRESS or 'from' in config/mail.py"
             )
-        sender = ""  # these two deliver nothing, so there is no address to send from
+        sender = ""  # no address is needed: see above
     return await chosen.transport.send(message, sender=sender)
 
 

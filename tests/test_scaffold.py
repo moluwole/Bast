@@ -12,6 +12,7 @@ import pytest
 from click.testing import CliRunner
 
 from bast.cli import main
+from bast.modules import FEATURES
 
 runner = CliRunner()
 
@@ -77,6 +78,9 @@ def test_new_project_starts_with_no_features_and_serves(tmp_path: Path, monkeypa
     ):
         assert (root / name).is_file(), name
     assert "features: list[str] = []" in (root / "config" / "app.py").read_text()
+    catalogue = (root / "config" / "app.py").read_text()
+    for feature in FEATURES:
+        assert f'"{feature}"' in catalogue, f"the config/app.py catalogue does not list {feature!r}"
     env = (root / ".env").read_text()
     key = re.search(r"^APP_KEY=(\S{64})$", env, re.M)
     assert key is not None

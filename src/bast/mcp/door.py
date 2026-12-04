@@ -171,7 +171,7 @@ def _bast_error(exc: BastError, tool: str) -> CallToolResult:
     is answered as it is (the client may retry) and logged without a traceback."""
     if isinstance(exc, Busy):
         logger.warning("Tool %s: the database was busy (lock wait timed out)", tool)
-        return _error(error_body(exc.code, exc.message))
+        return _error(error_body(exc.code, exc.message, {"retry_after": exc.retry_after}))  # REST's Retry-After
     if exc.status >= 500:
         logger.error("Server error in tool %s", tool, exc_info=exc)
         return _internal_error()

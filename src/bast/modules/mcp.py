@@ -21,7 +21,8 @@ class McpModule(Module):
 
         tools = check_tools(actions.registry.values(), app.features)  # a marked action that is not served stops startup here
         door = build_mcp_app(tools, app.settings)
-        # A `Route`, not a `Mount` (which would redirect /mcp to /mcp/), with every method: the SDK answers them.
+        # A `Route`, not a `Mount` (which would redirect /mcp to /mcp/), with every method: the door answers
+        # every non-POST method itself with 405, and hands POST to the SDK.
         hooks.routes = (*hooks.routes, Route(PATH, endpoint=door))
         hooks.lifespans = (*hooks.lifespans, door.lifespan)  # the SDK's session manager runs while the app does
 

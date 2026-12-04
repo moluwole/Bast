@@ -10,22 +10,18 @@ import asyncio
 import logging
 import os
 import sys
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import httpx2
 import orjson
 import pytest
-from mcp import Client
-from mcp.client.streamable_http import streamable_http_client
-from mcp.types import CallToolResult, TextContent
+from mcp.types import TextContent
 from pydantic import SecretStr
 from starlette.datastructures import Headers
 
-from bast import Action, Bast, Context, Settings, policies
+from bast import Action, Bast, Context, Settings
 from bast._context import context, system
 from bast.audit import AuditEntry
 from bast.database import engine as bast_db
@@ -156,7 +152,7 @@ async def test_busy_is_a_retryable_tool_error(settings: Settings, fresh_process:
 
     app = build_toolbox(settings)
     found = error(await call_tool("jammed", {}, NO_HEADERS, app.settings))
-    assert found == {"code": "busy", "message": Busy.default_message, "details": None}
+    assert found == {"code": "busy", "message": Busy.default_message, "details": {"retry_after": Busy.retry_after}}
     del Jammed
 
 

@@ -1,7 +1,7 @@
 """The reference shop app (examples/shop), end to end through both doors.
 
-Every test takes the parametrised `door` fixture, so it runs once through REST and once through
-GraphQL with the same assertions. Organizations, users and roles are made with the built-in auth
+Every test takes the parametrised `door` fixture, so it runs once through REST, once through
+GraphQL and once through the tool door, with the same assertions. Organizations, users and roles are made with the built-in auth
 actions through the door under test (register, invite, accept, login, API keys).
 """
 

@@ -1,4 +1,4 @@
-"""End-to-end fixtures: the reference shop app (examples/shop), served over both doors.
+"""End-to-end fixtures: the reference shop app (examples/shop), served over three doors (REST, GraphQL, tools).
 
 The shared test domain (tests/support, ruling R7) declares models, actions and policies with the
 same names as the shop (`Customer`, `Order`, `approve_order`, `orders.approve`, ...), and every

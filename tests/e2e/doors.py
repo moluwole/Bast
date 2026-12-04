@@ -1,4 +1,4 @@
-"""One client API over both doors, so every end-to-end test runs unchanged through REST and GraphQL.
+"""One client API over the three doors (REST, GraphQL, tools), so every end-to-end test runs unchanged through all three.
 
 `Door.call(op, auth, **inputs)` sends the operation `op` (see `OPS`) through its door and returns an
 `Outcome`: the response data (GraphQL keys snake_cased, so both doors read alike) or the error

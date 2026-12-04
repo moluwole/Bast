@@ -1,4 +1,4 @@
-"""What every door (REST, GraphQL) does the same way: which actions it serves, who is calling, and
+"""What every door (REST, GraphQL, MCP tools) does the same way: which actions it serves, who is calling, and
 what an error may show.
 """
 

@@ -1,4 +1,9 @@
-# Bast
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-wordmark-dark.svg">
+    <img src="docs/assets/logo-wordmark-light.svg" alt="Bast" width="360">
+  </picture>
+</h1>
 
 ## About Bast
 

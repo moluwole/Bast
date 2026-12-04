@@ -1,0 +1,22 @@
+/* The Bast brand colours: Primary Indigo #6366F1, Deep Charcoal #111827. */
+:root {
+  --md-primary-fg-color: #6366f1;
+  --md-primary-fg-color--light: #818cf8;
+  --md-primary-fg-color--dark: #4f46e5;
+  --md-accent-fg-color: #8b5cf6;
+}
+
+[data-md-color-scheme="slate"] {
+  --md-primary-fg-color: #818cf8;
+  --md-accent-fg-color: #a78bfa;
+}
+
+/* The logo lockup at the top of the home page. */
+.md-typeset h1.bast-hero {
+  margin: 0.5rem 0 2rem;
+  text-align: center;
+}
+
+.md-typeset h1.bast-hero img {
+  width: min(100%, 360px);
+}

@@ -1,5 +1,7 @@
 import asyncio
+import hashlib
 import os
+import stat
 from collections.abc import AsyncIterator
 from pathlib import Path
 
@@ -30,10 +32,15 @@ def _files_under(root: Path) -> list[str]:
     return sorted(str(p.relative_to(root)) for p in root.rglob("*") if p.is_file())
 
 
-async def test_local_put_stores_the_file_under_the_root(tmp_path: Path) -> None:
+def _sidecar(root: Path, path: str) -> Path:
+    return root / "meta" / (hashlib.sha256(path.encode()).hexdigest() + ".json")
+
+
+async def test_local_put_stores_the_file_under_files(tmp_path: Path) -> None:
     disk = _disk(tmp_path)
-    await disk.put("a/b.txt", b"hi")
-    assert (tmp_path / "root" / "a" / "b.txt").read_bytes() == b"hi"
+    await disk.put("a/b.txt", b"hi", content_type="text/plain")
+    assert (tmp_path / "root" / "files" / "a" / "b.txt").read_bytes() == b"hi"
+    assert _sidecar(tmp_path / "root", "a/b.txt").is_file()
 
 
 async def test_local_atomic_write_leaves_no_partial_file_when_the_source_fails(tmp_path: Path) -> None:
@@ -48,9 +55,7 @@ async def test_local_atomic_write_leaves_no_partial_file_when_the_source_fails(t
         await disk.put("doc.txt", failing(), content_type="text/plain")
 
     assert await disk.read("doc.txt") == b"original"
-    # no temp files and no new sidecar for the failed write
-    names = _files_under(tmp_path / "root")
-    assert names == ["doc.txt"]
+    assert _files_under(tmp_path / "root") == ["files/doc.txt"]
 
 
 async def test_local_atomic_write_leaves_nothing_when_a_new_file_fails(tmp_path: Path) -> None:
@@ -61,8 +66,7 @@ async def test_local_atomic_write_leaves_nothing_when_a_new_file_fails(tmp_path:
         raise RuntimeError("source broke")
 
     with pytest.raises(RuntimeError):
-        await disk.put("new/file.txt", failing())
-    assert not await disk.exists("new/file.txt")
+        await disk.put("new/file.txt", failing(), content_type="text/plain")
     assert _files_under(tmp_path / "root") == []
 
 
@@ -81,7 +85,7 @@ async def test_local_reader_never_sees_a_partial_file_during_overwrite(tmp_path:
 
     writer = asyncio.create_task(disk.put("f.bin", slow()))
     await gate.wait()
-    assert await disk.read("f.bin") == old  # mid-write: still the old, complete content
+    assert await disk.read("f.bin") == old
     await writer
     assert await disk.read("f.bin") == new
 
@@ -91,9 +95,10 @@ async def test_local_symlink_escape_refused(tmp_path: Path) -> None:
     outside.mkdir()
     (outside / "secret.txt").write_bytes(b"secret")
     root = tmp_path / "root"
-    root.mkdir()
-    os.symlink(outside, root / "link")  # directory symlink out of the root
-    os.symlink(outside / "secret.txt", root / "file-link")  # file symlink out of the root
+    (root / "files").mkdir(parents=True)
+    os.symlink(outside, root / "files" / "link")
+    os.symlink(outside / "secret.txt", root / "files" / "file-link")
+    os.symlink(root / "meta", root / "files" / "meta-link")  # into the sidecar directory
     disk = LocalDisk("local", root, base_url=BASE, key=KEY)
 
     for operation in (
@@ -101,8 +106,10 @@ async def test_local_symlink_escape_refused(tmp_path: Path) -> None:
         lambda: disk.read("file-link"),
         lambda: disk.exists("link/secret.txt"),
         lambda: disk.size("file-link"),
+        lambda: disk.info("file-link"),
         lambda: disk.put("link/new.txt", b"x"),
         lambda: disk.put("file-link", b"overwrite"),
+        lambda: disk.put("meta-link/forged.json", b"x"),
         lambda: disk.delete("link/secret.txt"),
         lambda: disk.delete("file-link"),
     ):
@@ -116,27 +123,48 @@ async def test_local_symlink_escape_refused(tmp_path: Path) -> None:
     assert not (outside / "new.txt").exists()
 
 
-async def test_local_symlink_inside_the_root_is_allowed(tmp_path: Path) -> None:
+async def test_local_symlink_inside_the_files_directory_is_allowed(tmp_path: Path) -> None:
     root = tmp_path / "root"
-    (root / "real").mkdir(parents=True)
-    os.symlink(root / "real", root / "alias")
+    (root / "files" / "real").mkdir(parents=True)
+    os.symlink(root / "files" / "real", root / "files" / "alias")
     disk = LocalDisk("local", root, base_url=BASE, key=KEY)
     await disk.put("alias/x.txt", b"ok")
     assert await disk.read("real/x.txt") == b"ok"
 
 
-async def test_local_sidecar_cannot_be_read_as_a_stored_file(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "spelling",
+    [
+        ".BAST-META/doc.txt.json",
+        ".Bast-Meta/doc.txt.json",
+        ".baſt-meta/doc.txt.json",
+        ".bast-meta/doc.txt.json",
+        "meta/x",
+        "meta/" + hashlib.sha256(b"doc.txt").hexdigest() + ".json",
+        "../meta/x",
+        "../meta/" + hashlib.sha256(b"doc.txt").hexdigest() + ".json",
+    ],
+)
+async def test_local_no_spelling_reaches_a_sidecar(tmp_path: Path, spelling: str) -> None:
+    root = tmp_path / "root"
     disk = _disk(tmp_path)
     await disk.put("doc.txt", b"body", content_type="text/plain")
-    for reserved in (".bast-meta/doc.txt.json", ".bast-meta", ".bast-meta/anything"):
-        with pytest.raises(ValueError):
-            await disk.read(reserved)
-        with pytest.raises(ValueError):
-            await disk.put(reserved, b"forged")
-        with pytest.raises(ValueError):
-            await disk.delete(reserved)
-        with pytest.raises(ValueError):
-            await disk.exists(reserved)
+    sidecar_before = _sidecar(root, "doc.txt").read_bytes()
+
+    for attempt in (
+        lambda: disk.read(spelling),
+        lambda: disk.info(spelling),
+        lambda: disk.put(spelling, b'{"content_type": "text/html"}', content_type="text/evil"),
+        lambda: disk.delete(spelling),
+    ):
+        try:
+            await attempt()
+        except (ValueError, FileNotFoundError):
+            pass
+
+    assert _sidecar(root, "doc.txt").read_bytes() == sidecar_before
+    assert (await disk.info("doc.txt")).content_type == "text/plain"
+    assert await disk.read("doc.txt") == b"body"
 
 
 async def test_local_temp_file_suffix_is_reserved(tmp_path: Path) -> None:
@@ -145,14 +173,33 @@ async def test_local_temp_file_suffix_is_reserved(tmp_path: Path) -> None:
         await disk.put("dir/.x.bast-tmp", b"x")
 
 
-async def test_local_sidecar_never_collides_with_a_user_path(tmp_path: Path) -> None:
+async def test_local_a_252_byte_final_segment_stores_with_its_content_type(tmp_path: Path) -> None:
     disk = _disk(tmp_path)
-    await disk.put("a", b"1", content_type="text/plain")
-    await disk.put("a.json", b"2", content_type="application/json")
-    await disk.put("a.bast-meta", b"3")
-    assert await disk.read("a") == b"1"
-    assert await disk.read("a.json") == b"2"
-    assert await disk.read("a.bast-meta") == b"3"
+    path = "dir/" + "x" * 252
+    stored = await disk.put(path, b"data", content_type="text/plain")
+    assert stored.content_type == "text/plain"
+    assert (await disk.info(path)).content_type == "text/plain"
+    await disk.delete(path)
+    assert not await disk.exists(path)
+    assert _files_under(tmp_path / "root") == []
+
+
+async def test_local_look_alike_paths_with_content_types_coexist_in_either_order(tmp_path: Path) -> None:
+    for first, second in ((("a", "a.json/b")), ("a.json/b", "a")):
+        disk = LocalDisk("local", tmp_path / f"root-{first[0]}", base_url=BASE, key=KEY)
+        await disk.put(first, b"1", content_type="text/plain")
+        await disk.put(second, b"2", content_type="application/json")
+        assert (await disk.info(first)).content_type == "text/plain"
+        assert (await disk.info(second)).content_type == "application/json"
+
+
+async def test_local_delete_never_raises_for_missing_or_directory_paths(tmp_path: Path) -> None:
+    disk = _disk(tmp_path)
+    await disk.delete("missing")
+    await disk.delete("a/b/c")
+    await disk.put("folder/x", b"1")
+    await disk.delete("folder")  # a directory is not a file: nothing to delete
+    assert await disk.read("folder/x") == b"1"
 
 
 async def test_local_overwrite_without_content_type_drops_the_old_one(tmp_path: Path) -> None:
@@ -160,7 +207,7 @@ async def test_local_overwrite_without_content_type_drops_the_old_one(tmp_path: 
     await disk.put("t.txt", b"a", content_type="text/plain")
     stored = await disk.put("t.txt", b"b")
     assert stored.content_type is None
-    assert not (tmp_path / "root" / ".bast-meta" / "t.txt.json").exists()
+    assert not _sidecar(tmp_path / "root", "t.txt").exists()
 
 
 async def test_local_delete_removes_the_sidecar(tmp_path: Path) -> None:
@@ -168,6 +215,34 @@ async def test_local_delete_removes_the_sidecar(tmp_path: Path) -> None:
     await disk.put("t.txt", b"a", content_type="text/plain")
     await disk.delete("t.txt")
     assert _files_under(tmp_path / "root") == []
+
+
+async def test_local_stored_files_follow_the_umask(tmp_path: Path) -> None:
+    previous = os.umask(0o027)
+    try:
+        disk = _disk(tmp_path)
+    finally:
+        os.umask(previous)
+    await disk.put("m.txt", b"x", content_type="text/plain")
+    assert stat.S_IMODE((tmp_path / "root" / "files" / "m.txt").stat().st_mode) == 0o640
+
+
+async def test_local_os_errors_name_only_the_storage_path(tmp_path: Path) -> None:
+    disk = _disk(tmp_path)
+    await disk.put("afile", b"x")
+    await disk.put("folder/inner", b"x")
+    root = str(tmp_path)
+
+    for operation in (
+        lambda: disk.put("afile/child", b"x"),  # parent is a file
+        lambda: disk.put("folder", b"x"),  # path is a directory
+    ):
+        with pytest.raises(OSError) as info:
+            await operation()
+        assert root not in str(info.value)
+        assert root not in repr(info.value)
+        assert info.value.__context__ is None
+        assert info.value.__cause__ is None
 
 
 async def test_local_links_are_not_available_until_signed_links_exist(tmp_path: Path) -> None:

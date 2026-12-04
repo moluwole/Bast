@@ -5,6 +5,7 @@ be). `LocalDisk` keeps them in a directory for development; other disks (S3-comp
 the same `Disk` protocol, and `bast.storage.testing.DiskContract` proves a disk does.
 """
 
+import re
 from collections.abc import AsyncIterable, AsyncIterator, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -57,6 +58,10 @@ class Disk(Protocol):
         """The file's size in bytes; `FileNotFoundError` when there is none."""
         ...
 
+    async def info(self, path: str) -> StoredFile:
+        """The file's size and content type; `FileNotFoundError` when there is none."""
+        ...
+
     async def delete(self, path: str) -> None:
         """Remove the file. A missing file is not an error."""
         ...
@@ -89,3 +94,14 @@ def check_link_lifetime(expires_in: timedelta) -> None:
         raise ValueError("a link must expire in the future")
     if expires_in > MAX_LINK_LIFETIME:
         raise ValueError("a link can last at most 7 days")
+
+
+_TOKEN = r"[A-Za-z0-9!#$&^_.+-]+"
+_MEDIA_TYPE = re.compile(rf"^{_TOKEN}/{_TOKEN}(?:[ \t]*;[^\x00-\x08\x0a-\x1f\x7f]*)?$")
+
+
+def check_content_type(content_type: str) -> None:
+    """Refuse (`ValueError`) anything but `type/subtype`, optionally followed by `; params`, with no
+    control characters (no header injection through a stored or signed content type)."""
+    if not _MEDIA_TYPE.fullmatch(content_type):
+        raise ValueError("content_type must look like 'type/subtype' or 'type/subtype; parameter=value'")

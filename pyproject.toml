@@ -62,5 +62,6 @@ venv = ".venv"
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 markers = ["live_mail: sends one real message through a provider sandbox; skipped unless its TEST_* variables are set"]

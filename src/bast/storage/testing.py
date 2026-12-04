@@ -138,7 +138,62 @@ class DiskContract:
         try:
             stored = await disk.put("c.json", b"{}", content_type="application/json")
             assert stored.content_type == "application/json"
-            assert await disk.read("c.json") == b"{}"
+            info = await disk.info("c.json")
+            assert info == StoredFile(disk=disk.name, path="c.json", size=2, content_type="application/json")
+            await disk.put("c.json", b"{}")
+            assert (await disk.info("c.json")).content_type is None
+        finally:
+            await disk.close()
+
+    async def test_info_of_a_missing_file_raises_file_not_found(self) -> None:
+        disk = self.make_disk()
+        try:
+            with pytest.raises(FileNotFoundError):
+                await disk.info("missing.txt")
+            with pytest.raises(ValueError):
+                await disk.info("../x")
+        finally:
+            await disk.close()
+
+    async def test_content_type_must_be_a_valid_media_type(self) -> None:
+        disk = self.make_disk()
+        try:
+            for bad in ("", "text", "text/", "/plain", "text/pl ain", "text/plain\r\nX: y", "text/plain\x00"):
+                with pytest.raises(ValueError):
+                    await disk.put("bad.txt", b"x", content_type=bad)
+                with pytest.raises(ValueError):
+                    await disk.upload_link("bad.txt", content_type=bad, max_bytes=10)
+            assert not await disk.exists("bad.txt")
+            await disk.put("ok.txt", b"x", content_type="text/plain; charset=utf-8")
+        finally:
+            await disk.close()
+
+    async def test_a_failed_streamed_put_keeps_the_old_content(self) -> None:
+        disk = self.make_disk()
+
+        async def failing() -> AsyncIterator[bytes]:
+            yield b"partial data"
+            raise RuntimeError("source broke")
+
+        try:
+            await disk.put("doc.txt", b"original", content_type="text/plain")
+            with pytest.raises(RuntimeError, match="source broke"):
+                await disk.put("doc.txt", failing(), content_type="application/json")
+            assert await disk.read("doc.txt") == b"original"
+            assert (await disk.info("doc.txt")).content_type == "text/plain"
+            with pytest.raises(RuntimeError):
+                await disk.put("new.txt", failing())
+            assert not await disk.exists("new.txt")
+        finally:
+            await disk.close()
+
+    async def test_content_types_coexist_for_paths_that_look_alike(self) -> None:
+        disk = self.make_disk()
+        try:
+            await disk.put("a", b"1", content_type="text/plain")
+            await disk.put("a.json/b", b"2", content_type="application/json")
+            assert (await disk.info("a")).content_type == "text/plain"
+            assert (await disk.info("a.json/b")).content_type == "application/json"
         finally:
             await disk.close()
 

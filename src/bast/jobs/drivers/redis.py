@@ -341,8 +341,8 @@ class RedisDriver:
             return None
         return _envelope(job_id, text, attempt, not_before)
 
-    async def push(self, envelope: Envelope, *, status: JobStatus | None = None) -> None:
-        await self._enqueue_envelope(envelope, envelope.not_before, mode="push", status=status)
+    async def push(self, envelope: Envelope, *, status: JobStatus | None = None) -> bool:
+        return await self._enqueue_envelope(envelope, envelope.not_before, mode="push", status=status)
 
     async def _enqueue_envelope(
         self, envelope: Envelope, not_before: float, *, mode: Literal["push", "retry"], status: JobStatus | None

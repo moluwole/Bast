@@ -180,18 +180,18 @@ async def test_release_forgets_a_claim(queue: QueueDriver) -> None:
 
 async def test_a_push_of_an_id_that_exists_changes_nothing(queue: QueueDriver, clock: Clock) -> None:
     job = envelope(clock)
-    await queue.push(job, status=JobStatus.queued(job))
+    assert await queue.push(job, status=JobStatus.queued(job)) is True
     other = sign(replace(job, inputs={"label": "other"}, queue="elsewhere"))
-    await queue.push(other, status=replace(JobStatus.queued(other), note="overwritten"))  # waiting
+    assert await queue.push(other, status=replace(JobStatus.queued(other), note="overwritten")) is False  # waiting
     assert await queue.get_status("job-1") == JobStatus.queued(job)
     assert await queue.reserve(["elsewhere"], wait=0) is None
     taken = await queue.reserve(["default"], wait=0)
     assert taken is not None and taken == replace(job, delivery=1)
-    await queue.push(other)  # in flight
+    assert await queue.push(other) is False  # in flight
     assert await queue.reserve(["default", "elsewhere"], wait=0) is None
     finished = replace(JobStatus.queued(job), state="succeeded", attempts=1, finished_at=clock())
     assert await queue.ack(taken, status=finished) is True
-    await queue.push(other, status=JobStatus.queued(other))  # finished, its status still kept
+    assert await queue.push(other, status=JobStatus.queued(other)) is False  # finished, its status still kept
     assert await queue.reserve(["default", "elsewhere"], wait=0) is None
     assert await queue.get_status("job-1") == finished
 
@@ -201,7 +201,7 @@ async def test_a_parked_id_is_not_pushed_again_but_can_be_requeued(queue: QueueD
     await queue.push(job, status=JobStatus.queued(job))
     taken = await queue.reserve(["default"], wait=0)
     assert taken is not None and await queue.park(taken, state="failed", error="RuntimeError") is True
-    await queue.push(job, status=JobStatus.queued(job))
+    assert await queue.push(job, status=JobStatus.queued(job)) is False
     assert await queue.reserve(["default"], wait=0) is None
     assert [s.id for s in await queue.parked()] == ["job-1"]
     assert await queue.requeue("job-1") is True

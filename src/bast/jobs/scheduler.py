@@ -66,8 +66,9 @@ _DROPPED_COUNT_WINDOW: Final = timedelta(days=1)
 
 _JOB_ID_LABEL: Final = b"bast.schedule"
 
-type Report = Callable[[str, str], None]
-"""Told the entry name and job id of each job as it is queued."""
+type Report = Callable[[str, str, bool], None]
+"""Told the entry name and job id of each job as it is queued, and whether it was queued now
+(False: an earlier attempt had queued it, and the queue refused the same id again)."""
 
 
 @dataclass(frozen=True)
@@ -173,7 +174,7 @@ async def _fire(entry: Schedule, fire: datetime, organization: int | None, run: 
     if not await jobs.driver.claim(key, ttl=CLAIM_TTL):
         return
     try:
-        job_id = await queue_as(
+        queued = await queue_as(
             entry.job, entry.inputs, ref_of(system(entry.actor_name), organization), job_id=job_id_for(key)
         )
     except Exception as exc:
@@ -187,7 +188,9 @@ async def _fire(entry: Schedule, fire: datetime, organization: int | None, run: 
                 "schedule entry %r: its claim was not released (%s)", entry.name, type(release_exc).__name__
             )
         return
-    run.report(entry.name, job_id)
+    if not queued.queued:
+        logger.info("schedule entry %r: already queued as job %s", entry.name, queued.job_id)
+    run.report(entry.name, queued.job_id, queued.queued)
 
 
 async def _read_page(entry: Schedule, after: int, run: _Pass) -> list[int]:
@@ -333,11 +336,12 @@ async def run_due(
     entries: Sequence[Schedule], *, since: float, until: float, budget: float | None = None
 ) -> list[str]:
     """Queue every fire of `entries` in `(since, until]` (epoch seconds) that no scheduler has
-    queued yet; the ids of the jobs queued here. `since` is held to the catch-up limit; with
-    `budget`, each entry stops starting new fires after that many seconds."""
+    queued yet; the ids of the jobs queued here (one found already queued, by an earlier attempt
+    whose queue timed out, included). `since` is held to the catch-up limit; with `budget`, each
+    entry stops starting new fires after that many seconds."""
     ids: list[str] = []
     windows = {entry.name: _Window.fresh(since) for entry in entries}
-    await _due(entries, windows, until, lambda name, job_id: ids.append(job_id), budget)
+    await _due(entries, windows, until, lambda name, job_id, new: ids.append(job_id), budget)
     return ids
 
 
@@ -351,8 +355,8 @@ async def serve(*, stop: asyncio.Event, report: Callable[[str], None] = _ignore)
     first = jobs.clock() // 60 * 60 - 60  # one minute back, so the current minute is evaluated
     last = {entry.name: _Window.fresh(first) for entry in jobs.schedule}
 
-    def queued(name: str, job_id: str) -> None:
-        report(f"queued {name} as job {job_id}")
+    def queued(name: str, job_id: str, new: bool) -> None:
+        report(f"{'queued' if new else 'already queued'} {name} as job {job_id}")
 
     while not stop.is_set():
         now = jobs.clock()

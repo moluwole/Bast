@@ -44,9 +44,10 @@ class JobsRuntime:
         self.schedule: tuple[Schedule, ...] = ()
         """The checked entries of `config/schedule.py` (set when the app is built)."""
 
-    async def enqueue(self, envelope: Envelope) -> None:
-        """Push the job with its `queued` status, in one step: a failed push leaves no status."""
-        await self.driver.push(envelope, status=JobStatus.queued(envelope))
+    async def enqueue(self, envelope: Envelope) -> bool:
+        """Push the job with its `queued` status, in one step: a failed push leaves no status.
+        False if a job with its id already existed (nothing was stored)."""
+        return await self.driver.push(envelope, status=JobStatus.queued(envelope))
 
     async def progress(self, done: int, total: int | None, note: str | None) -> None:
         """Record the running job's progress in its status (`Context.progress`)."""

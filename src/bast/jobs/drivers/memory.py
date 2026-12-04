@@ -38,12 +38,13 @@ class MemoryDriver:
         """Every job waiting to run, due or not (for tests and scripts)."""
         return [Envelope.from_json(text) for text in self._ready.values()]
 
-    async def push(self, envelope: Envelope, *, status: JobStatus | None = None) -> None:
+    async def push(self, envelope: Envelope, *, status: JobStatus | None = None) -> bool:
         if self._exists(envelope.job_id):  # no await before the change below: atomic in one event loop
-            return
+            return False
         if status is not None:
             self._store_status(status)
         self._queue(envelope)
+        return True
 
     def _exists(self, job_id: str) -> bool:
         """Whether the job exists: waiting, in flight, parked, or finished with its status kept."""

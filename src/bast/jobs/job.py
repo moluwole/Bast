@@ -19,6 +19,7 @@ import inspect
 import math
 import secrets
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any, ClassVar, Final
 
 from pydantic import BaseModel, ValidationError
@@ -110,10 +111,24 @@ class Job(Action, abstract=True):
         return envelope.job_id
 
 
-async def queue_as(job: type[Job], inputs: Mapping[str, Any], ref: ActorRef, *, job_id: str | None = None) -> str:
-    """Queue `job` at once, to run as `ref` (in its organization, if it names one); return its id:
-    `job_id` if given (a job with that id that already exists is left as it is, and nothing is
-    queued: see `QueueDriver.push`), a random one otherwise.
+@dataclass(frozen=True)
+class Queued:
+    """What `queue_as` did: the job's id, and whether it was queued now (False: a job with that id
+    already existed, and was left as it is)."""
+
+    job_id: str
+    queued: bool
+
+
+async def queue_as(
+    job: type[Job], inputs: Mapping[str, Any], ref: ActorRef, *, job_id: str | None = None
+) -> Queued:
+    """Queue `job` at once, to run as `ref` (in its organization, if it names one).
+
+    Its id is `job_id` if given, a random one otherwise. A job with that id that already exists is
+    left as it is and nothing is queued (`Queued.queued` is False; see `QueueDriver.push`). So
+    `job_id` must never come from untrusted input: whoever chooses it can stop a job from being
+    queued, or learn whether one exists. The scheduler derives it from APP_KEY.
 
     The inputs are validated now (InvalidInput, and nothing is queued). There is no context and no
     policy check here: the policy is checked when the job runs. A `ref` naming an organization in
@@ -123,8 +138,7 @@ async def queue_as(job: type[Job], inputs: Mapping[str, Any], ref: ActorRef, *, 
     spec, validated = _prepare(job, inputs)
     check_organizations_enabled(ref)
     envelope = _envelope(job, spec.name, validated, ref, 0, job_id=job_id)
-    await jobs.enqueue(envelope)
-    return envelope.job_id
+    return Queued(envelope.job_id, await jobs.enqueue(envelope))
 
 
 def _prepare(job: type[Job], inputs: Mapping[str, Any]) -> tuple[ActionSpec, BaseModel]:

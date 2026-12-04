@@ -18,11 +18,12 @@ from bast.jobs.envelope import Envelope, JobStatus
 
 
 class QueueDriver(Protocol):
-    async def push(self, envelope: Envelope, *, status: JobStatus | None = None) -> None:
+    async def push(self, envelope: Envelope, *, status: JobStatus | None = None) -> bool:
         """Queue `envelope`; it becomes due at its `not_before`. `status`, if given, is stored in
         the same step: never a status without its job. A job whose id already exists (waiting, in
         flight, parked, or finished with its status still kept) is left as it is, in the same
-        atomic step: pushing the same id twice queues it once."""
+        atomic step: pushing the same id twice queues it once. True if it was stored, False if the
+        id already existed (nothing changed)."""
         ...
 
     async def reserve(self, queues: Sequence[str], *, wait: float) -> Envelope | None:

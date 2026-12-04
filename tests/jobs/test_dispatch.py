@@ -251,7 +251,7 @@ async def test_a_delay_that_is_not_a_finite_non_negative_number_is_refused(build
 async def test_queue_as_uses_the_given_ref(build: Build, clock: Clock) -> None:
     await build(("database", "auth", "audit", "jobs", "organizations"))
     ref = ActorRef(type="system", id="schedule:x", organization_id=7)
-    job_id = await queue_as(shop().RecordRun, {"label": "tick"}, ref)
+    job_id = (await queue_as(shop().RecordRun, {"label": "tick"}, ref)).job_id
     [envelope] = await queued()
     assert (envelope.job_id, envelope.name, envelope.actor, envelope.organization_id) == (
         job_id, "record_run", ref, 7,

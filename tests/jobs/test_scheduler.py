@@ -622,25 +622,39 @@ async def test_a_hung_organization_read_skips_only_that_entry_and_keeps_the_cade
 
 @both_drivers
 async def test_a_queue_that_timed_out_after_writing_never_queues_the_fire_twice(
-    build: Build, monkeypatch: pytest.MonkeyPatch
+    build: Build, clock: Clock, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     await build()
     queue = driver()
     real = queue.push
-    pushed: list[str] = []
+    pushed: list[tuple[str, bool]] = []
 
-    async def wrote_then_timed_out(envelope: Envelope, *, status: JobStatus | None = None) -> None:
-        await real(envelope, status=status)
-        pushed.append(envelope.job_id)
+    async def wrote_then_timed_out(envelope: Envelope, *, status: JobStatus | None = None) -> bool:
+        stored = await real(envelope, status=status)
+        pushed.append((envelope.job_id, stored))
         if len(pushed) == 1:
             raise TimeoutError  # the job was written; the reply never came
+        return stored
 
     monkeypatch.setattr(queue, "push", wrote_then_timed_out)
-    window = {"since": epoch(2026, 12, 7, 2, 59), "until": epoch(2026, 12, 7, 3, 0)}
-    assert await run_due([entry()], **window) == []  # the claim is released: tried again
-    again = await run_due([entry()], **window)
-    assert again == pushed[:1] == pushed[1:]  # the same id both times
-    assert [e.job_id for e in await queued()] == again  # queued once
+    clock.now = epoch(2026, 12, 7, 3, 0, 59) + 0.9
+    runtime().schedule = (entry(),)
+    stop = asyncio.Event()
+    reports: list[str] = []
+    with caplog.at_level(logging.DEBUG, logger="bast.jobs"):
+        task = asyncio.create_task(serve(stop=stop, report=reports.append))
+        try:
+            await wait_until(lambda: len(pushed) == 1)
+            clock.now = epoch(2026, 12, 7, 3, 1, 59) + 0.9  # the next pass tries the fire again
+            await wait_until(lambda: len(reports) == 1)
+        finally:
+            stop.set()
+            await asyncio.wait_for(task, timeout=2)
+    [(job_id, stored), (again, stored_again)] = pushed
+    assert (again, stored, stored_again) == (job_id, True, False)  # the same id; the second push stored nothing
+    assert reports == [f"already queued nightly as job {job_id}"]
+    assert f"schedule entry 'nightly': already queued as job {job_id}" in caplog.text
+    assert [e.job_id for e in await queued()] == [job_id]  # queued once
 
 
 async def test_a_scheduled_job_id_is_derived_from_its_fire(build: Build) -> None:
@@ -696,8 +710,13 @@ async def test_queue_as_takes_a_job_id(build: Build) -> None:
     from bast.jobs.job import queue_as
 
     ref = ActorRef(type="system", id="schedule:x", organization_id=None)
-    assert await queue_as(shop().ScheduledTick, {}, ref, job_id="given-id-0123456789abc") == "given-id-0123456789abc"
+    first = await queue_as(shop().ScheduledTick, {}, ref, job_id="given-id-0123456789abc")
+    assert (first.job_id, first.queued) == ("given-id-0123456789abc", True)
+    second = await queue_as(shop().ScheduledTick, {"label": "other"}, ref, job_id="given-id-0123456789abc")
+    assert (second.job_id, second.queued) == ("given-id-0123456789abc", False)  # already queued: nothing stored
     assert [e.job_id for e in await queued()] == ["given-id-0123456789abc"]
+    random = await queue_as(shop().ScheduledTick, {}, ref)
+    assert random.queued is True and random.job_id != first.job_id
 
 
 async def test_out_of_time_at_a_page_boundary_is_logged_as_out_of_time(

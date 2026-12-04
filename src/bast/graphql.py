@@ -71,6 +71,7 @@ from typing import (
     NewType,
     Optional,
     Union,
+    TypeAliasType,
     cast,
     get_args,
     get_origin,
@@ -356,6 +357,83 @@ def _input_fields(cls: type) -> list[_InputField] | None:
     return fields
 
 
+def _aliasing_differs(config: Mapping[str, Any]) -> bool:
+    """Whether a Pydantic config changes which keys a field is validated under."""
+    return (
+        config.get("alias_generator") is not None
+        or config.get("validate_by_alias", True) is False
+        or bool(config.get("validate_by_name"))
+        or bool(config.get("populate_by_name"))
+    )
+
+
+def _own_config(cls: type) -> Mapping[str, Any] | None:
+    """The config a TypedDict or dataclass brings itself (None: Pydantic validates it with the
+    enclosing one). A TypedDict's comes from it or a TypedDict base, as Pydantic reads it."""
+    if _is_typeddict(cls):
+        pending: list[Any] = [cls]
+        while pending:
+            current = pending.pop(0)
+            config = vars(current).get("__pydantic_config__") if isinstance(current, type) else None
+            if config is not None:
+                return cast(Mapping[str, Any], config)
+            pending.extend(getattr(current, "__orig_bases__", ()))
+        return None
+    return cast(Mapping[str, Any] | None, getattr(cls, "__pydantic_config__", None))
+
+
+def _nested_types(tp: Any) -> list[Any]:
+    """The annotations Pydantic builds inside `tp` when it validates a value of it."""
+    from pydantic import BaseModel
+
+    if isinstance(tp, TypeAliasType):
+        return [tp.__value__]
+    if isinstance(tp, type):
+        if issubclass(tp, BaseModel):
+            return [info.annotation for info in tp.model_fields.values()]
+        cls = cast(object, tp)
+        if _is_typeddict(cls) or dataclasses.is_dataclass(cls) or (issubclass(tp, tuple) and hasattr(cls, "_fields")):
+            try:
+                return list(get_type_hints(cls).values())
+            except (NameError, TypeError):
+                return []
+        return []
+    return list(get_args(tp))
+
+
+def _inheriting_typeddicts(config: Mapping[str, Any], annotations: Iterable[Any]) -> frozenset[type]:
+    """The TypedDicts without a config of their own that Pydantic may validate under an aliasing
+    config other than the default inside one schema (a model's, with `config`, holding
+    `annotations`), so whose keys are not the ones `_typeddict_rest_keys` reads.
+
+    Such a TypedDict takes the config of what encloses it (a model, a TypedDict or dataclass with a
+    config; one with none passes on its own enclosing one). Pydantic builds it once per schema and
+    shares that definition with every use, nested models included (their definitions are merged
+    into the enclosing schema), so a single path to it under a differing config makes every use
+    of it in the schema suspect."""
+    from pydantic import BaseModel
+
+    found: set[type] = set()
+    seen: set[tuple[int, bool]] = set()
+    pending: list[tuple[Any, bool]] = [(tp, _aliasing_differs(config)) for tp in annotations]
+    while pending:
+        tp, differs = pending.pop()
+        if isinstance(tp, type | TypeAliasType):
+            if (id(tp), differs) in seen:
+                continue
+            seen.add((id(tp), differs))
+        if isinstance(tp, type) and issubclass(tp, BaseModel):
+            differs = _aliasing_differs(tp.model_config)
+        elif isinstance(tp, type) and (_is_typeddict(tp) or dataclasses.is_dataclass(tp)):
+            own = _own_config(tp)
+            if own is not None:
+                differs = _aliasing_differs(own)
+            elif differs and _is_typeddict(tp):
+                found.add(tp)
+        pending.extend((inner, differs) for inner in _nested_types(tp))
+    return frozenset(found)
+
+
 # --- runtime values -------------------------------------------------------------------------------
 
 
@@ -614,6 +692,10 @@ class _Builder:
         """Object input class -> its generated input type (None: it stays `JSON`)."""
         self.input_fields: dict[type, list[_InputField]] = {}
         """Generated input type -> its fields."""
+        self.input_sources: dict[type, type] = {}
+        """Generated input type -> the class it describes."""
+        self.input_children: dict[type, set[type]] = {}
+        """Generated input type -> the generated input types its fields use."""
         self.type_names: dict[str, str] = {}
 
     # types
@@ -661,27 +743,59 @@ class _Builder:
         input_cls = type(name, (), {"__doc__": doc})
         self.input_classes[cls] = input_cls
         self.input_fields[input_cls] = fields
+        self.input_sources[input_cls] = cls
+        children: set[type] = set()
+        self.input_children[input_cls] = children
+        # The class's own config (a model's, or a TypedDict's own; one without is described with
+        # the default keys, and every use under another config leaves it JSON: `input_type`).
+        config = getattr(cls, "model_config", None) if not _is_typeddict(cls) else _own_config(cls)
+        inheriting = _inheriting_typeddicts(config or {}, (field.annotation for field in fields))
         annotations: dict[str, Any] = {}
         for field in fields:
             tp, nullable = _unwrap_optional(field.annotation)
-            annotations[field.attr] = _nullable(self.input_type(tp), nullable or field.optional)
+            annotations[field.attr] = _nullable(self.input_type(tp, inheriting, children), nullable or field.optional)
             default = strawberry.UNSET if nullable or field.optional else dataclasses.MISSING
             setattr(input_cls, field.attr, strawberry.field(name=field.graphql_name, default=default, description=field.description))
         input_cls.__annotations__ = annotations
         return input_cls
 
-    def input_type(self, tp: Any) -> Any:
+    def input_type(self, tp: Any, inheriting: frozenset[type] = frozenset(), used: set[type] | None = None) -> Any:
         """The GraphQL input type (as a Strawberry annotation) of a non-optional input annotation:
-        object classes (and lists of them, at any depth) are input objects, the rest `_value_type`."""
+        object classes (and lists of them, at any depth) are input objects, the rest `_value_type`.
+
+        `inheriting` are the TypedDicts the enclosing schema may validate under a differing
+        aliasing config (`_inheriting_typeddicts`): an input type that would describe one of them
+        (itself or through its fields) stays `JSON` here, so one input type per class always
+        means the keys it was built with. Input types used are added to `used`."""
         tp = _strip_annotated(tp)
         if _is_object_input(tp):
             cls = self.input_class(tp)
-            return JSON if cls is None else cls
+            if cls is None or not inheriting.isdisjoint(self._described_typeddicts(cls)):
+                return JSON
+            if used is not None:
+                used.add(cls)
+            return cls
         args = get_args(tp)
         if get_origin(tp) is list and len(args) == 1:
             inner, nullable = _unwrap_optional(args[0])
-            return list[_nullable(self.input_type(inner), nullable)]
+            return list[_nullable(self.input_type(inner, inheriting, used), nullable)]
         return _value_type(tp)
+
+    def _described_typeddicts(self, input_cls: type) -> set[type]:
+        """The TypedDicts an input type describes with typed fields: its own class if it is one,
+        and those of every input type its fields use, at any depth."""
+        found: set[type] = set()
+        seen: set[type] = set()
+        pending = [input_cls]
+        while pending:
+            current = pending.pop()
+            if current in seen:
+                continue
+            seen.add(current)
+            if _is_typeddict(self.input_sources[current]):
+                found.add(self.input_sources[current])
+            pending.extend(self.input_children[current])
+        return found
 
     def plain(self, value: Any) -> Any:
         """An argument value as REST would have sent it: input objects become dicts keyed by the
@@ -819,7 +933,9 @@ class _Builder:
         id_field = f"{first}_id" if first is not None and spec.crud_op in ("get", "update", "delete") else None
         args: list[_Arg] = []
         seen: dict[str, str] = {}
-        for index, (name, info) in enumerate(spec.input_model.model_fields.items()):
+        fields = spec.input_model.model_fields
+        inheriting = _inheriting_typeddicts(spec.input_model.model_config, (info.annotation for info in fields.values()))
+        for index, (name, info) in enumerate(fields.items()):
             graphql_name = _check_name("id" if name == id_field else camel(name), f"argument of {spec.name}")
             if graphql_name in seen:
                 raise ConfigurationError(
@@ -828,7 +944,7 @@ class _Builder:
             seen[graphql_name] = name
             tp, nullable = _unwrap_optional(info.annotation)
             optional = nullable or not info.is_required()
-            args.append(_Arg(f"arg{index}", name, graphql_name, _nullable(self.input_type(tp), optional), optional))
+            args.append(_Arg(f"arg{index}", name, graphql_name, _nullable(self.input_type(tp, inheriting), optional), optional))
         return args
 
     def action_field(self, spec: ActionSpec) -> StrawberryField:

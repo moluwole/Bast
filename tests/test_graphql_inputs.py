@@ -8,6 +8,7 @@ dict REST would have sent, so `run_action` validates it exactly as for REST.
 import os
 import sys
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
@@ -555,3 +556,192 @@ def test_recursive_typed_dict_is_an_input_object() -> None:
     sdl = sdl_for(Plant)
     assert "plant(tree: TreeInput!): Boolean" in sdl
     assert "  kids: [TreeInput!]!" in block(sdl, "input TreeInput")
+
+
+
+# --- TypedDicts without a config inherit the enclosing one ----------------------------------------
+
+
+class Plain(TypedDict):
+    """No config of its own: Pydantic validates it with the enclosing config."""
+
+    unit_price: Annotated[int, Field(gt=0)]
+
+
+@with_config(ConfigDict(extra="forbid"))
+class Wrapper(TypedDict):
+    """Its own config (default aliasing), passed on to `Plain`."""
+
+    plain: Plain
+
+
+@with_config(ConfigDict(alias_generator=to_camel))
+class CamelWrapper(TypedDict):
+    plain: Plain
+
+
+class CamelParent(BaseModel):
+    model_config = ConfigDict(alias_generator=to_camel)
+
+    first_plain: Plain
+    more_plains: list[Plain]
+    wrapped: Wrapper | None = None
+
+
+class PlainParent(BaseModel):
+    first_plain: Plain
+
+
+@dataclass
+class Holder:
+    """A dataclass without a config passes the enclosing one on, as a TypedDict does."""
+
+    plain: Plain
+
+
+class CamelHolderParent(BaseModel):
+    model_config = ConfigDict(alias_generator=to_camel)
+
+    holder: Holder
+
+
+def test_aliasing_inherited_through_a_dataclass_leaves_the_typed_dict_json() -> None:
+    class Hold(Action):
+        """Hold."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context, parent: CamelHolderParent, plain: Plain) -> None:
+            return None
+
+    assert "hold(parent: CamelHolderParentInput!, plain: JSON!): Boolean" in sdl_for(Hold)
+    CamelHolderParent.model_validate({"holder": {"plain": {"unitPrice": 1}}})  # what Pydantic really does
+
+
+def test_inherited_aliasing_leaves_the_typed_dict_json() -> None:
+    class Inherit(Action):
+        """`CamelParent`'s alias generator reaches its `Plain` fields."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context, parent: CamelParent) -> None:
+            return None
+
+    class Elsewhere(Action):
+        """The same classes under default configs only keep their input types."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context, other: PlainParent, plain: Plain, wrapper: Wrapper) -> None:
+            return None
+
+    class Mixed(Action):
+        """Pydantic shares one definition of `Plain` across the whole input model, nested models
+        included: next to `CamelParent`, every `Plain` may be validated camelCase."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context, parent: CamelParent, other: PlainParent, plain: Plain) -> None:
+            return None
+
+    class Cached(Action):
+        """A camel TypedDict holding `Plain` taints every `Plain` of the same input model."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context, camel: CamelWrapper, plain: list[Plain]) -> None:
+            return None
+
+    sdl = sdl_for(Inherit, Elsewhere, Mixed, Cached)
+    assert "inherit(parent: CamelParentInput!): Boolean" in sdl
+    parent = block(sdl, "input CamelParentInput") + "\n"
+    assert "  firstPlain: JSON!\n" in parent and "  morePlains: [JSON!]!\n" in parent and "  wrapped: JSON\n" in parent
+    assert "elsewhere(other: PlainParentInput!, plain: PlainInput!, wrapper: WrapperInput!): Boolean" in sdl
+    assert "  firstPlain: PlainInput!\n" in block(sdl, "input PlainParentInput") + "\n"
+    assert "  plain: PlainInput!\n" in block(sdl, "input WrapperInput") + "\n"
+    assert "mixed(parent: CamelParentInput!, other: JSON!, plain: JSON!): Boolean" in sdl
+    assert "cached(camel: CamelWrapperInput!, plain: [JSON!]!): Boolean" in sdl
+    assert "  plain: JSON!\n" in block(sdl, "input CamelWrapperInput") + "\n"
+
+
+@pytest.fixture
+async def inherit_client(tmp_path: Path) -> AsyncIterator[httpx.AsyncClient]:
+    received.clear()
+
+    class TakeParent(Action):
+        """Take a parent whose alias generator reaches its TypedDicts."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context, parent: CamelParent, plain: Plain | None = None) -> int:
+            received.append({"parent": parent, "plain": plain})
+            return 1
+
+    class TakeDefault(Action):
+        """Take `Plain` under default configs only."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context, other: PlainParent, plain: list[Plain]) -> int:
+            received.append({"other": other, "plain": plain})
+            return 2
+
+    sys.modules.pop(APP_MODULE, None)
+    app = Bast(modules=[APP_MODULE], features=ALL_FEATURES, settings=_settings(tmp_path))
+    engine = app.database.engine
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(registry.metadata.create_all)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as c:
+            yield c
+    finally:
+        async with engine.begin() as conn:
+            await conn.run_sync(registry.metadata.drop_all)
+        await engine.dispose()
+        bast_db.reset()
+
+
+TAKE_PARENT = "mutation($parent: CamelParentInput!, $plain: JSON) { takeParent(parent: $parent, plain: $plain) }"
+TAKE_DEFAULT = "mutation($other: PlainParentInput!, $plain: [PlainInput!]!) { takeDefault(other: $other, plain: $plain) }"
+
+
+async def test_inherited_aliasing_behaves_as_over_rest(inherit_client: httpx.AsyncClient) -> None:
+    client = inherit_client
+    # Pydantic validates every `Plain` of this input model camelCase (the generator reaches it
+    # through `CamelParent`, and the definition is shared); GraphQL sends them as JSON, unchanged.
+    parent = {"firstPlain": {"unitPrice": 1}, "morePlains": [{"unitPrice": 2}], "wrapped": {"plain": {"unitPrice": 3}}}
+    valid = await gql(client, TAKE_PARENT, parent=parent, plain={"unitPrice": 4})
+    assert valid == {"data": {"takeParent": 1}}, valid
+    rest_valid = await client.post("/api/take-parent", json={"parent": parent, "plain": {"unitPrice": 4}})
+    assert rest_valid.status_code == 200, rest_valid.text
+    assert len(received) == 2
+    for got in received:
+        assert got["parent"].first_plain == {"unit_price": 1} and got["parent"].more_plains == [{"unit_price": 2}]
+        assert got["plain"] == {"unit_price": 4}
+
+    bad = {"firstPlain": {"unitPrice": 0}, "morePlains": [{"unit_price": 2}]}
+    invalid = await gql(client, TAKE_PARENT, parent=bad, plain={"unitPrice": 0})
+    rest_invalid = await client.post("/api/take-parent", json={"parent": bad, "plain": {"unitPrice": 0}})
+    assert rest_invalid.status_code == 422, rest_invalid.text
+    rest_details = rest_invalid.json()["error"]["details"]
+    assert codes(invalid) == ["validation_error"]
+    assert invalid["errors"][0]["extensions"]["details"] == rest_details
+    assert {tuple(d["loc"]) for d in rest_details} >= {("parent", "firstPlain", "unitPrice"), ("plain", "unitPrice")}
+
+
+async def test_default_config_keeps_the_typed_dict_typed(inherit_client: httpx.AsyncClient) -> None:
+    client = inherit_client
+    valid = await gql(client, TAKE_DEFAULT, other={"firstPlain": {"unitPrice": 1}}, plain=[{"unitPrice": 2}])
+    assert valid == {"data": {"takeDefault": 2}}, valid
+    rest_valid = await client.post("/api/take-default", json={"other": {"first_plain": {"unit_price": 1}}, "plain": [{"unit_price": 2}]})
+    assert rest_valid.status_code == 200, rest_valid.text
+    for got in received:
+        assert got["other"].first_plain == {"unit_price": 1} and got["plain"] == [{"unit_price": 2}]
+
+    invalid = await gql(client, TAKE_DEFAULT, other={"firstPlain": {"unitPrice": 0}}, plain=[{"unitPrice": 0}])
+    rest_invalid = await client.post("/api/take-default", json={"other": {"first_plain": {"unit_price": 0}}, "plain": [{"unit_price": 0}]})
+    assert rest_invalid.status_code == 422, rest_invalid.text
+    rest_details = rest_invalid.json()["error"]["details"]
+    assert codes(invalid) == ["validation_error"]
+    assert invalid["errors"][0]["extensions"]["details"] == rest_details
+    assert sorted(tuple(d["loc"]) for d in rest_details) == [("other", "first_plain", "unit_price"), ("plain", 0, "unit_price")]

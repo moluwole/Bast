@@ -2,7 +2,7 @@
 in a time zone, with daylight saving handled the way cron users expect (a local minute that does
 not exist never fires; a repeated one fires once, at its first occurrence)."""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -124,6 +124,19 @@ def test_dst_repeated_hour_fires_once() -> None:
     assert fires == [utc(2027, 10, 31, 0, 30)]
 
 
+def test_dst_repeated_hour_hourly_fires_both() -> None:
+    # The hour field is `*`, so both passes through local 01:00 fire: 01:00 BST (00:00 UTC, the excluded
+    # start) and 01:00 GMT (01:00 UTC) are separate hours.
+    fires = fires_between(Cron.parse("0 * * * *"), LONDON, utc(2027, 10, 31, 0), utc(2027, 10, 31, 3))
+    assert fires == [utc(2027, 10, 31, 1), utc(2027, 10, 31, 2), utc(2027, 10, 31, 3)]
+
+
+def test_dst_repeated_hour_every_minutes_no_gap() -> None:
+    fires = fires_between(Cron.parse("*/5 * * * *"), LONDON, utc(2027, 10, 31, 0, 50), utc(2027, 10, 31, 2, 5))
+    assert len(fires) == 15
+    assert fires == [utc(2027, 10, 31, 0, 55) + timedelta(minutes=5 * i) for i in range(15)]
+
+
 def test_next_fire() -> None:
     wednesday = utc(2027, 1, 6, 12, 0)
     assert next_fire(Cron.parse("0 7 * * 1"), ZoneInfo("UTC"), wednesday) == utc(2027, 1, 11, 7)
@@ -143,3 +156,5 @@ def test_next_fire_dst_in_london() -> None:
     # The repeated 01:30 on 2027-10-31 fires at its first occurrence only, then the next day at 01:30 GMT.
     assert next_fire(cron, LONDON, utc(2027, 10, 30, 12, 0)) == utc(2027, 10, 31, 0, 30)
     assert next_fire(cron, LONDON, utc(2027, 10, 31, 0, 30)) == utc(2027, 11, 1, 1, 30)
+    # An hour field of `*` fires on both passes through the repeated hour.
+    assert next_fire(Cron.parse("0 * * * *"), LONDON, utc(2027, 10, 31, 0)) == utc(2027, 10, 31, 1)

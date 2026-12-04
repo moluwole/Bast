@@ -9,8 +9,10 @@ week (0-7 or sun-sat; 0 and 7 are both Sunday). Each field is `*`, a number, a r
 (neither starts with `*`), a day matches if either does, as in classic cron.
 
 Fire times are worked out minute by minute in the local time of a zone. A local minute that does not
-exist (the hour clocks skip forward over) never fires, and a local minute that happens twice (clocks
-going back) fires once, at its first occurrence. Only the standard library is used.
+exist (the hour clocks skip forward over) never fires. A local minute that happens twice (clocks going
+back) fires once, at its first occurrence, when the hour field is fixed ("30 1 * * *": a daily job
+must not run twice); when the hour field starts with `*` ("0 * * * *", "*/5 * * * *") both occurrences
+fire, so an hourly or every-few-minutes schedule has no gap. Only the standard library is used.
 """
 
 import re
@@ -80,6 +82,7 @@ class Cron:
     weekdays: frozenset[int]  # 0 is Sunday
     any_day: bool  # the day-of-month field starts with "*"
     any_weekday: bool  # the day-of-week field starts with "*"
+    fixed_hour: bool  # the hour field does not start with "*": a repeated local minute fires once
 
     @classmethod
     def parse(cls, expression: str) -> "Cron":
@@ -96,6 +99,7 @@ class Cron:
             weekdays=frozenset(v % 7 for v in _parse_field(weekday, "day of week", 0, 7, _WEEKDAYS, 0)),
             any_day=day.startswith("*"),
             any_weekday=weekday.startswith("*"),
+            fixed_hour=not hour.startswith("*"),
         )
 
     def day_matches(self, day: date) -> bool:
@@ -113,9 +117,10 @@ class Cron:
 
 def _fires_at(cron: Cron, zone: ZoneInfo, moment: datetime) -> bool:
     """Whether the UTC minute `moment` is a fire time in `zone`. A minute that exists locally maps
-    from exactly one UTC minute; a repeated one (`fold=1` on its second pass) is skipped."""
+    from exactly one UTC minute; a repeated one (`fold=1` on its second pass) is skipped only when
+    the cron's hour is fixed."""
     local = moment.astimezone(zone)
-    return local.fold == 0 and cron.matches(local)
+    return (local.fold == 0 or not cron.fixed_hour) and cron.matches(local)
 
 
 def _first_minute_after(moment: datetime) -> datetime:

@@ -9,7 +9,7 @@ import re
 from collections.abc import AsyncIterable, AsyncIterator, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Literal, Protocol
+from typing import Final, Literal, Protocol
 
 DEFAULT_LINK_LIFETIME = timedelta(minutes=15)
 MAX_LINK_LIFETIME = timedelta(days=7)  # S3's own maximum for presigned URLs
@@ -96,13 +96,15 @@ def check_link_lifetime(expires_in: timedelta) -> None:
         raise ValueError("a link can last at most 7 days")
 
 
-_TOKEN = r"[A-Za-z0-9!#$&^_.+-]+"
-_MEDIA_TYPE = re.compile(rf"{_TOKEN}/{_TOKEN}(?:[ \t]*;[\t\x20-\x7e]*)?")
+TOKEN: Final = r"[A-Za-z0-9!#$%&'*+.^_`|~-]+"
+"""An RFC 7230/7231 token: what a type, subtype, parameter name and parameter value may be made of."""
+_MEDIA_TYPE = re.compile(rf"{TOKEN}/{TOKEN}(?:[ \t]*;[ \t]*{TOKEN}={TOKEN})*")
 
 
 def check_content_type(content_type: str) -> None:
-    """Refuse (`ValueError`) anything but `type/subtype`, optionally followed by `; params` made of visible
-    ASCII and tab only (no control or non-ASCII character: no header injection through a stored or
-    signed content type)."""
+    """Refuse (`ValueError`) anything but `type/subtype`, optionally followed by `; name=value`
+    parameters, every part an RFC 7231 token. So no comma (a list a browser reads its own way), no
+    quote, no space inside a part, and no control or non-ASCII character (no header injection
+    through a stored or signed content type)."""
     if not _MEDIA_TYPE.fullmatch(content_type):
-        raise ValueError("content_type must look like 'type/subtype' or 'type/subtype; parameter=value'")
+        raise ValueError("content_type must look like 'type/subtype' or 'type/subtype; name=value'")

@@ -159,13 +159,19 @@ class DiskContract:
         disk = self.make_disk()
         try:
             for bad in ("", "text", "text/", "/plain", "text/pl ain", "text/plain\r\nX: y", "text/plain\x00",
-                        "text/plain; a=\x85b", "text/plain; a=\u2028b", "text/plain; a=\u00e9"):
+                        "text/plain; a=\x85b", "text/plain; a=\u2028b", "text/plain; a=\u00e9",
+                        "image/png;,text/html", "video/mp4; x=1, text/html", "text/plain;a=b,text/html",
+                        "text/html,image/png", 'text/plain; a="b"', 'text/plain; a="b,text/html"', "text/plain; a",
+                        "text/plain; =b", "text/plain; a=", "text/plain; a=b c", "text/plain;", "text/plain; a=b;",
+                        "text/plain; a=(b)", "text/plain; a/b=c", "text/plain; a=b@c"):
                 with pytest.raises(ValueError):
                     await disk.put("bad.txt", b"x", content_type=bad)
                 with pytest.raises(ValueError):
                     await disk.upload_link("bad.txt", content_type=bad, max_bytes=10)
             assert not await disk.exists("bad.txt")
-            await disk.put("ok.txt", b"x", content_type="text/plain; charset=utf-8")
+            for good in ("text/plain; charset=utf-8", "text/plain;charset=utf-8", "multipart/mixed; boundary=a-b_c.d",
+                         "application/vnd.api+json", "text/plain; a=b; c=d", "image/svg+xml"):
+                await disk.put("ok.txt", b"x", content_type=good)
         finally:
             await disk.close()
 

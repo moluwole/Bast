@@ -223,7 +223,7 @@ async def test_safe_types_are_served_inline(disk: LocalDisk, client: httpx.Async
     await disk.put("f", b"x", content_type=content_type)
     response = await client.get(await disk.download_link("f"))
     assert response.status_code == 200
-    assert response.headers["content-type"] == content_type
+    assert response.headers["content-type"] == content_type.lower()  # normalised: lowercased essence
     assert response.headers["x-content-type-options"] == "nosniff"
     assert "content-disposition" not in response.headers
 
@@ -504,3 +504,107 @@ async def test_link_to_a_path_escaping_through_a_symlink_is_refused(
     response = await client.put(upload.url, content=b"x", headers=dict(upload.headers))
     await _assert_forbidden(response)
     assert not (outside / "new.txt").exists()
+
+
+# -- fix round 1 --------------------------------------------------------------------------------
+
+
+def _store_type_directly(root: Path, path: str, content_type: str) -> None:
+    """Write a sidecar by hand: a content type `check_content_type` would refuse, as an older or
+    hand-edited disk root could hold."""
+    import hashlib
+    import json
+
+    meta = root / "meta" / (hashlib.sha256(path.encode()).hexdigest() + ".json")
+    meta.parent.mkdir(parents=True, exist_ok=True)
+    meta.write_text(json.dumps({"content_type": content_type}))
+
+
+@pytest.mark.parametrize(
+    "content_type",
+    ["image/png;,text/html", "video/mp4; x=1, text/html", "text/plain;a=b,text/html", 'text/plain; a="x,text/html"',
+     "text/html,image/png", "image/png\r\nX: y", "image/png; charset=utf-8,text/html", "nonsense"],
+)  # fmt: skip
+async def test_stored_type_with_a_list_or_garbage_is_never_inline_html(
+    disk: LocalDisk, client: httpx.AsyncClient, tmp_path: Path, content_type: str
+) -> None:
+    await disk.put("x.bin", b"<script>alert(1)</script>")
+    _store_type_directly(tmp_path / "root", "x.bin", content_type)
+    response = await client.get(await disk.download_link("x.bin"))
+    assert response.status_code == 200
+    served = response.headers["content-type"]
+    assert "html" not in served and "," not in served
+    assert served == "application/octet-stream"
+    assert response.headers["content-disposition"].startswith("attachment;")
+    assert response.headers["x-content-type-options"] == "nosniff"
+
+
+@pytest.mark.parametrize(
+    ("stored", "served"),
+    [("image/png", "image/png"), ("IMAGE/PNG", "image/png"), ("text/plain; charset=utf-8", "text/plain; charset=utf-8"),
+     ("text/plain;charset=UTF-8", "text/plain; charset=utf-8"), ("text/plain; format=flowed; charset=utf-8",
+     "text/plain; charset=utf-8"), ("image/png; foo=bar", "image/png"), ("application/pdf; charset=utf-8", "application/pdf"),
+     ("text/plain; charset=utf-8xé", "application/octet-stream")],
+)  # fmt: skip
+async def test_download_content_type_is_normalised(
+    disk: LocalDisk, client: httpx.AsyncClient, tmp_path: Path, stored: str, served: str
+) -> None:
+    await disk.put("f", b"x")
+    _store_type_directly(tmp_path / "root", "f", stored)
+    response = await client.get(await disk.download_link("f"))
+    assert response.headers["content-type"] == served
+    inline = served != "application/octet-stream"
+    assert ("content-disposition" not in response.headers) == inline
+
+
+@pytest.mark.parametrize("path", ["dir", "dir/a.txt/b"])
+async def test_upload_onto_a_directory_or_under_a_file_is_409(
+    disk: LocalDisk, client: httpx.AsyncClient, tmp_path: Path, path: str
+) -> None:
+    await disk.put("dir/a.txt", b"x")
+    link = await disk.upload_link(path, content_type="text/plain", max_bytes=10)
+    response = await client.put(link.url, content=b"new", headers=dict(link.headers))
+    assert response.status_code == 409
+    assert response.json() == {
+        "error": {"code": "conflict", "message": "Another file or folder is in the way of this upload", "details": None}
+    }
+    assert b"dir" not in response.content
+    assert await disk.read("dir/a.txt") == b"x"
+    assert not await disk.exists(path)
+    leftovers = [p.name for p in (tmp_path / "root").rglob("*") if p.name.endswith(".bast-tmp")]
+    assert leftovers == []
+
+
+async def test_expires_with_leading_zeros_is_403(disk: LocalDisk, client: httpx.AsyncClient) -> None:
+    await disk.put("a.txt", b"x")
+    url = await disk.download_link("a.txt")
+    expires = dict(parse_qsl(urlsplit(url).query))["expires"]
+    await _assert_forbidden(await client.get(_with_query(url, expires="0" + expires)))
+
+
+async def test_client_disconnect_mid_upload_stores_nothing(disk: LocalDisk, tmp_path: Path) -> None:
+    await disk.put("a.txt", b"previous", content_type="text/plain")
+    link = await disk.upload_link("a.txt", content_type="text/plain", max_bytes=100)
+    app = Starlette(routes=storage_routes({"local": disk}))
+    parts = urlsplit(link.url)
+    # one chunk with more to come, then the client goes away
+    messages: list[dict[str, Any]] = [{"type": "http.request", "body": b"abc", "more_body": True}, {"type": "http.disconnect"}]
+    out: list[dict[str, Any]] = []
+
+    async def receive() -> dict[str, Any]:
+        return messages.pop(0)
+
+    async def send(message: dict[str, Any]) -> None:
+        out.append(message)
+
+    scope = {
+        "type": "http", "method": "PUT", "path": parts.path, "raw_path": parts.path.encode(),
+        "query_string": parts.query.encode(), "headers": [(b"content-type", b"text/plain")], "scheme": "http",
+        "server": ("testserver", 80), "client": ("1.2.3.4", 1), "root_path": "", "http_version": "1.1",
+        "asgi": {"version": "3.0"},
+    }  # fmt: skip
+    await app(scope, receive, send)  # pyright: ignore[reportArgumentType]
+    assert await disk.read("a.txt") == b"previous"
+    assert (await disk.info("a.txt")).content_type == "text/plain"
+    leftovers = [p.name for p in (tmp_path / "root").rglob("*") if p.name.endswith(".bast-tmp")]
+    assert leftovers == []

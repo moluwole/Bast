@@ -4,7 +4,7 @@ Ten minutes from a checkout to a running multi-tenant API: REST and GraphQL, aut
 audit included. Every command below was run, in order, from a fresh virtual environment, and its
 output checked. You need Python 3.12+ and `curl`; `jq` is used to pick values out of responses.
 
-The app is the reference shop in [`examples/shop`](../examples/shop): customers, orders, an
+The app is the reference shop in [`examples/shop`](https://github.com/moluwole/Bast/tree/main/examples/shop): customers, orders, an
 approval step and a checkout. Its README explains the model, roles and policies in full.
 
 Bast 2 is `2.0.0.dev0` and not on PyPI yet, so install it from a checkout of the repository's
@@ -96,7 +96,7 @@ echo 'QUEUE_DRIVER=memory' >> .env
 The shop also lists `jobs`, which queues its customer import. `QUEUE_DRIVER=memory` keeps the queue
 in the server process, so the quickstart needs no Redis. Nothing runs memory-queued jobs, so do not
 call `/api/customers/import` here: its job would stay `queued` for ever. To see the import
-complete, follow [the shop README](../examples/shop/README.md#background-jobs) (Redis and
+complete, follow [the shop README](https://github.com/moluwole/Bast/blob/main/examples/shop/README.md#background-jobs) (Redis and
 `panther worker`).
 
 If a feature is missing something, Bast stops at start-up and says what to add: for example
@@ -220,5 +220,5 @@ Listing is paginated: `GET /api/orders?first=25` returns `{"items": [...], "next
 ## Next
 
 - [`docs/modules.md`](modules.md): the features you can switch on, what each needs and gives.
-- [`examples/shop/README.md`](../examples/shop/README.md): the model, roles, policies, actions and audit.
-- [`bench/RESULTS.md`](../bench/RESULTS.md): a first performance baseline.
+- [`examples/shop/README.md`](https://github.com/moluwole/Bast/blob/main/examples/shop/README.md): the model, roles, policies, actions and audit.
+- [`bench/RESULTS.md`](https://github.com/moluwole/Bast/blob/main/bench/RESULTS.md): a first performance baseline.

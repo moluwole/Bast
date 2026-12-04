@@ -32,7 +32,8 @@ database = ["sqlalchemy[asyncio]>=2.1,<2.2", "alembic>=1.20"]
 auth = ["Bast[database]", "pyjwt>=2.15", "argon2-cffi>=25.1"]
 postgres = ["Bast[database]", "asyncpg>=0.32"]  # postgresql+asyncpg:// URLs
 sqlite = ["Bast[database]", "aiosqlite>=0.22"]  # sqlite+aiosqlite:// URLs (the quickstart, tests)
-all = ["Bast[postgres,sqlite,auth]"]
+jobs = ["redis>=5.2"]  # QUEUE_DRIVER=redis (the default)
+all = ["Bast[postgres,sqlite,auth,jobs]"]
 bench = ["fastapi>=0.115"]  # the benchmark apps (bench/run.sh, bench/ladder)
 dev = [
     "Bast[all,bench]",

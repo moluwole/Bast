@@ -1,0 +1,203 @@
+"""What the queue holds for a job (`Envelope`), what anyone may read about it (`JobStatus`), and
+how an envelope is signed so a worker only runs what this app queued.
+
+Signing: with APP_KEY set, every envelope is signed when it is built (`sign`) with HMAC-SHA256
+over its canonical JSON (sorted keys, no whitespace), keyed by a key derived from APP_KEY with the
+label "bast.jobs". The worker checks the signature (`verify`) before it looks the actor up or runs
+anything; an envelope whose signature is missing or wrong is refused (parked as "failed", error
+"EnvelopeRejected"). So someone who can write to the queue but does not hold APP_KEY cannot change
+who a job runs as, or what it is given.
+
+The signature covers everything but the delivery state the driver keeps up to date as it delivers
+the job (`attempt`, `not_before`, `delivery`): changing those only changes when, and how many
+more times, the same job runs.
+
+Rotating APP_KEY makes every envelope signed with the old key fail the check: jobs still queued
+when the key changes are refused (parked as "EnvelopeRejected"), not run. Drain the queue first,
+or queue them again after the change.
+
+Without APP_KEY (an app without `auth`) envelopes are unsigned and not checked: only system and
+anonymous actors can be stored then.
+"""
+
+import hashlib
+import hmac
+import json
+import math
+from dataclasses import asdict, dataclass, replace
+from typing import Any, Final, Literal
+
+from bast.actors import ActorRef
+from bast.settings import get_settings
+
+type JobState = Literal["queued", "running", "retrying", "succeeded", "failed", "denied"]
+
+FINISHED: Final[frozenset[str]] = frozenset({"succeeded", "failed", "denied"})
+"""The states a job ends in."""
+
+REJECTED: Final = "EnvelopeRejected"
+"""The error of a job whose envelope was refused: a signature missing or wrong, or (in a driver)
+stored content that is not an envelope at all."""
+
+_KEY_LABEL: Final = b"bast.jobs"
+_UNSIGNED: Final = frozenset({"attempt", "not_before", "delivery", "signature"})
+_FIELDS: Final = frozenset(
+    {
+        "job_id", "name", "queue", "inputs", "actor", "organization_id", "attempt", "max_retries", "timeout",
+        "enqueued_at", "not_before", "delivery", "signature",
+    }
+)  # fmt: skip
+
+
+@dataclass(frozen=True)
+class Envelope:
+    """One queued job: which action, with which (validated) inputs, for whom, and its delivery state.
+
+    `attempt` is how many times it was delivered before (0 on the first run; `requeue` resets it:
+    it counts against `max_retries`). `delivery` is set by the driver on every take and only ever
+    goes up, requeues included: it tells this delivery from every other one of the same job, so a
+    worker whose job was delivered again cannot settle the new delivery. `actor` is who queued
+    it, built only from the queuing context's actor (`bast.actors.ref_of`); `organization_id` is
+    that reference's organization."""
+
+    job_id: str
+    name: str
+    queue: str
+    inputs: dict[str, Any]
+    actor: ActorRef
+    organization_id: int | None
+    max_retries: int
+    timeout: float
+    enqueued_at: float
+    not_before: float
+    attempt: int = 0
+    delivery: int = 0
+    signature: str | None = None
+
+    def __post_init__(self) -> None:
+        # Times are floats whatever they were given as (`timeout = 600`), so an envelope reads back
+        # from its JSON exactly as it was signed.
+        for name in ("timeout", "enqueued_at", "not_before"):
+            object.__setattr__(self, name, float(getattr(self, name)))
+
+    def to_dict(self) -> dict[str, Any]:
+        data = asdict(self)
+        data["actor"] = self.actor.to_dict()
+        return data
+
+    def to_json(self) -> str:
+        return json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":"))
+
+    @classmethod
+    def from_dict(cls, data: Any) -> "Envelope":
+        """The envelope `to_dict` stored. Checks the shape only (ValueError otherwise), not the
+        signature: that is `verify`'s."""
+        if not isinstance(data, dict) or frozenset(data) != _FIELDS:  # pyright: ignore[reportUnknownArgumentType]
+            raise ValueError("not a job envelope")
+        fields: dict[str, Any] = data  # pyright: ignore[reportUnknownVariableType]
+        actor = ActorRef.from_dict(fields["actor"])
+        _check(fields, str, "job_id", "name", "queue")
+        _check(fields, dict, "inputs")
+        _check(fields, int, "attempt", "max_retries", "delivery")
+        _check(fields, float | int, "timeout", "enqueued_at", "not_before")
+        if fields["attempt"] < 0 or fields["max_retries"] < 0 or fields["delivery"] < 0:
+            raise ValueError("a job envelope's attempt, max_retries and delivery are not negative")
+        if not all(math.isfinite(fields[name]) for name in ("timeout", "enqueued_at", "not_before")):
+            raise ValueError("a job envelope's times are finite")
+        if fields["signature"] is not None and not isinstance(fields["signature"], str):
+            raise ValueError("a job envelope's signature is a string or null")
+        if fields["organization_id"] != actor.organization_id:
+            raise ValueError("a job envelope's organization is its actor's")
+        return cls(
+            job_id=fields["job_id"],
+            name=fields["name"],
+            queue=fields["queue"],
+            inputs=fields["inputs"],
+            actor=actor,
+            organization_id=actor.organization_id,
+            max_retries=fields["max_retries"],
+            timeout=fields["timeout"],
+            enqueued_at=fields["enqueued_at"],
+            not_before=fields["not_before"],
+            attempt=fields["attempt"],
+            delivery=fields["delivery"],
+            signature=fields["signature"],
+        )
+
+    @classmethod
+    def from_json(cls, text: str | bytes) -> "Envelope":
+        return cls.from_dict(json.loads(text))
+
+
+def _check(fields: dict[str, Any], kind: Any, *names: str) -> None:
+    for name in names:
+        value = fields[name]
+        if isinstance(value, bool) or not isinstance(value, kind):
+            raise ValueError(f"a job envelope's {name} has the wrong type")
+
+
+@dataclass(frozen=True)
+class JobStatus:
+    """What can be told about a job: its state and progress, never its inputs. `error` is the
+    class name of what stopped it, never a message."""
+
+    id: str
+    name: str
+    queue: str
+    state: JobState
+    attempts: int
+    done: int | None
+    total: int | None
+    note: str | None
+    error: str | None
+    queued_by: ActorRef
+    organization_id: int | None
+    created_at: float
+    finished_at: float | None
+
+    @classmethod
+    def queued(cls, envelope: Envelope) -> "JobStatus":
+        """The status of `envelope` as it is queued."""
+        return cls(
+            id=envelope.job_id,
+            name=envelope.name,
+            queue=envelope.queue,
+            state="queued",
+            attempts=envelope.attempt,
+            done=None,
+            total=None,
+            note=None,
+            error=None,
+            queued_by=envelope.actor,
+            organization_id=envelope.organization_id,
+            created_at=envelope.enqueued_at,
+            finished_at=None,
+        )
+
+
+def _key() -> bytes | None:
+    app_key = get_settings().app_key
+    if app_key is None:
+        return None
+    return hmac.new(app_key.get_secret_value().encode(), _KEY_LABEL, hashlib.sha256).digest()
+
+
+def _signature(envelope: Envelope, key: bytes) -> str:
+    signed = {name: value for name, value in envelope.to_dict().items() if name not in _UNSIGNED}
+    canonical = json.dumps(signed, sort_keys=True, separators=(",", ":")).encode()
+    return hmac.new(key, canonical, hashlib.sha256).hexdigest()
+
+
+def sign(envelope: Envelope) -> Envelope:
+    """`envelope` signed with the current APP_KEY (unsigned when there is none)."""
+    key = _key()
+    return replace(envelope, signature=None if key is None else _signature(envelope, key))
+
+
+def verify(envelope: Envelope) -> bool:
+    """Whether `envelope` carries a valid signature for the current APP_KEY (always true without
+    one: envelopes are not signed then)."""
+    key = _key()
+    if key is None:
+        return True
+    return envelope.signature is not None and hmac.compare_digest(envelope.signature, _signature(envelope, key))

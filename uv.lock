@@ -201,6 +201,7 @@ all = [
     { name = "argon2-cffi" },
     { name = "asyncpg" },
     { name = "pyjwt" },
+    { name = "redis" },
     { name = "sqlalchemy", extra = ["asyncio"] },
 ]
 auth = [
@@ -227,7 +228,11 @@ dev = [
     { name = "pyright" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
+    { name = "redis" },
     { name = "sqlalchemy", extra = ["asyncio"] },
+]
+jobs = [
+    { name = "redis" },
 ]
 postgres = [
     { name = "alembic" },
@@ -250,7 +255,7 @@ requires-dist = [
     { name = "bast", extras = ["database"], marker = "extra == 'auth'" },
     { name = "bast", extras = ["database"], marker = "extra == 'postgres'" },
     { name = "bast", extras = ["database"], marker = "extra == 'sqlite'" },
-    { name = "bast", extras = ["postgres", "sqlite", "auth"], marker = "extra == 'all'" },
+    { name = "bast", extras = ["postgres", "sqlite", "auth", "jobs"], marker = "extra == 'all'" },
     { name = "click", specifier = ">=8.5" },
     { name = "cross-web", specifier = ">=0.9" },
     { name = "fastapi", marker = "extra == 'bench'", specifier = ">=0.115" },
@@ -264,11 +269,12 @@ requires-dist = [
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=9.2" },
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=1.5" },
     { name = "python-dotenv", specifier = ">=1.0" },
+    { name = "redis", marker = "extra == 'jobs'", specifier = ">=5.2" },
     { name = "sqlalchemy", extras = ["asyncio"], marker = "extra == 'database'", specifier = ">=2.1,<2.2" },
     { name = "starlette", specifier = ">=1.10" },
     { name = "strawberry-graphql", specifier = ">=0.343,<0.350" },
 ]
-provides-extras = ["database", "auth", "postgres", "sqlite", "all", "bench", "dev"]
+provides-extras = ["database", "auth", "postgres", "sqlite", "jobs", "all", "bench", "dev"]
 
 [[package]]
 name = "certifi"
@@ -1053,6 +1059,15 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/74/26/2fbeedb218a787a5eea551c7532cac4e009f83d689dd2faa0d0353473f86/python_dotenv-1.2.4.tar.gz", hash = "sha256:f0d53e69935a851c0dcc78f3ab7aaccd8cabef0b92382b576b824212902873c0", size = 60824, upload-time = "2026-10-01T05:36:10Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/60/d1/38f3a3405989a89ac18390803e70c6ad7c7760da4f9b83cbeca0c44a0c72/python_dotenv-1.2.4-py3-none-any.whl", hash = "sha256:42269a8a5b3fd54ffa6f3d84b18abed50064717576b4ecf03dc4a55d8aa04fdc", size = 23266, upload-time = "2026-10-01T05:36:08.633Z" },
+]
+
+[[package]]
+name = "redis"
+version = "8.2.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/10/8a/408dd829367bb62972bd5d91bd8cc283c24c8344f80a880d4b3901ce43fd/redis-8.2.0.tar.gz", hash = "sha256:58b1493d83ba8f0e3ffe6bd781194ca5c01c91267ae03d29c1087b0b3c7d79c9", size = 5809579, upload-time = "2026-11-23T08:31:56.692Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/ea/8f/98458650cca985032598a59caca0641e7889cf4d536dc12dc032bef7df47/redis-8.2.0-py3-none-any.whl", hash = "sha256:4ff649f10fae5e7e97798fb2a84e84a0a66e98310d75cad2b5a572ce0f9f15a7", size = 732892, upload-time = "2026-11-23T08:31:55.011Z" },
 ]
 
 [[package]]

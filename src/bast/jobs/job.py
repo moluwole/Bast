@@ -1,0 +1,130 @@
+"""`Job`: an action queued to run later, in a worker, as whoever queued it.
+
+    class ImportCustomers(Job):
+        \"\"\"Import customers from an uploaded file.\"\"\"
+
+        policy = "customers.import"
+        timeout = 600
+
+        async def handle(self, ctx: Context, upload_id: int) -> None:
+            ...
+
+    job_id = await ImportCustomers.dispatch(upload_id=7)
+
+A job is an action like any other (its policy applies, it runs in its caller's organization, every
+attempt is audited, via "job"), but no door serves it: only `dispatch` queues it.
+"""
+
+import inspect
+import math
+import secrets
+from typing import Any, ClassVar, Final
+
+from pydantic import ValidationError
+
+from bast import policies
+from bast._context import Actor, Context, current_context, system
+from bast.actions import Action, runs_with, spec_for
+from bast.actors import ref_of
+from bast.errors import ConfigurationError, InvalidInput, MissingContextError
+from bast.hooks import get_hooks
+from bast.jobs.envelope import Envelope, sign
+from bast.jobs.runtime import QUEUE_EVENT, runtime
+from bast.pipeline import load_records
+
+_DISPATCH_ARGUMENTS: Final = frozenset({"delay", "actor"})
+
+
+class Job(Action, abstract=True):
+    """Base class for jobs: an action with a docstring, a `policy` and `async def handle(self, ctx,
+    ...)`, queued with `await MyJob.dispatch(**inputs)` and run by a worker.
+
+    - `queue`: the queue it waits in.
+    - `retries`: how many times a failed run is tried again; retry *n* waits `backoff * 2**(n-1)`
+      seconds (at most an hour).
+    - `timeout`: seconds a run may take before it is cancelled (and counts as failed, TimeoutError).
+
+    A job needs the `jobs` feature (`requires` always includes it). `delay` and `actor` are
+    `dispatch`'s own arguments, so a job cannot take inputs by those names.
+    """
+
+    internal: ClassVar[bool] = True
+    queue: ClassVar[str] = "default"
+    retries: ClassVar[int] = 3
+    backoff: ClassVar[float] = 5.0
+    timeout: ClassVar[float] = 300.0
+
+    def __init_subclass__(cls, *, abstract: bool = False, **kwargs: Any) -> None:
+        handle = getattr(cls, "handle", None)
+        if handle is not None:
+            clash = sorted(_DISPATCH_ARGUMENTS & set(list(inspect.signature(handle).parameters)[2:]))
+            if clash:
+                raise ConfigurationError(
+                    f"{cls.__name__}.handle cannot take {', '.join(clash)}: dispatch() uses those names"
+                )
+        if "jobs" not in cls.requires:
+            cls.requires = ("jobs", *cls.requires)
+        super().__init_subclass__(abstract=abstract, **kwargs)
+
+    @classmethod
+    async def dispatch(cls, *, delay: float = 0, actor: Actor | None = None, **inputs: Any) -> str:
+        """Queue the job to run in `delay` seconds; return its id.
+
+        The inputs are validated now, and so is `delay` (a finite number, 0 or more): InvalidInput, and nothing is queued. Inside a context (an
+        action, `bast.context()`), the job's policy is checked now for the context's actor (with
+        its record parameters loaded in the context): PolicyDenied here, and nothing is queued. It
+        will run as that actor, in that organization, and is queued only once the context commits:
+        if it rolls back, the job never existed. Outside any context it is queued at once, to run
+        as `actor` (a system actor, "dispatch", by default) in no organization; its policy is
+        checked when it runs.
+        """
+        if not math.isfinite(delay) or delay < 0:
+            raise InvalidInput(f"delay must be a finite number of seconds, 0 or more, not {delay!r}")
+        jobs = runtime()
+        spec = spec_for(cls)
+        if not runs_with(spec, get_hooks().features):
+            raise ConfigurationError(f"{spec.name} is not available in this app")
+        try:
+            validated = spec.input_model.model_validate(inputs)
+        except ValidationError as exc:
+            details = exc.errors(include_url=False, include_context=False, include_input=False)
+            raise InvalidInput(details=details) from None
+
+        ctx = _active_context()
+        if ctx is not None:
+            if actor is not None:
+                raise ConfigurationError("dispatch(actor=...) is only for dispatching outside a context")
+            records = await load_records(spec, validated)
+            first = next(iter(records.values()), None)
+            await policies.check(spec.policy, ctx.actor, first)
+            ref = ref_of(ctx.actor, ctx.organization_id)
+        else:
+            ref = ref_of(actor if actor is not None else system("dispatch"), None)
+
+        now = jobs.clock()
+        envelope = sign(
+            Envelope(
+                job_id=secrets.token_urlsafe(16),
+                name=spec.name,
+                queue=cls.queue,
+                inputs=validated.model_dump(mode="json"),
+                actor=ref,
+                organization_id=ref.organization_id,
+                max_retries=cls.retries,
+                timeout=cls.timeout,
+                enqueued_at=now,
+                not_before=now + delay,
+            )
+        )
+        if ctx is not None:
+            ctx.emit(QUEUE_EVENT, envelope)
+        else:
+            await jobs.enqueue(envelope)
+        return envelope.job_id
+
+
+def _active_context() -> Context | None:
+    try:
+        return current_context()
+    except MissingContextError:
+        return None

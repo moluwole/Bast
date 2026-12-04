@@ -16,13 +16,17 @@ zero-argument factory returning one. The current directory is importable, as wit
 - `panther organizations:backfill --name NAME [--slug SLUG]`: writes the migration that moves every
   existing row and user into one organization, for a project turning `organizations` on with data
   (`migration:create` refuses to add `organization_id` to existing tables and points here).
+- `panther worker [--queue NAME ...] [--concurrency N]`: runs queued jobs (the `jobs` feature, on
+  `QUEUE_DRIVER=redis`) until SIGTERM or SIGINT, then lets the running ones finish and exits 0; prints
+  one line per job finished (`<name> <id> <state> attempts=<n>`), never its inputs.
+- `panther jobs:failed [--limit N]`: lists the parked jobs; `panther jobs:retry JOB_ID` queues one again.
 - `panther new NAME`: creates a project directory (kernel-only: no features on, a fresh `APP_KEY`).
 - `panther create:model|action|policy NAME`: (`create:action` also writes the policy stub) writes `models/`, `actions/` or `policies/<name>.py`
   in the current directory from a template; never overwrites. They need no registration: `Bast`
   imports every file of the listed packages.
 
 Commands that need a feature the app has off (`migration:*` need `database`, `users:grant`
-needs `auth`, `organizations:backfill` needs `organizations`) exit with code 2 and say which
+needs `auth`, `organizations:backfill` needs `organizations`, `worker` and `jobs:*` need `jobs`) exit with code 2 and say which
 feature to add to `config/app.py`.
 
 Alembic's configuration is built in memory; no `alembic.ini` is written.
@@ -31,14 +35,18 @@ Alembic's configuration is built in memory; no `alembic.ini` is written.
 import asyncio
 import importlib
 import keyword
+import os
 import re
 import secrets
+import signal
 import sys
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
 from importlib import resources
 from string import Template
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
+from urllib.parse import unquote, urlsplit
 
 import click
 from granian import Granian
@@ -155,31 +163,78 @@ def _database_errors() -> tuple[type[Exception], ...]:
     return (OSError, sqlalchemy_exc.SQLAlchemyError)
 
 
-def _describe(exc: Exception) -> str:
-    """An error as one line, never carrying values: database and settings errors can hold the URL or a secret."""
-    if isinstance(exc, ValidationError):
-        fields = sorted({".".join(str(part) for part in err["loc"]) for err in exc.errors()})
-        return f"invalid settings for {', '.join(fields)} (values withheld)"
-    if isinstance(exc, _database_errors()):
-        return f"{type(exc).__name__} (details withheld: they may contain the database URL)"
-    return f"{type(exc).__name__}: {exc}"
+def _withheld_errors() -> tuple[type[Exception], ...]:
+    """The errors whose text can hold a connection URL: the database's, and (once redis-py is loaded) Redis's."""
+    redis_exc = sys.modules.get("redis.exceptions")
+    if redis_exc is None:
+        return _database_errors()
+    return (*_database_errors(), redis_exc.RedisError)
 
 
-def _mask(text: str, spec: str) -> str:
-    """Hide the configured database URL and its password in `text` (defence in depth)."""
-    from sqlalchemy.engine import make_url
+_URL_SETTINGS = ("DATABASE_URL", "REDIS_URL")
 
-    url = load_app(spec).settings.database_url
-    secrets = [url] if url else []
-    try:
-        password = make_url(url).password if url else None
-    except Exception:
-        password = None
-    if password:
-        secrets.append(password)
+
+def _url_secrets(*urls: str | None) -> list[str]:
+    """Every URL given, and each one's password (as written and decoded): what to hide, longest first."""
+    found: set[str] = set()
+    for url in urls:
+        if not url:
+            continue
+        found.add(url)
+        try:
+            password = urlsplit(url).password
+        except ValueError:
+            password = None
+        if password:
+            found.update((password, unquote(password)))
+    return sorted(found, key=len, reverse=True)
+
+
+def _hide(text: str, secrets: list[str]) -> str:
     for secret in secrets:
         text = text.replace(secret, "***")
     return text
+
+
+def _configured_urls() -> list[str | None]:
+    """The URLs the environment and `./.env` (which `Settings` reads too) give, for when the app is not loaded."""
+    urls: list[str | None] = [os.environ.get(name) for name in _URL_SETTINGS]
+    try:
+        from dotenv import dotenv_values
+
+        values = dotenv_values(Path.cwd() / ".env")
+        urls += [values.get(name) for name in _URL_SETTINGS]
+    except Exception:  # python-dotenv missing, or the file unreadable: the environment alone
+        pass
+    return urls
+
+
+def _describe(exc: Exception) -> str:
+    """An error as one line, never carrying values: database, Redis and settings errors can hold a URL or a secret."""
+    if isinstance(exc, ValidationError):
+        fields = sorted({".".join(str(part) for part in err["loc"]) for err in exc.errors()})
+        return f"invalid settings for {', '.join(fields)} (values withheld)"
+    if isinstance(exc, _withheld_errors()):
+        return f"{type(exc).__name__} (details withheld: they may contain the database or Redis URL)"
+    # The app is not loaded here, so the settings are not known: hide what the environment gives.
+    return _hide(f"{type(exc).__name__}: {exc}", _url_secrets(*_configured_urls()))
+
+
+def _mask(text: str, spec: str) -> str:
+    """Hide the configured database and Redis URLs, and their passwords, in `text` (defence in depth)."""
+    settings = load_app(spec).settings
+    redis_url = settings.redis_url.get_secret_value() if settings.redis_url else None
+    secrets = _url_secrets(settings.database_url, redis_url)
+    if settings.database_url:
+        try:  # SQLAlchemy's own reading of the URL, which differs from urllib's for odd passwords
+            from sqlalchemy.engine import make_url
+
+            password = make_url(settings.database_url).password
+            if password:
+                secrets = sorted({*secrets, password}, key=len, reverse=True)
+        except Exception:
+            pass
+    return _hide(text, secrets)
 
 
 def _failed(exc: "SQLAlchemyError", spec: str, what: str) -> click.ClickException:
@@ -587,6 +642,164 @@ async def _grant(app: Bast, email: str, role: str, organization: str | None) -> 
             return f"Granted {role} to {email} in {organization}"
     finally:
         await app.database.engine.dispose()
+
+
+def _queue_app(ctx: click.Context, *, what: str) -> tuple[str, Bast]:
+    """The app spec and the loaded app, for a command that needs the `jobs` feature on Redis (the
+    memory queue lives in one process: a command here could not see its jobs)."""
+    spec = _app_spec(ctx)
+    app = load_app(spec)
+    _require_feature(app, "jobs")
+    if app.settings.queue_driver == "memory":
+        raise click.UsageError(what)
+    return spec, app
+
+
+_MEMORY_WORKER = "the memory driver keeps jobs in one process and runs nothing by itself; use QUEUE_DRIVER=redis for a worker"
+_MEMORY_COMMAND = "the memory driver keeps jobs in one process, so this command cannot see them; use QUEUE_DRIVER=redis"
+
+
+def _queue_failure(exc: Exception, spec: str, what: str) -> click.ClickException:
+    """A failure while talking to the queue, as one line that never carries the Redis URL."""
+    if isinstance(exc, _withheld_errors()):
+        return click.ClickException(f"{what}: {type(exc).__name__} (details withheld: they may contain the Redis URL)")
+    return click.ClickException(_mask(f"{what}: {type(exc).__name__}: {exc}", spec))
+
+
+async def _closing(app: Bast, work: Awaitable[Any]) -> Any:
+    """Await `work`, then run the app's shutdown callbacks (the queue's connection among them)."""
+    from bast.hooks import get_hooks
+
+    try:
+        return await work
+    finally:
+        for callback in reversed(get_hooks().shutdown):
+            try:
+                await callback()
+            except Exception:  # closing never hides the result
+                pass
+        if "database" in app.features:
+            await app.database.engine.dispose()
+
+
+def _run_queue_command(app: Bast, spec: str, work: Awaitable[Any], what: str) -> Any:
+    try:
+        return asyncio.run(_closing(app, work))
+    except click.ClickException:
+        raise
+    except Exception as exc:
+        raise _queue_failure(exc, spec, what) from None
+
+
+async def _check_queue() -> None:
+    """Fail early, with a short message, when Redis cannot be reached."""
+    from bast.jobs.drivers.redis import RedisDriver
+    from bast.jobs.runtime import runtime
+
+    driver = runtime().driver
+    if isinstance(driver, RedisDriver):
+        await driver.ping()
+
+
+@main.command()
+@click.option("--queue", "queues", multiple=True, metavar="NAME", help="A queue to serve (repeatable; default: default).")
+@click.option("--concurrency", default=4, show_default=True, type=click.IntRange(1, 256), help="Jobs to run at once.")
+@click.pass_context
+def worker(ctx: click.Context, queues: tuple[str, ...], concurrency: int) -> None:
+    """Run queued jobs until SIGTERM or SIGINT (running jobs finish first)."""
+    spec, app = _queue_app(ctx, what=_MEMORY_WORKER)
+    names = tuple(dict.fromkeys(name.strip() for name in queues)) or ("default",)
+    if not all(names):
+        raise click.UsageError("--queue needs a name.")
+    _run_queue_command(app, spec, _serve(names, concurrency), "The worker stopped")
+
+
+async def _serve(queues: tuple[str, ...], concurrency: int) -> None:
+    from bast.jobs.runtime import runtime
+    from bast.jobs.worker import work
+
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def on_signal() -> None:
+        if stop.is_set():  # a second signal: do not wait for the running jobs
+            os._exit(130)
+        stop.set()
+        click.echo("Stopping: waiting for the running jobs to finish (signal again to quit now)", err=True)
+
+    for number in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(number, on_signal)
+        except NotImplementedError:  # no signal handlers on this platform
+            pass
+    try:
+        await _check_queue()
+    except Exception as exc:
+        raise click.ClickException(
+            f"Could not reach Redis: {type(exc).__name__} (details withheld: they may contain the Redis URL)"
+        ) from None
+    if stop.is_set():  # signalled while connecting
+        return
+    click.echo(f"Worker serving {', '.join(queues)} (concurrency {concurrency})", err=True)
+    await work(runtime(), queues, concurrency=concurrency, stop=stop, report=click.echo)
+
+
+def _clean_field(text: str | None) -> str:
+    from bast.jobs.worker import clean
+
+    return "-" if not text else clean(text)
+
+
+@main.command("jobs:failed")
+@click.option("--limit", default=100, show_default=True, type=click.IntRange(min=1), help="Most jobs to list.")
+@click.pass_context
+def jobs_failed(ctx: click.Context, limit: int) -> None:
+    """List the parked jobs: id, name, state, error, attempts and when they finished."""
+    spec, app = _queue_app(ctx, what=_MEMORY_COMMAND)
+    parked = _run_queue_command(app, spec, _list_parked(limit), "Could not list the parked jobs")
+    if not parked:
+        click.echo("No parked jobs")
+        return
+    click.echo("ID NAME STATE ERROR ATTEMPTS FINISHED")
+    for status in parked:
+        finished = _finished_time(status.finished_at)
+        click.echo(
+            f"{_clean_field(status.id)} {_clean_field(status.name)} {status.state} {_clean_field(status.error)} "
+            f"{status.attempts} {finished}"
+        )
+
+
+def _finished_time(value: object) -> str:
+    """A finish time as UTC ISO; "-" when there is none or it cannot be read (a tampered status)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return "-"
+    try:
+        return datetime.fromtimestamp(value, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (OverflowError, OSError, ValueError):
+        return "-"
+
+
+async def _list_parked(limit: int) -> list[Any]:
+    from bast.jobs.runtime import runtime
+
+    return await runtime().driver.parked(limit)
+
+
+@main.command("jobs:retry")
+@click.argument("job_id")
+@click.pass_context
+def jobs_retry(ctx: click.Context, job_id: str) -> None:
+    """Queue the parked job JOB_ID again, its attempts reset."""
+    spec, app = _queue_app(ctx, what=_MEMORY_COMMAND)
+    if not _run_queue_command(app, spec, _requeue(job_id), "Could not queue the job again"):
+        raise click.ClickException("No parked job with that id")
+    click.echo(f"Queued {_clean_field(job_id)} again with its attempts reset")
+
+
+async def _requeue(job_id: str) -> bool:
+    from bast.jobs.runtime import runtime
+
+    return await runtime().driver.requeue(job_id)
 
 
 @main.command()

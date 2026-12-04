@@ -33,6 +33,7 @@ def is_owner(actor: Actor, record: Any | None = None) -> bool:
 policy("customers.list")(is_staff)
 policy("customers.get")(is_staff)
 policy("customers.create")(is_staff)
+policy("customers.import")(is_owner)  # a bulk import, run later by a worker: owners and admins
 
 policy("orders.list")(is_staff)
 policy("orders.get")(is_staff)

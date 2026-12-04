@@ -57,6 +57,16 @@ TEST_DATABASE_URL=postgresql+asyncpg://postgres:postgres@localhost:5432/bast_tes
 docker stop bast-test-pg
 ```
 
+The jobs tests run on the in-process queue always, and on Redis too when `TEST_REDIS_URL` is set (without it the Redis ones are skipped). CI sets `TEST_REDIS_URL=redis://localhost:6379/0` against a `redis:7` service. To do the same locally:
+
+```sh
+docker run -d --rm --name bast-test-redis -p 6379:6379 redis:7
+TEST_REDIS_URL=redis://localhost:6379/0 pytest -q
+docker stop bast-test-redis
+```
+
+The tests use their own `bast:test:` key prefix and delete every key under it before and after each test. Even so, point `TEST_REDIS_URL` at a throwaway Redis rather than one that holds data you care about. The `dev` extra already includes the `redis` package. It combines with `TEST_DATABASE_URL`.
+
 Pull requests that change `src/bast/` or `bench/` also run the benchmark ladder against FastAPI (`.github/workflows/bench.yml`). It is not a required check, but read its result: a slowdown beyond the tolerance against `bench/ladder/baseline.json` is reported there (see `bench/RESULTS.md`).
 
 ## Making a change

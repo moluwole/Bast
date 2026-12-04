@@ -22,8 +22,12 @@ from bast.modules import install_modules
 APP_PACKAGES: Final = ("tests.apps.", "bench.ladder.bast_rungs.")
 """The modules `fresh_process` evicts: the test apps' and the benchmark ladder's Bast modules."""
 
+REDIS_PREFIX: Final = "bast:test:"
+"""The key prefix tests give Redis queue drivers; the `redis_url` fixture deletes its keys."""
+
 ALL_FEATURES: Final = ("database", "auth", "organizations", "audit", "mail")
-"""Every feature module: the 0001 suite runs with all of them on."""
+"""Every feature module the 0001 suite runs with. `jobs` is not among them: it is opt-in, and the
+suite proves that with it off nothing changes."""
 
 
 @pytest.fixture(autouse=True)
@@ -146,3 +150,26 @@ def policy_registry() -> Iterator[None]:
         actions._registry_snapshot(),  # pyright: ignore[reportPrivateUsage]
     ):
         yield
+
+
+@pytest.fixture
+def redis_url() -> Iterator[str]:
+    """`TEST_REDIS_URL` (skips the test when it is unset); every key under `REDIS_PREFIX` is deleted
+    before and after the test."""
+    url = os.environ.get("TEST_REDIS_URL")
+    if not url:
+        pytest.skip("TEST_REDIS_URL is not set")
+    import redis
+
+    client = redis.Redis.from_url(url)
+
+    def flush() -> None:
+        for key in client.scan_iter(match=f"{REDIS_PREFIX}*", count=500):
+            client.delete(key)
+
+    flush()
+    try:
+        yield url
+    finally:
+        flush()
+        client.close()

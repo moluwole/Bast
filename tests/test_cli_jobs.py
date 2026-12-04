@@ -1,0 +1,391 @@
+"""`panther worker`, `jobs:failed` and `jobs:retry`. The worker and the commands that need Redis run as
+subprocesses (`python -m bast.cli`) against a real Redis (`TEST_REDIS_URL`, skipped without it), the
+way an operator runs them; the job shop (tests/apps/jobshop.py) is the app, and the test process
+queues and inspects the jobs through the same Redis keys."""
+
+import asyncio
+import os
+import re
+import signal
+import sys
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+
+from bast import cli
+from bast._context import context
+from bast.jobs import run_pending
+from bast.jobs.runtime import runtime
+from tests.conftest import REDIS_PREFIX
+from tests.jobs.conftest import (  # noqa: F401  (fixtures)
+    SECRET, SYSTEM, Build, Clock, build, clock, queued, queue_driver, shop,
+)  # fmt: skip
+
+REPO = Path(__file__).resolve().parents[1]
+PASSWORD = "hunter2-redis-password"
+
+APP_SOURCE = """
+import os
+
+from bast import Bast, Settings
+
+app = Bast(
+    modules=["tests.apps.jobshop"],
+    features=("database", "auth", "audit", "jobs"),
+    settings=Settings(),
+)
+if os.environ.get("QUEUE_DRIVER") == "redis" and os.environ.get("TEST_QUEUE_PREFIX"):
+    from bast.jobs.drivers.redis import RedisDriver
+    from bast.jobs.runtime import runtime
+
+    jobs = runtime()
+    jobs.driver = RedisDriver(
+        os.environ["REDIS_URL"],
+        prefix=os.environ["TEST_QUEUE_PREFIX"],
+        status_retention=app.settings.job_status_retention,
+        visibility_margin=app.settings.job_visibility_margin,
+    )
+"""
+
+redis_only = pytest.mark.parametrize("queue_driver", ["redis"], indirect=True)
+
+
+def env_for(tmp_path: Path, database_url: str, *, redis_url: str | None, driver: str = "redis") -> dict[str, str]:
+    env = {key: value for key, value in os.environ.items() if key not in ("APP_MODULE", "REDIS_URL")}
+    env.update(
+        PYTHONPATH=str(REPO),
+        DATABASE_URL=database_url,
+        APP_KEY=SECRET.get_secret_value(),
+        QUEUE_DRIVER=driver,
+        TEST_QUEUE_PREFIX=REDIS_PREFIX,
+    )
+    if redis_url is not None:
+        env["REDIS_URL"] = redis_url
+    return env
+
+
+@pytest.fixture
+def project(tmp_path: Path) -> Path:
+    (tmp_path / "jobapp.py").write_text(APP_SOURCE)
+    return tmp_path
+
+
+async def spawn(project: Path, env: dict[str, str], *args: str) -> asyncio.subprocess.Process:
+    return await asyncio.create_subprocess_exec(
+        sys.executable, "-m", "bast.cli", "--app", "jobapp:app", *args,
+        cwd=project, env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+    )  # fmt: skip
+
+
+async def cli_run(project: Path, env: dict[str, str], *args: str) -> tuple[int, str]:
+    process = await spawn(project, env, *args)
+    out, _ = await asyncio.wait_for(process.communicate(), timeout=60)
+    return process.returncode or 0, out.decode()
+
+
+class Worker:
+    """A running `panther worker` and what it has printed so far."""
+
+    def __init__(self, process: asyncio.subprocess.Process) -> None:
+        self.process = process
+        self.lines: list[str] = []
+
+    async def wait_for(self, pattern: str, timeout: float = 30) -> str:
+        """The first output line (from now on or already read) matching `pattern`."""
+        found = re.compile(pattern)
+        deadline = time.monotonic() + timeout
+        seen = 0
+        while True:
+            for line in self.lines[seen:]:
+                if found.search(line):
+                    return line
+            seen = len(self.lines)
+            assert self.process.stdout is not None
+            remaining = deadline - time.monotonic()
+            assert remaining > 0, f"no line matching {pattern!r}; got {self.lines}"
+            raw = await asyncio.wait_for(self.process.stdout.readline(), timeout=remaining)
+            assert raw, f"the worker exited; got {self.lines}"
+            self.lines.append(raw.decode().rstrip("\n"))
+
+    async def stop(self, sig: int = signal.SIGTERM) -> int:
+        self.process.send_signal(sig)
+        out, _ = await asyncio.wait_for(self.process.communicate(), timeout=30)
+        self.lines += out.decode().splitlines()
+        assert self.process.returncode is not None
+        return self.process.returncode
+
+
+type StartWorker = Callable[..., Awaitable[Worker]]
+
+
+@pytest.fixture
+async def start_worker(project: Path) -> AsyncIterator[StartWorker]:
+    started: list[Worker] = []
+
+    async def start(env: dict[str, str], *args: str) -> Worker:
+        worker = Worker(await spawn(project, env, "worker", *args))
+        started.append(worker)
+        return worker
+
+    try:
+        yield start
+    finally:
+        for worker in started:
+            if worker.process.returncode is None:
+                worker.process.kill()
+                await worker.process.wait()
+
+
+async def dispatch(job: str, **inputs: str) -> str:
+    async with context(actor=SYSTEM, org=None):
+        return await getattr(shop(), job).dispatch(**inputs)
+
+
+@redis_only
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
+async def test_a_worker_runs_a_queued_job_then_exits_cleanly_on_a_signal(
+    build: Build, clock: Clock, redis_url: str, project: Path, start_worker: StartWorker, sig: int
+) -> None:
+    app = await build()
+    clock.now = time.time()
+    job_id = await dispatch("RecordRun", label="needle-in-the-inputs")
+    env = env_for(project, app.settings.database_url or "", redis_url=redis_url)
+    worker = await start_worker(env)
+    line = await worker.wait_for(r"^record_run \S+ ")
+    assert line == f"record_run {job_id} succeeded attempts=1"
+    assert await worker.stop(sig) == 0
+    assert "needle-in-the-inputs" not in "\n".join(worker.lines)  # never its inputs
+    assert "Traceback" not in "\n".join(worker.lines)
+    assert await queued() == []
+
+
+@redis_only
+async def test_a_worker_serves_only_the_queues_it_is_given(
+    build: Build, clock: Clock, redis_url: str, project: Path, start_worker: StartWorker
+) -> None:
+    app = await build()
+    clock.now = time.time()
+    await dispatch("RecordRun", label="default-queue")
+    other_id = await dispatch("RecordElsewhere", label="other-queue")
+    env = env_for(project, app.settings.database_url or "", redis_url=redis_url)
+    worker = await start_worker(env, "--queue", "other", "--concurrency", "2")
+    assert await worker.wait_for(r"^record_elsewhere ") == f"record_elsewhere {other_id} succeeded attempts=1"
+    assert await worker.stop() == 0
+    assert not any(line.startswith("record_run ") for line in worker.lines)
+    assert [e.name for e in await queued()] == ["record_run"]  # the default queue was left alone
+
+
+def test_the_memory_driver_is_refused_with_exit_2(fresh_process: None, project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = env_for(project, f"sqlite+aiosqlite:///{project}/w.db", redis_url=None, driver="memory")
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.chdir(project)
+    monkeypatch.syspath_prepend(str(REPO))
+    for command, message in (
+        (["worker"], "the memory driver keeps jobs in one process and runs nothing by itself; use QUEUE_DRIVER=redis for a worker"),
+        (["jobs:failed"], "use QUEUE_DRIVER=redis"),
+        (["jobs:retry", "abc"], "use QUEUE_DRIVER=redis"),
+    ):
+        sys.modules.pop("jobapp", None)
+        result = CliRunner().invoke(cli.main, ["--app", "jobapp:app", *command])
+        assert result.exit_code == 2, result.output
+        assert message in result.output
+    sys.modules.pop("jobapp", None)
+
+
+@redis_only
+async def test_jobs_failed_lists_a_parked_job_and_jobs_retry_queues_it_again(
+    build: Build, clock: Clock, redis_url: str, project: Path
+) -> None:
+    app = await build()
+    clock.now = time.time()
+    job_id = await dispatch("AlwaysFails")
+    await run_pending()  # three runs, then parked
+    assert [s.state for s in await runtime().driver.parked()] == ["failed"]
+    env = env_for(project, app.settings.database_url or "", redis_url=redis_url)
+
+    code, out = await cli_run(project, env, "jobs:failed")
+    assert code == 0, out
+    row = next(line for line in out.splitlines() if job_id in line)
+    assert row.split()[:5] == [job_id, "always_fails", "failed", "RuntimeError", "3"]
+    assert re.search(r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d", row)  # when it finished
+    assert "the secret detail" not in out
+
+    code, out = await cli_run(project, env, "jobs:retry", job_id)
+    assert code == 0, out
+    assert [(e.job_id, e.attempt) for e in await queued()] == [(job_id, 0)]
+    assert await runtime().driver.parked() == []
+    code, out = await cli_run(project, env, "jobs:failed")
+    assert code == 0 and job_id not in out
+
+
+@redis_only
+async def test_jobs_failed_honours_its_limit(build: Build, clock: Clock, redis_url: str, project: Path) -> None:
+    app = await build()
+    clock.now = time.time()
+    first = await dispatch("AlwaysFails")
+    await run_pending()
+    clock.advance(10)
+    second = await dispatch("AlwaysFails")
+    await run_pending()
+    env = env_for(project, app.settings.database_url or "", redis_url=redis_url)
+    code, out = await cli_run(project, env, "jobs:failed", "--limit", "1")
+    assert code == 0, out
+    assert second in out and first not in out  # the most recently parked first
+
+
+@redis_only
+async def test_jobs_retry_of_an_unknown_id_exits_1(build: Build, redis_url: str, project: Path) -> None:
+    app = await build()
+    env = env_for(project, app.settings.database_url or "", redis_url=redis_url)
+    code, out = await cli_run(project, env, "jobs:retry", "no-such-job")
+    assert code == 1
+    assert "No parked job with that id" in out
+
+
+@pytest.mark.parametrize("command", [["worker"], ["jobs:failed"], ["jobs:retry", "some-id"]])
+async def test_the_redis_url_never_appears_in_output(project: Path, command: list[str]) -> None:
+    url = f"redis://:{PASSWORD}@127.0.0.1:1/0"  # nothing listens on port 1
+    env = env_for(project, f"sqlite+aiosqlite:///{project}/w.db", redis_url=url)
+    code, out = await cli_run(project, env, *command)
+    assert code == 1, out
+    assert PASSWORD not in out and url not in out and "127.0.0.1:1" not in out
+    assert "Traceback" not in out
+    assert "Could not" in out and "ConnectionError" in out
+
+
+async def test_a_bad_redis_url_never_appears_in_output(project: Path) -> None:
+    url = f"redis+nonsense://:{PASSWORD}@host/0"
+    env = env_for(project, f"sqlite+aiosqlite:///{project}/w.db", redis_url=url)
+    code, out = await cli_run(project, env, "jobs:failed")
+    assert code != 0
+    assert PASSWORD not in out and url not in out
+
+
+def test_mask_and_describe_hide_the_redis_url_and_its_password(
+    fresh_process: None, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    url = f"redis://:{PASSWORD}@cache.internal:6379/0"
+    for name, value in env_for(project, f"sqlite+aiosqlite:///{project}/w.db", redis_url=url).items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.chdir(project)
+    monkeypatch.syspath_prepend(str(REPO))
+    sys.modules.pop("jobapp", None)
+    cli._apps.clear()  # pyright: ignore[reportPrivateUsage]
+    try:
+        masked = cli._mask(f"cannot connect to {url} (password {PASSWORD})", "jobapp:app")  # pyright: ignore[reportPrivateUsage]
+        assert PASSWORD not in masked and "cache.internal" not in masked and "***" in masked
+        import redis.exceptions
+
+        described = cli._describe(redis.exceptions.ConnectionError(f"Error connecting to {url}"))  # pyright: ignore[reportPrivateUsage]
+        assert PASSWORD not in described and "cache.internal" not in described
+        assert "ConnectionError" in described
+        # a failure that is not a Redis error, but whose text holds the URL (the environment's)
+        leaked = cli._describe(RuntimeError(f"bad thing at {url}"))  # pyright: ignore[reportPrivateUsage]
+        assert PASSWORD not in leaked and "cache.internal" not in leaked
+    finally:
+        cli._apps.clear()  # pyright: ignore[reportPrivateUsage]
+        sys.modules.pop("jobapp", None)
+
+
+def test_the_jobs_commands_need_the_jobs_feature(fresh_process: None, project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (project / "plainapp.py").write_text(
+        "from bast import Bast\napp = Bast(features=('database',))\n"
+    )
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("DATABASE_URL", f"sqlite+aiosqlite:///{project}/p.db")
+    monkeypatch.syspath_prepend(str(REPO))
+    for command in (["worker"], ["jobs:failed"], ["jobs:retry", "x"]):
+        sys.modules.pop("plainapp", None)
+        result = CliRunner().invoke(cli.main, ["--app", "plainapp:app", *command])
+        assert result.exit_code == 2 and "'jobs' feature" in result.output, result.output
+    sys.modules.pop("plainapp", None)
+
+
+async def in_flight_count() -> int:
+    client = runtime().driver.redis  # type: ignore[attr-defined]
+    return int(await client.zcard(f"{REDIS_PREFIX}inflight"))
+
+
+async def wait_in_flight(timeout: float = 30) -> None:
+    deadline = time.monotonic() + timeout
+    while await in_flight_count() == 0:
+        assert time.monotonic() < deadline, "the job never started"
+        await asyncio.sleep(0.05)
+
+
+@redis_only
+async def test_a_signal_while_a_job_runs_lets_it_finish_first(
+    build: Build, clock: Clock, redis_url: str, project: Path, start_worker: StartWorker
+) -> None:
+    app = await build()
+    clock.now = time.time()
+    job_id = await dispatch("SlowOk")
+    env = env_for(project, app.settings.database_url or "", redis_url=redis_url)
+    worker = await start_worker(env)
+    await worker.wait_for(r"^Worker serving")
+    await wait_in_flight()
+    code = await worker.stop(signal.SIGTERM)  # the job still has most of its second to run
+    assert code == 0, worker.lines
+    assert f"slow_ok {job_id} succeeded attempts=1" in worker.lines
+    assert await in_flight_count() == 0
+    assert await queued() == []
+
+
+@redis_only
+async def test_a_second_signal_exits_at_once_with_130(
+    build: Build, clock: Clock, redis_url: str, project: Path, start_worker: StartWorker
+) -> None:
+    app = await build()
+    clock.now = time.time()
+    await dispatch("Hang")
+    env = env_for(project, app.settings.database_url or "", redis_url=redis_url)
+    worker = await start_worker(env)
+    await worker.wait_for(r"^Worker serving")
+    await wait_in_flight()
+    worker.process.send_signal(signal.SIGTERM)
+    await worker.wait_for(r"^Stopping")  # the first signal is handled: it waits for the job
+    assert await worker.stop(signal.SIGTERM) == 130
+
+
+@redis_only
+async def test_jobs_failed_survives_a_finish_time_it_cannot_read(
+    build: Build, clock: Clock, redis_url: str, project: Path
+) -> None:
+    import json
+
+    app = await build()
+    clock.now = time.time()
+    broken = await dispatch("AlwaysFails")
+    await run_pending()
+    clock.advance(10)
+    fine = await dispatch("AlwaysFails")
+    await run_pending()
+    client = runtime().driver.redis  # type: ignore[attr-defined]
+    key = f"{REDIS_PREFIX}job:{broken}"
+    for bad in ("x", 1e20, True):
+        status = json.loads(await client.hget(key, "parked"))
+        status["finished_at"] = bad
+        await client.hset(key, "parked", json.dumps(status))
+        env = env_for(project, app.settings.database_url or "", redis_url=redis_url)
+        code, out = await cli_run(project, env, "jobs:failed")
+        assert code == 0, out
+        assert "Traceback" not in out
+        row = next(line for line in out.splitlines() if broken in line)
+        assert row.split()[-1] == "-"
+        assert fine in out
+
+
+def test_describe_also_hides_a_url_that_only_the_dotenv_file_gives(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    url = f"redis://:{PASSWORD}@cache.internal:6379/0"
+    (project / ".env").write_text(f"REDIS_URL={url}\n")
+    monkeypatch.chdir(project)
+    monkeypatch.delenv("REDIS_URL", raising=False)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    leaked = cli._describe(RuntimeError(f"bad thing at {url}"))  # pyright: ignore[reportPrivateUsage]
+    assert PASSWORD not in leaked and "cache.internal" not in leaked

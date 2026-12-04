@@ -128,6 +128,20 @@ OPS: Final[dict[str, Op]] = {
         {"customer_id": ("customerId", "Int!"), "items": ("items", "[JSON!]!")},
         ORDER,
     ),
+    "queue_import": Op(
+        "POST",
+        "/api/customers/import",
+        "mutation",
+        "queueCustomerImport",
+        {"customers": ("customers", "[JSON!]!")},
+    ),
+    "job_status": Op(
+        "POST",
+        "/api/jobs/status",
+        "query",
+        "jobStatus",
+        {"job_id": ("jobId", "String!")},
+    ),
 }
 
 

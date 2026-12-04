@@ -26,6 +26,13 @@ class Settings(BaseSettings):
     mail_username: str | None = None
     mail_password: SecretStr | None = None
     mail_from_address: str | None = None
+    queue_driver: Literal["redis", "memory"] = "redis"
+    """Where the `jobs` feature queues work: Redis (the default) or in this process (tests, scripts)."""
+    redis_url: SecretStr | None = None
+    job_status_retention: int = 604_800
+    """Seconds a finished job's status is kept (seven days)."""
+    job_visibility_margin: int = 30
+    """Seconds added to a job's time limit before an unacknowledged job is delivered again."""
     graphql_max_depth: int = 10
     """Deepest GraphQL selection nesting accepted; deeper queries are refused before execution."""
     graphql_max_root_fields: int = 20

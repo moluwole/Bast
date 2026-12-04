@@ -26,7 +26,8 @@ the app for migrations):
    handler), and the routes are mounted: REST under `/api` (see `bast.rest`), GraphQL at
    `POST /graphql` (see `bast.graphql`), `GET /health`.
 
-On shutdown the database engine's connections (if any) are closed.
+On shutdown the modules' shutdown callbacks run (last registered first), then the database
+engine's connections (if any) are closed.
 """
 
 import importlib
@@ -117,7 +118,7 @@ class Bast:
         self.graphql_schema = build_schema(self.specs, max_depth=self.settings.graphql_max_depth)
         routes = self._routes()
 
-        install_modules(self.features, self)
+        self._hooks = install_modules(self.features, self)
         self._starlette = Starlette(
             routes=routes,
             exception_handlers={HTTPException: http_exception_handler, Exception: unhandled_exception_handler},
@@ -154,6 +155,11 @@ class Bast:
         try:
             yield
         finally:
+            for callback in reversed(self._hooks.shutdown):
+                try:
+                    await callback()
+                except Exception:
+                    logger.exception("A shutdown callback failed: %s", getattr(callback, "__qualname__", callback))
             if self._database is not None:
                 await self._database.engine.dispose()
 

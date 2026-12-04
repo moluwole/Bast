@@ -37,7 +37,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("bast")
 
-FEATURES: tuple[str, ...] = ("database", "auth", "organizations", "audit", "mail")
+FEATURES: tuple[str, ...] = ("database", "auth", "organizations", "audit", "jobs", "mail")
 """Every feature module, in the order they are checked and installed."""
 
 _WHERE: Final = "add it to features in config/app.py"
@@ -54,9 +54,11 @@ class Module:
     imports: tuple[str, ...] = ()
     """Bast's own packages the module consists of, imported when it is on (registering its models,
     actions and policies)."""
+    driven_by: str = ""
+    """What names the driver `drivers` returns (`DATABASE_URL`), for the install message."""
 
     def drivers(self, settings: Settings) -> tuple[tuple[str, str], ...]:
-        """(import name, install extra) of the packages `settings` call for (a database driver)."""
+        """(import name, install extra) of the packages `settings` call for (a database or queue driver)."""
         return ()
 
     def check(self, settings: Settings) -> None:
@@ -95,7 +97,7 @@ def resolve(features: Iterable[str], settings: Settings) -> frozenset[str]:
         for package, extra in mod.drivers(settings):
             if not _installed(package):
                 raise ConfigurationError(
-                    f"'{mod.name}' needs: pip install 'Bast[{extra}]' (DATABASE_URL uses {package})"
+                    f"'{mod.name}' needs: pip install 'Bast[{extra}]' ({mod.driven_by} uses {package})"
                 )
 
     for mod in modules:

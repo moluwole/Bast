@@ -8,10 +8,20 @@ from starlette.datastructures import Headers as RequestHeaders
 
 from bast._context import Actor
 from bast.actions import ActionSpec
+from bast.actors import ActorRef
 from bast.auth.models import User
-from bast.auth.request import Headers, confirm_user, invalid_access_token, lookup, lookup_rows, single_valued
+from bast.auth.request import (
+    Headers,
+    confirm_user,
+    invalid_access_token,
+    lookup,
+    lookup_rows,
+    single_valued,
+    stored_actor_lookup,
+    stored_record_id,
+)
 from bast.errors import InvalidInput, Unauthenticated
-from bast.hooks import Caller, CallerDenied
+from bast.hooks import ActorResolver, Caller, CallerDenied
 from bast.organizations.models import Membership
 from bast.settings import Settings
 
@@ -81,6 +91,12 @@ class OrganizationStep:
 async def _account_and_membership(user_id: int, org_id: int) -> str | None:
     """The user's role in organization `org_id` (None: not a member), with the account checked in
     the same query: `Unauthenticated` if it is gone or inactive."""
+    async with lookup("organizations.resolve"):
+        return await _membership_role(user_id, org_id)
+
+
+async def _membership_role(user_id: int, org_id: int) -> str | None:
+    """`_account_and_membership`'s one query, in the current lookup."""
     users, memberships = User.__table__, Membership.__table__
     on = and_(memberships.c.user_id == users.c.id, memberships.c.organization_id == org_id)
     statement = (
@@ -88,9 +104,33 @@ async def _account_and_membership(user_id: int, org_id: int) -> str | None:
         .select_from(users.outerjoin(memberships, on))
         .where(users.c.id == user_id)
     )
-    async with lookup("organizations.resolve"):
-        rows = await lookup_rows(statement)
+    rows = await lookup_rows(statement)
     if not rows or not rows[0].is_active:
         raise invalid_access_token()
     role: str | None = rows[0].role  # one membership per user and organization: at most one row
     return role
+
+
+async def resolve_stored_member(user_id: int, org_id: int) -> Actor:
+    """The user with their role in organization `org_id`, looked up again (a queued job's actor):
+    `Unauthenticated` if the account is gone or inactive, `CallerDenied` if they are no longer a
+    member. One query, in a read-only lookup of its own (`bast.auth.request.stored_actor_lookup`)."""
+    async with stored_actor_lookup():
+        role = await _membership_role(user_id, org_id)
+    if role is None:
+        raise CallerDenied("You are not a member of this organization", Actor(type="user", id=str(user_id)))
+    return Actor(type="user", id=str(user_id), roles=frozenset({role}))
+
+
+class OrganizationActorResolver:
+    """The `organizations` feature's `bast.hooks.ActorResolver`, wrapping the `auth` one (`inner`):
+    a user in an organization must still be a member, and gets that membership's role. Everything
+    else is `inner`'s (an API key's organization is checked there, against the key's own)."""
+
+    def __init__(self, inner: ActorResolver) -> None:
+        self.inner = inner
+
+    async def resolve(self, ref: ActorRef) -> Actor:
+        if ref.type == "user" and ref.organization_id is not None:
+            return await resolve_stored_member(stored_record_id(ref), ref.organization_id)
+        return await self.inner.resolve(ref)

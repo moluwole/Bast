@@ -100,7 +100,7 @@ From that, with no further code:
 - Built-in accounts: register, login with rotating refresh tokens, invitations, API keys.
 - `panther migration:create`, `panther migration:run` and `panther run` (Granian) from the command line.
 
-That list is the shop with every feature switched on. Each of those pieces is optional.
+That list is the shop with every feature switched on (the jobs feature is shown below). Each of those pieces is optional.
 
 ## Features are opt-in
 
@@ -109,7 +109,7 @@ modules, **all off by default**. You switch on the ones a project needs in `conf
 
 ```python
 # config/app.py
-features = ["database", "auth", "organizations", "audit", "mail"]
+features = ["database", "auth", "organizations", "audit", "jobs", "mail"]
 ```
 
 | Feature | Gives you | Needs |
@@ -118,6 +118,7 @@ features = ["database", "auth", "organizations", "audit", "mail"]
 | `auth` | users, login, API keys, roles | `database`, `APP_KEY` (32+ bytes), `Bast[auth]` |
 | `organizations` | tenancy: every record and role belongs to an organization | `auth` |
 | `audit` | one audit entry per mutating action | `database` |
+| `jobs` | background jobs: queue an action, run it in a worker, read its progress | `QUEUE_DRIVER=redis` (the default) needs `REDIS_URL` and `Bast[jobs]`; `memory` needs nothing |
 | `mail` | outgoing mail, console or SMTP | `MAIL_HOST` and `MAIL_FROM_ADDRESS` for SMTP |
 
 With no features Bast is a plain action server: no database, nobody signed in. A feature that is
@@ -128,6 +129,29 @@ Each feature, its settings and the `panther` commands are in [`docs/modules.md`]
 
 (Snippets are abridged from the real files in [`examples/shop`](examples/shop), which also hold
 the role table and the checkout action.)
+
+## Background jobs
+
+With the `jobs` feature, an action can hand slow work to a worker and answer at once. The job is
+checked and queued as the person who asked, and runs later with their rights:
+
+```python
+class ImportCustomers(Job):
+    policy = "customers.import"
+    timeout = 600
+
+    async def handle(self, ctx: Context, customers: list[NewCustomer]) -> None:
+        for done, new in enumerate(customers, start=1):
+            await Customer(name=new.name, email=new.email).save()
+            await ctx.progress(done, len(customers))
+
+job_id = await ImportCustomers.dispatch(customers=rows)   # inside an action
+```
+
+Run `panther worker` to run the queue, and ask `POST /api/jobs/status` (or the GraphQL query
+`jobStatus`) how far a job has got. Failed jobs are parked: `panther jobs:failed` lists them and
+`panther jobs:retry JOB_ID` queues one again. Retries, backoff, time limits and signed jobs are in
+[`docs/modules.md`](docs/modules.md#jobs).
 
 ## Outside actions: `bast.context`
 
@@ -158,7 +182,7 @@ GraphQL query with `curl`.
 ## Where to read more
 
 - [`docs/quickstart.md`](docs/quickstart.md): install, run and call the shop.
-- [`docs/modules.md`](docs/modules.md): the features, what each needs and gives, and the `panther` commands.
+- [`docs/modules.md`](docs/modules.md): the features (jobs and workers included), what each needs and gives, and the `panther` commands.
 - [`examples/shop`](examples/shop): the reference app, with its own README (model, roles, policies, audit).
 - [`design/`](design/): the design documents: what Core guarantees and why.
 - [`bench/RESULTS.md`](bench/RESULTS.md): a first performance baseline against FastAPI, with how it was measured.
@@ -167,8 +191,8 @@ GraphQL query with `curl`.
 
 Bast 2 is a first release. Know these before you depend on it:
 
-- Five features exist (`database`, `auth`, `organizations`, `audit`, `mail`). Background jobs, a
-  scheduler, other mail providers, file storage, notifications and reports are planned, not built.
+- Six features exist (`database`, `auth`, `organizations`, `audit`, `jobs`, `mail`). A scheduler,
+  other mail providers, file storage, notifications and reports are planned, not built.
 - Turning `organizations` on in a project that already has rows needs
   `panther organizations:backfill --name NAME` (`panther migration:create` refuses and says so);
   it puts every row and user in one organization.
@@ -185,6 +209,18 @@ Bast 2 is a first release. Know these before you depend on it:
 - Mail (invitations, password resets) is sent in the request, after the commit: a slow SMTP
   server shows up as request latency. A failed send is logged, not raised. Only console and SMTP
   mailers exist.
+- Jobs: rotating `APP_KEY` invalidates every job still queued (each is refused and parked as
+  `EnvelopeRejected`); drain the queue first. Delivery is at least once: a job whose worker dies is
+  run again, so write jobs that can safely run twice. A job queued from an action is queued after
+  the commit; if Redis is down at that moment the job is lost and the failure is logged. A read-only
+  action (`mutates = False`) may queue a job that writes: the job is still policy-checked and
+  audited when it runs, but the query that queued it is no longer free of side effects. Jobs are
+  signed, not encrypted: their inputs sit in Redis as plain JSON, and the status records are not
+  signed (only the jobs themselves are). Without `APP_KEY` nothing is signed: anyone who can write to Redis can run any job as a system actor with every role, so keep Redis private. A job queued from an event handler runs as the system actor `dispatch` (every role, no organization), not as the user whose action raised the event. `QUEUE_DRIVER=memory` keeps jobs in the process that queued
+  them and runs nothing by itself: only `run_pending()` (tests and scripts) runs them. It is not for production, and `panther worker` refuses it. The Redis
+  queue needs one Redis or Valkey 7+ server, not a cluster, and the clocks of worker hosts must
+  agree to well within `JOB_VISIBILITY_MARGIN` (30 seconds). There are no priorities and no
+  scheduled or repeating jobs.
 - There is no rate limiting and no CORS handling; put them in front (a proxy) or add them
   yourself.
 - SQLite is for development and tests (a single writer). Use Postgres in production

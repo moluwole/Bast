@@ -23,9 +23,10 @@ class AuthModule(Module):
 
     @override
     def install(self, app: "Bast", hooks: Hooks) -> None:
-        from bast.auth.request import AuthStep
+        from bast.auth.request import AuthActorResolver, AuthStep
 
         hooks.callers = (*hooks.callers, AuthStep(app.settings))
+        hooks.actors = AuthActorResolver()
 
 
 MODULE: Final = AuthModule(

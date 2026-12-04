@@ -14,9 +14,9 @@ from bast.app import Bast
 from bast.auth.models import User
 from bast._context import Actor
 from bast.settings import Settings
+from tests.conftest import ALL_FEATURES  # the five features the door tests run with (`jobs` stays off)
 from tests.support.shop_actions import ApproveOrder, Checkout, CountOrders, CreateOrderNote
 from bast.models.query import Page
-from bast.modules import FEATURES  # every feature module: the door tests run with all of them on
 from tests.support.shop_models import Customer, Order, OrderItem
 
 __all__ = [
@@ -102,4 +102,4 @@ class Explode(Action):
 
 
 def create_app(settings: Settings | None = None) -> Bast:
-    return Bast(modules=[__name__], features=FEATURES, settings=settings)
+    return Bast(modules=[__name__], features=ALL_FEATURES, settings=settings)

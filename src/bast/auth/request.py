@@ -1,6 +1,7 @@
 """Resolving a request's credentials into an Actor (the `auth` feature's caller step)."""
 
 import hmac
+import re
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from typing import Any, Final, cast
@@ -10,6 +11,7 @@ from starlette.datastructures import Headers as RequestHeaders
 
 from bast._context import ANONYMOUS, Actor, Context, current_context, open_context, shared_caller_lookup, system
 from bast.actions import ActionSpec
+from bast.actors import ActorRef, builtin_actor, check_organizations_enabled
 from bast.auth.models import ApiKey, User, UserRole
 from bast.auth.tokens import decode_access_token, hash_token, parse_api_key
 from bast.doors import API_KEY_HEADER, organizations_disabled, user_check_deferred
@@ -19,6 +21,8 @@ from bast.models.query import _execute  # pyright: ignore[reportPrivateUsage]  #
 from bast.settings import Settings
 
 _AUTH_ACTOR: Final = system("auth")
+STORED_ACTOR_LOOKUP_LABEL: Final = "jobs.resolve_actor"
+_RECORD_ID_RE: Final = re.compile(r"[0-9]{1,18}")
 
 
 Headers = Mapping[str, str] | Iterable[tuple[str, str]]
@@ -26,15 +30,21 @@ Headers = Mapping[str, str] | Iterable[tuple[str, str]]
 
 __all__ = [
     "API_KEY_HEADER",
+    "AuthActorResolver",
     "AuthStep",
     "CallerDenied",
     "Headers",
+    "STORED_ACTOR_LOOKUP_LABEL",
     "confirm_user",
     "invalid_access_token",
     "lookup",
     "lookup_rows",
     "resolve_request",
+    "resolve_stored_api_key",
+    "resolve_stored_user",
     "single_valued",
+    "stored_actor_lookup",
+    "stored_record_id",
 ]
 
 
@@ -141,18 +151,24 @@ async def _resolve_user(token: str, *, defer_user_check: bool) -> Caller:
             # The organizations step checks the account, with the membership when it needs one.
             return pending
         return await confirm_user(pending)
+    async with lookup("auth.resolve"):
+        roles = await _active_user_roles(user_id)
+    return Caller(Actor(type="user", id=str(user_id), roles=roles), None)
+
+
+async def _active_user_roles(user_id: int) -> frozenset[str]:
+    """The user's app-wide roles (`UserRole`, organizations off), with the account checked in the
+    same query, in the current lookup: `Unauthenticated` if it is gone or inactive."""
     users, user_roles = User.__table__, UserRole.__table__
     statement = (
         select(users.c.is_active, user_roles.c.role)
         .select_from(users.outerjoin(user_roles, user_roles.c.user_id == users.c.id))
         .where(users.c.id == user_id)
     )
-    async with lookup("auth.resolve"):
-        rows = await lookup_rows(statement)
+    rows = await lookup_rows(statement)
     if not rows or not rows[0].is_active:
         raise invalid_access_token()
-    roles = frozenset(row.role for row in rows if row.role is not None)
-    return Caller(Actor(type="user", id=str(user_id), roles=roles), None)
+    return frozenset(row.role for row in rows if row.role is not None)
 
 
 async def confirm_user(caller: Caller) -> Caller:
@@ -161,12 +177,17 @@ async def confirm_user(caller: Caller) -> Caller:
     user_id = caller.pending_user_id
     if user_id is None:
         return caller
-    users = User.__table__
     async with lookup("auth.resolve"):
-        rows = await lookup_rows(select(users.c.is_active).where(users.c.id == user_id))
+        await _check_account(user_id)
+    return Caller(caller.actor, caller.organization_id)
+
+
+async def _check_account(user_id: int) -> None:
+    """In the current lookup, one query: `Unauthenticated` if the account is gone or inactive."""
+    users = User.__table__
+    rows = await lookup_rows(select(users.c.is_active).where(users.c.id == user_id))
     if not rows or not rows[0].is_active:
         raise invalid_access_token()
-    return Caller(caller.actor, caller.organization_id)
 
 
 def invalid_access_token() -> Unauthenticated:
@@ -188,6 +209,11 @@ async def _resolve_api_key(value: str) -> Caller:
         key = await ApiKey.where(prefix=prefix).first()
     if key is None or not hmac.compare_digest(hash_token(value), key.secret_hash):
         raise Unauthenticated("Invalid API key")
+    return _api_key_caller(key)
+
+
+def _api_key_caller(key: ApiKey) -> Caller:
+    """The key, with its role; with `organizations` in the organization it is bound to."""
     actor = Actor(type="api_key", id=str(key.id), roles=frozenset({key.role}))
     if "organizations" not in get_hooks().features:
         return Caller(actor, None)  # the key has no organization: its role applies app-wide
@@ -207,3 +233,75 @@ def lookup(label: str) -> AbstractAsyncContextManager[Context]:
         actor=_AUTH_ACTOR, org=None, via="internal", label=label, defer_events=False, read_only=True,
         audit_writes=True,
     )
+
+
+# --- Looking a stored actor up again (a queued job's, see `bast.actors`) -------------------------
+
+
+def stored_actor_lookup() -> AbstractAsyncContextManager[Context]:
+    """A read-only context of its own for looking a stored actor up again: always a new session
+    and transaction (never the doors' shared caller lookup, nor a transaction the caller has
+    open), so it reads only what is committed."""
+    return open_context(
+        actor=_AUTH_ACTOR, org=None, via="internal", label=STORED_ACTOR_LOOKUP_LABEL, defer_events=False,
+        read_only=True, audit_writes=True,
+    )
+
+
+def stored_record_id(ref: ActorRef) -> int:
+    """The user or key id `ref` names; `Unauthenticated` if it is not a record id at all."""
+    if ref.id is None or not _RECORD_ID_RE.fullmatch(ref.id):
+        raise Unauthenticated(f"The stored {ref.type} is not a valid reference")
+    return int(ref.id)
+
+
+async def resolve_stored_user(user_id: int) -> Actor:
+    """The user, if the account exists and is active (`Unauthenticated` otherwise), in no
+    organization: without `organizations` with their app-wide roles, with it with none (they come
+    from a membership, see `bast.organizations.request.resolve_stored_member`). One query."""
+    async with stored_actor_lookup():
+        if "organizations" in get_hooks().features:
+            await _check_account(user_id)
+            roles: frozenset[str] = frozenset()
+        else:
+            roles = await _active_user_roles(user_id)
+    return Actor(type="user", id=str(user_id), roles=roles)
+
+
+async def resolve_stored_api_key(key_id: int) -> Caller:
+    """The API key with its role, and (with `organizations`) the organization it is bound to;
+    `Unauthenticated` if the key no longer exists (a deleted key is a revoked one). One query."""
+    async with stored_actor_lookup():
+        key = await ApiKey.where(id=key_id).first()
+    if key is None:
+        raise Unauthenticated("Invalid API key")
+    return _api_key_caller(key)
+
+
+class AuthActorResolver:
+    """The `auth` feature's `bast.hooks.ActorResolver`: a stored actor, looked up again.
+
+    - `user` (no organization): an active account, with its app-wide roles without
+      `organizations`, with none with it. A user in an organization is the `organizations`
+      resolver's (`bast.organizations.request.OrganizationActorResolver`), which wraps this one.
+    - `api_key`: the key still exists, with its role; it must be bound to the reference's
+      organization (None without `organizations`), else `CallerDenied`.
+    - `system`, `anonymous`: as they were (`bast.actors.builtin_actor`); `agent`: ConfigurationError.
+
+    A reference to an organization in an app without `organizations` is ConfigurationError,
+    whatever its type (`bast.actors.check_organizations_enabled`).
+    """
+
+    async def resolve(self, ref: ActorRef) -> Actor:
+        check_organizations_enabled(ref)
+        if ref.type not in ("user", "api_key"):
+            return builtin_actor(ref)
+        record_id = stored_record_id(ref)
+        if ref.type == "user":
+            if ref.organization_id is not None:
+                raise ConfigurationError("a user in an organization is looked up by the 'organizations' feature")
+            return await resolve_stored_user(record_id)
+        caller = await resolve_stored_api_key(record_id)
+        if caller.organization_id != ref.organization_id:
+            raise CallerDenied("This API key belongs to another organization", caller.actor)
+        return caller.actor

@@ -17,8 +17,13 @@ Bast 2 is a first release. Know these before you depend on it:
   concurrently, so lower the root-field limit if your connection pool is small.
 - `field(hidden=True)` keeps a field out of outputs and list filters only; a model exposed for
   `create`/`update` still accepts it as input.
-- GraphQL inputs that are lists of objects (such as a checkout's `items`) are untyped JSON; they
-  are validated by the action, but the schema does not describe their shape.
+- GraphQL object inputs (a Pydantic model or `TypedDict`, alone or in a list, such as a checkout's
+  `items`) are typed as `<Class>Input` with camelCase fields. Their constraints are still checked by
+  the action, with the same errors as REST. A value the schema rejects (wrong type, unknown field,
+  missing required field) is `bad_request`; a Decimal field is a `String` there, so a JSON number such as
+  `1.5` is refused while REST accepts it. A model with `extra="allow"`, or a before-validator that
+  accepts other shapes, only receives the declared shape over GraphQL. A few aliasing configurations
+  keep the field as `JSON`.
 - Mail is sent through named mailers (`config/mail.py`, `MAIL_MAILER`). Without the `jobs` feature it is
   sent in the request after the commit: a slow provider shows up as request latency, and a failed
   send is logged, not raised. With `jobs` it is queued on the `mail` queue (which `panther worker`

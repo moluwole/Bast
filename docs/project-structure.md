@@ -4,7 +4,8 @@ This page walks through what `panther new` creates, file by file, and what each 
 It ends with your first endpoint. The guides that follow (Configuration, Models, Actions and
 Policies) grow that same project into a small **notes** app, one piece at a time.
 
-You need Python 3.12+ and Bast installed with the `panther` command on your path. Step 1 of the
+You need Python 3.12+ and Bast installed with the `panther` command on your path, plus `curl` and
+[`jq`](https://jqlang.org/) for the API calls. Step 1 of the
 [Quickstart](quickstart.md#1-install) shows how. The walkthrough below uses
 `pip install -e ".[sqlite,auth]"` from a Bast checkout, so the later guides need nothing else.
 
@@ -42,6 +43,8 @@ panther new my/app
 ```text
 Error: 'my/app' is a path; give one directory name and run `panther new` from the folder it should go in.
 ```
+
+(Command-line errors are printed after two `Usage:` lines, which these pages leave out.)
 
 `panther new` does **not** create a virtual environment, run `git init`, install packages, create
 a database or switch any feature on. A new project is a plain action server: no database, nobody
@@ -82,9 +85,9 @@ app = Bast(modules=["models", "policies", "actions"])
 
 This is the whole application. `Bast(modules=[...])` imports each package you list, **and every
 `.py` file inside it, including in subfolders that are packages** (folders with an `__init__.py`).
-A subfolder without an `__init__.py` is skipped silently, so give every subfolder one. Importing a file registers what it defines: a class that
-subclasses `Model` or `Action` registers itself, and so does a function decorated with `@policy`,
-`@scope` or `@bast.on`. That is why there is no routes file and no registry to keep up to date:
+A subfolder without an `__init__.py` is skipped silently, so give every subfolder one. Importing a
+file registers what it defines: a class that subclasses `Model` or `Action` registers itself, and
+so does a function decorated with `@policy`, `@scope` or `@bast.on`. That is why there is no routes file and no registry to keep up to date:
 drop `actions/archive_note.py` into `actions/` and it is served at the next start.
 
 The other side of that rule: code in a module **outside** those packages is never imported, so
@@ -145,7 +148,7 @@ Settings are plain environment variables: `DATABASE_URL`, `APP_KEY` and so on. W
 it also reads `.env` from the directory it runs in. A real environment variable wins over the same
 name in `.env`.
 
-- **`.env.example`** lists every setting Bast reads, with its default and what it is for. Most are
+- **`.env.example`** lists nearly every setting Bast reads, with its default and what it is for. Most are
   commented out. Commit it: it is the reference for whoever sets up the project next.
 - **`.env`** is this machine's copy, with real values. It starts as a copy of `.env.example` plus a
   generated `APP_KEY`. **Never commit it.** `APP_KEY` signs access tokens and links, and anyone who
@@ -153,8 +156,9 @@ name in `.env`.
 - **`.gitignore`** already lists `.env`, `.venv/`, `__pycache__/` and `*.db` (SQLite database
   files).
 
-To replace the key, run `panther generate:key --force`. Replacing it signs every user out (their
-tokens no longer verify). See [Configuration](configuration.md#app_key).
+To replace the key, run `panther generate:key --force`. Access tokens and links signed with the
+old key stop working, but users are not signed out: their refresh tokens still work. See
+[Configuration](configuration.md#app_key).
 
 ## Folders that appear later
 

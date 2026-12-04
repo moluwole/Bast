@@ -7,6 +7,10 @@
     Follow [Your project](project-structure.md#your-first-endpoint) and [Configuration](configuration.md#turning-on-the-database-and-sign-in)
     (about five minutes) to get to the start.
 
+!!! tip "A `401` on a call that used to work?"
+    Access tokens last 15 minutes. Run the `TOKEN=` and `AUTH=` lines from
+    [Configuration](configuration.md#turning-on-the-database-and-sign-in) again for a fresh one.
+
 A **model** is a Python class that describes one database table. From that one class, Bast derives
 the table and its migrations, the validation of incoming data, the JSON it returns, and, if you ask
 for them, REST endpoints and GraphQL fields. You never write the schema, a serializer or a route
@@ -131,7 +135,7 @@ from bast import Model, field
 class Tag(Model):
     label: str = field(max_length=64, unique=True)
     colour: Literal["red", "green", "blue"] = field(default="blue", index=True)
-    secret: str | None = field(default=None, hidden=True)
+    secret_hash: str | None = field(default=None, hidden=True, read_only=True)
 ```
 
 | Option | Effect |
@@ -141,7 +145,7 @@ class Tag(Model):
 | `unique=True` | No two rows share the value. With `organizations` on, the rule is per organization |
 | `index=True` | Adds a database index, for fields you filter or sort on |
 | `read_only=True` | Returned in output, but never accepted as client input (sending it is a `422`) |
-| `hidden=True` | Never returned and never usable as a list filter, but accepted as input and usable in code. Use it for hashes and secrets |
+| `hidden=True` | Never returned and never usable as a list filter, but still accepted as input and usable in code. For a hash or secret that your code sets, add `read_only=True` too, so no client can overwrite it. Plain `hidden` suits a value the client sends but must never read back |
 | `requires="feature"` | The field only exists when that feature is on |
 
 **A unique or indexed `str` needs `max_length`.** This holds on every database, because MySQL limits
@@ -198,6 +202,7 @@ ConfigurationError: Unregistered policies: notebooks.create, notebooks.get, note
 ```
 
 For now, let anyone who is signed in do everything. [Policies](policies.md) tightens this later.
+Do not deploy the app in this state: until then, any signed-in caller can read and edit every note.
 
 ```python
 # policies/notes.py

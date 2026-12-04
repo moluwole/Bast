@@ -9,6 +9,10 @@
     `policies/notes.py` from [Exposing a model](models.md#exposing-a-model-over-the-api), on top of
     [Configuration](configuration.md#turning-on-the-database-and-sign-in).
 
+!!! tip "A `401` on a call that used to work?"
+    Access tokens last 15 minutes. Run the `TOKEN=` and `AUTH=` lines from
+    [Configuration](configuration.md#turning-on-the-database-and-sign-in) again for a fresh one.
+
 An **action** is one thing your API can do, such as "create a note", "pin a note" or "check out a
 basket". You write it once, as a class with a `handle` method. Bast then:
 
@@ -148,6 +152,9 @@ Register the two new policy names the same way as the others, at the end of `pol
 policy("notes.create")(signed_in)
 policy("notes.count")(signed_in)
 ```
+
+These are still placeholders: any signed-in caller can create, read, edit and pin any note. Do not
+deploy the app until [Policies](policies.md) replaces them.
 
 Why a `CreateNote` action rather than `"create"` in `Note`'s `expose`? A generated `create` fills a
 note only from the request body. It cannot set `author_id` from the caller, and it cannot check for

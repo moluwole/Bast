@@ -89,6 +89,9 @@ Migrated to head
 [INFO] Listening at: http://127.0.0.1:8000
 ```
 
+(Output on these pages is trimmed to the lines that matter. Here, Alembic's own `Generating ...`
+line and the worker start-up lines are left out.)
+
 Register a user. Without the `organizations` feature, registering takes an email, a password and a
 name, and answers with tokens:
 
@@ -109,7 +112,8 @@ TOKEN=$(curl -s localhost:8000/api/auth/login -H 'content-type: application/json
 AUTH=(-H "Authorization: Bearer $TOKEN" -H 'content-type: application/json')
 ```
 
-An access token lasts 15 minutes (`ACCESS_TOKEN_TTL`). When it expires, log in again, or exchange
+An access token lasts 15 minutes (`ACCESS_TOKEN_TTL`), which is shorter than reading the next
+pages. When a call answers `401`, run the two lines above again to get a fresh token, or exchange
 the refresh token at `POST /api/auth/refresh`. A token that is wrong or expired is refused before
 any of your code runs:
 
@@ -129,15 +133,16 @@ Every setting is an environment variable. Bast reads it from the process environ
 - Every setting is optional at this level. Each feature checks the settings it needs when the app
   starts.
 
-`.env.example` in your project lists every setting with its default. The tables below explain them.
+`.env.example` in your project lists nearly every setting with its default (`DATABASE_POOL_TIMEOUT`
+and `SPACES_PATH_STYLE` are not in it). The tables below explain them all.
 
 ### General
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `APP_NAME` | `Bast` | The app's name |
+| `APP_NAME` | `Bast` | The app's name. Bast itself does not use it yet; your code can read it |
 | `APP_KEY` | none | Signs access tokens, signed links and job envelopes. At least 32 bytes. See [`APP_KEY`](#app_key) |
-| `DEBUG` | `false` | Debug mode |
+| `DEBUG` | `false` | Reserved: nothing in Bast reads it yet, so it changes nothing. Error details are never sent to clients either way |
 
 ### Database
 
@@ -197,6 +202,10 @@ settings (`APP_KEY`, `REDIS_URL`, `MAIL_PASSWORD`, `MAILGUN_SECRET`, `RESEND_KEY
 `SPACES_SECRET`) are `SecretStr` values, so they never show up in logs or tracebacks by accident.
 Call `.get_secret_value()` only where the real value is needed.
 
+`DATABASE_URL` is the exception: it usually holds a password but is a plain string, so nothing
+masks it. Never log or print it (or `get_settings()` as a whole). Keep it in the environment or
+your platform's secret store, and give the app a database user with only the rights it needs.
+
 Bast reads only its own settings: the ones above, plus the mail and storage ones in the pages
 they link to. It ignores other names in `.env`, so your app's own settings (an API key for a
 payment provider, say) can live there too. Read those with your own
@@ -219,9 +228,12 @@ panther generate:key          # only if APP_KEY is empty
 panther generate:key --force  # replace an existing key
 ```
 
-Replacing the key invalidates every token and link signed with the old one. Every user has to sign
-in again, and old links stop working. Jobs signed with the old key need care; see [Signed jobs, and
-rotating `APP_KEY`](modules.md#signed-jobs-and-rotating-app_key).
+Replacing the key invalidates everything signed with the old one: access tokens are refused at
+their next use, and old links stop working. It does **not** sign anyone out. Refresh tokens are not
+signed with `APP_KEY`, so each client refreshes and carries on. Bast has no switch that ends every
+user's sessions at once; a password reset signs one user out everywhere (see [`auth`](modules.md#auth)).
+Jobs signed with the old key need care; see [Signed jobs, and rotating
+`APP_KEY`](modules.md#signed-jobs-and-rotating-app_key).
 
 ## Databases
 
@@ -236,6 +248,9 @@ an extra you install alongside Bast:
 | MariaDB | `mariadb+asyncmy://user:password@host/dbname?charset=utf8mb4` | `pip install 'Bast[mysql]'` |
 | SQL Server | `mssql+aioodbc://user:password@host:1433/dbname?driver=ODBC+Driver+18+for+SQL+Server` | `pip install 'Bast[mssql]'` and Microsoft's ODBC Driver 18 |
 | Oracle (best-effort) | `oracle+oracledb://user:password@host:1521/?service_name=NAME` | `pip install 'Bast[oracle]'` |
+
+Bast is not on PyPI yet, so while you install from a checkout, the extra goes on the editable
+install instead: `pip install -e ".[postgres]"` from the checkout.
 
 SQLite is fine for development and small single-server apps. PostgreSQL, MySQL 8.0.13+, MariaDB
 10.6+ and SQL Server 2017+ are supported for production. A password that contains `@` or other
@@ -309,7 +324,8 @@ An app given `features=[...]` reads no `config/` package at all, unless you also
 
 ## Start-up errors
 
-When a check fails, `panther run` exits with an error. These are the ones you are most likely to
+When a check fails, `panther run` exits with an error. The real output starts with two `Usage:`
+lines from the command line; the pages leave those out. These are the errors you are most likely to
 see, and the fix for each:
 
 | Message (abridged) | Fix |
@@ -322,7 +338,7 @@ see, and the fix for each:
 | `DATABASE_URL: '...' is synchronous, and Bast needs an async driver` | Use the async scheme from [Databases](#databases), e.g. `sqlite+aiosqlite://` |
 | `DATABASE_URL names a charset other than utf8mb4` | On MySQL/MariaDB use `charset=utf8mb4`, or leave it out |
 | `APP_KEY is not set: it signs access tokens` | `panther generate:key` |
-| `APP_KEY must be at least 32 bytes long` | `panther generate:key --force` |
+| `APP_KEY must be at least 32 bytes long` | If the line is empty (`APP_KEY=`), `panther generate:key`. If it holds a short key, `panther generate:key --force` |
 | `'auth' needs: pip install 'Bast[auth]'` | Install the extra it names (each feature names its own) |
 | `'jobs' needs REDIS_URL (or QUEUE_DRIVER=memory)` | Set `REDIS_URL`, or use the memory queue for development |
 | `'mail' with 'jobs' needs APP_KEY: queued mail is signed and encrypted with it` | `panther generate:key` |
@@ -331,7 +347,11 @@ see, and the fix for each:
 | `<Model> needs the 'database' feature` | A model exists but `database` is off: add it |
 | `Unregistered policies: ...` | Register each named policy; see [Policies](policies.md) |
 
-Two warnings do not stop the app:
+Three warnings do not stop the app:
+
+- `No config/app.py found (searched ... and sys.path): every feature is off` means the app was
+  started from the wrong directory, so it found no feature list and runs with every feature off.
+  Start it from the project directory.
 
 - `DATABASE_URL is set but the 'database' feature is off: nothing will use it` means the URL is
   ignored. Either add `database` or remove the URL.

@@ -402,8 +402,9 @@ async def test_fires_dropped_by_the_catch_up_limit_are_logged(build: Build, capl
             [entry(cron="*/10 * * * *", inputs={"label": SECRET_INPUT})], since=until - 3 * 3600, until=until
         )
     assert len(ids) == 6
-    # Only Bast's own warnings: a driver may log its own (asyncmy on MariaDB warns about named primary keys).
-    [record] = [r for r in caplog.records if r.levelno == logging.WARNING and r.name.startswith("bast.")]
+    # Only the scheduler's warnings: a driver may log its own (asyncmy on MariaDB warns about named primary
+    # keys), and the app's start-up warns on PostgreSQL and SQL Server while DATABASE_LOCK_TIMEOUT is unset.
+    [record] = [r for r in caplog.records if r.levelno == logging.WARNING and r.name.startswith("bast.jobs")]
     assert record.getMessage() == "schedule entry 'nightly': 12 fires older than the 60-minute catch-up were dropped"
     assert SECRET_INPUT not in caplog.text
 

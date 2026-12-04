@@ -215,6 +215,10 @@ the scan.
   `ROLLBACK IMMEDIATE` rolls back every open transaction on that database, so run it when it is quiet.
   `panther migration:*` does **not** make this check. SNAPSHOT isolation is not supported (it fails
   with SQL Server error 3960): use only the read committed setting.
+- **SQL Server runs its driver calls on threads of its own.** aioodbc blocks a thread for every call,
+  a lock wait included. Each SQL Server engine has a thread for every connection the pool can open
+  (`DATABASE_POOL_SIZE` + `DATABASE_MAX_OVERFLOW`, plus 4), so requests queued on one row lock can never
+  take the thread the lock holder needs to finish.
 - **MySQL and MariaDB: DDL is not transactional.** Each `CREATE`, `ALTER` and `DROP` commits by
   itself, so a migration that fails part-way leaves a half-applied schema that Alembic cannot roll
   back. The same holds on Oracle. Back up first. On these databases `panther migration:run`,

@@ -248,10 +248,11 @@ jobs:
           enable-cache: true
           cache-dependency-glob: uv.lock
       - run: uv sync --locked --extra dev --extra mssql
-      - name: Live SQL Server proofs (refresh-token row lock, literal [ in contains), never skipped
+      - name: Live SQL Server proofs (refresh-token row lock and burst, literal [ in contains, exact emails, revoking thousands of tokens), never skipped
         shell: bash
         run: |
-          uv run pytest -v -rs tests/auth/test_refresh_concurrency.py \
+          uv run pytest -v -rs tests/auth/test_refresh_concurrency.py tests/auth/test_refresh_burst.py \
+            tests/auth/test_email_identity.py tests/auth/test_many_tokens.py tests/models/test_nullable_unique.py \
             "tests/models/test_portable_ordering.py::test_contains_treats_brackets_literally" | tee proofs.txt
           if grep -q SKIPPED proofs.txt; then echo "a live SQL Server proof was skipped" >&2; exit 1; fi
       - run: uv run pytest -v

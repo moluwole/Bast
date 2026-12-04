@@ -1,6 +1,7 @@
 """Async database engine and session factory."""
 
 import re
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Final
 
 from sqlalchemy import event
@@ -90,7 +91,25 @@ def engine_options(url: URL, settings: Settings) -> dict[str, Any]:
         "pool_pre_ping": settings.database_pool_pre_ping,
         "pool_timeout": settings.database_pool_timeout,
     }
+    if url.get_driver_name() == "aioodbc":
+        options["connect_args"] = {"executor": odbc_executor(settings)}
     return options
+
+
+ODBC_EXECUTOR_MARGIN: Final = 4
+"""Threads beyond the pool's connections: a connection being opened or closed outside the pool's count."""
+
+
+def odbc_executor(settings: Settings) -> ThreadPoolExecutor:
+    """The threads an aioodbc engine runs its blocking ODBC calls on: one for every connection the pool can
+    have open (`DATABASE_POOL_SIZE` + `DATABASE_MAX_OVERFLOW`), plus a margin.
+
+    aioodbc otherwise uses the event loop's shared default executor (min(32, CPUs + 4) threads). A statement
+    waiting on a row lock holds its thread for the whole wait, so a burst of requests queued on one lock (40
+    parallel refreshes of one token) took every thread, the lock holder never got one to commit, and the
+    app hung for good. With a thread per connection, the connection holding the lock can always run."""
+    workers = settings.database_pool_size + settings.database_max_overflow + ODBC_EXECUTOR_MARGIN
+    return ThreadPoolExecutor(max_workers=workers, thread_name_prefix="bast-odbc")
 
 
 def _set_strict_sql_mode(dbapi_connection: Any, _record: Any) -> None:

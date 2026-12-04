@@ -42,6 +42,7 @@ class ApproveOrder(Action):
     """Approve a pending order."""
 
     policy = "orders.approve"
+    tool = True
 
     async def handle(self, ctx: Context, order: Order) -> Order:
         order.status = "approved"
@@ -66,6 +67,7 @@ class Checkout(Action):
 
     policy = "orders.create"
     path = "/checkout"
+    tool = True
 
     async def handle(
         self, ctx: Context, customer: Customer, items: Annotated[list[CheckoutItem], Field(min_length=1, max_length=100)]

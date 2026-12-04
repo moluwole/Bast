@@ -30,11 +30,13 @@ class CallerCounts:
     caller_statements: int = 0
     lookups: list[str] = field(default_factory=lambda: [])
     """The label of each distinct caller lookup context that touched the database, in order."""
-    _seen: set[int] = field(default_factory=lambda: set(), repr=False)
+    _seen: list[Context] = field(default_factory=lambda: [], repr=False)
+    """The contexts themselves, held: an `id()` alone can be reused once the first lookup's context is
+    collected, and a second lookup would then go uncounted."""
 
     def _note(self, ctx: Context) -> None:
-        if id(ctx) not in self._seen:
-            self._seen.add(id(ctx))
+        if not any(seen is ctx for seen in self._seen):
+            self._seen.append(ctx)
             self.lookups.append(ctx.label)
 
 

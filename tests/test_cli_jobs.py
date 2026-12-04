@@ -565,7 +565,13 @@ class Tick(Job):
 
 
 async def main() -> None:
+    import time
+
     Bast(features=["jobs"], settings=Settings(queue_driver="memory"))
+    # Ten seconds into the current minute, and held there: the run never crosses a minute boundary, so
+    # the every-minute entry fires exactly once however the wall clock falls.
+    pinned = (int(time.time()) // 60) * 60 + 10.0
+    runtime().clock = lambda: pinned
     runtime().schedule = (Schedule("tick", Tick, "* * * * *"),)
     stop = asyncio.Event()
     asyncio.get_running_loop().call_later(0.5, stop.set)
@@ -588,9 +594,7 @@ def test_the_scheduler_runs_without_sqlalchemy(tmp_path: Path) -> None:
         [sys.executable, "nosa.py"], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60
     )
     assert done.returncode == 0, done.stdout + done.stderr
-    # The current minute's fire, and the next minute's too if the run crossed a minute boundary.
-    queued_count = re.search(r"^QUEUED (\d+)$", done.stdout, re.M)
-    assert queued_count is not None and int(queued_count.group(1)) >= 1, done.stdout
+    assert "QUEUED 1\n" in done.stdout, done.stdout  # the pinned clock's minute, once
     assert "Scheduler serving 1 entry\n" in done.stderr
 
 

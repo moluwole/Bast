@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+# Throwaway databases for running the test suite locally, one Docker container per database.
+#
+#   scripts/test-db start <postgres|mysql|mariadb|mssql>   start it on a free port, print the URL to export
+#   scripts/test-db stop  <postgres|mysql|mariadb|mssql>   remove it (and its data)
+#   scripts/test-db test  <postgres|mysql|mariadb|mssql> [pytest args]
+#       run the suite inside a linux/amd64 Python container (with Microsoft's ODBC driver) that
+#       shares the started database's network: SQL Server without installing msodbcsql18 locally.
+#       TEST_REDIS_URL is passed through; it must be reachable from inside the database's network.
+#
+# Then:  export TEST_DATABASE_URL=<printed url>; uv run pytest -q
+#
+# Containers are named <prefix>-test-<database> (BAST_TEST_PREFIX, default bast) and started with --rm, so
+# stopping one deletes it. The images are pinned by digest, as in CI.
+# Docker picks a free host port (bound to 127.0.0.1 only). The images match CI.
+# SQL Server also needs Microsoft's ODBC driver on this machine (msodbcsql18) and the `mssql`
+# extra (uv sync --extra dev --extra mssql); on Apple Silicon the image runs under emulation.
+set -euo pipefail
+
+usage() {
+  echo "usage: $0 start|stop|test postgres|mysql|mariadb|mssql [pytest args]" >&2
+  exit 2
+}
+
+[[ $# -ge 2 ]] || usage
+action=$1
+db=$2
+shift 2
+[[ $action == test || $# -eq 0 ]] || usage
+
+PASSWORD=bast
+MSSQL_PASSWORD=Bast_Test_2026
+case $db in
+  postgres)
+    image=postgres@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a  # postgres:16 (16.16), as CI
+    port=5432
+    args=(-e POSTGRES_PASSWORD="$PASSWORD" -e POSTGRES_DB=bast_test)
+    ready=(pg_isready -h 127.0.0.1 -U postgres -d bast_test)
+    extra=postgres
+    url_for() { echo "postgresql+asyncpg://postgres:$PASSWORD@127.0.0.1:$1/bast_test"; }
+    ;;
+  mysql)
+    image=mysql@sha256:dda33f32f0a2dce4cdbf3ffc3ea4db2a99d8f3fa4f22ad41986995f5b9fa46e5  # mysql:8.4 (8.4.13), as CI
+    port=3306
+    args=(-e MYSQL_ROOT_PASSWORD="$PASSWORD" -e MYSQL_DATABASE=bast_test)
+    # Over TCP, so the entrypoint's socket-only bootstrap server never counts as ready.
+    ready=(mysqladmin ping -h 127.0.0.1 -uroot -p"$PASSWORD" --silent)
+    extra=mysql
+    url_for() { echo "mysql+asyncmy://root:$PASSWORD@127.0.0.1:$1/bast_test?charset=utf8mb4"; }
+    ;;
+  mariadb)
+    image=mariadb@sha256:221c31c85c2243416cd7067326bc803694243bcf1d1edd3e655bee3e3124a476  # mariadb:11.4 (11.4.14), as CI
+    port=3306
+    args=(-e MARIADB_ROOT_PASSWORD="$PASSWORD" -e MARIADB_DATABASE=bast_test)
+    ready=(healthcheck.sh --connect --innodb_initialized)
+    extra=mysql
+    url_for() { echo "mariadb+asyncmy://root:$PASSWORD@127.0.0.1:$1/bast_test?charset=utf8mb4"; }
+    ;;
+  mssql)
+    image=mcr.microsoft.com/mssql/server@sha256:4525e3efac9f3e241cb003bb2ff2a82818b502f37e12049d788b1a9fa7e13b7f  # 2022 CU28, as CI
+    port=1433
+    args=(--platform linux/amd64 -e ACCEPT_EULA=Y -e MSSQL_SA_PASSWORD="$MSSQL_PASSWORD")
+    sqlcmd=(/opt/mssql-tools18/bin/sqlcmd -C -S 127.0.0.1 -U sa -P "$MSSQL_PASSWORD" -b)
+    ready=("${sqlcmd[@]}" -Q "SELECT 1")
+    extra=mssql
+    # TrustServerCertificate=yes: the container's TLS certificate is self-signed, and ODBC Driver 18 verifies
+    # by default. It turns the verification off, so it is for this throwaway container only, never production.
+    url_for() {
+      echo "mssql+aioodbc://sa:$MSSQL_PASSWORD@127.0.0.1:$1/bast_test?driver=ODBC+Driver+18+for+SQL+Server&TrustServerCertificate=yes"
+    }
+    ;;
+  *) usage ;;
+esac
+
+# BAST_TEST_PREFIX (default bast) names the containers, the runner image and its cache volume, so two
+# checkouts (or two people on one machine) can each run their own: BAST_TEST_PREFIX=mine scripts/test-db ...
+prefix=${BAST_TEST_PREFIX:-bast}
+[[ $prefix =~ ^[a-z0-9][a-z0-9_.-]*$ ]] || { echo "BAST_TEST_PREFIX must be lower-case letters, digits, '.', '_' or '-'" >&2; exit 2; }
+name=$prefix-test-$db
+runner=$prefix-test-runner
+
+case $action in
+  start)
+    if docker container inspect "$name" >/dev/null 2>&1; then
+      echo "$name is already running; stop it first: $0 stop $db" >&2
+      exit 1
+    fi
+    docker run -d --rm --name "$name" -p "127.0.0.1::$port" "${args[@]}" "$image" >/dev/null
+    printf 'waiting for %s' "$name" >&2
+    for _ in $(seq 1 120); do
+      if docker exec "$name" "${ready[@]}" >/dev/null 2>&1; then
+        break
+      fi
+      printf '.' >&2
+      sleep 2
+    done
+    echo >&2
+    if ! docker exec "$name" "${ready[@]}" >/dev/null 2>&1; then
+      echo "$name did not become ready; see: docker logs $name" >&2
+      exit 1
+    fi
+    if [[ $db == mssql ]]; then
+      # The image has no POSTGRES_DB equivalent: create the test database, with read committed
+      # snapshot isolation (RCSI), which Bast requires on SQL Server: readers do not wait on writers.
+      docker exec "$name" "${sqlcmd[@]}" -Q "IF DB_ID('bast_test') IS NULL CREATE DATABASE bast_test" >/dev/null
+      docker exec "$name" "${sqlcmd[@]}" -Q "ALTER DATABASE bast_test SET READ_COMMITTED_SNAPSHOT ON" >/dev/null
+    fi
+    host_port=$(docker port "$name" "$port/tcp" | head -n1 | sed 's/.*://')
+    echo "export TEST_DATABASE_URL='$(url_for "$host_port")'"
+    ;;
+  stop)
+    docker rm -f "$name" >/dev/null
+    echo "removed $name" >&2
+    ;;
+  test)
+    docker container inspect "$name" >/dev/null 2>&1 || { echo "start it first: $0 start $db" >&2; exit 1; }
+    # Python 3.13 on Debian 12 with uv and the ODBC driver, as CI installs it: Microsoft's key file must hold
+    # exactly one key, with its published fingerprint, and the apt source line is written here, not downloaded (libatomic1 for pyright's node) (cached after the first build).
+    docker build --quiet --platform linux/amd64 -t "$runner" - >/dev/null <<'DOCKERFILE'
+# python:3.13-slim-bookworm, pinned by digest (multi-arch index)
+FROM python@sha256:f0fa218d5b06f9b9235024fa061cde2cb141f726de52134471053d2d9b5324a3
+RUN apt-get update && apt-get install -y --no-install-recommends curl gnupg ca-certificates libatomic1 \
+ && curl -fsSL https://packages.microsoft.com/keys/microsoft.asc -o /tmp/microsoft.asc \
+ && gpg --show-keys --with-colons /tmp/microsoft.asc \
+    | awk -F: '$1=="pub"{n++; want=1; next} want&&$1=="fpr"{fpr=$10; want=0} END{exit !(n==1 && fpr=="BC528686B50D79E339D3721CEB3E94ADBE1229CF")}' \
+ && gpg --dearmor -o /usr/share/keyrings/microsoft-prod.gpg /tmp/microsoft.asc \
+ && echo "deb [arch=amd64 signed-by=/usr/share/keyrings/microsoft-prod.gpg] https://packages.microsoft.com/debian/12/prod bookworm main" \
+    > /etc/apt/sources.list.d/mssql-release.list \
+ && apt-get update && ACCEPT_EULA=Y apt-get install -y --no-install-recommends msodbcsql18 \
+ && rm -rf /var/lib/apt/lists/*
+# uv 0.11.21 (as CI pins it) from Astral's image, by digest; /cache (a named volume: the venv and uv's
+# cache) is writable by the caller's uid.
+COPY --from=ghcr.io/astral-sh/uv@sha256:ff07b86af50d4d9391d9daf4ff89ce427bc544f9aae87057e69a1cc0aa369946 /uv /uvx /usr/local/bin/
+RUN mkdir -m 1777 /cache
+DOCKERFILE
+    root=$(cd "$(dirname "$0")/.." && pwd)
+    # The runner joins the database container's network namespace, so the database is on its own port.
+    docker run --rm --init --name "$runner-$db" --platform linux/amd64 --network "container:$name" \
+      --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$root:/src" -w /src \
+      -v "$runner-cache:/cache" -e UV_PROJECT_ENVIRONMENT=/cache/venv -e UV_CACHE_DIR=/cache/uv \
+      -e PYTHONDONTWRITEBYTECODE=1 -e TEST_DATABASE_URL="$(url_for "$port")" -e TEST_REDIS_URL \
+      "$runner" sh -c 'uv sync --quiet --locked --extra dev --extra "$0" && uv run pytest -p no:cacheprovider "$@"' \
+      "$extra" "$@"
+    ;;
+  *) usage ;;
+esac

@@ -32,7 +32,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from bast._context import ANONYMOUS, Actor, RequestJoin
-from bast.errors import BastError, PolicyDenied
+from bast.errors import BastError, ConfigurationError, PolicyDenied
 
 if TYPE_CHECKING:
     from starlette.datastructures import Headers
@@ -49,8 +49,8 @@ if TYPE_CHECKING:
 class Caller:
     """Who a request is from, and which organization it acts in.
 
-    `pending_user_id`: a user whose token is valid but whose account (exists, is active) is not
-    checked yet; while it is set, `actor` must not be trusted. Only a step run by the doors' fold
+    `pending_user_id`: a user whose token is valid but whose account (exists, is active, still in the
+    token's session generation, `pending_generation`, which must be given with it) is not checked yet; while it is set, `actor` must not be trusted. Only a step run by the doors' fold
     (`bast.doors.run_caller_steps`, while `bast.doors.user_check_deferred()` is true) may return
     such a caller, leaving the check to a later step so it is done in the same query as that
     step's own lookup (the `auth` step leaves it for the `organizations` step). The fold refuses a
@@ -61,6 +61,17 @@ class Caller:
     actor: Actor = ANONYMOUS
     organization_id: int | None = None
     pending_user_id: int | None = None
+    pending_generation: int | None = None
+    """The session generation of the pending user's access token (`bast.auth.decode_access_claims`): the
+    account check refuses it unless it is the user row's current one (`users.session_generation`). Required
+    with `pending_user_id`: a caller step that defers the account check passes the token's generation along,
+    or the check could not refuse a token issued before the user was signed out everywhere."""
+
+    def __post_init__(self) -> None:
+        if self.pending_user_id is not None and self.pending_generation is None:
+            raise ConfigurationError(
+                "A Caller with pending_user_id needs pending_generation: the access token's session generation"
+            )
 
 
 class CallerDenied(PolicyDenied):
@@ -80,7 +91,10 @@ class CallerStep(Protocol):
 
         Pending users (`Caller.pending_user_id`): a step given a pending caller checks the account
         (or passes it on unchanged, if it does not look at users); a step returns a new pending
-        caller only while `bast.doors.user_check_deferred()` is true, and otherwise a checked one.
+        caller only while `bast.doors.user_check_deferred()` is true, and otherwise a checked one. A
+        pending caller carries the access token's session generation (`pending_generation`; a Caller
+        refuses `pending_user_id` without it), and the step that checks the account refuses the token unless
+        it is the user's current generation (`bast.auth.request.account_usable`).
         """
         ...
 
@@ -97,7 +111,10 @@ class SessionProvider(Protocol):
         context running on it, and no action has finished on it yet), `ctx` runs on that session
         instead: it begins the transaction if none is open, and on error rolls it back.
         "continue" (the caller lookup) leaves it open on a clean exit; "finish" (the action)
-        commits it and ends the request session's joining. Otherwise, as without it."""
+        commits it and ends the request session's joining. "follow_up" (a failed action's follow-up)
+        runs on it only while it is between transactions (the action's has just been rolled back),
+        in a transaction of its own that it commits: no second connection while the request holds
+        one. Otherwise, as without it."""
         ...
 
     def request(self) -> AbstractAsyncContextManager[None]:

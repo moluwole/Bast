@@ -32,7 +32,8 @@ ACCESS_TOKEN_TYPE = "access"
 def mint_token(user_id: int, app_key: str, *, ttl: int = 24 * 3600) -> str:
     """An HS256 access token for `user_id`, with the claims Bast's own access tokens carry."""
     now = int(time.time())
-    claims = {"sub": str(user_id), "iat": now, "exp": now + ttl, "typ": ACCESS_TOKEN_TYPE}
+    # "gen": the user's session generation (seeded users are in generation 0).
+    claims = {"sub": str(user_id), "iat": now, "exp": now + ttl, "typ": ACCESS_TOKEN_TYPE, "gen": 0}
     return jwt.encode(claims, app_key, algorithm="HS256")  # pyright: ignore[reportUnknownMemberType]
 
 

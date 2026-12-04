@@ -15,6 +15,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Final, Literal, Self
 from uuid import UUID
 
+from bast.errors import AUDITED_NAME_LENGTH
 from bast._context import Actor, current_context
 from bast.database.session import write_session
 from bast.hooks import AuditRecord
@@ -32,6 +33,8 @@ _SENSITIVE: Final = re.compile(
 )
 _ERROR_CLASS: Final = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$")
 _OUTCOMES: Final = ("succeeded", "denied", "failed")
+ERROR_LENGTH: Final = 200
+"""The `error` column's length; a longer exception class name is cut to it."""
 
 
 class AuditEntry(Model):
@@ -45,12 +48,12 @@ class AuditEntry(Model):
     organization_id: int | None  # the FK column, declared so readers (and apps without organizations) keep it
     actor_type: str
     actor_id: str | None
-    action: str
+    action: str = field(max_length=AUDITED_NAME_LENGTH)
     via: str
     record_id: int | None
     inputs: dict[str, Any]
     outcome: Literal["succeeded", "denied", "failed"]
-    error: str | None
+    error: str | None = field(max_length=ERROR_LENGTH)
 
     class Meta:
         table = "bast_audit_entries"
@@ -125,7 +128,7 @@ async def record(
         record_id=record_id,
         inputs=redact(inputs),
         outcome=outcome,
-        error=error,
+        error=error if error is None else error[:ERROR_LENGTH],
     )
     async with write_session() as session:
         session.add(entry)

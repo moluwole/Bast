@@ -10,6 +10,7 @@ organization (and whose downgrade restores the app-wide state). The project is a
 
 import asyncio
 import importlib
+import importlib.util
 import os
 import sys
 from collections.abc import Awaitable, Callable, Iterator
@@ -46,7 +47,7 @@ from bast.models.fields import field
 
 class Customer(Model):
     name: str
-    email: str = field(unique=True)
+    email: str = field(unique=True, max_length=320)
 
     class Meta:
         expose = ["list", "get", "create"]
@@ -177,7 +178,19 @@ def _columns(table: str) -> dict[str, dict[str, Any]]:
 
 
 def _uniques(table: str) -> set[str]:
-    return _in_database(_url(), lambda conn: {str(u["name"]) for u in inspect(conn).get_unique_constraints(table)})
+    """The unique constraints' names. SQLAlchemy does not reflect them on SQL Server: there they are read
+    from `sys.key_constraints` (type UQ), so a plain unique index does not count."""
+
+    def names(conn: Connection) -> set[str]:
+        if conn.dialect.name == "mssql":
+            rows = conn.execute(
+                text("SELECT name FROM sys.key_constraints WHERE type = 'UQ' AND parent_object_id = OBJECT_ID(:t)"),
+                {"t": table},
+            )
+            return {str(row[0]) for row in rows}
+        return {str(u["name"]) for u in inspect(conn).get_unique_constraints(table)}
+
+    return _in_database(_url(), names)
 
 
 def _revisions(project: Path) -> list[Path]:
@@ -398,3 +411,85 @@ def test_backfill_with_audit_downgrades_and_upgrades_again(project_db: Path) -> 
     ((again_id,),) = _rows("SELECT id FROM organizations")
     assert _rows("SELECT DISTINCT organization_id FROM customers") == [(again_id,)]
     assert "No changes detected" in _ok("migration:create", "-m", "after the second backfill").output
+
+
+def _conn_dialect() -> str:
+    return _in_database(_url(), lambda conn: conn.dialect.name)
+
+
+def _written_backfill(project: Path) -> Path:
+    _set_features(project, AUDITED)
+    _project_with_rows(project)
+    _set_features(project, AUDITED_WITH)
+    before = _revisions(project)
+    _ok("organizations:backfill", "--name", "Acme")
+    [written] = [path for path in _revisions(project) if path not in before]
+    return written
+
+
+def test_backfill_uses_connection_dialect(project_db: Path) -> None:
+    """Whether the audit log's `organization_id` needs a type change is decided when the migration runs, by
+    the live connection's dialect (not by a pair of dialects chosen when it was written)."""
+    import sqlalchemy as sa
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+
+    from bast.models.fields import ID_TYPE
+
+    written = _written_backfill(project_db)
+    source = written.read_text()
+    assert "_differs(" in source
+    spec = importlib.util.spec_from_file_location("backfill_under_test", written)
+    assert spec is not None and spec.loader is not None
+    migration = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(migration)
+
+    def differs(conn: Connection) -> bool:
+        with Operations.context(MigrationContext.configure(conn)):
+            return migration._differs(sa.BigInteger(), ID_TYPE)  # pyright: ignore[reportPrivateUsage]
+
+    # ID_TYPE is BIGINT everywhere but SQLite (INTEGER, for its rowid alias).
+    assert _in_database(_url(), differs) is (_conn_dialect() == "sqlite")
+
+
+def test_backfill_warns_on_non_transactional_ddl(project_db: Path) -> None:
+    """MySQL, MariaDB and Oracle cannot roll a failed DDL migration back: say so when the backfill is written
+    and once before it runs (the migration environment says it, the migration itself no longer does).
+    Databases with transactional DDL print nothing."""
+    _set_features(project_db, AUDITED)
+    _project_with_rows(project_db)
+    _set_features(project_db, AUDITED_WITH)
+    written = _ok("organizations:backfill", "--name", "Acme")
+    ran = _ok("migration:run")
+    warned = _conn_dialect() in ("mysql", "mariadb")
+    for output in (written.output, ran.output):
+        assert output.count("Alembic cannot roll them back") == (1 if warned else 0), output
+
+
+def test_backfill_server_defaults_follow_the_live_database(project_db: Path) -> None:
+    """The timestamp server defaults of the tables the backfill creates are the database's own UTC clock,
+    chosen when the migration runs: written as one dialect's SQL (Postgres' `now()`), SQL Server refused
+    the migration ("'now' is not a recognized built-in function name")."""
+    source = _written_backfill(project_db).read_text()
+    assert "server_default=_utc_now()" in source
+    assert "sa.text('now()')" not in source
+    for dialect, sql in {
+        "postgresql": "now()",
+        "sqlite": "CURRENT_TIMESTAMP",
+        "mysql": "UTC_TIMESTAMP(6)",
+        "mariadb": "UTC_TIMESTAMP(6)",
+        "mssql": "SYSUTCDATETIME()",
+        "oracle": "CURRENT_TIMESTAMP",
+    }.items():
+        assert f"{dialect!r}: {sql!r}" in source, dialect
+    assert 'UTC_NOW_SQL.get(op.get_bind().dialect.name, "CURRENT_TIMESTAMP")' in source  # any other dialect
+
+
+def test_backfill_migration_imports_nothing_from_bast(project_db: Path) -> None:
+    """A generated migration depends only on Alembic and SQLAlchemy: a later rename inside Bast must not
+    break `panther migration:*` in user projects. Dialect facts are written into it as literals."""
+    source = _written_backfill(project_db).read_text()
+    assert "from bast" not in source
+    assert "import bast" not in source
+    ran = _ok("migration:run")  # and it still runs on this database
+    assert "Migrated to head" in ran.output

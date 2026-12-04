@@ -234,7 +234,7 @@ def test_string_annotations_and_field_options() -> None:
     class DeclNote(Model):
         customer: "Customer | None"
         body: str = field(max_length=200, index=True)
-        tag: str = field(unique=True, default="general")
+        tag: str = field(unique=True, max_length=40, default="general")
         extra: "dict[str, Any] | None" = None
         flagged: bool = False
         due: datetime | None = None

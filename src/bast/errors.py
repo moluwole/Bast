@@ -1,6 +1,26 @@
 """Framework errors. Each carries a stable machine `code` and an HTTP `status`."""
 
-from typing import Any
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Final, Self
+
+if TYPE_CHECKING:
+    from bast._context import Actor, Context
+
+
+AUDITED_NAME_LENGTH: Final = 200
+"""The longest action name or follow-up label: the audit log's `action` column. A longer one is refused when it
+is declared, rather than failing every audit write later."""
+
+
+@dataclass(frozen=True)
+class FollowUp:
+    """Framework-internal: work an error carries out of a failing action (see `BastError.after_rollback`)."""
+
+    work: "Callable[[Context], Awaitable[None]]"
+    actor: "Actor"
+    label: str
+    org: int | None = None
 
 
 class BastError(Exception):
@@ -15,8 +35,39 @@ class BastError(Exception):
     def __init__(self, message: str = "") -> None:
         super().__init__(message or self.default_message)
         self.message: str = message or self.default_message
+        self.follow_ups: list[FollowUp] = []
 
     default_message: str = "Internal error"
+
+    def after_rollback(
+        self, work: "Callable[[Context], Awaitable[None]]", *, actor: "Actor", label: str, org: int | None = None
+    ) -> Self:
+        """Framework-internal: not public API, and it may change without notice (Bast's own `Refresh` is its
+        only caller). Carry `work` out of the action: once the pipeline has rolled the action's context back, it runs
+        `work` in a context of its own (for `actor` in `org`, committed), then audits the action. For what
+        must outlast a refusal (Refresh revokes a reused token's family): the action's own writes never do.
+
+        - `work` must be idempotent: a job whose action fails is retried, and each attempt runs it again.
+        - The follow-ups of one failed action share one time budget: what is left of the action's time
+          limit, but at least `bast.pipeline.FOLLOW_UP_FLOOR` (5 s) and at most `FOLLOW_UP_TIMEOUT` (30 s).
+        - It is audited as `label` (with the action's door): succeeded when it wrote, failed (with the
+          error's class) whenever it fails. An Exception is logged and the next follow-up runs; the action's
+          error stands. A cancellation propagates after the action's own audit entry is written; the
+          follow-ups after it are skipped (and logged as skipped).
+        - The events it emits are dispatched after the action is audited and its request connection released.
+        - Only the follow-ups of the error that leaves the action run, recorded as it leaves (and those of
+          the errors inside it, for an exception group). An error the action catches runs none; one it
+          converts in an `except` block runs none either: only the new error's own follow-ups run. If the
+          time limit ends during the rollback, the recorded follow-ups still run (under the floor).
+        - It runs once per raised error, however many pipelines the error passes through. In a nested pipeline
+          (an action that runs another through `run_action`) it runs when the inner action fails, while the
+          outer action's transaction is still open: it must not need rows that transaction has locked.
+        - Inside a REST request it runs on the request's own connection (the rollback has just freed it), in a
+          transaction of its own; elsewhere the action's session is already closed, and it opens its own."""
+        if len(label) > AUDITED_NAME_LENGTH:
+            raise ConfigurationError(f"A follow-up label is at most {AUDITED_NAME_LENGTH} characters (the audit log's)")
+        self.follow_ups.append(FollowUp(work, actor, label, org))
+        return self
 
 
 class Unauthenticated(BastError):
@@ -56,6 +107,18 @@ class InvalidInput(BastError):
     def __init__(self, message: str = "", details: Any = None) -> None:
         super().__init__(message)
         self.details: Any = details
+
+
+class Busy(BastError):
+    """The database could not give the request a lock in time (`DATABASE_LOCK_TIMEOUT`, or a busy SQLite):
+    nothing was changed, and the same request may well succeed in a moment. REST answers 503 with
+    `Retry-After`; it is not logged as a server error."""
+
+    code = "busy"
+    status = 503
+    default_message = "The database is busy; try again in a moment"
+    retry_after: int = 1
+    """Seconds a client should wait before it retries (the `Retry-After` header)."""
 
 
 class MissingContextError(BastError):

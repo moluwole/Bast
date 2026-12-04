@@ -42,6 +42,7 @@ Alembic's configuration is built in memory; no `alembic.ini` is written.
 
 import asyncio
 import importlib
+import inspect
 import keyword
 import os
 import re
@@ -54,7 +55,7 @@ from importlib import resources
 from string import Template
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, quote, quote_plus, unquote, urlsplit
 
 import click
 from granian import Granian
@@ -146,8 +147,12 @@ class DatabaseUnreachable(click.ClickException):
     """The database connection could not be established (raised by the migration environment)."""
 
     def __init__(self, exc: Exception) -> None:
+        from bast.database.engine import tls_hint  # SQLAlchemy is loaded: the environment raised this
+
+        hint = tls_hint(exc)
         super().__init__(
             f"Could not reach the database: {type(exc).__name__} (details withheld: they may contain the database URL)"
+            + (f". {hint}" if hint else "")
         )
 
 
@@ -195,12 +200,37 @@ def _url_secrets(*urls: str | None) -> list[str]:
             password = None
         if password:
             found.update((password, unquote(password)))
+        found.update(_odbc_secrets(url))
     return sorted(found, key=len, reverse=True)
 
 
+_ODBC_PASSWORD = re.compile(r"(?:^|;)\s*(?:PWD|PASSWORD)\s*=\s*(\{(?:[^}]|\}\})*\}|[^;]*)", re.IGNORECASE)
+
+
+def _odbc_secrets(url: str) -> set[str]:
+    """What an `odbc_connect=` query value (SQL Server) hides: the whole value as written, decoded
+    and re-encoded, and the `PWD=` / `Password=` inside it (braced or not)."""
+    try:
+        values = parse_qs(urlsplit(url).query).get("odbc_connect", [])
+    except ValueError:
+        return set()
+    found: set[str] = set()
+    for odbc in values:
+        found.update((odbc, quote(odbc), quote_plus(odbc)))
+        for match in _ODBC_PASSWORD.finditer(odbc):
+            raw = match.group(1)
+            password = raw[1:-1].replace("}}", "}") if raw.startswith("{") else raw
+            for secret in (raw, password):
+                if secret:
+                    found.update((secret, quote(secret), quote_plus(secret)))
+    return found
+
+
 def _hide(text: str, secrets: list[str]) -> str:
+    """`text` with every secret (a URL, a password, an ODBC string) replaced by `***` where it stands whole: not
+    inside a longer run of letters and digits (a one-letter password must not mangle every word holding it)."""
     for secret in secrets:
-        text = text.replace(secret, "***")
+        text = re.sub(rf"(?<![A-Za-z0-9]){re.escape(secret)}(?![A-Za-z0-9])", "***", text)
     return text
 
 
@@ -422,7 +452,21 @@ def organizations_backfill(ctx: click.Context, name: str, slug: str | None) -> N
         raise click.UsageError(f"Could not write the backfill: {exc}") from exc
     click.echo(f"Created {path.relative_to(Path.cwd())}")
     click.echo(f"Every existing row and user moves into the organization {name!r} ({slug}).")
+    warning = _ddl_warning(app.settings.database_url)
+    if warning:
+        click.echo(warning, err=True)
     click.echo("Review it, then run `panther migration:run`.")
+
+
+def _ddl_warning(database_url: str | None) -> str | None:
+    """The warning for a database whose failed DDL cannot be rolled back (from the URL: nothing connects)."""
+    if not database_url:
+        return None
+    from sqlalchemy.engine import make_url
+
+    from bast.database.dialect import _ddl_warning as ddl_warning  # pyright: ignore[reportPrivateUsage]
+
+    return ddl_warning(make_url(database_url).get_backend_name())
 
 
 _KEY_LINE = re.compile(r"^APP_KEY=(.*)$", re.MULTILINE)
@@ -770,9 +814,27 @@ _MEMORY_COMMAND = "the memory driver keeps jobs in one process, so this command 
 
 def _queue_failure(exc: Exception, spec: str, what: str) -> click.ClickException:
     """A failure while talking to the queue, as one line that never carries the Redis URL."""
+    sqlalchemy_exc = sys.modules.get("sqlalchemy.exc")
+    if sqlalchemy_exc is not None and isinstance(exc, sqlalchemy_exc.SQLAlchemyError):
+        return click.ClickException(f"{what}: {type(exc).__name__} (details withheld: they may contain the database URL)")
+    if isinstance(exc, OSError):  # a socket error: from the database's driver or from Redis
+        return click.ClickException(
+            f"{what}: {type(exc).__name__} (details withheld: they may contain the database or Redis URL)"
+        )
     if isinstance(exc, _withheld_errors()):
         return click.ClickException(f"{what}: {type(exc).__name__} (details withheld: they may contain the Redis URL)")
     return click.ClickException(_mask(f"{what}: {type(exc).__name__}: {exc}", spec))
+
+
+async def _check_database_server(app: Bast) -> None:
+    """The database server's settings check (`Database.check_server`): a refusal (ConfigurationError) is the
+    command's one-line error. A server that cannot be reached is not refused here."""
+    if "database" not in app.features:
+        return
+    try:
+        await app.database.check_server()
+    except ConfigurationError as exc:
+        raise click.ClickException(exc.message) from None
 
 
 async def _closing(app: Bast, work: Awaitable[Any]) -> Any:
@@ -780,8 +842,11 @@ async def _closing(app: Bast, work: Awaitable[Any]) -> Any:
     from bast.hooks import get_hooks
 
     try:
+        await _check_database_server(app)  # SQL Server without RCSI (or TLS refused): stop before serving
         return await work
     finally:
+        if inspect.iscoroutine(work) and inspect.getcoroutinestate(work) == inspect.CORO_CREATED:
+            work.close()  # an early exit: it never started (and never warns that it was not awaited)
         for callback in reversed(get_hooks().shutdown):
             try:
                 await callback()
@@ -1010,6 +1075,16 @@ def run(ctx: click.Context, host: str, port: int, reload: bool) -> None:
     """Serve the app with Granian."""
     spec = _app_spec(ctx)
     target = _import_target(spec)
+    app = load_app(spec)
+    if "database" in app.features:
+        # The server-settings check before serving: a refusal is one error line, not a lifespan traceback.
+        async def check() -> None:
+            try:
+                await _check_database_server(app)
+            finally:
+                await app.database.engine.dispose()
+
+        asyncio.run(check())
     Granian(
         spec,
         address=host,

@@ -7,10 +7,16 @@ from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Any, Final, Literal, Union, get_args, get_origin
 
-from sqlalchemy import JSON, BigInteger, Boolean, Date, DateTime, Float, Integer, Numeric, String
+from sqlalchemy import JSON, BigInteger, Boolean, Date, DateTime, Float, Integer, Numeric, String, Text, func
+from sqlalchemy.dialects import mssql, mysql, oracle
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.engine import Dialect
+from sqlalchemy.ext.compiler import compiles
+from sqlalchemy.sql import expression
 from sqlalchemy.types import TypeDecorator, TypeEngine
+
+from bast._dialects import MYSQL_FAMILY, NAIVE_UTC
+from bast.errors import ConfigurationError
 
 DECIMAL_PRECISION: Final = 18
 DECIMAL_SCALE: Final = 2
@@ -109,19 +115,36 @@ class FieldSpec:
 
 
 class UTCDateTime(TypeDecorator[datetime]):
-    """Timezone-aware datetimes, stored and returned in UTC on every backend.
+    """Timezone-aware datetimes, stored and returned in UTC with microseconds on every backend.
 
-    Naive values are taken to already be UTC (SQLite returns naive values).
+    Postgres and SQLite keep `DateTime(timezone=True)` and Oracle `TIMESTAMP WITH TIME ZONE`; MySQL and MariaDB store
+    `DATETIME(6)` and SQL Server `DATETIME2(6)`, both as naive UTC (their plain DATETIME types drop
+    microseconds, which breaks cursors and `created_at` ordering). Naive values read back are taken
+    to already be UTC (SQLite and those two return naive values).
     """
 
     impl = DateTime(timezone=True)
     cache_ok = True
 
+    def load_dialect_impl(self, dialect: Dialect) -> TypeEngine[Any]:
+        if dialect.name in MYSQL_FAMILY:
+            return dialect.type_descriptor(mysql.DATETIME(fsp=6))
+        if dialect.name == "mssql":
+            return dialect.type_descriptor(mssql.DATETIME2(precision=6))
+        if dialect.name == "oracle":  # plain DateTime is DATE there: no fractional seconds
+            return dialect.type_descriptor(oracle.TIMESTAMP(timezone=True))
+        return dialect.type_descriptor(DateTime(timezone=True))
+
     def process_bind_param(self, value: datetime | None, dialect: Dialect) -> datetime | None:
-        return _as_utc(value)
+        value = _as_utc(value)
+        if value is not None and dialect.name in NAIVE_UTC:
+            return value.replace(tzinfo=None)
+        return value
 
     def process_result_value(self, value: Any, dialect: Dialect) -> datetime | None:
         return _as_utc(value)
+
+
 
 
 def _as_utc(value: datetime | None) -> datetime | None:
@@ -175,16 +198,97 @@ _SCALAR_TYPES: Final[dict[Any, TypeEngine[Any]]] = {
 }
 
 
-def column_type(python_type: Any, max_length: int | None) -> TypeEngine[Any]:
-    """The column type for a (non-optional) field type, or UnsupportedType."""
+def column_type(python_type: Any, max_length: int | None, *, keyed: bool = False) -> TypeEngine[Any]:
+    """The column type for a (non-optional) field type, or UnsupportedType. `keyed`: the column is unique,
+    indexed or part of a unique key (a string then compares exactly on SQL Server too: `_portable_string`)."""
     if python_type is str:
-        return String(max_length)
+        return _portable_string(max_length, exact=keyed)
     if max_length is not None:
         raise UnsupportedType
-    if literal_values(python_type) is not None:
-        return String()
+    choices = literal_values(python_type)
+    if choices is not None:
+        return _portable_string(max(len(choice) for choice in choices), exact=keyed)
     if is_json_dict(python_type):
         return JSON().with_variant(JSONB(), "postgresql")
     if isinstance(python_type, type) and python_type in _SCALAR_TYPES:
         return _SCALAR_TYPES[python_type]
     raise UnsupportedType
+
+
+MYSQL_COLLATION: Final = "utf8mb4_bin"
+MSSQL_COLLATION: Final = "Latin1_General_100_CS_AS_SC"
+MSSQL_EXACT_COLLATION: Final = "Latin1_General_100_BIN2"
+"""SQL Server's collation for a unique, indexed or keyed string: binary (UTF-16 code units, as NVARCHAR
+stores them), so two values are equal only when they are the same text. The linguistic collation above
+equates full-width and half-width letters, hiragana and katakana, ignorable characters (a soft hyphen)
+with none, `ß` with `ss`, and canonically equivalent spellings; an identity (an email, a slug, a token
+hash) must not."""
+MAX_KEY_LENGTH: Final = 768
+"""The longest indexed `str`: MySQL's 3072-byte key limit over utf8mb4's 4 bytes a character."""
+TENANT_KEY_LENGTH: Final = 766
+"""The longest unique `str` of a tenant model, keyed with `organization_id` (8 bytes): 8 + 4 x 766 <= 3072."""
+
+
+def _portable_string(length: int | None, *, exact: bool = False) -> TypeEngine[str]:
+    """The one place a string column type is decided.
+
+    Equality and uniqueness are case- and accent-sensitive on every database, as on Postgres:
+    MySQL and MariaDB use `utf8mb4_bin`; SQL Server uses `NVARCHAR` (so non-Latin text survives)
+    with a case- and accent-sensitive collation that handles supplementary characters, and, for an
+    `exact` column (unique, indexed or keyed), the binary `MSSQL_EXACT_COLLATION`.
+    """
+    base: TypeEngine[str] = Text() if length is None else String(length)
+    return base.with_variant(
+        mysql.TEXT(charset="utf8mb4", collation=MYSQL_COLLATION)
+        if length is None
+        else mysql.VARCHAR(length, charset="utf8mb4", collation=MYSQL_COLLATION),
+        "mysql",
+        "mariadb",
+    ).with_variant(mssql.NVARCHAR(length, collation=MSSQL_EXACT_COLLATION if exact else MSSQL_COLLATION), "mssql")
+
+
+def string_type(
+    *, max_length: int | None, indexed: bool, model: str, field: str, tenant_unique: bool = False
+) -> TypeEngine[str]:
+    """`Text` for a free-text `str`, `String(max_length)` for a bounded one (see `_portable_string`).
+
+    A `str` that is unique, indexed or part of a key must be bounded, and no longer than
+    `MAX_KEY_LENGTH` (`TENANT_KEY_LENGTH` when `tenant_unique`: the key also holds the 8-byte
+    `organization_id`): MySQL and SQL Server cannot index unbounded or very long text, so the model
+    is refused up front on every database.
+    """
+    if indexed:
+        if max_length is None:
+            raise ConfigurationError(f"{model}.{field}: a unique or indexed str field needs a length: add max_length")
+        limit = TENANT_KEY_LENGTH if tenant_unique else MAX_KEY_LENGTH
+        if max_length > limit:
+            raise ConfigurationError(
+                f"{model}.{field}: a unique or indexed str field can be at most {limit} characters "
+                f"(MySQL's key length limit{', less the organization_id in a tenant model' if tenant_unique else ''}); "
+                f"lower max_length"
+            )
+    return _portable_string(max_length, exact=indexed)
+
+
+class server_utc_now(expression.FunctionElement[datetime]):  # noqa: N801
+    """The database's current UTC time, for `server_default`: `now()` where that is UTC (it is not
+    on MySQL, MariaDB and SQL Server, whose own clocks follow the server's time zone)."""
+
+    type = DateTime()
+    inherit_cache = True
+
+
+@compiles(server_utc_now)
+def _utc_now_default(element: Any, compiler: Any, **kw: Any) -> str:
+    return compiler.process(func.now(), **kw)
+
+
+@compiles(server_utc_now, "mysql")
+@compiles(server_utc_now, "mariadb")
+def _utc_now_mysql(element: Any, compiler: Any, **kw: Any) -> str:
+    return "UTC_TIMESTAMP(6)"
+
+
+@compiles(server_utc_now, "mssql")
+def _utc_now_mssql(element: Any, compiler: Any, **kw: Any) -> str:
+    return "SYSUTCDATETIME()"

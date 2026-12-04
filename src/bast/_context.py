@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 
 ActorType = Literal["user", "api_key", "agent", "system", "anonymous"]
 Via = Literal["rest", "graphql", "tool", "internal", "job"]
-RequestJoin = Literal["continue", "finish"]
+RequestJoin = Literal["continue", "finish", "follow_up"]
 """How a context joins the REST request's session (see `bast.hooks.SessionProvider.scope`)."""
 
 
@@ -147,9 +147,9 @@ async def open_context(
     `organizations` feature `org` must be None (else ConfigurationError): a context's
     `organization_id` is always None then.
 
-    `join_request` is passed only by the pipeline (the action, "finish") and the shared caller
-    lookup ("continue"): inside a REST request they run on the request's one session (see
-    `bast.hooks.SessionProvider`). Every other context opens a session of its own.
+    `join_request` is passed only by the pipeline (the action, "finish"; a failed action's follow-ups,
+    "follow_up") and the shared caller lookup ("continue"): inside a REST request they run on the
+    request's one session (see `bast.hooks.SessionProvider`). Every other context opens a session of its own.
     """
     from bast.hooks import get_hooks  # bast.hooks imports this module
 

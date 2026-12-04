@@ -105,8 +105,12 @@ async def test_find_by_id_is_one_scoped_lookup_without_ordering(database: Databa
         event.remove(database.engine.sync_engine, "before_cursor_execute", record)
     lookups = [s for s in statements if s.lstrip().upper().startswith("SELECT")]
     assert len(lookups) == 2
+    mssql = database.engine.dialect.name == "mssql"
     for sql in lookups:
-        assert "organization_id" in sql and "LIMIT" in sql.upper() and "ORDER BY" not in sql.upper()
+        upper = sql.upper()
+        # At most one row: SQL Server's TOP 1, LIMIT everywhere else.
+        one_row = upper.lstrip().startswith("SELECT TOP") if mssql else "LIMIT" in upper
+        assert "organization_id" in sql and one_row and "ORDER BY" not in upper, sql
 
 
 async def test_flush_checks_still_run_with_organizations(database: Database) -> None:

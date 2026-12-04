@@ -24,6 +24,7 @@ platform and keep secrets out of files you deploy. Every process needs the same 
 |---|---|
 | `APP_KEY` | At least 32 random bytes (`panther generate:key` writes one). It signs access tokens, jobs and local storage links. Keep it secret and stable: rotating it invalidates every access token (clients must use their refresh token), every job still queued (drain the queue first) and every local storage link already handed out. |
 | `DATABASE_URL` | A server database, such as `postgresql+asyncpg://user:password@host/dbname`, with `pip install "Bast[postgres]"`. SQLite allows a single writer: it is for development and tests. |
+| `DATABASE_LOCK_TIMEOUT` | Recommended on PostgreSQL and SQL Server: the seconds a statement may wait for a lock before the request fails with a 503, such as `5`. Unset, those databases wait with no limit, so one stuck transaction can hang requests, and `panther run` warns at start-up. MySQL and MariaDB already give up after their own `innodb_lock_wait_timeout`. See [Database](modules.md#database). |
 | `APP_MODULE` | Where your app is, such as `app:app` (the default) or `shop.app:app`. This one is read by the `panther` command itself, not from `.env`: set it as a real environment variable, or pass `--app shop.app:app`. |
 | `QUEUE_DRIVER`, `REDIS_URL` | With the `jobs` feature: `redis` (the default) and a URL with a password, such as `redis://:PASSWORD@host:6379/0`. `memory` is for tests; `panther worker` refuses it. |
 | `APP_URL` | With the `storage` feature's local disk: where users reach the app (`https://api.example.com`). Local download and upload links point there. Bast warns at start-up while it is still the default. |
@@ -63,8 +64,16 @@ panther run --host 0.0.0.0 --port 8000
 ```
 
 ```text
+DATABASE_LOCK_TIMEOUT is not set: on PostgreSQL a statement waits for a lock with no limit, so a stuck transaction can hang requests. Set it (in seconds) to bound lock waits
+[INFO] Starting granian (main PID: 9317)
 [INFO] Listening at: http://0.0.0.0:8000
+[INFO] Spawning worker-1 with PID: 9319
+DATABASE_LOCK_TIMEOUT is not set: on PostgreSQL a statement waits for a lock with no limit, so a stuck transaction can hang requests. Set it (in seconds) to bound lock waits
+[INFO] Started worker-1
 ```
+
+The `DATABASE_LOCK_TIMEOUT` warning appears on PostgreSQL and SQL Server when `DATABASE_LOCK_TIMEOUT` is unset
+(once from the main process and once from each worker); set it and the output starts at `Starting granian`.
 
 `panther run` serves the app with Granian, in one process. Without `--host` it listens only on
 `127.0.0.1`, which a proxy or load balancer on another machine cannot reach. Never pass `--reload`
@@ -136,6 +145,11 @@ SIGTERM. More in [Recurring jobs](modules.md#recurring-jobs).
 - [ ] `APP_KEY` is random, at least 32 bytes, the same in every process, and kept secret.
 - [ ] `DATABASE_URL` points at a server database, not SQLite.
 - [ ] Migrations ran (`panther migration:run`) before the new version started.
+- [ ] On MySQL and MariaDB, the database was backed up before `migration:run`: it warns that DDL is not
+      transactional there, so a migration that fails part-way leaves the tables half-migrated.
+- [ ] On PostgreSQL and SQL Server, `DATABASE_LOCK_TIMEOUT` is set, so a stuck transaction cannot hang requests.
+- [ ] On SQL Server, the database has `READ_COMMITTED_SNAPSHOT ON` (Bast refuses to start without it; see
+      [Database](modules.md#database)).
 - [ ] `panther run` listens where your proxy can reach it, without `--reload`.
 - [ ] TLS, rate limiting and (if browsers call the API from another origin) CORS are handled in front.
 - [ ] With `jobs`: Redis is private and has a password; at least one `panther worker` is running.

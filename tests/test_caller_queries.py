@@ -418,12 +418,21 @@ async def test_pending_caller_never_reaches_run_action(
 async def test_pending_caller_from_any_step_is_refused(database: Database) -> None:
     class Pending:
         async def resolve(self, spec: Any, headers: Any, caller: Caller) -> Caller:
-            return Caller(Actor(type="user", id="1"), None, pending_user_id=1)
+            return Caller(Actor(type="user", id="1"), None, pending_user_id=1, pending_generation=0)
 
     get_hooks().callers = (Pending(),)
     with pytest.raises(ConfigurationError):
         await run_caller_steps(spec("count_orders"), Headers({}))
     assert Caller() == Caller(ANONYMOUS, None)
+
+
+def test_a_pending_caller_needs_the_token_s_generation() -> None:
+    """A caller step that defers the account check must pass the access token's session generation: without
+    it the later check could not refuse a token from before a sign-out (round 3)."""
+    with pytest.raises(ConfigurationError, match="pending_generation"):
+        Caller(Actor(type="user", id="1"), None, pending_user_id=1)
+    assert Caller(Actor(type="user", id="1"), None, pending_user_id=1, pending_generation=0).pending_generation == 0
+    assert Caller().pending_generation is None
 
 
 async def test_unauthenticated_from_shared_lookup_leaves_no_context(app_all: Bast, world: World) -> None:

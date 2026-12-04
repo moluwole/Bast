@@ -120,7 +120,7 @@ from bast.doors import (
     resolve_caller,
     served,
 )
-from bast.errors import BastError, ConfigurationError, InvalidInput
+from bast.errors import BastError, Busy, ConfigurationError, InvalidInput
 from bast.hooks import Caller
 from bast.pipeline import run_action
 from bast.serialization import to_jsonable
@@ -512,8 +512,8 @@ def _internal_error() -> GraphQLError:
 
 def _as_graphql_error(exc: Exception, where: str) -> GraphQLError:
     """A resolver's exception as the error the client may see (logging what it may not)."""
-    if isinstance(exc, BastError) and exc.status < 500:
-        return _client_error(exc)
+    if isinstance(exc, BastError) and (exc.status < 500 or isinstance(exc, Busy)):
+        return _client_error(exc)  # Busy: retryable, code "busy", no traceback
     logger.error("Unhandled error in %s", where, exc_info=exc)
     return _internal_error()
 

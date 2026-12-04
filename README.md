@@ -14,7 +14,8 @@ every door enforces the same rules without you wiring them up again. It gives yo
 
 - [Models, actions and policies defined once](docs/concepts.md#define-once), served over REST and GraphQL.
 - [Opt-in features](docs/concepts.md#features-are-opt-in): a small kernel, with everything else off until you list it.
-- [Database models, queries and migrations](docs/modules.md#database), with a transaction per action.
+- [Database models, queries and migrations](docs/modules.md#database), with a transaction per action, on PostgreSQL,
+  MySQL/MariaDB, SQL Server or SQLite (other SQLAlchemy async databases best-effort).
 - [Users, login and API keys](docs/modules.md#auth), with roles.
 - [Tenancy](docs/modules.md#organizations): every record and role belongs to an organization.
 - [An audit entry](docs/modules.md#audit) for every mutating action.

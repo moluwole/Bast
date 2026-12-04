@@ -78,3 +78,14 @@ def test_the_migration_and_the_backfill_share_one_lookup() -> None:
         "mssql": "SYSUTCDATETIME()",
         "oracle": "CURRENT_TIMESTAMP",
     }
+
+
+def test_the_ddl_warning_falls_back_to_always_when_alembic_has_no_step_planner(capsys: pytest.CaptureFixture[str]) -> None:
+    """Cody N-4: `warn_before_ddl` wraps a private Alembic attribute. If a later Alembic drops it, the
+    warning is printed at once (unconditionally) instead of the migration failing."""
+    from bast.models.migrate import warn_before_ddl
+
+    warn_before_ddl(SimpleNamespace(dialect=mysql.dialect()))  # no _migrations_fn
+    assert "Alembic cannot roll them back" in capsys.readouterr().err
+    warn_before_ddl(SimpleNamespace(dialect=postgresql.dialect()))
+    assert capsys.readouterr().err == ""

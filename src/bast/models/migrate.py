@@ -133,12 +133,16 @@ def warn_before_ddl(migration_context: Any) -> None:
     so it prints nothing. The migration environment calls it right after `context.configure(...)`.
 
     It wraps the context's step planner (`_migrations_fn`, which `run_migrations` calls once): Alembic has
-    no public hook that runs before the first step."""
-    steps = migration_context._migrations_fn  # noqa: SLF001
-    if steps is None:
-        return
+    no public hook that runs before the first step. If a later Alembic no longer has it, the warning is
+    printed at once, whether or not a revision then runs."""
     warning = ddl_warning(migration_context.dialect.name)
     if warning is None:
+        return
+    if not hasattr(migration_context, "_migrations_fn"):
+        print(warning, file=sys.stderr, flush=True)
+        return
+    steps: Any = getattr(migration_context, "_migrations_fn")
+    if steps is None:
         return
 
     def planned(heads: Any, context: Any) -> list[Any]:

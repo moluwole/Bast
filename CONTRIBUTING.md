@@ -9,7 +9,7 @@ Please follow the [Code of Conduct](CODE_OF_CONDUCT.rst) in issues, pull request
 1. Check the open issues first. If the bug is already reported, add your details to that issue.
 2. Open a new issue with a short, specific title.
 3. Say what you ran, what you expected, and what happened instead.
-4. Include the smallest code that reproduces it, the full traceback, your Python version and OS, and which database you used (SQLite or Postgres).
+4. Include the smallest code that reproduces it, the full traceback, your Python version and OS, and which database you used (SQLite, PostgreSQL, MySQL, MariaDB, SQL Server or another).
 
 Do not paste secrets: `APP_KEY`, database URLs with passwords, or tokens.
 
@@ -21,7 +21,7 @@ A large change, such as a new module or a change to what Bast guarantees, needs 
 
 ## Setting up
 
-You need Python 3.12 or newer. Postgres is optional; the test suite uses SQLite by default.
+You need Python 3.12 or newer. A server database is optional; the test suite uses SQLite by default.
 
 ```sh
 git clone https://github.com/moluwole/Bast.git
@@ -56,6 +56,14 @@ eval "$(scripts/test-db start mysql)"   # or postgres, mariadb, mssql
 uv run pytest -q
 scripts/test-db stop mysql               # removes the container and its data
 ```
+
+`scripts/test-db` takes a subcommand and a database (`postgres`, `mysql`, `mariadb` or `mssql`):
+
+| Command | What it does |
+|---|---|
+| `scripts/test-db start <database>` | starts the container on a free port (127.0.0.1 only) and prints `export TEST_DATABASE_URL='...'` |
+| `scripts/test-db test <database> [pytest args]` | runs the suite in a Linux container (Python 3.13, with Microsoft's ODBC driver) on the database's network; the container for the database must be started first |
+| `scripts/test-db stop <database>` | removes the container and its data |
 
 The containers are named `bast-test-<database>` and use the same images as CI. Each database needs its driver extra: `--extra postgres` for Postgres, `--extra mysql` for MySQL and MariaDB (`dev` already includes both), and `--extra mssql` for SQL Server. SQL Server also needs Microsoft's ODBC driver installed on your machine (`msodbcsql18`, from Microsoft's package repository or `brew install microsoft/mssql-release/msodbcsql18`); on Apple Silicon its image runs under emulation. Without the driver, run the suite inside a Linux container that has it and shares the database's network (the first run builds the image and installs the dependencies):
 

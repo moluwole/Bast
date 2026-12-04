@@ -224,9 +224,11 @@ async def _finish_failed(
 
     The audit entry and the release happen whatever the follow-ups do. When one raises a BaseException
     (a cancellation), or the action's audit write fails, the events of the follow-ups that already
-    committed are still dispatched (shielded) and the error propagates. A pending BaseException (that one, or the action's own cancellation)
-    always propagates: a failure to write the action's audit entry is then logged. Otherwise auditing
-    fails closed: the failure to write it is what surfaces."""
+    committed are still dispatched (shielded) and the error propagates.
+
+    A pending BaseException (that one, or the action's own cancellation) always propagates: a failure to
+    write the action's audit entry is then logged. Otherwise auditing fails closed: the failure to write
+    it is what surfaces."""
     emitted: list[tuple[str, Any]] = []
     pending: BaseException | None = None if isinstance(exc, Exception) else exc
     try:

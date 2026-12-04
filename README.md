@@ -114,7 +114,7 @@ features = ["database", "auth", "organizations", "audit", "jobs", "mail", "stora
 
 | Feature | Gives you | Needs |
 |---|---|---|
-| `database` | models, queries, migrations, a transaction per action | `DATABASE_URL`, `Bast[database]` and a driver (`Bast[postgres]` or `Bast[sqlite]`) |
+| `database` | models, queries, migrations, a transaction per action, on PostgreSQL, MySQL/MariaDB, SQL Server or SQLite (others best-effort) | `DATABASE_URL`, `Bast[database]` and a driver (`Bast[postgres]`, `Bast[mysql]`, `Bast[mssql]` or `Bast[sqlite]`) |
 | `auth` | users, login, API keys, roles | `database`, `APP_KEY` (32+ bytes), `Bast[auth]` |
 | `organizations` | tenancy: every record and role belongs to an organization | `auth` |
 | `audit` | one audit entry per mutating action | `database` |
@@ -221,8 +221,8 @@ Bast 2 is a first release. Know these before you depend on it:
 
 - Seven features exist (`database`, `auth`, `organizations`, `audit`, `jobs`, `mail`, `storage`).
   Notifications and reports are planned, not built.
-- Storage links are secrets that access logs record, S3 upload links cannot cap a file's size, and
-  local upload links can be reused until they expire: see [`docs/modules.md`](docs/modules.md#storage).
+- Storage links are secrets that access logs record, and local upload links can be reused until they
+  expire: see [`docs/modules.md`](docs/modules.md#storage).
 - Turning `organizations` on in a project that already has rows needs
   `panther organizations:backfill --name NAME` (`panther migration:create` refuses and says so);
   it puts every row and user in one organization.
@@ -258,8 +258,12 @@ Bast 2 is a first release. Know these before you depend on it:
   keep their clocks within two hours of each other.
 - There is no rate limiting and no CORS handling; put them in front (a proxy) or add them
   yourself.
-- SQLite is for development and tests (a single writer). Use Postgres in production
-  (`pip install "Bast[postgres]"`).
+- Four databases are tested on every change: PostgreSQL, MySQL/MariaDB, SQL Server and SQLite. Oracle,
+  CockroachDB and other SQLAlchemy async databases are best-effort: nothing tests them. SQLite is for
+  development and tests (a single writer); use a server database in production. String equality, trailing
+  spaces and sort order follow each database's own rules in a few places, DDL is not transactional on
+  MySQL, MariaDB and Oracle, and an existing database needs a few hand steps to move to this release:
+  see [`docs/modules.md`](docs/modules.md#database).
 
 ## History
 

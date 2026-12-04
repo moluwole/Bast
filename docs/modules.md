@@ -38,7 +38,7 @@ and a `.env` with a fresh `APP_KEY`.
 
 | Feature | Needs | Install extra | Settings |
 |---|---|---|---|
-| `database` | `DATABASE_URL` | `Bast[database]`, plus a driver: `Bast[postgres]` or `Bast[sqlite]` | `DATABASE_URL` |
+| `database` | `DATABASE_URL` | `Bast[database]`, plus a driver: `Bast[postgres]`, `Bast[mysql]` (MariaDB too), `Bast[mssql]`, `Bast[sqlite]` or `Bast[oracle]` | `DATABASE_URL`, `DATABASE_POOL_*`, `DATABASE_LOCK_TIMEOUT` |
 | `auth` | `database` | `Bast[auth]` | `APP_KEY` (at least 32 bytes), `ACCESS_TOKEN_TTL`, `REFRESH_TOKEN_TTL` |
 | `organizations` | `auth` | none beyond `auth` | `ORGANIZATION_HEADER` |
 | `audit` | `database` | none beyond `database` | none |
@@ -56,14 +56,197 @@ whatever is on; `.env.example` lists them with their defaults.
 record parameters on actions (an action that takes an `Order` is handed the loaded, policy-checked
 record), and `panther migration:*`.
 
-**Needs:** `DATABASE_URL`, `pip install "Bast[database]"` and the driver for your URL:
+**Needs:** `DATABASE_URL`, `pip install "Bast[database]"` and the driver for your URL (the table below).
 
-- `postgresql+asyncpg://user:password@host/dbname` with `pip install "Bast[postgres]"`
-- `sqlite+aiosqlite:///app.db` with `pip install "Bast[sqlite]"` (development and tests: one writer)
+Bast runs on any async SQLAlchemy database. Four are **supported**: the whole test suite runs on
+each of them, on every change. Everything else is **best-effort**.
 
-Migrations: `panther migration:create -m "message"` writes a migration for the difference between
+| Database | `DATABASE_URL` | Install | Tier |
+|---|---|---|---|
+| PostgreSQL 16 | `postgresql+asyncpg://user:password@host/dbname` | `pip install "Bast[postgres]"` (asyncpg) | supported |
+| MySQL 8.4 | `mysql+asyncmy://user:password@host/dbname?charset=utf8mb4` | `pip install "Bast[mysql]"` (asyncmy, cryptography) | supported |
+| MySQL 8.4, aiomysql driver | `mysql+aiomysql://user:password@host/dbname?charset=utf8mb4` | `pip install "Bast[mysql]"` (installs asyncmy, not aiomysql: add `aiomysql` yourself) | best-effort: the suite runs on asyncmy |
+| MariaDB 11.4 | `mariadb+asyncmy://user:password@host/dbname?charset=utf8mb4` | `pip install "Bast[mysql]"` | supported |
+| SQL Server 2022 | `mssql+aioodbc://user:password@host:1433/dbname?driver=ODBC+Driver+18+for+SQL+Server` | `pip install "Bast[mssql]"` (aioodbc), plus Microsoft's ODBC driver on the machine | supported |
+| SQLite | `sqlite+aiosqlite:///app.db` | `pip install "Bast[sqlite]"` (aiosqlite) | supported, for development and tests: one writer |
+| Oracle | `oracle+oracledb://user:password@host:1521/?service_name=NAME` | `pip install "Bast[oracle]"` (oracledb) | best-effort |
+| CockroachDB, others | the dialect's own async URL | install the dialect and its driver yourself | best-effort |
+
+- Every extra is `database` plus a driver: `postgres` (asyncpg), `sqlite` (aiosqlite), `mysql`
+  (asyncmy and `cryptography`, which MySQL 8's default `caching_sha2_password` login needs),
+  `mssql` (aioodbc) and `oracle` (oracledb). `Bast[all]` has `postgres`, `sqlite` and `mysql`; it does
+  not include `mssql` or `oracle`.
+- A URL whose scheme is in the table gets the friendly message when its driver is missing
+  (`'database' needs: pip install 'Bast[mysql]' (DATABASE_URL uses asyncmy)`). Any other scheme
+  is passed to SQLAlchemy as it is, with no such check.
+- Best-effort means the code is written to work there, but nothing tests it: you may meet a bug
+  that the supported databases do not have. Bug reports are welcome.
+- Add `?charset=utf8mb4` to a MySQL or MariaDB URL. Bast does not add or check it.
+- The tests also run on SQL Server through a Linux container: see
+  [CONTRIBUTING](../CONTRIBUTING.md#running-the-checks) and `scripts/test-db`.
+
+### Connection settings
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `DATABASE_URL` | none | the database. Required by `database` |
+| `DATABASE_POOL_SIZE` | `5` | connections each process keeps open. At least 1 |
+| `DATABASE_MAX_OVERFLOW` | `10` | extra connections the pool may open under load. At least 0 |
+| `DATABASE_POOL_RECYCLE` | `1800` | seconds before a pooled connection is replaced. `-1` turns it off. Keep it below MySQL's `wait_timeout` and any proxy's idle limit |
+| `DATABASE_POOL_PRE_PING` | `true` | test a pooled connection before each use, and replace it if the server dropped it. It costs one round trip per checkout |
+| `DATABASE_LOCK_TIMEOUT` | unset | seconds a statement may wait for a lock before it fails (below) |
+
+The four pool settings apply to every server database. SQLite keeps its own pool and ignores them.
+A bad value (a pool size of `0`, say) stops the app at start-up. The pool is per process: the web app,
+`panther worker` and `panther scheduler` each have their own.
+
+**`DATABASE_LOCK_TIMEOUT`** is off by default. It is a number of seconds above zero and at most
+`2147483`. Fractions are allowed (MySQL and MariaDB round up). What it sets:
+
+| Database | What Bast sets on every new connection |
+|---|---|
+| PostgreSQL | `lock_timeout` |
+| SQL Server | `LOCK_TIMEOUT` (SQL Server waits forever without it) |
+| MySQL, MariaDB | `innodb_lock_wait_timeout` only, rounded up to whole seconds (at least 1). That covers row locks. Metadata locks follow `lock_wait_timeout`, which Bast does not set |
+| SQLite | `busy_timeout`, in place of the 5 second default |
+| Oracle and others | nothing |
+
+### Strings: types, collation and case
+
+Bast makes a string compare the same way on every database where it can: equal only when it is the
+same text, with the same case and accents, as on PostgreSQL.
+
+- MySQL and MariaDB columns are `utf8mb4` with the `utf8mb4_bin` collation.
+- SQL Server columns are `NVARCHAR` with `Latin1_General_100_CS_AS_SC`, so any script is stored.
+- A `str` with no `max_length` is `TEXT` (on SQL Server `NVARCHAR(MAX)`).
+- MySQL and MariaDB run in strict mode: Bast adds `STRICT_ALL_TABLES` to the server's own modes on
+  every connection, so a value that is too long is an error, never silently cut. This is for the app,
+  workers and scheduler. `panther migration:*` connects plainly and does not set it.
+
+What still differs, because the database's own rules decide it:
+
+| | PostgreSQL, SQLite | MySQL, MariaDB | SQL Server |
+|---|---|---|---|
+| Trailing spaces (`'a'` and `'a '`) | different | equal | equal |
+| Full-width and half-width letters | different | different | equal |
+| Sort order (`order_by` on a string) | the database's collation (SQLite: byte order) | `utf8mb4_bin`: by code point | `Latin1_General_100_CS_AS_SC`: dictionary order |
+
+Do not rely on a trailing space or a full-width letter to tell two values apart. A unique `email`
+on MySQL treats `ada@example.com` and `ada@example.com ` as one value.
+
+**`contains` is case-insensitive** on every database. It is `ilike`, with an explicit `ESCAPE '/'`:
+`%`, `_`, `[` and `/` in the search text match themselves. Bast never uses `LIKE BINARY`. PostgreSQL uses
+`ILIKE`. Elsewhere it is `lower(column) LIKE lower(pattern)`, so it works on a case-sensitive column.
+SQLite's `lower()` folds only ASCII letters (`A` to `Z`): `contains="é"` does not find `É` there. The
+other databases fold Unicode.
+
+```python
+await Customer.where(name__contains="ada").get()   # finds "Ada", "ADA" and "Granada"
+```
+
+### A unique or indexed string needs `max_length`
+
+A `str` field that is `unique=True` or `index=True` must have a `max_length`, and the model is refused
+at start-up without one:
+
+```python
+email: str = field(unique=True, max_length=320)    # fine
+slug: str = field(unique=True)                     # ConfigurationError: add max_length
+```
+
+The longest allowed is 768 characters. For a unique field on a tenant model (any model that is not
+`global_model = True`) it is 766. The reason is MySQL's 3072-byte key limit and `utf8mb4`'s 4 bytes a
+character: 768 x 4 = 3072. A tenant model's unique key also holds `organization_id` (8 bytes) once
+`organizations` is on, and `panther organizations:backfill` adds it, so 8 + 766 x 4 = 3072. The cap
+is checked on every database, SQLite and PostgreSQL included, so a project can move between them.
+It is checked even while `organizations` is off, so turning it on later never breaks a model. A plain
+`index=True` on a tenant model, and any field of a global model, may go to 768.
+
+### Ordering by a column that can be null
+
+`order_by` puts nulls last, in either direction, on every database. PostgreSQL, SQLite and Oracle say
+`NULLS LAST`, and on PostgreSQL an index built with the same ordering can serve it. MySQL, MariaDB and
+SQL Server have no `NULLS LAST`, so Bast sorts on a `CASE WHEN col IS NULL ...` key first: an index on
+the column cannot serve that sort. On a large table, sort by a column that is not null, or accept
+the scan.
+
+### Database notes
+
+- **SQL Server needs `READ_COMMITTED_SNAPSHOT ON`.** Without it a read waits for another
+  transaction's uncommitted write, and a request can wait on itself. The first time the engine
+  connects (the web app, `panther worker`, `panther scheduler`) it checks, and refuses to run with this,
+  naming your database:
+
+  ```sql
+  ALTER DATABASE [<db>] SET READ_COMMITTED_SNAPSHOT ON WITH ROLLBACK IMMEDIATE
+  ```
+
+  `ROLLBACK IMMEDIATE` rolls back every open transaction on that database, so run it when it is quiet.
+  `panther migration:*` does **not** make this check. SNAPSHOT isolation is not supported (it fails
+  with SQL Server error 3960): use only the read committed setting.
+- **MySQL and MariaDB: DDL is not transactional.** Each `CREATE`, `ALTER` and `DROP` commits by
+  itself, so a migration that fails part-way leaves a half-applied schema that Alembic cannot roll
+  back. The same holds on Oracle. Back up first. `panther organizations:backfill` prints a warning for
+  these databases, and its migration prints it again when it runs. Other migrations print none. On PostgreSQL, SQLite and SQL Server
+  a failed migration rolls back whole.
+- **CockroachDB (best-effort)** can end a transaction with a serialization error (SQLSTATE `40001`)
+  that the client is expected to retry. Bast does not retry it for you: the request fails, so retry it
+  from the client. Jobs go through the usual job retries.
+- **Oracle (best-effort)** has no row-lock or lock-timeout settings from Bast and no transactional DDL.
+
+### Refusals, follow-up work and the pool
+
+An error can carry work that must outlast the rollback (`BastError.after_rollback`): refreshing a
+reused token revokes its token family, for example. That work runs once the action has rolled back,
+in a connection of its own. What this means for you:
+
+- **Size the pool for it.** A REST request holds one connection for its whole life, so the follow-up
+  takes a second one. Allow one extra connection per request that may be refusing at the same time.
+- **Nested actions.** When an action runs another action in its own code and the inner one fails, its
+  follow-ups run at once, while the outer transaction is still open. They must not need rows that
+  transaction has locked, or they wait for it.
+- **Make them safe to run twice.** A job whose action fails is retried, and each try runs them again.
+- **They share one time budget:** what is left of the action's time limit, but at least 5 seconds and
+  at most 30.
+- **`JOB_VISIBILITY_MARGIN` must be at least 10** (the default is 30). A job past its limit may
+  still spend those 5 seconds on follow-ups and its audit entry before the queue hands it out again;
+  a lower value is refused at start-up.
+
+### Migrations
+
+`panther migration:create -m "message"` writes a migration for the difference between
 your models and the database, `panther migration:run` applies it, `migration:rollback` undoes the
 latest and `migration:reset` undoes all of them (it asks first).
+
+**A database made before this release.** None of this is automatic, and `migration:create` writes nothing
+for it:
+
+- **Unbounded text columns stay as they were.** A `str` with no `max_length` used to be an
+  unbounded `VARCHAR`. Bast now calls the same column `TEXT` and sees no difference, so no migration
+  is written and the column is left alone.
+- **MySQL and MariaDB keep their old collation.** Autogenerate does not compare collations. To
+  get `utf8mb4_bin` on a table, write the change by hand, one table at a time:
+
+  ```sql
+  ALTER TABLE users CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;
+  ```
+
+- **SQL Server:** existing `VARCHAR` columns show up as `NVARCHAR` in the first
+  `migration:create`. Review that migration: it changes the type, and the data with it.
+- **MySQL rollbacks of an old project.** A project's `migrations/env.py` is its own copy. To roll
+  back a migration that creates tables on MySQL or MariaDB (error 1553, "needed in a foreign key
+  constraint"), add the hook that drops tables whole, in `process_revision_directives`:
+
+  ```python
+  from bast.models.migrate import drop_tables_whole
+
+  def process_revision_directives(context_, revision, directives):
+      drop_tables_whole(directives[0])
+      ...   # the rest as before
+  ```
+
+  Or regenerate `env.py` from a new `panther new` project. Then delete the `drop_index` lines
+  that sit above each `drop_table` in the old revisions' `downgrade()`.
 
 ## `auth`
 

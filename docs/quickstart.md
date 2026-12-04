@@ -82,8 +82,10 @@ features = ["database", "auth", "organizations", "audit", "jobs", "mail", "stora
 ```
 
 The `database` feature needs `DATABASE_URL`. A SQLite file keeps the quickstart free of setup; use
-Postgres for anything real (`pip install "Bast[postgres]"`, or `uv pip install "Bast[postgres]"`, and
-`postgresql+asyncpg://user:pass@host/db`). `panther new` already put `APP_KEY` in `.env` (it signs
+a server database for anything real: PostgreSQL, MySQL, MariaDB or SQL Server, each with its own
+extra and URL (`pip install "Bast[postgres]"` with `postgresql+asyncpg://user:pass@host/db`, or
+`Bast[mysql]` with `mysql+asyncmy://user:pass@host/db?charset=utf8mb4`; the full table is in
+[`docs/modules.md`](modules.md#database)). `panther new` already put `APP_KEY` in `.env` (it signs
 access tokens and must be at least 32 bytes; Bast refuses to start without it, and `panther
 generate:key` writes a new one). Add the database to the same file; real environment variables
 override it.

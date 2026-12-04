@@ -48,6 +48,7 @@ from bast.models.fields import (
     UTCDateTime,
     column_type,
     literal_values,
+    string_type,
     unwrap_optional,
 )
 
@@ -455,6 +456,13 @@ def _declare(cls: type[Model]) -> None:
         try:
             column_type(inner, options.max_length)
             literal_values(inner)
+            if inner is str:
+                string_type(
+                    max_length=options.max_length,
+                    indexed=options.unique or options.index,
+                    model=name,
+                    field=attr,
+                )
         except UnsupportedType:
             raise ConfigurationError(f"{where}: unsupported field type {raw!r}") from None
         existing = fields.get(attr)

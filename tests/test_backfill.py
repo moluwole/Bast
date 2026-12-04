@@ -46,7 +46,7 @@ from bast.models.fields import field
 
 class Customer(Model):
     name: str
-    email: str = field(unique=True)
+    email: str = field(unique=True, max_length=320)
 
     class Meta:
         expose = ["list", "get", "create"]

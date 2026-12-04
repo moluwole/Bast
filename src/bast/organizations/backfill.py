@@ -32,7 +32,7 @@ database.
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 from alembic.autogenerate import render_python_code
 from alembic.config import Config
@@ -43,19 +43,12 @@ from sqlalchemy import Column, Table, UniqueConstraint
 from sqlalchemy.dialects import postgresql, sqlite
 
 from bast.models import registry
-from bast.models.fields import UTCDateTime
+from bast.models.migrate import render_item
 
 ORGANIZATION_COLUMN = "organization_id"
 _DIALECTS = (sqlite.dialect(), postgresql.dialect())  # the backends Bast supports
 MESSAGE = "organizations backfill"
 PREFERRED_ROLES = ("owner", "admin")
-
-
-def render_item(type_: str, obj: Any, autogen_context: Any) -> str | Literal[False]:
-    """Bast's column types as plain SQLAlchemy ones, as the migration environment writes them."""
-    if type_ == "type" and isinstance(obj, UTCDateTime):
-        return "sa.DateTime(timezone=True)"
-    return False
 
 
 def write_backfill(config: Config, features: frozenset[str], name: str, slug: str) -> Path:
@@ -231,6 +224,7 @@ from datetime import UTC, datetime
 
 import sqlalchemy as sa
 from alembic import op
+from sqlalchemy.dialects import mssql, mysql, oracle  # noqa: F401  (the column types below may name them)
 
 revision = {revision!r}
 down_revision = {down_revision!r}
@@ -244,6 +238,12 @@ PREFERRED_ROLES = {preferred_roles!r}
 DEFAULT_ROLE = "member"
 """An organization gives each user one role: a user with several app-wide roles keeps the first
 of these they hold, else the first by name. A user with none gets DEFAULT_ROLE."""
+
+
+def _now():
+    """The current UTC time as the live database stores it: naive on MySQL, MariaDB and SQL Server."""
+    now = datetime.now(UTC)
+    return now.replace(tzinfo=None) if op.get_bind().dialect.name in ("mysql", "mariadb", "mssql") else now
 
 
 class BackfillRefused(Exception):
@@ -292,7 +292,7 @@ def _organization_column(table: str) -> sa.ColumnClause[int]:
 
 
 def _insert_organization() -> int:
-    now = datetime.now(UTC)
+    now = _now()
     bind = op.get_bind()
     bind.execute(
         organizations.insert().values(
@@ -322,7 +322,7 @@ def _memberships_for_users(organization_id: int, existing: set[str]) -> None:
     if "user_roles" in existing:
         for user_id, role in bind.execute(sa.select(user_roles.c.user_id, user_roles.c.role)):
             roles.setdefault(user_id, []).append(role)
-    now = datetime.now(UTC)
+    now = _now()
     rows: list[dict[str, object]] = []
     for user_id, held in sorted(roles.items()):
         role = _one_role(held) if held else DEFAULT_ROLE
@@ -358,7 +358,7 @@ def _organization_to_undo(existing: set[str]) -> int:
 
 def _user_roles_from_memberships(organization_id: int) -> None:
     bind = op.get_bind()
-    now = datetime.now(UTC)
+    now = _now()
     rows = [
         {{"user_id": user_id, "role": role, "created_at": now, "updated_at": now}}
         for user_id, role in bind.execute(

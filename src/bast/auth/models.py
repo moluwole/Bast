@@ -20,7 +20,7 @@ if TYPE_CHECKING:
 
 
 class User(Model):
-    email: str = field(unique=True)
+    email: str = field(unique=True, max_length=320)
     password_hash: str = field(hidden=True)
     name: str
     is_active: bool = True
@@ -35,7 +35,7 @@ class RefreshToken(Model):
 
     user: User
     user_id: int
-    token_hash: str = field(unique=True, hidden=True)
+    token_hash: str = field(unique=True, hidden=True, max_length=64)
     expires_at: datetime
     revoked_at: datetime | None = None
 
@@ -49,7 +49,7 @@ class PasswordReset(Model):
 
     user: User
     user_id: int
-    token_hash: str = field(unique=True, hidden=True)
+    token_hash: str = field(unique=True, hidden=True, max_length=64)
     expires_at: datetime
     used_at: datetime | None = None
 
@@ -67,7 +67,7 @@ class ApiKey(Model):
 
     name: str
     organization: "Organization" = field(requires="organizations")
-    prefix: str = field(unique=True)
+    prefix: str = field(unique=True, max_length=16)
     secret_hash: str = field(hidden=True)
     role: str
     last_used_at: datetime | None = None
@@ -82,7 +82,7 @@ class UserRole(Model):
 
     user: User
     user_id: int
-    role: str
+    role: str = field(max_length=64)  # part of a unique key
 
     _bast_unique_together: ClassVar[tuple[tuple[str, ...], ...]] = (("user_id", "role"),)
 

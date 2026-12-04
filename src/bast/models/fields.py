@@ -7,10 +7,13 @@ from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Any, Final, Literal, Union, get_args, get_origin
 
-from sqlalchemy import JSON, BigInteger, Boolean, Date, DateTime, Float, Integer, Numeric, String
+from sqlalchemy import JSON, BigInteger, Boolean, Date, DateTime, Float, Integer, Numeric, String, Text
+from sqlalchemy.dialects import mssql, mysql, oracle
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.engine import Dialect
 from sqlalchemy.types import TypeDecorator, TypeEngine
+
+from bast.errors import ConfigurationError
 
 DECIMAL_PRECISION: Final = 18
 DECIMAL_SCALE: Final = 2
@@ -109,19 +112,38 @@ class FieldSpec:
 
 
 class UTCDateTime(TypeDecorator[datetime]):
-    """Timezone-aware datetimes, stored and returned in UTC on every backend.
+    """Timezone-aware datetimes, stored and returned in UTC with microseconds on every backend.
 
-    Naive values are taken to already be UTC (SQLite returns naive values).
+    Postgres and SQLite keep `DateTime(timezone=True)` and Oracle `TIMESTAMP WITH TIME ZONE`; MySQL and MariaDB store
+    `DATETIME(6)` and SQL Server `DATETIME2(6)`, both as naive UTC (their plain DATETIME types drop
+    microseconds, which breaks cursors and `created_at` ordering). Naive values read back are taken
+    to already be UTC (SQLite and those two return naive values).
     """
 
     impl = DateTime(timezone=True)
     cache_ok = True
 
+    def load_dialect_impl(self, dialect: Dialect) -> TypeEngine[Any]:
+        if dialect.name in _NAIVE_MYSQL:
+            return dialect.type_descriptor(mysql.DATETIME(fsp=6))
+        if dialect.name == "mssql":
+            return dialect.type_descriptor(mssql.DATETIME2(precision=6))
+        if dialect.name == "oracle":  # plain DateTime is DATE there: no fractional seconds
+            return dialect.type_descriptor(oracle.TIMESTAMP(timezone=True))
+        return dialect.type_descriptor(DateTime(timezone=True))
+
     def process_bind_param(self, value: datetime | None, dialect: Dialect) -> datetime | None:
-        return _as_utc(value)
+        value = _as_utc(value)
+        if value is not None and dialect.name in _NAIVE_DIALECTS:
+            return value.replace(tzinfo=None)
+        return value
 
     def process_result_value(self, value: Any, dialect: Dialect) -> datetime | None:
         return _as_utc(value)
+
+
+_NAIVE_MYSQL: Final = ("mysql", "mariadb")
+_NAIVE_DIALECTS: Final = (*_NAIVE_MYSQL, "mssql")
 
 
 def _as_utc(value: datetime | None) -> datetime | None:
@@ -178,13 +200,28 @@ _SCALAR_TYPES: Final[dict[Any, TypeEngine[Any]]] = {
 def column_type(python_type: Any, max_length: int | None) -> TypeEngine[Any]:
     """The column type for a (non-optional) field type, or UnsupportedType."""
     if python_type is str:
-        return String(max_length)
+        return Text() if max_length is None else String(max_length)
     if max_length is not None:
         raise UnsupportedType
-    if literal_values(python_type) is not None:
-        return String()
+    choices = literal_values(python_type)
+    if choices is not None:
+        return String(max(len(choice) for choice in choices))
     if is_json_dict(python_type):
         return JSON().with_variant(JSONB(), "postgresql")
     if isinstance(python_type, type) and python_type in _SCALAR_TYPES:
         return _SCALAR_TYPES[python_type]
     raise UnsupportedType
+
+
+
+def string_type(*, max_length: int | None, indexed: bool, model: str, field: str) -> TypeEngine[str]:
+    """`Text` for a free-text `str`, `String(max_length)` for a bounded one.
+
+    A `str` that is unique, indexed or part of a key must be bounded: MySQL and SQL Server cannot
+    index unbounded text, so the model is refused up front on every database.
+    """
+    if max_length is not None:
+        return String(max_length)
+    if indexed:
+        raise ConfigurationError(f"{model}.{field}: a unique or indexed str field needs a length: add max_length")
+    return Text()

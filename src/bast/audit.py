@@ -45,12 +45,12 @@ class AuditEntry(Model):
     organization_id: int | None  # the FK column, declared so readers (and apps without organizations) keep it
     actor_type: str
     actor_id: str | None
-    action: str
+    action: str = field(max_length=200)
     via: str
     record_id: int | None
     inputs: dict[str, Any]
     outcome: Literal["succeeded", "denied", "failed"]
-    error: str | None
+    error: str | None = field(max_length=200)
 
     class Meta:
         table = "bast_audit_entries"

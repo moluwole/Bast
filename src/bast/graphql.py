@@ -28,8 +28,9 @@ have sent (keys as REST accepts them: a string `validation_alias`, else the `ali
 name; fields the client omitted left out, explicit nulls kept), so validation errors carry the same
 `details` as over REST. String forward references Pydantic has not resolved yet (a model never
 rebuilt) are resolved when the schema is built, as Pydantic would at the model's first validation
-(`_model_fields`), so they are typed whether or not the app rebuilt the model; one naming a class
-that cannot be found stays `JSON`. A class whose type or field names are not valid GraphQL names, `dict`
+(`_model_fields`), so they are typed whether or not the app rebuilt the model. When one cannot be
+resolved (a class that cannot be found, an annotation that raises), every forward reference of
+that model not resolved yet stays `JSON`, as Pydantic cannot validate the model either. A class whose type or field names are not valid GraphQL names, `dict`
 annotations and anything else without a GraphQL shape stay `JSON`. A field closing a cycle of
 required (non-null, non-list) input object fields is `JSON` too, still non-null, since GraphQL
 refuses a type no finite value fills; its value is passed through with REST keys. Each cycle is
@@ -267,15 +268,21 @@ def _model_fields(model: "type[BaseModel]") -> "dict[str, FieldInfo]":
     """`model.model_fields`, with the string forward references of an object input model resolved
     as Pydantic resolves them when it first validates the model: an incomplete model is rebuilt
     (`model_rebuild`) against its module and the namespace it was defined in, never this module's.
-    A rebuild that fails (a name that does not exist) leaves the model as Pydantic left it, and
-    its unresolved fields stay `ForwardRef`s (so `JSON`)."""
-    from pydantic import PydanticUserError
 
+    Building the schema never fails because of a rebuild. A rebuild that fails, however, leaves
+    the model incomplete and its fields as Pydantic left them: a missing name keeps every
+    forward reference Pydantic had not resolved yet a `ForwardRef` (it resolves them all at once);
+    a name that resolves but cannot be validated (a plain class) is swapped in as that type; either
+    way the field has no GraphQL shape, so it is `JSON`. Pydantic cannot validate such a model
+    either, so the action fails on it over REST too."""
     if _is_object_input(model) and not model.__pydantic_complete__:
         try:
+            # `_types_namespace` is private, but the only way to rebuild without Pydantic adding
+            # the calling frame's locals (this function's) to the names it resolves. Should a
+            # release drop it, the call raises and the fields stay `JSON`: never retried without it.
             model.model_rebuild(raise_errors=False, _types_namespace={})
-        except PydanticUserError:  # resolved to a type Pydantic cannot validate: neither can the action
-            pass
+        except Exception:  # noqa: BLE001  (any error evaluating an annotation: e.g. `NotGeneric[int]`)
+            logger.debug("Could not resolve the forward references of %s", model.__qualname__, exc_info=True)
     return model.model_fields
 
 

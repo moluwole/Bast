@@ -1154,6 +1154,32 @@ class Dangle(Action):
 
     async def handle(self, ctx: Context, dangling: Dangling | None = None) -> int:
         return 0
+
+
+class Partial(BaseModel):
+    """One reference that resolves (later) and one that never does."""
+
+    good: "LaterNG"
+    bad: "Nowhere"
+
+
+class Unparametrizable(BaseModel):
+    """Names `LaterNG[int]`, but `LaterNG` (defined after the action) is not generic."""
+
+    value: "LaterNG[int]"
+
+
+class Odds(Action):
+    """Odds."""
+
+    policy = "public"
+
+    async def handle(self, ctx: Context, partial: Partial | None = None, odd: Unparametrizable | None = None) -> int:
+        return 0
+
+
+class LaterNG(BaseModel):
+    v: int
 '''
 
 _forward_modules = iter(range(1_000_000))
@@ -1219,9 +1245,44 @@ class Opaque:
 
 def test_a_reference_to_a_type_pydantic_cannot_validate_does_not_crash() -> None:
     """An action using `Odd` is refused when it is defined; describing the class directly must
-    still not raise (the field stays a `ForwardRef`, so `JSON`)."""
+    still not raise. The failed rebuild leaves the model incomplete, but Pydantic has already
+    swapped the resolved `Opaque` into the field, a type with no GraphQL shape: so `JSON`."""
     fields = graphql_door._model_fields(Odd)  # pyright: ignore[reportPrivateUsage]
     assert not Odd.__pydantic_complete__ and list(fields) == ["opaque"]
+    builder = graphql_door._Builder(())  # pyright: ignore[reportPrivateUsage]
+    assert builder.input_type(fields["opaque"].annotation) is graphql_door.JSON
+
+
+def test_one_missing_name_leaves_every_unresolved_reference_of_the_model_json(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pydantic resolves a model's forward references all at once: one name it cannot find keeps
+    the others unresolved too (it cannot validate the model either)."""
+    module = forward_module(monkeypatch)
+    partial = block(sdl_for(module.Odds), "input PartialInput") + "\n"
+    assert "  good: JSON!\n" in partial and "  bad: JSON!\n" in partial
+
+
+def test_a_rebuild_raising_anything_leaves_the_field_json(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`LaterNG[int]` raises a plain `TypeError` when Pydantic evaluates it: the schema (and so the
+    app) still builds, the field stays `JSON`."""
+    module = forward_module(monkeypatch)
+    sdl = sdl_for(module.Odds)
+    assert "  value: JSON!\n" in block(sdl, "input UnparametrizableInput") + "\n"
+
+
+def test_a_rebuild_refusing_the_namespace_argument_leaves_the_fields_json(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Should a Pydantic release drop the private `_types_namespace` argument, the field falls back to
+    `JSON`, and the rebuild is not retried without it (that would resolve names in Bast's frame)."""
+    module = forward_module(monkeypatch)
+    calls: list[dict[str, Any]] = []
+
+    def refuse(**kwargs: Any) -> None:
+        calls.append(kwargs)
+        raise TypeError("model_rebuild() got an unexpected keyword argument '_types_namespace'")
+
+    monkeypatch.setattr(module.Order, "model_rebuild", refuse)
+    order = block(sdl_for(module.TakeOrder), "input OrderInput") + "\n"
+    assert "  customer: JSON!\n" in order and "  gift: JSON\n" in order
+    assert calls and all(call.get("_types_namespace") == {} for call in calls)  # never without it
 
 
 def test_a_local_class_named_before_it_exists_stays_json() -> None:

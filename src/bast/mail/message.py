@@ -4,8 +4,10 @@ import base64
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from email.utils import getaddresses
 from typing import Any, cast
+
+from bast._address import FORBIDDEN as _FORBIDDEN
+from bast._address import check_address as _check_address
 
 
 @dataclass(frozen=True)
@@ -15,9 +17,7 @@ class Attachment:
     content_type: str = "application/octet-stream"
 
 
-# Every character str.splitlines() ends a line at (\r \n \x0b \x0c \x1c \x1d \x1e \x85 U+2028 U+2029)
-# plus NUL and the other C0 controls and DEL: none may reach a header or an SMTP/API field.
-_FORBIDDEN = frozenset(map(chr, range(32))) | {"\x7f", "\x85", "\u2028", "\u2029"}
+# `bast._address.FORBIDDEN` (every line end and control character) may reach no header or SMTP/API field.
 _HEADER_NAME = re.compile(r"[!-9;-~]+")  # printable ASCII without colon or space
 _RESERVED_HEADERS = frozenset({"to", "cc", "bcc", "from", "reply-to", "subject", "sender"})
 
@@ -25,27 +25,13 @@ _RESERVED_HEADERS = frozenset({"to", "cc", "bcc", "from", "reply-to", "subject",
 def _clean(what: str, value: str, *, allow_tab: bool = False) -> None:
     for char in value:
         if char in _FORBIDDEN and not (allow_tab and char == "\t"):
-            raise ValueError(f"{what} must not contain a line break or control character: {value!r}")
-
-
-def _check_address(what: str, value: str) -> None:
-    if any(char in _FORBIDDEN for char in value):
-        raise ValueError(f"{what} is not a valid address (no line breaks or control characters): {value!r}")
-    # Without `strict` (older 3.12 patch releases) the parser is lenient, so the addr-spec is checked below too.
-    parsed = getaddresses([value])
-    spec = parsed[0][1] if len(parsed) == 1 else ""
-    local, _, domain = spec.partition("@")
-    # The parser forgives whitespace inside the addr-spec ("a@ x.com"), so the raw text must be the
-    # addr-spec itself or end in "<addr-spec>".
-    exact = value.strip() == spec or value.rstrip().endswith(f"<{spec}>")
-    if not exact or spec.count("@") != 1 or not local or not domain or any(c.isspace() for c in spec):
-        raise ValueError(f"{what} is not a valid address: {value!r}")
+            raise ValueError(f"{what} must not contain a line break or control character")
 
 
 def _check_header_name(name: str) -> None:
     _clean("A header name", name)
     if not _HEADER_NAME.fullmatch(name):
-        raise ValueError(f"A header name must be printable ASCII without a colon or space: {name!r}")
+        raise ValueError("A header name must be printable ASCII without a colon or space")
     if name.lower() in _RESERVED_HEADERS or name.lower().startswith("content-"):
         raise ValueError(f"The header {name!r} is reserved: it is set from the message fields")
 

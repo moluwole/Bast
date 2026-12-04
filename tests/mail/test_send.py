@@ -285,3 +285,21 @@ async def test_logs_never_contain_body(database: Database, caplog: pytest.LogCap
     assert "Shown" in caplog.text and "Broken" in caplog.text  # subjects are logged, bodies never
     assert TOKEN not in caplog.text
     assert TOKEN.encode().hex() not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"to": "bad SECRETADDR", "subject": "Hi", "body": "Body"},
+        {"to": "a@example.com", "subject": "SECRETSUBJECT\nBcc: x@example.com", "body": "Body"},
+        {"to": "a@example.com", "subject": "Hi", "body": "Body", "cc": ["SECRETADDR@@x"]},
+        {"to": "a@example.com", "subject": "Hi", "body": "Body", "sender": "SECRETADDR"},
+        {"to": "a@example.com", "subject": "Hi", "body": "Body", "headers": {"X-SECRETHEADER\n": "v"}},
+    ],
+)
+async def test_invalid_input_names_the_field_never_the_value(database: Database, arguments: dict[str, Any]) -> None:
+    with pytest.raises(InvalidInput) as info:
+        await send(**arguments)
+    text = f"{info.value} {info.value.details}"
+    assert "SECRET" not in text
+    assert text.strip() != "None"  # but it does say what is wrong

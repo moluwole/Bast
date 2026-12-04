@@ -13,6 +13,7 @@ in mail); the database stores their sha256 hashes, and passwords only as argon2 
 """
 
 import asyncio
+import logging
 import re
 from datetime import UTC, datetime, timedelta
 from functools import cache
@@ -27,10 +28,13 @@ from bast.auth.passwords import hash_password, verify_password
 from bast.auth.tokens import hash_token, issue_access_token, new_api_key, new_opaque_token
 from bast._context import Context, context, system
 from bast._naming import slugify
+from bast._address import check_address
 from bast.hooks import get_hooks
 from bast.errors import InvalidInput, NotFound, PolicyDenied, Unauthenticated
 from bast.models.base import Model
 from bast.settings import get_settings
+
+logger = logging.getLogger("bast.auth")
 
 MIN_PASSWORD_LENGTH: Final = 12
 PASSWORD_RESET_TTL: Final = timedelta(hours=1)
@@ -38,13 +42,16 @@ PASSWORD_RESET_TTL: Final = timedelta(hours=1)
 _AUTH_ACTOR: Final = system("auth")
 _BAD_CREDENTIALS: Final = "Invalid email or password"
 _BAD_REFRESH: Final = "Invalid or expired refresh token"
-_EMAIL_RE: Final = re.compile(r"[^@\s]+@[^@\s]+")
 
 
 def _normalise_email(value: str) -> str:
+    """The address, trimmed and lower-cased; ValueError unless it is one the mail module can send to
+    (the one address rule, `bast._address`: a bare address, never `Name <a@b.co>`)."""
     email = value.strip().lower()
-    if not _EMAIL_RE.fullmatch(email):
-        raise ValueError("Must be an email address")
+    try:
+        check_address("An email address", email, bare=True)
+    except ValueError:
+        raise ValueError("Must be an email address") from None
     return email
 
 
@@ -278,7 +285,12 @@ class RequestPasswordReset(Action):
     requires = ("auth", "mail")
     path = "/auth/password-reset/request"
 
-    async def handle(self, ctx: Context, email: Email) -> dict[str, Any]:
+    async def handle(self, ctx: Context, email: Annotated[str, Field(max_length=320)]) -> dict[str, Any]:
+        # Always the same answer: an address of any shape, known or not, and a mail that cannot be sent.
+        try:
+            email = _normalise_email(email)
+        except ValueError:
+            return {"ok": True}
         user = await User.where(email=email).first()
         if user is None or not user.is_active:
             return {"ok": True}
@@ -290,7 +302,10 @@ class RequestPasswordReset(Action):
         )
         from bast.mail import send  # only apps with the `mail` feature serve this action
 
-        await send(email, "Reset your password", body)
+        try:
+            await send(email, "Reset your password", body)
+        except Exception as error:  # never told to the caller: it would say the account exists
+            logger.error("Could not queue the password reset mail: %s", type(error).__name__)
         return {"ok": True}
 
 

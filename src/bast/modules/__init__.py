@@ -54,6 +54,9 @@ class Module:
     imports: tuple[str, ...] = ()
     """Bast's own packages the module consists of, imported when it is on (registering its models,
     actions and policies)."""
+    imports_with: tuple[tuple[str, str], ...] = ()
+    """(feature, package) pairs: the package is also imported when that other feature is on (`mail` registers
+    its job only with `jobs`, so a worker that never calls `send` still knows the job)."""
     driven_by: str = ""
     """What names the driver `drivers` returns (`DATABASE_URL`), for the install message."""
 
@@ -115,8 +118,12 @@ def import_packages(features: frozenset[str]) -> None:
     """Import the Bast packages of every enabled module (registering their models and actions)."""
     for name in FEATURES:
         if name in features:
-            for package in module(name).imports:
+            definition = module(name)
+            for package in definition.imports:
                 importlib.import_module(package)
+            for feature, package in definition.imports_with:
+                if feature in features:
+                    importlib.import_module(package)
 
 
 def install_modules(features: frozenset[str], app: "Bast") -> Hooks:

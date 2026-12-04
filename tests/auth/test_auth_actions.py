@@ -570,3 +570,63 @@ async def test_accept_invitation_for_inactive_user_rejected(database: Database) 
     async with context(actor=SYSTEM, org=None):
         assert await Membership.where(user_id=gone.id).count() == 0
         assert (await Invitation.where(token_hash=hash_token(token)).first_or_fail()).accepted_at is None
+
+
+# --- one address rule: every address Bast accepts can be mailed --------------------------------------------
+
+ODD_ADDRESSES = ["a,b@x.com", "a<b@x.com", "a(b)@x.com", "a;b@x.com", "Ada <ada@x.com>"]
+
+
+@pytest.mark.parametrize("address", ODD_ADDRESSES)
+async def test_an_address_the_mail_module_refuses_cannot_register(database: Database, address: str) -> None:
+    with pytest.raises(InvalidInput):
+        await run(Register, {"email": address, "password": PASSWORD, "name": "X", "organization_name": "Odd"})
+    async with context(actor=SYSTEM, org=None):
+        assert await User.query().count() == 0
+
+
+@pytest.mark.parametrize("address", ODD_ADDRESSES)
+async def test_an_address_the_mail_module_refuses_cannot_be_invited(database: Database, address: str) -> None:
+    owner_id, org_id = await _owner_org()
+    with pytest.raises(InvalidInput):
+        await run(InviteMember, {"email": address, "role": "member"}, actor=user_actor(owner_id, "owner"), org=org_id)
+    assert outbox() == []
+
+
+async def test_password_reset_answers_the_same_for_known_unknown_and_odd_addresses(database: Database) -> None:
+    await register()
+    answers = [
+        await run(RequestPasswordReset, {"email": address})
+        for address in ("owner@example.com", "nobody@example.com", "a,b@x.com", "not an address", "a(b)@x.com")
+    ]
+    assert answers == [{"ok": True}] * 5
+    assert [m.to for m in outbox()] == [("owner@example.com",)]  # only the known account is mailed
+
+
+async def test_password_reset_answers_ok_whatever_happens_with_the_mail(
+    database: Database, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    await register()
+
+    async def refusing(*args: Any, **kwargs: Any) -> None:
+        raise InvalidInput("the secret detail of a refusal for owner@example.com")
+
+    monkeypatch.setattr("bast.mail.send", refusing)
+    with caplog.at_level(logging.DEBUG):
+        assert await run(RequestPasswordReset, {"email": "owner@example.com"}) == {"ok": True}
+    assert "InvalidInput" in caplog.text  # logged by class only
+    assert "secret detail" not in caplog.text
+    async with context(actor=SYSTEM, org=None):
+        assert await PasswordReset.query().count() == 1
+
+
+@pytest.mark.parametrize("address", ODD_ADDRESSES)
+def test_the_email_input_type_uses_the_mail_address_rule(address: str) -> None:
+    """Invitations take `Email` too: refused at input, before the action runs."""
+    from pydantic import TypeAdapter, ValidationError
+
+    from bast.auth.actions import Email
+
+    with pytest.raises(ValidationError):
+        TypeAdapter(Email).validate_python(address)
+    assert TypeAdapter(Email).validate_python(" Ada.Lovelace+tag@Example.COM ") == "ada.lovelace+tag@example.com"

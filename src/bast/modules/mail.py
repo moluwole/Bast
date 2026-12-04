@@ -26,4 +26,4 @@ class MailModule(Module):
         register_handler()
 
 
-MODULE: Final = MailModule(name="mail", imports=("bast.mail",))
+MODULE: Final = MailModule(name="mail", imports=("bast.mail",), imports_with=(("jobs", "bast.mail.job"),))

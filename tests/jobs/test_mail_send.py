@@ -3,7 +3,9 @@ and retried when the provider fails (not when it refuses for good)."""
 
 import asyncio
 import base64
+import json
 import logging
+import subprocess
 import sys
 from typing import Any
 
@@ -305,3 +307,86 @@ def test_a_mail_job_through_an_http_transport_works_in_a_fresh_loop(
     assert len(requests) == 2
     assert len(loops["clients"]) == 2 and len(loops["requests"]) == 2  # a client per loop, never reused across them
     assert sys.modules.get("httpx") is httpx
+
+
+WORKER_SCRIPT = """
+import asyncio, json
+from pydantic import SecretStr
+from bast import Bast, Settings
+from bast._context import system
+from bast.actors import ref_of
+from bast.hooks import get_hooks
+from bast.jobs import run_pending
+from bast.jobs.envelope import Envelope, sign
+from bast.jobs.runtime import runtime
+from bast.mail.message import Message
+
+Bast(
+    features=["jobs", "mail"],
+    settings=Settings(
+        app_key=SecretStr("jobs-tests-secret-key-at-least-32-bytes-long"), queue_driver="memory", mail_mailer="memory"
+    ),
+)
+
+
+async def main():
+    jobs = runtime()
+    now = jobs.clock()
+    message = Message(to=("a@example.com",), subject="From a worker", text="Body").to_json()
+    envelope = sign(Envelope(
+        job_id="j1", name="mail.send", queue="mail", inputs={"message": message, "mailer": "memory"},
+        actor=ref_of(system("mail"), None), organization_id=None, max_retries=5, timeout=120.0,
+        enqueued_at=now, not_before=now,
+    ))
+    await jobs.enqueue(envelope)
+    ran = await run_pending(queues=("mail",))
+    status = await jobs.driver.get_status("j1")
+    sent = get_hooks().mail.get().transport.sent
+    print(json.dumps({"ran": ran, "state": status.state, "error": status.error, "subjects": [m.subject for m, _ in sent]}))
+
+
+asyncio.run(main())
+"""
+
+
+def test_a_worker_that_never_calls_send_still_runs_mail_jobs() -> None:
+    """A worker builds the app and runs whatever is queued: `mail.send` must be registered by the app's
+    features alone, not by a `send()` call or a hand-made import of `bast.mail.job`."""
+    done = subprocess.run([sys.executable, "-c", WORKER_SCRIPT], capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout.splitlines()[-1]) == {
+        "ran": 1,
+        "state": "succeeded",
+        "error": None,
+        "subjects": ["From a worker"],
+    }
+
+
+@both_drivers
+async def test_a_queue_failure_after_commit_is_logged_and_leaks_no_message(
+    build: Build, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await build_mail(build)
+
+    async def broken(envelope: Any) -> None:
+        raise RuntimeError("queue is down")
+
+    monkeypatch.setattr(runtime(), "enqueue", broken)
+
+    class Notify(Action):
+        """Send a message while the queue is down."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context) -> str:
+            attachment = Attachment(filename="a.txt", content=TOKEN.encode())
+            await send("a@example.com", "Hi there", f"token {TOKEN}", html=f"<p>{TOKEN}</p>", attachments=[attachment])
+            return "done"
+
+    with caplog.at_level(logging.DEBUG):
+        result = await run_action(spec_for(Notify), {}, actor=SYSTEM, organization_id=None, via="internal")
+    assert result == "done"  # the action had already committed
+    assert "Could not send mail 'Hi there' to 1 recipient(s)" in caplog.text
+    assert TOKEN not in caplog.text
+    assert base64.b64encode(TOKEN.encode()).decode() not in caplog.text
+    assert "mail.send" not in caplog.text and '"mailer"' not in caplog.text  # nor the job's inputs

@@ -33,7 +33,7 @@ import re
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from alembic.autogenerate import render_python_code
 from alembic.config import Config
@@ -42,12 +42,15 @@ import alembic
 from alembic.operations import ops
 from alembic.script import ScriptDirectory
 from alembic.util import rev_id
-from sqlalchemy import Column, Table, UniqueConstraint
+from sqlalchemy import Column, DefaultClause, Table, UniqueConstraint
+from sqlalchemy.dialects import mssql, mysql, oracle, postgresql, sqlite
+from sqlalchemy.engine import Dialect
 from sqlalchemy.types import TypeEngine
 
 from bast._dialects import NAIVE_UTC, NON_TRANSACTIONAL_DDL
 from bast.database.dialect import DDL_WARNING
 from bast.models import registry
+from bast.models.fields import server_utc_now
 from bast.models.migrate import render_item
 
 ORGANIZATION_COLUMN = "organization_id"
@@ -79,6 +82,7 @@ def write_backfill(config: Config, features: frozenset[str], name: str, slug: st
         preferred_roles=PREFERRED_ROLES,
         naive_utc=sorted(NAIVE_UTC),
         non_transactional_ddl=sorted(NON_TRANSACTIONAL_DDL),
+        utc_now_sql=_utc_now_sql(),
         ddl_warning=DDL_WARNING,
         upgrade=_indent(upgrade),
         downgrade=_indent(downgrade),
@@ -226,9 +230,34 @@ def _missing[T: Any](items: "Sequence[T] | set[T]", others: "Sequence[T] | set[T
     return sorted((item for item in items if str(item.name) not in names), key=lambda item: str(item.name))
 
 
+_UTC_NOW_DIALECTS: tuple[tuple[str, Dialect], ...] = (
+    ("postgresql", postgresql.dialect()),
+    ("sqlite", sqlite.dialect()),
+    ("mysql", mysql.dialect()),
+    ("mariadb", mysql.dialect(is_mariadb=True)),
+    ("mssql", mssql.dialect()),
+    ("oracle", oracle.dialect()),
+)
+
+
+def _utc_now_sql() -> dict[str, str]:
+    """`server_utc_now()` as each known dialect writes it, for the migration's `UTC_NOW_SQL` literal."""
+    return {name: str(server_utc_now().compile(dialect=dialect)) for name, dialect in _UTC_NOW_DIALECTS}
+
+
+def _render_backfill_item(type_: str, obj: Any, autogen_context: Any) -> str | Literal[False]:
+    """`render_item`, plus the models' UTC server default as `_utc_now()`: the migration is written
+    without a connection, so the SQL is chosen when it runs, by the live dialect."""
+    if type_ == "server_default" and isinstance(obj, DefaultClause) and isinstance(obj.arg, server_utc_now):
+        return "_utc_now()"
+    return render_item(type_, obj, autogen_context)
+
+
 def _render(operations: list[ops.MigrateOperation], *, indent: int = 4) -> list[str]:
     """The operations as Alembic writes them (batch mode, for SQLite and Postgres), indented by `indent`."""
-    code = render_python_code(ops.UpgradeOps(ops=operations), render_as_batch=True, render_item=render_item)
+    code = render_python_code(
+        ops.UpgradeOps(ops=operations), render_as_batch=True, render_item=_render_backfill_item
+    )
     lines = [line for line in code.splitlines() if line.strip() and not line.lstrip().startswith("# ###")]
     # Alembic indents the body by 4; continuation lines keep their own indentation relative to it.
     return [" " * indent + line.removeprefix("    ") for line in lines]
@@ -272,6 +301,7 @@ DEFAULT_ROLE = "member"
 # Dialect facts, written when this migration was (it imports nothing from Bast).
 NAIVE_UTC = frozenset({naive_utc!r})  # timestamps are stored as naive UTC
 NON_TRANSACTIONAL_DDL = frozenset({non_transactional_ddl!r})  # DDL commits as it goes
+UTC_NOW_SQL = {utc_now_sql!r}  # the database's current UTC time, per dialect
 DDL_WARNING = {ddl_warning!r}
 """An organization gives each user one role: a user with several app-wide roles keeps the first
 of these they hold, else the first by name. A user with none gets DEFAULT_ROLE."""
@@ -281,6 +311,11 @@ def _now():
     """The current UTC time as the live database stores it: naive on MySQL, MariaDB and SQL Server."""
     now = datetime.now(UTC)
     return now.replace(tzinfo=None) if op.get_bind().dialect.name in NAIVE_UTC else now
+
+
+def _utc_now():
+    """The timestamp columns' server default: the live database's UTC clock (standard SQL elsewhere)."""
+    return sa.text(UTC_NOW_SQL.get(op.get_bind().dialect.name, "CURRENT_TIMESTAMP"))
 
 
 def _differs(old: sa.types.TypeEngine, new: sa.types.TypeEngine) -> bool:

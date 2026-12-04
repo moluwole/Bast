@@ -178,7 +178,16 @@ def _columns(table: str) -> dict[str, dict[str, Any]]:
 
 
 def _uniques(table: str) -> set[str]:
-    return _in_database(_url(), lambda conn: {str(u["name"]) for u in inspect(conn).get_unique_constraints(table)})
+    """The unique constraints' names. SQLAlchemy does not reflect them on SQL Server, which backs each
+    with a unique index of the same name: there, the unique indexes."""
+
+    def names(conn: Connection) -> set[str]:
+        inspector = inspect(conn)
+        if conn.dialect.name == "mssql":
+            return {str(i["name"]) for i in inspector.get_indexes(table) if i["unique"]}
+        return {str(u["name"]) for u in inspector.get_unique_constraints(table)}
+
+    return _in_database(_url(), names)
 
 
 def _revisions(project: Path) -> list[Path]:
@@ -451,6 +460,17 @@ def test_backfill_warns_on_non_transactional_ddl(project_db: Path) -> None:
     warned = _conn_dialect() in ("mysql", "mariadb")
     for output in (written.output, ran.output):
         assert ("Alembic cannot roll them back" in output) is warned, output
+
+
+def test_backfill_server_defaults_follow_the_live_database(project_db: Path) -> None:
+    """The timestamp server defaults of the tables the backfill creates are the database's own UTC clock,
+    chosen when the migration runs: written as one dialect's SQL (Postgres' `now()`), SQL Server refused
+    the migration ("'now' is not a recognized built-in function name")."""
+    source = _written_backfill(project_db).read_text()
+    assert "server_default=_utc_now()" in source
+    assert "sa.text('now()')" not in source
+    assert "'mssql': 'SYSUTCDATETIME()'" in source
+    assert "'mysql': 'UTC_TIMESTAMP(6)'" in source
 
 
 def test_backfill_migration_imports_nothing_from_bast(project_db: Path) -> None:

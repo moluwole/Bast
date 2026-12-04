@@ -7,12 +7,17 @@ build:
   tools:
     python: "3.12"
   jobs:
+    pre_create_environment:
+      # uv as a standalone binary, the version CI pins (.github/workflows/ci.yml).
+      # Not `pip install uv`: once the virtualenv exists Read the Docs puts its bin/ first
+      # on PATH, so a later `python -m uv` runs the venv's Python, which has no uv.
+      - asdf plugin add uv
+      - asdf install uv 0.11.21
+      - asdf global uv 0.11.21
     create_environment:
-      # The uv version CI pins (.github/workflows/ci.yml).
-      - python -m pip install uv==0.11.21
-      - python -m uv venv "${READTHEDOCS_VIRTUALENV_PATH}"
+      - uv venv "${READTHEDOCS_VIRTUALENV_PATH}"
     install:
-      - UV_PROJECT_ENVIRONMENT="${READTHEDOCS_VIRTUALENV_PATH}" python -m uv sync --frozen --extra docs
+      - UV_PROJECT_ENVIRONMENT="${READTHEDOCS_VIRTUALENV_PATH}" uv sync --frozen --extra docs
     build:
       html:
         - '"${READTHEDOCS_VIRTUALENV_PATH}/bin/zensical" build --strict'

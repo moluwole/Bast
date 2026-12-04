@@ -1,0 +1,433 @@
+# Models
+
+!!! note "Where we are in the notes app"
+    **Start:** the end of [Configuration](configuration.md): `database` and `auth` are on, the
+    database is migrated, and `$TOKEN` holds Ada's access token. **End of this page:** notebooks
+    and notes are stored in the database and served over REST and GraphQL. Arriving here first?
+    Follow [Your project](project-structure.md#your-first-endpoint) and [Configuration](configuration.md#turning-on-the-database-and-sign-in)
+    (about five minutes) to get to the start.
+
+!!! tip "A `401` on a call that used to work?"
+    Access tokens last 15 minutes. Run the `TOKEN=` and `AUTH=` lines from
+    [Configuration](configuration.md#turning-on-the-database-and-sign-in) again for a fresh one.
+
+A **model** is a Python class that describes one database table. From that one class, Bast derives
+the table and its migrations, the validation of incoming data, the JSON it returns, and, if you ask
+for them, REST endpoints and GraphQL fields. You never write the schema, a serializer or a route
+by hand.
+
+Models need the `database` feature and a `DATABASE_URL` (see
+[Configuration](configuration.md#turning-on-the-database-and-sign-in)). They live in `models/`,
+one file or many: every file there is imported when the app starts.
+
+## Generating a model
+
+```sh
+panther create:model Notebook
+```
+
+```text
+Created models/notebook.py
+```
+
+```python
+# models/notebook.py
+"""The Notebook model. Needs the "database" feature (config/app.py)."""
+
+from bast import Model
+
+
+class Notebook(Model):
+    name: str
+
+    # Serve it over REST and GraphQL by listing the operations to expose; each one needs a policy
+    # named "<table>.<operation>" (for example "notebooks.list") registered in policies/.
+    #
+    # class Meta:
+    #     expose = ["list", "get", "create"]
+```
+
+If the `database` feature is off, the command still writes the file but warns you that the app
+will not start until you turn the feature on. Nothing forces you to generate models: a
+hand-written class in any file under `models/` is the same thing.
+
+## Defining a model
+
+The notes app has notebooks, and notes that belong to a notebook. Both go in one file,
+`models/notes.py`, so **delete the generated `models/notebook.py`** first. Two classes named
+`Notebook` stop the app:
+
+```text
+ConfigurationError: A model named 'Notebook' is already declared
+```
+
+```python
+# models/notes.py
+from bast import HasMany, Model, field
+
+
+class Notebook(Model):
+    name: str
+    notes: HasMany["Note"]
+
+    class Meta:
+        expose = ["list", "get", "create"]
+
+
+class Note(Model):
+    notebook: Notebook
+    title: str
+    body: str = ""
+    pinned: bool = field(read_only=True, default=False)
+    author_id: str | None = field(read_only=True, default=None)
+
+    class Meta:
+        expose = ["list", "get", "update"]  # notes are created by the CreateNote action (Actions guide)
+```
+
+Each annotated class attribute is a column. Reading `Note` top to bottom:
+
+- `notebook: Notebook` means each note **belongs to** a notebook. Bast adds a `notebook_id` column
+  with a foreign key and an index.
+- `title: str` is required text. `body: str = ""` is optional, because it has a default.
+- `pinned` and `author_id` are **read-only**: clients can see them but never set them. Only your
+  code changes them (the `PinNote` and `CreateNote` actions in the next guide).
+- `notes: HasMany["Note"]` on `Notebook` is the other side of `notebook`. It is not a column. It
+  lets you load a notebook's notes.
+
+Every model also gets three columns you do not declare:
+
+- `id`: an integer primary key.
+- `created_at` and `updated_at`: UTC timestamps. `updated_at` refreshes on every save.
+- `organization_id`: added only when the `organizations` feature is on. It ties each row to one
+  organization; see [Policies](policies.md#organizations).
+
+### Field types
+
+| Annotation | Column | JSON |
+|---|---|---|
+| `str` | text, or `VARCHAR(n)` with `max_length=n` | string |
+| `int` | 64-bit integer | number |
+| `bool` | boolean | `true` / `false` |
+| `float` | floating point | number |
+| `Decimal` | `NUMERIC(18, 2)` | string, such as `"13.50"`, so no precision is lost |
+| `datetime` | timestamp, stored in UTC | ISO 8601 ending in `Z`. Input must include a time zone |
+| `date` | date | `"2026-12-04"` |
+| `Literal["a", "b"]` | short string, sized to the longest choice | one of the strings |
+| `dict[str, Any]` | JSON (`JSONB` on Postgres) | object |
+| `SomeModel` | `some_model_id` foreign key | `some_model_id` number |
+| `HasMany["SomeModel"]` | none (the other model holds the key) | GraphQL only, see [Relations](#relations) |
+
+Add `| None` to make a field nullable: `due: date | None = None`. Without `| None`, a field is
+`NOT NULL`, and a value is required unless the field has a default. Other unions, lists, enums,
+UUIDs and bytes are not supported: use a `Literal`, a JSON `dict` or a separate model instead.
+
+### Field options
+
+Use `field(...)` when a plain default is not enough:
+
+```python
+from typing import Literal
+
+from bast import Model, field
+
+
+class Tag(Model):
+    label: str = field(max_length=64, unique=True)
+    colour: Literal["red", "green", "blue"] = field(default="blue", index=True)
+    secret_hash: str | None = field(default=None, hidden=True, read_only=True)
+```
+
+| Option | Effect |
+|---|---|
+| `default=` | The value when none is given. A mutable default (a dict) is copied for each row |
+| `max_length=` | The longest text a `str` may hold, enforced on input and in the column |
+| `unique=True` | No two rows share the value. With `organizations` on, the rule is per organization |
+| `index=True` | Adds a database index, for fields you filter or sort on |
+| `read_only=True` | Returned in output, but never accepted as client input (sending it is a `422`) |
+| `hidden=True` | Never returned, never usable as a list filter, and redacted from audit records ([`audit`](modules.md#audit)), but still accepted as input and usable in code. For a hash or secret that your code sets, add `read_only=True` too, so no client can overwrite it. Plain `hidden` suits a value the client sends but must never read back |
+| `requires="feature"` | The field only exists when that feature is on |
+
+**A unique or indexed `str` needs `max_length`.** This holds on every database, because MySQL limits
+the length of a key. Without it, the app refuses to start:
+
+```text
+ConfigurationError: Tag.label: a unique or indexed str field needs a length: add max_length
+```
+
+The longest allowed is 768 characters, or 766 for a `unique` field on a model that belongs to an
+organization. See [A unique or indexed string needs
+`max_length`](modules.md#a-unique-or-indexed-string-needs-max_length).
+
+### Names you cannot use
+
+`id`, `created_at`, `updated_at` and `organization_id` are Bast's. So is any name `Model` already
+has, such as `save`, `delete`, `query` or `where`. You may *annotate* a generated column to help
+your type checker, for example `notebook_id: int` next to `notebook: Notebook`, as long as the type
+matches. A model cannot subclass another model.
+
+### Table names and `class Meta`
+
+The table is the class name in `snake_case`, made plural. `Note` becomes `notes`, `OrderItem`
+becomes `order_items`, and `Category` becomes `categories`. `class Meta` changes that and more:
+
+| Option | Meaning |
+|---|---|
+| `expose` | Which operations to serve over the API: any of `list`, `get`, `create`, `update`, `delete`. Default: none |
+| `plural` | The plural used in URLs, action names and policy names (default: the class name in `snake_case`, made plural) |
+| `table` | The table name (default: `plural`). Changing only `table` keeps URLs and policy names as they were |
+| `global_model` | `True` to skip `organization_id`: one shared table for every organization |
+| `requires` | Features the model needs; without them it does not exist |
+| `excluded_by` | Features that remove the model |
+
+## Exposing a model over the API
+
+A model with no `expose` is internal: your actions can use it, but it has no endpoints. Each
+operation you list in `expose` becomes an endpoint, served over REST and GraphQL, and guarded by a
+policy named `<plural>.<operation>`:
+
+| Operation | REST | GraphQL | Policy | Policy receives |
+|---|---|---|---|---|
+| `list` | `GET /api/notes` | query `notes(first, after, ...filters)` | `notes.list` | `None` |
+| `get` | `GET /api/notes/{id}` | query `note(id)` | `notes.get` | the note |
+| `create` | `POST /api/notes` (201) | mutation `createNote(...)` | `notes.create` | `None` |
+| `update` | `PATCH /api/notes/{id}` | mutation `updateNote(id, ...)` | `notes.update` | the note |
+| `delete` | `DELETE /api/notes/{id}` (204) | mutation `deleteNote(id)` | `notes.delete` | the note |
+
+There is **no default policy**. Until each name is registered, the app refuses to start and lists
+every name it is missing:
+
+```text
+ConfigurationError: Unregistered policies: notebooks.create, notebooks.get, notebooks.list, notes.get, notes.list, notes.update. Register each with @bast.policy("<name>") (or run 'panther create:policy <Name>')
+```
+
+For now, let anyone who is signed in do everything. [Policies](policies.md) tightens this later.
+Do not deploy the app in this state: until then, any signed-in caller can read and edit every note.
+
+```python
+# policies/notes.py
+from typing import Any
+
+from bast import Actor, policy
+
+
+def signed_in(actor: Actor, record: Any | None = None) -> bool:
+    """Anyone who is signed in. The Policies guide tightens this."""
+    return actor.type != "anonymous"
+
+
+for name in ["notebooks.list", "notebooks.get", "notebooks.create", "notes.list", "notes.get", "notes.update"]:
+    policy(name)(signed_in)
+```
+
+`policy(name)` is a decorator, so `policy(name)(signed_in)` registers the same function under each
+name.
+
+Create the tables, restart the server and try the endpoints (`$AUTH` comes from
+[Configuration](configuration.md#turning-on-the-database-and-sign-in)):
+
+```sh
+panther migration:create -m notes
+panther migration:run
+panther run
+```
+
+```sh
+curl -s localhost:8000/api/notebooks "${AUTH[@]}" -d '{"name":"Work"}'
+```
+
+```json
+{"id":1,"name":"Work","created_at":"2026-12-04T21:54:08.717583Z","updated_at":"2026-12-04T21:54:08.717584Z"}
+```
+
+```sh
+curl -s localhost:8000/api/notes "${AUTH[@]}"
+```
+
+```json
+{"items":[],"next_cursor":null}
+```
+
+What the generated endpoints give you without extra code:
+
+- **Validation from the field types.** Wrong types, missing required fields, read-only fields and
+  unknown fields are refused:
+  ```json
+  {"error":{"code":"validation_error","message":"Invalid input","details":[{"type":"extra_forbidden","loc":["colour"],"msg":"Extra inputs are not permitted"}]}}
+  ```
+- **Filtering.** A list takes an exact-match query parameter for each field that is not hidden
+  and not JSON: `GET /api/notebooks?name=Work`.
+- **Pagination.** A list returns `{"items": [...], "next_cursor": ...}`. Pass `?first=10` for the
+  page size (default 25, at most 100), and `?after=<next_cursor>` for the next page. `next_cursor`
+  is `null` on the last page.
+- **Partial updates.** `PATCH` changes only the fields you send.
+- **Only the operations you list.** `POST /api/notes` answers `405 method_not_allowed`, because
+  `create` is not in `Note`'s `expose`.
+
+Over GraphQL, related records can be selected in the same query:
+
+```sh
+curl -s localhost:8000/graphql "${AUTH[@]}" -d '{"query":"{ notebooks { items { id name notes { title } } } }"}'
+```
+
+```json
+{"data":{"notebooks":{"items":[{"id":1,"name":"Work","notes":[]}]}}}
+```
+
+## Relations
+
+| Declare | You get |
+|---|---|
+| `notebook: Notebook` on `Note` | a `notebook_id` column (indexed, foreign key); `notebook_id` in input and output |
+| `notebook: "Notebook \| None"` | the same, nullable: a note may have no notebook |
+| `notes: HasMany["Note"]` on `Notebook` | a way to load a notebook's notes; the target must have exactly one field pointing back |
+
+Relations **never load on their own**. Reading `note.notebook` without loading it raises
+`RelationNotLoaded`, so a loop can never fire one query per row behind your back. Load a relation
+when you need it:
+
+```python
+notebook = await note.related("notebook")   # one Notebook
+notes = await notebook.related("notes")     # a list of Note, ordered by id: at most MAX_PAGE_SIZE (100)
+```
+
+In GraphQL, relation fields (`notebook { name }`, `notes { title }`) are available when the target
+model is itself exposed with `get` or `list`. One request may load at most
+`GRAPHQL_MAX_RELATION_LOADS` related records (default 2000).
+
+`related()` on a has-many returns at most `MAX_PAGE_SIZE` rows (100 by default) and does not
+say when there are more. For a relation that can grow large, page through it with a query instead:
+`await Note.where(notebook_id=notebook.id).paginate(first=100, after=cursor)`.
+
+Many-to-many relations have no special syntax. Use a join model with two belongs-to fields, for
+example `NoteTag` with `note: Note` and `tag: Tag`.
+
+## Querying and saving
+
+Inside an action, models query the database directly. Each call is scoped to the caller: rows of
+another organization, or rows a [scope](policies.md#scopes) hides, are never returned.
+
+```python
+note = await Note.find(1)               # a Note, or None
+note = await Note.find_or_fail(1)       # a Note, or 404 not_found
+
+pinned = await Note.where(pinned=True).order_by("-updated_at").limit(5).get()   # a list
+first = await Note.where(title__contains="plan").first()                         # a Note or None
+count = await Note.where(notebook_id=1).count()
+page = await Note.query().paginate(first=25, after=None)                         # page.items, page.next_cursor
+
+note = Note(notebook_id=1, title="Groceries", body="tea, milk")
+await note.save()        # INSERT; note.id, created_at and updated_at are now set
+note.title = "Shopping"
+await note.save()        # UPDATE
+await note.delete()
+```
+
+Each method returns a new query, so you can build one up in steps. Filters in one `where` (and in
+chained `where`s) are combined with AND. These lookups are available:
+
+| Filter | Means |
+|---|---|
+| `title="Plan"` | equals; `title=None` means `IS NULL` |
+| `id__in=[1, 2, 3]` | one of |
+| `created_at__gt=...`, `__gte`, `__lt`, `__lte` | comparisons |
+| `title__contains="plan"` | substring, **case-insensitive** (on SQLite, for ASCII letters only); `%`, `_` and `[` are matched literally |
+| `due__isnull=True` | `IS NULL` / `IS NOT NULL` |
+
+`order_by("-updated_at", "title")` sorts in descending order when the name starts with `-`. Empty
+values sort last either way, and `id` is always the final tie-breaker, so pages are stable.
+`get()` returns all matching rows; there is no `all()`.
+
+There is no bulk update or delete. Load the rows and save or delete each one. A save that breaks a
+database rule, such as a duplicate unique value, becomes `422 validation_error`.
+
+### The context rule
+
+Every query and save runs **inside a context**, which records who is acting and in which
+organization. An action always has one. Anywhere else, such as a script, a seed, a test or an
+event handler, open one with `bast.context`:
+
+```python
+# count_notebooks.py, run with `python count_notebooks.py` from the project directory
+import asyncio
+
+import bast
+from app import app  # building the app connects the database and registers the models
+from models.notes import Notebook
+
+
+async def main() -> None:
+    async with bast.context(actor=bast.system("script"), org=None, label="count notebooks"):
+        print(await Notebook.query().count(), "notebook(s)")
+        work = await Notebook.where(name="WORK").first()
+        print(work)  # None: an exact match is case-sensitive
+        work = await Notebook.where(name__contains="wor").first_or_fail()
+        print(work.name, await work.related("notes"))
+
+
+asyncio.run(main())
+```
+
+```text
+1 notebook(s)
+None
+Work []
+```
+
+- `actor` is who is acting. `bast.system("name")` is a trusted system actor: scopes do not
+  narrow what it sees, and `has_role` is true for every role.
+- `org` is the organization id, or `None` when the `organizations` feature is off. It is required,
+  so that you never forget to choose one.
+- `label` names the work in the audit log. A context that writes commits when the block ends, rolls
+  back if it raises, and records one audit entry when `audit` is on.
+
+Without a context, a query fails at once:
+
+```text
+bast.errors.MissingContextError: No active Bast context; wrap the call in `async with context(...)`
+```
+
+## Migrations
+
+Bast compares your models with the database and writes the difference as a migration file
+(Alembic, under `migrations/`). Run these from the project directory:
+
+| Command | Does |
+|---|---|
+| `panther migration:create -m "add notes"` | Writes `migrations/versions/<date>_<rev>_add_notes.py` for what changed; prints `No changes detected` if nothing did |
+| `panther migration:run` | Applies every pending migration (`--to REV` for one revision) |
+| `panther migration:rollback` | Undoes the latest migration |
+| `panther migration:reset` | Undoes every migration, dropping their tables (asks first; `--yes` skips the question) |
+
+Commit `migrations/` with your code, and run `panther migration:run` whenever you deploy.
+
+- **Read each generated file before running it.** `migration:create` warns on stderr when a
+  migration drops a table or column.
+- It never drops a table it does not know about unless you pass `--allow-drop-tables`.
+- On MySQL, MariaDB and Oracle, each schema change commits on its own. A migration that fails part
+  way cannot be rolled back, so back up first. Bast prints a warning saying so.
+
+## Common errors
+
+| Error | Cause and fix |
+|---|---|
+| `Notebook needs the 'database' feature` | Add `"database"` to `features` |
+| `Unregistered policies: notes.get, ...` | Register a policy for every exposed operation |
+| `Tag.label: a unique or indexed str field needs a length: add max_length` | Give the field `max_length=` |
+| `MissingContextError: No active Bast context` | Wrap the code in `async with bast.context(...)` |
+| `RelationNotLoaded` | Load the relation with `await obj.related("name")` first |
+| `unsupported field type` | Use a supported type from [Field types](#field-types) |
+| `no such table: notes` (or your database's equivalent) | Run `panther migration:create` and `migration:run` |
+
+## The notes app so far
+
+```text
+notes/
+├── app.py, config/app.py   features = ["database", "auth"]
+├── models/notes.py         Notebook, Note (as above)
+├── policies/notes.py       signed_in, registered for the six exposed operations (as above)
+├── actions/ping.py         from Your project
+└── migrations/             initial (auth tables) and notes
+```
+
+**Next:** [Actions](actions.md) adds creating and pinning notes, and records who wrote each one.

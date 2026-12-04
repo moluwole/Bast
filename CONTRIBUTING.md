@@ -72,7 +72,7 @@ Pull requests that change `src/bast/` or `bench/` also run the benchmark ladder 
 ## Making a change
 
 - **One change per pull request.** A pull request fixes one bug or adds one thing, so it can be reviewed and, if needed, reverted on its own.
-- **Branch from `master`**, and keep your branch up to date with it before asking for review.
+- **Branch from `main`**, and keep your branch up to date with it before asking for review.
 - **Tests come with the code.** A fix includes a test that fails without it. A feature includes tests for what it does and for the inputs it refuses.
 - **Keep Bast's guarantees.** Every action goes through one pipeline, whichever way it is called (REST or GraphQL). Data never crosses between organizations. Every change is audited. If your change touches the pipeline, policies, tenancy or audit, say in the pull request how those still hold.
 - **Keep the public API typed.** Code must pass `pyright` in strict mode without new `# pyright: ignore` comments, unless you explain each one.

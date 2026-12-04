@@ -437,3 +437,37 @@ async def test_the_shops_schedule_counts_pending_orders_in_each_organization(doo
     status = (await door.call("job_status", acme.owner, job_id=job_id)).ok()
     assert (status["state"], status["note"]) == ("succeeded", "2 orders waiting for approval")
     assert (await door.call("job_status", acme.clerk, job_id=job_id)).error == "not_found"
+
+
+async def test_an_orders_invoice_is_downloaded_through_an_expiring_link(door: Door, outbox: MemoryTransport) -> None:
+    from urllib.parse import urlsplit
+
+    from bast.storage import disk
+
+    acme = await open_shop(door, outbox, "acme")
+    globex = await open_shop(door, outbox, "globex")
+    order = await place_order(door, acme, "50.00")
+    unbilled = await place_order(door, acme, "60.00")
+    invoice = b"%PDF-1.4 invoice for the acme order"
+    await disk(unscoped=True).for_organization(acme.org).put(f"invoices/order-{order}.pdf", invoice, content_type="application/pdf")
+
+    # A clerk may ask for the link of an order they can see; it is a short-lived signed URL on the local disk.
+    link = (await door.call("invoice_link", acme.clerk, id=order)).ok()
+    assert link["expires_in"] == 300
+    url = urlsplit(str(link["url"]))
+    assert url.path == f"/storage/local/org-{acme.org}/invoices/order-{order}.pdf"
+    download = await door.client.get(f"{url.path}?{url.query}")  # no token: the signature is the authority
+    assert download.status_code == 200 and download.content == invoice
+    assert download.headers["content-type"] == "application/pdf"
+    assert download.headers["x-content-type-options"] == "nosniff"
+
+    # No invoice yet, another organization's order, and bad credentials never yield a link.
+    assert (await door.call("invoice_link", acme.owner, id=unbilled)).error == "not_found"
+    assert (await door.call("invoice_link", globex.owner, id=order)).error == "not_found"
+    assert (await door.call("invoice_link", bearer("not-a-token", acme.org), id=order)).error == "unauthenticated"
+    # Handing out access to a file is audited though the action reads: one entry per attempt that got as far as the action.
+    outcomes = [(e.outcome, e.record_id) for e in await audit_entries(action="order_invoice_link", organization_id=acme.org)]
+    assert outcomes == [("succeeded", order), ("failed", unbilled)]
+    # The link is for that one file: another path under the same signature is refused.
+    forged = await door.client.get(f"{url.path.replace('order-' + str(order), 'order-' + str(unbilled))}?{url.query}")
+    assert forged.status_code == 403

@@ -26,7 +26,8 @@ the app for migrations):
    enabled modules install themselves (the database engine, which connects on first use, and the
    pipeline hooks of `bast.hooks`: sessions, records, caller steps, the audit log, the mail
    handler), and the routes are mounted: REST under `/api` (see `bast.rest`), GraphQL at
-   `POST /graphql` (see `bast.graphql`), `GET /health`.
+   `POST /graphql` (see `bast.graphql`), `GET /health`, and the routes modules add outside the
+   action pipeline (`Hooks.routes`: the storage feature's signed links).
 
 On shutdown the modules' shutdown callbacks run (last registered first), then the database
 engine's connections (if any) are closed.
@@ -132,7 +133,7 @@ class Bast:
 
         self._hooks = install_modules(self.features, self)
         self._starlette = Starlette(
-            routes=routes,
+            routes=[*routes, *self._hooks.routes],
             exception_handlers={HTTPException: http_exception_handler, Exception: unhandled_exception_handler},
             lifespan=self._lifespan,
         )

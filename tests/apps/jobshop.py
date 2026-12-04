@@ -210,3 +210,14 @@ class ScheduledTick(Job):
 
     async def handle(self, ctx: Context, label: str = "tick") -> None:
         runs.append(Run("scheduled_tick", ctx.actor, ctx.organization_id, ctx.via, {"label": label}))
+
+
+class StoreNote(Job):
+    """Write a note to the default disk (with the `storage` feature): where it lands shows the scoping."""
+
+    policy = "jobs.anyone"
+
+    async def handle(self, ctx: Context, label: str = "note") -> None:
+        from bast.storage import disk
+
+        await disk().put(f"notes/{label}.txt", label.encode())

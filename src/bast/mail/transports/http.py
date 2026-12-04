@@ -12,13 +12,12 @@ its body, and an `httpx` exception, which holds the request, is never chained to
 from __future__ import annotations
 
 import asyncio
-import ipaddress
 import re
 from collections.abc import Callable, Mapping, Sequence
 from types import ModuleType
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlsplit
 
+from bast._net import is_safe_endpoint
 from bast.errors import ConfigurationError
 from bast.mail.transport import MailError, PermanentMailError, RetryableMailError, Sent
 
@@ -37,29 +36,6 @@ def require_httpx(transport: str, extra: str) -> ModuleType:
             f"the {transport} transport needs bast[{extra}]: pip install 'bast[{extra}]'"
         ) from None
     return httpx
-
-
-def is_safe_endpoint(url: str) -> bool:
-    """Whether `url` is https with a host, or plain http to this machine (localhost, 127.0.0.0/8,
-    ::1; a local fake or relay): credentials sent to anything else over http travel in the clear."""
-    try:
-        parts = urlsplit(url.strip())
-        host = parts.hostname
-    except ValueError:
-        return False
-    if not host:
-        return False
-    scheme = parts.scheme.lower()
-    if scheme == "https":
-        return True
-    if scheme != "http":
-        return False
-    if host == "localhost":
-        return True
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
 
 
 def check_endpoint(transport: str, url: str) -> str:

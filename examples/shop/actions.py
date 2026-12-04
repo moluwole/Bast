@@ -16,16 +16,24 @@ checks the input, queues an `ImportCustomers` job and answers at once with the j
     QueueCustomerImport   REST  POST /api/customers/import   GraphQL  queueCustomerImport(customers)
     job_status            REST  POST /api/jobs/status        GraphQL  jobStatus(jobId)
 
+`OrderInvoiceLink` shows the `storage` feature: an order's invoice is a file on the default disk, and the
+action hands back a short-lived link to download it:
+
+    OrderInvoiceLink      REST  POST /api/orders/{id}/invoice-link  GraphQL  orderInvoiceLink(orderId)
+
 `CountPendingOrders` is the shop's recurring job: `config/schedule.py` queues it every minute in
 each organization (`panther scheduler`), and a worker runs it as the system actor of that entry.
 """
 
+from datetime import timedelta
 from decimal import Decimal
 from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from bast import Action, Context, Job
+from bast.errors import NotFound
+from bast.storage import disk
 
 from .models import Customer, Order, OrderItem
 
@@ -114,6 +122,33 @@ class QueueCustomerImport(Action):
     ) -> JobQueued:
         job_id = await ImportCustomers.dispatch(customers=customers)
         return JobQueued(job_id=job_id)
+
+
+INVOICE_LINK_LIFETIME = timedelta(minutes=5)
+
+
+class InvoiceLink(BaseModel):
+    """A link that downloads an invoice, and how many seconds it works for."""
+
+    url: str
+    expires_in: int
+
+
+class OrderInvoiceLink(Action):
+    """A five-minute download link for an order's invoice, stored on the default disk at
+    `invoices/order-<id>.pdf`. The order is loaded in the caller's organization, and `disk()` is that
+    organization's view of the disk, so another organization's order or file cannot be reached."""
+
+    policy = "orders.get"
+    mutates = False
+    audit_reads = True  # handing out access to a file is worth a record
+
+    async def handle(self, ctx: Context, order: Order) -> InvoiceLink:
+        path = f"invoices/order-{order.id}.pdf"
+        if not await disk().exists(path):
+            raise NotFound("This order has no invoice")
+        url = await disk().download_link(path, expires_in=INVOICE_LINK_LIFETIME)
+        return InvoiceLink(url=url, expires_in=int(INVOICE_LINK_LIFETIME.total_seconds()))
 
 
 class CountPendingOrders(Job):

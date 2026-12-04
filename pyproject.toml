@@ -35,8 +35,9 @@ sqlite = ["Bast[database]", "aiosqlite>=0.22"]  # sqlite+aiosqlite:// URLs (the 
 jobs = ["redis>=5.2", "cryptography>=44"]  # QUEUE_DRIVER=redis (the default); cryptography encrypts queued mail
 mailgun = ["httpx>=0.28"]  # the mailgun mail transport
 resend = ["httpx>=0.28"]  # the resend mail transport
-ses = ["httpx>=0.28", "aiobotocore>=3.0"]  # the ses mail transport; aiobotocore resolves AWS credentials (shared with S3 storage later)
-all = ["Bast[postgres,sqlite,auth,jobs,mailgun,resend,ses]"]
+ses = ["httpx>=0.28", "aiobotocore>=3.0"]  # the ses mail transport; aiobotocore resolves AWS credentials
+s3 = ["aiobotocore>=3.0"]  # the s3 storage disk (S3, DigitalOcean Spaces, Cloudflare R2, MinIO); aiobotocore pins an exact botocore
+all = ["Bast[postgres,sqlite,auth,jobs,mailgun,resend,ses,s3]"]
 bench = ["fastapi>=0.115"]  # the benchmark apps (bench/run.sh, bench/ladder)
 dev = [
     "Bast[all,bench]",
@@ -62,5 +63,9 @@ venv = ".venv"
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
-markers = ["live_mail: sends one real message through a provider sandbox; skipped unless its TEST_* variables are set"]
+markers = [
+    "live_mail: sends one real message through a provider sandbox; skipped unless its TEST_* variables are set",
+    "s3: needs an S3-compatible service (MinIO); skipped unless TEST_S3_URL is set",
+]

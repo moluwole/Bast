@@ -89,7 +89,15 @@ def shop() -> Iterator[ModuleType]:
 async def app(shop: ModuleType, tmp_path: Path) -> AsyncIterator[Bast]:
     """A fresh shop app (built by its `create_app` factory) on a fresh database file."""
     url = os.environ.get("TEST_DATABASE_URL") or f"sqlite+aiosqlite:///{tmp_path}/shop.db"
-    built: Bast = shop.create_app(Settings(database_url=url, app_key=SECRET, queue_driver="memory", mail_mailer="memory"))
+    built: Bast = shop.create_app(
+        Settings(
+            database_url=url,
+            app_key=SECRET,
+            queue_driver="memory",
+            mail_mailer="memory",
+            storage_root=str(tmp_path / "storage"),
+        )
+    )
     engine = built.database.engine
     try:
         async with engine.begin() as conn:

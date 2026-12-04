@@ -6,7 +6,7 @@
 
 from bast import Schedule, hourly
 
-from examples.shop.actions import CountPendingOrders
+from ..actions import CountPendingOrders  # relative: the shop works wherever it is copied (`shop.config`)
 
 schedule = [
     Schedule("pending-orders", CountPendingOrders, hourly(), per_organization=True),

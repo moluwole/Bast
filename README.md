@@ -109,7 +109,7 @@ modules, **all off by default**. You switch on the ones a project needs in `conf
 
 ```python
 # config/app.py
-features = ["database", "auth", "organizations", "audit", "jobs", "mail"]
+features = ["database", "auth", "organizations", "audit", "jobs", "mail", "storage"]
 ```
 
 | Feature | Gives you | Needs |
@@ -120,6 +120,7 @@ features = ["database", "auth", "organizations", "audit", "jobs", "mail"]
 | `audit` | one audit entry per mutating action | `database` |
 | `jobs` | background jobs: queue an action, run it in a worker, read its progress, run it on a schedule | `QUEUE_DRIVER=redis` (the default) needs `REDIS_URL` and `Bast[jobs]`; `memory` needs nothing |
 | `mail` | outgoing mail through named mailers (console, SMTP, Mailgun, Resend, SES, failover, or your own transport), retried as jobs on the `mail` queue | nothing for the console mailer; a from address and the mailer's credentials to deliver (`MAIL_MAILER`, `MAIL_FROM_ADDRESS`) |
+| `storage` | files on named disks (local, or S3, DigitalOcean Spaces, R2, MinIO) with expiring download and upload links, kept apart per organization | `APP_KEY` (32+ bytes) for the local disk; `Bast[s3]` for S3-compatible disks |
 
 With no features Bast is a plain action server: no database, nobody signed in. A feature that is
 off costs nothing (it is not even imported). A feature that is missing something it needs stops
@@ -155,6 +156,30 @@ Run `panther worker` to run the queue, and ask `POST /api/jobs/status` (or the G
 
 Recurring jobs go in `config/schedule.py` (`Schedule("weekly-sales", SendWeeklySales, weekly("mon", "07:00"))`)
 and `panther scheduler` queues them, each fire at most once even with several schedulers running.
+
+## File storage
+
+With the `storage` feature, an action puts and reads files on a named disk, and hands a client a link
+that works for a few minutes. Inside an organization, a disk sees only that organization's files:
+
+```python
+from bast.storage import disk
+
+class OrderInvoiceLink(Action):
+    policy = "orders.get"
+    mutates = False
+
+    async def handle(self, ctx: Context, order: Order) -> InvoiceLink:
+        path = f"invoices/order-{order.id}.pdf"
+        if not await disk().exists(path):
+            raise NotFound("This order has no invoice")
+        url = await disk().download_link(path, expires_in=timedelta(minutes=5))
+        return InvoiceLink(url=url, expires_in=300)
+```
+
+The `local` disk needs only an `APP_KEY`; `STORAGE_DISK=spaces` (or a disk in `config/storage.py`)
+uses DigitalOcean Spaces or any S3-compatible service. Disks, links, lifetimes and what to watch
+out for are in [`docs/modules.md`](docs/modules.md#storage).
 
 ## Outside actions: `bast.context`
 
@@ -194,8 +219,10 @@ GraphQL query with `curl`.
 
 Bast 2 is a first release. Know these before you depend on it:
 
-- Six features exist (`database`, `auth`, `organizations`, `audit`, `jobs`, `mail`). File storage,
-  notifications and reports are planned, not built.
+- Seven features exist (`database`, `auth`, `organizations`, `audit`, `jobs`, `mail`, `storage`).
+  Notifications and reports are planned, not built.
+- Storage links are secrets that access logs record, S3 upload links cannot cap a file's size, and
+  local upload links can be reused until they expire: see [`docs/modules.md`](docs/modules.md#storage).
 - Turning `organizations` on in a project that already has rows needs
   `panther organizations:backfill --name NAME` (`panther migration:create` refuses and says so);
   it puts every row and user in one organization.

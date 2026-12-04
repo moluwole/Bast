@@ -117,6 +117,11 @@ class Query[M: "Model"]:
     # --- running --------------------------------------------------------------------------------
 
     async def get(self) -> list[M]:
+        """Run the query and return every matching record, in the query's order.
+
+        Scoped like every query: the actor's scopes apply, and for a model that belongs to an
+        organization, only the current organization's records.
+        """
         ctx = current_context()
         statement = self._select(ctx).order_by(*self._order_clauses(self._full_ordering()))
         if self._limit is not None:
@@ -125,6 +130,7 @@ class Query[M: "Model"]:
         return cast(list[M], list(result.scalars().all()))
 
     async def first(self) -> M | None:
+        """The first matching record in the query's order, or None."""
         items = await self.limit(1).get()
         return items[0] if items else None
 
@@ -136,12 +142,14 @@ class Query[M: "Model"]:
         return cast(M | None, result.scalars().first())
 
     async def first_or_fail(self) -> M:
+        """The first matching record in the query's order; `NotFound` when there is none."""
         item = await self.first()
         if item is None:
             raise NotFound(f"{self._model.__name__} not found")
         return item
 
     async def count(self) -> int:
+        """How many records match (at most the query's `limit`, if it has one), scoped like `get()`."""
         ctx = current_context()
         table = self._model.__table__
         inner = select(table.c.id).where(*self._scoped_conditions(ctx))

@@ -12,6 +12,12 @@ DEFAULT_APP_URL: Final = "http://127.0.0.1:8000"
 
 
 class Settings(BaseSettings):
+    """The app's settings: one field per environment variable (`DATABASE_URL` is `database_url`).
+
+    Read from the environment and a `.env` file in the working directory; real environment
+    variables win. Every setting is optional here; each feature checks the ones it needs at start-up.
+    """
+
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
     app_name: str = "Bast"
@@ -66,7 +72,7 @@ class Settings(BaseSettings):
     """The DigitalOcean Spaces access key (with STORAGE_DISK=spaces and no `config/storage.py`)."""
     spaces_secret: SecretStr | None = None
     spaces_region: str | None = None
-    """The Spaces region, such as nyc3; the endpoint is https://<region>.digitaloceanspaces.com unless SPACES_ENDPOINT says otherwise."""
+    """The Spaces region, such as nyc3; the endpoint is `https://<region>.digitaloceanspaces.com` unless SPACES_ENDPOINT says otherwise."""
     spaces_bucket: str | None = None
     spaces_endpoint: str | None = None
     spaces_path_style: bool = False

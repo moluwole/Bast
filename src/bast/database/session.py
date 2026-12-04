@@ -147,6 +147,7 @@ class DatabaseSessions:
 
     @asynccontextmanager
     async def request(self) -> AsyncGenerator[None]:
+        """One session for a REST request, shared by the contexts that join it; see `SessionProvider.request`."""
         state = _RequestSession()
         token = _request.set(state)
         try:
@@ -163,6 +164,7 @@ class DatabaseSessions:
                 logger.exception("Closing the request session failed")
 
     async def release_request(self) -> None:
+        """Close the request's session early, once its action has finished; see `SessionProvider.release_request`."""
         state = _request.get()
         if state is None or not state.releasable():
             return
@@ -176,6 +178,7 @@ class DatabaseSessions:
     async def scope(
         self, ctx: Context, *, read_only: bool, audit_writes: bool, join_request: RequestJoin | None = None
     ) -> AsyncGenerator[None]:
+        """A session and transaction for `ctx`, committed on a clean exit; see `SessionProvider.scope`."""
         joined = None if join_request is None else _request.get()
         try:
             if joined is not None and joined.joinable():

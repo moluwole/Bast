@@ -41,6 +41,10 @@ class UploadLink:
 
 
 class Disk(Protocol):
+    """Where files live: store, read, stream and delete them by relative path, and make expiring
+    download and upload links. `LocalDisk` and the S3 disk implement it; `disk()` returns one.
+    """
+
     name: str
 
     async def put(
@@ -57,7 +61,9 @@ class Disk(Protocol):
         """The file in chunks of at most `chunk_size` bytes; `FileNotFoundError` when there is none."""
         ...
 
-    async def exists(self, path: str) -> bool: ...
+    async def exists(self, path: str) -> bool:
+        """True if a file is stored at `path`."""
+        ...
 
     async def size(self, path: str) -> int:
         """The file's size in bytes; `FileNotFoundError` when there is none."""

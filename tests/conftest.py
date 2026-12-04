@@ -34,7 +34,7 @@ def _bounded_lock_waits(dbapi_connection: Any, connection_record: Any) -> None:
     Both wait forever by default, so a request that blocked on a lock (its own, say) hung the job silently;
     with this the test that does it fails, named (SQL Server: error 1222; Postgres: lock_timeout).
     MySQL and MariaDB time lock waits out on their own (`innodb_lock_wait_timeout`, 50 s by default);
-    SQLite has no row locks. Test-only, for every engine in the process: an app sets `DB_LOCK_TIMEOUT`."""
+    SQLite has no row locks. Test-only, for every engine in the process: an app sets `DATABASE_LOCK_TIMEOUT`."""
     driver = type(dbapi_connection).__module__.lower()
     if "odbc" in driver:
         statement = f"SET LOCK_TIMEOUT {LOCK_TIMEOUT_MS}"

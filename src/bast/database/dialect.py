@@ -16,7 +16,7 @@ after every value, in either direction, on every supported database:
 
 `require_server_settings(name, dbapi_connection)` refuses SQL Server without read committed snapshot isolation
 (run once, when the engine first connects), and `lock_timeout_statements(name, seconds)` bounds lock waits
-(`DB_LOCK_TIMEOUT`).
+(`DATABASE_LOCK_TIMEOUT`).
 
 Both `nulls_last` forms define the same order: a null rank (non-null before null) first, then the value in the
 requested direction. The keyset cursor in `bast.models.query` compares in exactly that order.
@@ -136,10 +136,10 @@ def require_server_settings(dialect_name: str, dbapi_connection: Any) -> None:
 
 
 def lock_timeout_statements(dialect_name: str, seconds: float) -> list[str]:
-    """The statements that make a new connection wait at most `seconds` for a lock (`DB_LOCK_TIMEOUT`).
+    """The statements that make a new connection wait at most `seconds` for a lock (`DATABASE_LOCK_TIMEOUT`).
 
     MySQL and MariaDB count whole seconds (rounded up, at least 1); a dialect not listed gets none."""
-    ms = max(1, math.ceil(seconds * 1000))
+    ms = max(1, round(seconds * 1000))  # never 0: that means no limit on Postgres and SQLite
     if dialect_name == "postgresql":
         return [f"SET lock_timeout = {ms}"]
     if dialect_name == "mssql":

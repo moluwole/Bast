@@ -2,10 +2,15 @@
 
 Real environment variables override `.env`. Every setting is optional: each module checks the ones it needs."""
 
-from typing import Literal
+from typing import Final, Literal
 
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+MAX_LOCK_TIMEOUT: Final = 2_147_483
+"""The longest `DATABASE_LOCK_TIMEOUT` (seconds) every supported database accepts: SQL Server's LOCK_TIMEOUT and
+Postgres' lock_timeout are 32-bit milliseconds."""
 
 
 class Settings(BaseSettings):
@@ -23,8 +28,8 @@ class Settings(BaseSettings):
     """Seconds after which a pooled connection is replaced, -1 for never (below MySQL's `wait_timeout` and proxy idle limits)."""
     database_pool_pre_ping: bool = True
     """Test a pooled connection before use and replace it if the server dropped it."""
-    db_lock_timeout: float | None = Field(default=None, gt=0)
-    """Seconds a statement may wait on a lock before it fails (`DB_LOCK_TIMEOUT`); unset: the database's own
+    database_lock_timeout: float | None = Field(default=None, gt=0, le=MAX_LOCK_TIMEOUT, allow_inf_nan=False)
+    """Seconds a statement may wait on a lock before it fails (`DATABASE_LOCK_TIMEOUT`); unset: the database's own
     default (SQL Server waits forever). MySQL and MariaDB round up to whole seconds."""
     access_token_ttl: int = 900
     refresh_token_ttl: int = 2_592_000

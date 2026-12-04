@@ -49,7 +49,7 @@ def _check_server_settings(dbapi_connection: Any, _record: Any) -> None:
 
 
 class _LockTimeout:
-    """`connect` listener (`DB_LOCK_TIMEOUT` set): bounds lock waits on every new connection, and commits,
+    """`connect` listener (`DATABASE_LOCK_TIMEOUT` set): bounds lock waits on every new connection, and commits,
     so a rollback cannot undo it (a Postgres SET is transactional)."""
 
     def __init__(self, statements: list[str]) -> None:
@@ -76,7 +76,7 @@ class Database:
         self.engine: AsyncEngine = create_async_engine(url, **options)
         if self.engine.dialect.name in MYSQL_FAMILY:
             event.listen(self.engine.sync_engine, "connect", _set_strict_sql_mode)
-        timeout = (settings or get_settings()).db_lock_timeout
+        timeout = (settings or get_settings()).database_lock_timeout
         if timeout is not None:
             statements = lock_timeout_statements(self.engine.dialect.name, timeout)
             event.listen(self.engine.sync_engine, "connect", _LockTimeout(statements))

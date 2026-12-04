@@ -15,7 +15,7 @@ from sqlalchemy import Boolean, DateTime, DefaultClause, Text, types
 from sqlalchemy.dialects import mssql, mysql, oracle, postgresql, sqlite
 from sqlalchemy.engine import Dialect
 
-from bast.database.dialect import ddl_warning
+from bast.database.dialect import _ddl_warning as ddl_warning  # pyright: ignore[reportPrivateUsage]
 from bast.models.fields import UTCDateTime, server_utc_now
 
 _UTC_DATETIME_CODE = (

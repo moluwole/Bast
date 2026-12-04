@@ -27,6 +27,7 @@ from sqlalchemy import (
     Select,
     String,
     and_,
+    bindparam,
     false,
     func,
     or_,
@@ -36,7 +37,7 @@ from sqlalchemy.exc import DataError, DBAPIError, StatementError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from bast._context import Context, current_context
-from bast.database.dialect import LIKE_ESCAPE, dialect_name, like_contains, nulls_last
+from bast.database.dialect import _LIKE_ESCAPE, _ContainsPattern, dialect_name, nulls_last  # pyright: ignore[reportPrivateUsage]
 from bast.errors import ConfigurationError, InvalidInput, NotFound
 from bast.models.fields import is_json_dict, literal_values
 from bast.settings import get_settings
@@ -225,7 +226,7 @@ class Query[M: "Model"]:
             # `ilike` everywhere: ILIKE on Postgres, `lower(col) LIKE lower(:pattern)` elsewhere (so a
             # case-sensitive collation such as utf8mb4_bin still matches), with every wildcard of
             # every supported database escaped and an explicit `ESCAPE '/'`.
-            return column.ilike(like_contains(value), escape=LIKE_ESCAPE)
+            return column.ilike(bindparam(None, value, type_=_ContainsPattern()), escape=_LIKE_ESCAPE)
         if lookup == "in":
             if isinstance(value, str | bytes) or not isinstance(value, Iterable):
                 raise invalid()

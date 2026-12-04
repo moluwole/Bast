@@ -457,7 +457,7 @@ def _ddl_warning(database_url: str | None) -> str | None:
         return None
     from sqlalchemy.engine import make_url
 
-    from bast.database.dialect import ddl_warning
+    from bast.database.dialect import _ddl_warning as ddl_warning  # pyright: ignore[reportPrivateUsage]
 
     return ddl_warning(make_url(database_url).get_backend_name())
 

@@ -10,7 +10,6 @@ from bast.organizations import backfill
 
 
 def test_dialect_sets_have_one_home() -> None:
-    assert dialect.NAIVE_UTC is _dialects.NAIVE_UTC
     assert dialect.NON_TRANSACTIONAL_DDL is _dialects.NON_TRANSACTIONAL_DDL
     assert engine.MYSQL_FAMILY is _dialects.MYSQL_FAMILY
     assert fields.NAIVE_UTC is _dialects.NAIVE_UTC
@@ -18,8 +17,8 @@ def test_dialect_sets_have_one_home() -> None:
 
 
 def test_ddl_warning_text_is_generic() -> None:
-    assert dialect.ddl_warning("postgresql") is None
-    assert dialect.ddl_warning("mariadb") == (
+    assert dialect._ddl_warning("postgresql") is None
+    assert dialect._ddl_warning("mariadb") == (
         "WARNING: mariadb commits each DDL statement: if this migration fails part-way, the tables are left "
         "half-migrated and Alembic cannot roll them back. Back up the database first."
     )

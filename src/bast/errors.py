@@ -2,10 +2,15 @@
 
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Any, Final, Self
 
 if TYPE_CHECKING:
     from bast._context import Actor, Context
+
+
+AUDITED_NAME_LENGTH: Final = 200
+"""The longest action name or follow-up label: the audit log's `action` column. A longer one is refused when it
+is declared, rather than failing every audit write later."""
 
 
 @dataclass(frozen=True)
@@ -54,6 +59,8 @@ class BastError(Exception):
           outer action's transaction is still open: it must not need rows that transaction has locked.
         - Inside a REST request it runs on the request's own connection (the rollback has just freed it), in a
           transaction of its own; elsewhere the action's session is already closed, and it opens its own."""
+        if len(label) > AUDITED_NAME_LENGTH:
+            raise ConfigurationError(f"A follow-up label is at most {AUDITED_NAME_LENGTH} characters (the audit log's)")
         self.follow_ups.append(FollowUp(work, actor, label, org))
         return self
 

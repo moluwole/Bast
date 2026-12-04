@@ -159,3 +159,39 @@ def test_string_annotations_resolve() -> None:
     assert spec.output_type is Order
     assert spec.record_params == {"order": Order}
     assert spec.input_model.model_fields["total"].annotation is Decimal
+
+
+@pytest.mark.parametrize(("length", "accepted"), [(200, True), (201, False)])
+def test_an_action_name_longer_than_the_audit_column_is_refused_at_declaration(length: int, accepted: bool) -> None:
+    """The audit log keeps an action's name in 200 characters: a longer one would fail its every audit write."""
+    long_name = "a" * length
+
+    def declare() -> None:
+        class Long(Action):
+            """A long name."""
+
+            policy = "public"
+            name = long_name
+
+            async def handle(self, ctx: Context) -> None:
+                return None
+
+    if accepted:
+        declare()
+        assert long_name in registry
+    else:
+        with pytest.raises(ConfigurationError, match="200"):
+            declare()
+        assert long_name not in registry
+
+
+def test_a_follow_up_label_longer_than_the_audit_column_is_refused() -> None:
+    from bast._context import system
+    from bast.errors import Unauthenticated
+
+    async def work(ctx: Context) -> None:
+        return None
+
+    Unauthenticated().after_rollback(work, actor=system("t"), label="x" * 200)
+    with pytest.raises(ConfigurationError, match="200"):
+        Unauthenticated().after_rollback(work, actor=system("t"), label="x" * 201)

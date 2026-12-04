@@ -16,7 +16,7 @@ from sqlalchemy.engine import Dialect
 
 from bast._context import context, system
 from bast.database import Database
-from bast.database.dialect import dialect_name, nulls_last
+from bast.database.dialect import dialect_name, like_contains, nulls_last
 from bast.organizations import Organization
 from tests.support.shop_models import Customer
 
@@ -110,12 +110,25 @@ def test_contains_compiles_to_case_insensitive_like_with_escape() -> None:
     assert " ILIKE " in sql and "ESCAPE '/'" in sql
 
 
-def test_contains_escapes_the_sql_server_bracket_wildcard() -> None:
-    """`[` opens a character class in SQL Server's LIKE: the pattern carries it escaped."""
-    (condition,) = Customer.where(name__contains="[a]")._conditions  # pyright: ignore[reportPrivateUsage]
-    (pattern,) = [v for v in condition.compile(dialect=mssql.dialect()).params.values() if isinstance(v, str)]
-    assert "/[a]" in pattern
-    assert "[" not in pattern.replace("/[", "")
+def _bound_pattern(condition: Any, dialect: Any) -> str:
+    """The LIKE pattern `condition` sends to `dialect`'s driver (after the bind parameter's own processing)."""
+    compiled = condition.compile(dialect=dialect)
+    for name, value in compiled.params.items():
+        if isinstance(value, str):
+            processor = compiled.binds[name].type.bind_processor(dialect)
+            return processor(value) if processor is not None else value
+    raise AssertionError("no string parameter")
+
+
+def test_contains_escapes_the_bracket_only_on_sql_server() -> None:
+    """`[` opens a character class in SQL Server's LIKE: there the pattern carries it escaped. Nowhere else
+    is it special, so it is left as it is (Cody M-1)."""
+    (condition,) = Customer.where(name__contains="[a]%")._conditions  # pyright: ignore[reportPrivateUsage]
+    assert _bound_pattern(condition, mssql.dialect()) == "%/[a]/%%"
+    for dialect in (postgresql.dialect(), mysql.dialect(), mysql.dialect(is_mariadb=True), sqlite.dialect()):
+        assert _bound_pattern(condition, dialect) == "%[a]/%%", dialect.name
+    assert like_contains("[a]_/", "mssql") == "%/[a]/_//%"
+    assert like_contains("[a]_/", "postgresql") == "%[a]/_//%"
 
 
 # --- dialect name from the live session ----------------------------------------------------------

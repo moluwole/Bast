@@ -15,6 +15,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Final, Literal, Self
 from uuid import UUID
 
+from bast.errors import AUDITED_NAME_LENGTH
 from bast._context import Actor, current_context
 from bast.database.session import write_session
 from bast.hooks import AuditRecord
@@ -47,7 +48,7 @@ class AuditEntry(Model):
     organization_id: int | None  # the FK column, declared so readers (and apps without organizations) keep it
     actor_type: str
     actor_id: str | None
-    action: str = field(max_length=200)
+    action: str = field(max_length=AUDITED_NAME_LENGTH)
     via: str
     record_id: int | None
     inputs: dict[str, Any]

@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, a
 from sqlalchemy.orm import Session
 
 from bast._dialects import MYSQL_FAMILY
-from bast.database.dialect import lock_timeout_statements, require_server_settings
+from bast.database.dialect import _lock_timeout_statements, _require_server_settings  # pyright: ignore[reportPrivateUsage]
 from bast.errors import ConfigurationError
 from bast.settings import Settings, get_settings
 
@@ -104,7 +104,7 @@ def _set_strict_sql_mode(dbapi_connection: Any, _record: Any) -> None:
 
 def _check_server_settings(dbapi_connection: Any, _record: Any) -> None:
     """`first_connect` listener (SQL Server only): ConfigurationError when RCSI is off."""
-    require_server_settings("mssql", dbapi_connection)
+    _require_server_settings("mssql", dbapi_connection)
 
 
 class _LockTimeout:
@@ -137,7 +137,7 @@ class Database:
             event.listen(self.engine.sync_engine, "connect", _set_strict_sql_mode)
         timeout = (settings or get_settings()).database_lock_timeout
         if timeout is not None:
-            statements = lock_timeout_statements(self.engine.dialect.name, timeout)
+            statements = _lock_timeout_statements(self.engine.dialect.name, timeout)
             event.listen(self.engine.sync_engine, "connect", _LockTimeout(statements))
         if self.engine.dialect.name == "mssql":
             # Once per engine, on its first connection (again if that fails): every process that uses

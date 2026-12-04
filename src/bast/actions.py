@@ -31,7 +31,7 @@ from pydantic import BaseModel, ConfigDict, create_model
 
 from bast._lazy import is_model_class
 from bast._naming import snake_case
-from bast.errors import ConfigurationError
+from bast.errors import AUDITED_NAME_LENGTH, ConfigurationError
 
 if TYPE_CHECKING:
     from bast.models.base import Model
@@ -108,6 +108,11 @@ class Action:
         if abstract:
             return
         spec = _build_spec(cls)
+        if len(spec.name) > AUDITED_NAME_LENGTH:
+            raise ConfigurationError(
+                f"Action {cls.__name__}: its name is {len(spec.name)} characters; at most {AUDITED_NAME_LENGTH} "
+                "(the audit log's): set a shorter `name`"
+            )
         if spec.name in registry:
             raise ConfigurationError(f"Action {spec.name!r} is already registered")
         registry[spec.name] = spec

@@ -14,7 +14,7 @@ from pydantic import SecretStr, ValidationError
 from sqlalchemy import text
 
 from bast.database import engine as bast_engine
-from bast.database.dialect import lock_timeout_statements
+from bast.database.dialect import _lock_timeout_statements  # pyright: ignore[reportPrivateUsage]
 from bast.database.engine import Database
 from bast.settings import MAX_LOCK_TIMEOUT, Settings
 
@@ -31,11 +31,11 @@ from bast.settings import MAX_LOCK_TIMEOUT, Settings
     ],
 )
 def test_statements_per_dialect(dialect: str, statements: list[str]) -> None:
-    assert lock_timeout_statements(dialect, 2.5) == statements
+    assert _lock_timeout_statements(dialect, 2.5) == statements
 
 
 def test_mysql_waits_at_least_a_second() -> None:
-    assert lock_timeout_statements("mysql", 0.2) == ["SET SESSION innodb_lock_wait_timeout = 1"]
+    assert _lock_timeout_statements("mysql", 0.2) == ["SET SESSION innodb_lock_wait_timeout = 1"]
 
 
 def test_off_by_default_and_read_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -54,13 +54,13 @@ def test_refused_values(value: float) -> None:
 
 def test_the_longest_accepted_value() -> None:
     assert Settings(database_lock_timeout=MAX_LOCK_TIMEOUT).database_lock_timeout == MAX_LOCK_TIMEOUT
-    assert lock_timeout_statements("mssql", MAX_LOCK_TIMEOUT) == [f"SET LOCK_TIMEOUT {MAX_LOCK_TIMEOUT * 1000}"]
+    assert _lock_timeout_statements("mssql", MAX_LOCK_TIMEOUT) == [f"SET LOCK_TIMEOUT {MAX_LOCK_TIMEOUT * 1000}"]
     assert MAX_LOCK_TIMEOUT * 1000 <= 2**31 - 1
 
 
 def test_milliseconds_are_rounded() -> None:
-    assert lock_timeout_statements("postgresql", 1.2344) == ["SET lock_timeout = 1234"]
-    assert lock_timeout_statements("sqlite", 0.0001) == ["PRAGMA busy_timeout = 1"]  # never 0: that is "no limit"
+    assert _lock_timeout_statements("postgresql", 1.2344) == ["SET lock_timeout = 1234"]
+    assert _lock_timeout_statements("sqlite", 0.0001) == ["PRAGMA busy_timeout = 1"]  # never 0: that is "no limit"
 
 
 def test_no_listener_when_off(tmp_path: Path) -> None:

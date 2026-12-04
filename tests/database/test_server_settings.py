@@ -21,7 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from sqlalchemy.pool import NullPool
 
 from bast.database import engine as bast_engine
-from bast.database.dialect import RCSI_QUERY, require_server_settings
+from bast.database.dialect import _RCSI_QUERY, _require_server_settings  # pyright: ignore[reportPrivateUsage]
 from bast.database.engine import Database
 from bast.errors import ConfigurationError
 from bast.settings import Settings
@@ -57,29 +57,29 @@ class FakeDriverConnection:
 def test_rcsi_off_is_refused_with_the_command_that_turns_it_on() -> None:
     conn = FakeDriverConnection((0, "appdb"))
     with pytest.raises(ConfigurationError) as refused:
-        require_server_settings("mssql", conn)
+        _require_server_settings("mssql", conn)
     message = str(refused.value)
     assert "READ_COMMITTED_SNAPSHOT" in message
     assert ENABLE.format(name="appdb") in message
-    assert conn.queries == [RCSI_QUERY]
+    assert conn.queries == [_RCSI_QUERY]
 
 
 def test_rcsi_on_passes() -> None:
     conn = FakeDriverConnection((1, "appdb"))
-    require_server_settings("mssql", conn)
-    assert conn.queries == [RCSI_QUERY]
+    _require_server_settings("mssql", conn)
+    assert conn.queries == [_RCSI_QUERY]
 
 
 def test_database_name_is_quoted_in_the_command() -> None:
     with pytest.raises(ConfigurationError) as refused:
-        require_server_settings("mssql", FakeDriverConnection((0, "odd]name")))
+        _require_server_settings("mssql", FakeDriverConnection((0, "odd]name")))
     assert ENABLE.format(name="odd]]name") in str(refused.value)
 
 
 @pytest.mark.parametrize("dialect", ["postgresql", "mysql", "mariadb", "sqlite", "oracle"])
 def test_other_databases_run_no_query(dialect: str) -> None:
     conn = FakeDriverConnection((0, "x"))
-    require_server_settings(dialect, conn)
+    _require_server_settings(dialect, conn)
     assert conn.queries == []
 
 

@@ -1,6 +1,7 @@
 """The `jobs` feature: queue an action to run later, in a worker, with the caller's rights.
 
-`Job` (also `bast.Job`) declares one; `run_pending` runs the due jobs of the in-process queue
+`Job` (also `bast.Job`) declares one; `Schedule` and the cron helpers (`daily`, `weekly`, `hourly`,
+`monthly`, `every_minutes`; also in `bast`) declare a recurring one in `config/schedule.py`; `run_pending` runs the due jobs of the in-process queue
 (`QUEUE_DRIVER=memory`), for tests and scripts.
 """
 
@@ -8,12 +9,24 @@ import asyncio
 from collections.abc import Sequence
 
 from bast.jobs import actions as actions  # registers `job_status` and its policies
+from bast.jobs.cron import daily, every_minutes, hourly, monthly, weekly
 from bast.jobs.job import Job
 from bast.jobs.runner import run_one
 from bast.jobs.runtime import runtime
+from bast.jobs.schedule import Schedule
 from bast.jobs.worker import MAX_CONSECUTIVE_FAILURES, QueueUnavailable, error_delay, reserve
 
-__all__ = ["Job", "QueueUnavailable", "run_pending"]
+__all__ = [
+    "Job",
+    "QueueUnavailable",
+    "Schedule",
+    "daily",
+    "every_minutes",
+    "hourly",
+    "monthly",
+    "run_pending",
+    "weekly",
+]
 
 
 async def run_pending(*, queues: Sequence[str] = ("default",)) -> int:

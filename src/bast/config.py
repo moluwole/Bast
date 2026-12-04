@@ -13,9 +13,12 @@ import os
 import sys
 from collections.abc import Generator
 from contextlib import contextmanager
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from bast.errors import ConfigurationError
+
+if TYPE_CHECKING:
+    from bast.jobs.schedule import Schedule
 
 
 def load_features(config_package: str = "config") -> tuple[str, ...]:
@@ -39,6 +42,26 @@ def find_features(config_package: str = "config") -> tuple[str, ...] | None:
         where = f"{config_package.replace('.', '/')}/app.py"
         raise ConfigurationError(f"{where}: features must be a list of feature names, got {features!r}")
     return tuple(cast("list[str] | tuple[str, ...]", features))
+
+
+def load_schedule(config_package: str = "config") -> "tuple[Schedule, ...]":
+    """The `schedule` list of `<config_package>.schedule` (recurring jobs), found as `find_features`
+    finds `config/app.py`; `()` when there is no such module. Not yet checked: see `check_schedule`."""
+    from bast.jobs.schedule import Schedule
+
+    importlib.invalidate_caches()
+    with _working_directory_importable():
+        if not _exists(config_package) or not _exists(f"{config_package}.schedule"):
+            return ()
+        module = importlib.import_module(f"{config_package}.schedule")
+    entries: object = getattr(module, "schedule", None)
+    if not isinstance(entries, list | tuple) or not all(
+        isinstance(entry, Schedule) for entry in cast("list[object] | tuple[object, ...]", entries)
+    ):
+        raise ConfigurationError(
+            f"{config_package.replace('.', '/')}/schedule.py: schedule must be a list of Schedule entries"
+        )
+    return tuple(cast("list[Schedule] | tuple[Schedule, ...]", entries))
 
 
 def _exists(module: str) -> bool:

@@ -7,7 +7,7 @@ from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
 from bast.errors import ConfigurationError
 from bast.events import register_builtin
@@ -15,6 +15,9 @@ from bast.hooks import get_hooks
 from bast.jobs.drivers import QueueDriver
 from bast.jobs.envelope import Envelope, JobStatus
 from bast.settings import Settings
+
+if TYPE_CHECKING:
+    from bast.jobs.schedule import Schedule
 
 logger = logging.getLogger("bast.jobs")
 
@@ -38,6 +41,8 @@ class JobsRuntime:
     def __init__(self, driver: QueueDriver, *, clock: Callable[[], float] = time.time) -> None:
         self.driver = driver
         self.clock = clock
+        self.schedule: tuple[Schedule, ...] = ()
+        """The checked entries of `config/schedule.py` (set when the app is built)."""
 
     async def enqueue(self, envelope: Envelope) -> None:
         """Push the job with its `queued` status, in one step: a failed push leaves no status."""

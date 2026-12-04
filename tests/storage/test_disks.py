@@ -522,7 +522,7 @@ def test_the_documented_config_reads_the_apps_settings(
         "disks = {\n"
         '    "media": {"driver": "s3", "bucket": "my-app-media", "region": "nyc3",\n'
         '              "endpoint": "https://nyc3.digitaloceanspaces.com", "acl": "private",\n'
-        '              "key": settings.spaces_key, "secret": settings.spaces_secret.get_secret_value()},\n'
+        '              "key": settings.spaces_key, "secret": settings.spaces_secret},\n'
         "}\n"
     )
     _write_storage_config(tmp_path, source)
@@ -587,3 +587,13 @@ def test_an_unknown_disk_name_is_echoed_only_when_name_shaped(tmp_path: Path, na
     shown = name in str(info.value)
     assert shown == (name == "nope")
     assert "local" in str(info.value)
+
+
+def test_s3_credentials_may_be_a_secretstr_or_none(tmp_path: Path) -> None:
+    """What the documented config passes: the settings' SecretStr itself, or None when unset."""
+    needs_s3()
+    built = build({"m": {"driver": "s3", "bucket": "b", "key": ACCESS_KEY, "secret": SecretStr(SECRET)}}, storage_disk="m")
+    assert inner(built.get())._settings["secret"] == SECRET
+    with pytest.raises(ConfigurationError) as info:
+        build({"m": {"driver": "s3", "bucket": "b", "key": ACCESS_KEY, "secret": None}}, storage_disk="m")
+    assert "disk 'm'" in str(info.value) and "secret" in str(info.value) and SECRET not in str(info.value)

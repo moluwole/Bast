@@ -9,7 +9,7 @@ memory, smtp, mailgun, resend, ses). With it, every mailer in `mailers` is built
     settings = get_settings()  # the environment and .env (os.environ alone would miss .env)
 
     mailers = {
-        "mailgun": {"transport": "mailgun", "domain": "mg.example.com", "secret": settings.mailgun_secret.get_secret_value(), "from": "Shop <shop@example.com>"},
+        "mailgun": {"transport": "mailgun", "domain": "mg.example.com", "secret": settings.mailgun_secret, "from": "Shop <shop@example.com>"},
         "smtp": {"transport": "smtp", "host": "smtp.example.com"},
         "main": {"transport": "failover", "mailers": ["mailgun", "smtp"]},
     }

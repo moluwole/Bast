@@ -532,12 +532,13 @@ from bast.settings import get_settings
 
 settings = get_settings()   # the environment and .env (os.environ alone would miss .env)
 
+# Pass the SecretStr settings as they are: a missing required one is a startup error naming it.
 mailers = {
     "console": {"transport": "console"},
-    "mailgun": {"transport": "mailgun", "domain": "mg.example.com", "secret": settings.mailgun_secret.get_secret_value(),
+    "mailgun": {"transport": "mailgun", "domain": "mg.example.com", "secret": settings.mailgun_secret,
                 "from": "Shop <shop@example.com>"},
     "smtp": {"transport": "smtp", "host": "smtp.example.com", "port": 587,
-             "username": "shop", "password": settings.mail_password.get_secret_value(), "from": "shop@example.com"},
+             "username": "shop", "password": settings.mail_password, "from": "shop@example.com"},
     "main": {"transport": "failover", "mailers": ["mailgun", "smtp"]},   # try mailgun, then smtp, each from its own address
 }
 ```
@@ -806,14 +807,17 @@ disks = {
         "endpoint": "https://nyc3.digitaloceanspaces.com",
         "acl": "private",
         "key": settings.spaces_key,
-        "secret": settings.spaces_secret.get_secret_value(),
+        "secret": settings.spaces_secret,   # the SecretStr itself (None when unset)
     },
 }
 ```
 
-Read credentials through `get_settings()`, as above. A config file is plain Python run at startup:
-`os.environ` there holds only real environment variables, not the values in `.env`, which Bast's
-settings read for you.
+Read credentials through `get_settings()`, as above, and pass the `SecretStr` as it is: the disk
+unwraps it, and a missing one (None) stops startup with a message naming the disk and `secret`
+(`.get_secret_value()` on a missing one would fail with an unhelpful AttributeError instead). With
+neither `key` nor `secret` set, the disk uses AWS's credential chain. A config file is plain Python
+run at startup: `os.environ` there holds only real environment variables, not the values in `.env`,
+which Bast's settings read for you.
 
 `STORAGE_DISK` names the default (`STORAGE_DISK=media`). Every disk in the dict is built when the app
 starts.
@@ -982,14 +986,19 @@ return {"url": link.url, "method": link.method, "headers": dict(link.headers), "
 The client uses the link the way its `method` says.
 
 ```sh
-# PUT (a local disk, or S3 with presigned_post=False): the file is the body, with link.headers
-curl -X PUT -H "Content-Type: image/png" --data-binary @ada.png "<link.url>"
+# PUT (a local disk, or S3 with presigned_post=False): the file is the body, with every header in
+# link.headers (x-amz-acl too, when the disk sets an acl)
+curl -X PUT -H "Content-Type: image/png" -H "x-amz-acl: private" --data-binary @ada.png "<link.url>"
 
-# POST (S3 by default): a multipart form with every one of link.fields, then the file last, as `file`
-curl -X POST "<link.url>" -F "key=<fields.key>" -F "Content-Type=image/png" -F "policy=<fields.policy>" \
-     -F "x-amz-algorithm=..." -F "x-amz-credential=..." -F "x-amz-date=..." -F "x-amz-signature=..." \
-     -F "file=@ada.png"
+# POST (S3 by default): a multipart form with every field in link.fields, in order (acl included
+# when the disk sets one), then the file last, as `file`
+curl -X POST "<link.url>" -F "Content-Type=image/png" -F "acl=private" -F "key=<fields.key>" \
+     -F "x-amz-algorithm=<...>" -F "x-amz-credential=<...>" -F "x-amz-date=<...>" \
+     -F "policy=<fields.policy>" -F "x-amz-signature=<...>" -F "file=@ada.png"
 ```
+
+Leave out the `acl` field and the `x-amz-acl` header when the link has none: a field or header the
+link did not sign is refused.
 
 In a browser, build a `FormData`, append every field of `link.fields` in order, append the file
 last, and `fetch(link.url, {method: "POST", body: form})` without setting `Content-Type` yourself
@@ -1083,8 +1092,12 @@ so that an upload link cannot make a file public:
 - **DigitalOcean Spaces:** keep **File Listing** *Restricted*. Spaces honours object ACLs, so the
   `spaces` disk built from the settings signs `acl: private` into every upload link, and a client
   that sends another ACL (`x-amz-acl: public-read`, or an `acl` form field) is refused. A Spaces disk
-  in `config/storage.py` should set `"acl": "private"` too. This has been checked against MinIO;
-  behaviour on Spaces itself is not yet verified (follow-up 17tnw2bpvu2).
+  in `config/storage.py` should set `"acl": "private"` too. "Another ACL is refused" holds for POST
+  links (the default), whose policy names every field allowed. In PUT mode (`presigned_post=False`)
+  the `x-amz-acl` header is signed, but whether Spaces refuses *unsigned* ACL grant headers
+  (`x-amz-grant-read` and the like) added to a PUT is not verified: keep Spaces on POST links. All
+  of this has been checked against MinIO only; behaviour on Spaces itself is not yet verified
+  (follow-up 17tnw2bpvu2).
 - **MinIO, Ceph and others that honour ACLs:** set `"acl": "private"`.
 
 ### Organization scoping

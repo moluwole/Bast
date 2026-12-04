@@ -13,7 +13,7 @@ Without `config/storage.py` the disks come from the settings: `local` (a `LocalD
         "local": {"driver": "local", "root": "storage"},
         "media": {"driver": "s3", "bucket": "media", "region": "nyc3", "acl": "private",
                   "endpoint": "https://nyc3.digitaloceanspaces.com",
-                  "key": settings.spaces_key, "secret": settings.spaces_secret.get_secret_value()},
+                  "key": settings.spaces_key, "secret": settings.spaces_secret},
     }
 
 and `STORAGE_DISK` names the default. Read credentials through `get_settings()`: a config file sees

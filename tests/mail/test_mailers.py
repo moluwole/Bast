@@ -644,3 +644,23 @@ def test_mail_config_with_mailers_of_the_wrong_type_names_the_type(tmp_path: Pat
     monkeypatch.chdir(tmp_path)
     with pytest.raises(ConfigurationError, match="define mailers, a dict of mailer name to its options, got a list"):
         load_mail_config()
+
+
+def test_mailer_secrets_may_be_a_secretstr_or_none() -> None:
+    """What the documented config/mail.py passes: the settings' SecretStr itself, or None when unset."""
+    from pydantic import SecretStr
+
+    from bast.mail.mailers import build_mailers
+    from bast.settings import Settings
+
+    secret = "mailgun-api-key-abcdef-123456"
+    built = build_mailers(
+        Settings(mail_mailer="m"),
+        {"m": {"transport": "mailgun", "domain": "mg.example.com", "secret": SecretStr(secret), "from": "a@example.com"}},
+    )
+    assert built.get("m").transport._secret == secret  # pyright: ignore[reportAttributeAccessIssue]
+    with pytest.raises(ConfigurationError, match="'secret'"):
+        build_mailers(
+            Settings(mail_mailer="m"),
+            {"m": {"transport": "mailgun", "domain": "mg.example.com", "secret": None, "from": "a@example.com"}},
+        )

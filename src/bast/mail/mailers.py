@@ -4,10 +4,12 @@ Without `config/mail.py` only the mailer `MAIL_MAILER` names is built, from the 
 memory, smtp, mailgun, resend, ses). With it, every mailer in `mailers` is built::
 
     # config/mail.py
-    import os
+    from bast.settings import get_settings
+
+    settings = get_settings()  # the environment and .env (os.environ alone would miss .env)
 
     mailers = {
-        "mailgun": {"transport": "mailgun", "domain": "mg.example.com", "secret": os.environ["MAILGUN_SECRET"], "from": "Shop <shop@example.com>"},
+        "mailgun": {"transport": "mailgun", "domain": "mg.example.com", "secret": settings.mailgun_secret.get_secret_value(), "from": "Shop <shop@example.com>"},
         "smtp": {"transport": "smtp", "host": "smtp.example.com"},
         "main": {"transport": "failover", "mailers": ["mailgun", "smtp"]},
     }

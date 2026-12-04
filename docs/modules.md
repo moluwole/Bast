@@ -528,14 +528,16 @@ For several mailers, a custom one, or per-mailer options, add `config/mail.py`. 
 default among them.
 
 ```python
-import os
+from bast.settings import get_settings
+
+settings = get_settings()   # the environment and .env (os.environ alone would miss .env)
 
 mailers = {
     "console": {"transport": "console"},
-    "mailgun": {"transport": "mailgun", "domain": "mg.example.com", "secret": os.environ["MAILGUN_SECRET"],
+    "mailgun": {"transport": "mailgun", "domain": "mg.example.com", "secret": settings.mailgun_secret.get_secret_value(),
                 "from": "Shop <shop@example.com>"},
     "smtp": {"transport": "smtp", "host": "smtp.example.com", "port": 587,
-             "username": "shop", "password": os.environ["SMTP_PASSWORD"], "from": "shop@example.com"},
+             "username": "shop", "password": settings.mail_password.get_secret_value(), "from": "shop@example.com"},
     "main": {"transport": "failover", "mailers": ["mailgun", "smtp"]},   # try mailgun, then smtp, each from its own address
 }
 ```
@@ -744,7 +746,9 @@ For anything else, add `config/storage.py`. It defines `disks`, a dict of name t
 
 ```python
 # config/storage.py
-import os
+from bast.settings import get_settings
+
+settings = get_settings()   # the app's settings: the environment and .env
 
 disks = {
     "local": {"driver": "local", "root": "storage"},
@@ -753,11 +757,16 @@ disks = {
         "bucket": "my-app-media",
         "region": "nyc3",
         "endpoint": "https://nyc3.digitaloceanspaces.com",
-        "key": os.environ["SPACES_KEY"],
-        "secret": os.environ["SPACES_SECRET"],
+        "acl": "private",
+        "key": settings.spaces_key,
+        "secret": settings.spaces_secret.get_secret_value(),
     },
 }
 ```
+
+Read credentials through `get_settings()`, as above. A config file is plain Python run at startup:
+`os.environ` there holds only real environment variables, not the values in `.env`, which Bast's
+settings read for you.
 
 `STORAGE_DISK` names the default (`STORAGE_DISK=media`). Every disk in the dict is built when the app
 starts.

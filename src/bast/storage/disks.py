@@ -5,19 +5,22 @@ Without `config/storage.py` the disks come from the settings: `local` (a `LocalD
 `SPACES_*` settings). With it, every disk in `disks` is built::
 
     # config/storage.py
-    import os
+    from bast.settings import get_settings
+
+    settings = get_settings()
 
     disks = {
         "local": {"driver": "local", "root": "storage"},
-        "media": {"driver": "s3", "bucket": "media", "region": "nyc3",
+        "media": {"driver": "s3", "bucket": "media", "region": "nyc3", "acl": "private",
                   "endpoint": "https://nyc3.digitaloceanspaces.com",
-                  "key": os.environ["SPACES_KEY"], "secret": os.environ["SPACES_SECRET"]},
+                  "key": settings.spaces_key, "secret": settings.spaces_secret.get_secret_value()},
     }
 
-and `STORAGE_DISK` names the default. Options: `local` takes `root` (required; relative to the
+and `STORAGE_DISK` names the default. Read credentials through `get_settings()`: a config file sees
+only real environment variables in `os.environ`, not `.env`. Options: `local` takes `root` (required; relative to the
 working directory at startup) and `url` (where its links point; `APP_URL` by default); `s3` takes
-`bucket` (required), `region`, `key`, `secret`, `token`, `endpoint`, `path_style`, `profile` and
-`timeout` (see `bast.storage.s3.S3Disk`; a `SecretStr` is accepted for the credentials). A disk name
+`bucket` (required), `region`, `key`, `secret`, `token`, `endpoint`, `path_style`, `profile`,
+`timeout`, `acl` and `presigned_post` (see `bast.storage.s3.S3Disk`; a `SecretStr` is accepted for the credentials). A disk name
 is part of link URLs, so it is 1 to 64 ASCII letters, digits, `_` or `-`, starting with a letter or
 digit. A bad name, a missing, unknown or mistyped option, an unknown driver or default, the `s3`
 extra not installed, or a local disk without an APP_KEY of at least 32 bytes (its links are signed

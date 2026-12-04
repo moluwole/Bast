@@ -509,3 +509,25 @@ def test_features_given_in_code_without_a_config_package_read_no_storage_config(
 def test_upload_max_bytes_must_be_positive_at_startup(tmp_path: Path, ceiling: int) -> None:
     with pytest.raises(ConfigurationError, match="UPLOAD_MAX_BYTES"):
         build(storage_root=str(tmp_path), upload_max_bytes=ceiling)
+
+
+def test_the_documented_config_reads_the_apps_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, store_settings: Settings, fresh_config_modules: None, fresh_process: None
+) -> None:
+    """config/storage.py sees the settings the app was built with (.env included) via get_settings()."""
+    needs_s3()
+    source = (
+        "from bast.settings import get_settings\n\n"
+        "settings = get_settings()\n\n"
+        "disks = {\n"
+        '    "media": {"driver": "s3", "bucket": "my-app-media", "region": "nyc3",\n'
+        '              "endpoint": "https://nyc3.digitaloceanspaces.com", "acl": "private",\n'
+        '              "key": settings.spaces_key, "secret": settings.spaces_secret.get_secret_value()},\n'
+        "}\n"
+    )
+    _write_storage_config(tmp_path, source)
+    monkeypatch.chdir(tmp_path)
+    given = store_settings.model_copy(update={"storage_disk": "media", "spaces_key": ACCESS_KEY, "spaces_secret": SecretStr(SECRET)})
+    Bast(features=["storage"], config_package="config", settings=given)
+    media = inner(disk())
+    assert media._settings["key"] == ACCESS_KEY and media._settings["secret"] == SECRET

@@ -10,7 +10,7 @@ Memberships and invitations are the `organizations` feature's (`bast.organizatio
 """
 
 from datetime import datetime
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, ClassVar, Literal
 
 from bast.models.base import Model
 from bast.models.fields import field
@@ -45,6 +45,9 @@ class RefreshToken(Model):
     revoked_at: datetime | None = None
     generation: int | None = field(default=0, hidden=True, read_only=True)
     """The user's `session_generation` when it was issued (NULL, from before the column: 0)."""
+    revoked_reason: Literal["rotated", "logout", "sign_out"] | None = field(default=None, hidden=True, read_only=True)
+    """Why it was revoked: rotated by Refresh, revoked by Logout, or by a sign-out everywhere (a reset, reuse
+    detection). Only a rotated one presented again can be reuse (NULL, from before the column: never)."""
 
     class Meta:
         global_model = True

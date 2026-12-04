@@ -7,8 +7,9 @@ in mail); the database stores their sha256 hashes, and passwords only as argon2 
 - Emails are stripped and lower-cased everywhere they come in.
 - Login gives one message for an unknown email, a wrong password and an inactive user, and always
   runs a password verification, so neither the answer nor its timing reveals which it was.
-- Refresh tokens rotate: each use revokes the presented token and issues a new one. Presenting a
-  revoked token again is treated as theft: the user is signed out everywhere.
+- Refresh tokens rotate: each use revokes the presented token and issues a new one. Presenting a token
+  rotated in the current session generation again (and not yet expired) is treated as theft: the user is
+  signed out everywhere. Any other revoked token (logged out, signed out, older generation) is a plain 401.
 - Every refresh and access token carries the user's `session_generation` from when it was issued.
   Signing a user out everywhere (reuse detection, a password reset) increments it, with the user row
   locked: a refresh token or access token of an older generation is refused, including one issued
@@ -186,7 +187,9 @@ async def _revoke_refresh_tokens(ctx: Context, user_id: int) -> None:
     for start in range(0, len(ids), REVOKE_BATCH):
         batch = ids[start : start + REVOKE_BATCH]
         await ctx.session.execute(
-            update(table).where(table.c.id.in_(batch), table.c.revoked_at.is_(None)).values(revoked_at=now)
+            update(table)
+            .where(table.c.id.in_(batch), table.c.revoked_at.is_(None))
+            .values(revoked_at=now, revoked_reason="sign_out")
         )
 
 
@@ -334,6 +337,17 @@ class Login(Action):
         return await _issue_tokens(locked)
 
 
+async def _is_reuse(ctx: Context, token: RefreshToken) -> bool:
+    """Whether a revoked refresh token presented again is reuse: revoked by rotation, not yet expired, and of
+    the user's current session generation (read under the user lock). A token revoked by a logout or a
+    sign-out, an older generation's, or an expired one is not: refusing it plainly means a replay cannot
+    sign the user out again, and a client refreshing a token it logged out ends no other session."""
+    if token.revoked_reason != "rotated" or token.expires_at <= utcnow():
+        return False
+    user = await locked_user(ctx, token.user_id)
+    return user is not None and (token.generation or 0) == generation_of(user)
+
+
 class Refresh(Action):
     """Exchange a refresh token for new access and refresh tokens (the old refresh token stops working)."""
 
@@ -345,8 +359,13 @@ class Refresh(Action):
         token = await locked_by_hash(ctx, RefreshToken, hash_token(refresh_token))
         if token is None:
             raise Unauthenticated(_BAD_REFRESH)
+        if token.revoked_at is not None and not await _is_reuse(ctx, token):
+            # Revoked by a logout or a sign-out, from an older session generation, or expired: nothing
+            # was stolen from the current session, so a plain refusal (no sign-out a replay could repeat).
+            raise Unauthenticated(_BAD_REFRESH)
         if token.revoked_at is not None:
-            # A revoked token presented again: assume it was stolen and sign the user out everywhere.
+            # A token rotated in the current generation presented again: someone else rotated it. Assume it
+            # was stolen and sign the user out everywhere.
             # The refusal carries the sign-out: the pipeline runs it once this action's transaction
             # has rolled back (so it survives the refusal, and the token's row lock is released), in a
             # transaction of its own (on a REST request, on the request's own connection).
@@ -370,7 +389,9 @@ class Refresh(Action):
             raise Unauthenticated(_BAD_REFRESH)  # issued before the user was signed out everywhere
         table = RefreshToken.__table__
         result = await ctx.session.execute(
-            update(table).where(table.c.id == token.id, table.c.revoked_at.is_(None)).values(revoked_at=now)
+            update(table)
+            .where(table.c.id == token.id, table.c.revoked_at.is_(None))
+            .values(revoked_at=now, revoked_reason="rotated")
         )
         # The row lock makes a concurrent rotation wait and take the reuse path on databases with row
         # locks; this guard covers those without (SQLite), where the loser simply fails.
@@ -394,7 +415,9 @@ class Logout(Action):
         if row_id is not None:
             table = RefreshToken.__table__
             await ctx.session.execute(
-                update(table).where(table.c.id == row_id, table.c.revoked_at.is_(None)).values(revoked_at=utcnow())
+                update(table)
+                .where(table.c.id == row_id, table.c.revoked_at.is_(None))
+                .values(revoked_at=utcnow(), revoked_reason="logout")
             )
         return {"ok": True}
 

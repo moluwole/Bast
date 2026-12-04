@@ -30,7 +30,8 @@ async def test_reuse_detection_reads_ids_in_order_and_locks_the_user_as_the_dial
         event.remove(engine, "before_cursor_execute", record)
     [ids] = [s for s in seen if s.startswith("SELECT refresh_tokens.id") and "revoked_at IS NULL" in s]
     assert "ORDER BY refresh_tokens.id" in ids
-    [user_lock] = [s for s in seen if s.startswith("SELECT") and "FROM users" in s]
+    user_locks = [s for s in seen if s.startswith("SELECT") and "FROM users" in s]
+    assert len(user_locks) == 2  # the reuse check, then the sign-out
     expected = {
         "postgresql": "FOR NO KEY UPDATE",
         "mysql": "FOR UPDATE",
@@ -38,4 +39,4 @@ async def test_reuse_detection_reads_ids_in_order_and_locks_the_user_as_the_dial
         "mssql": "WITH (UPDLOCK, ROWLOCK)",
     }.get(database.engine.dialect.name)
     if expected is not None:
-        assert expected in user_lock, user_lock
+        assert all(expected in lock for lock in user_locks), user_locks

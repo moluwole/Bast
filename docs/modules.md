@@ -357,8 +357,11 @@ curl -s localhost:8000/api/auth/roles -H "Authorization: Bearer $TOKEN" \
 instead and `users:grant` takes `--organization SLUG`.
 
 **Signing out everywhere.** Refresh tokens rotate: each use revokes the token and issues a new one.
-Presenting a rotated token again is taken as theft. That, and a password reset, sign the user out
-everywhere. Every refresh token and access token carries the user's session generation
+Presenting a rotated token again, while it is of the current session generation and not expired, is
+taken as theft. That, and a password reset, sign the user out everywhere. Any other revoked token (one
+logged out, one revoked by a sign-out, one from before the last sign-out, an expired one) is simply
+refused: replaying an old token cannot sign the user out again, and a client that refreshes a token it
+logged out ends no other session. Every refresh token and access token carries the user's session generation
 (`users.session_generation`) from when it was issued; signing out moves the generation on, and from then
 a token of an older generation is refused: a refresh token no longer refreshes, and an access token is
 refused on the next request, not when it expires. This holds for a token issued while the reset was

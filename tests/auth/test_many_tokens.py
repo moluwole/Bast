@@ -77,7 +77,7 @@ async def test_signing_out_a_user_with_thousands_of_tokens_revokes_them_all(data
             with pytest.raises(Unauthenticated):
                 await run(Refresh, {"refresh_token": first["refresh_token"]})
     assert await _live(user_id) == 0
-    assert updates.parameters and max(updates.parameters) <= REVOKE_BATCH + 2, updates.parameters
+    assert updates.parameters and max(updates.parameters) <= REVOKE_BATCH + 3, updates.parameters  # the ids, revoked_at, reason, updated_at
 
 
 async def test_expired_tokens_are_left_alone(database: Database) -> None:

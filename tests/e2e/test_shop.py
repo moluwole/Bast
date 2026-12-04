@@ -394,6 +394,36 @@ async def test_checkout_rejects_bad_items(door: Door, outbox: MemoryTransport) -
     assert await audit_entries(action="checkout") == []  # invalid input is refused before anything runs
 
 
+async def test_checkout_errors_are_the_same_through_both_doors(door: Door, outbox: MemoryTransport) -> None:
+    shop = await open_shop(door, outbox, "acme")
+    items = [{"sku": "A", "quantity": 1, "unit_price": "1.00"}, {"sku": "B", "quantity": 0, "unit_price": "2.00"}]
+    refused = await door.call("checkout", shop.manager, customer_id=shop.customer, items=items)
+    assert refused.failed_with("validation_error"), refused
+    # The REST keys and paths, whichever door the request came through.
+    assert [(tuple(d["loc"]), d["type"]) for d in refused.details] == [(("items", 1, "quantity"), "greater_than")], refused.details
+
+
+async def test_graphql_describes_object_inputs(door: Door) -> None:
+    if door.via != "graphql":
+        pytest.skip("GraphQL schema")
+    query = """{
+      mutation: __type(name: "Mutation") { fields { name args { name type { kind ofType { kind ofType { kind ofType { name } } } } } } }
+      item: __type(name: "CheckoutItemInput") { kind inputFields { name type { kind name ofType { name } } } }
+    }"""
+    response = await door.client.post("/graphql", json={"query": query})
+    data = response.json()["data"]
+
+    checkout = next(f for f in data["mutation"]["fields"] if f["name"] == "checkout")
+    items = next(a for a in checkout["args"] if a["name"] == "items")["type"]
+    # [CheckoutItemInput!]!
+    assert items["kind"] == "NON_NULL" and items["ofType"]["kind"] == "LIST"
+    assert items["ofType"]["ofType"]["kind"] == "NON_NULL" and items["ofType"]["ofType"]["ofType"]["name"] == "CheckoutItemInput"
+
+    assert data["item"]["kind"] == "INPUT_OBJECT"
+    fields = {f["name"]: (f["type"]["kind"], f["type"]["ofType"]["name"]) for f in data["item"]["inputFields"]}
+    assert fields == {"sku": ("NON_NULL", "String"), "quantity": ("NON_NULL", "Int"), "unitPrice": ("NON_NULL", "String")}
+
+
 async def test_customer_import_runs_as_a_job(door: Door, outbox: MemoryTransport) -> None:
     from bast.jobs import run_pending
 

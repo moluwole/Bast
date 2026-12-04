@@ -21,8 +21,8 @@ concurrency:
 permissions:
   contents: read
 
-# The images below are amd64 only (MySQL 8.0.13 has no arm64 build), which is what the runners are. Each is pinned
-# by digest, as in ci.yml; scripts/test-db runs the same ones locally (`scripts/test-db start mysql-oldest`).
+# Each image is pinned by digest, as in ci.yml; scripts/test-db runs the same ones locally (`scripts/test-db start
+# mysql-oldest`). Only MySQL and SQL Server publish just an amd64 image, which is what the runners are.
 # One Python leg: 3.12 is the oldest supported Python, and the database is what changes here.
 jobs:
   test-postgres-oldest:
@@ -55,6 +55,8 @@ jobs:
       TEST_REDIS_URL: redis://localhost:6379/0
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
         with:
           version: "0.11.21"
@@ -78,7 +80,9 @@ jobs:
     timeout-minutes: 30  # a hang fails the job, not six hours later
     services:
       mysql:
-        image: mysql@sha256:196c04e1944c5e4ea3ab86ae5f78f697cf18ee43865f25e334a6ffb1dbea81e6  # mysql:8.0.13 (amd64 only)
+        # 8.0.24, not the 8.0.13 the version table once named: 8.0.13 to 8.0.23 reject CREATE INDEX on a table with an
+        # expression default (error 1067), a server bug fixed in 8.0.24. amd64 only.
+        image: mysql@sha256:04ee7141256e83797ea4a84a4d31b1f1bc10111c8d1bc1879d52729ccd19e20a  # mysql:8.0.24
         env:
           MYSQL_ROOT_PASSWORD: bast
           MYSQL_DATABASE: bast_test
@@ -104,6 +108,8 @@ jobs:
       TEST_REDIS_URL: redis://localhost:6379/0
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
         with:
           version: "0.11.21"
@@ -143,6 +149,8 @@ jobs:
       TEST_REDIS_URL: redis://localhost:6379/0
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
         with:
           version: "0.11.21"
@@ -188,6 +196,8 @@ jobs:
       UV_PYTHON_PREFERENCE: only-managed
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
       - name: Install the Microsoft ODBC Driver 18 for SQL Server
         run: |
           # Microsoft's package signing key: the file must hold exactly one key, with its published
@@ -251,11 +261,15 @@ jobs:
       UV_PYTHON: /usr/local/bin/python3.12
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
       - name: Build SQLite 3.35.5
         shell: bash
         run: |
           set -euo pipefail
-          # The tarball must match the checksum pinned here (sqlite.org does not publish one for old releases).
+          # The tarball must match the checksum pinned here. sqlite.org publishes none for old releases; the same
+          # SHA-256 is pinned for this URL by Homebrew/homebrew-core commit bf33745545a8a023704be6219934c196af748a44
+          # ("sqlite 3.35.5", 2021), which is the independent cross-check.
           curl -fsSL https://www.sqlite.org/2021/sqlite-autoconf-3350500.tar.gz -o "$RUNNER_TEMP/sqlite.tar.gz"
           echo "f52b72a5c319c3e516ed7a92e123139a6e87af08a2dc43d7757724f6132e6db0  $RUNNER_TEMP/sqlite.tar.gz" | sha256sum -c -
           mkdir "$RUNNER_TEMP/sqlite-src"
@@ -274,10 +288,22 @@ jobs:
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
         with:
           version: "0.11.21"
+      # The container runs as root, and root can read files the tests make unreadable (they expect a 500 from a file
+      # with mode 0). So everything from here on runs as an ordinary user, as on the runner: only the SQLite build
+      # above and this step are root. uv is copied to a path that user can reach; it owns the workspace and its .venv.
+      - name: Create an unprivileged user for the tests
+        run: |
+          for tool in uv uvx; do
+            [ "$(command -v "$tool")" = "/usr/local/bin/$tool" ] || cp "$(command -v "$tool")" /usr/local/bin/
+          done
+          useradd --create-home --uid 1001 tester
+          chown -R tester "$GITHUB_WORKSPACE"
       - run: uv sync --locked --extra dev --extra postgres
+        shell: runuser -u tester -- env HOME=/home/tester bash -e {0}
       - name: The project's own environment sees SQLite 3.35.5 too
-        shell: bash
+        shell: runuser -u tester -- env HOME=/home/tester bash -e {0}
         run: |
           version=$(uv run python -c "import sqlite3; print(sqlite3.sqlite_version)")
           [ "$version" = "3.35.5" ] || { echo "expected SQLite 3.35.5, got $version" >&2; exit 1; }
       - run: uv run pytest -n auto  # no TEST_DATABASE_URL: the default is SQLite
+        shell: runuser -u tester -- env HOME=/home/tester bash -e {0}

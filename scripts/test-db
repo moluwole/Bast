@@ -78,16 +78,16 @@ case $db in
   postgres-oldest)
     image=postgres@sha256:2f2a8c2a7d10862e7fba2602e304523554f9df8244c632dafe2628ccb398fb5c  # postgres:12 (12.22), as the oldest-databases workflow
     port=5432
-    # These digests are the amd64 images (Docker warns on Apple Silicon without the flag).
-    args=(--platform linux/amd64 -e POSTGRES_PASSWORD="$PASSWORD" -e POSTGRES_DB=bast_test)
+    args=(-e POSTGRES_PASSWORD="$PASSWORD" -e POSTGRES_DB=bast_test)
     ready=(pg_isready -h 127.0.0.1 -U postgres -d bast_test)
     extra=postgres
     url_for() { echo "postgresql+asyncpg://postgres:$PASSWORD@127.0.0.1:$1/bast_test"; }
     ;;
   mysql-oldest)
-    image=mysql@sha256:196c04e1944c5e4ea3ab86ae5f78f697cf18ee43865f25e334a6ffb1dbea81e6  # mysql:8.0.13, as the oldest-databases workflow
+    image=mysql@sha256:04ee7141256e83797ea4a84a4d31b1f1bc10111c8d1bc1879d52729ccd19e20a  # mysql:8.0.24, as the oldest-databases workflow
     port=3306
-    # 8.0.13 is published for amd64 only (it runs under emulation on Apple Silicon).
+    # 8.0.24 and not older: 8.0.13 to 8.0.23 reject CREATE INDEX on a table with an expression default (error 1067).
+    # It is published for amd64 only (it runs under emulation on Apple Silicon).
     args=(--platform linux/amd64 -e MYSQL_ROOT_PASSWORD="$PASSWORD" -e MYSQL_DATABASE=bast_test)
     ready=(mysqladmin ping -h 127.0.0.1 -uroot -p"$PASSWORD" --silent)
     extra=mysql
@@ -96,8 +96,7 @@ case $db in
   mariadb-oldest)
     image=mariadb@sha256:75079c0fb96894284d00d035bc4bef94234814f6f6c28b79877bc69d3285d760  # mariadb:10.6 (10.6.28), as the oldest-databases workflow
     port=3306
-    # As above, the amd64 image.
-    args=(--platform linux/amd64 -e MARIADB_ROOT_PASSWORD="$PASSWORD" -e MARIADB_DATABASE=bast_test)
+    args=(-e MARIADB_ROOT_PASSWORD="$PASSWORD" -e MARIADB_DATABASE=bast_test)
     ready=(healthcheck.sh --connect --innodb_initialized)
     extra=mysql
     url_for() { echo "mariadb+asyncmy://root:$PASSWORD@127.0.0.1:$1/bast_test?charset=utf8mb4"; }

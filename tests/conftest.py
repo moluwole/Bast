@@ -25,22 +25,29 @@ APP_PACKAGES: Final = ("tests.apps.", "bench.ladder.bast_rungs.")
 """The modules `fresh_process` evicts: the test apps' and the benchmark ladder's Bast modules."""
 
 LOCK_TIMEOUT_MS: Final = 10_000
-"""How long a statement may wait on a lock in the test suite on SQL Server, whose default is forever."""
+"""How long a statement may wait on a lock in the test suite on Postgres and SQL Server, which wait forever by default."""
 
 
 def _bounded_lock_waits(dbapi_connection: Any, connection_record: Any) -> None:
-    """Every new SQL Server connection waits at most LOCK_TIMEOUT_MS for a lock (error 1222).
+    """Every new Postgres or SQL Server connection waits at most LOCK_TIMEOUT_MS for a lock.
 
-    SQL Server never times a lock wait out by default, so a request that blocked on its own lock hung
-    the job silently; with this the test that does it fails, named. (Postgres, MySQL and MariaDB already
-    time lock waits out; SQLite has no row locks.) Test-only: an app chooses its own lock timeout."""
-    if "odbc" not in type(dbapi_connection).__module__.lower():
+    Both wait forever by default, so a request that blocked on a lock (its own, say) hung the job silently;
+    with this the test that does it fails, named (SQL Server: error 1222; Postgres: lock_timeout).
+    MySQL and MariaDB time lock waits out on their own (`innodb_lock_wait_timeout`, 50 s by default);
+    SQLite has no row locks. Test-only, for every engine in the process: an app sets `DB_LOCK_TIMEOUT`."""
+    driver = type(dbapi_connection).__module__.lower()
+    if "odbc" in driver:
+        statement = f"SET LOCK_TIMEOUT {LOCK_TIMEOUT_MS}"
+    elif "asyncpg" in driver:
+        statement = f"SET lock_timeout = {LOCK_TIMEOUT_MS}"
+    else:
         return
     cursor = dbapi_connection.cursor()
     try:
-        cursor.execute(f"SET LOCK_TIMEOUT {LOCK_TIMEOUT_MS}")
+        cursor.execute(statement)
     finally:
         cursor.close()
+    dbapi_connection.commit()  # a Postgres SET inside a transaction that rolls back would be undone
 
 
 event.listen(Pool, "connect", _bounded_lock_waits)

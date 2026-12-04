@@ -57,7 +57,10 @@ def _build(message: Message, *, sender: str) -> EmailMessage:
     if mime["Date"] is None:
         mime["Date"] = formatdate(usegmt=True)
     if mime["Message-ID"] is None:
-        mime["Message-ID"] = make_msgid(domain=parseaddr(sender)[1].rpartition("@")[2] or None)
+        local, at, domain = parseaddr(sender)[1].rpartition("@")
+        if not (local and at and domain):  # make_msgid would fall back to this host's name, which a message must not reveal
+            raise PermanentMailError("The sender address has no domain to make the Message-ID from")
+        mime["Message-ID"] = make_msgid(domain=domain)
     if message.text is not None:
         mime.set_content(message.text)
         if message.html is not None:

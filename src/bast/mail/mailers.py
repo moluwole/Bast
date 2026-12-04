@@ -23,6 +23,7 @@ from typing import Any
 
 from pydantic import SecretStr
 
+from bast._address import check_address
 from bast.errors import ConfigurationError
 from bast.mail.transport import Transport, transport_factory
 from bast.mail.transports.http import is_safe_endpoint
@@ -107,12 +108,29 @@ def _address(value: str | None) -> str | None:
     return value if value is not None and value.strip() else None
 
 
+def _check_from(sender: str, what: str) -> None:
+    """ConfigurationError naming `what` (never quoting `sender`) unless `sender` is an address
+    (`shop@example.com` or `Shop <shop@example.com>`), by the rule every message address follows."""
+    try:
+        check_address("from", sender)
+    except ValueError:
+        raise ConfigurationError(
+            f"{what} is not a valid address: give one such as name@domain.test or Name <name@domain.test>"
+        ) from None
+
+
 def _sender(name: str, entry: Mapping[str, Any], settings: Settings) -> str | None:
     """The mailer's own `from`, else MAIL_FROM_ADDRESS; a delivering mailer must have one."""
-    sender = entry.get("from")
-    if sender is not None and not isinstance(sender, str):
+    own = entry.get("from")
+    if own is not None and not isinstance(own, str):
         raise ConfigurationError(f"config/mail.py: the 'from' of mailer {name!r} must be an address")
-    sender = _address(sender) or _address(settings.mail_from_address)
+    own = _address(own)
+    if own is not None:
+        _check_from(own, f"config/mail.py: the 'from' of mailer {name!r}")
+        return own
+    sender = _address(settings.mail_from_address)
+    if sender is not None:
+        _check_from(sender, f"MAIL_FROM_ADDRESS (the from address of mailer {name!r})")
     if sender is None and entry["transport"] not in NON_DELIVERING:
         raise ConfigurationError(
             f"config/mail.py: mailer {name!r} has no sender: add 'from' to it, or set MAIL_FROM_ADDRESS"
@@ -205,6 +223,8 @@ def _from_settings(settings: Settings, name: str) -> tuple[str, dict[str, Any], 
 
 def _settings_options(settings: Settings, name: str) -> tuple[str, dict[str, Any], str | None]:
     sender = _address(settings.mail_from_address)
+    if sender is not None:
+        _check_from(sender, "MAIL_FROM_ADDRESS")
     match name:
         case "console" | "memory":
             return name, {}, sender

@@ -502,8 +502,9 @@ names one built-in transport, configured from the environment:
 | `ses` | `SES_REGION`, `MAIL_FROM_ADDRESS`; `pip install "Bast[ses]"`; credentials: `SES_KEY` + `SES_SECRET` (both), or AWS's credential chain (see below) | `SES_PROFILE` (an `~/.aws` profile for the chain) |
 
 `MAIL_FROM_ADDRESS` is the default from address. A delivering mailer with no from address, a
-missing credential or a missing extra stops startup with a message naming what to set or install.
-An empty value counts as unset.
+from address that is not an address (`shop@example.com` or `Shop <shop@example.com>`; checked by
+the same rule as every recipient), a missing credential or a missing extra stops startup with a
+message naming what to set or install. An empty value counts as unset.
 
 For several mailers, a custom one, or per-mailer options, add `config/mail.py`. It defines
 `mailers`, a dict of name to options; `transport` is required, `from` is that mailer's from address

@@ -7,8 +7,8 @@ the others skip it. A fire is therefore queued at most once, not exactly once: a
 between claiming and queuing loses that fire. A failed queue releases its claim and the next pass of
 `serve` tries that fire again; a queue that failed after the job was in fact written (a timeout) is
 not queued twice, because a fire's job id is derived from its claim key (`job_id_for`) and the
-queue refuses an id it already holds (only without APP_KEY, where ids are random, could it be). Fires missed while no
-scheduler ran are not backfilled; a running scheduler catches up on at most `MAX_CATCH_UP_MINUTES`
+queue refuses an id it already holds (only without APP_KEY, where ids are random, could it be).
+Fires missed while no scheduler ran are not backfilled; a running scheduler catches up on at most `MAX_CATCH_UP_MINUTES`
 minutes it slept through, and logs how many older fires it dropped.
 
 Within a pass the entries run concurrently, each on its own time budget (`PASS_BUDGET`), so a slow

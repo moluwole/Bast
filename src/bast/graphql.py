@@ -27,8 +27,15 @@ Constraints stay the input model's job. The resolver turns the value back into t
 have sent (keys as REST accepts them: a string `validation_alias`, else the `alias`, else the
 name; fields the client omitted left out, explicit nulls kept), so validation errors carry the same
 `details` as over REST. A class whose type or field names are not valid GraphQL names, `dict`
-annotations and anything else without a GraphQL shape stay `JSON`. Two classes giving the same
-type name, or an input type name taken by another type, is a `ConfigurationError`.
+annotations and anything else without a GraphQL shape stay `JSON`. A field closing a cycle of
+required (non-null, non-list) input object fields is `JSON` too, still non-null, since GraphQL
+refuses a type no finite value fills; its value is passed through with REST keys. Each cycle is
+walked on its own links from its member with the smallest type name, fields in declaration order,
+and the field leading back to a type still being walked closes it
+(`_Builder._close_required_cycles`). So the choice depends only on the classes in the cycle, never
+on which actions or other types use them: an `A`/`B` cycle is always `AInput.b: BInput!`,
+`BInput.a: JSON!`. Two classes giving the same type name, or an input type name taken by another
+type, is a `ConfigurationError`.
 
 Every action field: the request's caller (resolved at most once per request for public fields
 and once for the others, see `_RequestContext`) -> `run_action(..., via="graphql")`. Relation fields load through
@@ -58,7 +65,7 @@ import inspect
 import logging
 import re
 import types
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
@@ -676,6 +683,49 @@ def _check_name(name: str, what: str) -> str:
     return name
 
 
+def _strongly_connected_components(nodes: list[type], successors: Mapping[type, list[type]]) -> list[list[type]]:
+    """Tarjan's algorithm, iterative: the strongly connected components of a graph, visiting
+    `nodes` and each node's `successors` in the order given (so the result never depends on hashing)."""
+    index: dict[type, int] = {}
+    low: dict[type, int] = {}
+    stack: list[type] = []
+    on_stack: set[type] = set()
+    components: list[list[type]] = []
+    for root in nodes:
+        if root in index:
+            continue
+        index[root] = low[root] = len(index)
+        stack.append(root)
+        on_stack.add(root)
+        work: list[tuple[type, Iterator[type]]] = [(root, iter(successors[root]))]
+        while work:
+            node, pending = work[-1]
+            target = next(pending, None)
+            if target is not None:
+                if target not in index:
+                    index[target] = low[target] = len(index)
+                    stack.append(target)
+                    on_stack.add(target)
+                    work.append((target, iter(successors[target])))
+                elif target in on_stack:
+                    low[node] = min(low[node], index[target])
+                continue
+            work.pop()
+            if work:
+                parent = work[-1][0]
+                low[parent] = min(low[parent], low[node])
+            if low[node] == index[node]:
+                component: list[type] = []
+                while True:
+                    member = stack.pop()
+                    on_stack.discard(member)
+                    component.append(member)
+                    if member is node:
+                        break
+                components.append(component)
+    return components
+
+
 class _Builder:
     def __init__(self, specs: tuple[ActionSpec, ...]) -> None:
         self.specs = specs
@@ -833,8 +883,63 @@ class _Builder:
             cls.next_cursor = strawberry.field(name="nextCursor")  # pyright: ignore[reportAttributeAccessIssue]
         for cls in [*self.object_classes.values(), *self.page_classes.values()]:
             strawberry.type(cls, name=cls.__name__, description=cls.__doc__)
+        self._close_required_cycles()
         for cls in self.input_fields:
             strawberry.input(cls, name=cls.__name__, description=cls.__doc__)
+
+    def _close_required_cycles(self) -> None:
+        """Make `JSON` (still non-null) each input field that closes a cycle of non-null input
+        object fields, which GraphQL refuses: no finite value fills such a type. Only a field typed
+        exactly `XInput!` is a link (graphql-core's rule: a list can be empty, a nullable field
+        null), so a cycle with any other link stays typed.
+
+        The cycles are the strongly connected components of the links (several types, or one
+        linking to itself). Each is walked depth-first on its own links only, from its member with
+        the smallest type name (then any member not yet reached, by name), following fields in
+        declaration order; a link back to a type still on the walk's path is the closing field.
+        So the choice depends only on the classes in the cycle: not on hashing, nor on which
+        actions use them, in what order, nor on other types pointing into the cycle (`AInput.b:
+        BInput!` and `BInput.a: JSON!` for an `A`/`B` cycle)."""
+
+        def by_name(cls: type) -> str:
+            return cls.__name__
+
+        links: dict[type, list[tuple[_InputField, type]]] = {}
+        for cls in sorted(self.input_fields, key=by_name):
+            annotations = cls.__annotations__
+            links[cls] = [
+                (field, target)
+                for field in self.input_fields[cls]
+                if isinstance(target := annotations[field.attr], type) and target in self.input_fields
+            ]
+        successors = {cls: [target for _, target in cls_links] for cls, cls_links in links.items()}
+        for component in _strongly_connected_components(list(links), successors):
+            members = set(component)
+            if len(component) == 1 and component[0] not in successors[component[0]]:
+                continue  # no cycle through it
+            finished: set[type] = set()
+            on_path: set[type] = set()
+            for start in sorted(component, key=by_name):
+                if start in finished:
+                    continue
+                on_path.add(start)
+                walk: list[tuple[type, Iterator[tuple[_InputField, type]]]] = [(start, iter(links[start]))]
+                while walk:
+                    current, pending = walk[-1]
+                    link = next(pending, None)
+                    if link is None:
+                        walk.pop()
+                        on_path.discard(current)
+                        finished.add(current)
+                        continue
+                    field, target = link
+                    if target not in members or target in finished:
+                        continue
+                    if target in on_path:
+                        current.__annotations__[field.attr] = JSON
+                        continue
+                    on_path.add(target)
+                    walk.append((target, iter(links[target])))
 
     def _model_fields(self, model: "type[Model]") -> None:
         from bast.models.fields import is_json_dict  # a model exists, so the model layer is loaded

@@ -1,7 +1,7 @@
 <h1 align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/brand/bast-horizontal-dark-background.svg">
-    <img src="docs/assets/brand/bast-horizontal-full-color.svg" alt="Bast" width="360">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/moluwole/Bast/main/docs/assets/brand/bast-horizontal-dark-background.svg">
+    <img src="https://raw.githubusercontent.com/moluwole/Bast/main/docs/assets/brand/bast-horizontal-full-color.svg" alt="Bast" width="360">
   </picture>
 </h1>
 

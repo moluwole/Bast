@@ -1,5 +1,6 @@
 """Async database engine and session factory."""
 
+import logging
 import re
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Final
@@ -14,6 +15,8 @@ from bast._dialects import MYSQL_FAMILY
 from bast.database.dialect import _lock_timeout_statements, _require_server_settings  # pyright: ignore[reportPrivateUsage]
 from bast.errors import ConfigurationError
 from bast.settings import Settings, get_settings
+
+logger = logging.getLogger("bast.database")
 
 STRICT_SQL_MODE: Final = (
     "SET SESSION sql_mode = CONCAT_WS(',', NULLIF(@@SESSION.sql_mode, ''), 'STRICT_ALL_TABLES')"
@@ -246,11 +249,16 @@ class Database:
         try:
             async with self.engine.connect():
                 pass
-        except DBAPIError as exc:
+        except (DBAPIError, OSError) as exc:
             hint = tls_hint(exc)
-            if hint is None:
-                raise
-            raise ConfigurationError(hint) from None
+            if hint is not None:
+                raise ConfigurationError(hint) from None
+            # Unreachable: as on every other database, start anyway; the check runs on the first connection.
+            logger.warning(
+                "Could not connect to SQL Server at start-up to check its settings (%s); they are checked when "
+                "it first connects",
+                type(exc).__name__,
+            )
 
     def session(self, bind: AsyncConnection | None = None) -> AsyncSession:
         """A new session; bound to `bind` (one connection kept across its transactions) if given."""

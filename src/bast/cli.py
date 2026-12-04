@@ -743,9 +743,22 @@ _MEMORY_COMMAND = "the memory driver keeps jobs in one process, so this command 
 
 def _queue_failure(exc: Exception, spec: str, what: str) -> click.ClickException:
     """A failure while talking to the queue, as one line that never carries the Redis URL."""
+    if isinstance(exc, _database_errors()):
+        return click.ClickException(f"{what}: {type(exc).__name__} (details withheld: they may contain the database URL)")
     if isinstance(exc, _withheld_errors()):
         return click.ClickException(f"{what}: {type(exc).__name__} (details withheld: they may contain the Redis URL)")
     return click.ClickException(_mask(f"{what}: {type(exc).__name__}: {exc}", spec))
+
+
+async def _check_database_server(app: Bast) -> None:
+    """The database server's settings check (`Database.check_server`): a refusal (ConfigurationError) is the
+    command's one-line error. A server that cannot be reached is not refused here."""
+    if "database" not in app.features:
+        return
+    try:
+        await app.database.check_server()
+    except ConfigurationError as exc:
+        raise click.ClickException(exc.message) from None
 
 
 async def _closing(app: Bast, work: Awaitable[Any]) -> Any:
@@ -753,15 +766,11 @@ async def _closing(app: Bast, work: Awaitable[Any]) -> Any:
     from bast.hooks import get_hooks
 
     try:
-        if "database" in app.features:
-            try:
-                await app.database.check_server()  # SQL Server without RCSI: stop before serving anything
-            except ConfigurationError as exc:
-                if inspect.iscoroutine(work):
-                    work.close()  # never started
-                raise click.ClickException(exc.message) from None
+        await _check_database_server(app)  # SQL Server without RCSI (or TLS refused): stop before serving
         return await work
     finally:
+        if inspect.iscoroutine(work) and inspect.getcoroutinestate(work) == inspect.CORO_CREATED:
+            work.close()  # an early exit: it never started (and never warns that it was not awaited)
         for callback in reversed(get_hooks().shutdown):
             try:
                 await callback()
@@ -975,6 +984,16 @@ def run(ctx: click.Context, host: str, port: int, reload: bool) -> None:
     """Serve the app with Granian."""
     spec = _app_spec(ctx)
     target = _import_target(spec)
+    app = load_app(spec)
+    if "database" in app.features:
+        # The server-settings check before serving: a refusal is one error line, not a lifespan traceback.
+        async def check() -> None:
+            try:
+                await _check_database_server(app)
+            finally:
+                await app.database.engine.dispose()
+
+        asyncio.run(check())
     Granian(
         spec,
         address=host,

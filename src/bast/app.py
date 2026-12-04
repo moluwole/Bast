@@ -167,9 +167,10 @@ class Bast:
     async def _lifespan(self, app: Starlette) -> AsyncGenerator[None]:
         if self._database is not None:
             try:
-                await self._database.check_server()  # SQL Server without RCSI: stop here, not per request
-            except ConfigurationError as exc:
-                logger.critical("%s", exc.message)
+                # SQL Server without RCSI, or its TLS refused: stop here, not per request (`panther run` has
+                # already checked, so this is for other servers). An unreachable database does not stop it.
+                await self._database.check_server()
+            except ConfigurationError:
                 await self._database.engine.dispose()
                 raise
         try:

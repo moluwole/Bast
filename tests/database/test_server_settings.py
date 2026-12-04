@@ -212,10 +212,9 @@ async def test_the_app_worker_and_scheduler_stop_at_start_up_when_the_check_refu
         raise ConfigurationError("READ_COMMITTED_SNAPSHOT is off (test): ALTER DATABASE ...")
 
     monkeypatch.setattr(Database, "check_server", refuse)
-    with caplog.at_level(logging.CRITICAL), pytest.raises(ConfigurationError):
+    with pytest.raises(ConfigurationError, match="READ_COMMITTED_SNAPSHOT"):  # the ASGI server reports it
         async with app._lifespan(app._starlette):  # pyright: ignore[reportPrivateUsage]
             pytest.fail("the app started")
-    assert any("READ_COMMITTED_SNAPSHOT" in r.getMessage() for r in caplog.records if r.levelno == logging.CRITICAL)
 
     async def work() -> None:
         pytest.fail("the worker started")
@@ -234,3 +233,97 @@ async def test_check_server_connects_only_where_a_first_connect_check_exists(tmp
     finally:
         await database.engine.dispose()
     assert connected == []
+
+
+async def test_an_unreachable_sql_server_does_not_stop_start_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Cody N-3: only a refusal (ConfigurationError: RCSI off, TLS) stops start-up. A database that cannot
+    be reached behaves as on every other database: the process starts, and requests fail until it is back."""
+    from sqlalchemy.exc import OperationalError
+
+    database = Database(f"sqlite+aiosqlite:///{tmp_path}/x.db", Settings(app_key=SecretStr("k" * 32)))
+    monkeypatch.setattr(type(database.engine.dialect), "name", "mssql")
+
+    def unreachable(*args: Any, **kwargs: Any) -> Any:
+        raise OperationalError("connect", {}, Exception("08001", "TCP Provider: Error code 0x2749"))
+
+    monkeypatch.setattr(type(database.engine), "connect", unreachable)
+    with caplog.at_level(logging.WARNING, logger="bast.database"):
+        await database.check_server()  # no exception
+    assert any("could not connect" in r.getMessage().lower() for r in caplog.records)
+
+
+async def test_the_worker_closes_its_work_and_names_no_redis_on_a_database_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fresh_process: None
+) -> None:
+    import click
+
+    from bast import Bast, cli
+
+    app = Bast(
+        features=("database",),
+        settings=Settings(database_url=f"sqlite+aiosqlite:///{tmp_path}/x.db", app_key=SecretStr("k" * 32)),
+    )
+
+    async def refuse(self: Database) -> None:
+        raise ConfigurationError("READ_COMMITTED_SNAPSHOT is off (test)")
+
+    monkeypatch.setattr(Database, "check_server", refuse)
+
+    async def work() -> None:
+        pytest.fail("the worker started")
+
+    pending = work()
+    with pytest.raises(click.ClickException) as refused:
+        await cli._closing(app, pending)  # pyright: ignore[reportPrivateUsage]
+    assert "Redis" not in refused.value.message
+    assert pending.cr_frame is None  # closed, never awaited: no "coroutine was never awaited" warning
+    failure = cli._queue_failure(  # pyright: ignore[reportPrivateUsage]
+        __import__("sqlalchemy.exc", fromlist=["OperationalError"]).OperationalError("x", {}, Exception("boom")),
+        "app:app",
+        "The worker stopped",
+    )
+    assert "Redis" not in failure.message and "database" in failure.message
+
+
+def test_panther_run_stops_with_one_clean_line_when_the_server_check_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """QA: `panther run` printed a lifespan traceback (two for TLS); it now checks before serving, as the
+    worker and scheduler do, and prints the refusal as one error line."""
+    from click.testing import CliRunner
+
+    from bast import cli
+
+    (tmp_path / "rcsiapp.py").write_text(
+        "from pydantic import SecretStr\nfrom bast import Bast, Settings\n"
+        f"app = Bast(features=('database',), settings=Settings(database_url='sqlite+aiosqlite:///{tmp_path}/x.db', "
+        "app_key=SecretStr('k' * 32)))\n"
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    async def refuse(self: Database) -> None:
+        raise ConfigurationError("READ_COMMITTED_SNAPSHOT is off (test)")
+
+    served: list[bool] = []
+
+    class FakeGranian:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def serve(self) -> None:
+            served.append(True)
+
+    monkeypatch.setattr(Database, "check_server", refuse)
+    monkeypatch.setattr(cli, "Granian", FakeGranian)
+    cli._apps.clear()  # pyright: ignore[reportPrivateUsage]
+    try:
+        result = CliRunner().invoke(cli.main, ["--app", "rcsiapp:app", "run"])
+    finally:
+        cli._apps.clear()  # pyright: ignore[reportPrivateUsage]
+    assert result.exit_code == 1, result.output
+    assert served == []
+    assert result.output.strip() == "Error: READ_COMMITTED_SNAPSHOT is off (test)"
+    assert "Traceback" not in result.output

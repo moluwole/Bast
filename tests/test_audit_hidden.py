@@ -238,6 +238,36 @@ def test_hidden_field_is_redacted_whatever_shape_holds_the_input_model(vault: An
     assert REDACTED in repr(audited)
 
 
+def test_inputs_named_metadata_are_walked_like_any_other(vault: Any) -> None:
+    """A parameter or field called `metadata` is a name, not pydantic's schema metadata."""
+    vault_input: Any = vault.input_model()
+    one = {"label": "a", "pin_code": "LEAK"}
+
+    class Wrapper(BaseModel):
+        metadata: vault_input
+
+    class Box(TypedDict):
+        metadata: vault_input
+
+    class TakeMetadata(Action):
+        """Take an input model as a parameter named metadata."""
+
+        policy = "vaults.metadata"
+
+        async def handle(self, ctx: Context, metadata: vault_input) -> None:
+            return None
+
+    cases = [
+        (spec_for(TakeMetadata), {"metadata": one}),
+        (action_taking(Wrapper, "MetadataField"), {"x": {"metadata": one}}),
+        (action_taking(Box, "MetadataKey"), {"x": {"metadata": one}}),
+    ]
+    for spec, value in cases:
+        assert hidden_field_names(spec) == frozenset({"pin_code"})
+        dumped = spec.input_model.model_validate(value).model_dump(mode="json")
+        assert "LEAK" in repr(dumped) and "LEAK" not in repr(redact_hidden(spec, dumped))
+
+
 async def test_a_subclassed_input_model_is_redacted_through_run_action(vault: Any) -> None:
     from bast.hooks import AuditRecord, get_hooks, install
 

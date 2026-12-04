@@ -145,6 +145,8 @@ record, in the `bast_audit_entries` table. Reads are not audited.
   model whose `input_model()`, or a subclass of it, it takes), whatever the field is called: as an
   argument, inside a model input, or nested in a list, dict, type alias, TypedDict or dataclass.
   Any key with that name is redacted at any depth.
+  Hidden fields are found from the declared parameter types, so a model validated only inside a
+  custom validator is not covered.
 
 Secrets written inside free-text values are not redacted.
 

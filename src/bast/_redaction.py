@@ -55,14 +55,13 @@ def _models_in(schema: Any, found: set[Any], seen: set[int]) -> None:
 
     The core schema is what pydantic actually validates and dumps: type aliases, NewTypes and
     forward references are already resolved, and every model, dataclass and TypedDict node carries
-    its concrete class under `cls`, so no annotation form needs a case of its own."""
+    its concrete class under `cls`, so no annotation form needs a case of its own. Every key is
+    walked, `metadata` included: field and parameter names share the mappings with schema keys."""
     if id(schema) in seen:
         return
     seen.add(id(schema))
     if isinstance(schema, Mapping):
         for key, value in schema.items():  # pyright: ignore[reportUnknownVariableType]
-            if key == "metadata":  # JSON-schema hooks, not validated types
-                continue
             if key == "cls" and isinstance(value, type):
                 model = _linked_model(value)
                 if model is not None:

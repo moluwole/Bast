@@ -44,7 +44,7 @@ and a `.env` with a fresh `APP_KEY`.
 | `audit` | `database` | none beyond `database` | none |
 | `jobs` | nothing (`database` for jobs with record parameters) | `Bast[jobs]` with `QUEUE_DRIVER=redis` (the default); none with `memory` | `QUEUE_DRIVER`, `REDIS_URL`, `JOB_STATUS_RETENTION`, `JOB_VISIBILITY_MARGIN` |
 | `mail` | nothing (a delivering mailer needs a from address) | none for console and SMTP; `Bast[mailgun]`, `Bast[resend]` or `Bast[ses]` for those | `MAIL_MAILER`, `MAIL_FROM_ADDRESS`, `APP_KEY` (with `jobs`), `MAIL_HOST`, `MAIL_PORT`, `MAIL_USERNAME`, `MAIL_PASSWORD`, `MAILGUN_*`, `RESEND_KEY`, `SES_*` |
-| `storage` | nothing (a local disk needs `APP_KEY`, at least 32 bytes) | none for local disks; `Bast[s3]` for S3, Spaces, R2 and MinIO | `STORAGE_DISK`, `STORAGE_ROOT`, `APP_URL`, `APP_KEY`, `SPACES_*`, `UPLOAD_MAX_BYTES` (not read yet) |
+| `storage` | nothing (a local disk needs `APP_KEY`, at least 32 bytes) | none for local disks; `Bast[s3]` for S3, Spaces, R2 and MinIO | `STORAGE_DISK`, `STORAGE_ROOT`, `APP_URL`, `APP_KEY`, `SPACES_*`, `UPLOAD_MAX_BYTES` |
 
 The kernel's own settings (`APP_NAME`, `DEBUG`, `DEFAULT_PAGE_SIZE`, `MAX_PAGE_SIZE`,
 `GRAPHQL_MAX_DEPTH`, `GRAPHQL_MAX_ROOT_FIELDS`, `GRAPHQL_MAX_RELATION_LOADS`, `GRAPHQL_IDE`) apply
@@ -684,7 +684,7 @@ signed with a key derived from it. An `s3` disk needs `pip install "Bast[s3]"`.
 | `APP_URL` | `http://127.0.0.1:8000` | where the app is reached. Local links point here |
 | `SPACES_KEY`, `SPACES_SECRET`, `SPACES_REGION`, `SPACES_BUCKET` | none | the `spaces` disk (`STORAGE_DISK=spaces`, no `config/storage.py`). All four are required |
 | `SPACES_ENDPOINT` | `https://<region>.digitaloceanspaces.com` | the Spaces endpoint, if it is not the usual one |
-| `UPLOAD_MAX_BYTES` | `10485760` | declared, but nothing reads it yet: the size limit of an upload is the `max_bytes` you pass to `upload_link` (see [Uploads](#uploads)) |
+| `UPLOAD_MAX_BYTES` | `10485760` | the ceiling of every upload link, on every disk: `upload_link(max_bytes=...)` above it is `ValueError`. Must be above zero (checked at startup) |
 
 ### Using a disk
 

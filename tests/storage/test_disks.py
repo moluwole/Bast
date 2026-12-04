@@ -483,3 +483,9 @@ def test_features_given_in_code_without_a_config_package_read_no_storage_config(
     Bast(features=["storage"], settings=store_settings)
     assert disk().name == "local"
     assert "config.storage" not in sys.modules
+
+
+@pytest.mark.parametrize("ceiling", [0, -1])
+def test_upload_max_bytes_must_be_positive_at_startup(tmp_path: Path, ceiling: int) -> None:
+    with pytest.raises(ConfigurationError, match="UPLOAD_MAX_BYTES"):
+        build(storage_root=str(tmp_path), upload_max_bytes=ceiling)

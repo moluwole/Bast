@@ -80,7 +80,8 @@ class Disk(Protocol):
         content_type: str,
         max_bytes: int,
     ) -> UploadLink:
-        """A one-file upload link. `ValueError` unless 0 < `expires_in` <= 7 days and `max_bytes` > 0."""
+        """A one-file upload link. `ValueError` unless 0 < `expires_in` <= 7 days and
+        0 < `max_bytes` <= `UPLOAD_MAX_BYTES` (`check_max_bytes`)."""
         ...
 
     async def close(self) -> None:
@@ -94,6 +95,16 @@ def check_link_lifetime(expires_in: timedelta) -> None:
         raise ValueError("a link must expire in the future")
     if expires_in > MAX_LINK_LIFETIME:
         raise ValueError("a link can last at most 7 days")
+
+
+def check_max_bytes(max_bytes: int) -> None:
+    """Refuse (`ValueError`) an upload size limit that is not from 1 to `UPLOAD_MAX_BYTES`, the
+    ceiling every upload link is held to, whatever the disk."""
+    from bast.settings import get_settings
+
+    ceiling = get_settings().upload_max_bytes
+    if type(max_bytes) is not int or not 0 < max_bytes <= ceiling:
+        raise ValueError(f"max_bytes must be from 1 to UPLOAD_MAX_BYTES ({ceiling} bytes)")
 
 
 def check_filename(filename: str) -> None:

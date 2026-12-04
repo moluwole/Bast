@@ -69,6 +69,7 @@ from bast.storage.base import (
     check_content_type,
     check_filename,
     check_link_lifetime,
+    check_max_bytes,
 )
 from bast.storage.paths import clean_path
 from bast.storage.headers import attachment, response_content_type, served_inline
@@ -453,8 +454,7 @@ class S3Disk:
         key = clean_path(path)
         check_link_lifetime(expires_in)
         check_content_type(content_type)
-        if max_bytes <= 0:
-            raise ValueError("max_bytes must be positive")
+        check_max_bytes(max_bytes)
         expires_at = datetime.now(UTC) + expires_in
         url = await self._run(
             key,

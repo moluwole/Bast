@@ -18,6 +18,7 @@ import pytest
 from botocore.session import get_session
 
 from bast.storage.base import Disk
+from bast.storage.disks import DiskView
 from bast.storage.s3 import S3Disk
 from bast.storage.testing import DiskContract
 
@@ -82,6 +83,23 @@ class TestS3DiskMinio(DiskContract):
 
     def make_disk(self) -> Disk:
         return S3Disk("minio", bucket=self.make_bucket(), **_settings())
+
+
+class TestDiskViewMinio(DiskContract):
+    """An organization's view over the S3 disk passes the same suite."""
+
+    @pytest.fixture(autouse=True)
+    async def _bucket(self, make_bucket: Any) -> AsyncIterator[None]:
+        self.make_bucket = make_bucket
+        self.drivers: list[S3Disk] = []
+        yield
+        for driver in self.drivers:  # a view's close() leaves its disk open
+            await driver.close()
+
+    def make_disk(self) -> Disk:
+        driver = S3Disk("minio", bucket=self.make_bucket(), **_settings())
+        self.drivers.append(driver)
+        return DiskView(driver).for_organization(3)
 
 
 @pytest.fixture

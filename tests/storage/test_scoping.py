@@ -4,6 +4,7 @@ link under `org-<id>/`, and no path form reaches another organization's files. S
 
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
@@ -265,3 +266,13 @@ async def test_look_alikes_reach_the_driver_under_the_prefix(path: str) -> None:
     trusting = _TrustingDisk()
     await DiskView(trusting).for_organization(1).read(path)  # type: ignore[arg-type]
     assert trusting.paths == ["org-1/" + path]
+
+
+async def test_the_view_holds_upload_links_to_upload_max_bytes(settings: Any) -> None:
+    trusting = _TrustingDisk()
+    view = DiskView(trusting).for_organization(1)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="UPLOAD_MAX_BYTES"):
+        await view.upload_link("a.txt", content_type="text/plain", max_bytes=settings.upload_max_bytes + 1)
+    assert trusting.paths == []
+    await view.upload_link("a.txt", content_type="text/plain", max_bytes=settings.upload_max_bytes)
+    assert trusting.paths == ["org-1/a.txt"]

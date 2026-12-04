@@ -20,7 +20,9 @@ requests are not supported.
 Uploads stream the request body into the disk: a `Content-Type` other than the signed one is a
 400, and a body over the signed `max_bytes` (by `Content-Length`, or counted while streaming) is
 a 413 that stores nothing and leaves any previous file in place. A folder in the way (the path
-is a folder, or under a file) is a 409.
+is a folder, or under a file) is a 409, and so is a second upload to a path while one is still in
+flight in this process (it touches nothing, so the first completes as if it were alone; each
+worker process keeps its own list).
 """
 
 import re
@@ -46,9 +48,10 @@ _EXPIRES: Final = re.compile(r"[1-9][0-9]{0,14}")  # one spelling per value: no 
 def storage_routes(disks: Mapping[str, LocalDisk]) -> list[Route]:
     """The routes serving `disks` (local disks by name). A name not in `disks` gets the same 403 as a bad link."""
     served = dict(disks)
+    uploading: set[tuple[str, str]] = set()  # (disk, path) of every upload in flight in this process
 
     async def endpoint(request: Request) -> Response:
-        return await _serve(served, request)
+        return await _serve(served, uploading, request)
 
     return [Route(PATH, endpoint, methods=["GET", "PUT"])]  # Starlette adds HEAD to GET
 
@@ -73,7 +76,7 @@ def _params(request: Request, allowed: frozenset[str]) -> dict[str, str] | None:
     return params
 
 
-async def _serve(disks: Mapping[str, LocalDisk], request: Request) -> Response:
+async def _serve(disks: Mapping[str, LocalDisk], uploading: set[tuple[str, str]], request: Request) -> Response:
     upload = request.method == "PUT"
     params = _params(request, _PUT_PARAMS if upload else _GET_PARAMS)
     disk = disks.get(request.path_params["disk"])
@@ -93,7 +96,14 @@ async def _serve(disks: Mapping[str, LocalDisk], request: Request) -> Response:
     if cleaned is None:
         return _forbidden()
     if upload:
-        return await _upload(disk, cleaned, request, content_type=params["content_type"], max_bytes=params["max_bytes"])
+        busy = (disk.name, cleaned)
+        if busy in uploading:
+            return _error(409, "conflict", "Another upload to this path is in progress")
+        uploading.add(busy)
+        try:
+            return await _upload(disk, cleaned, request, content_type=params["content_type"], max_bytes=params["max_bytes"])
+        finally:
+            uploading.discard(busy)
     return await _download(disk, cleaned, request, filename=params.get("filename"))
 
 

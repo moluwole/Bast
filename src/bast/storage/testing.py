@@ -310,6 +310,20 @@ class DiskContract:
         finally:
             await disk.close()
 
+    async def test_upload_max_bytes_is_the_ceiling_of_every_upload_link(self) -> None:
+        from bast.settings import get_settings
+
+        ceiling = get_settings().upload_max_bytes
+        disk = self.make_disk()
+        try:
+            await disk.upload_link("ceiling.txt", content_type="text/plain", max_bytes=ceiling)
+            with pytest.raises(ValueError, match="UPLOAD_MAX_BYTES"):
+                await disk.upload_link("ceiling.txt", content_type="text/plain", max_bytes=ceiling + 1)
+            with pytest.raises(ValueError, match="UPLOAD_MAX_BYTES"):
+                await disk.upload_link("ceiling.txt", content_type="text/plain", max_bytes=0)
+        finally:
+            await disk.close()
+
     async def test_concurrent_puts_to_different_paths(self) -> None:
         disk = self.make_disk()
         try:

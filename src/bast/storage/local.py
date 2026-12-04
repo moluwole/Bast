@@ -52,6 +52,7 @@ from bast.storage.base import (
     check_content_type,
     check_filename,
     check_link_lifetime,
+    check_max_bytes,
 )
 from bast.storage.links import sign_link, verify_link
 from bast.storage.paths import clean_path
@@ -224,8 +225,7 @@ class LocalDisk:
         cleaned = self._check(path)
         check_link_lifetime(expires_in)
         check_content_type(content_type)
-        if max_bytes <= 0:
-            raise ValueError("max_bytes must be positive")
+        check_max_bytes(max_bytes)
         expires = self._expires(expires_in)
         url = self._link_url("PUT", cleaned, expires, {"content_type": content_type, "max_bytes": str(max_bytes)})
         return UploadLink(

@@ -58,7 +58,7 @@ from pydantic import SecretStr
 from bast._net import is_safe_endpoint
 from bast.errors import ConfigurationError, PolicyDenied
 from bast.settings import Settings
-from bast.storage.base import DEFAULT_LINK_LIFETIME, Disk, StoredFile, UploadLink
+from bast.storage.base import DEFAULT_LINK_LIFETIME, Disk, StoredFile, UploadLink, check_max_bytes
 from bast.storage.local import LocalDisk
 from bast.storage.paths import clean_path
 
@@ -159,8 +159,10 @@ class DiskView:
         content_type: str,
         max_bytes: int,
     ) -> UploadLink:
+        cleaned = self._path(path)
+        check_max_bytes(max_bytes)
         return await self._disk.upload_link(
-            self._path(path), expires_in=expires_in, content_type=content_type, max_bytes=max_bytes
+            cleaned, expires_in=expires_in, content_type=content_type, max_bytes=max_bytes
         )
 
     async def close(self) -> None:
@@ -260,6 +262,8 @@ def build_disks(settings: Settings, config: dict[str, dict[str, Any]] | None, *,
     """Build the disks at startup (see the module docstring); ConfigurationError for any problem.
     `key` signs local disks' links (`bast.storage.links.storage_key()`); None means no usable APP_KEY."""
     default = settings.storage_disk
+    if settings.upload_max_bytes <= 0:
+        raise ConfigurationError("UPLOAD_MAX_BYTES must be a positive number of bytes (the largest upload a link allows)")
     if config is None:
         if default not in SETTINGS_DISKS:
             raise ConfigurationError(

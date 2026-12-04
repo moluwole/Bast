@@ -634,3 +634,29 @@ def test_content_type_length_is_capped() -> None:
     check_content_type("a/" + "b" * 253)  # 255 characters
     with pytest.raises(ValueError):
         check_content_type("a/" + "b" * 254)  # 256 characters
+
+
+async def test_a_second_upload_to_a_path_in_flight_is_a_conflict(disk: LocalDisk, client: httpx.AsyncClient, tmp_path: Path) -> None:
+    import asyncio
+
+    link = await disk.upload_link("busy.txt", content_type="text/plain", max_bytes=100)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def slow_body() -> AsyncIterator[bytes]:
+        yield b"first "
+        started.set()
+        await release.wait()
+        yield b"upload"
+
+    first = asyncio.create_task(client.put(link.url, content=slow_body(), headers=dict(link.headers)))
+    await asyncio.wait_for(started.wait(), 5)
+    second = await client.put(link.url, content=b"second", headers=dict(link.headers))
+    assert second.status_code == 409
+    assert second.json()["error"]["code"] == "conflict"
+    release.set()
+    assert (await first).status_code == 200
+    assert await disk.read("busy.txt") == b"first upload"
+    leftovers = [p.name for p in (tmp_path / "root").rglob("*") if p.name.endswith(".bast-tmp")]
+    assert leftovers == []
+    again = await client.put(link.url, content=b"later", headers=dict(link.headers))  # free once the first is done
+    assert again.status_code == 200 and await disk.read("busy.txt") == b"later"

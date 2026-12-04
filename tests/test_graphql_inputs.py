@@ -6,6 +6,7 @@ dict REST would have sent, so `run_action` validates it exactly as for REST.
 """
 
 import os
+import subprocess
 import sys
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -745,3 +746,192 @@ async def test_default_config_keeps_the_typed_dict_typed(inherit_client: httpx.A
     assert codes(invalid) == ["validation_error"]
     assert invalid["errors"][0]["extensions"]["details"] == rest_details
     assert sorted(tuple(d["loc"]) for d in rest_details) == [("other", "first_plain", "unit_price"), ("plain", 0, "unit_price")]
+
+
+# --- cycles of required input objects -------------------------------------------------------------
+#
+# GraphQL refuses an input object that cannot be given a finite value: one reaching itself through
+# fields that are each a non-null input object (a list, even non-null, can be empty; a nullable
+# field can be null). The field closing such a cycle is `JSON` (still non-null) instead.
+
+
+class CycleA(BaseModel):
+    """Reaches itself through `CycleB.a`."""
+
+    name: str = Field(validation_alias="title")
+    b: "CycleB"
+
+
+class CycleB(BaseModel):
+    a: CycleA
+    note: str | None = None
+
+
+class Chain(BaseModel):
+    label: str
+    next: "Chain"
+
+
+class Ping(BaseModel):
+    pong: "Pong"
+
+
+class Pong(BaseModel):
+    ping: Ping | None = None  # the nullable link: a finite value exists
+
+
+class Branch(BaseModel):
+    label: str
+    children: list["Branch"]  # an empty list ends it
+
+
+CycleA.model_rebuild()  # resolve the forward references, as an app would before using them
+Ping.model_rebuild()
+
+
+class IntoCycle(BaseModel):
+    """Not on the cycle itself, only pointing into it."""
+
+    a: CycleA
+
+
+def test_a_required_cycle_is_closed_by_a_json_field() -> None:
+    class Loop(Action):
+        """Loop."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context, a: CycleA, into: IntoCycle | None = None) -> None:
+            return None
+
+    sdl = sdl_for(Loop)
+    assert "loop(a: CycleAInput!, into: IntoCycleInput): Boolean" in sdl
+    assert "  b: CycleBInput!\n" in block(sdl, "input CycleAInput") + "\n"
+    cycle_b = block(sdl, "input CycleBInput") + "\n"
+    assert "  a: JSON!\n" in cycle_b and "  note: String\n" in cycle_b
+    assert "  a: CycleAInput!\n" in block(sdl, "input IntoCycleInput") + "\n"
+    assert sdl_for(Loop) == sdl
+
+
+def test_the_closing_field_follows_declaration_order() -> None:
+    class LoopFromB(Action):
+        """Entered from the other end, the cycle closes at the other field."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context, b: CycleB) -> None:
+            return None
+
+    sdl = sdl_for(LoopFromB)
+    assert "  a: CycleAInput!\n" in block(sdl, "input CycleBInput") + "\n"
+    assert "  b: JSON!\n" in block(sdl, "input CycleAInput") + "\n"
+
+
+def test_a_required_self_reference_is_json() -> None:
+    class Follow(Action):
+        """Follow."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context, chain: Chain) -> None:
+            return None
+
+    sdl = sdl_for(Follow)
+    assert "follow(chain: ChainInput!): Boolean" in sdl
+    chain = block(sdl, "input ChainInput") + "\n"
+    assert "  label: String!\n" in chain and "  next: JSON!\n" in chain
+
+
+def test_cycles_a_finite_value_can_end_stay_typed() -> None:
+    class Bounce(Action):
+        """Bounce."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context, ping: Ping, branch: Branch) -> None:
+            return None
+
+    sdl = sdl_for(Bounce)
+    assert "bounce(ping: PingInput!, branch: BranchInput!): Boolean" in sdl
+    assert "  pong: PongInput!\n" in block(sdl, "input PingInput") + "\n"
+    assert "  ping: PingInput\n" in block(sdl, "input PongInput") + "\n"
+    assert "  children: [BranchInput!]!\n" in block(sdl, "input BranchInput") + "\n"
+    assert "JSON" not in sdl
+
+
+def test_the_closing_field_does_not_depend_on_hash_seeds() -> None:
+    script = (
+        "from bast import Action, Context\n"
+        "from bast import graphql as g\n"
+        "from bast.actions import spec_for\n"
+        "from tests.test_graphql_inputs import Chain, CycleA, CycleB, IntoCycle\n"
+        "class Seeded(Action):\n"
+        "    '''Seeded.'''\n"
+        "    policy = 'public'\n"
+        "    async def handle(self, ctx: Context, into: IntoCycle, b: CycleB, chain: Chain, a: CycleA) -> None:\n"
+        "        return None\n"
+        "print(g.build_schema([spec_for(Seeded)]))\n"
+    )
+    root = Path(__file__).resolve().parent.parent
+    outputs = set()
+    for seed in ("0", "1", "12345"):
+        env = {**os.environ, "PYTHONHASHSEED": seed}
+        done = subprocess.run([sys.executable, "-c", script], cwd=root, env=env, capture_output=True, text=True, check=False)
+        assert done.returncode == 0, done.stderr
+        outputs.add(done.stdout)
+    assert len(outputs) == 1
+    [sdl] = outputs
+    assert "  b: JSON!\n" not in block(sdl, "input CycleAInput") + "\n"
+    assert "  a: JSON!\n" in block(sdl, "input CycleBInput") + "\n"
+
+
+@pytest.fixture
+async def cycle_client(tmp_path: Path) -> AsyncIterator[httpx.AsyncClient]:
+    received.clear()
+
+    class TakeCycle(Action):
+        """Take a value of a required cycle (none is finite: every value is invalid)."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context, a: CycleA, chain: Chain | None = None) -> int:
+            received.append({"a": a, "chain": chain})
+            return 1
+
+    sys.modules.pop(APP_MODULE, None)
+    app = Bast(modules=[APP_MODULE], features=ALL_FEATURES, settings=_settings(tmp_path))
+    engine = app.database.engine
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(registry.metadata.create_all)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as c:
+            yield c
+    finally:
+        async with engine.begin() as conn:
+            await conn.run_sync(registry.metadata.drop_all)
+        await engine.dispose()
+        bast_db.reset()
+
+
+TAKE_CYCLE = "mutation($a: CycleAInput!, $chain: ChainInput) { takeCycle(a: $a, chain: $chain) }"
+
+
+async def test_a_json_closing_field_behaves_as_over_rest(cycle_client: httpx.AsyncClient) -> None:
+    client = cycle_client
+    # Inside the JSON field the client writes REST keys (`title`, not `name`), as it would over REST.
+    for inner, chain in (
+        ({"title": 1, "b": {"a": {"title": "deep"}}}, {"label": "x", "next": {"label": 2}}),
+        ({"name": "not a REST key"}, None),
+        ("not an object", {"label": "x", "next": ["not an object"]}),
+    ):
+        graphql_a = {"name": "top", "b": {"a": inner, "note": "n"}}
+        rest_a = {"title": "top", "b": {"a": inner, "note": "n"}}
+        rest_body: dict[str, Any] = {"a": rest_a} if chain is None else {"a": rest_a, "chain": chain}
+        rest = await client.post("/api/take-cycle", json=rest_body)
+        assert rest.status_code == 422, rest.text
+        rest_details = rest.json()["error"]["details"]
+        body = await gql(client, TAKE_CYCLE, a=graphql_a, chain=chain)
+        assert codes(body) == ["validation_error"], body
+        assert body["errors"][0]["extensions"]["details"] == rest_details
+        assert any(tuple(d["loc"][:3]) == ("a", "b", "a") for d in rest_details), rest_details
+    assert received == []

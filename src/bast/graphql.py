@@ -27,8 +27,12 @@ Constraints stay the input model's job. The resolver turns the value back into t
 have sent (keys as REST accepts them: a string `validation_alias`, else the `alias`, else the
 name; fields the client omitted left out, explicit nulls kept), so validation errors carry the same
 `details` as over REST. A class whose type or field names are not valid GraphQL names, `dict`
-annotations and anything else without a GraphQL shape stay `JSON`. Two classes giving the same
-type name, or an input type name taken by another type, is a `ConfigurationError`.
+annotations and anything else without a GraphQL shape stay `JSON`. A field closing a cycle of
+required (non-null, non-list) input object fields is `JSON` too, still non-null, since GraphQL
+refuses a type no finite value fills; its value is passed through with REST keys. The field is
+the one leading back to a type still being walked, walking actions, then fields, in declaration
+order (`_Builder._close_required_cycles`). Two classes giving the same type name, or an input type
+name taken by another type, is a `ConfigurationError`.
 
 Every action field: the request's caller (resolved at most once per request for public fields
 and once for the others, see `_RequestContext`) -> `run_action(..., via="graphql")`. Relation fields load through
@@ -58,7 +62,7 @@ import inspect
 import logging
 import re
 import types
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
@@ -833,8 +837,43 @@ class _Builder:
             cls.next_cursor = strawberry.field(name="nextCursor")  # pyright: ignore[reportAttributeAccessIssue]
         for cls in [*self.object_classes.values(), *self.page_classes.values()]:
             strawberry.type(cls, name=cls.__name__, description=cls.__doc__)
+        self._close_required_cycles()
         for cls in self.input_fields:
             strawberry.input(cls, name=cls.__name__, description=cls.__doc__)
+
+    def _close_required_cycles(self) -> None:
+        """Make `JSON` (still non-null) each input field that closes a cycle of non-null input
+        object fields, which GraphQL refuses: no finite value fills such a type. Only a field typed
+        exactly `XInput!` is a link (graphql-core's rule: a list can be empty, a nullable field
+        null), so a cycle with any other link stays typed.
+
+        A depth-first walk over the input types in the order they were built (actions in order,
+        then fields in declaration order), following fields in declaration order; a field leading
+        back to a type still on the walk's path closes a cycle. So the choice never depends on
+        hashing, and the field kept typed is the one reached first from the actions' arguments."""
+        finished: set[type] = set()
+        on_path: set[type] = set()
+        for start in self.input_fields:
+            if start in finished:
+                continue
+            on_path.add(start)
+            walk: list[tuple[type, Iterator[_InputField]]] = [(start, iter(self.input_fields[start]))]
+            while walk:
+                current, fields = walk[-1]
+                field = next(fields, None)
+                if field is None:
+                    walk.pop()
+                    on_path.discard(current)
+                    finished.add(current)
+                    continue
+                target = current.__annotations__[field.attr]
+                if not isinstance(target, type) or target not in self.input_fields or target in finished:
+                    continue
+                if target in on_path:
+                    current.__annotations__[field.attr] = JSON
+                    continue
+                on_path.add(target)
+                walk.append((target, iter(self.input_fields[target])))
 
     def _model_fields(self, model: "type[Model]") -> None:
         from bast.models.fields import is_json_dict  # a model exists, so the model layer is loaded

@@ -9,7 +9,9 @@ features and patch releases (2.0.1) fix bugs, and neither needs changes to your 
 2.0.0 is released, the `2.0.0.devN` and `2.0.0rcN` releases may change anything.
 
 To upgrade, change the Bast version your project requires (in `pyproject.toml`, or with
-`uv add "Bast==2.*"`), then work through the section for the new version.
+`uv add "Bast==2.*"`), then work through the section for the new version. Bast 2 is not on PyPI
+yet: the `Bast` package there is 1.x, so until 2.0.0 is published, install from a git checkout as
+the [quickstart](docs/quickstart.md) shows.
 
 ## Upgrading to 2.0 from 1.x
 
@@ -30,6 +32,7 @@ What replaces what:
 | A Tornado server | An ASGI app, served by Granian with `panther run` |
 | Controllers and routes | Actions, served for you as REST endpoints and GraphQL fields; see [Concepts](docs/concepts.md#define-once) |
 | Checks written inside controllers | Policies and scopes, applied the same way through every door |
+| Route middleware (`panther create:middleware`) | None. Who may call an action is a policy; CORS and rate limiting go in a proxy in front (see [known limitations](docs/limitations.md)) |
 | Orator models and migrations | `bast.Model` and the `database` feature, with `panther migration:create` and `panther migration:run`; see [Features](docs/modules.md#database) |
 | The validator module | Typed action inputs and model fields, validated before your action runs |
 | Sessions | The `auth` feature: login with access and rotating refresh tokens, and API keys; see [Features](docs/modules.md#auth) |

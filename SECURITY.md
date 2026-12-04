@@ -12,7 +12,8 @@
 Please do not report a security vulnerability in a public issue, pull request or discussion.
 
 Report it privately through GitHub: open the repository's **Security** tab and choose
-**Report a vulnerability**. Include:
+**Report a vulnerability**. If that option is missing, open an issue that asks for a private way to
+send a security report, and leave every detail of the vulnerability out of it. In the private report, include:
 
 - what the vulnerability is and what an attacker could do with it;
 - the Bast version or commit, and which features are switched on;

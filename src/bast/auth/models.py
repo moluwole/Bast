@@ -20,10 +20,14 @@ if TYPE_CHECKING:
 
 
 class User(Model):
+    """An account. `sessions_valid_after` signs it out everywhere: Refresh refuses every refresh token
+    issued at or before it (a password reset and refresh-token reuse set it to now)."""
+
     email: str = field(unique=True, max_length=320)
     password_hash: str = field(hidden=True)
     name: str
     is_active: bool = True
+    sessions_valid_after: datetime | None = field(default=None, hidden=True, read_only=True)
 
     class Meta:
         global_model = True

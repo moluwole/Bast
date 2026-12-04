@@ -125,6 +125,28 @@ def test_migration_run_creates_tables(project: Path) -> None:
     assert {"orders", "customers", "organizations", "bast_audit_entries", "alembic_version"} <= tables
 
 
+def test_an_existing_users_table_gains_sessions_valid_after_through_migration_create(project: Path) -> None:
+    """A project made before the session marker: `migration:create` adds `users.sessions_valid_after`
+    (nullable, UTC with microseconds), as it ships every auth column, and `migration:run` applies it."""
+    assert invoke("--app", "shopapp:app", "migration:create", "-m", "initial").exit_code == 0
+    assert invoke("--app", "shopapp:app", "migration:run").exit_code == 0
+    _on_database(project, lambda conn: conn.execute(text("ALTER TABLE users DROP COLUMN sessions_valid_after")))
+
+    result = invoke("--app", "shopapp:app", "migration:create", "-m", "session marker")
+    assert result.exit_code == 0, result.output
+    [revision] = [path.read_text() for path in _revisions(project) if "session_marker" in path.name]
+    upgrade = revision.split("def upgrade() -> None:", 1)[1].split("def downgrade", 1)[0]
+    assert "sa.Column('sessions_valid_after', sa.DateTime(timezone=True)" in upgrade and "add_column" in upgrade
+    assert 'mysql.DATETIME(fsp=6), "mysql", "mariadb"' in upgrade and "mssql.DATETIME2(precision=6)" in upgrade
+    assert "nullable=True" in upgrade
+    result = invoke("--app", "shopapp:app", "migration:run")
+    assert result.exit_code == 0, result.output
+    columns = _on_database(project, lambda conn: {c["name"]: c for c in inspect(conn).get_columns("users")})
+    assert columns["sessions_valid_after"]["nullable"]
+    result = invoke("--app", "shopapp:app", "migration:create", "-m", "nothing")
+    assert "No changes" in result.output, result.output
+
+
 def test_second_migration_create_without_changes_reports_no_changes(project: Path) -> None:
     assert invoke("--app", "shopapp:app", "migration:create", "-m", "initial").exit_code == 0
     assert invoke("--app", "shopapp:app", "migration:run").exit_code == 0

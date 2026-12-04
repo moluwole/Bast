@@ -92,3 +92,31 @@ async def test_a_pool_sized_flood_of_replays_is_refused_promptly_and_revokes_eve
     assert live == [], "a family survived its reuse detection"
     revocations = [entry for entry in audit if entry[0] == "auth.revoke_refresh_tokens"]
     assert revocations == [("auth.revoke_refresh_tokens", "succeeded", None)] * FLOOD
+
+
+async def test_in_a_flood_the_thief_is_refused_even_while_the_family_cleanup_is_delayed(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The victim's replay sets the session marker, so the thief's rotated token is refused at once,
+    whether or not the family revocation (cleanup) has run."""
+    from bast.auth import actions as auth_actions
+
+    accounts = [await _rotated_account(client, n) for n in range(FLOOD)]
+    victim = await client.post(
+        "/api/auth/register",
+        json={"email": "victim@example.com", "password": PASSWORD, "name": "V", "organization_name": "Victim"},
+    )
+    stolen = victim.json()["refresh_token"]
+    thief = (await client.post("/api/auth/refresh", json={"refresh_token": stolen})).json()
+
+    async def cleanup_delayed(ctx: Any, user_id: int) -> None:
+        return None
+
+    monkeypatch.setattr(auth_actions, "_revoke_refresh_tokens", cleanup_delayed)
+    replies = await asyncio.gather(
+        *(client.post("/api/auth/refresh", json={"refresh_token": token}) for _, token in accounts),
+        client.post("/api/auth/refresh", json={"refresh_token": stolen}),
+    )
+    assert [reply.status_code for reply in replies] == [401] * (FLOOD + 1)
+    refused = await client.post("/api/auth/refresh", json={"refresh_token": thief["refresh_token"]})
+    assert refused.status_code == 401

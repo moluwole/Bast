@@ -272,6 +272,14 @@ curl -s localhost:8000/api/auth/roles -H "Authorization: Bearer $TOKEN" \
 (`AssignRole` is `POST /api/auth/roles`.) With `organizations` on, roles come from memberships
 instead and `users:grant` takes `--organization SLUG`.
 
+**Signing out everywhere.** Refresh tokens rotate: each use revokes the token and issues a new one.
+Presenting a rotated token again is taken as theft. That, and a password reset, sign the user out
+everywhere: `users.sessions_valid_after` is set to the current time, and a refresh token issued at or
+before it no longer refreshes, even one issued while the reset was running. Every live refresh token is
+revoked as well. Access tokens already handed out keep working until they expire (`ACCESS_TOKEN_TTL`).
+A project made before this column existed gets it from `panther migration:create` (a nullable column
+on `users`); run the migration before deploying the new code.
+
 **Password reset.** With `mail` on, `POST /api/auth/password-reset/request` mails a one-hour reset token and
 always answers `{"ok": true}`, known account or not: the answer's body is identical either way, but
 its timing is not. For a known address the request writes the token and hands the mail over before

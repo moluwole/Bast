@@ -8,7 +8,10 @@ in mail); the database stores their sha256 hashes, and passwords only as argon2 
 - Login gives one message for an unknown email, a wrong password and an inactive user, and always
   runs a password verification, so neither the answer nor its timing reveals which it was.
 - Refresh tokens rotate: each use revokes the presented token and issues a new one. Presenting a
-  revoked token again is treated as theft: every refresh token of that user is revoked.
+  revoked token again is treated as theft: the user is signed out everywhere.
+- Signing a user out everywhere (reuse detection, a password reset) sets `users.sessions_valid_after`
+  to now, with the user row locked: Refresh refuses every token issued at or before it, including one
+  issued while the sign-out ran. Every live refresh token is also revoked, as cleanup.
 - A password reset request always answers `{"ok": True}`; mail is sent only to an existing user.
 """
 
@@ -165,6 +168,33 @@ async def _revoke_refresh_tokens(ctx: Context, user_id: int) -> None:
         )
 
 
+async def locked_user(ctx: Context, user_id: int) -> User | None:
+    """The user, read current and locked for update until the action ends (replacing any copy the session holds).
+
+    Every path that signs a user out or checks their marker locks the user row last, after any refresh
+    token row it locks: Refresh (presented token, then user), reuse detection and ResetPassword (the
+    tokens they revoke, then user). One order, so they never deadlock; and the marker is set only once
+    the lock is held, so it is later than every token a refresh holding that lock issued."""
+    table = User.__table__
+    statement = for_update(select(User).where(table.c.id == user_id), table).execution_options(populate_existing=True)
+    return (await ctx.session.execute(statement)).scalars().first()
+
+
+async def _sign_out_everywhere(ctx: Context, user_id: int, *, password_hash: str | None = None) -> bool:
+    """Revoke every live refresh token of `user_id` (cleanup), then lock the user row and set
+    `sessions_valid_after` to now (with `password_hash`, if given): one UPDATE of the user by primary key,
+    in the current transaction. False when the user is gone."""
+    await _revoke_refresh_tokens(ctx, user_id)
+    user = await locked_user(ctx, user_id)
+    if user is None:
+        return False
+    if password_hash is not None:
+        user.password_hash = password_hash
+    user.sessions_valid_after = utcnow()
+    await user.save()
+    return True
+
+
 def require_organization(ctx: Context) -> int:
     if ctx.organization_id is None:
         header = get_settings().organization_header
@@ -279,14 +309,13 @@ class Refresh(Action):
             raise Unauthenticated(_BAD_REFRESH)
         if token.revoked_at is not None:
             # A revoked token presented again: assume it was stolen and sign the user out everywhere.
-            # The refusal carries the revocation: the pipeline runs it once this action's transaction
-            # has rolled back (so it survives the refusal), in a context of its own. This transaction
-            # holds the token's row lock until then; revoking from a second connection while it is
-            # held would wait on it (SQL Server's UPDATE reads and U-locks that row), forever.
+            # The refusal carries the sign-out: the pipeline runs it once this action's transaction
+            # has rolled back (so it survives the refusal, and the token's row lock is released), in a
+            # transaction of its own (on a REST request, on the request's own connection).
             user_id = token.user_id
 
             async def revoke_family(own: Context) -> None:
-                await _revoke_refresh_tokens(own, user_id)
+                await _sign_out_everywhere(own, user_id)
 
             raise Unauthenticated(_BAD_REFRESH).after_rollback(
                 revoke_family, actor=_AUTH_ACTOR, label="auth.revoke_refresh_tokens"
@@ -294,9 +323,13 @@ class Refresh(Action):
         now = utcnow()
         if token.expires_at <= now:
             raise Unauthenticated(_BAD_REFRESH)
-        user = await User.find(token.user_id)
+        # Locked, so the marker is current (MySQL and MariaDB would otherwise read their snapshot) and a
+        # sign-out running now either finished first or waits for this rotation to commit.
+        user = await locked_user(ctx, token.user_id)
         if user is None or not user.is_active:
             raise Unauthenticated(_BAD_REFRESH)
+        if user.sessions_valid_after is not None and token.created_at <= user.sessions_valid_after:
+            raise Unauthenticated(_BAD_REFRESH)  # issued before the user was signed out everywhere
         table = RefreshToken.__table__
         result = await ctx.session.execute(
             update(table).where(table.c.id == token.id, table.c.revoked_at.is_(None)).values(revoked_at=now)
@@ -375,13 +408,15 @@ class ResetPassword(Action):
         user = None if reset is None else await User.find(reset.user_id)
         if reset is None or reset.used_at is not None or reset.expires_at <= now or user is None:
             raise InvalidInput("Invalid or expired reset token", details={"token": "Invalid or expired"})
-        user.password_hash = await hash_new_password(password)
-        await user.save()
+        password_hash = await hash_new_password(password)
         resets = PasswordReset.__table__
         await ctx.session.execute(
             update(resets).where(resets.c.user_id == user.id, resets.c.used_at.is_(None)).values(used_at=now)
         )
-        await _revoke_refresh_tokens(ctx, user.id)
+        # The new password and the session marker in one UPDATE, once the user row is locked: a token
+        # rotated while the password was hashed is refused, even where the revocation misses it.
+        if not await _sign_out_everywhere(ctx, user.id, password_hash=password_hash):
+            raise InvalidInput("Invalid or expired reset token", details={"token": "Invalid or expired"})
         return {"ok": True}
 
 

@@ -6,7 +6,9 @@ link's signature is the authority (`bast.storage.links`), checked before anythin
 is looked at, so a bad, expired, tampered or other-path link (or an unknown disk, or a path
 `clean_path` refuses) gets one fixed 403 whether or not the file exists, with no path or disk in it.
 The refusals are byte-identical; their timing is not (an unknown disk is refused before any
-signature is computed), which tells a prober only whether a disk name is served.
+signature is computed), which tells a prober only whether a disk name is served. Every response
+of these routes, refusals and errors included, sends `X-Content-Type-Options: nosniff` and
+`Cache-Control: private, no-store`.
 
 Downloads open the file once (its size is taken from that handle, so a put replacing it meanwhile
 cannot make the length and the body disagree), stream it, and always send
@@ -44,6 +46,7 @@ from bast.storage.headers import attachment, response_content_type, served_inlin
 from bast.storage.local import LocalDisk
 
 PATH: Final = "/storage/{disk}/{path:path}"
+_ALWAYS: Final = {"X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store"}
 
 _GET_PARAMS: Final = frozenset({"expires", "signature", "filename"})
 _PUT_PARAMS: Final = frozenset({"expires", "signature", "content_type", "max_bytes"})
@@ -57,7 +60,9 @@ def storage_routes(disks: Mapping[str, LocalDisk]) -> list[Route]:
     uploading: set[tuple[str, str]] = set()  # (disk, path) of every upload in flight in this process
 
     async def endpoint(request: Request) -> Response:
-        return await _serve(served, uploading, request)
+        response = await _serve(served, uploading, request)
+        response.headers.update(_ALWAYS)  # every answer, refusals and errors included
+        return response
 
     return [Route(PATH, endpoint, methods=["GET", "PUT"])]  # Starlette adds HEAD to GET
 

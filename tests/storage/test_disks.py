@@ -539,7 +539,8 @@ def test_the_documented_config_reads_the_apps_settings(
 @pytest.mark.parametrize(
     "url",
     ["127.0.0.1:8000", "ftp://example.com", "https://", "http:///path", "https://example.com/?a=1",
-     "https://example.com/#top", "example.com", "", "javascript:alert(1)"],
+     "https://example.com/#top", "example.com", "", "javascript:alert(1)", "https://user:pw@example.com",
+     "https://user@example.com", "http://:pw@example.com"],
 )  # fmt: skip
 def test_app_url_must_be_an_absolute_http_url(tmp_path: Path, url: str) -> None:
     with pytest.raises(ConfigurationError, match="APP_URL"):

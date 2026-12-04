@@ -368,7 +368,7 @@ def _local(
     where = f"{WHERE}: the 'url' of disk {name!r}" if "url" in options else "APP_URL"
     if not isinstance(url, str) or not _is_app_url(url):
         raise ConfigurationError(
-            f"{where} must be an absolute http or https URL with a host and no query or fragment, "
+            f"{where} must be an absolute http or https URL with a host and no credentials, query or fragment, "
             "such as https://shop.example.com (local links point there)"
         )
     if key is None:
@@ -388,14 +388,14 @@ def _local(
 
 
 def _is_app_url(url: str) -> bool:
-    """An absolute http(s) URL with a host, and no query or fragment."""
+    """An absolute http(s) URL with a host, and no credentials, query or fragment."""
     try:
         parts = urlsplit(url)
         parts.port  # noqa: B018  (raises ValueError for a bad port)
     except ValueError:
         return False
     return (
-        parts.scheme in ("http", "https") and bool(parts.hostname)
+        parts.scheme in ("http", "https") and bool(parts.hostname) and "@" not in parts.netloc
         and not parts.query and not parts.fragment and "?" not in url and "#" not in url
     )
 

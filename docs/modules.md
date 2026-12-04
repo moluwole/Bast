@@ -683,7 +683,7 @@ signed with a key derived from it. An `s3` disk needs `pip install "Bast[s3]"`.
 |---|---|---|
 | `STORAGE_DISK` | `local` | the default disk. Without `config/storage.py` it is `local` or `spaces`; with it, the name of one of its disks |
 | `STORAGE_ROOT` | `storage` | the `local` disk's directory (without `config/storage.py`), relative to the working directory of each process when it starts. Empty is refused. Use an absolute path when a worker or scheduler may start somewhere else than the web app |
-| `APP_URL` | `http://127.0.0.1:8000` | where the app is reached: local links point here. An absolute `http`/`https` URL with a host and no query or fragment, checked at startup. While it is still the default, startup logs a warning (set it in production, or every link points at 127.0.0.1) |
+| `APP_URL` | `http://127.0.0.1:8000` | where the app is reached: local links point here. An absolute `http`/`https` URL with a host and no credentials (`user:pw@`), query or fragment, checked at startup. While it is still the default, startup logs a warning (set it in production, or every link points at 127.0.0.1) |
 | `SPACES_KEY`, `SPACES_SECRET`, `SPACES_REGION`, `SPACES_BUCKET` | none | the `spaces` disk (`STORAGE_DISK=spaces`, no `config/storage.py`). All four are required |
 | `SPACES_ENDPOINT` | `https://<region>.digitaloceanspaces.com` | the Spaces endpoint, if it is not the usual one |
 | `SPACES_PATH_STYLE` | `false` | put the bucket in the URL path instead of the host name (for MinIO standing in for Spaces, see [Testing against MinIO](#testing-against-minio)) |
@@ -851,8 +851,9 @@ somewhere only your app can write.
 Bast serves local links itself, on `GET` and `PUT` `/storage/<disk>/<path>`. These routes need no
 sign-in and no organization header: the signature in the link is the permission. Anything wrong with
 a link (bad signature, expired, another path, another method, unknown disk, a path Bast refuses) is
-one and the same `403`, whether or not the file exists. Rotating `APP_KEY` makes every outstanding
-link invalid.
+one and the same `403`, whether or not the file exists. Every answer from these routes, errors
+included, sends `X-Content-Type-Options: nosniff` and `Cache-Control: private, no-store`. Rotating
+`APP_KEY` makes every outstanding link invalid.
 
 ### S3 and compatible services
 

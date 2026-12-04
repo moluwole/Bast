@@ -164,7 +164,7 @@ async def test_upload_link_shape(disk: LocalDisk) -> None:
     assert query["max_bytes"] == "99" and query["content_type"] == "image/png"
 
 
-async def test_base_url_trailing_slash_is_not_doubled(tmp_path: Path) -> None:
+async def test_url_trailing_slash_is_not_doubled(tmp_path: Path) -> None:
     disk = LocalDisk("local", tmp_path, url=BASE + "/", signing_key=KEY)
     assert (await disk.download_link("a.txt")).startswith(f"{BASE}/storage/local/a.txt?")
 
@@ -747,3 +747,60 @@ async def test_a_stalled_upload_ends_at_the_links_expiry(disk: LocalDisk, client
     fresh = await disk.upload_link("slow.txt", content_type="text/plain", max_bytes=100)
     assert (await client.put(fresh.url, content=b"done", headers=dict(fresh.headers))).status_code == 200
     assert await disk.read("slow.txt") == b"done"
+
+
+
+async def test_every_route_response_sends_nosniff_and_no_store(disk: LocalDisk, client: httpx.AsyncClient) -> None:
+    await disk.put("a.txt", b"hello", content_type="text/plain")
+    download = await disk.download_link("a.txt")
+    upload = await disk.upload_link("u.txt", content_type="text/plain", max_bytes=3)
+    responses = [
+        await client.get(download),                                                       # 200
+        await client.head(download),                                                      # 200
+        await client.get(_with_query(download, signature="bad")),                         # 403
+        await client.get(await disk.download_link("missing.txt")),                        # 404
+        await client.put(upload.url, content=b"ok", headers=dict(upload.headers)),        # 200
+        await client.put(upload.url, content=b"x", headers={"Content-Type": "text/html"}),  # 400
+        await client.put(upload.url, content=b"too long", headers=dict(upload.headers)),  # 413
+        await client.get("/storage/nope/a.txt?expires=1&signature=x"),                    # 403, unknown disk
+    ]
+    assert [r.status_code for r in responses] == [200, 200, 403, 404, 200, 400, 413, 403]
+    for response in responses:
+        assert response.headers["x-content-type-options"] == "nosniff"
+        assert response.headers["cache-control"] == "private, no-store"
+
+
+async def test_the_path_is_free_again_after_a_413(disk: LocalDisk, client: httpx.AsyncClient) -> None:
+    link = await disk.upload_link("p.txt", content_type="text/plain", max_bytes=3)
+
+    async def chunked(body: bytes) -> AsyncIterator[bytes]:
+        yield body
+
+    assert (await client.put(link.url, content=chunked(b"far too long"), headers=dict(link.headers))).status_code == 413
+    assert (await client.put(link.url, content=b"ok", headers=dict(link.headers))).status_code == 200
+    assert await disk.read("p.txt") == b"ok"
+
+
+async def test_the_path_is_free_again_after_a_client_disconnect(disk: LocalDisk) -> None:
+    link = await disk.upload_link("d.txt", content_type="text/plain", max_bytes=100)
+    parts = urlsplit(link.url)
+    app = Starlette(routes=storage_routes({"local": disk}))  # one app: one list of uploads in flight
+    messages: list[dict[str, Any]] = [{"type": "http.request", "body": b"abc", "more_body": True}, {"type": "http.disconnect"}]
+
+    async def receive() -> dict[str, Any]:
+        return messages.pop(0)
+
+    async def send(message: dict[str, Any]) -> None:
+        return None
+
+    scope = {
+        "type": "http", "method": "PUT", "path": parts.path, "raw_path": parts.path.encode(),
+        "query_string": parts.query.encode(), "headers": [(b"content-type", b"text/plain")], "scheme": "http",
+        "server": ("testserver", 80), "client": ("1.2.3.4", 1), "root_path": "", "http_version": "1.1",
+        "asgi": {"version": "3.0"},
+    }  # fmt: skip
+    await app(scope, receive, send)  # pyright: ignore[reportArgumentType]
+    assert not await disk.exists("d.txt")
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=BASE) as again:
+        response = await again.put(link.url, content=b"whole", headers=dict(link.headers))
+    assert response.status_code == 200 and await disk.read("d.txt") == b"whole"

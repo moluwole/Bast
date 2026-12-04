@@ -8,6 +8,7 @@ Server (`TEST_DATABASE_URL`); the rest use a fake driver connection.
 """
 
 import os
+import warnings
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -15,7 +16,7 @@ from uuid import uuid4
 import pytest
 from pydantic import SecretStr
 from sqlalchemy import event, make_url, text
-from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from sqlalchemy.pool import NullPool
 
 from bast.database import engine as bast_engine
@@ -135,6 +136,7 @@ async def test_live_sql_server_without_rcsi_is_refused_and_with_it_starts() -> N
                 async with database.session() as session:
                     await session.execute(text("SELECT 1"))
             assert ENABLE.format(name=name) in str(refused.value)
+            assert await _sessions_on(admin, name) == 0  # the refused connection was closed, not leaked
             async with admin.connect() as conn:
                 await conn.execute(text(ENABLE.format(name=name)))
             async with database.session() as session:  # the check runs again: the first connect failed
@@ -142,6 +144,28 @@ async def test_live_sql_server_without_rcsi_is_refused_and_with_it_starts() -> N
         finally:
             await database.engine.dispose()
     finally:
-        async with admin.connect() as conn:
-            await conn.execute(text(f"IF DB_ID('{name}') IS NOT NULL DROP DATABASE [{name}]"))
+        await _drop_database(admin, name)
         await admin.dispose()
+
+
+async def _sessions_on(admin: AsyncEngine, name: str) -> int:
+    async with admin.connect() as conn:
+        count = await conn.execute(
+            text("SELECT COUNT(*) FROM sys.dm_exec_sessions WHERE database_id = DB_ID(:name)"), {"name": name}
+        )
+        return int(count.scalar_one())
+
+
+async def _drop_database(admin: AsyncEngine, name: str) -> None:
+    """Drop the throwaway database even if a session is still on it; a failure only warns (the test's own
+    outcome stands, and a leftover `bast_rcsi_*` database harms nothing)."""
+    try:
+        async with admin.connect() as conn:
+            await conn.execute(
+                text(
+                    f"IF DB_ID('{name}') IS NOT NULL BEGIN "
+                    f"ALTER DATABASE [{name}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [{name}] END"
+                )
+            )
+    except Exception as exc:  # pragma: no cover - teardown only
+        warnings.warn(f"could not drop the throwaway database {name}: {exc}", stacklevel=1)

@@ -152,12 +152,10 @@ async def test_dropped_connection_is_replaced(database: Database) -> None:
 
 def test_aioodbc_gets_a_thread_for_every_pooled_connection() -> None:
     """QA H1: on the shared default executor a burst queued on one row lock starved the lock holder."""
-    from concurrent.futures import ThreadPoolExecutor
-
-    from bast.database.engine import ODBC_EXECUTOR_MARGIN
+    from bast.database.engine import ODBC_EXECUTOR_MARGIN, OdbcExecutor
 
     options = engine_options(make_url("mssql+aioodbc://u:p@h/db"), Settings(database_pool_size=3, database_max_overflow=7))
     executor = options["connect_args"]["executor"]
-    assert isinstance(executor, ThreadPoolExecutor)
-    assert executor._max_workers == 3 + 7 + ODBC_EXECUTOR_MARGIN  # pyright: ignore[reportPrivateUsage]
+    assert isinstance(executor, OdbcExecutor)
+    assert executor.workers == 3 + 7 + ODBC_EXECUTOR_MARGIN
     assert "connect_args" not in engine_options(make_url("postgresql+asyncpg://u:p@h/db"), Settings())

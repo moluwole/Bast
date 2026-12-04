@@ -101,3 +101,30 @@ jobs:
           cache-dependency-glob: uv.lock
       - run: uv sync --locked --extra dev --extra postgres
       - run: uv run pytest -v
+
+  test-s3:
+    runs-on: ubuntu-latest
+    env:
+      TEST_S3_URL: http://minioadmin:minioadmin@127.0.0.1:9000
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.11.21"
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - name: Start MinIO
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/minio" https://dl.min.io/server/minio/release/linux-amd64/minio
+          chmod +x "$RUNNER_TEMP/minio"
+          MINIO_ROOT_USER=minioadmin MINIO_ROOT_PASSWORD=minioadmin \
+            "$RUNNER_TEMP/minio" server "$RUNNER_TEMP/minio-data" --address 127.0.0.1:9000 > "$RUNNER_TEMP/minio.log" 2>&1 &
+          for i in $(seq 1 30); do
+            curl -sf http://127.0.0.1:9000/minio/health/live && exit 0
+            sleep 1
+          done
+          cat "$RUNNER_TEMP/minio.log"
+          exit 1
+      - run: uv sync --locked --extra dev
+      - run: uv run pytest -v -m s3

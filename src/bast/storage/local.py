@@ -50,6 +50,7 @@ from bast.storage.disk import (
     StoredFile,
     UploadLink,
     check_content_type,
+    check_filename,
     check_link_lifetime,
 )
 from bast.storage.links import sign_link, verify_link
@@ -69,15 +70,6 @@ def _create_temp(directory: Path) -> tuple[int, Path]:
             return os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666), temp
         except FileExistsError:
             continue
-
-
-def _check_filename(filename: str) -> None:
-    if not filename:
-        raise ValueError("filename cannot be empty")
-    try:
-        filename.encode("utf-8")
-    except UnicodeEncodeError:
-        raise ValueError("filename must be valid UTF-8") from None
 
 
 class LocalDisk:
@@ -216,7 +208,7 @@ class LocalDisk:
         cleaned = self._check(path)
         check_link_lifetime(expires_in)
         if filename is not None:
-            _check_filename(filename)
+            check_filename(filename)
         extra = {"filename": filename} if filename is not None else {}
         expires = self._expires(expires_in)
         return self._link_url("GET", cleaned, expires, extra)

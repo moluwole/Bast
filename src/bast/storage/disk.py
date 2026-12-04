@@ -96,6 +96,16 @@ def check_link_lifetime(expires_in: timedelta) -> None:
         raise ValueError("a link can last at most 7 days")
 
 
+def check_filename(filename: str) -> None:
+    """Refuse (`ValueError`) a download filename that is empty or not valid UTF-8."""
+    if not filename:
+        raise ValueError("filename cannot be empty")
+    try:
+        filename.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError("filename must be valid UTF-8") from None
+
+
 TOKEN: Final = r"[A-Za-z0-9!#$%&'*+.^_`|~-]+"
 """An RFC 7230/7231 token: what a type, subtype, parameter name and parameter value may be made of."""
 MAX_CONTENT_TYPE_LENGTH: Final = 255

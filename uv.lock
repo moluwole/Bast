@@ -452,6 +452,9 @@ postgres = [
 resend = [
     { name = "httpx" },
 ]
+s3 = [
+    { name = "aiobotocore" },
+]
 ses = [
     { name = "aiobotocore" },
     { name = "httpx" },
@@ -464,6 +467,7 @@ sqlite = [
 
 [package.metadata]
 requires-dist = [
+    { name = "aiobotocore", marker = "extra == 's3'", specifier = ">=3.0" },
     { name = "aiobotocore", marker = "extra == 'ses'", specifier = ">=3.0" },
     { name = "aiosqlite", marker = "extra == 'sqlite'", specifier = ">=0.22" },
     { name = "alembic", marker = "extra == 'database'", specifier = ">=1.20" },
@@ -473,7 +477,7 @@ requires-dist = [
     { name = "bast", extras = ["database"], marker = "extra == 'auth'" },
     { name = "bast", extras = ["database"], marker = "extra == 'postgres'" },
     { name = "bast", extras = ["database"], marker = "extra == 'sqlite'" },
-    { name = "bast", extras = ["postgres", "sqlite", "auth", "jobs", "mailgun", "resend", "ses"], marker = "extra == 'all'" },
+    { name = "bast", extras = ["postgres", "sqlite", "auth", "jobs", "mailgun", "resend", "ses", "s3"], marker = "extra == 'all'" },
     { name = "click", specifier = ">=8.5" },
     { name = "cross-web", specifier = ">=0.9" },
     { name = "cryptography", marker = "extra == 'jobs'", specifier = ">=44" },
@@ -496,7 +500,7 @@ requires-dist = [
     { name = "starlette", specifier = ">=1.10" },
     { name = "strawberry-graphql", specifier = ">=0.343,<0.350" },
 ]
-provides-extras = ["database", "auth", "postgres", "sqlite", "jobs", "mailgun", "resend", "ses", "all", "bench", "dev"]
+provides-extras = ["database", "auth", "postgres", "sqlite", "jobs", "mailgun", "resend", "ses", "s3", "all", "bench", "dev"]
 
 [[package]]
 name = "botocore"

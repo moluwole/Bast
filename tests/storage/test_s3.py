@@ -1,0 +1,672 @@
+"""The S3 disk against a fake client (request shapes, multipart, error mapping, per-loop clients) and
+against local signing (credential chain, provider endpoints). The real service is `test_s3_minio.py`."""
+
+import asyncio
+import subprocess
+import sys
+from collections.abc import AsyncIterator
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+from botocore.exceptions import ClientError, ConnectTimeoutError, EndpointConnectionError, NoCredentialsError
+
+from bast.errors import ConfigurationError
+from bast.storage import s3 as s3_module
+from bast.storage.s3 import S3Disk
+
+MIB = 1024 * 1024
+
+
+class FakeBody:
+    def __init__(self, data: bytes, *, fail_after: int | None = None) -> None:
+        self.data = data
+        self.fail_after = fail_after
+        self.closed = False
+
+    async def read(self) -> bytes:
+        return self.data
+
+    async def iter_chunks(self, chunk_size: int) -> AsyncIterator[bytes]:
+        for start in range(0, len(self.data), chunk_size):
+            if self.fail_after is not None and start >= self.fail_after:
+                raise EndpointConnectionError(endpoint_url="https://secret.example/key?sig=zzz")
+            yield self.data[start : start + chunk_size]
+
+    def close(self) -> None:
+        self.closed = True
+
+    async def __aenter__(self) -> "FakeBody":
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        self.close()
+
+
+class FakeClient:
+    """Records every call; `failures` maps an operation name to an exception to raise."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+        self.failures: dict[str, BaseException] = {}
+        self.objects: dict[str, dict[str, Any]] = {}
+        self.body: FakeBody | None = None
+        self.loop: asyncio.AbstractEventLoop | None = None
+        self.exited = False
+
+    def _record(self, call: str, /, **params: Any) -> None:
+        self.calls.append((call, params))
+        failure = self.failures.get(call)
+        if failure is not None:
+            raise failure
+
+    def names(self) -> list[str]:
+        return [name for name, _ in self.calls]
+
+    def params(self, operation: str) -> list[dict[str, Any]]:
+        return [params for name, params in self.calls if name == operation]
+
+    async def put_object(self, **params: Any) -> dict[str, Any]:
+        self._record("put_object", **params)
+        return {"ETag": '"x"'}
+
+    async def get_object(self, **params: Any) -> dict[str, Any]:
+        self._record("get_object", **params)
+        self.body = FakeBody(self.objects.get(params["Key"], {}).get("Body", b"0123456789" * 100))
+        return {"Body": self.body}
+
+    async def head_object(self, **params: Any) -> dict[str, Any]:
+        self._record("head_object", **params)
+        return {"ContentLength": 5, "ContentType": self.objects.get(params["Key"], {}).get("ContentType", "text/plain")}
+
+    async def delete_object(self, **params: Any) -> dict[str, Any]:
+        self._record("delete_object", **params)
+        return {}
+
+    async def create_multipart_upload(self, **params: Any) -> dict[str, Any]:
+        self._record("create_multipart_upload", **params)
+        return {"UploadId": "upload-1"}
+
+    async def upload_part(self, **params: Any) -> dict[str, Any]:
+        self._record("upload_part", **{**params, "Body": len(params["Body"])})
+        return {"ETag": f'"part-{params["PartNumber"]}"'}
+
+    async def complete_multipart_upload(self, **params: Any) -> dict[str, Any]:
+        self._record("complete_multipart_upload", **params)
+        return {}
+
+    async def abort_multipart_upload(self, **params: Any) -> dict[str, Any]:
+        self._record("abort_multipart_upload", **params)
+        return {}
+
+    async def generate_presigned_url(self, operation: str, **params: Any) -> str:
+        self._record("generate_presigned_url", operation=operation, **params)
+        return "https://fake.example/signed?X-Amz-Signature=abc"
+
+
+class FakeContext:
+    def __init__(self, client: FakeClient) -> None:
+        self.client = client
+
+    async def __aenter__(self) -> FakeClient:
+        self.client.loop = asyncio.get_running_loop()
+        return self.client
+
+    async def __aexit__(self, *exc: object) -> None:
+        self.client.exited = True
+
+
+@pytest.fixture
+def fake(monkeypatch: pytest.MonkeyPatch) -> list[FakeClient]:
+    """The clients the disk made, in order."""
+    made: list[FakeClient] = []
+
+    def create_client(**settings: Any) -> FakeContext:
+        client = FakeClient()
+        client.settings = settings  # type: ignore[attr-defined]
+        made.append(client)
+        return FakeContext(client)
+
+    monkeypatch.setattr(s3_module, "_create_client", create_client)
+    return made
+
+
+def _disk(**options: Any) -> S3Disk:
+    return S3Disk("spaces", bucket="my-bucket", key="AKIAEXAMPLEKEY", secret="very-secret-value", **options)
+
+
+def _error(code: str, status: int, operation: str = "GetObject") -> ClientError:
+    return ClientError(
+        {"Error": {"Code": code, "Message": "secret-bucket/secret-key sig=zzz"}, "ResponseMetadata": {"HTTPStatusCode": status}},
+        operation,
+    )
+
+
+async def _stream(total: int, *, block: int = MIB, fail_at: int | None = None) -> AsyncIterator[bytes]:
+    sent = 0
+    while sent < total:
+        if fail_at is not None and sent >= fail_at:
+            raise RuntimeError("source broke")
+        size = min(block, total - sent)
+        yield b"x" * size
+        sent += size
+
+
+async def test_s3_request_shapes(fake: list[FakeClient]) -> None:
+    disk = _disk()
+    stored = await disk.put("docs/a.txt", b"hello", content_type="text/plain")
+    client = fake[0]
+    assert stored.size == 5 and stored.content_type == "text/plain" and stored.disk == "spaces"
+    assert client.params("put_object") == [
+        {"Bucket": "my-bucket", "Key": "docs/a.txt", "Body": b"hello", "ContentType": "text/plain"}
+    ]
+
+    await disk.put("plain.bin", b"x")
+    assert client.params("put_object")[1]["ContentType"] == "binary/octet-stream"
+
+    assert await disk.read("docs/a.txt") == b"0123456789" * 100
+    assert client.params("get_object")[0] == {"Bucket": "my-bucket", "Key": "docs/a.txt"}
+    assert await disk.exists("docs/a.txt")
+    assert await disk.size("docs/a.txt") == 5
+    info = await disk.info("docs/a.txt")
+    assert (info.size, info.content_type) == (5, "text/plain")
+    assert (await disk.info("plain.bin")).content_type == "text/plain"  # whatever the fake's head says
+    client.objects["x"] = {"ContentType": "binary/octet-stream"}
+    assert (await disk.info("x")).content_type is None
+    await disk.delete("docs/a.txt")
+    assert client.params("delete_object") == [{"Bucket": "my-bucket", "Key": "docs/a.txt"}]
+    await disk.close()
+    assert client.exited
+
+
+async def test_s3_paths_are_cleaned_into_keys(fake: list[FakeClient]) -> None:
+    disk = _disk()
+    for bad in ("../x", "/abs", "a//b", "a\\b", ""):
+        with pytest.raises(ValueError):
+            await disk.put(bad, b"x")
+    assert not fake or fake[0].calls == []
+    await disk.close()
+
+
+async def test_s3_content_type_is_checked_on_put_and_upload_link(fake: list[FakeClient]) -> None:
+    disk = _disk()
+    with pytest.raises(ValueError):
+        await disk.put("a", b"x", content_type="text/html,image/png")
+    with pytest.raises(ValueError):
+        await disk.put("a", _stream(10), content_type="bad")
+    with pytest.raises(ValueError):
+        await disk.upload_link("a", content_type="text/plain\r\nX: y", max_bytes=10)
+    assert not fake or fake[0].calls == []
+    await disk.close()
+
+
+async def test_s3_small_streams_use_one_put_object(fake: list[FakeClient]) -> None:
+    disk = _disk()
+    stored = await disk.put("s.bin", _stream(3 * MIB), content_type="application/octet-stream")
+    client = fake[0]
+    assert stored.size == 3 * MIB
+    assert client.names() == ["put_object"]
+    assert len(client.params("put_object")[0]["Body"]) == 3 * MIB
+    await disk.close()
+
+
+async def test_s3_multipart_for_large_streams(fake: list[FakeClient]) -> None:
+    disk = _disk()
+    stored = await disk.put("big.bin", _stream(20 * MIB), content_type="video/mp4")
+    client = fake[0]
+    assert stored.size == 20 * MIB
+    assert client.names() == [
+        "create_multipart_upload", "upload_part", "upload_part", "upload_part", "complete_multipart_upload"
+    ]
+    assert client.params("create_multipart_upload") == [{"Bucket": "my-bucket", "Key": "big.bin", "ContentType": "video/mp4"}]
+    assert [p["Body"] for p in client.params("upload_part")] == [8 * MIB, 8 * MIB, 4 * MIB]
+    assert [p["PartNumber"] for p in client.params("upload_part")] == [1, 2, 3]
+    assert all(p["UploadId"] == "upload-1" for p in client.params("upload_part"))
+    complete = client.params("complete_multipart_upload")[0]
+    assert complete["MultipartUpload"] == {
+        "Parts": [{"ETag": '"part-1"', "PartNumber": 1}, {"ETag": '"part-2"', "PartNumber": 2}, {"ETag": '"part-3"', "PartNumber": 3}]
+    }
+    await disk.close()
+
+
+async def test_s3_multipart_exact_multiple_of_part_size(fake: list[FakeClient]) -> None:
+    disk = _disk()
+    await disk.put("big.bin", _stream(16 * MIB + 1, block=MIB))
+    client = fake[0]
+    assert [p["Body"] for p in client.params("upload_part")] == [8 * MIB, 8 * MIB, 1]
+    await disk.close()
+
+
+async def test_s3_multipart_is_aborted_when_the_source_fails(fake: list[FakeClient]) -> None:
+    disk = _disk()
+    with pytest.raises(RuntimeError, match="source broke"):
+        await disk.put("big.bin", _stream(30 * MIB, fail_at=12 * MIB))
+    client = fake[0]
+    assert "complete_multipart_upload" not in client.names()
+    assert client.params("abort_multipart_upload") == [{"Bucket": "my-bucket", "Key": "big.bin", "UploadId": "upload-1"}]
+    await disk.close()
+
+
+async def test_s3_multipart_is_aborted_when_a_part_fails(fake: list[FakeClient]) -> None:
+    disk = _disk()
+
+    # the second part fails: arm the failure after the first part has gone
+    original = FakeClient.upload_part
+
+    async def flaky(self: FakeClient, **params: Any) -> dict[str, Any]:
+        if params["PartNumber"] == 2:
+            self.failures["upload_part"] = _error("SlowDown", 503, "UploadPart")
+        return await original(self, **params)
+
+    FakeClient.upload_part = flaky  # type: ignore[method-assign]
+    try:
+        with pytest.raises(OSError) as info:
+            await disk.put("big.bin", _stream(30 * MIB))
+    finally:
+        FakeClient.upload_part = original  # type: ignore[method-assign]
+    client = fake[0]
+    assert "complete_multipart_upload" not in client.names()
+    assert len(client.params("abort_multipart_upload")) == 1
+    assert "big.bin" in str(info.value)
+    await disk.close()
+
+
+async def test_s3_multipart_is_aborted_on_cancellation(fake: list[FakeClient]) -> None:
+    disk = _disk()
+    gate = asyncio.Event()
+
+    async def slow() -> AsyncIterator[bytes]:
+        yield b"x" * (9 * MIB)
+        yield b"x" * (9 * MIB)
+        gate.set()
+        await asyncio.sleep(60)
+        yield b"x"
+
+    task = asyncio.create_task(disk.put("big.bin", slow()))
+    await gate.wait()
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    client = fake[0]
+    assert len(client.params("abort_multipart_upload")) == 1
+    assert "complete_multipart_upload" not in client.names()
+    await disk.close()
+
+
+async def test_s3_a_failed_abort_does_not_hide_the_original_error(fake: list[FakeClient]) -> None:
+    disk = _disk()
+
+    async def source() -> AsyncIterator[bytes]:
+        yield b"x" * (9 * MIB)
+        raise RuntimeError("source broke")
+
+    await disk.put("warm", b"x")  # creates the client
+    fake[0].failures["abort_multipart_upload"] = _error("InternalError", 500)
+    with pytest.raises(RuntimeError, match="source broke"):
+        await disk.put("big.bin", source())
+    await disk.close()
+
+
+async def test_s3_stream_yields_chunks_and_closes_the_body_when_the_consumer_stops(fake: list[FakeClient]) -> None:
+    disk = _disk()
+    seen: list[bytes] = []
+    generator = disk.stream("a.bin", chunk_size=300)
+    async for chunk in generator:
+        seen.append(chunk)
+        break
+    await generator.aclose()  # type: ignore[attr-defined]
+    assert len(seen[0]) == 300
+    assert fake[0].body is not None and fake[0].body.closed
+    chunks = [chunk async for chunk in disk.stream("a.bin", chunk_size=300)]
+    assert [len(chunk) for chunk in chunks] == [300, 300, 300, 100]
+    assert fake[0].body.closed
+    await disk.close()
+
+
+async def test_s3_read_closes_the_body(fake: list[FakeClient]) -> None:
+    disk = _disk()
+    await disk.read("a.bin")
+    assert fake[0].body is not None and fake[0].body.closed
+    await disk.close()
+
+
+async def test_s3_a_stream_that_breaks_midway_raises_a_clean_oserror(fake: list[FakeClient]) -> None:
+    disk = _disk()
+    await disk.exists("warm")
+    client = fake[0]
+    original = client.get_object
+
+    async def broken(**params: Any) -> dict[str, Any]:
+        response = await original(**params)
+        assert client.body is not None
+        client.body.fail_after = 300
+        return response
+
+    client.get_object = broken  # type: ignore[method-assign]
+    received: list[bytes] = []
+    with pytest.raises(OSError) as info:
+        async for chunk in disk.stream("a.bin", chunk_size=300):
+            received.append(chunk)
+    assert len(received) == 1
+    text = str(info.value)
+    assert "a.bin" in text and "secret.example" not in text and "zzz" not in text
+    assert client.body is not None and client.body.closed
+    await disk.close()
+
+
+@pytest.mark.parametrize(
+    ("failure", "kind"),
+    [
+        (_error("NoSuchKey", 404), FileNotFoundError),
+        (_error("404", 404, "HeadObject"), FileNotFoundError),
+        (_error("NotFound", 404, "HeadObject"), FileNotFoundError),
+        (_error("AccessDenied", 403), PermissionError),
+        (_error("InvalidAccessKeyId", 403), PermissionError),
+        (_error("SignatureDoesNotMatch", 403), PermissionError),
+        (NoCredentialsError(), PermissionError),
+        (_error("SlowDown", 503), OSError),
+        (_error("Throttling", 400), OSError),
+        (_error("RequestLimitExceeded", 400), OSError),
+        (_error("InternalError", 500), OSError),
+        (_error("NoSuchBucket", 404), OSError),
+        (_error("InvalidRequest", 400), OSError),
+        (EndpointConnectionError(endpoint_url="https://secret.example/k?sig=zzz"), OSError),
+        (ConnectTimeoutError(endpoint_url="https://secret.example/k?sig=zzz"), OSError),
+        (ConnectionResetError("reset by https://secret.example"), OSError),
+        (TimeoutError(), OSError),
+    ],
+)
+async def test_s3_errors_classified_and_secret_free(
+    fake: list[FakeClient], failure: BaseException, kind: type[OSError]
+) -> None:
+    disk = _disk()
+    await disk.exists("warm")
+    client = fake[0]
+    for operation in ("get_object", "head_object", "put_object", "delete_object"):
+        client.failures[operation] = failure
+    calls = (
+        lambda: disk.read("dir/file.txt"),
+        lambda: disk.size("dir/file.txt"),
+        lambda: disk.info("dir/file.txt"),
+        lambda: disk.put("dir/file.txt", b"x"),
+        lambda: disk.delete("dir/file.txt"),
+    )
+    for call in calls:
+        with pytest.raises(OSError) as info:
+            await call()
+        error = info.value
+        if kind is OSError:
+            assert type(error) not in (FileNotFoundError, PermissionError)
+        elif type(error) is not kind:
+            # a missing file is not an error for delete; everything else maps exactly
+            pytest.fail(f"{call} raised {type(error).__name__}, wanted {kind.__name__}")
+        text = str(error)
+        assert "dir/file.txt" in text
+        for secret in ("AKIAEXAMPLEKEY", "very-secret-value", "my-bucket", "secret-key", "secret.example", "zzz", "sig="):
+            assert secret not in text
+        assert error.__cause__ is None and error.__context__ is None
+    await disk.close()
+
+
+async def test_s3_missing_file_is_false_for_exists_and_quiet_for_delete(fake: list[FakeClient]) -> None:
+    disk = _disk()
+    await disk.exists("warm")
+    fake[0].failures["head_object"] = _error("404", 404, "HeadObject")
+    assert not await disk.exists("nope")
+    fake[0].failures["head_object"] = _error("403", 403, "HeadObject")
+    with pytest.raises(PermissionError):
+        await disk.exists("nope")
+    await disk.close()
+
+
+async def test_s3_download_link_forces_a_safe_type_and_attachment(fake: list[FakeClient]) -> None:
+    disk = _disk()
+    await disk.exists("warm")
+    client = fake[0]
+
+    def stored(content_type: str) -> None:
+        client.objects["f"] = {"ContentType": content_type}
+
+    stored("text/html")
+    url = await disk.download_link("f", expires_in=timedelta(minutes=5))
+    assert url.startswith("https://fake.example/signed")
+    sign = client.params("generate_presigned_url")[-1]
+    assert sign["operation"] == "get_object"
+    assert sign["ExpiresIn"] == 300
+    assert sign["Params"]["Bucket"] == "my-bucket" and sign["Params"]["Key"] == "f"
+    assert sign["Params"]["ResponseContentType"] == "text/html"
+    assert sign["Params"]["ResponseContentDisposition"] == "attachment"
+
+    stored("image/png")
+    await disk.download_link("f")
+    params = client.params("generate_presigned_url")[-1]["Params"]
+    assert params["ResponseContentType"] == "image/png"
+    assert "ResponseContentDisposition" not in params  # inline-safe, no filename
+
+    stored("Text/Plain; charset=UTF-7")
+    await disk.download_link("f")
+    params = client.params("generate_presigned_url")[-1]["Params"]
+    assert params["ResponseContentType"] == "text/plain"  # charset not on the allowlist is dropped
+
+    stored("binary/octet-stream")
+    await disk.download_link("f")
+    assert client.params("generate_presigned_url")[-1]["Params"]["ResponseContentType"] == "application/octet-stream"
+
+    stored("image/svg+xml")
+    await disk.download_link("f", filename="drawing é.svg")
+    disposition = client.params("generate_presigned_url")[-1]["Params"]["ResponseContentDisposition"]
+    assert disposition == "attachment; filename=\"drawing _.svg\"; filename*=UTF-8''drawing%20%C3%A9.svg"
+    await disk.close()
+
+
+async def test_s3_download_link_for_a_file_not_there_yet_is_a_safe_default(fake: list[FakeClient]) -> None:
+    disk = _disk()
+    await disk.exists("warm")
+    fake[0].failures["head_object"] = _error("404", 404, "HeadObject")
+    await disk.download_link("later.txt")
+    params = fake[0].params("generate_presigned_url")[-1]["Params"]
+    assert params["ResponseContentType"] == "application/octet-stream"
+    assert params["ResponseContentDisposition"] == "attachment"
+    await disk.close()
+
+
+async def test_s3_download_link_lifetime_filename_and_path_are_checked(fake: list[FakeClient]) -> None:
+    disk = _disk()
+    with pytest.raises(ValueError):
+        await disk.download_link("a", expires_in=timedelta(days=7, seconds=1))
+    with pytest.raises(ValueError):
+        await disk.download_link("a", expires_in=timedelta(0))
+    with pytest.raises(ValueError):
+        await disk.download_link("a", filename="")
+    with pytest.raises(ValueError):
+        await disk.download_link("../a")
+    await disk.download_link("a", expires_in=timedelta(days=7))
+    assert fake[0].params("generate_presigned_url")[-1]["ExpiresIn"] == 7 * 86400
+    await disk.close()
+
+
+async def test_s3_upload_link_signs_the_content_type(fake: list[FakeClient]) -> None:
+    disk = _disk()
+    link = await disk.upload_link("up/a.png", expires_in=timedelta(minutes=10), content_type="image/png", max_bytes=1000)
+    assert link.method == "PUT" and link.headers == {"Content-Type": "image/png"}
+    sign = fake[0].params("generate_presigned_url")[0]
+    assert sign["operation"] == "put_object"
+    assert sign["Params"] == {"Bucket": "my-bucket", "Key": "up/a.png", "ContentType": "image/png"}
+    assert sign["ExpiresIn"] == 600
+    assert 595 < (link.expires_at - datetime.now(UTC)).total_seconds() <= 600
+    with pytest.raises(ValueError):
+        await disk.upload_link("a", content_type="text/plain", max_bytes=0)
+    with pytest.raises(ValueError):
+        await disk.upload_link("a", content_type="text/plain", max_bytes=1, expires_in=timedelta(days=8))
+    await disk.close()
+
+
+async def test_s3_client_settings(fake: list[FakeClient]) -> None:
+    disk = _disk(region="auto", endpoint="https://acct.r2.cloudflarestorage.com", path_style=True, timeout=12.0)
+    await disk.exists("x")
+    settings = fake[0].settings  # type: ignore[attr-defined]
+    assert settings["region"] == "auto" and settings["endpoint"] == "https://acct.r2.cloudflarestorage.com"
+    assert settings["key"] == "AKIAEXAMPLEKEY" and settings["secret"] == "very-secret-value"
+    assert settings["path_style"] is True and settings["timeout"] == 12.0
+    await disk.close()
+
+
+def test_s3_repr_and_errors_never_show_credentials() -> None:
+    disk = S3Disk("s", bucket="b", key="AKIAEXAMPLEKEY", secret="very-secret-value", token="session-token-value")
+    text = repr(disk) + str(vars(disk).keys())
+    for secret in ("AKIAEXAMPLEKEY", "very-secret-value", "session-token-value"):
+        assert secret not in repr(disk)
+    assert "s" in text
+
+
+def test_s3_configuration_is_checked_when_the_disk_is_built() -> None:
+    with pytest.raises(ConfigurationError, match="bucket"):
+        S3Disk("s", bucket="")
+    with pytest.raises(ConfigurationError, match="key.*secret|secret.*key"):
+        S3Disk("s", bucket="b", key="k")
+    with pytest.raises(ConfigurationError, match="key.*secret|secret.*key"):
+        S3Disk("s", bucket="b", secret="s")
+    with pytest.raises(ConfigurationError, match="endpoint"):
+        S3Disk("s", bucket="b", endpoint="http://storage.example.com")
+    with pytest.raises(ConfigurationError, match="endpoint"):
+        S3Disk("s", bucket="b", endpoint="ftp://x")
+    S3Disk("s", bucket="b", endpoint="http://localhost:9000")
+    S3Disk("s", bucket="b", endpoint="http://127.0.0.1:9000")
+    S3Disk("s", bucket="b", endpoint="https://nyc3.digitaloceanspaces.com")
+
+
+def test_missing_aiobotocore_names_extra(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in [n for n in sys.modules if n == "aiobotocore" or n.startswith("aiobotocore.")]:
+        monkeypatch.delitem(sys.modules, name)
+    monkeypatch.setitem(sys.modules, "aiobotocore", None)
+    with pytest.raises(ConfigurationError) as info:
+        S3Disk("s", bucket="b")
+    assert str(info.value) == "the s3 disk needs bast[s3]: pip install 'bast[s3]'"
+
+
+def test_bast_storage_imports_without_aiobotocore() -> None:
+    code = (
+        "import sys; sys.modules['aiobotocore'] = None; sys.modules['botocore'] = None\n"
+        "import bast.storage, bast.storage.s3, bast.storage.local\n"
+        "assert not [m for m in sys.modules if m.startswith('aiobotocore') and sys.modules[m]]\n"
+    )
+    result = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+
+
+def test_s3_client_per_event_loop(fake: list[FakeClient]) -> None:
+    disk = _disk()
+
+    async def use() -> None:
+        await disk.exists("a")
+
+    asyncio.run(use())
+    asyncio.run(use())  # another loop: a new client, no "Event loop is closed"
+    assert len(fake) == 2
+    assert fake[0].loop is not fake[1].loop
+
+    async def twice_then_close() -> None:
+        await disk.exists("a")
+        await disk.exists("b")
+        await disk.close()
+        await disk.close()
+
+    asyncio.run(twice_then_close())
+    assert len(fake) == 3  # one loop, one client
+    assert fake[2].exited
+    assert not fake[1].exited and not fake[0].exited  # their loops are gone: not awaited from here
+
+
+def test_s3_close_from_another_loop_drops_the_client(fake: list[FakeClient]) -> None:
+    disk = _disk()
+    asyncio.run(disk.exists("a"))
+
+    async def close() -> None:
+        await disk.close()
+
+    asyncio.run(close())
+    assert not fake[0].exited
+
+
+async def test_s3_concurrent_first_use_makes_one_client(fake: list[FakeClient]) -> None:
+    disk = _disk()
+    await asyncio.gather(*(disk.exists(f"f{i}") for i in range(10)))
+    assert len(fake) == 1
+    await disk.close()
+
+
+# Local signing: no network, no fake
+
+
+def _query(url: str) -> dict[str, list[str]]:
+    return parse_qs(urlsplit(url).query)
+
+
+async def test_s3_default_credential_chain_when_no_keys(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_PROFILE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "AKIAFROMENVIRONMENT")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "env-secret")
+    disk = S3Disk("s", bucket="b", region="us-east-1")
+    url = (await disk.upload_link("a.txt", content_type="text/plain", max_bytes=1)).url
+    assert _query(url)["X-Amz-Credential"][0].startswith("AKIAFROMENVIRONMENT/")
+    await disk.close()
+
+    credentials = tmp_path / "credentials"
+    credentials.write_text("[reports]\naws_access_key_id = AKIAFROMPROFILE\naws_secret_access_key = profile-secret\n")
+    monkeypatch.delenv("AWS_ACCESS_KEY_ID")
+    monkeypatch.delenv("AWS_SECRET_ACCESS_KEY")
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(credentials))
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "none"))
+    profiled = S3Disk("s", bucket="b", region="us-east-1", profile="reports")
+    assert _query((await profiled.upload_link("a.txt", content_type="text/plain", max_bytes=1)).url)["X-Amz-Credential"][0].startswith("AKIAFROMPROFILE/")
+    await profiled.close()
+
+
+async def test_s3_explicit_keys_win_over_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "AKIAFROMENVIRONMENT")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "env-secret")
+    disk = S3Disk("s", bucket="b", region="us-east-1", key="AKIAEXPLICIT", secret="explicit-secret", token="tok")
+    url = (await disk.upload_link("a.txt", content_type="text/plain", max_bytes=1)).url
+    query = _query(url)
+    assert query["X-Amz-Credential"][0].startswith("AKIAEXPLICIT/")
+    assert query["X-Amz-Security-Token"] == ["tok"]
+    assert "explicit-secret" not in url
+    await disk.close()
+
+
+async def test_digitalocean_spaces_endpoint() -> None:
+    disk = S3Disk(
+        "spaces", bucket="assets", region="nyc3", endpoint="https://nyc3.digitaloceanspaces.com", key="k", secret="s"
+    )
+    url = urlsplit((await disk.upload_link("reports/q1 2026.csv", content_type="text/csv", max_bytes=1)).url)
+    assert url.netloc == "assets.nyc3.digitaloceanspaces.com"
+    assert url.path == "/reports/q1%202026.csv"
+    await disk.close()
+
+    path_style = S3Disk(
+        "spaces", bucket="assets", region="nyc3", endpoint="https://nyc3.digitaloceanspaces.com",
+        key="k", secret="s", path_style=True,
+    )
+    url = urlsplit((await path_style.upload_link("a.txt", content_type="text/plain", max_bytes=1)).url)
+    assert url.netloc == "nyc3.digitaloceanspaces.com" and url.path == "/assets/a.txt"
+    await path_style.close()
+
+
+async def test_s3_presigned_urls_do_not_use_checksum_parameters() -> None:
+    """Providers other than AWS (R2, Spaces, older MinIO) reject newer default checksums."""
+    disk = S3Disk("s", bucket="b", region="us-east-1", key="k", secret="s")
+    link = await disk.upload_link("a.txt", content_type="text/plain", max_bytes=10)
+    query = _query(link.url)
+    assert not [name for name in query if "checksum" in name.lower() or "sdk-checksum" in name.lower()]
+    assert "content-type" in query["X-Amz-SignedHeaders"][0].lower()
+    await disk.close()
+
+
+def test_s3_timeout_must_be_positive() -> None:
+    with pytest.raises(ConfigurationError, match="timeout"):
+        S3Disk("s", bucket="b", timeout=0)

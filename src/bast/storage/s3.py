@@ -1,0 +1,460 @@
+"""The S3-compatible disk: AWS S3, DigitalOcean Spaces, Cloudflare R2, MinIO, on aiobotocore
+(install `bast[s3]`; `bast.storage` itself imports without it).
+
+    S3Disk("uploads", bucket="my-app", region="nyc3", endpoint="https://nyc3.digitaloceanspaces.com",
+           key="...", secret="...")
+
+Addressing: `path_style=True` puts the bucket in the URL path (MinIO without a bucket domain);
+otherwise a custom `endpoint` gets the bucket as a host name prefix (`assets.nyc3.digitaloceanspaces.com`,
+what Spaces and R2 document) and plain AWS lets botocore choose.
+
+Credentials are the `key`/`secret` (and `token`) options or, with neither, AWS's standard chain
+(environment, the `~/.aws` profile named by `profile`, instance and container roles, IRSA, SSO,
+refreshing STS credentials). Credentials never appear in the repr, in an error or in a log line.
+aiobotocore pins an exact botocore version: a project that also installs boto3 resolves the clash by
+installing a matching `aiobotocore[boto3]`.
+
+One client per event loop: made on first use, closed by `close()`, and rebuilt when the disk is used
+from another running loop (a worker's `asyncio.run`, a test), like the mail HTTP transports. The
+dropped client's connections die with their loop and are not awaited from this one.
+
+Objects are stored under the cleaned path as their key. A put is atomic per object (a single
+`PutObject`, or a multipart upload that completes atomically), so a failed put leaves the previous
+object in place. A stream over 8 MiB is sent as a multipart upload in 8 MiB parts that is aborted on
+any failure, cancellation included; a process that dies mid-upload leaves parts behind, so give the
+bucket a lifecycle rule that aborts incomplete multipart uploads (a few days is plenty). The 10,000
+part limit caps a streamed object at about 80 GB.
+
+A file stored without a content type is sent as `binary/octet-stream` (what S3 itself assumes), and
+reads back as no content type; a file stored with that exact type reads back the same way.
+
+Download links are presigned `GetObject` URLs. They override the response headers the way the local
+disk's links do: `ResponseContentType` is the stored type normalised by
+`bast.storage.routes.response_content_type`, and `ResponseContentDisposition` is `attachment`
+(with the RFC 6266 filename) unless the type is on the inline allowlist and no filename is given. S3
+cannot add `X-Content-Type-Options: nosniff` to such a response; the forced safe type and the
+attachment disposition are what keep a stored HTML or SVG file from running on your origin. Upload
+links are presigned `PutObject` URLs with the content type signed; S3 cannot cap the size of a
+presigned PUT, so `max_bytes` is for the caller to check when the file is used.
+
+Links carry their signature in the query string: treat them as secrets (access logs record them) and
+keep lifetimes short.
+
+Errors name only the storage path: a missing object is `FileNotFoundError`, a refusal by the
+provider (403, bad credentials) `PermissionError`, and everything else (throttling, 5xx, a missing
+bucket, a connection failure or timeout) `OSError`. The provider's own message, URLs and keys are
+never included, and the provider's exception is not chained.
+"""
+
+import asyncio
+import contextlib
+import errno
+import functools
+import importlib
+import logging
+import math
+import re
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable
+from datetime import UTC, datetime, timedelta
+from typing import Any, Final
+
+from bast.errors import ConfigurationError
+from bast.mail.transports.http import is_safe_endpoint
+from bast.storage.disk import (
+    DEFAULT_LINK_LIFETIME,
+    StoredFile,
+    UploadLink,
+    check_content_type,
+    check_filename,
+    check_link_lifetime,
+)
+from bast.storage.paths import clean_path
+from bast.storage.routes import attachment, response_content_type, served_inline
+
+logger = logging.getLogger("bast.storage")
+
+PART_SIZE: Final = 8 * 1024 * 1024
+"""Streams larger than this are sent as a multipart upload in parts of this size (S3's minimum is 5 MiB)."""
+_UNTYPED: Final = "binary/octet-stream"
+_CODE: Final = re.compile(r"[A-Za-z0-9_.]{1,64}")
+_MISSING_CODES: Final = frozenset({"NoSuchKey", "404", "NotFound"})
+_DENIED_CODES: Final = frozenset(
+    {
+        "AccessDenied", "InvalidAccessKeyId", "SignatureDoesNotMatch", "ExpiredToken", "InvalidToken",
+        "AllAccessDisabled", "AccountProblem", "InvalidSecurity", "TokenRefreshRequired",
+    }
+)
+
+
+def _require_aiobotocore() -> Any:
+    try:
+        return importlib.import_module("aiobotocore.session")
+    except ImportError:
+        raise ConfigurationError("the s3 disk needs bast[s3]: pip install 'bast[s3]'") from None
+
+
+def _create_client(
+    *,
+    region: str | None,
+    endpoint: str | None,
+    key: str | None,
+    secret: str | None,
+    token: str | None,
+    path_style: bool,
+    profile: str | None,
+    timeout: float,
+) -> Any:
+    """An aiobotocore client context manager for these settings (no key: AWS's credential chain)."""
+    session: Any = _require_aiobotocore().get_session()
+    if profile:
+        session.set_config_variable("profile", profile)
+    config_module: Any = importlib.import_module("aiobotocore.config")
+    config: Any = config_module.AioConfig(
+        connect_timeout=timeout,
+        read_timeout=timeout,
+        retries={"max_attempts": 3, "mode": "standard"},
+        signature_version="s3v4",
+        s3={"addressing_style": "path" if path_style else "virtual" if endpoint else "auto"},
+        # AWS now adds CRC checksums by default; R2, Spaces and older MinIO reject them.
+        request_checksum_calculation="when_required",
+        response_checksum_validation="when_required",
+    )
+    return session.create_client(
+        "s3",
+        region_name=region,
+        endpoint_url=endpoint,
+        aws_access_key_id=key,
+        aws_secret_access_key=secret,
+        aws_session_token=token,
+        config=config,
+    )
+
+
+@functools.cache
+def _failure_types() -> tuple[type[BaseException], ...]:
+    """What a call can raise that is translated: botocore's errors, the HTTP libraries' and OSError."""
+    types: list[type[BaseException]] = [OSError]
+    types.append(importlib.import_module("botocore.exceptions").BotoCoreError)
+    types.append(importlib.import_module("botocore.exceptions").ClientError)
+    for module, name in (("aiohttp", "ClientError"), ("httpx", "HTTPError")):
+        with contextlib.suppress(ImportError):
+            types.append(getattr(importlib.import_module(module), name))
+    return tuple(types)
+
+
+def _token(value: object) -> str | None:
+    return value if isinstance(value, str) and _CODE.fullmatch(value) else None
+
+
+def _translate(error: BaseException, path: str) -> OSError:
+    """The error to raise for a failed call: names `path` and a short code, nothing else."""
+    code: str | None = None
+    status: int | None = None
+    response: Any = getattr(error, "response", None)
+    if isinstance(response, dict):
+        details: Any = response.get("Error")  # type: ignore[reportUnknownMemberType]
+        if isinstance(details, dict):
+            code = _token(details.get("Code"))  # type: ignore[reportUnknownMemberType]
+        metadata: Any = response.get("ResponseMetadata")  # type: ignore[reportUnknownMemberType]
+        if isinstance(metadata, dict):
+            raw: Any = metadata.get("HTTPStatusCode")  # type: ignore[reportUnknownMemberType]
+            status = raw if isinstance(raw, int) else None
+    if code in _MISSING_CODES or (status == 404 and code != "NoSuchBucket" and code != "NoSuchUpload"):
+        return FileNotFoundError(errno.ENOENT, "No such file or directory", path)
+    if code in _DENIED_CODES or status in (401, 403) or type(error).__name__ == "NoCredentialsError":
+        reason = code or ("no credentials" if type(error).__name__ == "NoCredentialsError" else "denied")
+        return PermissionError(errno.EACCES, f"Permission denied by the storage provider ({reason})", path)
+    reason = code or _token(type(error).__name__) or "error"
+    if status is not None:
+        reason = f"{reason}, {status}"
+    return OSError(errno.EIO, f"storage request failed ({reason})", path)
+
+
+async def _close_body(body: Any) -> None:
+    with contextlib.suppress(Exception):
+        closer = getattr(body, "aclose", None) or body.close
+        outcome = closer()
+        if hasattr(outcome, "__await__"):
+            await outcome
+
+
+class S3Disk:
+    """A bucket on an S3-compatible service (see the module docstring)."""
+
+    def __init__(
+        self,
+        name: str,
+        *,
+        bucket: str,
+        region: str | None = None,
+        key: str | None = None,
+        secret: str | None = None,
+        token: str | None = None,
+        endpoint: str | None = None,
+        path_style: bool = False,
+        profile: str | None = None,
+        timeout: float = 30.0,
+    ) -> None:
+        _require_aiobotocore()
+        if not bucket:
+            raise ConfigurationError(f"The {name} s3 disk needs a bucket")
+        if (key is None) != (secret is None) or (token is not None and key is None):
+            raise ConfigurationError(
+                f"The {name} s3 disk needs both a key and a secret (or neither, to use AWS's credential chain)"
+            )
+        if endpoint is not None and not is_safe_endpoint(endpoint):
+            raise ConfigurationError(
+                f"The {name} s3 disk option 'endpoint' must be an https URL "
+                "(plain http only to localhost, 127.0.0.1 or ::1): credentials would travel in the clear"
+            )
+        if not timeout > 0:
+            raise ConfigurationError(f"The {name} s3 disk option 'timeout' must be positive")
+        self.name = name
+        self._bucket = bucket
+        self._settings: dict[str, Any] = {
+            "region": region, "endpoint": endpoint, "key": key, "secret": secret, "token": token,
+            "path_style": path_style, "profile": profile, "timeout": timeout,
+        }
+        self._client: Any = None
+        self._context: Any = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._lock: asyncio.Lock | None = None
+
+    def __repr__(self) -> str:
+        return f"S3Disk(name={self.name!r}, bucket={self._bucket!r})"
+
+    # client
+
+    async def _client_for_this_loop(self) -> Any:
+        loop = asyncio.get_running_loop()
+        if self._loop is not loop:
+            self._client = self._context = None  # another loop's connections are not ours to use
+            self._lock = asyncio.Lock()
+            self._loop = loop
+        assert self._lock is not None
+        async with self._lock:
+            if self._client is None:
+                failure: str | None = None
+                context: Any = None
+                client: Any = None
+                try:
+                    context = _create_client(**self._settings)
+                    client = await context.__aenter__()
+                except _failure_types() as error:
+                    failure = type(error).__name__
+                if failure is not None:
+                    raise ConfigurationError(f"The {self.name} s3 disk could not be set up ({failure})")
+                self._context, self._client = context, client
+            return self._client
+
+    async def close(self) -> None:
+        context, self._client, self._context = self._context, None, None
+        if context is None or self._loop is not asyncio.get_running_loop():
+            return  # nothing made, or its loop is not this one (and may be closed)
+        with contextlib.suppress(Exception):
+            await context.__aexit__(None, None, None)
+
+    async def _run[T](self, path: str, work: Callable[[Any], Awaitable[T]]) -> T:
+        """Run `work(client)`; a failure is re-raised as `_translate` makes it, outside the `except`
+        block so the provider's exception (which can hold URLs) is neither chained nor in the context."""
+        client = await self._client_for_this_loop()
+        failure: OSError | None = None
+        try:
+            return await work(client)
+        except _failure_types() as error:
+            failure = _translate(error, path)
+        raise failure
+
+    # files
+
+    async def put(
+        self, path: str, data: bytes | AsyncIterable[bytes], *, content_type: str | None = None
+    ) -> StoredFile:
+        key = clean_path(path)
+        if content_type is not None:
+            check_content_type(content_type)
+        stored_type = content_type or _UNTYPED
+        if isinstance(data, (bytes, bytearray, memoryview)):
+            body = bytes(data)
+            await self._put_object(key, body, stored_type)
+            size = len(body)
+        else:
+            size = await self._put_stream(key, data, stored_type)
+        return StoredFile(disk=self.name, path=key, size=size, content_type=content_type)
+
+    async def _put_object(self, key: str, body: bytes, content_type: str) -> None:
+        await self._run(
+            key,
+            lambda client: client.put_object(Bucket=self._bucket, Key=key, Body=body, ContentType=content_type),
+        )
+
+    async def _put_stream(self, key: str, stream: AsyncIterable[bytes], content_type: str) -> int:
+        buffer = bytearray()
+        size = 0
+        upload_id: str | None = None
+        parts: list[dict[str, Any]] = []
+        try:
+            async for chunk in stream:
+                buffer += chunk
+                size += len(chunk)
+                if upload_id is None and len(buffer) <= PART_SIZE:
+                    continue
+                if upload_id is None:
+                    upload_id = await self._start_multipart(key, content_type)
+                while len(buffer) >= PART_SIZE:
+                    parts.append(await self._upload_part(key, upload_id, len(parts) + 1, bytes(buffer[:PART_SIZE])))
+                    del buffer[:PART_SIZE]
+            if upload_id is None:
+                await self._put_object(key, bytes(buffer), content_type)
+                return size
+            if buffer:
+                parts.append(await self._upload_part(key, upload_id, len(parts) + 1, bytes(buffer)))
+            await self._run(
+                key,
+                lambda client: client.complete_multipart_upload(
+                    Bucket=self._bucket, Key=key, UploadId=upload_id, MultipartUpload={"Parts": parts}
+                ),
+            )
+        except BaseException:
+            if upload_id is not None:
+                await self._abort(key, upload_id)
+            raise
+        return size
+
+    async def _start_multipart(self, key: str, content_type: str) -> str:
+        response = await self._run(
+            key,
+            lambda client: client.create_multipart_upload(Bucket=self._bucket, Key=key, ContentType=content_type),
+        )
+        return str(response["UploadId"])
+
+    async def _upload_part(self, key: str, upload_id: str, number: int, body: bytes) -> dict[str, Any]:
+        response = await self._run(
+            key,
+            lambda client: client.upload_part(
+                Bucket=self._bucket, Key=key, UploadId=upload_id, PartNumber=number, Body=body
+            ),
+        )
+        return {"ETag": response["ETag"], "PartNumber": number}
+
+    async def _abort(self, key: str, upload_id: str) -> None:
+        try:
+            await self._run(
+                key,
+                lambda client: client.abort_multipart_upload(Bucket=self._bucket, Key=key, UploadId=upload_id),
+            )
+        except Exception:
+            logger.warning("could not abort a multipart upload for %s; a bucket lifecycle rule will clean it", key)
+
+    async def read(self, path: str) -> bytes:
+        key = clean_path(path)
+
+        async def work(client: Any) -> bytes:
+            response = await client.get_object(Bucket=self._bucket, Key=key)
+            body = response["Body"]
+            try:
+                return await body.read()
+            finally:
+                await _close_body(body)
+
+        return await self._run(key, work)
+
+    async def stream(self, path: str, *, chunk_size: int = 65536) -> AsyncIterator[bytes]:
+        key = clean_path(path)
+        if chunk_size <= 0:
+            raise ValueError("chunk_size must be positive")
+        response = await self._run(key, lambda client: client.get_object(Bucket=self._bucket, Key=key))
+        body = response["Body"]
+        failure: OSError | None = None
+        try:
+            async for chunk in body.iter_chunks(chunk_size):
+                yield chunk
+        except _failure_types() as error:
+            failure = _translate(error, key)
+        finally:
+            await _close_body(body)
+        if failure is not None:
+            raise failure
+
+    async def _head(self, key: str) -> dict[str, Any]:
+        return await self._run(key, lambda client: client.head_object(Bucket=self._bucket, Key=key))
+
+    async def exists(self, path: str) -> bool:
+        key = clean_path(path)
+        try:
+            await self._head(key)
+        except FileNotFoundError:
+            return False
+        return True
+
+    async def size(self, path: str) -> int:
+        return int((await self._head(clean_path(path)))["ContentLength"])
+
+    async def info(self, path: str) -> StoredFile:
+        key = clean_path(path)
+        head = await self._head(key)
+        return StoredFile(disk=self.name, path=key, size=int(head["ContentLength"]), content_type=_stored_type(head))
+
+    async def delete(self, path: str) -> None:
+        key = clean_path(path)
+        await self._run(key, lambda client: client.delete_object(Bucket=self._bucket, Key=key))
+
+    # links
+
+    async def download_link(
+        self, path: str, *, expires_in: timedelta = DEFAULT_LINK_LIFETIME, filename: str | None = None
+    ) -> str:
+        key = clean_path(path)
+        check_link_lifetime(expires_in)
+        if filename is not None:
+            check_filename(filename)
+        try:
+            stored = _stored_type(await self._head(key))
+        except FileNotFoundError:
+            stored = None  # not uploaded yet: the safest defaults below
+        served = response_content_type(stored)
+        params: dict[str, Any] = {"Bucket": self._bucket, "Key": key, "ResponseContentType": served}
+        if filename is not None:
+            params["ResponseContentDisposition"] = attachment(filename)
+        elif not served_inline(served):
+            params["ResponseContentDisposition"] = "attachment"
+        url = await self._run(
+            key,
+            lambda client: client.generate_presigned_url(
+                "get_object", Params=params, ExpiresIn=_seconds(expires_in)
+            ),
+        )
+        return str(url)
+
+    async def upload_link(
+        self,
+        path: str,
+        *,
+        expires_in: timedelta = DEFAULT_LINK_LIFETIME,
+        content_type: str,
+        max_bytes: int,
+    ) -> UploadLink:
+        key = clean_path(path)
+        check_link_lifetime(expires_in)
+        check_content_type(content_type)
+        if max_bytes <= 0:
+            raise ValueError("max_bytes must be positive")
+        expires_at = datetime.now(UTC) + expires_in
+        url = await self._run(
+            key,
+            lambda client: client.generate_presigned_url(
+                "put_object",
+                Params={"Bucket": self._bucket, "Key": key, "ContentType": content_type},
+                ExpiresIn=_seconds(expires_in),
+            ),
+        )
+        return UploadLink(url=str(url), method="PUT", headers={"Content-Type": content_type}, expires_at=expires_at)
+
+
+def _seconds(expires_in: timedelta) -> int:
+    return math.ceil(expires_in.total_seconds())
+
+
+def _stored_type(head: dict[str, Any]) -> str | None:
+    content_type = head.get("ContentType")
+    return content_type if isinstance(content_type, str) and content_type != _UNTYPED else None

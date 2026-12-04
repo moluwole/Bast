@@ -25,6 +25,8 @@ nav:
       - Storage: reference/storage.md
 
 theme:
+  logo: assets/brand/bast-icon-full-color.svg
+  favicon: assets/brand/favicons/favicon.svg
   features:
     - navigation.instant
     - navigation.tabs
@@ -32,13 +34,20 @@ theme:
     - search.highlight
   palette:
     - scheme: default
+      primary: custom
+      accent: custom
       toggle:
         icon: lucide/sun
         name: Switch to dark mode
     - scheme: slate
+      primary: custom
+      accent: custom
       toggle:
         icon: lucide/moon
         name: Switch to light mode
+
+extra_css:
+  - assets/brand.css
 
 markdown_extensions:
   - admonition

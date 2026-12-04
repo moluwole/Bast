@@ -813,18 +813,35 @@ def test_a_required_cycle_is_closed_by_a_json_field() -> None:
     assert sdl_for(Loop) == sdl
 
 
-def test_the_closing_field_follows_declaration_order() -> None:
+def test_the_closing_field_does_not_depend_on_the_actions() -> None:
+    class LoopFromA(Action):
+        """Enters the cycle at `CycleA`."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context, a: CycleA) -> None:
+            return None
+
     class LoopFromB(Action):
-        """Entered from the other end, the cycle closes at the other field."""
+        """Enters the cycle at `CycleB`."""
 
         policy = "public"
 
         async def handle(self, ctx: Context, b: CycleB) -> None:
             return None
 
-    sdl = sdl_for(LoopFromB)
-    assert "  a: CycleAInput!\n" in block(sdl, "input CycleBInput") + "\n"
-    assert "  b: JSON!\n" in block(sdl, "input CycleAInput") + "\n"
+    # Walked from the types sorted by name: `CycleAInput` first, so `CycleBInput.a` closes it,
+    # whichever end an action enters at (entered at `CycleB` only, `CycleAInput` is then unused).
+    for sdl in (sdl_for(LoopFromA), sdl_for(LoopFromB), sdl_for(LoopFromA, LoopFromB)):
+        assert "  a: JSON!\n" in block(sdl, "input CycleBInput") + "\n"
+    assert "  b: CycleBInput!\n" in block(sdl_for(LoopFromA), "input CycleAInput") + "\n"
+    assert "input CycleAInput" not in sdl_for(LoopFromB)
+    both = sdl_for(LoopFromA, LoopFromB)
+    assert "  b: CycleBInput!\n" in block(both, "input CycleAInput") + "\n"
+    reordered = sdl_for(LoopFromB, LoopFromA)  # root fields follow the actions; the input types do not
+    for header in ("input CycleAInput", "input CycleBInput"):
+        assert block(reordered, header) == block(both, header)
+    assert reordered.split("type Mutation", 1)[0] == both.split("type Mutation", 1)[0]
 
 
 def test_a_required_self_reference_is_json() -> None:

@@ -30,8 +30,9 @@ name; fields the client omitted left out, explicit nulls kept), so validation er
 annotations and anything else without a GraphQL shape stay `JSON`. A field closing a cycle of
 required (non-null, non-list) input object fields is `JSON` too, still non-null, since GraphQL
 refuses a type no finite value fills; its value is passed through with REST keys. The field is
-the one leading back to a type still being walked, walking actions, then fields, in declaration
-order (`_Builder._close_required_cycles`). Two classes giving the same type name, or an input type
+the one leading back to a type still being walked, walking the input types sorted by name, then
+their fields in declaration order (`_Builder._close_required_cycles`), so it never depends on the
+actions: an `A`/`B` cycle is always `AInput.b: BInput!`, `BInput.a: JSON!`. Two classes giving the same type name, or an input type
 name taken by another type, is a `ConfigurationError`.
 
 Every action field: the request's caller (resolved at most once per request for public fields
@@ -847,13 +848,13 @@ class _Builder:
         exactly `XInput!` is a link (graphql-core's rule: a list can be empty, a nullable field
         null), so a cycle with any other link stays typed.
 
-        A depth-first walk over the input types in the order they were built (actions in order,
-        then fields in declaration order), following fields in declaration order; a field leading
-        back to a type still on the walk's path closes a cycle. So the choice never depends on
-        hashing, and the field kept typed is the one reached first from the actions' arguments."""
+        A depth-first walk starting from the input types sorted by GraphQL type name, following
+        fields in declaration order; a field leading back to a type still on the walk's path closes
+        a cycle. So the choice depends neither on hashing nor on which actions use the types or in
+        what order (`AInput.b: BInput!` and `BInput.a: JSON!` for an `A`/`B` cycle)."""
         finished: set[type] = set()
         on_path: set[type] = set()
-        for start in self.input_fields:
+        for start in sorted(self.input_fields, key=lambda cls: cls.__name__):
             if start in finished:
                 continue
             on_path.add(start)

@@ -62,7 +62,7 @@ from granian import Granian
 from granian.constants import Interfaces
 from pydantic import TypeAdapter, ValidationError
 
-from bast._naming import slugify, snake_case
+from bast._naming import pluralize, slugify, snake_case
 from bast.app import Bast
 from bast.config import load_features
 from bast.errors import ConfigurationError
@@ -519,11 +519,46 @@ def _template(*parts: str) -> str:
     return source.read_text(encoding="utf-8")
 
 
+_PROJECT_NAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9_-])?")
+_MAX_PROJECT_NAME = 255
+# Windows device names, which no directory can have there (with or without an extension: `nul.txt`).
+_RESERVED_PROJECT_NAMES = frozenset(
+    {"con", "prn", "aux", "nul", *(f"com{n}" for n in range(1, 10)), *(f"lpt{n}" for n in range(1, 10))}
+)
+
+
+def _check_project_name(name: str) -> None:
+    """NAME is one directory name in the current directory, the same on every OS: never a path, `.`,
+    `..`, a hidden name or a Windows device name."""
+    if not name:
+        raise click.UsageError("A project name is required.")
+    if "/" in name or "\\" in name:
+        raise click.UsageError(
+            f"{name!r} is a path; give one directory name and run `panther new` from the folder it should go in."
+        )
+    if len(name) > _MAX_PROJECT_NAME:
+        raise click.UsageError(f"A project name is at most {_MAX_PROJECT_NAME} characters long.")
+    if not _PROJECT_NAME.fullmatch(name):
+        raise click.UsageError(
+            f"{name!r} cannot be a project name: use only letters, digits, '.', '_' and '-', "
+            "starting with a letter or digit and not ending with '.'."
+        )
+    if name.split(".")[0].lower() in _RESERVED_PROJECT_NAMES:
+        raise click.UsageError(f"{name!r} cannot be a project name: Windows reserves it for a device.")
+
+
 @main.command("new")
 @click.argument("name")
 def new(name: str) -> None:
-    """Create a project directory NAME with no features on and a fresh APP_KEY."""
+    """Create a project directory NAME with no features on and a fresh APP_KEY.
+
+    NAME is a single directory name made of letters, digits, '.', '_' and '-', starting with a
+    letter or digit, not ending with '.' and not a Windows device name (con, nul, com1, ...). It is
+    created in the current directory; an existing empty directory is used, a symbolic link is not."""
+    _check_project_name(name)
     root = Path.cwd() / name
+    if root.is_symlink():
+        raise click.ClickException(f"{name} is a symbolic link; give the name of a new or empty directory.")
     if root.exists() and (not root.is_dir() or any(root.iterdir())):
         raise click.ClickException(f"{name} already exists and is not an empty directory.")
     root.mkdir(parents=True, exist_ok=True)
@@ -554,24 +589,35 @@ def _pascal_case(name: str) -> str:
     return pascal
 
 
-def _plural(noun: str) -> str:
-    if re.search(r"[^aeiou]y$", noun):
-        return noun[:-1] + "ies"
-    if re.search(r"(s|x|z|ch|sh)$", noun):
-        return noun + "es"
-    return noun + "s"
+# Every built-in policy (bast.policies._BUILTINS once every feature is imported), listed here because the
+# CLI must not import the features; tests/test_scaffold.py fails if the two ever differ.
+_BUILT_IN_POLICIES = frozenset(
+    {"public", "authenticated", "members.invite", "api_keys.create", "roles.assign", "jobs.view", "jobs.status", "mail.send"}
+)
+_CRUD_OPERATIONS = ("list", "get", "create", "update", "delete")
+
+
+def _already_plural(noun: str) -> bool:
+    """`orders` is plural; `address`, `status` and `analysis` are not."""
+    return noun.endswith("s") and not noun.endswith(("ss", "us", "is"))
 
 
 def _policy_name(snake: str) -> str:
-    """`approve_order` -> `orders.approve`: the verb is the first word, the noun the rest."""
+    """`approve_order` -> `orders.approve`: the verb is the first word, the noun the rest, made plural as
+    `Meta.plural` makes a model's (`list_orders` -> `orders.list`). One word has no noun: `ping` -> `ping`."""
     verb, _, noun = snake.partition("_")
-    return f"{_plural(noun or verb)}.{verb}"
+    if not noun:
+        return verb
+    return f"{noun if _already_plural(noun) else pluralize(noun)}.{verb}"
 
 
 def _create(kind: str, name: str, *, keep_existing: bool = False) -> None:
     """Write the file for `kind`; an existing file is an error, or left alone with `keep_existing`."""
     class_name = _pascal_case(name)
     snake = snake_case(class_name)
+    policy_name = "" if kind == "model" else _policy_name(snake)  # a model has no one policy
+    if policy_name in _BUILT_IN_POLICIES:
+        raise click.UsageError(f"{name!r} would name its policy {policy_name!r}, a built-in policy; pick another name.")
     directory = Path.cwd() / _CREATE_DIRECTORIES[kind]
     target = directory / f"{snake}.py"
     relative = target.relative_to(Path.cwd())
@@ -591,11 +637,18 @@ def _create(kind: str, name: str, *, keep_existing: bool = False) -> None:
     text = Template(_template("create", f"{kind}.py.tmpl")).substitute(
         class_name=class_name,
         snake_name=snake,
-        snake_plural=_plural(snake),
-        policy_name=_policy_name(snake),
+        snake_plural=pluralize(snake),
+        policy_name=policy_name,
     )
     target.write_text(text, encoding="utf-8")
     click.echo(f"Created {relative}")
+    noun, _, operation = policy_name.rpartition(".")
+    if kind == "policy" and noun and operation in _CRUD_OPERATIONS:  # a model's are always dotted
+        click.echo(
+            f"NOTE: {policy_name!r} is also the policy of the {operation} operation of a model whose plural is "
+            f"{noun!r}: if there is one, this stub guards that endpoint too.",
+            err=True,
+        )
 
 
 def _project_features() -> tuple[str, ...]:
@@ -617,7 +670,16 @@ def create_model(name: str) -> None:
 @main.command("create:action")
 @click.argument("name")
 def create_action(name: str) -> None:
-    """Write actions/<name>.py with an action class NAME, and its policy stub unless one exists."""
+    """Write actions/<name>.py with an action class NAME, and its policy stub unless one exists.
+
+    The policy is named "<plural noun>.<verb>", as a model's are "<Meta.plural>.<operation>": the first
+    word of NAME is the verb and the rest the noun, so ApproveOrder is "orders.approve" and ListOrders
+    "orders.list" (a last word ending in -s, other than -ss, -us or -is, is taken as already plural;
+    a model named like a plural, such as Series, needs Meta.plural set to match). A one-word NAME has no
+    noun and names the policy after itself: Ping is "ping". A name that would be a built-in policy's
+    (public, authenticated, members.invite, api_keys.create, roles.assign, jobs.view, jobs.status, mail.send) is
+    refused, and a name that is also a model operation's policy (orders.list) is pointed out.
+    """
     _create("action", name)
     _create("policy", name, keep_existing=True)
 
@@ -625,7 +687,16 @@ def create_action(name: str) -> None:
 @main.command("create:policy")
 @click.argument("name")
 def create_policy(name: str) -> None:
-    """Write policies/<name>.py with the policy for the action or model operation NAME."""
+    """Write policies/<name>.py with the policy for the action or model operation NAME.
+
+    The policy is named "<plural noun>.<verb>", as a model's are "<Meta.plural>.<operation>": the first
+    word of NAME is the verb and the rest the noun, so ApproveOrder is "orders.approve" and ListOrders
+    "orders.list" (a last word ending in -s, other than -ss, -us or -is, is taken as already plural;
+    a model named like a plural, such as Series, needs Meta.plural set to match). A one-word NAME has no
+    noun and names the policy after itself: Ping is "ping". A name that would be a built-in policy's
+    (public, authenticated, members.invite, api_keys.create, roles.assign, jobs.view, jobs.status, mail.send) is
+    refused, and a name that is also a model operation's policy (orders.list) is pointed out.
+    """
     _create("policy", name)
 
 

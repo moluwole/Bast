@@ -105,13 +105,79 @@ def test_new_refuses_non_empty_directory(tmp_path: Path, monkeypatch: pytest.Mon
     assert runner.invoke(main, ["new", "empty"]).exit_code == 0
 
 
+@pytest.mark.parametrize(
+    ("name", "problem"),
+    [
+        ("", "project name is required"),
+        ("a/b", "is a path"),
+        ("a\\b", "is a path"),
+        (".", "letters, digits"),
+        ("..", "letters, digits"),
+        (".hidden", "letters, digits"),
+        ("_private", "letters, digits"),
+        ("acme.", "not ending with '.'"),
+        ("my app", "letters, digits"),
+        ("a:b", "letters, digits"),
+        ("acme\n", "letters, digits"),
+        ("café", "letters, digits"),
+        ("a" * 256, "at most 255 characters"),
+        ("con", "Windows reserves it"),
+        ("NUL.txt", "Windows reserves it"),
+        ("Com1", "Windows reserves it"),
+    ],
+)
+def test_new_refuses_a_name_that_is_not_one_directory_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, problem: str
+) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    result = runner.invoke(main, ["new", name])
+    assert result.exit_code != 0
+    assert problem in result.output
+    assert list(work.iterdir()) == []
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["work"]  # nothing written outside it either
+
+
+def test_new_refuses_an_absolute_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    result = runner.invoke(main, ["new", str(tmp_path / "elsewhere" / "acme")])
+    assert result.exit_code != 0
+    assert "is a path" in result.output
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["work"]
+    assert list(work.iterdir()) == []
+
+
+def test_new_refuses_a_symbolic_link(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "linked").symlink_to(outside, target_is_directory=True)
+    monkeypatch.chdir(work)
+    result = runner.invoke(main, ["new", "linked"])
+    assert result.exit_code != 0
+    assert "symbolic link" in result.output
+    assert list(outside.iterdir()) == []
+
+
+@pytest.mark.parametrize("name", ["acme", "my-app", "my_app2", "app.v2", "2fa", "console", "a" * 255])
+def test_new_accepts_a_plain_directory_name(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+    monkeypatch.chdir(tmp_path)
+    result = runner.invoke(main, ["new", name])
+    assert result.exit_code == 0, result.output
+    assert (tmp_path / name / "app.py").is_file()
+
+
 def test_create_action_is_picked_up_without_registration(new_project: Path) -> None:
     result = runner.invoke(main, ["create:action", "Ping"])
     assert result.exit_code == 0, result.output
     assert (new_project / "actions" / "ping.py").is_file()
     assert (new_project / "policies" / "ping.py").is_file()  # the paired policy stub
     assert "policies/ping.py" in result.output
-    assert 'policy = "pings.ping"' in (new_project / "actions" / "ping.py").read_text()
+    assert 'policy = "ping"' in (new_project / "actions" / "ping.py").read_text()  # one word: no noun
     # The project starts with no other edit, and the stub (signed-in callers only) guards the action.
     served = _python(
         new_project,
@@ -171,6 +237,70 @@ def test_create_refuses_to_overwrite(new_project: Path) -> None:
         assert again.exit_code != 0
         assert "already exists" in again.output
         assert file.read_text() == "# edited"
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("Ping", "ping"),  # one word is the verb alone: there is no noun to invent
+        ("Order", "order"),
+        ("ApproveOrder", "orders.approve"),
+        ("ListOrders", "orders.list"),  # an already-plural noun is not pluralised again
+        ("CreateOrderNote", "order_notes.create"),  # the OrderNote model's own plural, as its CRUD policies
+        ("ListOrderItems", "order_items.list"),
+        ("UpdateAddress", "addresses.update"),
+        ("UpdateStatus", "statuses.update"),
+        ("ListAnalysis", "analysises.list"),  # -is is singular, pluralised as an Analysis model's default
+        ("ListNews", "news.list"),  # -s is taken as plural: a News model needs Meta.plural = "news" to match
+    ],
+)
+def test_create_policy_names_the_noun_then_the_verb(new_project: Path, name: str, expected: str) -> None:
+    result = runner.invoke(main, ["create:policy", name])
+    assert result.exit_code == 0, result.output
+    written = next(p for p in (new_project / "policies").iterdir() if p.name != "__init__.py")
+    assert f'@policy("{expected}")' in written.read_text()
+
+
+def test_create_action_names_its_policy_as_the_stub_does(new_project: Path) -> None:
+    assert runner.invoke(main, ["create:action", "ApproveOrder"]).exit_code == 0
+    assert 'policy = "orders.approve"' in (new_project / "actions" / "approve_order.py").read_text()
+    assert '@policy("orders.approve")' in (new_project / "policies" / "approve_order.py").read_text()
+
+
+@pytest.mark.parametrize(("name", "note"), [("ListOrders", "orders.list"), ("DeleteOrderNote", "order_notes.delete")])
+def test_create_points_out_a_policy_that_is_also_a_model_operations(new_project: Path, name: str, note: str) -> None:
+    result = runner.invoke(main, ["create:action", name])
+    assert result.exit_code == 0, result.output
+    assert f"NOTE: '{note}' is also the policy" in result.stderr
+
+
+@pytest.mark.parametrize("name", ["ApproveOrder", "List"])  # a one-word name is never a model's policy
+def test_create_says_nothing_for_a_policy_that_is_not_a_model_operations(new_project: Path, name: str) -> None:
+    result = runner.invoke(main, ["create:policy", name])
+    assert result.exit_code == 0, result.output
+    assert "NOTE" not in result.stderr
+
+
+@pytest.mark.parametrize("command", ["create:action", "create:policy"])
+@pytest.mark.parametrize(
+    "name", ["Public", "Authenticated", "InviteMember", "CreateApiKeys", "AssignRoles", "ViewJobs", "StatusJob"]
+)
+def test_create_refuses_a_built_in_policy_name(new_project: Path, command: str, name: str) -> None:
+    result = runner.invoke(main, [command, name])
+    assert result.exit_code != 0
+    assert "built-in policy" in result.output
+    for folder in ("actions", "policies"):
+        assert [p.name for p in (new_project / folder).iterdir()] in ([], ["__init__.py"])
+
+
+def test_the_cli_knows_every_built_in_policy() -> None:
+    import bast.auth.policies  # noqa: F401  # each of these registers built-in policies
+    import bast.jobs.actions  # noqa: F401
+    import bast.mail.job  # noqa: F401
+    from bast.cli import _BUILT_IN_POLICIES  # pyright: ignore[reportPrivateUsage]
+    from bast.policies import _BUILTINS  # pyright: ignore[reportPrivateUsage]
+
+    assert _BUILT_IN_POLICIES == set(_BUILTINS)
 
 
 def test_create_rejects_unusable_names(new_project: Path) -> None:

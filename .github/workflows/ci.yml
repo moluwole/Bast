@@ -296,6 +296,33 @@ jobs:
           if grep -q SKIPPED proofs.txt; then echo "a live SQL Server proof was skipped" >&2; exit 1; fi
       - run: uv run pytest -v  # serial: tests/conftest.py gives xdist workers their own database on Postgres only
 
+  # CPython 3.12.3 is Ubuntu 24.04's system Python; its email parser differs from later 3.12 releases
+  # (it crashes on some malformed addresses and accepts domain literals), so the address rule runs on it too.
+  test-mail-py3123:
+    runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      TEST_REDIS_URL: redis://localhost:6379/0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.11.21"
+          python-version: "3.12.3"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - run: uv sync --locked --extra dev
+      - run: uv run pytest -v tests/test_address.py tests/mail tests/auth tests/jobs/test_mail_send.py
+
   test-s3:
     runs-on: ubuntu-latest
     timeout-minutes: 30  # a hang fails the job, not six hours later

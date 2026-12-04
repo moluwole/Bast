@@ -25,7 +25,6 @@ fields declared `field(requires=...)`, and whether the model exists at all
 """
 
 import builtins
-import re
 import sys
 from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
@@ -38,7 +37,7 @@ from sqlalchemy import ColumnElement
 from sqlalchemy.dialects import mssql
 from sqlalchemy.ext.compiler import compiles
 
-from bast._naming import snake_case
+from bast._naming import pluralize, snake_case
 from bast.errors import ConfigurationError, NotFound
 from bast.models import registry
 from bast.modules import FEATURES
@@ -267,14 +266,6 @@ class HasMany[T: Model]:
 
 
 # --- declaration -------------------------------------------------------------------------------
-
-
-def pluralize(word: str) -> str:
-    if re.search(r"[^aeiou]y$", word):
-        return word[:-1] + "ies"
-    if re.search(r"(s|x|z|ch|sh)$", word):
-        return word + "es"
-    return word + "s"
 
 
 class _ModelRef:

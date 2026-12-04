@@ -178,6 +178,14 @@ def test_a_second_unencoded_at_in_the_user_part_is_refused_on_every_database(url
         "postgresql+asyncpg://u:p@[::1]:5432?application_name=a@b",
         "mysql+asyncmy://u:p@h?program_name=a@b",
         "mssql+aioodbc://u:p@h?app=a@b",
+        # Shadow T2-F4: no user part, one '@' after a '?' or '#', and a port or '#' before it: SQLAlchemy
+        # reads the start as user and password and the query's tail as the host
+        "mysql+asyncmy://h:3306/db?password=Zq9@Sec",
+        "postgresql+asyncpg://h:5432/db?password=Zq9@Sec",
+        "postgresql+asyncpg://h:5432#?password=Zq9@Sec",
+        "postgresql+asyncpg://h#?password=Zq9@Sec",
+        "mssql+aioodbc://h:1433/?odbc_connect=DRIVER={ODBC Driver 18 for SQL Server};SERVER=h;UID=u;PWD=Zq9@Sec",
+        "postgresql+asyncpg://[::1]:5432/db?password=Zq9@Sec",
         # Shadow T2-F3 (owner's decision): with a path too, a password holding '@', '/' and '?' splits into
         # host, database and query, and can't be told apart from a query value, so any later '@' is refused
         "postgresql+asyncpg://u:a@Sec/x?r=t@localhost/db",
@@ -209,10 +217,11 @@ def test_a_second_unencoded_at_in_the_user_part_is_refused_on_every_database(url
         "mssql+aioodbc://?odbc_connect=DRIVER={ODBC Driver 18 for SQL Server};SERVER=h;UID=u;PWD=Zq9@Sec",
     ],
 )
-def test_an_at_in_a_query_right_after_the_host_is_refused(url: str) -> None:
-    """With no `/path` between the host and `?`, `u:a@Sec?r=t@h` is host `Sec` with query `r=t@h` to the
-    URL parser, though it may be a password `a@Sec?r=t` for host `h`. Refused, with the percent-encode
-    hint, never echoing the URL."""
+def test_a_later_unencoded_at_is_refused_on_server_databases(url: str) -> None:
+    """An unencoded `@` that the URL parser and the reader can place differently (a second `@`, or one in a
+    query or after a `#` that SQLAlchemy reads as ending a user part): `u:a@Sec?r=t@h` is host `Sec` with
+    query `r=t@h` to the parser, though it may be a password `a@Sec?r=t` for host `h`. Refused, with the
+    percent-encode hint, never echoing the URL."""
     with pytest.raises(ConfigurationError, match="percent-encode") as refused:
         connection_url(url)
     message = str(refused.value)
@@ -231,6 +240,14 @@ def test_an_encoded_at_in_the_password_is_fine() -> None:
     [
         "postgresql+asyncpg://u:p@h/db?application_name=a%40b",
         "postgresql+asyncpg://u:p%40x@h/db",
+        # no user part and one '@' in a query value, which SQLAlchemy reads as written (Shadow T2-F4)
+        "postgresql+asyncpg://h/db?application_name=a@b",
+        "postgresql+asyncpg://h/db?application_name=a%40b",
+        "postgresql+asyncpg://h:5432/db?application_name=a%40b",
+        "postgresql+asyncpg://[::1]:5432/db?application_name=a%40b",
+        "postgresql+asyncpg://u:p@h:5432/db",
+        "postgresql+asyncpg://u:p@[::1]:5432/db",
+        "postgresql+asyncpg://u:a/b@h/db",  # a '/' in the password, as on main: SQLAlchemy reads it as written
         "postgresql+asyncpg://u:p@h?application_name=a%40b",
         "postgresql+asyncpg://u:p@h:5432?application_name=a%40b",
         "mssql+aioodbc:///?odbc_connect=DRIVER%3D%7BODBC+Driver+18+for+SQL+Server%7D%3BPWD%3Da%40b",

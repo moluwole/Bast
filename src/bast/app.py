@@ -165,6 +165,13 @@ class Bast:
 
     @asynccontextmanager
     async def _lifespan(self, app: Starlette) -> AsyncGenerator[None]:
+        if self._database is not None:
+            try:
+                await self._database.check_server()  # SQL Server without RCSI: stop here, not per request
+            except ConfigurationError as exc:
+                logger.critical("%s", exc.message)
+                await self._database.engine.dispose()
+                raise
         try:
             yield
         finally:

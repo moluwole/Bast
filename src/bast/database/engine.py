@@ -222,6 +222,15 @@ class Database:
             self.engine, expire_on_commit=False, sync_session_class=BastSession
         )
 
+    async def check_server(self) -> None:
+        """Connect once now, where the engine checks the server's settings on its first connection (SQL
+        Server: read committed snapshot isolation): a refusal (ConfigurationError, with the fix) then stops
+        the process at start-up instead of failing each request. Elsewhere it does nothing."""
+        if self.engine.dialect.name != "mssql":
+            return
+        async with self.engine.connect():
+            pass
+
     def session(self, bind: AsyncConnection | None = None) -> AsyncSession:
         """A new session; bound to `bind` (one connection kept across its transactions) if given."""
         return self._sessions() if bind is None else self._sessions(bind=bind)

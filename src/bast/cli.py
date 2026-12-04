@@ -42,6 +42,7 @@ Alembic's configuration is built in memory; no `alembic.ini` is written.
 
 import asyncio
 import importlib
+import inspect
 import keyword
 import os
 import re
@@ -746,6 +747,13 @@ async def _closing(app: Bast, work: Awaitable[Any]) -> Any:
     from bast.hooks import get_hooks
 
     try:
+        if "database" in app.features:
+            try:
+                await app.database.check_server()  # SQL Server without RCSI: stop before serving anything
+            except ConfigurationError as exc:
+                if inspect.iscoroutine(work):
+                    work.close()  # never started
+                raise click.ClickException(exc.message) from None
         return await work
     finally:
         for callback in reversed(get_hooks().shutdown):

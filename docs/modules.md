@@ -212,9 +212,9 @@ the scan.
 ### Database notes
 
 - **SQL Server needs `READ_COMMITTED_SNAPSHOT ON`.** Without it a read waits for another
-  transaction's uncommitted write, and a request can wait on itself. The first time the engine
-  connects (the web app, `panther worker`, `panther scheduler`) it checks, and refuses to run with this,
-  naming your database:
+  transaction's uncommitted write, and a request can wait on itself. The web app (as it starts),
+  `panther worker` and `panther scheduler` connect once at start-up and check; with it off they stop
+  there, before serving anything, with this message naming your database:
 
   ```sql
   ALTER DATABASE [<db>] SET READ_COMMITTED_SNAPSHOT ON WITH ROLLBACK IMMEDIATE

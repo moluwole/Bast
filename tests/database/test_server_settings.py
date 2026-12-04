@@ -8,6 +8,7 @@ Server (`TEST_DATABASE_URL`); the rest use a fake driver connection.
 """
 
 import asyncio
+import logging
 import os
 import warnings
 from pathlib import Path
@@ -133,6 +134,8 @@ async def test_live_sql_server_without_rcsi_is_refused_and_with_it_starts() -> N
             await conn.execute(text(f"CREATE DATABASE [{name}]"))
         database = Database(url.set(database=name).render_as_string(hide_password=False), settings)
         try:
+            with pytest.raises(ConfigurationError, match="READ_COMMITTED_SNAPSHOT"):
+                await database.check_server()  # what the app, the worker and the scheduler run at start-up
             with pytest.raises(ConfigurationError) as refused:
                 async with database.session() as session:
                     await session.execute(text("SELECT 1"))
@@ -186,3 +189,48 @@ async def _drop_database(admin: AsyncEngine, name: str) -> None:
             )
     except Exception as exc:  # pragma: no cover - teardown only
         warnings.warn(f"could not drop the throwaway database {name}: {exc}", stacklevel=1)
+
+
+async def test_the_app_worker_and_scheduler_stop_at_start_up_when_the_check_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fresh_process: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    """QA H5: the server-settings check (RCSI off) stops the process before it serves anything, with its
+    message, instead of failing every request with a 500. `panther run` through the app's lifespan; the
+    worker and the scheduler through the command wrapper they share."""
+    import click
+
+    from bast import Bast, cli
+
+    app = Bast(
+        features=("database",),
+        settings=Settings(database_url=f"sqlite+aiosqlite:///{tmp_path}/x.db", app_key=SecretStr("k" * 32)),
+    )
+    checked: list[bool] = []
+
+    async def refuse(self: Database) -> None:
+        checked.append(True)
+        raise ConfigurationError("READ_COMMITTED_SNAPSHOT is off (test): ALTER DATABASE ...")
+
+    monkeypatch.setattr(Database, "check_server", refuse)
+    with caplog.at_level(logging.CRITICAL), pytest.raises(ConfigurationError):
+        async with app._lifespan(app._starlette):  # pyright: ignore[reportPrivateUsage]
+            pytest.fail("the app started")
+    assert any("READ_COMMITTED_SNAPSHOT" in r.getMessage() for r in caplog.records if r.levelno == logging.CRITICAL)
+
+    async def work() -> None:
+        pytest.fail("the worker started")
+
+    with pytest.raises(click.ClickException, match="READ_COMMITTED_SNAPSHOT"):
+        await cli._closing(app, work())  # pyright: ignore[reportPrivateUsage]
+    assert checked == [True, True]
+
+
+async def test_check_server_connects_only_where_a_first_connect_check_exists(tmp_path: Path) -> None:
+    database = Database(f"sqlite+aiosqlite:///{tmp_path}/x.db", Settings(app_key=SecretStr("k" * 32)))
+    connected: list[bool] = []
+    event.listen(database.engine.sync_engine, "connect", lambda *args: connected.append(True))  # pyright: ignore[reportUnknownLambdaType]
+    try:
+        await database.check_server()
+    finally:
+        await database.engine.dispose()
+    assert connected == []

@@ -1,8 +1,15 @@
 name: CI
 
+# Branch pushes are tested through their pull request, so only `main` runs on push: testing both doubled the
+# jobs per push and left them queueing for runners. A newer push to a pull request cancels its older run.
 on:
   push:
+    branches: [main]
   pull_request:
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   lockfile:
@@ -17,17 +24,15 @@ jobs:
       - name: uv.lock is up to date with pyproject.toml
         run: uv lock --check
 
+  # One leg is enough: pyright checks against `pythonVersion = "3.12"` (pyproject.toml) whatever runs it.
   typecheck:
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        python-version: ["3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
         with:
           version: "0.11.21"
-          python-version: ${{ matrix.python-version }}
+          python-version: "3.12"
           enable-cache: true
           cache-dependency-glob: uv.lock
       - run: uv sync --locked --extra dev --extra postgres
@@ -73,7 +78,7 @@ jobs:
           enable-cache: true
           cache-dependency-glob: uv.lock
       - run: uv sync --locked --extra dev --extra postgres
-      - run: uv run pytest -v
+      - run: uv run pytest -n auto  # one worker per CPU; tests/conftest.py gives each its own Postgres database and Redis db
 
   test-postgres:
     runs-on: ubuntu-latest
@@ -113,8 +118,17 @@ jobs:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
           cache-dependency-glob: uv.lock
+      # The fixtures create and drop every table for each test, so the suite waits mostly on disk syncs.
+      # The data is thrown away with the container: skip them (about a quarter off the run).
+      - name: Turn off Postgres durability
+        run: >-
+          docker exec ${{ job.services.postgres.id }} psql -U postgres -q
+          -c "ALTER SYSTEM SET fsync = off"
+          -c "ALTER SYSTEM SET synchronous_commit = off"
+          -c "ALTER SYSTEM SET full_page_writes = off"
+          -c "SELECT pg_reload_conf()"
       - run: uv sync --locked --extra dev --extra postgres
-      - run: uv run pytest -v
+      - run: uv run pytest -n auto  # one worker per CPU; tests/conftest.py gives each its own Postgres database and Redis db
 
   test-s3:
     runs-on: ubuntu-latest

@@ -431,6 +431,19 @@ prints as it runs. The `user_roles` table is dropped. Review the generated migra
 whether it succeeded, was denied or failed, with the door (`rest` or `graphql`), the actor and the
 record, in the `bast_audit_entries` table. Reads are not audited.
 
+**Redacted from the stored inputs** (the value becomes `"[redacted]"`, the key stays):
+
+- any key whose name contains password, passwd, secret, token, authorization, api key
+  (`api_key`, `api-key`, `apikey`), credential, cookie, private key or session, in any case;
+- every `field(hidden=True)` of the action's models (its resource, its record parameters, and any
+  model whose `input_model()`, or a subclass of it, it takes), whatever the field is called: as an
+  argument, inside a model input, or nested in a list, dict, type alias, TypedDict or dataclass.
+  Any key with that name is redacted at any depth.
+  Hidden fields are found from the declared parameter types, so a model validated only inside a
+  custom validator is not covered.
+
+Secrets written inside free-text values are not redacted.
+
 **Needs:** `database`. No settings.
 
 ## `jobs`

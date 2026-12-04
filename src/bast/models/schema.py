@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Annotated, Any
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, PlainSerializer, create_model
 
+from bast._redaction import MODEL_TAG
 from bast.models.fields import DECIMAL_PRECISION, DECIMAL_SCALE, FieldSpec
 
 if TYPE_CHECKING:
@@ -55,9 +56,9 @@ def build_input_model(model: type["Model"], *, partial: bool) -> type[BaseModel]
             default = ...
         fields[spec.name] = (_input_type(spec), default)
     suffix = "Patch" if partial else "Input"
-    return create_model(
-        f"{model.__name__}{suffix}", __config__=ConfigDict(extra="forbid"), **fields
-    )
+    built = create_model(f"{model.__name__}{suffix}", __config__=ConfigDict(extra="forbid"), **fields)
+    setattr(built, MODEL_TAG, model)  # the way back to `model`, for audit redaction of its hidden fields
+    return built
 
 
 def build_output_model(model: type["Model"]) -> type[BaseModel]:

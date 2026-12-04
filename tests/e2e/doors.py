@@ -2,7 +2,8 @@
 
 `Door.call(op, auth, **inputs)` sends the operation `op` (see `OPS`) through its door and returns an
 `Outcome`: the response data (GraphQL keys snake_cased, so both doors read alike) or the error
-code (plus the HTTP status for REST).
+code (plus the HTTP status for REST). Inputs are written as REST takes them (snake_case); the
+GraphQL door camelCases the keys of object inputs, as the generated input types name them.
 """
 
 import re
@@ -125,7 +126,7 @@ OPS: Final[dict[str, Op]] = {
         "/api/checkout",
         "mutation",
         "checkout",
-        {"customer_id": ("customerId", "Int!"), "items": ("items", "[JSON!]!")},
+        {"customer_id": ("customerId", "Int!"), "items": ("items", "[CheckoutItemInput!]!")},
         ORDER,
     ),
     "invoice_link": Op(
@@ -140,7 +141,7 @@ OPS: Final[dict[str, Op]] = {
         "/api/customers/import",
         "mutation",
         "queueCustomerImport",
-        {"customers": ("customers", "[JSON!]!")},
+        {"customers": ("customers", "[NewCustomerInput!]!")},
     ),
     "job_status": Op(
         "POST",
@@ -159,6 +160,8 @@ class Outcome:
     error: str | None = None
     message: str | None = None
     status: int = 200
+    details: Any = None
+    """The error's `details` (the same shape through both doors)."""
 
     def ok(self) -> Any:
         """The data of a successful call (fails the test otherwise)."""
@@ -180,6 +183,19 @@ def _snake_keys(value: Any) -> Any:
         return {_snake(str(k)): _snake_keys(v) for k, v in value.items()}  # pyright: ignore[reportUnknownVariableType,reportUnknownArgumentType]
     if isinstance(value, list):
         return [_snake_keys(v) for v in value]  # pyright: ignore[reportUnknownVariableType]
+    return value
+
+
+def _camel(name: str) -> str:
+    head, *rest = name.split("_")
+    return head + "".join(part.title() for part in rest)
+
+
+def _camel_keys(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {_camel(str(k)): _camel_keys(v) for k, v in value.items()}  # pyright: ignore[reportUnknownVariableType,reportUnknownArgumentType]
+    if isinstance(value, list):
+        return [_camel_keys(v) for v in value]  # pyright: ignore[reportUnknownVariableType]
     return value
 
 
@@ -209,7 +225,7 @@ class Door:
         if response.status_code >= 400:
             assert body is not None and set(body) == {"error"}, response.text
             error = body["error"]
-            return Outcome("rest", None, error["code"], error["message"], response.status_code)
+            return Outcome("rest", None, error["code"], error["message"], response.status_code, error.get("details"))
         return Outcome("rest", body, status=response.status_code)
 
     async def _graphql(self, op: Op, auth: dict[str, str], inputs: dict[str, Any]) -> Outcome:
@@ -220,7 +236,7 @@ class Door:
             f"{op.root}{f' ({declared})' if declared else ''} "
             f"{{ {op.field}{f'({passed})' if passed else ''}{selection} }}"
         )
-        variables = {op.args[name][0]: value for name, value in inputs.items()}
+        variables = {op.args[name][0]: _camel_keys(value) for name, value in inputs.items()}
         response = await self.client.post(
             "/graphql", json={"query": document, "variables": variables}, headers=auth
         )
@@ -232,7 +248,9 @@ class Door:
             assert body["data"] in (None, {op.field: None}), body
             first: dict[str, Any] = errors[0]
             extensions: dict[str, Any] = first.get("extensions") or {}
-            return Outcome("graphql", None, extensions.get("code"), first["message"], response.status_code)
+            return Outcome(
+                "graphql", None, extensions.get("code"), first["message"], response.status_code, extensions.get("details")
+            )
         return Outcome("graphql", _snake_keys(body["data"][op.field]), status=response.status_code)
 
 

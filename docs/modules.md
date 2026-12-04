@@ -95,11 +95,12 @@ Bast runs on any async SQLAlchemy database. Four databases (MySQL and MariaDB co
 - On SQL Server, percent-encode a password that has `&`, `;` or `#` in it (`urllib.parse.quote_plus`), in
   the URL or in `odbc_connect`. Unencoded, the URL and the ODBC driver read it differently, so Bast refuses
   it at start-up.
-- On every database, percent-encode an `@` in the password as `%40` (`urllib.parse.quote_plus`). A second
+- On server databases, percent-encode an `@` in the password as `%40` (`urllib.parse.quote_plus`). A second
   unencoded `@` makes it unclear where the password ends, so Bast refuses the URL at start-up. An `@` in a
   query value is fine after a database name (`postgresql+asyncpg://u:p@h/db?application_name=a@b`), but
   with no `/db` before the `?` it reads the same as a password, so write it as `%40` there
-  (`postgresql+asyncpg://u:p@h?application_name=a%40b`).
+  (`postgresql+asyncpg://u:p@h?application_name=a%40b`). The same goes for `odbc_connect` with nothing
+  before the `?`: write `mssql+aioodbc:///?odbc_connect=...` (three slashes), or encode the `@`.
 
 Which versions:
 

@@ -141,12 +141,13 @@ def _a_later_at_outside_a_query_value(after_first_at: str) -> bool:
 
 
 def _an_at_in_a_query_right_after_the_authority(rest: str) -> bool:
-    """Whether `rest` (the URL after `://`) has a non-empty authority that `?` follows directly, with no
-    `/path` between, and an unencoded `@` after that `?`: `u:a@Sec?r=t@h` is host `Sec` with query `r=t@h`
-    to the URL parser, and can't be told apart from a password `a@Sec?r=t` for host `h`. An empty authority
-    (`mssql+aioodbc://?odbc_connect=...`) has no user part to misread."""
-    authority, *ending = re.split(r"([/?#])", rest, maxsplit=1)
-    return bool(authority) and ending[:1] == ["?"] and "@" in ending[1]
+    """Whether `rest` (the URL after `://`) has an authority, possibly empty, that `?` follows directly,
+    with no `/path` between, and an unencoded `@` after that `?`: `u:a@Sec?r=t@h` is host `Sec` with query
+    `r=t@h` to the URL parser, and can't be told apart from a password `a@Sec?r=t` for host `h`. With an
+    empty authority (`mssql+aioodbc://?odbc_connect=...PWD=a@b`) SQLAlchemy reads `?...` up to the `@` as
+    the user name and the rest as the host; `:///?odbc_connect=...` has a `/` first and is unaffected."""
+    _, *ending = re.split(r"([/?#])", rest, maxsplit=1)
+    return ending[:1] == ["?"] and "@" in ending[1]
 
 
 def _refuse_ambiguous_user_part(raw: str) -> None:
@@ -155,8 +156,10 @@ def _refuse_ambiguous_user_part(raw: str) -> None:
     password ends the authority early for the URL parser (`u:a@Sec/ret@h` connects to host `Sec`, and a
     connect error would show it). On server databases, an `@` in a query value is refused too when `?`
     follows the host directly (`u:p@h?application_name=a@b`): that reads the same as a password that holds
-    `?` (`u:a@Sec?r=t@h`). With a path (`u:p@h/db?application_name=a@b`) a query value's `@` is fine, and
-    `%40` always is. The parsed host is checked as well (`#` puts the rest into the host)."""
+    `?` (`u:a@Sec?r=t@h`). Where the host ends is taken from SQLAlchemy's own parse as well, since its
+    password may hold `/` and `#` and its host `#` (`u:a/b@Sec?r=t@h`, `u:a@Sec#?r=t@h`): no database
+    and a later `@` is refused. With a path (`u:p@h/db?application_name=a@b`) a query value's `@` is fine,
+    and `%40` always is. The parsed host is checked as well (`#` puts the rest into the host)."""
     rest = raw.split("://", 1)[-1]
     authority = re.split(r"[/?#]", rest, maxsplit=1)[0]
     if authority.count("@") > 1:
@@ -169,11 +172,13 @@ def _refuse_ambiguous_user_part(raw: str) -> None:
     if first != -1 and (_a_later_at_outside_a_query_value(rest[first + 1 :]) or _SECOND_HOST.search(rest, first + 1)):
         raise ConfigurationError(_AMBIGUOUS_USER_PART)
     try:
-        host = make_url(raw).host
+        parsed = make_url(raw)
     except ArgumentError:
         return  # unreadable: reported where the URL is parsed
-    if host is not None and "@" in host:
+    if parsed.host is not None and "@" in parsed.host:
         raise ConfigurationError(_AMBIGUOUS_USER_PART)
+    if parsed.database is None and first != -1 and "@" in rest[first + 1 :]:
+        raise ConfigurationError(_AMBIGUOUS_USER_PART)  # no path: the later `@` is in a query after the host
 
 
 def _driver_name(url: URL) -> str | None:

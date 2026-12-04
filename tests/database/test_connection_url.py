@@ -178,6 +178,22 @@ def test_a_second_unencoded_at_in_the_user_part_is_refused_on_every_database(url
         "postgresql+asyncpg://u:p@[::1]:5432?application_name=a@b",
         "mysql+asyncmy://u:p@h?program_name=a@b",
         "mssql+aioodbc://u:p@h?app=a@b",
+        # Shadow T2-F1: a '/' or '#' in the password, or a '#' after the host, so a split at the first
+        # '/', '?' or '#' misses that the URL parser reads host + '?query' with no path
+        "postgresql+asyncpg://u:a/b@Zq9Sec?r=t@localhost",
+        "mysql+asyncmy://u:a/b@Zq9Sec?r=t@localhost",
+        "mssql+aioodbc://u:a/b@Zq9Sec?r=t@localhost",
+        "postgresql+asyncpg://u:a/b@Zq9Sec?target_session_attrs=any@localhost",
+        "postgresql+asyncpg://u:a#b@Zq9Sec?ssl=t@localhost",
+        "postgresql+asyncpg://u:a#@Zq9Sec?r=t@localhost",
+        "postgresql+asyncpg://u:a@Zq9Sec#?r=t@localhost",
+        "mysql+asyncmy://u:a@Zq9Sec#x?r=t@localhost",
+        "postgresql+asyncpg://u:a@Zq9Sec#?target_session_attrs=any@localhost",
+        # Shadow T2-F2: with nothing before the '?', the URL parser reads '?...' up to the '@' as a user name
+        "postgresql+asyncpg://?r=t@localhost",
+        "mysql+asyncmy://?r=t@localhost",
+        "mssql+aioodbc://?odbc_connect=DRIVER={ODBC Driver 18 for SQL Server};SERVER=h;UID=u;PWD=a@b",
+        "mssql+aioodbc://?odbc_connect=DRIVER={ODBC Driver 18 for SQL Server};SERVER=h;UID=u;PWD=Zq9@Sec",
     ],
 )
 def test_an_at_in_a_query_right_after_the_host_is_refused(url: str) -> None:
@@ -188,7 +204,7 @@ def test_an_at_in_a_query_right_after_the_host_is_refused(url: str) -> None:
         connection_url(url)
     message = str(refused.value)
     assert "%40" in message
-    for part in ("Zq9Sec", "localhost", "r=t", "a@b", "@h", "::1"):
+    for part in ("Zq9Sec", "Zq9", "localhost", "r=t", "a@b", "a/b", "a#", "@h", "::1", "odbc_connect"):
         assert part not in message
 
 
@@ -207,7 +223,6 @@ def test_an_encoded_at_in_the_password_is_fine() -> None:
         "postgresql+asyncpg://u:p@h:5432?application_name=a%40b",
         "mssql+aioodbc:///?odbc_connect=DRIVER%3D%7BODBC+Driver+18+for+SQL+Server%7D%3BPWD%3Da%40b",
         "mssql+aioodbc:///?odbc_connect=DRIVER={ODBC Driver 18 for SQL Server};SERVER=h;UID=u;PWD=a@b",
-        "mssql+aioodbc://?odbc_connect=DRIVER={ODBC Driver 18 for SQL Server};SERVER=h;UID=u;PWD=a@b",
         "mysql+asyncmy://u:p@h/db?charset=utf8mb4&program_name=a@b",
         f"postgresql+asyncpg://u:{quote_plus('a@b/c?d')}@h/db",
         "sqlite+aiosqlite:///x@y@z.db",

@@ -98,6 +98,7 @@ def check_link_lifetime(expires_in: timedelta) -> None:
 
 TOKEN: Final = r"[A-Za-z0-9!#$%&'*+.^_`|~-]+"
 """An RFC 7230/7231 token: what a type, subtype, parameter name and parameter value may be made of."""
+MAX_CONTENT_TYPE_LENGTH: Final = 255
 _MEDIA_TYPE = re.compile(rf"{TOKEN}/{TOKEN}(?:[ \t]*;[ \t]*{TOKEN}={TOKEN})*")
 
 
@@ -105,6 +106,9 @@ def check_content_type(content_type: str) -> None:
     """Refuse (`ValueError`) anything but `type/subtype`, optionally followed by `; name=value`
     parameters, every part an RFC 7231 token. So no comma (a list a browser reads its own way), no
     quote, no space inside a part, and no control or non-ASCII character (no header injection
-    through a stored or signed content type)."""
-    if not _MEDIA_TYPE.fullmatch(content_type):
-        raise ValueError("content_type must look like 'type/subtype' or 'type/subtype; name=value'")
+    through a stored or signed content type), and at most `MAX_CONTENT_TYPE_LENGTH` characters."""
+    if len(content_type) > MAX_CONTENT_TYPE_LENGTH or not _MEDIA_TYPE.fullmatch(content_type):
+        raise ValueError(
+            "content_type must look like 'type/subtype' or 'type/subtype; name=value', "
+            f"at most {MAX_CONTENT_TYPE_LENGTH} characters"
+        )

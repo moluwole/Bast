@@ -608,3 +608,29 @@ async def test_client_disconnect_mid_upload_stores_nothing(disk: LocalDisk, tmp_
     assert (await disk.info("a.txt")).content_type == "text/plain"
     leftovers = [p.name for p in (tmp_path / "root").rglob("*") if p.name.endswith(".bast-tmp")]
     assert leftovers == []
+
+
+# -- fix round 2 --------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("stored", "served"),
+    [("text/plain; charset=utf-7", "text/plain"), ("text/plain; charset=x-user-defined", "text/plain"),
+     ("text/plain; charset=a`b|c~d%e*f", "text/plain"), ("text/plain; charset=UTF-8", "text/plain; charset=utf-8"),
+     ("text/plain; charset=US-ASCII", "text/plain; charset=us-ascii"), ("text/plain; charset=utf-16le",
+     "text/plain; charset=utf-16le")],
+)  # fmt: skip
+async def test_only_allowlisted_charsets_are_sent(
+    disk: LocalDisk, client: httpx.AsyncClient, stored: str, served: str
+) -> None:
+    await disk.put("f.txt", b"x", content_type=stored)
+    response = await client.get(await disk.download_link("f.txt"))
+    assert response.headers["content-type"] == served
+
+
+def test_content_type_length_is_capped() -> None:
+    from bast.storage.disk import check_content_type
+
+    check_content_type("a/" + "b" * 253)  # 255 characters
+    with pytest.raises(ValueError):
+        check_content_type("a/" + "b" * 254)  # 256 characters

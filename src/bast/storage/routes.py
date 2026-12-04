@@ -49,6 +49,8 @@ _PUT_PARAMS: Final = frozenset({"expires", "signature", "content_type", "max_byt
 _DIGITS: Final = re.compile(r"[0-9]{1,15}")
 _EXPIRES: Final = re.compile(r"[1-9][0-9]{0,14}")  # one spelling per value: no leading zeros
 _OCTET_STREAM: Final = "application/octet-stream"
+CHARSETS: Final = frozenset({"utf-8", "us-ascii", "iso-8859-1", "utf-16", "utf-16le", "utf-16be"})
+"""The charsets a `text/*` download is sent with; any other is dropped (no UTF-7 style tricks)."""
 _FALLBACK_UNSAFE: Final = re.compile(r"[^A-Za-z0-9 !#$&'()+,.=@^_`{}~\[\]-]")
 
 
@@ -64,7 +66,7 @@ def storage_routes(disks: Mapping[str, LocalDisk]) -> list[Route]:
 
 def response_content_type(stored: str | None) -> str:
     """The `Content-Type` a download is sent with: the stored type's lowercased `type/subtype`,
-    plus its `charset` for `text/*`; `application/octet-stream` when there is none or it does not
+    plus its `charset` for `text/*` when it is one of `CHARSETS`; `application/octet-stream` when there is none or it does not
     parse cleanly (`check_content_type`)."""
     if stored is None:
         return _OCTET_STREAM
@@ -77,7 +79,7 @@ def response_content_type(stored: str | None) -> str:
     if essence.startswith("text/"):
         for parameter in parameters:
             name, value = parameter.split("=", 1)
-            if name.lower() == "charset":
+            if name.lower() == "charset" and value.lower() in CHARSETS:
                 return f"{essence}; charset={value.lower()}"
     return essence
 

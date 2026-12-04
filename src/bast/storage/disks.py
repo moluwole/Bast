@@ -29,9 +29,18 @@ Organization scoping: `disk()` inside a context acting in an organization return
 organization's view (`DiskView`), which stores every path under `org-<id>/` and gives out links
 only to paths there. A path is cleaned (`bast.storage.paths.clean_path`) before the prefix is added,
 so `..`, a leading `/`, backslashes, control characters and percent-escapes are refused, and
-`org-2/x` in organization 1 is `org-1/org-2/x`. Outside any organization (system code, jobs)
-`disk()` uses paths as given, and `disk().for_organization(id)` is one organization's view. A view
-cannot be switched to another organization.
+`org-2/x` in organization 1 is `org-1/org-2/x`. A job runs in the organization it was queued in, so
+a job queued in organization 1 (or by a `per_organization` schedule entry) writes under `org-1/`.
+
+With the `organizations` feature on, `disk()` fails closed (PolicyDenied) where it cannot tell
+whose files are meant: with no context at all (event handlers, which run after the commit with
+none, and bare scripts), and in a context that came through a door (REST, GraphQL, a tool) without
+an organization, such as a public action. A context code opens itself (`bast.context(...)`, usually
+with a system actor) or a job queued with no organization gets the disk itself, unscoped. The explicit ways out:
+`disk(name, unscoped=True)` is the whole disk, paths as given, and `.for_organization(id)` on it is
+one organization's view. So an event handler uses `disk(unscoped=True).for_organization(payload_org)`
+or opens a `bast.context(...)` in the organization. A view cannot be switched to another
+organization. Without the `organizations` feature nothing is scoped and nothing is refused.
 """
 
 import dataclasses
@@ -47,7 +56,7 @@ from typing import Any, Final
 from pydantic import SecretStr
 
 from bast._net import is_safe_endpoint
-from bast.errors import ConfigurationError
+from bast.errors import ConfigurationError, PolicyDenied
 from bast.settings import Settings
 from bast.storage.base import DEFAULT_LINK_LIFETIME, Disk, StoredFile, UploadLink
 from bast.storage.local import LocalDisk
@@ -203,22 +212,45 @@ class Disks:
                 logger.error("Could not close the %r storage disk (%s)", name, type(error).__name__)
 
 
-def disk(name: str | None = None) -> DiskView:
+DOORS: Final = frozenset({"rest", "graphql", "tool"})
+"""The ways in from outside (`Context.via`): a context from one of them without an organization
+gets no disk, when the `organizations` feature is on."""
+
+
+def disk(name: str | None = None, *, unscoped: bool = False) -> DiskView:
     """The disk `name` (the default, `STORAGE_DISK`, for None). Inside a context acting in an
-    organization, that organization's view; otherwise the disk itself (see the module docstring)."""
+    organization, that organization's view. With the `organizations` feature on, it fails closed:
+    PolicyDenied with no context at all (an event handler, a script) or in a context that came
+    through a door (REST, GraphQL, a tool) without an organization. Other contexts without an
+    organization (system code, jobs) get the disk itself, unscoped. `unscoped=True` always returns
+    the disk itself, for code that means it (and `.for_organization(id)` on it is one organization's
+    view). See the module docstring."""
     from bast._context import current_context
     from bast.errors import MissingContextError
     from bast.hooks import get_hooks
 
-    disks = get_hooks().storage
+    hooks = get_hooks()
+    disks = hooks.storage
     if disks is None:
         raise ConfigurationError("This app has no storage: add 'storage' to features in config/app.py")
     chosen = disks.get(name)
-    try:
-        organization_id = current_context().organization_id
-    except MissingContextError:
+    if unscoped:
         return chosen
-    return chosen if organization_id is None else chosen.for_organization(organization_id)
+    organizations = "organizations" in hooks.features
+    try:
+        ctx = current_context()
+    except MissingContextError:
+        if organizations:
+            raise PolicyDenied(
+                "disk() outside any context cannot tell which organization's files to use: open a "
+                "context (bast.context), or ask for disk(unscoped=True).for_organization(id)"
+            ) from None
+        return chosen
+    if ctx.organization_id is not None:
+        return chosen.for_organization(ctx.organization_id)
+    if organizations and ctx.via in DOORS:
+        raise PolicyDenied("This needs an organization: files belong to one, and this request names none")
+    return chosen
 
 
 # --- building ----------------------------------------------------------------------------------------

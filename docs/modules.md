@@ -973,17 +973,35 @@ characters and percent-escapes are refused, and no spelling reaches another orga
 A local link's URL does contain the full stored path (`/storage/local/org-7/invoices/1.pdf`), which
 is fine: it is signed.
 
-**Outside any organization, `disk()` is not scoped.** In system code, a job or a script (no
-organization in the context), `disk()` uses paths as given and can reach every organization's
-files. Tenant-facing code must therefore run with an organization, or ask for the view itself:
+A job runs in the organization it was queued in, so `disk()` in a job queued from an action in
+organization 7 (or by a `per_organization` schedule entry) is organization 7's view too.
+
+**With `organizations` on, `disk()` fails closed.** Where it cannot tell whose files are meant, it
+raises `PolicyDenied` (a `403` in an action) instead of handing out the whole disk:
+
+- with no context at all: an event handler (handlers run after the commit, with no context) or a
+  bare script;
+- in a context that came through a door (REST, GraphQL, a tool) without an organization, such as a
+  public action or a request with no organization header.
+
+A context your own code opens with `bast.context(...)` (usually with a system actor), and a job
+queued with no organization, get the whole disk: paths as given, every organization's files.
+Code that means to reach past the scoping says so:
 
 ```python
-view = disk().for_organization(7)    # organization 7's files, for system code
+disk(unscoped=True)                            # the whole disk, paths as given, anywhere
+disk(unscoped=True).for_organization(7)        # organization 7's files, from anywhere
+
+@on("order.paid")
+async def store_receipt(order):                # an event handler has no context:
+    await disk(unscoped=True).for_organization(order.organization_id).put(f"receipts/{order.id}.pdf", pdf)
 ```
 
-A view cannot be switched to another organization: `view.for_organization(7)` returns itself, and
-`view.for_organization(8)` raises `ValueError`. `close()` on a view does nothing (the disks belong
-to the app, which closes them at shutdown). Without `organizations`, nothing is scoped.
+An event handler can instead open a `bast.context(actor=..., org=...)` in the organization and call
+`disk()` inside it. A view cannot be switched to another organization: `view.for_organization(7)`
+returns itself, and `view.for_organization(8)` raises `ValueError`. `close()` on a view does nothing
+(the disks belong to the app, which closes them at shutdown). Without `organizations`, nothing is
+scoped and nothing is refused.
 
 ### What is never logged
 
@@ -1041,7 +1059,8 @@ Bast's own S3 tests run against MinIO the same way: set
 - Upload `Content-Type` is compared exactly; quoted parameters are refused.
 - S3 upload links have no size limit; `UPLOAD_MAX_BYTES` is not read.
 - `Content-Encoding: identity` on S3 links is verified on MinIO only.
-- `disk()` outside an organization is unscoped.
+- With `organizations` on, `disk()` without an organization is refused in event handlers, scripts and
+  door contexts; system contexts and jobs without one get the whole disk.
 
 ## The `panther` command
 

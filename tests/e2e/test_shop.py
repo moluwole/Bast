@@ -449,7 +449,7 @@ async def test_an_orders_invoice_is_downloaded_through_an_expiring_link(door: Do
     order = await place_order(door, acme, "50.00")
     unbilled = await place_order(door, acme, "60.00")
     invoice = b"%PDF-1.4 invoice for the acme order"
-    await disk().for_organization(acme.org).put(f"invoices/order-{order}.pdf", invoice, content_type="application/pdf")
+    await disk(unscoped=True).for_organization(acme.org).put(f"invoices/order-{order}.pdf", invoice, content_type="application/pdf")
 
     # A clerk may ask for the link of an order they can see; it is a short-lived signed URL on the local disk.
     link = (await door.call("invoice_link", acme.clerk, id=order)).ok()

@@ -66,7 +66,7 @@ async def test_organization_scoping_prefix(disks: Disks, root: Path) -> None:
         assert await scoped.read("invoices/1.pdf") == b"%PDF"
         assert (await scoped.info("invoices/1.pdf")).content_type == "application/pdf"
     assert (root / "files" / "org-1" / "invoices" / "1.pdf").read_bytes() == b"%PDF"
-    assert await disk().read("org-1/invoices/1.pdf") == b"%PDF"  # outside any organization: as given
+    assert await disk(unscoped=True).read("org-1/invoices/1.pdf") == b"%PDF"  # the whole disk: as given
 
 
 async def test_named_disk_is_scoped_too(root: Path, tmp_path: Path) -> None:
@@ -99,7 +99,7 @@ ESCAPES = [
 
 
 async def test_organization_scoping_cannot_reach_other_org(disks: Disks, root: Path, client: httpx.AsyncClient) -> None:
-    await disk().for_organization(2).put("secret.txt", b"org two", content_type="text/plain")
+    await disk(unscoped=True).for_organization(2).put("secret.txt", b"org two", content_type="text/plain")
     async with context(actor=ACTOR, org=1):
         scoped = disk()
         # The other organization's prefix, named directly, is a path inside this organization.
@@ -151,7 +151,6 @@ async def test_scoped_links_stay_in_the_prefix(disks: Disks, root: Path, client:
 
 
 async def test_system_context_uses_for_organization(disks: Disks, root: Path) -> None:
-    assert disk().organization_id is None  # no context at all
     async with context(actor=ACTOR, org=None):
         system_disk = disk()
         assert system_disk.organization_id is None
@@ -174,7 +173,7 @@ async def test_a_scoped_view_cannot_switch_organization(disks: Disks) -> None:
 @pytest.mark.parametrize("organization_id", [0, -1, True, "1", 1.0, None])
 def test_for_organization_needs_a_positive_integer_id(disks: Disks, organization_id: object) -> None:
     with pytest.raises((ValueError, TypeError)):
-        disk().for_organization(organization_id)  # type: ignore[arg-type]
+        disk(unscoped=True).for_organization(organization_id)  # type: ignore[arg-type]
 
 
 async def test_closing_a_view_leaves_the_shared_disk_open(disks: Disks) -> None:
@@ -186,14 +185,14 @@ async def test_closing_a_view_leaves_the_shared_disk_open(disks: Disks) -> None:
     disks.get()._disk.close = close  # pyright: ignore[reportPrivateUsage]
     async with context(actor=ACTOR, org=1):
         await disk().close()
-    await disk().close()
+    await disk(unscoped=True).close()
     assert closed == []
     await disks.close()
     assert closed == ["closed"]
 
 
 def test_scoped_view_keeps_the_disk_name(disks: Disks) -> None:
-    view = disk().for_organization(3)
+    view = disk(unscoped=True).for_organization(3)
     assert view.name == "local"
     assert "organization_id=3" in repr(view)
 
@@ -250,7 +249,7 @@ LOOK_ALIKES = ["\uff0e\uff0e/org-2/secret.txt", "\u2025/org-2/secret.txt", "..\u
 
 @pytest.mark.parametrize("path", LOOK_ALIKES)
 async def test_look_alike_dots_and_slashes_stay_in_the_organization(disks: Disks, root: Path, path: str) -> None:
-    await disk().for_organization(2).put("secret.txt", b"org two")
+    await disk(unscoped=True).for_organization(2).put("secret.txt", b"org two")
     async with context(actor=ACTOR, org=1):
         scoped = disk()
         await scoped.put(path, b"org one")

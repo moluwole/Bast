@@ -324,8 +324,8 @@ An app given `features=[...]` reads no `config/` package at all, unless you also
 
 ## Start-up errors
 
-When a check fails, `panther run` exits with an error. The real output starts with two `Usage:`
-lines from the command line; the pages leave those out. These are the errors you are most likely to
+When a check fails, `panther run` exits with an error. The real output starts with a `Usage:` line
+and a `Try '... --help'` line; the pages leave those out. These are the errors you are most likely to
 see, and the fix for each:
 
 | Message (abridged) | Fix |

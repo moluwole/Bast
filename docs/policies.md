@@ -201,7 +201,9 @@ registers a function that narrows every query on that model for the given actor:
 - **A scope can only narrow.** It must return the query it was given, with conditions added.
 - **Several scopes on one model all apply.**
 - **System actors (`bast.system(...)`) bypass scopes**, so scripts and jobs can see everything they
-  need.
+  need. Bypassing a scope is not bypassing a policy: `is_user` and `owns` refuse a system actor, so
+  running `PinNote` or `CreateNote` as one is a 403. A script that must write notes saves `Note(...)`
+  directly inside `bast.context(actor=bast.system("seed"), org=None)`. Do not relax the rules for it.
 
 With the scope in place, a second user, Bob, sees nothing of Ada's. Restart the server, then register
 Bob and keep his token:
@@ -283,7 +285,8 @@ not exist"**, and **403 means "you can see it, but you may not do this"**. In th
 |---|---|---|
 | Ada (the author) | 200; 403 for `PATCH`, because it is pinned | 200 |
 | Bob (another user) | 404: the scope hides it, so `owns` never runs | 200 (he sees only his own) |
-| No token | 404: the scope hides every note | 403: `signed_in` refuses |
+| An API key (even one whose id is `"1"`) | 404: the scope hides every note from non-users | 200 with no notes for list and count; 403 for create (`is_user` refuses) |
+| No token | 404: the scope hides every note | 403: `signed_in` refuses list and count, `is_user` refuses create (404 if the notebook does not exist, because it is loaded first) |
 | An expired or invalid token | 401 | 401 |
 
 ### Checking a policy yourself

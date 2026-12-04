@@ -44,7 +44,8 @@ panther new my/app
 Error: 'my/app' is a path; give one directory name and run `panther new` from the folder it should go in.
 ```
 
-(Command-line errors are printed after two `Usage:` lines, which these pages leave out.)
+(Command-line errors are printed after a `Usage:` line and a `Try '... --help'` line, which these
+pages leave out.)
 
 `panther new` does **not** create a virtual environment, run `git init`, install packages, create
 a database or switch any feature on. A new project is a plain action server: no database, nobody
@@ -87,8 +88,8 @@ This is the whole application. `Bast(modules=[...])` imports each package you li
 `.py` file inside it, including in subfolders that are packages** (folders with an `__init__.py`).
 A subfolder without an `__init__.py` is skipped silently, so give every subfolder one. Importing a
 file registers what it defines: a class that subclasses `Model` or `Action` registers itself, and
-so does a function decorated with `@policy`, `@scope` or `@bast.on`. That is why there is no routes file and no registry to keep up to date:
-drop `actions/archive_note.py` into `actions/` and it is served at the next start.
+so does a function decorated with `@policy`, `@scope` or `@bast.on`. That is why there is no
+routes file and no registry to keep up to date: drop `actions/archive_note.py` into `actions/` and it is served at the next start.
 
 The other side of that rule: code in a module **outside** those packages is never imported, so
 anything it defines is silently missing. Keep models, actions, policies and event handlers inside

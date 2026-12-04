@@ -20,20 +20,25 @@ requested direction. The keyset cursor in `bast.models.query` compares in exactl
 
 from typing import Any, Final, cast
 
-from sqlalchemy import ColumnElement, Integer, UnaryExpression, case, literal_column
+from sqlalchemy import ColumnElement, Integer, Select, Table, UnaryExpression, case, literal_column
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
 from sqlalchemy.orm import Session
 from sqlalchemy.sql import operators
 
+from bast._dialects import NAIVE_UTC, NON_TRANSACTIONAL_DDL
+
 NATIVE_NULLS_LAST: Final[frozenset[str]] = frozenset({"postgresql", "sqlite", "oracle"})
 """Dialects whose SQL has `NULLS LAST`; every other dialect gets the portable `CASE` key."""
 
-NON_TRANSACTIONAL_DDL: Final[frozenset[str]] = frozenset({"mysql", "mariadb", "oracle"})
-"""Dialects that commit after every DDL statement: a migration that fails half-way cannot be rolled back."""
+DDL_WARNING: Final = (
+    "WARNING: {dialect} commits each DDL statement: if this migration fails part-way, the tables are left "
+    "half-migrated and Alembic cannot roll them back. Back up the database first."
+)
+"""The text of `ddl_warning`, with `{dialect}` for the database's name."""
 
-NAIVE_UTC: Final[frozenset[str]] = frozenset({"mysql", "mariadb", "mssql"})
-"""Dialects whose timestamp columns hold naive UTC (`DATETIME(6)`, `DATETIME2(6)`)."""
+SQLSERVER_LOCK_HINT: Final = "WITH (UPDLOCK, ROWLOCK)"
+"""SQL Server's row lock, as a table hint: it has no FOR UPDATE, and SQLAlchemy renders nothing for it."""
 
 LIKE_ESCAPE: Final = "/"
 """The escape character of every LIKE pattern Bast builds (`ESCAPE '/'`)."""
@@ -74,10 +79,14 @@ def ddl_warning(dialect: str) -> str | None:
     """The warning for running a migration on `dialect`, or None when its DDL is transactional."""
     if dialect not in NON_TRANSACTIONAL_DDL:
         return None
-    return (
-        f"WARNING: {dialect} cannot roll back DDL: if the backfill fails half-way, the tables stay "
-        "half-migrated and the migration cannot be undone by Alembic. Back up the database first."
-    )
+    return DDL_WARNING.format(dialect=dialect)
+
+
+def for_update(statement: Select[Any], table: Table) -> Select[Any]:
+    """`statement` reading `table`, with its rows locked until the transaction ends: `FOR UPDATE` on
+    PostgreSQL, MySQL, MariaDB and Oracle; the table hint `SQLSERVER_LOCK_HINT` on SQL Server; SQLite has no
+    row locks and ignores both."""
+    return statement.with_for_update().with_hint(table, SQLSERVER_LOCK_HINT, dialect_name="mssql")
 
 
 def like_contains(text: str) -> str:

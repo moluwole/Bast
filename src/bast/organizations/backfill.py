@@ -37,12 +37,16 @@ from typing import Any
 
 from alembic.autogenerate import render_python_code
 from alembic.config import Config
+from alembic.util.exc import CommandError
+import alembic
 from alembic.operations import ops
 from alembic.script import ScriptDirectory
 from alembic.util import rev_id
 from sqlalchemy import Column, Table, UniqueConstraint
 from sqlalchemy.types import TypeEngine
 
+from bast._dialects import NAIVE_UTC, NON_TRANSACTIONAL_DDL
+from bast.database.dialect import DDL_WARNING
 from bast.models import registry
 from bast.models.migrate import render_item
 
@@ -73,6 +77,9 @@ def write_backfill(config: Config, features: frozenset[str], name: str, slug: st
         organization_slug=slug,
         tenant_tables=tuple(tenant_tables),
         preferred_roles=PREFERRED_ROLES,
+        naive_utc=sorted(NAIVE_UTC),
+        non_transactional_ddl=sorted(NON_TRANSACTIONAL_DDL),
+        ddl_warning=DDL_WARNING,
         upgrade=_indent(upgrade),
         downgrade=_indent(downgrade),
     )
@@ -171,7 +178,9 @@ def _type_code(type_: TypeEngine[Any]) -> str:
     column = ops.AddColumnOp("t", Column("c", type_, nullable=True))
     code = render_python_code(ops.UpgradeOps(ops=[column]), render_item=render_item)
     match = re.search(r"sa\.Column\('c', (.*), nullable=True\)", code)
-    assert match is not None, code
+    if match is None:
+        line = next((line.strip() for line in code.splitlines() if "Column" in line), code.strip())
+        raise CommandError(f"Alembic {alembic.__version__} rendered a column type in a form the backfill cannot read: {line!r}")
     return match.group(1)
 
 
@@ -250,8 +259,6 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects import mssql, mysql, oracle  # noqa: F401  (the column types below may name them)
 
-from bast.database.dialect import ddl_warning, dialect_name, stores_naive_utc
-
 revision = {revision!r}
 down_revision = {down_revision!r}
 branch_labels = None
@@ -262,6 +269,10 @@ ORGANIZATION_SLUG = {organization_slug!r}
 TENANT_TABLES = {tenant_tables!r}
 PREFERRED_ROLES = {preferred_roles!r}
 DEFAULT_ROLE = "member"
+# Dialect facts, written when this migration was (it imports nothing from Bast).
+NAIVE_UTC = frozenset({naive_utc!r})  # timestamps are stored as naive UTC
+NON_TRANSACTIONAL_DDL = frozenset({non_transactional_ddl!r})  # DDL commits as it goes
+DDL_WARNING = {ddl_warning!r}
 """An organization gives each user one role: a user with several app-wide roles keeps the first
 of these they hold, else the first by name. A user with none gets DEFAULT_ROLE."""
 
@@ -269,7 +280,7 @@ of these they hold, else the first by name. A user with none gets DEFAULT_ROLE."
 def _now():
     """The current UTC time as the live database stores it: naive on MySQL, MariaDB and SQL Server."""
     now = datetime.now(UTC)
-    return now.replace(tzinfo=None) if stores_naive_utc(dialect_name(op.get_bind())) else now
+    return now.replace(tzinfo=None) if op.get_bind().dialect.name in NAIVE_UTC else now
 
 
 def _differs(old: sa.types.TypeEngine, new: sa.types.TypeEngine) -> bool:
@@ -280,9 +291,9 @@ def _differs(old: sa.types.TypeEngine, new: sa.types.TypeEngine) -> bool:
 
 def _warn_about_ddl() -> None:
     """MySQL, MariaDB and Oracle commit after each DDL statement: say that a failure cannot be rolled back."""
-    message = ddl_warning(dialect_name(op.get_bind()))
-    if message:
-        print(message, file=sys.stderr)
+    name = op.get_bind().dialect.name
+    if name in NON_TRANSACTIONAL_DDL:
+        print(DDL_WARNING.format(dialect=name), file=sys.stderr)
 
 
 class BackfillRefused(Exception):

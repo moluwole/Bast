@@ -401,8 +401,8 @@ def test_backfill_with_audit_downgrades_and_upgrades_again(project_db: Path) -> 
     assert "No changes detected" in _ok("migration:create", "-m", "after the second backfill").output
 
 
-def _backend() -> str:
-    return _url().split("+", 1)[0].split(":", 1)[0]
+def _conn_dialect() -> str:
+    return _in_database(_url(), lambda conn: conn.dialect.name)
 
 
 def _written_backfill(project: Path) -> Path:
@@ -437,11 +437,7 @@ def test_backfill_uses_connection_dialect(project_db: Path) -> None:
             return migration._differs(sa.BigInteger(), ID_TYPE)  # pyright: ignore[reportPrivateUsage]
 
     # ID_TYPE is BIGINT everywhere but SQLite (INTEGER, for its rowid alias).
-    assert _in_database(_url(), differs) is (conn_dialect() == "sqlite")
-
-
-def conn_dialect() -> str:
-    return _in_database(_url(), lambda conn: conn.dialect.name)
+    assert _in_database(_url(), differs) is (_conn_dialect() == "sqlite")
 
 
 def test_backfill_warns_on_non_transactional_ddl(project_db: Path) -> None:
@@ -452,8 +448,16 @@ def test_backfill_warns_on_non_transactional_ddl(project_db: Path) -> None:
     _set_features(project_db, AUDITED_WITH)
     written = _ok("organizations:backfill", "--name", "Acme")
     ran = _ok("migration:run")
-    warned = _backend() in ("mysql", "mariadb")
+    warned = _conn_dialect() in ("mysql", "mariadb")
     for output in (written.output, ran.output):
-        assert ("cannot roll back" in output) is warned, output
-    if warned:
-        assert "half-way" in written.output
+        assert ("Alembic cannot roll them back" in output) is warned, output
+
+
+def test_backfill_migration_imports_nothing_from_bast(project_db: Path) -> None:
+    """A generated migration depends only on Alembic and SQLAlchemy: a later rename inside Bast must not
+    break `panther migration:*` in user projects. Dialect facts are written into it as literals."""
+    source = _written_backfill(project_db).read_text()
+    assert "from bast" not in source
+    assert "import bast" not in source
+    ran = _ok("migration:run")  # and it still runs on this database
+    assert "Migrated to head" in ran.output

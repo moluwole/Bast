@@ -7,10 +7,9 @@ from sqlalchemy.engine import URL, make_url
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import Session
 
+from bast._dialects import MYSQL_FAMILY
 from bast.errors import ConfigurationError
 from bast.settings import Settings, get_settings
-
-MYSQL_FAMILY: Final = frozenset({"mysql", "mariadb"})
 
 STRICT_SQL_MODE: Final = (
     "SET SESSION sql_mode = CONCAT_WS(',', NULLIF(@@SESSION.sql_mode, ''), 'STRICT_ALL_TABLES')"

@@ -44,7 +44,12 @@ async def test_concurrent_refresh_rotates_once(database: Database) -> None:
         original = await RefreshToken.where(token_hash=hash_token(first["refresh_token"])).first_or_fail()
         assert original.revoked_at is not None
         stored = await RefreshToken.where(user_id=user_id).get()
-    assert len(stored) == 2  # the original, and the winner's new token (or revoked with the family)
+    assert len(stored) == 2  # the original, and the winner's new token
+    if database.engine.dialect.name != "sqlite":
+        # The loser waited on the winner's row lock, then found the token revoked: the reuse path ran and
+        # revoked the family, the winner's new token included. That proves the lock held (SQLite has none:
+        # its loser fails the rowcount guard and the winner's new token stays valid).
+        assert all(t.revoked_at is not None for t in stored)
     assert not any(isinstance(r, Exception) and not isinstance(r, Unauthenticated) for r in results)
 
 
@@ -64,3 +69,9 @@ def test_token_lookup_locks_the_row_on_every_dialect(dialect: str, clause: str) 
 
     target = {"postgresql": postgresql, "mysql": mysql, "mariadb": mysql, "mssql": mssql}[dialect].dialect()
     assert clause in str(locked_lookup(RefreshToken, "x").compile(dialect=target))
+
+
+def test_row_lock_statement_lives_in_the_dialect_helper() -> None:
+    from bast.database.dialect import for_update
+
+    assert for_update.__module__ == "bast.database.dialect"

@@ -15,6 +15,7 @@ from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.sql import expression
 from sqlalchemy.types import TypeDecorator, TypeEngine
 
+from bast._dialects import MYSQL_FAMILY, NAIVE_UTC
 from bast.errors import ConfigurationError
 
 DECIMAL_PRECISION: Final = 18
@@ -126,7 +127,7 @@ class UTCDateTime(TypeDecorator[datetime]):
     cache_ok = True
 
     def load_dialect_impl(self, dialect: Dialect) -> TypeEngine[Any]:
-        if dialect.name in _NAIVE_MYSQL:
+        if dialect.name in MYSQL_FAMILY:
             return dialect.type_descriptor(mysql.DATETIME(fsp=6))
         if dialect.name == "mssql":
             return dialect.type_descriptor(mssql.DATETIME2(precision=6))
@@ -136,7 +137,7 @@ class UTCDateTime(TypeDecorator[datetime]):
 
     def process_bind_param(self, value: datetime | None, dialect: Dialect) -> datetime | None:
         value = _as_utc(value)
-        if value is not None and dialect.name in _NAIVE_DIALECTS:
+        if value is not None and dialect.name in NAIVE_UTC:
             return value.replace(tzinfo=None)
         return value
 
@@ -144,8 +145,6 @@ class UTCDateTime(TypeDecorator[datetime]):
         return _as_utc(value)
 
 
-_NAIVE_MYSQL: Final = ("mysql", "mariadb")
-_NAIVE_DIALECTS: Final = (*_NAIVE_MYSQL, "mssql")
 
 
 def _as_utc(value: datetime | None) -> datetime | None:

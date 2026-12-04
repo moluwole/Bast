@@ -22,6 +22,7 @@ from pydantic import AfterValidator, Field, StringConstraints
 from sqlalchemy import CursorResult, Select, select, update
 
 from bast.actions import Action
+from bast.database.dialect import for_update
 from bast.auth.models import ApiKey, PasswordReset, RefreshToken, User, UserRole
 from bast.auth.passwords import hash_password, verify_password
 from bast.auth.tokens import hash_token, issue_access_token, new_api_key, new_opaque_token
@@ -102,16 +103,9 @@ async def _issue_tokens(user_id: int) -> dict[str, Any]:
 
 
 def locked_lookup(model: type[Model], token_hash: str) -> Select[Any]:
-    """The statement that reads the row of `model` with this token hash and locks it until the action
-    ends: `FOR UPDATE` on PostgreSQL, MySQL and MariaDB; the table hint `WITH (UPDLOCK, ROWLOCK)` on SQL
-    Server, which has no FOR UPDATE (SQLAlchemy renders nothing for it); SQLite has no row locks."""
+    """The statement that reads the row of `model` with this token hash and locks it until the action ends."""
     table = model.__table__
-    return (
-        select(model)
-        .where(table.c.token_hash == token_hash)
-        .with_for_update()
-        .with_hint(table, "WITH (UPDLOCK, ROWLOCK)", dialect_name="mssql")
-    )
+    return for_update(select(model).where(table.c.token_hash == token_hash), table)
 
 
 async def locked_by_hash[M: Model](ctx: Context, model: type[M], token_hash: str) -> M | None:
@@ -126,7 +120,10 @@ async def _revoke_refresh_tokens(ctx: Context, user_id: int) -> None:
     The live ids are read first and the update goes by id: an `UPDATE ... WHERE user_id = ...` makes
     InnoDB (MySQL, MariaDB) lock every row it scans, including already-revoked ones, and the reuse
     path of `Refresh` runs this in a second transaction while the first still holds the lock on the
-    revoked token it is refusing (a lock wait until timeout). A revoked row is never in `ids`."""
+    revoked token it is refusing (a lock wait until timeout). A revoked row is never in `ids`.
+
+    A token issued concurrently with reuse detection can survive it (it was not live when the ids were
+    read); that is no worse than before, when the same race existed between the statement and the commit."""
     table = RefreshToken.__table__
     ids = (
         await ctx.session.execute(select(table.c.id).where(table.c.user_id == user_id, table.c.revoked_at.is_(None)))

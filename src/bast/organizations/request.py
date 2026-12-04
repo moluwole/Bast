@@ -89,7 +89,7 @@ class OrganizationStep:
         return int(value)
 
 
-async def _account_and_membership(user_id: int, org_id: int, generation: int) -> str | None:
+async def _account_and_membership(user_id: int, org_id: int, generation: int | None) -> str | None:
     """The user's role in organization `org_id` (None: not a member), with the account checked in
     the same query: `Unauthenticated` if it is gone or inactive."""
     async with lookup("organizations.resolve"):

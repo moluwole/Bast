@@ -57,13 +57,19 @@ def issue_access_token(user_id: int, *, generation: int = 0, ttl: int | None = N
 
 
 def decode_access_token(token: str) -> int:
-    """The user id of a valid access token; `Unauthenticated` for anything else."""
+    """The user id of a valid access token; `Unauthenticated` for anything else.
+
+    It checks the token alone (signature, expiry, form), not the account: not that the user still exists
+    and is active, nor that the token is of the user's current session generation (a token issued before a
+    password reset decodes fine). To authenticate a request, resolve its caller instead
+    (`bast.auth.resolve_request`, or the doors' caller steps), which checks both in the same query."""
     return decode_access_claims(token)[0]
 
 
 def decode_access_claims(token: str) -> tuple[int, int]:
     """(user id, session generation) of a valid access token; `Unauthenticated` for anything else (a token
-    without a generation included: it was issued before generations, and is refused)."""
+    without a generation included: it was issued before generations, and is refused). Like
+    `decode_access_token`, it does not look at the account: compare the generation with the user row's."""
     try:
         claims: dict[str, Any] = jwt.decode(  # pyright: ignore[reportUnknownMemberType]
             token,

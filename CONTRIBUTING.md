@@ -78,6 +78,17 @@ Pull requests that change `src/bast/` or `bench/` also run the benchmark ladder 
 - **Keep the public API typed.** Code must pass `pyright` in strict mode without new `# pyright: ignore` comments, unless you explain each one.
 - **Update the docs** (`README.md`, `docs/`, `examples/shop`) when behaviour a user can see changes.
 
+### Docs
+
+The pages in `docs/` are the site at [bast.readthedocs.io](https://bast.readthedocs.io), built by [Zensical](https://zensical.org) from `mkdocs.yml`. To preview your change:
+
+```sh
+uv sync --extra docs
+uv run zensical serve      # http://localhost:8000, rebuilt as you save
+```
+
+CI builds the site with `uv run zensical build --strict`, which fails on any warning, such as a link to a page that does not exist. Run it before you push. A link from a page in `docs/` to anything outside `docs/` (`examples/`, `bench/`, this file) must be a full GitHub URL, such as `https://github.com/moluwole/Bast/tree/master/examples/shop`: a relative `../` link works on GitHub but not on the site, and a test (`tests/docs/test_site_links.py`) refuses it.
+
 ### Commit messages
 
 - Write the subject in the imperative mood, under 72 characters: "Add cursor pagination to lists", not "Added pagination".

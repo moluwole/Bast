@@ -1,0 +1,91 @@
+"""The public disk interface: where uploads, report files and expiring links live.
+
+A disk stores files under relative paths (see `bast.storage.paths.clean_path` for what a path may
+be). `LocalDisk` keeps them in a directory for development; other disks (S3-compatible) implement
+the same `Disk` protocol, and `bast.storage.testing.DiskContract` proves a disk does.
+"""
+
+from collections.abc import AsyncIterable, AsyncIterator, Mapping
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import Literal, Protocol
+
+DEFAULT_LINK_LIFETIME = timedelta(minutes=15)
+MAX_LINK_LIFETIME = timedelta(days=7)  # S3's own maximum for presigned URLs
+
+
+@dataclass(frozen=True)
+class StoredFile:
+    """A file a disk now holds."""
+
+    disk: str
+    path: str
+    size: int
+    content_type: str | None
+
+
+@dataclass(frozen=True)
+class UploadLink:
+    """Where and how a client uploads one file directly to the disk, until `expires_at`."""
+
+    url: str
+    method: Literal["PUT"]
+    headers: Mapping[str, str]
+    expires_at: datetime
+
+
+class Disk(Protocol):
+    name: str
+
+    async def put(
+        self, path: str, data: bytes | AsyncIterable[bytes], *, content_type: str | None = None
+    ) -> StoredFile:
+        """Store `data` at `path`, replacing any file there. A failed put leaves no partial file."""
+        ...
+
+    async def read(self, path: str) -> bytes:
+        """The whole file; `FileNotFoundError` when there is none."""
+        ...
+
+    def stream(self, path: str, *, chunk_size: int = 65536) -> AsyncIterator[bytes]:
+        """The file in chunks of at most `chunk_size` bytes; `FileNotFoundError` when there is none."""
+        ...
+
+    async def exists(self, path: str) -> bool: ...
+
+    async def size(self, path: str) -> int:
+        """The file's size in bytes; `FileNotFoundError` when there is none."""
+        ...
+
+    async def delete(self, path: str) -> None:
+        """Remove the file. A missing file is not an error."""
+        ...
+
+    async def download_link(
+        self, path: str, *, expires_in: timedelta = DEFAULT_LINK_LIFETIME, filename: str | None = None
+    ) -> str:
+        """A URL that downloads the file until it expires. `ValueError` unless 0 < `expires_in` <= 7 days."""
+        ...
+
+    async def upload_link(
+        self,
+        path: str,
+        *,
+        expires_in: timedelta = DEFAULT_LINK_LIFETIME,
+        content_type: str,
+        max_bytes: int,
+    ) -> UploadLink:
+        """A one-file upload link. `ValueError` unless 0 < `expires_in` <= 7 days and `max_bytes` > 0."""
+        ...
+
+    async def close(self) -> None:
+        """Release connections. Safe to call more than once."""
+        ...
+
+
+def check_link_lifetime(expires_in: timedelta) -> None:
+    """Refuse a link lifetime that is not positive or exceeds `MAX_LINK_LIFETIME` (`ValueError`)."""
+    if expires_in <= timedelta(0):
+        raise ValueError("a link must expire in the future")
+    if expires_in > MAX_LINK_LIFETIME:
+        raise ValueError("a link can last at most 7 days")

@@ -9,6 +9,9 @@ after every value, in either direction, on every supported database:
 - MySQL, MariaDB, SQL Server, and any other dialect: `CASE WHEN col IS NULL THEN 1 ELSE 0 END`
   first, then `<clause>` (two keys). These databases have no `NULLS LAST` and sort nulls first.
 
+`ddl_warning(name)` is the warning to show before a migration runs on a database whose DDL cannot be rolled back, and
+`stores_naive_utc(name)` says whether timestamps are stored without a time zone (as naive UTC).
+
 `like_contains(text)` is the LIKE pattern for "contains `text`", escaped for every database.
 
 Both `nulls_last` forms define the same order: a null rank (non-null before null) first, then the value in the
@@ -25,6 +28,12 @@ from sqlalchemy.sql import operators
 
 NATIVE_NULLS_LAST: Final[frozenset[str]] = frozenset({"postgresql", "sqlite", "oracle"})
 """Dialects whose SQL has `NULLS LAST`; every other dialect gets the portable `CASE` key."""
+
+NON_TRANSACTIONAL_DDL: Final[frozenset[str]] = frozenset({"mysql", "mariadb", "oracle"})
+"""Dialects that commit after every DDL statement: a migration that fails half-way cannot be rolled back."""
+
+NAIVE_UTC: Final[frozenset[str]] = frozenset({"mysql", "mariadb", "mssql"})
+"""Dialects whose timestamp columns hold naive UTC (`DATETIME(6)`, `DATETIME2(6)`)."""
 
 LIKE_ESCAPE: Final = "/"
 """The escape character of every LIKE pattern Bast builds (`ESCAPE '/'`)."""
@@ -54,6 +63,21 @@ def nulls_last(column: ColumnElement[Any], dialect: str) -> tuple[ColumnElement[
     value = cast(ColumnElement[Any], column.element) if directed else column
     null, present = literal_column("1", Integer), literal_column("0", Integer)
     return (case((value.is_(None), null), else_=present), column)
+
+
+def stores_naive_utc(dialect: str) -> bool:
+    """Whether `dialect` stores timestamps as naive UTC, so values written by hand must drop the zone."""
+    return dialect in NAIVE_UTC
+
+
+def ddl_warning(dialect: str) -> str | None:
+    """The warning for running a migration on `dialect`, or None when its DDL is transactional."""
+    if dialect not in NON_TRANSACTIONAL_DDL:
+        return None
+    return (
+        f"WARNING: {dialect} cannot roll back DDL: if the backfill fails half-way, the tables stay "
+        "half-migrated and the migration cannot be undone by Alembic. Back up the database first."
+    )
 
 
 def like_contains(text: str) -> str:

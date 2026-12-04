@@ -441,7 +441,21 @@ def organizations_backfill(ctx: click.Context, name: str, slug: str | None) -> N
         raise click.UsageError(f"Could not write the backfill: {exc}") from exc
     click.echo(f"Created {path.relative_to(Path.cwd())}")
     click.echo(f"Every existing row and user moves into the organization {name!r} ({slug}).")
+    warning = _ddl_warning(app.settings.database_url)
+    if warning:
+        click.echo(warning, err=True)
     click.echo("Review it, then run `panther migration:run`.")
+
+
+def _ddl_warning(database_url: str | None) -> str | None:
+    """The warning for a database whose failed DDL cannot be rolled back (from the URL: nothing connects)."""
+    if not database_url:
+        return None
+    from sqlalchemy.engine import make_url
+
+    from bast.database.dialect import ddl_warning
+
+    return ddl_warning(make_url(database_url).get_backend_name())
 
 
 _KEY_LINE = re.compile(r"^APP_KEY=(.*)$", re.MULTILINE)

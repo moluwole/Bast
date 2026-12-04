@@ -19,7 +19,7 @@ from functools import cache
 from typing import Annotated, Any, Final, cast
 
 from pydantic import AfterValidator, Field, StringConstraints
-from sqlalchemy import CursorResult, select, update
+from sqlalchemy import CursorResult, Select, select, update
 
 from bast.actions import Action
 from bast.auth.models import ApiKey, PasswordReset, RefreshToken, User, UserRole
@@ -101,19 +101,40 @@ async def _issue_tokens(user_id: int) -> dict[str, Any]:
     return {"access_token": issue_access_token(user_id), "refresh_token": plaintext, "token_type": "bearer"}
 
 
-async def locked_by_hash[M: Model](ctx: Context, model: type[M], token_hash: str) -> M | None:
-    """The row of `model` with this token hash, locked for update (Postgres) until the action ends."""
+def locked_lookup(model: type[Model], token_hash: str) -> Select[Any]:
+    """The statement that reads the row of `model` with this token hash and locks it until the action
+    ends: `FOR UPDATE` on PostgreSQL, MySQL and MariaDB; the table hint `WITH (UPDLOCK, ROWLOCK)` on SQL
+    Server, which has no FOR UPDATE (SQLAlchemy renders nothing for it); SQLite has no row locks."""
     table = model.__table__
-    statement = select(model).where(table.c.token_hash == token_hash).with_for_update()
-    result = await ctx.session.execute(statement)
+    return (
+        select(model)
+        .where(table.c.token_hash == token_hash)
+        .with_for_update()
+        .with_hint(table, "WITH (UPDLOCK, ROWLOCK)", dialect_name="mssql")
+    )
+
+
+async def locked_by_hash[M: Model](ctx: Context, model: type[M], token_hash: str) -> M | None:
+    """The row of `model` with this token hash, locked for update until the action ends."""
+    result = await ctx.session.execute(locked_lookup(model, token_hash))
     return result.scalars().first()
 
 
 async def _revoke_refresh_tokens(ctx: Context, user_id: int) -> None:
+    """Revoke every live refresh token of `user_id`.
+
+    The live ids are read first and the update goes by id: an `UPDATE ... WHERE user_id = ...` makes
+    InnoDB (MySQL, MariaDB) lock every row it scans, including already-revoked ones, and the reuse
+    path of `Refresh` runs this in a second transaction while the first still holds the lock on the
+    revoked token it is refusing (a lock wait until timeout). A revoked row is never in `ids`."""
     table = RefreshToken.__table__
-    await ctx.session.execute(
-        update(table).where(table.c.user_id == user_id, table.c.revoked_at.is_(None)).values(revoked_at=utcnow())
-    )
+    ids = (
+        await ctx.session.execute(select(table.c.id).where(table.c.user_id == user_id, table.c.revoked_at.is_(None)))
+    ).scalars().all()
+    if ids:
+        await ctx.session.execute(
+            update(table).where(table.c.id.in_(ids), table.c.revoked_at.is_(None)).values(revoked_at=utcnow())
+        )
 
 
 async def _revoke_family(user_id: int) -> None:
@@ -244,8 +265,8 @@ class Refresh(Action):
         result = await ctx.session.execute(
             update(table).where(table.c.id == token.id, table.c.revoked_at.is_(None)).values(revoked_at=now)
         )
-        # The row lock makes a concurrent rotation wait and take the reuse path on Postgres; this
-        # guard covers backends without row locks (SQLite), where the loser simply fails.
+        # The row lock makes a concurrent rotation wait and take the reuse path on databases with row
+        # locks; this guard covers those without (SQLite), where the loser simply fails.
         if cast(CursorResult[Any], result).rowcount != 1:
             raise Unauthenticated(_BAD_REFRESH)
         return await _issue_tokens(user.id)

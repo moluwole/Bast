@@ -10,6 +10,7 @@ organization (and whose downgrade restores the app-wide state). The project is a
 
 import asyncio
 import importlib
+import importlib.util
 import os
 import sys
 from collections.abc import Awaitable, Callable, Iterator
@@ -398,3 +399,61 @@ def test_backfill_with_audit_downgrades_and_upgrades_again(project_db: Path) -> 
     ((again_id,),) = _rows("SELECT id FROM organizations")
     assert _rows("SELECT DISTINCT organization_id FROM customers") == [(again_id,)]
     assert "No changes detected" in _ok("migration:create", "-m", "after the second backfill").output
+
+
+def _backend() -> str:
+    return _url().split("+", 1)[0].split(":", 1)[0]
+
+
+def _written_backfill(project: Path) -> Path:
+    _set_features(project, AUDITED)
+    _project_with_rows(project)
+    _set_features(project, AUDITED_WITH)
+    before = _revisions(project)
+    _ok("organizations:backfill", "--name", "Acme")
+    [written] = [path for path in _revisions(project) if path not in before]
+    return written
+
+
+def test_backfill_uses_connection_dialect(project_db: Path) -> None:
+    """Whether the audit log's `organization_id` needs a type change is decided when the migration runs, by
+    the live connection's dialect (not by a pair of dialects chosen when it was written)."""
+    import sqlalchemy as sa
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+
+    from bast.models.fields import ID_TYPE
+
+    written = _written_backfill(project_db)
+    source = written.read_text()
+    assert "_differs(" in source
+    spec = importlib.util.spec_from_file_location("backfill_under_test", written)
+    assert spec is not None and spec.loader is not None
+    migration = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(migration)
+
+    def differs(conn: Connection) -> bool:
+        with Operations.context(MigrationContext.configure(conn)):
+            return migration._differs(sa.BigInteger(), ID_TYPE)  # pyright: ignore[reportPrivateUsage]
+
+    # ID_TYPE is BIGINT everywhere but SQLite (INTEGER, for its rowid alias).
+    assert _in_database(_url(), differs) is (conn_dialect() == "sqlite")
+
+
+def conn_dialect() -> str:
+    return _in_database(_url(), lambda conn: conn.dialect.name)
+
+
+def test_backfill_warns_on_non_transactional_ddl(project_db: Path) -> None:
+    """MySQL, MariaDB and Oracle cannot roll a failed DDL migration back: say so when the backfill is written
+    and again before it runs. Databases with transactional DDL print nothing."""
+    _set_features(project_db, AUDITED)
+    _project_with_rows(project_db)
+    _set_features(project_db, AUDITED_WITH)
+    written = _ok("organizations:backfill", "--name", "Acme")
+    ran = _ok("migration:run")
+    warned = _backend() in ("mysql", "mariadb")
+    for output in (written.output, ran.output):
+        assert ("cannot roll back" in output) is warned, output
+    if warned:
+        assert "half-way" in written.output

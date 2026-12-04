@@ -12,6 +12,12 @@ DEFAULT_APP_URL: Final = "http://127.0.0.1:8000"
 
 
 class Settings(BaseSettings):
+    """The app's settings: one field per environment variable (`DATABASE_URL` is `database_url`).
+
+    Read from the environment and a `.env` file in the working directory; real environment
+    variables win. Every setting is optional here; each feature checks the ones it needs at start-up.
+    """
+
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
     app_name: str = "Bast"

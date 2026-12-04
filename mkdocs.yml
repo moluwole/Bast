@@ -11,6 +11,15 @@ nav:
   - Home: index.md
   - Quickstart: quickstart.md
   - Features: modules.md
+  - API reference:
+      - reference/index.md
+      - The kernel: reference/bast.md
+      - Auth: reference/auth.md
+      - Organizations: reference/organizations.md
+      - Database: reference/database.md
+      - Jobs: reference/jobs.md
+      - Mail: reference/mail.md
+      - Storage: reference/storage.md
 
 theme:
   features:
@@ -46,4 +55,5 @@ plugins:
             show_source: false
             members_order: source
             show_root_heading: true
+            show_root_full_path: false
             show_signature_annotations: true

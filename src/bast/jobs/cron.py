@@ -167,23 +167,27 @@ def _clock(at: str) -> tuple[int, int]:
 
 
 def every_minutes(n: int) -> str:
+    """A schedule that fires every `n` minutes, on the hour and after it (`n` must divide 60)."""
     if n < 1 or 60 % n:
         raise ValueError(f"n must divide 60, got {n}")
     return f"*/{n} * * * *"
 
 
 def hourly(minute: int = 0) -> str:
+    """A schedule that fires once an hour, at `minute` past (0-59)."""
     if not 0 <= minute <= 59:
         raise ValueError(f"minute must be 0-59, got {minute}")
     return f"{minute} * * * *"
 
 
 def daily(at: str = "00:00") -> str:
+    """A schedule that fires once a day, at `at` ("HH:MM", 24-hour)."""
     hour, minute = _clock(at)
     return f"{minute} {hour} * * *"
 
 
 def weekly(day: str, at: str = "00:00") -> str:
+    """A schedule that fires once a week, on `day` ("mon" to "sun") at `at` ("HH:MM")."""
     if day not in _WEEKDAYS:
         raise ValueError(f"day must be one of mon, tue, wed, thu, fri, sat, sun, got {day!r}")
     hour, minute = _clock(at)
@@ -191,6 +195,7 @@ def weekly(day: str, at: str = "00:00") -> str:
 
 
 def monthly(day: int = 1, at: str = "00:00") -> str:
+    """A schedule that fires once a month, on day `day` (1-31) at `at` ("HH:MM")."""
     if not 1 <= day <= 31:
         raise ValueError(f"day must be 1-31, got {day}")
     hour, minute = _clock(at)

@@ -38,6 +38,10 @@ ANONYMOUS = Actor(type="anonymous", id=None)
 
 
 def system(name: str) -> Actor:
+    """An actor for system work (scripts, seeds, schedules) named `name`, holding every role.
+
+    Use it with `bast.context(actor=bast.system("seed"), ...)`; audit entries record the name.
+    """
     return Actor(type="system", id=name, roles=frozenset({"*"}))
 
 
@@ -73,6 +77,9 @@ class Context:
         self._session = value
 
     def emit(self, name: str, payload: Any) -> None:
+        """Raise event `name` with `payload`. Handlers run after the action's transaction commits,
+        and not at all if it rolls back.
+        """
         self.pending_events.append((name, payload))
 
     async def progress(self, done: int, total: int | None = None, note: str | None = None) -> None:

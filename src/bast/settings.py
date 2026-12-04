@@ -2,9 +2,10 @@
 
 Real environment variables override `.env`. Every setting is optional: each module checks the ones it needs."""
 
-from typing import Final, Literal
+import math
+from typing import Annotated, Final, Literal
 
-from pydantic import Field, SecretStr
+from pydantic import AfterValidator, Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -13,6 +14,12 @@ DEFAULT_APP_URL: Final = "http://127.0.0.1:8000"
 MAX_LOCK_TIMEOUT: Final = 2_147_483
 """The longest `DATABASE_LOCK_TIMEOUT` (seconds) every supported database accepts: SQL Server's LOCK_TIMEOUT and
 Postgres' lock_timeout are 32-bit milliseconds."""
+
+
+def _lock_timeout(value: float | None) -> float | None:
+    if value is not None and not (math.isfinite(value) and 0 < value <= MAX_LOCK_TIMEOUT):
+        raise ValueError(f"DATABASE_LOCK_TIMEOUT must be a finite number of seconds above 0 and at most {MAX_LOCK_TIMEOUT}")
+    return value
 
 
 class Settings(BaseSettings):
@@ -32,7 +39,7 @@ class Settings(BaseSettings):
     """Seconds a request waits for a pooled connection before it fails (`DATABASE_POOL_TIMEOUT`)."""
     database_pool_pre_ping: bool = True
     """Test a pooled connection before use and replace it if the server dropped it."""
-    database_lock_timeout: float | None = Field(default=None, gt=0, le=MAX_LOCK_TIMEOUT, allow_inf_nan=False)
+    database_lock_timeout: Annotated[float | None, AfterValidator(_lock_timeout)] = None
     """Seconds a statement may wait on a lock before it fails (`DATABASE_LOCK_TIMEOUT`); unset: the database's own
     default (SQL Server waits forever). MySQL and MariaDB round up to whole seconds."""
     access_token_ttl: int = 900

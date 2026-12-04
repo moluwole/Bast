@@ -48,7 +48,7 @@ def test_off_by_default_and_read_from_the_environment(monkeypatch: pytest.Monkey
 def test_refused_values(value: float) -> None:
     """Positive, finite, and no longer than every supported database accepts (SQL Server's LOCK_TIMEOUT
     and Postgres' lock_timeout are 32-bit milliseconds)."""
-    with pytest.raises(ValidationError):
+    with pytest.raises(ValidationError, match=r"DATABASE_LOCK_TIMEOUT must be a finite number of seconds above 0 and at most 2147483"):
         Settings(database_lock_timeout=value)
 
 

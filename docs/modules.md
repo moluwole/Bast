@@ -129,8 +129,9 @@ A bad value (a pool size of `0`, say) stops the app at start-up. The pool is per
 
 **`DATABASE_LOCK_TIMEOUT`** is off by default. On PostgreSQL and SQL Server, which wait for a lock with no
 limit, the app logs a warning at start-up while it is unset: one stuck transaction can then hang every
-request that needs its rows. Set it in production. It is a number of seconds above zero and at most
-`2147483`. Fractions are allowed (MySQL and MariaDB round up). What it sets:
+request that needs its rows. Set it in production. It is a finite number of seconds above zero and at most
+`2147483` (a value outside that range stops start-up, saying so). Fractions are allowed (MySQL and MariaDB
+round up). What it sets:
 
 | Database | What Bast sets on every new connection |
 |---|---|

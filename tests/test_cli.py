@@ -598,3 +598,14 @@ def test_default_app_module_is_app_colon_app(project: Path) -> None:
     result = invoke("migration:create", "-m", "initial")
     assert result.exit_code == 0, result.output
     assert len(_revisions(project)) == 1
+
+
+def test_a_one_character_password_is_masked_only_where_it_stands_as_the_password() -> None:
+    """QA H9: masking replaced every substring equal to the password, so a one-letter password mangled
+    the whole message ("c***uld n***t c***nnect")."""
+    url = "postgresql+asyncpg://bob:o@db.internal:5432/app"
+    secrets = cli._url_secrets(url)  # pyright: ignore[reportPrivateUsage]
+    message = f"could not connect to {url}: password o was rejected (password=o)"
+    masked = cli._hide(message, secrets)  # pyright: ignore[reportPrivateUsage]
+    assert masked == "could not connect to ***: password *** was rejected (password=***)"
+    assert cli._hide("bob:o@db.internal", secrets) == "bob:***@db.internal"  # pyright: ignore[reportPrivateUsage]

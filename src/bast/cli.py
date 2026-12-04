@@ -227,8 +227,10 @@ def _odbc_secrets(url: str) -> set[str]:
 
 
 def _hide(text: str, secrets: list[str]) -> str:
+    """`text` with every secret (a URL, a password, an ODBC string) replaced by `***` where it stands whole: not
+    inside a longer run of letters and digits (a one-letter password must not mangle every word holding it)."""
     for secret in secrets:
-        text = text.replace(secret, "***")
+        text = re.sub(rf"(?<![A-Za-z0-9]){re.escape(secret)}(?![A-Za-z0-9])", "***", text)
     return text
 
 

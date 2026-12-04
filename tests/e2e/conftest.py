@@ -12,11 +12,9 @@ import asyncio
 import os
 import re
 import sys
-from collections.abc import AsyncGenerator, AsyncIterator, Iterator, Mapping
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 from types import ModuleType
-from typing import Any
 
 import httpx
 import httpx2
@@ -33,6 +31,7 @@ from bast.mcp import PATH
 from bast.mail.transports.memory import MemoryTransport
 from bast.models import registry as models_registry
 from bast.models.base import Model
+from tests.support.mcp import running
 from tests.e2e.doors import Door, Via, tool_headers
 
 SECRET = SecretStr("e2e-tests-secret-key-at-least-32-bytes-long")
@@ -134,32 +133,6 @@ async def client(app: Bast) -> AsyncIterator[httpx.AsyncClient]:
         yield c
 
 
-@asynccontextmanager
-async def _running(app: Bast) -> AsyncGenerator[None]:
-    """`app`'s lifespan, as an ASGI server runs it (the tool door needs it), started in a task of its own."""
-    inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
-    sent: list[dict[str, Any]] = []
-    started = asyncio.Event()
-
-    async def receive() -> dict[str, Any]:
-        return await inbox.get()
-
-    async def send(message: Mapping[str, Any]) -> None:
-        sent.append(dict(message))
-        if message["type"].startswith("lifespan.startup."):
-            started.set()
-
-    task = asyncio.create_task(app({"type": "lifespan", "asgi": {"version": "3.0"}, "state": {}}, receive, send))
-    await inbox.put({"type": "lifespan.startup"})
-    await asyncio.wait_for(started.wait(), timeout=10)
-    assert sent[-1]["type"] == "lifespan.startup.complete", sent
-    try:
-        yield
-    finally:
-        await inbox.put({"type": "lifespan.shutdown"})
-        await asyncio.wait_for(task, timeout=10)
-
-
 @pytest.fixture(params=["rest", "graphql", "tool"])
 async def door(request: pytest.FixtureRequest, app: Bast, client: httpx.AsyncClient) -> AsyncIterator[Door]:
     """The shop through one door; the tool door holds one MCP client for the test (its other ops use REST)."""
@@ -175,7 +148,7 @@ async def door(request: pytest.FixtureRequest, app: Bast, client: httpx.AsyncCli
     async def hold() -> None:
         try:
             async with (
-                _running(app),
+                running(app),
                 httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://shop.test", event_hooks={"request": [tool_headers]}) as http,
                 Client(streamable_http_client(f"http://shop.test{PATH}", http_client=http)) as tools,
             ):

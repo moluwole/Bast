@@ -4,7 +4,7 @@ import httpx
 
 from bast import Bast, Settings
 from bast.mcp import PATH
-from tests.mcp.test_tool_call import TOOLBOX, body, build_toolbox, error, mcp_client, running
+from tests.support.mcp import TOOLBOX, body, build_toolbox, error, mcp_client, running
 
 
 async def test_kernel_only_app_serves_tools_end_to_end(settings: Settings, fresh_process: None) -> None:

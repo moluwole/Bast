@@ -12,6 +12,7 @@ nav:
   - Quickstart: quickstart.md
   - Concepts: concepts.md
   - Features: modules.md
+  - Deploying: deploying.md
   - Known limitations: limitations.md
   - API reference:
       - reference/index.md

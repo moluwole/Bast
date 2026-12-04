@@ -211,9 +211,9 @@ class _TrustingDisk:
 
     def __getattr__(self, method: str) -> object:
         if method == "stream":
-            def stream(path: str, **kwargs: object) -> object:
+            async def stream(path: str, **kwargs: object) -> AsyncIterator[bytes]:
                 self.paths.append(path)
-                return iter(())
+                yield b"chunk"
             return stream
         return self._record
 
@@ -231,7 +231,8 @@ async def test_the_view_refuses_escapes_before_the_driver_sees_them(path: str) -
         with pytest.raises(ValueError):
             await call()
     with pytest.raises(ValueError):
-        view.stream(path)
+        async for _ in view.stream(path):
+            pass
     assert trusting.paths == []
 
 
@@ -240,7 +241,7 @@ async def test_the_view_hands_the_driver_prefixed_paths() -> None:
     view = DiskView(trusting).for_organization(12)  # type: ignore[arg-type]
     await view.read("a/b.txt")
     await view.download_link("org-3/c.txt")
-    view.stream("d.txt")
+    assert [chunk async for chunk in view.stream("d.txt")] == [b"chunk"]
     assert trusting.paths == ["org-12/a/b.txt", "org-12/org-3/c.txt", "org-12/d.txt"]
 
 

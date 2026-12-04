@@ -133,8 +133,10 @@ class DiskView:
     async def read(self, path: str) -> bytes:
         return await self._disk.read(self._path(path))
 
-    def stream(self, path: str, *, chunk_size: int = 65536) -> AsyncIterator[bytes]:
-        return self._disk.stream(self._path(path), chunk_size=chunk_size)
+    async def stream(self, path: str, *, chunk_size: int = 65536) -> AsyncIterator[bytes]:
+        # A generator, like the drivers' streams: a bad path is refused on the first iteration.
+        async for chunk in self._disk.stream(self._path(path), chunk_size=chunk_size):
+            yield chunk
 
     async def exists(self, path: str) -> bool:
         return await self._disk.exists(self._path(path))

@@ -285,6 +285,18 @@ class DiskContract:
         finally:
             await disk.close()
 
+    async def test_stream_refuses_a_bad_path_when_iterated_not_when_called(self) -> None:
+        disk = self.make_disk()
+        try:
+            stream = disk.stream("../escape.txt")  # an async generator: nothing runs yet
+            with pytest.raises(ValueError):
+                await stream.__anext__()
+            missing = disk.stream("missing.txt")
+            with pytest.raises(FileNotFoundError):
+                await missing.__anext__()
+        finally:
+            await disk.close()
+
     async def test_a_refused_path_writes_nothing(self) -> None:
         disk = self.make_disk()
         try:

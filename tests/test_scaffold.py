@@ -111,12 +111,19 @@ def test_new_refuses_non_empty_directory(tmp_path: Path, monkeypatch: pytest.Mon
         ("", "project name is required"),
         ("a/b", "is a path"),
         ("a\\b", "is a path"),
-        ("ABSOLUTE", "is a path"),  # replaced by an absolute path under tmp_path below
         (".", "letters, digits"),
         ("..", "letters, digits"),
         (".hidden", "letters, digits"),
+        ("_private", "letters, digits"),
+        ("acme.", "not ending with '.'"),
         ("my app", "letters, digits"),
         ("a:b", "letters, digits"),
+        ("acme\n", "letters, digits"),
+        ("café", "letters, digits"),
+        ("a" * 256, "at most 255 characters"),
+        ("con", "Windows reserves it"),
+        ("NUL.txt", "Windows reserves it"),
+        ("Com1", "Windows reserves it"),
     ],
 )
 def test_new_refuses_a_name_that_is_not_one_directory_name(
@@ -125,8 +132,6 @@ def test_new_refuses_a_name_that_is_not_one_directory_name(
     work = tmp_path / "work"
     work.mkdir()
     monkeypatch.chdir(work)
-    if name == "ABSOLUTE":
-        name = str(tmp_path / "elsewhere" / "acme")
     result = runner.invoke(main, ["new", name])
     assert result.exit_code != 0
     assert problem in result.output
@@ -134,7 +139,31 @@ def test_new_refuses_a_name_that_is_not_one_directory_name(
     assert sorted(p.name for p in tmp_path.iterdir()) == ["work"]  # nothing written outside it either
 
 
-@pytest.mark.parametrize("name", ["acme", "my-app", "my_app2", "app.v2", "2fa"])
+def test_new_refuses_an_absolute_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    result = runner.invoke(main, ["new", str(tmp_path / "elsewhere" / "acme")])
+    assert result.exit_code != 0
+    assert "is a path" in result.output
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["work"]
+    assert list(work.iterdir()) == []
+
+
+def test_new_refuses_a_symbolic_link(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "linked").symlink_to(outside, target_is_directory=True)
+    monkeypatch.chdir(work)
+    result = runner.invoke(main, ["new", "linked"])
+    assert result.exit_code != 0
+    assert "symbolic link" in result.output
+    assert list(outside.iterdir()) == []
+
+
+@pytest.mark.parametrize("name", ["acme", "my-app", "my_app2", "app.v2", "2fa", "console", "a" * 255])
 def test_new_accepts_a_plain_directory_name(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str) -> None:
     monkeypatch.chdir(tmp_path)
     result = runner.invoke(main, ["new", name])

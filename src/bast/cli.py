@@ -475,22 +475,32 @@ def _template(*parts: str) -> str:
     return source.read_text(encoding="utf-8")
 
 
-_PROJECT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+_PROJECT_NAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9_-])?")
+_MAX_PROJECT_NAME = 255
+# Windows device names, which no directory can have there (with or without an extension: `nul.txt`).
+_RESERVED_PROJECT_NAMES = frozenset(
+    {"con", "prn", "aux", "nul", *(f"com{n}" for n in range(1, 10)), *(f"lpt{n}" for n in range(1, 10))}
+)
 
 
 def _check_project_name(name: str) -> None:
-    """NAME is one directory name in the current directory: never a path, `.`, `..` or a hidden name."""
+    """NAME is one directory name in the current directory, the same on every OS: never a path, `.`,
+    `..`, a hidden name or a Windows device name."""
     if not name:
         raise click.UsageError("A project name is required.")
-    if any(separator in name for separator in ("/", "\\", os.sep, os.altsep) if separator):
+    if "/" in name or "\\" in name:
         raise click.UsageError(
             f"{name!r} is a path; give one directory name and run `panther new` from the folder it should go in."
         )
+    if len(name) > _MAX_PROJECT_NAME:
+        raise click.UsageError(f"A project name is at most {_MAX_PROJECT_NAME} characters long.")
     if not _PROJECT_NAME.fullmatch(name):
         raise click.UsageError(
             f"{name!r} cannot be a project name: use only letters, digits, '.', '_' and '-', "
-            "starting with a letter or digit."
+            "starting with a letter or digit and not ending with '.'."
         )
+    if name.split(".")[0].lower() in _RESERVED_PROJECT_NAMES:
+        raise click.UsageError(f"{name!r} cannot be a project name: Windows reserves it for a device.")
 
 
 @main.command("new")
@@ -499,9 +509,12 @@ def new(name: str) -> None:
     """Create a project directory NAME with no features on and a fresh APP_KEY.
 
     NAME is a single directory name made of letters, digits, '.', '_' and '-', starting with a
-    letter or digit; it is created in the current directory (an existing empty one is used)."""
+    letter or digit, not ending with '.' and not a Windows device name (con, nul, com1, ...). It is
+    created in the current directory; an existing empty directory is used, a symbolic link is not."""
     _check_project_name(name)
     root = Path.cwd() / name
+    if root.is_symlink():
+        raise click.ClickException(f"{name} is a symbolic link; give the name of a new or empty directory.")
     if root.exists() and (not root.is_dir() or any(root.iterdir())):
         raise click.ClickException(f"{name} already exists and is not an empty directory.")
     root.mkdir(parents=True, exist_ok=True)

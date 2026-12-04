@@ -26,7 +26,11 @@ nullable when its type is or when it is not required (a default, `total=False`, 
 Constraints stay the input model's job. The resolver turns the value back into the dict REST would
 have sent (keys as REST accepts them: a string `validation_alias`, else the `alias`, else the
 name; fields the client omitted left out, explicit nulls kept), so validation errors carry the same
-`details` as over REST. A class whose type or field names are not valid GraphQL names, `dict`
+`details` as over REST. String forward references Pydantic has not resolved yet (a model never
+rebuilt) are resolved when the schema is built, as Pydantic would at the model's first validation
+(`_model_fields`), so they are typed whether or not the app rebuilt the model. When one cannot be
+resolved (a class that cannot be found, an annotation that raises), every forward reference of
+that model not resolved yet stays `JSON`, as Pydantic cannot validate the model either. A class whose type or field names are not valid GraphQL names, `dict`
 annotations and anything else without a GraphQL shape stay `JSON`. A field closing a cycle of
 required (non-null, non-list) input object fields is `JSON` too, still non-null, since GraphQL
 refuses a type no finite value fills; its value is passed through with REST keys. Each cycle is
@@ -127,6 +131,9 @@ from bast.serialization import to_jsonable
 from bast.settings import Settings
 
 if TYPE_CHECKING:
+    from pydantic import BaseModel
+    from pydantic.fields import FieldInfo
+
     from bast.models.base import Model, Relation
     from bast.models.query import Page
 
@@ -257,6 +264,28 @@ def _is_object_input(tp: Any) -> bool:
     return isinstance(tp, type) and issubclass(tp, BaseModel) and not issubclass(tp, RootModel) and not is_model_class(tp)
 
 
+def _model_fields(model: "type[BaseModel]") -> "dict[str, FieldInfo]":
+    """`model.model_fields`, with the string forward references of an object input model resolved
+    as Pydantic resolves them when it first validates the model: an incomplete model is rebuilt
+    (`model_rebuild`) against its module and the namespace it was defined in, never this module's.
+
+    Building the schema never fails because of a rebuild. A rebuild that fails, however, leaves
+    the model incomplete and its fields as Pydantic left them: a missing name keeps every
+    forward reference Pydantic had not resolved yet a `ForwardRef` (it resolves them all at once);
+    a name that resolves but cannot be validated (a plain class) is swapped in as that type; either
+    way the field has no GraphQL shape, so it is `JSON`. Pydantic cannot validate such a model
+    either, so the action fails on it over REST too."""
+    if _is_object_input(model) and not model.__pydantic_complete__:
+        try:
+            # `_types_namespace` is private, but the only way to rebuild without Pydantic adding
+            # the calling frame's locals (this function's) to the names it resolves. Should a
+            # release drop it, the call raises and the fields stay `JSON`: never retried without it.
+            model.model_rebuild(raise_errors=False, _types_namespace={})
+        except Exception:  # noqa: BLE001  (any error evaluating an annotation: e.g. `NotGeneric[int]`)
+            logger.debug("Could not resolve the forward references of %s", model.__qualname__, exc_info=True)
+    return model.model_fields
+
+
 _NO_KEY: Final = object()
 
 
@@ -353,7 +382,7 @@ def _input_fields(cls: type) -> list[_InputField] | None:
 
         model = cast(type[BaseModel], cls)
         by_alias = model.model_config.get("validate_by_alias", True) is not False
-        for index, (name, info) in enumerate(model.model_fields.items()):
+        for index, (name, info) in enumerate(_model_fields(model).items()):
             key = _rest_key(name, info, by_alias)
             if key is _NO_KEY:
                 return None
@@ -397,7 +426,7 @@ def _nested_types(tp: Any) -> list[Any]:
         return [tp.__value__]
     if isinstance(tp, type):
         if issubclass(tp, BaseModel):
-            return [info.annotation for info in tp.model_fields.values()]
+            return [info.annotation for info in _model_fields(tp).values()]
         cls = cast(object, tp)
         if _is_typeddict(cls) or dataclasses.is_dataclass(cls) or (issubclass(tp, tuple) and hasattr(cls, "_fields")):
             try:

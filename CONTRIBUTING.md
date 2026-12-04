@@ -87,7 +87,7 @@ uv sync --extra docs
 uv run zensical serve      # http://localhost:8000, rebuilt as you save
 ```
 
-CI builds the site with `uv run zensical build --strict`, which fails on any warning, such as a link to a page that does not exist. Run it before you push. A link from a page in `docs/` to anything outside `docs/` (`examples/`, `bench/`, this file) must be a full GitHub URL, such as `https://github.com/moluwole/Bast/tree/master/examples/shop`: a relative `../` link works on GitHub but not on the site, and a test (`tests/docs/test_site_links.py`) refuses it.
+CI builds the site with `uv run zensical build --strict`, which fails on any warning, such as a link to a page that does not exist. Run it before you push. A link from a page in `docs/` to anything outside `docs/` (`examples/`, `bench/`, this file) must be a full GitHub URL, such as `https://github.com/moluwole/Bast/tree/main/examples/shop`: a relative `../` link works on GitHub but not on the site, and a test (`tests/docs/test_site_links.py`) refuses it.
 
 ### Commit messages
 

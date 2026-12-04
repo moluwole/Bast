@@ -14,7 +14,7 @@ every door enforces the same rules without you wiring them up again.
   call it with `curl`, about ten minutes.
 - [Features](modules.md): the opt-in features (database, auth, organizations, audit, jobs, mail,
   storage), what each needs and gives, and the `panther` commands.
-- [The reference shop](https://github.com/moluwole/Bast/tree/master/examples/shop): a complete
+- [The reference shop](https://github.com/moluwole/Bast/tree/main/examples/shop): a complete
   app, with its own README.
 
 Bast is open source under the MIT license. The code and issues are on

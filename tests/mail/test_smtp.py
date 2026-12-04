@@ -1,8 +1,10 @@
 """The SMTP transport against a fake `smtplib`: the transport test suite, TLS rules, Unicode,
 Bcc handling and error classification."""
 
+import logging
 import smtplib
 import socket
+import ssl
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from email import message_from_bytes, policy
@@ -18,13 +20,14 @@ from bast.mail.testing import TransportContract
 from bast.mail.transport import (
     PermanentMailError,
     RetryableMailError,
+    Sent,
     Transport,
     transport_factory,
 )
 from bast.mail.transports import smtp as smtp_module
 from bast.mail.transports.smtp import SmtpTransport
 
-_STRUCTURAL = {"from", "to", "cc", "reply-to", "subject", "mime-version", "content-type", "content-transfer-encoding"}
+_STRUCTURAL = {"from", "to", "cc", "reply-to", "subject", "date", "message-id", "mime-version", "content-type", "content-transfer-encoding"}
 
 
 @dataclass
@@ -44,6 +47,7 @@ class FakeServer:
     fail_at: dict[str, Exception] = field(default_factory=lambda: {})
     connections: list["FakeSmtp"] = field(default_factory=lambda: [])
     deliveries: list[Delivery] = field(default_factory=lambda: [])
+    refused: dict[str, tuple[int, bytes]] = field(default_factory=lambda: {})  # what send_message returns
 
 
 class FakeSmtp:
@@ -87,7 +91,7 @@ class FakeSmtp:
         self.calls.append(f"send:{'tls' if self.tls else 'clear'}")
         raw = message.as_bytes()
         self.server.deliveries.append(Delivery(message, raw, from_addr, list(to_addrs or [])))
-        return {}
+        return dict(self.server.refused)
 
 
 class FakeSmtpSsl(FakeSmtp):
@@ -262,12 +266,16 @@ async def test_smtp_bcc_not_in_headers(server: FakeServer) -> None:
         ("send", smtplib.SMTPServerDisconnected("dropped")),
         ("send", smtplib.SMTPResponseException(451, b"try later")),
         ("send", smtplib.SMTPDataError(452, b"insufficient storage")),
+        ("send", smtplib.SMTPRecipientsRefused({"a@example.com": (450, b"greylisted")})),
+        ("send", smtplib.SMTPRecipientsRefused({"a@example.com": (450, b"later"), "b@example.com": (550, b"no")})),
+        ("send", smtplib.SMTPSenderRefused(451, b"refused", "x@example.com")),
+        ("login", smtplib.SMTPAuthenticationError(454, b"temporary auth failure")),
     ],
 )
 async def test_smtp_classifies_errors_retryable(server: FakeServer, stage: str, error: Exception) -> None:
     server.fail_at[stage] = error
     with pytest.raises(RetryableMailError) as info:
-        await SmtpTransport(host="mail").send(MESSAGE, sender="app@example.com")
+        await SmtpTransport(host="mail", username="u", password="p").send(MESSAGE, sender="app@example.com")
     assert type(error).__name__ in str(info.value)
 
 
@@ -276,10 +284,10 @@ async def test_smtp_classifies_errors_retryable(server: FakeServer, stage: str, 
     [
         smtplib.SMTPResponseException(550, b"no such user"),
         smtplib.SMTPDataError(554, b"rejected"),
-        smtplib.SMTPRecipientsRefused({"a@example.com": (550, b"no")}),
-        smtplib.SMTPSenderRefused(553, b"bad sender", "x@example.com"),
-        smtplib.SMTPSenderRefused(451, b"refused", "x@example.com"),
+        smtplib.SMTPRecipientsRefused({"a@example.com": (550, b"no"), "b@example.com": (551, b"no")}),
         smtplib.SMTPAuthenticationError(535, b"bad credentials"),
+        smtplib.SMTPSenderRefused(553, b"bad sender", "x@example.com"),
+        ssl.SSLCertVerificationError("certificate verify failed"),
     ],
 )
 async def test_smtp_classifies_errors_permanent(server: FakeServer, error: Exception) -> None:
@@ -312,6 +320,52 @@ async def test_smtp_does_not_block_the_event_loop(server: FakeServer, monkeypatc
     monkeypatch.setattr(FakeSmtp, "send_message", record)
     await asyncio.wait_for(SmtpTransport(host="mail").send(MESSAGE, sender="a@example.com"), 5)
     assert seen == [False]
+
+
+async def test_smtp_partial_refusal_returns_sent_and_logs_a_warning(server: FakeServer, caplog: pytest.LogCaptureFixture) -> None:
+    server.refused = {"b@example.com": (550, b"no such user")}
+    message = Message(to=("a@example.com", "b@example.com"), subject="Hi", text="secret body")
+    with caplog.at_level(logging.WARNING, logger="bast.mail"):
+        result = await SmtpTransport(host="mail").send(message, sender="app@example.com")
+    assert isinstance(result, Sent)
+    [record] = [r for r in caplog.records if r.name == "bast.mail"]
+    assert "1" in record.getMessage() and "550" in record.getMessage()
+    assert "secret body" not in caplog.text and "b@example.com" not in caplog.text
+
+
+async def test_smtp_certificate_failure_message_has_class_only(server: FakeServer) -> None:
+    server.fail_at["connect"] = ssl.SSLCertVerificationError("hostname 'mail' doesn't match")
+    with pytest.raises(PermanentMailError) as info:
+        await SmtpTransport(host="mail").send(MESSAGE, sender="app@example.com")
+    assert "SSLCertVerificationError" in str(info.value) and "doesn't match" not in str(info.value)
+
+
+@pytest.mark.parametrize("sender", ["", "no address here", "<>"])
+async def test_smtp_unparseable_sender_is_permanent_before_connecting(server: FakeServer, sender: str) -> None:
+    with pytest.raises(PermanentMailError, match="sender"):
+        await SmtpTransport(host="mail").send(MESSAGE, sender=sender)
+    assert server.connections == []
+
+
+async def test_smtp_returns_the_message_id_as_provider_id(server: FakeServer) -> None:
+    result = await SmtpTransport(host="mail").send(MESSAGE, sender="App <app@shop.example.com>")
+    [delivery] = server.deliveries
+    message_id = str(delivery.message["Message-ID"])
+    assert message_id.endswith("@shop.example.com>") and result.provider_id == message_id
+
+
+async def test_smtp_returns_a_caller_supplied_message_id(server: FakeServer) -> None:
+    message = Message(to=("a@example.com",), subject="Hi", text="x", headers={"Message-ID": "<mine@example.com>"})
+    result = await SmtpTransport(host="mail").send(message, sender="app@example.com")
+    assert result.provider_id == "<mine@example.com>"
+    assert [str(d.message["Message-ID"]) for d in server.deliveries] == ["<mine@example.com>"]
+
+
+@pytest.mark.parametrize("option", ["port", "timeout"])
+@pytest.mark.parametrize("value", [None, "", "abc"])
+def test_smtp_factory_rejects_a_bad_number_naming_the_option(option: str, value: Any) -> None:
+    with pytest.raises(ConfigurationError, match=option):
+        transport_factory("smtp")({"host": "h", option: value})
 
 
 def test_smtp_factory_is_registered_as_a_built_in() -> None:
@@ -389,6 +443,20 @@ class TestBuildMime:
         assert mime["Bcc"] is None
         assert "welcome" not in mime.as_string() and "campaign" not in mime.as_string()
         assert "d@example.com" not in mime.as_string()
+
+    def test_date_and_message_id_are_added(self) -> None:
+        mime = build_mime(MESSAGE, sender="App <app@shop.example.com>")
+        assert mime["Date"].datetime.utcoffset().total_seconds() == 0  # type: ignore[union-attr]
+        assert str(mime["Message-ID"]).startswith("<") and str(mime["Message-ID"]).endswith("@shop.example.com>")
+
+    def test_caller_supplied_date_and_message_id_are_kept(self) -> None:
+        message = Message(
+            to=("a@example.com",), subject="Hi", text="x",
+            headers={"Date": "Mon, 01 Jan 2024 00:00:00 GMT", "Message-ID": "<mine@example.com>"},
+        )
+        mime = build_mime(message, sender="app@example.com")
+        assert [d.datetime.isoformat() for d in mime.get_all("Date")] == ["2024-01-01T00:00:00+00:00"]  # type: ignore[union-attr]
+        assert mime.get_all("Message-ID") == ["<mine@example.com>"]
 
     def test_message_sender_field_is_not_the_from_header(self) -> None:
         message = Message(to=("a@example.com",), subject="Hi", text="x", sender="override@example.com")

@@ -7,6 +7,7 @@ local relay) gets the message in cleartext.
 """
 
 import asyncio
+import logging
 import smtplib
 import ssl
 from collections.abc import Mapping
@@ -20,25 +21,34 @@ from bast.mail.message import Message
 from bast.mail.mime import build_mime
 from bast.mail.transport import MailError, PermanentMailError, RetryableMailError, Sent
 
+logger = logging.getLogger("bast.mail")
+
 IMPLICIT_TLS_PORT = 465
 
 
+def _kind(code: int) -> type[MailError]:
+    return RetryableMailError if 400 <= code < 500 else PermanentMailError
+
+
 def _classify(error: Exception) -> MailError:
-    """The mail error for an smtplib or socket failure. The message names the class and the SMTP
-    code only: server reply text and credentials never travel in it."""
+    """The mail error for an smtplib or socket failure, by SMTP reply code where there is one. The
+    message names the class and the code only: server reply text and credentials never travel in it."""
     name = type(error).__name__
-    code = getattr(error, "smtp_code", None)
-    if isinstance(error, (smtplib.SMTPRecipientsRefused, smtplib.SMTPSenderRefused, smtplib.SMTPAuthenticationError)):
-        return PermanentMailError(f"SMTP {name}" + (f" ({code})" if code else ""))
-    if isinstance(error, smtplib.SMTPResponseException):
-        # SMTPConnectError (a 4xx greeting or a refused connection) and every other reply by code class.
-        if isinstance(error, smtplib.SMTPConnectError) or 400 <= error.smtp_code < 500:
-            return RetryableMailError(f"SMTP {name} ({error.smtp_code})")
-        return PermanentMailError(f"SMTP {name} ({error.smtp_code})")
+    if isinstance(error, smtplib.SMTPRecipientsRefused):
+        codes = [code for code, _ in error.recipients.values()]
+        # One temporary refusal makes a retry worthwhile (greylisting); all permanent means it cannot help.
+        kind = RetryableMailError if any(400 <= code < 500 for code in codes) else PermanentMailError
+        return kind(f"SMTP {name} ({', '.join(str(code) for code in codes)})")
+    if isinstance(error, smtplib.SMTPConnectError):
+        return RetryableMailError(f"SMTP {name} ({error.smtp_code})")
+    if isinstance(error, smtplib.SMTPResponseException):  # includes SenderRefused and AuthenticationError
+        return _kind(error.smtp_code)(f"SMTP {name} ({error.smtp_code})")
     if isinstance(error, smtplib.SMTPServerDisconnected):
         return RetryableMailError(f"SMTP {name}")
     if isinstance(error, smtplib.SMTPException):
         return PermanentMailError(f"SMTP {name}")  # not supported, helo refused, bad argument: retrying cannot help
+    if isinstance(error, ssl.SSLCertVerificationError):
+        return PermanentMailError(f"SMTP TLS certificate check failed: {name}")  # the same certificate fails again
     return RetryableMailError(f"SMTP connection failed: {name}")  # OSError, timeouts
 
 
@@ -51,18 +61,26 @@ class SmtpTransport:
     timeout: float = 30.0
 
     async def send(self, message: Message, *, sender: str) -> Sent:
-        mime = build_mime(message, sender=sender)
         envelope_from = parseaddr(sender)[1]
+        if "@" not in envelope_from:
+            raise PermanentMailError("The mail sender has no address that SMTP can use as the envelope sender")
+        mime = build_mime(message, sender=sender)
         recipients = [address for _, address in getaddresses([*message.to, *message.cc, *message.bcc])]
         try:
-            await asyncio.to_thread(self._send, mime, envelope_from, recipients)
+            refused = await asyncio.to_thread(self._send, mime, envelope_from, recipients)
         except MailError:
             raise
         except (smtplib.SMTPException, OSError) as error:
             raise _classify(error) from (None if isinstance(error, smtplib.SMTPAuthenticationError) else error)
-        return Sent()
+        if refused:
+            # Some recipients were accepted, so raising would make a retry send to them again.
+            logger.warning(
+                "SMTP refused %d of %d recipients (codes %s)",
+                len(refused), len(recipients), ", ".join(str(code) for code, _ in refused.values()),
+            )
+        return Sent(provider_id=str(mime["Message-ID"]))
 
-    def _send(self, mime: EmailMessage, envelope_from: str, recipients: list[str]) -> None:
+    def _send(self, mime: EmailMessage, envelope_from: str, recipients: list[str]) -> dict[str, tuple[int, bytes]]:
         context = ssl.create_default_context()
         implicit = self.port == IMPLICIT_TLS_PORT
         if implicit:
@@ -84,10 +102,18 @@ class SmtpTransport:
                         "in cleartext (use port 465, or a server that supports STARTTLS)"
                     )
                 smtp.login(self.username, self.password or "")
-            smtp.send_message(mime, from_addr=envelope_from, to_addrs=recipients)
+            return smtp.send_message(mime, from_addr=envelope_from, to_addrs=recipients)
 
     async def close(self) -> None:
         return None  # a connection lives for one send
+
+
+def _number(config: Mapping[str, Any], option: str, default: float) -> float:
+    value = config.get(option, default)
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        raise ConfigurationError(f"The smtp mail transport option {option!r} must be a number, not {value!r}") from None
 
 
 def smtp_factory(config: Mapping[str, Any]) -> SmtpTransport:
@@ -99,8 +125,8 @@ def smtp_factory(config: Mapping[str, Any]) -> SmtpTransport:
         password = password.get_secret_value()
     return SmtpTransport(
         host=str(host),
-        port=int(config.get("port", 587)),
+        port=int(_number(config, "port", 587)),
         username=config.get("username"),
         password=password,
-        timeout=float(config.get("timeout", 30.0)),
+        timeout=float(_number(config, "timeout", 30.0)),
     )

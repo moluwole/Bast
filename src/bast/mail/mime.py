@@ -2,6 +2,7 @@
 (SMTP, SES). Nothing here is specific to one transport."""
 
 from email.message import EmailMessage
+from email.utils import formatdate, make_msgid, parseaddr
 
 from bast.mail.message import Message
 
@@ -19,7 +20,8 @@ def build_mime(message: Message, *, sender: str) -> EmailMessage:
     """The MIME message for `message` sent from `sender`.
 
     `From` is `sender` (the resolved address, not `message.sender`). Bcc recipients get no header
-    and tags are not written: both belong to the envelope or the provider, not the message."""
+    and tags are not written: both belong to the envelope or the provider, not the message.
+    `Date` and `Message-ID` (domain of the sender) are added unless `message.headers` has them."""
     mime = EmailMessage()
     mime["From"] = sender
     mime["To"] = ", ".join(message.to)
@@ -30,6 +32,10 @@ def build_mime(message: Message, *, sender: str) -> EmailMessage:
     mime["Subject"] = message.subject
     for name, value in message.headers.items():
         mime[name] = value
+    if mime["Date"] is None:
+        mime["Date"] = formatdate(usegmt=True)
+    if mime["Message-ID"] is None:
+        mime["Message-ID"] = make_msgid(domain=parseaddr(sender)[1].rpartition("@")[2] or None)
     if message.text is not None:
         mime.set_content(message.text)
         if message.html is not None:

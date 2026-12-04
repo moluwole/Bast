@@ -1,0 +1,147 @@
+"""SQL Server must run with read committed snapshot isolation (RCSI); Bast refuses it otherwise.
+
+Without RCSI a read waits on another transaction's uncommitted write: a request whose actor lookup
+reads a row its own action has changed waits on itself forever. The check runs once per engine, on
+its first connection, so every process (web app with or without lifespan, worker, scheduler, CLI)
+is refused before it runs anything. No other database runs the query. The live test needs SQL
+Server (`TEST_DATABASE_URL`); the rest use a fake driver connection.
+"""
+
+import os
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+import pytest
+from pydantic import SecretStr
+from sqlalchemy import event, make_url, text
+from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.pool import NullPool
+
+from bast.database import engine as bast_engine
+from bast.database.dialect import RCSI_QUERY, require_server_settings
+from bast.database.engine import Database
+from bast.errors import ConfigurationError
+from bast.settings import Settings
+
+ENABLE = "ALTER DATABASE [{name}] SET READ_COMMITTED_SNAPSHOT ON WITH ROLLBACK IMMEDIATE"
+
+
+class FakeCursor:
+    def __init__(self, conn: "FakeDriverConnection") -> None:
+        self.conn = conn
+
+    def execute(self, statement: str) -> None:
+        self.conn.queries.append(statement)
+
+    def fetchone(self) -> tuple[Any, ...] | None:
+        return self.conn.row
+
+    def close(self) -> None:
+        pass
+
+
+class FakeDriverConnection:
+    """The part of a DBAPI connection the check uses: one cursor, one query, one row."""
+
+    def __init__(self, row: tuple[Any, ...] | None = None) -> None:
+        self.row = row
+        self.queries: list[str] = []
+
+    def cursor(self) -> FakeCursor:
+        return FakeCursor(self)
+
+
+def test_rcsi_off_is_refused_with_the_command_that_turns_it_on() -> None:
+    conn = FakeDriverConnection((0, "appdb"))
+    with pytest.raises(ConfigurationError) as refused:
+        require_server_settings("mssql", conn)
+    message = str(refused.value)
+    assert "READ_COMMITTED_SNAPSHOT" in message
+    assert ENABLE.format(name="appdb") in message
+    assert conn.queries == [RCSI_QUERY]
+
+
+def test_rcsi_on_passes() -> None:
+    conn = FakeDriverConnection((1, "appdb"))
+    require_server_settings("mssql", conn)
+    assert conn.queries == [RCSI_QUERY]
+
+
+def test_database_name_is_quoted_in_the_command() -> None:
+    with pytest.raises(ConfigurationError) as refused:
+        require_server_settings("mssql", FakeDriverConnection((0, "odd]name")))
+    assert ENABLE.format(name="odd]]name") in str(refused.value)
+
+
+@pytest.mark.parametrize("dialect", ["postgresql", "mysql", "mariadb", "sqlite", "oracle"])
+def test_other_databases_run_no_query(dialect: str) -> None:
+    conn = FakeDriverConnection((0, "x"))
+    require_server_settings(dialect, conn)
+    assert conn.queries == []
+
+
+@pytest.mark.parametrize(
+    ("url", "listens"),
+    [
+        ("mssql+aioodbc://u:p@h/db?driver=ODBC+Driver+18+for+SQL+Server", True),
+        ("postgresql+asyncpg://u:p@h/db", False),
+        ("mysql+asyncmy://u:p@h/db", False),
+        ("sqlite+aiosqlite://", False),
+    ],
+)
+def test_only_sql_server_engines_check_on_first_connect(url: str, listens: bool) -> None:
+    if url.startswith("mssql"):
+        try:
+            import pyodbc  # noqa: F401  # pyright: ignore[reportUnusedImport]
+        except ImportError:
+            pytest.skip("the SQL Server driver needs the system ODBC library")
+    database = Database(url, Settings(app_key=SecretStr("k" * 32)))
+    assert event.contains(database.engine.sync_engine, "first_connect", bast_engine._check_server_settings) is listens  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_first_connect_refusal_reaches_the_caller(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The ConfigurationError raised in the listener is what `connect()` raises (not wrapped)."""
+    database = Database(f"sqlite+aiosqlite:///{tmp_path}/x.db", Settings(app_key=SecretStr("k" * 32)))
+
+    def refuse(dbapi_connection: Any, record: Any) -> None:
+        raise ConfigurationError("READ_COMMITTED_SNAPSHOT is off (test)")
+
+    event.listen(database.engine.sync_engine, "first_connect", refuse)
+    try:
+        with pytest.raises(ConfigurationError, match="READ_COMMITTED_SNAPSHOT"):
+            async with database.engine.connect():
+                pass
+    finally:
+        await database.engine.dispose()
+
+
+@pytest.mark.skipif(
+    make_url(os.environ.get("TEST_DATABASE_URL") or "sqlite://").get_backend_name() != "mssql",
+    reason="needs SQL Server",
+)
+async def test_live_sql_server_without_rcsi_is_refused_and_with_it_starts() -> None:
+    """A throwaway database, created with RCSI off (SQL Server's default), then turned on."""
+    url = make_url(os.environ["TEST_DATABASE_URL"])
+    name = f"bast_rcsi_{uuid4().hex[:8]}"
+    admin = create_async_engine(url, poolclass=NullPool, isolation_level="AUTOCOMMIT")
+    settings = Settings(app_key=SecretStr("k" * 32))
+    try:
+        async with admin.connect() as conn:
+            await conn.execute(text(f"CREATE DATABASE [{name}]"))
+        database = Database(url.set(database=name).render_as_string(hide_password=False), settings)
+        try:
+            with pytest.raises(ConfigurationError) as refused:
+                async with database.session() as session:
+                    await session.execute(text("SELECT 1"))
+            assert ENABLE.format(name=name) in str(refused.value)
+            async with admin.connect() as conn:
+                await conn.execute(text(ENABLE.format(name=name)))
+            async with database.session() as session:  # the check runs again: the first connect failed
+                assert (await session.execute(text("SELECT 1"))).scalar_one() == 1
+        finally:
+            await database.engine.dispose()
+    finally:
+        async with admin.connect() as conn:
+            await conn.execute(text(f"IF DB_ID('{name}') IS NOT NULL DROP DATABASE [{name}]"))
+        await admin.dispose()

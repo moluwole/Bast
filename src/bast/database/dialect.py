@@ -14,6 +14,9 @@ after every value, in either direction, on every supported database:
 
 `like_contains(text)` is the LIKE pattern for "contains `text`", escaped for every database.
 
+`require_server_settings(name, dbapi_connection)` refuses SQL Server without read committed snapshot isolation
+(run once, when the engine first connects).
+
 Both `nulls_last` forms define the same order: a null rank (non-null before null) first, then the value in the
 requested direction. The keyset cursor in `bast.models.query` compares in exactly that order.
 """
@@ -27,6 +30,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.sql import operators
 
 from bast._dialects import NAIVE_UTC, NON_TRANSACTIONAL_DDL
+from bast.errors import ConfigurationError
 
 NATIVE_NULLS_LAST: Final[frozenset[str]] = frozenset({"postgresql", "sqlite", "oracle"})
 """Dialects whose SQL has `NULLS LAST`; every other dialect gets the portable `CASE` key."""
@@ -94,3 +98,36 @@ def like_contains(text: str) -> str:
     for special in _LIKE_SPECIAL:
         text = text.replace(special, LIKE_ESCAPE + special)
     return f"%{text}%"
+
+
+
+RCSI_QUERY: Final = "SELECT is_read_committed_snapshot_on, DB_NAME() FROM sys.databases WHERE name = DB_NAME()"
+"""Whether the connected SQL Server database has read committed snapshot isolation on, and its name.
+SQL Server always shows a login the row of the database it is connected to."""
+
+_RCSI_REQUIRED: Final = (
+    "SQL Server database {name} has READ_COMMITTED_SNAPSHOT off; Bast requires it on (read committed "
+    "snapshot isolation: without it a read waits on another transaction's uncommitted write, and a "
+    "request can wait on itself). Turn it on (needs exclusive access; open transactions are rolled back):\n"
+    "    ALTER DATABASE [{quoted}] SET READ_COMMITTED_SNAPSHOT ON WITH ROLLBACK IMMEDIATE"
+)
+
+
+def require_server_settings(dialect_name: str, dbapi_connection: Any) -> None:
+    """Refuse a database whose settings Bast cannot run on: SQL Server without read committed snapshot
+    isolation (RCSI), with the command that turns it on. Every other dialect runs no query.
+
+    `dbapi_connection` is the driver's connection (the engine's first-connect event passes it)."""
+    if dialect_name != "mssql":
+        return
+    cursor = dbapi_connection.cursor()
+    try:
+        cursor.execute(RCSI_QUERY)
+        row = cursor.fetchone()
+    finally:
+        cursor.close()
+    if row is None:  # not expected: the connected database's own row is always visible
+        raise ConfigurationError("Could not read READ_COMMITTED_SNAPSHOT for this SQL Server database; Bast requires it on")
+    on, name = row
+    if not on:
+        raise ConfigurationError(_RCSI_REQUIRED.format(name=name, quoted=str(name).replace("]", "]]")))

@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, a
 from sqlalchemy.orm import Session
 
 from bast._dialects import MYSQL_FAMILY
+from bast.database.dialect import require_server_settings
 from bast.errors import ConfigurationError
 from bast.settings import Settings, get_settings
 
@@ -42,6 +43,11 @@ def _set_strict_sql_mode(dbapi_connection: Any, _record: Any) -> None:
         cursor.close()
 
 
+def _check_server_settings(dbapi_connection: Any, _record: Any) -> None:
+    """`first_connect` listener (SQL Server only): ConfigurationError when RCSI is off."""
+    require_server_settings("mssql", dbapi_connection)
+
+
 class BastSession(Session):
     """The session class behind every Bast session; tenancy checks listen on its flushes."""
 
@@ -53,6 +59,10 @@ class Database:
         self.engine: AsyncEngine = create_async_engine(url, **options)
         if self.engine.dialect.name in MYSQL_FAMILY:
             event.listen(self.engine.sync_engine, "connect", _set_strict_sql_mode)
+        if self.engine.dialect.name == "mssql":
+            # Once per engine, on its first connection (again if that fails): every process that uses
+            # the database (web app, worker, scheduler, CLI) is refused before it runs anything.
+            event.listen(self.engine.sync_engine, "first_connect", _check_server_settings)
         self._sessions = async_sessionmaker(
             self.engine, expire_on_commit=False, sync_session_class=BastSession
         )

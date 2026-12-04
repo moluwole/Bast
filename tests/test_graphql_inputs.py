@@ -8,6 +8,7 @@ dict REST would have sent, so `run_action` validates it exactly as for REST.
 import os
 import subprocess
 import sys
+import types
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import datetime
@@ -1071,3 +1072,246 @@ async def test_a_json_closing_field_reaches_the_action_as_over_rest(knot_client:
     assert body == {"data": {"takeKnot": "top/leaf"}}, body
     over_graphql, over_rest = received
     assert (over_graphql.label, over_graphql.loop.knot.label) == (over_rest.label, over_rest.loop.knot.label) == ("top", "leaf")
+
+
+# --- string forward references Pydantic has not resolved yet ---------------------------------------
+#
+# A model annotated with a string naming a class defined after it stays incomplete until it is
+# rebuilt (Pydantic does that lazily, at its first validation). The schema resolves it as Pydantic
+# would, so the field is typed whether or not the app happened to rebuild the model. Each test runs
+# the classes in a fresh module, so no other test can have rebuilt them first.
+
+FORWARD_SOURCE = '''
+from typing import TypedDict
+
+from pydantic import BaseModel, Field
+
+from bast import Action, Context
+
+received = []
+
+
+class Basket(TypedDict):
+    """A TypedDict whose key names a model defined after it."""
+
+    order: "Order"
+
+
+class Order(BaseModel):
+    """Names `Customer` before it exists, and is never rebuilt."""
+
+    reference: str = Field(validation_alias="ref", min_length=2)
+    customer: "Customer"
+    gift: "Customer | None" = None
+
+
+class Customer(BaseModel):
+    name: str = Field(min_length=1)
+    last_order: Order | None = None
+
+
+class Alpha(BaseModel):
+    """A required cycle through a forward reference: `Alpha.beta` -> `Beta.alpha` -> `Alpha`."""
+
+    beta: "Beta"
+
+
+class Beta(BaseModel):
+    alpha: Alpha
+
+
+class Dangling(BaseModel):
+    """Names a class that does not exist anywhere."""
+
+    label: str
+    ghost: "Nowhere"
+    maybe: "Nowhere | None" = None
+
+
+class TakeOrder(Action):
+    """Take an order (and report what the action received)."""
+
+    policy = "public"
+
+    async def handle(self, ctx: Context, order: Order, basket: Basket | None = None) -> str:
+        received.append((order, basket))
+        return order.customer.name
+
+
+class Spin(Action):
+    """Spin."""
+
+    policy = "public"
+
+    async def handle(self, ctx: Context, alpha: Alpha) -> None:
+        return None
+
+
+class Dangle(Action):
+    """Dangle."""
+
+    policy = "public"
+
+    async def handle(self, ctx: Context, dangling: Dangling | None = None) -> int:
+        return 0
+'''
+
+_forward_modules = iter(range(1_000_000))
+
+
+def forward_module(monkeypatch: pytest.MonkeyPatch) -> Any:
+    """`FORWARD_SOURCE` run as a new module (so its models have never been rebuilt)."""
+    name = f"tests._forward_refs_{next(_forward_modules)}"
+    module = types.ModuleType(name)
+    monkeypatch.setitem(sys.modules, name, module)
+    exec(FORWARD_SOURCE, module.__dict__)  # noqa: S102
+    assert not module.Order.__pydantic_complete__ and not module.Alpha.__pydantic_complete__
+    return module
+
+
+def test_mutually_referencing_models_are_typed_without_a_rebuild(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = forward_module(monkeypatch)
+    sdl = sdl_for(module.TakeOrder)
+    assert "takeOrder(order: OrderInput!, basket: BasketInput): String" in sdl
+    order = block(sdl, "input OrderInput") + "\n"
+    assert "  customer: CustomerInput!\n" in order and "  gift: CustomerInput\n" in order
+    assert "  lastOrder: OrderInput\n" in block(sdl, "input CustomerInput") + "\n"
+    assert "JSON" not in sdl
+
+
+def test_a_typed_dict_key_naming_a_later_model_is_typed(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = forward_module(monkeypatch)
+    sdl = sdl_for(module.TakeOrder)
+    assert "  order: OrderInput!\n" in block(sdl, "input BasketInput") + "\n"
+    assert "  customer: CustomerInput!\n" in block(sdl, "input OrderInput") + "\n"
+
+
+def test_a_required_cycle_through_a_forward_reference_is_closed_by_the_name_rule(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = forward_module(monkeypatch)
+    sdl = sdl_for(module.Spin)
+    # `AlphaInput` has the smallest name: walked from it, `BetaInput.alpha` closes the cycle.
+    assert "  beta: BetaInput!\n" in block(sdl, "input AlphaInput") + "\n"
+    assert "  alpha: JSON!\n" in block(sdl, "input BetaInput") + "\n"
+
+
+async def test_an_unresolvable_reference_stays_json(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    module = forward_module(monkeypatch)
+    sdl = sdl_for(module.Dangle)
+    dangling = block(sdl, "input DanglingInput") + "\n"
+    assert "  label: String!\n" in dangling and "  ghost: JSON!\n" in dangling and "  maybe: JSON\n" in dangling
+    assert not module.Dangling.__pydantic_complete__  # the failed rebuild left it as it was
+    sys.modules.pop(APP_MODULE, None)
+    app = Bast(modules=[APP_MODULE], features=ALL_FEATURES, settings=_settings(tmp_path))  # starts all the same
+    try:
+        assert "input DanglingInput {" in str(app.graphql_schema)
+    finally:
+        await app.database.engine.dispose()
+        bast_db.reset()
+
+
+class Odd(BaseModel):
+    opaque: "Opaque"  # resolves (later), but to a type Pydantic cannot validate
+
+
+class Opaque:
+    """A plain class: Pydantic has no schema for it."""
+
+
+def test_a_reference_to_a_type_pydantic_cannot_validate_does_not_crash() -> None:
+    """An action using `Odd` is refused when it is defined; describing the class directly must
+    still not raise (the field stays a `ForwardRef`, so `JSON`)."""
+    fields = graphql_door._model_fields(Odd)  # pyright: ignore[reportPrivateUsage]
+    assert not Odd.__pydantic_complete__ and list(fields) == ["opaque"]
+
+
+def test_a_local_class_named_before_it_exists_stays_json() -> None:
+    """Pydantic keeps the namespace of the function a model is defined in as it was then, so a
+    local class defined after it cannot be found later (Pydantic itself cannot validate the model
+    until it is rebuilt where that name exists): the field stays `JSON`."""
+
+    class Early(BaseModel):
+        late: "Late"
+
+    class Late(BaseModel):
+        value: int
+
+    class Hold(Action):
+        """Hold."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context, early: Early) -> None:
+            return None
+
+    assert Late.model_fields  # defined, but after `Early`
+    sdl = sdl_for(Hold)
+    assert "  late: JSON!\n" in block(sdl, "input EarlyInput") + "\n"
+
+
+def test_forward_references_give_the_same_schema_on_every_build(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = forward_module(monkeypatch)
+    first = sdl_for(module.TakeOrder, module.Spin, module.Dangle)
+    assert sdl_for(module.TakeOrder, module.Spin, module.Dangle) == first
+    reordered = sdl_for(module.Dangle, module.Spin, module.TakeOrder)
+    assert reordered.split("type Mutation", 1)[0] == first.split("type Mutation", 1)[0]
+    script = (
+        "import sys, types\n"
+        "from bast import graphql as g\n"
+        "from bast.actions import spec_for\n"
+        "from tests.test_graphql_inputs import FORWARD_SOURCE\n"
+        "module = types.ModuleType('forward'); sys.modules['forward'] = module\n"
+        "exec(FORWARD_SOURCE, module.__dict__)\n"
+        "print(g.build_schema([spec_for(module.TakeOrder), spec_for(module.Spin), spec_for(module.Dangle)]))\n"
+    )
+    root = Path(__file__).resolve().parent.parent
+    outputs: set[str] = set()
+    for seed in ("0", "1", "12345"):
+        env = {**os.environ, "PYTHONHASHSEED": seed}
+        done = subprocess.run([sys.executable, "-c", script], cwd=root, env=env, capture_output=True, text=True, check=False)
+        assert done.returncode == 0, done.stderr
+        outputs.add(done.stdout)
+    assert outputs == {first + "\n"}
+
+
+@pytest.fixture
+async def forward_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[tuple[httpx.AsyncClient, Any]]:
+    module = forward_module(monkeypatch)
+    sys.modules.pop(APP_MODULE, None)
+    app = Bast(modules=[APP_MODULE], features=ALL_FEATURES, settings=_settings(tmp_path))
+    engine = app.database.engine
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(registry.metadata.create_all)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as c:
+            yield c, module
+    finally:
+        async with engine.begin() as conn:
+            await conn.run_sync(registry.metadata.drop_all)
+        await engine.dispose()
+        bast_db.reset()
+
+
+TAKE_ORDER = "mutation($order: OrderInput!, $basket: BasketInput) { takeOrder(order: $order, basket: $basket) }"
+
+
+async def test_forward_referenced_inputs_behave_as_over_rest(forward_client: tuple[httpx.AsyncClient, Any]) -> None:
+    client, module = forward_client
+    graphql_order = {"reference": "r1", "customer": {"name": "Ada", "lastOrder": {"reference": "r0", "customer": {"name": "Bo"}}}}
+    rest_order = {"ref": "r1", "customer": {"name": "Ada", "last_order": {"ref": "r0", "customer": {"name": "Bo"}}}}
+    body = await gql(client, TAKE_ORDER, order=graphql_order, basket={"order": {"reference": "r2", "customer": {"name": "Cy"}}})
+    assert body == {"data": {"takeOrder": "Ada"}}, body
+    rest = await client.post(
+        "/api/take-order", json={"order": rest_order, "basket": {"order": {"ref": "r2", "customer": {"name": "Cy"}}}}
+    )
+    assert rest.status_code == 200, rest.text
+    (over_graphql, graphql_basket), (over_rest, rest_basket) = module.received
+    assert over_graphql == over_rest and graphql_basket == rest_basket
+    assert isinstance(over_graphql.customer, module.Customer) and over_graphql.customer.last_order.reference == "r0"
+
+    invalid = await gql(client, TAKE_ORDER, order={"reference": "x", "customer": {"name": "", "lastOrder": None}})
+    rest_invalid = await client.post("/api/take-order", json={"order": {"ref": "x", "customer": {"name": "", "last_order": None}}})
+    assert rest_invalid.status_code == 422, rest_invalid.text
+    rest_details = rest_invalid.json()["error"]["details"]
+    assert codes(invalid) == ["validation_error"]
+    assert invalid["errors"][0]["extensions"]["details"] == rest_details
+    assert sorted(tuple(d["loc"]) for d in rest_details) == [("order", "customer", "name"), ("order", "ref")]

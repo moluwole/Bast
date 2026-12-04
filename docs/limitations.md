@@ -25,6 +25,9 @@ Bast 2 is a first release. Know these before you depend on it:
   accepts other shapes, only receives the declared shape over GraphQL. A few aliasing configurations
   keep the field as `JSON`, and so does the field closing a cycle of required object fields (such
   as `next: "Chain"` on `Chain`, which GraphQL cannot type): its value is written with REST keys.
+  A string forward reference is resolved when the schema is built, as Pydantic resolves it at the
+  model's first validation (rebuilding the model); one naming a class that cannot be found (such as
+  a local class defined after the model) stays `JSON`.
 - Mail is sent through named mailers (`config/mail.py`, `MAIL_MAILER`). Without the `jobs` feature it is
   sent in the request after the commit: a slow provider shows up as request latency, and a failed
   send is logged, not raised. With `jobs` it is queued on the `mail` queue (which `panther worker`

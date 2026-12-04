@@ -15,6 +15,7 @@ from typing import Any
 import httpx
 import pytest
 from pydantic import SecretStr
+from sqlalchemy import event as sa_event
 
 from bast import Action, Bast, Context, Settings, events
 from bast import pipeline
@@ -232,6 +233,21 @@ async def app(tmp_path: Path, fresh_process: None) -> AsyncIterator[Bast]:
             await _write_user("hanging")
             FOLLOW_UPS.append("hanging")
             await asyncio.sleep(30)
+            return {}
+
+    class RefusesAtCommit(Action):
+        """The refusal comes from a flush listener while the action's context commits, after it left."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context) -> dict[str, Any]:
+            def refuse(session: Any, flush_context: Any, instances: Any) -> None:
+                raise Unauthenticated("refused").after_rollback(
+                    _counting("at-commit"), actor=system("test-follow-up"), label="test.at_commit"
+                )
+
+            sa_event.listen(ctx.session.sync_session, "before_flush", refuse, once=True)
+            ctx.session.add(User(email="pending@example.com", password_hash="x", name="pending"))
             return {}
 
     @events.on("test.followed_up")
@@ -461,7 +477,8 @@ async def test_follow_ups_survive_a_time_limit_that_ends_during_the_rollback(
     app: Bast, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The action refuses just inside its limit, the rollback is slow, and the limit turns the refusal
-    into a TimeoutError: the refusal's follow-ups still run (under the floor), found in the chain."""
+    into a TimeoutError: the refusal's follow-ups still run (under the floor). They were recorded as the
+    refusal left the action's context, before the rollback."""
     from sqlalchemy.ext.asyncio.session import AsyncSessionTransaction
 
     real = AsyncSessionTransaction.__aexit__
@@ -575,3 +592,21 @@ async def test_an_ordinary_error_s_failed_audit_still_surfaces(app: Bast, monkey
     _failing_for(monkeypatch, "failing_follow_up")
     with pytest.raises(RuntimeError, match="audit store down"):
         await _internal("failing_follow_up")
+
+
+async def test_a_refusal_raised_while_the_action_commits_runs_its_follow_up_once(app: Bast) -> None:
+    with pytest.raises(Unauthenticated):
+        await _internal("refuses_at_commit")
+    assert FOLLOW_UPS == ["at-commit"]
+    audit = await _audit()
+    assert audit.count(("test.at_commit", "succeeded", None)) == 1
+    assert "pending" not in await _names()
+
+
+async def test_committed_follow_ups_events_are_dispatched_when_the_action_s_audit_fails(
+    app: Bast, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _failing_for(monkeypatch, "two_follow_ups")
+    with pytest.raises(RuntimeError, match="audit store down"):  # auditing fails closed
+        await _internal("two_follow_ups", {"mode": "plain"})
+    assert len(SEEN) == 1  # the first follow-up committed: its event is still dispatched

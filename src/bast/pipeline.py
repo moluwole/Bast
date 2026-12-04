@@ -223,31 +223,37 @@ async def _finish_failed(
     follow-ups emitted.
 
     The audit entry and the release happen whatever the follow-ups do. When one raises a BaseException
-    (a cancellation), the events of those that already committed are still dispatched (shielded) and
-    the BaseException propagates. A pending BaseException (that one, or the action's own cancellation)
+    (a cancellation), or the action's audit write fails, the events of the follow-ups that already
+    committed are still dispatched (shielded) and the error propagates. A pending BaseException (that one, or the action's own cancellation)
     always propagates: a failure to write the action's audit entry is then logged. Otherwise auditing
     fails closed: the failure to write it is what surfaces."""
     emitted: list[tuple[str, Any]] = []
     pending: BaseException | None = None if isinstance(exc, Exception) else exc
-    completed = False
     try:
-        await _run_follow_ups(follow_ups, via, deadline, emitted)
-        completed = True
-    except BaseException as stopped:
-        pending = stopped
-        raise
-    finally:
         try:
+            # Those recorded as the error left the action, and those of the exact error received: one
+            # raised while the context committed (a flush listener's refusal) left after the recorder had
+            # exited. The recorder consumed what it took, so nothing runs twice; no chain is walked.
+            follow_ups = [*follow_ups, *_take_follow_ups(exc)]
+            await _run_follow_ups(follow_ups, via, deadline, emitted)
+        except BaseException as stopped:
+            pending = stopped
+            raise
+        finally:
             try:
                 await audit()
             except Exception:
                 if pending is None:
-                    raise
+                    raise  # auditing fails closed
                 logger.exception("Could not audit failed action %r; %s propagates", action, type(pending).__name__)
-        finally:
-            await _release_request()
-            if not completed and emitted:
-                await asyncio.shield(dispatch(emitted))
+            finally:
+                await _release_request()
+    except BaseException:
+        # A follow-up was cancelled, or the action's audit write failed: the events of the follow-ups
+        # that committed are still dispatched, and the error propagates.
+        if emitted:
+            await asyncio.shield(dispatch(emitted))
+        raise
     await dispatch(emitted)
 
 

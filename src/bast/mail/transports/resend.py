@@ -4,6 +4,7 @@ No Resend SDK."""
 from __future__ import annotations
 
 import base64
+import logging
 import re
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
@@ -11,13 +12,15 @@ from typing import TYPE_CHECKING, Any
 from bast.errors import ConfigurationError
 from bast.mail.message import Message
 from bast.mail.mime import check_attachments
-from bast.mail.transport import PermanentMailError, Sent
+from bast.mail.transport import Sent
 from bast.mail.transports.http import HttpSession, check_endpoint, require_httpx
 
 if TYPE_CHECKING:
     import httpx
 
-# Resend tag names and values: ASCII letters, numbers, underscores and dashes, at most 256 characters.
+logger = logging.getLogger("bast.mail")
+
+# Resend tag names and values (others are dropped, logged by name at debug level): ASCII letters, numbers, underscores and dashes, at most 256 characters.
 _TAG = re.compile(r"[A-Za-z0-9_-]{1,256}")
 
 
@@ -40,12 +43,12 @@ class ResendTransport:
 
     async def send(self, message: Message, *, sender: str) -> Sent:
         check_attachments(message)
+        tags: list[dict[str, str]] = []
         for name, value in message.tags.items():
-            if not _TAG.fullmatch(name) or not _TAG.fullmatch(value):
-                raise PermanentMailError(
-                    f"Resend refuses the tag {name!r}: tag names and values may hold only ASCII letters, "
-                    "numbers, underscores and dashes (up to 256 characters)"
-                )
+            if _TAG.fullmatch(name) and _TAG.fullmatch(value):
+                tags.append({"name": name, "value": value})
+            else:  # tags are optional metadata: send without this one, as SES does
+                logger.debug("Resend cannot carry the tag %r; sending without it", name)
         body: dict[str, Any] = {"from": sender, "to": list(message.to)}
         if message.cc:
             body["cc"] = list(message.cc)
@@ -69,8 +72,8 @@ class ResendTransport:
                 }
                 for a in message.attachments
             ]
-        if message.tags:
-            body["tags"] = [{"name": name, "value": value} for name, value in message.tags.items()]
+        if tags:
+            body["tags"] = tags
         return await self._session.post(
             f"{self.endpoint}/emails", headers={"Authorization": f"Bearer {self._key}"}, json=body
         )

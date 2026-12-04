@@ -93,13 +93,24 @@ async def test_resend_minimal_request_has_only_the_needed_fields() -> None:
 
 
 @pytest.mark.parametrize("tags", [{"bad tag": "v"}, {"k": "has space"}, {"café": "v"}, {"k": "é"}, {"k": ""}, {"": "v"}, {"a.b": "v"}])
-async def test_resend_refuses_tags_it_cannot_carry(tags: dict[str, str]) -> None:
+async def test_resend_sends_without_tags_it_cannot_carry(tags: dict[str, str]) -> None:
     backend = Backend(OK)
     transport = ResendTransport(KEY, client=backend.client())
-    with pytest.raises(PermanentMailError, match="tag"):
-        await transport.send(Message(to=("a@example.com",), subject="Hi", text="x", tags=tags), sender="n@example.com")
+    result = await transport.send(Message(to=("a@example.com",), subject="Hi", text="x", tags=tags), sender="n@example.com")
     await transport.close()
-    assert backend.requests == []
+    assert isinstance(result, Sent)
+    assert "tags" not in json.loads(backend.requests[0].content)
+
+
+async def test_resend_drops_tags_it_cannot_carry_and_sends_the_rest(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG, logger="bast.mail")
+    backend = Backend(OK)
+    transport = ResendTransport(KEY, client=backend.client())
+    message = Message(to=("a@example.com",), subject="Hi", text="x", tags={"order id": "a/b", "tier": "pro_plan-1", "é": "v"})
+    await transport.send(message, sender="n@example.com")
+    await transport.close()
+    assert json.loads(backend.requests[0].content)["tags"] == [{"name": "tier", "value": "pro_plan-1"}]
+    assert "order id" in caplog.text and "a/b" not in caplog.text
 
 
 @pytest.mark.parametrize(

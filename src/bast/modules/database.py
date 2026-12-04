@@ -1,5 +1,6 @@
 """The `database` feature: the async engine, every context's session, and record parameters."""
 
+import logging
 from typing import TYPE_CHECKING, Final, override
 
 from bast.errors import ConfigurationError
@@ -9,6 +10,8 @@ from bast.settings import Settings
 
 if TYPE_CHECKING:
     from bast.app import Bast
+
+logger = logging.getLogger("bast.database")
 
 # The async driver a DATABASE_URL scheme names: (import name, install extra).
 DRIVERS: Final[dict[str, tuple[str, str]]] = {
@@ -20,6 +23,10 @@ DRIVERS: Final[dict[str, tuple[str, str]]] = {
     "mssql+aioodbc": ("aioodbc", "mssql"),
     "oracle+oracledb": ("oracledb", "oracle"),
 }
+
+
+UNBOUNDED_LOCK_WAITS: Final[dict[str, str]] = {"postgresql": "PostgreSQL", "mssql": "SQL Server"}
+"""Databases whose lock waits never end by default: a start-up warning when `DATABASE_LOCK_TIMEOUT` is unset."""
 
 
 class DatabaseModule(Module):
@@ -44,6 +51,13 @@ class DatabaseModule(Module):
         url = app.settings.database_url
         assert url is not None  # check() refused a missing one
         app.database = configure(url, app.settings)  # connects on first use
+        dialect = app.database.engine.dialect.name
+        if dialect in UNBOUNDED_LOCK_WAITS and app.settings.database_lock_timeout is None:
+            logger.warning(
+                "DATABASE_LOCK_TIMEOUT is not set: on %s a statement waits for a lock with no limit, so a stuck "
+                "transaction can hang requests. Set it (in seconds) to bound lock waits",
+                UNBOUNDED_LOCK_WAITS[dialect],
+            )
         hooks.session = DatabaseSessions()
         hooks.records = DatabaseRecords()
 

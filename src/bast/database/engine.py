@@ -1,5 +1,6 @@
 """Async database engine and session factory."""
 
+import re
 from typing import Any, Final
 
 from sqlalchemy import event
@@ -19,6 +20,63 @@ STRICT_SQL_MODE: Final = (
 so an overlong value is refused instead of silently truncated."""
 
 
+MYSQL_CHARSET: Final = "utf8mb4"
+"""The connection character set Bast needs on MySQL and MariaDB: the columns are utf8mb4 (`bast.models.fields`)."""
+
+_ODBC_SPECIAL: Final = ("&", ";", "#")
+_ODBC_PASSWORD: Final = re.compile(r"(?:^|;)\s*(?:PWD|PASSWORD)\s*=\s*(\{(?:[^}]|\}\})*\}|[^;]*)", re.IGNORECASE)
+_UNENCODED_PASSWORD: Final = (
+    "DATABASE_URL: the SQL Server password has an unencoded '&', ';' or '#', which the URL and the ODBC "
+    "driver read differently (part of the password is lost, or shown). Percent-encode it "
+    "(urllib.parse.quote_plus), or percent-encode the whole odbc_connect value"
+)
+
+
+def connection_url(url: "str | URL") -> URL:
+    """The URL Bast connects with (the engine, and the migration environment): `url` as given, except that
+
+    - MySQL and MariaDB get `charset=utf8mb4` when the URL names none, and a URL that names another
+      charset (`utf8`, `utf8mb3`, `latin1`, ...) is refused: text would be stored, and compared, unlike on
+      every other database;
+    - on SQL Server, a password with an unencoded `&`, `;` or `#` (in the user part or in `odbc_connect`)
+      is refused, with how to fix it.
+
+    ConfigurationError never shows the URL or its password."""
+    raw = url if isinstance(url, str) else url.render_as_string(hide_password=False)
+    parsed = make_url(url)
+    backend = parsed.get_backend_name()
+    if backend == "mssql":
+        _refuse_unencoded_odbc_password(raw)
+    if backend in MYSQL_FAMILY:
+        charset = parsed.query.get("charset")
+        if charset is None:
+            return parsed.update_query_dict({"charset": MYSQL_CHARSET})
+        if not isinstance(charset, str) or charset.lower() != MYSQL_CHARSET:
+            raise ConfigurationError(
+                f"DATABASE_URL names a charset other than {MYSQL_CHARSET}; Bast needs {MYSQL_CHARSET} on MySQL and "
+                f"MariaDB: use charset={MYSQL_CHARSET}, or leave it out"
+            )
+    return parsed
+
+
+def _refuse_unencoded_odbc_password(raw: str) -> None:
+    rest = raw.split("://", 1)[-1]
+    at, query = rest.find("@"), rest.find("?")
+    if at != -1 and (query == -1 or at < query):
+        userinfo = rest[:at]
+        if ":" in userinfo and any(special in userinfo.split(":", 1)[1] for special in _ODBC_SPECIAL):
+            raise ConfigurationError(_UNENCODED_PASSWORD)
+    marker = rest.lower().find("odbc_connect=")
+    if marker == -1:
+        return
+    value = rest[marker + len("odbc_connect=") :]  # to the end: an unencoded `&` would end it early
+    if "#" in value:
+        raise ConfigurationError(_UNENCODED_PASSWORD)
+    for password in _ODBC_PASSWORD.findall(value):  # only when written unencoded (`PWD=`, not `PWD%3D`)
+        if any(special in password.strip("{}") for special in ("&", "#")):
+            raise ConfigurationError(_UNENCODED_PASSWORD)
+
+
 def engine_options(url: URL, settings: Settings) -> dict[str, Any]:
     """The `create_async_engine` options for `url`: pool sizing and pre-ping for server databases
     (SQLite keeps its own pool). MySQL/MariaDB strictness is a `connect` listener on the engine (`Database`)."""
@@ -30,6 +88,7 @@ def engine_options(url: URL, settings: Settings) -> dict[str, Any]:
         "max_overflow": settings.database_max_overflow,
         "pool_recycle": settings.database_pool_recycle,
         "pool_pre_ping": settings.database_pool_pre_ping,
+        "pool_timeout": settings.database_pool_timeout,
     }
     return options
 
@@ -73,7 +132,7 @@ class Database:
     def __init__(self, url: str, settings: Settings | None = None) -> None:
         self.url = url
         options = engine_options(make_url(url), settings or get_settings())
-        self.engine: AsyncEngine = create_async_engine(url, **options)
+        self.engine: AsyncEngine = create_async_engine(connection_url(url), **options)
         if self.engine.dialect.name in MYSQL_FAMILY:
             event.listen(self.engine.sync_engine, "connect", _set_strict_sql_mode)
         timeout = (settings or get_settings()).database_lock_timeout

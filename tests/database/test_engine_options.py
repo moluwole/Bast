@@ -18,7 +18,7 @@ from bast.database.dialect import dialect_name
 from bast.database.engine import engine_options
 from bast.settings import Settings
 
-POOL_KEYS = {"pool_size", "max_overflow", "pool_recycle", "pool_pre_ping"}
+POOL_KEYS = {"pool_size", "max_overflow", "pool_recycle", "pool_pre_ping", "pool_timeout"}
 
 SERVER_URLS = [
     "postgresql+asyncpg://u:p@h/db",
@@ -83,8 +83,9 @@ def test_options_never_set_init_command(url: str) -> None:
     ],
 )
 def test_pool_settings_refuse_nonsense(field: str, value: int) -> None:
+    options: dict[str, Any] = {field: value}
     with pytest.raises(ValidationError, match=field):
-        Settings(**{field: value})
+        Settings(**options)
 
 
 def test_pool_settings_accept_the_edges() -> None:

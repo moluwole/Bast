@@ -81,7 +81,26 @@ each of them, on every change. Everything else is **best-effort**.
   is passed to SQLAlchemy as it is, with no such check.
 - Best-effort means the code is written to work there, but nothing tests it: you may meet a bug
   that the supported databases do not have. Bug reports are welcome.
-- Add `?charset=utf8mb4` to a MySQL or MariaDB URL. Bast does not add or check it.
+- A MySQL or MariaDB URL with no `charset` gets `charset=utf8mb4` (the app, workers and
+  `panther migration:*` alike). One that names another charset (`utf8`, `utf8mb3`, `latin1`, ...) is
+  refused at start-up: Bast's columns are `utf8mb4`, and a connection in another charset would store or
+  compare text differently.
+- On SQL Server, percent-encode a password that has `&`, `;` or `#` in it (`urllib.parse.quote_plus`), in
+  the URL or in `odbc_connect`. Unencoded, the URL and the ODBC driver read it differently, so Bast refuses
+  it at start-up.
+
+Which versions:
+
+| Database | Tested on | Oldest supported | Why that one |
+|---|---|---|---|
+| PostgreSQL | 16 | 12 | nothing newer is needed; older releases are untested |
+| MySQL | 8.4 | 8.0.13 | the timestamp default is an expression (`DEFAULT (UTC_TIMESTAMP(6))`), new in 8.0.13 |
+| MariaDB | 11.4 | 10.6 | `RETURNING` on inserts (10.5) and expression defaults; 10.6 is the oldest long-term release |
+| SQL Server | 2022 | 2017 | `_SC` collations, filtered indexes and `DATETIME2` need 2012; 2017 is the oldest Microsoft still supports |
+| SQLite | the one bundled with Python 3.12 and 3.13 | 3.35 | `RETURNING` and `DROP COLUMN` |
+
+Between the oldest supported and the tested version the code needs nothing that is missing, but only the
+tested version runs the suite.
 - The tests also run on SQL Server through a Linux container: see
   [CONTRIBUTING](../CONTRIBUTING.md#running-the-checks) and `scripts/test-db`.
 
@@ -94,13 +113,16 @@ each of them, on every change. Everything else is **best-effort**.
 | `DATABASE_MAX_OVERFLOW` | `10` | extra connections the pool may open under load. At least 0 |
 | `DATABASE_POOL_RECYCLE` | `1800` | seconds before a pooled connection is replaced. `-1` turns it off. Keep it below MySQL's `wait_timeout` and any proxy's idle limit |
 | `DATABASE_POOL_PRE_PING` | `true` | test a pooled connection before each use, and replace it if the server dropped it. It costs one round trip per checkout |
+| `DATABASE_POOL_TIMEOUT` | `30` | seconds a request waits for a free pooled connection before it fails. Above 0 |
 | `DATABASE_LOCK_TIMEOUT` | unset | seconds a statement may wait for a lock before it fails (below) |
 
-The four pool settings apply to every server database. SQLite keeps its own pool and ignores them.
+The five pool settings apply to every server database. SQLite keeps its own pool and ignores them.
 A bad value (a pool size of `0`, say) stops the app at start-up. The pool is per process: the web app,
 `panther worker` and `panther scheduler` each have their own.
 
-**`DATABASE_LOCK_TIMEOUT`** is off by default. It is a number of seconds above zero and at most
+**`DATABASE_LOCK_TIMEOUT`** is off by default. On PostgreSQL and SQL Server, which wait for a lock with no
+limit, the app logs a warning at start-up while it is unset: one stuck transaction can then hang every
+request that needs its rows. Set it in production. It is a number of seconds above zero and at most
 `2147483`. Fractions are allowed (MySQL and MariaDB round up). What it sets:
 
 | Database | What Bast sets on every new connection |

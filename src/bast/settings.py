@@ -28,6 +28,8 @@ class Settings(BaseSettings):
     """Extra connections the pool may open under load, beyond `database_pool_size`."""
     database_pool_recycle: int = Field(default=1800, ge=-1)
     """Seconds after which a pooled connection is replaced, -1 for never (below MySQL's `wait_timeout` and proxy idle limits)."""
+    database_pool_timeout: float = Field(default=30, gt=0, allow_inf_nan=False)
+    """Seconds a request waits for a pooled connection before it fails (`DATABASE_POOL_TIMEOUT`)."""
     database_pool_pre_ping: bool = True
     """Test a pooled connection before use and replace it if the server dropped it."""
     database_lock_timeout: float | None = Field(default=None, gt=0, le=MAX_LOCK_TIMEOUT, allow_inf_nan=False)

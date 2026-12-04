@@ -61,10 +61,12 @@ def register_transport(name: str, factory: TransportFactory) -> None:
 def _built_in() -> dict[str, TransportFactory]:
     from bast.mail.transports.console import ConsoleTransport
     from bast.mail.transports.memory import MemoryTransport
+    from bast.mail.transports.smtp import smtp_factory
 
     return {
         "console": lambda config: ConsoleTransport(),
         "memory": lambda config: MemoryTransport(),
+        "smtp": smtp_factory,
     }
 
 

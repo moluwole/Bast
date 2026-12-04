@@ -4,6 +4,10 @@ on:
   push:
   pull_request:
 
+# Read-only token: no job writes to the repository.
+permissions:
+  contents: read
+
 jobs:
   lockfile:
     runs-on: ubuntu-latest
@@ -41,7 +45,7 @@ jobs:
         python-version: ["3.12", "3.13"]
     services:
       redis:
-        image: redis:7
+        image: redis@sha256:6b645a37f49b0546582468706b32e71a8b7fbb5ba4583d0f9e27a8004716b738  # redis:7 (7.4.12)
         ports:
           - 6379:6379
         options: >-
@@ -70,7 +74,7 @@ jobs:
         python-version: ["3.12", "3.13"]
     services:
       postgres:
-        image: postgres:16
+        image: postgres@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a  # postgres:16 (16.16)
         env:
           POSTGRES_PASSWORD: postgres
           POSTGRES_DB: bast_test
@@ -82,7 +86,7 @@ jobs:
           --health-timeout 5s
           --health-retries 10
       redis:
-        image: redis:7
+        image: redis@sha256:6b645a37f49b0546582468706b32e71a8b7fbb5ba4583d0f9e27a8004716b738  # redis:7 (7.4.12)
         ports:
           - 6379:6379
         options: >-
@@ -112,7 +116,7 @@ jobs:
         python-version: ["3.12", "3.13"]
     services:
       mysql:
-        image: mysql:8.4
+        image: mysql@sha256:dda33f32f0a2dce4cdbf3ffc3ea4db2a99d8f3fa4f22ad41986995f5b9fa46e5  # mysql:8.4 (8.4.13)
         env:
           MYSQL_ROOT_PASSWORD: bast
           MYSQL_DATABASE: bast_test
@@ -125,7 +129,7 @@ jobs:
           --health-timeout 5s
           --health-retries 30
       redis:
-        image: redis:7
+        image: redis@sha256:6b645a37f49b0546582468706b32e71a8b7fbb5ba4583d0f9e27a8004716b738  # redis:7 (7.4.12)
         ports:
           - 6379:6379
         options: >-
@@ -155,7 +159,7 @@ jobs:
         python-version: ["3.12", "3.13"]
     services:
       mariadb:
-        image: mariadb:11.4
+        image: mariadb@sha256:221c31c85c2243416cd7067326bc803694243bcf1d1edd3e655bee3e3124a476  # mariadb:11.4 (11.4.14)
         env:
           MARIADB_ROOT_PASSWORD: bast
           MARIADB_DATABASE: bast_test
@@ -167,7 +171,7 @@ jobs:
           --health-timeout 5s
           --health-retries 30
       redis:
-        image: redis:7
+        image: redis@sha256:6b645a37f49b0546582468706b32e71a8b7fbb5ba4583d0f9e27a8004716b738  # redis:7 (7.4.12)
         ports:
           - 6379:6379
         options: >-
@@ -198,7 +202,7 @@ jobs:
         python-version: ["3.12", "3.13"]
     services:
       mssql:
-        image: mcr.microsoft.com/mssql/server:2022-latest
+        image: mcr.microsoft.com/mssql/server@sha256:4525e3efac9f3e241cb003bb2ff2a82818b502f37e12049d788b1a9fa7e13b7f  # 2022-latest (2022 CU28, 16.0.4325.4)
         env:
           ACCEPT_EULA: "Y"
           MSSQL_SA_PASSWORD: Bast_Test_2026
@@ -210,7 +214,7 @@ jobs:
           --health-timeout 10s
           --health-retries 30
       redis:
-        image: redis:7
+        image: redis@sha256:6b645a37f49b0546582468706b32e71a8b7fbb5ba4583d0f9e27a8004716b738  # redis:7 (7.4.12)
         ports:
           - 6379:6379
         options: >-
@@ -228,7 +232,11 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install the Microsoft ODBC Driver 18 for SQL Server
         run: |
-          curl -fsSL https://packages.microsoft.com/keys/microsoft.asc | sudo gpg --dearmor --yes -o /usr/share/keyrings/microsoft-prod.gpg
+          # Microsoft's package signing key, checked against its published fingerprint before it is trusted.
+          curl -fsSL https://packages.microsoft.com/keys/microsoft.asc -o microsoft.asc
+          gpg --show-keys --with-colons microsoft.asc | grep -qx 'fpr:::::::::BC528686B50D79E339D3721CEB3E94ADBE1229CF:' \
+            || { echo "unexpected Microsoft signing key" >&2; exit 1; }
+          sudo gpg --dearmor --yes -o /usr/share/keyrings/microsoft-prod.gpg microsoft.asc
           curl -fsSL "https://packages.microsoft.com/config/ubuntu/$(lsb_release -rs)/prod.list" | sudo tee /etc/apt/sources.list.d/mssql-release.list
           sudo apt-get update
           sudo ACCEPT_EULA=Y apt-get install -y msodbcsql18

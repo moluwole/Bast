@@ -18,6 +18,18 @@ nullable object, has-many as a nullable list (at most `max_page_size` records, b
 root field is nullable, so one failing field never erases its siblings' data. An action returning `None` answers `true`; results that are
 not models, pages or scalars are `JSON`.
 
+Input types: an argument annotated with a Pydantic model (not a Bast model, not a `RootModel`) or a
+`TypedDict` is an input object type named `<ClassName>Input` (`list[CheckoutItem]` ->
+`[CheckoutItemInput!]!`, `list[X | None]` -> `[XInput]!`, nested lists and objects alike), one per
+class however many actions use it. Its fields are camelCase and typed like model fields; a field is
+nullable when its type is or when it is not required (a default, `total=False`, `NotRequired`).
+Constraints stay the input model's job. The resolver turns the value back into the dict REST would
+have sent (keys as REST accepts them: a string `validation_alias`, else the `alias`, else the
+name; fields the client omitted left out, explicit nulls kept), so validation errors carry the same
+`details` as over REST. A class whose type or field names are not valid GraphQL names, `dict`
+annotations and anything else without a GraphQL shape stay `JSON`. Two classes giving the same
+type name, or an input type name taken by another type, is a `ConfigurationError`.
+
 Every action field: the request's caller (resolved at most once per request for public fields
 and once for the others, see `_RequestContext`) -> `run_action(..., via="graphql")`. Relation fields load through
 `Model.related()` inside a new context (an ordinary one; resolvers only read) for the same actor and organization as the field that
@@ -27,7 +39,8 @@ either scope resolves to `null`.
 
 Errors: a `BastError` becomes a GraphQL error with its message and `extensions.code` (and
 `extensions.details` for `validation_error`); errors in the request itself (syntax, unknown
-fields, bad variables) get code `bad_request`; anything else is logged on the `bast.graphql`
+fields, bad variables, and so a value the schema refuses: a wrong scalar, an unknown or missing
+non-null input field) get code `bad_request`; anything else is logged on the `bast.graphql`
 logger and shown only as "Internal server error" with code `internal_error`.
 
 Transport: POST with a JSON body only (no GET queries, no batching, no multipart); GraphiQL only
@@ -40,6 +53,7 @@ fails: the errors are in the body.
 """
 
 import asyncio
+import dataclasses
 import inspect
 import logging
 import re
@@ -48,7 +62,21 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
-from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, NewType, Optional, Union, cast, get_args, get_origin
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    Any,
+    Final,
+    Literal,
+    NewType,
+    Optional,
+    Union,
+    cast,
+    get_args,
+    get_origin,
+    get_type_hints,
+)
+
 
 import strawberry
 from cross_web import HTTPException as StrawberryHTTPException
@@ -187,6 +215,75 @@ def _value_type(tp: Any) -> Any:
 
 def _nullable(tp: Any, nullable: bool) -> Any:
     return Optional[tp] if nullable else tp  # noqa: UP045  (Strawberry needs a runtime type here)
+
+
+def _valid_name(name: str) -> bool:
+    return bool(_NAME_RE.fullmatch(name)) and not name.startswith("__")
+
+
+@dataclass(frozen=True)
+class _InputField:
+    """One field of an input object class: where it lives on the Strawberry instance and the key
+    REST accepts for it (the key the resolver writes into the plain dict)."""
+
+    attr: str
+    key: str
+    graphql_name: str
+    annotation: Any
+    optional: bool
+    description: str | None
+
+
+def _is_typeddict(tp: Any) -> bool:
+    """`typing.is_typeddict`, also for `typing_extensions.TypedDict` classes (a different class on
+    some Pythons): both are `dict` subclasses that know their required keys."""
+    return isinstance(tp, type) and issubclass(tp, dict) and hasattr(cast(object, tp), "__required_keys__")
+
+
+def _is_object_input(tp: Any) -> bool:
+    """Whether `tp` gets a generated input object type: a Pydantic model that is not a Bast model
+    (nor a `RootModel`, whose REST shape is not an object), or a TypedDict."""
+    if _is_typeddict(tp):
+        return True
+    from pydantic import BaseModel, RootModel
+
+    return isinstance(tp, type) and issubclass(tp, BaseModel) and not issubclass(tp, RootModel) and not is_model_class(tp)
+
+
+def _input_fields(cls: type) -> list[_InputField] | None:
+    """The fields of an object input class, or None when they cannot be described (JSON then)."""
+    fields: list[_InputField] = []
+    if _is_typeddict(cls):
+        try:
+            hints = get_type_hints(cls)
+        except (NameError, TypeError):  # an unresolvable forward reference: leave the value to the action
+            return None
+        required: frozenset[str] = getattr(cls, "__required_keys__", frozenset(hints))
+        for index, (name, annotation) in enumerate(hints.items()):
+            fields.append(_InputField(f"f{index}", name, camel(name), annotation, name not in required, None))
+    else:
+        from pydantic import AliasChoices, BaseModel
+
+        model = cast(type[BaseModel], cls)
+        by_alias = model.model_config.get("validate_by_alias", True)
+        for index, (name, info) in enumerate(model.model_fields.items()):
+            key: str | None
+            validation_alias = info.validation_alias
+            if not by_alias:
+                key = name
+            elif validation_alias is None:
+                key = info.alias or name
+            elif isinstance(validation_alias, str):
+                key = validation_alias
+            elif isinstance(validation_alias, AliasChoices) and isinstance(validation_alias.choices[0], str):
+                key = validation_alias.choices[0]
+            else:  # an AliasPath: no flat key REST would send
+                return None
+            fields.append(_InputField(f"f{index}", key, camel(name), info.annotation, not info.is_required(), info.description))
+    names = [field.graphql_name for field in fields]
+    if not all(_valid_name(name) for name in names) or len(set(names)) < len(names):
+        return None
+    return fields
 
 
 # --- runtime values -------------------------------------------------------------------------------
@@ -443,6 +540,10 @@ class _Builder:
                 self.list_specs[spec.resource] = spec
         self.object_classes: dict[type["Model"], type] = {}
         self.page_classes: dict[type["Model"], type] = {}
+        self.input_classes: dict[type, type | None] = {}
+        """Object input class -> its generated input type (None: it stays `JSON`)."""
+        self.input_fields: dict[type, list[_InputField]] = {}
+        """Generated input type -> its fields."""
         self.type_names: dict[str, str] = {}
 
     # types
@@ -471,6 +572,58 @@ class _Builder:
             self.page_classes[model] = cls
         return cls
 
+    def input_class(self, cls: type) -> type | None:
+        """The `<Name>Input` type of an object input class, or None when it cannot have one (its
+        name or a field name is not a valid GraphQL name: the value stays `JSON`).
+
+        The type is registered before its fields are built, so self-referencing and mutually
+        recursive classes terminate; `finish_types` hands it to Strawberry."""
+        if cls in self.input_classes:
+            return self.input_classes[cls]
+        name = f"{cls.__name__}Input"
+        fields = _input_fields(cls)
+        if fields is None or not _valid_name(name):
+            self.input_classes[cls] = None
+            return None
+        self._claim_type_name(name, f"the input class {cls.__module__}.{cls.__qualname__}")
+        own_doc = cls.__dict__.get("__doc__")
+        doc = inspect.cleandoc(own_doc) if isinstance(own_doc, str) and own_doc.strip() else f"A {cls.__name__}, as an action input."
+        input_cls = type(name, (), {"__doc__": doc})
+        self.input_classes[cls] = input_cls
+        self.input_fields[input_cls] = fields
+        annotations: dict[str, Any] = {}
+        for field in fields:
+            tp, nullable = _unwrap_optional(field.annotation)
+            annotations[field.attr] = _nullable(self.input_type(tp), nullable or field.optional)
+            default = strawberry.UNSET if nullable or field.optional else dataclasses.MISSING
+            setattr(input_cls, field.attr, strawberry.field(name=field.graphql_name, default=default, description=field.description))
+        input_cls.__annotations__ = annotations
+        return input_cls
+
+    def input_type(self, tp: Any) -> Any:
+        """The GraphQL input type (as a Strawberry annotation) of a non-optional input annotation:
+        object classes (and lists of them, at any depth) are input objects, the rest `_value_type`."""
+        tp = _strip_annotated(tp)
+        if _is_object_input(tp):
+            cls = self.input_class(tp)
+            return JSON if cls is None else cls
+        args = get_args(tp)
+        if get_origin(tp) is list and len(args) == 1:
+            inner, nullable = _unwrap_optional(args[0])
+            return list[_nullable(self.input_type(inner), nullable)]
+        return _value_type(tp)
+
+    def plain(self, value: Any) -> Any:
+        """An argument value as REST would have sent it: input objects become dicts keyed by the
+        names REST accepts, fields the client omitted left out, through nested objects and lists."""
+        fields = self.input_fields.get(type(cast(object, value)))
+        if fields is not None:
+            values = ((field.key, getattr(value, field.attr)) for field in fields)
+            return {key: self.plain(item) for key, item in values if item is not strawberry.UNSET}
+        if isinstance(value, list):
+            return [self.plain(item) for item in cast(list[Any], value)]
+        return value
+
     def output(self, annotation: Any) -> tuple[Any, _Output]:
         """(GraphQL type, presenter) for an action's return annotation."""
         if annotation is None or annotation is type(None):
@@ -496,6 +649,8 @@ class _Builder:
             cls.next_cursor = strawberry.field(name="nextCursor")  # pyright: ignore[reportAttributeAccessIssue]
         for cls in [*self.object_classes.values(), *self.page_classes.values()]:
             strawberry.type(cls, name=cls.__name__, description=cls.__doc__)
+        for cls in self.input_fields:
+            strawberry.input(cls, name=cls.__name__, description=cls.__doc__)
 
     def _model_fields(self, model: "type[Model]") -> None:
         from bast.models.fields import is_json_dict  # a model exists, so the model layer is loaded
@@ -603,7 +758,7 @@ class _Builder:
             seen[graphql_name] = name
             tp, nullable = _unwrap_optional(info.annotation)
             optional = nullable or not info.is_required()
-            args.append(_Arg(f"arg{index}", name, graphql_name, _nullable(_value_type(tp), optional), optional))
+            args.append(_Arg(f"arg{index}", name, graphql_name, _nullable(self.input_type(tp), optional), optional))
         return args
 
     def action_field(self, spec: ActionSpec) -> StrawberryField:
@@ -614,7 +769,7 @@ class _Builder:
         args = self.arguments(spec)
 
         async def resolve(info: strawberry.Info, **kwargs: Any) -> Any:
-            raw = {arg.field: kwargs[arg.param] for arg in args if arg.param in kwargs}
+            raw = {arg.field: self.plain(kwargs[arg.param]) for arg in args if arg.param in kwargs}
             request = cast(_RequestContext, info.context)
             try:
                 caller = await request.caller(spec)

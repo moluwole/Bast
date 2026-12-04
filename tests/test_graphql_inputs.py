@@ -1,0 +1,441 @@
+"""Typed GraphQL input objects for object (and list-of-object) action inputs.
+
+An action input annotated with a Pydantic model (not a Bast `Model`) or a TypedDict, alone or in
+a list, is a generated `<ClassName>Input` type; the resolver turns the value back into the plain
+dict REST would have sent, so `run_action` validates it exactly as for REST.
+"""
+
+import os
+import sys
+from collections.abc import AsyncIterator
+from datetime import datetime
+from decimal import Decimal
+from pathlib import Path
+from typing import Any, Literal, NotRequired, TypedDict
+
+import httpx
+import pytest
+from pydantic import (
+    AliasChoices,
+    AliasPath,
+    BaseModel,
+    ConfigDict,
+    Field,
+    RootModel,
+    SecretStr,
+)
+
+from bast import Action, Bast, Context, Settings
+from bast import graphql as graphql_door
+from bast.actions import spec_for
+from bast.database import engine as bast_db
+from bast.errors import ConfigurationError
+from bast.models import Model, registry
+from tests.conftest import ALL_FEATURES
+
+SECRET = SecretStr("graphql-inputs-tests-secret-key-at-least-32-bytes")
+APP_MODULE = "tests.apps.minishop"
+
+
+# --- input classes --------------------------------------------------------------------------------
+
+
+class LineItem(BaseModel):
+    """One line of an order."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    sku: str = Field(min_length=1)
+    quantity: int = Field(gt=0)
+    unit_price: Decimal = Field(validation_alias="price", decimal_places=2)
+    gift_note: str | None = Field(default=None, alias="giftWrapNote")
+    colour: Literal["red", "blue"] = "red"
+    wanted_by: datetime | None = None
+    tags: list[str] = []
+    extra: dict[str, Any] | None = None
+
+
+class Address(BaseModel):
+    street: str
+    city: str = "London"
+
+
+class Parcel(BaseModel):
+    weight: int
+
+
+class Shipment(BaseModel):
+    address: Address
+    parcels: list[list[Parcel]]
+    backup: Address | None = None
+
+
+class Node(BaseModel):
+    label: str
+    children: list["Node"] = []
+
+
+class Totals(TypedDict):
+    amount: int
+    currency: NotRequired[str]
+
+
+class Options(TypedDict, total=False):
+    express: bool
+    note: str | None
+
+
+class Box[T](BaseModel):
+    value: T
+
+
+class Skus(RootModel[list[str]]):
+    pass
+
+
+Headers = TypedDict("Headers", {"content-type": str})  # a key that is no GraphQL name
+
+
+class Clashing(BaseModel):
+    unit_price: int
+    unitPrice: int  # both are `unitPrice` in GraphQL
+
+
+def sdl_for(*actions: type[Action]) -> str:
+    return str(graphql_door.build_schema([spec_for(action) for action in actions]))
+
+
+def block(sdl: str, header: str) -> str:
+    """The body of `header {` ... `}` in an SDL string."""
+    return sdl.split(header + " {\n", 1)[1].split("\n}", 1)[0]
+
+
+# --- the schema -----------------------------------------------------------------------------------
+
+
+def test_list_of_models_is_a_list_of_input_objects() -> None:
+    class PlaceOrder(Action):
+        """Place an order."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context, items: list[LineItem], note: str | None = None) -> None:
+            return None
+
+    sdl = sdl_for(PlaceOrder)
+    assert "placeOrder(items: [LineItemInput!]!, note: String): Boolean" in sdl
+    fields = block(sdl, "input LineItemInput")
+    for line in (
+        "sku: String!",
+        "quantity: Int!",
+        "unitPrice: String!",
+        "giftNote: String",
+        "colour: String",
+        "wantedBy: DateTime",
+        "tags: [String!]",
+        "extra: JSON",
+    ):
+        assert f"  {line}\n" in fields + "\n", line
+    assert '"""One line of an order."""\ninput LineItemInput {' in sdl
+
+
+def test_nullable_items_and_nested_objects() -> None:
+    class Ship(Action):
+        """Ship parcels."""
+
+        policy = "public"
+
+        async def handle(
+            self, ctx: Context, shipments: list[Shipment | None], grid: list[list[Parcel]], tree: Node
+        ) -> None:
+            return None
+
+    sdl = sdl_for(Ship)
+    assert "ship(shipments: [ShipmentInput]!, grid: [[ParcelInput!]!]!, tree: NodeInput!): Boolean" in sdl
+    shipment = block(sdl, "input ShipmentInput")
+    assert "  address: AddressInput!" in shipment
+    assert "  parcels: [[ParcelInput!]!]!" in shipment
+    assert "  backup: AddressInput\n" in shipment + "\n"
+    assert "  street: String!" in block(sdl, "input AddressInput")
+    assert "  city: String\n" in block(sdl, "input AddressInput") + "\n"
+    assert "  children: [NodeInput!]\n" in block(sdl, "input NodeInput") + "\n"
+
+
+def test_typed_dicts_respect_required_keys() -> None:
+    class Pay(Action):
+        """Pay."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context, totals: list[Totals], options: Options | None = None) -> None:
+            return None
+
+    sdl = sdl_for(Pay)
+    assert "pay(totals: [TotalsInput!]!, options: OptionsInput): Boolean" in sdl
+    totals = block(sdl, "input TotalsInput") + "\n"
+    assert "  amount: Int!\n" in totals and "  currency: String\n" in totals
+    options = block(sdl, "input OptionsInput") + "\n"
+    assert "  express: Boolean\n" in options and "  note: String\n" in options
+
+
+def test_dicts_generics_and_root_models_stay_json() -> None:
+    class Loose(Action):
+        """Loose inputs."""
+
+        policy = "public"
+
+        async def handle(
+                        self,
+            ctx: Context,
+            meta: dict[str, Any],
+            boxes: list[Box[int]],
+            skus: Skus | None = None,
+            headers: Headers | None = None,
+            clashing: Clashing | None = None,
+        ) -> None:
+            return None
+
+    sdl = sdl_for(Loose)
+    assert "loose(meta: JSON!, boxes: [JSON!]!, skus: JSON, headers: JSON, clashing: JSON): Boolean" in sdl
+    assert "input " not in sdl
+
+
+def test_one_shared_input_type_and_a_stable_schema() -> None:
+    class AddItems(Action):
+        """Add items."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context, items: list[LineItem]) -> None:
+            return None
+
+    class PriceItem(Action):
+        """Price one item."""
+
+        policy = "public"
+        mutates = False
+
+        async def handle(self, ctx: Context, item: LineItem, alternatives: list[LineItem] | None = None) -> int:
+            return 0
+
+    sdl = sdl_for(AddItems, PriceItem)
+    assert sdl.count("input LineItemInput {") == 1
+    assert "priceItem(item: LineItemInput!, alternatives: [LineItemInput!]): Int" in sdl
+    assert sdl_for(AddItems, PriceItem) == sdl
+
+
+def test_two_classes_with_one_name_are_a_configuration_error() -> None:
+    first = LineItem
+
+    class LineItem2(BaseModel):
+        sku: str
+
+    LineItem2.__name__ = "LineItem"
+
+    class Mixed(Action):
+        """Mixed."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context, a: list[first], b: list[LineItem2]) -> None:  # pyright: ignore[reportInvalidTypeForm]
+            return None
+
+    with pytest.raises(ConfigurationError, match="LineItemInput"):
+        sdl_for(Mixed)
+
+
+def test_input_name_clashing_with_a_model_type_is_a_configuration_error() -> None:
+    class Widget(BaseModel):
+        size: int
+
+    class WidgetInput(Model):
+        size: int
+
+    try:
+
+        class MakeWidget(Action):
+            """Make a widget."""
+
+            policy = "public"
+
+            async def handle(self, ctx: Context, widget: Widget) -> WidgetInput:
+                return WidgetInput(size=widget.size)
+
+        with pytest.raises(ConfigurationError, match="WidgetInput"):
+            sdl_for(MakeWidget)
+    finally:
+        registry.unregister("WidgetInput")
+
+
+class Aliased(BaseModel):
+    """Aliases REST accepts in other ways."""
+
+    first: int = Field(validation_alias=AliasChoices("one", "uno"))
+    second: int = Field(alias="two")
+
+
+class ByName(BaseModel):
+    model_config = ConfigDict(validate_by_alias=False, validate_by_name=True)
+
+    third: int = Field(alias="three")
+
+
+class Pathed(BaseModel):
+    deep: int = Field(validation_alias=AliasPath("a", 0))
+
+
+def test_rest_keys_follow_what_pydantic_accepts() -> None:
+    class Keys(Action):
+        """Keys."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context, aliased: Aliased, by_name: ByName, pathed: Pathed) -> None:
+            return None
+
+    builder = graphql_door._Builder((spec_for(Keys),))  # pyright: ignore[reportPrivateUsage]
+    assert [f.key for f in builder.input_fields[builder.input_class(Aliased)]] == ["one", "two"]  # pyright: ignore[reportArgumentType]
+    assert [f.key for f in builder.input_fields[builder.input_class(ByName)]] == ["third"]  # pyright: ignore[reportArgumentType]
+    # An AliasPath has no flat key: the class stays JSON.
+    assert builder.input_class(Pathed) is None
+    for model, values in ((Aliased, {"one": 1, "two": 2}), (ByName, {"third": 3})):
+        model.model_validate(values)  # the keys really are what Pydantic accepts
+
+
+# --- execution ------------------------------------------------------------------------------------
+
+
+def _settings(tmp_path: Path) -> Settings:
+    url = os.environ.get("TEST_DATABASE_URL") or f"sqlite+aiosqlite:///{tmp_path}/inputs.db"
+    return Settings(database_url=url, app_key=SECRET)
+
+
+received: list[Any] = []
+
+
+@pytest.fixture
+async def client(tmp_path: Path) -> AsyncIterator[httpx.AsyncClient]:
+    received.clear()
+
+    class TakeItems(Action):
+        """Take items (and report what the action received)."""
+
+        policy = "public"
+
+        async def handle(
+            self, ctx: Context, items: list[LineItem], shipment: Shipment | None = None, totals: list[Totals] | None = None,
+            options: Options | None = None,
+        ) -> int:
+            received.append({"items": items, "shipment": shipment, "totals": totals, "options": options})
+            return len(items)
+
+    sys.modules.pop(APP_MODULE, None)
+    app = Bast(modules=[APP_MODULE], features=ALL_FEATURES, settings=_settings(tmp_path))
+    engine = app.database.engine
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(registry.metadata.create_all)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as c:
+            yield c
+    finally:
+        async with engine.begin() as conn:
+            await conn.run_sync(registry.metadata.drop_all)
+        await engine.dispose()
+        bast_db.reset()
+
+
+TAKE = (
+    "mutation($items: [LineItemInput!]!, $shipment: ShipmentInput, $totals: [TotalsInput!], $options: OptionsInput)"
+    " { takeItems(items: $items, shipment: $shipment, totals: $totals, options: $options) }"
+)
+
+
+async def gql(client: httpx.AsyncClient, query: str, **variables: Any) -> dict[str, Any]:
+    response = await client.post("/graphql", json={"query": query, "variables": variables})
+    assert response.status_code == 200, response.text
+    body: dict[str, Any] = response.json()
+    return body
+
+
+def codes(body: dict[str, Any]) -> list[str]:
+    return [error["extensions"]["code"] for error in body.get("errors") or []]
+
+
+async def test_valid_nested_lists_reach_the_action_as_validated_models(client: httpx.AsyncClient) -> None:
+    body = await gql(
+        client,
+        TAKE,
+        items=[
+            {"sku": "a", "quantity": 2, "unitPrice": "3.10", "giftNote": "hi", "wantedBy": "2026-01-02T03:04:05Z"},
+            {"sku": "b", "quantity": 1, "unitPrice": "1", "giftNote": None, "colour": "blue", "extra": {"k": [1]}},
+        ],
+        shipment={"address": {"street": "1 Road"}, "parcels": [[{"weight": 1}], [{"weight": 2}, {"weight": 3}]]},
+        totals=[{"amount": 5}, {"amount": 6, "currency": "GBP"}],
+    )
+    assert body == {"data": {"takeItems": 2}}, body
+    [got] = received
+    first, second = got["items"]
+    assert isinstance(first, LineItem) and isinstance(second, LineItem)
+    assert first.unit_price == Decimal("3.10") and first.gift_note == "hi"
+    assert first.wanted_by is not None and first.wanted_by.year == 2026
+    assert first.colour == "red" and first.tags == [] and first.extra is None  # omitted: Pydantic defaults
+    assert second.gift_note is None and second.colour == "blue" and second.extra == {"k": [1]}
+    shipment = got["shipment"]
+    assert isinstance(shipment, Shipment) and shipment.address.city == "London" and shipment.backup is None
+    assert [[p.weight for p in row] for row in shipment.parcels] == [[1], [2, 3]]
+    assert got["totals"] == [{"amount": 5}, {"amount": 6, "currency": "GBP"}]
+
+
+async def test_explicit_null_is_passed_as_none(client: httpx.AsyncClient) -> None:
+    body = await gql(client, TAKE, items=[{"sku": "a", "quantity": 1, "unitPrice": "1"}], options={"note": None})
+    assert body == {"data": {"takeItems": 1}}, body
+    assert received[0]["options"] == {"note": None}  # sent as null: present; `express` omitted: absent
+
+    body = await gql(client, TAKE, items=[{"sku": "a", "quantity": 1, "unitPrice": "1", "extra": None, "colour": None}])
+    # `colour` is not nullable in the model: null reaches Pydantic (exactly as over REST) and fails there.
+    assert codes(body) == ["validation_error"]
+    details = body["errors"][0]["extensions"]["details"]
+    assert [d["loc"] for d in details] == [["items", 0, "colour"]]
+
+
+async def test_invalid_item_is_a_validation_error_at_its_index(client: httpx.AsyncClient) -> None:
+    body = await gql(
+        client, TAKE, items=[{"sku": "a", "quantity": 1, "unitPrice": "1"}, {"sku": "b", "quantity": 0, "unitPrice": "1.234"}]
+    )
+    assert codes(body) == ["validation_error"]
+    details = body["errors"][0]["extensions"]["details"]
+    assert sorted(tuple(d["loc"]) for d in details) == [("items", 1, "price"), ("items", 1, "quantity")]
+    assert received == []
+
+
+async def test_schema_type_errors_are_bad_request(client: httpx.AsyncClient) -> None:
+    for item in (
+        {"sku": "a", "quantity": "many", "unitPrice": "1"},  # wrong scalar
+        {"sku": "a", "unitPrice": "1"},  # missing non-null field
+        {"sku": "a", "quantity": 1, "unitPrice": "1", "colur": "red"},  # unknown field
+    ):
+        body = await gql(client, TAKE, items=[item])
+        assert codes(body) == ["bad_request"], item
+    assert received == []
+
+
+async def test_rest_and_graphql_give_the_same_details(client: httpx.AsyncClient) -> None:
+    rest_items = [
+        {"sku": "", "quantity": 1, "price": "1"},
+        {"sku": "b", "quantity": -1, "price": "1.001", "giftWrapNote": None},
+    ]
+    graphql_items = [
+        {"sku": "", "quantity": 1, "unitPrice": "1"},
+        {"sku": "b", "quantity": -1, "unitPrice": "1.001", "giftNote": None},
+    ]
+    rest = await client.post("/api/take-items", json={"items": rest_items})
+    assert rest.status_code == 422, rest.text
+    rest_details = rest.json()["error"]["details"]
+    body = await gql(client, TAKE, items=graphql_items)
+    assert codes(body) == ["validation_error"]
+    assert body["errors"][0]["extensions"]["details"] == rest_details
+    assert sorted(tuple(d["loc"]) for d in rest_details) == [
+        ("items", 0, "sku"),
+        ("items", 1, "price"),
+        ("items", 1, "quantity"),
+    ]

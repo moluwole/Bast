@@ -16,7 +16,8 @@ Rotating APP_KEY makes every envelope signed with the old key fail the check: jo
 when the key changes are refused (parked as "EnvelopeRejected"), not run. Drain the queue first,
 or queue them again after the change.
 
-Without APP_KEY (an app without `auth`) envelopes are unsigned and not checked: only system and
+Without APP_KEY (an app without `auth`), or with one shorter than 32 bytes (treated as unset; `auth`
+refuses such a key at startup), envelopes are unsigned and not checked: only system and
 anonymous actors can be stored then.
 """
 
@@ -175,11 +176,23 @@ class JobStatus:
         )
 
 
-def _key() -> bytes | None:
+def derived_key(label: bytes) -> bytes | None:
+    """A key for one purpose (`label`), derived from APP_KEY with HMAC-SHA256; None without APP_KEY,
+    and None for an APP_KEY that is empty or shorter than `MIN_APP_KEY_BYTES` (treated as unset: a
+    key that can be guessed must not make anything computable)."""
+    from bast.modules.auth import MIN_APP_KEY_BYTES
+
     app_key = get_settings().app_key
     if app_key is None:
         return None
-    return hmac.new(app_key.get_secret_value().encode(), _KEY_LABEL, hashlib.sha256).digest()
+    secret = app_key.get_secret_value().encode()
+    if len(secret) < MIN_APP_KEY_BYTES:
+        return None
+    return hmac.new(secret, label, hashlib.sha256).digest()
+
+
+def _key() -> bytes | None:
+    return derived_key(_KEY_LABEL)
 
 
 def _signature(envelope: Envelope, key: bytes) -> str:

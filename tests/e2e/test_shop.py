@@ -17,7 +17,8 @@ from bast import AuditEntry, Bast, on, run_action
 from bast import graphql as graphql_door
 from bast import rest as rest_door
 from bast._context import context, system
-from bast.mail import ConsoleMailer
+from bast.jobs import run_pending
+from bast.mail.transports.memory import MemoryTransport
 from tests.e2e.conftest import token_in
 from tests.e2e.doors import Door, api_key, bearer
 
@@ -36,18 +37,19 @@ class Shop:
     customer: int
 
 
-async def join(door: Door, outbox: ConsoleMailer, inviter: dict[str, str], org: int, email: str, role: str) -> dict[str, str]:
+async def join(door: Door, outbox: MemoryTransport, inviter: dict[str, str], org: int, email: str, role: str) -> dict[str, str]:
     """Invite `email` with `role`, accept the emailed invitation and log in; returns their headers."""
     door_role = (await door.call("invite", inviter, email=email, role=role)).ok()["role"]
     assert door_role == role
-    token = token_in(outbox.outbox[-1].body)
+    assert await run_pending(queues=("mail",)) == 1  # the shop has `jobs`: the invitation is queued as a mail job
+    token = token_in(outbox.sent[-1][0].text or "")
     accepted = (await door.call("accept", token=token, password=PASSWORD, name=role.title())).ok()
     assert accepted["organization_id"] == org
     tokens = (await door.call("login", email=email, password=PASSWORD)).ok()
     return bearer(tokens["access_token"], org)
 
 
-async def open_shop(door: Door, outbox: ConsoleMailer, slug: str) -> Shop:
+async def open_shop(door: Door, outbox: MemoryTransport, slug: str) -> Shop:
     registered = (
         await door.call(
             "register", email=f"owner@{slug}.test", password=PASSWORD, name="Owner", organization_name=slug.title()
@@ -91,7 +93,7 @@ def test_shop_app_is_importable_as_instance_and_factory(shop: ModuleType) -> Non
 # --- policies -----------------------------------------------------------------------------------------
 
 
-async def test_cross_door_policy_denied(door: Door, outbox: ConsoleMailer) -> None:
+async def test_cross_door_policy_denied(door: Door, outbox: MemoryTransport) -> None:
     shop = await open_shop(door, outbox, "acme")
     order = await place_order(door, shop, "50.00")
 
@@ -112,7 +114,7 @@ async def test_cross_door_policy_denied(door: Door, outbox: ConsoleMailer) -> No
     assert outcomes == ["denied", "succeeded", "denied"]
 
 
-async def test_only_owners_edit_orders_directly(door: Door, outbox: ConsoleMailer) -> None:
+async def test_only_owners_edit_orders_directly(door: Door, outbox: MemoryTransport) -> None:
     shop = await open_shop(door, outbox, "acme")
     order = await place_order(door, shop, "50.00")
     before = len(await audit_entries())
@@ -134,7 +136,7 @@ async def test_only_owners_edit_orders_directly(door: Door, outbox: ConsoleMaile
         assert entry.organization_id == shop.org
 
 
-async def test_status_is_never_client_input(door: Door, outbox: ConsoleMailer) -> None:
+async def test_status_is_never_client_input(door: Door, outbox: MemoryTransport) -> None:
     """Order.status is read-only (ruling R16): no create or update can set it, whatever the role, so
     approval only happens through ApproveOrder and its policy."""
     shop = await open_shop(door, outbox, "acme")
@@ -157,7 +159,7 @@ async def test_status_is_never_client_input(door: Door, outbox: ConsoleMailer) -
 # --- tenancy (Review Focus 1) ----------------------------------------------------------------------------
 
 
-async def test_cross_org_read_is_not_found(door: Door, outbox: ConsoleMailer) -> None:
+async def test_cross_org_read_is_not_found(door: Door, outbox: MemoryTransport) -> None:
     acme = await open_shop(door, outbox, "acme")
     globex = await open_shop(door, outbox, "globex")
     theirs = await place_order(door, globex, "75.00")
@@ -175,7 +177,7 @@ async def test_cross_org_read_is_not_found(door: Door, outbox: ConsoleMailer) ->
         assert own["customer"] == {"id": globex.customer, "name": "globex customer"}
 
 
-async def test_cross_org_mutation_is_not_found(door: Door, outbox: ConsoleMailer) -> None:
+async def test_cross_org_mutation_is_not_found(door: Door, outbox: MemoryTransport) -> None:
     acme = await open_shop(door, outbox, "acme")
     globex = await open_shop(door, outbox, "globex")
     theirs = await place_order(door, globex, "75.00")
@@ -203,7 +205,7 @@ async def test_cross_org_mutation_is_not_found(door: Door, outbox: ConsoleMailer
 # --- record scope -------------------------------------------------------------------------------------------
 
 
-async def test_record_scope_on_lists(door: Door, outbox: ConsoleMailer) -> None:
+async def test_record_scope_on_lists(door: Door, outbox: MemoryTransport) -> None:
     shop = await open_shop(door, outbox, "acme")
     small = [await place_order(door, shop, total) for total in ("10.00", "999.99")]
     large = [await place_order(door, shop, total) for total in ("1000.00", "2500.00")]
@@ -221,7 +223,7 @@ async def test_record_scope_on_lists(door: Door, outbox: ConsoleMailer) -> None:
 # --- audit ----------------------------------------------------------------------------------------------------
 
 
-async def test_every_mutation_audited_once(door: Door, outbox: ConsoleMailer) -> None:
+async def test_every_mutation_audited_once(door: Door, outbox: MemoryTransport) -> None:
     shop = await open_shop(door, outbox, "acme")
     before = len(await audit_entries())
 
@@ -246,7 +248,7 @@ async def test_every_mutation_audited_once(door: Door, outbox: ConsoleMailer) ->
     assert checked_out["id"] not in (created["id"], approved["id"])
 
 
-async def test_api_key_actor_audited_as_api_key(door: Door, outbox: ConsoleMailer) -> None:
+async def test_api_key_actor_audited_as_api_key(door: Door, outbox: MemoryTransport) -> None:
     shop = await open_shop(door, outbox, "acme")
     issued = (await door.call("create_api_key", shop.owner, name="till", role="manager")).ok()
     key = api_key(issued["api_key"])
@@ -266,7 +268,7 @@ async def test_api_key_actor_audited_as_api_key(door: Door, outbox: ConsoleMaile
         assert entry.via == door.via and entry.outcome == "succeeded" and entry.organization_id == shop.org
 
 
-async def test_refused_caller_is_audited_for_mutations(door: Door, outbox: ConsoleMailer) -> None:
+async def test_refused_caller_is_audited_for_mutations(door: Door, outbox: MemoryTransport) -> None:
     """A member of org A claiming org B is refused while resolving the caller, and audited (I-2)."""
     acme = await open_shop(door, outbox, "acme")
     globex = await open_shop(door, outbox, "globex")
@@ -284,7 +286,7 @@ async def test_refused_caller_is_audited_for_mutations(door: Door, outbox: Conso
     assert await audit_entries(action="list_customers") == []
 
 
-async def test_bad_credentials_are_audited_for_mutations(door: Door, outbox: ConsoleMailer) -> None:
+async def test_bad_credentials_are_audited_for_mutations(door: Door, outbox: MemoryTransport) -> None:
     shop = await open_shop(door, outbox, "acme")
     forged = bearer("not-a-token", shop.org)
     assert (await door.call("create_customer", forged, name="M", email="m@acme.test")).failed_with("unauthenticated")
@@ -310,7 +312,7 @@ async def test_bad_credentials_are_audited_for_mutations(door: Door, outbox: Con
 
 
 async def test_concurrent_requests_different_orgs(
-    door: Door, outbox: ConsoleMailer, monkeypatch: pytest.MonkeyPatch
+    door: Door, outbox: MemoryTransport, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     acme = await open_shop(door, outbox, "acme")
     globex = await open_shop(door, outbox, "globex")
@@ -349,7 +351,7 @@ async def test_concurrent_requests_different_orgs(
 # --- checkout and events ------------------------------------------------------------------------------------------
 
 
-async def test_checkout_emits_event(door: Door, outbox: ConsoleMailer) -> None:
+async def test_checkout_emits_event(door: Door, outbox: MemoryTransport) -> None:
     shop = await open_shop(door, outbox, "acme")
     received: list[tuple[int, int, bool]] = []
 
@@ -383,7 +385,7 @@ async def test_checkout_emits_event(door: Door, outbox: ConsoleMailer) -> None:
     assert entry.organization_id == shop.org and entry.record_id == shop.customer
 
 
-async def test_checkout_rejects_bad_items(door: Door, outbox: ConsoleMailer) -> None:
+async def test_checkout_rejects_bad_items(door: Door, outbox: MemoryTransport) -> None:
     shop = await open_shop(door, outbox, "acme")
     for items in ([], [{"sku": "A", "quantity": 0, "unit_price": "1.00"}], [{"sku": "A", "quantity": 1, "unit_price": "-1"}]):
         refused = await door.call("checkout", shop.manager, customer_id=shop.customer, items=items)
@@ -392,7 +394,7 @@ async def test_checkout_rejects_bad_items(door: Door, outbox: ConsoleMailer) -> 
     assert await audit_entries(action="checkout") == []  # invalid input is refused before anything runs
 
 
-async def test_customer_import_runs_as_a_job(door: Door, outbox: ConsoleMailer) -> None:
+async def test_customer_import_runs_as_a_job(door: Door, outbox: MemoryTransport) -> None:
     from bast.jobs import run_pending
 
     shop = await open_shop(door, outbox, "acme")
@@ -414,7 +416,7 @@ async def test_customer_import_runs_as_a_job(door: Door, outbox: ConsoleMailer) 
     assert (await door.call("queue_import", shop.clerk, customers=people)).error == "forbidden"
 
 
-async def test_the_shops_schedule_counts_pending_orders_in_each_organization(door: Door, outbox: ConsoleMailer) -> None:
+async def test_the_shops_schedule_counts_pending_orders_in_each_organization(door: Door, outbox: MemoryTransport) -> None:
     import time
 
     from bast.jobs import run_pending
@@ -435,3 +437,37 @@ async def test_the_shops_schedule_counts_pending_orders_in_each_organization(doo
     status = (await door.call("job_status", acme.owner, job_id=job_id)).ok()
     assert (status["state"], status["note"]) == ("succeeded", "2 orders waiting for approval")
     assert (await door.call("job_status", acme.clerk, job_id=job_id)).error == "not_found"
+
+
+async def test_an_orders_invoice_is_downloaded_through_an_expiring_link(door: Door, outbox: MemoryTransport) -> None:
+    from urllib.parse import urlsplit
+
+    from bast.storage import disk
+
+    acme = await open_shop(door, outbox, "acme")
+    globex = await open_shop(door, outbox, "globex")
+    order = await place_order(door, acme, "50.00")
+    unbilled = await place_order(door, acme, "60.00")
+    invoice = b"%PDF-1.4 invoice for the acme order"
+    await disk(unscoped=True).for_organization(acme.org).put(f"invoices/order-{order}.pdf", invoice, content_type="application/pdf")
+
+    # A clerk may ask for the link of an order they can see; it is a short-lived signed URL on the local disk.
+    link = (await door.call("invoice_link", acme.clerk, id=order)).ok()
+    assert link["expires_in"] == 300
+    url = urlsplit(str(link["url"]))
+    assert url.path == f"/storage/local/org-{acme.org}/invoices/order-{order}.pdf"
+    download = await door.client.get(f"{url.path}?{url.query}")  # no token: the signature is the authority
+    assert download.status_code == 200 and download.content == invoice
+    assert download.headers["content-type"] == "application/pdf"
+    assert download.headers["x-content-type-options"] == "nosniff"
+
+    # No invoice yet, another organization's order, and bad credentials never yield a link.
+    assert (await door.call("invoice_link", acme.owner, id=unbilled)).error == "not_found"
+    assert (await door.call("invoice_link", globex.owner, id=order)).error == "not_found"
+    assert (await door.call("invoice_link", bearer("not-a-token", acme.org), id=order)).error == "unauthenticated"
+    # Handing out access to a file is audited though the action reads: one entry per attempt that got as far as the action.
+    outcomes = [(e.outcome, e.record_id) for e in await audit_entries(action="order_invoice_link", organization_id=acme.org)]
+    assert outcomes == [("succeeded", order), ("failed", unbilled)]
+    # The link is for that one file: another path under the same signature is refused.
+    forged = await door.client.get(f"{url.path.replace('order-' + str(order), 'order-' + str(unbilled))}?{url.query}")
+    assert forged.status_code == 403

@@ -105,3 +105,12 @@ class RelationNotLoaded(BastError):
     code = "internal_error"
     status = 500
     default_message = "Relations are not loaded implicitly; use `await obj.related(name)`"
+
+
+class NotRetryable:
+    """Marker base class: an error that retrying cannot fix.
+
+    The job runner parks a job that fails with a `NotRetryable` error at once instead of retrying
+    it (the runner applies this rule alongside its other never-retry errors). Subclass it next to
+    the exception base, e.g. `class Refused(MyError, NotRetryable)`.
+    """

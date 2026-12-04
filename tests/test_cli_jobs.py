@@ -418,6 +418,22 @@ async def test_the_scheduler_without_entries_exits_1(project: Path) -> None:
     assert "Traceback" not in out
 
 
+async def test_the_scheduler_says_why_it_read_no_schedule_without_a_config_package(project: Path) -> None:
+    source = APP_SOURCE.replace('    config_package="config",  # the schedule, when a test writes one\n', "")
+    assert "config_package" not in source.split("if os.environ")[0]
+    (project / "jobapp.py").write_text(source)
+    write_schedule(project)  # there, but not read: the features are given in code
+    env = env_for(project, f"sqlite+aiosqlite:///{project}/w.db", redis_url="redis://127.0.0.1:1/0")
+    code, out = await cli_run(project, env, "scheduler")
+    assert code == 1, out
+    assert "has no entries" not in out
+    assert (
+        "config/schedule.py was not read: the app gives its features in code without a config_package "
+        "(pass config_package to Bast to read a schedule)"
+    ) in out
+    assert "Traceback" not in out
+
+
 @redis_only
 async def test_the_scheduler_lists_its_entries_and_stops_on_a_signal(
     build: Build, redis_url: str, project: Path
@@ -508,7 +524,9 @@ def test_the_scheduler_runs_without_sqlalchemy(tmp_path: Path) -> None:
         [sys.executable, "nosa.py"], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60
     )
     assert done.returncode == 0, done.stdout + done.stderr
-    assert "QUEUED 1" in done.stdout
+    # The current minute's fire, and the next minute's too if the run crossed a minute boundary.
+    queued_count = re.search(r"^QUEUED (\d+)$", done.stdout, re.M)
+    assert queued_count is not None and int(queued_count.group(1)) >= 1, done.stdout
     assert "Scheduler serving 1 entry\n" in done.stderr
 
 
@@ -529,3 +547,102 @@ async def test_the_scheduler_refuses_an_organization_that_does_not_exist(build: 
     assert raised.value.message == (
         f"config/schedule.py: schedule entry 'typo': organization {acme.id + 998} does not exist"
     )
+
+
+class HungRedis:
+    """A server that accepts connections and never answers: a Redis connect that hangs."""
+
+    def __init__(self) -> None:
+        self.connected = asyncio.Event()
+        self.server: asyncio.Server | None = None
+
+    async def __aenter__(self) -> str:
+        async def hang(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            self.connected.set()
+            while await reader.read(1024):
+                pass
+            writer.close()
+
+        self.server = await asyncio.start_server(hang, "127.0.0.1", 0)
+        port = self.server.sockets[0].getsockname()[1]
+        return f"redis://127.0.0.1:{port}/0"
+
+    async def __aexit__(self, *exc: object) -> None:
+        assert self.server is not None
+        self.server.close()
+
+
+@pytest.mark.parametrize("command", ["scheduler", "worker"])
+async def test_a_signal_during_a_hung_redis_connect_stops_cleanly(project: Path, command: str) -> None:
+    write_schedule(project)
+    hung = HungRedis()
+    async with hung as url:
+        env = env_for(project, f"sqlite+aiosqlite:///{project}/w.db", redis_url=url)
+        process = await spawn(project, env, command)
+        try:
+            await asyncio.wait_for(hung.connected.wait(), timeout=30)
+            started = time.monotonic()
+            process.send_signal(signal.SIGTERM)
+            out, _ = await asyncio.wait_for(process.communicate(), timeout=30)
+        finally:
+            if process.returncode is None:
+                process.kill()
+                await process.wait()
+    text = out.decode()
+    assert process.returncode == 0, text
+    assert time.monotonic() - started < 4, text  # not after the 5-second connect timeout
+    assert "Stopping" in text and "Could not reach Redis" not in text and "Traceback" not in text
+
+
+@pytest.mark.parametrize("command", ["scheduler", "worker"])
+async def test_a_second_signal_during_a_hung_redis_connect_quits_at_once(project: Path, command: str) -> None:
+    write_schedule(project)
+    hung = HungRedis()
+    async with hung as url:
+        env = env_for(project, f"sqlite+aiosqlite:///{project}/w.db", redis_url=url)
+        process = await spawn(project, env, command)
+        try:
+            await asyncio.wait_for(hung.connected.wait(), timeout=30)
+            # Both signals arrive together: paused, they wait, and are handled one after the other.
+            process.send_signal(signal.SIGSTOP)
+            process.send_signal(signal.SIGTERM)
+            process.send_signal(signal.SIGINT)
+            process.send_signal(signal.SIGCONT)
+            out, _ = await asyncio.wait_for(process.communicate(), timeout=30)
+        finally:
+            if process.returncode is None:
+                process.kill()
+                await process.wait()
+    assert process.returncode == 130, out.decode()
+
+
+def _recorded_worker(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, ...]]:
+    """Stub the worker's app and loop so `worker` can be run without Redis; returns the queues served."""
+    served: list[tuple[str, ...]] = []
+
+    async def serve(queues: tuple[str, ...], concurrency: int) -> None:
+        served.append(queues)
+
+    monkeypatch.setattr(cli, "_queue_app", lambda ctx, what: ("jobapp:app", object()))
+    monkeypatch.setattr(cli, "_serve", serve)
+    monkeypatch.setattr(cli, "_run_queue_command", lambda app, spec, work, what: asyncio.run(work))
+    return served
+
+
+def test_a_worker_with_no_queue_serves_default_and_mail(monkeypatch: pytest.MonkeyPatch) -> None:
+    served = _recorded_worker(monkeypatch)
+    result = CliRunner().invoke(cli.main, ["worker"])
+    assert result.exit_code == 0, result.output
+    assert served == [("default", "mail")]
+
+
+def test_the_queue_option_replaces_the_default_queues(monkeypatch: pytest.MonkeyPatch) -> None:
+    served = _recorded_worker(monkeypatch)
+    assert CliRunner().invoke(cli.main, ["worker", "--queue", "default"]).exit_code == 0
+    assert CliRunner().invoke(cli.main, ["worker", "--queue", "other", "--queue", "mail"]).exit_code == 0
+    assert served == [("default",), ("other", "mail")]
+
+
+def test_the_worker_help_names_the_default_queues() -> None:
+    result = CliRunner().invoke(cli.main, ["worker", "--help"])
+    assert "default: default and mail" in " ".join(result.output.split())

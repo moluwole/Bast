@@ -35,6 +35,20 @@ async def status_of(job_id: str) -> JobStatus:
 
 
 @both_drivers
+async def test_a_not_retryable_error_parks_the_job_at_once(build: Build, caplog: pytest.LogCaptureFixture) -> None:
+    await build()
+    job_id = await shop().RefusedForGood.dispatch()
+    with caplog.at_level(logging.INFO, logger="bast.jobs"):
+        assert await run_pending() == 1
+
+    status = await status_of(job_id)
+    assert (status.state, status.attempts, status.error) == ("failed", 1, "Refused")  # retries = 5, none used
+    assert await queued() == []
+    assert len(shop().runs) == 1
+    assert "secret detail" not in caplog.text
+
+
+@both_drivers
 async def test_a_job_that_fails_twice_then_succeeds_is_retried_with_backoff(build: Build, clock: Clock) -> None:
     await build()
     shop().controls.failures = 2

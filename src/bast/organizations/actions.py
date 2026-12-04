@@ -54,9 +54,9 @@ class InviteMember(Action):
             f"You have been invited to join {organization.name} as {role}. To accept, use this invitation\n"
             f"token: {plaintext}\n\nIt expires in 7 days."
         )
-        from bast.mail import send_after_commit  # only apps with the `mail` feature serve this action
+        from bast.mail import send  # only apps with the `mail` feature serve this action
 
-        send_after_commit(ctx, email, f"You are invited to join {organization.name}", body)
+        await send(email, f"You are invited to join {organization.name}", body)
         return {
             "id": invitation.id,
             "email": email,

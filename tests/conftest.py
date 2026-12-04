@@ -12,7 +12,7 @@ from sqlalchemy.pool import Pool
 
 from bast.database import engine as bast_db
 from bast import settings as bast_settings
-from bast import actions, events, hooks, mail, policies
+from bast import actions, events, hooks, policies
 from bast import audit as _audit  # noqa: F401  # registers the built-in models and actions before any snapshot
 from bast import auth as _auth  # noqa: F401
 from bast import organizations as _organizations  # noqa: F401
@@ -86,10 +86,11 @@ def _isolated_working_directory(tmp_path: Path) -> Iterator[None]:
 def settings(monkeypatch: pytest.MonkeyPatch) -> bast_settings.Settings:
     """Known settings for every test, independent of the environment."""
     test_settings = bast_settings.Settings(
-        database_url="sqlite+aiosqlite://", app_key=SecretStr("test-secret-key-at-least-32-bytes-long")
+        database_url="sqlite+aiosqlite://",
+        app_key=SecretStr("test-secret-key-at-least-32-bytes-long"),
+        mail_mailer="memory",  # mail the app sends is kept in the memory transport, never delivered
     )
     monkeypatch.setattr(bast_settings, "_settings", test_settings)
-    monkeypatch.setattr(mail, "_configured", None)
     return test_settings
 
 
@@ -111,6 +112,7 @@ class _FixtureApp:
     def __init__(self, settings: bast_settings.Settings) -> None:
         self.settings = settings
         self.database: bast_db.Database | None = None
+        self.config_package: str | None = None  # features given in code: no config files are read
 
 
 @pytest.fixture

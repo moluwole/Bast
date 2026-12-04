@@ -8,6 +8,8 @@ from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
+DEFAULT_APP_URL: Final = "http://127.0.0.1:8000"
+
 MAX_LOCK_TIMEOUT: Final = 2_147_483
 """The longest `DATABASE_LOCK_TIMEOUT` (seconds) every supported database accepts: SQL Server's LOCK_TIMEOUT and
 Postgres' lock_timeout are 32-bit milliseconds."""
@@ -36,12 +38,23 @@ class Settings(BaseSettings):
     organization_header: str = "X-Organization"
     max_page_size: int = 100
     default_page_size: int = 25
-    mail_mailer: Literal["console", "smtp"] = "console"
+    mail_mailer: str = "console"
+    """The default mailer: a mailer named in `config/mail.py`, or (without that file) one of console,
+    memory, smtp, mailgun, resend, ses, configured by the settings below."""
     mail_host: str | None = None
     mail_port: int = 587
     mail_username: str | None = None
     mail_password: SecretStr | None = None
     mail_from_address: str | None = None
+    mailgun_domain: str | None = None
+    mailgun_secret: SecretStr | None = None
+    mailgun_endpoint: str = "https://api.mailgun.net"
+    resend_key: SecretStr | None = None
+    ses_key: str | None = None
+    ses_secret: SecretStr | None = None
+    ses_region: str | None = None
+    ses_profile: str | None = None
+    """The `~/.aws` profile SES takes credentials from when `ses_key`/`ses_secret` are not set (else AWS's default chain)."""
     queue_driver: Literal["redis", "memory"] = "redis"
     """Where the `jobs` feature queues work: Redis (the default) or in this process (tests, scripts)."""
     redis_url: SecretStr | None = None
@@ -58,6 +71,24 @@ class Settings(BaseSettings):
     """Most relation fields one GraphQL request may load; further ones fail with `bad_request`."""
     graphql_ide: bool = False
     """Serve GraphiQL at GET /graphql (off by default; introspection is always on)."""
+    app_url: str = DEFAULT_APP_URL
+    """Where the app is reached: local disks' download and upload links point here. An absolute
+    http(s) URL with a host and no query or fragment (checked at startup by the storage feature)."""
+    storage_disk: str = "local"
+    """The default disk: a disk named in `config/storage.py`, or (without that file) `local` or `spaces`."""
+    storage_root: str = "storage"
+    """The `local` disk's directory (without `config/storage.py`), relative to the working directory at startup."""
+    spaces_key: str | None = None
+    """The DigitalOcean Spaces access key (with STORAGE_DISK=spaces and no `config/storage.py`)."""
+    spaces_secret: SecretStr | None = None
+    spaces_region: str | None = None
+    """The Spaces region, such as nyc3; the endpoint is https://<region>.digitaloceanspaces.com unless SPACES_ENDPOINT says otherwise."""
+    spaces_bucket: str | None = None
+    spaces_endpoint: str | None = None
+    spaces_path_style: bool = False
+    """Put the bucket in the URL path (`SPACES_ENDPOINT` pointing at MinIO without MINIO_DOMAIN) rather than the host name."""
+    upload_max_bytes: int = 10 * 1024 * 1024
+    """The largest file an upload may be (10 MB)."""
 
 
 _settings: Settings | None = None

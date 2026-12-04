@@ -58,13 +58,13 @@ async def _refresh_token() -> dict[str, Any]:
 async def _reset_token() -> dict[str, Any]:
     await register()
     await run(RequestPasswordReset, {"email": "owner@example.com"})
-    return {"token": token_in(outbox().outbox[-1].body), "password": "an entirely new passphrase"}
+    return {"token": token_in(outbox()[-1].text or ""), "password": "an entirely new passphrase"}
 
 
 async def _invitation_token() -> dict[str, Any]:
     owner_id, org_id = await _owner_org()
     await run(InviteMember, {"email": "new@example.com", "role": "member"}, actor=user_actor(owner_id, "owner"), org=org_id)
-    return {"token": token_in(outbox().outbox[-1].body), "password": PASSWORD, "name": "New"}
+    return {"token": token_in(outbox()[-1].text or ""), "password": PASSWORD, "name": "New"}
 
 
 CALLERS = {

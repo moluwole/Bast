@@ -190,7 +190,8 @@ jobs:
       - run: uv run pytest -v
 
   test-mssql:
-    runs-on: ubuntu-latest
+    # Pinned: Microsoft's apt repository fails its signature check on newer runner images.
+    runs-on: ubuntu-24.04
     timeout-minutes: 30  # a hang fails the job, not six hours later
     strategy:
       matrix:
@@ -251,3 +252,51 @@ jobs:
             "tests/models/test_portable_ordering.py::test_contains_treats_brackets_literally" | tee proofs.txt
           if grep -q SKIPPED proofs.txt; then echo "a live SQL Server proof was skipped" >&2; exit 1; fi
       - run: uv run pytest -v
+
+  test-s3:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30  # a hang fails the job, not six hours later
+    services:
+      minio:
+        # The last public MinIO build (the project and its official images are archived), pinned by digest.
+        image: bitnamilegacy/minio@sha256:451fe6858cb770cc9d0e77ba811ce287420f781c7c1b806a386f6896471a349c
+        env:
+          MINIO_ROOT_USER: minioadmin
+          MINIO_ROOT_PASSWORD: minioadmin123
+        ports:
+          - 9000:9000
+    env:
+      TEST_S3_URL: http://minioadmin:minioadmin123@127.0.0.1:9000
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.11.21"
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - name: Wait for MinIO
+        run: |
+          for _ in $(seq 1 60); do
+            curl -sf http://127.0.0.1:9000/minio/health/live && exit 0
+            sleep 1
+          done
+          echo "MinIO did not become healthy" >&2
+          exit 1
+      - run: uv sync --locked --extra dev
+      - name: Run the S3 tests (none may fail, error or be skipped)
+        shell: bash
+        run: |
+          set -eo pipefail
+          uv run pytest -v -m s3 --junitxml=s3.xml
+          uv run python - <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          suite = ET.parse("s3.xml").getroot()
+          if suite.tag == "testsuites":
+              suite = suite[0]
+          tests, failures, errors, skipped = (int(suite.get(k, "0")) for k in ("tests", "failures", "errors", "skipped"))
+          print(f"s3 tests: {tests} run, {failures} failed, {errors} errors, {skipped} skipped")
+          sys.exit(0 if tests > 0 and failures == 0 and errors == 0 and skipped == 0 else 1)
+          PY

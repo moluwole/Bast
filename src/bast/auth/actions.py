@@ -219,7 +219,10 @@ async def _sign_out_everywhere(
 
     With `expected_generation` (reuse detection: the generation its check saw), the increment is a
     compare-and-set: it happens only if the generation is still that one, so reuse-eligible tokens replayed
-    at once sign the user out once, not once each. The tokens are revoked either way."""
+    at once sign the user out once, not once each. The tokens are revoked either way. It sets no password:
+    passing both is refused."""
+    if password_hash is not None and expected_generation is not None:
+        raise ValueError("_sign_out_everywhere takes password_hash or expected_generation, not both")
     await _revoke_refresh_tokens(ctx, user_id)
     user = await locked_user(ctx, user_id)
     if user is None:

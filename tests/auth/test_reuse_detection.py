@@ -17,6 +17,7 @@ from sqlalchemy import update
 
 from bast._context import context, system
 from bast.auth import RefreshToken, User, decode_access_token, hash_token
+from bast.auth import actions as auth_actions
 from bast.auth.actions import Login, Logout, Refresh, ResetPassword
 from bast.database import Database
 from bast.errors import Unauthenticated
@@ -159,3 +160,46 @@ async def test_reuse_signs_out_a_user_whose_generation_is_null(database: Databas
         await run(Refresh, {"refresh_token": first["refresh_token"]})
     assert await _generation(user_id) == 1
     assert not await _refreshes(rotated["refresh_token"])
+
+
+async def _set_generation(user_id: int, generation: int | None) -> None:
+    table = User.__table__
+    async with context(actor=SYSTEM, org=None) as ctx:
+        await ctx.session.execute(update(table).where(table.c.id == user_id).values(session_generation=generation))
+
+
+async def test_a_sign_out_that_saw_an_older_generation_leaves_it_but_still_revokes_the_tokens(
+    database: Database,
+) -> None:
+    """The compare-and-set, without relying on how concurrent replays interleave: a reuse follow-up whose
+    observed generation has already moved on does not move it again, and still revokes the live tokens."""
+    live = await register()
+    user_id = decode_access_token(live["access_token"])
+    await _set_generation(user_id, 2)  # signed out twice since the replayed token's generation 0
+    async with context(actor=SYSTEM, org=None) as ctx:
+        assert await auth_actions._sign_out_everywhere(ctx, user_id, expected_generation=0)  # pyright: ignore[reportPrivateUsage]
+    assert await _generation(user_id) == 2  # neither moved on again nor set back to 0 + 1
+    assert (await _stored(live["refresh_token"])).revoked_reason == "sign_out"
+
+
+async def test_a_sign_out_that_saw_generation_0_moves_a_null_generation_to_1(database: Database) -> None:
+    live = await register()
+    user_id = decode_access_token(live["access_token"])
+    await _set_generation(user_id, None)
+    async with context(actor=SYSTEM, org=None) as ctx:
+        assert await auth_actions._sign_out_everywhere(ctx, user_id, expected_generation=0)  # pyright: ignore[reportPrivateUsage]
+    assert await _generation(user_id) == 1
+    assert (await _stored(live["refresh_token"])).revoked_reason == "sign_out"
+
+
+async def test_a_sign_out_cannot_both_change_the_password_and_compare_and_set(database: Database) -> None:
+    """The compare-and-set path does not set a password: asking for both is refused, not half done."""
+    live = await register()
+    user_id = decode_access_token(live["access_token"])
+    with pytest.raises(ValueError, match="password_hash"):
+        async with context(actor=SYSTEM, org=None) as ctx:
+            await auth_actions._sign_out_everywhere(  # pyright: ignore[reportPrivateUsage]
+                ctx, user_id, password_hash="x", expected_generation=0
+            )
+    assert await _generation(user_id) == 0
+    assert (await _stored(live["refresh_token"])).revoked_at is None

@@ -102,3 +102,42 @@ def resend_message(request: httpx.Request) -> Message:
         headers=body.get("headers", {}),
         tags={t["name"]: t["value"] for t in body.get("tags", ())},
     )
+
+
+def ses_message(request: httpx.Request) -> Message:
+    """The Message a SES request carries: the raw MIME in `Content.Raw.Data`, plus the Bcc
+    recipients that only the envelope (`Destination`) holds."""
+    from email import message_from_bytes, policy
+    from email.message import EmailMessage
+
+    body = json.loads(request.content)
+    parsed = message_from_bytes(base64.b64decode(body["Content"]["Raw"]["Data"]), policy=policy.default)
+    assert isinstance(parsed, EmailMessage)
+
+    def split(name: str) -> tuple[str, ...]:
+        out: list[str] = []
+        for value in parsed.get_all(name, []):
+            out.extend(a.display_name and f"{a.display_name} <{a.addr_spec}>" or a.addr_spec for a in value.addresses)
+        return tuple(out)
+
+    structural = {"from", "to", "cc", "reply-to", "subject", "date", "message-id", "mime-version",
+                  "content-type", "content-transfer-encoding"}
+
+    def text(part: Any) -> str | None:
+        return None if part is None else part.get_content().replace("\r\n", "\n").removesuffix("\n")
+
+    return Message(
+        to=split("To"),
+        subject=str(parsed["Subject"]),
+        text=text(parsed.get_body(preferencelist=("plain",))),
+        html=text(parsed.get_body(preferencelist=("html",))),
+        cc=split("Cc"),
+        bcc=tuple(body["Destination"].get("BccAddresses", ())),
+        reply_to=split("Reply-To"),
+        attachments=tuple(
+            Attachment(part.get_filename() or "", part.get_content(), part.get_content_type())
+            for part in parsed.iter_attachments()
+        ),
+        headers={n: str(v) for n, v in parsed.items() if n.lower() not in structural},
+        tags={t["Name"]: t["Value"] for t in body.get("EmailTags", ())},
+    )

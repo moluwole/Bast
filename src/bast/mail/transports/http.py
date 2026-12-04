@@ -11,7 +11,8 @@ its body, and an `httpx` exception, which holds the request, is never chained to
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import re
+from collections.abc import Callable, Mapping, Sequence
 from types import ModuleType
 from typing import TYPE_CHECKING, Any
 
@@ -53,20 +54,47 @@ def _provider_text(response: httpx.Response) -> str:
     return ""
 
 
-def error_message(provider: str, response: httpx.Response, *, secrets: Sequence[str]) -> str:
-    """`<provider> API returned <status>: <short error text>`, safe to raise and log."""
+ErrorCode = Callable[["httpx.Response"], "str | None"]
+_CODE = re.compile(r"[A-Za-z0-9_.]{1,64}")
+
+
+def error_message(
+    provider: str,
+    response: httpx.Response,
+    *,
+    secrets: Sequence[str],
+    code: str | None = None,
+    redact: Sequence[re.Pattern[str]] = (),
+) -> str:
+    """`<provider> API returned <status> (<code>): <short error text>`, safe to raise and log.
+    `redact` patterns are masked in the text as well as the `secrets` (for values not known up front,
+    such as a request signature the provider echoes)."""
     text = " ".join(_provider_text(response).split())
     for secret in secrets:
         if secret:
             text = text.replace(secret, "***")
+    for pattern in redact:
+        text = pattern.sub("***", text)
     text = text[:MAX_ERROR_TEXT]
-    return f"{provider} API returned {response.status_code}" + (f": {text}" if text else "")
+    label = f" ({code})" if code else ""
+    return f"{provider} API returned {response.status_code}{label}" + (f": {text}" if text else "")
 
 
 def classify_response(
-    provider: str, response: httpx.Response, *, secrets: Sequence[str], id_field: str = "id"
+    provider: str,
+    response: httpx.Response,
+    *,
+    secrets: Sequence[str],
+    id_field: str = "id",
+    error_code: ErrorCode | None = None,
+    code_kinds: Mapping[str, type[MailError]] | None = None,
+    redact: Sequence[re.Pattern[str]] = (),
 ) -> Sent | MailError:
-    """`Sent` for 2xx; a retryable error for 429 and 5xx; a permanent one for anything else."""
+    """`Sent` for 2xx; a retryable error for 429 and 5xx; a permanent one for anything else.
+
+    A provider that names its errors passes `error_code` (the code from a failed response) and
+    `code_kinds` (code to error class); a known code decides the class whatever the status. A code that
+    is not a plain identifier is dropped."""
     status = response.status_code
     if 200 <= status < 300:
         try:
@@ -75,8 +103,13 @@ def classify_response(
             return Sent(None)
         provider_id: Any = body.get(id_field) if isinstance(body, dict) else None  # type: ignore[reportUnknownMemberType]
         return Sent(provider_id if isinstance(provider_id, str) else None)
-    kind = RetryableMailError if status == 429 or status >= 500 else PermanentMailError
-    return kind(error_message(provider, response, secrets=secrets))
+    kind: type[MailError] = RetryableMailError if status == 429 or status >= 500 else PermanentMailError
+    code = error_code(response) if error_code is not None else None
+    if code is not None and not _CODE.fullmatch(code):
+        code = None
+    if code is not None and code_kinds is not None and code in code_kinds:
+        kind = code_kinds[code]
+    return kind(error_message(provider, response, secrets=secrets, code=code, redact=redact))
 
 
 def classify_exception(provider: str, error: Exception) -> MailError:
@@ -97,11 +130,24 @@ class HttpSession:
 
     `client` is for tests: pass a client built on an `httpx.MockTransport`."""
 
-    def __init__(self, provider: str, *, timeout: float, secrets: Sequence[str], client: httpx.AsyncClient | None = None) -> None:
+    def __init__(
+        self,
+        provider: str,
+        *,
+        timeout: float,
+        secrets: Sequence[str],
+        client: httpx.AsyncClient | None = None,
+        error_code: ErrorCode | None = None,
+        code_kinds: Mapping[str, type[MailError]] | None = None,
+        redact: Sequence[re.Pattern[str]] = (),
+    ) -> None:
         self._provider = provider
         self._timeout = timeout
         self._secrets = tuple(secrets)
         self._client = client
+        self._error_code = error_code
+        self._code_kinds = code_kinds
+        self._redact = tuple(redact)
 
     async def post(self, url: str, *, id_field: str = "id", **request: Any) -> Sent:
         """POST and map the outcome: `Sent`, or a raised `MailError` (never chained to an httpx error)."""
@@ -114,7 +160,10 @@ class HttpSession:
         except (httpx.RequestError, httpx.InvalidURL) as error:
             outcome = classify_exception(self._provider, error)
         else:
-            outcome = classify_response(self._provider, response, secrets=self._secrets, id_field=id_field)
+            outcome = classify_response(
+                self._provider, response, secrets=self._secrets, id_field=id_field,
+                error_code=self._error_code, code_kinds=self._code_kinds, redact=self._redact,
+            )
         if isinstance(outcome, MailError):
             raise outcome  # outside the except block: no __context__ holding the request
         return outcome

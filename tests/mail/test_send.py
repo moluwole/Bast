@@ -303,3 +303,17 @@ async def test_invalid_input_names_the_field_never_the_value(database: Database,
     text = f"{info.value} {info.value.details}"
     assert "SECRET" not in text
     assert text.strip() != "None"  # but it does say what is wrong
+
+
+@pytest.mark.parametrize(
+    "attachment",
+    [
+        {"filename": "a\r\nb.txt", "content": b"x"},
+        {"filename": "../../etc/passwd", "content": b"x"},
+        {"filename": "a.txt", "content": b"x", "content_type": "text/plain\r\nX-Evil: 1"},
+    ],
+)
+async def test_an_unsafe_attachment_is_invalid_input_at_send(database: Database, attachment: dict[str, Any]) -> None:
+    with pytest.raises(InvalidInput):
+        await send("a@example.com", "Hi", "Body", attachments=[Attachment(**attachment)])
+    assert memory().sent == []

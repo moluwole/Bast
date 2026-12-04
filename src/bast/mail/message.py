@@ -10,15 +10,36 @@ from bast._address import FORBIDDEN as _FORBIDDEN
 from bast._address import check_address as _check_address
 
 
+# `bast._address.FORBIDDEN` (every line end and control character) may reach no header or SMTP/API field.
+_HEADER_NAME = re.compile(r"[!-9;-~]+")  # printable ASCII without colon or space
+# A MIME media type (RFC 2045): type/subtype tokens, then `; name=value` parameters whose value is a
+# token or a quoted string of printable ASCII.
+_TOKEN = r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+"
+_QUOTED = r'"(?:[ !#-\[\]-~]|\\[ -~])*"'
+_MEDIA_TYPE = re.compile(rf"{_TOKEN}/{_TOKEN}(?: *; *{_TOKEN}=(?:{_TOKEN}|{_QUOTED}))*")
+_PATH_SEPARATORS = frozenset("/\\")
+
+
+def check_attachment(filename: str, content_type: str) -> None:
+    """Raise ValueError (never quoting either value) unless `filename` is a plain file name (not empty,
+    no path separator, line break or control character) and `content_type` a media type such as
+    `text/plain; charset=utf-8`: both reach a part header (MIME, Mailgun's multipart form)."""
+    if not filename or any(char in _FORBIDDEN or char in _PATH_SEPARATORS for char in filename):
+        raise ValueError(
+            "An attachment filename must be a plain file name: not empty, with no path separator, line break or control character"
+        )
+    if not _MEDIA_TYPE.fullmatch(content_type):
+        raise ValueError("An attachment content type must be a media type such as 'application/pdf' or 'text/plain; charset=utf-8'")
+
+
 @dataclass(frozen=True)
 class Attachment:
+    """A file sent with a message. Its filename and content type are checked by the `Message` that
+    carries it (`check_attachment`), so `send` refuses an unsafe one as `InvalidInput`."""
+
     filename: str
     content: bytes
     content_type: str = "application/octet-stream"
-
-
-# `bast._address.FORBIDDEN` (every line end and control character) may reach no header or SMTP/API field.
-_HEADER_NAME = re.compile(r"[!-9;-~]+")  # printable ASCII without colon or space
 _RESERVED_HEADERS = frozenset({"to", "cc", "bcc", "from", "reply-to", "subject", "sender"})
 
 
@@ -40,7 +61,8 @@ def _check_header_name(name: str) -> None:
 class Message:
     """One email. `sender` overrides the mailer's default from address; `tags` are provider
     metadata that transports may ignore. Raises ValueError for a message no transport could send
-    or that could inject headers (a line break or control character in the subject, an address, a header or a tag)."""
+    or that could inject headers (a line break or control character in the subject, an address, a header,
+    a tag or an attachment's filename or content type; a path in an attachment's filename)."""
 
     to: tuple[str, ...]
     subject: str
@@ -76,6 +98,8 @@ class Message:
         for name, value in self.tags.items():
             _clean("A tag name", name)
             _clean("A tag value", value)
+        for attachment in self.attachments:
+            check_attachment(attachment.filename, attachment.content_type)
 
     def to_json(self) -> dict[str, Any]:
         """Plain JSON data (attachment bytes as base64 text); `from_json` is the inverse."""

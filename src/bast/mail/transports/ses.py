@@ -26,9 +26,9 @@ from typing import TYPE_CHECKING, Any
 
 from bast.errors import ConfigurationError
 from bast.mail.message import Message
-from bast.mail.mime import build_mime
+from bast.mail.mime import build_mime, check_attachments
 from bast.mail.sigv4 import sign_request
-from bast.mail.transport import MailError, RetryableMailError, Sent
+from bast.mail.transport import MailError, PermanentMailError, RetryableMailError, Sent
 from bast.mail.transports.aws_credentials import ChainCredentials, CredentialsFailed, NoCredentials, require_aiobotocore
 from bast.mail.transports.http import HttpSession, require_httpx
 
@@ -177,9 +177,13 @@ class SesTransport:
         return key, secret, token
 
     async def send(self, message: Message, *, sender: str) -> Sent:
-        mime_message = dataclasses.replace(
-            message, to=_wire(message.to), cc=_wire(message.cc), reply_to=_wire(message.reply_to)
-        )
+        check_attachments(message)
+        try:
+            mime_message = dataclasses.replace(
+                message, to=_wire(message.to), cc=_wire(message.cc), reply_to=_wire(message.reply_to)
+            )
+        except ValueError as error:  # a field changed after `Message` checked it
+            raise PermanentMailError(f"The message could not be built as MIME ({type(error).__name__})") from None
         raw = build_mime(mime_message, sender=_ascii_address(sender, keep_name=True))
         destination: dict[str, list[str]] = {"ToAddresses": [_address(a) for a in message.to]}
         if message.cc:

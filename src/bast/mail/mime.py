@@ -4,7 +4,8 @@
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid, parseaddr
 
-from bast.mail.message import Message
+from bast.mail.message import Message, check_attachment
+from bast.mail.transport import PermanentMailError
 
 _DEFAULT_TYPE = ("application", "octet-stream")
 
@@ -16,12 +17,33 @@ def _content_type(value: str) -> tuple[str, str]:
     return maintype, subtype
 
 
+def check_attachments(message: Message) -> None:
+    """Every transport's last check before a request: an attachment changed after `Attachment` checked
+    it (its filename or content type would reach a part header) is a `PermanentMailError`."""
+    for attachment in message.attachments:
+        try:
+            check_attachment(attachment.filename, attachment.content_type)
+        except ValueError as error:
+            raise PermanentMailError(f"The message has an unsafe attachment: {error}") from None
+
+
 def build_mime(message: Message, *, sender: str) -> EmailMessage:
     """The MIME message for `message` sent from `sender`.
 
     `From` is `sender` (the resolved address, not `message.sender`). Bcc recipients get no header
     and tags are not written: both belong to the envelope or the provider, not the message.
-    `Date` and `Message-ID` (domain of the sender) are added unless `message.headers` has them."""
+    `Date` and `Message-ID` (domain of the sender) are added unless `message.headers` has them.
+
+    A message the `email` package refuses (a ValueError: a header it will not write) is a
+    `PermanentMailError`, so a queued job is parked rather than retried."""
+    check_attachments(message)
+    try:
+        return _build(message, sender=sender)
+    except ValueError as error:
+        raise PermanentMailError(f"The message could not be built as MIME ({type(error).__name__})") from None
+
+
+def _build(message: Message, *, sender: str) -> EmailMessage:
     mime = EmailMessage()
     mime["From"] = sender
     mime["To"] = ", ".join(message.to)

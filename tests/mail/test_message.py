@@ -232,3 +232,68 @@ def test_a_reserved_header_error_names_the_rule_never_the_value() -> None:
     with pytest.raises(ValueError, match="reserved") as info:
         Message(to=("a@example.com",), subject="Hi", text="x", headers={"Subject": "v"})
     assert "Subject" not in str(info.value)
+
+
+# --- attachments (filename and content type reach part headers) ---------------------------------------
+
+
+@pytest.mark.parametrize(
+    "filename",
+    ["", "a\r\nb.txt", "a\nX-Evil: 1", "a\x00b", "a b", "a\tb", "../../etc/passwd", "dir/a.txt", "dir\\a.txt"],
+)
+def test_message_refuses_an_attachment_with_an_unsafe_filename(filename: str) -> None:
+    with pytest.raises(ValueError, match="filename") as info:
+        Message(to=("a@example.com",), subject="Hi", text="x", attachments=(Attachment(filename=filename, content=b"x"),))
+    assert filename not in str(info.value) or not filename
+
+
+@pytest.mark.parametrize(
+    "content_type",
+    [
+        "",
+        "text",
+        "text/",
+        "/plain",
+        "text plain",
+        "text/plain\r\nX-Evil: 1",
+        'text/plain"; x="1',
+        "text/plain; charset",
+        "text/plain; =utf-8",
+        'text/plain; name="a\nb"',
+        "text/pl ain",
+        "text/plain\x00",
+        "text/plain;\x85charset=utf-8",
+    ],
+)
+def test_message_refuses_an_attachment_content_type_that_is_not_a_media_type(content_type: str) -> None:
+    with pytest.raises(ValueError, match="content type"):
+        Message(to=("a@example.com",), subject="Hi", text="x", attachments=(Attachment("a.txt", b"x", content_type),))
+
+
+@pytest.mark.parametrize(
+    "content_type",
+    [
+        "application/pdf",
+        "text/plain; charset=utf-8",
+        "text/plain;charset=utf-8; format=flowed",
+        'text/plain; name="report 2026.txt"',
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "image/svg+xml",
+    ],
+)
+def test_attachment_accepts_media_types_with_parameters(content_type: str) -> None:
+    message = Message(to=("a@example.com",), subject="Hi", text="x", attachments=(Attachment("a.bin", b"x", content_type),))
+    assert message.attachments[0].content_type == content_type
+
+
+@pytest.mark.parametrize("filename", ["résumé.pdf", "report 2026 (final).xlsx", "a.tar.gz", ".hidden"])
+def test_attachment_accepts_ordinary_filenames(filename: str) -> None:
+    message = Message(to=("a@example.com",), subject="Hi", text="x", attachments=(Attachment(filename, b"x"),))
+    assert message.attachments[0].filename == filename
+
+
+def test_from_json_refuses_an_unsafe_attachment_filename() -> None:
+    data = Message(to=("a@example.com",), subject="Hi", text="x", attachments=(Attachment("a.txt", b"x"),)).to_json()
+    data["attachments"][0]["filename"] = "a\r\nContent-Type: text/html"
+    with pytest.raises(ValueError, match="filename"):
+        Message.from_json(data)

@@ -9,6 +9,7 @@ from urllib.parse import quote
 
 from bast.errors import ConfigurationError
 from bast.mail.message import Message
+from bast.mail.mime import check_attachments
 from bast.mail.transport import Sent
 from bast.mail.transports.http import HttpSession, require_httpx
 
@@ -36,6 +37,7 @@ class MailgunTransport:
         return f"MailgunTransport(domain={self.domain!r}, endpoint={self.endpoint!r})"
 
     async def send(self, message: Message, *, sender: str) -> Sent:
+        check_attachments(message)
         data: list[tuple[str, str]] = [("from", sender)]
         data += [("to", address) for address in message.to]
         data += [("cc", address) for address in message.cc]

@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 from bast.errors import ConfigurationError
 from bast.mail.message import Message
+from bast.mail.mime import check_attachments
 from bast.mail.transport import PermanentMailError, Sent
 from bast.mail.transports.http import HttpSession, require_httpx
 
@@ -38,6 +39,7 @@ class ResendTransport:
         return f"ResendTransport(endpoint={self.endpoint!r})"
 
     async def send(self, message: Message, *, sender: str) -> Sent:
+        check_attachments(message)
         for name, value in message.tags.items():
             if not _TAG.fullmatch(name) or not _TAG.fullmatch(value):
                 raise PermanentMailError(

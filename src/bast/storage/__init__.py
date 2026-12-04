@@ -2,7 +2,9 @@
 
 With the `storage` feature on, `disk()` is the default disk (`STORAGE_DISK`), or a named one from
 `config/storage.py`; inside a context acting in an organization it is that organization's view
-(files under `org-<id>/`, see `bast.storage.disks`)::
+(files under `org-<id>/`). With the `organizations` feature on it fails closed (PolicyDenied) where
+no organization can be told, and `disk(unscoped=True)` is the explicit way past that (see
+`bast.storage.disks`). `close()` closes the app's disks, for scripts::
 
     from bast.storage import disk
 

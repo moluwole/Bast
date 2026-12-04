@@ -696,7 +696,7 @@ from datetime import timedelta
 
 from bast.storage import disk
 
-# in an action, a job or any async code, once the app is built (`data` is bytes)
+# in an action or a job, once the app is built (`data` is bytes); scripts and event handlers: see Organization scoping
 stored = await disk().put("reports/q1.csv", data, content_type="text/csv")   # bytes, or an async iterator of bytes
 stored.size, stored.content_type                                             # a StoredFile
 
@@ -738,6 +738,51 @@ class OrderInvoiceLink(Action):
             raise NotFound("This order has no invoice")
         url = await disk().download_link(path, expires_in=timedelta(minutes=5))
         return InvoiceLink(url=url, expires_in=300)
+```
+
+### Errors in actions and jobs
+
+A disk raises plain Python errors: `FileNotFoundError` for a missing file, `ValueError` for a path
+(or content type, or limit) it refuses, `PermissionError` and `OSError` for a provider or disk that
+fails. Left alone in an action they are a `500`, and in a job a retry. Say what they mean:
+
+- `FileNotFoundError` is usually **`NotFound`** (`404`; a job that raises it is parked, not retried).
+- `ValueError` from a path the caller gave is **`InvalidInput`** (`422`; also parked in a job).
+- A job failure that will fail the same way every time (a file that will never be there, a format
+  you cannot read) should be **`NotRetryable`**, so the job is parked at once instead of retried.
+  `OSError` and `PermissionError` (a provider that is down or throttling) are worth retrying: let
+  them through.
+
+```python
+from bast import Action, Context, Job
+from bast.errors import InvalidInput, NotFound, NotRetryable
+from bast.storage import disk
+
+
+class ReportText(Action):
+    policy = "reports.read"
+    mutates = False
+
+    async def handle(self, ctx: Context, name: str) -> str:
+        try:
+            return (await disk().read(f"reports/{name}")).decode()
+        except FileNotFoundError:
+            raise NotFound("No such report") from None
+        except ValueError:
+            raise InvalidInput("Not a report name", details={"name": "Not a valid file name"}) from None
+
+
+class Unreadable(Exception, NotRetryable):
+    """The file is not a CSV: no retry will change that."""
+
+
+class ImportReport(Job):
+    policy = "reports.import"
+
+    async def handle(self, ctx: Context, name: str) -> None:
+        data = await disk().read(f"imports/{name}")   # OSError: retried with backoff
+        if not data.startswith(b"id,"):
+            raise Unreadable(name)                     # parked at once as failed
 ```
 
 ### Disks and `config/storage.py`
@@ -1098,6 +1143,12 @@ scoped and nothing is refused.
   disk or the storage path and the kind of error, nothing else. Local OS errors name the storage
   path, never the server's directory.
 
+**Paths are logged, and they appear in errors.** A storage path is not a secret to Bast: it is in
+error messages (`FileNotFoundError: ... 'invoices/order-12.pdf'`), in the lines above, in local link
+URLs (and so in access logs), and in S3 keys. Keep personal data out of paths: name files by ids
+(`avatars/user-812.png`, `invoices/order-12.pdf`), not by a person's name, email address or
+anything else you would not want in a log.
+
 Your own logs and your proxy's are another matter: see [Links and lifetimes](#links-and-lifetimes).
 
 ### Testing against MinIO
@@ -1153,6 +1204,7 @@ Bast's own S3 tests run against MinIO the same way: set
 
 ### Limits, in one place
 
+- Paths are logged and appear in errors and link URLs: use ids, not personal data.
 - A file and a folder of the same name (`a`, then `a/b`) depend on the disk: S3 keys are flat, so
   both exist; on a local disk the second put fails (`a` is a file, so it cannot be a folder), and an
   upload is a `409`. Do not rely on either.

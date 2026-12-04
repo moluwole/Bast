@@ -426,11 +426,25 @@ async def test_a_job_refusing_with_its_budget_spent_still_completes_a_quick_foll
 
 
 async def test_the_follow_ups_of_one_action_share_one_budget(app: Bast, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each follow-up gets what is left of one budget, read from the limit the pipeline hands it (not a
+    wall clock, so a slow CI host changes nothing). The first sleeps 0.25 s of a 0.3 s budget, so the
+    second is given at most 0.05 s (a per-follow-up limit would give it 0.3 again) and times out, and the
+    third is given nothing."""
     monkeypatch.setattr(pipeline, "FOLLOW_UP_TIMEOUT", 0.3)
-    started = time.monotonic()
+    real_run_follow_up = pipeline._run_follow_up  # pyright: ignore[reportPrivateUsage]
+    limits: dict[str, float] = {}
+
+    async def recording(follow_up: Any, via: Any, limit: float, emitted: Any) -> None:
+        limits[follow_up.label] = limit
+        await real_run_follow_up(follow_up, via, limit, emitted)
+
+    monkeypatch.setattr(pipeline, "_run_follow_up", recording)
     with pytest.raises(Unauthenticated):
         await _internal("two_follow_ups", {"mode": "slow"})
-    assert time.monotonic() - started < 0.45  # 0.25 + 0.25 would pass a per-follow-up limit
+    assert list(limits) == ["test.first", "test.second", "test.third"]
+    assert limits["test.first"] <= 0.3 + 1e-9
+    assert limits["test.second"] <= 0.3 - 0.25 + 1e-9
+    assert limits["test.third"] == pytest.approx(0.0, abs=1e-6)  # the second ran the budget out (asyncio may fire a timer a clock tick early)
     assert ("test.second", "failed", "TimeoutError") in await _audit()
 
 

@@ -7,6 +7,7 @@ a database reflects it under another name (MySQL's `TINYINT(1)` for a boolean, `
 
 from typing import Any, Literal, cast
 
+from alembic.operations import ops as alembic_ops
 from sqlalchemy import Boolean, DateTime, Text, types
 from sqlalchemy.dialects import mssql, mysql, oracle, postgresql
 
@@ -87,3 +88,29 @@ def _datetime_verdict(reflected: Any, dialect_name: str | None) -> bool | None:
     if dialect_name in ("postgresql", "oracle") or isinstance(reflected, postgresql.TIMESTAMP | oracle.TIMESTAMP):
         return not reflected.timezone  # these reflect the time zone: without it a real change
     return False
+
+
+def drop_tables_whole(script: Any) -> None:
+    """Remove a revision's `drop_index` operations on tables the same revision drops.
+
+    Alembic writes them before each `drop_table` (the reverse of creating a table, then its indexes).
+    Dropping the table drops its indexes on every database, and MySQL and MariaDB refuse to drop an
+    index a foreign key still needs (error 1553), so an initial migration could not be rolled back there.
+    `script` is the `MigrationScript` Alembic hands `process_revision_directives`; it is changed in place.
+    """
+    for container in (*script.upgrade_ops_list, *script.downgrade_ops_list):
+        container.ops = _without_index_drops_of_dropped_tables(container.ops)
+
+
+def _without_index_drops_of_dropped_tables(operations: list[Any]) -> list[Any]:
+    dropped = {
+        (op.schema, op.table_name) for op in operations if isinstance(op, alembic_ops.DropTableOp)
+    }
+    kept: list[Any] = []
+    for op in operations:
+        if isinstance(op, alembic_ops.ModifyTableOps) and (op.schema, op.table_name) in dropped:
+            op.ops = [inner for inner in op.ops if not isinstance(inner, alembic_ops.DropIndexOp)]
+            if not op.ops:
+                continue
+        kept.append(op)
+    return kept

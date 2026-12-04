@@ -107,8 +107,8 @@ Once running, the app answers on three kinds of path:
 
 - `GET /health` for health checks
 - `/api/...` for REST
-- `POST /graphql` for GraphQL, and `GET /graphql` for the GraphiQL playground when `DEBUG` is on (or
-  `GRAPHQL_IDE=true`); `panther run` prints its address
+- `POST /graphql` for GraphQL, and `GET /graphql` for the GraphiQL playground: served when `DEBUG` is on
+  unless `GRAPHQL_IDE=false`, or when `GRAPHQL_IDE=true`; `panther run` prints its address
 
 ### `config/`
 

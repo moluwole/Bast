@@ -300,6 +300,12 @@ class _QuietGranian:
         (("--host", "::"), "http://localhost:8000/graphql"),
         (("--host", "::1"), "http://[::1]:8000/graphql"),
         (("--host", "192.168.1.5", "--port", "8080"), "http://192.168.1.5:8080/graphql"),
+        (("--host", "0:0:0:0:0:0:0:0"), "http://localhost:8000/graphql"),
+        (("--host", "[::1]"), "http://[::1]:8000/graphql"),
+        (("--host", "[::]"), "http://localhost:8000/graphql"),
+        (("--host", "fe80::1%en0"), "http://[fe80::1%25en0]:8000/graphql"),
+        (("--host", "localhost"), "http://localhost:8000/graphql"),
+        (("--host", "api.example.test"), "http://api.example.test:8000/graphql"),
     ],
 )
 def test_run_prints_the_playground_url_in_development(

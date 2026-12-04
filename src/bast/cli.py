@@ -45,6 +45,7 @@ Alembic's configuration is built in memory; no `alembic.ini` is written.
 import asyncio
 import importlib
 import inspect
+import ipaddress
 import keyword
 import os
 import re
@@ -1078,12 +1079,23 @@ async def _requeue(job_id: str) -> bool:
 
 
 def _playground_url(host: str, port: int) -> str:
-    """Where a browser on this machine reaches GraphiQL when the server listens on `host`:`port`."""
-    if host in {"0.0.0.0", "::", ""}:  # every interface: this machine reaches it as localhost
-        host = "localhost"
-    elif ":" in host:
-        host = f"[{host}]"
-    return f"http://{host}:{port}{GRAPHQL_PATH}"
+    """Where a browser on this machine reaches GraphiQL when the server listens on `host`:`port`.
+
+    Every interface (`0.0.0.0`, `::` in any spelling, no host) is reached as localhost. An IPv6 address is
+    bracketed, whether or not it was given in brackets, with its zone's `%` written `%25` (RFC 6874)."""
+    bare = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    try:
+        address = ipaddress.ip_address(bare)
+    except ValueError:  # a host name
+        name = host or "localhost"
+    else:
+        if address.is_unspecified:
+            name = "localhost"
+        elif address.version == 6:
+            name = "[" + str(address).replace("%", "%25") + "]"
+        else:
+            name = str(address)
+    return f"http://{name}:{port}{GRAPHQL_PATH}"
 
 
 @main.command()

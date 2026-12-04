@@ -403,7 +403,7 @@ CHAIN_TOKEN = "CHAINSESSIONTOKENvalue0123456789"
 def aws_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     """No real AWS: no ambient credentials or profile, no instance-metadata lookup, empty temp files."""
     for name in list(os.environ):
-        if name.startswith("AWS_"):
+        if name.startswith(("AWS_", "SES_")):
             monkeypatch.delenv(name)
     config, credentials = tmp_path / "config", tmp_path / "credentials"
     config.write_text("")
@@ -615,3 +615,67 @@ def test_missing_aiobotocore_names_extra_only_when_the_chain_is_needed(monkeypat
 def test_importing_bast_mail_does_not_import_aiobotocore() -> None:
     code = "import sys, bast.mail, bast.mail.transports.ses, bast.mail.mailers; assert 'aiobotocore' not in sys.modules"
     subprocess.run([sys.executable, "-c", code], check=True)
+
+
+# --- fix round 1 ---------------------------------------------------------------------------------
+
+
+async def test_ses_nothing_found_at_send_time_is_retryable(aws_env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_session(monkeypatch, None)  # a metadata hiccup: the chain finds nothing this time
+    backend = Backend(OK)
+    transport = chain(backend.client())
+    with pytest.raises(RetryableMailError):
+        await transport.send(SIMPLE, sender="n@example.com")
+    assert backend.requests == []
+    await transport.close()
+
+
+def test_ses_startup_gives_up_at_the_timeout_even_when_a_thread_is_stuck(aws_env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from bast.mail.transports import aws_credentials
+
+    class Stuck:
+        async def get_frozen_credentials(self) -> object:
+            await asyncio.to_thread(time.sleep, 4)  # like a threaded DNS lookup
+            return SimpleNamespace(access_key="a", secret_key="b", token=None)
+
+    fake_session(monkeypatch, Stuck())
+    monkeypatch.setattr(aws_credentials, "STARTUP_TIMEOUT", 0.3)
+    started = time.monotonic()
+    with pytest.raises(ConfigurationError, match="did not finish"):
+        transport_factory("ses")({"region": "eu-west-1"})
+    assert time.monotonic() - started < 1.5
+
+
+async def test_ses_send_time_credential_refresh_is_bounded(aws_env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    class Slow:
+        async def get_frozen_credentials(self) -> object:
+            await asyncio.sleep(30)
+
+    fake_session(monkeypatch, Slow())
+    transport = chain(Backend(OK).client(), timeout=0.2)
+    started = time.monotonic()
+    with pytest.raises(RetryableMailError):
+        await transport.send(SIMPLE, sender="n@example.com")
+    assert time.monotonic() - started < 2
+    await transport.close()
+
+
+async def test_ses_known_secrets_keep_only_the_current_and_previous(aws_env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    credentials = FakeCredentials()
+    fake_session(monkeypatch, credentials)
+    transport = chain(Backend(OK).client())
+    shared = transport._known_secrets  # type: ignore[reportPrivateUsage]
+    for _ in range(5):
+        await transport.send(SIMPLE, sender="n@example.com")
+    assert transport._known_secrets is shared  # type: ignore[reportPrivateUsage]  # the HttpSession's list, replaced in place
+    assert len(shared) <= 4
+    assert f"{CHAIN_SECRET}-5" in shared and f"{CHAIN_TOKEN}-5" in shared
+    assert f"{CHAIN_SECRET}-4" in shared and f"{CHAIN_SECRET}-1" not in shared
+    await transport.close()
+
+
+def test_ses_profile_with_static_keys_is_refused() -> None:
+    with pytest.raises(ConfigurationError, match=r"profile.*key"):
+        SesTransport(KEY, SECRET, "eu-west-1", profile="mailer")
+    with pytest.raises(ConfigurationError, match=r"profile.*key"):
+        transport_factory("ses")({"key": KEY, "secret": SECRET, "region": "eu-west-1", "profile": "mailer"})

@@ -35,7 +35,7 @@ sqlite = ["Bast[database]", "aiosqlite>=0.22"]  # sqlite+aiosqlite:// URLs (the 
 jobs = ["redis>=5.2"]  # QUEUE_DRIVER=redis (the default)
 mailgun = ["httpx>=0.28"]  # the mailgun mail transport
 resend = ["httpx>=0.28"]  # the resend mail transport
-ses = ["httpx>=0.28", "aiobotocore>=2.15"]  # the ses mail transport; aiobotocore resolves AWS credentials (shared with S3 storage later)
+ses = ["httpx>=0.28", "aiobotocore>=3.0"]  # the ses mail transport; aiobotocore resolves AWS credentials (shared with S3 storage later)
 all = ["Bast[postgres,sqlite,auth,jobs,mailgun,resend,ses]"]
 bench = ["fastapi>=0.115"]  # the benchmark apps (bench/run.sh, bench/ladder)
 dev = [

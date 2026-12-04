@@ -460,7 +460,7 @@ sqlite = [
 
 [package.metadata]
 requires-dist = [
-    { name = "aiobotocore", marker = "extra == 'ses'", specifier = ">=2.15" },
+    { name = "aiobotocore", marker = "extra == 'ses'", specifier = ">=3.0" },
     { name = "aiosqlite", marker = "extra == 'sqlite'", specifier = ">=0.22" },
     { name = "alembic", marker = "extra == 'database'", specifier = ">=1.20" },
     { name = "argon2-cffi", marker = "extra == 'auth'", specifier = ">=25.1" },

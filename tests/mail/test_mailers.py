@@ -594,7 +594,7 @@ def test_broken_entry_point_names_mailer_and_transport(monkeypatch: pytest.Monke
 
 @pytest.fixture
 def no_aws(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
-    for name in [n for n in os.environ if n.startswith("AWS_")]:
+    for name in [n for n in os.environ if n.startswith(("AWS_", "SES_"))]:
         monkeypatch.delenv(name)
     (tmp_path / "config").write_text("")
     (tmp_path / "credentials").write_text("")
@@ -625,3 +625,8 @@ def test_ses_settings_mode_uses_the_chain_and_the_profile(no_aws: None, tmp_path
 def test_ses_settings_mode_one_static_half_is_named(no_aws: None) -> None:
     with pytest.raises(ConfigurationError, match="SES_SECRET"):
         build(mail_mailer="ses", ses_key="AK", ses_region="eu-west-1", mail_from_address=FROM)
+
+
+def test_ses_profile_with_static_keys_is_refused_in_settings_mode(no_aws: None) -> None:
+    with pytest.raises(ConfigurationError, match=r"SES_PROFILE.*SES_KEY"):
+        build(mail_mailer="ses", ses_key="AK", ses_secret=SecretStr("S"), ses_profile="p", ses_region="eu-west-1", mail_from_address=FROM)

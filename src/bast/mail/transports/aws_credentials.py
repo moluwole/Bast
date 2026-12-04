@@ -21,7 +21,7 @@ or the exception class."""
 from __future__ import annotations
 
 import asyncio
-from concurrent.futures import ThreadPoolExecutor
+import threading
 from types import ModuleType
 from typing import Any, NamedTuple
 
@@ -101,15 +101,29 @@ class ChainCredentials:
     def check_at_startup(self) -> None:
         """Resolve once now or raise `ConfigurationError` naming what is missing."""
 
-        async def probe() -> None:
-            await asyncio.wait_for(ChainCredentials(self.profile).current(), STARTUP_TIMEOUT)
+        outcome: list[BaseException | None] = []
+        done = threading.Event()
 
         def run() -> None:
-            asyncio.run(probe())
+            loop = asyncio.new_event_loop()
+            try:
+                loop.run_until_complete(
+                    asyncio.wait_for(ChainCredentials(self.profile).current(), STARTUP_TIMEOUT)
+                )
+                outcome.append(None)
+            except BaseException as error:
+                outcome.append(error)
+            finally:
+                loop.close()  # no shutdown_default_executor: a stuck lookup thread must not hold startup
+                done.set()
 
+        # A daemon thread, abandoned if it outlives the bound (asyncio.run would wait for its executor).
+        threading.Thread(target=run, name="bast-ses-credentials", daemon=True).start()
         try:
-            with ThreadPoolExecutor(max_workers=1) as pool:
-                pool.submit(run).result()
+            if not done.wait(STARTUP_TIMEOUT + 1.0):
+                raise TimeoutError
+            if outcome[0] is not None:
+                raise outcome[0]
         except NoCredentials:
             raise ConfigurationError(NONE_FOUND) from None
         except TimeoutError:

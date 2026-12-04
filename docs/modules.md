@@ -543,7 +543,11 @@ those. With neither, it reads AWS's standard credential chain through aiobotocor
 by `SES_PROFILE` (a mailer's `profile`; else `AWS_PROFILE` or `default`), SSO, web-identity roles
 (IRSA) and the EC2, ECS or Lambda role. Credentials that expire (roles, SSO) are re-read when they
 near expiry, so a long-running app keeps signing with current ones; nothing is cached beyond what
-aiobotocore itself refreshes. At startup Bast resolves the chain once and refuses to start,
+aiobotocore itself refreshes. Precedence: static keys, then `SES_PROFILE` (botocore then ignores
+the `AWS_*` key variables for that profile), then the default chain; a profile together with static
+keys stops startup. Like the HTTP clients, the SES transport is used from one event loop at a time.
+If the chain finds nothing at send time (a metadata lookup that failed quietly) the send is
+retryable, not permanent. At startup Bast resolves the chain once and refuses to start,
 naming `SES_KEY`/`SES_SECRET` or an AWS profile or role, if it finds nothing; that check gives up
 after 10 seconds, so an instance-metadata lookup that stalls off AWS cannot hang startup. Keys,
 secrets and tokens never appear in an error, a log line or a `repr`. A `failover` mailer tries each

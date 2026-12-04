@@ -13,6 +13,7 @@ or in a log line."""
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import dataclasses
 import json
@@ -27,7 +28,7 @@ from bast.errors import ConfigurationError
 from bast.mail.message import Message
 from bast.mail.mime import build_mime
 from bast.mail.sigv4 import sign_request
-from bast.mail.transport import MailError, PermanentMailError, RetryableMailError, Sent
+from bast.mail.transport import MailError, RetryableMailError, Sent
 from bast.mail.transports.aws_credentials import ChainCredentials, CredentialsFailed, NoCredentials, require_aiobotocore
 from bast.mail.transports.http import HttpSession, require_httpx
 
@@ -126,9 +127,17 @@ class SesTransport:
             raise ConfigurationError(f"The ses mail transport option 'region' is not an AWS region name: {region!r}")
         self.region = region
         self.url = (endpoint.rstrip("/") if endpoint else f"https://email.{region}.amazonaws.com") + _PATH
+        if profile and key is not None:
+            raise ConfigurationError(
+                "The ses mail transport option 'profile' (SES_PROFILE) cannot be combined with the static "
+                "'key' and 'secret' (SES_KEY, SES_SECRET): use one or the other"
+            )
+        self._timeout = timeout
         self._static = (key, secret, token or None) if key is not None and secret is not None else None
         self._chain = None if self._static else ChainCredentials(profile)
-        self._known_secrets: list[str] = [s for s in (secret, token) if s]  # grows as the chain rotates
+        self._known_secrets: list[str] = [s for s in (secret, token) if s]  # shared with the HttpSession
+        self._current: tuple[str, ...] = ()  # the chain's latest secret and token
+        self._previous: tuple[str, ...] = ()
         self._clock = clock or (lambda: datetime.now(UTC))
         self._session = HttpSession(
             "SES",
@@ -154,14 +163,17 @@ class SesTransport:
             return key, secret, token
         assert self._chain is not None
         try:
-            key, secret, token = await self._chain.current()
-        except NoCredentials:
-            raise PermanentMailError("SES has no AWS credentials: set SES_KEY and SES_SECRET or an AWS profile or role") from None
+            key, secret, token = await asyncio.wait_for(self._chain.current(), self._timeout)
+        except NoCredentials:  # startup found some, so this is a lookup that failed quietly: worth a retry
+            raise RetryableMailError("SES found no AWS credentials this time") from None
         except CredentialsFailed as error:
             raise RetryableMailError(f"SES could not resolve AWS credentials ({error})") from None
-        for value in (secret, token):
-            if value and value not in self._known_secrets:
-                self._known_secrets.append(value)  # redacted from provider text from now on
+        except TimeoutError:
+            raise RetryableMailError("SES timed out resolving AWS credentials") from None
+        current = tuple(v for v in (secret, token) if v)
+        if current != self._current:  # rotated: redact this and the previous pair, forget older ones
+            self._previous, self._current = self._current, current
+            self._known_secrets[:] = [*self._previous, *self._current]  # in place: the HttpSession holds this list
         return key, secret, token
 
     async def send(self, message: Message, *, sender: str) -> Sent:

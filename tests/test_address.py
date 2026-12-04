@@ -2,6 +2,7 @@
 lenient on older 3.12 patch releases (3.12.3, Ubuntu 24.04's system Python) and strict later, so the
 rule must not lean on which one is installed."""
 
+import random
 from collections.abc import Iterable
 from email._parseaddr import AddressList  # pyright: ignore[reportPrivateUsage]
 
@@ -57,3 +58,49 @@ def test_malformed_addresses_are_refused_by_either_parser(parser: str, address: 
 @pytest.mark.parametrize("address", ACCEPTED)
 def test_valid_addresses_are_accepted_by_either_parser(parser: str, address: str) -> None:
     check_address("The sender", address)
+
+
+# Inputs 3.12.3's lenient parser let through and the strict one refuses: specials in a bare addr-spec, and an
+# unquoted display name holding a special (":", ",", "(", ...). The rule states both, so every Python agrees.
+@pytest.mark.parametrize("address", ['x.com\\"("q":"a@b.com', 'a"b@x.com', "a(b)@x.com", "a:b@x.com", "a\\b@x.com", "a<b@x.com"])
+def test_a_special_character_in_a_bare_address_is_refused(parser: str, address: str) -> None:
+    with pytest.raises(ValueError, match="not a valid address"):
+        check_address("An email address", address, bare=True)
+
+
+@pytest.mark.parametrize(
+    "address",
+    [":)<c@d.com>", ".:)<c@d.com>", " :,<c@d.com>", "(,>)<c@d.com>", '"q"<c@d.com>(<c@d.com>', '/\\"S, I." `<c@d.com>',
+     ".:,?&aName <c@d.com>", "Shop, Inc. <shop@example.com>", "Shop; Inc <shop@example.com>", "a@b <c@d.com>"],
+)
+def test_an_unquoted_special_in_a_display_name_is_refused(parser: str, address: str) -> None:
+    with pytest.raises(ValueError, match="not a valid address"):
+        check_address("The sender", address)
+
+
+@pytest.mark.parametrize("address", ['"Shop, Inc." <shop@example.com>', '"a (b): c" <c@d.com>', "Ada L. <ada@mail.example.co.uk>", "Shop-1 <c@d.com>"])
+def test_a_quoted_or_plain_display_name_is_accepted(parser: str, address: str) -> None:
+    check_address("The sender", address)
+
+
+def _verdicts(values: list[str]) -> list[str]:
+    verdicts: list[str] = []
+    for value in values:
+        for bare in (False, True):
+            try:
+                check_address("x", value, bare=bare)
+                verdicts.append("accept")
+            except ValueError:
+                verdicts.append("refuse")
+    return verdicts
+
+
+def test_the_installed_parser_and_3_12_3s_agree_on_a_generated_corpus(monkeypatch: pytest.MonkeyPatch) -> None:
+    rnd = random.Random(7)
+    alphabet = [*'ab@.<>"(),;:[]\\ ', "x.com", "a@b.com", "<c@d.com>", '"q"', "Name "]
+    corpus = sorted({"".join(rnd.choice(alphabet) for _ in range(rnd.randint(1, 9))) for _ in range(30000)})
+    installed = _verdicts(corpus)
+    monkeypatch.setattr(_address, "getaddresses", lenient_getaddresses)
+    lenient = _verdicts(corpus)
+    differ = [value for value, a, b in zip([v for v in corpus for _ in (0, 1)], installed, lenient, strict=True) if a != b]
+    assert differ == []

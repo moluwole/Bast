@@ -75,7 +75,7 @@ def load_mail_config(config_package: str = "config") -> dict[str, dict[str, Any]
     where = f"{config_package.replace('.', '/')}/mail.py"
     mailers: object = getattr(mail_config, "mailers", None)
     if not isinstance(mailers, dict):
-        raise ConfigurationError(f"{where}: define mailers, a dict of mailer name to its options, got {mailers!r}")
+        raise ConfigurationError(f"{where}: define mailers, a dict of mailer name to its options, got a {type(mailers).__name__}")
     for name, options in cast("dict[object, object]", mailers).items():
         if not isinstance(name, str) or not isinstance(options, dict):
             raise ConfigurationError(f"{where}: mailers must map each mailer name to a dict of options (at {name!r})")

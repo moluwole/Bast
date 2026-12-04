@@ -27,6 +27,7 @@ from bast.mail.transports.memory import MemoryTransport
 from bast.mail.transports.resend import ResendTransport
 from bast.settings import Settings
 
+FROM = "shop@example.com"
 MESSAGE = Message(to=("a@example.com",), subject="Hi", text="Body")
 
 
@@ -83,12 +84,12 @@ def test_smtp_from_settings() -> None:
 
 
 def test_provider_settings_reach_the_transport_unwrapped() -> None:
-    mailers = build(mail_mailer="resend", resend_key=SecretStr("re_abc"))
+    mailers = build(mail_mailer="resend", resend_key=SecretStr("re_abc"), mail_from_address=FROM)
     assert isinstance(mailers.get().transport, ResendTransport)
     assert mailers.get().transport._key == "re_abc"  # type: ignore[attr-defined]
-    mailgun = build(mail_mailer="mailgun", mailgun_domain="mg.example.com", mailgun_secret=SecretStr("k"))
+    mailgun = build(mail_mailer="mailgun", mailgun_domain="mg.example.com", mailgun_secret=SecretStr("k"), mail_from_address=FROM)
     assert mailgun.get().transport.endpoint == "https://api.mailgun.net"  # type: ignore[attr-defined]
-    ses = build(mail_mailer="ses", ses_key="AK", ses_secret=SecretStr("S"), ses_region="eu-west-1")
+    ses = build(mail_mailer="ses", ses_key="AK", ses_secret=SecretStr("S"), ses_region="eu-west-1", mail_from_address=FROM)
     assert ses.get().transport.region == "eu-west-1"  # type: ignore[attr-defined]
 
 
@@ -113,7 +114,7 @@ def test_missing_credentials_named_at_startup(settings: dict[str, Any], needs: s
 def test_missing_extra_named_at_startup(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(sys.modules, "httpx", None)
     with pytest.raises(ConfigurationError, match=r"bast\[resend\]"):
-        build(mail_mailer="resend", resend_key=SecretStr("re_abc"))
+        build(mail_mailer="resend", resend_key=SecretStr("re_abc"), mail_from_address=FROM)
 
 
 def test_unknown_default_named() -> None:
@@ -164,7 +165,7 @@ def test_unknown_transport_named_at_startup() -> None:
 
 def test_transport_option_error_names_the_mailer() -> None:
     with pytest.raises(ConfigurationError, match=r"'billing'.*'key'"):
-        build({"billing": {"transport": "resend"}}, mail_mailer="billing")
+        build({"billing": {"transport": "resend", "from": FROM}}, mail_mailer="billing")
 
 
 @pytest.mark.parametrize(
@@ -201,7 +202,7 @@ def test_entry_point_transport_configured_like_builtin(monkeypatch: pytest.Monke
 
 
 def test_secret_values_in_config_reach_the_transport(monkeypatch: pytest.MonkeyPatch) -> None:
-    mailers = build({"r": {"transport": "resend", "key": SecretStr("re_x")}}, mail_mailer="r")
+    mailers = build({"r": {"transport": "resend", "key": SecretStr("re_x"), "from": FROM}}, mail_mailer="r")
     assert mailers.get().transport._key == "re_x"  # type: ignore[attr-defined]
 
 
@@ -217,13 +218,13 @@ async def test_failover_configured_by_mailer_name() -> None:
         {
             "primary": {"transport": "memory", "from": "p@example.com"},
             "backup": {"transport": "memory", "from": "b@example.com"},
-            "main": failover("primary", "backup"),
+            "main": failover("primary", "backup", **{"from": "p@example.com"}),
         },
         mail_mailer="main",
     )
     main = mailers.get()
     assert isinstance(main.transport, FailoverTransport)
-    assert main.sender == "p@example.com"  # defaults to the first mailer's
+    assert main.sender == "p@example.com"
     assert [name for name, _ in main.transport.transports] == ["primary", "backup"]
     primary = mailers.get("primary").transport
     assert isinstance(primary, MemoryTransport)
@@ -242,7 +243,7 @@ def test_failover_own_from_wins() -> None:
 
 
 def test_failover_can_be_declared_before_its_members() -> None:
-    mailers = build({"main": failover("a"), "a": {"transport": "memory"}}, mail_mailer="main")
+    mailers = build({"main": failover("a"), "a": {"transport": "memory"}}, mail_mailer="main", mail_from_address=FROM)
     assert isinstance(mailers.get().transport, FailoverTransport)
 
 
@@ -250,6 +251,7 @@ def test_failover_of_failover() -> None:
     mailers = build(
         {"a": {"transport": "memory"}, "b": {"transport": "memory"}, "ab": failover("a", "b"), "main": failover("ab", "a")},
         mail_mailer="main",
+        mail_from_address=FROM,
     )
     assert isinstance(mailers.get().transport, FailoverTransport)
 
@@ -282,6 +284,7 @@ def test_repr_and_errors_never_hold_secrets() -> None:
     mailers = build(
         {"r": {"transport": "resend", "key": SecretStr("re_TOPSECRET")}, "s": {"transport": "smtp", "host": "h", "password": "PWSECRET"}},
         mail_mailer="r",
+        mail_from_address=FROM,
     )
     text = repr(mailers) + repr(mailers.get()) + repr(mailers.get("s"))
     assert "TOPSECRET" not in text and "PWSECRET" not in text
@@ -462,3 +465,103 @@ def test_mailers_survive_being_used_from_two_event_loops(local_resend: str) -> N
     asyncio.run(mailers.close())  # closing from a third loop is safe too
     assert asyncio.run(send_one()) == "msg-1"  # and a closed transport can be used again (it reopens)
     asyncio.run(mailers.close())
+
+
+# --- fix round 1 ---------------------------------------------------------------------------------
+
+
+def test_settings_mode_smtp_without_from_address_refused_at_build(settings: Settings, fresh_process: None) -> None:
+    broken = settings.model_copy(update={"mail_mailer": "smtp", "mail_host": "smtp.example.com"})
+    with pytest.raises(ConfigurationError, match="MAIL_FROM_ADDRESS"):
+        Bast(features=["mail"], settings=broken)
+
+
+def test_config_mode_mailer_without_from_names_the_mailer() -> None:
+    with pytest.raises(ConfigurationError, match=r"'billing'.*'from'.*MAIL_FROM_ADDRESS"):
+        build({"billing": {"transport": "smtp", "host": "h"}}, mail_mailer="billing")
+
+
+def test_config_mode_mailer_without_from_uses_mail_from_address() -> None:
+    mailers = build(
+        {"billing": {"transport": "smtp", "host": "h"}, "own": {"transport": "smtp", "host": "h", "from": "o@x.co"}},
+        mail_mailer="billing",
+        mail_from_address="shop@example.com",
+    )
+    assert mailers.get("billing").sender == "shop@example.com"
+    assert mailers.get("own").sender == "o@x.co"
+
+
+def test_console_and_memory_need_no_sender() -> None:
+    mailers = build({"c": {"transport": "console"}, "m": {"transport": "memory"}}, mail_mailer="c")
+    assert mailers.get("c").sender is None and mailers.get("m").sender is None
+
+
+def test_failover_resolves_its_own_sender_like_any_mailer() -> None:
+    members = {"a": {"transport": "smtp", "host": "h", "from": "a@x.co"}}
+    own = build({**members, "main": failover("a", **{"from": "own@x.co"})}, mail_mailer="main")
+    assert own.get().sender == "own@x.co"
+    env = build({**members, "main": failover("a")}, mail_mailer="main", mail_from_address="env@x.co")
+    assert env.get().sender == "env@x.co"  # not the first member's
+    with pytest.raises(ConfigurationError, match=r"'main'.*'from'"):
+        build({**members, "main": failover("a")}, mail_mailer="main")
+
+
+def test_compat_mail_uses_the_resolved_sender(settings: Settings, fresh_process: None) -> None:
+    from bast.mail import get_mailer
+
+    Bast(
+        features=["mail"],
+        settings=settings.model_copy(update={"mail_mailer": "memory", "mail_from_address": "shop@example.com"}),
+    )
+    mailers = hooks.get_hooks().mail
+    assert mailers is not None
+    transport = mailers.get().transport
+    assert isinstance(transport, MemoryTransport)
+    asyncio.run(get_mailer().send("a@example.com", "Hi", "Body"))
+    assert [sender for _, sender in transport.sent] == ["shop@example.com"]
+
+
+def test_compat_mail_never_invents_a_sender(settings: Settings) -> None:
+    from bast.mail import get_mailer
+
+    class Delivering:
+        sent: list[Message] = []
+
+        async def send(self, message: Message, *, sender: str) -> Any:
+            self.sent.append(message)
+
+        async def close(self) -> None:
+            return None
+
+    transport = Delivering()
+    hooks.install(hooks.Hooks(mail=Mailers({"x": Mailer("x", transport, None)}, default="x")))
+    with pytest.raises(ConfigurationError, match="'x'.*from"):
+        asyncio.run(get_mailer().send("a@example.com", "Hi", "Body"))
+    assert transport.sent == []
+
+
+def test_cycle_error_names_the_first_mailer_in_the_cycle() -> None:
+    with pytest.raises(ConfigurationError, match=r"failover mailer 'a' forms a cycle: a -> b -> a") as info:
+        build({"main": failover("a"), "a": failover("b"), "b": failover("a")}, mail_mailer="main")
+    assert "'main'" not in str(info.value)
+
+
+def test_wrongly_typed_mailers_never_echoed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fresh_config_modules: None) -> None:
+    _write_mail_config(tmp_path, 'mailers = ["re_LEAKED_KEY"]\n')
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(ConfigurationError, match="list") as info:
+        load_mail_config()
+    assert "LEAKED_KEY" not in str(info.value)
+
+
+def test_broken_entry_point_names_mailer_and_transport(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Broken:
+        name = "postmark"
+
+        def load(self) -> Any:
+            raise ImportError("No module named 'postmark_sdk' (token=SECRET)")
+
+    monkeypatch.setattr(importlib.metadata, "entry_points", lambda **_: [Broken()])
+    with pytest.raises(ConfigurationError, match=r"'pm'.*'postmark'.*ImportError") as info:
+        build({"pm": {"transport": "postmark"}}, mail_mailer="pm")
+    assert "SECRET" not in str(info.value)

@@ -15,7 +15,7 @@ failover that names itself, an unknown mailer or forms a cycle raises Configurat
 """
 
 import logging
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -28,6 +28,8 @@ from bast.settings import Settings
 logger = logging.getLogger("bast.mail")
 
 FAILOVER = "failover"
+NON_DELIVERING = frozenset({"console", "memory"})
+"""The transports that send nothing, so need no from address."""
 _RESERVED_OPTIONS = frozenset({"transport", "from"})
 
 
@@ -91,35 +93,55 @@ def build_mailers(settings: Settings, config: dict[str, dict[str, Any]] | None) 
     for name, entry in config.items():
         if entry["transport"] != FAILOVER:
             options = {k: v for k, v in entry.items() if k not in _RESERVED_OPTIONS}
-            built[name] = _build_one(name, entry["transport"], options, _sender(name, entry))
+            built[name] = _build_one(name, entry["transport"], options, lambda e=entry: _sender(name, e, settings))
     for name in config:  # a failover's members are all built (or built first: failovers may nest)
-        _build_failover(name, config, built)
+        _build_failover(name, config, built, settings)
     return Mailers({name: built[name] for name in config}, default)
 
 
-def _sender(name: str, entry: Mapping[str, Any]) -> str | None:
+def _sender(name: str, entry: Mapping[str, Any], settings: Settings) -> str | None:
+    """The mailer's own `from`, else MAIL_FROM_ADDRESS; a delivering mailer must have one."""
     sender = entry.get("from")
     if sender is not None and not isinstance(sender, str):
         raise ConfigurationError(f"config/mail.py: the 'from' of mailer {name!r} must be an address")
+    sender = sender or settings.mail_from_address
+    if sender is None and entry["transport"] not in NON_DELIVERING:
+        raise ConfigurationError(
+            f"config/mail.py: mailer {name!r} has no sender: add 'from' to it, or set MAIL_FROM_ADDRESS"
+        )
     return sender
 
 
-def _build_one(name: str, transport_name: str, options: Mapping[str, Any], sender: str | None) -> Mailer:
+def _build_one(
+    name: str, transport_name: str, options: Mapping[str, Any], sender: str | Callable[[], str | None] | None
+) -> Mailer:
+    """Build the transport first (its errors name what is missing), then resolve the sender."""
     try:
-        transport = transport_factory(transport_name)(options)
+        factory = transport_factory(transport_name)
     except ConfigurationError as error:
         raise ConfigurationError(f"Mailer {name!r}: {error}") from None
-    return Mailer(name, transport, sender)
+    except Exception as error:  # an entry point that cannot be loaded (a broken plugin)
+        raise ConfigurationError(
+            f"Mailer {name!r}: the transport {transport_name!r} could not be loaded ({type(error).__name__}): "
+            "check the package that provides it is installed correctly"
+        ) from None
+    try:
+        transport = factory(options)
+    except ConfigurationError as error:
+        raise ConfigurationError(f"Mailer {name!r}: {error}") from None
+    return Mailer(name, transport, sender() if callable(sender) else sender)
 
 
-def _build_failover(name: str, config: dict[str, dict[str, Any]], built: dict[str, Mailer]) -> Mailer:
+def _build_failover(
+    name: str, config: dict[str, dict[str, Any]], built: dict[str, Mailer], settings: Settings
+) -> Mailer:
     from bast.mail.transports.failover import FailoverTransport
 
     if name in built:
         return built[name]
     entry = config[name]
-    members = [_build_failover(member, config, built) for member in entry["mailers"]]
-    sender = _sender(name, entry) or members[0].sender
+    members = [_build_failover(member, config, built, settings) for member in entry["mailers"]]
+    sender = _sender(name, entry, settings)
     mailer = Mailer(name, FailoverTransport([(m.name, m.transport) for m in members]), sender)
     built[name] = mailer
     return mailer
@@ -153,7 +175,7 @@ def _check_failovers(config: dict[str, dict[str, Any]]) -> None:
             if member in path:
                 loop = [*path[path.index(member) :], member]
                 raise ConfigurationError(
-                    f"config/mail.py: failover mailer {path[0]!r} forms a cycle: {' -> '.join(loop)}"
+                    f"config/mail.py: failover mailer {loop[0]!r} forms a cycle: {' -> '.join(loop)}"
                 )
             walk(member, [*path, member])
 
@@ -167,6 +189,13 @@ def _secret(value: SecretStr | None) -> str | None:
 
 def _from_settings(settings: Settings, name: str) -> tuple[str, dict[str, Any], str | None]:
     """(transport, options, from address) of built-in mailer `name`, read from the settings."""
+    transport, options, sender = _settings_options(settings, name)
+    if sender is None and transport not in NON_DELIVERING:
+        raise ConfigurationError(f"MAIL_MAILER={name} needs MAIL_FROM_ADDRESS (set it in the environment or .env)")
+    return transport, options, sender
+
+
+def _settings_options(settings: Settings, name: str) -> tuple[str, dict[str, Any], str | None]:
     sender = settings.mail_from_address
     match name:
         case "console" | "memory":

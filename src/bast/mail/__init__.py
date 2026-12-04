@@ -155,11 +155,17 @@ class _InstalledMailer(ConsoleMailer):
     async def send(self, to: str, subject: str, body: str) -> None:
         from bast.mail.message import Message as MailMessage
         from bast.mail.transports.console import ConsoleTransport
+        from bast.mail.transports.memory import MemoryTransport
 
         mailer = self.mailers.get()
-        await mailer.transport.send(
-            MailMessage(to=(to,), subject=subject, text=body), sender=mailer.sender or "noreply@localhost"
-        )
+        sender = mailer.sender
+        if sender is None and isinstance(mailer.transport, ConsoleTransport | MemoryTransport):
+            sender = ""  # they deliver nothing, so need none
+        if sender is None:  # a delivering mailer always has one (checked at startup); never invent it
+            raise ConfigurationError(
+                f"The {mailer.name!r} mailer has no from address: set MAIL_FROM_ADDRESS or 'from' in config/mail.py"
+            )
+        await mailer.transport.send(MailMessage(to=(to,), subject=subject, text=body), sender=sender)
         if isinstance(mailer.transport, ConsoleTransport):
             self.outbox.append(Message(to=to, subject=subject, body=body))
             del self.outbox[:-OUTBOX_LIMIT]

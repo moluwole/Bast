@@ -790,6 +790,34 @@ async def test_every_route_response_sends_nosniff_and_no_store(disk: LocalDisk, 
         assert response.headers["cache-control"] == "private, no-store"
 
 
+async def test_a_put_failing_after_its_temp_files_are_written_leaves_none(
+    disk: LocalDisk, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    link = await disk.upload_link("late.txt", content_type="text/plain", max_bytes=100)
+    await disk.put("seed.txt", b"seed", content_type="text/plain")
+    root = disk._root  # pyright: ignore[reportPrivateUsage]
+
+    def everything() -> set[str]:
+        return {str(found.relative_to(root)) for found in root.rglob("*")}
+
+    before = everything()
+
+    def refuse(*args: object) -> None:  # the content and sidecar temp files exist by now
+        raise OSError("disk full")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(LocalDisk, "_commit", staticmethod(refuse))
+        failed = await client.put(link.url, content=b"first", headers=dict(link.headers))
+    assert failed.status_code == 500
+    assert "disk full" not in failed.text
+    assert everything() == before  # both temp files were removed
+    assert not await disk.exists("late.txt")
+
+    retried = await client.put(link.url, content=b"second", headers=dict(link.headers))
+    assert retried.status_code == 200
+    assert await disk.read("late.txt") == b"second"
+
+
 @pytest.mark.skipif(os.geteuid() == 0, reason="chmod does not stop root writing, so the upload would not fail")
 async def test_a_failed_upload_leaves_no_file_and_the_link_works_again(disk: LocalDisk, client: httpx.AsyncClient) -> None:
     link = await disk.upload_link("retry.txt", content_type="text/plain", max_bytes=100)

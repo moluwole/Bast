@@ -374,7 +374,14 @@ def _local(
         raise ConfigurationError(f"{WHERE}: the 'root' of disk {name!r} must be a path")
     if not str(root).strip():  # pyright: ignore[reportUnknownArgumentType]
         raise ConfigurationError(f"{WHERE}: the 'root' of disk {name!r} is empty: set it to the directory to store files in")
-    if not isinstance(root, str) and Path(root).parts == ():  # pyright: ignore[reportUnknownArgumentType]
+    if not isinstance(root, str):
+        try:
+            empty = Path(root).parts == ()  # pyright: ignore[reportUnknownArgumentType]
+        except TypeError:  # a __fspath__ that returns bytes
+            raise ConfigurationError(f"{WHERE}: the 'root' of disk {name!r} must be a path") from None
+    else:
+        empty = False
+    if empty:
         # Path("") is Path("."): an empty path is the working directory by accident, not by choice
         raise ConfigurationError(
             f"{WHERE}: the 'root' of disk {name!r} is an empty path, which would mean the working directory: "

@@ -10,8 +10,11 @@ signature is computed), which tells a prober only whether a disk name is served.
 of these routes, refusals and errors included, sends `X-Content-Type-Options: nosniff` and
 `Cache-Control: private, no-store`: a method other than GET, HEAD or PUT is a 405 with `Allow`, and
 a file that cannot be opened for reading or writing (an OSError) is a fixed 500 naming no path. An
-upload that fails with an OSError at any point before its response is sent is that 500 and leaves
-the previous file in place. A download that fails after its response has started (an OSError while
+upload whose OSError is not one of the 409 cases below is that 500. Its content goes to a temp file
+first, so a failure while writing leaves the previous file untouched and no temp file behind; a
+failure in the final rename of the content type's sidecar can leave the new content with the
+previous content type (see `bast.storage.local`).
+A download that fails after its response has started (an OSError while
 streaming the body) cannot become a 500: the headers are already sent, so the connection just ends
 short of the `Content-Length`.
 

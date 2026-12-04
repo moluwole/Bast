@@ -223,6 +223,17 @@ class _EmptyPathLike:
         return ""
 
 
+class _BytesPathLike:
+    def __fspath__(self) -> bytes:  # not a valid path-like for pathlib
+        return b"storage"
+
+
+def test_a_bytes_path_root_is_not_a_path() -> None:
+    with pytest.raises(ConfigurationError, match="must be a path") as info:
+        build({"local": {"driver": "local", "root": _BytesPathLike()}})
+    assert "'local'" in str(info.value)
+
+
 @pytest.mark.parametrize("root", [Path(""), Path("."), _EmptyPathLike()])
 def test_empty_path_root_named(root: object) -> None:
     with pytest.raises(ConfigurationError, match="'root'") as info:

@@ -7,7 +7,8 @@ the others skip it. A fire is therefore queued at most once, not exactly once: a
 between claiming and queuing loses that fire. A failed queue releases its claim and the next pass of
 `serve` tries that fire again; a queue that failed after the job was in fact written (a timeout) is
 not queued twice, because a fire's job id is derived from its claim key (`job_id_for`) and the
-queue refuses an id it already holds (only without an APP_KEY of at least 32 bytes, where ids are random, could it be).
+queue refuses an id it already holds (only without an APP_KEY of at least 32 bytes, where ids are
+random, could it be).
 Fires missed while no scheduler ran are not backfilled; a running scheduler catches up on at most `MAX_CATCH_UP_MINUTES`
 minutes it slept through, and logs how many older fires it dropped.
 
@@ -201,7 +202,11 @@ async def _read_page(entry: Schedule, after: int, run: _Pass) -> list[int]:
     (rolling back and closing its session) may need the same hung database, and finishes, or
     fails, in the background."""
     read = asyncio.ensure_future(_organization_page(entry, after))
-    done, _ = await asyncio.wait({read}, timeout=run.time_left())
+    try:
+        done, _ = await asyncio.wait({read}, timeout=run.time_left())
+    except asyncio.CancelledError:
+        read.cancel()  # the pass itself was cancelled: never leave the read running behind it
+        raise
     if read in done:
         return read.result()
     read.cancel()

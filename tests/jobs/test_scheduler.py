@@ -877,3 +877,31 @@ async def test_a_read_whose_cleanup_hangs_after_the_timeout_does_not_hold_the_pa
     [envelope] = await queued()
     assert ids == [envelope.job_id] and envelope.actor.id == "schedule:plain"
     assert "schedule entry 'each': skipped this pass (TimeoutError)" in caplog.text
+
+
+async def test_a_pass_cancelled_during_an_organization_read_cancels_the_read(
+    build: Build, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await build(ORGS)
+    from bast.jobs import scheduler
+
+    started, cancelled = asyncio.Event(), asyncio.Event()
+
+    async def hang(*args: object, **kwargs: object) -> list[int]:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        return []
+
+    monkeypatch.setattr(scheduler, "_organization_page", hang)
+    task = asyncio.create_task(
+        run_due([entry(per_organization=True)], since=epoch(2026, 12, 7, 2, 59), until=epoch(2026, 12, 7, 3, 0), budget=30)
+    )
+    await asyncio.wait_for(started.wait(), timeout=2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.wait_for(cancelled.wait(), timeout=2)  # not left running behind the pass

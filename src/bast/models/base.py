@@ -330,6 +330,13 @@ def _feature_names(where: str, value: Any) -> tuple[str, ...]:
     return tuple(cast(list[str], items))
 
 
+def _operations(where: str, raw: Any) -> tuple[Operation, ...]:
+    items: list[Any] = list(cast(tuple[Any, ...], raw)) if isinstance(raw, list | tuple) else [None]
+    if not all(isinstance(op, str) and op in OPERATIONS for op in items):
+        raise ConfigurationError(f"{where} must be a list of {', '.join(sorted(OPERATIONS))}")
+    return cast(tuple[Operation, ...], tuple(items))
+
+
 def _parse_meta(cls: type) -> _Meta:
     meta: Any = cls.__dict__.get("Meta")
     meta_vars = cast(dict[str, Any], vars(meta)) if meta is not None else {}
@@ -343,24 +350,8 @@ def _parse_meta(cls: type) -> _Meta:
     global_model = options.get("global_model", False)
     if not isinstance(global_model, bool):
         raise ConfigurationError(f"{cls.__name__}.Meta.global_model must be a bool")
-    expose_raw: Any = options.get("expose", [])
-    expose_items: list[Any] = (
-        list(cast(tuple[Any, ...], expose_raw)) if isinstance(expose_raw, list | tuple) else [None]
-    )
-    if not all(isinstance(op, str) and op in OPERATIONS for op in expose_items):
-        raise ConfigurationError(
-            f"{cls.__name__}.Meta.expose must be a list of {', '.join(sorted(OPERATIONS))}"
-        )
-    expose = cast(tuple[Operation, ...], tuple(expose_items))
-    tools_raw: Any = options.get("tools", [])
-    tools_items: list[Any] = (
-        list(cast(tuple[Any, ...], tools_raw)) if isinstance(tools_raw, list | tuple) else [None]
-    )
-    if not all(isinstance(op, str) and op in OPERATIONS for op in tools_items):
-        raise ConfigurationError(
-            f"{cls.__name__}.Meta.tools must be a list of {', '.join(sorted(OPERATIONS))}"
-        )
-    tools = cast(tuple[Operation, ...], tuple(tools_items))
+    expose = _operations(f"{cls.__name__}.Meta.expose", options.get("expose", []))
+    tools = _operations(f"{cls.__name__}.Meta.tools", options.get("tools", []))
     for op in tools:
         if op not in expose:
             raise ConfigurationError(

@@ -10,6 +10,10 @@ JSON REST would send, as one text item. Errors come back as tool errors (`isErro
 error body: a client error with its code and safe details, `busy` as it is, anything else as
 `internal_error` with no message of its own, logged on the `bast.mcp` logger.
 
+Only POST reaches the SDK: the door answers any other method itself, 405 with `Allow: POST`. It is
+stateless and never pushes, so the SDK's standalone event stream (a GET, which its legacy path would
+hold open, carrying nothing) and session deletion (a DELETE) have nothing to serve.
+
 The SDK's session manager runs once and must be running before it serves: the door's `lifespan()`
 (entered by the app's lifespan, `Hooks.lifespans`) builds a fresh one each time the app starts.
 """
@@ -26,6 +30,7 @@ from mcp.server.lowlevel import Server
 from mcp.server.streamable_http_manager import StreamableHTTPASGIApp, StreamableHTTPSessionManager
 from mcp.types import CallToolRequestParams, CallToolResult, ListToolsResult, PaginatedRequestParams, TextContent, Tool
 from starlette.datastructures import Headers
+from starlette.responses import Response
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from bast import actions
@@ -51,7 +56,8 @@ type _Ctx = ServerRequestContext[dict[str, Any]]
 
 class McpDoor:
     """The ASGI app served at `bast.mcp.PATH` (a class instance, so Starlette's `Route` treats it as an
-    ASGI app, not a request handler). It serves only while `lifespan()` is entered."""
+    ASGI app, not a request handler). It serves only while `lifespan()` is entered, and only POST:
+    any other method is answered 405 here, never reaching the SDK."""
 
     def __init__(self, specs: Sequence[ActionSpec], settings: Settings) -> None:
         self._tools: list[Tool] = tool_definitions(specs)  # computed once, at build
@@ -87,6 +93,9 @@ class McpDoor:
         )
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["method"] != "POST":
+            await Response(status_code=405, headers={"Allow": "POST"})(scope, receive, send)
+            return
         endpoint = self._endpoint
         if endpoint is None:
             raise RuntimeError("The MCP door is not running: serve the app with its lifespan (ASGI lifespan events)")

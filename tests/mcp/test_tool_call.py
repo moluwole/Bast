@@ -229,18 +229,31 @@ async def test_busy_is_a_retryable_tool_error(settings: Settings, fresh_process:
 
 
 async def test_get_on_mcp_runs_nothing(toolbox: Bast, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The door is stateless and JSON-only, never pushing: anything but POST is answered 405 by the door
+    itself, before the SDK (whose legacy path would hold a GET open as an empty event stream)."""
     ran: list[str] = []
 
     async def recording(*args: Any, **kwargs: Any) -> Any:
         ran.append("run_action")
-        raise AssertionError("GET /mcp ran an action")
+        raise AssertionError("a non-POST request to /mcp ran an action")
 
     monkeypatch.setattr(door, "run_action", recording)
+    stream = "application/json, text/event-stream"
     async with running(toolbox), http(toolbox) as client:
-        modern = await client.get(PATH, headers={"Accept": "application/json, text/event-stream", "MCP-Protocol-Version": PROTOCOL})
-        legacy = await client.get(PATH, headers={"Accept": "application/json"})
-    assert (modern.status_code, modern.headers["allow"]) == (405, "POST")
-    assert legacy.status_code == 406
+        bare = client.build_request("GET", PATH)
+        del bare.headers["accept"]
+        requests = [
+            bare,  # no Accept header
+            client.build_request("GET", PATH, headers={"Accept": "*/*"}),
+            client.build_request("GET", PATH, headers={"Accept": "text/event-stream"}),
+            client.build_request("GET", PATH, headers={"Accept": "application/json"}),
+            client.build_request("GET", PATH, headers={"Accept": stream, "MCP-Protocol-Version": PROTOCOL}),
+            client.build_request("DELETE", PATH, headers={"Accept": stream}),
+            client.build_request("PUT", PATH, headers={"Accept": stream}),
+        ]
+        answers = [await asyncio.wait_for(client.send(request), timeout=3) for request in requests]
+    for request, answer in zip(requests, answers, strict=True):
+        assert (answer.status_code, answer.headers.get("allow")) == (405, "POST"), (request.method, request.headers)
     assert ran == []
 
 

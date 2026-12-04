@@ -36,7 +36,7 @@ from sqlalchemy.exc import DataError, DBAPIError, StatementError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from bast._context import Context, current_context
-from bast.database.dialect import dialect_name, nulls_last
+from bast.database.dialect import LIKE_ESCAPE, dialect_name, like_contains, nulls_last
 from bast.errors import ConfigurationError, InvalidInput, NotFound
 from bast.models.fields import is_json_dict, literal_values
 from bast.settings import get_settings
@@ -92,8 +92,8 @@ class Query[M: "Model"]:
     def where(self, **filters: Any) -> "Query[M]":
         """Add filters (all must match): `field=value` or `field__<lookup>=value`.
 
-        Lookups: gt, gte, lt, lte, in, contains (case-insensitive substring; `%` and `_` are
-        literal), isnull (bool).
+        Lookups: gt, gte, lt, lte, in, contains (case-insensitive substring, folding only ASCII
+        case on SQLite; `%`, `_` and `[` are literal), isnull (bool).
         """
         added = tuple(self._condition(key, value) for key, value in filters.items())
         return Query(self._model, self._conditions + added, self._ordering, self._limit)
@@ -222,10 +222,10 @@ class Query[M: "Model"]:
         if lookup == "contains":
             if not isinstance(value, str) or not isinstance(column.type, String):
                 raise invalid()
-            # `ilike` everywhere: ILIKE on Postgres, `lower(col) LIKE lower(:value)` elsewhere (so a
-            # case-sensitive collation such as utf8mb4_bin still matches), with `%`, `_` and the
-            # escape character escaped and an explicit `ESCAPE '/'`.
-            return column.icontains(value, autoescape=True)
+            # `ilike` everywhere: ILIKE on Postgres, `lower(col) LIKE lower(:pattern)` elsewhere (so a
+            # case-sensitive collation such as utf8mb4_bin still matches), with every wildcard of
+            # every supported database escaped and an explicit `ESCAPE '/'`.
+            return column.ilike(like_contains(value), escape=LIKE_ESCAPE)
         if lookup == "in":
             if isinstance(value, str | bytes) or not isinstance(value, Iterable):
                 raise invalid()

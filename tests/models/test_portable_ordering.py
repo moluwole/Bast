@@ -7,9 +7,10 @@ and `contains` is a case-insensitive substring match with `%` and `_` taken lite
 The database-backed tests run on whatever `TEST_DATABASE_URL` names (SQLite by default)."""
 
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import pytest
-from sqlalchemy import column, select, table
+from sqlalchemy import Integer, column, select, table
 from sqlalchemy.dialects import mssql, mysql, oracle, postgresql, sqlite
 from sqlalchemy.engine import Dialect
 
@@ -21,7 +22,7 @@ from tests.support.shop_models import Customer
 
 SYSTEM = system("test")
 
-_things = table("things", column("nickname"), column("id"))
+_things = table("things", column("nickname"), column("id"), column("score", Integer))
 
 
 def _sql(dialect: Dialect, *order: object) -> str:
@@ -77,13 +78,21 @@ def test_mysql_and_mssql_use_case_ordering(dialect: Dialect) -> None:
         assert len(keys) == 2
         sql = _sql(dialect, *keys)
         assert "NULLS" not in sql
-        assert "CASE WHEN (THINGS.NICKNAME IS NULL) THEN" in sql
+        assert "CASE WHEN (THINGS.NICKNAME IS NULL) THEN 1 ELSE 0 END" in sql  # literals, not parameters
         assert sql.endswith(f"THINGS.NICKNAME {direction}")
 
 
 def test_nulls_last_on_a_bare_column_sorts_ascending() -> None:
     assert "NICKNAME NULLS LAST" in _sql(postgresql.dialect(), *nulls_last(_things.c.nickname, "postgresql"))
     assert _sql(mysql.dialect(), *nulls_last(_things.c.nickname, "mysql")).endswith("THINGS.NICKNAME")
+
+
+def test_nulls_last_unwraps_only_a_direction() -> None:
+    """Another unary expression (here a negation) is the sort value itself: its null test keeps it."""
+    sql = _sql(mysql.dialect(), *nulls_last(-_things.c.score, "mysql"))
+    assert "CASE WHEN (-THINGS.SCORE IS NULL) THEN 1 ELSE 0 END" in sql
+    sql = _sql(mysql.dialect(), *nulls_last((-_things.c.score).desc(), "mysql"))
+    assert "CASE WHEN (-THINGS.SCORE IS NULL) THEN 1 ELSE 0 END" in sql
 
 
 def test_unknown_dialect_gets_the_portable_case_form() -> None:
@@ -101,6 +110,14 @@ def test_contains_compiles_to_case_insensitive_like_with_escape() -> None:
     assert " ILIKE " in sql and "ESCAPE '/'" in sql
 
 
+def test_contains_escapes_the_sql_server_bracket_wildcard() -> None:
+    """`[` opens a character class in SQL Server's LIKE: the pattern carries it escaped."""
+    (condition,) = Customer.where(name__contains="[a]")._conditions  # pyright: ignore[reportPrivateUsage]
+    (pattern,) = [v for v in condition.compile(dialect=mssql.dialect()).params.values() if isinstance(v, str)]
+    assert "/[a]" in pattern
+    assert "[" not in pattern.replace("/[", "")
+
+
 # --- dialect name from the live session ----------------------------------------------------------
 
 
@@ -112,26 +129,32 @@ async def test_dialect_name_comes_from_the_session(database: Database) -> None:
 # --- behaviour on the live database --------------------------------------------------------------
 
 
-@pytest.mark.parametrize("descending", [False, True])
-async def test_cursor_pages_through_nulls_identically(database: Database, descending: bool) -> None:
+def _expected_order(rows: list[dict[str, Any]], order: tuple[str, ...]) -> list[int]:
+    """Ids in `order` (nulls last in either direction), `id` ascending as the final tie-breaker."""
+    ranked = sorted(rows, key=lambda row: row["id"])
+    for spec in reversed(order):  # stable sorts, least significant key first
+        name, descending = spec.lstrip("-"), spec.startswith("-")
+        present = sorted((r for r in ranked if r[name] is not None), key=lambda r: r[name], reverse=descending)
+        ranked = present + [r for r in ranked if r[name] is None]
+    return [row["id"] for row in ranked]
+
+
+ORDERINGS: list[tuple[str, ...]] = [("nickname",), ("-nickname",), ("-nickname", "name"), ("nickname", "-name")]
+
+
+@pytest.mark.parametrize("order", ORDERINGS, ids=lambda order: ",".join(order))
+async def test_cursor_pages_through_nulls_identically(database: Database, order: tuple[str, ...]) -> None:
     org = await _org()
     nicknames: list[str | None] = ["b", None, "a", None, "c", "a", None]
-    ids = await _customers(org, [f"C{n}" for n in range(7)], nicknames)
-    by_nick = dict(zip(ids, nicknames, strict=True))
-    non_null = [i for i in ids if by_nick[i] is not None]
-    # Values in the requested direction, id ascending as the tie-breaker, nulls last either way.
-    non_null.sort(key=lambda i: by_nick[i] or "")
-    if descending:
-        groups: dict[str, list[int]] = {}
-        for i in non_null:
-            groups.setdefault(by_nick[i] or "", []).append(i)
-        non_null = [i for value in sorted(groups, reverse=True) for i in sorted(groups[value])]
-    expected = non_null + sorted(i for i in ids if by_nick[i] is None)
-    order = ("-nickname",) if descending else ("nickname",)
+    names = ["m", "z", "a", "m", "q", "z", "a"]
+    ids = await _customers(org, names, nicknames)
+    rows = [{"id": i, "name": n, "nickname": k} for i, n, k in zip(ids, names, nicknames, strict=True)]
+    expected = _expected_order(rows, order)
 
     async with context(actor=SYSTEM, org=org):
         assert [c.id for c in await Customer.query().order_by(*order).get()] == expected
-        assert await _page_through(order, 2) == expected
+        for size in (1, 2, 3):
+            assert await _page_through(order, size) == expected, f"page size {size}"
         assert await Customer.query().order_by(*order).limit(3).count() == 3
 
 
@@ -177,3 +200,12 @@ async def test_contains_escapes_wildcards(database: Database) -> None:
         assert await Customer.where(name__contains="%").count() == 1
         assert await Customer.where(name__contains="_").count() == 1
 
+
+
+async def test_contains_treats_brackets_literally(database: Database) -> None:
+    org = await _org()
+    await _customers(org, ["x[a]y", "xay", "x[]y"])
+    async with context(actor=SYSTEM, org=org):
+        assert [c.name for c in await Customer.where(name__contains="[a]").get()] == ["x[a]y"]
+        assert [c.name for c in await Customer.where(name__contains="[]").get()] == ["x[]y"]
+        assert await Customer.where(name__contains="]").count() == 2

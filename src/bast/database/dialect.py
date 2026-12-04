@@ -9,19 +9,32 @@ after every value, in either direction, on every supported database:
 - MySQL, MariaDB, SQL Server, and any other dialect: `CASE WHEN col IS NULL THEN 1 ELSE 0 END`
   first, then `<clause>` (two keys). These databases have no `NULLS LAST` and sort nulls first.
 
-Both forms define the same order: a null rank (non-null before null) first, then the value in the
+`like_contains(text)` is the LIKE pattern for "contains `text`", escaped for every database.
+
+Both `nulls_last` forms define the same order: a null rank (non-null before null) first, then the value in the
 requested direction. The keyset cursor in `bast.models.query` compares in exactly that order.
 """
 
-from typing import Any, Final
+from typing import Any, Final, cast
 
-from sqlalchemy import ColumnElement, UnaryExpression, case
+from sqlalchemy import ColumnElement, Integer, UnaryExpression, case, literal_column
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
 from sqlalchemy.orm import Session
+from sqlalchemy.sql import operators
 
 NATIVE_NULLS_LAST: Final[frozenset[str]] = frozenset({"postgresql", "sqlite", "oracle"})
 """Dialects whose SQL has `NULLS LAST`; every other dialect gets the portable `CASE` key."""
+
+LIKE_ESCAPE: Final = "/"
+"""The escape character of every LIKE pattern Bast builds (`ESCAPE '/'`)."""
+
+_LIKE_SPECIAL: Final = (LIKE_ESCAPE, "%", "_", "[")
+"""Escaped in a pattern: the escape character itself, the standard wildcards, and `[`, which opens
+a character class in SQL Server's LIKE. Escaping `[` is harmless elsewhere: an escaped character
+matches itself on PostgreSQL, SQLite, MySQL and MariaDB."""
+
+_DIRECTIONS: Final = (operators.asc_op, operators.desc_op)
 
 type Bind = AsyncSession | Session | AsyncConnection | Connection | AsyncEngine | Engine
 
@@ -37,5 +50,14 @@ def nulls_last(column: ColumnElement[Any], dialect: str) -> tuple[ColumnElement[
     """ORDER BY keys for `column` (a column, or its `.asc()` / `.desc()`) with nulls after every value."""
     if dialect in NATIVE_NULLS_LAST:
         return (column.nulls_last(),)
-    value = column.element if isinstance(column, UnaryExpression) else column
-    return (case((value.is_(None), 1), else_=0), column)
+    directed = isinstance(column, UnaryExpression) and column.modifier in _DIRECTIONS
+    value = cast(ColumnElement[Any], column.element) if directed else column
+    null, present = literal_column("1", Integer), literal_column("0", Integer)
+    return (case((value.is_(None), null), else_=present), column)
+
+
+def like_contains(text: str) -> str:
+    """A LIKE pattern (with `ESCAPE LIKE_ESCAPE`) matching any value that contains `text` literally."""
+    for special in _LIKE_SPECIAL:
+        text = text.replace(special, LIKE_ESCAPE + special)
+    return f"%{text}%"

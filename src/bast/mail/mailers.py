@@ -99,12 +99,17 @@ def build_mailers(settings: Settings, config: dict[str, dict[str, Any]] | None) 
     return Mailers({name: built[name] for name in config}, default)
 
 
+def _address(value: str | None) -> str | None:
+    """`value`, or None when it is empty or blank: an empty `from` or MAIL_FROM_ADDRESS is no address."""
+    return value if value is not None and value.strip() else None
+
+
 def _sender(name: str, entry: Mapping[str, Any], settings: Settings) -> str | None:
     """The mailer's own `from`, else MAIL_FROM_ADDRESS; a delivering mailer must have one."""
     sender = entry.get("from")
     if sender is not None and not isinstance(sender, str):
         raise ConfigurationError(f"config/mail.py: the 'from' of mailer {name!r} must be an address")
-    sender = sender or settings.mail_from_address
+    sender = _address(sender) or _address(settings.mail_from_address)
     if sender is None and entry["transport"] not in NON_DELIVERING:
         raise ConfigurationError(
             f"config/mail.py: mailer {name!r} has no sender: add 'from' to it, or set MAIL_FROM_ADDRESS"
@@ -196,7 +201,7 @@ def _from_settings(settings: Settings, name: str) -> tuple[str, dict[str, Any], 
 
 
 def _settings_options(settings: Settings, name: str) -> tuple[str, dict[str, Any], str | None]:
-    sender = settings.mail_from_address
+    sender = _address(settings.mail_from_address)
     match name:
         case "console" | "memory":
             return name, {}, sender

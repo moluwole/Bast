@@ -288,9 +288,9 @@ class RequestPasswordReset(Action):
             "Someone asked to reset the password of your account. If it was you, use this reset\n"
             f"token: {plaintext}\n\nIt expires in one hour. If it was not you, ignore this email."
         )
-        from bast.mail import send_after_commit  # only apps with the `mail` feature serve this action
+        from bast.mail import send  # only apps with the `mail` feature serve this action
 
-        send_after_commit(ctx, email, "Reset your password", body)
+        await send(email, "Reset your password", body)
         return {"ok": True}
 
 

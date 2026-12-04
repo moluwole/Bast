@@ -1,0 +1,172 @@
+"""`send`: build a message, check the mailer exists, then hand it over.
+
+Inside a context (an action, `bast.context()`) the message travels as the built-in event
+`MAIL_EVENT`, so it goes out only once the context has committed: never for a rolled-back action,
+and never while the action holds a database transaction. Outside any context it goes out at once.
+
+Handing over is the same either way:
+
+- with the `jobs` feature the message is queued as a `SendMail` job on the `mail` queue (run by
+  `panther worker --queue mail`) and retried when the provider fails;
+- without it the transport is called directly, and a failure after a commit is logged (the action
+  has already succeeded) while one outside any context is raised.
+
+Nothing here logs a body, an attachment or the job's inputs: a failure names the subject and how
+many recipients the message had.
+"""
+
+import logging
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Final
+
+from bast._context import Context, current_context, system
+from bast.actors import ref_of
+from bast.errors import ConfigurationError, InvalidInput, MissingContextError
+from bast.events import register_builtin
+from bast.hooks import get_hooks
+from bast.mail.mailers import Mailers
+from bast.mail.message import Attachment, Message
+from bast.mail.transport import Sent
+
+logger = logging.getLogger("bast.mail")
+
+MAIL_EVENT: Final = "bast.mail.send"
+MAX_QUEUED_ATTACHMENT_BYTES: Final = 10 * 1024 * 1024
+"""The most attachment bytes in one message queued as a job: it travels base64-encoded in the job's
+envelope. A message sent without the `jobs` feature has no cap of Bast's (providers have their own)."""
+
+
+@dataclass(frozen=True)
+class Outgoing:
+    """A message and the name of the mailer that sends it (the default's name when none was asked for)."""
+
+    message: Message
+    mailer: str
+
+
+async def send(
+    to: str | Sequence[str],
+    subject: str,
+    body: str | None = None,
+    *,
+    html: str | None = None,
+    cc: Sequence[str] = (),
+    bcc: Sequence[str] = (),
+    reply_to: Sequence[str] = (),
+    sender: str | None = None,
+    attachments: Sequence[Attachment] = (),
+    headers: Mapping[str, str] | None = None,
+    tags: Mapping[str, str] | None = None,
+    mailer: str | None = None,
+) -> None:
+    """Send an email through the named mailer (the default, `MAIL_MAILER`, without one).
+
+    `body` is the text body and `html` the HTML one: a message needs at least one. `sender` overrides the
+    mailer's own from address. `tags` are provider metadata that a transport may ignore.
+
+    A message that cannot be sent (no recipient or body, a line break in a header, a bad address) is
+    `InvalidInput`, and an unknown mailer or the `mail` feature being off is a `ConfigurationError`,
+    both raised here, before anything is emitted or queued. Inside a context the message is sent once
+    it commits (see the module docstring) and `send` returns at once. Outside any context it is sent
+    now: with the `jobs` feature it is queued (an `InvalidInput` when its attachments total more than
+    `MAX_QUEUED_ATTACHMENT_BYTES`), without it it is delivered and a failure raises the `MailError`.
+    """
+    mailers = _installed()
+    try:
+        message = Message(
+            to=(to,) if isinstance(to, str) else tuple(to),
+            subject=subject,
+            text=body,
+            html=html,
+            cc=tuple(cc),
+            bcc=tuple(bcc),
+            reply_to=tuple(reply_to),
+            sender=sender,
+            attachments=tuple(attachments),
+            headers=headers or {},
+            tags=tags or {},
+        )
+    except ValueError as error:
+        raise InvalidInput(str(error)) from None
+    name = mailers.default if mailer is None else mailer
+    mailers.get(name)  # ConfigurationError for an unknown mailer, now rather than after the commit
+    if _jobs_on():
+        queued_bytes = sum(len(attachment.content) for attachment in message.attachments)
+        if queued_bytes > MAX_QUEUED_ATTACHMENT_BYTES:
+            raise InvalidInput(
+                f"Attachments total {queued_bytes} bytes; a message queued as a job holds at most "
+                f"{MAX_QUEUED_ATTACHMENT_BYTES} (10 MiB)"
+            )
+    outgoing = Outgoing(message, name)
+    ctx = _active_context()
+    if ctx is not None:
+        ctx.emit(MAIL_EVENT, outgoing)
+    else:
+        await _hand_over(outgoing)
+
+
+async def deliver(message: Message, mailer: str | None) -> Sent:
+    """Send `message` through the mailer `mailer` names (the default for None), from its resolved sender:
+    the message's own, else the mailer's. Raises a `MailError`; a `ConfigurationError` for an unknown
+    mailer or a delivering one with no sender at all (never given one here)."""
+    from bast.mail.transports.console import ConsoleTransport
+    from bast.mail.transports.memory import MemoryTransport
+
+    chosen = _installed().get(mailer)
+    sender = message.sender if message.sender is not None else chosen.sender
+    if sender is None:
+        if not isinstance(chosen.transport, ConsoleTransport | MemoryTransport):
+            raise ConfigurationError(
+                f"The {chosen.name!r} mailer has no from address: set MAIL_FROM_ADDRESS or 'from' in config/mail.py"
+            )
+        sender = ""  # these two deliver nothing, so there is no address to send from
+    return await chosen.transport.send(message, sender=sender)
+
+
+async def _hand_over(outgoing: Outgoing) -> None:
+    if _jobs_on():
+        from bast.jobs.job import queue_as
+        from bast.mail.job import SendMail
+
+        await queue_as(
+            SendMail,
+            {"message": outgoing.message.to_json(), "mailer": outgoing.mailer},
+            ref_of(system("mail"), None),
+        )
+    else:
+        await deliver(outgoing.message, outgoing.mailer)
+
+
+async def _deliver(outgoing: Outgoing) -> None:
+    """The handler of `MAIL_EVENT`: runs after the commit, so a failure is logged and never raised."""
+    try:
+        await _hand_over(outgoing)
+    except Exception:
+        message = outgoing.message
+        logger.exception(
+            "Could not send mail %r to %d recipient(s)", message.subject, len(message.to + message.cc + message.bcc)
+        )
+
+
+def register_handler() -> None:
+    """Send the messages emitted by `send` after commit (the `mail` module's install; idempotent)."""
+    register_builtin(MAIL_EVENT, _deliver)
+
+
+def _installed() -> Mailers:
+    mailers = get_hooks().mail
+    if mailers is None:
+        raise ConfigurationError("Mail is not enabled: add 'mail' to features in config/app.py")
+    return mailers
+
+
+def _jobs_on() -> bool:
+    return get_hooks().jobs is not None
+
+
+def _active_context() -> Context | None:
+    try:
+        return current_context()
+    except MissingContextError:
+        return None

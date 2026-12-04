@@ -164,3 +164,62 @@ def test_mail_errors_form_the_documented_hierarchy() -> None:
     assert not issubclass(RetryableMailError, NotRetryable)
     assert Sent().provider_id is None
     assert Sent(provider_id="abc").provider_id == "abc"
+
+
+# --- from_json: a job envelope's inputs feed it, so malformed data is a ValueError naming the field ---------
+
+
+def _good() -> dict[str, Any]:
+    return Message(
+        to=("a@example.com",), subject="Hi", text="Body", attachments=(Attachment(filename="a.txt", content=b"x"),)
+    ).to_json()
+
+
+@pytest.mark.parametrize(
+    ("change", "field"),
+    [
+        ({"to": None}, "to"),
+        ({"to": "a@example.com"}, "to"),
+        ({"to": [1]}, "to"),
+        ({"subject": 5}, "subject"),
+        ({"text": 5}, "text"),
+        ({"html": ["x"]}, "html"),
+        ({"cc": "c@example.com"}, "cc"),
+        ({"bcc": [None]}, "bcc"),
+        ({"reply_to": 1}, "reply_to"),
+        ({"sender": 1}, "sender"),
+        ({"attachments": "x"}, "attachments"),
+        ({"attachments": [1]}, "attachments"),
+        ({"attachments": [{"content": "eA==", "content_type": "text/plain"}]}, "filename"),
+        ({"attachments": [{"filename": "a", "content": "!!not base64!!"}]}, "content"),
+        ({"attachments": [{"filename": "a", "content": 5}]}, "content"),
+        ({"attachments": [{"filename": "a", "content": "eA==", "content_type": 1}]}, "content_type"),
+        ({"headers": [1]}, "headers"),
+        ({"headers": {"X-A": 1}}, "headers"),
+        ({"tags": "x"}, "tags"),
+    ],
+)
+def test_from_json_names_the_malformed_field(change: dict[str, Any], field: str) -> None:
+    data = {**_good(), **change}
+    with pytest.raises(ValueError, match=field):
+        Message.from_json(data)
+
+
+@pytest.mark.parametrize("field", ["to", "subject"])
+def test_from_json_names_a_missing_field(field: str) -> None:
+    data = _good()
+    del data[field]
+    with pytest.raises(ValueError, match=field):
+        Message.from_json(data)
+
+
+def test_from_json_rejects_what_is_not_a_mapping() -> None:
+    with pytest.raises(ValueError, match="message"):
+        Message.from_json(["a"])  # pyright: ignore[reportArgumentType]
+
+
+def test_from_json_never_echoes_the_body_in_its_error() -> None:
+    data = {**_good(), "text": "SECRET-BODY-TOKEN", "subject": 5}
+    with pytest.raises(ValueError) as info:
+        Message.from_json(data)
+    assert "SECRET-BODY-TOKEN" not in str(info.value)

@@ -19,6 +19,8 @@ What becomes of a run:
 - the job's policy refuses the actor (PolicyDenied): parked "denied", not retried;
 - its inputs no longer validate (InvalidInput), or a record they name is gone (NotFound): parked
   "failed", not retried: the same signed inputs would fail the same way;
+- it raises a `NotRetryable` error (a mail the provider refused for good): parked "failed" at once,
+  whatever retries it has left;
 - any other error, its time limit included (TimeoutError): retried with backoff while it has
   retries left, else parked "failed";
 - otherwise "succeeded", and acknowledged.
@@ -50,7 +52,7 @@ from pydantic import ValidationError
 from bast._context import Actor, system
 from bast.actions import ActionSpec, registry, runs_with
 from bast.actors import resolve_actor
-from bast.errors import ConfigurationError, InvalidInput, NotFound, PolicyDenied, Unauthenticated
+from bast.errors import ConfigurationError, InvalidInput, NotFound, NotRetryable, PolicyDenied, Unauthenticated
 from bast.hooks import get_hooks
 from bast.jobs.drivers import QueueDriver
 from bast.jobs.envelope import REJECTED, Envelope, verify
@@ -125,6 +127,12 @@ async def run_one(driver: QueueDriver, envelope: Envelope, *, clock: Callable[[]
         await _park(driver, envelope, "failed", type(exc).__name__)
         return
     except Exception as exc:
+        if isinstance(exc, NotRetryable):  # the job's own error says retrying cannot help
+            logger.error(
+                "Job %s (id %s) failed and will not be retried: %s", spec.name, envelope.job_id, type(exc).__name__
+            )
+            await _park(driver, envelope, "failed", type(exc).__name__)
+            return
         await _failed(driver, spec, envelope, exc)
         return
     status = await status_of(driver, envelope)

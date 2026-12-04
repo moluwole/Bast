@@ -1,0 +1,307 @@
+"""`bast.mail.send` with the `jobs` feature: mail is queued, after commit, as a job on the `mail` queue,
+and retried when the provider fails (not when it refuses for good)."""
+
+import asyncio
+import base64
+import logging
+import sys
+from typing import Any
+
+import httpx
+import pytest
+from pydantic import SecretStr
+
+from bast import Bast, Settings, hooks
+from bast._context import Context, system
+from bast.actions import Action, spec_for
+from bast.actors import ref_of
+from bast.errors import ConfigurationError, InvalidInput
+from bast.jobs import run_pending
+from bast.jobs.envelope import JobStatus
+from bast.jobs.runtime import runtime
+from bast.mail import MAX_QUEUED_ATTACHMENT_BYTES, Attachment, send
+from bast.mail.job import SendMail
+from bast.mail.message import Message
+from bast.mail.transport import PermanentMailError, RetryableMailError
+from bast.mail.transports.memory import MemoryTransport
+from bast.jobs.job import queue_as
+from bast.pipeline import run_action
+from tests.jobs.conftest import JOBS, SYSTEM, Build, Clock, audit_entries, both_drivers, nothing_stored, queued
+
+MAIL = (*JOBS, "mail")
+TOKEN = "SECRET-BODY-TOKEN-1234"
+
+
+async def build_mail(build: Build, **settings: Any) -> Bast:
+    return await build(MAIL, mail_mailer="memory", **settings)
+
+
+def memory() -> MemoryTransport:
+    mailers = hooks.get_hooks().mail
+    assert mailers is not None
+    transport = mailers.get().transport
+    assert isinstance(transport, MemoryTransport)
+    return transport
+
+
+async def status_of(job_id: str) -> JobStatus:
+    status = await runtime().driver.get_status(job_id)
+    assert status is not None
+    return status
+
+
+async def run_mail() -> int:
+    return await run_pending(queues=("mail",))
+
+
+@both_drivers
+async def test_send_with_jobs_queues_mail_job(build: Build) -> None:
+    await build_mail(build)
+    await send("a@example.com", "Hi", "Body", sender="me@example.com")
+
+    [envelope] = await queued()
+    assert (envelope.name, envelope.queue) == ("mail.send", "mail")
+    assert (envelope.actor.type, envelope.actor.id, envelope.organization_id) == ("system", "mail", None)
+    assert (envelope.max_retries, envelope.timeout) == (5, 120.0)
+    assert set(envelope.inputs) == {"message", "mailer"}  # the message and the mailer's name, nothing else
+    assert envelope.inputs["mailer"] == "memory"
+    assert Message.from_json(envelope.inputs["message"]).subject == "Hi"
+    assert memory().sent == []  # queued, not delivered
+
+    assert await run_mail() == 1
+    [(message, sender)] = memory().sent
+    assert (message.subject, message.text, sender) == ("Hi", "Body", "me@example.com")
+    assert (await status_of(envelope.job_id)).state == "succeeded"
+
+
+@both_drivers
+async def test_default_worker_queue_does_not_take_mail(build: Build) -> None:
+    await build_mail(build)
+    await send("a@example.com", "Hi", "Body")
+    assert await run_pending() == 0  # the "default" queue is not the "mail" queue
+    assert len(await queued()) == 1
+
+
+@both_drivers
+async def test_after_commit_the_job_is_queued_and_a_rollback_queues_nothing(build: Build) -> None:
+    await build_mail(build)
+    queued_during_handle: list[int] = []
+
+    class Notify(Action):
+        """Send a message, recording whether a job existed before the commit."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context, fail: bool = False) -> None:
+            await send("a@example.com", "Hi", "Body")
+            queued_during_handle.append(len(await queued()))
+            if fail:
+                raise RuntimeError("boom")
+
+    spec = spec_for(Notify)
+    with pytest.raises(RuntimeError):
+        await run_action(spec, {"fail": True}, actor=SYSTEM, organization_id=None, via="internal")
+    assert await nothing_stored()
+
+    await run_action(spec, {}, actor=SYSTEM, organization_id=None, via="internal")
+    assert queued_during_handle == [0, 0]
+    assert [e.name for e in await queued()] == ["mail.send"]
+
+
+@both_drivers
+async def test_permanent_failure_parks_without_retry(build: Build) -> None:
+    await build_mail(build)
+    memory().fail_with = PermanentMailError("recipient refused")
+    await send("a@example.com", "Hi", "Body")
+
+    assert await run_mail() == 1
+    [envelope] = await runtime().driver.parked()
+    assert (envelope.state, envelope.attempts, envelope.error) == ("failed", 1, "PermanentMailError")  # retries = 5, none used
+    assert await queued() == []
+
+
+@both_drivers
+async def test_retryable_failure_is_retried(build: Build, clock: Clock) -> None:
+    await build_mail(build)
+    memory().fail_with = RetryableMailError("provider down")
+    await send("a@example.com", "Hi", "Body")
+    [envelope] = await queued()
+
+    assert await run_mail() == 1
+    status = await status_of(envelope.job_id)
+    assert (status.state, status.attempts, status.error) == ("retrying", 1, "RetryableMailError")
+    clock.advance(29.9)
+    assert await run_mail() == 0  # backoff = 30 s
+    clock.advance(0.1)
+    memory().fail_with = None  # the provider is back
+    assert await run_mail() == 1
+
+    status = await status_of(envelope.job_id)
+    assert (status.state, status.attempts, status.error) == ("succeeded", 2, None)
+    assert [m.subject for m, _ in memory().sent] == ["Hi"]
+
+
+@both_drivers
+async def test_a_mail_that_keeps_failing_parks_after_its_retries(build: Build, clock: Clock) -> None:
+    await build_mail(build)
+    memory().fail_with = RetryableMailError("provider down")
+    await send("a@example.com", "Hi", "Body")
+    for _ in range(6):  # the first run and 5 retries
+        await run_mail()
+        clock.advance(3600)
+    [parked] = await runtime().driver.parked()
+    assert (parked.state, parked.attempts, parked.error) == ("failed", 6, "RetryableMailError")
+
+
+@both_drivers
+async def test_queued_attachment_cap(build: Build) -> None:
+    await build_mail(build)
+    over = Attachment(filename="big.bin", content=bytes(MAX_QUEUED_ATTACHMENT_BYTES + 1))
+    with pytest.raises(InvalidInput, match="10"):
+        await send("a@example.com", "Hi", "Body", attachments=[over])
+    two = [Attachment(filename="a.bin", content=bytes(MAX_QUEUED_ATTACHMENT_BYTES // 2 + 1))] * 2
+    with pytest.raises(InvalidInput):  # the cap is on the total
+        await send("a@example.com", "Hi", "Body", attachments=two)
+    assert await nothing_stored()
+
+    exact = Attachment(filename="ok.bin", content=bytes(MAX_QUEUED_ATTACHMENT_BYTES))
+    await send("a@example.com", "Hi", "Body", attachments=[exact])
+    assert len(await queued()) == 1
+
+
+@both_drivers
+async def test_the_cap_applies_inside_an_action_at_send_time(build: Build) -> None:
+    await build_mail(build)
+
+    class Notify(Action):
+        """Send a message that is too large to queue."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context) -> None:
+            await send("a@example.com", "Hi", "Body", attachments=[Attachment("big.bin", bytes(MAX_QUEUED_ATTACHMENT_BYTES + 1))])
+
+    with pytest.raises(InvalidInput):
+        await run_action(spec_for(Notify), {}, actor=SYSTEM, organization_id=None, via="internal")
+    assert await nothing_stored()
+
+
+@both_drivers
+async def test_unknown_mailer_refused_at_send_with_jobs(build: Build) -> None:
+    await build_mail(build)
+    with pytest.raises(ConfigurationError, match="'nope'"):
+        await send("a@example.com", "Hi", "Body", mailer="nope")
+    assert await nothing_stored()
+
+
+@both_drivers
+async def test_a_queued_message_that_is_malformed_parks_without_retry(build: Build) -> None:
+    await build_mail(build)
+    job_id = await queue_as(SendMail, {"message": {"to": "a@example.com"}, "mailer": "memory"}, ref_of(system("mail"), None))
+    assert await run_mail() == 1
+    status = await status_of(job_id)
+    assert (status.state, status.attempts, status.error) == ("failed", 1, "InvalidInput")
+    assert memory().sent == []
+
+
+@both_drivers
+async def test_a_queued_mailer_that_no_longer_exists_parks_without_retry(build: Build) -> None:
+    await build_mail(build)
+    message = Message(to=("a@example.com",), subject="Hi", text="Body").to_json()
+    job_id = await queue_as(SendMail, {"message": message, "mailer": "gone"}, ref_of(system("mail"), None))
+    assert await run_mail() == 1
+    status = await status_of(job_id)
+    assert (status.state, status.attempts, status.error) == ("failed", 1, "ConfigurationError")
+
+
+@both_drivers
+async def test_the_job_runs_without_a_sender_for_a_non_delivering_mailer_and_resolves_the_message_sender_first(build: Build) -> None:
+    await build_mail(build, mail_from_address="shop@example.com")
+    await send("a@example.com", "Own", "Body", sender="own@example.com")
+    await send("a@example.com", "Default", "Body")
+    assert await run_mail() == 2
+    assert sorted((m.subject, sender) for m, sender in memory().sent) == [
+        ("Default", "shop@example.com"),
+        ("Own", "own@example.com"),
+    ]
+
+
+@both_drivers
+async def test_logs_never_contain_the_body_or_the_job_inputs(build: Build, caplog: pytest.LogCaptureFixture, clock: Clock) -> None:
+    await build_mail(build)
+    attachment = Attachment(filename="a.txt", content=TOKEN.encode())
+    memory().fail_with = RetryableMailError("provider down")
+    with caplog.at_level(logging.DEBUG):
+        await send("a@example.com", "Hi", f"token {TOKEN}", html=f"<p>{TOKEN}</p>", attachments=[attachment])
+        await run_mail()  # fails, is retried
+        clock.advance(60)
+        memory().fail_with = None
+        await run_mail()
+    assert [m.subject for m, _ in memory().sent] == ["Hi"]
+    assert TOKEN not in caplog.text
+    assert base64.b64encode(TOKEN.encode()).decode() not in caplog.text
+
+
+@both_drivers
+async def test_the_audit_log_never_holds_the_message(build: Build, clock: Clock) -> None:
+    await build_mail(build)
+    attachment = Attachment(filename="a.txt", content=TOKEN.encode())
+    memory().fail_with = RetryableMailError("provider down")
+    await send("a@example.com", "Hi", f"token {TOKEN}", attachments=[attachment])
+    await run_mail()  # a failed attempt
+    clock.advance(60)
+    memory().fail_with = None
+    await run_mail()  # a successful one
+    assert len(memory().sent) == 1
+    entries = await audit_entries()
+    assert TOKEN not in repr([(e.action, e.inputs, e.error) for e in entries])
+    assert base64.b64encode(TOKEN.encode()).decode() not in repr([e.inputs for e in entries])
+
+
+def test_a_mail_job_through_an_http_transport_works_in_a_fresh_loop(
+    fresh_process: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The app is built, and mail sent, in one event loop; the worker path runs the job in another."""
+    loops: dict[str, set[asyncio.AbstractEventLoop]] = {"clients": set(), "requests": set()}  # the loops themselves: a closed loop's id can be reused
+    requests: list[httpx.Request] = []
+    real_client = httpx.AsyncClient
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        loops["requests"].add(asyncio.get_running_loop())
+        requests.append(request)
+        return httpx.Response(200, json={"id": "<1@mg.example.com>"})
+
+    def client_on_a_fake_network(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+        loops["clients"].add(asyncio.get_running_loop())
+        return real_client(*args, transport=httpx.MockTransport(handler), **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", client_on_a_fake_network)
+    app = Bast(
+        features=["jobs", "mail"],
+        settings=Settings(
+            app_key=SecretStr("jobs-tests-secret-key-at-least-32-bytes-long"),
+            queue_driver="memory",
+            mail_mailer="mailgun",
+            mailgun_domain="mg.example.com",
+            mailgun_secret=SecretStr("key-SECRET"),
+            mail_from_address="shop@example.com",
+        ),
+    )
+    mailers = hooks.get_hooks().mail
+    assert mailers is not None and app.features >= {"jobs", "mail"}
+
+    async def first_loop() -> str:
+        # The app's own loop: a message goes through the transport (its client is made here) and one is queued.
+        await mailers.get().transport.send(Message(to=("a@example.com",), subject="Direct", text="Body"), sender="shop@example.com")
+        await send("a@example.com", "Queued", "Body")
+        return "ok"
+
+    async def worker_loop() -> int:
+        return await run_pending(queues=("mail",))
+
+    asyncio.run(first_loop())
+    assert asyncio.run(worker_loop()) == 1  # a fresh loop: no "Event loop is closed"
+
+    assert len(requests) == 2
+    assert len(loops["clients"]) == 2 and len(loops["requests"]) == 2  # a client per loop, never reused across them
+    assert sys.modules.get("httpx") is httpx

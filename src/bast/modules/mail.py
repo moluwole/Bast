@@ -16,7 +16,11 @@ class MailModule(Module):
         from bast.mail import register_handler
         from bast.mail.mailers import build_mailers
 
-        mailers = build_mailers(app.settings, load_mail_config())  # a bad mailer stops startup here
+        # As the schedule does: read `config/mail.py` from the app's config package; features given in
+        # code without one read none (no file is imported from the working directory).
+        package = app.config_package
+        config = load_mail_config(package) if package is not None else None
+        mailers = build_mailers(app.settings, config)  # a bad mailer stops startup here
         hooks.mail = mailers
         hooks.shutdown = (*hooks.shutdown, mailers.close)
         register_handler()

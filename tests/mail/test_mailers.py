@@ -396,27 +396,46 @@ def test_no_mail_feature_no_mailers(settings: Settings, fresh_process: None) -> 
     assert hooks.get_hooks().mail is None
 
 
-def test_bast_reads_config_mail_py(
+def test_bast_reads_config_mail_py_from_the_config_package(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, settings: Settings, fresh_config_modules: None, fresh_process: None
 ) -> None:
     _write_mail_config(tmp_path, 'mailers = {"main": {"transport": "memory", "from": "a@b.co"}}\n')
     monkeypatch.chdir(tmp_path)
-    Bast(features=["mail"], settings=settings.model_copy(update={"mail_mailer": "main"}))
+    Bast(features=["mail"], config_package="config", settings=settings.model_copy(update={"mail_mailer": "main"}))
     mailers = hooks.get_hooks().mail
     assert mailers is not None and mailers.get().sender == "a@b.co"
 
 
-def test_legacy_get_mailer_reads_the_installed_mailers(settings: Settings, fresh_process: None) -> None:
-    from bast.mail import get_mailer
+def test_bast_reads_config_mail_py_from_another_config_package(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, settings: Settings, fresh_process: None
+) -> None:
+    package = tmp_path / "shopconf"
+    package.mkdir()
+    (package / "__init__.py").write_text("")
+    (package / "mail.py").write_text('mailers = {"other": {"transport": "memory", "from": "o@b.co"}}\n')
+    monkeypatch.syspath_prepend(str(tmp_path))
+    try:
+        Bast(features=["mail"], config_package="shopconf", settings=settings.model_copy(update={"mail_mailer": "other"}))
+        mailers = hooks.get_hooks().mail
+        assert mailers is not None and mailers.get().sender == "o@b.co"
+    finally:
+        for name in [n for n in sys.modules if n == "shopconf" or n.startswith("shopconf.")]:
+            del sys.modules[name]
 
+
+def test_features_given_in_code_without_a_config_package_read_no_mail_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, settings: Settings, fresh_config_modules: None, fresh_process: None
+) -> None:
+    """A `config/mail.py` in the working directory is not imported (it could run anything), and the mailer
+    comes from the settings, as the schedule does."""
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config" / "__init__.py").write_text("")
+    (tmp_path / "config" / "mail.py").write_text('raise RuntimeError("planted config/mail.py was imported")\n')
+    monkeypatch.chdir(tmp_path)
     Bast(features=["mail"], settings=settings.model_copy(update={"mail_mailer": "memory"}))
     mailers = hooks.get_hooks().mail
-    assert mailers is not None
-    transport = mailers.get().transport
-    assert isinstance(transport, MemoryTransport)
-    asyncio.run(get_mailer().send("a@example.com", "Hi", "Body"))
-    [(message, _)] = transport.sent
-    assert (message.to, message.subject, message.text) == (("a@example.com",), "Hi", "Body")
+    assert mailers is not None and mailers.get().name == "memory"
+    assert "config.mail" not in sys.modules
 
 
 # --- event-loop lifecycle ---------------------------------------------------------------------------
@@ -467,6 +486,42 @@ def test_mailers_survive_being_used_from_two_event_loops(local_resend: str) -> N
     asyncio.run(mailers.close())
 
 
+# --- an empty from address is no from address ----------------------------------------------------
+
+
+def test_empty_mail_from_address_counts_as_unset_in_settings_mode(settings: Settings, fresh_process: None) -> None:
+    broken = settings.model_copy(update={"mail_mailer": "smtp", "mail_host": "smtp.example.com", "mail_from_address": ""})
+    with pytest.raises(ConfigurationError, match="MAIL_FROM_ADDRESS"):
+        Bast(features=["mail"], settings=broken)
+
+
+def test_empty_mail_from_address_counts_as_unset_in_config_mode() -> None:
+    with pytest.raises(ConfigurationError, match=r"'billing'.*'from'.*MAIL_FROM_ADDRESS"):
+        build({"billing": {"transport": "smtp", "host": "h"}}, mail_mailer="billing", mail_from_address="")
+
+
+def test_empty_mailer_from_counts_as_unset() -> None:
+    with pytest.raises(ConfigurationError, match=r"'billing'.*'from'"):
+        build({"billing": {"transport": "smtp", "host": "h", "from": ""}}, mail_mailer="billing")
+    # ... so it falls back to MAIL_FROM_ADDRESS, as an absent one does
+    mailers = build(
+        {"billing": {"transport": "smtp", "host": "h", "from": ""}}, mail_mailer="billing", mail_from_address="s@x.co"
+    )
+    assert mailers.get().sender == "s@x.co"
+
+
+def test_empty_sender_of_a_non_delivering_mailer_is_none() -> None:
+    mailers = build({"m": {"transport": "memory", "from": ""}}, mail_mailer="m", mail_from_address="")
+    assert mailers.get().sender is None
+    assert build(mail_mailer="memory", mail_from_address="").get().sender is None
+
+
+def test_failover_with_empty_from_and_no_mail_from_address_is_refused() -> None:
+    members = {"a": {"transport": "smtp", "host": "h", "from": "a@x.co"}}
+    with pytest.raises(ConfigurationError, match=r"'main'.*'from'"):
+        build({**members, "main": failover("a", **{"from": ""})}, mail_mailer="main", mail_from_address="")
+
+
 # --- fix round 1 ---------------------------------------------------------------------------------
 
 
@@ -504,40 +559,6 @@ def test_failover_resolves_its_own_sender_like_any_mailer() -> None:
     assert env.get().sender == "env@x.co"  # not the first member's
     with pytest.raises(ConfigurationError, match=r"'main'.*'from'"):
         build({**members, "main": failover("a")}, mail_mailer="main")
-
-
-def test_compat_mail_uses_the_resolved_sender(settings: Settings, fresh_process: None) -> None:
-    from bast.mail import get_mailer
-
-    Bast(
-        features=["mail"],
-        settings=settings.model_copy(update={"mail_mailer": "memory", "mail_from_address": "shop@example.com"}),
-    )
-    mailers = hooks.get_hooks().mail
-    assert mailers is not None
-    transport = mailers.get().transport
-    assert isinstance(transport, MemoryTransport)
-    asyncio.run(get_mailer().send("a@example.com", "Hi", "Body"))
-    assert [sender for _, sender in transport.sent] == ["shop@example.com"]
-
-
-def test_compat_mail_never_invents_a_sender(settings: Settings) -> None:
-    from bast.mail import get_mailer
-
-    class Delivering:
-        sent: list[Message] = []
-
-        async def send(self, message: Message, *, sender: str) -> Any:
-            self.sent.append(message)
-
-        async def close(self) -> None:
-            return None
-
-    transport = Delivering()
-    hooks.install(hooks.Hooks(mail=Mailers({"x": Mailer("x", transport, None)}, default="x")))
-    with pytest.raises(ConfigurationError, match="'x'.*from"):
-        asyncio.run(get_mailer().send("a@example.com", "Hi", "Body"))
-    assert transport.sent == []
 
 
 def test_cycle_error_names_the_first_mailer_in_the_cycle() -> None:

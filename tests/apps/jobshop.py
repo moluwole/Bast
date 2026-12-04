@@ -11,6 +11,7 @@ from typing import Any
 from bast import Action, Context, Job, policy
 from bast._context import Actor, Via
 from bast.auth import User
+from bast.errors import NotRetryable
 
 
 @dataclass(frozen=True)
@@ -115,6 +116,22 @@ class AlwaysFails(Job):
     async def handle(self, ctx: Context) -> None:
         runs.append(Run("always_fails", ctx.actor, ctx.organization_id, ctx.via, {}))
         raise RuntimeError("the secret detail of a failure")
+
+
+class Refused(Exception, NotRetryable):
+    """An error that retrying cannot fix."""
+
+
+class RefusedForGood(Job):
+    """Fail with an error that is `NotRetryable`, though retries are allowed."""
+
+    policy = "jobs.anyone"
+    retries = 5
+    backoff = 0
+
+    async def handle(self, ctx: Context) -> None:
+        runs.append(Run("refused_for_good", ctx.actor, ctx.organization_id, ctx.via, {}))
+        raise Refused("the secret detail of a refusal")
 
 
 class Slow(Job):

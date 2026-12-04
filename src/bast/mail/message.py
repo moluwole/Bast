@@ -5,7 +5,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from email.utils import getaddresses
-from typing import Any
+from typing import Any, cast
 
 
 @dataclass(frozen=True)
@@ -116,23 +116,79 @@ class Message:
 
     @classmethod
     def from_json(cls, data: Mapping[str, Any]) -> "Message":
-        return cls(
-            to=tuple(data["to"]),
-            subject=data["subject"],
-            text=data.get("text"),
-            html=data.get("html"),
-            cc=tuple(data.get("cc", ())),
-            bcc=tuple(data.get("bcc", ())),
-            reply_to=tuple(data.get("reply_to", ())),
-            sender=data.get("sender"),
-            attachments=tuple(
+        """The message `to_json` wrote. A job envelope's inputs feed this, so anything malformed is a
+        ValueError naming the field (never quoting its value: it may be a body or an address)."""
+        if not isinstance(data, Mapping):  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise ValueError("A message must be a mapping of fields")
+        attachments: list[Attachment] = []
+        for item in _items(data, "attachments"):
+            if not isinstance(item, Mapping):
+                raise ValueError("The field 'attachments' must hold mappings of filename and content")
+            fields = cast("Mapping[str, Any]", item)
+            content = _text(fields, "content", required=True, where="attachments")
+            try:
+                raw = base64.b64decode(cast(str, content), validate=True)
+            except ValueError:  # binascii.Error is one
+                raise ValueError("The field 'content' of an attachment is not valid base64") from None
+            attachments.append(
                 Attachment(
-                    filename=a["filename"],
-                    content=base64.b64decode(a["content"]),
-                    content_type=a.get("content_type", "application/octet-stream"),
+                    filename=cast(str, _text(fields, "filename", required=True, where="attachments")),
+                    content=raw,
+                    content_type=_text(fields, "content_type", where="attachments") or "application/octet-stream",
                 )
-                for a in data.get("attachments", ())
-            ),
-            headers=data.get("headers", {}),
-            tags=data.get("tags", {}),
+            )
+        return cls(
+            to=_strings(data, "to", required=True),
+            subject=cast(str, _text(data, "subject", required=True)),
+            text=_text(data, "text"),
+            html=_text(data, "html"),
+            cc=_strings(data, "cc"),
+            bcc=_strings(data, "bcc"),
+            reply_to=_strings(data, "reply_to"),
+            sender=_text(data, "sender"),
+            attachments=tuple(attachments),
+            headers=_strings_by_name(data, "headers"),
+            tags=_strings_by_name(data, "tags"),
         )
+
+
+def _items(data: Mapping[str, Any], field: str, *, required: bool = False) -> list[Any]:
+    value: Any = data.get(field)
+    if value is None:
+        if required:
+            raise ValueError(f"The field {field!r} is missing")
+        return []
+    if not isinstance(value, list | tuple):
+        raise ValueError(f"The field {field!r} must be a list")
+    return list(cast("list[Any] | tuple[Any, ...]", value))
+
+
+def _strings(data: Mapping[str, Any], field: str, *, required: bool = False) -> tuple[str, ...]:
+    items = _items(data, field, required=required)
+    if not all(isinstance(item, str) for item in items):
+        raise ValueError(f"The field {field!r} must be a list of text")
+    return tuple(cast("list[str]", items))
+
+
+def _text(data: Mapping[str, Any], field: str, *, required: bool = False, where: str | None = None) -> str | None:
+    value: Any = data.get(field)
+    label = f"The field {field!r}" + (" of an attachment" if where == "attachments" else "")
+    if value is None:
+        if required:
+            raise ValueError(f"{label} is missing")
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"{label} must be text")
+    return value
+
+
+def _strings_by_name(data: Mapping[str, Any], field: str) -> dict[str, str]:
+    value: Any = data.get(field)
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise ValueError(f"The field {field!r} must be a mapping of text to text")
+    pairs = cast("Mapping[Any, Any]", value)
+    if not all(isinstance(k, str) and isinstance(v, str) for k, v in pairs.items()):
+        raise ValueError(f"The field {field!r} must be a mapping of text to text")
+    return dict(cast("Mapping[str, str]", pairs))

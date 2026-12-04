@@ -21,9 +21,9 @@ from pydantic import SecretStr
 
 from bast import Bast, Settings, actions, events, policies
 from bast.database import engine as bast_db
-from bast import mail
 from bast import settings as bast_settings
-from bast.mail import ConsoleMailer, configure_mailer
+from bast.hooks import get_hooks
+from bast.mail.transports.memory import MemoryTransport
 from bast.models import registry as models_registry
 from bast.models.base import Model
 from tests.e2e.doors import Door, Via
@@ -73,7 +73,7 @@ def shop() -> Iterator[ModuleType]:
 
         # Importing the app module builds its module-level `app` from the settings: give it some.
         saved_settings = bast_settings._settings  # pyright: ignore[reportPrivateUsage]
-        bast_settings.configure_settings(Settings(database_url="sqlite+aiosqlite://", app_key=SECRET, queue_driver="memory"))
+        bast_settings.configure_settings(Settings(database_url="sqlite+aiosqlite://", app_key=SECRET, queue_driver="memory", mail_mailer="memory"))
         _forget_shop_modules()
         try:
             import examples.shop.app as shop_app
@@ -89,7 +89,7 @@ def shop() -> Iterator[ModuleType]:
 async def app(shop: ModuleType, tmp_path: Path) -> AsyncIterator[Bast]:
     """A fresh shop app (built by its `create_app` factory) on a fresh database file."""
     url = os.environ.get("TEST_DATABASE_URL") or f"sqlite+aiosqlite:///{tmp_path}/shop.db"
-    built: Bast = shop.create_app(Settings(database_url=url, app_key=SECRET, queue_driver="memory"))
+    built: Bast = shop.create_app(Settings(database_url=url, app_key=SECRET, queue_driver="memory", mail_mailer="memory"))
     engine = built.database.engine
     try:
         async with engine.begin() as conn:
@@ -103,15 +103,13 @@ async def app(shop: ModuleType, tmp_path: Path) -> AsyncIterator[Bast]:
 
 
 @pytest.fixture
-def outbox() -> Iterator[ConsoleMailer]:
-    """Mail sent by the app (invitation tokens are read from it); the previous mailer comes back after."""
-    previous = mail._configured  # pyright: ignore[reportPrivateUsage]
-    mailer = ConsoleMailer()
-    configure_mailer(mailer)
-    try:
-        yield mailer
-    finally:
-        configure_mailer(previous)
+def outbox(app: Bast) -> MemoryTransport:
+    """Mail sent by the app (invitation tokens are read from `outbox.sent`): the memory mailer of the shop."""
+    mailers = get_hooks().mail
+    assert mailers is not None
+    transport = mailers.get().transport
+    assert isinstance(transport, MemoryTransport)
+    return transport
 
 
 @pytest.fixture

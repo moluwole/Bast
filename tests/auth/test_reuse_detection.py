@@ -12,6 +12,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
+from sqlalchemy import update
 
 from bast._context import context, system
 from bast.auth import RefreshToken, decode_access_token, hash_token
@@ -78,3 +79,39 @@ async def test_an_expired_rotated_token_is_not_reuse(database: Database) -> None
     assert not await _refreshes(first["refresh_token"])
     assert await _generation(user_id) == 0
     assert await _refreshes(rotated["refresh_token"])
+
+
+async def _forget_the_reason(refresh_token: str) -> None:
+    """As a token rotated before the upgrade that added `revoked_reason`: revoked, with no reason stored."""
+    table = RefreshToken.__table__
+    async with context(actor=SYSTEM, org=None) as ctx:
+        await ctx.session.execute(
+            update(table).where(table.c.token_hash == hash_token(refresh_token)).values(revoked_reason=None)
+        )
+
+
+async def test_a_revoked_token_with_no_reason_in_the_current_generation_is_reuse(database: Database) -> None:
+    """Shadow N-1: a NULL reason (rotated before the upgrade) counts as rotated, so replaying it signs out."""
+    first = await register()
+    user_id = decode_access_token(first["access_token"])
+    rotated = await run(Refresh, {"refresh_token": first["refresh_token"]})
+    await _forget_the_reason(first["refresh_token"])
+    assert (await _stored(first["refresh_token"])).revoked_reason is None
+    with pytest.raises(Unauthenticated):
+        await run(Refresh, {"refresh_token": first["refresh_token"]})
+    assert await _generation(user_id) == 1
+    assert (await _stored(rotated["refresh_token"])).revoked_reason == "sign_out"
+    assert not await _refreshes(rotated["refresh_token"])
+
+
+async def test_a_revoked_token_with_no_reason_from_an_older_generation_is_a_plain_refusal(database: Database) -> None:
+    old = await register()
+    user_id = decode_access_token(old["access_token"])
+    await run(Refresh, {"refresh_token": old["refresh_token"]})
+    await _forget_the_reason(old["refresh_token"])
+    await run(ResetPassword, {"token": await _reset_token(), "password": NEW_PASSWORD})
+    fresh = await run(Login, {"email": EMAIL, "password": NEW_PASSWORD})
+    assert await _generation(user_id) == 1
+    assert not await _refreshes(old["refresh_token"])
+    assert await _generation(user_id) == 1  # no sign-out
+    assert await _refreshes(fresh["refresh_token"])

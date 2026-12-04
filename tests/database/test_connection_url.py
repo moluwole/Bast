@@ -129,6 +129,21 @@ def test_startup_warns_when_lock_waits_are_unbounded(
         "mysql+asyncmy://u:a@Zq9Secret/more@h/db",
         "postgresql+asyncpg://u:a@Zq9Secret?more@h/db",
         "mssql+aioodbc://u:a@Zq9Secret/more@h/db",
+        # round 4: a second '@' with no '/' after the real host (Shadow and Cody, NF-4 residual)
+        "postgresql+asyncpg://u:a@Zq9Secret/ret@h",
+        "postgresql+asyncpg://u:a@Zq9Secret/ret@h:5432",
+        "postgresql+asyncpg://u:a@Zq9Secret/ret@h?ssl=require",
+        "mysql+asyncmy://u:a@Zq9Secret/ret@h?charset=utf8mb4",
+        "mssql+aioodbc://u:a@Zq9Secret/ret@h?driver=ODBC+Driver+18+for+SQL+Server",
+        "postgresql+asyncpg://u:a@Zq9Secret?ret@h",
+        "postgresql+asyncpg://u:a@Zq9Secret/ret@[::1]",
+        # Cody's six
+        "postgresql+asyncpg://u:a@Zq9Secret?x@h",
+        "postgresql+asyncpg://u:a@Zq9Secret/x@h",
+        "postgresql+asyncpg://u:a@Zq9Secret/x@h:5432",
+        "mysql+asyncmy://u:a@Zq9Secret/x@h",
+        "mysql+asyncmy://u:a@Zq9Secret?x@h",
+        "mssql+aioodbc://u:a@Zq9Secret/x@h?driver=ODBC+Driver+18+for+SQL+Server",
     ],
 )
 def test_a_second_unencoded_at_in_the_user_part_is_refused_on_every_database(url: str) -> None:
@@ -145,7 +160,14 @@ def test_an_encoded_at_in_the_password_is_fine() -> None:
 
 @pytest.mark.parametrize(
     "url",
-    ["postgresql+asyncpg://u:p@h/db?application_name=a@b", "sqlite+aiosqlite:///x@y@z.db", "sqlite+aiosqlite:///dir@1/x.db"],
+    [
+        "postgresql+asyncpg://u:p@h/db?application_name=a@b",
+        "postgresql+asyncpg://u:p@h/db?ssl=require&application_name=a@b",
+        "mysql+asyncmy://u:p@h/db?charset=utf8mb4&program_name=a@b",
+        f"postgresql+asyncpg://u:{quote_plus('a@b/c?d')}@h/db",
+        "sqlite+aiosqlite:///x@y@z.db",
+        "sqlite+aiosqlite:///dir@1/x.db",
+    ],
 )
 def test_an_at_after_the_host_is_left_alone(url: str) -> None:
     connection_url(url)

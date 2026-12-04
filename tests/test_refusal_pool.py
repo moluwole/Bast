@@ -9,7 +9,6 @@ connection while the request held the first, and a pool-sized flood starved ever
 import asyncio
 import os
 import sys
-import time
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -78,14 +77,13 @@ async def test_a_pool_sized_flood_of_replays_is_refused_promptly_and_revokes_eve
 ) -> None:
     accounts = [await _rotated_account(client, n) for n in range(FLOOD)]
 
-    started = time.monotonic()
     replies = await asyncio.gather(
         *(client.post("/api/auth/refresh", json={"refresh_token": token}) for _, token in accounts)
     )
-    elapsed = time.monotonic() - started
 
     assert [reply.status_code for reply in replies] == [401] * FLOOD
-    assert elapsed < 4.0, f"the replays took {elapsed:.1f} s: a follow-up waited for a connection"
+    # No wall clock (it flaked under CI load): a follow-up that waited for a second connection would run
+    # out of its 5 s budget and be audited as failed with TimeoutError, and its family would survive.
     async with context(actor=SYSTEM, org=None):
         live = [t for t in await RefreshToken.query().get() if t.revoked_at is None]
         audit = [(e.action, e.outcome, e.error) for e in await AuditEntry.query().order_by("id").get()]

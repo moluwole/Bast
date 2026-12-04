@@ -30,21 +30,31 @@ async def test_a_statement_blocked_on_a_held_lock_fails_within_the_timeout() -> 
         async with engine.connect() as holder:
             await holder.begin()
             await holder.execute(text("UPDATE lock_probe SET v = 1 WHERE id = 1"))  # held until rollback
-            started = time.monotonic()
-            with pytest.raises(DBAPIError) as refused:
-                async with engine.connect() as waiter:
+            async with engine.connect() as waiter:
+                # The bound itself, read from the server: deterministic, where a wall-clock ceiling on the
+                # wait flaked on a loaded CI host (connecting counted too).
+                if engine.dialect.name == "postgresql":
+                    bound = (await waiter.execute(text("SHOW lock_timeout"))).scalar_one()
+                    assert bound == f"{LOCK_TIMEOUT_MS // 1000}s", bound
+                else:
+                    bound = (await waiter.execute(text("SELECT @@LOCK_TIMEOUT"))).scalar_one()
+                    assert bound == LOCK_TIMEOUT_MS, bound
+                started = time.monotonic()
+                with pytest.raises(DBAPIError) as refused:
                     await asyncio.wait_for(
                         waiter.execute(text("UPDATE lock_probe SET v = 2 WHERE id = 1")),
                         timeout=LOCK_TIMEOUT_MS / 1000 + 20,  # the test fails, not hangs, without the bound
                     )
-            waited = time.monotonic() - started
+                waited = time.monotonic() - started
             await holder.rollback()
         # The lock timeout, not some other error: Postgres SQLSTATE 55P03 (lock_not_available), SQL Server 1222.
         if engine.dialect.name == "postgresql":
             assert getattr(refused.value.orig, "pgcode", None) == "55P03", refused.value
         else:
             assert "(1222)" in str(refused.value.orig), refused.value
-        assert LOCK_TIMEOUT_MS / 1000 - 1 <= waited < LOCK_TIMEOUT_MS / 1000 + 5, waited
+        # It did wait (load can only lengthen a wait, so this floor cannot flake); the server's own bound
+        # and its timeout error, above, show what ended it.
+        assert waited >= LOCK_TIMEOUT_MS / 1000 - 1, waited
     finally:
         async with engine.begin() as conn:
             await conn.execute(text("DROP TABLE lock_probe"))

@@ -58,8 +58,8 @@ record), and `panther migration:*`.
 
 **Needs:** `DATABASE_URL`, `pip install "Bast[database]"` and the driver for your URL (the table below).
 
-Bast runs on any async SQLAlchemy database. Four are **supported**: the whole test suite runs on
-each of them, on every change. Everything else is **best-effort**.
+Bast runs on any async SQLAlchemy database. Four databases (MySQL and MariaDB counted as one) are
+**supported**: the whole test suite runs on each of them, on every change. Everything else is **best-effort**.
 
 | Database | `DATABASE_URL` | Install | Tier |
 |---|---|---|---|
@@ -368,9 +368,13 @@ refused on the next request, not when it expires. This holds for a token issued 
 running, and for a login with the old password that raced it: tokens are issued only under a lock on the
 user row, and login first checks that the row still has the password it verified. No clock decides, so
 app hosts whose clocks disagree change nothing. Every live refresh token is also revoked, as cleanup.
-A project made before these columns existed gets them from `panther migration:create` (nullable integers
-on `users` and `refresh_tokens`; existing rows count as generation 0); run the migration before deploying
-the new code. Access tokens issued before the upgrade carry no generation and are refused: clients refresh.
+A project made before these columns existed gets them from `panther migration:create`: three nullable
+columns, `users.session_generation`, `refresh_tokens.generation` and `refresh_tokens.revoked_reason`. Run
+the migration before deploying the new code: without the columns, Refresh and Logout fail. Existing rows
+keep NULL: a NULL generation counts as generation 0, and a revoked token whose `revoked_reason` is NULL
+(rotated before the upgrade) counts as rotated, so presenting it again in the current generation signs the
+user out, at most once. Access tokens issued before the upgrade carry no generation and are refused:
+clients refresh.
 
 What a sign-out does **not** end:
 

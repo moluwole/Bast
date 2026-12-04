@@ -128,15 +128,24 @@ _AMBIGUOUS_USER_PART: Final = (
 
 
 _SECOND_HOST: Final = re.compile(r"@[^/?#=&;@]*/")
-"""After the first `@`: another `@` that a `/` follows (`...@host/db`), before any `=`, `&` or `;` (a query
-value such as `x=a@b` is not a host)."""
+"""After the first `@`: another `@` that a `/` follows (`...@host/db`), even inside a query value."""
+
+
+def _a_later_at_outside_a_query_value(after_first_at: str) -> bool:
+    """Whether the URL after its first `@` holds another unencoded `@` anywhere but in a query value
+    (`key=...@...`): in the host, the path, or a query field with no `=` before it (`?ret@h`)."""
+    head, _, query = after_first_at.partition("?")
+    if "@" in head:
+        return True
+    return any("@" in field.partition("=")[0] for field in re.split(r"[&;]", query))
 
 
 def _refuse_ambiguous_user_part(raw: str) -> None:
     """Refuse a URL whose user part holds more than one unencoded `@`, on every database: two in the
-    authority, or (server databases) a second one, followed by a host and `/`, after a `#`, `/` or `?` in
-    the password, where the URL parser ends the authority early (`u:a@Sec/ret@h/db` connects to host `Sec`).
-    The parsed host is checked as well (`#` puts the rest into the host)."""
+    authority, or (server databases) any later `@` outside a query value, where a `#`, `/` or `?` in the
+    password ends the authority early for the URL parser (`u:a@Sec/ret@h` connects to host `Sec`, and a
+    connect error would show it). `%40` and a query value such as `application_name=a@b` are fine. The
+    parsed host is checked as well (`#` puts the rest into the host)."""
     rest = raw.split("://", 1)[-1]
     authority = re.split(r"[/?#]", rest, maxsplit=1)[0]
     if authority.count("@") > 1:
@@ -144,7 +153,7 @@ def _refuse_ambiguous_user_part(raw: str) -> None:
     if raw.split("://", 1)[0].split("+", 1)[0] == "sqlite":
         return  # no user part: an `@` after `:///` is in the file name
     first = rest.find("@")
-    if first != -1 and _SECOND_HOST.search(rest, first + 1):
+    if first != -1 and (_a_later_at_outside_a_query_value(rest[first + 1 :]) or _SECOND_HOST.search(rest, first + 1)):
         raise ConfigurationError(_AMBIGUOUS_USER_PART)
     try:
         host = make_url(raw).host

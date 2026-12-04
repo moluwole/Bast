@@ -105,6 +105,43 @@ def test_new_refuses_non_empty_directory(tmp_path: Path, monkeypatch: pytest.Mon
     assert runner.invoke(main, ["new", "empty"]).exit_code == 0
 
 
+@pytest.mark.parametrize(
+    ("name", "problem"),
+    [
+        ("", "project name is required"),
+        ("a/b", "is a path"),
+        ("a\\b", "is a path"),
+        ("ABSOLUTE", "is a path"),  # replaced by an absolute path under tmp_path below
+        (".", "letters, digits"),
+        ("..", "letters, digits"),
+        (".hidden", "letters, digits"),
+        ("my app", "letters, digits"),
+        ("a:b", "letters, digits"),
+    ],
+)
+def test_new_refuses_a_name_that_is_not_one_directory_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, problem: str
+) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    if name == "ABSOLUTE":
+        name = str(tmp_path / "elsewhere" / "acme")
+    result = runner.invoke(main, ["new", name])
+    assert result.exit_code != 0
+    assert problem in result.output
+    assert list(work.iterdir()) == []
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["work"]  # nothing written outside it either
+
+
+@pytest.mark.parametrize("name", ["acme", "my-app", "my_app2", "app.v2", "2fa"])
+def test_new_accepts_a_plain_directory_name(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+    monkeypatch.chdir(tmp_path)
+    result = runner.invoke(main, ["new", name])
+    assert result.exit_code == 0, result.output
+    assert (tmp_path / name / "app.py").is_file()
+
+
 def test_create_action_is_picked_up_without_registration(new_project: Path) -> None:
     result = runner.invoke(main, ["create:action", "Ping"])
     assert result.exit_code == 0, result.output

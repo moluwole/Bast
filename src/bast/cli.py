@@ -475,10 +475,32 @@ def _template(*parts: str) -> str:
     return source.read_text(encoding="utf-8")
 
 
+_PROJECT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
+def _check_project_name(name: str) -> None:
+    """NAME is one directory name in the current directory: never a path, `.`, `..` or a hidden name."""
+    if not name:
+        raise click.UsageError("A project name is required.")
+    if any(separator in name for separator in ("/", "\\", os.sep, os.altsep) if separator):
+        raise click.UsageError(
+            f"{name!r} is a path; give one directory name and run `panther new` from the folder it should go in."
+        )
+    if not _PROJECT_NAME.fullmatch(name):
+        raise click.UsageError(
+            f"{name!r} cannot be a project name: use only letters, digits, '.', '_' and '-', "
+            "starting with a letter or digit."
+        )
+
+
 @main.command("new")
 @click.argument("name")
 def new(name: str) -> None:
-    """Create a project directory NAME with no features on and a fresh APP_KEY."""
+    """Create a project directory NAME with no features on and a fresh APP_KEY.
+
+    NAME is a single directory name made of letters, digits, '.', '_' and '-', starting with a
+    letter or digit; it is created in the current directory (an existing empty one is used)."""
+    _check_project_name(name)
     root = Path.cwd() / name
     if root.exists() and (not root.is_dir() or any(root.iterdir())):
         raise click.ClickException(f"{name} already exists and is not an empty directory.")

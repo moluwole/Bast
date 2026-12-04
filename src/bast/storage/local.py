@@ -221,17 +221,19 @@ class LocalDisk:
         expires_in: timedelta = DEFAULT_LINK_LIFETIME,
         content_type: str,
         max_bytes: int,
+        size: int | None = None,
     ) -> UploadLink:
         cleaned = self._check(path)
         check_link_lifetime(expires_in)
         check_content_type(content_type)
-        check_max_bytes(max_bytes)
+        check_max_bytes(max_bytes, size)
         expires = self._expires(expires_in)
         url = self._link_url("PUT", cleaned, expires, {"content_type": content_type, "max_bytes": str(max_bytes)})
         return UploadLink(
             url=url,
             method="PUT",
             headers={"Content-Type": content_type},
+            fields={},
             expires_at=datetime.fromtimestamp(expires, tz=UTC),
         )
 

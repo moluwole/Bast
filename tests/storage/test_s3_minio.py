@@ -17,7 +17,7 @@ import httpx
 import pytest
 from botocore.session import get_session
 
-from bast.storage.base import Disk
+from bast.storage.base import Disk, UploadLink
 from bast.storage.disks import DiskView
 from bast.storage.s3 import S3Disk
 from bast.storage.testing import DiskContract
@@ -107,6 +107,11 @@ def bucket(make_bucket: Any) -> str:
     return make_bucket()
 
 
+async def _post(http: httpx.AsyncClient, link: UploadLink, body: bytes, **changed: str) -> httpx.Response:
+    """Upload through a POST link as a browser form does: the link's fields, then the file last."""
+    return await http.post(link.url, data={**link.fields, **changed}, files={"file": ("upload", body)})
+
+
 async def test_s3_multipart_against_minio_leaves_no_orphans(bucket: str) -> None:
     disk = S3Disk("minio", bucket=bucket, **_settings())
     block = b"y" * (1024 * 1024)
@@ -161,9 +166,9 @@ async def test_s3_presigned_download_forces_headers_against_minio(bucket: str) -
 
 
 async def test_s3_download_ignores_headers_the_uploader_chose(bucket: str) -> None:
-    disk = S3Disk("minio", bucket=bucket, **_settings())
+    disk = S3Disk("minio", bucket=bucket, presigned_post=False, **_settings())
     try:
-        link = await disk.upload_link("u/pic.png", content_type="image/png", max_bytes=100)
+        link = await disk.upload_link("u/pic.png", content_type="image/png", max_bytes=100, size=6)
         evil = {
             "Content-Disposition": 'attachment; filename="evil.html"',
             "Cache-Control": "public, max-age=31536000",
@@ -183,15 +188,54 @@ async def test_s3_download_ignores_headers_the_uploader_chose(bucket: str) -> No
         await disk.close()
 
 
-async def test_s3_presigned_upload_uploads_with_the_signed_content_type(bucket: str) -> None:
+async def test_s3_post_upload_link_enforces_size_type_and_key(bucket: str) -> None:
     disk = S3Disk("minio", bucket=bucket, **_settings())
     try:
-        link = await disk.upload_link("in/photo.png", content_type="image/png", max_bytes=1000)
+        link = await disk.upload_link("in/photo.png", content_type="image/png", max_bytes=10)
+        assert link.method == "POST" and link.headers == {}
         async with httpx.AsyncClient() as http:
-            response = await http.put(link.url, content=b"pixels", headers=dict(link.headers))
+            too_big = await _post(http, link, b"x" * 11)
+            assert too_big.status_code == 400 and "EntityTooLarge" in too_big.text
+            assert not await disk.exists("in/photo.png")
+            assert (await _post(http, link, b"")).status_code == 400  # at least one byte
+            assert (await _post(http, link, b"pixels", **{"Content-Type": "text/html"})).status_code == 403
+            assert (await _post(http, link, b"pixels", key="in/other.png")).status_code == 403
+            assert (await _post(http, link, b"pixels", acl="public-read")).status_code == 403  # a field the policy lacks
+            assert not await disk.exists("in/other.png")
+            right = await _post(http, link, b"x" * 10)
+            assert right.status_code in (200, 201, 204), right.text
+        info = await disk.info("in/photo.png")
+        assert info.size == 10 and info.content_type == "image/png"
+    finally:
+        await disk.close()
+
+
+async def test_s3_post_upload_link_with_an_acl_refuses_another(bucket: str) -> None:
+    disk = S3Disk("minio", bucket=bucket, acl="private", **_settings())
+    try:
+        link = await disk.upload_link("a.txt", content_type="text/plain", max_bytes=10)
+        assert link.fields["acl"] == "private"
+        async with httpx.AsyncClient() as http:
+            assert (await _post(http, link, b"x", acl="public-read")).status_code == 403
+            assert (await _post(http, link, b"x")).status_code in (200, 201, 204)
+    finally:
+        await disk.close()
+
+
+async def test_s3_put_upload_link_signs_size_type_and_acl(bucket: str) -> None:
+    disk = S3Disk("minio", bucket=bucket, acl="private", presigned_post=False, **_settings())
+    try:
+        link = await disk.upload_link("in/photo.png", content_type="image/png", max_bytes=1000, size=6)
+        assert link.method == "PUT" and link.headers == {"Content-Type": "image/png", "x-amz-acl": "private"}
+        async with httpx.AsyncClient() as http:
+            headers = dict(link.headers)
+            assert (await http.put(link.url, content=b"pixels", headers={**headers, "x-amz-acl": "public-read"})).status_code == 403
+            assert (await http.put(link.url, content=b"pixels", headers={"Content-Type": "image/png"})).status_code in (400, 403)
+            assert (await http.put(link.url, content=b"pixels", headers={**headers, "Content-Type": "text/html"})).status_code == 403
+            assert (await http.put(link.url, content=b"pixels!", headers=headers)).status_code == 403  # not the signed size
+            assert not await disk.exists("in/photo.png")
+            response = await http.put(link.url, content=b"pixels", headers=headers)
             assert response.status_code == 200, response.text
-            wrong = await http.put(link.url, content=b"pixels", headers={"Content-Type": "text/html"})
-            assert wrong.status_code == 403
         info = await disk.info("in/photo.png")
         assert info.size == 6 and info.content_type == "image/png"
     finally:
@@ -204,11 +248,12 @@ async def test_s3_presigned_links_expire(bucket: str) -> None:
         await disk.put("short.txt", b"soon gone", content_type="text/plain")
         download = await disk.download_link("short.txt", expires_in=timedelta(seconds=2))
         upload = await disk.upload_link("short-up.txt", expires_in=timedelta(seconds=2), content_type="text/plain", max_bytes=10)
+        assert upload.method == "POST"
         async with httpx.AsyncClient() as http:
             assert (await http.get(download)).status_code == 200
             await asyncio.sleep(3.2)
             assert (await http.get(download)).status_code == 403
-            assert (await http.put(upload.url, content=b"x", headers=dict(upload.headers))).status_code == 403
+            assert (await _post(http, upload, b"x")).status_code == 403
         assert not await disk.exists("short-up.txt")
     finally:
         await disk.close()

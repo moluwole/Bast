@@ -27,11 +27,16 @@ class StoredFile:
 
 @dataclass(frozen=True)
 class UploadLink:
-    """Where and how a client uploads one file directly to the disk, until `expires_at`."""
+    """Where and how a client uploads one file directly to the disk, until `expires_at`.
+
+    `PUT`: send the file as the request body to `url`, with `headers`. `POST` (an S3 presigned
+    POST): send a `multipart/form-data` form to `url` with every one of `fields`, then the file as
+    the last part (named `file`); `headers` is empty. `fields` is empty for `PUT`."""
 
     url: str
-    method: Literal["PUT"]
+    method: Literal["PUT", "POST"]
     headers: Mapping[str, str]
+    fields: dict[str, str]
     expires_at: datetime
 
 
@@ -79,9 +84,12 @@ class Disk(Protocol):
         expires_in: timedelta = DEFAULT_LINK_LIFETIME,
         content_type: str,
         max_bytes: int,
+        size: int | None = None,
     ) -> UploadLink:
-        """A one-file upload link. `ValueError` unless 0 < `expires_in` <= 7 days and
-        0 < `max_bytes` <= `UPLOAD_MAX_BYTES` (`check_max_bytes`)."""
+        """A one-file upload link. `ValueError` unless 0 < `expires_in` <= 7 days,
+        0 < `max_bytes` <= `UPLOAD_MAX_BYTES` and, when given, 0 < `size` <= `max_bytes`
+        (`check_max_bytes`). `size`, the file's exact size, is required by an S3 disk with
+        `presigned_post=False` (it signs it); other disks check it and otherwise go by `max_bytes`."""
         ...
 
     async def close(self) -> None:
@@ -97,14 +105,16 @@ def check_link_lifetime(expires_in: timedelta) -> None:
         raise ValueError("a link can last at most 7 days")
 
 
-def check_max_bytes(max_bytes: int) -> None:
+def check_max_bytes(max_bytes: int, size: int | None = None) -> None:
     """Refuse (`ValueError`) an upload size limit that is not from 1 to `UPLOAD_MAX_BYTES`, the
-    ceiling every upload link is held to, whatever the disk."""
+    ceiling every upload link is held to whatever the disk, and a `size` not from 1 to `max_bytes`."""
     from bast.settings import get_settings
 
     ceiling = get_settings().upload_max_bytes
     if type(max_bytes) is not int or not 0 < max_bytes <= ceiling:
         raise ValueError(f"max_bytes must be from 1 to UPLOAD_MAX_BYTES ({ceiling} bytes)")
+    if size is not None and (type(size) is not int or not 0 < size <= max_bytes):
+        raise ValueError("size must be from 1 to max_bytes")
 
 
 def check_filename(filename: str) -> None:

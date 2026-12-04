@@ -82,6 +82,8 @@ _S3_OPTIONS: Final[dict[str, tuple[type, ...]]] = {
     "path_style": (bool,),
     "profile": (str,),
     "timeout": (int, float),
+    "acl": (str,),
+    "presigned_post": (bool,),
 }
 _SPACES_REGION: Final = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 
@@ -158,11 +160,12 @@ class DiskView:
         expires_in: timedelta = DEFAULT_LINK_LIFETIME,
         content_type: str,
         max_bytes: int,
+        size: int | None = None,
     ) -> UploadLink:
         cleaned = self._path(path)
-        check_max_bytes(max_bytes)
+        check_max_bytes(max_bytes, size)
         return await self._disk.upload_link(
-            cleaned, expires_in=expires_in, content_type=content_type, max_bytes=max_bytes
+            cleaned, expires_in=expires_in, content_type=content_type, max_bytes=max_bytes, size=size
         )
 
     async def close(self) -> None:
@@ -398,5 +401,8 @@ def _spaces(settings: Settings) -> Disk:
         )
     return _s3(
         "spaces",
-        {"bucket": settings.spaces_bucket, "region": region, "endpoint": endpoint, "key": settings.spaces_key, "secret": secret},
+        {
+            "bucket": settings.spaces_bucket, "region": region, "endpoint": endpoint, "key": settings.spaces_key,
+            "secret": secret, "acl": "private",
+        },
     )

@@ -178,8 +178,9 @@ curl -s "<that url>"          # the file; after five minutes, a 403
 ```
 
 (A file written straight into the directory has no content type, so it downloads as an attachment.
-`disk().put("invoices/order-1.pdf", data, content_type="application/pdf")` stores the type, and a
-PDF is then shown in the browser.) Links are secrets: they carry their signature in the URL, so keep
+`disk().put("invoices/order-1.pdf", data, content_type="application/pdf")` in organization 1's
+context (or `disk(unscoped=True).for_organization(1).put(...)` from a script, where there is none)
+stores the type, and a PDF is then shown in the browser.) Links are secrets: they carry their signature in the URL, so keep
 lifetimes short and do not log them. The local disk signs them with `APP_KEY`, so set a real one.
 
 ## Mail

@@ -35,9 +35,17 @@ when it is on the inline allowlist and `application/octet-stream` otherwise, `Re
 is `attachment` (with the RFC 6266 filename, or the key's last segment when none is given) unless the
 type is inline-safe and no filename is given (then `inline`), `ResponseCacheControl` is `private, no-store` and `ResponseContentEncoding` is `identity`. S3
 cannot add `X-Content-Type-Options: nosniff` to such a response; the forced safe type and the
-attachment disposition are what keep a stored HTML or SVG file from running on your origin. Upload
-links are presigned `PutObject` URLs with the content type signed; S3 cannot cap the size of a
-presigned PUT, so `max_bytes` is for the caller to check when the file is used.
+attachment disposition are what keep a stored HTML or SVG file from running on your origin.
+
+Upload links enforce the size at the provider. By default (`presigned_post=True`) an upload link is
+a presigned POST whose signed policy allows 1 to `max_bytes` bytes, exactly the content type and
+exactly the key (and exactly the ACL, when the `acl` option is set); the client sends a form with
+the link's `fields` and the file last. A provider without POST Object (Cloudflare R2) takes
+`presigned_post=False`: `upload_link` then needs the file's exact `size` (at most `max_bytes`) and
+signs a `PutObject` URL with that `Content-Length`, the content type and the ACL (sent as the
+`x-amz-acl` header in `UploadLink.headers`). `acl` (unset by default) is a canned ACL every upload
+link signs: set `private` on Spaces, leave it unset on AWS (with Object Ownership set to bucket
+owner enforced, ACLs are refused) and R2 (no ACLs).
 
 Links carry their signature in the query string: treat them as secrets (access logs record them) and
 keep lifetimes short.
@@ -79,6 +87,13 @@ logger = logging.getLogger("bast.storage")
 PART_SIZE: Final = 8 * 1024 * 1024
 """Streams larger than this are sent as a multipart upload in parts of this size (S3's minimum is 5 MiB)."""
 _UNTYPED: Final = "binary/octet-stream"
+CANNED_ACLS: Final = frozenset(
+    {
+        "private", "public-read", "public-read-write", "authenticated-read", "aws-exec-read",
+        "bucket-owner-read", "bucket-owner-full-control",
+    }
+)
+"""The ACLs the `acl` option may name (S3's canned ACLs)."""
 _CODE: Final = re.compile(r"[A-Za-z0-9_.]{1,64}")
 _MISSING_CODES: Final = frozenset({"NoSuchKey", "404", "NotFound"})
 _DENIED_CODES: Final = frozenset(
@@ -197,6 +212,8 @@ class S3Disk:
         path_style: bool = False,
         profile: str | None = None,
         timeout: float = 30.0,
+        acl: str | None = None,
+        presigned_post: bool = True,
     ) -> None:
         _require_aiobotocore()
         if not bucket:
@@ -212,8 +229,15 @@ class S3Disk:
             )
         if not timeout > 0:
             raise ConfigurationError(f"The {name} s3 disk option 'timeout' must be positive")
+        if acl is not None and acl not in CANNED_ACLS:
+            raise ConfigurationError(
+                f"The {name} s3 disk option 'acl' must be a canned ACL ({', '.join(sorted(CANNED_ACLS))}); "
+                "'private' on Spaces, or leave it unset"
+            )
         self.name = name
         self._bucket = bucket
+        self._acl = acl
+        self._presigned_post = presigned_post
         self._settings: dict[str, Any] = {
             "region": region, "endpoint": endpoint, "key": key, "secret": secret, "token": token,
             "path_style": path_style, "profile": profile, "timeout": timeout,
@@ -450,21 +474,53 @@ class S3Disk:
         expires_in: timedelta = DEFAULT_LINK_LIFETIME,
         content_type: str,
         max_bytes: int,
+        size: int | None = None,
     ) -> UploadLink:
         key = clean_path(path)
         check_link_lifetime(expires_in)
         check_content_type(content_type)
-        check_max_bytes(max_bytes)
+        check_max_bytes(max_bytes, size)
         expires_at = datetime.now(UTC) + expires_in
+        if self._presigned_post:
+            return await self._post_link(key, expires_in, expires_at, content_type, max_bytes)
+        if size is None:
+            raise ValueError(
+                f"the {self.name!r} disk signs uploads as PUT (presigned_post=False): give the file's exact size (size=)"
+            )
+        params: dict[str, Any] = {"Bucket": self._bucket, "Key": key, "ContentType": content_type, "ContentLength": size}
+        headers = {"Content-Type": content_type}
+        if self._acl is not None:
+            params["ACL"] = self._acl
+            headers["x-amz-acl"] = self._acl
         url = await self._run(
             key,
-            lambda client: client.generate_presigned_url(
-                "put_object",
-                Params={"Bucket": self._bucket, "Key": key, "ContentType": content_type},
-                ExpiresIn=_seconds(expires_in),
+            lambda client: client.generate_presigned_url("put_object", Params=params, ExpiresIn=_seconds(expires_in)),
+        )
+        return UploadLink(url=str(url), method="PUT", headers=headers, fields={}, expires_at=expires_at)
+
+    async def _post_link(
+        self, key: str, expires_in: timedelta, expires_at: datetime, content_type: str, max_bytes: int
+    ) -> UploadLink:
+        """A presigned POST whose policy holds the size to 1..`max_bytes`, the type and the key
+        exactly (and the ACL, when set): the provider refuses any other upload."""
+        fields = {"Content-Type": content_type}
+        conditions: list[Any] = [["content-length-range", 1, max_bytes], {"Content-Type": content_type}]
+        if self._acl is not None:
+            fields["acl"] = self._acl
+            conditions.append({"acl": self._acl})
+        signed = await self._run(
+            key,
+            lambda client: client.generate_presigned_post(
+                Bucket=self._bucket, Key=key, Fields=dict(fields), Conditions=conditions, ExpiresIn=_seconds(expires_in)
             ),
         )
-        return UploadLink(url=str(url), method="PUT", headers={"Content-Type": content_type}, expires_at=expires_at)
+        return UploadLink(
+            url=str(signed["url"]),
+            method="POST",
+            headers={},
+            fields={str(name): str(value) for name, value in signed["fields"].items()},
+            expires_at=expires_at,
+        )
 
 
 def _seconds(expires_in: timedelta) -> int:

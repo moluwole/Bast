@@ -772,6 +772,8 @@ starts.
 | `s3` | `profile` | an `~/.aws` profile for the chain |
 | `s3` | `path_style` | `True` puts the bucket in the URL path (MinIO). Otherwise a custom `endpoint` gets the bucket as a host name prefix, as Spaces and R2 document |
 | `s3` | `timeout` | seconds, for connecting and reading (default 30) |
+| `s3` | `acl` | a canned ACL every upload link signs, such as `"private"` (Spaces, MinIO, Ceph). Unset by default: leave it unset on AWS and R2 |
+| `s3` | `presigned_post` | `True` (default): upload links are presigned POSTs that cap the size. `False` for providers without POST Object (R2): upload links are PUTs of an exact `size` |
 
 A disk name is part of every local link, so it is 1 to 64 ASCII letters, digits, `_` or `-`, starting
 with a letter or digit. A bad name, a missing or unknown option, an option of the wrong type, an
@@ -839,8 +841,8 @@ The IAM permissions the disk uses, on `arn:aws:s3:::BUCKET/*` unless noted:
 - `s3:ListBucket` (on the bucket itself) is what makes a missing object a `404`. Without it S3
   answers `403` for a missing object, and Bast reports `PermissionError` instead of
   `FileNotFoundError`.
-- `s3:PutObject` covers a put, an upload link and the multipart calls (create, upload part,
-  complete). `s3:AbortMultipartUpload` lets a failed streamed put clean up after itself.
+- `s3:PutObject` covers a put, an upload link (POST or PUT) and the multipart calls (create, upload
+  part, complete). With an `acl` set, add `s3:PutObjectAcl`. `s3:AbortMultipartUpload` lets a failed streamed put clean up after itself.
 - `s3:DeleteObject` is for `delete`.
 
 The disk keeps one client per event loop and rebuilds it when the disk is used from another loop (a
@@ -869,22 +871,22 @@ flight.
    Or use `config/storage.py` as above, which lets you have several disks.
 5. Add a lifecycle rule on the Space that deletes incomplete multipart uploads after a few days.
 6. If browsers will upload straight to the Space with an upload link, add a CORS rule that allows your
-   site's origin, the `PUT` method and the `Content-Type` header.
+   site's origin and the `POST` method (upload links are presigned POSTs).
 
-Keep the files private. An upload link does not sign an `x-amz-acl` header (the link's signature
-covers the content type and nothing else about the ACL), and Bast never sends one, so every object
-takes the Space's default, which is private. Do not make the Space or its files public, and do not
-tell clients to add `x-amz-acl: public-read`. Anyone who needs a file gets it through
-`download_link`.
+Keep the files private. The `spaces` disk signs `acl: private` into every upload link, so a client
+cannot store a public file (see [Keeping a bucket private](#keeping-a-bucket-private)). Do not make
+the Space or its files public: anyone who needs a file gets it through `download_link`.
 
 ### Links and lifetimes
 
 A link is a URL that works without signing in, until it expires.
 
 - A **download link** fetches one file. `disk().download_link(path, expires_in=..., filename=...)`.
-- An **upload link** sends one file with `PUT`. `disk().upload_link(path, expires_in=..., content_type=...,
-  max_bytes=...)` returns an `UploadLink`: the `url`, the `method` (always `PUT`), the `headers` the
-  client must send, and `expires_at`.
+- An **upload link** sends one file. `disk().upload_link(path, expires_in=..., content_type=...,
+  max_bytes=...)` returns an `UploadLink`: the `url`, the `method` (`PUT` or `POST`), the `headers`
+  the client must send, the form `fields` (for `POST`; empty for `PUT`), and `expires_at`. A local
+  disk gives a `PUT` link; an S3 disk gives a `POST` link (a presigned POST) unless it is set up
+  with `presigned_post=False` (see [Uploads](#uploads)).
 
 `expires_in` is 15 minutes unless you say otherwise. It must be more than zero and at most 7 days
 (S3's own limit): anything else is `ValueError`. Make them as short as the job allows: five minutes
@@ -896,9 +898,25 @@ from datetime import timedelta
 link = await disk().upload_link(
     "avatars/ada.png", expires_in=timedelta(minutes=10), content_type="image/png", max_bytes=2_000_000
 )
-# The client then sends:  PUT link.url   with the headers in link.headers   and the file as the body
-#   curl -X PUT -H "Content-Type: image/png" --data-binary @ada.png "<link.url>"
+return {"url": link.url, "method": link.method, "headers": dict(link.headers), "fields": link.fields}
 ```
+
+The client uses the link the way its `method` says.
+
+```sh
+# PUT (a local disk, or S3 with presigned_post=False): the file is the body, with link.headers
+curl -X PUT -H "Content-Type: image/png" --data-binary @ada.png "<link.url>"
+
+# POST (S3 by default): a multipart form with every one of link.fields, then the file last, as `file`
+curl -X POST "<link.url>" -F "key=<fields.key>" -F "Content-Type=image/png" -F "policy=<fields.policy>" \
+     -F "x-amz-algorithm=..." -F "x-amz-credential=..." -F "x-amz-date=..." -F "x-amz-signature=..." \
+     -F "file=@ada.png"
+```
+
+In a browser, build a `FormData`, append every field of `link.fields` in order, append the file
+last, and `fetch(link.url, {method: "POST", body: form})` without setting `Content-Type` yourself
+(the browser adds the multipart boundary). The file must come last: the provider ignores fields
+after it.
 
 Links carry their signature in the URL, so treat them as secrets. Your web server, proxy and load
 balancer access logs record the full URL, and so can browsers, referrers and chat tools. Keep
@@ -932,28 +950,58 @@ Every download, local or S3, is served so that a stored file cannot run script o
 
 ### Uploads
 
-An upload link is for one path, one content type and (locally) one size limit.
+An upload link is for one path, one content type and one size limit.
 
 - **Send exactly the type the link was made for.** The check compares the upload's `Content-Type`
   to the signed one as plain text. A browser or client that adds a charset
   (`text/plain; charset=utf-8` for a link made for `text/plain`) gets `400` from a local link. An S3
   link has the type signed into it, so S3 itself refuses a different one (`403` on MinIO). Either
-  way, send exactly the type the link was signed for: set the header from `link.headers`, and do not
-  let the client choose.
+  way, send exactly the type the link was signed for: set the header from `link.headers` (or the
+  `Content-Type` form field from `link.fields`), and do not let the client choose.
 - **No quoted parameters.** A content type may be `type/subtype` or `type/subtype; name=value`,
   each part a plain token. A quoted value (`text/plain; charset="utf-8"`), a comma, a space inside a
   part, a control character, or more than 255 characters is refused with `ValueError`. If you take a
   type from a client, normalise it first (strip what you do not want, then check it) before you
   pass it to `put` or `upload_link`.
+- **Every upload link has a size limit.** `max_bytes` is required, and it may be at most
+  `UPLOAD_MAX_BYTES` (10 MB by default) on every disk: above it, `upload_link` raises `ValueError`.
 - **Local links:** the body may not be larger than `max_bytes` (`413`, and nothing is stored; any
-  earlier file stays). A folder in the way (the path is a folder, or sits under a file) is `409`. A
-  local upload link **can be used again** until it expires: it is not one-shot. Each upload
-  replaces the file. Keep the lifetime short, or delete the file when you are done with it.
-- **S3 links:** the link is a presigned `PUT` with the content type signed, and S3 offers no way
-  to cap the size of a presigned `PUT`. `max_bytes` is checked to be above zero and is otherwise
-  ignored: **an S3 upload link has no size limit**. If size matters, check it with
-  `disk().size(path)` when you use the file, and delete the file if it is too big. Also, `UPLOAD_MAX_BYTES`
-  is not read by anything today, for local or S3, so set the limit yourself with `max_bytes`.
+  earlier file stays). A folder in the way (the path is a folder, or sits under a file) is `409`,
+  and so is a second upload to the same path while one is still in progress (each app process
+  keeps its own list). A local upload link **can be used again** until it expires: it is not
+  one-shot. Each upload replaces the file. Keep the lifetime short, or delete the file when you are
+  done with it.
+- **S3 links (default): a presigned POST.** Its signed policy allows from 1 to `max_bytes` bytes,
+  exactly the content type, exactly the key, and exactly the ACL when the disk sets one; the
+  provider itself refuses anything else (`400 EntityTooLarge` for a body that is too big, `403` for
+  a changed field or a field the policy does not name). Allow `POST` in the bucket's CORS rule for
+  browser uploads.
+- **S3 links with `presigned_post=False`: a presigned PUT** of an exact size. Cloudflare R2 has no
+  POST Object, so give an R2 disk `"presigned_post": False`. `upload_link` then needs the file's
+  exact size, `size=` (at most `max_bytes`), and signs it as the `Content-Length` together with
+  the content type (and the ACL as `x-amz-acl`, which is in `link.headers`): a body of any other
+  size is refused by the provider. Other disks check `size` when you give it and otherwise go by
+  `max_bytes`.
+
+```python
+link = await disk("r2").upload_link("avatars/ada.png", content_type="image/png", max_bytes=2_000_000, size=48_213)
+```
+
+#### Keeping a bucket private
+
+Every object should be private; files leave the bucket through `download_link`. Set the bucket up
+so that an upload link cannot make a file public:
+
+- **AWS S3:** keep **Block Public Access** on (all four settings) and set **Object Ownership** to
+  *Bucket owner enforced*, which turns ACLs off. Leave the disk's `acl` unset.
+- **Cloudflare R2:** do not enable public bucket access (no `r2.dev` URL, no custom public domain on
+  this bucket). R2 has no ACLs: leave `acl` unset, and set `presigned_post` to `False`.
+- **DigitalOcean Spaces:** keep **File Listing** *Restricted*. Spaces honours object ACLs, so the
+  `spaces` disk built from the settings signs `acl: private` into every upload link, and a client
+  that sends another ACL (`x-amz-acl: public-read`, or an `acl` form field) is refused. A Spaces disk
+  in `config/storage.py` should set `"acl": "private"` too. This has been checked against MinIO;
+  behaviour on Spaces itself is not yet verified (follow-up 17tnw2bpvu2).
+- **MinIO, Ceph and others that honour ACLs:** set `"acl": "private"`.
 
 ### Organization scoping
 
@@ -1057,7 +1105,8 @@ Bast's own S3 tests run against MinIO the same way: set
 - Local upload links are reusable until they expire.
 - No `Range` requests on local downloads.
 - Upload `Content-Type` is compared exactly; quoted parameters are refused.
-- S3 upload links have no size limit; `UPLOAD_MAX_BYTES` is not read.
+- Every upload link is held to `max_bytes`, at most `UPLOAD_MAX_BYTES`; S3 enforces it at the provider.
+- An ACL signed on Spaces has been checked on MinIO only.
 - `Content-Encoding: identity` on S3 links is verified on MinIO only.
 - With `organizations` on, `disk()` without an organization is refused in event handlers, scripts and
   door contexts; system contexts and jobs without one get the whole disk.

@@ -106,6 +106,10 @@ class FakeClient:
         self._record("generate_presigned_url", operation=operation, **params)
         return "https://fake.example/signed?X-Amz-Signature=abc"
 
+    async def generate_presigned_post(self, **params: Any) -> dict[str, Any]:
+        self._record("generate_presigned_post", **params)
+        return {"url": "https://fake.example/my-bucket", "fields": {**params["Fields"], "key": params["Key"], "policy": "p"}}
+
 
 class FakeContext:
     def __init__(self, client: FakeClient) -> None:
@@ -517,20 +521,61 @@ async def test_s3_download_link_lifetime_filename_and_path_are_checked(fake: lis
     await disk.close()
 
 
-async def test_s3_upload_link_signs_the_content_type(fake: list[FakeClient]) -> None:
+async def test_s3_upload_link_is_a_presigned_post_that_caps_the_size(fake: list[FakeClient]) -> None:
     disk = _disk()
     link = await disk.upload_link("up/a.png", expires_in=timedelta(minutes=10), content_type="image/png", max_bytes=1000)
-    assert link.method == "PUT" and link.headers == {"Content-Type": "image/png"}
-    sign = fake[0].params("generate_presigned_url")[0]
-    assert sign["operation"] == "put_object"
-    assert sign["Params"] == {"Bucket": "my-bucket", "Key": "up/a.png", "ContentType": "image/png"}
-    assert sign["ExpiresIn"] == 600
+    assert link.method == "POST" and link.url == "https://fake.example/my-bucket"
+    assert link.headers == {}
+    assert link.fields == {"Content-Type": "image/png", "key": "up/a.png", "policy": "p"}
+    [sign] = fake[0].params("generate_presigned_post")
+    assert sign["Bucket"] == "my-bucket" and sign["Key"] == "up/a.png" and sign["ExpiresIn"] == 600
+    assert sign["Fields"] == {"Content-Type": "image/png"}
+    assert sign["Conditions"] == [["content-length-range", 1, 1000], {"Content-Type": "image/png"}]
     assert 595 < (link.expires_at - datetime.now(UTC)).total_seconds() <= 600
     with pytest.raises(ValueError):
         await disk.upload_link("a", content_type="text/plain", max_bytes=0)
     with pytest.raises(ValueError):
         await disk.upload_link("a", content_type="text/plain", max_bytes=1, expires_in=timedelta(days=8))
     await disk.close()
+
+
+async def test_s3_upload_link_signs_the_acl_when_one_is_set(fake: list[FakeClient]) -> None:
+    disk = _disk(acl="private")
+    link = await disk.upload_link("a.png", content_type="image/png", max_bytes=10)
+    [sign] = fake[0].params("generate_presigned_post")
+    assert sign["Fields"] == {"Content-Type": "image/png", "acl": "private"}
+    assert {"acl": "private"} in sign["Conditions"]
+    assert link.fields["acl"] == "private"
+    put = _disk(acl="private", presigned_post=False)
+    link = await put.upload_link("a.png", content_type="image/png", max_bytes=10, size=4)
+    assert link.method == "PUT" and link.fields == {}
+    assert link.headers == {"Content-Type": "image/png", "x-amz-acl": "private"}
+    sign = fake[1].params("generate_presigned_url")[0]
+    assert sign["operation"] == "put_object"
+    assert sign["Params"] == {"Bucket": "my-bucket", "Key": "a.png", "ContentType": "image/png", "ContentLength": 4, "ACL": "private"}
+    await disk.close()
+    await put.close()
+
+
+async def test_s3_put_upload_links_need_the_exact_size(fake: list[FakeClient]) -> None:
+    disk = _disk(presigned_post=False)
+    with pytest.raises(ValueError, match="size"):
+        await disk.upload_link("a", content_type="text/plain", max_bytes=10)
+    for size in (0, -1, 11):
+        with pytest.raises(ValueError, match="size"):
+            await disk.upload_link("a", content_type="text/plain", max_bytes=10, size=size)
+    link = await disk.upload_link("a", content_type="text/plain", max_bytes=10, size=10)
+    assert link.method == "PUT" and link.headers == {"Content-Type": "text/plain"} and link.fields == {}
+    assert fake[0].params("generate_presigned_url")[0]["Params"] == {
+        "Bucket": "my-bucket", "Key": "a", "ContentType": "text/plain", "ContentLength": 10,
+    }
+    await disk.close()
+
+
+@pytest.mark.parametrize("acl", ["", "public read", "Private", "x" * 70, "private\r\n"])
+def test_s3_acl_must_be_a_canned_acl(acl: str) -> None:
+    with pytest.raises(ConfigurationError, match="acl"):
+        S3Disk("s", bucket="b", acl=acl)
 
 
 async def test_s3_client_settings(fake: list[FakeClient]) -> None:
@@ -684,8 +729,8 @@ async def test_s3_default_credential_chain_when_no_keys(monkeypatch: pytest.Monk
     monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "AKIAFROMENVIRONMENT")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "env-secret")
-    disk = S3Disk("s", bucket="b", region="us-east-1")
-    url = (await disk.upload_link("a.txt", content_type="text/plain", max_bytes=1)).url
+    disk = S3Disk("s", bucket="b", region="us-east-1", presigned_post=False)
+    url = (await disk.upload_link("a.txt", content_type="text/plain", max_bytes=1, size=1)).url
     assert _query(url)["X-Amz-Credential"][0].startswith("AKIAFROMENVIRONMENT/")
     await disk.close()
 
@@ -695,16 +740,16 @@ async def test_s3_default_credential_chain_when_no_keys(monkeypatch: pytest.Monk
     monkeypatch.delenv("AWS_SECRET_ACCESS_KEY")
     monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(credentials))
     monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "none"))
-    profiled = S3Disk("s", bucket="b", region="us-east-1", profile="reports")
-    assert _query((await profiled.upload_link("a.txt", content_type="text/plain", max_bytes=1)).url)["X-Amz-Credential"][0].startswith("AKIAFROMPROFILE/")
+    profiled = S3Disk("s", bucket="b", region="us-east-1", profile="reports", presigned_post=False)
+    assert _query((await profiled.upload_link("a.txt", content_type="text/plain", max_bytes=1, size=1)).url)["X-Amz-Credential"][0].startswith("AKIAFROMPROFILE/")
     await profiled.close()
 
 
 async def test_s3_explicit_keys_win_over_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "AKIAFROMENVIRONMENT")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "env-secret")
-    disk = S3Disk("s", bucket="b", region="us-east-1", key="AKIAEXPLICIT", secret="explicit-secret", token="tok")
-    url = (await disk.upload_link("a.txt", content_type="text/plain", max_bytes=1)).url
+    disk = S3Disk("s", bucket="b", region="us-east-1", key="AKIAEXPLICIT", secret="explicit-secret", token="tok", presigned_post=False)
+    url = (await disk.upload_link("a.txt", content_type="text/plain", max_bytes=1, size=1)).url
     query = _query(url)
     assert query["X-Amz-Credential"][0].startswith("AKIAEXPLICIT/")
     assert query["X-Amz-Security-Token"] == ["tok"]
@@ -714,9 +759,10 @@ async def test_s3_explicit_keys_win_over_the_environment(monkeypatch: pytest.Mon
 
 async def test_digitalocean_spaces_endpoint() -> None:
     disk = S3Disk(
-        "spaces", bucket="assets", region="nyc3", endpoint="https://nyc3.digitaloceanspaces.com", key="k", secret="s"
+        "spaces", bucket="assets", region="nyc3", endpoint="https://nyc3.digitaloceanspaces.com", key="k", secret="s",
+        presigned_post=False,
     )
-    url = urlsplit((await disk.upload_link("reports/q1 2026.csv", content_type="text/csv", max_bytes=1)).url)
+    url = urlsplit((await disk.upload_link("reports/q1 2026.csv", content_type="text/csv", max_bytes=1, size=1)).url)
     assert url.netloc == "assets.nyc3.digitaloceanspaces.com"
     assert url.path == "/reports/q1%202026.csv"
     await disk.close()
@@ -725,15 +771,15 @@ async def test_digitalocean_spaces_endpoint() -> None:
         "spaces", bucket="assets", region="nyc3", endpoint="https://nyc3.digitaloceanspaces.com",
         key="k", secret="s", path_style=True,
     )
-    url = urlsplit((await path_style.upload_link("a.txt", content_type="text/plain", max_bytes=1)).url)
-    assert url.netloc == "nyc3.digitaloceanspaces.com" and url.path == "/assets/a.txt"
+    url = urlsplit((await path_style.upload_link("a.txt", content_type="text/plain", max_bytes=1)).url)  # a POST: the bucket URL
+    assert url.netloc == "nyc3.digitaloceanspaces.com" and url.path == "/assets"
     await path_style.close()
 
 
 async def test_s3_presigned_urls_do_not_use_checksum_parameters() -> None:
     """Providers other than AWS (R2, Spaces, older MinIO) reject newer default checksums."""
-    disk = S3Disk("s", bucket="b", region="us-east-1", key="k", secret="s")
-    link = await disk.upload_link("a.txt", content_type="text/plain", max_bytes=10)
+    disk = S3Disk("s", bucket="b", region="us-east-1", key="k", secret="s", presigned_post=False)
+    link = await disk.upload_link("a.txt", content_type="text/plain", max_bytes=10, size=10)
     query = _query(link.url)
     assert not [name for name in query if "checksum" in name.lower() or "sdk-checksum" in name.lower()]
     assert "content-type" in query["X-Amz-SignedHeaders"][0].lower()

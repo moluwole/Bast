@@ -91,6 +91,26 @@ def test_spaces_endpoint_setting_wins(tmp_path: Path) -> None:
     assert inner(disks.get())._settings["endpoint"] == "https://ams3.digitaloceanspaces.com"
 
 
+def test_the_spaces_disk_signs_a_private_acl(tmp_path: Path) -> None:
+    needs_s3()
+    disks = build(storage_disk="spaces", storage_root=str(tmp_path), **SPACES)
+    assert inner(disks.get())._acl == "private"
+
+
+def test_s3_disks_take_acl_and_presigned_post_options(tmp_path: Path) -> None:
+    needs_s3()
+    disks = build(
+        {"media": {"driver": "s3", "bucket": "m", "acl": "private", "presigned_post": False}},
+        storage_disk="media",
+    )
+    media = inner(disks.get())
+    assert media._acl == "private" and media._presigned_post is False
+    plain = inner(build({"m": {"driver": "s3", "bucket": "m"}}, storage_disk="m").get())
+    assert plain._acl is None and plain._presigned_post is True
+    with pytest.raises(ConfigurationError, match="presigned_post"):
+        build({"m": {"driver": "s3", "bucket": "m", "presigned_post": "no"}}, storage_disk="m")
+
+
 def test_no_spaces_disk_unless_storage_disk_is_spaces(tmp_path: Path) -> None:
     disks = build(storage_root=str(tmp_path), **SPACES)
     assert disks.names == ("local",)

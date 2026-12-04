@@ -4,7 +4,9 @@ audits the action. Nothing the action wrote survives, on the REST door or the in
 cannot end its transaction itself and keep writing. Refresh revokes a reused token's family this way.
 """
 
+import asyncio
 import os
+import time
 import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -14,7 +16,8 @@ import httpx
 import pytest
 from pydantic import SecretStr
 
-from bast import Action, Bast, Context, Settings
+from bast import Action, Bast, Context, Settings, events
+from bast import pipeline
 from bast._context import ANONYMOUS, context, system
 from bast.actions import registry as actions, spec_for
 from bast.audit import AuditEntry
@@ -28,6 +31,8 @@ from tests.conftest import ALL_FEATURES
 SYSTEM = system("test")
 APP_MODULE = "tests.apps.minishop"
 PASSWORD = "correct horse battery staple"
+FOLLOW_UPS: list[str] = []
+SEEN: list[Any] = []
 
 
 async def _write_user(name: str) -> None:
@@ -51,6 +56,83 @@ async def app(tmp_path: Path, fresh_process: None) -> AsyncIterator[Bast]:
                 await _write_user(f"{label}-follow-up")
 
             raise Unauthenticated("refused").after_rollback(follow_up, actor=system("test-follow-up"), label="test.follow_up")
+
+    class SlowFollowUp(Action):
+        """Refuse with a follow-up that writes, then takes `seconds`."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context, seconds: float) -> dict[str, Any]:
+            async def follow_up(own: Context) -> None:
+                await _write_user("slow-follow-up")
+                FOLLOW_UPS.append("started")
+                await asyncio.sleep(seconds)
+
+            raise Unauthenticated("refused").after_rollback(follow_up, actor=system("test-follow-up"), label="test.slow")
+
+    class Interrupted(BaseException):
+        """Not an Exception: what a follow-up must not let skip the action's audit entry."""
+
+    class InterruptingFollowUp(Action):
+        """Refuse with a follow-up that raises a BaseException."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context) -> dict[str, Any]:
+            async def follow_up(own: Context) -> None:
+                raise Interrupted()
+
+            raise Unauthenticated("refused").after_rollback(follow_up, actor=system("test-follow-up"), label="test.interrupting")
+
+    class FailingFollowUp(Action):
+        """Refuse with a follow-up that fails before writing anything."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context) -> dict[str, Any]:
+            async def follow_up(own: Context) -> None:
+                raise RuntimeError("boom")
+
+            raise Unauthenticated("refused").after_rollback(follow_up, actor=system("test-follow-up"), label="test.failing")
+
+    class Inner(Action):
+        """Refuse with a follow-up that counts its runs."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context) -> dict[str, Any]:
+            async def follow_up(own: Context) -> None:
+                FOLLOW_UPS.append("inner")
+
+            raise Unauthenticated("refused").after_rollback(follow_up, actor=system("test-follow-up"), label="test.inner")
+
+    class Outer(Action):
+        """Run Inner through the pipeline: its refusal passes through this action's pipeline too."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context) -> dict[str, Any]:
+            return await run_action(actions["inner"], {}, actor=SYSTEM, organization_id=None, via="internal")
+
+    class EmittingFollowUp(Action):
+        """Refuse with a follow-up that writes and emits an event."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context) -> dict[str, Any]:
+            async def follow_up(own: Context) -> None:
+                await _write_user("emitting")
+                own.emit("test.followed_up", "payload")
+
+            raise Unauthenticated("refused").after_rollback(follow_up, actor=system("test-follow-up"), label="test.emitting")
+
+    @events.on("test.followed_up")
+    async def seen(payload: Any) -> None:  # pyright: ignore[reportUnusedFunction]
+        SEEN.append(await _audit())
+
+    globals()["Interrupted"] = Interrupted
+    FOLLOW_UPS.clear()
+    SEEN.clear()
 
     url = os.environ.get("TEST_DATABASE_URL") or f"sqlite+aiosqlite:///{tmp_path}/follow_up.db"
     settings = Settings(database_url=url, app_key=SecretStr("follow-up-tests-secret-key-32-bytes"))
@@ -141,3 +223,69 @@ async def test_refresh_reuse_revokes_the_family_on_every_door(client: httpx.Asyn
         ("refresh", "failed", "Unauthenticated"),
     ]
 
+
+
+def _internal(name: str, payload: dict[str, Any] | None = None, **options: Any) -> Any:
+    return run_action(actions[name], payload or {}, actor=SYSTEM, organization_id=None, via="internal", **options)
+
+
+async def test_a_cancelled_follow_up_still_audits_the_action(app: Bast) -> None:
+    task = asyncio.create_task(_internal("slow_follow_up", {"seconds": 30}))
+    while "started" not in FOLLOW_UPS:
+        await asyncio.sleep(0.01)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    audit = await _audit()
+    assert ("slow_follow_up", "failed", "Unauthenticated") in audit
+    assert ("test.slow", "failed", "CancelledError") in audit
+
+
+async def test_a_base_exception_in_a_follow_up_still_audits_the_action(app: Bast) -> None:
+    with pytest.raises(globals()["Interrupted"]):
+        await _internal("interrupting_follow_up")
+    audit = await _audit()
+    assert audit[-1] == ("interrupting_follow_up", "failed", "Unauthenticated")
+    assert ("test.interrupting", "failed", "Interrupted") in audit
+
+
+async def test_a_failed_follow_up_is_audited_even_without_writes(app: Bast) -> None:
+    with pytest.raises(Unauthenticated):
+        await run_action(actions["failing_follow_up"], {}, actor=SYSTEM, organization_id=None, via="rest")
+    async with context(actor=SYSTEM, org=None):
+        entries = await AuditEntry.query().order_by("id").get()
+    follow_up = [(e.action, e.outcome, e.error, e.actor_type, e.actor_id, e.via) for e in entries]
+    assert follow_up == [
+        ("test.failing", "failed", "RuntimeError", "system", "test-follow-up", "rest"),
+        ("failing_follow_up", "failed", "Unauthenticated", "system", "test", "rest"),
+    ]
+
+
+async def test_each_follow_up_runs_once_however_many_pipelines_the_error_passes(app: Bast) -> None:
+    with pytest.raises(Unauthenticated):
+        await _internal("outer")
+    assert FOLLOW_UPS == ["inner"]
+
+
+async def test_follow_up_events_are_dispatched_after_the_action_is_audited(app: Bast) -> None:
+    with pytest.raises(Unauthenticated):
+        await _internal("emitting_follow_up")
+    [audit_when_handled] = SEEN
+    assert audit_when_handled[-1] == ("emitting_follow_up", "failed", "Unauthenticated")
+
+
+async def test_follow_ups_run_under_their_own_limit(app: Bast, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(pipeline, "FOLLOW_UP_TIMEOUT", 0.3)
+    started = time.monotonic()
+    with pytest.raises(Unauthenticated):
+        await _internal("slow_follow_up", {"seconds": 30})
+    assert time.monotonic() - started < 5
+    assert ("test.slow", "failed", "TimeoutError") in await _audit()
+
+
+async def test_follow_ups_run_under_the_action_s_remaining_timeout(app: Bast) -> None:
+    started = time.monotonic()
+    with pytest.raises(Unauthenticated):
+        await _internal("slow_follow_up", {"seconds": 30}, timeout=1)
+    assert time.monotonic() - started < 5
+    assert ("test.slow", "failed", "TimeoutError") in await _audit()

@@ -1,0 +1,327 @@
+# Policies
+
+!!! note "Where we are in the notes app"
+    **Start:** the end of [Actions](actions.md): notes are created with an author, pinned and counted,
+    and every policy lets any signed-in user through. **End of this page:** people see and edit only
+    their own notes, a pinned note is locked, and the rules have tests. The complete file is under
+    [The notes app so far](#the-notes-app-so-far).
+
+A **policy** is a named rule that answers one question: *may this caller do this, to this record?*
+Every action names a policy, and so does every model operation you expose. Bast checks the policy
+on every call, whether it comes in over REST or GraphQL, before your code runs. That means a rule
+is written once, in one place, and cannot be skipped by calling the API a different way.
+
+Policies live in `policies/`. Every file there is imported when the app starts.
+
+## Writing a policy
+
+A policy is a function of the caller and the record that returns `True` (allowed) or `False`
+(refused), registered under a name with `@policy`:
+
+```python
+from bast import Actor, policy
+
+from models.notes import Note
+
+
+@policy("notes.update")
+def can_edit(actor: Actor, note: Note | None) -> bool:
+    """The author, while the note is not pinned."""
+    return note is not None and note.author_id == actor.id and not note.pinned
+```
+
+- **`actor`** is who is calling; see [The actor](#the-actor).
+- **`record`** is what is being acted on. For a `get`, `update` or `delete`, and for an action
+  with a record parameter, it is the loaded record. For a `list`, a `create`, or an action without
+  a record parameter, it is `None`, so write `Note | None` and handle `None`.
+- **Return a real `bool`.** Anything else, even a truthy value, stops the call with a configuration
+  error, so a typo can never quietly let people in.
+- **It may be `async`** when the rule needs the database. It runs inside the call's context, so
+  model queries work in it.
+- **A name is registered once.** Registering the same name twice stops the app (see
+  [Common errors](#common-errors)). To use one function under several names, call `policy(name)`
+  as a function: `policy("notes.get")(owns)`.
+
+You can also generate a policy file:
+
+```sh
+panther create:policy PinNote
+```
+
+This writes `policies/pin_note.py` with a policy named `notes.pin` that allows any signed-in
+caller. Read the `@policy("...")` line it writes, and tighten the rule before you ship.
+
+### Built-in policies
+
+| Name | Allows |
+|---|---|
+| `public` | everyone, signed in or not. A `public` action also ignores the organization header |
+| `authenticated` | any caller who is not anonymous |
+
+Features register a few more for their own actions, such as `api_keys.create` and `roles.assign`
+from `auth`, and `jobs.view` from `jobs`. You do not write those.
+
+### Every name must exist
+
+When the app starts, Bast collects every policy name that your actions and exposed models use. If
+any is missing, it refuses to start and lists them all at once:
+
+```text
+ConfigurationError: Unregistered policies: notes.get, notes.update. Register each with @bast.policy("<name>") (or run 'panther create:policy <Name>')
+```
+
+### Naming
+
+Names are just strings, but sticking to one pattern keeps them easy to find:
+
+- **Exposed model operations** must be named `<plural>.<operation>`: `notes.list`, `notes.get`,
+  `notes.create`, `notes.update`, `notes.delete`. `<plural>` is the model's `Meta.plural`.
+- **Actions** are best named `<plural noun>.<verb>`: `notes.pin`, `orders.approve`. This is what
+  `create:action` and `create:policy` generate.
+
+## The actor
+
+`actor` (also `ctx.actor` in an action) describes the caller:
+
+| Member | Meaning |
+|---|---|
+| `actor.type` | `"user"` (signed in with a token), `"api_key"` (an `X-API-Key` header), `"system"` (your own code, `bast.system("name")`), or `"anonymous"` (no credentials) |
+| `actor.id` | The user's or API key's id, as a string (`"1"`). `None` when anonymous |
+| `actor.roles` | The caller's roles |
+| `actor.has_role("manager")` | Whether the caller holds that role. A system actor holds every role |
+
+Roles come from the `auth` feature. Without `organizations`, they are app-wide. `POST
+/api/auth/roles` assigns one, and so does `panther users:grant EMAIL ROLE` from the command line.
+With `organizations`, a role belongs to one organization; see [Organizations](#organizations).
+
+```python
+@policy("notebooks.delete")
+def managers_delete(actor: Actor, notebook: Notebook | None) -> bool:
+    return actor.has_role("owner") or actor.has_role("manager")
+```
+
+## The notes app's rules
+
+The notes app needs these rules:
+
+- **Anyone signed in** may list, create and count notes, and use notebooks.
+- **Only the author** may read or pin a note.
+- **Only the author** may edit a note, and only while it is not pinned.
+- **People see only their own notes**, in lists and counts too.
+
+The last rule is not about one record, but about which records a caller can see at all. That is
+what a **scope** is for (next section). Here is the whole file. It replaces both
+`policies/notes.py` and the generated `policies/pin_note.py`, so **delete `policies/pin_note.py`**:
+
+```python
+# policies/notes.py
+from typing import Any
+
+from bast import Actor, Query, policy, scope
+
+from models.notes import Note
+
+
+def signed_in(actor: Actor, record: Any | None = None) -> bool:
+    """Anyone who is signed in."""
+    return actor.type != "anonymous"
+
+
+for name in ["notebooks.list", "notebooks.get", "notebooks.create", "notes.list", "notes.create", "notes.count"]:
+    policy(name)(signed_in)
+
+
+def owns(actor: Actor, note: Note | None) -> bool:
+    """The note's author."""
+    return note is not None and note.author_id == actor.id
+
+
+policy("notes.get")(owns)
+policy("notes.pin")(owns)
+
+
+@policy("notes.update")
+def can_edit(actor: Actor, note: Note | None) -> bool:
+    """The author, while the note is not pinned."""
+    return owns(actor, note) and note is not None and not note.pinned
+
+
+@scope(Note)
+def own_notes_only(actor: Actor, query: Query[Note]) -> Query[Note]:
+    """People see only the notes they wrote."""
+    return query.where(author_id=actor.id)
+```
+
+If you leave `policies/pin_note.py` in place, `notes.pin` is registered twice and the app will not
+start:
+
+```text
+ConfigurationError: Policy 'notes.pin' is already registered
+```
+
+## Scopes
+
+A policy decides about one call. A **scope** decides which rows a caller can see at all. `@scope(Model)`
+registers a function that narrows every query on that model for the given actor:
+
+- **Lists, counts and record loads all apply it.** That covers `GET /api/notes`, `CountNotes`'s
+  `Note.query().count()`, and the note that `PinNote` or `PATCH /api/notes/{id}` loads.
+- **A hidden row does not exist** as far as that caller is concerned. Reading or acting on one is
+  `404 not_found`, not `403`, so the response does not even reveal that the row exists.
+- **A scope can only narrow.** It must return the query it was given, with conditions added.
+- **Several scopes on one model all apply.**
+- **System actors (`bast.system(...)`) bypass scopes**, so scripts and jobs can see everything they
+  need.
+
+With the scope in place, a second user, Bob, sees nothing of Ada's:
+
+```sh
+curl -s localhost:8000/api/notes/1 -H "Authorization: Bearer $BOB"
+```
+
+```json
+{"error":{"code":"not_found","message":"Note not found","details":null}}
+```
+
+```sh
+curl -s localhost:8000/api/notes -H "Authorization: Bearer $BOB"
+```
+
+```json
+{"items":[],"next_cursor":null}
+```
+
+`POST /api/count-notes` answers `{"notes":0}` for Bob, and pinning Ada's note is a 404 as well.
+
+!!! warning "Anonymous callers"
+    An anonymous caller's `actor.id` is `None`, and `where(author_id=None)` means
+    `author_id IS NULL`. So this scope would show an anonymous caller every note *without* an author.
+    Here that never happens, because every `notes.*` policy refuses anonymous callers first. But if
+    an action on notes is `public`, return an empty query for them instead:
+    `query.where(id__in=[])`.
+
+## When access is refused
+
+Ada's own note is pinned, so editing it is refused by `can_edit`:
+
+```sh
+curl -s -X PATCH localhost:8000/api/notes/1 "${AUTH[@]}" -d '{"title":"Plan next week"}'
+```
+
+```json
+{"error":{"code":"forbidden","message":"You are not allowed to do this","details":null}}
+```
+
+Each kind of refusal has its own status. Which one a caller gets depends on the step of the
+pipeline that stops them:
+
+| Situation | Status | `code` | Audited (with `audit` on) |
+|---|---|---|---|
+| Credentials present but invalid or expired | 401 | `unauthenticated` | yes, as denied |
+| The record does not exist, is in another organization, or a scope hides it | 404 | `not_found` | no (nothing was attempted) |
+| The policy returned `False` (an anonymous caller included) | 403 | `forbidden` | yes, as denied |
+| Your code raised `PolicyDenied` | 403 | `forbidden` | yes, as denied |
+
+"Audited" applies to actions that change data, and to read-only ones that set `audit_reads = True`.
+A refused call writes nothing and delivers no events.
+
+### Checking a policy yourself
+
+Inside an action, check any policy by name with `policies.check`. It raises `PolicyDenied` (403) when
+the answer is no. Use it for a second record parameter, or for a rule that depends on the input:
+
+```python
+from bast import policies
+
+await policies.check("notebooks.get", ctx.actor, notebook)
+```
+
+## Testing policies
+
+A policy is a plain function, so test it as one. You need no server and no database. Build an
+`Actor` and an unsaved model instance:
+
+```python
+# tests/test_policies.py
+from bast import Actor
+
+from models.notes import Note
+from policies.notes import can_edit
+
+ada = Actor("user", "1")
+bob = Actor("user", "2")
+
+
+def test_author_can_edit_unpinned_note() -> None:
+    assert can_edit(ada, Note(notebook_id=1, title="Plan", author_id="1"))
+
+
+def test_nobody_edits_a_pinned_note() -> None:
+    note = Note(notebook_id=1, title="Plan", author_id="1")
+    note.pinned = True
+    assert not can_edit(ada, note)
+
+
+def test_others_cannot_edit() -> None:
+    assert not can_edit(bob, Note(notebook_id=1, title="Plan", author_id="1"))
+```
+
+```sh
+pip install pytest
+pytest tests/test_policies.py
+```
+
+```text
+...                                                                      [100%]
+3 passed in 0.48s
+```
+
+`pinned` is read-only to *clients*, not to your code, so a test (or an action) can set it directly.
+
+## Organizations
+
+With the `organizations` feature on, every request acts inside one organization, named by the
+`X-Organization` header:
+
+- Every model gets an `organization_id`, unless it sets `Meta.global_model = True`.
+- Every query is limited to the current organization automatically. Another organization's records
+  are `404`, before any policy runs, so your policies never need to check the organization.
+- A user's roles belong to each organization separately: Ada can be `owner` in one and `clerk` in
+  another. `actor.has_role(...)` answers for the organization of the current request.
+
+Registering then creates an organization too, with the new user as its `owner`. The
+[Quickstart](quickstart.md) runs a multi-organization app end to end, and
+[Features](modules.md#organizations) covers invitations, membership and turning organizations on
+in an existing app.
+
+## Common errors
+
+| Error | Cause and fix |
+|---|---|
+| `Unregistered policies: notes.get, ...` | A name used by an action or by `expose` has no `@policy`. Register it |
+| `Policy 'notes.pin' is already registered` | Two files register the same name, often a generated file and your own. Delete one |
+| A configuration error about the return value | The policy returned something other than `True` or `False`. Return a `bool` |
+| 404 where you expected 403 | A scope (or the organization) hides the record. That is intended: the caller cannot see it |
+| 403 for every call | The caller is anonymous. Send `Authorization: Bearer <token>` |
+
+## The notes app so far
+
+The notes app is complete:
+
+```text
+notes/
+├── app.py                  Bast(modules=["models", "policies", "actions"])
+├── config/app.py           features = ["database", "auth"]
+├── models/notes.py         Notebook, Note
+├── actions/notes.py        CreateNote, CountNotes, log_pin
+├── actions/pin_note.py     PinNote
+├── actions/ping.py         Ping (public)
+├── policies/notes.py       the rules above, and the own_notes_only scope
+├── tests/test_policies.py
+└── migrations/
+```
+
+From here, [Features](modules.md) shows what else you can turn on: `organizations` for teams,
+`audit` for a record of every change, `jobs` for background work, `mail` and `storage`. The
+[reference shop](https://github.com/moluwole/Bast/tree/main/examples/shop) is a larger app built
+the same way.

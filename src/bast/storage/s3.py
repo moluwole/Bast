@@ -32,8 +32,8 @@ Download links are presigned `GetObject` URLs. They override the response header
 disk's links do, and sign every one so a holder of an upload link cannot choose them:
 `ResponseContentType` is the stored type normalised by `bast.storage.headers.response_content_type`
 when it is on the inline allowlist and `application/octet-stream` otherwise, `ResponseContentDisposition`
-is `attachment` (with the RFC 6266 filename) unless the type is inline-safe and no filename is given
-(then `inline`), `ResponseCacheControl` is `private, no-store` and `ResponseContentEncoding` is `identity`. S3
+is `attachment` (with the RFC 6266 filename, or the key's last segment when none is given) unless the
+type is inline-safe and no filename is given (then `inline`), `ResponseCacheControl` is `private, no-store` and `ResponseContentEncoding` is `identity`. S3
 cannot add `X-Content-Type-Options: nosniff` to such a response; the forced safe type and the
 attachment disposition are what keep a stored HTML or SVG file from running on your origin. Upload
 links are presigned `PutObject` URLs with the content type signed; S3 cannot cap the size of a
@@ -429,7 +429,9 @@ class S3Disk:
             "ResponseCacheControl": "private, no-store",
             "ResponseContentEncoding": "identity",
             "ResponseContentDisposition": (
-                attachment(filename) if filename is not None else "inline" if inline else "attachment"
+                attachment(filename)
+                if filename is not None
+                else "inline" if inline else attachment(key.rsplit("/", 1)[-1])
             ),
         }
         url = await self._run(

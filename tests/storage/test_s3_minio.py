@@ -125,7 +125,7 @@ async def test_s3_presigned_download_forces_headers_against_minio(bucket: str) -
             html = await http.get(await disk.download_link("page.html"))
             assert html.status_code == 200 and html.content == b"<script>alert(1)</script>"
             assert html.headers["content-type"] == "application/octet-stream"
-            assert html.headers["content-disposition"] == "attachment"
+            assert html.headers["content-disposition"] == "attachment; filename=\"page.html\"; filename*=UTF-8''page.html"
 
             named = await http.get(await disk.download_link("page.html", filename="Q1 report é.html"))
             assert named.headers["content-disposition"] == (

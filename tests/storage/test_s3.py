@@ -18,6 +18,7 @@ from bast.storage import s3 as s3_module
 from bast.storage.s3 import S3Disk
 
 MIB = 1024 * 1024
+BARE_F = "attachment; filename=\"f\"; filename*=UTF-8''f"  # key "f": its basename
 
 
 class FakeBody:
@@ -438,7 +439,7 @@ async def test_s3_download_link_forces_a_safe_type_and_attachment(fake: list[Fak
     assert sign["ExpiresIn"] == 300
     assert sign["Params"]["Bucket"] == "my-bucket" and sign["Params"]["Key"] == "f"
     assert sign["Params"]["ResponseContentType"] == "application/octet-stream"
-    assert sign["Params"]["ResponseContentDisposition"] == "attachment"
+    assert sign["Params"]["ResponseContentDisposition"] == BARE_F
 
     stored("image/png")
     await disk.download_link("f")
@@ -459,7 +460,7 @@ async def test_s3_download_link_forces_a_safe_type_and_attachment(fake: list[Fak
     await disk.download_link("f")
     params = client.params("generate_presigned_url")[-1]["Params"]
     assert params["ResponseContentType"] == "application/octet-stream"
-    assert params["ResponseContentDisposition"] == "attachment"
+    assert params["ResponseContentDisposition"] == BARE_F
 
     await disk.download_link("f", filename="drawing é.svg")
     disposition = client.params("generate_presigned_url")[-1]["Params"]["ResponseContentDisposition"]
@@ -480,6 +481,16 @@ async def test_s3_download_link_overrides_every_header_the_uploader_could_set(fa
     await disk.close()
 
 
+async def test_s3_download_link_attachment_names_the_keys_basename(fake: list[FakeClient]) -> None:
+    disk = _disk()
+    await disk.exists("warm")
+    fake[0].objects["reports/Q1 é.html"] = {"ContentType": "text/html"}
+    await disk.download_link("reports/Q1 é.html")
+    params = fake[0].params("generate_presigned_url")[-1]["Params"]
+    assert params["ResponseContentDisposition"] == "attachment; filename=\"Q1 _.html\"; filename*=UTF-8''Q1%20%C3%A9.html"
+    await disk.close()
+
+
 async def test_s3_download_link_for_a_file_not_there_yet_is_a_safe_default(fake: list[FakeClient]) -> None:
     disk = _disk()
     await disk.exists("warm")
@@ -487,7 +498,7 @@ async def test_s3_download_link_for_a_file_not_there_yet_is_a_safe_default(fake:
     await disk.download_link("later.txt")
     params = fake[0].params("generate_presigned_url")[-1]["Params"]
     assert params["ResponseContentType"] == "application/octet-stream"
-    assert params["ResponseContentDisposition"] == "attachment"
+    assert params["ResponseContentDisposition"] == "attachment; filename=\"later.txt\"; filename*=UTF-8''later.txt"
     await disk.close()
 
 

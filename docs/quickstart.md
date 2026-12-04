@@ -17,7 +17,7 @@ branch does not have it yet, check that branch out after cloning.)
 git clone https://github.com/moluwole/Bast.git
 cd Bast
 python3 -m venv .venv && . .venv/bin/activate
-pip install -e ".[sqlite,auth]"   # kernel + the SQLite driver + the auth packages (see docs/modules.md)
+pip install -e ".[sqlite,auth,mcp]"   # kernel + the SQLite driver + the auth and MCP packages (see docs/modules.md)
 panther --help
 ```
 
@@ -47,13 +47,13 @@ Commands:
 
 (`bast` is a deprecated alias of `panther`.) Bast's base install is only the kernel; each feature
 brings its own packages, so you install just the extras you use. Here: `sqlite` (the database
-feature and its driver) and `auth`.
+feature and its driver), `auth` and `mcp` (the shop turns the tool door on).
 
 With [uv](https://docs.astral.sh/uv/) you can skip the venv step; `uv venv` creates `.venv`, and `uv pip install` is a drop-in for `pip install`:
 
 ```sh
 uv venv && . .venv/bin/activate
-uv pip install -e ".[sqlite,auth]"
+uv pip install -e ".[sqlite,auth,mcp]"
 ```
 
 ## 2. Start a project from the shop
@@ -87,13 +87,13 @@ extra and URL:
 
 | Database | Install | `DATABASE_URL` |
 |---|---|---|
-| SQLite (this quickstart) | `pip install "Bast[sqlite,auth]"` | `sqlite+aiosqlite:///shop.db` |
-| PostgreSQL | `pip install "Bast[postgres,auth]"` | `postgresql+asyncpg://user:pass@host/db` |
-| MySQL | `pip install "Bast[mysql,auth]"` | `mysql+asyncmy://user:pass@host/db` |
-| MariaDB | `pip install "Bast[mysql,auth]"` | `mariadb+asyncmy://user:pass@host/db` |
-| SQL Server | `pip install "Bast[mssql,auth]"`, plus Microsoft's ODBC Driver 18 | `mssql+aioodbc://user:pass@host:1433/db?driver=ODBC+Driver+18+for+SQL+Server` (add `&TrustServerCertificate=yes` for a local container only) |
+| SQLite (this quickstart) | `pip install "Bast[sqlite,auth,mcp]"` | `sqlite+aiosqlite:///shop.db` |
+| PostgreSQL | `pip install "Bast[postgres,auth,mcp]"` | `postgresql+asyncpg://user:pass@host/db` |
+| MySQL | `pip install "Bast[mysql,auth,mcp]"` | `mysql+asyncmy://user:pass@host/db` |
+| MariaDB | `pip install "Bast[mysql,auth,mcp]"` | `mariadb+asyncmy://user:pass@host/db` |
+| SQL Server | `pip install "Bast[mssql,auth,mcp]"`, plus Microsoft's ODBC Driver 18 | `mssql+aioodbc://user:pass@host:1433/db?driver=ODBC+Driver+18+for+SQL+Server` (add `&TrustServerCertificate=yes` for a local container only) |
 
-The shop needs `auth` as well as the database's extra. Per database, while you follow along:
+The shop needs `auth` and `mcp` as well as the database's extra. Per database, while you follow along:
 
 - **MySQL, MariaDB (and Oracle):** `panther migration:run` first prints a warning that the database
   commits each DDL statement, so a migration that fails part-way cannot be rolled back. It is expected.

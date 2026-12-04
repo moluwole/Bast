@@ -15,14 +15,14 @@ examples/shop/
   .env.example    the settings it reads
 ```
 
-The shop uses all seven features (see [`docs/modules.md`](../../docs/modules.md)); `create_app`
+The shop uses all eight features (see [`docs/modules.md`](../../docs/modules.md)); `create_app`
 reads them from this package's `config/app.py`, so it behaves the same from any working directory.
 The [quickstart](../../docs/quickstart.md) runs it end to end.
 
 ## Run it
 
 ```sh
-pip install -e ".[sqlite,auth,jobs]"     # from the repository root
+pip install -e ".[sqlite,auth,jobs,mcp]"     # from the repository root
 export DATABASE_URL=sqlite+aiosqlite:///shop.db
 export APP_KEY=change-me-to-at-least-32-random-bytes
 export QUEUE_DRIVER=memory                # or redis with REDIS_URL: see Background jobs below

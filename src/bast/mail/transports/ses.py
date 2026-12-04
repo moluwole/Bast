@@ -30,7 +30,7 @@ from bast.mail.mime import build_mime, check_attachments
 from bast.mail.sigv4 import sign_request
 from bast.mail.transport import MailError, PermanentMailError, RetryableMailError, Sent
 from bast.mail.transports.aws_credentials import ChainCredentials, CredentialsFailed, NoCredentials, require_aiobotocore
-from bast.mail.transports.http import HttpSession, require_httpx
+from bast.mail.transports.http import HttpSession, check_endpoint, require_httpx
 
 if TYPE_CHECKING:
     import httpx
@@ -244,7 +244,7 @@ def ses_factory(config: Mapping[str, Any]) -> SesTransport:
         _text(secret) if secret else None,
         str(config["region"]),
         _text(token) if token else None,
-        str(endpoint) if endpoint else None,
+        check_endpoint("ses", str(endpoint)) if endpoint else None,
         timeout,
         profile=str(profile) if profile else None,
     )

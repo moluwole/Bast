@@ -534,6 +534,10 @@ Options by transport (each also takes `timeout`, in seconds, default 30, except 
 | `ses` | `region` (required); `key` and `secret` (both or neither), `token` (a session token), `profile` (with neither key nor secret), `endpoint` |
 | `failover` | `mailers`: the list of mailer names to try, in order |
 
+An `endpoint` (and `MAILGUN_ENDPOINT`) must be an `https://` URL; plain `http://` is accepted only
+for this machine (`localhost`, `127.0.0.0/8`, `::1`: a local fake), and anything else stops startup,
+since the API key or signature would travel in the clear.
+
 SMTP uses implicit TLS on port 465, STARTTLS whenever the server offers it, and refuses to send
 credentials over a connection without TLS. SES is called through the SES v2 API with Bast's own
 request signing (no AWS SDK); the HTTP transports need only `httpx`.

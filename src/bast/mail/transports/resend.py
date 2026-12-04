@@ -12,7 +12,7 @@ from bast.errors import ConfigurationError
 from bast.mail.message import Message
 from bast.mail.mime import check_attachments
 from bast.mail.transport import PermanentMailError, Sent
-from bast.mail.transports.http import HttpSession, require_httpx
+from bast.mail.transports.http import HttpSession, check_endpoint, require_httpx
 
 if TYPE_CHECKING:
     import httpx
@@ -89,4 +89,4 @@ def resend_factory(config: Mapping[str, Any]) -> ResendTransport:
     except (TypeError, ValueError):
         raise ConfigurationError("The resend mail transport option 'timeout' must be a number") from None
     secret = key.get_secret_value() if hasattr(key, "get_secret_value") else key
-    return ResendTransport(str(secret), str(config.get("endpoint") or "https://api.resend.com"), timeout)
+    return ResendTransport(str(secret), check_endpoint("resend", str(config.get("endpoint") or "https://api.resend.com")), timeout)

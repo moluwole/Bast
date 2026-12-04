@@ -25,6 +25,7 @@ from pydantic import SecretStr
 
 from bast.errors import ConfigurationError
 from bast.mail.transport import Transport, transport_factory
+from bast.mail.transports.http import is_safe_endpoint
 from bast.settings import Settings
 
 logger = logging.getLogger("bast.mail")
@@ -221,6 +222,11 @@ def _settings_options(settings: Settings, name: str) -> tuple[str, dict[str, Any
             )
         case "mailgun":
             _need(name, {"MAILGUN_DOMAIN": settings.mailgun_domain, "MAILGUN_SECRET": settings.mailgun_secret})
+            if settings.mailgun_endpoint and not is_safe_endpoint(settings.mailgun_endpoint):
+                raise ConfigurationError(
+                    "MAILGUN_ENDPOINT must be an https URL (plain http only to localhost, 127.0.0.1 or ::1): "
+                    "the API key would travel in the clear"
+                )
             return (
                 name,
                 {

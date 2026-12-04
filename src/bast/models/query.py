@@ -36,6 +36,7 @@ from sqlalchemy.exc import DataError, DBAPIError, StatementError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from bast._context import Context, current_context
+from bast.database.dialect import dialect_name, nulls_last
 from bast.errors import ConfigurationError, InvalidInput, NotFound
 from bast.models.fields import is_json_dict, literal_values
 from bast.settings import get_settings
@@ -91,7 +92,8 @@ class Query[M: "Model"]:
     def where(self, **filters: Any) -> "Query[M]":
         """Add filters (all must match): `field=value` or `field__<lookup>=value`.
 
-        Lookups: gt, gte, lt, lte, in, contains (substring, literal), isnull (bool).
+        Lookups: gt, gte, lt, lte, in, contains (case-insensitive substring; `%` and `_` are
+        literal), isnull (bool).
         """
         added = tuple(self._condition(key, value) for key, value in filters.items())
         return Query(self._model, self._conditions + added, self._ordering, self._limit)
@@ -118,7 +120,8 @@ class Query[M: "Model"]:
 
     async def get(self) -> list[M]:
         ctx = current_context()
-        statement = self._select(ctx).order_by(*self._order_clauses(self._full_ordering()))
+        ordering = self._order_clauses(self._full_ordering(), dialect_name(ctx.session))
+        statement = self._select(ctx).order_by(*ordering)
         if self._limit is not None:
             statement = statement.limit(self._limit)
         result = await _execute(ctx.session, statement)
@@ -146,7 +149,8 @@ class Query[M: "Model"]:
         table = self._model.__table__
         inner = select(table.c.id).where(*self._scoped_conditions(ctx))
         if self._limit is not None:
-            inner = inner.order_by(*self._order_clauses(self._full_ordering())).limit(self._limit)
+            ordering = self._order_clauses(self._full_ordering(), dialect_name(ctx.session))
+            inner = inner.order_by(*ordering).limit(self._limit)
         result = await _execute(ctx.session, select(func.count()).select_from(inner.subquery()))
         return int(result.scalar_one())
 
@@ -163,7 +167,7 @@ class Query[M: "Model"]:
         statement = self._select(ctx)
         if after is not None:
             statement = statement.where(self._after(ordering, self._decode_cursor(after)))
-        statement = statement.order_by(*self._order_clauses(ordering)).limit(size + 1)
+        statement = statement.order_by(*self._order_clauses(ordering, dialect_name(ctx.session))).limit(size + 1)
         rows = cast(list[M], list((await _execute(ctx.session, statement)).scalars().all()))
         items = rows[:size]
         next_cursor = self._encode_cursor(items[-1]) if len(rows) > size else None
@@ -218,7 +222,10 @@ class Query[M: "Model"]:
         if lookup == "contains":
             if not isinstance(value, str) or not isinstance(column.type, String):
                 raise invalid()
-            return column.contains(value, autoescape=True)
+            # `ilike` everywhere: ILIKE on Postgres, `lower(col) LIKE lower(:value)` elsewhere (so a
+            # case-sensitive collation such as utf8mb4_bin still matches), with `%`, `_` and the
+            # escape character escaped and an explicit `ESCAPE '/'`.
+            return column.icontains(value, autoescape=True)
         if lookup == "in":
             if isinstance(value, str | bytes) or not isinstance(value, Iterable):
                 raise invalid()
@@ -259,16 +266,23 @@ class Query[M: "Model"]:
             return self._ordering
         return (*self._ordering, _Ordering("id", descending=False))
 
-    def _order_clauses(self, ordering: Sequence[_Ordering]) -> list[ColumnElement[Any]]:
+    def _order_clauses(self, ordering: Sequence[_Ordering], dialect: str) -> list[ColumnElement[Any]]:
+        """ORDER BY keys: a nullable column sorts its nulls last in either direction (`nulls_last`)."""
         clauses: list[ColumnElement[Any]] = []
         for order in ordering:
             column = self._model.__table__.c[order.column]
             clause = column.desc() if order.descending else column.asc()
-            clauses.append(clause.nulls_last() if column.nullable else clause)
+            clauses.extend(nulls_last(clause, dialect) if column.nullable else (clause,))
         return clauses
 
     def _after(self, ordering: Sequence[_Ordering], values: Sequence[Any]) -> ColumnElement[bool]:
-        """Rows strictly after `values` in `ordering` (keyset pagination; nulls sort last)."""
+        """Rows strictly after `values` in `ordering` (keyset pagination).
+
+        Compares key by key in the order `_order_clauses` sorts: for a nullable column, its null
+        rank (non-null before null, the first key of `nulls_last`) and then its value in the
+        requested direction. So a row after a non-null value is one beyond it or a null, and after
+        a null only a null with a later tie-breaker. The predicates are plain comparisons and
+        `IS NULL` tests (index-friendly), the same on every database."""
         alternatives: list[ColumnElement[bool]] = []
         equal_so_far: list[ColumnElement[bool]] = []
         for order, value in zip(ordering, values, strict=True):

@@ -372,6 +372,16 @@ A project made before these columns existed gets them from `panther migration:cr
 on `users` and `refresh_tokens`; existing rows count as generation 0); run the migration before deploying
 the new code. Access tokens issued before the upgrade carry no generation and are refused: clients refresh.
 
+What a sign-out does **not** end:
+
+- **API keys.** They are not tied to a user's sessions, so a reset leaves them working. To revoke one
+  today, delete its row (a deleted key is refused on its next use), for example in a script:
+  `async with bast.context(actor=bast.system("ops"), org=None): await (await ApiKey.find_or_fail(key_id)).delete()`.
+  A revocation action is planned (ticket 17tnw2bpq0k).
+- **Queued jobs.** A job runs as the actor that queued it, looked up again before each run: it still runs
+  after a sign-out, as long as the user exists, is active (and, with `organizations`, is still a member).
+  To stop a user's jobs, deactivate the account (`users.is_active = false`) or remove the membership.
+
 **Password reset.** With `mail` on, `POST /api/auth/password-reset/request` mails a one-hour reset token and
 always answers `{"ok": true}`, known account or not: the answer's body is identical either way, but
 its timing is not. For a known address the request writes the token and hands the mail over before

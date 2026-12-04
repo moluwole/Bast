@@ -1,6 +1,7 @@
 """Cron expressions: parsing, matching a moment, and the fire times in a window or after a moment,
 in a time zone, with daylight saving handled the way cron users expect (a local minute that does
-not exist never fires; a repeated one fires once, at its first occurrence)."""
+not exist never fires; a repeated one fires once, at its first occurrence, unless the hour field
+starts with `*`, as in `hourly` or `*/15 * * * *`, when both occurrences fire)."""
 
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo

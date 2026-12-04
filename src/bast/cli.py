@@ -792,7 +792,8 @@ async def _schedule(stop: asyncio.Event) -> None:
         following = next_fire(entry.parsed, entry.zone, now)
         when = following.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ") if following else "-"
         click.echo(f"{entry.name} {entry.cron} {entry.timezone} {when}")
-    click.echo(f"Scheduler serving {len(jobs.schedule)} entries", err=True)
+    count = len(jobs.schedule)
+    click.echo(f"Scheduler serving {count} {'entry' if count == 1 else 'entries'}", err=True)
     await serve(stop=stop, report=click.echo)
 
 

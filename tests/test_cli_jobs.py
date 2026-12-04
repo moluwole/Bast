@@ -446,3 +446,65 @@ async def test_the_scheduler_stops_when_its_stop_is_set(
     asyncio.get_running_loop().call_later(0.2, stop.set)
     await asyncio.wait_for(cli._schedule(stop), timeout=10)  # pyright: ignore[reportPrivateUsage]
     assert "Scheduler serving" in capsys.readouterr().err
+
+
+NO_SQLALCHEMY_SOURCE = '''
+import asyncio
+import importlib.abc
+import sys
+
+
+class _Blocked(importlib.abc.MetaPathFinder):
+    def find_spec(self, name, path=None, target=None):
+        if name == "sqlalchemy" or name.startswith("sqlalchemy."):
+            raise ImportError(f"No module named {name!r}")
+        return None
+
+
+sys.meta_path.insert(0, _Blocked())
+
+from bast import Bast, Context, Job, Schedule, Settings, policy
+from bast import cli
+from bast.jobs.runtime import runtime
+
+
+@policy("tick.anyone")
+def _anyone(actor, record):
+    return True
+
+
+class Tick(Job):
+    """Do nothing."""
+
+    policy = "tick.anyone"
+
+    async def handle(self, ctx: Context) -> None:
+        return None
+
+
+async def main() -> None:
+    Bast(features=["jobs"], settings=Settings(queue_driver="memory"))
+    runtime().schedule = (Schedule("tick", Tick, "* * * * *"),)
+    stop = asyncio.Event()
+    asyncio.get_running_loop().call_later(0.5, stop.set)
+    await cli._schedule(stop)
+    assert "sqlalchemy" not in sys.modules, "sqlalchemy was imported"
+    print("QUEUED", len(runtime().driver.queued()))
+
+
+asyncio.run(main())
+'''
+
+
+def test_the_scheduler_runs_without_sqlalchemy(tmp_path: Path) -> None:
+    import subprocess
+
+    (tmp_path / "nosa.py").write_text(NO_SQLALCHEMY_SOURCE)
+    env = {key: value for key, value in os.environ.items() if key not in ("APP_MODULE", "REDIS_URL", "DATABASE_URL")}
+    env.update(PYTHONPATH=str(REPO), APP_KEY=SECRET.get_secret_value(), QUEUE_DRIVER="memory")
+    done = subprocess.run(
+        [sys.executable, "nosa.py"], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "QUEUED 1" in done.stdout
+    assert "Scheduler serving 1 entry\n" in done.stderr

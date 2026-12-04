@@ -21,7 +21,6 @@ from bast.jobs.cron import fires_between
 from bast.jobs.job import queue_as
 from bast.jobs.runtime import runtime
 from bast.jobs.schedule import Schedule
-from bast.organizations.models import Organization
 
 logger = logging.getLogger("bast.jobs")
 
@@ -37,6 +36,8 @@ def _ignore(message: str) -> None:
 
 
 async def _organization_ids(entry: Schedule) -> list[int]:
+    from bast.organizations.models import Organization  # here: an app without a database has no SQLAlchemy
+
     async with context(actor=system(entry.actor_name), org=None, label="scheduler"):
         rows = await Organization.where().order_by("id").get()
         return [row.id for row in rows]

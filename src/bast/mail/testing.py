@@ -26,7 +26,7 @@ from bast.mail.transport import MailError, PermanentMailError, RetryableMailErro
 
 
 class TransportContract:
-    """Base class of the suite. Implement the three hooks below; the inherited tests do the rest."""
+    """Base class of the suite. Implement the four hooks below; the inherited tests do the rest."""
 
     pytestmark = pytest.mark.asyncio
 
@@ -41,6 +41,10 @@ class TransportContract:
 
     def delivered(self, transport: Transport) -> list[Message]:
         """The messages the fake backend received, in order."""
+        raise NotImplementedError
+
+    def delivered_senders(self, transport: Transport) -> list[str]:
+        """The resolved from address the fake backend saw for each delivered message, in order."""
         raise NotImplementedError
 
     async def test_minimal_message_returns_sent(self) -> None:
@@ -93,6 +97,15 @@ class TransportContract:
                 await transport.send(Message(to=("a@example.com",), subject="Hi", text="Body"), sender="n@example.com")
             assert isinstance(info.value, PermanentMailError)
             assert not isinstance(info.value, RetryableMailError)
+        finally:
+            await transport.close()
+
+    async def test_resolved_sender_reaches_the_backend(self) -> None:
+        transport = self.make_transport()
+        message = Message(to=("a@example.com",), subject="Hi", text="Body", sender="override@example.com")
+        try:
+            await transport.send(message, sender="Resolved <resolved@example.com>")
+            assert self.delivered_senders(transport) == ["Resolved <resolved@example.com>"]
         finally:
             await transport.close()
 

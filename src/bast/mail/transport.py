@@ -53,7 +53,8 @@ _registered: dict[str, TransportFactory] = {}
 
 
 def register_transport(name: str, factory: TransportFactory) -> None:
-    """Make `transport: "<name>"` build transports with `factory`."""
+    """Make `transport: "<name>"` build transports with `factory`. Registering a name that is
+    already registered or built in replaces it; entry points never shadow a built-in."""
     _registered[name] = factory
 
 
@@ -73,7 +74,7 @@ def transport_factory(name: str) -> TransportFactory:
         return _registered[name]
     built_in = _built_in()
     if name in built_in:
-        return built_in[name]
+        return built_in[name]  # before entry points: a package cannot shadow a built-in
     entry_points = importlib.metadata.entry_points(group=ENTRY_POINT_GROUP)
     for entry_point in entry_points:
         if entry_point.name == name:

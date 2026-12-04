@@ -1,9 +1,10 @@
 """The mail message every transport receives: plain, immutable, validated on construction."""
 
 import base64
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from email.utils import parseaddr
+from email.utils import getaddresses
 from typing import Any
 
 
@@ -14,22 +15,46 @@ class Attachment:
     content_type: str = "application/octet-stream"
 
 
-def _no_line_break(what: str, value: str) -> None:
-    if "\r" in value or "\n" in value:
-        raise ValueError(f"{what} must not contain a line break (CR or LF): {value!r}")
+# Every character str.splitlines() ends a line at (\r \n \x0b \x0c \x1c \x1d \x1e \x85 U+2028 U+2029)
+# plus NUL and the other C0 controls and DEL: none may reach a header or an SMTP/API field.
+_FORBIDDEN = frozenset(map(chr, range(32))) | {"\x7f", "\x85", "\u2028", "\u2029"}
+_HEADER_NAME = re.compile(r"[!-9;-~]+")  # printable ASCII without colon or space
+_RESERVED_HEADERS = frozenset({"to", "cc", "bcc", "from", "reply-to", "subject", "sender"})
+
+
+def _clean(what: str, value: str, *, allow_tab: bool = False) -> None:
+    for char in value:
+        if char in _FORBIDDEN and not (allow_tab and char == "\t"):
+            raise ValueError(f"{what} must not contain a line break or control character: {value!r}")
 
 
 def _check_address(what: str, value: str) -> None:
-    _no_line_break(what, value)
-    if "@" not in parseaddr(value)[1]:
+    if any(char in _FORBIDDEN for char in value):
+        raise ValueError(f"{what} is not a valid address (no line breaks or control characters): {value!r}")
+    # Without `strict` (older 3.12 patch releases) the parser is lenient, so the addr-spec is checked below too.
+    parsed = getaddresses([value])
+    spec = parsed[0][1] if len(parsed) == 1 else ""
+    local, _, domain = spec.partition("@")
+    # The parser forgives whitespace inside the addr-spec ("a@ x.com"), so the raw text must be the
+    # addr-spec itself or end in "<addr-spec>".
+    exact = value.strip() == spec or value.rstrip().endswith(f"<{spec}>")
+    if not exact or spec.count("@") != 1 or not local or not domain or any(c.isspace() for c in spec):
         raise ValueError(f"{what} is not a valid address: {value!r}")
+
+
+def _check_header_name(name: str) -> None:
+    _clean("A header name", name)
+    if not _HEADER_NAME.fullmatch(name):
+        raise ValueError(f"A header name must be printable ASCII without a colon or space: {name!r}")
+    if name.lower() in _RESERVED_HEADERS or name.lower().startswith("content-"):
+        raise ValueError(f"The header {name!r} is reserved: it is set from the message fields")
 
 
 @dataclass(frozen=True)
 class Message:
     """One email. `sender` overrides the mailer's default from address; `tags` are provider
     metadata that transports may ignore. Raises ValueError for a message no transport could send
-    or that could inject headers (CR or LF in the subject, an address, a header or a tag)."""
+    or that could inject headers (a line break or control character in the subject, an address, a header or a tag)."""
 
     to: tuple[str, ...]
     subject: str
@@ -53,18 +78,18 @@ class Message:
             raise ValueError("A message needs at least one recipient")
         if self.text is None and self.html is None:
             raise ValueError("A message needs a text or an html body")
-        _no_line_break("The subject", self.subject)
+        _clean("The subject", self.subject)
         for what, addresses in (("A recipient", self.to), ("A cc address", self.cc), ("A bcc address", self.bcc), ("A reply-to address", self.reply_to)):
             for address in addresses:
                 _check_address(what, address)
         if self.sender is not None:
             _check_address("The sender", self.sender)
         for name, value in self.headers.items():
-            _no_line_break("A header name", name)
-            _no_line_break("A header value", value)
+            _check_header_name(name)
+            _clean("A header value", value, allow_tab=True)
         for name, value in self.tags.items():
-            _no_line_break("A tag name", name)
-            _no_line_break("A tag value", value)
+            _clean("A tag name", name)
+            _clean("A tag value", value)
 
     def to_json(self) -> dict[str, Any]:
         """Plain JSON data (attachment bytes as base64 text); `from_json` is the inverse."""

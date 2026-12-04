@@ -19,6 +19,7 @@ class ConsoleTransport:
     message sent warns that mail is not being delivered."""
 
     outbox: list[Message] = field(default_factory=lambda: [])
+    senders: list[str] = field(default_factory=lambda: [])  # senders[i] is the resolved from address of outbox[i]
     _warned: bool = field(default=False, repr=False)
 
     async def send(self, message: Message, *, sender: str) -> Sent:
@@ -29,7 +30,9 @@ class ConsoleTransport:
                 "(configure a real transport, e.g. MAIL_MAILER=smtp, to send them)"
             )
         self.outbox.append(message)
-        del self.outbox[:-OUTBOX_LIMIT]  # bounded: a long-running process must not hoard tokens
+        self.senders.append(sender)
+        del self.outbox[:-OUTBOX_LIMIT]
+        del self.senders[:-OUTBOX_LIMIT]  # bounded: a long-running process must not hoard tokens
         logger.info("Mail to %s: %s", ", ".join(message.to), message.subject)
         return Sent()
 

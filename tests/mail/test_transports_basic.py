@@ -37,6 +37,10 @@ class TestMemoryTransport(TransportContract):
         assert isinstance(transport, MemoryTransport)
         return [message for message, _ in transport.sent]
 
+    def delivered_senders(self, transport: Transport) -> list[str]:
+        assert isinstance(transport, MemoryTransport)
+        return [sender for _, sender in transport.sent]
+
 
 class TestConsoleTransport(TransportContract):
     def make_transport(self) -> Transport:
@@ -48,6 +52,10 @@ class TestConsoleTransport(TransportContract):
     def delivered(self, transport: Transport) -> list[Message]:
         assert isinstance(transport, ConsoleTransport)
         return list(transport.outbox)
+
+    def delivered_senders(self, transport: Transport) -> list[str]:
+        assert isinstance(transport, ConsoleTransport)
+        return list(transport.senders)
 
 
 async def test_memory_transport_records_message_and_resolved_sender() -> None:
@@ -79,6 +87,14 @@ async def test_console_transport_logs_recipient_and_subject_never_the_body(caplo
     assert len(warnings) == 1
 
 
+async def test_console_transport_senders_stay_aligned_with_the_bounded_outbox() -> None:
+    transport = ConsoleTransport()
+    for i in range(OUTBOX_LIMIT + 3):
+        await transport.send(Message(to=("a@example.com",), subject="s", text="b"), sender=f"{i}@example.com")
+    assert len(transport.senders) == len(transport.outbox) == OUTBOX_LIMIT
+    assert transport.senders[0] == "3@example.com"
+
+
 async def test_console_transport_outbox_is_bounded() -> None:
     transport = ConsoleTransport()
     for i in range(OUTBOX_LIMIT + 5):
@@ -96,6 +112,17 @@ def test_built_in_transports_resolve_without_entry_points(monkeypatch: pytest.Mo
     monkeypatch.setattr(importlib.metadata, "entry_points", forbidden)
     assert isinstance(transport_factory("console")({}), ConsoleTransport)
     assert isinstance(transport_factory("memory")({}), MemoryTransport)
+
+
+def test_built_in_names_win_over_entry_points(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Hijack:
+        name = "console"
+
+        def load(self) -> Any:
+            raise AssertionError("an entry point must never shadow a built-in transport")
+
+    monkeypatch.setattr(importlib.metadata, "entry_points", lambda **_: [Hijack()])
+    assert isinstance(transport_factory("console")({}), ConsoleTransport)
 
 
 def test_register_transport_makes_a_name_available(monkeypatch: pytest.MonkeyPatch) -> None:

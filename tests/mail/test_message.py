@@ -31,28 +31,88 @@ def test_message_accepts_display_names() -> None:
     assert message.to == ("Ada Lovelace <ada@example.com>",)
 
 
-@pytest.mark.parametrize("bad", ["x\r\nBcc: evil@example.com", "x\ny", "x\ry"])
-@pytest.mark.parametrize("where", ["subject", "to", "cc", "bcc", "reply_to", "sender", "header_name", "header_value", "tag_name", "tag_value"])
-def test_message_refuses_header_injection(where: str, bad: str) -> None:
-    address = f"a{bad}@example.com"
+LINE_ENDS = ["\r", "\n", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"]
+CONTROLS = ["\x00", "\x01", "\x07", "\x08", "\x1b", "\x1f", "\x7f"]
+FIELDS = ["subject", "to", "cc", "bcc", "reply_to", "sender", "to_name", "sender_name", "header_name", "header_value", "tag_name", "tag_value"]
+
+
+def build(where: str, bad: str) -> Message:
+    """A message with `bad` placed in the field `where`."""
+    address = f"a{bad}b@example.com"
+    named = f"Na{bad}me <a@example.com>"
     fields: dict[str, Any] = {"to": ("a@example.com",), "subject": "Hi", "text": "Body"}
     match where:
         case "subject":
-            fields["subject"] = bad
+            fields["subject"] = f"x{bad}y"
         case "to" | "cc" | "bcc" | "reply_to":
             fields[where] = (address,)
         case "sender":
             fields["sender"] = address
+        case "to_name":
+            fields["to"] = (named,)
+        case "sender_name":
+            fields["sender"] = named
         case "header_name":
-            fields["headers"] = {bad: "v"}
+            fields["headers"] = {f"X{bad}A": "v"}
         case "header_value":
-            fields["headers"] = {"X-Ok": bad}
+            fields["headers"] = {"X-Ok": f"v{bad}w"}
         case "tag_name":
-            fields["tags"] = {bad: "v"}
+            fields["tags"] = {f"k{bad}": "v"}
         case _:
-            fields["tags"] = {"k": bad}
-    with pytest.raises(ValueError, match="line break|CR|LF"):
-        Message(**fields)
+            fields["tags"] = {"k": f"v{bad}w"}
+    return Message(**fields)
+
+
+@pytest.mark.parametrize("where", FIELDS)
+@pytest.mark.parametrize("bad", LINE_ENDS + CONTROLS)
+def test_message_refuses_header_injection(where: str, bad: str) -> None:
+    with pytest.raises(ValueError):
+        build(where, bad)
+
+
+@pytest.mark.parametrize("where", [f for f in FIELDS if f != "header_value"])
+def test_tab_is_refused_everywhere_but_header_values(where: str) -> None:
+    with pytest.raises(ValueError):
+        build(where, "\t")
+
+
+def test_tab_is_allowed_inside_a_header_value() -> None:
+    assert build("header_value", "\t").headers == {"X-Ok": "v\tw"}
+
+
+@pytest.mark.parametrize("name", ["X-Trace", "List-Unsubscribe", "x_custom.1"])
+def test_message_accepts_ordinary_header_names(name: str) -> None:
+    assert Message(to=("a@example.com",), subject="Hi", text="B", headers={name: "v"}).headers == {name: "v"}
+
+
+@pytest.mark.parametrize("name", ["", "X Trace", "X:Trace", "X-Tr\u00e4ce", "X-Trace:", " X"])
+def test_message_refuses_malformed_header_names(name: str) -> None:
+    with pytest.raises(ValueError, match="header name"):
+        Message(to=("a@example.com",), subject="Hi", text="B", headers={name: "v"})
+
+
+@pytest.mark.parametrize(
+    "name", ["To", "cc", "BCC", "From", "reply-to", "Subject", "SENDER", "Content-Type", "content-transfer-encoding", "Content-Disposition"]
+)
+def test_message_refuses_reserved_header_names(name: str) -> None:
+    with pytest.raises(ValueError, match="reserved"):
+        Message(to=("a@example.com",), subject="Hi", text="B", headers={name: "v"})
+
+
+@pytest.mark.parametrize(
+    "address",
+    ["a@x.com, b@y.com", "a@", "@x.com", "a b@x.com", "a@x.com\x00", "a@b@c.com", "a@x.com,", "Name <a@x.com> <b@y.com>", "a@ x.com", "a@x .com", "<>", "Name <>"],
+)
+def test_message_refuses_malformed_addresses(address: str) -> None:
+    with pytest.raises(ValueError, match="address"):
+        Message(to=(address,), subject="Hi", text="Body")
+    with pytest.raises(ValueError, match="address"):
+        Message(to=("ok@example.com",), subject="Hi", text="Body", sender=address)
+
+
+@pytest.mark.parametrize("address", ["Zo\u00eb <zoe@m\u00fcnchen.de>", "a+tag@x.com", '"Last, First" <a@x.com>', "a@x.com", "<a@x.com>", "Ada L. <ada@mail.example.co.uk>"])
+def test_message_accepts_valid_addresses(address: str) -> None:
+    assert Message(to=(address,), subject="Hi", text="Body").to == (address,)
 
 
 def test_message_json_round_trip() -> None:

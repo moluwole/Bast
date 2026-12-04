@@ -5,7 +5,7 @@ Real environment variables override `.env`. Every setting is optional: each modu
 import math
 from typing import Annotated, Final, Literal
 
-from pydantic import AfterValidator, Field, SecretStr
+from pydantic import AfterValidator, BeforeValidator, Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -20,6 +20,11 @@ def _lock_timeout(value: float | None) -> float | None:
     if value is not None and not (math.isfinite(value) and 0 < value <= MAX_LOCK_TIMEOUT):
         raise ValueError(f"DATABASE_LOCK_TIMEOUT must be a finite number of seconds above 0 and at most {MAX_LOCK_TIMEOUT}")
     return value
+
+
+def _empty_is_unset(value: object) -> object:
+    """`GRAPHQL_IDE=` (an empty value) reads as unset rather than as an invalid boolean."""
+    return None if isinstance(value, str) and not value.strip() else value
 
 
 class Settings(BaseSettings):
@@ -84,8 +89,9 @@ class Settings(BaseSettings):
     """Most root fields (aliases and fragments included) in one GraphQL operation; refused before execution."""
     graphql_max_relation_loads: int = 2000
     """Most relation fields one GraphQL request may load; further ones fail with `bad_request`."""
-    graphql_ide: bool = False
-    """Serve GraphiQL at GET /graphql (off by default; introspection is always on)."""
+    graphql_ide: Annotated[bool | None, BeforeValidator(_empty_is_unset)] = None
+    """Serve GraphiQL at GET /graphql; unset (or empty), it follows `debug`. Read `graphql_ide_enabled`, the
+    effective value, rather than this field. Introspection is always on."""
     app_url: str = DEFAULT_APP_URL
     """Where the app is reached: local disks' download and upload links point here. An absolute
     http(s) URL with a host and no query or fragment (checked at startup by the storage feature)."""
@@ -104,6 +110,11 @@ class Settings(BaseSettings):
     """Put the bucket in the URL path (`SPACES_ENDPOINT` pointing at MinIO without MINIO_DOMAIN) rather than the host name."""
     upload_max_bytes: int = 10 * 1024 * 1024
     """The largest file an upload may be (10 MB)."""
+
+    @property
+    def graphql_ide_enabled(self) -> bool:
+        """Whether GraphiQL is served at GET /graphql: `graphql_ide` when set, otherwise `debug`."""
+        return self.debug if self.graphql_ide is None else self.graphql_ide
 
 
 _settings: Settings | None = None

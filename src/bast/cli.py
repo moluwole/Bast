@@ -4,7 +4,8 @@ Users never touch Alembic or Granian directly. The app comes from `--app module:
 `APP_MODULE` environment variable (default `app:app`); `attr` is a `Bast` instance or a
 zero-argument factory returning one. The current directory is importable, as with uvicorn.
 
-- `panther run [--host H] [--port P] [--reload]`: serves the app with Granian.
+- `panther run [--host H] [--port P] [--reload]`: serves the app with Granian; prints the GraphiQL
+  playground's URL when it is on (`Settings.graphql_ide_enabled`).
 - `panther migration:create -m "message"`: creates `./migrations/` on first use, then writes a
   revision for the difference between the registered models and the database (nothing, and "No
   changes detected", when there is none).
@@ -24,7 +25,8 @@ zero-argument factory returning one. The current directory is importable, as wit
   start and one line per job queued. Several schedulers may run: each fire is queued at most once
   (see docs/modules.md, "Once per fire").
 - `panther jobs:failed [--limit N]`: lists the parked jobs; `panther jobs:retry JOB_ID` queues one again.
-- `panther new NAME`: creates a project directory (kernel-only: no features on, a fresh `APP_KEY`).
+- `panther new NAME`: creates a project directory (kernel-only: no features on, a fresh `APP_KEY`,
+  `DEBUG=true` in its `.env` but not in `.env.example`).
 - `panther create:model|action|policy NAME`: (`create:action` also writes the policy stub) writes `models/`, `actions/` or `policies/<name>.py`
   in the current directory from a template; never overwrites. They need no registration: `Bast`
   imports every file of the listed packages.
@@ -66,6 +68,7 @@ from bast._naming import pluralize, slugify, snake_case
 from bast.app import Bast
 from bast.config import load_features
 from bast.errors import ConfigurationError
+from bast.graphql import PATH as GRAPHQL_PATH
 
 if TYPE_CHECKING:  # the database extra (alembic, SQLAlchemy) is imported only by the commands that use it
     from alembic.config import Config
@@ -547,6 +550,14 @@ def _check_project_name(name: str) -> None:
         raise click.UsageError(f"{name!r} cannot be a project name: Windows reserves it for a device.")
 
 
+def _development_env(example: str) -> str:
+    """The new project's own .env: `.env.example` with DEBUG on, since it is the developer's local file."""
+    env, count = re.subn(r"^# DEBUG=false$", "DEBUG=true", example, count=1, flags=re.M)
+    if count != 1:  # the template is ours: a test keeps the line there
+        raise RuntimeError("the project template's .env.example has no '# DEBUG=false' line")
+    return env
+
+
 @main.command("new")
 @click.argument("name")
 def new(name: str) -> None:
@@ -568,7 +579,7 @@ def new(name: str) -> None:
         destination.write_text(_template("project", *source.split("/")), encoding="utf-8")
     env = root / ".env"
     env.touch(mode=0o600)
-    env.write_text((root / ".env.example").read_text(encoding="utf-8"), encoding="utf-8")
+    env.write_text(_development_env((root / ".env.example").read_text(encoding="utf-8")), encoding="utf-8")
     _write_app_key(env, force=False)
     click.echo(f"Created {name}/ with a new APP_KEY in {name}/.env")
     click.echo(f"Next: cd {name} && panther run   (features are chosen in config/app.py)")
@@ -1066,6 +1077,15 @@ async def _requeue(job_id: str) -> bool:
     return await runtime().driver.requeue(job_id)
 
 
+def _playground_url(host: str, port: int) -> str:
+    """Where a browser on this machine reaches GraphiQL when the server listens on `host`:`port`."""
+    if host in {"0.0.0.0", "::", ""}:  # every interface: this machine reaches it as localhost
+        host = "localhost"
+    elif ":" in host:
+        host = f"[{host}]"
+    return f"http://{host}:{port}{GRAPHQL_PATH}"
+
+
 @main.command()
 @click.option("--host", default="127.0.0.1", show_default=True)
 @click.option("--port", default=8000, show_default=True, type=int)
@@ -1085,6 +1105,8 @@ def run(ctx: click.Context, host: str, port: int, reload: bool) -> None:
                 await app.database.engine.dispose()
 
         asyncio.run(check())
+    if app.settings.graphql_ide_enabled:
+        click.echo(f"GraphiQL playground: {_playground_url(host, port)}")
     Granian(
         spec,
         address=host,

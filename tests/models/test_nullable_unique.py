@@ -136,3 +136,53 @@ def test_turning_organizations_on_swaps_the_filtered_index_for_the_tenant_one(mo
     assert "uq_tenant_gadgets_serial" in dropped and "uq_tenant_gadgets_organization_id_serial" in created
     removed = backfill._constraints_removed(old, new)  # pyright: ignore[reportPrivateUsage]
     assert "uq_tenant_gadgets_serial" in [op.index_name for op in removed if isinstance(op, ops.CreateIndexOp)]
+
+
+@pytest.mark.parametrize("written_on", ["sqlite", "postgresql", "mysql"])
+async def test_a_reserved_column_name_s_filter_works_whatever_database_wrote_the_migration(
+    database: Database, written_on: str
+) -> None:
+    """Cody N-1: the filter was written in the authoring database's quoting (`key` on MySQL, "key" on
+    SQLite), which SQL Server rejects or misreads. It is written for SQL Server, the one database that
+    reads it: `[key] IS NOT NULL`. The migration is then run on the live database."""
+    import sqlalchemy as sa
+    from alembic.operations import Operations
+
+    with registry._registry_snapshot():  # pyright: ignore[reportPrivateUsage]
+
+        class Plan(Model):
+            key: str | None = field(unique=True, max_length=40, default=None)
+
+            class Meta:
+                global_model = True
+
+        registry.configure(features=ALL)
+        table = registry.metadata.tables["plans"]
+        [index] = [i for i in table.indexes if i.unique]
+        assert str(CreateIndex(index).compile(dialect=mssql.dialect())).endswith("WHERE [key] IS NOT NULL")
+        code = render_python_code(
+            ops.UpgradeOps(ops=[ops.CreateTableOp.from_table(table), ops.CreateIndexOp.from_index(index)]),
+            render_item=render_item,
+            migration_context=MigrationContext.configure(dialect_name=written_on),
+        )
+        assert "mssql_where=sa.text('[key] IS NOT NULL')" in code, code
+
+        def run(conn: sa.Connection) -> None:
+            from sqlalchemy.dialects import mssql as mssql_module, mysql as mysql_module, oracle  # noqa: F401
+
+            with Operations.context(MigrationContext.configure(conn)) as op:
+                exec(  # noqa: S102  (the code autogenerate wrote)
+                    "\n".join(line[4:] for line in code.splitlines()),
+                    {"op": op, "sa": sa, "mssql": mssql_module, "mysql": mysql_module, "oracle": oracle, "Text": sa.Text},
+                )
+            conn.execute(sa.text("INSERT INTO plans (created_at, updated_at) VALUES (CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"))
+            conn.execute(sa.text("INSERT INTO plans (created_at, updated_at) VALUES (CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"))
+
+        try:
+            async with database.engine.begin() as conn:
+                await conn.run_sync(run)
+            async with database.engine.connect() as conn:
+                assert (await conn.execute(sa.text("SELECT COUNT(*) FROM plans"))).scalar_one() == 2
+        finally:
+            async with database.engine.begin() as conn:
+                await conn.execute(sa.text("DROP TABLE plans"))

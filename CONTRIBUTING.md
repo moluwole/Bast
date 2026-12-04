@@ -49,13 +49,15 @@ uv run pyright     # strict type checking: must report 0 errors
 
 With a pip-installed environment, run `pytest -q` and `pyright` directly.
 
-To run the suite on Postgres 16 as CI does, start a throwaway database and point the tests at it:
+CI also runs the full suite on every officially supported database: Postgres 16, MySQL 8.4, MariaDB 11.4 and SQL Server 2022 (and SQLite, the default). To do the same locally, `scripts/test-db` starts a throwaway Docker container for one of them on a free port and prints the `TEST_DATABASE_URL` to export:
 
 ```sh
-docker run -d --rm --name bast-test-pg -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=bast_test -p 5432:5432 postgres:16
-TEST_DATABASE_URL=postgresql+asyncpg://postgres:postgres@localhost:5432/bast_test uv run pytest -q
-docker stop bast-test-pg
+eval "$(scripts/test-db start mysql)"   # or postgres, mariadb, mssql
+uv run pytest -q
+scripts/test-db stop mysql               # removes the container and its data
 ```
+
+The containers are named `bast-test-<database>` and use the same images as CI. Each database needs its driver extra: `--extra postgres` for Postgres, `--extra mysql` for MySQL and MariaDB (`dev` already includes both), and `--extra mssql` for SQL Server. SQL Server also needs Microsoft's ODBC driver installed on your machine (`msodbcsql18`, from Microsoft's package repository or `brew install microsoft/mssql-release/msodbcsql18`); on Apple Silicon its image runs under emulation. The benchmark ladder tests run only on Postgres and SQLite and are skipped on the others: the benchmark is Postgres-only by design.
 
 The jobs tests run on the in-process queue always, and on Redis too when `TEST_REDIS_URL` is set (without it the Redis ones are skipped). CI sets `TEST_REDIS_URL=redis://localhost:6379/0` against a `redis:7` service. To do the same locally:
 

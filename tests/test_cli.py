@@ -1,15 +1,22 @@
-"""The `panther` CLI: migration:*, generate:key, users:grant and run (tests/apps/minishop.py, a SQLite file database)."""
+"""The `panther` CLI: migration:*, generate:key, users:grant and run (tests/apps/minishop.py).
 
+The commands run against `TEST_DATABASE_URL` when it is set (emptied before and after each test), and
+a SQLite file database otherwise. The tests look at the result through the same URL, so the SQL they
+write themselves is the portable subset every supported database accepts."""
+
+import asyncio
+import os
 import re
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 from urllib.parse import quote_plus
 
 import pytest
 from click.testing import CliRunner, Result
-from sqlalchemy import create_engine, inspect
+from sqlalchemy import Connection, MetaData, inspect, make_url, text
+from sqlalchemy.ext.asyncio import create_async_engine
 
 from bast import cli
 from bast.database import engine as bast_db
@@ -30,6 +37,40 @@ app = build()
 
 FACTORY_ONLY_SOURCE = APP_SOURCE.rsplit("app = build()", 1)[0]
 
+T = TypeVar("T")
+
+
+def _database_url(project: Path) -> str:
+    """The database the commands under test use: `TEST_DATABASE_URL`, or a SQLite file in the project."""
+    return os.environ.get("TEST_DATABASE_URL") or f"sqlite+aiosqlite:///{project}/cli.db"
+
+
+def _on_database(project: Path, work: Callable[[Connection], T]) -> T:
+    """Run `work` on a synchronous connection to the project's database, in one committed transaction.
+
+    Through the async driver the app itself uses (`run_sync`), so no second, synchronous driver is needed."""
+
+    async def run() -> T:
+        engine = create_async_engine(_database_url(project))
+        try:
+            async with engine.begin() as conn:
+                return await conn.run_sync(work)
+        finally:
+            await engine.dispose()
+
+    return asyncio.run(run())
+
+
+def _drop_everything(conn: Connection) -> None:
+    """Every table in the database, the CLI's own (`alembic_version`) and the tests' (`legacy`) included."""
+    metadata = MetaData()
+    metadata.reflect(conn)
+    metadata.drop_all(conn)
+
+
+def _tables(project: Path) -> set[str]:
+    return _on_database(project, lambda conn: set(inspect(conn).get_table_names()))
+
 
 @pytest.fixture
 def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
@@ -37,16 +78,21 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     (tmp_path / "shopapp.py").write_text(APP_SOURCE)
     (tmp_path / "factoryapp.py").write_text(FACTORY_ONLY_SOURCE)
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("DATABASE_URL", f"sqlite+aiosqlite:///{tmp_path}/cli.db")
+    monkeypatch.setenv("DATABASE_URL", _database_url(tmp_path))
     monkeypatch.setenv("APP_KEY", "cli-tests-secret-key-at-least-32-bytes")
     monkeypatch.delenv("APP_MODULE", raising=False)
     monkeypatch.setattr(sys, "path", list(sys.path))
     for name in (APP_MODULE, "shopapp", "factoryapp", "roleapp", "kernelapp", "app"):
         sys.modules.pop(name, None)
+    server = make_url(_database_url(tmp_path)).get_backend_name() != "sqlite"
+    if server:  # a server database outlives the test: start and leave it empty
+        _on_database(tmp_path, _drop_everything)
     yield tmp_path
     for name in (APP_MODULE, "shopapp", "factoryapp", "roleapp", "kernelapp", "app"):
         sys.modules.pop(name, None)
     bast_db.reset()
+    if server:
+        _on_database(tmp_path, _drop_everything)
 
 
 def invoke(*args: str) -> Result:
@@ -75,9 +121,7 @@ def test_migration_run_creates_tables(project: Path) -> None:
     assert invoke("--app", "shopapp:app", "migration:create", "-m", "initial").exit_code == 0
     result = invoke("--app", "shopapp:app", "migration:run")
     assert result.exit_code == 0, result.output
-    engine = create_engine(f"sqlite:///{project}/cli.db")
-    tables = set(inspect(engine).get_table_names())
-    engine.dispose()
+    tables = _tables(project)
     assert {"orders", "customers", "organizations", "bast_audit_entries", "alembic_version"} <= tables
 
 
@@ -99,13 +143,20 @@ def test_migration_create_with_an_unmigrated_revision_still_reports_changes_agai
     assert "migration:run" in result.output
 
 
+def test_initial_downgrade_drops_tables_whole(project: Path) -> None:
+    """No `drop_index` before `drop_table`: MySQL/MariaDB refuse to drop an index a foreign key needs."""
+    assert invoke("--app", "shopapp:app", "migration:create", "-m", "initial").exit_code == 0
+    (revision,) = _revisions(project)
+    downgrade = revision.read_text().split("def downgrade() -> None:", 1)[1]
+    assert "drop_table('orders')" in downgrade
+    assert "drop_index" not in downgrade
+
+
 def test_migration_run_to_a_revision_and_base(project: Path) -> None:
     assert invoke("--app", "shopapp:app", "migration:create", "-m", "initial").exit_code == 0
     assert invoke("--app", "shopapp:app", "migration:run", "--to", "head").exit_code == 0
     assert invoke("--app", "shopapp:app", "migration:run", "--to", "base").exit_code == 0
-    engine = create_engine(f"sqlite:///{project}/cli.db")
-    tables = set(inspect(engine).get_table_names())
-    engine.dispose()
+    tables = _tables(project)
     assert "orders" not in tables
 
 
@@ -188,11 +239,8 @@ def _migrated(project: Path) -> None:
     assert invoke("--app", "shopapp:app", "migration:run").exit_code == 0
 
 
-def _sql(project: Path, statement: str) -> None:
-    engine = create_engine(f"sqlite:///{project}/cli.db")
-    with engine.begin() as conn:
-        conn.exec_driver_sql(statement)
-    engine.dispose()
+def _sql(project: Path, statement: str, **params: Any) -> None:
+    _on_database(project, lambda conn: conn.execute(text(statement), params))
 
 
 def test_unknown_table_is_not_dropped_by_default(project: Path) -> None:
@@ -217,7 +265,7 @@ def test_unknown_table_is_dropped_with_allow_drop_tables_and_warned(project: Pat
 
 def test_dropped_column_is_warned_about(project: Path) -> None:
     _migrated(project)
-    _sql(project, "ALTER TABLE customers ADD COLUMN legacy_note VARCHAR")
+    _sql(project, "ALTER TABLE customers ADD legacy_note VARCHAR(50)")
     result = invoke("--app", "shopapp:app", "migration:create", "-m", "drop note")
     assert result.exit_code == 0, result.output
     assert "WARNING" in result.output
@@ -274,7 +322,7 @@ def test_failing_migration_reports_the_sql_error(project: Path) -> None:
     result = invoke("--app", "shopapp:app", "migration:run")
     _assert_clean_failure(result, "Migration failed")
     assert "already_here" in result.output
-    assert "already exists" in result.output
+    assert "already" in result.output  # "already exists"; SQL Server: "There is already an object named"
 
 
 def test_mask_hides_the_database_url_and_password(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -313,19 +361,14 @@ def test_invalid_settings_list_only_field_names(project: Path, monkeypatch: pyte
 
 
 def _current_revision(project: Path) -> str | None:
-    engine = create_engine(f"sqlite:///{project}/cli.db")
-    try:
-        with engine.connect() as conn:
-            rows = conn.exec_driver_sql("SELECT version_num FROM alembic_version").fetchall()
-    finally:
-        engine.dispose()
+    rows = _rows(project, "SELECT version_num FROM alembic_version")
     return rows[0][0] if rows else None
 
 
 def test_migration_rollback_and_reset(project: Path) -> None:
     _migrated(project)
     (first,) = _revisions(project)
-    _sql(project, "ALTER TABLE customers ADD COLUMN legacy_note VARCHAR")
+    _sql(project, "ALTER TABLE customers ADD legacy_note VARCHAR(50)")
     assert invoke("--app", "shopapp:app", "migration:create", "-m", "drop note").exit_code == 0
     assert invoke("--app", "shopapp:app", "migration:run").exit_code == 0
     assert _current_revision(project) != first.name.split("_")[1]
@@ -335,9 +378,7 @@ def test_migration_rollback_and_reset(project: Path) -> None:
     result = invoke("--app", "shopapp:app", "migration:reset", "--yes")
     assert result.exit_code == 0, result.output
     assert _current_revision(project) is None
-    engine = create_engine(f"sqlite:///{project}/cli.db")
-    tables = set(inspect(engine).get_table_names())
-    engine.dispose()
+    tables = _tables(project)
     assert "orders" not in tables
 
 
@@ -398,24 +439,18 @@ app = Bast(modules=["tests.apps.roleshop"], features=["database", "auth", "audit
 
 
 def _register_user(project: Path, email: str) -> None:
-    """Insert a user (and, in organization apps, nothing else) through a synchronous engine."""
-    engine = create_engine(f"sqlite:///{project}/cli.db")
-    with engine.begin() as conn:
-        conn.exec_driver_sql(
-            "INSERT INTO users (email, password_hash, name, is_active, created_at, updated_at) "
-            "VALUES (?, 'x', 'Ada', 1, '2026-01-01 00:00:00', '2026-01-01 00:00:00')",
-            (email,),
-        )
-    engine.dispose()
+    """Insert a user (and, in organization apps, nothing else) with plain SQL."""
+    _sql(
+        project,
+        "INSERT INTO users (email, password_hash, name, is_active, created_at, updated_at) "
+        "VALUES (:email, 'x', 'Ada', :active, '2026-01-01 00:00:00', '2026-01-01 00:00:00')",
+        email=email,
+        active=True,  # a bound boolean: Postgres refuses the integer 1, SQL Server has no TRUE
+    )
 
 
 def _rows(project: Path, statement: str) -> list[tuple[Any, ...]]:
-    engine = create_engine(f"sqlite:///{project}/cli.db")
-    try:
-        with engine.connect() as conn:
-            return [tuple(row) for row in conn.exec_driver_sql(statement).fetchall()]
-    finally:
-        engine.dispose()
+    return _on_database(project, lambda conn: [tuple(row) for row in conn.execute(text(statement))])
 
 
 @pytest.fixture
@@ -454,13 +489,11 @@ def test_users_grant_rejects_bad_input(project_with_auth: Path) -> None:
 def test_users_grant_membership_with_organizations(project: Path) -> None:
     _migrated(project)
     _register_user(project, "ada@example.com")
-    engine = create_engine(f"sqlite:///{project}/cli.db")
-    with engine.begin() as conn:
-        conn.exec_driver_sql(
-            "INSERT INTO organizations (name, slug, created_at, updated_at) "
-            "VALUES ('Acme', 'acme', '2026-01-01 00:00:00', '2026-01-01 00:00:00')"
-        )
-    engine.dispose()
+    _sql(
+        project,
+        "INSERT INTO organizations (name, slug, created_at, updated_at) "
+        "VALUES ('Acme', 'acme', '2026-01-01 00:00:00', '2026-01-01 00:00:00')",
+    )
     missing = invoke("--app", "shopapp:app", "users:grant", "ada@example.com", "admin")
     assert missing.exit_code == 2
     assert "--organization" in missing.output

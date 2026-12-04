@@ -563,17 +563,19 @@ def build_table(model: type[Model], metadata: MetaData) -> Table:
     info = model.__bast__
     together: tuple[tuple[str, ...], ...] = getattr(model, "_bast_unique_together", ())
     extra = [UniqueConstraint(*columns) for columns in together]
-    return Table(info.table_name, metadata, *_columns(info.fields, info.tenant), *extra)
+    keyed = {name for columns in together for name in columns}
+    return Table(info.table_name, metadata, *_columns(info.fields, info.tenant, keyed), *extra)
 
 
-def _columns(fields: dict[str, FieldSpec], tenant: bool) -> list[Any]:
+def _columns(fields: dict[str, FieldSpec], tenant: bool, keyed: set[str]) -> list[Any]:
     items: list[Any] = [Column("id", ID_TYPE, primary_key=True, autoincrement=True)]
     if tenant:
         items.append(
             Column("organization_id", ID_TYPE, ForeignKey("organizations.id"), nullable=False, index=True)
         )
     for spec in fields.values():
-        sa_type = ID_TYPE if spec.relation else column_type(spec.python_type, spec.max_length)
+        in_key = spec.unique or spec.index or spec.name in keyed
+        sa_type = ID_TYPE if spec.relation else column_type(spec.python_type, spec.max_length, keyed=in_key)
         default: Any = None
         if spec.has_default:
             default = spec.make_default if isinstance(spec.default, dict | list) else spec.default

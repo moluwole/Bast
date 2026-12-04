@@ -205,7 +205,7 @@ def test_strings_compile_with_portable_collations() -> None:
     bounded = string_type(max_length=40, indexed=True, model="M", field="f")
     unbounded = string_type(max_length=None, indexed=False, model="M", field="f")
     mssql_collation = "Latin1_General_100_CS_AS_SC"
-    assert str(bounded.compile(dialect=mssql.dialect())) == f"NVARCHAR(40) COLLATE {mssql_collation}"
+    assert str(bounded.compile(dialect=mssql.dialect())) == "NVARCHAR(40) COLLATE Latin1_General_100_BIN2"
     assert str(unbounded.compile(dialect=mssql.dialect())) == f"NVARCHAR(max) COLLATE {mssql_collation}"
     for name in (False, True):
         dialect = mysql.dialect(is_mariadb=name)
@@ -214,6 +214,41 @@ def test_strings_compile_with_portable_collations() -> None:
     assert str(bounded.compile(dialect=postgresql.dialect())) == "VARCHAR(40)"
     assert str(unbounded.compile(dialect=postgresql.dialect())) == "TEXT"
     assert str(bounded.compile(dialect=sqlite.dialect())) == "VARCHAR(40)"
+
+
+def test_keyed_strings_compare_exactly_on_sql_server_and_migrations_render_it() -> None:
+    """A unique, indexed or keyed string is binary on SQL Server (Latin1_General_100_BIN2); free text
+    keeps the linguistic collation. Autogenerate writes the collation into the migration."""
+    from alembic.autogenerate import render_python_code
+    from alembic.migration import MigrationContext
+    from alembic.operations import ops
+
+    registry.configure(features=frozenset({"database", "auth"}))
+    tables = registry.metadata.tables
+
+    def on_mssql(table: str, column: str) -> str:
+        return str(tables[table].c[column].type.compile(dialect=mssql.dialect()))
+
+    assert on_mssql("users", "email") == "NVARCHAR(320) COLLATE Latin1_General_100_BIN2"  # unique
+    assert on_mssql("user_roles", "role") == "NVARCHAR(64) COLLATE Latin1_General_100_BIN2"  # unique together
+    assert on_mssql("users", "name") == "NVARCHAR(max) COLLATE Latin1_General_100_CS_AS_SC"  # free text
+    for dialect in (mysql.dialect(), mysql.dialect(is_mariadb=True)):
+        assert "utf8mb4_bin" in str(tables["users"].c["email"].type.compile(dialect=dialect))
+    registry.configure(features=ALL)
+    tenant = registry.metadata.tables["organizations"]
+    assert str(tenant.c["slug"].type.compile(dialect=mssql.dialect())).endswith("Latin1_General_100_BIN2")
+
+    for name in ("postgresql", "sqlite", "mssql"):
+        context = MigrationContext.configure(dialect_name=name)
+        code = render_python_code(
+            ops.UpgradeOps(ops=[ops.CreateTableOp.from_table(registry.metadata.tables["users"])]),
+            render_item=render_item,
+            migration_context=context,
+        )
+        email = next(line for line in code.splitlines() if "'email'" in line)
+        assert "collation='Latin1_General_100_BIN2'" in email, email
+        name_line = next(line for line in code.splitlines() if "'name'" in line)
+        assert "collation='Latin1_General_100_CS_AS_SC'" in name_line, name_line
 
 
 def test_literal_columns_get_the_same_collations() -> None:

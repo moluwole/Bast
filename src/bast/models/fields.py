@@ -198,15 +198,16 @@ _SCALAR_TYPES: Final[dict[Any, TypeEngine[Any]]] = {
 }
 
 
-def column_type(python_type: Any, max_length: int | None) -> TypeEngine[Any]:
-    """The column type for a (non-optional) field type, or UnsupportedType."""
+def column_type(python_type: Any, max_length: int | None, *, keyed: bool = False) -> TypeEngine[Any]:
+    """The column type for a (non-optional) field type, or UnsupportedType. `keyed`: the column is unique,
+    indexed or part of a unique key (a string then compares exactly on SQL Server too: `_portable_string`)."""
     if python_type is str:
-        return _portable_string(max_length)
+        return _portable_string(max_length, exact=keyed)
     if max_length is not None:
         raise UnsupportedType
     choices = literal_values(python_type)
     if choices is not None:
-        return _portable_string(max(len(choice) for choice in choices))
+        return _portable_string(max(len(choice) for choice in choices), exact=keyed)
     if is_json_dict(python_type):
         return JSON().with_variant(JSONB(), "postgresql")
     if isinstance(python_type, type) and python_type in _SCALAR_TYPES:
@@ -216,18 +217,25 @@ def column_type(python_type: Any, max_length: int | None) -> TypeEngine[Any]:
 
 MYSQL_COLLATION: Final = "utf8mb4_bin"
 MSSQL_COLLATION: Final = "Latin1_General_100_CS_AS_SC"
+MSSQL_EXACT_COLLATION: Final = "Latin1_General_100_BIN2"
+"""SQL Server's collation for a unique, indexed or keyed string: binary (UTF-16 code units, as NVARCHAR
+stores them), so two values are equal only when they are the same text. The linguistic collation above
+equates full-width and half-width letters, hiragana and katakana, ignorable characters (a soft hyphen)
+with none, `ß` with `ss`, and canonically equivalent spellings; an identity (an email, a slug, a token
+hash) must not."""
 MAX_KEY_LENGTH: Final = 768
 """The longest indexed `str`: MySQL's 3072-byte key limit over utf8mb4's 4 bytes a character."""
 TENANT_KEY_LENGTH: Final = 766
 """The longest unique `str` of a tenant model, keyed with `organization_id` (8 bytes): 8 + 4 x 766 <= 3072."""
 
 
-def _portable_string(length: int | None) -> TypeEngine[str]:
+def _portable_string(length: int | None, *, exact: bool = False) -> TypeEngine[str]:
     """The one place a string column type is decided.
 
     Equality and uniqueness are case- and accent-sensitive on every database, as on Postgres:
     MySQL and MariaDB use `utf8mb4_bin`; SQL Server uses `NVARCHAR` (so non-Latin text survives)
-    with a case- and accent-sensitive collation that handles supplementary characters.
+    with a case- and accent-sensitive collation that handles supplementary characters, and, for an
+    `exact` column (unique, indexed or keyed), the binary `MSSQL_EXACT_COLLATION`.
     """
     base: TypeEngine[str] = Text() if length is None else String(length)
     return base.with_variant(
@@ -236,7 +244,7 @@ def _portable_string(length: int | None) -> TypeEngine[str]:
         else mysql.VARCHAR(length, charset="utf8mb4", collation=MYSQL_COLLATION),
         "mysql",
         "mariadb",
-    ).with_variant(mssql.NVARCHAR(length, collation=MSSQL_COLLATION), "mssql")
+    ).with_variant(mssql.NVARCHAR(length, collation=MSSQL_EXACT_COLLATION if exact else MSSQL_COLLATION), "mssql")
 
 
 def string_type(
@@ -259,7 +267,7 @@ def string_type(
                 f"(MySQL's key length limit{', less the organization_id in a tenant model' if tenant_unique else ''}); "
                 f"lower max_length"
             )
-    return _portable_string(max_length)
+    return _portable_string(max_length, exact=indexed)
 
 
 class server_utc_now(expression.FunctionElement[datetime]):  # noqa: N801

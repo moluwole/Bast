@@ -117,22 +117,31 @@ Bast makes a string compare the same way on every database where it can: equal o
 same text, with the same case and accents, as on PostgreSQL.
 
 - MySQL and MariaDB columns are `utf8mb4` with the `utf8mb4_bin` collation.
-- SQL Server columns are `NVARCHAR` with `Latin1_General_100_CS_AS_SC`, so any script is stored.
+- SQL Server columns are `NVARCHAR`, so any script is stored. A unique or indexed string (and one in a
+  unique key) uses the binary collation `Latin1_General_100_BIN2`, so two values are equal only when they
+  are the same text, as on the other databases. Other text uses `Latin1_General_100_CS_AS_SC` (see below).
 - A `str` with no `max_length` is `TEXT` (on SQL Server `NVARCHAR(MAX)`).
 - MySQL and MariaDB run in strict mode: Bast adds `STRICT_ALL_TABLES` to the server's own modes on
   every connection, so a value that is too long is an error, never silently cut. This is for the app,
   workers and scheduler. `panther migration:*` connects plainly and does not set it.
 
-What still differs, because the database's own rules decide it:
+What still differs, because the database's own rules decide it. On SQL Server, "other text" is a
+string that is not unique, not indexed and in no unique key (a `name`, a `note`); unique and indexed
+strings there compare exactly, like the other databases:
 
-| | PostgreSQL, SQLite | MySQL, MariaDB | SQL Server |
-|---|---|---|---|
-| Trailing spaces (`'a'` and `'a '`) | different | equal | equal |
-| Full-width and half-width letters | different | different | equal |
-| Sort order (`order_by` on a string) | the database's collation (SQLite: byte order) | `utf8mb4_bin`: by code point | `Latin1_General_100_CS_AS_SC`: dictionary order |
+| | PostgreSQL, SQLite | MySQL, MariaDB | SQL Server, unique or indexed | SQL Server, other text |
+|---|---|---|---|---|
+| Trailing spaces (`'a'` and `'a '`) | different | equal | equal | equal |
+| Full-width and half-width letters (`ａ` and `a`) | different | different | different | equal |
+| Hiragana and katakana (`あ` and `ア`) | different | different | different | equal |
+| Ignorable characters (`a` with a soft hyphen in it, and `a`) | different | different | different | equal |
+| `ß` and `ss` | different | different | different | equal |
+| Canonically equivalent spellings (`é` as one character, and `e` plus a combining accent) | different | different | different | equal |
+| Sort order (`order_by` on a string) | the database's collation (SQLite: byte order) | `utf8mb4_bin`: by code point | `Latin1_General_100_BIN2`: by UTF-16 code unit | `Latin1_General_100_CS_AS_SC`: dictionary order |
 
-Do not rely on a trailing space or a full-width letter to tell two values apart. A unique `email`
-on MySQL treats `ada@example.com` and `ada@example.com ` as one value.
+Do not rely on a trailing space to tell two values apart: a unique `email` on MySQL or SQL Server
+treats `ada@example.com` and `ada@example.com ` as one value. On SQL Server, a `where(name=...)` on
+other text matches the variants above too; make the field unique or indexed if it must not.
 
 **`contains` is case-insensitive** on every database. It is `ilike`, with an explicit `ESCAPE '/'`:
 `%`, `_`, `[` and `/` in the search text match themselves. Bast never uses `LIKE BINARY`. PostgreSQL uses
@@ -230,6 +239,11 @@ for it:
 
 - **SQL Server:** existing `VARCHAR` columns show up as `NVARCHAR` in the first
   `migration:create`. Review that migration: it changes the type, and the data with it.
+- **SQL Server keeps the old collation on unique and indexed strings.** Autogenerate does not compare
+  collations, so a table made before this release keeps `Latin1_General_100_CS_AS_SC` on, say,
+  `users.email`, which equates the variants in the table above. Change each such column by hand: drop
+  its unique constraint or index, `ALTER TABLE users ALTER COLUMN email NVARCHAR(320) COLLATE
+  Latin1_General_100_BIN2 NOT NULL`, then create the constraint or index again.
 - **MySQL rollbacks of an old project.** A project's `migrations/env.py` is its own copy. To roll
   back a migration that creates tables on MySQL or MariaDB (error 1553, "needed in a foreign key
   constraint"), add the hook that drops tables whole, in `process_revision_directives`:

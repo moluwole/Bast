@@ -12,7 +12,8 @@ in mail); the database stores their sha256 hashes, and passwords only as argon2 
 - Signing a user out everywhere (reuse detection, a password reset) sets `users.sessions_valid_after`
   to now, with the user row locked: Refresh refuses every token issued at or before it, including one
   issued while the sign-out ran. Every live refresh token is also revoked, as cleanup.
-- A password reset request always answers `{"ok": True}`; mail is sent only to an existing user.
+- A password reset request always answers `{"ok": True}`; mail is sent only to an existing user, at the
+  address stored for them (never the one typed in the request).
 """
 
 import asyncio
@@ -370,6 +371,11 @@ class Logout(Action):
 # --- password reset ------------------------------------------------------------------------------
 
 
+async def user_by_email(email: str) -> User | None:
+    """The user whose stored address equals `email` (exactly, on every database: see `bast.models.fields`)."""
+    return await User.where(email=email).first()
+
+
 class RequestPasswordReset(Action):
     """Email a password reset token (valid for one hour) if an account exists. Always answers ok."""
 
@@ -383,7 +389,7 @@ class RequestPasswordReset(Action):
             email = _normalise_email(email)
         except ValueError:
             return {"ok": True}
-        user = await User.where(email=email).first()
+        user = await user_by_email(email)
         if user is None or not user.is_active:
             return {"ok": True}
         plaintext, token_hash = new_opaque_token()
@@ -395,7 +401,8 @@ class RequestPasswordReset(Action):
         from bast.mail import send  # only apps with the `mail` feature serve this action
 
         try:
-            await send(email, "Reset your password", body)
+            # The stored address, never the typed one: the lookup's equality is the database's to decide.
+            await send(user.email, "Reset your password", body)
         except Exception as error:  # never told to the caller: it would say the account exists
             logger.error("Could not queue the password reset mail: %s", type(error).__name__)
         return {"ok": True}

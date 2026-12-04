@@ -30,6 +30,78 @@ ALL_FEATURES: Final = ("database", "auth", "organizations", "audit", "mail")
 suite proves that with it off nothing changes."""
 
 
+def pytest_configure(config: pytest.Config) -> None:
+    """Under `pytest -n` (pytest-xdist), give each worker its own Postgres database and Redis db.
+
+    The suite shares one `TEST_DATABASE_URL` database (fixtures create and drop every table in it) and
+    one `TEST_REDIS_URL` keyspace (flushed around each Redis test), so parallel workers would wipe each
+    other's state. Each worker rewrites both variables before any test reads them: Postgres gets
+    `<name>_<worker>`, created when missing; Redis gets db `<worker number> + 1`. Serial runs are unchanged."""
+    worker = os.environ.get("PYTEST_XDIST_WORKER")  # gw0, gw1, ... in a worker; unset otherwise
+    if not worker:
+        return
+    number = int(worker.removeprefix("gw"))
+    if database_url := os.environ.get("TEST_DATABASE_URL"):
+        os.environ["TEST_DATABASE_URL"] = _worker_database(database_url, worker)
+    if redis_url := os.environ.get("TEST_REDIS_URL"):
+        os.environ["TEST_REDIS_URL"] = _worker_redis(redis_url, number)
+
+
+def _worker_database(url: str, worker: str) -> str:
+    """`url` naming the database `<name>_<worker>` on the same Postgres server, created if missing.
+
+    The worker databases are kept between runs (a local server collects `<name>_gw0`, `_gw1`, ...)."""
+    from sqlalchemy.engine import make_url
+
+    base = make_url(url)
+    if not base.drivername.startswith("postgresql"):
+        return url  # a SQLite file is per test already
+    if not base.database:
+        raise pytest.UsageError("TEST_DATABASE_URL must name a database to run under pytest -n")
+    name = f"{base.database}_{worker}"
+    # Create it from the `postgres` maintenance database, so the URL's own database need not exist. The
+    # URL's query holds SQLAlchemy dialect options (prepared_statement_cache_size, ...) that asyncpg would
+    # send to the server as settings: connect with the server address and credentials only.
+    admin = base.set(drivername="postgresql", database="postgres", query={}).render_as_string(hide_password=False)
+    ssl = base.query.get("ssl")
+
+    async def create() -> None:
+        import asyncpg  # pyright: ignore[reportMissingTypeStubs]
+
+        conn = await asyncpg.connect(admin, ssl=ssl)
+        try:
+            if not await conn.fetchval("SELECT 1 FROM pg_database WHERE datname = $1", name):
+                quoted = name.replace('"', '""')
+                try:
+                    await conn.execute(f'CREATE DATABASE "{quoted}"')
+                except asyncpg.DuplicateDatabaseError:
+                    pass  # created by another process since the check
+        finally:
+            await conn.close()
+
+    import asyncio
+
+    asyncio.run(create())
+    return base.set(database=name).render_as_string(hide_password=False)
+
+
+def _worker_redis(url: str, number: int) -> str:
+    """`url` pointing at Redis db `number + 1` (db 0 stays for serial runs)."""
+    from urllib.parse import parse_qsl, urlencode, urlsplit
+
+    workers = int(os.environ.get("PYTEST_XDIST_WORKER_COUNT", number + 1))
+    if workers > 15:
+        raise pytest.UsageError(
+            f"TEST_REDIS_URL gives each xdist worker its own Redis db, and Redis has 16: run at most 15 workers (-n 15), not {workers}"
+        )
+    db = number + 1
+    parts = urlsplit(url)
+    if parts.scheme == "unix":  # the path is the socket; the db is a query parameter
+        query = [(key, value) for key, value in parse_qsl(parts.query) if key != "db"] + [("db", str(db))]
+        return parts._replace(query=urlencode(query)).geturl()
+    return parts._replace(path=f"/{db}").geturl()
+
+
 @pytest.fixture(autouse=True)
 def configured_models() -> None:
     """Every test starts with the model registry configured for every feature (the 0001 suite's

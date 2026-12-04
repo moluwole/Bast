@@ -44,6 +44,7 @@ dev = [
     "Bast[all,bench,docs]",
     "pytest>=9.2",
     "pytest-asyncio>=1.5",
+    "pytest-xdist>=3.8",  # `pytest -n auto`: CI runs the suite across every CPU
     "httpx>=0.29",
     "pyright>=1.1.414",
 ]

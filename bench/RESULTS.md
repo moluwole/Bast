@@ -128,8 +128,8 @@ and writing the audit row without a session of its own). Nothing has been tuned 
 
 ## Caller resolution, step 1 (one lookup, one query)
 
-Step 1 of the request-session work (commit `2527944`): the user, the membership and the `X-Organization` check are resolved in one
-lookup session with one query, instead of two serial ORM queries. The ladder was re-run at rungs 2 to 5 the way Phase 1
+Step 1 of the request-session work (commit `2527944`): the user, the membership and the `X-Organization` check are
+resolved in one lookup session with one query, instead of two serial ORM queries. The ladder was re-run at rungs 2 to 5 the way Phase 1
 ran it (same Docker Desktop VM and laptop, `python -m bench.ladder.run --runs 3 --duration 15 --connections 64
 --rungs 2-5`, 3 runs of 15 s per endpoint and app, medians). Raw numbers: `bench/ladder/results-caller-step1.json`;
 the Phase 1 numbers (the table above) stay in `bench/ladder/baseline.json`, which this run does not replace (it
@@ -293,7 +293,8 @@ closing it is outside this plan.
 
 Rung 2 (`database` only: no caller step, no audit log) was 15% (list) and 7% (approve) behind FastAPI after step 2.
 Nothing in rung 2 resolves a caller, so the gap was somewhere else. This section says where it was, what changed, and
-what the ladder shows now. The A/B numbers are in the PR description.
+what the ladder shows now. The A/B numbers are in the description of
+[pull request 38](https://github.com/moluwole/Bast/pull/38).
 
 ### Where the gap was
 

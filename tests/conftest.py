@@ -48,21 +48,34 @@ def pytest_configure(config: pytest.Config) -> None:
 
 
 def _worker_database(url: str, worker: str) -> str:
-    """`url` naming the database `<name>_<worker>` on the same Postgres server, created if missing."""
+    """`url` naming the database `<name>_<worker>` on the same Postgres server, created if missing.
+
+    The worker databases are kept between runs (a local server collects `<name>_gw0`, `_gw1`, ...)."""
     from sqlalchemy.engine import make_url
 
     base = make_url(url)
     if not base.drivername.startswith("postgresql"):
         return url  # a SQLite file is per test already
+    if not base.database:
+        raise pytest.UsageError("TEST_DATABASE_URL must name a database to run under pytest -n")
     name = f"{base.database}_{worker}"
+    # Create it from the `postgres` maintenance database, so the URL's own database need not exist. The
+    # URL's query holds SQLAlchemy dialect options (prepared_statement_cache_size, ...) that asyncpg would
+    # send to the server as settings: connect with the server address and credentials only.
+    admin = base.set(drivername="postgresql", database="postgres", query={}).render_as_string(hide_password=False)
+    ssl = base.query.get("ssl")
 
     async def create() -> None:
         import asyncpg  # pyright: ignore[reportMissingTypeStubs]
 
-        conn = await asyncpg.connect(base.set(drivername="postgresql").render_as_string(hide_password=False))
+        conn = await asyncpg.connect(admin, ssl=ssl)
         try:
             if not await conn.fetchval("SELECT 1 FROM pg_database WHERE datname = $1", name):
-                await conn.execute(f'CREATE DATABASE "{name}"')
+                quoted = name.replace('"', '""')
+                try:
+                    await conn.execute(f'CREATE DATABASE "{quoted}"')
+                except asyncpg.DuplicateDatabaseError:
+                    pass  # created by another process since the check
         finally:
             await conn.close()
 
@@ -74,12 +87,19 @@ def _worker_database(url: str, worker: str) -> str:
 
 def _worker_redis(url: str, number: int) -> str:
     """`url` pointing at Redis db `number + 1` (db 0 stays for serial runs)."""
-    from urllib.parse import urlsplit
+    from urllib.parse import parse_qsl, urlencode, urlsplit
 
+    workers = int(os.environ.get("PYTEST_XDIST_WORKER_COUNT", number + 1))
+    if workers > 15:
+        raise pytest.UsageError(
+            f"TEST_REDIS_URL gives each xdist worker its own Redis db, and Redis has 16: run at most 15 workers (-n 15), not {workers}"
+        )
     db = number + 1
-    if db > 15:
-        raise pytest.UsageError(f"Redis has 16 dbs: run at most 15 xdist workers with TEST_REDIS_URL (-n 15), not {number + 1}")
-    return urlsplit(url)._replace(path=f"/{db}").geturl()
+    parts = urlsplit(url)
+    if parts.scheme == "unix":  # the path is the socket; the db is a query parameter
+        query = [(key, value) for key, value in parse_qsl(parts.query) if key != "db"] + [("db", str(db))]
+        return parts._replace(query=urlencode(query)).geturl()
+    return parts._replace(path=f"/{db}").geturl()
 
 
 @pytest.fixture(autouse=True)

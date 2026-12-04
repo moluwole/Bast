@@ -118,6 +118,15 @@ jobs:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
           cache-dependency-glob: uv.lock
+      # The fixtures create and drop every table for each test, so the suite waits mostly on disk syncs.
+      # The data is thrown away with the container: skip them (about a quarter off the run).
+      - name: Turn off Postgres durability
+        run: >-
+          docker exec ${{ job.services.postgres.id }} psql -U postgres -q
+          -c "ALTER SYSTEM SET fsync = off"
+          -c "ALTER SYSTEM SET synchronous_commit = off"
+          -c "ALTER SYSTEM SET full_page_writes = off"
+          -c "SELECT pg_reload_conf()"
       - run: uv sync --locked --extra dev --extra postgres
       - run: uv run pytest -n auto  # one worker per CPU; tests/conftest.py gives each its own Postgres database and Redis db
 

@@ -226,7 +226,9 @@ the scan.
   ```
 
   `ROLLBACK IMMEDIATE` rolls back every open transaction on that database, so run it when it is quiet.
-  `panther migration:*` does **not** make this check. SNAPSHOT isolation is not supported (it fails
+  `panther migration:*` does **not** make this check: a migration changes the schema and runs no
+  actions or requests, so it never meets the read-waits-on-write problem RCSI prevents, and the database
+  can be migrated before RCSI is turned on. SNAPSHOT isolation is not supported (it fails
   with SQL Server error 3960): use only the read committed setting.
 - **SQL Server runs its driver calls on threads of its own.** aioodbc blocks a thread for every call,
   a lock wait included. Each SQL Server engine has a thread for every connection the pool can open

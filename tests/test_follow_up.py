@@ -254,6 +254,11 @@ async def app(tmp_path: Path, fresh_process: None) -> AsyncIterator[Bast]:
                     )
                 if shape == "plain":
                     raise RuntimeError("not a refusal")
+                if shape == "caused":
+                    try:
+                        raise LookupError("the refusal's own cause")
+                    except LookupError as cause:
+                        raise refusal(NotFound, "grouped-caused") from cause
 
             async with asyncio.TaskGroup() as group:
                 group.create_task(child())
@@ -573,11 +578,11 @@ async def test_an_error_converted_in_an_except_block_runs_only_its_own_follow_up
 
 
 async def test_a_refusal_inside_an_exception_group_runs_its_follow_ups(app: Bast) -> None:
-    """Probe F: a TaskGroup child refuses; the refusal leaves the pipeline (the group as its cause) and
+    """Probe F: a TaskGroup child refuses; the refusal leaves the pipeline (the group as its context) and
     its follow-up runs once."""
     with pytest.raises(Unauthenticated) as raised:
         await _internal("refuses_in_a_task_group")
-    assert isinstance(raised.value.__cause__, ExceptionGroup)
+    assert isinstance(raised.value.__context__, ExceptionGroup)
     assert FOLLOW_UPS == ["grouped"]
     assert await _audit() == [
         ("test.grouped", "succeeded", None),
@@ -634,9 +639,19 @@ async def test_a_grouped_refusal_raises_as_itself_on_the_internal_door(app: Bast
     with pytest.raises(raised) as caught:
         await _internal("refuses_in_groups", {"shape": shape})
     if raised is not ExceptionGroup:
-        assert isinstance(caught.value.__cause__, ExceptionGroup)  # the group stays visible
+        assert isinstance(caught.value.__context__, ExceptionGroup)  # the group stays visible
     assert FOLLOW_UPS == GROUPED[shape][4]
     assert await _audit() == _grouped_audit(shape)
+
+
+async def test_a_grouped_refusal_keeps_its_own_cause(app: Bast) -> None:
+    """The unwrap does not overwrite the refusal's `__cause__`: the group is its `__context__` instead."""
+    with pytest.raises(NotFound) as caught:
+        await _internal("refuses_in_groups", {"shape": "caused"})
+    assert isinstance(caught.value.__cause__, LookupError)
+    assert str(caught.value.__cause__) == "the refusal's own cause"
+    assert isinstance(caught.value.__context__, ExceptionGroup)
+    assert FOLLOW_UPS == ["grouped-caused"]
 
 
 async def test_a_cancellation_during_a_follow_up_s_audit_keeps_its_events_and_logs_the_skipped(

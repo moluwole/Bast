@@ -17,7 +17,7 @@ handlers nor anything else after the audit hold its connection.
 What is audited (when the action mutates, or opts in with `audit_reads`): a completed action as
 "succeeded"; a PolicyDenied (at any point) as "denied"; any other exception, cancellation
 included, as "failed" with its class name. A refusal (BastError) that leaves the action alone in an
-exception group (a TaskGroup child's) is treated as itself, the group as its cause; a group of several
+exception group (a TaskGroup child's) is treated as itself, the group as its context; a group of several
 errors, or of one that is not a refusal, stays the group. A non-mutating action that attempts a write is refused
 (ConfigurationError) and audited as "failed" even without `audit_reads`. Invalid input and a record that is not found while
 loading are not audited: nothing was attempted yet. Audit entries go to the audit hook (`bast.hooks`); with none installed nothing is audited. Audit
@@ -134,10 +134,11 @@ async def run_action(
                         record_id = _record_id(result)
                     result = rendered
         except Exception as exc:
-            # A TaskGroup child's refusal, alone in its group: the action refused (the group stays its cause).
+            # A TaskGroup child's refusal, alone in its group: the action refused. A plain raise keeps
+            # the refusal's own `__cause__`; the group stays visible as its `__context__`.
             refusal = _sole_refusal(exc)
             if refusal is not None:
-                raise refusal from exc
+                raise refusal
             # A unique/foreign-key/check violation or a value the database rejects: the caller's
             # input, but never the database's message, which can quote table names and values.
             provider = get_hooks().session

@@ -11,7 +11,7 @@ from typing import Any
 from bast import Action, Context, Job, policy
 from bast._context import Actor, Via
 from bast.auth import User
-from bast.errors import InvalidInput, NotFound, NotRetryable
+from bast.errors import InvalidInput, NotFound, NotRetryable, PolicyDenied
 
 
 @dataclass(frozen=True)
@@ -119,8 +119,9 @@ class AlwaysFails(Job):
 
 
 class RefusesInAGroup(Job):
-    """A TaskGroup child refuses: with NotFound (`not_found`), InvalidInput (`invalid`), or two
-    children both refuse (`several`), so an exception group leaves the job."""
+    """A TaskGroup child refuses, so an exception group leaves the job: with NotFound (`not_found`),
+    InvalidInput (`invalid`), InvalidInput inside nested groups (`nested`), PolicyDenied (`denied`), two
+    refusals (`several`), or an error that is not a refusal (`plain`)."""
 
     policy = "jobs.anyone"
     retries = 2
@@ -134,6 +135,12 @@ class RefusesInAGroup(Job):
                 raise NotFound("gone")
             if shape == "invalid":
                 raise InvalidInput("wrong")
+            if shape == "nested":
+                raise ExceptionGroup("inner", [ExceptionGroup("innermost", [InvalidInput("wrong")])])
+            if shape == "plain":
+                raise RuntimeError("not a refusal")
+            if shape == "denied":
+                raise PolicyDenied("not allowed")
             raise ExceptionGroup("several", [NotFound("gone"), InvalidInput("wrong")])
 
         async with asyncio.TaskGroup() as group:

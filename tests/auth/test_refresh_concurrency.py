@@ -14,6 +14,7 @@ import pytest
 
 from bast._context import context, system
 from bast.auth import RefreshToken, decode_access_token, hash_token
+from bast.auth import actions as auth_actions
 from bast.auth.actions import Refresh, locked_lookup
 from bast.database import Database
 from bast.errors import Unauthenticated
@@ -53,6 +54,37 @@ async def test_concurrent_refresh_rotates_once(database: Database) -> None:
     assert not any(isinstance(r, Exception) and not isinstance(r, Unauthenticated) for r in results)
 
 
+async def test_concurrent_refresh_survives_a_new_token_that_sorts_before_the_old_one(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The winner's new token lands in the index gap just before the token both requests lock, while
+    the loser is already queued for that lock (the interleaving CI hit by chance on MariaDB).
+
+    Locking through the unique `token_hash` index left a next-key lock (record plus the gap before it)
+    on MariaDB: the winner's insert into that gap then waited on the loser's queued request, and the
+    loser on the winner's lock, a deadlock (1213). One request must still win, the other be refused."""
+    first = await register()
+    old_hash = hash_token(first["refresh_token"])
+    plaintext = next(p for p in (f"sorts-first-{i}" for i in range(10_000)) if hash_token(p) < old_hash)
+    monkeypatch.setattr(auth_actions, "new_opaque_token", lambda: (plaintext, hash_token(plaintext)))
+    issue = auth_actions._issue_tokens  # pyright: ignore[reportPrivateUsage]
+
+    async def issue_after_the_loser_queues(user_id: int) -> dict[str, Any]:
+        await asyncio.sleep(0.3)  # the winner holds the lock; the loser's locking read is now waiting on it
+        return await issue(user_id)
+
+    monkeypatch.setattr(auth_actions, "_issue_tokens", issue_after_the_loser_queues)
+
+    results = await asyncio.wait_for(
+        asyncio.gather(*(_refresh(first["refresh_token"]) for _ in range(2))), timeout=20
+    )
+
+    assert not any(isinstance(r, Exception) and not isinstance(r, Unauthenticated) for r in results), results
+    winners = [r for r in results if isinstance(r, dict)]
+    assert len(winners) == 1, results
+    assert winners[0]["refresh_token"] == plaintext
+
+
 @pytest.mark.parametrize(
     ("dialect", "clause"),
     [
@@ -68,7 +100,7 @@ def test_token_lookup_locks_the_row_on_every_dialect(dialect: str, clause: str) 
     from sqlalchemy.dialects import mssql, mysql, postgresql
 
     target = {"postgresql": postgresql, "mysql": mysql, "mariadb": mysql, "mssql": mssql}[dialect].dialect()
-    assert clause in str(locked_lookup(RefreshToken, "x").compile(dialect=target))
+    assert clause in str(locked_lookup(RefreshToken, 1).compile(dialect=target))
 
 
 def test_row_lock_statement_lives_in_the_dialect_helper() -> None:

@@ -102,15 +102,26 @@ async def _issue_tokens(user_id: int) -> dict[str, Any]:
     return {"access_token": issue_access_token(user_id), "refresh_token": plaintext, "token_type": "bearer"}
 
 
-def locked_lookup(model: type[Model], token_hash: str) -> Select[Any]:
-    """The statement that reads the row of `model` with this token hash and locks it until the action ends."""
+def locked_lookup(model: type[Model], row_id: int) -> Select[Any]:
+    """The statement that reads the row of `model` with this primary key and locks it until the action ends."""
     table = model.__table__
-    return for_update(select(model).where(table.c.token_hash == token_hash), table)
+    return for_update(select(model).where(table.c.id == row_id), table)
 
 
 async def locked_by_hash[M: Model](ctx: Context, model: type[M], token_hash: str) -> M | None:
-    """The row of `model` with this token hash, locked for update until the action ends."""
-    result = await ctx.session.execute(locked_lookup(model, token_hash))
+    """The row of `model` with this token hash, locked for update until the action ends.
+
+    The hash finds the id without a lock; the row is then locked by primary key. A locking read through
+    the unique `token_hash` index takes a next-key lock on MariaDB (the record and the gap before it):
+    the winner of a concurrent refresh then inserts its new token into that gap while the loser is
+    queued for the same lock, and InnoDB reports a deadlock (1213). A primary-key lock covers the row
+    alone, and new rows are appended after it. The locking read returns the latest committed row."""
+    table = model.__table__
+    found = await ctx.session.execute(select(table.c.id).where(table.c.token_hash == token_hash))
+    row_id = found.scalar_one_or_none()
+    if row_id is None:
+        return None
+    result = await ctx.session.execute(locked_lookup(model, row_id))
     return result.scalars().first()
 
 

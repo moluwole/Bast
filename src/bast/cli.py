@@ -61,7 +61,7 @@ from granian import Granian
 from granian.constants import Interfaces
 from pydantic import TypeAdapter, ValidationError
 
-from bast._naming import slugify, snake_case
+from bast._naming import pluralize, slugify, snake_case
 from bast.app import Bast
 from bast.config import load_features
 from bast.errors import ConfigurationError
@@ -510,24 +510,30 @@ def _pascal_case(name: str) -> str:
     return pascal
 
 
-def _plural(noun: str) -> str:
-    if re.search(r"[^aeiou]y$", noun):
-        return noun[:-1] + "ies"
-    if re.search(r"(s|x|z|ch|sh)$", noun):
-        return noun + "es"
-    return noun + "s"
+_BUILT_IN_POLICIES = frozenset({"public", "authenticated"})
+
+
+def _already_plural(noun: str) -> bool:
+    """`orders` is plural; `address`, `status` and `analysis` are not."""
+    return noun.endswith("s") and not noun.endswith(("ss", "us", "is"))
 
 
 def _policy_name(snake: str) -> str:
-    """`approve_order` -> `orders.approve`: the verb is the first word, the noun the rest."""
+    """`approve_order` -> `orders.approve`: the verb is the first word, the noun the rest, made plural as
+    `Meta.plural` makes a model's (`list_orders` -> `orders.list`). One word has no noun: `ping` -> `ping`."""
     verb, _, noun = snake.partition("_")
-    return f"{_plural(noun or verb)}.{verb}"
+    if not noun:
+        return verb
+    return f"{noun if _already_plural(noun) else pluralize(noun)}.{verb}"
 
 
 def _create(kind: str, name: str, *, keep_existing: bool = False) -> None:
     """Write the file for `kind`; an existing file is an error, or left alone with `keep_existing`."""
     class_name = _pascal_case(name)
     snake = snake_case(class_name)
+    policy_name = _policy_name(snake)
+    if kind != "model" and policy_name in _BUILT_IN_POLICIES:
+        raise click.UsageError(f"{name!r} would name its policy {policy_name!r}, a built-in policy; pick another name.")
     directory = Path.cwd() / _CREATE_DIRECTORIES[kind]
     target = directory / f"{snake}.py"
     relative = target.relative_to(Path.cwd())
@@ -547,8 +553,8 @@ def _create(kind: str, name: str, *, keep_existing: bool = False) -> None:
     text = Template(_template("create", f"{kind}.py.tmpl")).substitute(
         class_name=class_name,
         snake_name=snake,
-        snake_plural=_plural(snake),
-        policy_name=_policy_name(snake),
+        snake_plural=pluralize(snake),
+        policy_name=policy_name,
     )
     target.write_text(text, encoding="utf-8")
     click.echo(f"Created {relative}")
@@ -573,7 +579,13 @@ def create_model(name: str) -> None:
 @main.command("create:action")
 @click.argument("name")
 def create_action(name: str) -> None:
-    """Write actions/<name>.py with an action class NAME, and its policy stub unless one exists."""
+    """Write actions/<name>.py with an action class NAME, and its policy stub unless one exists.
+
+    The policy is named "<plural noun>.<verb>", as a model's are "<Meta.plural>.<operation>": the first
+    word of NAME is the verb and the rest the noun, so ApproveOrder is "orders.approve" and ListOrders
+    "orders.list" (a last word ending in -s, other than -ss, -us or -is, is taken as already plural).
+    A one-word NAME has no noun and names the policy after itself: Ping is "ping".
+    """
     _create("action", name)
     _create("policy", name, keep_existing=True)
 
@@ -581,7 +593,13 @@ def create_action(name: str) -> None:
 @main.command("create:policy")
 @click.argument("name")
 def create_policy(name: str) -> None:
-    """Write policies/<name>.py with the policy for the action or model operation NAME."""
+    """Write policies/<name>.py with the policy for the action or model operation NAME.
+
+    The policy is named "<plural noun>.<verb>", as a model's are "<Meta.plural>.<operation>": the first
+    word of NAME is the verb and the rest the noun, so ApproveOrder is "orders.approve" and ListOrders
+    "orders.list" (a last word ending in -s, other than -ss, -us or -is, is taken as already plural).
+    A one-word NAME has no noun and names the policy after itself: Ping is "ping".
+    """
     _create("policy", name)
 
 

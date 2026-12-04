@@ -111,7 +111,7 @@ def test_create_action_is_picked_up_without_registration(new_project: Path) -> N
     assert (new_project / "actions" / "ping.py").is_file()
     assert (new_project / "policies" / "ping.py").is_file()  # the paired policy stub
     assert "policies/ping.py" in result.output
-    assert 'policy = "pings.ping"' in (new_project / "actions" / "ping.py").read_text()
+    assert 'policy = "ping"' in (new_project / "actions" / "ping.py").read_text()  # one word: no noun
     # The project starts with no other edit, and the stub (signed-in callers only) guards the action.
     served = _python(
         new_project,
@@ -171,6 +171,35 @@ def test_create_refuses_to_overwrite(new_project: Path) -> None:
         assert again.exit_code != 0
         assert "already exists" in again.output
         assert file.read_text() == "# edited"
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("Ping", "ping"),  # one word is the verb alone: there is no noun to invent
+        ("Order", "order"),
+        ("ApproveOrder", "orders.approve"),
+        ("ListOrders", "orders.list"),  # an already-plural noun is not pluralised again
+        ("CreateOrderNote", "order_notes.create"),  # the OrderNote model's own plural, as its CRUD policies
+        ("ListOrderItems", "order_items.list"),
+        ("UpdateAddress", "addresses.update"),
+        ("UpdateStatus", "statuses.update"),
+    ],
+)
+def test_create_policy_names_the_noun_then_the_verb(new_project: Path, name: str, expected: str) -> None:
+    result = runner.invoke(main, ["create:policy", name])
+    assert result.exit_code == 0, result.output
+    written = next(p for p in (new_project / "policies").iterdir() if p.name != "__init__.py")
+    assert f'@policy("{expected}")' in written.read_text()
+
+
+@pytest.mark.parametrize("name", ["Public", "Authenticated"])
+def test_create_refuses_a_built_in_policy_name(new_project: Path, name: str) -> None:
+    result = runner.invoke(main, ["create:action", name])
+    assert result.exit_code != 0
+    assert "built-in policy" in result.output
+    assert list((new_project / "actions").iterdir()) == [new_project / "actions" / "__init__.py"]
+    assert list((new_project / "policies").iterdir()) == [new_project / "policies" / "__init__.py"]
 
 
 def test_create_rejects_unusable_names(new_project: Path) -> None:

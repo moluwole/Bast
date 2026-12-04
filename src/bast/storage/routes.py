@@ -8,7 +8,8 @@ is looked at, so a bad, expired, tampered or other-path link (or an unknown disk
 The refusals are byte-identical; their timing is not (an unknown disk is refused before any
 signature is computed), which tells a prober only whether a disk name is served. Every response
 of these routes, refusals and errors included, sends `X-Content-Type-Options: nosniff` and
-`Cache-Control: private, no-store`.
+`Cache-Control: private, no-store`: a method other than GET, HEAD or PUT is a 405 with `Allow`, and
+a file that cannot be read or written (an OSError) is a fixed 500 naming no path.
 
 Downloads open the file once (its size is taken from that handle, so a put replacing it meanwhile
 cannot make the length and the body disagree), stream it, and always send
@@ -46,6 +47,8 @@ from bast.storage.headers import attachment, response_content_type, served_inlin
 from bast.storage.local import LocalDisk
 
 PATH: Final = "/storage/{disk}/{path:path}"
+_ALLOWED: Final = ("GET", "HEAD", "PUT")
+_EVERY_METHOD: Final = ("GET", "HEAD", "PUT", "POST", "DELETE", "PATCH", "OPTIONS", "TRACE", "CONNECT")
 _ALWAYS: Final = {"X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store"}
 
 _GET_PARAMS: Final = frozenset({"expires", "signature", "filename"})
@@ -64,7 +67,8 @@ def storage_routes(disks: Mapping[str, LocalDisk]) -> list[Route]:
         response.headers.update(_ALWAYS)  # every answer, refusals and errors included
         return response
 
-    return [Route(PATH, endpoint, methods=["GET", "PUT"])]  # Starlette adds HEAD to GET
+    # Every method reaches `_serve`, so a 405 carries the same headers as every other answer.
+    return [Route(PATH, endpoint, methods=list(_EVERY_METHOD))]
 
 
 def _forbidden() -> Response:
@@ -88,6 +92,17 @@ def _params(request: Request, allowed: frozenset[str]) -> dict[str, str] | None:
 
 
 async def _serve(disks: Mapping[str, LocalDisk], uploading: set[tuple[str, str]], request: Request) -> Response:
+    if request.method not in _ALLOWED:
+        response = _error(405, "method_not_allowed", "This link takes GET, HEAD or PUT")
+        response.headers["Allow"] = ", ".join(_ALLOWED)
+        return response
+    try:
+        return await _serve_link(disks, uploading, request)
+    except OSError:  # unreadable or unwritable (permissions, a failing disk): no path or errno shown
+        return _error(500, "internal_error", "The file could not be read or written")
+
+
+async def _serve_link(disks: Mapping[str, LocalDisk], uploading: set[tuple[str, str]], request: Request) -> Response:
     upload = request.method == "PUT"
     params = _params(request, _PUT_PARAMS if upload else _GET_PARAMS)
     disk = disks.get(request.path_params["disk"])

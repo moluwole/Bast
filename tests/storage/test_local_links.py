@@ -764,7 +764,26 @@ async def test_every_route_response_sends_nosniff_and_no_store(disk: LocalDisk, 
         await client.put(upload.url, content=b"too long", headers=dict(upload.headers)),  # 413
         await client.get("/storage/nope/a.txt?expires=1&signature=x"),                    # 403, unknown disk
     ]
-    assert [r.status_code for r in responses] == [200, 200, 403, 404, 200, 400, 413, 403]
+    responses.append(await client.post(download))                                        # 405
+    responses.append(await client.delete(download))                                      # 405
+    assert responses[-1].headers["allow"] == "GET, HEAD, PUT"
+    unreadable = disk._root / "files" / "a.txt"  # pyright: ignore[reportPrivateUsage]
+    unreadable.chmod(0)
+    try:
+        responses.append(await client.get(download))                                     # 500, an OSError
+    finally:
+        unreadable.chmod(0o644)
+    locked = disk._root / "files"  # pyright: ignore[reportPrivateUsage]
+    locked.chmod(0o500)
+    try:
+        writable = await disk.upload_link("locked.txt", content_type="text/plain", max_bytes=3)
+        responses.append(await client.put(writable.url, content=b"ok", headers=dict(writable.headers)))  # 500
+    finally:
+        locked.chmod(0o755)
+    assert [r.status_code for r in responses] == [200, 200, 403, 404, 200, 400, 413, 403, 405, 405, 500, 500]
+    for failed in responses[-2:]:
+        assert failed.json() == {"error": {"code": "internal_error", "message": "The file could not be read or written", "details": None}}
+        assert "a.txt" not in failed.text and "locked" not in failed.text and "Errno" not in failed.text
     for response in responses:
         assert response.headers["x-content-type-options"] == "nosniff"
         assert response.headers["cache-control"] == "private, no-store"

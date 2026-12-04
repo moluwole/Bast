@@ -212,7 +212,6 @@ GraphQL query with `curl`.
 - [`docs/quickstart.md`](docs/quickstart.md): install, run and call the shop.
 - [`docs/modules.md`](docs/modules.md): the features (jobs and workers included), what each needs and gives, and the `panther` commands.
 - [`examples/shop`](examples/shop): the reference app, with its own README (model, roles, policies, audit).
-- [`design/`](design/): the design documents: what Core guarantees and why.
 - [`bench/RESULTS.md`](bench/RESULTS.md): a first performance baseline against FastAPI, with how it was measured.
 
 ## Known limitations

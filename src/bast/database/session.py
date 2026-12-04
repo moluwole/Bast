@@ -11,8 +11,8 @@ Listeners on `BastSession` watch what the session runs:
 - with `audit_writes`, a context that wrote records one audit entry once its transaction has ended
   (ruling R11), committed ("succeeded") or rolled back ("failed" with the error's class name).
 
-`DatabaseSessions.request()` gives a REST request one session on one connection (design 0003,
-step 2). The contexts that ask to join it (`join_request`: the shared caller lookup, then the
+`DatabaseSessions.request()` gives a REST request one session on one connection.
+The contexts that ask to join it (`join_request`: the shared caller lookup, then the
 action) run on it, one after the other and in one transaction: it begins with the first statement
 either runs and stays open between them, and the action commits or rolls it back where its own
 transaction would end. Each is the session's owning context while it runs. With an audit hook

@@ -221,6 +221,9 @@ jobs:
     env:
       TEST_DATABASE_URL: mssql+aioodbc://sa:Bast_Test_2026@localhost:1433/bast_test?driver=ODBC+Driver+18+for+SQL+Server&TrustServerCertificate=yes
       TEST_REDIS_URL: redis://localhost:6379/0
+      # ubuntu-24.04 ships CPython 3.12.3, whose email parser has a bug the other jobs' newer, uv-managed
+      # Python does not: never let uv pick the system interpreter.
+      UV_PYTHON_PREFERENCE: only-managed
     steps:
       - uses: actions/checkout@v4
       - name: Install the Microsoft ODBC Driver 18 for SQL Server

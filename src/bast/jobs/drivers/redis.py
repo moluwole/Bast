@@ -143,11 +143,16 @@ end
 """
 
 # KEYS: job, inflight, delayed, queue list. ARGV: id, envelope, queue, timeout, attempt,
-# not_before, now, then "push" (store this envelope) or "retry" (fenced on ARGV[9], the
-# delivery being retried; keeps the stored envelope), then status, its expiry time, its expiry in ms.
-# Returns 1, or 0 if a retry no longer holds the delivery (nothing changed).
+# not_before, now, then "push" (store this envelope, unless the job exists: waiting, in flight,
+# parked, or finished with its status kept) or "retry" (fenced on ARGV[9], the delivery being retried; keeps the
+# stored envelope), then status, its expiry time, its expiry in ms.
+# Returns 1, or 0 if a push found the job existing or a retry no longer holds the delivery
+# (nothing changed).
 _ENQUEUE: Final = _HELPERS + """
 if ARGV[8] == 'push' then
+  if redis.call('HEXISTS', KEYS[1], 'envelope') == 1 or redis.call('HEXISTS', KEYS[1], 'status_expires') == 1 then
+    return 0
+  end
   redis.call('HSET', KEYS[1], 'envelope', ARGV[2])
 else
   if not current(KEYS[1], KEYS[2], ARGV[1], ARGV[9]) then return 0 end

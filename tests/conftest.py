@@ -24,6 +24,10 @@ from bast.modules import install_modules
 APP_PACKAGES: Final = ("tests.apps.", "bench.ladder.bast_rungs.")
 """The modules `fresh_process` evicts: the test apps' and the benchmark ladder's Bast modules."""
 
+PROJECT_PACKAGES: Final = ("tests.", "bench.", "examples.")
+"""The repository's own non-framework modules: the only ones besides Bast's that declare models, actions,
+policies or event handlers at import. `fresh_process` evicts every one of them first imported inside it."""
+
 LOCK_TIMEOUT_MS: Final = 10_000
 """How long a statement may wait on a lock in the test suite on Postgres and SQL Server, which wait forever by default."""
 
@@ -221,7 +225,10 @@ def _is_framework(module: str) -> bool:
 def fresh_process() -> Iterator[None]:
     """Registries as a new process would have them before an app imports its modules: only Bast's
     own models and actions (other tests' modules registered theirs at collection), and no
-    `tests.apps` module imported, so building an app imports (and registers) its modules again."""
+    `tests.apps` module imported, so building an app imports (and registers) its modules again.
+
+    Afterwards, no project module (`PROJECT_PACKAGES`) first imported inside stays imported: the
+    registrations it made were forgotten, so the next import must make them again."""
 
     def framework_model(model: type[Model]) -> bool:
         return _is_framework(model.__module__)
@@ -229,7 +236,11 @@ def fresh_process() -> Iterator[None]:
     def test_apps() -> dict[str, ModuleType]:
         return {name: module for name, module in sys.modules.items() if name.startswith(APP_PACKAGES)}
 
+    def first_imported_inside(before: set[str]) -> list[str]:
+        return [name for name in sys.modules if name not in before and name.startswith(PROJECT_PACKAGES)]
+
     saved = test_apps()
+    stale_mappings = False
     with registry._registry_snapshot(keep=framework_model):  # pyright: ignore[reportPrivateUsage]
         for name, spec in list(actions.registry.items()):
             crud_model: type[Model] | None = getattr(spec.action_cls, "__bast_crud_model__", None)
@@ -237,12 +248,26 @@ def fresh_process() -> Iterator[None]:
                 del actions.registry[name]  # restored by `policy_registry`'s snapshot
         for name in saved:
             del sys.modules[name]
+        before = set(sys.modules)
         try:
             yield
         finally:
-            for name in test_apps():
+            # The snapshots forget what the modules imported inside registered (models here; actions,
+            # policies and event handlers in `policy_registry`'s). A module that stayed imported would never
+            # register them again (`tests.support.shop_models` first imported by an app built here left
+            # the next test with no `Order`): every project module first imported inside goes too.
+            first_imported = set(first_imported_inside(before))
+            stale_mappings = any(
+                model.__module__ in first_imported and model.__bast__.mapped for model in registry.models.values()
+            )
+            for name in {*test_apps(), *first_imported}:
                 del sys.modules[name]
             sys.modules.update(saved)
+    if stale_mappings:
+        # Their models were mapped, and a forgotten model stays mapped until the next start-over: importing
+        # the module again would map a second class of the same name and module. Start over now; the next
+        # `configure()` builds every registered model afresh.
+        registry._start_over()  # pyright: ignore[reportPrivateUsage]
 
 
 @pytest.fixture(autouse=True)

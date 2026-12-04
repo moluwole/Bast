@@ -5,8 +5,10 @@ of those classes. A class needs its own docstring; a method may inherit one. An 
 action's class docstring, which is also its API description.
 """
 
+import ast
 import importlib
 import inspect
+import textwrap
 
 from bast import Action
 
@@ -21,6 +23,14 @@ PUBLIC_PACKAGES: tuple[str, ...] = (
 )
 
 
+def _source_docstring(cls: type) -> str | None:
+    """The docstring written in the class's own source, or None."""
+    tree = ast.parse(textwrap.dedent(inspect.getsource(cls)))
+    node = tree.body[0]
+    assert isinstance(node, ast.ClassDef)
+    return ast.get_docstring(node)
+
+
 def _missing_docstrings() -> list[str]:
     missing: list[str] = []
     for package_name in PUBLIC_PACKAGES:
@@ -29,9 +39,10 @@ def _missing_docstrings() -> list[str]:
             obj = getattr(package, name)
             if not (inspect.isclass(obj) or inspect.isfunction(obj)):
                 continue
-            # A class needs its own docstring: inherited, it would show its base's text (for an
-            # error class, Python's "Common base class for all non-exit exceptions").
-            own_doc = obj.__doc__ if inspect.isclass(obj) else inspect.getdoc(obj)
+            # A class needs its own docstring, read from its source as the reference reads it: an
+            # inherited one would show its base's text (for an error class, Python's "Common base
+            # class for all non-exit exceptions"), and a dataclass's `__doc__` is only its signature.
+            own_doc = _source_docstring(obj) if inspect.isclass(obj) else inspect.getdoc(obj)
             if not (own_doc and own_doc.strip()):
                 missing.append(f"{package_name}.{name}")
             if not inspect.isclass(obj):

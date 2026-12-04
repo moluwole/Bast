@@ -119,7 +119,8 @@ class Query[M: "Model"]:
     async def get(self) -> list[M]:
         """Run the query and return every matching record, in the query's order.
 
-        Scoped like every query: only the current organization's records that the actor's scopes allow.
+        Scoped like every query: the actor's scopes apply, and for a model that belongs to an
+        organization, only the current organization's records.
         """
         ctx = current_context()
         statement = self._select(ctx).order_by(*self._order_clauses(self._full_ordering()))

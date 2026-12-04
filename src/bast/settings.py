@@ -72,7 +72,7 @@ class Settings(BaseSettings):
     """The DigitalOcean Spaces access key (with STORAGE_DISK=spaces and no `config/storage.py`)."""
     spaces_secret: SecretStr | None = None
     spaces_region: str | None = None
-    """The Spaces region, such as nyc3; the endpoint is https://<region>.digitaloceanspaces.com unless SPACES_ENDPOINT says otherwise."""
+    """The Spaces region, such as nyc3; the endpoint is `https://<region>.digitaloceanspaces.com` unless SPACES_ENDPOINT says otherwise."""
     spaces_bucket: str | None = None
     spaces_endpoint: str | None = None
     spaces_path_style: bool = False

@@ -1,6 +1,6 @@
 # The kernel
 
-Import these from `bast`. They are always available; the database ones (models, queries, audit) need the `database` feature at run time.
+Import these from `bast`. They are always available; models and queries need the `database` feature at run time, and `AuditEntry` the `audit` feature.
 
 ::: bast.actions.Action
 

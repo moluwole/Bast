@@ -336,8 +336,10 @@ async def _is_reuse(ctx: Context, token: RefreshToken) -> bool:
     """Whether a revoked refresh token presented again is reuse: revoked by rotation, not yet expired, and of
     the user's current session generation (read under the user lock). A token revoked by a logout or a
     sign-out, an older generation's, or an expired one is not: refusing it plainly means a replay cannot
-    sign the user out again, and a client refreshing a token it logged out ends no other session."""
-    if token.revoked_reason != "rotated" or token.expires_at <= utcnow():
+    sign the user out again, and a client refreshing a token it logged out ends no other session.
+    A token with no reason was revoked before the upgrade that records one, and counts as rotated: that
+    fails safe, costing at most one extra sign-out per user."""
+    if token.revoked_reason not in ("rotated", None) or token.expires_at <= utcnow():
         return False
     user = await locked_user(ctx, token.user_id)
     return user is not None and (token.generation or 0) == generation_of(user)

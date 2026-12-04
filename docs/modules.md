@@ -6,7 +6,7 @@ policies, the pipeline, the REST and GraphQL doors, validation, errors, in-proce
 
 ```python
 # config/app.py
-features = ["database", "auth", "organizations", "audit", "jobs", "mail"]
+features = ["database", "auth", "organizations", "audit", "jobs", "mail", "storage"]
 ```
 
 A project with no `config/app.py` (or an empty list) is a kernel-only app: plain actions that take
@@ -18,7 +18,7 @@ start with a message naming the fix. It never waits for the first request:
 
 | Mistake | What Bast says (abridged) |
 |---|---|
-| A misspelled feature | `Unknown feature 'databse': the features are database, auth, organizations, audit, jobs, mail` |
+| A misspelled feature | `Unknown feature 'databse': the features are database, auth, organizations, audit, jobs, mail, storage` |
 | A missing dependency | `'auth' needs 'database': add it to features in config/app.py` |
 | A missing setting | `DATABASE_URL is not set: the 'database' feature needs it` |
 | A weak or missing key | `APP_KEY is not set: it signs access tokens`, `APP_KEY must be at least 32 bytes long` |
@@ -44,6 +44,7 @@ and a `.env` with a fresh `APP_KEY`.
 | `audit` | `database` | none beyond `database` | none |
 | `jobs` | nothing (`database` for jobs with record parameters) | `Bast[jobs]` with `QUEUE_DRIVER=redis` (the default); none with `memory` | `QUEUE_DRIVER`, `REDIS_URL`, `JOB_STATUS_RETENTION`, `JOB_VISIBILITY_MARGIN` |
 | `mail` | nothing (a delivering mailer needs a from address) | none for console and SMTP; `Bast[mailgun]`, `Bast[resend]` or `Bast[ses]` for those | `MAIL_MAILER`, `MAIL_FROM_ADDRESS`, `APP_KEY` (with `jobs`), `MAIL_HOST`, `MAIL_PORT`, `MAIL_USERNAME`, `MAIL_PASSWORD`, `MAILGUN_*`, `RESEND_KEY`, `SES_*` |
+| `storage` | nothing (a local disk needs `APP_KEY`, at least 32 bytes) | none for local disks; `Bast[s3]` for S3, Spaces, R2 and MinIO | `STORAGE_DISK`, `STORAGE_ROOT`, `APP_URL`, `APP_KEY`, `SPACES_*`, `UPLOAD_MAX_BYTES` (not read yet) |
 
 The kernel's own settings (`APP_NAME`, `DEBUG`, `DEFAULT_PAGE_SIZE`, `MAX_PAGE_SIZE`,
 `GRAPHQL_MAX_DEPTH`, `GRAPHQL_MAX_ROOT_FIELDS`, `GRAPHQL_MAX_RELATION_LOADS`, `GRAPHQL_IDE`) apply
@@ -664,6 +665,384 @@ Mail checks every address by one rule, and the `Email` input type used by regist
 invitations uses it too, so every address Bast accepts can be mailed. See the password reset note
 under [`auth`](#auth).
 
+## `storage`
+
+**Gives you:** files on named disks. You put a file, read it, stream it, delete it, and hand a
+client an expiring link to download a file or to upload one straight to the disk. There are two
+kinds of disk: `local` (a directory, for development and small apps) and `s3` (AWS S3, DigitalOcean
+Spaces, Cloudflare R2, MinIO). Your code asks for a disk by name and never cares which kind it got.
+Inside an organization, a disk only sees that organization's files.
+
+**Needs:** nothing in `features` beyond `"storage"` (add `organizations` and `auth` if you want
+files kept apart per organization). A local disk needs `APP_KEY` (at least 32 bytes): its links are
+signed with a key derived from it. An `s3` disk needs `pip install "Bast[s3]"`.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `STORAGE_DISK` | `local` | the default disk. Without `config/storage.py` it is `local` or `spaces`; with it, the name of one of its disks |
+| `STORAGE_ROOT` | `storage` | the `local` disk's directory (without `config/storage.py`), relative to the working directory when the app starts. Empty is refused |
+| `APP_URL` | `http://127.0.0.1:8000` | where the app is reached. Local links point here |
+| `SPACES_KEY`, `SPACES_SECRET`, `SPACES_REGION`, `SPACES_BUCKET` | none | the `spaces` disk (`STORAGE_DISK=spaces`, no `config/storage.py`). All four are required |
+| `SPACES_ENDPOINT` | `https://<region>.digitaloceanspaces.com` | the Spaces endpoint, if it is not the usual one |
+| `UPLOAD_MAX_BYTES` | `10485760` | declared, but nothing reads it yet: the size limit of an upload is the `max_bytes` you pass to `upload_link` (see [Uploads](#uploads)) |
+
+### Using a disk
+
+```python
+from datetime import timedelta
+
+from bast.storage import disk
+
+# in an action, a job or any async code, once the app is built (`data` is bytes)
+stored = await disk().put("reports/q1.csv", data, content_type="text/csv")   # bytes, or an async iterator of bytes
+stored.size, stored.content_type                                             # a StoredFile
+
+body = await disk().read("reports/q1.csv")           # all of it; FileNotFoundError when there is none
+async for chunk in disk().stream("reports/q1.csv"):  # in chunks of at most 64 KiB (chunk_size=...)
+    ...
+await disk().exists("reports/q1.csv")                # True or False
+await disk().size("reports/q1.csv")                  # bytes
+await disk().info("reports/q1.csv")                  # a StoredFile: size and content type
+await disk().delete("reports/q1.csv")                # a missing file is not an error
+
+url = await disk().download_link("reports/q1.csv", expires_in=timedelta(minutes=5), filename="q1.csv")
+link = await disk().upload_link("avatars/ada.png", content_type="image/png", max_bytes=2_000_000)
+```
+
+`disk()` is the default disk (`STORAGE_DISK`). `disk("media")` is the disk named `media`. A put
+replaces any file at the path, and a put that fails leaves no half-written file. A path is a
+relative path like `reports/q1.csv`. Bast refuses `..`, a leading `/`, a backslash, an empty
+segment, a control character and a percent-escape (`%2e`), with `ValueError`.
+
+The interface every disk implements is the `Disk` protocol in `bast.storage.base`. `bast.storage.disk`
+is the `disk()` function (so `from bast.storage import disk` gives you the function, and
+`from bast.storage.base import Disk` the type). Your own disk can prove itself with
+`bast.storage.testing.DiskContract`, the test suite the built-in disks pass.
+
+Here it is in an action. This one hands back a download link for an order's invoice (the shop
+example in [`examples/shop`](../examples/shop/README.md) has it):
+
+```python
+# examples/shop/actions.py (imports left out: Action, Context, NotFound, disk, timedelta)
+class OrderInvoiceLink(Action):
+    policy = "orders.get"
+    mutates = False
+
+    async def handle(self, ctx: Context, order: Order) -> InvoiceLink:
+        path = f"invoices/order-{order.id}.pdf"
+        if not await disk().exists(path):
+            raise NotFound("This order has no invoice")
+        url = await disk().download_link(path, expires_in=timedelta(minutes=5))
+        return InvoiceLink(url=url, expires_in=300)
+```
+
+### Disks and `config/storage.py`
+
+Without `config/storage.py` you get the `local` disk, plus `spaces` when `STORAGE_DISK=spaces`.
+For anything else, add `config/storage.py`. It defines `disks`, a dict of name to options:
+
+```python
+# config/storage.py
+import os
+
+disks = {
+    "local": {"driver": "local", "root": "storage"},
+    "media": {
+        "driver": "s3",
+        "bucket": "my-app-media",
+        "region": "nyc3",
+        "endpoint": "https://nyc3.digitaloceanspaces.com",
+        "key": os.environ["SPACES_KEY"],
+        "secret": os.environ["SPACES_SECRET"],
+    },
+}
+```
+
+`STORAGE_DISK` names the default (`STORAGE_DISK=media`). Every disk in the dict is built when the app
+starts.
+
+| Driver | Option | Meaning |
+|---|---|---|
+| `local` | `root` | required: the directory files live in (relative to the working directory at startup) |
+| `local` | `url` | where its links point (`APP_URL` by default) |
+| `s3` | `bucket` | required |
+| `s3` | `region` | for example `nyc3`, or `us-east-1` |
+| `s3` | `endpoint` | for a service that is not AWS. It must be `https` (plain `http` only to `localhost`, `127.0.0.1` or `::1`), so credentials never travel in the clear |
+| `s3` | `key`, `secret`, `token` | credentials. Give `key` and `secret` together, or neither to use AWS's standard chain (environment, `~/.aws`, instance and container roles, IRSA, SSO). A `SecretStr` works too |
+| `s3` | `profile` | an `~/.aws` profile for the chain |
+| `s3` | `path_style` | `True` puts the bucket in the URL path (MinIO). Otherwise a custom `endpoint` gets the bucket as a host name prefix, as Spaces and R2 document |
+| `s3` | `timeout` | seconds, for connecting and reading (default 30) |
+
+A disk name is part of every local link, so it is 1 to 64 ASCII letters, digits, `_` or `-`, starting
+with a letter or digit. A bad name, a missing or unknown option, an option of the wrong type, an
+unknown driver, a `STORAGE_DISK` that names no disk, the `s3` extra not installed, or a local disk
+without a usable `APP_KEY` stops startup with a message naming what to fix. Nothing waits for the first
+request.
+
+Two things that surprise people. `STORAGE_DISK=spaces` still builds the `local` disk as well, so it
+still needs an `APP_KEY` of at least 32 bytes. And an empty `STORAGE_ROOT` is refused (it would
+otherwise mean the working directory).
+
+### Local disk
+
+Files live under `root/files/`, and each file's content type next to them in `root/meta/`. Writes
+are atomic for anyone reading at the same time, but not crash-durable (no fsync). Keep `root`
+somewhere only your app can write.
+
+Bast serves local links itself, on `GET` and `PUT` `/storage/<disk>/<path>`. These routes need no
+sign-in and no organization header: the signature in the link is the permission. Anything wrong with
+a link (bad signature, expired, another path, another method, unknown disk, a path Bast refuses) is
+one and the same `403`, whether or not the file exists. Rotating `APP_KEY` makes every outstanding
+link invalid.
+
+### S3 and compatible services
+
+```python
+disks = {
+    "files": {"driver": "s3", "bucket": "my-app", "region": "eu-west-1"},   # credentials from AWS's chain
+}
+```
+
+Each file is one object, stored under its path as the key. A put is atomic per object, so a failed
+put leaves the old object in place. A stream bigger than 8 MiB is sent as a multipart upload in
+8 MiB parts, which is aborted if anything goes wrong. A process that dies in the middle leaves its
+parts behind (and the provider bills for them), so give the bucket a lifecycle rule that aborts
+incomplete multipart uploads after a few days.
+
+Errors name only the storage path, never the provider's own message, URL or key: a missing object is
+`FileNotFoundError`, a refusal by the provider (403, bad credentials) is `PermissionError`, and
+anything else (throttling, a 5xx, a missing bucket, a timeout) is `OSError`.
+
+The IAM permissions the disk uses, on `arn:aws:s3:::BUCKET/*` unless noted:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:AbortMultipartUpload"],
+      "Resource": "arn:aws:s3:::BUCKET/*"
+    },
+    {
+      "Effect": "Allow",
+      "Action": "s3:ListBucket",
+      "Resource": "arn:aws:s3:::BUCKET"
+    }
+  ]
+}
+```
+
+- `s3:GetObject` is needed to read, and also on every download link: Bast makes a `HEAD` request
+  (`head_object`) to learn the stored content type before it signs the link. Links are signed with
+  these credentials, so a link can only do what they can.
+- `s3:ListBucket` (on the bucket itself) is what makes a missing object a `404`. Without it S3
+  answers `403` for a missing object, and Bast reports `PermissionError` instead of
+  `FileNotFoundError`.
+- `s3:PutObject` covers a put, an upload link and the multipart calls (create, upload part,
+  complete). `s3:AbortMultipartUpload` lets a failed streamed put clean up after itself.
+- `s3:DeleteObject` is for `delete`.
+
+The disk keeps one client per event loop and rebuilds it when the disk is used from another loop (a
+worker, a test). The app closes its disks at shutdown. If you build an `S3Disk` yourself, call
+`await disk.close()` only after every use of it has finished, not while requests are still in
+flight.
+
+### DigitalOcean Spaces
+
+1. Create a Space in the region you want (say `nyc3`). Leave **File Listing** on *Restricted*.
+2. Make an access key for Spaces in the control panel. Prefer a key limited to this one Space, with
+   read, write and delete.
+3. Install the extra: `pip install "Bast[s3]"`.
+4. Set the environment (or `.env`):
+
+   ```sh
+   STORAGE_DISK=spaces
+   SPACES_KEY=...
+   SPACES_SECRET=...
+   SPACES_REGION=nyc3
+   SPACES_BUCKET=my-app-media
+   # SPACES_ENDPOINT=https://nyc3.digitaloceanspaces.com    (this is the default for the region)
+   APP_KEY=...          # still needed: the local disk is built as well
+   ```
+
+   Or use `config/storage.py` as above, which lets you have several disks.
+5. Add a lifecycle rule on the Space that deletes incomplete multipart uploads after a few days.
+6. If browsers will upload straight to the Space with an upload link, add a CORS rule that allows your
+   site's origin, the `PUT` method and the `Content-Type` header.
+
+Keep the files private. An upload link does not sign an `x-amz-acl` header (the link's signature
+covers the content type and nothing else about the ACL), and Bast never sends one, so every object
+takes the Space's default, which is private. Do not make the Space or its files public, and do not
+tell clients to add `x-amz-acl: public-read`. Anyone who needs a file gets it through
+`download_link`.
+
+### Links and lifetimes
+
+A link is a URL that works without signing in, until it expires.
+
+- A **download link** fetches one file. `disk().download_link(path, expires_in=..., filename=...)`.
+- An **upload link** sends one file with `PUT`. `disk().upload_link(path, expires_in=..., content_type=...,
+  max_bytes=...)` returns an `UploadLink`: the `url`, the `method` (always `PUT`), the `headers` the
+  client must send, and `expires_at`.
+
+`expires_in` is 15 minutes unless you say otherwise. It must be more than zero and at most 7 days
+(S3's own limit): anything else is `ValueError`. Make them as short as the job allows: five minutes
+for a button the user is about to click, an hour for a large upload.
+
+```python
+from datetime import timedelta
+
+link = await disk().upload_link(
+    "avatars/ada.png", expires_in=timedelta(minutes=10), content_type="image/png", max_bytes=2_000_000
+)
+# The client then sends:  PUT link.url   with the headers in link.headers   and the file as the body
+#   curl -X PUT -H "Content-Type: image/png" --data-binary @ada.png "<link.url>"
+```
+
+Links carry their signature in the URL, so treat them as secrets. Your web server, proxy and load
+balancer access logs record the full URL, and so can browsers, referrers and chat tools. Keep
+lifetimes short, do not paste links into tickets, and do not log them yourself. Bast never logs
+one.
+
+### Downloads
+
+Every download, local or S3, is served so that a stored file cannot run script on your site.
+
+- Local downloads always send `X-Content-Type-Options: nosniff`. (S3 cannot add that header to its
+  response. Its links instead force a safe `Content-Type` and, for anything not on the inline list, an
+  attachment, which is what stops a stored HTML or SVG file running on your origin.)
+- The type sent is the stored type, tidied (lowercase `type/subtype`). A `text/*` type keeps its
+  `charset` only if it is one of `utf-8`, `us-ascii`, `iso-8859-1`, `utf-16`, `utf-16le` or
+  `utf-16be`; any other charset is dropped. A stored type that does not parse, or none, is sent as
+  `application/octet-stream`. S3 links go one step further: a type that is not on the inline list
+  below is sent as `application/octet-stream` whatever was stored (a `text/csv` file downloads as an
+  octet-stream attachment), while a local download keeps the tidied type (and is still an attachment).
+- A file is shown **inline** only if its type is on the allowlist: PNG, JPEG, GIF, WebP and AVIF
+  images, PDF, `text/plain`, and any audio or video. Everything else (HTML, SVG, XML, JavaScript,
+  an unknown type) is an **attachment**: the browser saves it.
+- If the link was made with a `filename`, it is always an attachment, with that name (RFC 6266).
+  Without one, an attachment is named after the last part of the path.
+- Local downloads also send `Referrer-Policy: no-referrer`. S3 links also force
+  `Cache-Control: private, no-store` and `Content-Encoding: identity`. `identity` has been checked
+  on MinIO only, not yet on AWS, R2 or Spaces: if you use one of those, check that a stored
+  `Content-Encoding` does not leak into your downloads.
+- Local downloads do not support HTTP `Range` requests: a download is always the whole file.
+- A link does not prove the file exists. A local link to a missing file is a `404` when used.
+
+### Uploads
+
+An upload link is for one path, one content type and (locally) one size limit.
+
+- **Send exactly the type the link was made for.** The check compares the upload's `Content-Type`
+  to the signed one as plain text. A browser or client that adds a charset
+  (`text/plain; charset=utf-8` for a link made for `text/plain`) gets `400` from a local link. An S3
+  link has the type signed into it, so S3 itself refuses a different one (`403` on MinIO). Either
+  way, send exactly the type the link was signed for: set the header from `link.headers`, and do not
+  let the client choose.
+- **No quoted parameters.** A content type may be `type/subtype` or `type/subtype; name=value`,
+  each part a plain token. A quoted value (`text/plain; charset="utf-8"`), a comma, a space inside a
+  part, a control character, or more than 255 characters is refused with `ValueError`. If you take a
+  type from a client, normalise it first (strip what you do not want, then check it) before you
+  pass it to `put` or `upload_link`.
+- **Local links:** the body may not be larger than `max_bytes` (`413`, and nothing is stored; any
+  earlier file stays). A folder in the way (the path is a folder, or sits under a file) is `409`. A
+  local upload link **can be used again** until it expires: it is not one-shot. Each upload
+  replaces the file. Keep the lifetime short, or delete the file when you are done with it.
+- **S3 links:** the link is a presigned `PUT` with the content type signed, and S3 offers no way
+  to cap the size of a presigned `PUT`. `max_bytes` is checked to be above zero and is otherwise
+  ignored: **an S3 upload link has no size limit**. If size matters, check it with
+  `disk().size(path)` when you use the file, and delete the file if it is too big. Also, `UPLOAD_MAX_BYTES`
+  is not read by anything today, for local or S3, so set the limit yourself with `max_bytes`.
+
+### Organization scoping
+
+With `organizations` on, `disk()` inside an action (or any context acting in an organization)
+returns that organization's view of the disk. Every path is stored under `org-<id>/`, and links go
+only to paths under it:
+
+```python
+# in organization 7
+await disk().put("invoices/1.pdf", pdf)     # stored at org-7/invoices/1.pdf
+await disk().read("org-8/invoices/1.pdf")   # reads org-7/org-8/invoices/1.pdf: not found, never organization 8's file
+```
+
+The path is cleaned before the prefix is added, so `..`, a leading `/`, backslashes, control
+characters and percent-escapes are refused, and no spelling reaches another organization. The
+`StoredFile`s you get back, and the paths in them, are in the view's terms (without the prefix).
+A local link's URL does contain the full stored path (`/storage/local/org-7/invoices/1.pdf`), which
+is fine: it is signed.
+
+**Outside any organization, `disk()` is not scoped.** In system code, a job or a script (no
+organization in the context), `disk()` uses paths as given and can reach every organization's
+files. Tenant-facing code must therefore run with an organization, or ask for the view itself:
+
+```python
+view = disk().for_organization(7)    # organization 7's files, for system code
+```
+
+A view cannot be switched to another organization: `view.for_organization(7)` returns itself, and
+`view.for_organization(8)` raises `ValueError`. `close()` on a view does nothing (the disks belong
+to the app, which closes them at shutdown). Without `organizations`, nothing is scoped.
+
+### What is never logged
+
+- A key, secret or token, in any log line, error or `repr`. Config errors name the option and the
+  disk, never the value. A disk name, driver or `STORAGE_DISK` value is repeated only when it looks
+  like a name (letters, digits, `_`, `-`).
+- A link's signature or URL. Bast writes neither into a log nor into an error.
+- The provider's own error text, URLs or keys. S3 errors say the storage path and a short code,
+  and the provider's exception is not chained.
+- File contents. A line about a disk (a failed close, an abort that could not be done) names the
+  disk or the storage path and the kind of error, nothing else. Local OS errors name the storage
+  path, never the server's directory.
+
+Your own logs and your proxy's are another matter: see [Links and lifetimes](#links-and-lifetimes).
+
+### Testing against MinIO
+
+MinIO is S3 on your laptop. This is the image CI uses (MinIO's own images are archived, so it is
+pinned by digest):
+
+```sh
+docker run -d --rm --name bast-minio -p 9000:9000 \
+  -e MINIO_ROOT_USER=minioadmin -e MINIO_ROOT_PASSWORD=minioadmin123 \
+  bitnamilegacy/minio@sha256:451fe6858cb770cc9d0e77ba811ce287420f781c7c1b806a386f6896471a349c
+docker exec bast-minio mc alias set local http://localhost:9000 minioadmin minioadmin123
+docker exec bast-minio mc mb local/bast-dev
+```
+
+Point a disk at it in `config/storage.py`:
+
+```python
+disks = {
+    "local": {"driver": "local", "root": "storage"},
+    "minio": {
+        "driver": "s3",
+        "bucket": "bast-dev",
+        "region": "us-east-1",
+        "endpoint": "http://localhost:9000",   # plain http is allowed to localhost only
+        "key": "minioadmin",
+        "secret": "minioadmin123",
+        "path_style": True,
+    },
+}
+```
+
+and set `STORAGE_DISK=minio`. When you are done, `docker stop bast-minio` removes it (`--rm`).
+Bast's own S3 tests run against MinIO the same way: set
+`TEST_S3_URL=http://minioadmin:minioadmin123@127.0.0.1:9000` and run `pytest -m s3`.
+
+### Limits, in one place
+
+- Links are secrets; access logs record them.
+- Local upload links are reusable until they expire.
+- No `Range` requests on local downloads.
+- Upload `Content-Type` is compared exactly; quoted parameters are refused.
+- S3 upload links have no size limit; `UPLOAD_MAX_BYTES` is not read.
+- `Content-Encoding: identity` on S3 links is verified on MinIO only.
+- `disk()` outside an organization is unscoped.
+
 ## The `panther` command
 
 | Command | Does | Needs |
@@ -693,4 +1072,4 @@ deprecated alias of `panther`.
 
 ## Not here yet
 
-Only the six features above exist. File storage, notifications and reports are planned but not built.
+Only the seven features above exist. Notifications and reports are planned but not built.

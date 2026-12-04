@@ -1,21 +1,21 @@
 # The reference shop
 
 A small multi-tenant shop: customers, orders with lines, an approval step and a checkout. It is
-Bast's reference app, with every feature switched on (jobs included): every guarantee Bast makes (tenancy, policies, scopes, audit, events)
+Bast's reference app, with every feature switched on (jobs and storage included): every guarantee Bast makes (tenancy, policies, scopes, audit, events)
 is exercised through it, end to end, over both REST and GraphQL (`tests/e2e/test_shop.py`).
 
 ```
 examples/shop/
   models.py    Customer, Order, OrderItem
   policies.py  who may do what, and what a clerk can see
-  actions.py   ApproveOrder, Checkout, QueueCustomerImport and the ImportCustomers and CountPendingOrders jobs
+  actions.py   ApproveOrder, Checkout, OrderInvoiceLink, QueueCustomerImport and the ImportCustomers and CountPendingOrders jobs
   app.py       app = create_app()  (and the create_app factory)
-  config/app.py   features = ["database", "auth", "organizations", "audit", "jobs", "mail"]
+  config/app.py   features = ["database", "auth", "organizations", "audit", "jobs", "mail", "storage"]
   config/schedule.py   one recurring job: CountPendingOrders, hourly in each organization
   .env.example    the settings it reads
 ```
 
-The shop uses all six features (see [`docs/modules.md`](../../docs/modules.md)); `create_app`
+The shop uses all seven features (see [`docs/modules.md`](../../docs/modules.md)); `create_app`
 reads them from this package's `config/app.py`, so it behaves the same from any working directory.
 The [quickstart](../../docs/quickstart.md) runs it end to end.
 
@@ -60,7 +60,7 @@ record is `not_found`, never `forbidden`: its existence is not revealed.
 | `customers.get`    | `get_customer`                   | owner, admin, manager, clerk                        |
 | `customers.create` | `create_customer`                | owner, admin, manager, clerk                        |
 | `orders.list`      | `list_orders`                    | owner, admin, manager, clerk                        |
-| `orders.get`       | `get_order`                      | owner, admin, manager, clerk                        |
+| `orders.get`       | `get_order`, `order_invoice_link` | owner, admin, manager, clerk                        |
 | `orders.create`    | `create_order`, `checkout`       | owner, admin, manager, clerk                        |
 | `orders.update`    | `update_order`                   | owner, admin (a raw edit of customer and total)     |
 | `orders.approve`   | `approve_order`                  | manager, and only while the order is `pending`      |
@@ -87,6 +87,7 @@ guard individual fields of a generated create or update.
 |----------------|----------------------------------------|-------------------------------------------------|
 | `ApproveOrder` | `POST /api/orders/{id}/approve`        | `approveOrder(orderId: Int!): Order`            |
 | `Checkout`     | `POST /api/checkout`                   | `checkout(customerId: Int!, items: [JSON!]!): Order` |
+| `OrderInvoiceLink` | `POST /api/orders/{id}/invoice-link` | `orderInvoiceLink(orderId: Int!): JSON`      |
 | `QueueCustomerImport` | `POST /api/customers/import`    | `queueCustomerImport(customers: [JSON!]!): JSON` |
 | `job_status`   | `POST /api/jobs/status`                | `jobStatus(jobId: String!): JSON`               |
 
@@ -150,6 +151,36 @@ admins, can read it). Stop the worker with Ctrl-C, and the container with
 With `QUEUE_DRIVER=memory` the job is queued in the app's own process and nothing runs it (a
 worker is a separate process that cannot see it): that setting is for tests, where
 `bast.jobs.run_pending()` runs what is due (`tests/e2e/test_shop.py` does).
+
+## Invoices: the storage feature
+
+An order's invoice is a file on the default disk, at `invoices/order-<id>.pdf`. `OrderInvoiceLink`
+turns it into a download link (full reference: [`docs/modules.md`](../../docs/modules.md#storage)).
+It is a normal action: the order is loaded in the caller's organization (another organization's
+order is `not_found`), `orders.get` applies (so a clerk can ask only for orders below the clerk
+limit), and the answer is `{"url": "...", "expires_in": 300}`. If the order has no invoice yet the
+answer is `not_found` too. The call is not a mutation, but it is audited: handing out access to a
+file is worth a record.
+
+`disk()` inside the action is the organization's view of the disk, so the invoice is really stored
+at `org-<id>/invoices/order-<id>.pdf` and one organization's link can never name another's file.
+Nothing in the shop uploads invoices: in a real shop your billing code would write them with
+`disk().put(...)`. To try the action, put one there by hand. With the app running as in "Run it"
+(the default disk is `local`, files in `./storage`; `APP_URL` is where the link points), and
+`TOKEN` and organization 1 from the [walk-through](../../docs/quickstart.md), for an order `1`:
+
+```sh
+mkdir -p storage/files/org-1/invoices
+printf '%s' '%PDF-1.4 test invoice' > storage/files/org-1/invoices/order-1.pdf
+curl -s -X POST localhost:8000/api/orders/1/invoice-link -H "Authorization: Bearer $TOKEN" -H "X-Organization: 1"
+# -> {"url": "http://127.0.0.1:8000/storage/local/org-1/invoices/order-1.pdf?expires=...&signature=...", "expires_in": 300}
+curl -s "<that url>"          # the file; after five minutes, a 403
+```
+
+(A file written straight into the directory has no content type, so it downloads as an attachment.
+`disk().put("invoices/order-1.pdf", data, content_type="application/pdf")` stores the type, and a
+PDF is then shown in the browser.) Links are secrets: they carry their signature in the URL, so keep
+lifetimes short and do not log them. The local disk signs them with `APP_KEY`, so set a real one.
 
 ## Mail
 
@@ -216,7 +247,7 @@ Every mutating call (create, update, approve, checkout, queueing an import, ever
 `AuditEntry`, whether it succeeded, was denied or failed, recording the door (`via`: `rest` or
 `graphql`) and the actor type (`user`, or `api_key` for a machine). For an action, `record_id` is
 its first record parameter: the order for `approve_order`, the customer for `checkout`. Reads are
-not audited. Requests refused before the action runs leave no entry: input that fails validation
+not audited, except `order_invoice_link`, which opts in. Requests refused before the action runs leave no entry: input that fails validation
 (a missing field, a read-only field, a bad checkout line) and ids that are not found while loading
 (including other organizations' ids). A request refused once the action is running is audited:
 `denied` for a policy refusal, `failed` otherwise, e.g. a `create_order` whose `customer_id` names

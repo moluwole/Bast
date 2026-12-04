@@ -223,3 +223,12 @@ def test_from_json_never_echoes_the_body_in_its_error() -> None:
     with pytest.raises(ValueError) as info:
         Message.from_json(data)
     assert "SECRET-BODY-TOKEN" not in str(info.value)
+
+
+def test_a_reserved_header_error_names_the_rule_never_the_value() -> None:
+    with pytest.raises(ValueError, match="reserved") as info:
+        Message(to=("a@example.com",), subject="Hi", text="x", headers={"Content-SECRETNAME": "v"})
+    assert "SECRETNAME" not in str(info.value)
+    with pytest.raises(ValueError, match="reserved") as info:
+        Message(to=("a@example.com",), subject="Hi", text="x", headers={"Subject": "v"})
+    assert "Subject" not in str(info.value)

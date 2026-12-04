@@ -91,6 +91,11 @@ curl -s localhost:8000/api/auth/roles -H "Authorization: Bearer $TOKEN" \
 (`AssignRole` is `POST /api/auth/roles`.) With `organizations` on, roles come from memberships
 instead and `users:grant` takes `--organization SLUG`.
 
+**Password reset.** With `mail` on, `POST /api/auth/password-reset/request` mails a one-hour reset token and
+always answers `{"ok": true}`, known account or not. An account saved with an address the mail module
+cannot send to (one it would now refuse at registration) still signs in but cannot reset its password
+by mail; an admin can change the address.
+
 ## `organizations`
 
 **Gives you:** tenancy. Every tenant model gets an `organization_id` column, every query and save

@@ -217,8 +217,12 @@ class Login(Action):
     requires = ("auth",)
     path = "/auth/login"
 
-    async def handle(self, ctx: Context, email: Email, password: Password) -> dict[str, Any]:
-        user = await User.where(email=email).first()
+    async def handle(
+        self, ctx: Context, email: Annotated[str, Field(max_length=320)], password: Password
+    ) -> dict[str, Any]:
+        # Any string: an account saved before the mailability rule (`Email`) must still sign in, and an
+        # unknown or odd-shaped address gets the answer a wrong password does.
+        user = await User.where(email=email.strip().lower()).first()
         # Verify even for an unknown email, so the response time does not tell whether it exists.
         verified = await _verify(password, user.password_hash if user is not None else _dummy_hash())
         if user is None or not verified or not user.is_active:

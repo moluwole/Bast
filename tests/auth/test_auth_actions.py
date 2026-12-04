@@ -630,3 +630,31 @@ def test_the_email_input_type_uses_the_mail_address_rule(address: str) -> None:
     with pytest.raises(ValidationError):
         TypeAdapter(Email).validate_python(address)
     assert TypeAdapter(Email).validate_python(" Ada.Lovelace+tag@Example.COM ") == "ada.lovelace+tag@example.com"
+
+
+# --- accounts saved before the mailability rule still sign in ---------------------------------------------
+
+LEGACY_ADDRESSES = ["a,b@x.com", "user@[127.0.0.1]"]
+
+
+@pytest.mark.parametrize("address", LEGACY_ADDRESSES)
+async def test_an_account_with_an_address_the_mail_rule_refuses_still_logs_in(database: Database, address: str) -> None:
+    async with context(actor=SYSTEM, org=None):
+        await User(email=address, password_hash=hash_password(PASSWORD), name="Old", is_active=True).save()
+    result = await run(Login, {"email": f" {address.upper()} ", "password": PASSWORD})
+    decode_access_token(result["access_token"])
+    with pytest.raises(Unauthenticated) as wrong:
+        await run(Login, {"email": address, "password": "wrong password!!"})
+    with pytest.raises(Unauthenticated) as unknown:
+        await run(Login, {"email": "nobody,else@x.com", "password": PASSWORD})
+    with pytest.raises(Unauthenticated) as malformed:
+        await run(Login, {"email": "not an address", "password": PASSWORD})
+    assert wrong.value.message == unknown.value.message == malformed.value.message == "Invalid email or password"
+    # ... but it cannot reset its password by mail: the answer is the same, and nothing is sent
+    assert await run(RequestPasswordReset, {"email": address}) == {"ok": True}
+    assert outbox() == []
+
+
+async def test_login_input_is_still_length_capped(database: Database) -> None:
+    with pytest.raises(InvalidInput):
+        await run(Login, {"email": "a" * 321, "password": PASSWORD})

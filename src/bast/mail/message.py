@@ -33,7 +33,7 @@ def _check_header_name(name: str) -> None:
     if not _HEADER_NAME.fullmatch(name):
         raise ValueError("A header name must be printable ASCII without a colon or space")
     if name.lower() in _RESERVED_HEADERS or name.lower().startswith("content-"):
-        raise ValueError(f"The header {name!r} is reserved: it is set from the message fields")
+        raise ValueError("A header may not be one the message sets itself (to, cc, bcc, from, reply-to, subject, sender, content-*): it is reserved")
 
 
 @dataclass(frozen=True)

@@ -122,8 +122,8 @@ def create_engine(url: "str | URL", **options: Any) -> AsyncEngine:
 
 _AMBIGUOUS_USER_PART: Final = (
     "DATABASE_URL: where the password ends is ambiguous (part of it could be read as the host or the "
-    "query, and shown): percent-encode the whole password with urllib.parse.quote_plus (it encodes '@', "
-    "'#', '/' and '?'), and write any '@' in a query value as %40"
+    "query, and shown): percent-encode the whole user name and password with urllib.parse.quote_plus (it "
+    "encodes '@', '#', '/' and '?'), and write any '@' in a query value as %40"
 )
 
 

@@ -13,9 +13,9 @@ To upgrade, change the Bast version your project requires (in `pyproject.toml`, 
 yet: the `Bast` package there is 1.x, so until 2.0.0 is published, install from a git checkout as
 the [quickstart](docs/quickstart.md) shows.
 
-## Changes since 2.0.0.dev0
+## Unreleased
 
-### `DATABASE_URL` needs `@`, `#`, `/` and `?` percent-encoded on server databases
+### `DATABASE_URL` needs `@`, `#` and `?` percent-encoded on server databases
 
 **Likelihood of impact: low.** On PostgreSQL, MySQL, MariaDB and SQL Server, start-up now refuses a
 `DATABASE_URL` in which Bast cannot tell where the password ends. Earlier, such a URL could connect to
@@ -23,8 +23,9 @@ the wrong host, or show part of the password in a connection error. SQLite URLs 
 
 - A raw `@` in a query value must now be written as `%40`: write
   `postgresql+asyncpg://u:p@h/db?application_name=a%40b`, not `...application_name=a@b`.
-- A password that contains `#`, `/`, `?` or `@` must be percent-encoded. Encode the whole password with
-  `urllib.parse.quote_plus`: `u:a#b@h/db` becomes `u:a%23b@h/db`.
+- A user name or password that contains `#`, `?` or `@` is refused unless percent-encoded: `u:a#b@h/db`
+  becomes `u:a%23b@h/db`, and an Azure-style `user@server` becomes `user%40server`. Running
+  `urllib.parse.quote_plus` on the whole user name and the whole password always works.
 - For SQL Server's `odbc_connect`, use three slashes (`mssql+aioodbc:///?odbc_connect=...`).
 
 The error names what to change and never shows the URL. See

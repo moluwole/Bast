@@ -178,6 +178,8 @@ def test_a_second_unencoded_at_in_the_user_part_is_refused_on_every_database(url
         "postgresql+asyncpg://u:p@[::1]:5432?application_name=a@b",
         "mysql+asyncmy://u:p@h?program_name=a@b",
         "mssql+aioodbc://u:p@h?app=a@b",
+        # Shadow T2-L2: an '@' in the user name (Azure style user@server)
+        "postgresql+asyncpg://user@srv:p@h/db",
         # Shadow T2-L1: one '@', and a '#' or '/' then '?' in the password (fails closed: the same shape as F4)
         "postgresql+asyncpg://u:a#b@h/db",
         "postgresql+asyncpg://u:a/b#c@h/db",
@@ -232,7 +234,8 @@ def test_a_later_unencoded_at_is_refused_on_server_databases(url: str) -> None:
     message = str(refused.value)
     assert "%40" in message
     # fits every refused shape: a '#', '/', '?' or '@' in the password, or an '@' in a query value
-    assert "whole password" in message and "quote_plus" in message and "'@' in a query value" in message
+    assert "whole user name and password" in message and "quote_plus" in message
+    assert "'@' in a query value" in message
     for part in ("Zq9Sec", "Zq9", "localhost", "r=t", "a@b", "a/b", "a#", "@h", "::1", "odbc_connect"):
         assert part not in message
 
@@ -246,6 +249,7 @@ def test_an_encoded_at_in_the_password_is_fine() -> None:
     [
         "postgresql+asyncpg://u:p@h/db?application_name=a%40b",
         "postgresql+asyncpg://u:p%40x@h/db",
+        "postgresql+asyncpg://user%40srv:p@h/db",  # Azure style user name, encoded as the message says
         # the T2-L1 passwords, written as the message says (quote_plus on the whole password)
         f"postgresql+asyncpg://u:{quote_plus('a#b')}@h/db",
         f"postgresql+asyncpg://u:{quote_plus('a/b#c')}@h/db",

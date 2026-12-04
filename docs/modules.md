@@ -422,8 +422,8 @@ That is at most once, not exactly once:
 - If the queue fails after the job was in fact written (a timeout, for example), the claim is
   released too and the fire is tried again, but it is not queued twice: a fire's job id is derived
   from its claim (with a key derived from `APP_KEY`), and the queue refuses an id it already holds
-  (waiting, running, parked, or finished with its status kept). Without `APP_KEY` the ids are
-  random, and in rare cases such a fire is queued again. Write scheduled jobs so that a repeat is
+  (waiting, running, parked, or finished with its status kept). Without an `APP_KEY` of at least
+  32 bytes the ids are random, and in rare cases such a fire is queued again. Write scheduled jobs so that a repeat is
   harmless, as with any job.
 - Fires missed while no scheduler runs are not made up. A scheduler that starts part-way through a
   minute queues that minute's fires (it counts as running then), but none from before it started.

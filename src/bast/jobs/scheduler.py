@@ -7,7 +7,7 @@ the others skip it. A fire is therefore queued at most once, not exactly once: a
 between claiming and queuing loses that fire. A failed queue releases its claim and the next pass of
 `serve` tries that fire again; a queue that failed after the job was in fact written (a timeout) is
 not queued twice, because a fire's job id is derived from its claim key (`job_id_for`) and the
-queue refuses an id it already holds (only without APP_KEY, where ids are random, could it be).
+queue refuses an id it already holds (only without an APP_KEY of at least 32 bytes, where ids are random, could it be).
 Fires missed while no scheduler ran are not backfilled; a running scheduler catches up on at most `MAX_CATCH_UP_MINUTES`
 minutes it slept through, and logs how many older fires it dropped.
 
@@ -114,7 +114,7 @@ def job_id_for(key: str) -> str:
     """The job id of the fire claimed as `key`: the same every time it is queued, so a fire queued
     again (its queue timed out after the job was written) is not queued twice. HMAC-SHA256 of the
     key, with a key derived from APP_KEY ("bast.schedule"), URL-safe and as long as a random id;
-    random without APP_KEY."""
+    random without an APP_KEY of at least 32 bytes."""
     secret = derived_key(_JOB_ID_LABEL)
     if secret is None:
         return new_job_id()

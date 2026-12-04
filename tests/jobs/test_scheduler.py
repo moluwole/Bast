@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 
 import httpx
 import pytest
+from pydantic import SecretStr
 
 from bast._context import context
 from bast.auth import issue_access_token
@@ -660,6 +661,34 @@ async def test_without_app_key_a_scheduled_job_id_is_random(build: Build) -> Non
     key = "schedule:nightly@2026-12-07T03:00Z"
     assert scheduler.job_id_for(key) != scheduler.job_id_for(key)
     assert len(scheduler.job_id_for(key)) == 22
+
+
+@pytest.mark.parametrize("weak", ["", "8-bytes!"])
+async def test_an_empty_or_short_app_key_gives_random_scheduled_job_ids(build: Build, weak: str) -> None:
+    await build(("database", "jobs"), app_key=SecretStr(weak))  # no auth: nothing refuses the key at startup
+    from bast.jobs import scheduler
+
+    key = "schedule:nightly@2026-12-07T03:00Z"
+    assert scheduler.job_id_for(key) != scheduler.job_id_for(key)
+
+
+async def test_a_32_byte_app_key_gives_the_same_scheduled_job_id(build: Build) -> None:
+    await build(("database", "jobs"), app_key=SecretStr("k" * 32))
+    from bast.jobs import scheduler
+
+    key = "schedule:nightly@2026-12-07T03:00Z"
+    assert scheduler.job_id_for(key) == scheduler.job_id_for(key)
+
+
+@pytest.mark.parametrize("weak", ["", "8-bytes!"])
+async def test_an_empty_or_short_app_key_signs_nothing_as_if_unset(build: Build, weak: str) -> None:
+    await build(("database", "jobs"), app_key=SecretStr(weak))
+    from bast.jobs.envelope import derived_key
+
+    assert derived_key(b"bast.jobs") is None and derived_key(b"bast.schedule") is None
+    await run_due([entry()], since=epoch(2026, 12, 7, 2, 59), until=epoch(2026, 12, 7, 3, 0))
+    [envelope] = await queued()
+    assert envelope.signature is None
 
 
 async def test_queue_as_takes_a_job_id(build: Build) -> None:

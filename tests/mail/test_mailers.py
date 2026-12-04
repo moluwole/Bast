@@ -629,3 +629,18 @@ def test_ses_settings_mode_one_static_half_is_named(no_aws: None) -> None:
 def test_ses_profile_with_static_keys_is_refused_in_settings_mode(no_aws: None) -> None:
     with pytest.raises(ConfigurationError, match=r"SES_PROFILE.*SES_KEY"):
         build(mail_mailer="ses", ses_key="AK", ses_secret=SecretStr("S"), ses_profile="p", ses_region="eu-west-1", mail_from_address=FROM)
+
+
+def test_mail_config_without_mailers_says_to_define_them(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fresh_config_modules: None) -> None:
+    _write_mail_config(tmp_path, "x = 1\n")
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(ConfigurationError) as info:
+        load_mail_config()
+    assert str(info.value) == "config/mail.py: define mailers, a dict of mailer name to its options"
+
+
+def test_mail_config_with_mailers_of_the_wrong_type_names_the_type(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fresh_config_modules: None) -> None:
+    _write_mail_config(tmp_path, "mailers = ['a']\n")
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(ConfigurationError, match="define mailers, a dict of mailer name to its options, got a list"):
+        load_mail_config()

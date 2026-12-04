@@ -73,7 +73,9 @@ def load_mail_config(config_package: str = "config") -> dict[str, dict[str, Any]
             return None
         mail_config = importlib.import_module(f"{config_package}.mail")
     where = f"{config_package.replace('.', '/')}/mail.py"
-    mailers: object = getattr(mail_config, "mailers", None)
+    if not hasattr(mail_config, "mailers"):
+        raise ConfigurationError(f"{where}: define mailers, a dict of mailer name to its options")
+    mailers: object = mail_config.mailers
     if not isinstance(mailers, dict):
         raise ConfigurationError(f"{where}: define mailers, a dict of mailer name to its options, got a {type(mailers).__name__}")
     for name, options in cast("dict[object, object]", mailers).items():

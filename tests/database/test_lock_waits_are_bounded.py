@@ -31,7 +31,7 @@ async def test_a_statement_blocked_on_a_held_lock_fails_within_the_timeout() -> 
             await holder.begin()
             await holder.execute(text("UPDATE lock_probe SET v = 1 WHERE id = 1"))  # held until rollback
             started = time.monotonic()
-            with pytest.raises(DBAPIError):
+            with pytest.raises(DBAPIError) as refused:
                 async with engine.connect() as waiter:
                     await asyncio.wait_for(
                         waiter.execute(text("UPDATE lock_probe SET v = 2 WHERE id = 1")),
@@ -39,7 +39,12 @@ async def test_a_statement_blocked_on_a_held_lock_fails_within_the_timeout() -> 
                     )
             waited = time.monotonic() - started
             await holder.rollback()
-        assert waited < LOCK_TIMEOUT_MS / 1000 + 5
+        # The lock timeout, not some other error: Postgres SQLSTATE 55P03 (lock_not_available), SQL Server 1222.
+        if engine.dialect.name == "postgresql":
+            assert getattr(refused.value.orig, "pgcode", None) == "55P03", refused.value
+        else:
+            assert "(1222)" in str(refused.value.orig), refused.value
+        assert LOCK_TIMEOUT_MS / 1000 - 1 <= waited < LOCK_TIMEOUT_MS / 1000 + 5, waited
     finally:
         async with engine.begin() as conn:
             await conn.execute(text("DROP TABLE lock_probe"))

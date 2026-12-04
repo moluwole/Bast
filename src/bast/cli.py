@@ -768,6 +768,11 @@ def scheduler(ctx: click.Context) -> None:
 
     spec, app = _queue_app(ctx, what=_MEMORY_SCHEDULER)
     if not runtime().schedule:
+        if app.config_package is None:
+            raise click.ClickException(
+                "config/schedule.py was not read: the app gives its features in code without a "
+                "config_package (pass config_package to Bast to read a schedule)"
+            )
         raise click.ClickException("config/schedule.py has no entries: nothing to schedule")
     _run_queue_command(app, spec, _run_scheduler(), "The scheduler stopped")
 

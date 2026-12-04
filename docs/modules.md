@@ -399,8 +399,11 @@ the entry, not at the first fire. `panther scheduler` also refuses to start when
 start it prints one line per entry (name, cron, time zone, next fire in UTC; `-` when it has none
 within a year) and `Scheduler serving N entries` (`1 entry`) to stderr, then `queued NAME as job
 ID` for each job it queues, as it queues it. With no entries it stops with `config/schedule.py has no entries: nothing to
-schedule`. `SIGTERM` or `SIGINT` stops it after the current pass; a second signal quits at once.
-If Redis cannot be reached at start it stops with the same withheld-details message as the worker.
+schedule`; in an app that gives its features in code without a `config_package`, no schedule is
+read, and it says so (`config/schedule.py was not read: ...`). `SIGTERM` or `SIGINT` stops it after
+the current pass, or while it is still connecting to Redis at start (exit 0); a second signal quits
+at once (exit 130). If Redis cannot be reached at start it stops with the same withheld-details
+message as the worker.
 
 **Once per fire.** The scheduler wakes every minute. For each fire it first claims it in Redis,
 under the entry name and the fire's UTC minute (and the organization, for `per_organization`),

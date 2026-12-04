@@ -418,6 +418,22 @@ async def test_the_scheduler_without_entries_exits_1(project: Path) -> None:
     assert "Traceback" not in out
 
 
+async def test_the_scheduler_says_why_it_read_no_schedule_without_a_config_package(project: Path) -> None:
+    source = APP_SOURCE.replace('    config_package="config",  # the schedule, when a test writes one\n', "")
+    assert "config_package" not in source.split("if os.environ")[0]
+    (project / "jobapp.py").write_text(source)
+    write_schedule(project)  # there, but not read: the features are given in code
+    env = env_for(project, f"sqlite+aiosqlite:///{project}/w.db", redis_url="redis://127.0.0.1:1/0")
+    code, out = await cli_run(project, env, "scheduler")
+    assert code == 1, out
+    assert "has no entries" not in out
+    assert (
+        "config/schedule.py was not read: the app gives its features in code without a config_package "
+        "(pass config_package to Bast to read a schedule)"
+    ) in out
+    assert "Traceback" not in out
+
+
 @redis_only
 async def test_the_scheduler_lists_its_entries_and_stops_on_a_signal(
     build: Build, redis_url: str, project: Path

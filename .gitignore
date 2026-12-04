@@ -35,3 +35,6 @@ examples/shop/storage/
 *~
 .DS_Store
 ._*
+
+# The built docs site (zensical build)
+site/

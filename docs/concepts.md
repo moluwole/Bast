@@ -5,7 +5,7 @@ What a Bast app is made of, shown on the reference shop. Each feature has its ow
 
 ## Define once
 
-This is the whole reference shop ([`examples/shop`](../examples/shop)): data, rules and one custom
+This is the whole reference shop ([`examples/shop`](https://github.com/moluwole/Bast/tree/main/examples/shop)): data, rules and one custom
 action. The next section shows what that gives you.
 
 ```python
@@ -124,7 +124,7 @@ the app at start-up with a message naming the fix, never at the first request. S
 environment variables (`DATABASE_URL`, `APP_KEY`, ...) read from the environment and a `.env` file.
 Each feature, its settings and the `panther` commands are in [Features](modules.md).
 
-(Snippets are abridged from the real files in [`examples/shop`](../examples/shop), which also hold
+(Snippets are abridged from the real files in [`examples/shop`](https://github.com/moluwole/Bast/tree/main/examples/shop), which also hold
 the role table and the checkout action.)
 
 ## Outside actions: `bast.context`

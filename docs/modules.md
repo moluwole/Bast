@@ -726,7 +726,7 @@ is the `disk()` function (so `from bast.storage import disk` gives you the funct
 `bast.storage.testing.DiskContract`, the test suite the built-in disks pass.
 
 Here it is in an action. This one hands back a download link for an order's invoice (the shop
-example in [`examples/shop`](../examples/shop/README.md) has it):
+example in [`examples/shop`](https://github.com/moluwole/Bast/blob/main/examples/shop/README.md) has it):
 
 ```python
 # examples/shop/actions.py (imports left out: Action, Context, NotFound, disk, timedelta)

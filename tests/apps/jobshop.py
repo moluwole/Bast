@@ -152,6 +152,28 @@ class ReadOnlyWriter(Job):
         await User(email=email, password_hash="x", name="Nobody", is_active=True).save()
 
 
+class NeedsOrganizations(Job):
+    """Record who ran it, in an app with organizations only."""
+
+    policy = "jobs.anyone"
+    requires = ("organizations",)
+
+    async def handle(self, ctx: Context, label: str) -> None:
+        runs.append(Run("needs_organizations", ctx.actor, ctx.organization_id, ctx.via, {"label": label}))
+
+
+class LookUpThenQueue(Action):
+    """Only read, then queue `RecordRun` (which writes) or `ReadOnlyWriter` (declared read-only)."""
+
+    policy = "authenticated"
+    mutates = False
+
+    async def handle(self, ctx: Context, label: str, read_only_job: bool = False) -> str:
+        if read_only_job:
+            return await ReadOnlyWriter.dispatch(email=label)
+        return await RecordRun.dispatch(label=label)
+
+
 class PlaceOrder(Action):
     """Queue a `RecordRun`, then fail if asked to."""
 

@@ -6,8 +6,11 @@ What becomes of a run:
 - a signature missing or wrong (APP_KEY set): parked "failed", error "EnvelopeRejected", never run
   and nothing looked up (see `bast.jobs.envelope`); no status is built from its unchecked content;
 - it has already been delivered more than `retries` + 1 times (every earlier delivery's worker
-  died or hung without settling it, so no failure was ever counted): audited "failed", parked
-  "failed", error "AttemptsExhausted", never run;
+  died or hung without settling it, so no failure was ever counted): parked "failed", error
+  "AttemptsExhausted", and audited "failed", never run;
+- a feature it `requires` is off in this worker's app (or one it is `excluded_by` is on): parked
+  "failed", error "ConfigurationError", and audited "failed" as the system actor "jobs" (the actor
+  is never looked up), never run and not retried;
 - the actor no longer exists, is inactive, or has left the organization (Unauthenticated or
   PolicyDenied while looking it up again): audited "denied", parked "denied", not retried;
 - the actor cannot be looked up in this app, or the run hits a ConfigurationError (a read-only
@@ -26,7 +29,11 @@ time limit plus the visibility margin) changes nothing, and logs "stale delivery
 
 The run itself (`run_action`, via "job") writes the attempt's one audit entry; the denials and
 failures above that stop a run before it starts are audited here instead, so every attempt has
-exactly one. `error` is always a class name, never a message.
+exactly one. One that parks the job is audited only once the fenced park has succeeded: a worker
+that stalled and lost the delivery to another (which parks and audits it) writes nothing. The
+trade: a worker that dies, or whose audit write fails, between the park and the audit leaves that
+parked job without an entry (the failed write is logged by the worker loop), where auditing first
+would have risked a duplicate. `error` is always a class name, never a message.
 
 An error that is retried or parked as "failed" for being unexpected is logged with its traceback
 (never the job's inputs); the traceback itself can hold values, as in the REST door's log.
@@ -40,10 +47,11 @@ from typing import Any, Final, Literal
 
 from pydantic import ValidationError
 
-from bast._context import Actor
-from bast.actions import ActionSpec, registry
+from bast._context import Actor, system
+from bast.actions import ActionSpec, registry, runs_with
 from bast.actors import resolve_actor
 from bast.errors import ConfigurationError, InvalidInput, NotFound, PolicyDenied, Unauthenticated
+from bast.hooks import get_hooks
 from bast.jobs.drivers import QueueDriver
 from bast.jobs.envelope import REJECTED, Envelope, verify
 from bast.jobs.job import Job
@@ -55,6 +63,8 @@ logger = logging.getLogger("bast.jobs")
 MAX_BACKOFF: Final = 3600.0
 EXHAUSTED: Final = "AttemptsExhausted"
 """The error of a job parked for having been delivered more times than it may be."""
+WORKER_ACTOR: Final = system("jobs")
+"""Who the audit entry names for a job stopped before its actor is looked up (a feature it needs is off)."""
 
 
 async def run_one(driver: QueueDriver, envelope: Envelope, *, clock: Callable[[], float] = time.time) -> None:
@@ -68,8 +78,10 @@ async def run_one(driver: QueueDriver, envelope: Envelope, *, clock: Callable[[]
         return
 
     if envelope.attempt > envelope.max_retries:  # attempt 0 is the first run: retries + 1 runs at most
-        await _audit(spec, envelope, "failed", EXHAUSTED)
-        await _park(driver, envelope, "failed", EXHAUSTED)
+        await _park_audited(driver, spec, envelope, "failed", EXHAUSTED)
+        return
+    if not runs_with(spec, get_hooks().features):  # queued by an app with a feature this one lacks
+        await _park_audited(driver, spec, envelope, "failed", ConfigurationError.__name__, actor=WORKER_ACTOR)
         return
 
     status = await status_of(driver, envelope)
@@ -81,22 +93,19 @@ async def run_one(driver: QueueDriver, envelope: Envelope, *, clock: Callable[[]
     try:
         actor = await resolve_actor(envelope.actor)
     except (Unauthenticated, PolicyDenied) as exc:
-        await _audit(spec, envelope, "denied", type(exc).__name__)
-        await _park(driver, envelope, "denied", type(exc).__name__)
+        await _park_audited(driver, spec, envelope, "denied", type(exc).__name__)
         return
     except ConfigurationError as exc:
-        await _audit(spec, envelope, "failed", type(exc).__name__)
-        await _park(driver, envelope, "failed", type(exc).__name__)
+        await _park_audited(driver, spec, envelope, "failed", type(exc).__name__)
         return
     except Exception as exc:
-        await _audit(spec, envelope, "failed", type(exc).__name__)
-        await _failed(driver, spec, envelope, exc)
+        if await _failed(driver, spec, envelope, exc):
+            await _audit(spec, envelope, "failed", type(exc).__name__)
         return
     try:
         spec.input_model.model_validate(envelope.inputs)
     except ValidationError:
-        await _audit(spec, envelope, "failed", InvalidInput.__name__)
-        await _park(driver, envelope, "failed", InvalidInput.__name__)
+        await _park_audited(driver, spec, envelope, "failed", InvalidInput.__name__)
         return
 
     try:
@@ -123,7 +132,9 @@ async def run_one(driver: QueueDriver, envelope: Envelope, *, clock: Callable[[]
         _stale(envelope)
 
 
-async def _failed(driver: QueueDriver, spec: ActionSpec, envelope: Envelope, exc: Exception) -> None:
+async def _failed(driver: QueueDriver, spec: ActionSpec, envelope: Envelope, exc: Exception) -> bool:
+    """Retry the job with backoff while it has retries left, else park it; False if this worker no
+    longer holds its delivery (nothing changed)."""
     error = type(exc).__name__
     logger.error(
         "Job %s (id %s) attempt %d failed: %s", spec.name, envelope.job_id, envelope.attempt + 1, error, exc_info=exc
@@ -135,15 +146,33 @@ async def _failed(driver: QueueDriver, spec: ActionSpec, envelope: Envelope, exc
         )
         if not retried:
             _stale(envelope)
-    else:
-        await _park(driver, envelope, "failed", error)
+        return retried
+    return await _park(driver, envelope, "failed", error)
 
 
 async def _park(
     driver: QueueDriver, envelope: Envelope, state: Literal["failed", "denied"], error: str, *, trusted: bool = True
-) -> None:
+) -> bool:
+    """Park the job; False (logged as stale) if this worker no longer holds its delivery."""
     if not await driver.park(envelope, state=state, error=error, trusted=trusted):
         _stale(envelope)
+        return False
+    return True
+
+
+async def _park_audited(
+    driver: QueueDriver,
+    spec: ActionSpec,
+    envelope: Envelope,
+    state: Literal["failed", "denied"],
+    error: str,
+    *,
+    actor: Actor | None = None,
+) -> None:
+    """Park a job stopped before its run, then audit the attempt: only if the park went through,
+    so a stale delivery (settled, and audited, by its current holder) adds no second entry."""
+    if await _park(driver, envelope, state, error):
+        await _audit(spec, envelope, state, error, actor=actor)
 
 
 def _stale(envelope: Envelope) -> None:
@@ -164,14 +193,21 @@ def _job_spec(name: str) -> ActionSpec | None:
     return spec
 
 
-async def _audit(spec: ActionSpec, envelope: Envelope, outcome: Literal["denied", "failed"], error: str) -> None:
-    """The entry for an attempt stopped before the run (which audits itself): as the stored actor,
-    with no roles, since it could not be looked up or the run never started."""
+async def _audit(
+    spec: ActionSpec,
+    envelope: Envelope,
+    outcome: Literal["denied", "failed"],
+    error: str,
+    *,
+    actor: Actor | None = None,
+) -> None:
+    """The entry for an attempt stopped before the run (which audits itself): as `actor`, by
+    default the stored actor with no roles, since it could not be looked up or the run never started."""
     first = next(iter(spec.record_params), None)
     record_id: Any = None if first is None else envelope.inputs.get(f"{first}_id")
     await record_audit(
         spec,
-        Actor(type=envelope.actor.type, id=envelope.actor.id),
+        actor if actor is not None else Actor(type=envelope.actor.type, id=envelope.actor.id),
         envelope.organization_id,
         "job",
         record_id if isinstance(record_id, int) and not isinstance(record_id, bool) else None,

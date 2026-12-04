@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, a
 from sqlalchemy.orm import Session
 
 from bast._dialects import MYSQL_FAMILY
-from bast.database.dialect import require_server_settings
+from bast.database.dialect import lock_timeout_statements, require_server_settings
 from bast.errors import ConfigurationError
 from bast.settings import Settings, get_settings
 
@@ -48,6 +48,23 @@ def _check_server_settings(dbapi_connection: Any, _record: Any) -> None:
     require_server_settings("mssql", dbapi_connection)
 
 
+class _LockTimeout:
+    """`connect` listener (`DB_LOCK_TIMEOUT` set): bounds lock waits on every new connection, and commits,
+    so a rollback cannot undo it (a Postgres SET is transactional)."""
+
+    def __init__(self, statements: list[str]) -> None:
+        self.statements = statements
+
+    def __call__(self, dbapi_connection: Any, _record: Any) -> None:
+        cursor = dbapi_connection.cursor()
+        try:
+            for statement in self.statements:
+                cursor.execute(statement)
+        finally:
+            cursor.close()
+        dbapi_connection.commit()
+
+
 class BastSession(Session):
     """The session class behind every Bast session; tenancy checks listen on its flushes."""
 
@@ -59,6 +76,10 @@ class Database:
         self.engine: AsyncEngine = create_async_engine(url, **options)
         if self.engine.dialect.name in MYSQL_FAMILY:
             event.listen(self.engine.sync_engine, "connect", _set_strict_sql_mode)
+        timeout = (settings or get_settings()).db_lock_timeout
+        if timeout is not None:
+            statements = lock_timeout_statements(self.engine.dialect.name, timeout)
+            event.listen(self.engine.sync_engine, "connect", _LockTimeout(statements))
         if self.engine.dialect.name == "mssql":
             # Once per engine, on its first connection (again if that fails): every process that uses
             # the database (web app, worker, scheduler, CLI) is refused before it runs anything.

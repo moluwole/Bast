@@ -23,6 +23,9 @@ class Settings(BaseSettings):
     """Seconds after which a pooled connection is replaced, -1 for never (below MySQL's `wait_timeout` and proxy idle limits)."""
     database_pool_pre_ping: bool = True
     """Test a pooled connection before use and replace it if the server dropped it."""
+    db_lock_timeout: float | None = Field(default=None, gt=0)
+    """Seconds a statement may wait on a lock before it fails (`DB_LOCK_TIMEOUT`); unset: the database's own
+    default (SQL Server waits forever). MySQL and MariaDB round up to whole seconds."""
     access_token_ttl: int = 900
     refresh_token_ttl: int = 2_592_000
     organization_header: str = "X-Organization"

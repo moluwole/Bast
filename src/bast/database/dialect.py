@@ -15,12 +15,14 @@ after every value, in either direction, on every supported database:
 `like_contains(text)` is the LIKE pattern for "contains `text`", escaped for every database.
 
 `require_server_settings(name, dbapi_connection)` refuses SQL Server without read committed snapshot isolation
-(run once, when the engine first connects).
+(run once, when the engine first connects), and `lock_timeout_statements(name, seconds)` bounds lock waits
+(`DB_LOCK_TIMEOUT`).
 
 Both `nulls_last` forms define the same order: a null rank (non-null before null) first, then the value in the
 requested direction. The keyset cursor in `bast.models.query` compares in exactly that order.
 """
 
+import math
 from typing import Any, Final, cast
 
 from sqlalchemy import ColumnElement, Integer, Select, Table, UnaryExpression, case, literal_column
@@ -29,7 +31,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
 from sqlalchemy.orm import Session
 from sqlalchemy.sql import operators
 
-from bast._dialects import NAIVE_UTC, NON_TRANSACTIONAL_DDL
+from bast._dialects import MYSQL_FAMILY, NAIVE_UTC, NON_TRANSACTIONAL_DDL
 from bast.errors import ConfigurationError
 
 NATIVE_NULLS_LAST: Final[frozenset[str]] = frozenset({"postgresql", "sqlite", "oracle"})
@@ -131,3 +133,19 @@ def require_server_settings(dialect_name: str, dbapi_connection: Any) -> None:
     on, name = row
     if not on:
         raise ConfigurationError(_RCSI_REQUIRED.format(name=name, quoted=str(name).replace("]", "]]")))
+
+
+def lock_timeout_statements(dialect_name: str, seconds: float) -> list[str]:
+    """The statements that make a new connection wait at most `seconds` for a lock (`DB_LOCK_TIMEOUT`).
+
+    MySQL and MariaDB count whole seconds (rounded up, at least 1); a dialect not listed gets none."""
+    ms = max(1, math.ceil(seconds * 1000))
+    if dialect_name == "postgresql":
+        return [f"SET lock_timeout = {ms}"]
+    if dialect_name == "mssql":
+        return [f"SET LOCK_TIMEOUT {ms}"]
+    if dialect_name in MYSQL_FAMILY:
+        return [f"SET SESSION innodb_lock_wait_timeout = {max(1, math.ceil(seconds))}"]
+    if dialect_name == "sqlite":
+        return [f"PRAGMA busy_timeout = {ms}"]
+    return []

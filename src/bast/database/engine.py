@@ -58,15 +58,15 @@ def connection_url(url: "str | URL") -> URL:
 
     ConfigurationError never shows the URL or its password."""
     raw = url if isinstance(url, str) else url.render_as_string(hide_password=False)
-    unreadable = False
+    parsed: URL | None = None
     try:
         _refuse_ambiguous_user_part(raw)
         if isinstance(url, str):  # a URL object is already parsed: nothing in it is ambiguous
             _refuse_a_slash_in_the_user_name(raw)
         parsed = make_url(url)
     except (ArgumentError, ValueError):  # not ConfigurationError, which is not a ValueError
-        unreadable = True
-    if unreadable:  # raised outside the `except`, so the exception has no __context__ (the URL text)
+        pass
+    if parsed is None:  # raised outside the `except`, so the exception has no __context__ (the URL text)
         raise ConfigurationError(_UNREADABLE_URL)
     backend = parsed.get_backend_name()
     if backend == "mssql":
@@ -333,12 +333,12 @@ class Database:
 
     def __init__(self, url: str, settings: Settings | None = None) -> None:
         self.url = url
-        unreadable = False
+        parsed: URL | None = None
         try:
             parsed = make_url(url)
         except (ArgumentError, ValueError):
-            unreadable = True
-        if unreadable:
+            pass
+        if parsed is None:
             raise ConfigurationError(_UNREADABLE_URL)
         options = engine_options(parsed, settings or get_settings())
         self.engine: AsyncEngine = create_engine(url, **options)

@@ -269,7 +269,14 @@ async def serve(*, stop: asyncio.Event, report: Callable[[str], None] = _ignore)
             last = await _due(jobs.schedule, last, now, queued, PASS_BUDGET)
         except Exception as exc:
             logger.error("scheduler pass failed, retrying next minute (%s)", type(exc).__name__)
+        await _next_minute(jobs.clock, now // 60, stop)
+
+
+async def _next_minute(clock: Callable[[], float], minute: float, stop: asyncio.Event) -> None:
+    """Wait until `clock` is past `minute` (or `stop` is set): a timer that fires a little early
+    never starts a second pass in the same minute."""
+    while not stop.is_set() and clock() // 60 <= minute:
         try:
-            await asyncio.wait_for(stop.wait(), timeout=60 - jobs.clock() % 60)
+            await asyncio.wait_for(stop.wait(), timeout=max(0.01, 60 - clock() % 60))
         except TimeoutError:
             pass

@@ -3,6 +3,7 @@ a fire left unqueued is retried, and one entry never holds up another."""
 
 import asyncio
 import logging
+from collections.abc import Callable
 from datetime import UTC, datetime
 
 import httpx
@@ -425,6 +426,13 @@ async def test_many_organizations_on_a_slow_queue_stay_within_the_pass_budget(
     assert each == org_ids and len(first) + len(second) == 2_001
 
 
+async def wait_until(condition: Callable[[], bool], timeout: float = 2.0) -> None:
+    deadline = asyncio.get_running_loop().time() + timeout
+    while not condition():
+        assert asyncio.get_running_loop().time() < deadline, "timed out waiting"
+        await asyncio.sleep(0.01)
+
+
 async def test_serve_retries_a_fire_whose_queue_failed(
     build: Build, clock: Clock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -433,36 +441,38 @@ async def test_serve_retries_a_fire_whose_queue_failed(
 
     real = scheduler.queue_as
     failures = 1
+    calls: list[str] = []
 
-    async def flaky_for_b(job: type, inputs: dict[str, object], ref: ActorRef) -> str:  # pyright: ignore[reportMissingTypeArgument,reportUnknownParameterType]
+    async def flaky_for_b(job: type, inputs: dict[str, object], ref: ActorRef, **kw: object) -> str:  # pyright: ignore[reportMissingTypeArgument,reportUnknownParameterType]
         nonlocal failures
+        calls.append(str(ref.id))
         if ref.id == "schedule:b" and failures:
             failures -= 1
             raise ConnectionError("down")
-        return await real(job, inputs, ref)  # pyright: ignore[reportUnknownArgumentType]
+        return await real(job, inputs, ref, **kw)  # pyright: ignore[reportUnknownArgumentType,reportArgumentType]
 
     monkeypatch.setattr(scheduler, "queue_as", flaky_for_b)
-    clock.now = epoch(2026, 12, 7, 3, 0, 59) + 0.9  # the pass sleeps 0.1s (real) to the next minute
+    # The clock stands still near the end of 03:00: serve wakes every 0.1s (real) but must not run
+    # another pass until the clock's minute moves.
+    clock.now = epoch(2026, 12, 7, 3, 0, 59) + 0.9
     runtime().schedule = (entry("a"), entry("b"))  # 03:00 daily
     stop = asyncio.Event()
     reports: list[str] = []
     task = asyncio.create_task(serve(stop=stop, report=reports.append))
     try:
-        for _ in range(100):
-            if reports:
-                break
-            await asyncio.sleep(0.01)
-        assert len(reports) == 1 and " a " in reports[0]
-        clock.now = epoch(2026, 12, 7, 3, 1, 59) + 0.9  # a minute later: B's 03:00 fire is retried
-        for _ in range(100):
-            if len(reports) == 2:
-                break
-            await asyncio.sleep(0.01)
+        await wait_until(lambda: len(reports) == 1)
+        assert " a " in reports[0]
+        await asyncio.sleep(0.35)  # several wake-ups, same minute
+        assert calls.count("schedule:b") == 1 and len(reports) == 1  # no retry before the minute moves
+        clock.now = epoch(2026, 12, 7, 3, 1, 59) + 0.9  # the minute moves: B's 03:00 fire is retried
+        await wait_until(lambda: len(reports) == 2)
+        await asyncio.sleep(0.35)
+        assert calls.count("schedule:b") == 2 and len(reports) == 2  # exactly one retry
     finally:
         stop.set()
         await asyncio.wait_for(task, timeout=2)
     assert sorted(str(e.actor.id) for e in await queued()) == ["schedule:a", "schedule:b"]
-    assert len(reports) == 2 and " b " in reports[1]
+    assert " b " in reports[1]
 
 
 async def test_serve_keeps_each_entrys_window_apart(

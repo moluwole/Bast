@@ -61,7 +61,7 @@ if TYPE_CHECKING:
 Operation = Literal["list", "get", "create", "update", "delete"]
 OPERATIONS: Final[frozenset[str]] = frozenset({"list", "get", "create", "update", "delete"})
 META_OPTIONS: Final[frozenset[str]] = frozenset(
-    {"table", "global_model", "expose", "plural", "requires", "excluded_by"}
+    {"table", "global_model", "expose", "tools", "plural", "requires", "excluded_by"}
 )
 
 
@@ -97,6 +97,7 @@ class ModelInfo:
     declared_relations: dict[str, Relation]
     requires: tuple[str, ...] = ()
     excluded_by: tuple[str, ...] = ()
+    tools: tuple[Operation, ...] = ()
     fields: dict[str, FieldSpec] = dataclass_field(default_factory=lambda: {})
     relations: dict[str, Relation] = dataclass_field(default_factory=lambda: {})
     tenant: bool = False
@@ -319,6 +320,7 @@ class _Meta:
     expose: tuple[Operation, ...]
     requires: tuple[str, ...]
     excluded_by: tuple[str, ...]
+    tools: tuple[Operation, ...] = ()
 
 
 def _feature_names(where: str, value: Any) -> tuple[str, ...]:
@@ -350,13 +352,28 @@ def _parse_meta(cls: type) -> _Meta:
             f"{cls.__name__}.Meta.expose must be a list of {', '.join(sorted(OPERATIONS))}"
         )
     expose = cast(tuple[Operation, ...], tuple(expose_items))
+    tools_raw: Any = options.get("tools", [])
+    tools_items: list[Any] = (
+        list(cast(tuple[Any, ...], tools_raw)) if isinstance(tools_raw, list | tuple) else [None]
+    )
+    if not all(isinstance(op, str) and op in OPERATIONS for op in tools_items):
+        raise ConfigurationError(
+            f"{cls.__name__}.Meta.tools must be a list of {', '.join(sorted(OPERATIONS))}"
+        )
+    tools = cast(tuple[Operation, ...], tuple(tools_items))
+    for op in tools:
+        if op not in expose:
+            raise ConfigurationError(
+                f"{cls.__name__}.Meta.tools names {op!r}, which is not exposed: "
+                f"add it to Meta.expose or remove it from Meta.tools"
+            )
     plural = options.get("plural") or pluralize(snake_case(cls.__name__))
     table = options.get("table") or plural
     if not isinstance(plural, str) or not isinstance(table, str):
         raise ConfigurationError(f"{cls.__name__}.Meta.table and Meta.plural must be strings")
     requires = _feature_names(f"{cls.__name__}.Meta.requires", options.get("requires", ()))
     excluded_by = _feature_names(f"{cls.__name__}.Meta.excluded_by", options.get("excluded_by", ()))
-    return _Meta(table, plural, global_model, expose, requires, excluded_by)
+    return _Meta(table, plural, global_model, expose, requires, excluded_by, tools)
 
 
 def _declare(cls: type[Model]) -> None:
@@ -513,6 +530,7 @@ def _declare(cls: type[Model]) -> None:
         declared_relations=relations,
         requires=meta.requires,
         excluded_by=meta.excluded_by,
+        tools=meta.tools,
     )
     registry.register(cls)
 

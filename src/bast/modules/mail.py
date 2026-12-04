@@ -14,7 +14,7 @@ class MailModule(Module):
     @override
     def install(self, app: "Bast", hooks: Hooks) -> None:
         from bast.config import load_mail_config
-        from bast.mail import register_handler
+        from bast.mail.sending import register_handler
         from bast.mail.mailers import build_mailers
 
         # As the schedule does: read `config/mail.py` from the app's config package; features given in

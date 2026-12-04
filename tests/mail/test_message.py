@@ -297,3 +297,15 @@ def test_from_json_refuses_an_unsafe_attachment_filename() -> None:
     data["attachments"][0]["filename"] = "a\r\nContent-Type: text/html"
     with pytest.raises(ValueError, match="filename"):
         Message.from_json(data)
+
+
+def test_the_public_mail_api_is_what_an_app_uses() -> None:
+    import bast.mail
+    from bast.mail.transport import register_transport
+
+    assert set(bast.mail.__all__) == {
+        "MAX_QUEUED_ATTACHMENT_BYTES", "Attachment", "MailError", "Message", "PermanentMailError",
+        "RetryableMailError", "Sent", "Transport", "register_transport", "send",
+    }
+    assert bast.mail.register_transport is register_transport
+    assert not hasattr(bast.mail, "register_handler") and not hasattr(bast.mail, "MAIL_EVENT")  # plumbing

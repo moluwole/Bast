@@ -124,6 +124,11 @@ def test_startup_warns_when_lock_waits_are_unbounded(
         "postgresql+asyncpg://u:a@bZq9Secret@h/db",
         "mysql+asyncmy://u:a@b@h/db",
         "sqlite+aiosqlite://u:a@b@h/x.db",
+        # round 3: a second '@' after a '#', '/' or '?' of the password
+        "postgresql+asyncpg://u:a@Zq9Secret#more@h/db",
+        "mysql+asyncmy://u:a@Zq9Secret/more@h/db",
+        "postgresql+asyncpg://u:a@Zq9Secret?more@h/db",
+        "mssql+aioodbc://u:a@Zq9Secret/more@h/db",
     ],
 )
 def test_a_second_unencoded_at_in_the_user_part_is_refused_on_every_database(url: str) -> None:
@@ -136,3 +141,11 @@ def test_a_second_unencoded_at_in_the_user_part_is_refused_on_every_database(url
 
 def test_an_encoded_at_in_the_password_is_fine() -> None:
     assert connection_url(f"postgresql+asyncpg://u:{quote_plus('a@b')}@h/db").password == "a@b"
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["postgresql+asyncpg://u:p@h/db?application_name=a@b", "sqlite+aiosqlite:///x@y@z.db", "sqlite+aiosqlite:///dir@1/x.db"],
+)
+def test_an_at_after_the_host_is_left_alone(url: str) -> None:
+    connection_url(url)

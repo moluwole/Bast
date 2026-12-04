@@ -127,11 +127,30 @@ _AMBIGUOUS_USER_PART: Final = (
 )
 
 
+_SECOND_HOST: Final = re.compile(r"@[^/?#=&;@]*/")
+"""After the first `@`: another `@` that a `/` follows (`...@host/db`), before any `=`, `&` or `;` (a query
+value such as `x=a@b` is not a host)."""
+
+
 def _refuse_ambiguous_user_part(raw: str) -> None:
-    """Refuse a URL whose user part (before the host) holds more than one unencoded `@`, on every database."""
+    """Refuse a URL whose user part holds more than one unencoded `@`, on every database: two in the
+    authority, or (server databases) a second one, followed by a host and `/`, after a `#`, `/` or `?` in
+    the password, where the URL parser ends the authority early (`u:a@Sec/ret@h/db` connects to host `Sec`).
+    The parsed host is checked as well (`#` puts the rest into the host)."""
     rest = raw.split("://", 1)[-1]
     authority = re.split(r"[/?#]", rest, maxsplit=1)[0]
     if authority.count("@") > 1:
+        raise ConfigurationError(_AMBIGUOUS_USER_PART)
+    if raw.split("://", 1)[0].split("+", 1)[0] == "sqlite":
+        return  # no user part: an `@` after `:///` is in the file name
+    first = rest.find("@")
+    if first != -1 and _SECOND_HOST.search(rest, first + 1):
+        raise ConfigurationError(_AMBIGUOUS_USER_PART)
+    try:
+        host = make_url(raw).host
+    except ArgumentError:
+        return  # unreadable: reported where the URL is parsed
+    if host is not None and "@" in host:
         raise ConfigurationError(_AMBIGUOUS_USER_PART)
 
 

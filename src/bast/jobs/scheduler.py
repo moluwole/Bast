@@ -197,17 +197,26 @@ async def _fan_out(entry: Schedule, fires: list[datetime], run: _Pass) -> None:
     """Every fire in every organization, a page of ids at a time, `FANOUT_CONCURRENCY` at once."""
     after: int | None = 0
     reached = 0
-    while after is not None and (ids := await _read_page(entry, after, run)):
+
+    def out_of_time() -> bool:
+        if not run.out_of_time():
+            return False
+        logger.warning(
+            "schedule entry %r: out of time this pass after %d runs; the next pass continues", entry.name, reached
+        )
+        run.unfinished(entry, *fires)  # none is queued in every organization yet
+        return True
+
+    while after is not None:
+        if out_of_time():  # never start a read with no time left: it could only time out
+            return
+        ids = await _read_page(entry, after, run)
+        if not ids:
+            return
         after = ids[-1] if len(ids) == ORGANIZATION_PAGE else None  # a short page is the last
         for fire in fires:
             for start in range(0, len(ids), FANOUT_CONCURRENCY):
-                if run.out_of_time():
-                    logger.warning(
-                        "schedule entry %r: out of time this pass after %d runs; the next pass continues",
-                        entry.name,
-                        reached,
-                    )
-                    run.unfinished(entry, *fires)  # none is queued in every organization yet
+                if out_of_time():
                     return
                 batch = ids[start : start + FANOUT_CONCURRENCY]
                 results = await asyncio.gather(

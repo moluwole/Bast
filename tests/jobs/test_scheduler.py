@@ -572,7 +572,7 @@ async def test_out_of_time_counts_the_runs_it_reached(
     def out_of_time(self: object) -> bool:
         nonlocal checks
         checks += 1
-        return checks > 4  # two fires x three organizations: out of time after four runs
+        return checks > 5  # one check before the page, then one per run: out of time after four runs
 
     monkeypatch.setattr(scheduler._Pass, "out_of_time", out_of_time)  # pyright: ignore[reportPrivateUsage]
     with caplog.at_level(logging.DEBUG, logger="bast.jobs"):
@@ -698,3 +698,60 @@ async def test_queue_as_takes_a_job_id(build: Build) -> None:
     ref = ActorRef(type="system", id="schedule:x", organization_id=None)
     assert await queue_as(shop().ScheduledTick, {}, ref, job_id="given-id-0123456789abc") == "given-id-0123456789abc"
     assert [e.job_id for e in await queued()] == ["given-id-0123456789abc"]
+
+
+async def test_out_of_time_at_a_page_boundary_is_logged_as_out_of_time(
+    build: Build, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The budget ends just as the first page is done: the next page is not read (a read with no
+    time left would time out), and the warning says how far the entry got."""
+    await build(ORGS)
+    from bast.jobs import scheduler
+
+    await make_organizations(4)
+    monkeypatch.setattr(scheduler, "ORGANIZATION_PAGE", 2)
+    monkeypatch.setattr(scheduler, "FANOUT_CONCURRENCY", 2)
+    checks = 0
+
+    def out_of_time(self: object) -> bool:
+        nonlocal checks
+        checks += 1
+        return checks > 2  # before the first page, its one batch, then the budget is spent
+
+    def time_left(self: object) -> float:
+        return 0.0 if checks >= 2 else 50.0
+
+    monkeypatch.setattr(scheduler._Pass, "out_of_time", out_of_time)  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(scheduler._Pass, "time_left", time_left)  # pyright: ignore[reportPrivateUsage]
+    with caplog.at_level(logging.DEBUG, logger="bast.jobs"):
+        ids = await run_due(
+            [entry(per_organization=True)], since=epoch(2026, 12, 7, 2, 59), until=epoch(2026, 12, 7, 3, 0), budget=50
+        )
+    assert len(ids) == 2
+    assert "schedule entry 'nightly': out of time this pass after 2 runs; the next pass continues" in caplog.text
+    assert "TimeoutError" not in caplog.text
+
+
+async def test_a_page_read_with_no_budget_left_is_never_started(
+    build: Build, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    await build(ORGS)
+    from bast.jobs import scheduler
+
+    await make_organizations(3)
+    reads = 0
+    real = scheduler._organization_page  # pyright: ignore[reportPrivateUsage]
+
+    async def counted(entry: Schedule, after: int) -> list[int]:
+        nonlocal reads
+        reads += 1
+        return await real(entry, after)
+
+    monkeypatch.setattr(scheduler, "_organization_page", counted)
+    window = {"since": epoch(2026, 12, 7, 2, 59), "until": epoch(2026, 12, 7, 3, 0)}
+    with caplog.at_level(logging.DEBUG, logger="bast.jobs"):
+        assert await run_due([entry(per_organization=True)], **window, budget=0) == []
+    assert reads == 0
+    assert "schedule entry 'nightly': out of time this pass after 0 runs; the next pass continues" in caplog.text
+    assert "TimeoutError" not in caplog.text
+    assert len(await run_due([entry(per_organization=True)], **window)) == 3  # the next pass queues them

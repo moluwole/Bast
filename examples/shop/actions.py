@@ -15,6 +15,9 @@ checks the input, queues an `ImportCustomers` job and answers at once with the j
 
     QueueCustomerImport   REST  POST /api/customers/import   GraphQL  queueCustomerImport(customers)
     job_status            REST  POST /api/jobs/status        GraphQL  jobStatus(jobId)
+
+`CountPendingOrders` is the shop's recurring job: `config/schedule.py` queues it every minute in
+each organization (`panther scheduler`), and a worker runs it as the system actor of that entry.
 """
 
 from decimal import Decimal
@@ -111,3 +114,15 @@ class QueueCustomerImport(Action):
     ) -> JobQueued:
         job_id = await ImportCustomers.dispatch(customers=customers)
         return JobQueued(job_id=job_id)
+
+
+class CountPendingOrders(Job):
+    """Count the orders still waiting for approval, in the organization the job runs for."""
+
+    policy = "orders.list"
+    timeout = 60
+    retries = 1
+
+    async def handle(self, ctx: Context) -> None:
+        waiting = await Order.where(status="pending").count()
+        await ctx.progress(waiting, waiting, f"{waiting} orders waiting for approval")

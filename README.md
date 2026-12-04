@@ -118,7 +118,7 @@ features = ["database", "auth", "organizations", "audit", "jobs", "mail"]
 | `auth` | users, login, API keys, roles | `database`, `APP_KEY` (32+ bytes), `Bast[auth]` |
 | `organizations` | tenancy: every record and role belongs to an organization | `auth` |
 | `audit` | one audit entry per mutating action | `database` |
-| `jobs` | background jobs: queue an action, run it in a worker, read its progress | `QUEUE_DRIVER=redis` (the default) needs `REDIS_URL` and `Bast[jobs]`; `memory` needs nothing |
+| `jobs` | background jobs: queue an action, run it in a worker, read its progress, run it on a schedule | `QUEUE_DRIVER=redis` (the default) needs `REDIS_URL` and `Bast[jobs]`; `memory` needs nothing |
 | `mail` | outgoing mail, console or SMTP | `MAIL_HOST` and `MAIL_FROM_ADDRESS` for SMTP |
 
 With no features Bast is a plain action server: no database, nobody signed in. A feature that is
@@ -152,6 +152,9 @@ Run `panther worker` to run the queue, and ask `POST /api/jobs/status` (or the G
 `jobStatus`) how far a job has got. Failed jobs are parked: `panther jobs:failed` lists them and
 `panther jobs:retry JOB_ID` queues one again. Retries, backoff, time limits and signed jobs are in
 [`docs/modules.md`](docs/modules.md#jobs).
+
+Recurring jobs go in `config/schedule.py` (`Schedule("weekly-sales", SendWeeklySales, weekly("mon", "07:00"))`)
+and `panther scheduler` queues them, each fire once even with several schedulers running.
 
 ## Outside actions: `bast.context`
 

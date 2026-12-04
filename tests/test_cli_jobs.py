@@ -19,6 +19,7 @@ from bast import cli
 from bast._context import context
 from bast.jobs import run_pending
 from bast.jobs.runtime import runtime
+from bast.jobs.schedule import Schedule
 from tests.conftest import REDIS_PREFIX
 from tests.jobs.conftest import (  # noqa: F401  (fixtures)
     SECRET, SYSTEM, Build, Clock, build, clock, queued, queue_driver, shop,
@@ -186,6 +187,7 @@ def test_the_memory_driver_is_refused_with_exit_2(fresh_process: None, project: 
     monkeypatch.syspath_prepend(str(REPO))
     for command, message in (
         (["worker"], "the memory driver keeps jobs in one process and runs nothing by itself; use QUEUE_DRIVER=redis for a worker"),
+        (["scheduler"], "the memory driver keeps jobs in one process; use QUEUE_DRIVER=redis for the scheduler"),
         (["jobs:failed"], "use QUEUE_DRIVER=redis"),
         (["jobs:retry", "abc"], "use QUEUE_DRIVER=redis"),
     ):
@@ -246,9 +248,10 @@ async def test_jobs_retry_of_an_unknown_id_exits_1(build: Build, redis_url: str,
     assert "No parked job with that id" in out
 
 
-@pytest.mark.parametrize("command", [["worker"], ["jobs:failed"], ["jobs:retry", "some-id"]])
+@pytest.mark.parametrize("command", [["worker"], ["scheduler"], ["jobs:failed"], ["jobs:retry", "some-id"]])
 async def test_the_redis_url_never_appears_in_output(project: Path, command: list[str]) -> None:
     url = f"redis://:{PASSWORD}@127.0.0.1:1/0"  # nothing listens on port 1
+    write_schedule(project)  # the scheduler checks its entries before it connects
     env = env_for(project, f"sqlite+aiosqlite:///{project}/w.db", redis_url=url)
     code, out = await cli_run(project, env, *command)
     assert code == 1, out
@@ -298,7 +301,7 @@ def test_the_jobs_commands_need_the_jobs_feature(fresh_process: None, project: P
     monkeypatch.chdir(project)
     monkeypatch.setenv("DATABASE_URL", f"sqlite+aiosqlite:///{project}/p.db")
     monkeypatch.syspath_prepend(str(REPO))
-    for command in (["worker"], ["jobs:failed"], ["jobs:retry", "x"]):
+    for command in (["worker"], ["scheduler"], ["jobs:failed"], ["jobs:retry", "x"]):
         sys.modules.pop("plainapp", None)
         result = CliRunner().invoke(cli.main, ["--app", "plainapp:app", *command])
         assert result.exit_code == 2 and "'jobs' feature" in result.output, result.output
@@ -389,3 +392,57 @@ def test_describe_also_hides_a_url_that_only_the_dotenv_file_gives(
     monkeypatch.delenv("DATABASE_URL", raising=False)
     leaked = cli._describe(RuntimeError(f"bad thing at {url}"))  # pyright: ignore[reportPrivateUsage]
     assert PASSWORD not in leaked and "cache.internal" not in leaked
+
+
+SCHEDULE_SOURCE = """
+from bast import Schedule, daily
+from tests.apps.jobshop import ScheduledTick
+
+schedule = [Schedule("nightly", ScheduledTick, daily("03:00"), timezone="Europe/London")]
+"""
+
+
+def write_schedule(project: Path, source: str = SCHEDULE_SOURCE) -> None:
+    (project / "config").mkdir(exist_ok=True)
+    (project / "config" / "__init__.py").write_text("")
+    (project / "config" / "schedule.py").write_text(source)
+
+
+async def test_the_scheduler_without_entries_exits_1(project: Path) -> None:
+    env = env_for(project, f"sqlite+aiosqlite:///{project}/w.db", redis_url="redis://127.0.0.1:1/0")
+    code, out = await cli_run(project, env, "scheduler")
+    assert code == 1, out
+    assert "config/schedule.py has no entries: nothing to schedule" in out
+    assert "Traceback" not in out
+
+
+@redis_only
+async def test_the_scheduler_lists_its_entries_and_stops_on_a_signal(
+    build: Build, redis_url: str, project: Path
+) -> None:
+    app = await build()
+    write_schedule(project)
+    env = env_for(project, app.settings.database_url or "", redis_url=redis_url)
+    process = Worker(await spawn(project, env, "scheduler"))
+    try:
+        line = await process.wait_for(r"^nightly ")
+        assert re.fullmatch(r"nightly 0 3 \* \* \* Europe/London \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", line), line
+        await process.wait_for(r"^Scheduler serving")
+        assert await process.stop() == 0
+        assert "Traceback" not in "\n".join(process.lines)
+    finally:
+        if process.process.returncode is None:
+            process.process.kill()
+            await process.process.wait()
+
+
+@redis_only
+async def test_the_scheduler_stops_when_its_stop_is_set(
+    build: Build, redis_url: str, project: Path, capsys: pytest.CaptureFixture[str]
+) -> None:  # the command's loop, driven without signals
+    await build()
+    runtime().schedule = (Schedule('nightly', shop().ScheduledTick, '0 3 * * *'),)
+    stop = asyncio.Event()
+    asyncio.get_running_loop().call_later(0.2, stop.set)
+    await asyncio.wait_for(cli._schedule(stop), timeout=10)  # pyright: ignore[reportPrivateUsage]
+    assert "Scheduler serving" in capsys.readouterr().err

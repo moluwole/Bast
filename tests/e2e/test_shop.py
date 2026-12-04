@@ -412,3 +412,25 @@ async def test_customer_import_runs_as_a_job(door: Door, outbox: ConsoleMailer) 
     # Nobody else in the organization sees it, and a clerk may not queue an import.
     assert (await door.call("job_status", shop.clerk, job_id=job_id)).error == "not_found"
     assert (await door.call("queue_import", shop.clerk, customers=people)).error == "forbidden"
+
+
+async def test_the_shops_schedule_counts_pending_orders_in_each_organization(door: Door, outbox: ConsoleMailer) -> None:
+    import time
+
+    from bast.config import load_features, load_schedule
+    from bast.jobs import run_pending
+    from bast.jobs.schedule import check_schedule
+    from bast.jobs.scheduler import run_due
+
+    acme = await open_shop(door, outbox, "acme")
+    await place_order(door, acme, "50.00")
+    await place_order(door, acme, "70.00")
+    entries = check_schedule(load_schedule("examples.shop.config"), frozenset(load_features("examples.shop.config")))
+    assert [(e.name, e.per_organization) for e in entries] == [("pending-orders", True)]
+
+    now = time.time()
+    (job_id,) = await run_due(entries, since=now - 120, until=now - 60)  # one whole minute: one fire
+    assert await run_pending() == 1
+    status = (await door.call("job_status", acme.owner, job_id=job_id)).ok()
+    assert (status["state"], status["note"]) == ("succeeded", "2 orders waiting for approval")
+    assert (await door.call("job_status", acme.clerk, job_id=job_id)).error == "not_found"

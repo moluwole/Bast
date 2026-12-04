@@ -3,7 +3,8 @@ name: Oldest databases
 # The full suite on the oldest database versions Bast says it supports (docs/modules.md). ci.yml runs the newest
 # ones on every change; the old ones rarely break and cost runner time, so they run once a week instead.
 # A separate workflow on purpose: it is not a required check, and a red week never blocks a merge.
-# It also runs on a pull request that changes this file or scripts/test-db, so that change proves itself.
+# It also runs on a pull request that changes this file or scripts/test-db. A change here proves itself by running.
+# A change to scripts/test-db cannot run these jobs, so the first job checks that its -oldest images are the ones below.
 on:
   schedule:
     - cron: "17 4 * * 1"  # Mondays, 04:17 UTC
@@ -25,6 +26,36 @@ permissions:
 # mysql-oldest`). Only MySQL and SQL Server publish just an amd64 image, which is what the runners are.
 # One Python leg: 3.12 is the oldest supported Python, and the database is what changes here.
 jobs:
+  # Fast and needs no services: scripts/test-db is how people run these databases locally, so its -oldest images must
+  # be exactly the digests pinned in this file, or "works on my machine" and CI would test different servers.
+  images-match-test-db:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Every database image pinned here is in scripts/test-db's -oldest entries
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Only the -oldest part of the script: the current images in it must not satisfy the check. Redis and
+          # python are in this file too, but not in the script, so only the four database images are compared.
+          oldest=$(awk '/^  postgres-oldest\)/{on=1} /^  \*\) usage/{on=0} on' scripts/test-db)
+          images=$(grep -oE 'image: (postgres|mysql|mariadb|mcr\.microsoft\.com/mssql/server)@sha256:[0-9a-f]{64}' \
+            .github/workflows/oldest-databases.yml | sed 's/^image: //')
+          [ "$(echo "$images" | wc -l)" -eq 4 ] || { echo "expected 4 database images in the workflow" >&2; exit 1; }
+          status=0
+          for image in $images; do
+            if grep -qF "$image" <<<"$oldest"; then
+              echo "ok: $image"
+            else
+              echo "MISMATCH: $image is pinned in the workflow but not in scripts/test-db's -oldest entries" >&2
+              status=1
+            fi
+          done
+          exit $status
+
   test-postgres-oldest:
     runs-on: ubuntu-latest
     timeout-minutes: 30  # a hang fails the job, not six hours later
@@ -227,6 +258,7 @@ jobs:
           enable-cache: true
           cache-dependency-glob: uv.lock
       - run: uv sync --locked --extra dev --extra mssql
+      # Keep this list of proofs in step with the one in ci.yml's test-mssql job.
       - name: Live SQL Server proofs (refresh-token row lock and burst, literal [ in contains, exact emails, revoking thousands of tokens), never skipped
         shell: bash
         run: |
@@ -285,15 +317,17 @@ jobs:
           version=$(/usr/local/bin/python3.12 -c "import sqlite3; print(sqlite3.sqlite_version)")
           echo "sqlite3.sqlite_version = $version"
           [ "$version" = "3.35.5" ] || { echo "expected SQLite 3.35.5, got $version" >&2; exit 1; }
-      # No cache here: setup-uv would create it in $RUNNER_TEMP as root, and export UV_CACHE_DIR to it.
+      # enable-cache: false only stops setup-uv restoring and saving a cache, which would be root-owned. It still
+      # exports UV_CACHE_DIR (to a root-owned directory under $RUNNER_TEMP), so the shell lines below set their own.
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
         with:
           version: "0.11.21"
           enable-cache: false
       # The container runs as root, and root can read files the tests make unreadable (they expect a 500 from a file
       # with mode 0). So everything from here on runs as an ordinary user, as on the runner: only the SQLite build
-      # above and this step are root. uv is copied to a path that user can reach; it owns the workspace, its .venv and its own uv cache (UV_CACHE_DIR is set on the shell line, so it wins over
-      # whatever setup-uv exported).
+      # above and this step are root. uv is copied to a path that user can reach, and the user owns the workspace
+      # and its .venv. Its own uv cache comes from UV_CACHE_DIR on the runuser shell lines below: keep it there,
+      # it is what stops uv using setup-uv's root-owned cache directory.
       - name: Create an unprivileged user for the tests
         run: |
           for tool in uv uvx; do

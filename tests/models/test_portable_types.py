@@ -236,6 +236,9 @@ def test_indexed_str_over_the_key_limit_is_refused() -> None:
         class PortableLongKey(Model):
             code: str = field(unique=True, max_length=769)
 
+            class Meta:
+                global_model = True
+
     message = str(excinfo.value)
     assert "PortableLongKey.code" in message and "768" in message
     assert "PortableLongKey" not in registry.models
@@ -407,3 +410,54 @@ def test_compare_metadata_with_the_callback_reports_real_changes_only() -> None:
         diffs = compare_metadata(context_, new)
     changed = {entry[0][3] for entry in diffs if entry and entry[0][0] == "modify_type"}
     assert changed == {"a", "b"}
+
+
+def _declare_unique(name: str, length: int, *, tenant: bool) -> type[Model]:
+    namespace: dict[str, Any] = {"__annotations__": {"code": str}, "code": field(unique=True, max_length=length)}
+    if not tenant:
+        namespace["Meta"] = type("Meta", (), {"global_model": True})
+    return type(name, (Model,), namespace)
+
+
+@pytest.mark.parametrize(("length", "accepted"), [(766, True), (767, False), (768, False)])
+def test_tenant_unique_str_leaves_room_for_the_organization_column(length: int, accepted: bool) -> None:
+    """A tenant model's unique field is keyed with organization_id (8 bytes): 8 + 4 x 767 > 3072."""
+    with registry._registry_snapshot():  # pyright: ignore[reportPrivateUsage]
+        if accepted:
+            _declare_unique("TenantKeyed", length, tenant=True)
+            return
+        with pytest.raises(ConfigurationError) as excinfo:
+            _declare_unique("TenantKeyed", length, tenant=True)
+        assert "TenantKeyed.code" in str(excinfo.value) and "766" in str(excinfo.value)
+        assert "TenantKeyed" not in registry.models
+
+
+@pytest.mark.parametrize(("length", "accepted"), [(768, True), (769, False)])
+def test_global_unique_str_may_use_the_whole_key_limit(length: int, accepted: bool) -> None:
+    with registry._registry_snapshot():  # pyright: ignore[reportPrivateUsage]
+        if accepted:
+            _declare_unique("GlobalKeyed", length, tenant=False)
+            return
+        with pytest.raises(ConfigurationError, match="768"):
+            _declare_unique("GlobalKeyed", length, tenant=False)
+
+
+async def test_builtin_unique_keys_behave_identically(database: Database) -> None:
+    """`User.email` and `Organization.slug`: an exact duplicate is refused, a different case is a different value."""
+    async with context(actor=system("t"), org=None) as ctx:
+        ctx.session.add(Organization(name="Acme", slug="acme"))
+        ctx.session.add(User(email="dup@example.com", password_hash="x", name="A"))
+    for build in (
+        lambda: User(email="dup@example.com", password_hash="y", name="B"),
+        lambda: Organization(name="Other", slug="acme"),
+    ):
+        with pytest.raises(IntegrityError):
+            async with context(actor=system("t"), org=None) as ctx:
+                ctx.session.add(build())
+    async with context(actor=system("t"), org=None) as ctx:
+        ctx.session.add(User(email="Dup@example.com", password_hash="z", name="C"))
+        ctx.session.add(Organization(name="Upper", slug="ACME"))
+    async with context(actor=system("t"), org=None):
+        assert [u.name for u in await User.where(email="dup@example.com").get()] == ["A"]
+        assert [u.name for u in await User.where(email="Dup@example.com").get()] == ["C"]
+        assert [o.name for o in await Organization.where(slug="ACME").get()] == ["Upper"]

@@ -463,6 +463,7 @@ def _declare(cls: type[Model]) -> None:
                     indexed=options.unique or options.index,
                     model=name,
                     field=attr,
+                    tenant_unique=options.unique and not global_model,
                 )
         except UnsupportedType:
             raise ConfigurationError(f"{where}: unsupported field type {raw!r}") from None

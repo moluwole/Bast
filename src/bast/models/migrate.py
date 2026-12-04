@@ -37,7 +37,8 @@ def compare_type(
 ) -> bool | None:
     """`False` when the database's type is a known equivalent of the model's, `None` to let Alembic decide.
 
-    `True` only for a datetime that lost microseconds or the time zone; every other real difference
+    `True` only for a datetime that is known to have lost microseconds or the time zone (a SQL Server
+    DATETIME2's precision is not reflected, so that one is never reported); every other real difference
     (a changed length, an integer where text belongs) is left to Alembic's own comparison.
     """
     if isinstance(metadata_type, Boolean) and _is_boolean_storage(inspected_type):
@@ -76,7 +77,9 @@ def _datetime_verdict(reflected: Any, dialect_name: str | None) -> bool | None:
         return reflected.fsp != 6
     if isinstance(reflected, mssql.DATETIME2):
         precision = cast(int | None, reflected.precision)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
-        return precision is not None and precision < 6  # unspecified reflects as the default, 7
+        # SQLAlchemy's SQL Server reflection never passes a DATETIME2 precision (it is None), so a
+        # lower precision cannot be detected there; an explicit one (as in tests) is compared.
+        return precision is not None and precision < 6
     if isinstance(reflected, mysql.TIMESTAMP | mssql.DATETIMEOFFSET | mssql.SMALLDATETIME | oracle.DATE):
         return True
     if dialect_name == "mssql":

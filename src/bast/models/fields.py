@@ -215,11 +215,12 @@ def column_type(python_type: Any, max_length: int | None) -> TypeEngine[Any]:
     raise UnsupportedType
 
 
-
 MYSQL_COLLATION: Final = "utf8mb4_bin"
 MSSQL_COLLATION: Final = "Latin1_General_100_CS_AS_SC"
 MAX_KEY_LENGTH: Final = 768
 """The longest indexed `str`: MySQL's 3072-byte key limit over utf8mb4's 4 bytes a character."""
+TENANT_KEY_LENGTH: Final = 766
+"""The longest unique `str` of a tenant model, keyed with `organization_id` (8 bytes): 8 + 4 x 766 <= 3072."""
 
 
 def _portable_string(length: int | None) -> TypeEngine[str]:
@@ -239,20 +240,25 @@ def _portable_string(length: int | None) -> TypeEngine[str]:
     ).with_variant(mssql.NVARCHAR(length, collation=MSSQL_COLLATION), "mssql")
 
 
-def string_type(*, max_length: int | None, indexed: bool, model: str, field: str) -> TypeEngine[str]:
+def string_type(
+    *, max_length: int | None, indexed: bool, model: str, field: str, tenant_unique: bool = False
+) -> TypeEngine[str]:
     """`Text` for a free-text `str`, `String(max_length)` for a bounded one (see `_portable_string`).
 
     A `str` that is unique, indexed or part of a key must be bounded, and no longer than
-    `MAX_KEY_LENGTH`: MySQL and SQL Server cannot index unbounded or very long text, so the model
+    `MAX_KEY_LENGTH` (`TENANT_KEY_LENGTH` when `tenant_unique`: the key also holds the 8-byte
+    `organization_id`): MySQL and SQL Server cannot index unbounded or very long text, so the model
     is refused up front on every database.
     """
     if indexed:
         if max_length is None:
             raise ConfigurationError(f"{model}.{field}: a unique or indexed str field needs a length: add max_length")
-        if max_length > MAX_KEY_LENGTH:
+        limit = TENANT_KEY_LENGTH if tenant_unique else MAX_KEY_LENGTH
+        if max_length > limit:
             raise ConfigurationError(
-                f"{model}.{field}: a unique or indexed str field can be at most {MAX_KEY_LENGTH} characters "
-                f"(MySQL's key length limit); lower max_length"
+                f"{model}.{field}: a unique or indexed str field can be at most {limit} characters "
+                f"(MySQL's key length limit{', less the organization_id in a tenant model' if tenant_unique else ''}); "
+                f"lower max_length"
             )
     return _portable_string(max_length)
 

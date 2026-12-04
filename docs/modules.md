@@ -613,7 +613,8 @@ panther create:mailer Postmark
 ```
 
 writes `mailers/postmark.py`, a `PostmarkTransport` and a `make_postmark_transport(options)`
-factory, and `tests/test_postmark_mailer.py`. The generated transport records messages in memory,
+factory, and `tests/test_postmark_mailer.py` (plus an empty `tests/__init__.py` when there is none,
+so plain `pytest` can import `mailers`). The generated transport records messages in memory,
 so its test passes as generated; replace the marked TODO in `send` with the provider calls and
 keep the test passing. The generated test needs `pytest` and `pytest-asyncio` in the project. The test is a subclass of `bast.mail.testing.TransportContract`, the same
 suite the built-in transports pass: it checks every part of a message is delivered, that the two

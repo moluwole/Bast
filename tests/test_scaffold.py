@@ -256,3 +256,32 @@ def test_the_generated_mailer_test_passes_as_generated(new_project: Path) -> Non
     )
     assert done.returncode == 0, done.stdout + done.stderr
     assert "passed" in done.stdout
+
+
+def test_the_generated_mailer_test_passes_under_plain_pytest(new_project: Path) -> None:
+    """`pytest` (the script, not `python -m pytest`, which puts the working directory on sys.path):
+    the project must be importable from the test through pytest's rootdir handling."""
+    found = shutil.which("pytest", path=str(Path(sys.executable).parent))
+    if found is None:
+        pytest.skip("the pytest script is not installed beside this Python")
+    assert not (new_project / "tests" / "__init__.py").exists()
+    assert runner.invoke(main, ["create:mailer", "Postmark"]).exit_code == 0
+    assert (new_project / "tests" / "__init__.py").read_text() == ""
+    done = subprocess.run(
+        [found, "-q", "-p", "no:cacheprovider", "tests/test_postmark_mailer.py"],
+        cwd=new_project,
+        env={"PATH": "/usr/bin:/bin", "HOME": str(new_project)},
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "passed" in done.stdout
+
+
+def test_create_mailer_keeps_an_existing_tests_init(new_project: Path) -> None:
+    (new_project / "tests").mkdir(exist_ok=True)
+    (new_project / "tests" / "__init__.py").write_text("# mine\n")
+    assert runner.invoke(main, ["create:mailer", "Postmark"]).exit_code == 0
+    assert (new_project / "tests" / "__init__.py").read_text() == "# mine\n"

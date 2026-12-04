@@ -29,7 +29,8 @@ zero-argument factory returning one. The current directory is importable, as wit
   in the current directory from a template; never overwrites. They need no registration: `Bast`
   imports every file of the listed packages.
 - `panther create:mailer NAME`: writes `mailers/<name>.py` (a mail transport with a working in-memory body
-  and a TODO for the provider calls) and `tests/test_<name>_mailer.py` (the transport test suite run against it).
+  and a TODO for the provider calls) and `tests/test_<name>_mailer.py` (the transport test suite run against it),
+  and an empty `tests/__init__.py` if there is none (so plain `pytest` can import `mailers`).
   A generated mailer must be registered: `register_transport` in app code, or a `bast.mail.transports` entry point.
 
 Commands that need a feature the app has off (`migration:*` need `database`, `users:grant`
@@ -602,8 +603,10 @@ def create_mailer(name: str) -> None:
     for template, relative in files:
         target = Path.cwd() / relative
         target.parent.mkdir(exist_ok=True)
-        if relative.parts[0] == "mailers":
-            (target.parent / "__init__.py").touch()
+        # Both are packages: `mailers` to be imported, and `tests` so that plain `pytest` (rootdir
+        # imports) puts the project, not tests/, on sys.path and the test can import `mailers`.
+        # An existing __init__.py is left as it is.
+        (target.parent / "__init__.py").touch()
         text = Template(_template("create", template)).substitute(class_name=class_name, snake_name=snake)
         target.write_text(text, encoding="utf-8")
         click.echo(f"Created {relative}")

@@ -1,6 +1,7 @@
 """Resolving the organization a request acts in (the `organizations` feature's caller step)."""
 
 import re
+from dataclasses import replace
 from typing import Final
 
 from sqlalchemy import and_, select
@@ -55,9 +56,8 @@ class OrganizationStep:
 
     async def resolve_headers(self, headers: Headers, caller: Caller) -> Caller:
         """`resolve` for any headers: a mapping or an iterable of `(name, value)` pairs."""
-        name = self._settings.organization_header.lower()
         try:
-            org_id = self._organization_id(single_valued(headers, {name}).get(name))
+            org_id = claimed_organization(headers, self._settings)
         except InvalidInput:
             await confirm_user(caller)  # an unusable account is Unauthenticated first
             raise
@@ -81,13 +81,65 @@ class OrganizationStep:
             return caller
         raise Unauthenticated("Authentication is required to act in an organization")
 
-    def _organization_id(self, value: str | None) -> int | None:
-        if value is None:
-            return None
-        if not _ORG_ID_RE.fullmatch(value):
-            header = self._settings.organization_header
-            raise InvalidInput(f"{header} must be an organization id", details={header: "Must be an integer"})
-        return int(value)
+
+def claimed_organization(headers: Headers, settings: Settings) -> int | None:
+    """The organization id the organization header names (None: no header); `InvalidInput` if it is not an
+    organization id, or is sent twice (in any letter case)."""
+    name = settings.organization_header.lower()
+    value = single_valued(headers, {name}).get(name)
+    if value is None:
+        return None
+    if not _ORG_ID_RE.fullmatch(value):
+        header = settings.organization_header
+        raise InvalidInput(f"{header} must be an organization id", details={header: "Must be an integer"})
+    return int(value)
+
+
+class OrganizationRulesStep:
+    """REST's organization rules for a caller another app's steps resolved (`bast.hooks.CallerStep`): run last
+    on the MCP door when the app replaces its caller steps (`Bast(..., mcp_caller_steps=...)`), so a custom
+    identity step cannot put a caller in an organization the user is not a member of.
+
+    - A caller in no organization: exactly `OrganizationStep` (the organization header; a pending user's
+      account checked as REST checks it).
+    - A caller the steps put in an organization themselves: a header, if sent, must name that organization
+      (`CallerDenied` otherwise). A user must be an active account (`Unauthenticated`) and a member
+      (`CallerDenied`), and gets that membership's role, in one query, as on REST. An API key keeps its
+      organization (the steps vouch for the key). Anyone else: `Unauthenticated`.
+
+    The caller's `credential` is kept.
+    """
+
+    def __init__(self, settings: Settings) -> None:
+        self._settings = settings
+
+    async def resolve(self, spec: ActionSpec, headers: RequestHeaders, caller: Caller) -> Caller:
+        """`caller`, checked against the organization rules (see the class docstring)."""
+        org_id = caller.organization_id
+        if org_id is None:
+            checked = await OrganizationStep(self._settings).resolve_headers(headers, caller)
+            return replace(checked, credential=caller.credential)
+        actor = caller.actor
+        if actor.type == "user":
+            user_id = caller.pending_user_id
+            if user_id is None and actor.id is not None and _ORG_ID_RE.fullmatch(actor.id):
+                user_id = int(actor.id)
+            role = None
+            if user_id is not None:
+                role = await _account_and_membership(user_id, org_id, caller.pending_generation)
+            claimed = claimed_organization(headers, self._settings)
+            if claimed is not None and claimed != org_id:
+                raise CallerDenied("This caller belongs to another organization", actor)
+            if role is None:
+                raise CallerDenied("You are not a member of this organization", actor)
+            member = Actor(type="user", id=actor.id, roles=frozenset({role}))
+            return Caller(member, org_id, credential=caller.credential)
+        claimed = claimed_organization(headers, self._settings)
+        if actor.type == "api_key":
+            if claimed is not None and claimed != org_id:
+                raise CallerDenied("This API key belongs to another organization", actor)
+            return caller
+        raise Unauthenticated("Authentication is required to act in an organization")
 
 
 async def _account_and_membership(user_id: int, org_id: int, generation: int | None) -> str | None:

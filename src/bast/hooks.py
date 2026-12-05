@@ -69,6 +69,9 @@ class Caller:
     account check refuses it unless it is the user row's current one (`users.session_generation`). Required
     with `pending_user_id`: a caller step that defers the account check passes the token's generation along,
     or the check could not refuse a token issued before the user was signed out everywhere."""
+    credential: str | None = None
+    """The name of the credential the caller presented, when it has one worth recording: a personal MCP
+    token's name (`bast.mcp.tokens.PersonalTokenStep`). None for every other caller."""
 
     def __post_init__(self) -> None:
         if self.pending_user_id is not None and self.pending_generation is None:

@@ -38,8 +38,10 @@ from bast.auth.models import ApiKey, EmailVerification, PasswordReset, RefreshTo
 from bast.auth.policies import MANAGER_ROLES  # importing it registers "members.invite", "api_keys.create"
 from bast.auth.passwords import hash_password, verify_password
 from bast.auth.request import AuthStep, Headers, resolve_request
-# importing it registers the verification actions
-from bast.auth.verification import ConfirmEmail, RequestEmailVerification
+from bast.auth.verification import (  # importing it registers the verification actions
+    ConfirmEmail,
+    RequestEmailVerification,
+)
 from bast.auth.tokens import (
     decode_access_claims,
     decode_access_token,
@@ -56,7 +58,6 @@ __all__ = [
     "AssignRole",
     "AuthStep",
     "ConfirmEmail",
-    "RequestEmailVerification",
     "CreateApiKey",
     "EmailVerification",
     "Headers",
@@ -67,6 +68,7 @@ __all__ = [
     "RefreshToken",
     "Register",
     "RegisterWithoutOrganizations",
+    "RequestEmailVerification",
     "RequestPasswordReset",
     "ResetPassword",
     "User",

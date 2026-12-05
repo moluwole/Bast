@@ -94,18 +94,20 @@ async def _spend_unused(ctx: Context, user_id: int, now: datetime, *, email: str
 async def start_verification(user: User, email: str) -> None:
     """Mail `email` a new verification link for `user`, in the current action.
 
-    The user's earlier unused tokens for `email` are marked used (only the newest link works), a new row is
-    written, and the mail handed over. A mail that cannot be handed over raises, failing the action (and
-    rolling the row back with it). `email` must be an address stored in the database."""
+    The mail is queued first, then the user's earlier unused tokens for `email` are marked used (only the newest
+    link works) and a new row is written. A mail that cannot be queued raises before any write. `email` must be an address stored in the database."""
     ctx = current_context()
     now = utcnow()
-    await _spend_unused(ctx, user.id, now, email=email)
     plaintext, token_hash = new_opaque_token()
-    expires_at = now + timedelta(seconds=get_settings().email_verification_ttl)
-    await EmailVerification(user_id=user.id, email=email, token_hash=token_hash, expires_at=expires_at).save()
     from bast.mail import send  # only apps with the `mail` feature turn verification on (checked at start-up)
 
+    # The mail goes first. Inside an action `send` only queues the message, which is delivered when the action
+    # commits, so a rollback after it sends nothing. A mail that cannot be queued then raises before anything is
+    # written: the user's earlier link still works, and no row is left for a link nobody received.
     await send(email, "Confirm your email address", verification_mail_body(plaintext))
+    await _spend_unused(ctx, user.id, now, email=email)
+    expires_at = now + timedelta(seconds=get_settings().email_verification_ttl)
+    await EmailVerification(user_id=user.id, email=email, token_hash=token_hash, expires_at=expires_at).save()
 
 
 _CONFIRMED_BODY: Final = (
@@ -185,9 +187,7 @@ class RequestEmailVerification(Action):
         if user is None or not user.is_active or email_verified(user):
             return {"ok": True}
         try:
-            # A savepoint: a mail that cannot be handed over leaves the earlier link working.
-            async with ctx.session.begin_nested():
-                await start_verification(user, user.email)  # the stored address, never the typed one
+            await start_verification(user, user.email)  # the stored address, never the typed one
         except Exception as error:  # never told to the caller: it would say the account exists
             logger.error("Could not queue the verification mail: %s", type(error).__name__)
         return {"ok": True}

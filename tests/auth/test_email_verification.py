@@ -426,3 +426,21 @@ def test_request_email_verification_is_registered() -> None:
     assert spec.path == "/auth/email-verification/resend"
     assert spec.policy == "public"
     assert set(spec.requires) == {"auth", "mail"}
+
+
+async def test_mail_queued_before_a_failed_write_is_not_delivered(
+    database: Database, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`start_verification` queues the mail first; a write that fails after it rolls the action back, and the
+    queued mail goes with it."""
+    use(settings, monkeypatch, email_verification="optional")
+
+    async def failing(self: EmailVerification, *args: Any, **kwargs: Any) -> None:
+        raise ConfigurationError("write failed")
+
+    monkeypatch.setattr(EmailVerification, "save", failing)
+    with pytest.raises(ConfigurationError):
+        await register()
+    assert outbox() == []
+    async with context(actor=SYSTEM, org=None):
+        assert await User.query().count() == 0

@@ -1,12 +1,25 @@
 """The `observability` feature: traces, metrics, readiness and structured logs for a running app."""
 
-from typing import Final
+from typing import TYPE_CHECKING, Final, override
 
+from bast.hooks import Hooks
 from bast.modules import Module
+
+if TYPE_CHECKING:
+    from bast.app import Bast
 
 
 class ObservabilityModule(Module):
-    """Installs nothing yet: the later observability steps add their hooks and middleware here."""
+    """Installs `GET /ready`; the later observability steps add their hooks and middleware here.
+
+    It installs before `database` and `jobs`, so only the route is built here; its checks read the
+    database and the queue driver when a request arrives."""
+
+    @override
+    def install(self, app: "Bast", hooks: Hooks) -> None:
+        from bast.observability.ready import ready_route
+
+        hooks.routes = (*hooks.routes, ready_route(app))
 
 
 MODULE: Final = ObservabilityModule(

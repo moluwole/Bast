@@ -621,6 +621,11 @@ class RedisDriver:
                     found.append((envelope, where[job_id]))
         return found
 
+    async def is_parked(self, job_id: str) -> bool:
+        # One read of the `parked` set: an id is in it exactly while the job is parked.
+        score: float | None = await _result(self.redis.zscore(self._parked, job_id))
+        return score is not None
+
     async def parked_envelope(self, job_id: str) -> tuple[Envelope, JobStatus] | None:
         # The `parked` field exists exactly while the job is parked: one read sees both.
         text, attempt, not_before, delivery, parked = await _result(

@@ -434,6 +434,16 @@ that finished, is not parked.
 
 **Fix.** Copy the id from `panther jobs:failed`.
 
+`jobs:retry` says something else when the id is parked but cannot be queued:
+
+```text
+Error: Job ID is parked, but its entry is not a job envelope: it cannot be retried (or resealed), as there is no job to run
+Error: Job ID is no longer parked: someone else already queued it again (or removed it) meanwhile
+```
+
+The first is an entry a worker could not read: there is nothing to run. The second means another
+command queued the job between the check and the write; `panther jobs:failed` shows where it is now.
+
 ### Bad option values
 
 ```text

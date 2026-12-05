@@ -780,18 +780,25 @@ re-signed with `APP_KEY` first. On success it prints `Queued JOB_ID again with i
 
 It will not queue a job parked as `EnvelopeRejected`, or any job that no configured key verifies.
 Anyone who held a leaked key could have written such a job, so queueing it unseen could run a
-forgery. It says so, and leaves the job parked. Review it with [`jobs:reseal`](#jobsreseal):
+forgery. It says which of the two it is, and leaves the job parked. Review it with
+[`jobs:reseal`](#jobsreseal):
 
 ```text
-Error: Job JOB_ID was refused for its signature, or no configured key verifies it: it was not queued again. Review it with `panther jobs:reseal JOB_ID`
+Error: Job JOB_ID was refused for its envelope when it ran (EnvelopeRejected): it was not queued again. Review it with `panther jobs:reseal JOB_ID`
+Error: Job JOB_ID: no configured key verifies its envelope, so it may be forged: it was not queued again. Review it with `panther jobs:reseal JOB_ID`
 ```
 
 If the job changed while it was being re-signed, it is not queued, and the error says to check
-`panther jobs:failed` and try again. An id that is not parked is an error:
+`panther jobs:failed` and try again. The other refusals:
 
 ```text
 Error: No parked job with that id
+Error: Job JOB_ID is parked, but its entry is not a job envelope: it cannot be retried (or resealed), as there is no job to run
+Error: Job JOB_ID is no longer parked: someone else already queued it again (or removed it) meanwhile
 ```
+
+The first is an id that is not parked. The second is a parked entry a worker could not read as a
+job: there is nothing to queue. The third means another command queued the job first.
 
 !!! note "Not run for this page"
     The messages above come from the source. The refusals for the memory driver and an
@@ -910,8 +917,9 @@ Jobs signed with APP_KEY: 42
 Jobs that need a previous key (ready, delayed or parked): 0
 Jobs that need a previous key (in flight): 0
 Jobs no configured key verifies: 0
+Mail no configured key opens: 0
 Safe to remove APP_KEY_PREVIOUS from the queue's side
-Also wait until access tokens signed with an old key have expired (900 seconds, ACCESS_TOKEN_TTL) and no storage link it signed is still needed (they last up to 7 days) before removing it
+Also wait until access tokens signed with an old key have expired (900 seconds, ACCESS_TOKEN_TTL) and no storage link an old key signed is still needed (they last up to 7 days) before removing it
 ```
 
 - `Jobs that need a previous key` counts jobs a staged or previous key signed. A `mail.send` job
@@ -919,13 +927,23 @@ Also wait until access tokens signed with an old key have expired (900 seconds, 
   counted on their own line.
 - `Jobs no configured key verifies` are refused when they run, whichever keys you keep. After a leak,
   these are the jobs to review with [`jobs:failed`](#jobsfailed) and [`jobs:reseal`](#jobsreseal).
+- `Mail no configured key opens` counts `mail.send` jobs whose envelope verifies but whose message no
+  configured key decrypts. They fail when they run too. [`key:reseal`](#keyreseal) counts them under
+  the same name.
 - While any job still needs a previous key, the safe line is replaced by `Not yet: run `panther
   key:reseal` (a job in flight moves to APP_KEY when it is retried or finishes), then `panther
-  key:status` again`.
+  key:status` again`. With no previous keys configured it says `No previous keys are configured: there
+  is nothing to remove` instead.
 
-"Safe" speaks for the queue only. The last line is there because access tokens and storage links
-signed with the old key also need it until they expire. The seconds are your `ACCESS_TOKEN_TTL`
-(the number above is an example).
+When some job no configured key verifies is counted, it adds a line about delayed jobs. A delayed job
+signed with a key that is no longer configured is refused only when it comes due. Until then it is not
+parked, so [`jobs:failed`](#jobsfailed) does not list it and [`jobs:reseal`](#jobsreseal) cannot
+reseal it. Run `jobs:failed` again after the longest delay you queue.
+
+"Safe" speaks for the queue only. The last line, printed while previous keys are configured, is there
+because access tokens and storage links signed with the old key also need it until they expire. The
+access-token part appears only when the `auth` feature is on, and the seconds are your
+`ACCESS_TOKEN_TTL` (the number above is an example).
 
 !!! note "Not run for this page"
     The example comes from the source, not from a run against a real queue. The counts are made up.
@@ -944,12 +962,15 @@ promote a key. It moves every ready, delayed or parked job that a staged or prev
 
 ```text
 Resealed: 42
-Skipped (taken or changed meanwhile, or a mail message no key opens): 0
+Skipped (taken or changed meanwhile): 0
+Mail no configured key opens: 0
 Left for review (no configured key verifies them): 0
 ```
 
 - Each job is written back only if nobody took or changed it in the meantime. One that was is
-  counted as skipped, and so is a mail message no configured key opens. Run the command again.
+  counted as skipped. Run the command again.
+- A `mail.send` job whose message no configured key opens is left as it is, and counted under the
+  same name [`key:status`](#keystatus) uses.
 - Jobs in flight are left alone: the worker re-signs one when it retries or parks it.
 - Jobs no configured key verifies are left for review, never re-signed in bulk. After a leak, use
   [`jobs:reseal`](#jobsreseal) for them.

@@ -207,14 +207,19 @@ async def test_park_sets_the_job_aside_and_requeue_brings_it_back(redis_driver: 
 async def test_an_untrusted_park_never_writes_a_status_from_the_envelope(
     redis_driver: RedisDriver, clock: Clock
 ) -> None:
-    forged = replace(envelope(clock, "forged"), actor=ActorRef(type="user", id="1", organization_id=7), organization_id=7)
+    forged = replace(
+        envelope(clock, "forged"), actor=ActorRef(type="user", id="1", organization_id=7), organization_id=7
+    )
     await redis_driver.push(forged)
     taken = await redis_driver.reserve(["default"], wait=0)
     assert taken is not None
     await redis_driver.park(taken, state="failed", error="EnvelopeRejected", trusted=False)
     assert await redis_driver.get_status("forged") is None
     [parked] = await redis_driver.parked()
-    assert (parked.queued_by, parked.organization_id) == (ActorRef(type="anonymous", id=None, organization_id=None), None)
+    assert (parked.queued_by, parked.organization_id) == (
+        ActorRef(type="anonymous", id=None, organization_id=None),
+        None,
+    )
     assert await redis_driver.requeue("forged") is True
     assert await redis_driver.get_status("forged") is None
 
@@ -261,7 +266,11 @@ async def test_an_entry_that_cannot_be_read_is_set_aside_and_the_queue_goes_on(
     assert (parked.id, parked.state, parked.error) == ("bad", "failed", "EnvelopeRejected")
     assert parked.queued_by == ActorRef(type="anonymous", id=None, organization_id=None)
     status = await redis_driver.get_status("bad")
-    assert status is not None and (status.state, status.error, status.queued_by) == ("failed", "EnvelopeRejected", SYSTEM_REF)
+    assert status is not None and (status.state, status.error, status.queued_by) == (
+        "failed",
+        "EnvelopeRejected",
+        SYSTEM_REF,
+    )
     assert await in_flight(redis_driver) == ["good"]
     assert await redis_driver.reserve(["default"], wait=0) is None
 
@@ -343,6 +352,8 @@ async def test_an_unreadable_entry_without_delivery_state_is_parked_on_its_first
     [parked] = await redis_driver.parked()
     assert (parked.id, parked.error) == ("bare", "EnvelopeRejected")
     assert await in_flight(redis_driver) == []  # not left in flight until its deadline
+    assert await redis_driver.parked_envelope("bare") is None  # parked, but no envelope to read
+    assert await redis_driver.is_parked("bare") is True
 
 
 async def _tamper_hash(queue: RedisDriver, job_id: str, **fields: str) -> None:
@@ -504,9 +515,7 @@ async def test_stored_envelopes_never_misses_a_job_moving_as_it_lists(
     assert found == [("job-1", "in_flight" if move == "take" else "ready")]
 
 
-async def test_stored_envelopes_reads_queues_under_a_prefix_with_glob_characters(
-    redis_url: str, clock: Clock
-) -> None:
+async def test_stored_envelopes_reads_queues_under_a_prefix_with_glob_characters(redis_url: str, clock: Clock) -> None:
     driver = RedisDriver(redis_url, prefix=f"{REDIS_PREFIX}[x]*:", status_retention=RETENTION, clock=clock)
     try:
         await driver.push(envelope(clock))

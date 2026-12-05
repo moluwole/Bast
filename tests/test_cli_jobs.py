@@ -184,14 +184,19 @@ async def test_a_worker_serves_only_the_queues_it_is_given(
     assert [e.name for e in await queued()] == ["record_run"]  # the default queue was left alone
 
 
-def test_the_memory_driver_is_refused_with_exit_2(fresh_process: None, project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_memory_driver_is_refused_with_exit_2(
+    fresh_process: None, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     env = env_for(project, f"sqlite+aiosqlite:///{project}/w.db", redis_url=None, driver="memory")
     for name, value in env.items():
         monkeypatch.setenv(name, value)
     monkeypatch.chdir(project)
     monkeypatch.syspath_prepend(str(REPO))
     for command, message in (
-        (["worker"], "the memory driver keeps jobs in one process and runs nothing by itself; use QUEUE_DRIVER=redis for a worker"),
+        (
+            ["worker"],
+            "the memory driver keeps jobs in one process and runs nothing by itself; use QUEUE_DRIVER=redis for a worker",
+        ),
         (["scheduler"], "the memory driver keeps jobs in one process; use QUEUE_DRIVER=redis for the scheduler"),
         (["jobs:failed"], "use QUEUE_DRIVER=redis"),
         (["jobs:retry", "abc"], "use QUEUE_DRIVER=redis"),
@@ -254,9 +259,8 @@ def requeued(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     """The ids `jobs:retry` asks to requeue, with no app or queue behind it (every one is found)."""
     ids: list[str] = []
 
-    async def requeue(job_id: str) -> bool:
+    async def requeue(job_id: str) -> None:
         ids.append(job_id)
-        return True
 
     monkeypatch.setattr(cli, "_queue_app", lambda ctx, what: (None, None))
     monkeypatch.setattr(cli, "_requeue", requeue)
@@ -405,10 +409,10 @@ def test_mask_and_describe_hide_the_redis_url_and_its_password(
         sys.modules.pop("jobapp", None)
 
 
-def test_the_jobs_commands_need_the_jobs_feature(fresh_process: None, project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    (project / "plainapp.py").write_text(
-        "from bast import Bast\napp = Bast(features=('database',))\n"
-    )
+def test_the_jobs_commands_need_the_jobs_feature(
+    fresh_process: None, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (project / "plainapp.py").write_text("from bast import Bast\napp = Bast(features=('database',))\n")
     monkeypatch.chdir(project)
     monkeypatch.setenv("DATABASE_URL", f"sqlite+aiosqlite:///{project}/p.db")
     monkeypatch.syspath_prepend(str(REPO))
@@ -568,7 +572,7 @@ async def test_the_scheduler_stops_when_its_stop_is_set(
     build: Build, redis_url: str, project: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:  # the command's loop, driven without signals
     await build()
-    runtime().schedule = (Schedule('nightly', shop().ScheduledTick, '0 3 * * *'),)
+    runtime().schedule = (Schedule("nightly", shop().ScheduledTick, "0 3 * * *"),)
     stop = asyncio.Event()
     asyncio.get_running_loop().call_later(0.2, stop.set)
     await asyncio.wait_for(cli._schedule(stop), timeout=10)  # pyright: ignore[reportPrivateUsage]

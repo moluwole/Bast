@@ -145,7 +145,7 @@ async def test_planned_rollover(build: Build, clock: Clock, tmp_path: Path) -> N
     # 5. Reseal what is left on A (the delayed job); the report then says nothing needs A.
     driver = runtime().driver
     assert (await key_report(driver)).old_key_only == 1
-    assert await reseal_all(driver) == ResealResult(resealed=1, skipped=0, unverifiable=0)
+    assert await reseal_all(driver) == ResealResult(resealed=1, skipped=0, unopenable=0, unverifiable=0)
     report = await key_report(driver)
     assert (report.old_key_only, report.in_flight_old, report.unverifiable) == (0, 0, 0)
     [delayed] = await queued()

@@ -346,9 +346,11 @@ read), raise an error that is `NotRetryable`: `class Unreadable(Exception, NotRe
 | `Could not reach Redis: ConnectionError (details withheld: they may contain the Redis URL)` | `panther worker` | start Redis, check `REDIS_URL` |
 | `Could not queue job NAME (id ID) on queue 'default': ConnectionError` (log) | a committed action | Redis was down; the job is lost, queue it again |
 | `QueueUnavailable` | `run_pending` | the queue kept failing |
-| a parked job with `EnvelopeRejected` | `panther jobs:failed` | `APP_KEY` changed, or the job was written without the key; queue it again |
+| a parked job with `EnvelopeRejected` | `panther jobs:failed` | `APP_KEY` changed, or the job was written without the key; review it with `panther jobs:reseal` |
 | a parked job with `AttemptsExhausted` | `panther jobs:failed` | a worker died or hung on it too often; fix the cause, `jobs:retry` |
 | `No parked job with that id` | `panther jobs:retry` | the id is not parked |
+| `Job ID is parked, but its entry is not a job envelope: it cannot be retried ...` | `panther jobs:retry` | the stored entry is unreadable; there is no job to run |
+| `Job ID is no longer parked: someone else already queued it again ...` | `panther jobs:retry` | another command queued it first; check `panther jobs:failed` |
 | `JOB_STATUS_RETENTION must be at least 3600 seconds ...` | start-up | only with a schedule; raise it ([scheduling](scheduling.md)) |
 | `JOB_VISIBILITY_MARGIN` below 10 | start-up | it must be at least 10 |
 

@@ -51,25 +51,29 @@ class KeyReport:
     """The keys configured (how many, never which) and the stored jobs by the key they need.
 
     `old_key_only` counts waiting (ready, delayed) and parked jobs that need a staged or previous key;
-    `in_flight_old` those a worker holds now. `unverifiable` counts jobs no configured key opens, in
-    any state: refused when they run, whatever keys are dropped."""
+    `in_flight_old` those a worker holds now. `unverifiable` counts jobs no configured key verifies,
+    and `unopenable` mail jobs a configured key verifies whose message no configured key opens, in
+    any state: both are refused when they run, whatever keys are dropped."""
 
     staged: bool
     previous: int
     current: int
     old_key_only: int
     unverifiable: int
+    unopenable: int
     in_flight_old: int
 
 
 @dataclass(frozen=True)
 class ResealResult:
     """What `reseal_all` did: jobs moved to the current key, jobs it could not write (taken or changed
-    meanwhile, or a mail whose message no configured key opens), and jobs left for review because no
-    configured key verifies their envelope (counted in every state)."""
+    meanwhile), mail jobs it left because no configured key opens their message, and jobs left for
+    review because no configured key verifies their envelope (the last two counted in every state, as
+    `key_report` counts them)."""
 
     resealed: int
     skipped: int
+    unopenable: int
     unverifiable: int
 
 
@@ -204,11 +208,9 @@ async def key_report(driver: QueueDriver) -> KeyReport:
     """Count the stored jobs (one snapshot of the queue) by the key they need now."""
     settings = get_settings()
     next_key = settings.app_key_next
-    tally = {"current": 0, "old": 0, "unverifiable": 0, "in_flight_old": 0}
+    tally = {"current": 0, "old": 0, "unverifiable": 0, "unopenable": 0, "in_flight_old": 0}
     for envelope, where in await driver.stored_envelopes():
         standing = _standing(envelope)
-        if standing == "unopenable":
-            standing = "unverifiable"  # refused when it runs: no key to drop would change that
         if standing == "old" and where == "in_flight":
             tally["in_flight_old"] += 1
         else:
@@ -219,6 +221,7 @@ async def key_report(driver: QueueDriver) -> KeyReport:
         current=tally["current"],
         old_key_only=tally["old"],
         unverifiable=tally["unverifiable"],
+        unopenable=tally["unopenable"],
         in_flight_old=tally["in_flight_old"],
     )
 
@@ -226,22 +229,22 @@ async def key_report(driver: QueueDriver) -> KeyReport:
 async def reseal_all(driver: QueueDriver) -> ResealResult:
     """Re-sign with APP_KEY every waiting or parked job that needs an old key (re-encrypting a mail
     job's message first), each in one compare-and-set; leave in-flight and unverifiable jobs alone."""
-    resealed = skipped = unverifiable = 0
+    resealed = skipped = unopenable = unverifiable = 0
     for envelope, where in await driver.stored_envelopes():
         standing = _standing(envelope)
         if standing == "unverifiable":
             unverifiable += 1
             continue
-        if where == "in_flight" or standing == "current":
-            continue
         if standing == "unopenable":
-            skipped += 1
+            unopenable += 1
+            continue
+        if where == "in_flight" or standing == "current":
             continue
         if await driver.replace_envelope(envelope, _resealed(envelope)):
             resealed += 1
         else:
             skipped += 1
-    return ResealResult(resealed=resealed, skipped=skipped, unverifiable=unverifiable)
+    return ResealResult(resealed=resealed, skipped=skipped, unopenable=unopenable, unverifiable=unverifiable)
 
 
 def _standing(envelope: Envelope) -> _Standing:

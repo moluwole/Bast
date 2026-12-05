@@ -451,7 +451,8 @@ async def test_status_then_reseal_then_status(
     assert code == 0, out
     assert counts(out) == {
         "Resealed": "1",
-        "Skipped (taken or changed meanwhile, or a mail message no key opens)": "0",
+        "Skipped (taken or changed meanwhile)": "0",
+        "Mail no configured key opens": "0",
         "Left for review (no configured key verifies them)": "0",
     }
     [held] = await queued()
@@ -957,3 +958,198 @@ def test_jobs_reseal_reads_a_leading_dash_as_the_id_and_still_takes_its_flags(
     result = CliRunner().invoke(cli.main, ["jobs:reseal", *args])
     assert result.exit_code == 0, result.output
     assert seen == [("-abc", "--yes" in args, False)]
+
+
+# --- key:status, key:reseal and jobs:retry in process (memory queue, the command run in a thread) ----
+
+
+@pytest.fixture
+def commands_in_process(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Queue commands run against this process's queue, as an app with the features listed in the
+    returned list (the test edits it)."""
+    from types import SimpleNamespace
+
+    features: list[str] = ["jobs"]
+    monkeypatch.setattr(
+        cli, "_queue_app", lambda ctx, what: (None, SimpleNamespace(features=features, settings=get_settings()))
+    )
+    monkeypatch.setattr(cli, "_run_queue_command", lambda app, spec, work, what: asyncio.run(work))
+    return features
+
+
+async def command(*args: str) -> Result:
+    return await asyncio.to_thread(CliRunner().invoke, cli.main, list(args))
+
+
+async def test_key_status_with_no_previous_keys_says_there_are_none(
+    build: Build,  # noqa: F811
+    commands_in_process: list[str],
+) -> None:
+    await build()
+    use_key(ROTATED)
+    result = await command("key:status")
+    assert result.exit_code == 0, result.output
+    assert "Safe to remove" not in result.output
+    assert "No previous keys are configured: there is nothing to remove" in result.output
+
+
+async def test_key_status_names_access_tokens_only_with_the_auth_feature(
+    build: Build,  # noqa: F811
+    commands_in_process: list[str],
+) -> None:
+    await build()
+    configure_settings(
+        get_settings().model_copy(update={"app_key": SecretStr(ROTATED), "app_key_previous": SecretStr(P1)})
+    )
+    without = await command("key:status")
+    assert "ACCESS_TOKEN_TTL" not in without.output and "storage link" in without.output
+    commands_in_process.append("auth")
+    with_auth = await command("key:status")
+    assert "ACCESS_TOKEN_TTL" in with_auth.output and "storage link" in with_auth.output
+
+
+async def test_key_status_says_delayed_jobs_under_a_removed_key_park_only_when_due(
+    build: Build,  # noqa: F811
+    commands_in_process: list[str],
+) -> None:
+    await build()
+    later = replace(leaked_envelope("job-1", label="x"), not_before=time.time() + 600)
+    assert await runtime().driver.push(later)
+    result = await command("key:status")
+    assert counts(result.output)["Jobs no configured key verifies"] == "1"
+    out = " ".join(result.output.split())
+    assert "delayed" in out and "comes due" in out and "jobs:failed" in out
+
+
+async def test_key_status_and_key_reseal_count_unopenable_mail_under_one_label(
+    build: Build,  # noqa: F811
+    commands_in_process: list[str],
+) -> None:
+    await build()
+    use_key(LEAKED)
+    message = seal(MAIL)
+    use_key(ROTATED)
+    mail = sign(replace(leaked_envelope("mail-1", name="mail.send", queue="mail"), inputs={"message": message}))
+    assert await runtime().driver.push(mail)  # a current envelope over a message no configured key opens
+
+    status = counts((await command("key:status")).output)
+    resealed = counts((await command("key:reseal")).output)
+
+    assert status["Mail no configured key opens"] == resealed["Mail no configured key opens"] == "1"
+    assert status["Jobs no configured key verifies"] == "0"
+    assert resealed["Skipped (taken or changed meanwhile)"] == "0"
+
+
+def park_unreadable(job_id: str) -> None:
+    """A parked entry that is not a job envelope, as a worker parks one it cannot read."""
+    from bast.jobs.drivers.memory import MemoryDriver
+
+    queue = runtime().driver
+    assert isinstance(queue, MemoryDriver)
+    status = JobStatus(
+        id=job_id, name="", queue="default", state="failed", attempts=0, done=None, total=None, note=None,
+        error=REJECTED, queued_by=None, organization_id=None, created_at=time.time(), finished_at=time.time(),
+    )  # fmt: skip
+    queue._parked[job_id] = ("not an envelope", status)  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_jobs_retry_of_an_unreadable_parked_entry_says_it_cannot_be_retried(
+    build: Build,  # noqa: F811
+    commands_in_process: list[str],
+) -> None:
+    await build()
+    park_unreadable("junk-1")
+    result = await command("jobs:retry", "junk-1")
+    assert result.exit_code == 1
+    assert "No parked job" not in result.output
+    assert "not a job envelope" in result.output and "cannot be retried" in result.output
+    missing = await command("jobs:retry", "no-such-job")
+    assert "No parked job with that id" in missing.output
+
+
+async def test_jobs_retry_names_why_it_refuses(
+    build: Build,  # noqa: F811
+    commands_in_process: list[str],
+) -> None:
+    await build()
+    use_key(ROTATED)
+    await park_rejected(sign(replace(leaked_envelope("job-1", label="x"), job_id="job-1")))  # verifies now
+    rejected = await command("jobs:retry", "job-1")
+    assert rejected.exit_code == 1
+    assert "EnvelopeRejected" in rejected.output and "no configured key verifies" not in rejected.output
+
+    other = leaked_envelope("job-2", label="x")  # no configured key verifies it
+    queue = runtime().driver
+    assert await queue.push(other, status=JobStatus.queued(other))
+    taken = await queue.reserve([other.queue], wait=0)
+    assert taken is not None and await queue.park(taken, state="failed", error="RuntimeError")
+    unverified = await command("jobs:retry", "job-2")
+    assert unverified.exit_code == 1
+    assert "no configured key verifies" in unverified.output and "EnvelopeRejected" not in unverified.output
+    for result in (rejected, unverified):
+        assert "jobs:reseal" in result.output
+
+
+class RequeuedFirst:
+    """A queue on which someone queues the parked job again just before this command does."""
+
+    def __init__(self, inner: QueueDriver) -> None:
+        self.inner = inner
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.inner, name)
+
+    async def requeue(self, job_id: str) -> bool:
+        assert await self.inner.requeue(job_id)
+        return await self.inner.requeue(job_id)
+
+
+async def test_jobs_retry_that_loses_the_race_says_the_job_was_already_queued(
+    build: Build,  # noqa: F811
+    commands_in_process: list[str],
+) -> None:
+    await build()
+    use_key(ROTATED)
+    mine = sign(replace(leaked_envelope("job-1", label="x"), job_id="job-1"))
+    queue = runtime().driver
+    assert await queue.push(mine, status=JobStatus.queued(mine))
+    taken = await queue.reserve([mine.queue], wait=0)
+    assert taken is not None and await queue.park(taken, state="failed", error="RuntimeError")
+    jobs = runtime()
+    jobs.driver = RequeuedFirst(queue)  # pyright: ignore[reportAttributeAccessIssue]
+    try:
+        result = await command("jobs:retry", "job-1")
+    finally:
+        jobs.driver = queue
+    assert result.exit_code == 1
+    assert "already queued" in result.output and "No parked job" not in result.output
+
+
+async def test_a_delayed_job_signed_with_a_leaked_key_parks_when_due_then_reseals(
+    build: Build,  # noqa: F811
+    clock: Clock,  # noqa: F811
+    commands_in_process: list[str],
+) -> None:
+    await build()
+    clock.now = time.time()
+    system = ActorRef(type="system", id="test", organization_id=None)  # an actor the runner accepts
+    made = leaked_envelope("later-1", label="when-due")
+    use_key(LEAKED)
+    delayed = sign(replace(made, actor=system, not_before=clock.now + 600))
+    use_key(ROTATED)
+    assert await runtime().driver.push(delayed, status=JobStatus.queued(delayed))  # APP_KEY is ROTATED now
+
+    early = await command("jobs:reseal", "later-1", "--yes")
+    assert early.exit_code == 1 and "not parked" in early.output
+    await run_pending()
+    assert await runtime().driver.parked() == []  # not yet due: not parked, nothing to review
+
+    clock.now += 601
+    await run_pending()
+    assert [s.error for s in await runtime().driver.parked()] == [REJECTED]
+    assert shop().runs == []
+
+    resealed = await command("jobs:reseal", "later-1", "--yes")
+    assert resealed.exit_code == 0, resealed.output
+    await run_pending()
+    assert [(run.job, run.inputs) for run in shop().runs] == [("record_run", {"label": "when-due"})]

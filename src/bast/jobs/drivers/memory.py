@@ -199,6 +199,9 @@ class MemoryDriver:
                 found.append((envelope, "parked"))
         return found
 
+    async def is_parked(self, job_id: str) -> bool:
+        return job_id in self._parked
+
     async def parked_envelope(self, job_id: str) -> tuple[Envelope, JobStatus] | None:
         stored = self._parked.get(job_id)
         if stored is None:

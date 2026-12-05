@@ -130,7 +130,7 @@ async def test_jobs_retry_resigns_verified_parked_job(build: Build) -> None:
     assert [s.id for s in await runtime().driver.parked()] == [job_id]  # parked under OLD
 
     use_keys(NEW, previous=OLD)
-    assert await cli._requeue(job_id) is True  # pyright: ignore[reportPrivateUsage]
+    await cli._requeue(job_id)  # pyright: ignore[reportPrivateUsage]
     [held] = await queued()
     assert (held.job_id, held.attempt) == (job_id, 0)
     assert signed_with_current(held)
@@ -144,7 +144,7 @@ async def test_jobs_retry_of_a_job_already_on_the_current_key_queues_it_unchange
     await run_pending()
     found = await runtime().driver.parked_envelope(job_id)
     assert found is not None
-    assert await cli._requeue(job_id) is True  # pyright: ignore[reportPrivateUsage]
+    await cli._requeue(job_id)  # pyright: ignore[reportPrivateUsage]
     [held] = await queued()
     assert held.signature == found[0].signature
 
@@ -195,6 +195,7 @@ async def test_jobs_retry_stops_when_the_job_changed_meanwhile(build: Build, mon
 
 
 @both_drivers
-async def test_jobs_retry_of_an_id_that_is_not_parked_is_false(build: Build) -> None:
+async def test_jobs_retry_of_an_id_that_is_not_parked_is_refused(build: Build) -> None:
     await build()
-    assert await cli._requeue("no-such-job") is False  # pyright: ignore[reportPrivateUsage]
+    with pytest.raises(click.ClickException, match="No parked job with that id"):
+        await cli._requeue("no-such-job")  # pyright: ignore[reportPrivateUsage]

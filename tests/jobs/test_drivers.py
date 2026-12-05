@@ -382,6 +382,19 @@ async def test_parked_envelope_is_not_verified(queue: QueueDriver, clock: Clock)
     )  # fmt: skip
 
 
+async def test_is_parked_only_while_parked(queue: QueueDriver, clock: Clock) -> None:
+    await queue.push(job(clock, "job-1"))
+    assert await queue.is_parked("job-1") is False  # waiting
+    taken = await queue.reserve(["default"], wait=0)
+    assert taken is not None
+    assert await queue.is_parked("job-1") is False  # in flight
+    assert await queue.park(taken, state="failed", error="RuntimeError") is True
+    assert await queue.is_parked("job-1") is True
+    assert await queue.requeue("job-1") is True
+    assert await queue.is_parked("job-1") is False  # queued again
+    assert await queue.is_parked("never-queued") is False
+
+
 async def test_parked_envelope_is_none_unless_parked(queue: QueueDriver, clock: Clock) -> None:
     await queue.push(job(clock, "job-1"))
     assert await queue.parked_envelope("job-1") is None  # waiting

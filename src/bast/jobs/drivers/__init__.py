@@ -100,6 +100,12 @@ class QueueDriver(Protocol):
         retried, parked); one that finishes, or is first pushed, meanwhile may or may not be listed."""
         ...
 
+    async def is_parked(self, job_id: str) -> bool:
+        """Whether a job with this id is parked now, even one whose entry is not a readable envelope
+        (which `parked_envelope` cannot return): lets a command tell "no such job" from "parked, but
+        nothing to queue again"."""
+        ...
+
     async def parked_envelope(self, job_id: str) -> tuple[Envelope, JobStatus] | None:
         """The parked job's envelope (not checked: its signature may be wrong) and its parked status
         (as `parked` lists it), or None if it is not parked or its entry cannot be read."""

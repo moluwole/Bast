@@ -1316,37 +1316,51 @@ def jobs_retry(ctx: click.Context, job_id: str) -> None:
     Only a job whose envelope a configured key verifies, re-signed with APP_KEY if another key
     signed it; a refused one (EnvelopeRejected) is for `jobs:reseal`, which shows it for review first."""
     spec, app = _queue_app(ctx, what=_MEMORY_COMMAND)
-    if not _run_queue_command(app, spec, _requeue(job_id), "Could not queue the job again"):
-        raise click.ClickException("No parked job with that id")
+    _run_queue_command(app, spec, _requeue(job_id), "Could not queue the job again")
     click.echo(f"Queued {_clean_field(job_id)} again with its attempts reset")
 
 
-async def _requeue(job_id: str) -> bool:
+async def _requeue(job_id: str) -> None:
     """Queue the parked job again, re-signed with the current key first if a staged or previous key
-    signed it; False if no job with that id is parked (or its entry is not a job envelope).
+    signed it. Each refusal (ClickException) says which case it is, and changes nothing:
 
-    Refuses (ClickException) a job refused for its envelope, or one no configured key verifies now:
-    re-signing it unseen could vouch for a forgery, so it is left parked for `jobs:reseal`. Also
-    stops if the job changed between reading and re-signing it (another command got there first)."""
+    - no job with that id is parked; or one is, but its entry is not a job envelope (nothing to queue);
+    - the job was refused for its envelope (EnvelopeRejected), or no configured key verifies it now:
+      re-signing it unseen could vouch for a forgery, so it is left parked for `jobs:reseal`;
+    - it changed between reading and re-signing it, or someone queued it again first."""
     from bast.jobs.envelope import REJECTED, sign, signed_with_current, verify
     from bast.jobs.runtime import runtime
 
     driver = runtime().driver
+    shown = _clean_field(job_id)
     found = await driver.parked_envelope(job_id)
     if found is None:
-        return False
+        if await driver.is_parked(job_id):
+            raise click.ClickException(
+                f"Job {shown} is parked, but its entry is not a job envelope: it cannot be retried (or resealed), "
+                "as there is no job to run"
+            )
+        raise click.ClickException("No parked job with that id")
     envelope, status = found
-    if status.error == REJECTED or not verify(envelope):
+    if status.error == REJECTED:
         raise click.ClickException(
-            f"Job {_clean_field(job_id)} was refused for its signature, or no configured key verifies it: "
-            f"it was not queued again. Review it with `panther jobs:reseal {_clean_field(job_id)}`"
+            f"Job {shown} was refused for its envelope when it ran (EnvelopeRejected): it was not queued again. "
+            f"Review it with `panther jobs:reseal {shown}`"
+        )
+    if not verify(envelope):
+        raise click.ClickException(
+            f"Job {shown}: no configured key verifies its envelope, so it may be forged: it was not queued again. "
+            f"Review it with `panther jobs:reseal {shown}`"
         )
     if not signed_with_current(envelope) and not await driver.replace_envelope(envelope, sign(envelope)):
         raise click.ClickException(
-            f"Job {_clean_field(job_id)} changed while it was being re-signed: it was not queued again. "
+            f"Job {shown} changed while it was being re-signed: it was not queued again. "
             "Check `panther jobs:failed` and try again"
         )
-    return await driver.requeue(job_id)
+    if not await driver.requeue(job_id):
+        raise click.ClickException(
+            f"Job {shown} is no longer parked: someone else already queued it again (or removed it) meanwhile"
+        )
 
 
 @main.command("jobs:reseal", cls=_JobIdCommand)
@@ -1528,18 +1542,37 @@ def key_status(ctx: click.Context) -> None:
     click.echo(f"Jobs that need a previous key (ready, delayed or parked): {report.old_key_only}")
     click.echo(f"Jobs that need a previous key (in flight): {report.in_flight_old}")
     click.echo(f"Jobs no configured key verifies: {report.unverifiable}")
-    if report.old_key_only == report.in_flight_old == 0:
-        click.echo("Safe to remove APP_KEY_PREVIOUS from the queue's side")
-    else:
+    click.echo(f"{_UNOPENABLE_MAIL}: {report.unopenable}")
+    if report.old_key_only or report.in_flight_old:
         click.echo(
             "Not yet: run `panther key:reseal` (a job in flight moves to APP_KEY when it is retried or "
             "finishes), then `panther key:status` again"
         )
-    click.echo(
-        f"Also wait until access tokens signed with an old key have expired ({app.settings.access_token_ttl} seconds, "
-        f"ACCESS_TOKEN_TTL) and no storage link it signed is still needed (they last up to "
-        f"{MAX_LINK_LIFETIME.days} days) before removing it"
-    )
+    elif report.previous == 0:
+        click.echo("No previous keys are configured: there is nothing to remove")
+    else:
+        click.echo("Safe to remove APP_KEY_PREVIOUS from the queue's side")
+    if report.unverifiable:
+        click.echo(
+            "A delayed job signed with a key no longer configured is refused only when it comes due: only then is "
+            "it parked (EnvelopeRejected), listed by `panther jobs:failed` and resealable with `panther jobs:reseal`. "
+            "Check again after the longest delay you queue"
+        )
+    if report.previous:
+        tokens = (
+            f"access tokens signed with an old key have expired ({app.settings.access_token_ttl} seconds, "
+            "ACCESS_TOKEN_TTL) and "
+            if "auth" in app.features
+            else ""
+        )
+        click.echo(
+            f"Also wait until {tokens}no storage link an old key signed is still needed (they last up to "
+            f"{MAX_LINK_LIFETIME.days} days) before removing it"
+        )
+
+
+_UNOPENABLE_MAIL = "Mail no configured key opens"
+"""The one label `key:status` and `key:reseal` give a mail job whose message no configured key opens."""
 
 
 async def _key_report() -> Any:
@@ -1556,7 +1589,8 @@ def key_reseal(ctx: click.Context) -> None:
     spec, app = _queue_app(ctx, what=_MEMORY_COMMAND)
     result = _run_queue_command(app, spec, _reseal_all(), "Could not reseal the queue")
     click.echo(f"Resealed: {result.resealed}")
-    click.echo(f"Skipped (taken or changed meanwhile, or a mail message no key opens): {result.skipped}")
+    click.echo(f"Skipped (taken or changed meanwhile): {result.skipped}")
+    click.echo(f"{_UNOPENABLE_MAIL}: {result.unopenable}")
     click.echo(f"Left for review (no configured key verifies them): {result.unverifiable}")
 
 

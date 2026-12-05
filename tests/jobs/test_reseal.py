@@ -99,7 +99,9 @@ async def stored(queue: QueueDriver) -> dict[str, tuple[Envelope, Stored]]:
 async def test_report_counts_jobs_by_the_key_that_signed_them(queue: QueueDriver, clock: Clock) -> None:
     await seeded(queue, clock)
     report = await key_report(queue)
-    assert report == KeyReport(staged=False, previous=1, current=4, old_key_only=3, unverifiable=4, in_flight_old=1)
+    assert report == KeyReport(
+        staged=False, previous=1, current=4, old_key_only=3, unverifiable=4, unopenable=0, in_flight_old=1
+    )
 
 
 async def test_report_counts_staged_and_previous_keys_not_their_values(queue: QueueDriver) -> None:
@@ -130,7 +132,7 @@ async def test_reseal_moves_previous_key_jobs_to_the_current_key(queue: QueueDri
 
     result = await reseal_all(queue)
 
-    assert result == ResealResult(resealed=3, skipped=0, unverifiable=4)
+    assert result == ResealResult(resealed=3, skipped=0, unopenable=0, unverifiable=4)
     after = await stored(queue)
     for job_id in ("old-ready", "old-delayed", "old-parked"):
         envelope, where = after[job_id]
@@ -152,7 +154,7 @@ async def test_reseal_moves_previous_key_jobs_to_the_current_key(queue: QueueDri
 async def test_reseal_is_idempotent(queue: QueueDriver, clock: Clock) -> None:
     await seeded(queue, clock)
     await reseal_all(queue)
-    assert await reseal_all(queue) == ResealResult(resealed=0, skipped=0, unverifiable=4)
+    assert await reseal_all(queue) == ResealResult(resealed=0, skipped=0, unopenable=0, unverifiable=4)
     report = await key_report(queue)
     assert (report.old_key_only, report.in_flight_old) == (0, 1)
 
@@ -162,7 +164,7 @@ async def test_resealed_mail_opens_with_the_current_key_only(queue: QueueDriver,
     await queue.push(mail_job(clock, "mail-1"))
     use_keys(NEW, previous=OLD)
 
-    assert await reseal_all(queue) == ResealResult(resealed=1, skipped=0, unverifiable=0)
+    assert await reseal_all(queue) == ResealResult(resealed=1, skipped=0, unopenable=0, unverifiable=0)
 
     [(envelope, where)] = await queue.stored_envelopes()
     assert where == "ready" and signed_with_current(envelope)
@@ -183,7 +185,7 @@ async def test_reseal_moves_a_current_envelope_whose_mail_is_sealed_with_the_old
     use_keys(NEW, previous=OLD)
     await queue.push(job(clock, "mail-1", queue="mail", name="mail.send", inputs={"message": message, "mailer": None}))
 
-    assert await reseal_all(queue) == ResealResult(resealed=1, skipped=0, unverifiable=0)
+    assert await reseal_all(queue) == ResealResult(resealed=1, skipped=0, unopenable=0, unverifiable=0)
 
     [(envelope, _)] = await queue.stored_envelopes()
     current = derived_key(KEY_LABEL)
@@ -199,9 +201,11 @@ async def test_reseal_skips_a_mail_whose_message_opens_with_no_key(queue: QueueD
     await queue.push(broken)
     use_keys(NEW, previous=OLD)
 
-    assert await reseal_all(queue) == ResealResult(resealed=0, skipped=1, unverifiable=0)
+    assert await reseal_all(queue) == ResealResult(resealed=0, skipped=0, unopenable=1, unverifiable=0)
     [(envelope, _)] = await queue.stored_envelopes()
     assert envelope.signature == broken.signature  # untouched
+    report = await key_report(queue)
+    assert (report.unopenable, report.unverifiable) == (1, 0)  # the same count, under the same name
 
 
 class TakesFirst:
@@ -230,16 +234,16 @@ async def test_reseal_skips_a_job_taken_meanwhile(queue: QueueDriver, clock: Clo
 
     result = await reseal_all(TakesFirst(queue))  # pyright: ignore[reportArgumentType]
 
-    assert result == ResealResult(resealed=0, skipped=1, unverifiable=0)
+    assert result == ResealResult(resealed=0, skipped=1, unopenable=0, unverifiable=0)
     [(envelope, where)] = await queue.stored_envelopes()
     assert where == "in_flight" and envelope.signature == original.signature
 
 
 async def test_nothing_to_do_on_an_empty_queue(queue: QueueDriver) -> None:
     use_keys(NEW, previous=OLD)
-    assert await reseal_all(queue) == ResealResult(resealed=0, skipped=0, unverifiable=0)
+    assert await reseal_all(queue) == ResealResult(resealed=0, skipped=0, unopenable=0, unverifiable=0)
     assert await key_report(queue) == KeyReport(
-        staged=False, previous=1, current=0, old_key_only=0, unverifiable=0, in_flight_old=0
+        staged=False, previous=1, current=0, old_key_only=0, unverifiable=0, unopenable=0, in_flight_old=0
     )
 
 

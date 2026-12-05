@@ -3,7 +3,9 @@
 import os
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 from bast import Bast, Settings
 from bast._context import context, system
@@ -67,3 +69,81 @@ async def make_world() -> World:
         await Membership(user_id=ada.id, organization_id=b.id, role="member").save()
         await Membership(user_id=bo.id, organization_id=a.id, role="member").save()
         return World(a.id, b.id, ada.id, bo.id)
+
+
+# --- OAuth tokens on the MCP door (tests/oauth/test_step.py, tests/oauth/test_challenge.py) ---------------
+
+CHATGPT = "https://chatgpt.com/oauth/client.json"
+PING = "oauth_ping"
+
+
+@dataclass
+class Connected:
+    """A connection and its tokens, as `ExchangeCode` stores them."""
+
+    connection_id: int
+    access: str
+    refresh: str
+
+
+def define_ping() -> None:
+    """A public tool (`oauth_ping`), registered inside the test's registry snapshots."""
+
+    from bast import Action, Context
+
+    class OauthPing(Action):
+        """Answer pong, to anyone."""
+
+        policy = "public"
+        mutates = False
+        tool = True
+        path = "/oauth-tests/ping"
+
+        async def handle(self, ctx: Context) -> dict[str, Any]:
+            return {"pong": True, "actor": ctx.actor.type}
+
+    del OauthPing
+
+
+def oauth_shop(settings: Settings, url: str, *, oauth: bool = True, **options: Any) -> Bast:
+    """tests/apps/minishop.py with every feature, `mcp` and (unless `oauth` is False) `oauth`, the tools of
+    `tests.support.mcp_tokens.define_tools` and `define_ping`."""
+    import sys
+
+    from tests.conftest import ALL_FEATURES
+    from tests.support.mcp_tokens import MINISHOP, define_tools
+
+    sys.modules.pop(MINISHOP, None)
+    define_tools()
+    define_ping()
+    features = (*ALL_FEATURES, "mcp", *(("oauth",) if oauth else ()))
+    changed = settings.model_copy(update={"database_url": url, "oauth_consent_url": CONSENT_URL, "app_url": APP_URL})
+    return Bast(modules=[MINISHOP], features=features, settings=changed, **options)
+
+
+async def connect(
+    user_id: int,
+    organization_id: int | None,
+    *,
+    client_name: str = "ChatGPT",
+    client_id: str = CHATGPT,
+    expires_in: timedelta = timedelta(hours=1),
+) -> Connected:
+    """A connection of `user_id` (in `organization_id`, with `organizations`) and an access and refresh token
+    for it, stored as `bast.oauth.token.issue_pair` stores them; the plaintexts."""
+    from bast.oauth.material import new_access_token, new_refresh_token
+    from bast.oauth.models import OAuthConnection, OAuthToken
+
+    async with context(actor=system("test"), org=None):
+        connection = OAuthConnection(user_id=user_id, client_id=client_id, client_name=client_name)
+        if organization_id is not None:
+            connection.organization_id = organization_id  # pyright: ignore[reportAttributeAccessIssue]
+        await connection.save()
+        access, access_prefix, access_hash = new_access_token()
+        refresh, refresh_prefix, refresh_hash = new_refresh_token()
+        now = datetime.now(UTC)
+        for kind, prefix, secret_hash in (("access", access_prefix, access_hash), ("refresh", refresh_prefix, refresh_hash)):
+            await OAuthToken(
+                connection_id=connection.id, kind=kind, prefix=prefix, secret_hash=secret_hash, expires_at=now + expires_in
+            ).save()
+        return Connected(connection.id, access, refresh)

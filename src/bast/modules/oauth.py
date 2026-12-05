@@ -33,9 +33,14 @@ class OAuthModule(Module):
     @override
     def install(self, app: "Bast", hooks: Hooks) -> None:
         from bast.oauth import authorize, metadata, token
+        from bast.oauth.step import OAuthTokenStep
 
         # Outside the action pipeline, as the MCP door is: OAuth and its discovery have fixed wire formats.
         hooks.routes = (*hooks.routes, *metadata.routes(app.settings), *authorize.routes(app.settings), *token.routes(app.settings))
+        # First on the MCP door (installed after `mcp`), whatever its steps are: the personal token step, or
+        # the app's own `mcp_caller_steps` with the organization rules after them. An issued token always works.
+        inner = hooks.tool_callers if hooks.tool_callers is not None else hooks.callers
+        hooks.tool_callers = (OAuthTokenStep(app.settings, inner=inner),)
 
 
 MODULE: Final = OAuthModule(name="oauth", requires=("auth", "mcp"), packages=(("httpx", "oauth"),), imports=("bast.oauth",))

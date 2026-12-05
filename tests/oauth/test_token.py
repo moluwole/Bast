@@ -262,6 +262,22 @@ async def test_concurrent_code_exchange(
     assert await _connections() == [] and await _tokens() == []
 
 
+@pytest.mark.parametrize("case", ["deactivated", "left"])
+async def test_exchange_after_account_change(http: httpx.AsyncClient, world: World, case: str) -> None:
+    # Approved, then the account changed before the client exchanged the code.
+    grant = await _grant(http, world.org_b)
+    async with context(actor=SYSTEM, org=None):
+        if case == "deactivated":
+            user = await User.where(id=world.ada).first_or_fail()
+            user.is_active = False
+            await user.save()
+        else:
+            membership = await Membership.where(user_id=world.ada, organization_id=world.org_b).first_or_fail()
+            await membership.delete()
+    _assert_error(await _post(http, _exchange_form(grant)), "invalid_grant")
+    assert await _connections() == [] and await _tokens() == []
+
+
 async def test_refresh_rotates(http: httpx.AsyncClient, world: World) -> None:
     grant = await _grant(http, world.org_a)
     first = (await _post(http, _exchange_form(grant))).json()
@@ -289,6 +305,32 @@ async def test_refresh_reuse_ends_connection(http: httpx.AsyncClient, world: Wor
     _assert_error(await _refresh(http, first["refresh_token"]), "invalid_grant")
     assert await _connections() == [] and await _tokens() == []
     _assert_error(await _refresh(http, second["refresh_token"]), "invalid_grant")
+
+
+async def test_concurrent_refresh(http: httpx.AsyncClient, world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    grant = await _grant(http, world.org_a)
+    pair = (await _post(http, _exchange_form(grant))).json()
+    # Both refreshes found the token unused before either rotates it: both are in flight at the rotation.
+    barrier = asyncio.Barrier(2)
+    check = token_module.connection_account
+
+    async def check_then_wait(session: Any, connection_id: int) -> Any:
+        account = await check(session, connection_id)
+        await asyncio.wait_for(barrier.wait(), timeout=10)
+        return account
+
+    monkeypatch.setattr(token_module, "connection_account", check_then_wait)
+    results = await asyncio.wait_for(
+        asyncio.gather(_refresh(http, pair["refresh_token"]), _refresh(http, pair["refresh_token"])), timeout=30
+    )
+    statuses = sorted(r.status_code for r in results)
+    assert statuses == [200, 400], [r.text for r in results]
+    _assert_error(next(r for r in results if r.status_code == 400), "invalid_grant")
+    # Reuse is strict: the connection and every token of it, the winner's new pair included, are gone.
+    assert await _connections() == [] and await _tokens() == []
+    winner = next(r for r in results if r.status_code == 200).json()
+    monkeypatch.setattr(token_module, "connection_account", check)
+    _assert_error(await _refresh(http, winner["refresh_token"]), "invalid_grant")
 
 
 @pytest.mark.parametrize("case", ["unknown", "wrong_secret", "expired", "client_id", "malformed"])

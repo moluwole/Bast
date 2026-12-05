@@ -35,7 +35,9 @@ WITHOUT = ["database", "auth"]
 WITH = ["database", "auth", "organizations"]
 AUDITED = ["database", "auth", "audit"]
 AUDITED_WITH = ["database", "auth", "audit", "organizations"]
-PROJECT_MODULES = ("bfapp", "bfmodels", "config", "config.app")
+TOOLED = ["database", "auth", "mcp"]
+TOOLED_WITH = ["database", "auth", "mcp", "organizations"]
+PROJECT_MODULES = ("bfapp", "bfmodels", "bftools", "config", "config.app")
 
 MODELS_SOURCE = '''
 from typing import Any
@@ -70,6 +72,36 @@ APP_SOURCE = """
 from bast import Bast, Settings
 
 app = Bast(modules=["bfmodels"], settings=Settings())
+"""
+
+
+TOOLS_SOURCE = """
+from typing import Any
+
+from bast import Action, Context, policy
+from bast._context import Actor
+
+
+@policy("bftools.who")
+def _signed_in(actor: Actor, record: Any | None) -> bool:
+    return actor.type == "user"
+
+
+class Who(Action):
+    \"\"\"Who is calling, in which organization.\"\"\"
+
+    policy = "bftools.who"
+    mutates = False
+    tool = True
+
+    async def handle(self, ctx: Context) -> dict[str, Any]:
+        return {"id": ctx.actor.id, "roles": sorted(ctx.actor.roles), "organization_id": ctx.organization_id}
+"""
+
+TOOLED_APP_SOURCE = """
+from bast import Bast, Settings
+
+app = Bast(modules=["bfmodels", "bftools"], settings=Settings())
 """
 
 
@@ -411,6 +443,47 @@ def test_backfill_with_audit_downgrades_and_upgrades_again(project_db: Path) -> 
     ((again_id,),) = _rows("SELECT id FROM organizations")
     assert _rows("SELECT DISTINCT organization_id FROM customers") == [(again_id,)]
     assert "No changes detected" in _ok("migration:create", "-m", "after the second backfill").output
+
+
+def test_backfill_keeps_personal_mcp_tokens_working(project_db: Path) -> None:
+    """A personal token made before the backfill still works on /mcp after it, in the new organization: each
+    new membership is dated to its user's own `created_at` (the user's original membership), so it is no
+    newer than the user's tokens. Dated to the backfill, every existing token was a former member's."""
+    from tests.support.mcp import body, mcp_client, running
+
+    (project_db / "bftools.py").write_text(TOOLS_SOURCE)
+    (project_db / "bfapp.py").write_text(TOOLED_APP_SOURCE)
+    _set_features(project_db, TOOLED)
+    _project_with_rows(project_db)
+
+    async def make(client: httpx.AsyncClient) -> str:
+        r = await client.post("/api/auth/mcp-tokens", json={"name": "Ada laptop"}, headers=await _login(client))
+        assert r.status_code == 200, r.text
+        return r.json()["token"]
+
+    token = _http(make)
+    _backfilled(project_db, TOOLED_WITH)
+    ((org_id,),) = _rows("SELECT id FROM organizations")
+    assert _rows("SELECT organization_id FROM bast_mcp_tokens") == [(org_id,)]
+    dated = "SELECT count(*) FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.created_at = u.created_at"
+    assert _rows(dated) == [(2,)]
+    assert "No changes detected" in _ok("migration:create", "-m", "after the backfill").output
+    ada, _ = _user_ids()
+
+    async def who() -> Any:
+        sys.modules.pop("bfapp", None)
+        app = importlib.import_module("bfapp").app
+        try:
+            async with running(app), mcp_client(app, {"Authorization": f"Bearer {token}"}) as client:
+                result = await client.call_tool("who", {})
+        finally:
+            await app.database.engine.dispose()
+            bast_db.reset()
+            sys.modules.pop("bfapp", None)
+        assert result.is_error is False, body(result)
+        return body(result)
+
+    assert asyncio.run(who()) == {"id": str(ada), "roles": ["owner"], "organization_id": org_id}
 
 
 def _conn_dialect() -> str:

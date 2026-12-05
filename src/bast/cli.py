@@ -613,6 +613,7 @@ _BUILT_IN_POLICIES = frozenset(
         "jobs.view",
         "jobs.status",
         "mail.send",
+        "mcp_tokens.manage",
         "oauth.consent",
     }
 )
@@ -700,7 +701,8 @@ def create_action(name: str) -> None:
     a model named like a plural, such as Series, needs Meta.plural set to match). A one-word NAME has no
     noun and names the policy after itself: Ping is "ping". A name that would be a built-in policy's
     (public, authenticated, members.invite, api_keys.create, roles.assign, jobs.view, jobs.status, mail.send,
-    oauth.consent) is refused, and a name that is also a model operation's policy (orders.list) is pointed out.
+    mcp_tokens.manage, oauth.consent) is refused, and a name that is also a model operation's policy
+    (orders.list) is pointed out.
     """
     _create("action", name)
     _create("policy", name, keep_existing=True)
@@ -717,7 +719,8 @@ def create_policy(name: str) -> None:
     a model named like a plural, such as Series, needs Meta.plural set to match). A one-word NAME has no
     noun and names the policy after itself: Ping is "ping". A name that would be a built-in policy's
     (public, authenticated, members.invite, api_keys.create, roles.assign, jobs.view, jobs.status, mail.send,
-    oauth.consent) is refused, and a name that is also a model operation's policy (orders.list) is pointed out.
+    mcp_tokens.manage, oauth.consent) is refused, and a name that is also a model operation's policy
+    (orders.list) is pointed out.
     """
     _create("policy", name)
 

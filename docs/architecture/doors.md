@@ -5,6 +5,9 @@ Both are generated from the same list of `ActionSpec`s when the app is built, an
 `run_action` ([the pipeline](action-pipeline.md)). This page says how the generation works, what the
 two doors have in common and where they differ.
 
+With the [`mcp` feature](../features/mcp.md) on, a third door serves the actions marked as tools at
+`/mcp`. It resolves the caller the same way and calls the same `run_action`, with `via = "tool"`.
+
 Source: [`doors.py`](https://github.com/moluwole/Bast/blob/main/src/bast/doors.py),
 [`rest.py`](https://github.com/moluwole/Bast/blob/main/src/bast/rest.py),
 [`graphql.py`](https://github.com/moluwole/Bast/blob/main/src/bast/graphql.py).

@@ -68,6 +68,10 @@ class ActionSpec:
     """Features that replace the action; an app with one of them does not serve it."""
     graphql_name: str | None = None
     """The GraphQL field name when it is not the camel-cased `name` (see `Action.graphql_name`)."""
+    tool: bool = False
+    """Marked as a tool: the MCP door offers it to AI clients."""
+    tool_description: str | None = None
+    """What the MCP door tells an AI client the tool does, when that should differ from the docstring."""
 
 
 class Action:
@@ -95,6 +99,12 @@ class Action:
     """The features the action needs (e.g. `("mail",)`): an app without one of them does not serve it."""
     excluded_by: ClassVar[tuple[str, ...]] = ()
     """Features that replace the action (e.g. `("organizations",)`): an app with one does not serve it."""
+    tool: ClassVar[bool] = False
+    """True to offer the action as a tool on the MCP door (never with `internal`). Not inherited: a subclass
+    of a tool is a tool only when it says so too."""
+    tool_description: ClassVar[str | None] = None
+    """What an AI client is told the tool does, when that should differ from the docstring (needs `tool = True`;
+    not inherited)."""
     graphql_name: ClassVar[str | None] = None
     """The GraphQL field name, when it must differ from the camel-cased action name: two actions that
     are never served together (by `requires` / `excluded_by`) may share one field name and REST `path`."""
@@ -192,6 +202,8 @@ def _build_spec(cls: type[Action]) -> ActionSpec:
     except Exception as exc:
         raise ConfigurationError(f"{label}.handle has a parameter that cannot be validated: {exc}") from exc
 
+    tool, tool_description = _tool_marking(cls, label)
+
     resource = next(iter(record_params.values()), None) or cls.__dict__.get("resource")
     explicit_name = cls.__dict__.get("name")
     return ActionSpec(
@@ -212,7 +224,25 @@ def _build_spec(cls: type[Action]) -> ActionSpec:
         requires=_feature_names(cls, "requires"),
         excluded_by=_feature_names(cls, "excluded_by"),
         graphql_name=cls.__dict__.get("graphql_name"),
+        tool=tool,
+        tool_description=tool_description,
     )
+
+
+def _tool_marking(cls: type[Action], label: str) -> tuple[bool, str | None]:
+    """`tool` and `tool_description` as the class itself sets them (like `name`): not inherited, so a
+    subclass of a tool is a tool only when it says `tool = True`."""
+    tool: object = cls.__dict__.get("tool", False)
+    if not isinstance(tool, bool):
+        raise ConfigurationError(f"Action {label}: `tool` must be True or False, got {tool!r}")
+    description: object = cls.__dict__.get("tool_description", None)
+    if description is not None and not isinstance(description, str):
+        raise ConfigurationError(f"Action {label}: `tool_description` must be a string, got {description!r}")
+    if description is not None and not tool:
+        raise ConfigurationError(f"Action {label} sets `tool_description` but not `tool = True`: add it or drop the description")
+    if tool and cls.internal:
+        raise ConfigurationError(f"Action {label} is `internal`, so it cannot be a tool: no door exposes it")
+    return tool, inspect.cleandoc(description).strip() if description is not None else None
 
 
 def _feature_names(cls: type[Action], attribute: str) -> tuple[str, ...]:

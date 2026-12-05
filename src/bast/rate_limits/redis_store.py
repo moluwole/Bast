@@ -126,7 +126,8 @@ def _decision(reply: object, count: int) -> Decision:
     try:
         if not isinstance(reply, list) or len(reply) != 3:  # pyright: ignore[reportUnknownArgumentType]
             raise ValueError("not a list of three")
-        allowed, wait, index = (int(value) for value in reply)  # pyright: ignore[reportUnknownVariableType, reportUnknownArgumentType]
+        values: list[object] = list(reply)  # pyright: ignore[reportUnknownArgumentType]
+        allowed, wait, index = (int(value) for value in values)  # pyright: ignore[reportArgumentType, reportCallIssue]
     except (TypeError, ValueError) as exc:
         raise StoreUnavailable(f"malformed rate-limit reply: {reply!r}") from exc
     if allowed == 1:

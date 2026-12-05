@@ -160,8 +160,8 @@ class Limiter:
         self._outage_logged_at: float | None = None
 
     async def check(self, call: CallInfo) -> None:
-        """Return if the call may run; raise `RateLimited` if it is over a limit, or `RateLimitUnavailable` (a `Busy`) if the store is
-        unreachable and an applicable limit fails closed."""
+        """Return if the call may run; raise `RateLimited` if it is over a limit, or `RateLimitUnavailable`
+        (a `Busy`) if the store is unreachable or answers nonsense and an applicable limit fails closed."""
         limits = [limit for limit in self._config.table.get(call.action, ()) if call.via in limit.doors]
         if not limits:
             return

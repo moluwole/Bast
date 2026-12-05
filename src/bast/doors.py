@@ -11,6 +11,7 @@ from typing import Any, Final
 
 from starlette.datastructures import Headers
 
+from bast._action_chain import ActionCall, run_chain
 from bast._context import ANONYMOUS, Via, caller_lookup
 from bast.actions import ActionSpec, runs_with
 from bast.errors import BastError, ConfigurationError, InvalidInput, PolicyDenied, Unauthenticated
@@ -180,9 +181,6 @@ async def run_served(
         return await run_action(
             spec, raw, actor=caller.actor, organization_id=caller.organization_id, via=via, render=render
         )
-    # Imported here: `bast.middleware` imports the doors' paths (`bast.graphql`, which imports this module).
-    from bast.middleware import ActionCall, run_chain
-
     call = ActionCall(
         action=spec.name,
         via=via,

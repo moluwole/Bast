@@ -34,28 +34,38 @@ Given to `Bast(...)`, or else as `action_middleware` in `config/app.py`. The fir
 outermost; feature modules' (`Hooks.action_middleware`) sit outside the app's. `call_next()` is awaited
 exactly once and its value (opaque: the door's own) returned unchanged. To refuse, raise a `BastError`
 before calling it: the door answers it as it answers the pipeline's, and it is not audited. Pipeline
-errors pass through `call_next()` and must be re-raised. Misuse (`run_chain`): a second `call_next()`,
-never calling it, or swallowing the action's error is a `ConfigurationError` (a 500); returning another
-value after a successful call is logged and the action's own result answered. Jobs and actions run from
+errors pass through `call_next()` and must be re-raised. Misuse (`run_chain`): a second `call_next()`
+raises a `ConfigurationError` before the action runs again; never calling it, or swallowing the action's
+error, is a `ConfigurationError` (a 500); after a successful
+call, returning another value or raising an exception is logged and the action's own result answered. The
+chain itself lives in `bast._action_chain` (it imports no door) and is re-exported here. Jobs and actions run from
 code (`run_action`) are not wrapped. In REST and MCP the request holds its database connection while
 action middleware runs: keep it quick, and never open a `bast.context(...)` in it.
 """
 
-import inspect
-import logging
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Final
 
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from bast._context import Actor, Via
+from bast._action_chain import ActionCall, ActionMiddleware, CallNext, action_middleware, run_chain
 from bast.errors import ConfigurationError
 from bast.graphql import PATH as GRAPHQL_PATH
 from bast.mcp import PATH as MCP_PATH
 
-logger = logging.getLogger("bast.middleware")
+__all__ = [
+    "DOORS",
+    "ActionCall",
+    "ActionMiddleware",
+    "CallNext",
+    "Middleware",
+    "action_middleware",
+    "request_middleware",
+    "run_chain",
+    "wrap",
+]
 
 DOORS: Final = ("rest", "graphql", "mcp", "storage", "health")
 """The door names `Middleware(doors=...)` accepts."""
@@ -177,94 +187,3 @@ def _route_path(scope: Scope) -> str:
 def _name(cls: object) -> str:
     return getattr(cls, "__qualname__", None) or repr(cls)
 
-
-# --- the action layer -------------------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class ActionCall:
-    """One action a door is about to run, as action middleware sees it."""
-
-    action: str
-    """The action's name."""
-    via: Via
-    """The door: "rest", "graphql" or "tool"."""
-    actor: Actor
-    organization_id: int | None
-    """The resolved caller: who, and in which organization."""
-    headers: Mapping[str, str]
-    """The request's headers, read-only, lower-case names."""
-    client: str | None
-    """The client's address as the server saw it (no proxy headers are read); None when unknown."""
-    input: Mapping[str, Any]
-    """The raw input as the door read it, read-only (nested values are not frozen: do not change them)."""
-
-
-type CallNext = Callable[[], Awaitable[Any]]
-"""Runs the rest of the chain and the action; awaited exactly once, its value returned unchanged."""
-
-type ActionMiddleware = Callable[[ActionCall, CallNext], Awaitable[Any]]
-"""An async function (or object with an async `__call__`) taking the call and `call_next`."""
-
-
-def action_middleware(entries: Sequence[object]) -> tuple[ActionMiddleware, ...]:
-    """`entries`, each checked: an async function (or an object whose `__call__` is one) taking two
-    positional arguments; a ConfigurationError naming the first that is not."""
-    if isinstance(entries, str):
-        raise ConfigurationError(f"action_middleware must be a list of async functions, got {entries!r}")
-    for entry in entries:
-        _check_action_entry(entry)
-    return tuple(entries)  # pyright: ignore[reportReturnType]  # each checked above
-
-
-def _check_action_entry(entry: object) -> None:
-    function: object = entry
-    if not inspect.iscoroutinefunction(entry) and not isinstance(entry, type):
-        function = getattr(entry, "__call__", None)  # an object whose __call__ is async
-    if not inspect.iscoroutinefunction(function):
-        raise ConfigurationError(
-            f"action middleware {entry!r} is not an async function (or an object with an async __call__)"
-        )
-    assert callable(function)
-    try:
-        inspect.signature(function).bind(None, None)
-    except (TypeError, ValueError):
-        raise ConfigurationError(
-            f"action middleware {_name(entry)} must accept two positional arguments: (call, call_next)"
-        ) from None
-
-
-async def run_chain(entries: Sequence[ActionMiddleware], call: ActionCall, action: CallNext) -> Any:
-    """`action()` run inside `entries`, the first the outermost; what it returned (see the rules above)."""
-
-    async def at(index: int) -> Any:
-        if index == len(entries):
-            return await action()
-        return await _layer(entries[index], call, lambda: at(index + 1))
-
-    return await at(0)
-
-
-async def _layer(middleware: ActionMiddleware, call: ActionCall, inner: CallNext) -> Any:
-    called = False
-    outcome: list[Any] = []  # [value] once `inner` succeeded
-
-    async def call_next() -> Any:
-        nonlocal called
-        if called:
-            raise ConfigurationError(f"action middleware {_name(middleware)} called call_next() twice")
-        called = True
-        value = await inner()
-        outcome.append(value)
-        return value
-
-    returned = await middleware(call, call_next)
-    if not called:
-        raise ConfigurationError(f"action middleware {_name(middleware)} returned without calling call_next()")
-    if not outcome:
-        raise ConfigurationError(f"action middleware {_name(middleware)} swallowed the action's error")
-    if returned is not outcome[0]:
-        logger.error(
-            "action middleware %s returned a different value; the action's result was used", _name(middleware)
-        )
-    return outcome[0]

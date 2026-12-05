@@ -300,7 +300,7 @@ async def test_tool_call_runs_action_middleware(settings: Settings, fresh_proces
     assert body(result) == {"text": "hi"}
     [call] = seen
     assert (call.action, call.via, call.input) == ("echo", "tool", {"text": "hi"})
-    assert call.client is not None
+    assert call.client == "127.0.0.1"  # what httpx2's ASGITransport reports as the client
 
 
 async def test_unknown_tool_is_a_tool_error(toolbox: Bast) -> None:

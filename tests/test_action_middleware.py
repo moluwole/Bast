@@ -1,11 +1,13 @@
 """Action-layer middleware: async functions run around each action a door runs (each REST request, each
 GraphQL root field, each MCP tool call), after the caller is resolved and before the pipeline."""
 
+import asyncio
 import logging
 import os
 import sys
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 import httpx
@@ -20,7 +22,7 @@ from bast.audit import AuditEntry
 from bast.auth import User, hash_password, issue_access_token
 from bast.database import engine as bast_db
 from bast.hooks import Hooks, get_hooks
-from bast.middleware import ActionMiddleware, CallNext
+from bast.middleware import ActionMiddleware, CallNext, run_chain
 from bast.models import registry
 from bast.organizations import Membership, Organization
 from bast.pipeline import run_action
@@ -224,17 +226,56 @@ async def test_pipeline_errors_pass_through(shop: Any) -> None:
 # --- misuse -----------------------------------------------------------------------------------------
 
 
-async def test_second_call_next_is_refused_before_rerun(shop: Any) -> None:
+async def test_second_call_next_is_refused_before_rerun(shop: Any, caplog: pytest.LogCaptureFixture) -> None:
+    """The second call_next() raises before the action runs again; that error escapes the middleware after
+    the action succeeded, so it is logged and the action's committed result answered."""
+
     async def twice(call: ActionCall, call_next: CallNext) -> Any:
         await call_next()
         return await call_next()
 
     _, client = await shop(twice)
     _, org, auth = await make_member()
-    response = await client.post("/api/customers", json=NEW_CUSTOMER, headers=auth)
-    assert response.status_code == 500
-    assert response.json()["error"]["code"] == "internal_error"
+    with caplog.at_level(logging.ERROR):
+        response = await client.post("/api/customers", json=NEW_CUSTOMER, headers=auth)
+    assert response.status_code == 201, response.text
+    assert response.json()["name"] == "Ada"
     assert len(await customers(org)) == 1
+    errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert any("twice" in r.getMessage() for r in errors), [r.getMessage() for r in errors]
+
+
+async def test_error_after_success_answers_the_result(shop: Any, caplog: pytest.LogCaptureFixture) -> None:
+    async def refuse_late(call: ActionCall, call_next: CallNext) -> Any:
+        await call_next()
+        raise PolicyDenied("too late")
+
+    _, client = await shop(refuse_late)
+    _, org, auth = await make_member()
+    with caplog.at_level(logging.ERROR):
+        response = await client.post("/api/customers", json=NEW_CUSTOMER, headers=auth)
+    assert response.status_code == 201, response.text
+    assert response.json()["name"] == "Ada"
+    assert len(await customers(org)) == 1
+    errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert any("refuse_late" in r.getMessage() for r in errors), [r.getMessage() for r in errors]
+
+
+async def test_cancellation_after_success_propagates() -> None:
+    """Only an `Exception` after a successful call_next() is logged away: a cancellation still propagates."""
+
+    async def cancelled(call: ActionCall, call_next: CallNext) -> Any:
+        await call_next()
+        raise asyncio.CancelledError
+
+    async def action() -> Any:
+        return "done"
+
+    call = ActionCall(
+        action="a", via="rest", actor=SYSTEM, organization_id=None, headers={}, client=None, input=MappingProxyType({})
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await run_chain((cancelled,), call, action)
 
 
 async def test_never_calling_is_a_500_and_nothing_ran(shop: Any) -> None:

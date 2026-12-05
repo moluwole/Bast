@@ -1,8 +1,10 @@
 """Authentication core (the `auth` feature): accounts, tokens, API keys, and resolving who a request is from.
 
 Importing `bast.auth` registers the built-in account actions (`Register`, `Login`, `Refresh`,
-`Logout`, `RequestPasswordReset`, `ResetPassword`, `CreateApiKey`; see `bast.auth.actions`) and the
-built-in policies "members.invite", "api_keys.create" and "api_keys.manage" (owners and admins).
+`Logout`, `RequestPasswordReset`, `ResetPassword`, `CreateApiKey`; see `bast.auth.actions`), the email
+verification actions (`ConfirmEmail`, `RequestEmailVerification`, `ChangeEmail`; see `bast.auth.verification`) and the
+built-in policies "members.invite", "api_keys.create", "api_keys.manage", "roles.assign" (owners and admins) and
+"email.verified" (`is_verified`).
 Organizations, memberships and invitations are the `organizations` feature's (`bast.organizations`).
 
 `AuthStep` is the caller step resolving a request's credentials; `resolve_request(headers,
@@ -36,10 +38,15 @@ from bast.auth.actions import (
     RevokeApiKey,
     RotateApiKey,
 )
-from bast.auth.models import ApiKey, PasswordReset, RefreshToken, User, UserRole
-from bast.auth.policies import MANAGER_ROLES  # importing it registers the "api_keys.*" and "members.invite" policies
+from bast.auth.models import ApiKey, EmailVerification, PasswordReset, RefreshToken, User, UserRole
+from bast.auth.policies import MANAGER_ROLES, is_verified  # importing it registers the built-in policies
 from bast.auth.passwords import hash_password, verify_password
 from bast.auth.request import AuthStep, Headers, resolve_request
+from bast.auth.verification import (  # importing it registers the verification actions
+    ChangeEmail,
+    ConfirmEmail,
+    RequestEmailVerification,
+)
 from bast.auth.tokens import (
     decode_access_claims,
     decode_access_token,
@@ -55,7 +62,10 @@ __all__ = [
     "ApiKey",
     "AssignRole",
     "AuthStep",
+    "ChangeEmail",
+    "ConfirmEmail",
     "CreateApiKey",
+    "EmailVerification",
     "Headers",
     "ListApiKeys",
     "Login",
@@ -65,6 +75,7 @@ __all__ = [
     "RefreshToken",
     "Register",
     "RegisterWithoutOrganizations",
+    "RequestEmailVerification",
     "RequestPasswordReset",
     "ResetPassword",
     "RevokeApiKey",
@@ -75,6 +86,7 @@ __all__ = [
     "decode_access_token",
     "hash_password",
     "hash_token",
+    "is_verified",
     "issue_access_token",
     "new_api_key",
     "new_opaque_token",

@@ -79,7 +79,7 @@ links. All of it goes through the one pipeline. See [Architecture](../architectu
 ### What does it not do?
 
 Bast has no CORS handling, no rate limiting, no sessions or cookies, no federated login (Google, GitHub,
-SAML), no email verification, no WebSockets or GraphQL subscriptions, no templating, no caching, no
+SAML), no WebSockets or GraphQL subscriptions, no templating, no caching, no
 translation (i18n) support and no test client. Planned but unbuilt: notifications, reports, and an
 approval step for the AI tool door. Each has a line in [Not in Bast yet](not-yet.md), with what to use instead.
 

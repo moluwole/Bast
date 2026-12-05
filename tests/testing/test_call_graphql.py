@@ -6,7 +6,7 @@ from typing import Any
 import pytest
 
 from bast.testing import TestClient
-from tests.testing.conftest import make
+from tests.testing.helpers import make
 
 
 @pytest.mark.parametrize(
@@ -84,3 +84,12 @@ async def test_graphql_door_refusal_is_a_request_error(client: TestClient) -> No
     """A document GraphQL refuses (a scalar given a selection) is an error `Result`, not an exception."""
     result = await client.call("shout", {"text": "hi"}, via="graphql", select="text")
     assert (result.error, result.status) == ("bad_request", 200)
+
+
+async def test_graphql_error_without_a_code_raises(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An error entry without Bast's `extensions.code` is not a Bast answer: an AssertionError showing it."""
+    from bast import graphql as bast_graphql
+
+    monkeypatch.setattr(bast_graphql, "_format_error", lambda error: {"message": error.message})
+    with pytest.raises(AssertionError, match=r"extensions\.code.*'message'"):
+        await client.call("get_gizmo", {"gizmo_id": 999}, via="graphql")

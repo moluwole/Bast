@@ -136,10 +136,13 @@ async def call_graphql(
     errors = body.get("errors")
     if isinstance(errors, list) and errors:
         first = _object(cast(list[Any], errors)[0])
+        code = _object(first.get("extensions")).get("code")
+        if not isinstance(code, str):
+            raise AssertionError(f"GraphQL answered an error without Bast's extensions.code: {cast(list[Any], errors)[0]!r}")
         extensions = _object(first.get("extensions"))
         return Result(
             via="graphql",
-            error=str(extensions.get("code")),
+            error=code,
             message=first.get("message"),
             details=extensions.get("details"),
             status=response.status_code,

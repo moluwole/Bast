@@ -1,6 +1,8 @@
 """`document_for`: the GraphQL document and variables for an action, read from the app's built schema
 (tests/apps/testing_app.py, and the example shop for relations and its `CheckoutItemInput`)."""
 
+import gc
+import weakref
 from collections.abc import Iterator
 from decimal import Decimal
 from pathlib import Path
@@ -10,7 +12,8 @@ import pytest
 
 from bast import Bast, Settings
 from bast.database import engine as bast_db
-from bast.graphql import root_field
+from bast.graphql import build_schema, root_field
+from bast.testing import graphql_docs
 from bast.testing.doors import doors_for, find_spec
 from bast.testing.graphql_docs import document_for
 
@@ -108,3 +111,14 @@ def test_doors_for_lists_graphql_exactly_when_the_schema_has_the_field(app: Bast
         in_schema = root is not None and field.name in root.fields
         assert ("graphql" in doors_for(app, name)) == in_schema, name
     assert doors_for(app, "count_gizmos") == ("internal",)
+
+
+def test_a_schema_is_not_kept_alive_by_its_cached_view(app: Bast) -> None:
+    """The view cache is weak: once the last reference to a schema goes, the schema and its view go too."""
+    schema = build_schema(app.specs)
+    document_for(schema, find_spec(app, "get_gizmo"), {"gizmo_id": 1}, select=None)
+    assert schema in graphql_docs._VIEWS  # pyright: ignore[reportPrivateUsage]
+    gone = weakref.ref(schema)
+    del schema
+    gc.collect()
+    assert gone() is None

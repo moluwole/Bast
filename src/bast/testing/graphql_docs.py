@@ -15,7 +15,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, cast
 from uuid import UUID
-from weakref import WeakKeyDictionary
+from weakref import WeakKeyDictionary, ref
 
 import strawberry
 from graphql import (
@@ -59,12 +59,22 @@ def jsonable_input(value: Any) -> Any:
 
 @dataclass
 class _View:
-    """The schema as the client reads it: graphql-core types, and strawberry's names per type."""
+    """The schema as the client reads it: graphql-core types, and strawberry's names per type.
 
-    schema: strawberry.Schema
+    It holds its schema weakly: it is cached under that schema in `_VIEWS`, and a strong reference
+    here would keep the key, and so the schema, alive for good."""
+
+    schema_ref: "ref[strawberry.Schema]"
     core: GraphQLSchema
     _input_keys: dict[str, dict[str, str]] = field(default_factory=dict[str, dict[str, str]])
     _python_names: dict[str, dict[str, str]] = field(default_factory=dict[str, dict[str, str]])
+
+    @property
+    def schema(self) -> strawberry.Schema:
+        schema = self.schema_ref()
+        if schema is None:  # only read while a caller holds the schema
+            raise RuntimeError("The GraphQL schema of this view is gone")
+        return schema
 
     def _definition(self, name: str) -> StrawberryObjectDefinition | None:
         definition = self.schema.get_type_by_name(name)
@@ -102,7 +112,7 @@ def _view(schema: strawberry.Schema) -> _View:
     """The schema's view, built once per schema (from its printed SDL: graphql-core's public way in)."""
     view = _VIEWS.get(schema)
     if view is None:
-        view = _VIEWS[schema] = _View(schema, build_schema(schema.as_str()))
+        view = _VIEWS[schema] = _View(ref(schema), build_schema(schema.as_str()))
     return view
 
 

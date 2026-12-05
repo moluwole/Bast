@@ -5,7 +5,6 @@ import os
 import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -39,8 +38,3 @@ async def client(app: Bast) -> AsyncIterator[TestClient]:
     async with TestClient(app) as c:
         yield c
 
-
-async def make(client: TestClient, name: str = "sprocket") -> dict[str, Any]:
-    """Create a gizmo (over REST) and answer it as REST renders it."""
-    created: dict[str, Any] = (await client.call("create_gizmo", {"name": name})).ok()
-    return created

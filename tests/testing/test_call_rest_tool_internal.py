@@ -14,7 +14,7 @@ import pytest
 from bast import Bast, Settings
 from bast.testing import Result, TestClient, Via
 from bast.testing.doors import doors_for
-from tests.testing.conftest import make
+from tests.testing.helpers import make
 
 CROSS_DOORS: tuple[Via, ...] = ("rest", "graphql", "tool", "internal")
 """The doors the cross-door tests run through: every one."""

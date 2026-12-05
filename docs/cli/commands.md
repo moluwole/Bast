@@ -108,18 +108,30 @@ see [Rotating `APP_KEY`](../deployment/configuration.md#rotating-app_key).
 Change `APP_KEY` in `./.env`: stage a new key, promote it, or replace a leaked one.
 
 ```text
-panther key:rotate [--stage | --leaked]
+panther key:rotate [--stage | --leaked [--keep-previous] [--yes]]
 ```
 
 | Option | Default | Meaning |
 |---|---|---|
 | `--stage` | off | Write a new key to `APP_KEY_NEXT`. `APP_KEY` stays as it is. Refused when a key is already staged. |
-| `--leaked` | off | Replace `APP_KEY` at once and do not keep the old key. It is removed from `APP_KEY_PREVIOUS` if it was listed there, and any staged key is cleared. Cannot be combined with `--stage`. |
+| `--leaked` | off | Replace `APP_KEY` at once and do not keep the old key. Every key in `APP_KEY_PREVIOUS` is removed too, and any staged key is cleared. Cannot be combined with `--stage`. |
+| `--keep-previous` | off | With `--leaked` only: keep the `APP_KEY_PREVIOUS` keys other than the leaked one. Kept keys stay fully trusted (they still verify and decrypt), so keep them only if you are sure they were not exposed. |
+| `--yes` | off | With `--leaked` only: do not ask before replacing the key (for scripts). Without a terminal, `--leaked` needs it. |
 
 **Needs no feature**, and does not load your app. It edits `.env` in the current directory only,
-and Panther never prints a key. It refuses, and leaves the file untouched, when `.env` is missing or
-has no `APP_KEY`. The new key is 48 random bytes in URL-safe base64, the same as
+and Panther never prints a key. The new key is 48 random bytes in URL-safe base64, the same as
 [`generate:key`](#generatekey) writes.
+
+It writes the whole file at once: to a temporary file beside it, then renamed over it, so a failure
+part-way leaves the old `.env` as it was. The file is left readable by its owner only. If other users
+could read it before, it says so:
+
+```text
+.env could be read by other users: its permissions were tightened to 0600 (owner only).
+```
+
+After writing, it reads `.env` back the way your app will, and fails loudly if the keys are not what it
+wrote.
 
 The three forms are the steps of the two flows in [Rotating
 `APP_KEY`](../deployment/configuration.md#rotating-app_key). Each prints what to do next.
@@ -141,35 +153,73 @@ Staged key promoted to APP_KEY in .env; the old key moved to APP_KEY_PREVIOUS.
 Next: restart every process (staggered is fine), then run `panther key:reseal`, then `panther key:status`.
 ```
 
-**`--leaked`** replaces the key in one step, for a key that has been exposed. Only the current
-`APP_KEY` is dropped: other keys in `APP_KEY_PREVIOUS` stay listed.
+**`--leaked`** replaces the key in one step, for a key that has been exposed. The old key is dropped,
+and so is every key in `APP_KEY_PREVIOUS`: whoever saw `.env` may have seen them too. It prints how many
+it removed, never which. Queued mail was sealed with the leaked key, and resealing it later needs that
+key, so it says so and asks before changing anything. If mail is queued, copy the current `APP_KEY`
+somewhere safe before you answer:
 
 ```text
 $ panther key:rotate --leaked
+Queued mail was sealed with the current APP_KEY: resealing it later (`panther jobs:reseal`) needs that old key, and this replaces it. If mail is queued, copy the current APP_KEY from .env somewhere safe first.
+Replace APP_KEY now? [y/N]: y
 APP_KEY replaced in .env; the old key was not kept.
+Removed 2 previous keys from APP_KEY_PREVIOUS.
 Next: stop every process and restart them together, then run `panther jobs:failed` and `panther jobs:reseal JOB_ID` to review parked jobs.
 ```
 
-The refusals:
+Without a terminal it does not ask: it refuses unless you pass `--yes`. With `--keep-previous` the
+older keys stay listed:
 
 ```text
-$ panther key:rotate --stage          # no .env, or no APP_KEY in it
-Error: No APP_KEY in ./.env to rotate; run `panther generate:key` first.
+$ panther key:rotate --leaked --keep-previous --yes
+Queued mail was sealed with the current APP_KEY: resealing it later (`panther jobs:reseal`) needs that old key, and this replaces it. If mail is queued, copy the current APP_KEY from .env somewhere safe first.
+APP_KEY replaced in .env; the old key was not kept.
+Removed 1 previous key from APP_KEY_PREVIOUS.
+Kept 1 previous key in APP_KEY_PREVIOUS: they stay fully trusted (they still verify and decrypt). Keep them only if you are sure they were not exposed; otherwise run `panther key:rotate --leaked` again without --keep-previous.
+Next: stop every process and restart them together, then run `panther jobs:failed` and `panther jobs:reseal JOB_ID` to review parked jobs.
+```
+
+The refusals. Each leaves `.env` exactly as it was:
+
+```text
+$ panther key:rotate --stage          # no .env
+Error: No ./.env to rotate; run `panther generate:key` first.
 $ panther key:rotate                  # nothing staged
 Error: No key is staged; run `panther key:rotate --stage` first.
 $ panther key:rotate --stage          # a key is already staged
 Error: A key is already staged in APP_KEY_NEXT; run `panther key:rotate` to promote it.
-$ panther key:rotate --stage --leaked
-Error: --stage and --leaked cannot be used together.
+$ panther key:rotate --leaked         # no terminal to ask on
+Error: No terminal to confirm on: pass --yes to replace the key. Nothing was changed
+$ panther key:rotate                  # the staged key is too short, or the same as APP_KEY
+Error: APP_KEY_NEXT is shorter than 32 bytes or the same as APP_KEY: fix it by hand, or run `panther key:rotate --leaked` to replace APP_KEY outright. Nothing was changed
+$ panther key:rotate                  # APP_KEY has a comma or surrounding spaces
+Error: APP_KEY has a comma or surrounding spaces, so it would not survive the move into the comma-separated APP_KEY_PREVIOUS: fix it by hand, or run `panther key:rotate --leaked` to replace it outright. Nothing was changed
 ```
 
-When `APP_KEY` is set in the real environment and not in `.env`, it writes nothing and says so. Make
-the same changes in your process manager or secret store: see [When the keys are real environment
-variables](../deployment/configuration.md#when-the-keys-are-real-environment-variables).
+`--stage` with `--leaked`, and `--keep-previous` or `--yes` without `--leaked`, are usage errors.
+
+**It edits only plain `NAME=value` lines.** When `.env` sets `APP_KEY`, `APP_KEY_NEXT` or
+`APP_KEY_PREVIOUS` twice (the last one wins), or in another form (`export APP_KEY=...`, spaces around
+`=`, a comment after the value, a different case), it changes nothing and asks you to fix the line by
+hand. Do not run `generate:key` to fix it: that adds another line.
+
+```text
+$ panther key:rotate --stage          # export APP_KEY=...
+Error: The APP_KEY line in .env is in a form key:rotate does not edit (it edits plain APP_KEY=value lines: no export, no spaces around =, no comment after the value): fix it by hand. Nothing was changed
+$ panther key:rotate --stage          # APP_KEY on two lines
+Error: APP_KEY is set more than once in .env (the last one wins): keep one APP_KEY= line, by hand. Nothing was changed
+```
+
+**It refuses when a key is a real environment variable.** A variable set in the environment wins over
+`.env`, so editing `.env` would change nothing. If any of `APP_KEY`, `APP_KEY_NEXT` or
+`APP_KEY_PREVIOUS` is set there (in any case), it names the variable, never its value, and writes
+nothing. Make the changes in your process manager or secret store instead: see [When the keys are real
+environment variables](../deployment/configuration.md#when-the-keys-are-real-environment-variables).
 
 ```text
 $ panther key:rotate --stage          # APP_KEY set in the environment
-Error: APP_KEY is set in the environment, not in .env: this deployment's keys live in the environment, so key:rotate cannot edit them. Set APP_KEY, APP_KEY_NEXT and APP_KEY_PREVIOUS there yourself.
+Error: APP_KEY is set in the environment, which wins over .env: key:rotate cannot rotate it. Set APP_KEY, APP_KEY_NEXT and APP_KEY_PREVIOUS where the environment is set, or unset them there and keep the keys in .env
 ```
 
 Every output above was run for this page.

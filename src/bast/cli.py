@@ -60,6 +60,7 @@ import os
 import re
 import secrets
 import signal
+import stat
 import sys
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
@@ -528,6 +529,84 @@ def generate_key(force: bool) -> None:
     click.echo("Application key set in .env")
 
 
+_ROTATED_NAMES = ("APP_KEY", "APP_KEY_NEXT", "APP_KEY_PREVIOUS")
+
+
+def _keys_in_environment() -> list[str]:
+    """The key variables set in the real environment, named as they are set (matched ignoring case, as
+    settings read them). Such a variable wins over .env, so editing .env would change nothing."""
+    wanted = {name.lower() for name in _ROTATED_NAMES}
+    return sorted(name for name in os.environ if name.lower() in wanted)
+
+
+def _env_problem(text: str) -> str | None:
+    """Why key:rotate must not edit env-file `text`, or None. It edits one plain `NAME=value` line per key
+    name, so it refuses a name set twice (the last line wins, in a form it might not rewrite), a line in
+    another form (`export NAME=`, spaces around `=`, another case, indented, a trailing comment, a
+    variable reference), and a line it would find inside another variable's quoted value. Names only,
+    never values."""
+    import io
+
+    from dotenv import dotenv_values
+    from dotenv.parser import parse_stream
+
+    effective = dotenv_values(stream=io.StringIO(text))
+    bindings = [
+        (name, binding)
+        for binding in parse_stream(io.StringIO(text))
+        for name in _ROTATED_NAMES
+        if binding.key is not None and binding.key.lower() == name.lower()
+    ]
+    found: dict[str, int] = {}
+    for name, _ in bindings:
+        found[name] = found.get(name, 0) + 1
+        if found[name] > 1:
+            return f"{name} is set more than once in .env (the last one wins): keep one {name}= line, by hand"
+    for name, binding in bindings:
+        line = binding.original.string.strip("\r\n")
+        if not re.fullmatch(rf"{re.escape(name)}=[^\r\n]*", line) or _env_value(line, name) != effective.get(name):
+            return (
+                f"The {name} line in .env is in a form key:rotate does not edit (it edits plain {name}=value "
+                "lines: no export, no spaces around =, no comment after the value): fix it by hand"
+            )
+    for name in _ROTATED_NAMES:
+        if len(_env_line(name).findall(text)) != found.get(name, 0):
+            return f"A {name}= line in .env is part of another value: fix the file by hand"
+    return None
+
+
+def _effective_env(path: Path) -> dict[str, str | None]:
+    """What settings will read from the env file at `path` (python-dotenv, as pydantic-settings reads it)."""
+    from dotenv import dotenv_values
+
+    return dict(dotenv_values(path, encoding="utf-8"))
+
+
+def _write_env_file(path: Path, text: str) -> bool:
+    """Replace the env file at `path` with `text` in one step, private: written to a temporary file
+    beside it (mode 0600, or the file's own mode with group and other bits cleared), synced, then
+    renamed over it, so a failure part-way leaves the old file whole and no reader sees half a file.
+    A symbolic link is followed (its target is replaced; the link stays). True when the old mode let
+    group or others read it and was tightened."""
+    import tempfile
+
+    path = path.resolve()
+    mode = stat.S_IMODE(path.stat().st_mode)
+    private = mode & 0o700 or 0o600
+    descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        os.fchmod(descriptor, private)
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="") as file:
+            file.write(text)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        Path(temporary).unlink(missing_ok=True)
+        raise
+    return private != mode
+
+
 @main.command("key:rotate")
 @click.option(
     "--stage",
@@ -537,23 +616,43 @@ def generate_key(force: bool) -> None:
 @click.option(
     "--leaked",
     is_flag=True,
-    help="Replace a leaked APP_KEY now; the old key is not kept.",
+    help="Replace a leaked APP_KEY now. The old key is not kept, nor (unless --keep-previous) any previous key.",
 )
-def key_rotate(stage: bool, leaked: bool) -> None:
-    """Rotate APP_KEY in ./.env: stage a new key, promote it, or replace a leaked one."""
+@click.option(
+    "--keep-previous",
+    is_flag=True,
+    help="With --leaked: keep the APP_KEY_PREVIOUS keys other than the leaked one. Kept keys stay fully trusted "
+    "(they still verify and decrypt): keep them only if you are sure they were not exposed.",
+)
+@click.option("--yes", is_flag=True, help="With --leaked: do not ask before replacing the key (for scripts).")
+def key_rotate(stage: bool, leaked: bool, keep_previous: bool, yes: bool) -> None:
+    """Rotate APP_KEY in ./.env: stage a new key, promote it, or replace a leaked one.
+
+    Refuses, changing nothing, when a key is set in the real environment (it would win over .env) or
+    when .env sets a key twice or in a form it does not edit. Never prints a key."""
     from bast.keys import split_keys
+    from bast.modules.auth import MIN_APP_KEY_BYTES
 
     if stage and leaked:
         raise click.UsageError("--stage and --leaked cannot be used together.")
+    if (keep_previous or yes) and not leaked:
+        raise click.UsageError("--keep-previous and --yes go with --leaked only.")
+    in_environment = _keys_in_environment()
+    if in_environment:
+        raise click.ClickException(
+            f"{', '.join(in_environment)} is set in the environment, which wins over .env: key:rotate cannot "
+            "rotate it. Set APP_KEY, APP_KEY_NEXT and APP_KEY_PREVIOUS where the environment is set, or unset "
+            "them there and keep the keys in .env"
+        )
     path = Path.cwd() / ".env"
-    text = path.read_text(encoding="utf-8") if path.exists() else ""
+    if not path.exists():
+        raise click.ClickException("No ./.env to rotate; run `panther generate:key` first.")
+    text = path.read_text(encoding="utf-8")
+    problem = _env_problem(text)
+    if problem is not None:
+        raise click.ClickException(f"{problem}. Nothing was changed")
     current = _env_value(text, "APP_KEY")
     if not current:
-        if os.environ.get("APP_KEY"):
-            raise click.ClickException(
-                "APP_KEY is set in the environment, not in .env: this deployment's keys live in the environment, "
-                "so key:rotate cannot edit them. Set APP_KEY, APP_KEY_NEXT and APP_KEY_PREVIOUS there yourself."
-            )
         raise click.ClickException("No APP_KEY in ./.env to rotate; run `panther generate:key` first.")
     staged = _env_value(text, "APP_KEY_NEXT")
     previous = split_keys(_env_value(text, "APP_KEY_PREVIOUS") or "")
@@ -563,34 +662,79 @@ def key_rotate(stage: bool, leaked: bool) -> None:
                 "A key is already staged in APP_KEY_NEXT; run `panther key:rotate` to promote it."
             )
         text = _set_env_value(text, "APP_KEY_NEXT", secrets.token_urlsafe(48))
-        message = (
-            "New key staged in .env as APP_KEY_NEXT.\n"
-            "Next: restart every process (staggered is fine), then run `panther key:rotate`."
-        )
+        lines = [
+            "New key staged in .env as APP_KEY_NEXT.",
+            "Next: restart every process (staggered is fine), then run `panther key:rotate`.",
+        ]
     elif leaked:
-        kept = ",".join(key for key in previous if key != current)
+        kept = [key for key in previous if key != current] if keep_previous else []
+        _confirm_leak(yes)
         text = _set_env_value(text, "APP_KEY", secrets.token_urlsafe(48))
-        text = _set_env_value(text, "APP_KEY_PREVIOUS", kept or None)
+        text = _set_env_value(text, "APP_KEY_PREVIOUS", ",".join(kept) or None)
         text = _set_env_value(text, "APP_KEY_NEXT", None)
-        message = (
-            "APP_KEY replaced in .env; the old key was not kept.\n"
+        lines = ["APP_KEY replaced in .env; the old key was not kept."]
+        removed = len(previous) - len(kept)
+        lines.append(f"Removed {removed} previous {'key' if removed == 1 else 'keys'} from APP_KEY_PREVIOUS.")
+        if kept:
+            lines.append(
+                f"Kept {len(kept)} previous {'key' if len(kept) == 1 else 'keys'} in APP_KEY_PREVIOUS: "
+                "they stay fully trusted (they still verify and decrypt). Keep them only if you are sure "
+                "they were not exposed; otherwise run `panther key:rotate --leaked` again without --keep-previous."
+            )
+        lines.append(
             "Next: stop every process and restart them together, then run `panther jobs:failed` and "
             "`panther jobs:reseal JOB_ID` to review parked jobs."
         )
     else:
         if not staged:
             raise click.ClickException("No key is staged; run `panther key:rotate --stage` first.")
-        kept = ",".join((current, *(key for key in previous if key not in (current, staged))))
+        if len(staged.encode()) < MIN_APP_KEY_BYTES or staged == current:
+            raise click.ClickException(
+                f"APP_KEY_NEXT is shorter than {MIN_APP_KEY_BYTES} bytes or the same as APP_KEY: fix it by hand, "
+                "or run `panther key:rotate --leaked` to replace APP_KEY outright. Nothing was changed"
+            )
+        if "," in current or current != current.strip():
+            raise click.ClickException(
+                "APP_KEY has a comma or surrounding spaces, so it would not survive the move into the "
+                "comma-separated APP_KEY_PREVIOUS: fix it by hand, or run `panther key:rotate --leaked` to "
+                "replace it outright. Nothing was changed"
+            )
+        kept_keys = ",".join((current, *(key for key in previous if key not in (current, staged))))
         text = _set_env_value(text, "APP_KEY", staged)
-        text = _set_env_value(text, "APP_KEY_PREVIOUS", kept)
+        text = _set_env_value(text, "APP_KEY_PREVIOUS", kept_keys)
         text = _set_env_value(text, "APP_KEY_NEXT", None)
-        message = (
-            "Staged key promoted to APP_KEY in .env; the old key moved to APP_KEY_PREVIOUS.\n"
-            "Next: restart every process (staggered is fine), then run `panther key:reseal`, "
-            "then `panther key:status`."
+        lines = [
+            "Staged key promoted to APP_KEY in .env; the old key moved to APP_KEY_PREVIOUS.",
+            "Next: restart every process (staggered is fine), then run `panther key:reseal`, then `panther key:status`.",
+        ]
+    expected = {name: _env_value(text, name) for name in _ROTATED_NAMES}
+    if _env_problem(text) is not None:  # never write what this command would itself refuse to read
+        raise click.ClickException("key:rotate could not edit .env safely: fix it by hand. Nothing was changed")
+    if _write_env_file(path, text):
+        click.echo(".env could be read by other users: its permissions were tightened to 0600 (owner only).")
+    effective = _effective_env(path)
+    if any(effective.get(name) != value for name, value in expected.items()):
+        raise click.ClickException(
+            ".env was written but does not read back as key:rotate wrote it: check the APP_KEY, APP_KEY_NEXT "
+            "and APP_KEY_PREVIOUS lines by hand before restarting anything"
         )
-    path.write_text(text, encoding="utf-8")
-    click.echo(message)
+    click.echo("\n".join(lines))
+
+
+def _confirm_leak(yes: bool) -> None:
+    """Before a leak rotation: say that queued mail needs the old key to be resealed, and ask. `--yes`
+    skips the question; without a terminal and without `--yes` it refuses rather than guess."""
+    click.echo(
+        "Queued mail was sealed with the current APP_KEY: resealing it later (`panther jobs:reseal`) needs "
+        "that old key, and this replaces it. If mail is queued, copy the current APP_KEY from .env somewhere "
+        "safe first."
+    )
+    if yes:
+        return
+    if not _stdin_is_terminal():
+        raise click.ClickException("No terminal to confirm on: pass --yes to replace the key. Nothing was changed")
+    if not _confirmed("Replace APP_KEY now?"):
+        raise click.ClickException("Not replaced: .env is unchanged")
 
 
 # (template under templates/project, path in the new project)

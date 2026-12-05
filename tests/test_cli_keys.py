@@ -32,6 +32,13 @@ NEXT = "next-key-" + "n" * 40
 P1 = "prev-key-" + "p" * 40
 
 
+@pytest.fixture(autouse=True)
+def _no_key_in_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    """key:rotate refuses when a key is a real environment variable: a developer's exported APP_KEY must
+    not decide these tests."""
+    monkeypatch.delenv("APP_KEY", raising=False)
+
+
 def invoke(*args: str) -> Result:
     return CliRunner().invoke(cli.main, ["key:rotate", *args])
 
@@ -99,24 +106,116 @@ def test_promote_with_nothing_staged_names_stage(tmp_path: Path) -> None:
     assert env.read_text() == text
 
 
-def test_leaked_replaces_the_key_and_forgets_the_old_one(tmp_path: Path) -> None:
+def test_leaked_replaces_the_key_and_drops_every_previous_one(tmp_path: Path) -> None:
     env = write_env(tmp_path, f"APP_KEY={OLD}\nAPP_KEY_NEXT={NEXT}\nAPP_KEY_PREVIOUS={OLD},{P1}\n")
-    result = invoke("--leaked")
+    result = invoke("--leaked", "--yes")
     assert result.exit_code == 0, result.output
     found = values(env)
     assert re.fullmatch(r"[A-Za-z0-9_-]{64}", found["APP_KEY"])
     assert found["APP_KEY"] not in (OLD, NEXT)
-    assert found["APP_KEY_PREVIOUS"] == P1
+    assert "APP_KEY_PREVIOUS" not in found
     assert not found.get("APP_KEY_NEXT")
-    assert OLD not in env.read_text()
+    for old in (OLD, NEXT, P1):
+        assert old not in env.read_text()
+    assert "Removed 2 previous keys" in result.output
     assert "jobs:failed" in result.output
     assert "jobs:reseal" in result.output
 
 
-def test_leaked_with_only_the_old_key_previous_leaves_none(tmp_path: Path) -> None:
-    env = write_env(tmp_path, f"APP_KEY={OLD}\nAPP_KEY_PREVIOUS={OLD}\n")
-    assert invoke("--leaked").exit_code == 0
-    assert not values(env).get("APP_KEY_PREVIOUS")
+def test_leaked_keep_previous_keeps_all_but_the_leaked_key_and_warns(tmp_path: Path) -> None:
+    env = write_env(tmp_path, f"APP_KEY={OLD}\nAPP_KEY_PREVIOUS={OLD},{P1}\n")
+    result = invoke("--leaked", "--keep-previous", "--yes")
+    assert result.exit_code == 0, result.output
+    assert values(env)["APP_KEY_PREVIOUS"] == P1
+    assert OLD not in env.read_text()
+    assert "Kept 1 previous key" in result.output
+    assert "fully trusted" in result.output and "not exposed" in result.output
+    for secret in (OLD, P1):
+        assert secret not in result.output
+
+
+def test_keep_previous_help_says_kept_keys_stay_trusted() -> None:
+    result = CliRunner().invoke(cli.main, ["key:rotate", "--help"])
+    assert result.exit_code == 0
+    assert "--keep-previous" in result.output and "fully trusted" in " ".join(result.output.split())
+
+
+@pytest.mark.parametrize(
+    "flags", [("--keep-previous",), ("--stage", "--keep-previous"), ("--yes",), ("--stage", "--yes")]
+)
+def test_keep_previous_and_yes_without_leaked_are_usage_errors(tmp_path: Path, flags: tuple[str, ...]) -> None:
+    text = f"APP_KEY={OLD}\nAPP_KEY_NEXT={NEXT}\n"
+    env = write_env(tmp_path, text)
+    result = invoke(*flags)
+    assert result.exit_code == 2, result.output
+    assert env.read_text() == text
+
+
+def test_leaked_drops_the_previous_keys_so_their_tokens_are_refused(tmp_path: Path) -> None:
+    from bast.auth.tokens import decode_access_claims, issue_access_token
+    from bast.errors import Unauthenticated
+    from bast.settings import Settings
+
+    configure_settings(Settings(database_url="sqlite+aiosqlite://", app_key=SecretStr(P1)))
+    token = issue_access_token(7)  # signed with P1's derived auth key, P1 then retired to previous
+    env = write_env(tmp_path, f"APP_KEY={OLD}\nAPP_KEY_PREVIOUS={P1}\n")
+    configure_settings(Settings(database_url="sqlite+aiosqlite://"))  # read from .env
+    assert decode_access_claims(token) == (7, 0)
+
+    assert invoke("--leaked", "--yes").exit_code == 0
+
+    assert P1 not in env.read_text() and OLD not in env.read_text()
+    configure_settings(Settings(database_url="sqlite+aiosqlite://"))  # the restart after the rotation
+    with pytest.raises(Unauthenticated):
+        decode_access_claims(token)
+
+
+def test_leaked_with_keep_previous_still_accepts_kept_tokens(tmp_path: Path) -> None:
+    from bast.auth.tokens import decode_access_claims, issue_access_token
+    from bast.errors import Unauthenticated
+    from bast.settings import Settings
+
+    configure_settings(Settings(database_url="sqlite+aiosqlite://", app_key=SecretStr(P1)))
+    kept = issue_access_token(7)
+    configure_settings(Settings(database_url="sqlite+aiosqlite://", app_key=SecretStr(OLD)))
+    leaked = issue_access_token(8)
+    write_env(tmp_path, f"APP_KEY={OLD}\nAPP_KEY_PREVIOUS={P1}\n")
+
+    assert invoke("--leaked", "--keep-previous", "--yes").exit_code == 0
+
+    configure_settings(Settings(database_url="sqlite+aiosqlite://"))
+    assert decode_access_claims(kept) == (7, 0)
+    with pytest.raises(Unauthenticated):
+        decode_access_claims(leaked)
+
+
+def test_leaked_asks_first_and_says_to_save_the_old_key_for_queued_mail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli, "_stdin_is_terminal", lambda: True)
+    text = f"APP_KEY={OLD}\n"
+    env = write_env(tmp_path, text)
+
+    declined = CliRunner().invoke(cli.main, ["key:rotate", "--leaked"], input="n\n")
+    assert declined.exit_code != 0
+    assert env.read_text() == text
+    out = " ".join(declined.output.split())
+    assert "mail" in out and "copy the current APP_KEY" in out
+    assert OLD not in declined.output
+
+    accepted = CliRunner().invoke(cli.main, ["key:rotate", "--leaked"], input="y\n")
+    assert accepted.exit_code == 0, accepted.output
+    assert values(env)["APP_KEY"] != OLD
+    assert OLD not in accepted.output
+
+
+def test_leaked_without_a_terminal_or_yes_changes_nothing(tmp_path: Path) -> None:
+    text = f"APP_KEY={OLD}\nAPP_KEY_PREVIOUS={P1}\n"
+    env = write_env(tmp_path, text)
+    result = CliRunner().invoke(cli.main, ["key:rotate", "--leaked"], input="y\n")
+    assert result.exit_code != 0
+    assert "--yes" in result.output
+    assert env.read_text() == text
 
 
 def test_stage_and_leaked_together_is_a_usage_error(tmp_path: Path) -> None:
@@ -127,7 +226,7 @@ def test_stage_and_leaked_together_is_a_usage_error(tmp_path: Path) -> None:
     assert env.read_text() == text
 
 
-@pytest.mark.parametrize("flags", [(), ("--stage",), ("--leaked",)])
+@pytest.mark.parametrize("flags", [(), ("--stage",), ("--leaked", "--yes")])
 def test_no_env_file_is_refused_and_nothing_is_created(tmp_path: Path, flags: tuple[str, ...]) -> None:
     result = invoke(*flags)
     assert result.exit_code != 0
@@ -155,20 +254,156 @@ def test_rotate_never_prints_keys(tmp_path: Path) -> None:
     staged = values(env)["APP_KEY_NEXT"]
     outputs.append(invoke().output)
     promoted = values(env)["APP_KEY"]
-    outputs.append(invoke("--leaked").output)
+    outputs.append(invoke("--leaked", "--yes").output)
     leaked = values(env)["APP_KEY"]
     for output in outputs:
         for secret in (OLD, P1, staged, promoted, leaked):
             assert secret not in output
 
 
-def test_file_mode_is_preserved(tmp_path: Path) -> None:
+@pytest.mark.parametrize("flags", [("--stage",), (), ("--leaked", "--yes")])
+def test_env_file_is_left_private(tmp_path: Path, flags: tuple[str, ...]) -> None:
+    env = write_env(tmp_path, f"APP_KEY={OLD}\nAPP_KEY_NEXT={NEXT}\n" if flags == () else f"APP_KEY={OLD}\n")
+    env.chmod(0o644)
+    result = invoke(*flags)
+    assert result.exit_code == 0, result.output
+    assert stat.S_IMODE(env.stat().st_mode) == 0o600
+    assert "permissions" in result.output and "0600" in result.output
+
+
+def test_env_file_mode_without_group_or_other_bits_is_kept_and_not_warned_about(tmp_path: Path) -> None:
     env = write_env(tmp_path, f"APP_KEY={OLD}\n")
-    env.chmod(0o640)
+    env.chmod(0o400)
+    result = invoke("--stage")
+    assert result.exit_code == 0, result.output
+    assert stat.S_IMODE(env.stat().st_mode) == 0o400
+    assert "permissions" not in result.output
+
+
+def test_a_failed_write_leaves_the_env_file_as_it_was(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    text = f"APP_KEY={OLD}\n"
+    env = write_env(tmp_path, text)
+
+    def broken(*args: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(cli.os, "fsync", broken)
+    result = invoke("--stage")
+    assert result.exit_code != 0
+    assert env.read_text() == text
+    assert sorted(p.name for p in tmp_path.iterdir()) == [".env"]  # no temporary file left behind
+
+
+def test_a_symlinked_env_file_stays_a_link(tmp_path: Path) -> None:
+    real = tmp_path / "real.env"
+    real.write_text(f"APP_KEY={OLD}\n")
+    (tmp_path / ".env").symlink_to(real)
     assert invoke("--stage").exit_code == 0
-    assert invoke().exit_code == 0
-    assert invoke("--leaked").exit_code == 0
-    assert stat.S_IMODE(env.stat().st_mode) == 0o640
+    assert (tmp_path / ".env").is_symlink()
+    assert "APP_KEY_NEXT=" in real.read_text()
+
+
+def test_the_env_file_is_read_back_after_writing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    write_env(tmp_path, f"APP_KEY={OLD}\n")
+    monkeypatch.setattr(cli, "_effective_env", lambda path: {"APP_KEY": "something-else"})
+    result = invoke("--stage")
+    assert result.exit_code != 0
+    assert "does not read back" in result.output
+    assert OLD not in result.output
+
+
+# Refusals: keys in real environment variables, and .env lines key:rotate cannot edit safely.
+
+MODES = [("--stage",), (), ("--leaked", "--yes")]
+
+
+@pytest.mark.parametrize("flags", MODES)
+@pytest.mark.parametrize("variable", ["APP_KEY", "APP_KEY_NEXT", "APP_KEY_PREVIOUS", "app_key_previous"])
+def test_a_key_in_a_real_environment_variable_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flags: tuple[str, ...], variable: str
+) -> None:
+    text = f"APP_KEY={OLD}\nAPP_KEY_NEXT={NEXT}\n"
+    env = write_env(tmp_path, text)
+    monkeypatch.setenv(variable, P1)
+    result = invoke(*flags)
+    assert result.exit_code != 0
+    assert variable in result.output and "environment" in result.output
+    assert P1 not in result.output and OLD not in result.output
+    assert env.read_bytes() == text.encode()
+
+
+AMBIGUOUS = [
+    f"APP_KEY={OLD}\nAPP_KEY={NEXT}\n",
+    f"APP_KEY={OLD}\napp_key={NEXT}\n",
+    f"export APP_KEY={OLD}\n",
+    f"APP_KEY = {OLD}\n",
+    f"APP_KEY={OLD}\nexport APP_KEY_PREVIOUS={P1}\n",
+    f"APP_KEY={OLD}\nAPP_KEY_NEXT={NEXT}\nAPP_KEY_NEXT={P1}\n",
+    f"APP_KEY={OLD}\nAPP_KEY_PREVIOUS={P1} # retired in March\n",
+    f'APP_KEY={OLD}\nNOTE="a\nAPP_KEY_NEXT={NEXT}"\n',
+    f"APP_KEY={OLD}\n  APP_KEY_NEXT={NEXT}\n",
+]
+
+
+@pytest.mark.parametrize("flags", MODES)
+@pytest.mark.parametrize("text", AMBIGUOUS)
+def test_an_env_file_key_rotate_cannot_edit_safely_is_refused(
+    tmp_path: Path, flags: tuple[str, ...], text: str
+) -> None:
+    env = write_env(tmp_path, text)
+    result = invoke(*flags)
+    assert result.exit_code != 0, result.output
+    assert "by hand" in result.output
+    assert "generate:key" not in result.output
+    for secret in (OLD, NEXT, P1):
+        assert secret not in result.output
+    assert env.read_bytes() == text.encode()
+
+
+@pytest.mark.parametrize("text", [f"APP_KEY={OLD}\nAPP_KEY={NEXT}\n", f"APP_KEY={OLD}\napp_key={NEXT}\n"])
+def test_a_key_set_twice_is_named_as_set_twice(tmp_path: Path, text: str) -> None:
+    write_env(tmp_path, text)
+    result = invoke("--stage")
+    assert result.exit_code != 0
+    assert "APP_KEY is set more than once" in result.output
+
+
+def test_an_unsupported_app_key_line_is_not_answered_with_generate_key(tmp_path: Path) -> None:
+    write_env(tmp_path, "export APP_KEY=\n")
+    result = invoke("--stage")
+    assert result.exit_code != 0
+    assert "generate:key" not in result.output
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"APP_KEY={OLD}\nAPP_KEY_NEXT=too-short\n",
+        f"APP_KEY={OLD}\nAPP_KEY_NEXT={OLD}\n",
+        f"APP_KEY={OLD},x\nAPP_KEY_NEXT={NEXT}\n",
+        f'APP_KEY=" {OLD}"\nAPP_KEY_NEXT={NEXT}\n',
+    ],
+)
+def test_promote_refuses_a_bad_staged_or_current_key(tmp_path: Path, text: str) -> None:
+    env = write_env(tmp_path, text)
+    result = invoke()
+    assert result.exit_code != 0
+    assert "by hand" in result.output and "--leaked" in result.output
+    for secret in (OLD, NEXT, "too-short"):
+        assert secret not in result.output
+    assert env.read_bytes() == text.encode()
+
+
+@pytest.mark.parametrize("text", ["APP_KEY=a\r\nDEBUG=true", f"APP_KEY='{OLD}'\nDEBUG=true\n"])
+def test_stage_handles_crlf_quotes_and_no_trailing_newline(tmp_path: Path, text: str) -> None:
+    write_env(tmp_path, text.replace("APP_KEY=a", f"APP_KEY={OLD}"))
+    result = invoke("--stage")
+    assert result.exit_code == 0, result.output
+    from dotenv import dotenv_values
+
+    found = dotenv_values(tmp_path / ".env")
+    assert found["APP_KEY"] == OLD and found["DEBUG"] == "true"
+    assert re.fullmatch(r"[A-Za-z0-9_-]{64}", found["APP_KEY_NEXT"] or "")
 
 
 # --- key:status and key:reseal ---------------------------------------------------------------------

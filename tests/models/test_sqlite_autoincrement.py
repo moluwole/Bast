@@ -25,10 +25,11 @@ from bast.organizations import Organization
 from tests.conftest import ALL_FEATURES
 
 SYSTEM = system("test")
-ID_SPELLING = {
-    "postgresql": (postgresql.dialect(), "BIGSERIAL"),
-    "mysql": (mysql.dialect(), "AUTO_INCREMENT"),
-    "mssql": (mssql.dialect(), "IDENTITY"),
+SERVER_DIALECTS = {
+    "postgresql": postgresql.dialect(),
+    "mysql": mysql.dialect(),
+    "mariadb": mysql.dialect(is_mariadb=True),
+    "mssql": mssql.dialect(),
 }
 
 
@@ -48,13 +49,20 @@ def test_a_built_table_is_autoincrement_on_sqlite() -> None:
         assert table.dialect_options["sqlite"]["autoincrement"] is True
 
 
-@pytest.mark.parametrize("target", sorted(ID_SPELLING))
+@pytest.mark.parametrize("target", sorted(SERVER_DIALECTS))
 def test_other_databases_get_the_same_ddl(target: str) -> None:
-    dialect, spelling = ID_SPELLING[target]
-    for name in _tables():
-        sql = _ddl(name, dialect)
-        assert "AUTOINCREMENT" not in sql
-        assert spelling in sql
+    """Every Bast table compiles to the same CREATE TABLE on a server database with the flag as without it."""
+    _tables()
+    dialect = SERVER_DIALECTS[target]
+    for table in registry.metadata.tables.values():
+        options = table.dialect_options["sqlite"]
+        with_flag = str(CreateTable(table).compile(dialect=dialect))
+        options["autoincrement"] = False
+        try:
+            assert "AUTOINCREMENT" not in str(CreateTable(table).compile(dialect=sqlite.dialect()))  # flag is off
+            assert str(CreateTable(table).compile(dialect=dialect)) == with_flag, table.name
+        finally:
+            options["autoincrement"] = True
 
 
 def test_a_new_migration_carries_the_flag() -> None:

@@ -181,7 +181,10 @@ async def test_rotate_replaces_the_key(database: Database, settings: Settings) -
 
 
 async def test_a_rotated_key_never_gets_a_freed_id(database: Database) -> None:
-    """The how-to's example: keys 1 and 2, revoke 2, rotate 1 gives id 3 on every database."""
+    """The how-to's example: keys 1 and 2, revoke 2, rotate 1: the new key gets an id never handed out before.
+
+    Not asserted to be `second + 1`: MySQL's `auto_increment_increment` and SQL Server's IDENTITY jumps
+    may skip ids, and that is fine; reusing one is not."""
     owner_id, org_id = await _owner_org()
     first = await _create_key(owner_id, org_id, "ci", "clerk")
     second = await _create_key(owner_id, org_id, "ops")
@@ -190,7 +193,8 @@ async def test_a_rotated_key_never_gets_a_freed_id(database: Database) -> None:
 
     rotated = await run(RotateApiKey, {"id": first["id"]}, actor=actor, org=org_id)
 
-    assert rotated["id"] == second["id"] + 1
+    assert rotated["id"] not in (first["id"], second["id"])
+    assert rotated["id"] > max(first["id"], second["id"])
     with pytest.raises(Unauthenticated):
         await resolve_stored_api_key(first["id"])
     with pytest.raises(Unauthenticated):

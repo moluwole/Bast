@@ -193,8 +193,9 @@ store is down, an attacker does not get unlimited guesses.
 | `reset_password` | 10 an hour per address |
 | `accept_invitation` | 20 a minute per address; 10 an hour per invitation token |
 
-The per-token limit on `accept_invitation` counts every attempt, so ten wrong passwords for one invitation
-hold it off for up to an hour.
+The per-token limit on `accept_invitation` counts every attempt, so after ten wrong passwords for one
+invitation, the next attempt is refused for about 6 minutes (one slot refills every 6 minutes), and sustained
+guessing is held to 10 an hour.
 
 !!! warning "The per-email limits can lock an account out"
     The per-email limits on `login` and `request_password_reset` count **every** attempt, right or wrong,

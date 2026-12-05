@@ -69,7 +69,8 @@ and someone else may have registered the address first. Now the caller must prov
   the other gets `Invalid or expired invitation`.
 - An existing account's email verification is unchanged by accepting.
 - **Limited out of the box:** with the `rate_limits` feature on, `accept_invitation` is limited (20 a minute
-  per address; 10 an hour per invitation token), because the password proof makes it a guessing door. See
+  per address; 10 an hour per invitation token), because the password proof makes it a guessing door. After ten wrong passwords for one invitation the next
+  attempt is refused for about 6 minutes, and sustained guessing is held to 10 an hour. See
   [the built-in auth limits](docs/features/rate-limiting.md#the-built-in-auth-limits).
 
 See [Invitations](docs/features/organizations.md#invitations).

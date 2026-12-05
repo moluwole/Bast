@@ -24,6 +24,8 @@ or one expires, and the attempt is refused with a `422` `validation_error`. Toke
 
 - To allow more, set `MCP_TOKEN_MAX_PER_USER` (1 to 1000; 0 and "unlimited" are refused at start-up).
 - Expired tokens do not count, so only users with 25 or more live tokens are affected.
+- Creating a token now deletes the caller's own expired tokens in that organization, so their names can be reused and
+  they no longer appear in the list.
 
 See [Personal MCP tokens](docs/features/mcp-tokens.md#the-cap-on-live-tokens).
 

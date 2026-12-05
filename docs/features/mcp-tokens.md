@@ -65,6 +65,10 @@ one to expire, and create again. Tokens you already hold keep working. The check
 requests sent at the same moment just under the cap can all succeed, so a user can briefly end up a little
 over it. The cap limits abuse; it is not an exact count.
 
+Creating a token also deletes your own expired tokens in that organization, so their names can be reused and
+they no longer appear in the list. Other users' tokens, your tokens in other organizations, and tokens with no
+expiry are never touched.
+
 ## Give it to the client
 
 The client sends the token as the credential on every request:

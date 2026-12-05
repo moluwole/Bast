@@ -78,16 +78,19 @@ links. All of it goes through the one pipeline. See [Architecture](../architectu
 
 ### What does it not do?
 
-Bast has no middleware API, no CORS handling, no rate limiting, no sessions or cookies, no OAuth or
+Bast has no CORS handling, no rate limiting, no sessions or cookies, no OAuth or
 SSO, no email verification, no WebSockets or GraphQL subscriptions, no templating, no caching, no
 translation (i18n) support. Planned but unbuilt: notifications, reports, and an
 approval step and OAuth sign-in for the AI tool door. Each has a line in [Not in Bast yet](not-yet.md), with what to use instead.
 
 ### Can I add a middleware, or my own route?
 
-Bast has no middleware API, and no documented way to mount your own routes. The way in is an action,
-which both doors serve. For things that belong in front of the app (TLS, CORS, rate limits), use a
-reverse proxy: see [Reverse proxy and HTTPS](../deployment/reverse-proxy.md).
+Middleware, yes: standard ASGI middleware around every request, and action middleware around every
+action a door runs, both listed in `Bast(...)` or `config/app.py`. See
+[Middleware](../features/middleware.md). Your own routes, no: there is no documented way to mount
+them. The way in is an action, which every door serves. For things that belong in front of the app
+(TLS, rate limits at the edge), use a reverse proxy: see [Reverse proxy and
+HTTPS](../deployment/reverse-proxy.md).
 
 ### Does it have an admin interface or a frontend?
 

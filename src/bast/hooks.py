@@ -20,7 +20,11 @@ hook here:
 - `lifespans`: async context managers the app's lifespan enters on startup, in order, and exits on
   shutdown, last first (`mcp` runs the MCP SDK's session manager in one);
 - `shutdown`: callbacks the app's lifespan awaits on shutdown, last registered first (a module
-  that holds a connection closes it there).
+  that holds a connection closes it there);
+- `middleware`: request middleware (`bast.middleware.Middleware`) wrapping the whole app, outside
+  its server-error handling and outside the app's own middleware; the first is the outermost;
+- `action_middleware`: action middleware (`bast.ActionMiddleware`) around each action a
+  door runs, outside the app's own (`Bast(action_middleware=...)`); the first is the outermost.
 
 A hook left `None` (or no caller steps) means the feature is off: contexts have no session, actions
 take no record parameters, every request is anonymous in no organization, nothing is audited.
@@ -35,7 +39,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from bast._context import ANONYMOUS, Actor, RequestJoin
-from bast.errors import BastError, ConfigurationError, PolicyDenied
+from bast.errors import BastError, ConfigurationError, PolicyDenied, Unauthenticated
 
 if TYPE_CHECKING:
     from starlette.datastructures import Headers
@@ -45,6 +49,7 @@ if TYPE_CHECKING:
     from bast.actions import ActionSpec
     from bast.actors import ActorRef
     from bast.mail.mailers import Mailers
+    from bast.middleware import ActionMiddleware, Middleware
     from bast.storage.disks import Disks
 
 
@@ -69,6 +74,9 @@ class Caller:
     account check refuses it unless it is the user row's current one (`users.session_generation`). Required
     with `pending_user_id`: a caller step that defers the account check passes the token's generation along,
     or the check could not refuse a token issued before the user was signed out everywhere."""
+    credential: str | None = None
+    """The name of the credential the caller presented, when it has one worth recording: a personal MCP
+    token's name (`bast.mcp.tokens.PersonalTokenStep`). None for every other caller."""
 
     def __post_init__(self) -> None:
         if self.pending_user_id is not None and self.pending_generation is None:
@@ -78,11 +86,24 @@ class Caller:
 
 
 class CallerDenied(PolicyDenied):
-    """PolicyDenied for a caller whose credentials were valid: `actor` is who they are."""
+    """PolicyDenied for a caller whose credentials were valid: `actor` is who they are, and `credential` the
+    name of the credential they presented when it has one worth recording (`Caller.credential`), for the
+    audit entry of the refusal. Neither reaches the client."""
 
-    def __init__(self, message: str, actor: Actor) -> None:
+    def __init__(self, message: str, actor: Actor, *, credential: str | None = None) -> None:
         super().__init__(message)
         self.actor = actor
+        self.credential = credential
+
+
+class CredentialRefused(Unauthenticated):
+    """Unauthenticated for a named credential that was found and whose secret matched, but that may not be
+    used (expired, or its user inactive): `credential` is its name, for the audit entry of the refusal. The
+    client sees only the message, the same as for an unknown credential."""
+
+    def __init__(self, message: str, credential: str) -> None:
+        super().__init__(message)
+        self.credential = credential
 
 
 class CallerStep(Protocol):
@@ -160,6 +181,8 @@ class AuditRecord:
     inputs: Mapping[str, Any]
     outcome: Literal["succeeded", "denied", "failed"]
     error: str | None = None
+    credential: str | None = None
+    """The credential the call came through when it is not the actor itself: a personal MCP token's name."""
 
 
 class AuditSink(Protocol):
@@ -202,6 +225,8 @@ class Hooks:
     routes: tuple["BaseRoute", ...] = ()
     lifespans: tuple[Callable[[], AbstractAsyncContextManager[None]], ...] = ()
     shutdown: tuple[Callable[[], Awaitable[None]], ...] = ()
+    middleware: tuple["Middleware", ...] = ()
+    action_middleware: tuple["ActionMiddleware", ...] = ()
 
 
 _hooks: Hooks = Hooks()

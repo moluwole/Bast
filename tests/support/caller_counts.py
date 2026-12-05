@@ -1,7 +1,7 @@
 """Counting what resolving the caller (ruling R1), and a whole request, costs the database.
 
 A "caller" checkout, transaction or statement is one that happens while the active context is a
-caller lookup (label `caller.resolve`, `auth.resolve` or `organizations.resolve`), or a stored
+caller lookup (label `caller.resolve`, `auth.resolve`, `organizations.resolve` or `mcp.resolve`), or a stored
 actor's lookup (`jobs.resolve_actor`, see `bast.actors`). Everything the
 action's own context (and the audit entry after it) does is not counted.
 
@@ -20,7 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from bast._context import Context, current_context
 from bast.errors import MissingContextError
 
-CALLER_LABELS: Final = frozenset({"caller.resolve", "auth.resolve", "organizations.resolve", "jobs.resolve_actor"})
+CALLER_LABELS: Final = frozenset({"caller.resolve", "auth.resolve", "organizations.resolve", "mcp.resolve", "jobs.resolve_actor"})
 
 
 @dataclass

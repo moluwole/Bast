@@ -17,11 +17,9 @@ from typing import Any
 import pytest
 
 from bast import AuditEntry, Bast, on, run_action
-from bast import graphql as graphql_door
-from bast import rest as rest_door
+from bast import doors as bast_doors
 from bast._context import context, system
 from bast.jobs import run_pending
-from bast.mcp import door as tool_door
 from bast.testing import ALL_DOORS, JobsFake, MailFake, TestClient, Via
 from bast.testing import doors as testing_doors
 from tests.e2e.conftest import token_in
@@ -388,7 +386,7 @@ async def test_concurrent_requests_different_orgs(client: TestClient, door: Via,
         finally:
             in_flight -= 1
 
-    for module in (rest_door, graphql_door, tool_door, testing_doors):
+    for module in (bast_doors, testing_doors):  # the HTTP doors run actions through `run_served`; internal directly
         monkeypatch.setattr(module, "run_action", counted)
 
     results = await asyncio.gather(*(who.call("list_orders", via=door) for _, who in callers))

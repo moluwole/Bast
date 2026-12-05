@@ -57,7 +57,13 @@ handler.
   feature on; without it no line has `request_id`.
 
 Bast does not check that a caller's id is unique or trusted: any caller can choose it. Use it to follow
-one request through your logs and traces, not to identify a caller.
+one request through your logs and traces, not to identify a caller. Treat a `request_id` in a log line
+as caller-influenced. To have your own id on every request, set the header at the proxy, which replaces
+whatever the caller sent. With nginx:
+
+```nginx
+proxy_set_header X-Request-ID $request_id;
+```
 
 ## Loggers
 
@@ -83,9 +89,11 @@ The clients never see these details. A server error is answered with the fixed m
 `bast.graphql`. When a user reports a 500, the log is where the cause is.
 
 !!! warning "Tracebacks are sensitive"
-    A logged traceback can name your tables, paths and values. Keep application logs somewhere
-    only your team can read, and do not send them to a third party without thinking about what is
-    in them.
+    A logged traceback can name your tables, paths and values. A database integrity error can echo
+    the value that conflicted, such as a customer's email address. A driver or HTTP client error can
+    echo a URL that carries credentials or a token. JSON logs are often shipped to a third-party
+    log service. Keep application logs somewhere only your team can read, and send them to a third
+    party only after you have thought about what is in them.
 
 ## Configure logging
 
@@ -211,6 +219,7 @@ On a line logged inside a span, with an SDK set up, the last two look like this:
 ```
 
 A record logged with an exception also gets `exc_type` (the exception's class name) and `traceback`.
+A record logged with `stack_info=True` gets a `stack` field with the stack text.
 Any other key you pass in `extra=` is written as given; a value JSON cannot hold is written as its
 `str()`. Newlines in values are escaped, so a line is always one line. If a record cannot be
 formatted at all, the line is `{"level": "ERROR", "logger": "bast.logging", "message": "log record
@@ -223,13 +232,14 @@ contents, exception messages or URLs with credentials. The `ERROR` lines Bast wr
 class, and `/ready` failures log only the check's name and the class. Three things are yours to keep
 safe:
 
-- **`traceback` is standard traceback text**, and it can include exception messages and values. It is
-  as sensitive as the tracebacks in the "Tracebacks are sensitive" warning above.
+- **`traceback` and `stack` are standard Python text**, and they can include exception messages and
+  values. They are as sensitive as the tracebacks in the "Tracebacks are sensitive" warning above.
   Keep these logs private.
 - **Values you pass in `extra=` are written as given.** Never pass inputs, headers, tokens or emails
   there.
-- **`actor_id` is `Actor.id` as it is.** A custom actor resolver must keep `Actor.id` an opaque
-  identifier, never an email address.
+- **`actor_id` is `Actor.id` as it is.** Anything that builds an `Actor` (your caller steps, an actor
+  resolver, `bast.system(name)`) must keep the id an opaque identifier, never an email address, a
+  token or a secret.
 
 The context field names (`request_id`, `action`, `via`, `actor_type`, `actor_id`, `organization_id`,
 `job`, `job_id`, `attempt`, `trace_id`, `span_id`) are reserved. An `extra=` key with one of those names
@@ -298,11 +308,24 @@ the app keeps serving.
 
 With an SDK set up and the [JSON log setup](#json-logs), every line logged inside a span has that
 span's `trace_id` and `span_id`. A line logged while a request is served carries the ids of the
-innermost active span: the action's span inside an action, the job's span inside a job, the request's
-span elsewhere in the request. All of them are in the request's trace, so you can go from a log line to
-its trace and back, and a `request_id` in the same line ties it to the response header the caller saw.
-Without an SDK nothing is recorded, and a line has a `trace_id` only when the request carried a
-`traceparent` header, in which case it is the caller's trace id.
+innermost active span: the action's span inside an action, the request's span elsewhere in the request.
+Both are in the request's trace, so you can go from a log line to its trace and back, and a
+`request_id` in the same line ties it to the response header the caller saw. A line logged by a
+worker inside a job carries the job span's ids. Without an SDK nothing is recorded, and a line has a
+`trace_id` only when the request carried a `traceparent` header, in which case it is the caller's
+trace id.
+
+The trace context comes from the caller: `traceparent`, `tracestate` and `baggage` are read from the
+request, so treat a `trace_id` in a log line as caller-influenced too. A caller that sends a
+`traceparent` with the sampled flag set can force sampling if your sampler follows the parent's
+decision (a parent-based sampler). At the proxy, strip these three headers from untrusted clients, or
+use a sampler that ignores the caller's sampled flag. With nginx:
+
+```nginx
+proxy_set_header traceparent "";
+proxy_set_header tracestate "";
+proxy_set_header baggage "";
+```
 
 ### Spans
 
@@ -323,8 +346,9 @@ propagator you set globally with OpenTelemetry; the default one reads `tracepare
 
 **The action span** is one per action a door runs: each REST request, each GraphQL root field (a query
 with three root fields makes three) and each MCP tool call. It is a child of the request's span. Jobs get
-no action span: the job span covers them. Neither does an action you run from your own code with
-`run_action`, because that does not pass through action middleware.
+no action span: a job run does not pass through action middleware, and the job span covers it. Neither
+does an action you run from your own code with `run_action`, because that does not pass through action
+middleware.
 
 The outcome of an action is one of:
 
@@ -347,8 +371,10 @@ anything the code saw. The request span is `ERROR` for a response with status `5
 (`error.type` is the class name). A caller that disconnects mid-request is not an error: the span has no error status,
 and neither has an action that was cancelled.
 
-The job span's status is `ERROR` when the job ended `failed` or the run raised. The span the job's
-action opens is its child.
+**The job span** is one per job run in the worker. Its status is `ERROR` when the run raised or the job
+was settled as `failed` or `retrying`. A job that is cancelled records no completed count and no
+duration. The job name in the span name and in `bast.job` is the name of a registered job; an
+unregistered name (a forged job in the queue, for example) is recorded as `_OTHER`.
 
 Job spans and metrics cover jobs run by `panther worker`. They do not cover `bast.jobs.run_pending()`,
 which is meant for tests and scripts.
@@ -357,8 +383,8 @@ which is meant for tests and scripts.
 
 | Instrument | Type | Unit | Attributes | What it counts |
 |---|---|---|---|---|
-| `bast.jobs.duration` | histogram | `s` | `bast.job`, `bast.job.state` | How long a job run took, in seconds. |
-| `bast.jobs.completed` | counter | `{job}` | `bast.job`, `bast.job.state` | Job runs that ended. |
+| `bast.jobs.duration` | histogram | `s` | `bast.job`, `bast.job.state` | How long a job run took, in seconds. A cancelled run records none. |
+| `bast.jobs.completed` | counter | `{job}` | `bast.job`, `bast.job.state` | Job runs that ended. A cancelled run is not counted. |
 | `bast.jobs.enqueued` | counter | `{job}` | `bast.job` | Jobs actually put on the queue. A job with an id that already exists is not queued, and is not counted. |
 | `bast.db.pool.connections` | gauge | `{connection}` | `bast.db.pool.state` | The database pool's connections: `in_use` (checked out), `idle` (checked in) and `overflow` (beyond the pool size, never negative). |
 | `http.server.request.duration` | histogram | `s` | `http.request.method`, `http.route` (when a route matched), `http.response.status_code` (when a response started) | How long an HTTP request took to serve, in seconds. Every request is counted, `/health` and `/ready` included. |
@@ -424,6 +450,9 @@ with `Cache-Control: no-store`:
 | `200` | `{"status":"ready"}` | Every check passed. |
 | `503` | `{"status":"unavailable"}` | At least one check failed or timed out. |
 
+Concurrent requests to `/ready` in one process share one run of the checks, so a burst makes one
+database query and one `PING`, not one for each request.
+
 The body never says which check failed or why: an exception's message can carry a connection URL, and
 `/ready` is open to anyone who can reach it. The reason goes to the `bast.health` logger instead, at
 `WARNING`, as the check's name and the exception's class only. With a database that cannot be opened:
@@ -463,7 +492,20 @@ WARNING bast.health Readiness check redis failed: ConnectionError
 ```
 
 The line names the check and the exception's class only. The `REDIS_URL`, which can hold a password, is
-in neither the log line nor the response.
+in neither the log line nor the response. A failed check logs one `WARNING` for each failing run, and
+concurrent requests share a run.
+
+`/ready` is anonymous, and each run does a database query and a Redis `PING`. Serve it only to the
+orchestrator or load balancer that probes it, on an internal port or with a proxy rule, or rate-limit
+it at the proxy. With nginx:
+
+```nginx
+location = /ready {
+    allow 10.0.0.0/8;
+    deny all;
+    proxy_pass http://bast_app;
+}
+```
 
 ## What to monitor
 

@@ -219,6 +219,15 @@ async def test_managing_keys_needs_a_global_manager(client: httpx.AsyncClient) -
         assert r.status_code == 403, (verb, r.text)
 
 
+async def test_an_id_outside_the_key_range_is_a_validation_error(client: httpx.AsyncClient, grant: Grant) -> None:
+    owner_id, owner = await _register(client, "bigid@example.com")
+    await grant(owner_id, "owner")
+    for verb in ("revoke", "rotate"):
+        r = await client.post(f"/api/auth/api-keys/{verb}", json={"id": 2**63}, headers=owner)
+        assert r.status_code == 422, (verb, r.text)
+        assert r.json()["error"]["code"] == "validation_error"
+
+
 async def test_global_revoke_is_audited(client: httpx.AsyncClient, grant: Grant) -> None:
     owner_id, owner = await _register(client, "audited@example.com")
     await grant(owner_id, "owner")

@@ -13,7 +13,7 @@ from bast.auth import actions as auth_actions
 from bast.auth.actions import CreateApiKey, ListApiKeys, RevokeApiKey, RotateApiKey
 from bast.auth.request import resolve_stored_api_key
 from bast.database import Database
-from bast.errors import NotFound, PolicyDenied, Unauthenticated
+from bast.errors import InvalidInput, NotFound, PolicyDenied, Unauthenticated
 from bast.settings import Settings
 from tests.auth.test_auth_actions import register, run, user_actor
 
@@ -257,3 +257,13 @@ def test_api_key_management_actions_are_registered() -> None:
     assert registry["list_api_keys"].policy == "api_keys.manage"
     assert registry["rotate_api_key"].path == "/auth/api-keys/rotate"
     assert registry["rotate_api_key"].policy == "api_keys.manage"
+
+
+@pytest.mark.parametrize("action", [RevokeApiKey, RotateApiKey])
+@pytest.mark.parametrize("key_id", [2**63, 2**70, 0, -1])
+async def test_an_id_outside_the_key_range_is_invalid_input(
+    database: Database, action: type[RevokeApiKey | RotateApiKey], key_id: int
+) -> None:
+    owner_id, org_id = await _owner_org()
+    with pytest.raises(InvalidInput):
+        await run(action, {"id": key_id}, actor=user_actor(owner_id, "owner"), org=org_id)

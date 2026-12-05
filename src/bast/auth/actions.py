@@ -42,6 +42,7 @@ from bast._address import check_address
 from bast.hooks import get_hooks
 from bast.errors import InvalidInput, NotFound, PolicyDenied, Unauthenticated
 from bast.models.base import Model
+from bast.models.query import BIGINT_MAX
 from bast.settings import get_settings
 
 logger = logging.getLogger("bast.auth")
@@ -509,6 +510,11 @@ class ResetPassword(Action):
 # --- API keys ------------------------------------------------------------------------------------
 
 
+KeyId = Annotated[int, Field(ge=1, le=BIGINT_MAX)]
+"""An API key's id: positive and within the 64-bit column, so an id no key can have is invalid input,
+never a database error."""
+
+
 async def _issue_api_key(name: str, role: str, organization_id: int | None) -> dict[str, Any]:
     """Save a new API key and return its response: the plaintext key is in it, and only there. The key
     belongs to an organization only with the `organizations` feature, so `organization_id` is ignored
@@ -622,7 +628,7 @@ class RevokeApiKey(Action):
     requires = ("auth",)
     path = "/auth/api-keys/revoke"
 
-    async def handle(self, ctx: Context, id: int) -> dict[str, Any]:
+    async def handle(self, ctx: Context, id: KeyId) -> dict[str, Any]:
         key = await locked_api_key(ctx, id)
         if key is None:
             raise NotFound("API key not found")
@@ -640,7 +646,7 @@ class RotateApiKey(Action):
     requires = ("auth",)
     path = "/auth/api-keys/rotate"
 
-    async def handle(self, ctx: Context, id: int) -> dict[str, Any]:
+    async def handle(self, ctx: Context, id: KeyId) -> dict[str, Any]:
         old = await locked_api_key(ctx, id)
         if old is None:
             raise NotFound("API key not found")

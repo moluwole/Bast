@@ -72,9 +72,11 @@ nav:
       - Deploy with Docker: how-to/docker.md
   - Testing:
       - testing/index.md
-      - Testing over HTTP: testing/http.md
+      - Calling actions through every door: testing/http.md
       - Auth, policies and tenancy: testing/auth-and-tenancy.md
       - Jobs, mail and storage: testing/jobs-mail-storage.md
+      - Factories: testing/factories.md
+      - Audit and events: testing/audit-and-events.md
   - Deployment:
       - Deploying: deploying.md
       - Configuration and secrets: deployment/configuration.md
@@ -107,6 +109,7 @@ nav:
       - Mail: reference/mail.md
       - Storage: reference/storage.md
       - MCP: reference/mcp.md
+      - Testing: reference/testing.md
   - Project:
       - project/index.md
       - FAQ: project/faq.md

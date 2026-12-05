@@ -27,7 +27,7 @@ in tabs, wherever the two differ.
 | 7 | [Teams](organizations.md) | Organizations, roles, invitations | Organizations, mail |
 | 8 | [Background work](background-work.md) | A digest mailed when you pin | Jobs, a worker, event handlers |
 | 9 | [Attachments](attachments.md) | Files by signed link | Storage disks |
-| 10 | [Testing](testing.md) | 13 tests | Memory drivers, `httpx` against the app |
+| 10 | [Testing](testing.md) | 15 tests | `bast.testing`: the test client, memory drivers, the pytest plugin |
 | 11 | [Shipping](shipping.md) | PostgreSQL, SMTP, a scheduled clean-up | Scheduler, production settings |
 
 Chapters 1 to 5 are in the main part of the documentation, because they are also the reference for

@@ -60,9 +60,10 @@ and someone else may have registered the address first. Now the caller must prov
   reads the old error shape or the schema's `minLength`.
 - **A squatted address:** a password reset alone does not give the account back. The real owner resets the
   password (the reset mail goes to the address, and it signs out every session), then revokes the account's
-  [personal MCP tokens](docs/features/mcp-tokens.md#list-and-revoke) and
-  [API keys](docs/how-to/api-keys-and-roles.md#revoke-or-rotate-an-api-key) in each organization it belongs
-  to, leaves or deletes organizations they did not create, and only then accepts the invitation. See
+  [personal MCP tokens](docs/features/mcp-tokens.md#list-and-revoke) in each organization it belongs to,
+  reviews the [API keys](docs/how-to/api-keys-and-roles.md#revoke-or-rotate-an-api-key) of each
+  organization the account administers (keys belong to the organization and record no creator), leaves or
+  deletes organizations they did not create, and only then accepts the invitation. See
   [Invitations](docs/features/organizations.md#invitations).
 - **An invitation works once.** If two accepts of the same invitation run at the same time, one succeeds and
   the other gets `Invalid or expired invitation`.

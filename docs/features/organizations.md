@@ -133,9 +133,12 @@ back. Follow these steps in order:
 2. Revoke the account's personal MCP tokens. A reset does not revoke them. In each organization the account
    belongs to, list them with `POST /api/auth/mcp-tokens/list` and revoke each with
    `POST /api/auth/mcp-tokens/revoke` (see [List and revoke](mcp-tokens.md#list-and-revoke)).
-3. Revoke or rotate the API keys in each of those organizations with `POST /api/auth/api-keys/list` and
+3. Review the API keys in each organization the account administers, with `POST /api/auth/api-keys/list`,
+   and revoke or rotate any created while someone else held the address, with
    `POST /api/auth/api-keys/revoke` (see
-   [Manage API keys and roles](../how-to/api-keys-and-roles.md#revoke-or-rotate-an-api-key)).
+   [Manage API keys and roles](../how-to/api-keys-and-roles.md#revoke-or-rotate-an-api-key)). API keys
+   belong to the organization and record no creator, so check them by creation date. In an organization
+   you share with others, the keys are not yours alone: ask its administrators.
 4. Leave or delete any organization the real owner did not create. The squatter may have made
    organizations where the account is the owner, with keys and tokens bound to them.
 5. Accept the invitation.

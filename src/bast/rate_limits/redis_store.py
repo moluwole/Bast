@@ -19,9 +19,7 @@ from typing import Final
 import redis.asyncio as aioredis
 from redis.exceptions import NoScriptError, RedisError
 
-from bast.rate_limits.store import Decision, Hit, StoreUnavailable
-
-_MICROS: Final = 1_000_000
+from bast.rate_limits.store import MICROS, Decision, Hit, StoreUnavailable, micros
 
 # KEYS: one per hit. ARGV: for each hit, its interval then its tolerance, in integer microseconds.
 # Returns {allowed (1 or 0), retry_after in microseconds, index of the refusing hit with the largest
@@ -92,15 +90,12 @@ class RedisStore:
         args: list[int] = []
         for h in hits:
             # At least 1 µs, or a sub-microsecond interval would round to 0 and never refuse.
-            args += [max(1, round(h.interval * _MICROS)), round(h.tolerance * _MICROS)]
+            args += [max(1, micros(h.interval)), micros(h.tolerance)]
         try:
             reply = await self._evalsha(keys, args)
         except (RedisError, OSError) as exc:
             raise StoreUnavailable(str(exc)) from exc
-        allowed, wait, index = reply
-        if int(allowed):
-            return Decision(True, 0.0, None)
-        return Decision(False, int(wait) / _MICROS, int(index))
+        return _decision(reply, len(hits))
 
     async def first_refusal(self, key: str, ttl: float) -> bool:
         try:
@@ -112,7 +107,7 @@ class RedisStore:
     async def close(self) -> None:
         await self._redis.aclose(close_connection_pool=True)
 
-    async def _evalsha(self, keys: list[str], args: list[int]) -> list[str | int]:
+    async def _evalsha(self, keys: list[str], args: list[int]) -> object:
         """Run the script by its hash, loading it first (or again after a `SCRIPT FLUSH` or restart)."""
         if self._sha is None:
             self._sha = await self._redis.script_load(_HIT)
@@ -121,3 +116,20 @@ class RedisStore:
         except NoScriptError:
             self._sha = await self._redis.script_load(_HIT)
             return await self._redis.evalsha(self._sha, len(keys), *keys, *args)
+
+
+def _decision(reply: object, count: int) -> Decision:
+    """The script's reply for `count` hits as a `Decision`. A reply of any other shape (a proxy in the way, an
+    edited script) raises `StoreUnavailable`, so it gets the outage behaviour the limits configure rather
+    than a server error."""
+    try:
+        if not isinstance(reply, list) or len(reply) != 3:  # pyright: ignore[reportUnknownArgumentType]
+            raise ValueError("not a list of three")
+        allowed, wait, index = (int(value) for value in reply)  # pyright: ignore[reportUnknownVariableType, reportUnknownArgumentType]
+    except (TypeError, ValueError) as exc:
+        raise StoreUnavailable(f"malformed rate-limit reply: {reply!r}") from exc
+    if allowed == 1:
+        return Decision(True, 0.0, None)
+    if allowed != 0 or wait < 0 or not 0 <= index < count:
+        raise StoreUnavailable(f"malformed rate-limit reply: {reply!r}")
+    return Decision(False, wait / MICROS, index)

@@ -168,6 +168,18 @@ async def test_changed_limit_gets_a_fresh_counter(store: RecordingStore, old: Ra
     await limiter(store, {"export": (new,)}).check(call("export"))  # not judged by the old limit's TAT
 
 
+@pytest.mark.parametrize("rate", ["6/second", "7/minute", "3/second", "7/second", "11/minute", "13/15minutes"])
+@pytest.mark.parametrize("at", [4980874.10, 0.3, 123456789.987654, 2.0**31 + 0.7])
+async def test_full_burst_in_one_tick(rate: str, at: float):
+    # Float GCRA lost a call of the burst at large clock values (6/second gave 5): the whole count, no more.
+    store = MemoryStore(clock=lambda: at)
+    limit = RateLimit(rate, by="ip")
+    lim = limiter(store, {"export": (limit,)})
+    for _ in range(limit.count):
+        await lim.check(call("export"))
+    await refused(lim, call("export"))
+
+
 async def test_door_filter(store: RecordingStore):
     lim = limiter(store, {"login": (RateLimit("1/minute", by="ip", doors=("graphql",)),)})
     await lim.check(call(via="rest"))
@@ -388,6 +400,27 @@ async def test_store_down_closed_only_counts_applicable_limits():
     await lim.check(call(input={}))  # the closed limit does not apply: the open one decides
     with pytest.raises(Busy):
         await lim.check(call(input={"email": "a@x.com"}))
+
+
+class WrongIndexStore(MemoryStore):
+    """A broken store: it refuses, naming a hit it was never given."""
+
+    async def hit(self, hits: Sequence[Hit]) -> Decision:
+        return Decision(False, 5.0, len(hits) + 3)
+
+
+@pytest.mark.parametrize(("fail", "outcome"), [("open", None), ("closed", RateLimitUnavailable)])
+async def test_refusal_naming_no_hit_is_an_outage(
+    fail: Fail, outcome: type[Exception] | None, caplog: pytest.LogCaptureFixture
+):
+    lim = limiter(WrongIndexStore(), {"login": (RateLimit("1/minute", by="ip"),)}, fail=fail)
+    with caplog.at_level(logging.WARNING, logger="bast.rate_limits"):
+        if outcome is None:
+            await lim.check(call())
+        else:
+            with pytest.raises(outcome):
+                await lim.check(call())
+    assert any("store unavailable" in r.getMessage() for r in caplog.records)
 
 
 async def test_unkeyed_digest_still_works(store: RecordingStore):

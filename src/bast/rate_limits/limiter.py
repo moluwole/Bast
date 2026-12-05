@@ -25,7 +25,7 @@ from bast.actions import ActionSpec
 from bast.errors import RateLimited, RateLimitUnavailable
 from bast.hooks import AuditRecord, get_hooks
 from bast.rate_limits.limits import RateLimit
-from bast.rate_limits.store import Hit, StoreUnavailable
+from bast.rate_limits.store import MICROS, Hit, StoreUnavailable
 from bast.rate_limits.table import LimiterConfig
 
 logger = logging.getLogger("bast.rate_limits")
@@ -86,6 +86,14 @@ def _encode(value: object) -> str:
         return json.dumps(value, sort_keys=True, default=str)
     except (TypeError, ValueError):
         return f"repr:{value!r}"
+
+
+def limit_timings(limit: RateLimit) -> tuple[float, float]:
+    """`limit`'s GCRA interval and tolerance in seconds, both whole microseconds, with the tolerance exactly
+    `burst_size - 1` intervals. Both stores count in integer microseconds; rounding the two apart (1/6 s is
+    166,667 µs, but 5/6 s is 833,333 µs, not 5 x 166,667) would refuse the last call of a full burst."""
+    interval = max(1, round(limit.interval * MICROS))  # at least 1 µs: a 0 interval would never refuse
+    return interval / MICROS, interval * (limit.burst_size - 1) / MICROS
 
 
 class _Parts:
@@ -172,12 +180,15 @@ class Limiter:
                 orjson.dumps(identity), key=self._config.digest_key or b"", digest_size=16
             ).hexdigest()
             charged.append(limit)
-            hits.append(Hit(f"{call.action}:{digest}", limit.interval, limit.tolerance))
+            hits.append(Hit(f"{call.action}:{digest}", *limit_timings(limit)))
         if not hits:
             return
 
         try:
             decision = await self._config.store.hit(hits)
+            refused = decision.refused if decision.refused is not None else 0  # a refusal is never let through
+            if not decision.allowed and not 0 <= refused < len(hits):
+                raise StoreUnavailable(f"refusal names hit {refused} of {len(hits)}")
         except StoreUnavailable as exc:
             self._log_outage(exc)
             if any((limit.fail or self._config.fail) == "closed" for limit in charged):
@@ -186,7 +197,6 @@ class Limiter:
         if decision.allowed:
             return
 
-        refused = decision.refused if decision.refused is not None else 0  # a refusal is never let through
         limit, key = charged[refused], hits[refused].key
         error = RateLimited(math.ceil(decision.retry_after))
         logger.warning(

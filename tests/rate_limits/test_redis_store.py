@@ -6,6 +6,8 @@ from collections.abc import AsyncIterator
 import pytest
 import redis.asyncio as aioredis
 
+from bast.rate_limits import RateLimit
+from bast.rate_limits.limiter import limit_timings
 from bast.rate_limits.redis_store import RedisStore
 from bast.rate_limits.store import Hit, StoreUnavailable
 from tests.conftest import REDIS_PREFIX
@@ -131,3 +133,62 @@ async def test_sub_microsecond_interval_still_limits(store: RedisStore):
     decision = await store.hit([tiny, tiny])
     assert not decision.allowed
     assert decision.refused == 1
+
+
+@pytest.mark.parametrize("rate", ["6/second", "7/minute", "7/second", "13/15minutes"])
+async def test_full_burst_in_one_batch(store: RedisStore, rate: str):
+    # One script sees one clock, so a key repeated `count` times is a whole burst in one tick.
+    limit = RateLimit(rate)
+    hit = Hit(f"burst:{rate}", *limit_timings(limit))
+    assert (await store.hit([hit] * limit.count)).allowed
+    assert not (await store.hit([hit])).allowed
+
+
+class JunkRedis:
+    """A stand-in client whose script answers `reply`, whatever it is asked."""
+
+    def __init__(self, reply: object) -> None:
+        self.reply = reply
+
+    async def script_load(self, script: str) -> str:
+        return "sha"
+
+    async def evalsha(self, sha: str, numkeys: int, *args: object) -> object:
+        return self.reply
+
+    async def aclose(self, close_connection_pool: bool = True) -> None:
+        pass
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        None,
+        "OK",
+        [],
+        [1, "0"],  # too short
+        [0, "5", 0, 9],  # too long
+        ["yes", "0", -1],  # allowed is not a number
+        [0, "soon", 0],  # the wait is not a number
+        [0, "5", "first"],  # the index is not a number
+        [0, "5", 2],  # the index is past the two hits given
+        [0, "5", -1],  # refused, but names no hit
+        [0, "-5", 0],  # a negative wait
+    ],
+)
+async def test_malformed_reply_is_an_outage(reply: object):
+    # A reply of the wrong shape (a proxy in the way, a changed script) must get the outage behaviour the
+    # limiter configures, not a server error.
+    s = RedisStore("redis://127.0.0.1:1")
+    s._redis = JunkRedis(reply)  # pyright: ignore[reportAttributeAccessIssue, reportPrivateUsage]
+    with pytest.raises(StoreUnavailable):
+        await s.hit([Hit("a", 1.0, 0.0), Hit("b", 1.0, 0.0)])
+
+
+@pytest.mark.parametrize(("reply", "allowed", "refused"), [([1, "0", -1], True, None), ([0, "1500000", 1], False, 1)])
+async def test_well_formed_reply_is_read(reply: object, allowed: bool, refused: int | None):
+    s = RedisStore("redis://127.0.0.1:1")
+    s._redis = JunkRedis(reply)  # pyright: ignore[reportAttributeAccessIssue, reportPrivateUsage]
+    decision = await s.hit([Hit("a", 1.0, 0.0), Hit("b", 1.0, 0.0)])
+    assert (decision.allowed, decision.refused) == (allowed, refused)
+    assert decision.retry_after == (0.0 if allowed else 1.5)

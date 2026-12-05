@@ -8,9 +8,17 @@ with more than one process; the memory store is the default and is exact only wi
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Final, Protocol
 
 from bast.rate_limits.gcra import gcra
+
+MICROS: Final = 1_000_000
+"""Microseconds per second: both stores keep TATs and do GCRA in whole microseconds."""
+
+
+def micros(seconds: float) -> int:
+    """`seconds` as whole microseconds."""
+    return round(seconds * MICROS)
 
 
 @dataclass(frozen=True)
@@ -58,29 +66,30 @@ class MemoryStore:
 
     def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
         self._clock = clock
-        self._entries: dict[str, float] = {}  # key -> TAT; past its TAT a key equals a missing one
+        self._entries: dict[str, int] = {}  # key -> TAT in µs; past its TAT a key equals a missing one
         self._seen: dict[str, float] = {}  # first_refusal key -> remembered until
         self._calls = 0
 
     async def hit(self, hits: Sequence[Hit]) -> Decision:
         # No awaits below: on one event loop the whole batch is atomic.
-        now = self._clock()
+        now = micros(self._clock())
         self._calls += 1
         if self._calls % self.SWEEP_EVERY == 0:
             self._sweep(now)
 
-        pending: dict[str, float] = {}  # new TATs, so a key repeated in one batch sees its own charge
+        pending: dict[str, int] = {}  # new TATs, so a key repeated in one batch sees its own charge
         worst: int | None = None
-        worst_wait = 0.0
+        worst_wait = 0
         for index, h in enumerate(hits):
             tat = pending.get(h.key, self._entries.get(h.key))
-            allowed, new_tat, retry_after = gcra(tat, now, h.interval, h.tolerance)
+            # As the Redis store does: at least 1 µs, or a sub-microsecond interval would never refuse.
+            allowed, new_tat, retry_after = gcra(tat, now, max(1, micros(h.interval)), micros(h.tolerance))
             if allowed:
                 pending[h.key] = new_tat
             elif worst is None or retry_after > worst_wait:
                 worst, worst_wait = index, retry_after
         if worst is not None:
-            return Decision(False, worst_wait, worst)
+            return Decision(False, worst_wait / MICROS, worst)
         self._entries.update(pending)
         return Decision(True, 0.0, None)
 
@@ -95,6 +104,7 @@ class MemoryStore:
         self._entries.clear()
         self._seen.clear()
 
-    def _sweep(self, now: float) -> None:
+    def _sweep(self, now: int) -> None:
         self._entries = {k: tat for k, tat in self._entries.items() if tat > now}
-        self._seen = {k: until for k, until in self._seen.items() if until > now}
+        seconds = now / MICROS
+        self._seen = {k: until for k, until in self._seen.items() if until > seconds}

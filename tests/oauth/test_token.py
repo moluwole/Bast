@@ -385,6 +385,27 @@ async def test_no_secrets_audited(http: httpx.AsyncClient, world: World) -> None
     assert by_action["refresh_connection"].inputs["refresh_token"] == "[redacted]"
 
 
+@pytest.mark.parametrize("grant_type", ["authorization_code", "refresh_token"])
+async def test_failure_finding_the_organization_is_a_server_error(
+    http: httpx.AsyncClient, world: World, monkeypatch: pytest.MonkeyPatch, grant_type: str
+) -> None:
+    grant = await _grant(http, world.org_a)
+    pair = (await _post(http, _exchange_form(grant))).json()
+
+    async def broken(secret: str) -> int | None:
+        raise OSError("database unreachable")
+
+    monkeypatch.setattr(token_module, "_organization_of_code", broken)
+    monkeypatch.setattr(token_module, "_organization_of_refresh", broken)
+    if grant_type == "authorization_code":
+        r = await _post(http, _exchange_form(await _grant(http, world.org_a)))
+    else:
+        r = await _refresh(http, pair["refresh_token"])
+    assert r.status_code == 500, r.text
+    assert r.json() == {"error": "server_error"}
+    assert r.headers["cache-control"] == "no-store" and r.headers["pragma"] == "no-cache"
+
+
 # --- expired requests are cleaned up as new ones arrive -----------------------------------------------
 
 

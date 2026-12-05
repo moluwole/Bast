@@ -331,8 +331,10 @@ def routes(settings: Settings) -> list[BaseRoute]:
     """The token route (POST)."""
     exchange, refresh = spec_for(ExchangeCode), spec_for(RefreshConnection)
 
-    async def run(spec: Any, inputs: dict[str, Any], organization_id: int | None) -> Response:
+    async def run(spec: Any, inputs: dict[str, Any], organization: Awaitable[int | None]) -> Response:
+        """Run the action, filed under the `organization` it finds; every failure answers in OAuth's terms."""
         try:
+            organization_id = await organization
             answer = await run_action(spec, inputs, actor=_ACTOR, organization_id=organization_id, via="internal")
         except TokenError as refused:
             return _error(refused.code)
@@ -365,13 +367,13 @@ def routes(settings: Settings) -> list[BaseRoute]:
                 "verifier_challenge": _s256(form.get("code_verifier")),
                 "resource": form.get("resource"),
             }
-            return await run(exchange, inputs, await _organization_of_code(code_hash))
+            return await run(exchange, inputs, _organization_of_code(code_hash))
         if grant_type == "refresh_token":
             refresh_token, client_id = form.get("refresh_token"), form.get("client_id")
             if refresh_token is None or client_id is None:
                 return _error("invalid_request")
             inputs = {"refresh_token": refresh_token, "client_id": client_id, "resource": form.get("resource")}
-            return await run(refresh, inputs, await _organization_of_refresh(refresh_token))
+            return await run(refresh, inputs, _organization_of_refresh(refresh_token))
         return _error("unsupported_grant_type")
 
     # Other methods are routed here too, so their 405 carries the no-store headers.

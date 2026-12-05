@@ -3,7 +3,8 @@
     # config/app.py
     features = ["database", "auth", "organizations", "audit", "mail"]
 
-`Bast()` reads it when it is not given `features`. Without a `config` package (or without
+`Bast()` reads it when it is not given `features` (and `middleware` and `action_middleware`, each
+when not given, from the same package). Without a `config` package (or without
 `config/app.py`, or without `features` in it) every module is off: a kernel-only app.
 """
 
@@ -42,6 +43,28 @@ def find_features(config_package: str = "config") -> tuple[str, ...] | None:
         where = f"{config_package.replace('.', '/')}/app.py"
         raise ConfigurationError(f"{where}: features must be a list of feature names, got {features!r}")
     return tuple(cast("list[str] | tuple[str, ...]", features))
+
+
+def find_middleware(config_package: str = "config") -> tuple[tuple[object, ...] | None, tuple[object, ...] | None]:
+    """`(middleware, action_middleware)` of `<config_package>.app`, found as `find_features` finds it;
+    each `None` when the name is absent (or there is no such module). Each must be a list or tuple;
+    its entries are checked when the app is built."""
+    importlib.invalidate_caches()
+    with _working_directory_importable():
+        if not _exists(config_package) or not _exists(f"{config_package}.app"):
+            return None, None
+        app_config = importlib.import_module(f"{config_package}.app")
+    where = f"{config_package.replace('.', '/')}/app.py"
+
+    def read(name: str) -> tuple[object, ...] | None:
+        if not hasattr(app_config, name):
+            return None
+        entries: object = getattr(app_config, name)
+        if not isinstance(entries, list | tuple):
+            raise ConfigurationError(f"{where}: {name} must be a list, got {entries!r}")
+        return tuple(cast("list[object] | tuple[object, ...]", entries))
+
+    return read("middleware"), read("action_middleware")
 
 
 def load_schedule(config_package: str = "config") -> "tuple[Schedule, ...]":

@@ -168,7 +168,8 @@ reasons:
    is checked whichever door ran it.
 
 The cost: the doors are as capable as the pipeline and no more. Anything REST or GraphQL could do on
-its own (a custom middleware, a streaming response, a WebSocket) is something Bast does not offer.
+its own (per-route behaviour, a streaming response, a WebSocket) is something Bast does not offer.
+[Middleware](../features/middleware.md) runs around the doors, the same for each, not inside one.
 The [design decisions](design-decisions.md) page covers this trade.
 
 ## Related

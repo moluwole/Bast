@@ -12,7 +12,9 @@ the app for migrations):
    `config_package` read no schedule (no file is imported from the working directory). `bast.modules.resolve` checks them (known names, dependencies, installed
    packages, the settings each module needs); any problem is a `ConfigurationError`, as is
    `mcp_caller_steps` (the MCP door's own caller steps) without `mcp`. The settings then become the
-   process-wide settings.
+   process-wide settings. `middleware` and `action_middleware` are read the same
+   way, each independently: the given list (`[]` is none), else the same name in the config
+   package's `app.py` (nothing when features were given in code without a `config_package`).
 3. The enabled modules' packages are imported (`bast.auth` registers the built-in account models,
    actions and policies), then every module in `modules`; a package is imported with all its
    submodules. Importing registers models, actions, policies and event handlers.
@@ -29,6 +31,13 @@ the app for migrations):
    handler), and the routes are mounted: REST under `/api` (see `bast.rest`), GraphQL at
    `POST /graphql` (see `bast.graphql`), `GET /health`, and the routes modules add outside the
    action pipeline (`Hooks.routes`: the storage feature's signed links, the MCP door at `/mcp`).
+   The request middleware (see `bast.middleware`) is checked and built now, so a failing
+   constructor raises here: the app's own inside Starlette's server-error handling, outside
+   routing; the features' (`Hooks.middleware`) outside that, around the whole app. The first listed
+   is the outermost, and the features' are outside the app's (`Bast.middleware`). With none, the
+   app is served exactly as without the middleware API. The action middleware is checked before
+   anything is imported; the installed hooks' `action_middleware` becomes the features' then the
+   app's, run by every door around each action it runs.
 
 On startup the modules' lifespans (`Hooks.lifespans`) are entered; on shutdown they are exited (last
 first), then the modules' shutdown callbacks run (last registered first), then the database
@@ -47,19 +56,22 @@ from typing import TYPE_CHECKING, cast
 import strawberry
 from starlette.applications import Starlette
 from starlette.exceptions import HTTPException
+from starlette.middleware import Middleware as StarletteMiddleware
 from starlette.requests import Request
 from starlette.responses import Response
 from starlette.routing import BaseRoute, Route
-from starlette.types import Receive, Scope, Send
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from bast import actions, policies
 from bast.actions import ActionSpec, runs_with
-from bast.config import find_features
+from bast.config import find_features, find_middleware
 from bast.doors import served
 from bast.errors import ConfigurationError
 from bast.graphql import PATH as GRAPHQL_PATH
 from bast.graphql import GraphQLApp, build_schema
 from bast.hooks import CallerStep
+from bast.middleware import Middleware, request_middleware, wrap
+from bast.middleware import action_middleware as _action_middleware
 from bast.modules import import_packages, install_modules, resolve
 from bast.rest import build_routes, http_exception_handler, json_response, unhandled_exception_handler
 from bast.settings import Settings, configure_settings, get_settings
@@ -103,6 +115,8 @@ class Bast:
     """The package `config/schedule.py` is read from (with the `jobs` feature): the one the features
     came from, or the one given; None when the features were given in code without one, and then
     no schedule is read."""
+    middleware: tuple[Middleware, ...]
+    """The request middleware, outermost first: the features' (`Hooks.middleware`), then the app's."""
 
     def __init__(
         self,
@@ -111,6 +125,8 @@ class Bast:
         features: Iterable[str] | None = None,
         settings: Settings | None = None,
         config_package: str | None = None,
+        middleware: Iterable[object] | None = None,
+        action_middleware: Iterable[object] | None = None,
         mcp_caller_steps: Sequence[CallerStep] | None = None,
     ) -> None:
         self.settings = settings if settings is not None else get_settings()
@@ -123,6 +139,13 @@ class Bast:
         if mcp_caller_steps is not None and "mcp" not in self.features:
             raise ConfigurationError("mcp_caller_steps needs the 'mcp' feature")
         self.mcp_caller_steps = None if mcp_caller_steps is None else tuple(mcp_caller_steps)
+        if (middleware is None or action_middleware is None) and self.config_package is not None:
+            configured, configured_action = find_middleware(self.config_package)
+            middleware = configured if middleware is None else middleware
+            action_middleware = configured_action if action_middleware is None else action_middleware
+        served_doors = _served_doors(self.features)
+        app_middleware = request_middleware(middleware or (), served_doors)
+        self._action_entries = _action_middleware(action_middleware or ())
         configure_settings(self.settings)
         self._database: Database | None = None
 
@@ -146,12 +169,22 @@ class Bast:
         routes = self._routes()
 
         self._hooks = install_modules(self.features, self)
+        feature_middleware = request_middleware(self._hooks.middleware, served_doors)
+        self._hooks.action_middleware = (*_action_middleware(self._hooks.action_middleware), *self._action_entries)
+        self.middleware = (*feature_middleware, *app_middleware)
         self._starlette = Starlette(
             routes=[*routes, *self._hooks.routes],
+            middleware=[_starlette_middleware(m) for m in app_middleware],
             exception_handlers={HTTPException: http_exception_handler, Exception: unhandled_exception_handler},
             lifespan=self._lifespan,
         )
         self._starlette.router.redirect_slashes = False
+        # Built now, not on the first request, so a middleware constructor that fails raises here.
+        self._starlette.middleware_stack = self._starlette.build_middleware_stack()
+        asgi: ASGIApp = self._starlette
+        for entry in reversed(feature_middleware):  # the last innermost, so the first is the outermost
+            asgi = wrap(asgi, entry)
+        self._asgi = asgi
 
     @property
     def database(self) -> "Database":
@@ -204,7 +237,17 @@ class Bast:
                 await self._database.engine.dispose()
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        await self._starlette(scope, receive, send)
+        await self._asgi(scope, receive, send)
+
+
+def _served_doors(features: frozenset[str]) -> frozenset[str]:
+    """The doors (`bast.middleware.DOORS`) an app with `features` serves."""
+    return frozenset({"rest", "graphql", "health"} | {door for door in ("mcp", "storage") if door in features})
+
+
+def _starlette_middleware(middleware: Middleware) -> StarletteMiddleware:
+    """`middleware` as an entry of Starlette's own stack."""
+    return StarletteMiddleware(wrap, middleware=middleware)
 
 
 async def _health(request: Request) -> Response:

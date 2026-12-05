@@ -144,7 +144,7 @@ You do not have to read this section in order.
 | Whether organizations can leak into each other, and how you could still make that happen | [Tenant isolation](tenant-isolation.md) |
 | What one transaction covers, and which side effects can be lost | [Transactions and events](transactions-and-events.md) |
 | How a queued job reaches a worker, and what "at least once" costs you | [How jobs are delivered](jobs.md) |
-| What you can extend, what you cannot, and how to wrap the app yourself | [Extension points](extension-points.md) |
+| What you can extend (middleware included), what you cannot, and what is internal | [Extension points](extension-points.md) |
 | What was measured, and under which conditions | [Performance](performance.md) |
 | Why Bast is built this way, and what it gave up | [Design decisions](design-decisions.md) |
 | Everything that does not work, or works differently than you may expect | [Known limitations](../limitations.md) |

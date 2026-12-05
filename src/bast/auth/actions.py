@@ -509,6 +509,18 @@ class ResetPassword(Action):
 # --- API keys ------------------------------------------------------------------------------------
 
 
+async def _issue_api_key(name: str, role: str, organization_id: int | None) -> dict[str, Any]:
+    """Save a new API key and return its response: the plaintext key is in it, and only there. The key
+    belongs to an organization only with the `organizations` feature, so `organization_id` is ignored
+    without it."""
+    plaintext, prefix, secret_hash = new_api_key()
+    key = ApiKey(name=name, prefix=prefix, secret_hash=secret_hash, role=role)
+    if "organizations" in get_hooks().features:
+        key.organization_id = organization_id  # pyright: ignore[reportAttributeAccessIssue]
+    await key.save()
+    return {"id": key.id, "name": name, "prefix": prefix, "role": role, "api_key": plaintext}
+
+
 class CreateApiKey(Action):
     """Create an API key with a role, for the current organization (app-wide, a global key, without the
     `organizations` feature). The key is shown only in this response."""
@@ -519,12 +531,8 @@ class CreateApiKey(Action):
 
     async def handle(self, ctx: Context, name: Name, role: Role) -> dict[str, Any]:
         check_grantable(ctx, role)
-        plaintext, prefix, secret_hash = new_api_key()
-        key = ApiKey(name=name, prefix=prefix, secret_hash=secret_hash, role=role)
-        if "organizations" in get_hooks().features:
-            key.organization_id = require_organization(ctx)  # pyright: ignore[reportAttributeAccessIssue]
-        await key.save()
-        return {"id": key.id, "name": name, "prefix": prefix, "role": role, "api_key": plaintext}
+        organization_id = require_organization(ctx) if "organizations" in get_hooks().features else None
+        return await _issue_api_key(name, role, organization_id)
 
 
 def _api_key_scope(ctx: Context) -> dict[str, Any]:
@@ -620,16 +628,15 @@ class RotateApiKey(Action):
         if old is None:
             raise NotFound("API key not found")
         _check_owner_key(ctx, old, "rotate")
-        plaintext, prefix, secret_hash = new_api_key()
-        key = ApiKey(name=old.name, prefix=prefix, secret_hash=secret_hash, role=old.role)
+        organization_id: int | None = None
         if "organizations" in get_hooks().features:
-            key.organization_id = old.organization_id  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+            organization_id = cast(int, old.organization_id)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
         # Save the new key before deleting the old one: SQLite hands the highest rowid out again once its
         # row is gone, and a job queued by the old key would then run as the new one. Both writes are in
         # the action's transaction, so they commit or roll back together.
-        await key.save()
+        issued = await _issue_api_key(old.name, old.role, organization_id)
         await old.delete()
-        return {"id": key.id, "name": key.name, "prefix": prefix, "role": key.role, "api_key": plaintext}
+        return issued
 
 
 class AssignRole(Action):

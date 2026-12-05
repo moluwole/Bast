@@ -23,7 +23,7 @@ zero-argument factory returning one. The current directory is importable, as wit
 - `panther scheduler`: queues the recurring jobs of `config/schedule.py` (the `jobs` feature, on
   `QUEUE_DRIVER=redis`) until SIGTERM or SIGINT; prints each entry (name, cron, time zone, next fire in UTC) on
   start and one line per job queued. Several schedulers may run: each fire is queued at most once
-  (see docs/modules.md, "Once per fire").
+  (see docs/features/scheduling.md, "Once per fire").
 - `panther jobs:failed [--limit N]`: lists the parked jobs; `panther jobs:retry JOB_ID` queues one again.
 - `panther new NAME`: creates a project directory (kernel-only: no features on, a fresh `APP_KEY`,
   `DEBUG=true` in its `.env` but not in `.env.example`).

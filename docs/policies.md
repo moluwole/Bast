@@ -92,7 +92,7 @@ Names are just strings, but sticking to one pattern keeps them easy to find:
 
 | Member | Meaning |
 |---|---|
-| `actor.type` | `"user"` (signed in with a token), `"api_key"` (an `X-API-Key` header), `"system"` (your own code, `bast.system("name")`), `"anonymous"` (no credentials), or `"agent"` (reserved and unused: a tool call over [MCP](modules.md#mcp) keeps the caller's own actor type, `"user"` or `"api_key"`) |
+| `actor.type` | `"user"` (signed in with a token), `"api_key"` (an `X-API-Key` header), `"system"` (your own code, `bast.system("name")`), `"anonymous"` (no credentials), or `"agent"` (reserved and unused: a tool call over [MCP](features/mcp.md) keeps the caller's own actor type, `"user"` or `"api_key"`) |
 | `actor.id` | The user's or API key's id, as a string (`"1"`). `None` when anonymous |
 | `actor.roles` | The caller's roles |
 | `actor.has_role("manager")` | Whether the caller holds that role. A system actor holds every role |
@@ -339,8 +339,9 @@ def test_an_api_key_is_not_the_user_with_its_id() -> None:
 Run it from the project directory with `python -m pytest`, which puts the project on the import
 path (plain `pytest` would fail with `No module named 'models'`):
 
+Install pytest in the project's virtual environment (`python -m pip install pytest`, or `uv pip install pytest` in a uv one), then run it:
+
 ```sh
-pip install pytest
 python -m pytest -q tests/test_policies.py
 ```
 
@@ -364,7 +365,7 @@ With the `organizations` feature on, every request acts inside one organization,
 
 Registering then creates an organization too, with the new user as its `owner`. The
 [Quickstart](quickstart.md) runs a multi-organization app end to end, and
-[Features](modules.md#organizations) covers invitations, membership and turning organizations on
+[Features](features/organizations.md) covers invitations, membership and turning organizations on
 in an existing app.
 
 ## Common errors
@@ -380,7 +381,7 @@ in an existing app.
 
 ## The notes app so far
 
-The notes app is complete:
+The notes app now has its data, its actions and its rules:
 
 ```text
 notes/
@@ -398,7 +399,7 @@ notes/
 
 Each of `models/`, `actions/` and `policies/` also keeps the `__init__.py` that `panther new` wrote.
 
-From here, [Features](modules.md) shows what else you can turn on: `organizations` for teams,
-`audit` for a record of every change, `jobs` for background work, `mail` and `storage`, and `mcp` to offer actions to AI agents as tools. The
-[reference shop](https://github.com/moluwole/Bast/tree/main/examples/shop) is a larger app built
-the same way.
+Next, [Validation and errors](tutorial/validation-and-errors.md) tightens what a note may
+contain and shows what each kind of refusal looks like. The later chapters add teams, background
+work, attachments, tests and a production set-up. The finished app is
+[`examples/notes`](https://github.com/moluwole/Bast/tree/main/examples/notes) on GitHub.

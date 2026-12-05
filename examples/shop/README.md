@@ -15,7 +15,7 @@ examples/shop/
   .env.example    the settings it reads
 ```
 
-The shop uses all eight features (see [`docs/modules.md`](../../docs/modules.md)); `create_app`
+The shop uses all eight features (see [Features](../../docs/features/index.md)); `create_app`
 reads them from this package's `config/app.py`, so it behaves the same from any working directory.
 The [quickstart](../../docs/quickstart.md) runs it end to end.
 
@@ -108,7 +108,7 @@ loads the customer through the same organization scope and policies as a top-lev
 ## Background jobs
 
 Importing customers is the shop's example of the `jobs` feature (full reference:
-[`docs/modules.md`](../../docs/modules.md#jobs)). `QueueCustomerImport` is a normal action: it
+[Jobs](../../docs/features/jobs.md)). `QueueCustomerImport` is a normal action: it
 checks the list (1 to 500 `{"name", "email"}` objects) and the `customers.import` policy (owners
 and admins), queues an `ImportCustomers` job and answers at once with `{"job_id": "..."}`. The job
 is queued after the action commits, and a worker runs it later as the same person, in the same
@@ -158,7 +158,7 @@ worker is a separate process that cannot see it): that setting is for tests, whe
 ## Invoices: the storage feature
 
 An order's invoice is a file on the default disk, at `invoices/order-<id>.pdf`. `OrderInvoiceLink`
-turns it into a download link (full reference: [`docs/modules.md`](../../docs/modules.md#storage)).
+turns it into a download link (full reference: [Storage](../../docs/features/storage.md)).
 It is a normal action: the order is loaded in the caller's organization (another organization's
 order is `not_found`), `orders.get` applies (so a clerk can ask only for orders below the clerk
 limit), and the answer is `{"url": "...", "expires_in": 300}`. If the order has no invoice yet the
@@ -189,7 +189,7 @@ lifetimes short and do not log them. The local disk signs them with `APP_KEY`, s
 ## Mail
 
 The shop mails password resets and invitations through the `mail` feature (full reference:
-[`docs/modules.md`](../../docs/modules.md#mail)). `config/mail.py` defines one mailer, `console`,
+[Mail](../../docs/features/mail.md)). `config/mail.py` defines one mailer, `console`,
 which is the default (`MAIL_MAILER` unset) and delivers nothing: it records each message and logs
 its recipients and subject at INFO level (not shown by default: Bast sets up no log handler, and Python's default shows only warnings). To see
 it, put `import logging` and `logging.basicConfig(level=logging.INFO)` at the top of
@@ -214,7 +214,7 @@ Without the worker the job waits in Redis: nothing sends queued mail but a worke
 
 `config/schedule.py` has one entry: `CountPendingOrders`, a small job that counts the orders still
 waiting for approval, queued at the top of every hour in each organization (full reference:
-[`docs/modules.md`](../../docs/modules.md#recurring-jobs)). `panther scheduler` queues it and a
+[Scheduling](../../docs/features/scheduling.md#recurring-jobs)). `panther scheduler` queues it and a
 worker runs it, as the system actor `schedule:pending-orders`.
 
 `create_app` reads the schedule from the shop's own `config` package (`examples/shop/config`),

@@ -1,25 +1,31 @@
 # Known limitations
 
-Bast 2 is a first release. Know these before you depend on it:
+Bast 2 is a first release. Know these before you depend on it. The list is grouped by where you will meet
+each limit. What Bast does not have at all (a middleware API, CORS, sessions, OAuth, WebSockets and the
+rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that exist but have an edge.
 
 - Eight features exist (`database`, `auth`, `organizations`, `audit`, `jobs`, `mail`, `storage`, `mcp`).
   Notifications and reports are planned, not built.
 - The `mcp` tool door has no approval step (a mutating tool runs straight away), serves tools only (no resources
-  or prompts), and has no OAuth sign-in for MCP clients yet: see [`docs/modules.md`](modules.md#mcp) and
+  or prompts), and has no OAuth sign-in for MCP clients yet: see [MCP](features/mcp.md#not-built-yet) and
   [AI safety](ai-safety.md).
-- Storage links are secrets that access logs record, and local upload links can be reused until they
-  expire: see [`docs/modules.md`](modules.md#storage).
-- Turning `organizations` on in a project that already has rows needs
-  `panther organizations:backfill --name NAME` (`panther migration:create` refuses and says so);
-  it puts every row and user in one organization.
+- Bast runs one app per process. Settings, hooks, registries and the database configuration are
+  process-wide, so a second `Bast(...)` in the same process replaces the first one's state
+  ([build](architecture/build.md#consequences)).
 
-- GraphQL requests are bounded by depth (10), by root fields per operation (20, aliases and root
-  fragments included; `GRAPHQL_MAX_ROOT_FIELDS`), by relation loads per request (2000, past
-  which relation fields fail with `bad_request`; `GRAPHQL_MAX_RELATION_LOADS`) and by the
-  has-many cap (100 records). There is no finer cost analysis, and a query's root fields still run
-  concurrently, so lower the root-field limit if your connection pool is small.
-- `field(hidden=True)` keeps a field out of outputs and list filters only; a model exposed for
-  `create`/`update` still accepts it as input.
+## GraphQL
+
+- GraphQL requests are bounded by depth (10, `GRAPHQL_MAX_DEPTH`), by root fields per operation (20,
+  aliases and root fragments included; `GRAPHQL_MAX_ROOT_FIELDS`), by relation loads per request (2000,
+  past which relation fields fail with `bad_request`; `GRAPHQL_MAX_RELATION_LOADS`) and by the has-many
+  cap (100 records). There is no finer cost analysis, and a query's root fields still run concurrently,
+  so a wide query can use many connections at once.
+- The GraphQL door takes `POST` with a JSON body only: no `GET` queries, no batching, no multipart
+  uploads, and no subscriptions or WebSockets. Introspection is always on and cannot be turned off from
+  settings. GraphiQL is served at `GET /graphql` only when `GRAPHQL_IDE` is on, which by default means
+  when `DEBUG` is on.
+- GraphQL answers `200` even when a field fails. The errors are in the response body
+  ([errors](reference/errors.md#the-graphql-error-shape)).
 - GraphQL object inputs (a Pydantic model or `TypedDict`, alone or in a list, such as a checkout's
   `items`) are typed as `<Class>Input` with camelCase fields. Their constraints are still checked by
   the action, with the same errors as REST. A value the schema rejects (wrong type, unknown field,
@@ -33,12 +39,55 @@ Bast 2 is a first release. Know these before you depend on it:
   resolved, all of its references not resolved yet stay `JSON` (Pydantic cannot validate that model
   either). A model defined in a function that names a local class defined after it stays `JSON`
   for that field, unless a class of that name exists at module level, which is then used.
+- Has-many relation fields load parent by parent (there is no dataloader). The relation-load limit
+  bounds the cost, and nothing finer does.
+
+## Data and databases
+
+- Four databases are tested on every change: PostgreSQL, MySQL/MariaDB, SQL Server and SQLite. Oracle,
+  CockroachDB and other SQLAlchemy async databases are best-effort: nothing tests them. SQLite is for
+  development and tests (a single writer); use a server database in production. String equality, trailing
+  spaces and sort order follow each database's own rules in a few places, DDL is not transactional on
+  MySQL, MariaDB and Oracle, and an existing database needs a few hand steps to move to this release:
+  see [Database](features/database.md).
+- Turning `organizations` on in a project that already has rows needs
+  `panther organizations:backfill --name NAME` (`panther migration:create` refuses and says so);
+  it puts every row and user in one organization.
+- Organization isolation holds for what goes through Bast's model API in a context. Raw SQL and
+  statements you build yourself on the session are not filtered or checked
+  ([tenant isolation](architecture/tenant-isolation.md#what-you-can-still-get-wrong)).
+- `field(hidden=True)` keeps a field out of outputs and list filters only; a model exposed for
+  `create`/`update` still accepts it as input.
+- Bast sets no transaction isolation level and has no optimistic locking: two actions that read then write
+  the same row race, and the last one wins. SQL Server must have `READ_COMMITTED_SNAPSHOT` on.
+- Without `DATABASE_LOCK_TIMEOUT`, lock waits are not limited on PostgreSQL and SQL Server (SQL Server
+  waits forever). A lock timeout is a `503` (`Busy`).
+- The audit entry is written after the action's transaction, so the change and its entry are two commits.
+  A crash between them leaves a change with no entry, and a failed audit write after a successful commit
+  is an error for a caller whose change stuck ([pipeline](architecture/action-pipeline.md#9-audit)).
+- A policy sees the first record parameter only. Further record parameters are scoped and
+  organization-filtered, but not policy-checked.
+- Events are in process and at most once: a crash between the commit and the dispatch loses them, and a
+  failing handler is logged and swallowed.
+
+## Auth
+
+- There is no rate limiting and no lockout on login, registration or password reset. Registration
+  reveals whether an email is already registered.
+- No cookies or sessions, no email verification, no OAuth or single sign-on, no multi-factor
+  authentication. See [Not in Bast yet](project/not-yet.md).
+- Rotating `APP_KEY` invalidates every outstanding access token.
+- Policies can answer "may this actor touch this record?" only. They get neither the input values nor the
+  request. Check input-dependent rules in `handle`.
+
+## Jobs and mail
+
 - Mail is sent through named mailers (`config/mail.py`, `MAIL_MAILER`). Without the `jobs` feature it is
   sent in the request after the commit: a slow provider shows up as request latency, and a failed
   send is logged, not raised. With `jobs` it is queued on the `mail` queue (which `panther worker`
   serves by default) and retried; the queued message is encrypted with a key from `APP_KEY` (which
   `mail` with `jobs` therefore requires), and mail jobs are not audited. A queued message's attachments are capped at 10 MiB. See
-  [`docs/modules.md`](modules.md#mail).
+  [Mail](features/mail.md).
 - Jobs: rotating `APP_KEY` invalidates every job still queued (each is refused and parked as
   `EnvelopeRejected`); drain the queue first. Delivery is at least once: a job whose worker dies is
   run again, so write jobs that can safely run twice. A job queued from an action is queued after
@@ -51,13 +100,39 @@ Bast 2 is a first release. Know these before you depend on it:
   queue needs one Redis or Valkey 7+ server, not a cluster, and the clocks of worker hosts must
   agree to well within `JOB_VISIBILITY_MARGIN` (30 seconds). There are no job priorities.
   Recurring jobs are queued at most once per fire (see
-  [`docs/modules.md`](modules.md#recurring-jobs)); the hosts running `panther scheduler` must
+  [Scheduling](features/scheduling.md#recurring-jobs)); the hosts running `panther scheduler` must
   keep their clocks within two hours of each other.
+- A timeout cancels a job at an `await`. Synchronous work that blocks the event loop is not interrupted
+  by it.
+- A crash between the commit and the queue write loses the job, and Bast has no outbox. See
+  [where a job can still be lost](architecture/jobs.md#where-a-job-can-still-be-lost).
+
+## Storage
+
+- Storage links are secrets that access logs record, and local upload links can be reused until they
+  expire: see [Storage](features/storage.md).
+- Disks come from `config/storage.py` with two drivers, `local` and `s3`. There is no way to register a
+  disk of your own ([extension points](architecture/extension-points.md#custom-disks)).
+- A disk you create yourself does not get the per-organization `org-<id>/` prefix. `disk(unscoped=True)`
+  is the whole disk with paths as given.
+
+## Operations
+
 - There is no rate limiting and no CORS handling; put them in front (a proxy) or add them
-  yourself.
-- Four databases are tested on every change: PostgreSQL, MySQL/MariaDB, SQL Server and SQLite. Oracle,
-  CockroachDB and other SQLAlchemy async databases are best-effort: nothing tests them. SQLite is for
-  development and tests (a single writer); use a server database in production. String equality, trailing
-  spaces and sort order follow each database's own rules in a few places, DDL is not transactional on
-  MySQL, MariaDB and Oracle, and an existing database needs a few hand steps to move to this release:
-  see [`docs/modules.md`](modules.md#database).
+  yourself. Bast has no middleware API: wrap the ASGI app for headers and similar, but note that
+  `panther run` cannot start a wrapped app, so you start Granian yourself
+  ([how](architecture/extension-points.md#wrapping-the-asgi-app)).
+- Bast sets no limit on the size of a request body, and none on how long a request action may run. The
+  body of a `POST` or `PATCH` is read in full before the caller is resolved, so an unauthenticated
+  request's body is read before it is refused. Set both limits in the proxy in front.
+- `GET /health` answers `{"status": "ok"}` and checks nothing: not the database, not the queue. It tells
+  you the process is up and nothing more. Check dependencies yourself.
+- Bast uses Python's `logging` and has no structured logging, metrics or tracing. Server errors are
+  logged on the `bast.rest` and `bast.graphql` loggers with their traceback; their messages are never
+  sent to the client.
+- The build does not check that the database or Redis is reachable, that migrations have been applied, or
+  that the credentials of a mail provider or storage bucket are valid. Those fail on first use. (An
+  unreachable database at start-up is a warning, not a refusal.)
+- `APP_NAME` is read into `Settings` and used by nothing.
+- One worker is what the benchmark measured, and `panther run` starts Granian with its default worker
+  count. For more workers, start Granian yourself. See [performance](architecture/performance.md#granian).

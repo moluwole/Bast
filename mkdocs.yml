@@ -1,29 +1,100 @@
 # The Bast 2 documentation site, built by Zensical (`uv run zensical build --strict`).
-# Zensical reads this MkDocs-format file; see CONTRIBUTING.md, "Docs".
+# Zensical reads this MkDocs-format file. How the site is organised and how to add a page:
+# docs/project/writing-docs.md (on the site: Project > Writing the docs).
 site_name: Bast
 site_description: An async Python framework that serves your models and actions as REST, GraphQL and AI tools (MCP) through one pipeline.
 site_url: !ENV [READTHEDOCS_CANONICAL_URL, "https://bast.readthedocs.io/en/latest/"]  # Read the Docs sets it per version
 repo_url: https://github.com/moluwole/Bast
 repo_name: moluwole/Bast
+edit_uri: edit/main/docs/
 docs_dir: docs
+copyright: Bast is MIT licensed. These docs describe Bast 2.0.0.dev0, which is not released yet.
 
 nav:
   - Home: index.md
-  - Quickstart: quickstart.md
-  - Concepts: concepts.md
-  - Building an app:
-      - Your project: project-structure.md
-      - Configuration: configuration.md
-      - Models: models.md
-      - Actions: actions.md
-      - Policies: policies.md
-  - Features: modules.md
-  - AI safety: ai-safety.md
-  - Deploying: deploying.md
-  - Known limitations: limitations.md
+  - Get started:
+      - get-started/index.md
+      - Web development basics: get-started/web-basics.md
+      - Installation: get-started/installation.md
+      - Quickstart: quickstart.md
+      - Concepts: concepts.md
+  - Tutorial:
+      - tutorial/index.md
+      - 1. Your project: project-structure.md
+      - 2. Configuration: configuration.md
+      - 3. Models: models.md
+      - 4. Actions: actions.md
+      - 5. Policies: policies.md
+      - 6. Validation and errors: tutorial/validation-and-errors.md
+      - 7. Teams: tutorial/organizations.md
+      - 8. Background work: tutorial/background-work.md
+      - 9. Attachments: tutorial/attachments.md
+      - 10. Testing: tutorial/testing.md
+      - 11. Shipping: tutorial/shipping.md
+  - Features:
+      - features/index.md
+      - Database: features/database.md
+      - Auth: features/auth.md
+      - Organizations: features/organizations.md
+      - Audit: features/audit.md
+      - Events: features/events.md
+      - Jobs: features/jobs.md
+      - Scheduling: features/scheduling.md
+      - Mail: features/mail.md
+      - Storage: features/storage.md
+      - MCP (AI tools): features/mcp.md
+      - AI safety: ai-safety.md
+  - Panther CLI:
+      - cli/index.md
+      - Commands: cli/commands.md
+      - Troubleshooting: cli/troubleshooting.md
+  - How-to guides:
+      - how-to/index.md
+      - Connect PostgreSQL: how-to/connect-postgres.md
+      - Connect MySQL or MariaDB: how-to/connect-mysql.md
+      - Connect SQL Server: how-to/connect-sql-server.md
+      - Protect an action: how-to/protect-an-action.md
+      - One action, REST and GraphQL: how-to/rest-and-graphql.md
+      - Add organizations to an existing app: how-to/add-organizations.md
+      - Write scripts and seeds: how-to/scripts-and-seeds.md
+      - Send an email: how-to/send-email.md
+      - Write a mail transport: how-to/mail-transport.md
+      - Run a background job: how-to/background-job.md
+      - Schedule a recurring job: how-to/recurring-job.md
+      - Upload and download files: how-to/files.md
+      - Use S3, Spaces or MinIO: how-to/s3.md
+      - Manage API keys and roles: how-to/api-keys-and-roles.md
+      - Deploy with Docker: how-to/docker.md
+  - Testing:
+      - testing/index.md
+      - Testing over HTTP: testing/http.md
+      - Auth, policies and tenancy: testing/auth-and-tenancy.md
+      - Jobs, mail and storage: testing/jobs-mail-storage.md
+  - Deployment:
+      - Deploying: deploying.md
+      - Configuration and secrets: deployment/configuration.md
+      - Reverse proxy and HTTPS: deployment/reverse-proxy.md
+      - Logging and health checks: deployment/observability.md
+      - Production checklist: deployment/checklist.md
+  - Architecture:
+      - architecture/index.md
+      - Building the app: architecture/build.md
+      - Request lifecycle: architecture/request-lifecycle.md
+      - The action pipeline: architecture/action-pipeline.md
+      - REST and GraphQL doors: architecture/doors.md
+      - Authentication and policies: architecture/auth-and-policies.md
+      - Tenant isolation: architecture/tenant-isolation.md
+      - Transactions and events: architecture/transactions-and-events.md
+      - How jobs are delivered: architecture/jobs.md
+      - Extension points: architecture/extension-points.md
+      - Performance: architecture/performance.md
+      - Design decisions: architecture/design-decisions.md
+      - Known limitations: limitations.md
   - API reference:
       - reference/index.md
       - The kernel: reference/bast.md
+      - Errors: reference/errors.md
+      - Settings: reference/settings.md
       - Auth: reference/auth.md
       - Organizations: reference/organizations.md
       - Database: reference/database.md
@@ -31,15 +102,40 @@ nav:
       - Mail: reference/mail.md
       - Storage: reference/storage.md
       - MCP: reference/mcp.md
+  - Project:
+      - project/index.md
+      - FAQ: project/faq.md
+      - Troubleshooting: project/troubleshooting.md
+      - Not in Bast yet: project/not-yet.md
+      - Upgrading from 1.x: project/upgrading.md
+      - Releases: project/releases.md
+      - Contributing: project/contributing.md
+      - Writing the docs: project/writing-docs.md
+      - Security: project/security.md
 
 theme:
+  custom_dir: overrides
   logo: assets/brand/bast-icon-full-color.svg
   favicon: assets/brand/favicons/favicon.svg
   features:
     - navigation.instant
+    - navigation.instant.progress
     - navigation.tabs
-    - content.code.copy
+    - navigation.sections
+    - navigation.indexes
+    - navigation.path
+    - navigation.footer
+    - navigation.top
+    - navigation.tracking
+    - toc.follow
     - search.highlight
+    - content.code.copy
+    - content.code.annotate
+    - content.tabs.link
+    - content.action.edit
+    - content.action.view
+    - content.tooltips
+    - announce.dismiss
   palette:
     - scheme: default
       primary: custom
@@ -54,19 +150,49 @@ theme:
         icon: lucide/moon
         name: Switch to light mode
 
+extra:
+  social:
+    - icon: fontawesome/brands/github
+      link: https://github.com/moluwole/Bast
+      name: Bast on GitHub
+
 extra_css:
   - assets/brand.css
 
 markdown_extensions:
+  - abbr
   - admonition
-  - pymdownx.superfences
-  - pymdownx.highlight
+  - attr_list
+  - def_list
+  - footnotes
+  - md_in_html
   - tables
   - toc:
       permalink: true
+  - pymdownx.details
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - pymdownx.keys
+  - pymdownx.snippets:
+      base_path: ["."]
+      check_paths: true
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+  - pymdownx.tabbed:
+      alternate_style: true
+  - pymdownx.emoji:
+      emoji_index: !!python/name:zensical.extensions.emoji.twemoji
+      emoji_generator: !!python/name:zensical.extensions.emoji.to_svg
 
 plugins:
   - search
+  - redirects:
+      redirect_maps:
+        modules.md: features/index.md
   - mkdocstrings:
       handlers:
         python:

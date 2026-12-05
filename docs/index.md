@@ -1,5 +1,7 @@
 ---
 title: Bast
+hide:
+  - navigation
 ---
 
 <h1 class="bast-hero">
@@ -7,29 +9,137 @@ title: Bast
   <img src="assets/brand/bast-horizontal-dark-background.svg#only-dark" alt="Bast">
 </h1>
 
-Bast 2 is an async Python framework. You define your models, actions and policies once, and Bast
-serves them as a REST API, a GraphQL API and AI tools (MCP) through one pipeline. Tenancy, authentication, authorization, audit and events are part of that pipeline, so
-every door enforces the same rules without you wiring them up again.
+Bast is an async Python framework for building APIs. You write your **models**, **actions** and
+**policies** once. Bast serves them as a REST API, a GraphQL API and AI tools (MCP) through **one pipeline**: the
+same validation, authorization, organization scoping, transaction, audit and events, whichever
+door a request comes through.
 
-**Status:** `2.0.0.dev0`, under active development. The 1.x series is tagged
-[`v1-final`](https://github.com/moluwole/Bast/tree/v1-final).
+!!! info "Status: `2.0.0.dev0`, in development"
+    Bast 2 is a rewrite and is not on PyPI yet; you install it from a git checkout. Anything may
+    change before 2.0.0. The `Bast` package on PyPI is the old 1.x series, a different framework
+    (see [Upgrading from 1.x](project/upgrading.md)). Bast 2 needs **Python 3.12 or newer**; CI
+    tests 3.12 and 3.13.
+
+## A first look
+
+One file holds one action. Bast reads its signature and docstring and serves it over both doors:
+
+```python title="actions/greet.py"
+from bast import Action, Context
+
+
+class Greet(Action):
+    """Say hello to someone."""
+
+    policy = "public"   # (1)!
+    mutates = False     # (2)!
+
+    async def handle(self, ctx: Context, name: str) -> str:
+        return f"Hello, {name}!"
+```
+
+1. Who may run it. `public` lets anyone in; real actions name a rule you write. See [Policies](policies.md).
+2. It changes nothing, so GraphQL serves it as a query rather than a mutation.
+
+```python title="app.py"
+from bast import Bast
+
+app = Bast(modules=["actions"])
+```
+
+When you run this, Bast logs a warning that it found no `config/app.py` and that every feature is off. That is expected for an app with no features, like this one.
+
+=== "REST"
+
+    ```sh
+    curl -X POST http://127.0.0.1:8000/api/greet \
+         -H 'Content-Type: application/json' -d '{"name": "Ada"}'
+    ```
+
+    ```json
+    "Hello, Ada!"
+    ```
+
+=== "GraphQL"
+
+    ```sh
+    curl -X POST http://127.0.0.1:8000/graphql \
+         -H 'Content-Type: application/json' -d '{"query": "{ greet(name: \"Ada\") }"}'
+    ```
+
+    ```json
+    {"data": {"greet": "Hello, Ada!"}}
+    ```
+
+=== "Invalid input"
+
+    ```sh
+    curl -X POST http://127.0.0.1:8000/api/greet -H 'Content-Type: application/json' -d '{}'
+    ```
+
+    ```json
+    {"error": {"code": "validation_error", "message": "Invalid input",
+               "details": [{"type": "missing", "loc": ["name"], "msg": "Field required"}]}}
+    ```
+
+Run it with `panther run` from the project directory. [Installation](get-started/installation.md)
+shows how to get `panther`, and the [Quickstart](quickstart.md) runs a complete app with a
+database, accounts and organizations.
+
+## What Bast gives you
+
+| | |
+|---|---|
+| **One definition, two APIs** | Every action and exposed model is served over REST (`/api`) and GraphQL (`/graphql`) with the same rules. See [REST and GraphQL doors](architecture/doors.md). With `mcp` on, the actions you mark are also served to AI agents as tools: see [MCP](features/mcp.md) and [AI safety](ai-safety.md). |
+| **Opt-in features** | `database`, `auth`, `organizations`, `audit`, `jobs`, `mail`, `storage` and `mcp` are off until you list them. A feature that is off adds no code, routes or tables. See [Features](features/index.md). |
+| **Authorization by default** | Every action names a policy, and records are checked before your code runs. See [Policies](policies.md). |
+| **Multi-tenancy built in** | With `organizations` on, every record, role, file and job belongs to an organization, and queries are scoped for you. See [Tenant isolation](architecture/tenant-isolation.md). |
+| **Fails at start-up, not in production** | Misspelled features, missing settings and missing packages stop the app when it is built, with a message naming the fix. |
+| **The Panther CLI** | Project scaffolding, migrations, workers, the scheduler and the server. See [Panther CLI](cli/index.md). |
+
+## When Bast fits, and when it does not
+
+Bast fits an **API-first, multi-tenant business application**: a backend for a web or mobile
+front end, where most of the work is "who may do what to which records".
+
+Bast is probably not the right choice today if you need server-rendered HTML pages, WebSockets or
+GraphQL subscriptions, a middleware API, built-in CORS or rate limiting, or a stable release with
+a long support history. [Not in Bast yet](project/not-yet.md) and
+[Known limitations](limitations.md) list the details.
 
 ## Where to start
 
-- [Quickstart](quickstart.md): install Bast, start a project, run the reference shop on SQLite and
-  call it with `curl`, about ten minutes.
-- [Concepts](concepts.md): how one definition serves every door, and the rules every action runs
-  under.
-- **Building an app**, a guide that grows one small notes app from `panther new` to a working API:
-  [Your project](project-structure.md) (what `panther new` writes, file by file),
-  [Configuration](configuration.md), [Models](models.md), [Actions](actions.md) and
-  [Policies](policies.md).
-- [Features](modules.md): the opt-in features (database, auth, organizations, audit, jobs, mail,
-  storage, mcp), what each needs and gives, and the `panther` commands.
-- [AI safety](ai-safety.md): what an agent can do through the tool door, and which actions to keep off it.
-- [Known limitations](limitations.md): what Bast does not do yet.
-- [The reference shop](https://github.com/moluwole/Bast/tree/main/examples/shop): a complete
-  app, with its own README.
+<div class="grid cards" markdown>
+
+-   **New to web development**
+
+    ---
+
+    Start with [Web development basics](get-started/web-basics.md), then
+    [install Bast](get-started/installation.md) and follow the [Tutorial](tutorial/index.md).
+
+-   **Experienced with another framework**
+
+    ---
+
+    Run the [Quickstart](quickstart.md), read [Concepts](concepts.md), then dip into
+    [Features](features/index.md) and the [How-to guides](how-to/index.md).
+
+-   **Evaluating Bast for production**
+
+    ---
+
+    Read the [Architecture](architecture/index.md) section, [Known limitations](limitations.md),
+    [Deployment](deploying.md) and [Security](project/security.md).
+
+-   **Looking something up**
+
+    ---
+
+    The [API reference](reference/index.md), [Settings](reference/settings.md),
+    [Errors](reference/errors.md) and [Panther commands](cli/commands.md).
+
+</div>
 
 Bast is open source under the MIT license. The code and issues are on
 [GitHub](https://github.com/moluwole/Bast).

@@ -145,7 +145,7 @@ class Tag(Model):
 | `unique=True` | No two rows share the value. With `organizations` on, the rule is per organization |
 | `index=True` | Adds a database index, for fields you filter or sort on |
 | `read_only=True` | Returned in output, but never accepted as client input (sending it is a `422`) |
-| `hidden=True` | Never returned, never usable as a list filter, and redacted from audit records ([`audit`](modules.md#audit)), but still accepted as input and usable in code. For a hash or secret that your code sets, add `read_only=True` too, so no client can overwrite it. Plain `hidden` suits a value the client sends but must never read back |
+| `hidden=True` | Never returned, never usable as a list filter, and redacted from audit records ([`audit`](features/audit.md)), but still accepted as input and usable in code. For a hash or secret that your code sets, add `read_only=True` too, so no client can overwrite it. Plain `hidden` suits a value the client sends but must never read back |
 | `requires="feature"` | The field only exists when that feature is on |
 
 **A unique or indexed `str` needs `max_length`.** This holds on every database, because MySQL limits
@@ -157,7 +157,7 @@ ConfigurationError: Tag.label: a unique or indexed str field needs a length: add
 
 The longest allowed is 768 characters, or 766 for a `unique` field on a model that belongs to an
 organization. See [A unique or indexed string needs
-`max_length`](modules.md#a-unique-or-indexed-string-needs-max_length).
+`max_length`](features/database.md#a-unique-or-indexed-string-needs-max_length).
 
 ### Names you cannot use
 
@@ -174,7 +174,7 @@ becomes `order_items`, and `Category` becomes `categories`. `class Meta` changes
 | Option | Meaning |
 |---|---|
 | `expose` | Which operations to serve over the API: any of `list`, `get`, `create`, `update`, `delete`. Default: none |
-| `tools` | Which of the `expose`d operations are also offered as tools to AI agents over MCP (see [mcp](modules.md#mcp)). A subset of `expose`: naming an operation that is not exposed is a configuration error. Default: none |
+| `tools` | Which of the `expose`d operations are also offered as tools to AI agents over MCP (see [mcp](features/mcp.md)). A subset of `expose`: naming an operation that is not exposed is a configuration error. Default: none |
 | `plural` | The plural used in URLs, action names and policy names (default: the class name in `snake_case`, made plural) |
 | `table` | The table name (default: `plural`). Changing only `table` keeps URLs and policy names as they were |
 | `global_model` | `True` to skip `organization_id`: one shared table for every organization |

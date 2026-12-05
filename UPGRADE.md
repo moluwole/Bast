@@ -30,7 +30,7 @@ the wrong host, or show part of the password in a connection error. SQLite URLs 
 - For SQL Server's `odbc_connect`, use three slashes (`mssql+aioodbc:///?odbc_connect=...`).
 
 The error names what to change and never shows the URL. See
-[Database notes](docs/modules.md#database-notes).
+[Database notes](docs/features/database.md#database-notes).
 
 ## Upgrading to 2.0 from 1.x
 
@@ -52,9 +52,9 @@ What replaces what:
 | Controllers and routes | Actions, served for you as REST endpoints and GraphQL fields; see [Concepts](docs/concepts.md#define-once) |
 | Checks written inside controllers | Policies and scopes, applied the same way through every door |
 | Route middleware (`panther create:middleware`) | None. Who may call an action is a policy; CORS and rate limiting go in a proxy in front (see [known limitations](docs/limitations.md)) |
-| Orator models and migrations | `bast.Model` and the `database` feature, with `panther migration:create` and `panther migration:run`; see [Features](docs/modules.md#database) |
+| Orator models and migrations | `bast.Model` and the `database` feature, with `panther migration:create` and `panther migration:run`; see [Features](docs/features/database.md) |
 | The validator module | Typed action inputs and model fields, validated before your action runs |
-| Sessions | The `auth` feature: login with access and rotating refresh tokens, and API keys; see [Features](docs/modules.md#auth) |
+| Sessions | The `auth` feature: login with access and rotating refresh tokens, and API keys; see [Features](docs/features/auth.md) |
 | Jinja2 views and static files | None: Bast 2 serves APIs. Put a frontend or a template server in front of it |
 
 Bast 2 also adds what 1.x did not have: tenancy, audit, background jobs, mail and file storage,

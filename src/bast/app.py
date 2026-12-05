@@ -108,6 +108,8 @@ class Bast:
     specs: tuple[ActionSpec, ...]
     """Every action this app serves, collected once at build; each door is generated from these."""
     graphql_schema: strawberry.Schema
+    """The GraphQL schema built from `specs`, served at `POST /graphql` (read it; never replace it:
+    the route keeps the one built here)."""
     mcp_caller_steps: tuple[CallerStep, ...] | None
     """The caller steps the MCP door runs instead of its own (the personal token step, then the REST steps);
     None: its own. With `organizations`, REST's organization rules still run after them."""

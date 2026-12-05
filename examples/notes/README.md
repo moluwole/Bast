@@ -30,7 +30,7 @@ Mail goes to the `outbox/` folder.
 ## Test it
 
 ```sh
-pip install pytest pytest-asyncio httpx
+pip install -e ".[sqlite,auth,jobs,testing]"   # from the Bast checkout
 python -m pytest
 ```
 

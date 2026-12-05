@@ -56,6 +56,9 @@ def _bounded_lock_waits(dbapi_connection: Any, connection_record: Any) -> None:
 
 event.listen(Pool, "connect", _bounded_lock_waits)
 
+ENVIRONMENT_CLEARED: Final = ("DEBUG", "GRAPHQL_IDE")
+"""Environment variables the `settings` fixture removes for every test: they change what the app serves."""
+
 REDIS_PREFIX: Final = "bast:test:"
 """The key prefix tests give Redis queue drivers; the `redis_url` fixture deletes its keys."""
 
@@ -160,7 +163,12 @@ def _isolated_working_directory(tmp_path: Path) -> Iterator[None]:
 
 @pytest.fixture(autouse=True)
 def settings(monkeypatch: pytest.MonkeyPatch) -> bast_settings.Settings:
-    """Known settings for every test, independent of the environment."""
+    """Known settings for every test, independent of the environment.
+
+    A developer's exported DEBUG or GRAPHQL_IDE would turn the GraphiQL playground on in every `Settings()` a
+    test builds, so both are cleared for the whole test (a test sets them itself when it needs them)."""
+    for name in ENVIRONMENT_CLEARED:
+        monkeypatch.delenv(name, raising=False)
     test_settings = bast_settings.Settings(
         database_url="sqlite+aiosqlite://",
         app_key=SecretStr("test-secret-key-at-least-32-bytes-long"),

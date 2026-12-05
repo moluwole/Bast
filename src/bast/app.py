@@ -156,7 +156,7 @@ class Bast:
         return self._starlette.routes
 
     def _routes(self) -> list[BaseRoute]:
-        graphql_methods = ["GET", "POST"] if self.settings.graphql_ide else ["POST"]
+        graphql_methods = ["GET", "POST"] if self.settings.graphql_ide_enabled else ["POST"]
         return [
             Route("/health", _health, methods=["GET"]),
             *build_routes(self.specs, self.settings),

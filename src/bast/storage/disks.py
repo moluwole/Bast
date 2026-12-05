@@ -54,7 +54,7 @@ import dataclasses
 import importlib
 import logging
 import re
-from collections.abc import AsyncIterable, AsyncIterator, Mapping
+from collections.abc import AsyncIterable, AsyncIterator, Mapping, Sequence
 from datetime import timedelta
 from os import PathLike
 from pathlib import Path
@@ -292,9 +292,17 @@ async def close() -> None:
 # --- building ----------------------------------------------------------------------------------------
 
 
-def build_disks(settings: Settings, config: dict[str, dict[str, Any]] | None, *, key: bytes | None) -> Disks:
+def build_disks(
+    settings: Settings,
+    config: dict[str, dict[str, Any]] | None,
+    *,
+    key: bytes | None,
+    verify_keys: Sequence[bytes] = (),
+) -> Disks:
     """Build the disks at startup (see the module docstring); ConfigurationError for any problem.
-    `key` signs local disks' links (`bast.storage.links.storage_key()`); None means no usable APP_KEY."""
+    `key` signs local disks' links (`bast.storage.links.storage_key()`); None means no usable APP_KEY.
+    `verify_keys` (`bast.storage.links.storage_keys()[1:]`) are also accepted on every local disk, those
+    from `config/storage.py` included."""
     default = settings.storage_disk
     if settings.upload_max_bytes <= 0:
         raise ConfigurationError("UPLOAD_MAX_BYTES must be a positive number of bytes (the largest upload a link allows)")
@@ -311,7 +319,8 @@ def build_disks(settings: Settings, config: dict[str, dict[str, Any]] | None, *,
             if default == "spaces"
             else ""
         )
-        built: dict[str, Disk] = {"local": _local("local", {"root": settings.storage_root}, settings, key, key_note=note)}
+        options = {"root": settings.storage_root}
+        built: dict[str, Disk] = {"local": _local("local", options, settings, key, verify_keys, key_note=note)}
         if default == "spaces":
             built["spaces"] = _spaces(settings)
         return Disks(built, default)
@@ -334,7 +343,7 @@ def build_disks(settings: Settings, config: dict[str, dict[str, Any]] | None, *,
         if not isinstance(driver, str):
             raise ConfigurationError(f"{WHERE}: disk {name!r} needs a 'driver': {' or '.join(DRIVERS)}")
         if driver == "local":
-            built[name] = _local(name, options, settings, key)
+            built[name] = _local(name, options, settings, key, verify_keys)
         elif driver == "s3":
             built[name] = _s3(name, options)
         else:
@@ -362,7 +371,13 @@ def _check_options(name: str, options: Mapping[str, Any], known: frozenset[str])
 
 
 def _local(
-    name: str, options: Mapping[str, Any], settings: Settings, key: bytes | None, *, key_note: str = ""
+    name: str,
+    options: Mapping[str, Any],
+    settings: Settings,
+    key: bytes | None,
+    verify_keys: Sequence[bytes],
+    *,
+    key_note: str = "",
 ) -> LocalDisk:
     from bast.modules.auth import MIN_APP_KEY_BYTES
 
@@ -407,7 +422,7 @@ def _local(
             name,
         )
     directory = Path(root).expanduser().resolve()  # pyright: ignore[reportUnknownArgumentType]
-    return LocalDisk(name, directory, url=url, signing_key=key)
+    return LocalDisk(name, directory, url=url, signing_key=key, verify_keys=verify_keys)
 
 
 def _is_app_url(url: str) -> bool:

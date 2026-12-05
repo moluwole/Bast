@@ -92,7 +92,7 @@ Names are just strings, but sticking to one pattern keeps them easy to find:
 
 | Member | Meaning |
 |---|---|
-| `actor.type` | `"user"` (signed in with a token), `"api_key"` (an `X-API-Key` header), `"system"` (your own code, `bast.system("name")`), `"anonymous"` (no credentials), or `"agent"` (reserved and unused: a tool call over [MCP](modules.md#mcp) keeps the caller's own actor type, `"user"` or `"api_key"`) |
+| `actor.type` | `"user"` (signed in with an access token, or an AI client acting for a user with a personal MCP token), `"api_key"` (an `X-API-Key` header), `"system"` (your own code, `bast.system("name")`), `"anonymous"` (no credentials), or `"agent"` (reserved and unused: a tool call over [MCP](modules.md#mcp) keeps the caller's own actor type: `"user"` for a person and for their [personal MCP token](modules.md#signing-in-an-agent), `"api_key"` for a key; so a policy cannot tell an agent from its user, and gives it exactly the user's rights) |
 | `actor.id` | The user's or API key's id, as a string (`"1"`). `None` when anonymous |
 | `actor.roles` | The caller's roles |
 | `actor.has_role("manager")` | Whether the caller holds that role. A system actor holds every role |

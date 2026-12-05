@@ -433,7 +433,9 @@ prints as it runs. The `user_roles` table is dropped. Review the generated migra
 
 **Gives you:** one audit entry for every mutating action (create, update, any custom action),
 whether it succeeded, was denied or failed, with the door (`rest`, `graphql` or `tool`), the actor and the
-record, in the `bast_audit_entries` table. Reads are not audited.
+record, in the `bast_audit_entries` table. Reads are not audited. When a call came through a personal
+[MCP token](#signing-in-an-agent), the entry's nullable `credential` column holds that token's name (it is empty
+for every other call).
 
 **Redacted from the stored inputs** (the value becomes `"[redacted]"`, the key stays):
 
@@ -1565,11 +1567,14 @@ Bast's own S3 tests run against MinIO the same way: set
 [MCP](https://modelcontextprotocol.io) (the Model Context Protocol) at `/mcp`, next to `/api` and
 `/graphql`. A tool call runs through the same pipeline as a REST call: the same caller, organization,
 policy, transaction, audit entry and events. An agent that connects acts as exactly the person (or
-API key) whose credentials it holds, with no more rights. It works with any MCP client that speaks
+API key) whose credentials it holds, with no more rights; with `auth` on, a person can give it a
+[personal MCP token](#signing-in-an-agent). It works with any MCP client that speaks
 Streamable HTTP; none is special-cased. Read [AI safety](ai-safety.md) before you mark anything.
 
 **Needs:** nothing in `features` beyond `"mcp"`. A tool that reads or writes records needs `database`,
 and callers other than anonymous ones need `auth` (and `organizations` for tenancy), exactly as on REST.
+Personal MCP tokens need `auth` as well, and add one table, `bast_mcp_tokens` (see
+[Signing in an agent](#signing-in-an-agent)).
 `pip install "Bast[mcp]"` installs the official MCP SDK; without it, startup stops with
 `'mcp' needs: pip install 'Bast[mcp]'`. There are no settings. The path, `/mcp`, is fixed.
 
@@ -1658,8 +1663,11 @@ Point any Streamable HTTP MCP client at `https://<host>/mcp`. The URL is exactly
 slash: `/mcp/` is a `404`. Send the credentials as on REST, in HTTP
 headers on every request:
 
-- `Authorization: Bearer <access token>`, or `X-API-Key: <key>` (not both), and
+- `Authorization: Bearer <access token>`, or `Authorization: Bearer <personal MCP token>` (see
+  [Signing in an agent](#signing-in-an-agent)), or `X-API-Key: <key>` (never an `Authorization` and an
+  `X-API-Key` header together), and
 - with `organizations` on, the organization header (`X-Organization` unless `ORGANIZATION_HEADER` changes it).
+  A personal token already names its organization, so the header is optional with one.
 
 ```sh
 curl -s https://shop.example.com/mcp \
@@ -1691,6 +1699,84 @@ Illustrative: an MCP client runs the initialize handshake and builds these calls
   first, or leave retry-unsafe actions off the door.
 - Use TLS: the credentials travel in the headers.
 
+### Signing in an agent
+
+With `auth` on, a person can give an AI client a **personal MCP token**. The client then acts as that
+person, with exactly their rights, in the organization the token was created in (with `organizations`
+off, in no organization), and only through `/mcp`. A token is not a new kind of caller: the
+caller is an ordinary user, so every policy, scope and audit rule that applies to the person applies to the
+agent. The token has no read-only mode, no per-tool permissions and no organization ceiling; it is the
+person's full rights, so [AI safety](ai-safety.md) applies to it as it does to any credential.
+
+**Create a token.** The person signs in as usual and calls `POST /api/auth/mcp-tokens` with their access
+token (and, with `organizations`, the organization header, since the token is bound to that organization):
+
+```sh
+curl -s localhost:8000/api/auth/mcp-tokens -H "Authorization: Bearer $TOKEN" -H "X-Organization: 1" \
+  -H "Content-Type: application/json" -d '{"name": "Claude on my laptop", "expires_in_days": 90}'
+```
+
+```json
+{"id": 3, "name": "Claude on my laptop", "prefix": "aB3dE5fG", "expires_at": "2027-03-04T09:15:00Z", "organization_id": 1, "token": "bast_mcp_aB3dE5fG_<32 letters and digits>"}
+```
+
+Illustrative values. `name` is required (the audit log shows it); `expires_in_days` is optional, from 1 to
+3650, and a token without it never expires. **The `token` is in this response only.** Bast stores a hash and
+the first eight characters (`prefix`), so a lost token cannot be shown again: revoke it and create another.
+Only a signed-in user can create tokens; an API key cannot. The same action is a GraphQL mutation.
+
+**Give it to the client** as the credential it sends on every request:
+
+```text
+Authorization: Bearer bast_mcp_aB3dE5fG_...
+```
+
+The token is a secret like a password. A client stores it in its own configuration, in plain text on that
+machine; do not paste it into chats or commit it.
+
+**List and revoke.** `POST /api/auth/mcp-tokens/list` (an empty JSON object as the body) returns your own
+tokens in the current organization: `id`, `name`, `prefix`, `created_at`, `expires_at`, never the token itself.
+`POST /api/auth/mcp-tokens/revoke` with `{"id": 3}` deletes one of them; an id that is not yours (or not in this
+organization) is `not_found`. Everyone manages only their own tokens; there is no listing of other people's.
+Revoke a token when its client is no longer used, and set `expires_in_days` for a token you
+expect to outgrow.
+
+**What a token can and cannot do.**
+
+- It works on `/mcp` only. Sent to REST or GraphQL it is refused as an invalid credential.
+- It is bound to the organization it was created in. If the organization header is sent as well, it must name
+  that organization, or the call is refused (`forbidden`, "This token belongs to another organization").
+- The caller is the token's user (actor type `"user"`) with their role in that organization, read on every
+  call: a role change applies on the next call.
+- Send it alone: with an `X-API-Key` header as well, the call is refused as invalid input.
+
+**What cuts a token off.** On the next call after any of: the token is revoked, it expires, the user is
+deactivated, or the user leaves the organization. The caller then gets `unauthenticated` ("Invalid MCP token";
+nothing says whether the token was unknown, expired or its user inactive) or, for a former member, `forbidden`.
+**Signing out everywhere does not cut a token off**, by design: a password reset or refresh-token reuse
+invalidates the person's access and refresh tokens, but a personal token is a named, long-lived credential
+revoked one by one. After a suspected compromise, revoke the person's tokens as well as resetting the password.
+
+**Which clients this suits.** A personal token connects any MCP client that can send an `Authorization` header
+you set yourself: header-capable desktop and command-line clients, individual Claude plans, and the Claude
+and OpenAI API MCP connectors. Clients that sign in with OAuth instead (ChatGPT, and shared Claude Team or
+Enterprise workspaces) cannot use a personal token; OAuth sign-in is the next unit and is not built yet. For
+a machine or partner agent that is not a person, use an [API key](#auth) with a narrow role, as before.
+
+**Using an outside identity provider.** The personal-token check is the MCP door's caller step, and an app can
+replace it: `Bast(..., mcp_caller_steps=[...])` gives the door your own steps, and personal tokens are then
+not accepted (Bast's own check is gone with them). After your steps, Bast always runs an organization guard, so
+a custom step cannot put a user in an organization they do not belong to:
+
+- A user acting in an organization must be an active member of it, and gets that membership's role. A
+  deactivated user is refused.
+- A user identity that is not a local user (an identity provider's subject such as `auth0|abc`) is refused
+  inside an organization; outside any organization it runs as your step returned it, with the roles your step
+  gave it.
+- An API key your step puts in an organization is trusted, as on REST.
+
+`mcp_caller_steps` needs the `mcp` feature, or startup stops with a `ConfigurationError`.
+
 ### Errors
 
 A client error comes back as a **tool error** (`isError: true`) whose text is the REST error body, with
@@ -1713,15 +1799,18 @@ A body over 4 MiB gets `413`.
 
 An audited tool call is an audit entry like any other, with `via = "tool"`, so an agent's changes are told
 apart from a person's REST calls. A refused caller (bad credentials) is audited too. The actor is the
-caller's own: the user or API key, never a separate "agent" actor. Bast has no per-token record yet, so
-the entry does not say which AI client was used.
+caller's own: the user or API key, never a separate "agent" actor. For a call made with a personal MCP token,
+the entry's `credential` column holds the token's name ("Claude on my laptop"), so you can tell which
+client acted, including for public actions when `audit` is on; for any other call `credential` is empty.
+Revoking a token deletes it, but its name stays in the entries it already wrote. Name tokens after the
+client and the person, since the audit log shows only the name.
 
 ### Not built yet
 
 A mutating tool runs straight away: there is **no approval step** and no pending requests, and no
 read-only or per-tool permission on a credential. MCP resources and prompts are not served, only tools.
-OAuth sign-in for MCP clients and personal MCP tokens are the next unit; until then a client needs an
-access token or API key, which you create as you would for REST. See [AI safety](ai-safety.md) for what to
+OAuth sign-in for MCP clients is the next unit; until then a client needs a personal MCP token, an access
+token or an API key. See [AI safety](ai-safety.md) for what to
 mark and what to keep off the door.
 
 ## The `panther` command

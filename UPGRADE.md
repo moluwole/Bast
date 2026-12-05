@@ -41,3 +41,26 @@ What replaces what:
 Bast 2 also adds what 1.x did not have: tenancy, audit, background jobs, mail and file storage,
 each switched on in `config/app.py` (see [opt-in features](docs/concepts.md#features-are-opt-in)).
 Read the [known limitations](docs/limitations.md) before you move a production application.
+
+### Personal MCP tokens
+
+**Likelihood of impact: low.** Only an app with `auth` and `mcp` both on, or with `audit` on, has anything to
+do, and only if it already has a database created by an earlier 2.0 development release (a new project gets
+everything from its first migration). Bast 2.0 is not released yet, so this is a change between
+`2.0.0.devN` releases, not between published versions. Two schema changes arrive:
+
+- **A new table, `bast_mcp_tokens`**, for [personal MCP tokens](docs/modules.md#signing-in-an-agent). It exists
+  only with both `auth` and `mcp` in `features`; with either off, nothing is created.
+- **A new nullable column, `bast_audit_entries.credential`**, with `audit` on. It holds the name of the
+  personal token a tool call came through; it is empty for existing rows and for every other call.
+
+Neither needs code changes. Generate and apply a migration as for any model change, with the new Bast
+installed and your `features` as they will run:
+
+```sh
+panther migration:create -m "personal mcp tokens"
+panther migration:run
+```
+
+Read the generated file before you commit it (it should hold only these two changes), and apply it on each
+deploy before the new version starts serving, as the [deploying guide](docs/deploying.md#migrations) describes.

@@ -22,9 +22,9 @@ from bast.auth.verification import ChangeEmail, RequestEmailVerification
 from bast.database import Database
 from bast.errors import ConfigurationError, InvalidInput, PolicyDenied, Unauthenticated
 from bast.hooks import get_hooks
+from bast.organizations import AcceptInvitation, InviteMember
 from bast.pipeline import run_action
 from bast.settings import Settings
-from bast.organizations import AcceptInvitation, InviteMember
 from tests.auth.test_auth_actions import PASSWORD, SYSTEM, outbox, register, run, token_in, user_actor
 
 BAD_TOKEN = "Invalid or expired verification token"

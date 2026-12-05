@@ -74,7 +74,7 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
 
 - There is no rate limiting and no lockout on login, registration or password reset. Registration
   reveals whether an email is already registered.
-- No cookies or sessions, no email verification, no OAuth or single sign-on, no multi-factor
+- No cookies or sessions, no OAuth or single sign-on, no multi-factor
   authentication. See [Not in Bast yet](project/not-yet.md).
 - Rotating `APP_KEY` invalidates every outstanding access token.
 - Policies can answer "may this actor touch this record?" only. They get neither the input values nor the

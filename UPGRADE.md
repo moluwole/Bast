@@ -15,6 +15,22 @@ the [quickstart](docs/quickstart.md) shows.
 
 ## Unreleased
 
+### Email verification adds a column and a table
+
+**Likelihood of impact: low.** Email verification is new and off by default. It adds a nullable column,
+`users.email_verified`, and a table, `email_verifications`. Nothing about sign-in, registration or any
+policy changes until you set `EMAIL_VERIFICATION` to `optional` or `required`.
+
+- Run `panther migration:create` and `panther migration:run` **before** you deploy the new code.
+- A NULL `users.email_verified` counts as verified. Existing users, accounts registered while
+  `EMAIL_VERIFICATION` is `off`, and users made by seeds or scripts keep NULL and stay subject to nothing.
+  Only registering under `optional` or `required` stores `false`.
+- Setting `EMAIL_VERIFICATION` to anything but `off` needs the `mail` feature, or the app refuses to start.
+- Switching to `required` leaves access tokens already issued working for at most `ACCESS_TOKEN_TTL`
+  seconds. Refresh tokens are checked at once.
+
+See [Email verification](docs/features/auth.md#email-verification).
+
 ### `DATABASE_URL` needs `@`, `#` and `?` percent-encoded on server databases
 
 **Likelihood of impact: low.** On PostgreSQL, MySQL, MariaDB and SQL Server, start-up now refuses a

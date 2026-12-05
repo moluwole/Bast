@@ -95,6 +95,9 @@ class Settings(BaseSettings):
     app_url: str = DEFAULT_APP_URL
     """Where the app is reached: local disks' download and upload links point here. An absolute
     http(s) URL with a host and no query or fragment (checked at startup by the storage feature)."""
+    oauth_consent_url: str | None = None
+    """Where the `oauth` feature sends a person to approve an MCP client: your front end's consent page. https, or
+    http to this machine (checked at startup); the page gets the request's id in its query."""
     storage_disk: str = "local"
     """The default disk: a disk named in `config/storage.py`, or (without that file) `local` or `spaces`."""
     storage_root: str = "storage"

@@ -1,0 +1,42 @@
+"""Sign-in for MCP clients (the `oauth` feature): the app is its own OAuth authorization server for its MCP door."""
+
+from datetime import timedelta
+from typing import Final
+
+from bast.mcp import PATH
+from bast.settings import Settings
+
+__all__ = [
+    "ACCESS_TOKEN_TTL",
+    "AUTHORIZE_PATH",
+    "CODE_TTL",
+    "REFRESH_TOKEN_TTL",
+    "REQUEST_TTL",
+    "RESOURCE_METADATA_PATH",
+    "SERVER_METADATA_PATH",
+    "TOKEN_PATH",
+    "issuer",
+    "resource",
+]
+
+ACCESS_TOKEN_TTL: Final = timedelta(hours=1)
+REFRESH_TOKEN_TTL: Final = timedelta(days=30)
+"""From its issue; each use rotates it."""
+REQUEST_TTL: Final = timedelta(minutes=10)
+"""How long a client's pending request waits for the person to approve it."""
+CODE_TTL: Final = timedelta(minutes=1)
+
+AUTHORIZE_PATH: Final = "/oauth/authorize"
+TOKEN_PATH: Final = "/oauth/token"
+RESOURCE_METADATA_PATH: Final = "/.well-known/oauth-protected-resource" + PATH
+SERVER_METADATA_PATH: Final = "/.well-known/oauth-authorization-server"
+
+
+def issuer(settings: Settings) -> str:
+    """The authorization server's identifier: `APP_URL` without a trailing slash."""
+    return settings.app_url.rstrip("/")
+
+
+def resource(settings: Settings) -> str:
+    """The protected resource the tokens are for: the MCP door's URL."""
+    return issuer(settings) + PATH

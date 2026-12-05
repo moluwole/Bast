@@ -141,7 +141,8 @@ def test_features_must_be_names_not_a_string(settings: Settings) -> None:
 
 
 def test_all_features_resolve(settings: Settings) -> None:
-    memory = settings.model_copy(update={"queue_driver": "memory"})  # `jobs` on the in-process queue
+    # `jobs` on the in-process queue; `oauth` needs its consent page
+    memory = settings.model_copy(update={"queue_driver": "memory", "oauth_consent_url": "https://app.example.com/connect"})
     assert resolve(FEATURES, memory) == frozenset(FEATURES)
 
 

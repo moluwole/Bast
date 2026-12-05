@@ -20,6 +20,8 @@ you which when the app starts.
                      any S3-compatible service with `pip install 'Bast[s3]'`). Local disks need APP_KEY.
     "mcp"            actions marked `tool = True` served to AI agents over MCP at /mcp. Needs
                      `pip install 'Bast[mcp]'` and an ASGI server that runs the app's lifespan.
+    "oauth"          lets MCP clients sign in through a person's account. Needs "auth", "mcp",
+                     `pip install 'Bast[oauth]'` and OAUTH_CONSENT_URL.
 """
 
 features: list[str] = []

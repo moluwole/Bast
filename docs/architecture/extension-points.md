@@ -74,6 +74,13 @@ Start it with `panther --app app:create_app run`. Remember that Bast keeps one a
 factory twice in a process replaces the first app's hooks and database
 ([build](build.md#consequences)).
 
+### Middleware
+
+Request middleware (standard ASGI classes) around every request, and action middleware (`async def`
+functions) around every action a door runs, seeing the caller. Given to `Bast(middleware=...,
+action_middleware=...)` or in `config/app.py`, checked when the app is built, served by `panther run`.
+See [Middleware](../features/middleware.md).
+
 ### Database dialect helpers
 
 `bast.database.dialect` has four helpers for your own queries, marked public in the module's
@@ -93,76 +100,31 @@ yourself.
 
 | You want | Status |
 |---|---|
-| A middleware API (logging, CORS, rate limiting, compression, request ids) | Bast has none. Wrap the ASGI app (below) |
-| A hook before or after the pipeline on every request | None. Put it in a policy, or wrap the ASGI app |
+| To change an action's input or result from outside it | Not from [action middleware](../features/middleware.md#action-middleware): its `call_next()` value is opaque. Do it in the action |
+| Middleware that uses the database | Not supported: action middleware runs while the request holds its connection |
 | Your own door (WebSocket, gRPC, subscriptions) | Bast serves HTTP only. Other ASGI scopes are ignored |
 | Your own caller step (cookie sessions, OAuth) | It exists internally (`CallerStep`) but is not supported |
 | Your own queue driver | Drivers are `redis` and `memory` only |
 | Your own storage driver | Drivers are `local` and `s3` only |
-| Extra routes outside the pipeline | Internal only (`Hooks.routes`). Mount them by wrapping the app |
+| Extra routes outside the pipeline | Internal only (`Hooks.routes`). Serve them from a separate app, or wrap the app ([below](#wrapping-the-asgi-app)) |
 | Pluggable serialization, a replaceable ORM or a different web framework | No |
 
 The common cause of the gaps is a principle, not an omission: the pipeline is one fixed sequence so its
-guarantees can be stated. See [design decisions](design-decisions.md#why-no-middleware-api-yet).
+guarantees can be stated. See [design decisions](design-decisions.md#why-middleware-stays-outside-the-pipeline).
 
 ### Wrapping the ASGI app
 
-A `Bast` object is an ASGI application. Any ASGI middleware can wrap it. This works under Granian (checked, see below). Bast has no test of its own for it, and does not promise it
-as an API, but the ASGI interface is the stable boundary. Use it to add CORS, request ids, timing headers,
-compression or a body-size limit.
+To run code around requests, use [middleware](../features/middleware.md): `Bast(middleware=[...])` takes
+standard ASGI middleware classes, and `panther run app:app` serves the app with them. Wrapping the app
+yourself is only for serving it with a server or framework of your own.
 
-```python
-# wrapped.py
-from starlette.middleware.cors import CORSMiddleware
-
-from app import app
-
-
-class TimingHeader:
-    """A pure ASGI middleware: adds a header to every HTTP response."""
-
-    def __init__(self, inner):
-        self.inner = inner
-
-    async def __call__(self, scope, receive, send):
-        if scope["type"] != "http":  # lifespan and anything else go through untouched
-            return await self.inner(scope, receive, send)
-
-        async def send_with_header(message):
-            if message["type"] == "http.response.start":
-                message["headers"] = [*message["headers"], (b"x-wrapped", b"yes")]
-            await send(message)
-
-        await self.inner(scope, receive, send_with_header)
-
-
-wrapped = CORSMiddleware(
-    TimingHeader(app),
-    allow_origins=["https://app.example.com"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-```
-
-Serve it with Granian directly:
-
-```sh
-granian --interface asgi wrapped:wrapped
-```
-
-Checked: a `POST /api/greet` with an `Origin` header got the `x-wrapped` header and
-`access-control-allow-origin`, and a CORS preflight `OPTIONS` was answered by the middleware. The lifespan
-scope passes through the wrapper, so the app's start-up checks and shutdown callbacks still run.
-
-!!! warning "`panther run` cannot start a wrapped app"
-    `panther run` accepts a `Bast` instance or a zero-argument factory. A middleware instance is neither:
-    it is callable, so `panther` treats it as a factory, calls it with no arguments and stops with
-    `The app factory 'wrapped:wrapped' failed: TypeError: ... missing 3 required positional arguments`.
-    Serve the wrapped app with `granian` as above. Keep `app:app` for every other `panther` command
-    (migrations, `worker`, `scheduler`): they need the `Bast` object, and they do not serve HTTP.
-
-Two things a wrapper cannot do. It sits **outside** the pipeline, so it cannot see the actor, the
-organization or the action, and it cannot change what a policy decides. And the wrapper is not part of
+A `Bast` object is an ASGI application, so any ASGI server can serve it and any ASGI middleware can wrap
+it. A wrapped object is not a `Bast`, though, so `panther run` cannot serve it: `panther` treats any
+callable that is not a `Bast` as a factory, calls it with no arguments and stops with `The app factory
+'wrapped:wrapped' failed: TypeError: ...`. Serve the wrapped object with that server directly (for
+example `granian --interface asgi wrapped:wrapped`), and keep `app:app` for every other `panther`
+command (migrations, `worker`, `scheduler`): they need the `Bast` object. A wrapper passes the lifespan
+scope through, so the app's start-up checks and shutdown callbacks still run, but it is not part of
 Bast's start-up checks: a mistake in it fails when it runs.
 
 ## Internal, may change
@@ -172,7 +134,8 @@ stability promise, and a minor release may change or remove them.
 
 - **`bast.hooks`** (`Hooks`, `SessionProvider`, `RecordLoader`, `CallerStep`, `AuditSink`, the actor
   resolver, `install`, `get_hooks`). This is how each feature attaches to the kernel (see the
-  [architecture overview](index.md#the-shape-of-bast)). The hooks are process-wide.
+  [architecture overview](index.md#the-shape-of-bast)), its own middleware included (`Hooks.middleware`
+  and `Hooks.action_middleware`). The hooks are process-wide.
 - **`CallerStep`.** The protocol of a caller step, such as the `auth` and `organizations` ones. Writing
   your own would give you a custom credential scheme, but you would have to install it into the hooks
   yourself, after the features, and match the order and error rules the doors assume.

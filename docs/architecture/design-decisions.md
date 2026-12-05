@@ -35,8 +35,8 @@ view layer to write, and no business method on the model that the API calls.
 
 Every door calls `run_action`. There is no second implementation of validation, policy, audit or events.
 The section [Why one pipeline](doors.md#why-one-pipeline) has the argument. The cost is that the doors are
-exactly as capable as the pipeline: no streaming responses, no per-route behaviour, no door-specific
-middleware.
+exactly as capable as the pipeline: no streaming responses, no per-route behaviour, no middleware inside a
+door (request middleware can be limited to a door's paths, but runs in front of it).
 
 ## Why features are opt-in
 
@@ -112,25 +112,21 @@ the API you learn does not change if an engine does.
 **What it costs.** The extension surface is small. Where Bast has not wrapped something, you either wrap
 the ASGI app or you cannot do it ([extension points](extension-points.md)).
 
-## Why no middleware API yet
+## Why middleware stays outside the pipeline
 
-Bast offers no way to register middleware, and no hook that runs before or after every request.
+Bast has [middleware](../features/middleware.md) at two layers: standard ASGI middleware around every
+request, and action middleware around every action a door runs. Neither is a step inside the pipeline.
 
-**Why.** Middleware sits outside the pipeline. It cannot see the actor, the organization or the action,
-and anything it does is invisible to the policy and audit machinery. A general middleware API would
-invite the logic that Bast wants in actions and policies (permissions, tenancy, validation) to move to
-somewhere the guarantees do not reach. Until the cases people need are known, Bast does not add a way
-around them.
+**Why.** Logic that Bast wants in actions and policies (permissions, tenancy, validation) must stay where
+the guarantees reach: the policy check, the tenancy scope and the audit. So request middleware sees
+requests but not callers, and action middleware sees the caller but cannot change an action's input or
+result (what `call_next()` returns is opaque), and a refusal from it is not audited. The order rule is one
+sentence at both layers, "the first listed is the outermost", and the lists are fixed when the app is
+built.
 
-**What it costs.** Things many frameworks do with middleware are yours to add outside Bast: CORS, request
-ids, rate limiting, compression, body-size limits, security headers. The way that works is to wrap the ASGI
-app, which was checked under Granian ([extension
-points](extension-points.md#wrapping-the-asgi-app)). The catch is that `panther run` cannot start a
-wrapped app, so you start Granian yourself.
-
-!!! note
-    The title says "yet", but this page promises nothing. Planned work is listed in
-    [not yet](../project/not-yet.md), and only there.
+**What it costs.** Middleware cannot do some things other frameworks allow: rewrite an action's input or
+result, use the database (action middleware runs while the request holds its connection), or run for
+jobs. Those belong in the action, or in a policy.
 
 ## Why one app per process
 

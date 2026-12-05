@@ -5,7 +5,8 @@ JSON responses; the SDK does not validate arguments (the pipeline does). `tools/
 marked action's definition (`bast.mcp.tools.tool_definitions`), to every caller. `tools/call` does what
 the REST door does for a request (`bast.rest.handle`), in the same order: one request session (with the
 `database` feature), the caller from the request's headers (the MCP door's caller steps,
-`Hooks.tool_callers`, else `Hooks.callers`), then `run_action(..., via="tool")`, whose result is the
+`Hooks.tool_callers`, else `Hooks.callers`), then `run_served(..., via="tool")` (`run_action` inside the
+action middleware, see `bast.middleware`), whose result is the
 JSON REST would send, as one text item. Errors come back as tool errors (`isError`) holding REST's
 error body: a client error with its code and safe details, `busy` as it is, anything else as
 `internal_error` with no message of its own, logged on the `bast.mcp` logger.
@@ -55,11 +56,10 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from bast import actions
 from bast.actions import ActionSpec, runs_with
-from bast.doors import audit_refused_caller, error_details, resolve_caller
+from bast.doors import audit_refused_caller, error_details, resolve_caller, run_served
 from bast.errors import BastError, Busy
 from bast.hooks import get_hooks
 from bast.mcp.tools import tool_definitions
-from bast.pipeline import run_action
 from bast.rest import error_body, json_response
 from bast.serialization import dumps
 from bast.settings import Settings
@@ -113,7 +113,8 @@ class McpDoor:
             request = ctx.request
             if not isinstance(request, Request):
                 raise RuntimeError("The MCP door got a tool call without its HTTP request")
-            return await call_tool(params.name, params.arguments, request.headers, settings)
+            client = request.client.host if request.client else None
+            return await call_tool(params.name, params.arguments, request.headers, settings, client)
 
         # `get_tool_input_schema` answering None: the SDK never looks the schema up to check arguments.
         return Server(
@@ -220,11 +221,11 @@ def build_mcp_app(specs: Sequence[ActionSpec], settings: Settings) -> McpDoor:
 
 
 async def call_tool(
-    name: str, arguments: Mapping[str, Any] | None, headers: Headers, settings: Settings
+    name: str, arguments: Mapping[str, Any] | None, headers: Headers, settings: Settings, client: str | None = None
 ) -> CallToolResult:
     """Run the tool `name` with `arguments` for the caller `headers` present, as the REST door runs an
-    action for a request; the result (or the error) as a tool result. A BaseException (a cancellation)
-    propagates."""
+    action for a request; the result (or the error) as a tool result. `client`: the client's address, for
+    the action middleware. A BaseException (a cancellation) propagates."""
     spec = _tool(name)
     if spec is None:
         return _error(error_body("not_found", "Unknown tool"))
@@ -232,7 +233,7 @@ async def call_tool(
     session: AbstractAsyncContextManager[None] = nullcontext() if provider is None else provider.request()
     try:
         async with session:
-            return await _call(spec, arguments, headers, settings)
+            return await _call(spec, arguments, headers, settings, client)
     except BastError as exc:
         return _bast_error(exc, spec.name)
     except Exception:
@@ -241,7 +242,7 @@ async def call_tool(
 
 
 async def _call(
-    spec: ActionSpec, arguments: Mapping[str, Any] | None, headers: Headers, settings: Settings
+    spec: ActionSpec, arguments: Mapping[str, Any] | None, headers: Headers, settings: Settings, client: str | None
 ) -> CallToolResult:
     try:
         try:
@@ -249,14 +250,8 @@ async def _call(
         except BastError as exc:
             await audit_refused_caller(spec, headers, settings, exc, "tool")
             raise
-        body: bytes = await run_action(
-            spec,
-            arguments or {},
-            actor=caller.actor,
-            organization_id=caller.organization_id,
-            via="tool",
-            render=dumps,
-            credential=caller.credential,
+        body: bytes = await run_served(
+            spec, arguments or {}, caller, via="tool", headers=headers, client=client, render=dumps
         )
         return CallToolResult(content=[TextContent(type="text", text=body.decode())])
     except BastError as exc:

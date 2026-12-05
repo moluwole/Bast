@@ -14,6 +14,7 @@ from bast.errors import ConfigurationError
 from bast.rate_limits.limits import Fail, RateLimit
 from bast.rate_limits.store import Store
 
+_INPUT_PREFIX: Final = "input:"
 _REGISTER: Final = (RateLimit("10/hour", by="ip", fail="closed"),)
 
 BUILT_IN: Final[Mapping[str, tuple[RateLimit, ...]]] = {
@@ -39,29 +40,51 @@ def resolve_table(
     served: Iterable[ActionSpec],
     default: tuple[RateLimit, ...],
     overrides: Mapping[str, tuple[RateLimit, ...]],
+    *,
+    where: str = "config/rate_limits.py",
 ) -> dict[str, tuple[RateLimit, ...]]:
     """The limits per served action: the `overrides` entry, else the action's own `rate_limits`, else
     its `BUILT_IN` entry, else `default`. Actions that end up with `()` are left out.
 
     An override may name any registered action, served or not (`register` is registered even in an app
     that serves `register_without_organizations`), so one config file works across apps; a name no
-    action has is a typo and is refused.
+    action has is a typo and is refused. So is an `input:<name>` part naming no input field of the action
+    it applies to: it would never have a value, and the limit would silently never count. `where` names
+    the config file (`config/rate_limits.py` in the app's config package) in those errors.
     """
-    known = {spec.name for spec in registered}
-    for name in overrides:
-        if name not in known:
-            raise ConfigurationError(f"config/rate_limits.py: no action named {name!r}")
+    specs = {spec.name: spec for spec in registered}
+    for name, limits in overrides.items():
+        spec = specs.get(name)
+        if spec is None:
+            raise ConfigurationError(f"{where}: no action named {name!r}")
+        _check_inputs(spec, limits, where)
     table: dict[str, tuple[RateLimit, ...]] = {}
     for spec in served:
         if spec.name in overrides:
             limits = overrides[spec.name]
         elif spec.rate_limits is not None:
             limits = spec.rate_limits
+            _check_inputs(spec, limits, f"{spec.action_cls.__qualname__}.rate_limits")
+        elif spec.name in BUILT_IN:
+            limits = BUILT_IN[spec.name]
+            _check_inputs(spec, limits, "built-in limits")
         else:
-            limits = BUILT_IN.get(spec.name, default)
+            limits = default
+            _check_inputs(spec, limits, f"{where} (default)")
         if limits:
             table[spec.name] = limits
     return table
+
+
+def _check_inputs(spec: ActionSpec, limits: tuple[RateLimit, ...], where: str) -> None:
+    """Refuse an `input:<name>` part of `limits` that names no input field of `spec`, by name or alias."""
+    fields = spec.input_model.model_fields
+    names = set(fields) | {info.alias for info in fields.values() if info.alias is not None}
+    for limit in limits:
+        for part in limit.parts:
+            name = part.removeprefix(_INPUT_PREFIX)
+            if part.startswith(_INPUT_PREFIX) and name not in names:
+                raise ConfigurationError(f"{where}: {spec.name} has no input field named {name!r}")
 
 
 @dataclass(frozen=True)

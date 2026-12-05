@@ -40,8 +40,9 @@ class RateLimitsModule(Module):
         package = app.config_package
         config = load_rate_limits_config(package) if package is not None else None
         default, overrides = config if config is not None else ((), {})
+        where = f"{(package or 'config').replace('.', '/')}/rate_limits.py"
         # A bad override stops the app here, before a store connection is built.
-        table = resolve_table(registry.values(), app.specs, default, overrides)
+        table = resolve_table(registry.values(), app.specs, default, overrides, where=where)
 
         store: Store
         if settings.rate_limit_store == "redis":

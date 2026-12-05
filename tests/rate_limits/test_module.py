@@ -85,7 +85,7 @@ def test_bad_override_stops_startup(fresh_process: None, tmp_path: Path, monkeyp
         "from bast import RateLimit\nlimits = {'no_such_action': (RateLimit('5/minute', by='ip'),)}\n"
     )
     monkeypatch.syspath_prepend(str(tmp_path))
-    with pytest.raises(ConfigurationError, match="no action named 'no_such_action'"):
+    with pytest.raises(ConfigurationError, match=r"^rlcfg_bad/rate_limits\.py: no action named .no_such_action."):
         Bast(features=["rate_limits"], settings=Settings(rate_limit_store="memory"), config_package="rlcfg_bad")
 
 

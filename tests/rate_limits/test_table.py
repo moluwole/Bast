@@ -52,6 +52,44 @@ def test_unknown_override_refused() -> None:
         resolve_table(registry.values(), [registry["login"]], (), {"nope": DEFAULT})
 
 
+def test_unknown_input_field_in_override_refused() -> None:
+    bad = (RateLimit("5/minute", by="input:emial"),)
+    with pytest.raises(ConfigurationError, match=r"config/rate_limits\.py: login has no input field named 'emial'"):
+        resolve_table(registry.values(), [registry["login"]], (), {"login": bad})
+
+
+def test_unknown_input_field_in_unserved_override_refused() -> None:
+    bad = (RateLimit("5/minute", by=("ip", "input:emial")),)
+    with pytest.raises(ConfigurationError, match=r"register has no input field named 'emial'"):
+        resolve_table(registry.values(), [registry["register_without_organizations"]], (), {"register": bad})
+
+
+def test_unknown_input_field_in_own_limits_refused() -> None:
+    own = _spec("mine", (RateLimit("5/minute", by="input:emial"),))
+    with pytest.raises(ConfigurationError, match=r"Login\.rate_limits: mine has no input field named 'emial'"):
+        resolve_table([own], [own], (), {})
+
+
+def test_unknown_input_field_in_built_in_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(BUILT_IN, "refresh", (RateLimit("5/minute", by="input:emial"),))  # pyright: ignore[reportArgumentType]
+    with pytest.raises(ConfigurationError, match=r"built-in limits: refresh has no input field named 'emial'"):
+        resolve_table(registry.values(), [registry["refresh"]], (), {})
+
+
+def test_default_input_field_checked_per_action() -> None:
+    default = (RateLimit("5/minute", by="input:email"),)
+    # The default reaches every served action without limits of its own; `x` is login's spec, so has `email`.
+    no_email = replace(registry["refresh"], name="y", rate_limits=None)
+    assert resolve_table([_spec("x"), no_email], [_spec("x")], default, {}) == {"x": default}
+    with pytest.raises(ConfigurationError, match=r"config/rate_limits\.py \(default\): y has no input field named 'email'"):
+        resolve_table([_spec("x"), no_email], [_spec("x"), no_email], default, {})
+
+
+def test_config_package_named_in_errors() -> None:
+    with pytest.raises(ConfigurationError, match=r"myapp/config/rate_limits\.py: no action named 'nope'"):
+        resolve_table(registry.values(), [], (), {"nope": DEFAULT}, where="myapp/config/rate_limits.py")
+
+
 def test_registered_unserved_override_accepted() -> None:
     table = resolve_table(registry.values(), [registry["register_without_organizations"]], (), {"register": DEFAULT})
     assert "register" not in table

@@ -186,3 +186,71 @@ async def test_a_reserved_column_name_s_filter_works_whatever_database_wrote_the
         finally:
             async with database.engine.begin() as conn:
                 await conn.execute(sa.text("DROP TABLE plans"))
+
+
+# `_bast_unique_together` names a column the features leave out (build_table).
+
+
+def _unique_sets(table_name: str) -> set[tuple[str, ...]]:
+    table = registry.metadata.tables[table_name]
+    keys = {tuple(c.name for c in uq.columns) for uq in table.constraints if isinstance(uq, sa.UniqueConstraint)}
+    keys |= {tuple(c.name for c in ix.columns) for ix in table.indexes if ix.unique}
+    return keys
+
+
+def test_unique_together_drops_organization_id_when_organizations_is_off() -> None:
+    with registry._registry_snapshot():  # pyright: ignore[reportPrivateUsage]
+
+        class ScopedNote(Model):
+            owner_id: int
+            organization: "Organization" = field(requires="organizations")
+            label: str = field(max_length=50)
+
+            _bast_unique_together = (("owner_id", "organization_id", "label"),)
+
+            class Meta:
+                global_model = True
+
+        registry.configure(features=ALL)
+        assert ("owner_id", "organization_id", "label") in _unique_sets("scoped_notes")
+        registry.configure(features=frozenset({"database"}))
+        keys = _unique_sets("scoped_notes")
+        assert ("owner_id", "label") in keys
+        assert not any("organization_id" in key for key in keys)
+
+
+def test_unique_together_still_raises_for_any_other_removed_column() -> None:
+    with registry._registry_snapshot():  # pyright: ignore[reportPrivateUsage]
+
+        class FlaggedNote(Model):
+            owner_id: int
+            label: str = field(max_length=50)
+            region: str | None = field(requires="organizations", max_length=20, default=None)
+
+            _bast_unique_together = (("owner_id", "region", "label"),)
+
+            class Meta:
+                global_model = True
+
+        registry.configure(features=ALL)
+        with pytest.raises(KeyError, match="region"):
+            registry.configure(features=frozenset({"database"}))
+
+
+def test_unique_together_left_empty_by_the_drop_is_a_configuration_error() -> None:
+    from bast.errors import ConfigurationError
+
+    with registry._registry_snapshot():  # pyright: ignore[reportPrivateUsage]
+
+        class EmptyKeyNote(Model):
+            organization: "Organization" = field(requires="organizations")
+            label: str = field(max_length=50)
+
+            _bast_unique_together = (("organization_id",),)
+
+            class Meta:
+                global_model = True
+
+        registry.configure(features=ALL)
+        with pytest.raises(ConfigurationError, match="organization_id"):
+            registry.configure(features=frozenset({"database"}))

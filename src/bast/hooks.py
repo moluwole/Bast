@@ -8,6 +8,7 @@ hook here:
 - `records`: loads an action's record parameters (`database`);
 - `callers`: turn a request's headers into the caller, run in order by the doors (`auth`, then
   `organizations`);
+- `tool_callers`: the caller steps the MCP door runs instead (`mcp`); None means `callers`;
 - `audit`: records what actions did (`audit`);
 - `jobs`: the running job's progress reporting (`jobs`);
 - `actors`: looking a stored actor reference up again, for who a queued job runs as (`auth`, then
@@ -16,6 +17,8 @@ hook here:
 - `storage`: the named disks (`storage`);
 - `routes`: extra routes the app serves outside the action pipeline (no caller steps, no session):
   `storage` mounts its signed-link routes here;
+- `lifespans`: async context managers the app's lifespan enters on startup, in order, and exits on
+  shutdown, last first (`mcp` runs the MCP SDK's session manager in one);
 - `shutdown`: callbacks the app's lifespan awaits on shutdown, last registered first (a module
   that holds a connection closes it there).
 
@@ -190,12 +193,14 @@ class Hooks:
     session: SessionProvider | None = None
     records: RecordLoader | None = None
     callers: tuple[CallerStep, ...] = ()
+    tool_callers: tuple[CallerStep, ...] | None = None
     audit: AuditSink | None = None
     jobs: JobRuntime | None = None
     actors: ActorResolver | None = None
     mail: "Mailers | None" = None
     storage: "Disks | None" = None
     routes: tuple["BaseRoute", ...] = ()
+    lifespans: tuple[Callable[[], AbstractAsyncContextManager[None]], ...] = ()
     shutdown: tuple[Callable[[], Awaitable[None]], ...] = ()
 
 

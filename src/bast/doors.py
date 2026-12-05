@@ -1,9 +1,9 @@
-"""What every door (REST, GraphQL) does the same way: which actions it serves, who is calling, and
+"""What every door (REST, GraphQL, MCP tools) does the same way: which actions it serves, who is calling, and
 what an error may show.
 """
 
 import asyncio
-from collections.abc import Generator, Iterable
+from collections.abc import Generator, Iterable, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, Final
@@ -13,7 +13,7 @@ from starlette.datastructures import Headers
 from bast._context import ANONYMOUS, Via, caller_lookup
 from bast.actions import ActionSpec, runs_with
 from bast.errors import BastError, ConfigurationError, InvalidInput, PolicyDenied, Unauthenticated
-from bast.hooks import AuditRecord, Caller, CallerDenied, get_hooks
+from bast.hooks import AuditRecord, Caller, CallerDenied, CallerStep, get_hooks
 from bast.serialization import to_jsonable
 from bast.settings import Settings
 
@@ -55,8 +55,11 @@ def organizations_disabled(settings: Settings) -> InvalidInput:
     )
 
 
-async def resolve_caller(spec: ActionSpec, headers: Headers, settings: Settings) -> Caller:
-    """The caller (actor and organization) `spec` runs for.
+async def resolve_caller(
+    spec: ActionSpec, headers: Headers, settings: Settings, steps: Sequence[CallerStep] | None = None
+) -> Caller:
+    """The caller (actor and organization) `spec` runs for, from the caller `steps` (None: the
+    installed ones, `Hooks.callers`; the MCP door passes `Hooks.tool_callers`).
 
     Without the `organizations` feature an organization header is refused (InvalidInput), for
     every action: a client expecting tenancy must not silently get unscoped data. With it, ruling
@@ -66,12 +69,12 @@ async def resolve_caller(spec: ActionSpec, headers: Headers, settings: Settings)
     """
     if has_organization(headers, settings) and "organizations" not in get_hooks().features:
         raise organizations_disabled(settings)
-    if not get_hooks().callers:
+    if not (get_hooks().callers if steps is None else steps):
         return Caller()  # no caller step installed: an anonymous caller in no organization
     if is_public(spec):
-        caller = await run_caller_steps(spec, without_organization(headers, settings))
+        caller = await run_caller_steps(spec, without_organization(headers, settings), steps)
         return Caller(caller.actor, None)
-    return await run_caller_steps(spec, headers)
+    return await run_caller_steps(spec, headers, steps)
 
 
 _user_check_deferred: ContextVar[bool] = ContextVar("bast_user_check_deferred", default=False)
@@ -93,9 +96,9 @@ def _defer_user_check() -> Generator[None]:
         _user_check_deferred.reset(token)
 
 
-async def run_caller_steps(spec: ActionSpec, headers: Headers) -> Caller:
-    """Fold the installed caller steps over `headers`, starting from an anonymous caller in no
-    organization (which is who calls when no step is installed).
+async def run_caller_steps(spec: ActionSpec, headers: Headers, steps: Sequence[CallerStep] | None = None) -> Caller:
+    """Fold the caller `steps` (None: the installed ones, `Hooks.callers`) over `headers`, starting
+    from an anonymous caller in no organization (which is who calls when no step is installed).
 
     The steps share one read-only lookup (`caller_lookup`): one session and transaction for all
     of them. For the duration of the fold a step may defer its user check to a later one
@@ -106,7 +109,7 @@ async def run_caller_steps(spec: ActionSpec, headers: Headers) -> Caller:
     caller = Caller()
     async with caller_lookup():
         with _defer_user_check():
-            for step in get_hooks().callers:
+            for step in get_hooks().callers if steps is None else steps:
                 caller = await step.resolve(spec, headers, caller)
     if caller.pending_user_id is not None:
         raise ConfigurationError(

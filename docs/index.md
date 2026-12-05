@@ -10,7 +10,7 @@ hide:
 </h1>
 
 Bast is an async Python framework for building APIs. You write your **models**, **actions** and
-**policies** once. Bast serves them as a REST API and a GraphQL API through **one pipeline**: the
+**policies** once. Bast serves them as a REST API, a GraphQL API and AI tools (MCP) through **one pipeline**: the
 same validation, authorization, organization scoping, transaction, audit and events, whichever
 door a request comes through.
 
@@ -90,8 +90,8 @@ database, accounts and organizations.
 
 | | |
 |---|---|
-| **One definition, two APIs** | Every action and exposed model is served over REST (`/api`) and GraphQL (`/graphql`) with the same rules. See [REST and GraphQL doors](architecture/doors.md). |
-| **Opt-in features** | `database`, `auth`, `organizations`, `audit`, `jobs`, `mail` and `storage` are off until you list them. A feature that is off adds no code, routes or tables. See [Features](features/index.md). |
+| **One definition, two APIs** | Every action and exposed model is served over REST (`/api`) and GraphQL (`/graphql`) with the same rules. See [REST and GraphQL doors](architecture/doors.md). With `mcp` on, the actions you mark are also served to AI agents as tools: see [MCP](features/mcp.md) and [AI safety](ai-safety.md). |
+| **Opt-in features** | `database`, `auth`, `organizations`, `audit`, `jobs`, `mail`, `storage` and `mcp` are off until you list them. A feature that is off adds no code, routes or tables. See [Features](features/index.md). |
 | **Authorization by default** | Every action names a policy, and records are checked before your code runs. See [Policies](policies.md). |
 | **Multi-tenancy built in** | With `organizations` on, every record, role, file and job belongs to an organization, and queries are scoped for you. See [Tenant isolation](architecture/tenant-isolation.md). |
 | **Fails at start-up, not in production** | Misspelled features, missing settings and missing packages stop the app when it is built, with a message naming the fix. |

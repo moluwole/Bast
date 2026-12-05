@@ -37,7 +37,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("bast")
 
-FEATURES: tuple[str, ...] = ("observability", "database", "auth", "organizations", "audit", "jobs", "mail", "storage")
+FEATURES: tuple[str, ...] = (
+    "observability", "database", "auth", "organizations", "audit", "jobs", "mail", "storage", "mcp"
+)
 """Every feature module, in the order they are checked and installed (`observability` first, so its middleware
 is the outermost, outside CORS and rate limiting)."""
 

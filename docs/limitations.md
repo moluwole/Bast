@@ -4,8 +4,11 @@ Bast 2 is a first release. Know these before you depend on it. The list is group
 each limit. What Bast does not have at all (a middleware API, CORS, sessions, OAuth, WebSockets and the
 rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that exist but have an edge.
 
-- Eight features exist (`observability`, `database`, `auth`, `organizations`, `audit`, `jobs`, `mail`, `storage`).
+- Nine features exist (`observability`, `database`, `auth`, `organizations`, `audit`, `jobs`, `mail`, `storage`, `mcp`).
   Notifications and reports are planned, not built.
+- The `mcp` tool door has no approval step (a mutating tool runs straight away), serves tools only (no resources
+  or prompts), and has no OAuth sign-in for MCP clients yet: see [MCP](features/mcp.md#not-built-yet) and
+  [AI safety](ai-safety.md).
 - Bast runs one app per process. Settings, hooks, registries and the database configuration are
   process-wide, so a second `Bast(...)` in the same process replaces the first one's state
   ([build](architecture/build.md#consequences)).

@@ -8,8 +8,7 @@
 ## About Bast
 
 Bast 2 is an async Python framework. You define your models, actions and policies once, and Bast
-serves them as a REST API and a GraphQL API through one pipeline (an AI tool surface for agents
-is coming). Tenancy, authentication, authorization, audit and events are part of that pipeline, so
+serves them as a REST API, a GraphQL API and AI tools (MCP) through one pipeline. Tenancy, authentication, authorization, audit and events are part of that pipeline, so
 every door enforces the same rules without you wiring them up again. It gives you:
 
 - [Models, actions and policies defined once](docs/concepts.md#define-once), served over REST and GraphQL.
@@ -22,6 +21,7 @@ every door enforces the same rules without you wiring them up again. It gives yo
 - [Background jobs](https://bast.readthedocs.io/en/latest/features/jobs/), workers and [recurring jobs](https://bast.readthedocs.io/en/latest/features/scheduling/).
 - [Mail](https://bast.readthedocs.io/en/latest/features/mail/) through named mailers (SMTP, Mailgun, Resend, SES, failover).
 - [File storage](https://bast.readthedocs.io/en/latest/features/storage/) on local or S3-compatible disks, with expiring links.
+- [AI tools (MCP)](https://bast.readthedocs.io/en/latest/features/mcp/): the actions you mark, served to AI clients under the caller's own rights ([AI safety](https://bast.readthedocs.io/en/latest/ai-safety/)).
 - [Scripts, seeds and tests](docs/concepts.md#outside-actions-bastcontext) under the same rules.
 - [The `panther` command](https://bast.readthedocs.io/en/latest/cli/commands/) for projects, migrations, the server and workers.
 

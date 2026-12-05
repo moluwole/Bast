@@ -232,7 +232,7 @@ points](extension-points.md#internal-may-change)). Facts that matter when you re
 | `graphql` | The GraphQL door |
 | `job` | The job runner, for each attempt |
 | `internal` | Code that opens `bast.context(...)` itself, and Bast's own caller lookups for auth and organizations |
-| `tool` | Reserved. Nothing in Bast sets it, because Bast has no tool door. It is a valid value of the type, and storage's door check accepts it |
+| `tool` | The MCP tool door ([`mcp` feature](../features/mcp.md)) |
 
 ## Consequences
 

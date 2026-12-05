@@ -1,4 +1,4 @@
-"""End-to-end fixtures: the reference shop app (examples/shop), served over both doors.
+"""End-to-end fixtures: the reference shop app (examples/shop), served over three doors (REST, GraphQL, tools).
 
 The shared test domain (tests/support, ruling R7) declares models, actions and policies with the
 same names as the shop (`Customer`, `Order`, `approve_order`, `orders.approve`, ...), and every
@@ -8,6 +8,7 @@ everything when the package's tests are done. The per-test registry snapshots (t
 then restore to the shop's state after each test.
 """
 
+import asyncio
 import os
 import re
 import sys
@@ -16,17 +17,22 @@ from pathlib import Path
 from types import ModuleType
 
 import httpx
+import httpx2
 import pytest
+from mcp import Client
+from mcp.client.streamable_http import streamable_http_client
 from pydantic import SecretStr
 
 from bast import Bast, Settings, actions, events, policies
 from bast.database import engine as bast_db
 from bast import settings as bast_settings
 from bast.hooks import get_hooks
+from bast.mcp import PATH
 from bast.mail.transports.memory import MemoryTransport
 from bast.models import registry as models_registry
 from bast.models.base import Model
-from tests.e2e.doors import Door, Via
+from tests.support.mcp import running
+from tests.e2e.doors import Door, Via, tool_headers
 
 SECRET = SecretStr("e2e-tests-secret-key-at-least-32-bytes-long")
 SHOP_PACKAGE = "examples.shop"
@@ -127,10 +133,38 @@ async def client(app: Bast) -> AsyncIterator[httpx.AsyncClient]:
         yield c
 
 
-@pytest.fixture(params=["rest", "graphql"])
-def door(request: pytest.FixtureRequest, client: httpx.AsyncClient) -> Door:
+@pytest.fixture(params=["rest", "graphql", "tool"])
+async def door(request: pytest.FixtureRequest, app: Bast, client: httpx.AsyncClient) -> AsyncIterator[Door]:
+    """The shop through one door; the tool door holds one MCP client for the test (its other ops use REST)."""
     via: Via = request.param
-    return Door(client, via)
+    if via != "tool":
+        yield Door(client, via)
+        return
+    # The SDK client's task group must be entered and left in one task, which pytest-asyncio's setup
+    # and teardown are not: one task of ours owns the lifespan and the client for the whole test.
+    ready: asyncio.Future[Door] = asyncio.get_running_loop().create_future()
+    done = asyncio.Event()
+
+    async def hold() -> None:
+        try:
+            async with (
+                running(app),
+                httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://shop.test", event_hooks={"request": [tool_headers]}) as http,
+                Client(streamable_http_client(f"http://shop.test{PATH}", http_client=http)) as tools,
+            ):
+                ready.set_result(Door(client, via, tools))
+                await done.wait()
+        except BaseException as exc:
+            if not ready.done():
+                ready.set_exception(exc)
+            raise
+
+    holder = asyncio.create_task(hold())
+    try:
+        yield await ready
+    finally:
+        done.set()
+        await holder
 
 
 def token_in(body: str) -> str:

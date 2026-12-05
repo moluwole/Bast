@@ -1,7 +1,7 @@
 """The reference shop app (examples/shop), end to end through both doors.
 
-Every test takes the parametrised `door` fixture, so it runs once through REST and once through
-GraphQL with the same assertions. Organizations, users and roles are made with the built-in auth
+Every test takes the parametrised `door` fixture, so it runs once through REST, once through
+GraphQL and once through the tool door, with the same assertions. Organizations, users and roles are made with the built-in auth
 actions through the door under test (register, invite, accept, login, API keys).
 """
 
@@ -16,6 +16,7 @@ import pytest
 from bast import AuditEntry, Bast, on, run_action
 from bast import graphql as graphql_door
 from bast import rest as rest_door
+from bast.mcp import door as tool_door
 from bast._context import context, system
 from bast.jobs import run_pending
 from bast.mail.transports.memory import MemoryTransport
@@ -90,6 +91,17 @@ def test_shop_app_is_importable_as_instance_and_factory(shop: ModuleType) -> Non
     assert not {"delete_order", "update_customer", "delete_customer"} & names
 
 
+def test_shop_tools_say_what_cannot_be_undone(shop: ModuleType) -> None:
+    """The shop's two hand-written tools are the ones an agent can change things with: each tells the
+    agent what it does and what it cannot take back (the shop has no unapprove, and no order delete)."""
+    specs = {spec.name: spec for spec in shop.app.specs}
+    for name, does in (("approve_order", "approve"), ("checkout", "place")):
+        description = specs[name].tool_description
+        assert description is not None, name
+        assert does in description.lower(), description
+        assert "cannot be undone" in description, description
+
+
 # --- policies -----------------------------------------------------------------------------------------
 
 
@@ -141,8 +153,8 @@ async def test_status_is_never_client_input(door: Door, outbox: MemoryTransport)
     approval only happens through ApproveOrder and its policy."""
     shop = await open_shop(door, outbox, "acme")
     order = await place_order(door, shop, "50.00")
-    # REST validates the body (422); GraphQL has no such argument, so the query itself is refused.
-    refused_code = "validation_error" if door.via == "rest" else "bad_request"
+    # REST and the tool door validate the input (422); GraphQL has no such argument, so the query itself is refused.
+    refused_code = "bad_request" if door.via == "graphql" else "validation_error"
     before = len(await audit_entries())
 
     for member in (shop.clerk, shop.manager, shop.owner):
@@ -259,7 +271,8 @@ async def test_api_key_actor_audited_as_api_key(door: Door, outbox: MemoryTransp
     assert (await door.call("approve_order", key, id=order["id"])).ok()["status"] == "approved"
 
     [created_key] = await audit_entries(action="create_api_key")
-    assert created_key.actor_type == "user" and created_key.via == door.via
+    # Creating a key is no tool: the tool door sends it through REST.
+    assert created_key.actor_type == "user" and created_key.via == ("rest" if door.via == "tool" else door.via)
     assert issued["api_key"] not in str(created_key.inputs)
     entries = await audit_entries(action__in=["checkout", "approve_order"])
     assert [entry.action for entry in entries] == ["checkout", "approve_order"]
@@ -337,6 +350,7 @@ async def test_concurrent_requests_different_orgs(
 
     monkeypatch.setattr(rest_door, "run_action", counted)
     monkeypatch.setattr(graphql_door, "run_action", counted)
+    monkeypatch.setattr(tool_door, "run_action", counted)
 
     results = await asyncio.gather(*(door.call("list_orders", auth) for _, auth in callers))
 

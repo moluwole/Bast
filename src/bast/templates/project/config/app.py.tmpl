@@ -3,6 +3,9 @@
 Add a name to `features` to turn that feature on. A feature that needs settings or packages tells
 you which when the app starts.
 
+    "observability"  GET /ready (checks the database and Redis), job spans and metrics, and a pool gauge
+                     through OpenTelemetry. Needs `pip install 'Bast[otel]'`; READY_TIMEOUT (default 2).
+                     JSON logs (bast.logging) need no feature.
     "database"       models and the database. Needs DATABASE_URL and the driver's extra:
                        sqlite+aiosqlite:///app.db                   Bast[sqlite]
                        postgresql+asyncpg://user:pw@host/db         Bast[postgres]
@@ -18,6 +21,8 @@ you which when the app starts.
                      and MAIL_FROM_ADDRESS.
     "storage"        files on named disks with expiring links (local by default, DigitalOcean Spaces or
                      any S3-compatible service with `pip install 'Bast[s3]'`). Local disks need APP_KEY.
+    "mcp"            actions marked `tool = True` served to AI agents over MCP at /mcp. Needs
+                     `pip install 'Bast[mcp]'` and an ASGI server that runs the app's lifespan.
 """
 
 features: list[str] = []

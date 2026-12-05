@@ -196,7 +196,7 @@ async def test_401_gets_a_request_id(client: httpx.AsyncClient, otel: Telemetry)
 
 
 async def test_options_request_gets_a_request_id(client: httpx.AsyncClient) -> None:
-    # Not a CORS preflight: CORS is not on the middleware API yet.
+    # Not a CORS preflight (CORS is off here): a plain OPTIONS reaches the request middleware.
     response = await client.options("/api/obs-say", headers={"x-request-id": "pre-1"})
     assert response.headers["x-request-id"] == "pre-1"
 
@@ -318,3 +318,20 @@ async def test_feature_off_has_no_middleware() -> None:
     async with client_for(app) as c:
         response = await c.post("/api/obs-say")
     assert "x-request-id" not in response.headers
+
+
+async def test_cors_is_outside_and_answers_preflights_before_the_request_middleware(otel: Telemetry) -> None:
+    origin = "https://app.example.com"
+    app = Bast(modules=[APP], features=["observability"], settings=Settings(cors_allowed_origins=[origin]))
+    names = [entry.cls.__name__ for entry in app.middleware]
+    assert names.index("CorsLayer") == 0 and names.index("RequestTelemetry") == 1
+    before = count(otel, **{"http.request.method": "OPTIONS"})
+    async with client_for(app) as client:
+        preflight = await client.options(
+            "/api/obs-say", headers={"Origin": origin, "Access-Control-Request-Method": "POST"}
+        )
+        plain = await client.get("/api/obs-say", headers={"Origin": origin, "x-request-id": "cors-1"})
+    assert preflight.status_code == 204 and "x-request-id" not in preflight.headers
+    assert count(otel, **{"http.request.method": "OPTIONS"}) == before  # the preflight was never measured
+    assert plain.headers["x-request-id"] == "cors-1"  # the CORS layer passes the id through
+    assert plain.headers["access-control-allow-origin"] == origin

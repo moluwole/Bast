@@ -50,7 +50,8 @@ handler.
 - Otherwise (no header, or a value that is empty, longer than 64 characters or has any other
   character), Bast makes a new one: a random UUID as 32 hex characters.
 - The id comes back as the `X-Request-ID` header on every HTTP response: the `404` and `405` answers,
-  the `500`s, the answers to `OPTIONS` and the `/health` and `/ready` probes included. A header of that
+  the `500`s, the answers to `OPTIONS` and the `/health` and `/ready` probes included, but not a CORS
+  preflight that [built-in CORS](../how-to/cors.md#where-it-runs) answers, which never reaches it. A header of that
   name that your own code or middleware set on the response is replaced.
 - The same id is the `request_id` field of the [JSON log lines](#json-logs) written during the request,
   and the `bast.request_id` attribute of the request's [span](#spans). The field exists only with the
@@ -253,9 +254,11 @@ queues. Keep that output; it is your record of what ran.
 ## Where the middleware sits
 
 The request middleware is the outermost of the feature middleware (`observability` is the first
-feature), and feature middleware wraps the app's own `middleware=` entries. So the request id and the
-request span cover everything inside: your own middleware, including a CORS middleware that answers
-preflight requests, and Bast's JSON `500` answers. The action middleware is the outermost of the
+feature) except built-in CORS, which, when `CORS_ALLOWED_ORIGINS` is set, goes outside it. Feature
+middleware wraps the app's own `middleware=` entries. So the request id and the request span cover
+everything inside: your own middleware and Bast's JSON `500` answers. A CORS preflight is answered by
+the CORS layer before it reaches this middleware, so it has no request id, span or duration point; the
+CORS headers are added outside it, to every other response. The action middleware is the outermost of the
 feature action middleware, and your own action middleware runs inside it, so its time is part of the
 action span and `bast.action.duration`. See [Order](../features/middleware.md#order) and
 [Middleware from a feature](../features/middleware.md#middleware-from-a-feature).

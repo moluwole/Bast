@@ -78,8 +78,8 @@ links. All of it goes through the one pipeline. See [Architecture](../architectu
 
 ### What does it not do?
 
-Bast has no CORS handling, no rate limiting, no sessions or cookies, no OAuth or
-SSO, no email verification, no WebSockets or GraphQL subscriptions, no templating, no caching, no
+Bast has no rate limiting, no sessions or cookies, no OAuth or
+SSO, no WebSockets or GraphQL subscriptions, no templating, no caching, no
 translation (i18n) support and no test client. Planned but unbuilt: notifications, reports, and an
 approval step and OAuth sign-in for the AI tool door. Each has a line in [Not in Bast yet](not-yet.md), with what to use instead.
 
@@ -99,8 +99,8 @@ when `DEBUG` is on (`panther new` sets it in your local `.env`) or you set `GRAP
 
 ### Can a browser app on another domain call it?
 
-Yes, once your proxy answers the CORS preflight and adds the headers: Bast sends none. See
-[Reverse proxy and HTTPS](../deployment/reverse-proxy.md#cors-in-nginx).
+Yes. CORS is closed by default; set `CORS_ALLOWED_ORIGINS` to the front end's origin and Bast answers the
+preflight and adds the headers. See [Call Bast from a browser](../how-to/cors.md).
 
 ### How is access controlled?
 

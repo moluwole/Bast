@@ -15,6 +15,48 @@ the [quickstart](docs/quickstart.md) shows.
 
 ## Unreleased
 
+### Email verification adds a column and a table
+
+**Likelihood of impact: low.** Email verification is new and off by default. It adds a nullable column,
+`users.email_verified`, and a table, `email_verifications` (`user_id`, `email`, `purpose`, `generation`,
+`token_hash`, `expires_at`, `used_at`). Nothing about sign-in, registration or any policy changes until you
+set `EMAIL_VERIFICATION` to `optional` or `required`.
+
+- Run `panther migration:create` and `panther migration:run` **before** you deploy the new code.
+- A NULL `users.email_verified` counts as verified. Existing users, accounts registered while
+  `EMAIL_VERIFICATION` is `off`, and users made by seeds or scripts keep NULL and stay subject to nothing.
+  Only registering under `optional` or `required` stores `false`.
+- Setting `EMAIL_VERIFICATION` to anything but `off` needs the `mail` feature, or the app refuses to start.
+- `EMAIL_VERIFICATION_URL`, when set, must be an absolute `https` URL (plain `http` only to localhost).
+- The built-in policy is named `email.verified`. An app policy named `verified` is yours and unaffected.
+- Accepting an invitation stores an account it creates as verified; it no longer marks an existing
+  account verified.
+- Switching to `required` leaves access tokens already issued working for at most `ACCESS_TOKEN_TTL`
+  seconds. Refresh tokens are checked at once. API keys created by an unverified owner keep working.
+
+See [Email verification](docs/features/auth.md#email-verification).
+
+### `field(hidden=True)` is no longer accepted as input
+
+**Likelihood of impact: low.** A hidden field is now read-only unless you declare it
+`read_only=False`. The generated create and update, and `Model.input_model()`, no longer take it: a
+client that sends one gets a `422` (`validation_error`) on REST, and GraphQL answers with an error
+because the argument does not exist; an MCP tool's input schema no longer lists it and a call that
+sends it fails validation. Your own code can still set it.
+
+- A model exposed for `create` that has a hidden field with no default, and that is not `| None`,
+  now refuses to start with a `ConfigurationError`: a read-only field needs a default, since
+  clients cannot send it. Give the field a default or `| None`.
+- If clients are meant to send the value but never read it back (a PIN, a webhook secret), write
+  `field(hidden=True, read_only=False)`. That is the explicit opt-in for a write-only field. It makes
+  the field writable on both create and update, so use it only when every caller allowed to update
+  may also replace the secret.
+- `Model.input_model()`, as used in a custom action, no longer includes hidden fields. A custom action
+  that builds a record from it must set the hidden value in code, or the insert fails if the column
+  has no default.
+- `field(hidden=True, read_only=True)` keeps working and needs no change; the `read_only=True` is now
+  redundant.
+
 ### `DATABASE_URL` needs `@`, `#` and `?` percent-encoded on server databases
 
 **Likelihood of impact: low.** On PostgreSQL, MySQL, MariaDB and SQL Server, start-up now refuses a

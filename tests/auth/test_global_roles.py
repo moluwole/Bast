@@ -13,6 +13,7 @@ from pydantic import SecretStr
 from bast import Bast, Settings
 from bast import context as bast_context
 from bast._context import system
+from bast.audit import AuditEntry
 from bast.auth.models import User, UserRole
 from bast.database import engine as bast_db
 from bast.models import registry
@@ -163,6 +164,113 @@ async def test_global_manager_api_key_can_assign_roles(client: httpx.AsyncClient
     assert r.status_code == 200, r.text
     async with bast_context(actor=system("test"), org=None):
         assert [row.role for row in await UserRole.where(user_id=target_id).get()] == ["editor"]
+
+
+async def _create_key(client: httpx.AsyncClient, headers: dict[str, str], name: str, role: str) -> dict[str, Any]:
+    r = await client.post("/api/auth/api-keys", json={"name": name, "role": role}, headers=headers)
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+async def test_global_keys_can_be_listed_revoked_and_rotated(client: httpx.AsyncClient, grant: Grant) -> None:
+    owner_id, owner = await _register(client, "keymgr@example.com")
+    await grant(owner_id, "owner")
+    first = await _create_key(client, owner, "first", "editor")
+    second = await _create_key(client, owner, "second", "editor")
+
+    listed = await client.post("/api/auth/api-keys/list", headers=owner)
+    assert listed.status_code == 200, listed.text
+    assert [row["id"] for row in listed.json()] == [first["id"], second["id"]]
+    assert all("organization_id" not in row and "secret_hash" not in row for row in listed.json())
+
+    revoked = await client.post("/api/auth/api-keys/revoke", json={"id": first["id"]}, headers=owner)
+    assert revoked.status_code == 200, revoked.text
+    refused = await client.post("/api/publish", headers={"X-API-Key": first["api_key"]})
+    assert refused.status_code == 401
+    assert refused.json()["error"]["code"] == "unauthenticated"
+
+    rotated = await client.post("/api/auth/api-keys/rotate", json={"id": second["id"]}, headers=owner)
+    assert rotated.status_code == 200, rotated.text
+    assert (await client.post("/api/publish", headers={"X-API-Key": second["api_key"]})).status_code == 401
+    ok = await client.post("/api/publish", headers={"X-API-Key": rotated.json()["api_key"]})
+    assert ok.status_code == 200, ok.text
+    assert ok.json() == {"actor_type": "api_key", "roles": ["editor"]}
+
+
+async def test_global_admin_cannot_revoke_or_rotate_an_owner_key(client: httpx.AsyncClient, grant: Grant) -> None:
+    owner_id, owner = await _register(client, "keyowner2@example.com")
+    admin_id, admin = await _register(client, "keyadmin2@example.com")
+    await grant(owner_id, "owner")
+    await grant(admin_id, "admin")
+    key = await _create_key(client, owner, "root", "owner")
+
+    for verb in ("revoke", "rotate"):
+        r = await client.post(f"/api/auth/api-keys/{verb}", json={"id": key["id"]}, headers=admin)
+        assert r.status_code == 403, r.text
+    assert (await client.post("/api/auth/roles", json={"user_id": owner_id, "role": "owner"}, headers={"X-API-Key": key["api_key"]})).status_code == 200
+    r = await client.post("/api/auth/api-keys/revoke", json={"id": key["id"]}, headers=owner)
+    assert r.status_code == 200, r.text
+
+
+async def test_managing_keys_needs_a_global_manager(client: httpx.AsyncClient) -> None:
+    _, headers = await _register(client, "nokeys@example.com")
+    for verb, body in (("list", None), ("revoke", {"id": 1}), ("rotate", {"id": 1})):
+        r = await client.post(f"/api/auth/api-keys/{verb}", json=body, headers=headers)
+        assert r.status_code == 403, (verb, r.text)
+
+
+async def test_an_id_outside_the_key_range_is_a_validation_error(client: httpx.AsyncClient, grant: Grant) -> None:
+    owner_id, owner = await _register(client, "bigid@example.com")
+    await grant(owner_id, "owner")
+    for verb in ("revoke", "rotate"):
+        r = await client.post(f"/api/auth/api-keys/{verb}", json={"id": 2**63}, headers=owner)
+        assert r.status_code == 422, (verb, r.text)
+        assert r.json()["error"]["code"] == "validation_error"
+
+
+async def test_global_revoke_is_audited(client: httpx.AsyncClient, grant: Grant) -> None:
+    owner_id, owner = await _register(client, "audited@example.com")
+    await grant(owner_id, "owner")
+    key = await _create_key(client, owner, "gone", "editor")
+    assert (await client.post("/api/auth/api-keys/revoke", json={"id": key["id"]}, headers=owner)).status_code == 200
+    async with bast_context(actor=system("test"), org=None):
+        entries = await AuditEntry.where(action="revoke_api_key").get()
+    assert [(e.outcome, e.actor_type, e.actor_id, e.organization_id) for e in entries] == [
+        ("succeeded", "user", str(owner_id), None)
+    ]
+    assert entries[0].inputs == {"id": key["id"]}
+
+
+async def test_global_rotate_is_audited_without_the_new_key(client: httpx.AsyncClient, grant: Grant) -> None:
+    owner_id, owner = await _register(client, "rotaudit@example.com")
+    await grant(owner_id, "owner")
+    key = await _create_key(client, owner, "turn", "editor")
+    rotated = await client.post("/api/auth/api-keys/rotate", json={"id": key["id"]}, headers=owner)
+    assert rotated.status_code == 200, rotated.text
+    async with bast_context(actor=system("test"), org=None):
+        entries = await AuditEntry.where(action="rotate_api_key").get()
+    assert [(e.outcome, e.actor_type, e.actor_id, e.organization_id) for e in entries] == [
+        ("succeeded", "user", str(owner_id), None)
+    ]
+    assert entries[0].inputs == {"id": key["id"]}
+    assert rotated.json()["api_key"] not in str(entries[0].inputs)
+
+
+async def test_a_key_revoked_through_graphql_is_refused_over_rest(client: httpx.AsyncClient, grant: Grant) -> None:
+    owner_id, owner = await _register(client, "gql@example.com")
+    await grant(owner_id, "owner")
+    key = await _create_key(client, owner, "gql", "editor")
+    assert (await client.post("/api/publish", headers={"X-API-Key": key["api_key"]})).status_code == 200
+
+    r = await client.post(
+        "/graphql",
+        json={"query": "mutation ($id: Int!) { revokeApiKey(id: $id) }", "variables": {"id": key["id"]}},
+        headers=owner,
+    )
+    assert r.status_code == 200, r.text
+    assert "errors" not in r.json() and r.json()["data"]["revokeApiKey"] == {"ok": True}
+    refused = await client.post("/api/publish", headers={"X-API-Key": key["api_key"]})
+    assert refused.status_code == 401
 
 
 def test_user_role_table_absent_with_organizations(settings: Settings, fresh_process: None) -> None:

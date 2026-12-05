@@ -2,11 +2,14 @@
 
 Real environment variables override `.env`. Every setting is optional: each module checks the ones it needs."""
 
+import json
 import math
-from typing import Annotated, Final, Literal
+from typing import Annotated, Final, Literal, cast
 
 from pydantic import AfterValidator, BeforeValidator, Field, SecretStr
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+from bast._net import is_safe_endpoint
 
 
 DEFAULT_APP_URL: Final = "http://127.0.0.1:8000"
@@ -22,9 +25,43 @@ def _lock_timeout(value: float | None) -> float | None:
     return value
 
 
+def _verification_url(value: str | None) -> str | None:
+    if value is None:
+        return None
+    if value.count("{token}") != 1:
+        raise ValueError("EMAIL_VERIFICATION_URL must contain {token} exactly once")
+    # The link carries a token that proves an address: never a relative link, another scheme, or plain http
+    # to anything but this machine.
+    if not is_safe_endpoint(value):
+        raise ValueError(
+            "EMAIL_VERIFICATION_URL must be an absolute https URL (plain http only to localhost, 127.0.0.1 or ::1)"
+        )
+    return value
+
+
 def _empty_is_unset(value: object) -> object:
-    """`GRAPHQL_IDE=` (an empty value) reads as unset rather than as an invalid boolean."""
+    """An empty value (`GRAPHQL_IDE=`, `EMAIL_VERIFICATION_URL=`) reads as unset rather than as an invalid one."""
     return None if isinstance(value, str) and not value.strip() else value
+
+
+def _comma_list(value: object) -> object:
+    """`A, B,` (a comma-separated string, as an environment variable gives it) reads as `["A", "B"]`: items trimmed,
+    empties dropped. A string starting with `[` is read as a JSON list of strings instead (ValueError otherwise)."""
+    if not isinstance(value, str):
+        return value
+    items: object = value.split(",")
+    if value.strip().startswith("["):
+        try:
+            items = json.loads(value)
+        except ValueError:
+            raise ValueError("a value starting with '[' must be a JSON list of strings") from None
+        if not isinstance(items, list) or not all(isinstance(item, str) for item in cast("list[object]", items)):
+            raise ValueError("a value starting with '[' must be a JSON list of strings")
+    return [item.strip() for item in cast("list[str]", items) if item.strip()]
+
+
+CommaList = Annotated[list[str], NoDecode, BeforeValidator(_comma_list)]
+"""A list setting that takes a comma-separated string or a JSON list from the environment, or a list."""
 
 
 class Settings(BaseSettings):
@@ -57,6 +94,14 @@ class Settings(BaseSettings):
     """Seconds `/ready` waits for its dependency checks before it answers 503 (`READY_TIMEOUT`)."""
     access_token_ttl: int = 900
     refresh_token_ttl: int = 2_592_000
+    email_verification: Literal["off", "optional", "required"] = "off"
+    """Email verification (`EMAIL_VERIFICATION`, the `auth` feature with `mail`): `off`; `optional` (a
+    verification email is sent, nothing is blocked); `required` (an unverified user cannot sign in)."""
+    email_verification_url: Annotated[str | None, BeforeValidator(_empty_is_unset), AfterValidator(_verification_url)] = None
+    """The link mailed to verify an address (`EMAIL_VERIFICATION_URL`): an absolute https URL (plain http only to
+    localhost, 127.0.0.1 or ::1) containing `{token}` exactly once; unset (or empty), the mail carries the token alone."""
+    email_verification_ttl: int = Field(default=86400, ge=60)
+    """Seconds a verification token stays valid (`EMAIL_VERIFICATION_TTL`, a day; at least 60)."""
     mcp_token_default_ttl_days: int = Field(default=90, ge=1, le=3650)
     """Days a personal MCP token lasts when it is created without `expires_in_days` (1-3650; every token expires)."""
     organization_header: str = "X-Organization"
@@ -114,6 +159,16 @@ class Settings(BaseSettings):
     """Put the bucket in the URL path (`SPACES_ENDPOINT` pointing at MinIO without MINIO_DOMAIN) rather than the host name."""
     upload_max_bytes: int = 10 * 1024 * 1024
     """The largest file an upload may be (10 MB)."""
+    cors_allowed_origins: CommaList = []
+    """Origins whose pages may read responses (`CORS_ALLOWED_ORIGINS`); empty: CORS is off. Rules: `bast.cors`."""
+    cors_allowed_methods: CommaList = ["GET", "POST", "PUT", "PATCH", "DELETE"]
+    """Methods a preflight may ask for."""
+    cors_allowed_headers: CommaList = ["Authorization", "Content-Type"]
+    """Request headers a preflight may ask for; the organization header is always allowed too."""
+    cors_exposed_headers: CommaList = ["Retry-After"]
+    """Response headers a page may read."""
+    cors_max_age: int = Field(default=600, ge=0)
+    """Seconds a browser may cache a preflight answer."""
 
     @property
     def graphql_ide_enabled(self) -> bool:

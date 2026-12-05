@@ -1,7 +1,7 @@
 # Known limitations
 
 Bast 2 is a first release. Know these before you depend on it. The list is grouped by where you will meet
-each limit. What Bast does not have at all (CORS, rate limiting, sessions, OAuth, WebSockets and the
+each limit. What Bast does not have at all (rate limiting, sessions, OAuth, WebSockets and the
 rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that exist but have an edge.
 
 - Nine features exist (`observability`, `database`, `auth`, `organizations`, `audit`, `jobs`, `mail`, `storage`, `mcp`).
@@ -56,8 +56,6 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
 - Organization isolation holds for what goes through Bast's model API in a context. Raw SQL and
   statements you build yourself on the session are not filtered or checked
   ([tenant isolation](architecture/tenant-isolation.md#what-you-can-still-get-wrong)).
-- `field(hidden=True)` keeps a field out of outputs and list filters only; a model exposed for
-  `create`/`update` still accepts it as input.
 - Bast sets no transaction isolation level and has no optimistic locking: two actions that read then write
   the same row race, and the last one wins. SQL Server must have `READ_COMMITTED_SNAPSHOT` on.
 - Without `DATABASE_LOCK_TIMEOUT`, lock waits are not limited on PostgreSQL and SQL Server (SQL Server
@@ -74,9 +72,12 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
 
 - There is no rate limiting and no lockout on login, registration or password reset. Registration
   reveals whether an email is already registered.
-- No cookies or sessions, no email verification, no OAuth or single sign-on, no multi-factor
+- No cookies or sessions, no OAuth or single sign-on, no multi-factor
   authentication. See [Not in Bast yet](project/not-yet.md).
 - Rotating `APP_KEY` invalidates every outstanding access token.
+- Email verification has its own limits (access tokens and API keys are not re-checked, rare deadlocks
+  under concurrent confirms): see [Email verification](features/auth.md#email-verification) and the
+  auth [limitations](features/auth.md#limitations).
 - Policies can answer "may this actor touch this record?" only. They get neither the input values nor the
   request. Check input-dependent rules in `handle`.
 
@@ -118,9 +119,10 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
 
 ## Operations
 
-- There is no rate limiting and no CORS handling; put them in front (a proxy) or add them
-  yourself as [middleware](features/middleware.md). Action middleware cannot use the database, does
-  not run for jobs, and cannot change an action's input or result.
+- There is no rate limiting; put it in front (a proxy) or add it yourself as
+  [middleware](features/middleware.md). CORS is built in and closed by default
+  ([how](how-to/cors.md)). Action middleware cannot use the database, does not run for jobs, and
+  cannot change an action's input or result.
 - Bast sets no limit on the size of a request body, and none on how long a request action may run. The
   body of a `POST` or `PATCH` is read in full before the caller is resolved, so an unauthenticated
   request's body is read before it is refused. Set both limits in the proxy in front.

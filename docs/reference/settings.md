@@ -59,6 +59,9 @@ settings in your own code, call `bast.settings.get_settings()`.
 |---|---|---|---|---|
 | `ACCESS_TOKEN_TTL` | integer (seconds) | `900` | `auth` | Lifetime of an access token |
 | `REFRESH_TOKEN_TTL` | integer (seconds) | `2592000` | `auth` | Lifetime of a refresh token (30 days) |
+| `EMAIL_VERIFICATION` | `off`, `optional` or `required` | `off` | `auth` with `mail` | Whether registering verifies the address. `optional` mails a link and blocks nothing; `required` also returns no tokens and refuses login and refresh until verified. Anything but `off` without `mail` is refused at start-up |
+| `EMAIL_VERIFICATION_URL` | text | unset | `auth` with `mail` | The link mailed to verify an address. Must contain `{token}` exactly once and be an absolute `https` URL (plain `http` only to `localhost`, `127.0.0.1` or `[::1]`); an empty value reads as unset. Unset: the mail carries the bare token |
+| `EMAIL_VERIFICATION_TTL` | integer (seconds), at least 60 | `86400` | `auth` with `mail` | Lifetime of a verification link |
 | `MCP_TOKEN_DEFAULT_TTL_DAYS` | integer (days), 1 to 3650 | `90` | `mcp` with `auth` | Lifetime of a [personal MCP token](../features/mcp-tokens.md) created without `expires_in_days`. Every token expires |
 | `ORGANIZATION_HEADER` | text | `X-Organization` | `organizations` (and every app) | The request header that names the organization. On an app without `organizations`, sending it is a `422` |
 
@@ -114,6 +117,19 @@ settings in your own code, call `bast.settings.get_settings()`.
 | `SPACES_BUCKET` | text | none | `storage` | The bucket |
 | `SPACES_ENDPOINT` | text | none | `storage` | A custom S3-compatible endpoint, such as MinIO |
 | `SPACES_PATH_STYLE` | true or false | `false` | `storage` | Put the bucket in the URL path, not the host name. For a MinIO endpoint without a domain |
+
+## CORS
+
+Closed until `CORS_ALLOWED_ORIGINS` names an origin. The four list settings take a comma-separated value or
+a JSON list. See [Call Bast from a browser (CORS)](../how-to/cors.md).
+
+| Variable | Type | Default | Used by | Description |
+|---|---|---|---|---|
+| `CORS_ALLOWED_ORIGINS` | list | empty | every app | The origins whose pages may read responses: an exact origin, a `https://*.example.com` pattern, or `*`. Empty means CORS is off. A malformed entry, a pattern under a shared-hosting domain (`https://*.github.io`), a non-ASCII host (use punycode), a trailing dot, a backslash or port 0 is refused at start-up. With CORS on, every response carries `Vary: Origin` |
+| `CORS_ALLOWED_METHODS` | list | `GET, POST, PUT, PATCH, DELETE` | every app | The methods a preflight may ask for. Each must be a header token; `*` is refused |
+| `CORS_ALLOWED_HEADERS` | list | `Authorization, Content-Type` | every app | The request headers a preflight may ask for. `ORGANIZATION_HEADER` is always allowed too. Add `X-API-Key` for a page that sends an API key. Each must be a header token; `*` is refused |
+| `CORS_EXPOSED_HEADERS` | list | `Retry-After` | every app | The response headers a page may read. Each must be a header token; `*` alone exposes every response header |
+| `CORS_MAX_AGE` | integer, 0 or more | `600` | every app | Seconds a browser may cache a preflight answer |
 
 ## Observability
 

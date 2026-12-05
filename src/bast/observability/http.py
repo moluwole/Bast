@@ -1,7 +1,7 @@
 """The request middleware: a request id, one SERVER span per request, and the request duration.
 
-`RequestTelemetry` is the outermost feature middleware, so it sees every HTTP request, the probes and the JSON 500s
-included. Per request it
+`RequestTelemetry` is the outermost feature middleware after built-in CORS, so it sees every HTTP request, the probes
+and the JSON 500s included, except a CORS preflight, which the CORS layer answers before it. Per request it
 
 - accepts the caller's `X-Request-Id` if it is safe to log, else makes one, holds it as the current request id for the
   whole call (every log line of the request carries it) and puts it on the response;

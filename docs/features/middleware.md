@@ -163,12 +163,16 @@ leaves through it last. Bast places the two sources of request middleware like t
 
 ```mermaid
 flowchart LR
-    server[Server] --> feature["Features' middleware<br/>(Hooks.middleware)"]
+    server[Server] --> cors["Built-in CORS<br/>(when CORS_ALLOWED_ORIGINS is set)"]
+    cors --> feature["Features' middleware<br/>(Hooks.middleware)"]
     feature --> errors["Bast's JSON 500 handling"]
     errors --> app["Your middleware<br/>(middleware=...)"]
     app --> routing[Routing] --> door["REST / GraphQL / MCP /<br/>storage / health"]
 ```
 
+- **Built-in CORS**, when `CORS_ALLOWED_ORIGINS` is set, is the first feature middleware, outside every
+  other: it answers preflight requests before any other middleware sees them (see [Where it
+  runs](../how-to/cors.md#where-it-runs)).
 - **Your middleware** sits inside Bast's server-error handling and outside routing. An exception
   escaping it is logged and answered as Bast's usual JSON 500
   (`{"error": {"code": "internal_error", ...}}`), like any other unexpected error.
@@ -349,6 +353,7 @@ A feature module adds its own middleware in its `install`, through two fields of
 
 - `Hooks.middleware`: request middleware (`Middleware` entries). It wraps the whole app, outside Bast's
   JSON 500 handling and outside the app's own middleware, in the order the features are installed.
+  Built-in CORS, when on, goes before all of them, so it is the outermost.
 - `Hooks.action_middleware`: action middleware, outside the app's own.
 
 Both are checked by the same rules as yours, when the app is built. `bast.hooks` is
@@ -358,32 +363,20 @@ and it may change. In your app, use `middleware=` and `action_middleware=`.
 ## What builds on this
 
 The [`observability` feature](../deployment/observability.md) is built on this API. It adds a request
-middleware, the outermost of the features', that gives each HTTP request an id, a span and a duration,
-and an action middleware, the outermost of the features', that gives each action a span and a duration.
-Your own middleware runs inside both.
+middleware that gives each HTTP request an id, a span and a duration, and an action middleware, the
+outermost of the features', that gives each action a span and a duration. Its request middleware is the
+outermost of the features' after built-in CORS, so a preflight CORS answers gets none of them. Your own
+middleware runs inside both.
 
-CORS and rate limiting are planned as middleware on this API: CORS as request middleware answering
-preflight requests before routing, and per-caller rate limits as action middleware. Neither is built
-yet (see [Not in Bast yet](../project/not-yet.md)). Until then, add them yourself as above. For CORS,
-Starlette's own class works as it is:
+CORS is built in, on this API: set `CORS_ALLOWED_ORIGINS` and Bast adds its CORS layer as the first
+feature request middleware, the outermost of all, which answers preflight requests before any other
+middleware sees them and adds the CORS headers to every response (see [Call Bast from a
+browser](../how-to/cors.md#where-it-runs)). Do not also add a CORS middleware,
+such as Starlette's `CORSMiddleware`: two CORS layers would each add `Access-Control-Allow-Origin`, and
+browsers refuse a response that has two.
 
-```python
-from starlette.middleware.cors import CORSMiddleware
-
-from bast import Bast, Middleware
-
-app = Bast(
-    modules=["actions"],
-    middleware=[
-        Middleware(
-            CORSMiddleware,
-            allow_origins=["https://app.example.com"],
-            allow_methods=["*"],
-            allow_headers=["*"],
-        ),
-    ],
-)
-```
+Rate limiting is planned as middleware on this API: per-caller rate limits as action middleware. It is
+not built yet (see [Not in Bast yet](../project/not-yet.md)). Until then, add it yourself as above.
 
 ## Security considerations
 

@@ -18,7 +18,8 @@ features = ["database", "auth", "organizations", "audit", "mcp"]
 Needs: the [`mcp` feature](mcp.md) and [`auth`](auth.md) (and so `database`). Personal tokens add one
 table, `bast_mcp_tokens`: run `panther migration:create` and `panther migration:run` after turning them
 on. `MCP_TOKEN_DEFAULT_TTL_DAYS` (default 90, from 1 to 3650) is how many days a token lasts when it is
-created without `expires_in_days`.
+created without `expires_in_days`. `MCP_TOKEN_MAX_PER_USER` (default 25, from 1 to 1000) is how many live
+tokens one user may hold (see [the cap](#the-cap-on-live-tokens)).
 
 ## Create a token
 
@@ -45,6 +46,29 @@ the first eight characters (`prefix`), so a lost token cannot be shown again: re
 Only a signed-in user can create tokens; an API key cannot (the policy is `mcp_tokens.manage`). The same
 action is a GraphQL mutation.
 
+### The cap on live tokens
+
+A user may hold at most `MCP_TOKEN_MAX_PER_USER` live tokens (25 unless you change it; the setting must be
+between 1 and 1000, and there is no unlimited value). A token is live until it expires or is revoked: expired
+tokens do not count. The count is per user and, with `organizations`, per organization, so the same person
+can hold up to the cap in each organization; without `organizations` it is per user. Other users' tokens
+never count.
+
+At the cap, creating another token is refused with `422` and `validation_error`, and no token is created:
+
+```json
+{"error": {"code": "validation_error", "message": "You already have the maximum of 25 personal MCP tokens; revoke one first"}}
+```
+
+(Abbreviated; the number in the message is the configured cap.) Revoke a token you no longer use, or wait for
+one to expire, and create again. Tokens you already hold keep working. The check is not atomic: several create
+requests sent at the same moment just under the cap can all succeed, so a user can briefly end up a little
+over it. The cap limits abuse; it is not an exact count.
+
+Creating a token also deletes your own expired tokens in that organization, so their names can be reused and
+they no longer appear in the list. Other users' tokens, your tokens in other organizations, and tokens with no
+expiry are never touched.
+
 ## Give it to the client
 
 The client sends the token as the credential on every request:
@@ -60,7 +84,8 @@ the rest of the connection.
 ## List and revoke
 
 `POST /api/auth/mcp-tokens/list` (an empty JSON object as the body) returns your own tokens in the current
-organization: `id`, `name`, `prefix`, `created_at`, `expires_at`, never the token itself.
+organization: `id`, `name`, `prefix`, `created_at`, `expires_at`, never the token itself. Expired tokens stay
+in the list until you next create a token in that organization, which deletes them.
 `POST /api/auth/mcp-tokens/revoke` with `{"id": 3}` deletes one of them; an id that is not yours (or not in this
 organization) is `not_found`. Everyone manages only their own tokens; there is no listing of other people's.
 Revoke a token when its client is no longer used, and set a shorter `expires_in_days` for a token you
@@ -170,6 +195,7 @@ Neither the actor nor the credential name reaches the client. A refusal with no 
 | Setting | Default | Meaning |
 |---|---|---|
 | `MCP_TOKEN_DEFAULT_TTL_DAYS` | `90` | days a token lasts when created without `expires_in_days`; must be 1 to 3650 |
+| `MCP_TOKEN_MAX_PER_USER` | `25` | live (unexpired) tokens one user may hold, per organization with `organizations`; must be 1 to 1000 |
 
 ## Related
 

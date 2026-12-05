@@ -15,6 +15,20 @@ the [quickstart](docs/quickstart.md) shows.
 
 ## Unreleased
 
+### Personal MCP tokens are capped per user
+
+**Likelihood of impact: low.** With the `mcp` and `auth` features, a user can now hold at most
+`MCP_TOKEN_MAX_PER_USER` live (unexpired) personal MCP tokens, 25 by default, per organization (per user
+without `organizations`). A user who already holds that many cannot create another until they revoke one
+or one expires, and the attempt is refused with a `422` `validation_error`. Tokens that exist keep working.
+
+- To allow more, set `MCP_TOKEN_MAX_PER_USER` (1 to 1000; 0 and "unlimited" are refused at start-up).
+- Expired tokens do not count, so only users with 25 or more live tokens are affected.
+- Creating a token now deletes the caller's own expired tokens in that organization, so their names can be reused and
+  they no longer appear in the list.
+
+See [Personal MCP tokens](docs/features/mcp-tokens.md#the-cap-on-live-tokens).
+
 ### Email verification adds a column and a table
 
 **Likelihood of impact: low.** Email verification is new and off by default. It adds a nullable column,
@@ -73,6 +87,20 @@ the wrong host, or show part of the password in a connection error. SQLite URLs 
 
 The error names what to change and never shows the URL. See
 [Database notes](docs/features/database.md#database-notes).
+
+### Access tokens are signed with a derived key, so each is refused once
+
+**Likelihood of impact: high, with a small effect.** Access tokens are now signed with a key derived from `APP_KEY`
+(labelled `bast.auth`), not with `APP_KEY` itself. This is what lets a rotation keep tokens valid. The
+price is paid once, when you upgrade: every access token issued before the upgrade is refused.
+
+- Clients get a 401 and ask for a new access token with their refresh token. Refresh tokens are
+  unaffected, so nobody has to log in again.
+- Nothing to change in your code or settings. If you serve long-lived clients that do not refresh on a
+  401, tell them first.
+- The same release adds `APP_KEY_NEXT` and `APP_KEY_PREVIOUS`, `panther key:rotate`, `key:status`,
+  `key:reseal` and `jobs:reseal`, so later rotations do not repeat this. See
+  [Rotating `APP_KEY`](docs/deployment/configuration.md#rotating-app_key).
 
 ## Upgrading to 2.0 from 1.x
 

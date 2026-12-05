@@ -81,6 +81,10 @@ class Settings(BaseSettings):
 
     app_name: str = "Bast"
     app_key: SecretStr | None = None
+    app_key_next: SecretStr | None = None
+    """A staged APP_KEY (`APP_KEY_NEXT`): it only verifies and decrypts, so servers can learn it before it is promoted."""
+    app_key_previous: SecretStr | None = None
+    """Retired keys (`APP_KEY_PREVIOUS`, comma-separated) that still verify and decrypt; `bast.keys` parses them."""
     debug: bool = False
     database_url: str | None = None
     database_pool_size: int = Field(default=5, ge=1)
@@ -110,6 +114,8 @@ class Settings(BaseSettings):
     """Seconds a verification token stays valid (`EMAIL_VERIFICATION_TTL`, a day; at least 60)."""
     mcp_token_default_ttl_days: int = Field(default=90, ge=1, le=3650)
     """Days a personal MCP token lasts when it is created without `expires_in_days` (1-3650; every token expires)."""
+    mcp_token_max_per_user: int = Field(default=25, ge=1, le=1000)
+    """Live (unexpired) personal MCP tokens one user may hold, per organization when there are any (1-1000)."""
     organization_header: str = "X-Organization"
     max_page_size: int = 100
     default_page_size: int = 25

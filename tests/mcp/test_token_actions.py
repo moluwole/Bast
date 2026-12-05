@@ -328,3 +328,169 @@ async def test_without_organizations_token_names_are_unique_per_user(roleshop: B
     assert set(refused.json()["error"]["details"]) == {"name"}
     assert len(await rows(user_id=ada_id)) == 1
     assert (await create(roleshop, user(bo_id, None))).status_code == 200
+
+
+# --- the per-user cap -------------------------------------------------------------------------------------
+
+CAP = 3
+CAP_MESSAGE = f"You already have the maximum of {CAP} personal MCP tokens; revoke one first"
+
+
+def set_cap(app: Bast, monkeypatch: pytest.MonkeyPatch, cap: int = CAP) -> None:
+    monkeypatch.setattr(bast_settings, "_settings", app.settings.model_copy(update={"mcp_token_max_per_user": cap}))
+
+
+async def fill(app: Bast, headers: dict[str, str], count: int = CAP) -> list[int]:
+    ids: list[int] = []
+    for n in range(count):
+        response = await create(app, headers, name=f"t{n}")
+        assert response.status_code == 200, response.text
+        ids.append(response.json()["id"])
+    return ids
+
+
+async def expire_one(token_id: int) -> None:
+    async with context(actor=SYSTEM, org=None):
+        token = await McpToken.find_or_fail(token_id)
+        token.expires_at = datetime.now(UTC) - timedelta(minutes=1)
+        await token.save()
+
+
+def assert_capped(response: httpx.Response) -> None:
+    assert response.status_code == 422, response.text
+    error = response.json()["error"]
+    assert error["code"] == "validation_error"
+    assert error["message"] == CAP_MESSAGE
+    assert not error.get("details")
+
+
+async def test_create_is_refused_at_the_cap(shop: Bast, world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_cap(shop, monkeypatch)
+    headers = user(world.ada, world.org_a)
+    await fill(shop, headers)
+    assert_capped(await create(shop, headers, name="one-too-many"))
+    assert len(await rows(user_id=world.ada)) == CAP
+
+
+async def test_revoking_frees_a_slot(shop: Bast, world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_cap(shop, monkeypatch)
+    headers = user(world.ada, world.org_a)
+    ids = await fill(shop, headers)
+    assert_capped(await create(shop, headers, name="extra"))
+    assert (await revoke(shop, headers, ids[0])).json() == {"ok": True}
+    assert (await create(shop, headers, name="extra")).status_code == 200
+
+
+async def test_expired_tokens_do_not_count(shop: Bast, world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_cap(shop, monkeypatch)
+    headers = user(world.ada, world.org_a)
+    ids = await fill(shop, headers)
+    assert_capped(await create(shop, headers, name="extra"))
+    await expire_one(ids[0])
+    assert (await create(shop, headers, name="extra")).status_code == 200
+    assert_capped(await create(shop, headers, name="again"))
+
+
+async def test_tokens_without_expiry_count(shop: Bast, world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A row with no `expires_at` is live (the column is nullable), so it counts."""
+    from tests.support.mcp_tokens import make_token
+
+    set_cap(shop, monkeypatch)
+    for n in range(CAP):
+        await make_token(world.ada, world.org_a, name=f"forever{n}")
+    assert_capped(await create(shop, user(world.ada, world.org_a), name="extra"))
+
+
+async def test_the_cap_is_per_organization(shop: Bast, world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_cap(shop, monkeypatch)
+    await fill(shop, user(world.ada, world.org_b))
+    headers = user(world.ada, world.org_a)
+    assert (await create(shop, headers, name="in-a")).status_code == 200
+    await fill(shop, headers, CAP - 1)  # t0, t1: A now holds in-a, t0, t1
+    assert_capped(await create(shop, headers, name="extra"))
+    assert_capped(await create(shop, user(world.ada, world.org_b), name="extra"))
+
+
+async def test_other_users_tokens_do_not_count(shop: Bast, world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_cap(shop, monkeypatch)
+    await fill(shop, user(world.bo, world.org_a))
+    assert (await create(shop, user(world.ada, world.org_a), name="mine")).status_code == 200
+
+
+async def test_without_organizations_the_cap_is_per_user(roleshop: Bast, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_cap(roleshop, monkeypatch)
+    ada_id, bo_id = await _two_users()
+    ada, bo = user(ada_id, None), user(bo_id, None)
+    ids = await fill(roleshop, ada)
+    assert_capped(await create(roleshop, ada, name="extra"))
+    assert len(await rows(user_id=ada_id)) == CAP
+    assert (await create(roleshop, bo, name="bos")).status_code == 200  # another user's count is separate
+    await expire_one(ids[0])
+    assert (await create(roleshop, ada, name="extra")).status_code == 200  # an expired token does not count
+    assert (await revoke(roleshop, ada, ids[1])).json() == {"ok": True}
+    assert (await create(roleshop, ada, name="after-revoke")).status_code == 200
+
+
+# --- creating a token clears the caller's own expired ones --------------------------------------------------
+
+
+async def test_an_expired_tokens_name_can_be_reused(shop: Bast, world: World) -> None:
+    headers = user(world.ada, world.org_a)
+    old = (await create(shop, headers, name="laptop")).json()["id"]
+    await expire_one(old)
+    again = await create(shop, headers, name="laptop")
+    assert again.status_code == 200, again.text
+    [row] = await rows(name="laptop")  # the expired one is gone (SQLite may hand its id to the new row)
+    assert row.prefix == again.json()["prefix"]
+
+
+async def test_create_deletes_only_the_callers_expired_rows_in_this_organization(shop: Bast, world: World) -> None:
+    from tests.support.mcp_tokens import make_token
+
+    past = datetime.now(UTC) - timedelta(days=1)
+    await make_token(world.ada, world.org_a, name="mine", expires_at=past)
+    await make_token(world.ada, world.org_a, name="forever", expires_at=None)
+    await make_token(world.ada, world.org_b, name="other-org", expires_at=past)
+    await make_token(world.bo, world.org_a, name="bos", expires_at=past)
+    assert (await create(shop, user(world.ada, world.org_a), name="fresh")).status_code == 200
+    assert sorted(r.name for r in await rows()) == ["bos", "forever", "fresh", "other-org"]
+
+
+async def test_without_organizations_create_deletes_own_expired_rows(roleshop: Bast) -> None:
+    ada_id, bo_id = await _two_users()
+    ada = user(ada_id, None)
+    old = (await create(roleshop, ada, name="old")).json()["id"]
+    theirs = (await create(roleshop, user(bo_id, None), name="old")).json()["id"]
+    await expire_one(old)
+    await expire_one(theirs)
+    assert (await create(roleshop, ada, name="old")).status_code == 200
+    assert [r.id for r in await rows(id=theirs)] == [theirs]
+    assert await rows(id=old) == []
+
+
+# --- the cap over GraphQL, and at 1 -----------------------------------------------------------------------
+
+
+async def test_graphql_create_at_the_cap_is_refused(shop: Bast, world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_cap(shop, monkeypatch)
+    headers = user(world.ada, world.org_a)
+    await fill(shop, headers)
+    async with client(shop) as http:
+        response = await http.post(
+            "/graphql", json={"query": 'mutation { createMcpToken(name: "gql") }'}, headers=headers
+        )
+    body = response.json()
+    assert body["data"] is None or body["data"].get("createMcpToken") is None, body
+    [err] = body["errors"]
+    assert err["extensions"]["code"] == "validation_error"
+    assert err["message"] == CAP_MESSAGE
+    assert len(await rows(user_id=world.ada)) == CAP
+
+
+async def test_a_cap_of_one(shop: Bast, world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_cap(shop, monkeypatch, 1)
+    headers = user(world.ada, world.org_a)
+    assert (await create(shop, headers, name="first")).status_code == 200
+    refused = await create(shop, headers, name="second")
+    assert refused.status_code == 422
+    assert refused.json()["error"]["message"] == "You already have the maximum of 1 personal MCP tokens; revoke one first"

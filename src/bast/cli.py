@@ -24,7 +24,17 @@ zero-argument factory returning one. The current directory is importable, as wit
   `QUEUE_DRIVER=redis`) until SIGTERM or SIGINT; prints each entry (name, cron, time zone, next fire in UTC) on
   start and one line per job queued. Several schedulers may run: each fire is queued at most once
   (see docs/features/scheduling.md, "Once per fire").
-- `panther jobs:failed [--limit N]`: lists the parked jobs; `panther jobs:retry JOB_ID` queues one again.
+- `panther jobs:failed [--limit N]`: lists the parked jobs; `panther jobs:retry JOB_ID` queues one again,
+  re-signed with `APP_KEY` if a staged or previous key signed it; it refuses a job parked as
+  `EnvelopeRejected`, or one no configured key verifies (those are for `jobs:reseal`).
+- `panther jobs:reseal JOB_ID [--yes] [--old-key-stdin] [--show-inputs]`: after a leaked key was replaced,
+  shows one parked job (everything it claims marked unverified; a digest of each input, or with
+  `--show-inputs` the values; a mail job's recipients and subject, opened with the old APP_KEY typed
+  hidden or read from stdin, never its body), then, confirmed, re-signs it with `APP_KEY` and queues it
+  again (`bast.jobs.reseal.review_of`, `mail_review`, `reseal_one`).
+- `panther key:status`: after an APP_KEY rotation, counts the stored jobs that still need a staged or
+  previous key (never prints a key); `panther key:reseal` re-signs the waiting and parked ones with
+  `APP_KEY` (re-encrypting queued mail), each in a compare-and-set (`bast.jobs.reseal`).
 - `panther new NAME`: creates a project directory (kernel-only: no features on, a fresh `APP_KEY`,
   `DEBUG=true` in its `.env` but not in `.env.example`).
 - `panther create:model|action|policy NAME`: (`create:action` also writes the policy stub) writes `models/`, `actions/` or `policies/<name>.py`
@@ -36,7 +46,7 @@ zero-argument factory returning one. The current directory is importable, as wit
   A generated mailer must be registered: `register_transport` in app code, or a `bast.mail.transports` entry point.
 
 Commands that need a feature the app has off (`migration:*` need `database`, `users:grant`
-needs `auth`, `organizations:backfill` needs `organizations`, `worker`, `scheduler` and `jobs:*` need `jobs`) exit with code 2 and say which
+needs `auth`, `organizations:backfill` needs `organizations`, `worker`, `scheduler`, `jobs:*`, `key:status` and `key:reseal` need `jobs`) exit with code 2 and say which
 feature to add to `config/app.py`.
 
 Alembic's configuration is built in memory; no `alembic.ini` is written.
@@ -51,6 +61,7 @@ import os
 import re
 import secrets
 import signal
+import stat
 import sys
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
@@ -473,22 +484,38 @@ def _ddl_warning(database_url: str | None) -> str | None:
     return ddl_warning(make_url(database_url).get_backend_name())
 
 
-_KEY_LINE = re.compile(r"^APP_KEY=(.*)$", re.MULTILINE)
+def _env_line(name: str) -> re.Pattern[str]:
+    return re.compile(rf"^{re.escape(name)}=(.*)$", re.MULTILINE)
+
+
+def _env_value(text: str, name: str) -> str | None:
+    """The value of `name` in env-file `text` (stripped, quotes removed); None when the line is absent."""
+    found = _env_line(name).search(text)
+    return None if found is None else found.group(1).strip().strip("'\"")
+
+
+def _set_env_value(text: str, name: str, value: str | None) -> str:
+    """`text` with `name` set to `value` (appended when absent); None removes the line."""
+    found = _env_line(name).search(text)
+    if value is None:
+        if found is None:
+            return text
+        end = found.end() + 1 if text[found.end() : found.end() + 1] == "\n" else found.end()
+        return text[: found.start()] + text[end:]
+    line = f"{name}={value}"
+    if found is not None:
+        return text[: found.start()] + line + text[found.end() :]
+    return text + ("" if not text or text.endswith("\n") else "\n") + line + "\n"
 
 
 def _write_app_key(path: Path, *, force: bool) -> None:
     """Set `APP_KEY` in the env file `path` (created with mode 0600 when missing); never prints the key."""
     text = path.read_text(encoding="utf-8") if path.exists() else ""
-    existing = _KEY_LINE.search(text)
-    if existing is not None and existing.group(1).strip().strip("'\"") and not force:
+    if _env_value(text, "APP_KEY") and not force:
         raise click.ClickException(
             "APP_KEY is already set in .env; pass --force to replace it (this invalidates tokens)."
         )
-    line = f"APP_KEY={secrets.token_urlsafe(48)}"
-    if existing is not None:
-        text = text[: existing.start()] + line + text[existing.end() :]
-    else:
-        text = text + ("" if not text or text.endswith("\n") else "\n") + line + "\n"
+    text = _set_env_value(text, "APP_KEY", secrets.token_urlsafe(48))
     created = not path.exists()
     path.write_text(text, encoding="utf-8")
     if created:
@@ -501,6 +528,223 @@ def generate_key(force: bool) -> None:
     """Write a new random APP_KEY into ./.env."""
     _write_app_key(Path.cwd() / ".env", force=force)
     click.echo("Application key set in .env")
+
+
+_ROTATED_NAMES = ("APP_KEY", "APP_KEY_NEXT", "APP_KEY_PREVIOUS")
+
+
+def _keys_in_environment() -> list[str]:
+    """The key variables set in the real environment, named as they are set (matched ignoring case, as
+    settings read them). Such a variable wins over .env, so editing .env would change nothing."""
+    wanted = {name.lower() for name in _ROTATED_NAMES}
+    return sorted(name for name in os.environ if name.lower() in wanted)
+
+
+def _env_problem(text: str) -> str | None:
+    """Why key:rotate must not edit env-file `text`, or None. It edits one plain `NAME=value` line per key
+    name, so it refuses a name set twice (the last line wins, in a form it might not rewrite), a line in
+    another form (`export NAME=`, spaces around `=`, another case, indented, a trailing comment, a
+    variable reference), and a line it would find inside another variable's quoted value. Names only,
+    never values."""
+    import io
+
+    from dotenv import dotenv_values
+    from dotenv.parser import parse_stream
+
+    effective = dotenv_values(stream=io.StringIO(text))
+    bindings = [
+        (name, binding)
+        for binding in parse_stream(io.StringIO(text))
+        for name in _ROTATED_NAMES
+        if binding.key is not None and binding.key.lower() == name.lower()
+    ]
+    found: dict[str, int] = {}
+    for name, _ in bindings:
+        found[name] = found.get(name, 0) + 1
+        if found[name] > 1:
+            return f"{name} is set more than once in .env (the last one wins): keep one {name}= line, by hand"
+    for name, binding in bindings:
+        line = binding.original.string.strip("\r\n")
+        if not re.fullmatch(rf"{re.escape(name)}=[^\r\n]*", line) or _env_value(line, name) != effective.get(name):
+            return (
+                f"The {name} line in .env is in a form key:rotate does not edit (it edits plain {name}=value "
+                "lines: no export, no spaces around =, no comment after the value): fix it by hand"
+            )
+    for name in _ROTATED_NAMES:
+        if len(_env_line(name).findall(text)) != found.get(name, 0):
+            return f"A {name}= line in .env is part of another value: fix the file by hand"
+    return None
+
+
+def _effective_env(path: Path) -> dict[str, str | None]:
+    """What settings will read from the env file at `path` (python-dotenv, as pydantic-settings reads it)."""
+    from dotenv import dotenv_values
+
+    return dict(dotenv_values(path, encoding="utf-8"))
+
+
+def _write_env_file(path: Path, text: str) -> tuple[int, int]:
+    """Replace the env file at `path` with `text` in one step, private: written to a temporary file
+    beside it (mode 0600, or the file's own mode with group and other bits cleared), synced, then
+    renamed over it, so a failure part-way leaves the old file whole and no reader sees half a file.
+    A symbolic link is followed (its target is replaced; the link stays). The new file belongs to
+    whoever runs this. Returns the file's mode before and after."""
+    import tempfile
+
+    path = path.resolve()
+    mode = stat.S_IMODE(path.stat().st_mode)
+    private = mode & 0o700 or 0o600
+    descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="") as file:
+            os.chmod(temporary, private)  # by path: os.fchmod is POSIX-only before Python 3.13
+            file.write(text)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        Path(temporary).unlink(missing_ok=True)
+        raise
+    return mode, private
+
+
+@main.command("key:rotate")
+@click.option(
+    "--stage",
+    is_flag=True,
+    help="Write a new key to APP_KEY_NEXT (step one of a rotation).",
+)
+@click.option(
+    "--leaked",
+    is_flag=True,
+    help="Replace a leaked APP_KEY now. The old key is not kept, nor (unless --keep-previous) any previous key.",
+)
+@click.option(
+    "--keep-previous",
+    is_flag=True,
+    help="With --leaked: keep the APP_KEY_PREVIOUS keys other than the leaked one. Kept keys stay fully trusted "
+    "(they still verify and decrypt): keep them only if you are sure they were not exposed.",
+)
+@click.option("--yes", is_flag=True, help="With --leaked: do not ask before replacing the key (for scripts).")
+def key_rotate(stage: bool, leaked: bool, keep_previous: bool, yes: bool) -> None:
+    """Rotate APP_KEY in ./.env: stage a new key, promote it, or replace a leaked one.
+
+    Refuses, changing nothing, when a key is set in the real environment (it would win over .env) or
+    when .env sets a key twice or in a form it does not edit. Never prints a key."""
+    from bast.keys import split_keys
+    from bast.modules.auth import MIN_APP_KEY_BYTES
+
+    if stage and leaked:
+        raise click.UsageError("--stage and --leaked cannot be used together.")
+    if (keep_previous or yes) and not leaked:
+        raise click.UsageError("--keep-previous and --yes go with --leaked only.")
+    in_environment = _keys_in_environment()
+    if in_environment:
+        raise click.ClickException(
+            f"{', '.join(in_environment)} is set in the environment, which wins over .env: key:rotate cannot "
+            "rotate it. Set APP_KEY, APP_KEY_NEXT and APP_KEY_PREVIOUS where the environment is set, or unset "
+            "them there and keep the keys in .env"
+        )
+    path = Path.cwd() / ".env"
+    if not path.exists():
+        raise click.ClickException("No ./.env to rotate; run `panther generate:key` first.")
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:  # unreadable to this user: the reason, never the content
+        raise click.ClickException(f"Could not read .env ({type(exc).__name__}): nothing was changed") from None
+    problem = _env_problem(text)
+    if problem is not None:
+        raise click.ClickException(f"{problem}. Nothing was changed")
+    current = _env_value(text, "APP_KEY")
+    if not current:
+        raise click.ClickException("No APP_KEY in ./.env to rotate; run `panther generate:key` first.")
+    staged = _env_value(text, "APP_KEY_NEXT")
+    previous = split_keys(_env_value(text, "APP_KEY_PREVIOUS") or "")
+    if stage:
+        if staged:
+            raise click.ClickException(
+                "A key is already staged in APP_KEY_NEXT; run `panther key:rotate` to promote it."
+            )
+        text = _set_env_value(text, "APP_KEY_NEXT", secrets.token_urlsafe(48))
+        lines = [
+            "New key staged in .env as APP_KEY_NEXT.",
+            "Next: restart every process (staggered is fine), then run `panther key:rotate`.",
+        ]
+    elif leaked:
+        kept = [key for key in previous if key != current] if keep_previous else []
+        _confirm_leak(yes)
+        text = _set_env_value(text, "APP_KEY", secrets.token_urlsafe(48))
+        text = _set_env_value(text, "APP_KEY_PREVIOUS", ",".join(kept) or None)
+        text = _set_env_value(text, "APP_KEY_NEXT", None)
+        lines = ["APP_KEY replaced in .env; the old key was not kept."]
+        removed = len(previous) - len(kept)
+        lines.append(f"Removed {removed} previous {'key' if removed == 1 else 'keys'} from APP_KEY_PREVIOUS.")
+        if kept:
+            lines.append(
+                f"Kept {len(kept)} previous {'key' if len(kept) == 1 else 'keys'} in APP_KEY_PREVIOUS: "
+                "they stay fully trusted (they still verify and decrypt). Keep them only if you are sure "
+                "they were not exposed; otherwise run `panther key:rotate --leaked` again without --keep-previous."
+            )
+        lines.append(
+            "Next: stop every process and restart them together, then run `panther jobs:failed` and "
+            "`panther jobs:reseal JOB_ID` to review parked jobs."
+        )
+    else:
+        if not staged:
+            raise click.ClickException("No key is staged; run `panther key:rotate --stage` first.")
+        if len(staged.encode()) < MIN_APP_KEY_BYTES or staged == current:
+            raise click.ClickException(
+                f"APP_KEY_NEXT is shorter than {MIN_APP_KEY_BYTES} bytes or the same as APP_KEY: fix it by hand, "
+                "or run `panther key:rotate --leaked` to replace APP_KEY outright. Nothing was changed"
+            )
+        if "," in current or current != current.strip():
+            raise click.ClickException(
+                "APP_KEY has a comma or surrounding spaces, so it would not survive the move into the "
+                "comma-separated APP_KEY_PREVIOUS: fix it by hand, or run `panther key:rotate --leaked` to "
+                "replace it outright. Nothing was changed"
+            )
+        kept_keys = ",".join((current, *(key for key in previous if key not in (current, staged))))
+        text = _set_env_value(text, "APP_KEY", staged)
+        text = _set_env_value(text, "APP_KEY_PREVIOUS", kept_keys)
+        text = _set_env_value(text, "APP_KEY_NEXT", None)
+        lines = [
+            "Staged key promoted to APP_KEY in .env; the old key moved to APP_KEY_PREVIOUS.",
+            "Next: restart every process (staggered is fine), then run `panther key:reseal`, then `panther key:status`.",
+        ]
+    expected = {name: _env_value(text, name) for name in _ROTATED_NAMES}
+    if _env_problem(text) is not None:  # never write what this command would itself refuse to read
+        raise click.ClickException("key:rotate could not edit .env safely: fix it by hand. Nothing was changed")
+    try:
+        before, after = _write_env_file(path, text)
+    except OSError as exc:  # the file's path and the reason, never its content
+        raise click.ClickException(f"Could not write .env ({type(exc).__name__}): it was left as it was") from None
+    if before & 0o077:  # group or other bits were set: say what they were and what was written
+        click.echo(
+            f".env was open to other users: its permissions were changed from {before:04o} to {after:04o} (owner only)."
+        )
+    effective = _effective_env(path)
+    if any(effective.get(name) != value for name, value in expected.items()):
+        raise click.ClickException(
+            ".env was written but does not read back as key:rotate wrote it: check the APP_KEY, APP_KEY_NEXT "
+            "and APP_KEY_PREVIOUS lines by hand before restarting anything"
+        )
+    click.echo("\n".join(lines))
+
+
+def _confirm_leak(yes: bool) -> None:
+    """Before a leak rotation: say that queued mail needs the old key to be resealed, and ask. `--yes`
+    skips the question; without a terminal and without `--yes` it refuses rather than guess."""
+    click.echo(
+        "Queued mail was sealed with the current APP_KEY: resealing it later (`panther jobs:reseal`) needs "
+        "that old key, and this replaces it. If mail is queued, copy the current APP_KEY from .env somewhere "
+        "safe first."
+    )
+    if yes:
+        return
+    if not _stdin_is_terminal():
+        raise click.ClickException("No terminal to confirm on: pass --yes to replace the key. Nothing was changed")
+    if not _confirmed("Replace APP_KEY now?"):
+        raise click.ClickException("Not replaced: .env is unchanged")
 
 
 # (template under templates/project, path in the new project)
@@ -1072,29 +1316,317 @@ class _JobIdCommand(click.Command):
     scheduler or chosen by the caller can too); click would read `-MjXtloV...` as options. Every
     other argument is an id here, so this puts "--" in front of them. Left as they are: args that
     already start with "--" (`-- JOB_ID`, or a lone `--`, which is a missing JOB_ID) and args that
-    ask for `--help` anywhere (no job id is ever exactly "--help")."""
+    ask for `--help` anywhere (no job id is ever exactly "--help").
+
+    The command's own flags (`--yes`) are still read as flags anywhere before a "--": an arg that is
+    exactly one of them is moved in front. Only flags: an option that takes a value is not supported."""
 
     def parse_args(self, ctx: click.Context, args: list[str]) -> list[str]:
         help_names = set(self.get_help_option_names(ctx))
-        as_given = (args and args[0] == "--") or any(arg in help_names for arg in args)
-        return super().parse_args(ctx, args if as_given else ["--", *args])
+        if any(arg in help_names for arg in args):
+            return super().parse_args(ctx, args)
+        flags = {
+            name for param in self.params if isinstance(param, click.Option) and param.is_flag for name in param.opts
+        }
+        end = args.index("--") if "--" in args else len(args)
+        before, after = args[:end], args[end + 1 :]
+        options = [arg for arg in before if arg in flags]
+        rest = [arg for arg in before if arg not in flags]
+        return super().parse_args(ctx, [*options, "--", *rest, *after])
 
 
 @main.command("jobs:retry", cls=_JobIdCommand)
 @click.argument("job_id")
 @click.pass_context
 def jobs_retry(ctx: click.Context, job_id: str) -> None:
-    """Queue the parked job JOB_ID again, its attempts reset."""
+    """Queue the parked job JOB_ID again, its attempts reset.
+
+    Only a job whose envelope a configured key verifies, re-signed with APP_KEY if another key
+    signed it; a refused one (EnvelopeRejected) is for `jobs:reseal`, which shows it for review first."""
     spec, app = _queue_app(ctx, what=_MEMORY_COMMAND)
-    if not _run_queue_command(app, spec, _requeue(job_id), "Could not queue the job again"):
-        raise click.ClickException("No parked job with that id")
+    _run_queue_command(app, spec, _requeue(job_id), "Could not queue the job again")
     click.echo(f"Queued {_clean_field(job_id)} again with its attempts reset")
 
 
-async def _requeue(job_id: str) -> bool:
+async def _requeue(job_id: str) -> None:
+    """Queue the parked job again, re-signed with the current key first if a staged or previous key
+    signed it. Each refusal (ClickException) says which case it is, and changes nothing:
+
+    - no job with that id is parked; or one is, but its entry is not a job envelope (nothing to queue);
+    - the job was refused for its envelope (EnvelopeRejected), or no configured key verifies it now:
+      re-signing it unseen could vouch for a forgery, so it is left parked for `jobs:reseal`;
+    - it changed between reading and re-signing it, or someone queued it again first."""
+    from bast.jobs.envelope import REJECTED, sign, signed_with_current, verify
     from bast.jobs.runtime import runtime
 
-    return await runtime().driver.requeue(job_id)
+    driver = runtime().driver
+    shown = _clean_field(job_id)
+    found = await driver.parked_envelope(job_id)
+    if found is None:
+        if await driver.is_parked(job_id):
+            raise click.ClickException(
+                f"Job {shown} is parked, but its entry is not a job envelope: it cannot be retried (or resealed), "
+                "as there is no job to run"
+            )
+        raise click.ClickException("No parked job with that id")
+    envelope, status = found
+    if status.error == REJECTED:
+        raise click.ClickException(
+            f"Job {shown} was refused for its envelope when it ran (EnvelopeRejected): it was not queued again. "
+            f"Review it with `panther jobs:reseal {shown}`"
+        )
+    if not verify(envelope):
+        raise click.ClickException(
+            f"Job {shown}: no configured key verifies its envelope, so it may be forged: it was not queued again. "
+            f"Review it with `panther jobs:reseal {shown}`"
+        )
+    if not signed_with_current(envelope) and not await driver.replace_envelope(envelope, sign(envelope)):
+        raise click.ClickException(
+            f"Job {shown} changed while it was being re-signed: it was not queued again. "
+            "Check `panther jobs:failed` and try again"
+        )
+    if not await driver.requeue(job_id):
+        raise click.ClickException(
+            f"Job {shown} is no longer parked: someone else already queued it again (or removed it) meanwhile"
+        )
+
+
+@main.command("jobs:reseal", cls=_JobIdCommand)
+@click.argument("job_id")
+@click.option("--yes", is_flag=True, help="Do not ask before re-signing (for scripts). The job is still shown.")
+@click.option(
+    "--old-key-stdin",
+    is_flag=True,
+    help="For a mail.send job, read the old APP_KEY from the first line of standard input instead of a hidden prompt "
+    "(on a terminal it is still asked for hidden).",
+)
+@click.option(
+    "--show-inputs",
+    is_flag=True,
+    help="Show the job's input values (cleaned, cut short) instead of a digest of each. "
+    "A mail.send job's sealed message is never shown.",
+)
+@click.pass_context
+def jobs_reseal(ctx: click.Context, job_id: str, yes: bool, old_key_stdin: bool, show_inputs: bool) -> None:
+    """Show the parked job JOB_ID, then re-sign it with APP_KEY and queue it again.
+
+    For a job refused for its signature (EnvelopeRejected) after a leaked key was replaced: what it
+    claims is shown, marked unverified, and it is re-signed only once you confirm. A mail.send job's
+    message needs the old APP_KEY, asked for hidden (or read with --old-key-stdin), used for this run
+    only and never printed."""
+    spec, app = _queue_app(ctx, what=_MEMORY_COMMAND)
+    _run_queue_command(
+        app,
+        spec,
+        _reseal_reviewed(job_id, yes=yes, old_key_stdin=old_key_stdin, show_inputs=show_inputs),
+        "Could not reseal the job",
+    )
+
+
+def _stdin_is_terminal() -> bool:
+    return sys.stdin.isatty()
+
+
+_SHOWN_INPUT = 60
+"""The most characters of one input value `jobs:reseal --show-inputs` prints."""
+
+
+def _shown_value(value: str) -> str:
+    """An input's JSON for one line: control characters and whitespace but plain spaces as "?", cut short."""
+    from bast.jobs.worker import clean
+
+    cleaned = " ".join(clean(word) for word in value[: _SHOWN_INPUT + 1].split(" "))
+    return cleaned if len(cleaned) <= _SHOWN_INPUT else cleaned[:_SHOWN_INPUT] + "..."
+
+
+async def _reseal_reviewed(job_id: str, *, yes: bool, old_key_stdin: bool, show_inputs: bool = False) -> None:
+    """Show the parked job, then (confirmed, or `--yes`) re-sign exactly what was shown and queue it.
+
+    A mail job is shown first, then the old key is asked for (only if no configured key opens its
+    message), then its recipients and subject. Every refusal leaves the job as it was: not parked, a
+    mail message the key given does not open, declined, or the job changed between the read and the
+    write (a compare-and-set on the envelope read, so what is re-signed is what was reviewed)."""
+    from bast.jobs.envelope import REJECTED, verify
+    from bast.jobs.reseal import MAIL_JOB, SEALED, MessageNotOpened, mail_review, reseal_one, review_of
+    from bast.jobs.runtime import runtime
+
+    shown = _clean_field(job_id)
+    driver = runtime().driver
+    found = await driver.parked_envelope(job_id)
+    if found is None:
+        raise click.ClickException(
+            f"Job {shown} is not parked (or not a job): only a parked job can be resealed. See `panther jobs:failed`"
+        )
+    envelope, status = found
+    review = review_of(envelope, status)
+    click.echo(f"Job: {_clean_field(review.job_id)}")
+    click.echo(f"Name (unverified): {_clean_field(review.name)}")
+    click.echo(f"Queue (unverified): {_clean_field(review.queue)}")
+    click.echo(f"Enqueued at (unverified): {_finished_time(review.enqueued_at)}")
+    click.echo(f"Attempts (unverified): {review.attempts}")
+    click.echo(f"Parked as (unverified): {_clean_field(status.state)} {_clean_field(status.error)}")
+    click.echo(f"Actor (unverified): {_clean_field(review.claimed_actor)}")
+    organization = "-" if review.claimed_organization is None else str(review.claimed_organization)
+    click.echo(f"Organization (unverified): {organization}")
+    if show_inputs:
+        inputs = ", ".join(
+            f"{_clean_field(name)}={value if value == SEALED else _shown_value(value)}"
+            for name, value in review.input_values
+        )
+        click.echo(f"Inputs (unverified): {inputs or '-'}")
+    else:
+        inputs = ", ".join(f"{_clean_field(name)}={digest}" for name, digest in review.input_digests)
+        click.echo(f"Inputs (unverified, sha256 digests): {inputs or '-'}")
+    mail_keys: tuple[bytes, ...] = ()
+    if envelope.name == MAIL_JOB:
+        try:
+            try:
+                mail = mail_review(envelope)
+            except MessageNotOpened:
+                mail_keys = (_old_mail_key(old_key_stdin),)
+                mail = mail_review(envelope, mail_keys=mail_keys)
+        except ValueError as exc:
+            raise click.ClickException(f"{exc}: nothing was changed") from None
+        recipients = ", ".join(
+            _clean_field(address) if kind == "to" else f"{_clean_field(address)} ({kind})"
+            for kind, address in mail.recipients
+        )
+        click.echo(f"Recipients (unverified): {recipients}")
+        click.echo(f"Subject (unverified): {_clean_words(mail.subject)}")
+    if not verify(envelope):
+        click.echo(
+            "No configured key verifies this job: what it claims may be forged (anyone who held the old key "
+            "could have written it). Queue it again only if you expected exactly this job"
+        )
+    elif status.error == REJECTED:
+        click.echo("A configured key verifies this job now, though it was refused for its envelope when it ran")
+    else:
+        click.echo(f"A configured key verifies this job: `panther jobs:retry {shown}` would also queue it again")
+    if not yes and not _confirmed("Re-sign with the current key and queue it again?"):
+        raise click.ClickException(f"Not queued: job {shown} is still parked, unchanged")
+    if not await reseal_one(driver, envelope, mail_keys=mail_keys):
+        raise click.ClickException(
+            f"Job {shown} changed, or left the parked jobs, while it was being reviewed: it was not queued again "
+            f"by this command. Check `panther jobs:failed`, and run `panther jobs:reseal {shown}` to review it as it is now"
+        )
+    click.echo(f"Re-signed {shown} with APP_KEY and queued it again")
+
+
+def _confirmed(question: str) -> bool:
+    """`click.confirm`, default no; no answer at all (end of input, Ctrl-C) is no."""
+    try:
+        return click.confirm(question, default=False)
+    except click.Abort:
+        return False
+
+
+def _old_mail_key(from_stdin: bool) -> bytes:
+    """The mail key derived from the old APP_KEY the operator gives: the first line of standard input
+    (`--old-key-stdin`, when standard input is not a terminal), or a hidden prompt on a terminal. Surrounding whitespace is dropped (a pasted
+    key often ends in a newline). The key is never echoed or quoted, and only its derived mail key leaves
+    here. Without a terminal or `--old-key-stdin` it fails at once rather than wait on input."""
+    from bast.mail.sealed import mail_key_from
+
+    if from_stdin and not _stdin_is_terminal():
+        raw = sys.stdin.readline()
+    elif _stdin_is_terminal():  # even with --old-key-stdin: read on a terminal, a key would echo
+        click.echo("This mail job's message opens only with the old APP_KEY (used for this run only, never stored)")
+        try:
+            raw = click.prompt("Old APP_KEY", hide_input=True, show_default=False)
+        except click.Abort:
+            raise click.ClickException("No old APP_KEY given: nothing was changed") from None
+    else:
+        raise click.ClickException(
+            "This mail job's message opens only with the old APP_KEY, read from a terminal (hidden) or, "
+            "with --old-key-stdin, from the first line of standard input: nothing was changed"
+        )
+    try:
+        return mail_key_from(raw.strip())
+    except ValueError as exc:  # names the minimum length, never the value
+        raise click.ClickException(f"{exc}: nothing was changed") from None
+
+
+def _clean_words(text: str | None) -> str:
+    """Like `_clean_field`, but plain spaces stay (a subject reads as one); other whitespace and
+    control characters still become "?"."""
+    if not text:
+        return "-"
+    from bast.jobs.worker import clean
+
+    return " ".join(clean(word) for word in text.split(" "))[:200]
+
+
+@main.command("key:status")
+@click.pass_context
+def key_status(ctx: click.Context) -> None:
+    """Report what in the queue still needs a staged or previous APP_KEY (counts, never keys)."""
+    from bast.storage.base import MAX_LINK_LIFETIME
+
+    spec, app = _queue_app(ctx, what=_MEMORY_COMMAND)
+    report = _run_queue_command(app, spec, _key_report(), "Could not read the queue")
+    click.echo(f"Staged key: {'yes' if report.staged else 'no'}")
+    click.echo(f"Previous keys: {report.previous}")
+    click.echo(f"Jobs signed with APP_KEY: {report.current}")
+    click.echo(f"Jobs that need a previous key (ready, delayed or parked): {report.old_key_only}")
+    click.echo(f"Jobs that need a previous key (in flight): {report.in_flight_old}")
+    click.echo(f"Jobs no configured key verifies: {report.unverifiable}")
+    click.echo(f"{_UNOPENABLE_MAIL}: {report.unopenable}")
+    if report.old_key_only or report.in_flight_old:
+        click.echo(
+            "Not yet: run `panther key:reseal` (a job in flight moves to APP_KEY when it is retried or "
+            "finishes), then `panther key:status` again"
+        )
+    elif report.previous == 0:
+        click.echo("No previous keys are configured: there is nothing to remove")
+    else:
+        click.echo("Safe to remove APP_KEY_PREVIOUS from the queue's side")
+    if report.unverifiable:
+        click.echo(
+            "A delayed job signed with a key no longer configured is refused only when it comes due: only then is "
+            "it parked (EnvelopeRejected), listed by `panther jobs:failed` and resealable with `panther jobs:reseal`. "
+            "Check again after the longest delay you queue"
+        )
+    if report.previous:
+        tokens = (
+            f"access tokens signed with an old key have expired ({app.settings.access_token_ttl} seconds, "
+            "ACCESS_TOKEN_TTL) and "
+            if "auth" in app.features
+            else ""
+        )
+        click.echo(
+            f"Also wait until {tokens}no storage link an old key signed is still needed (they last up to "
+            f"{MAX_LINK_LIFETIME.days} days) before removing it"
+        )
+
+
+_UNOPENABLE_MAIL = "Mail no configured key opens"
+"""The one label `key:status` and `key:reseal` give a mail job whose message no configured key opens."""
+
+
+async def _key_report() -> Any:
+    from bast.jobs.reseal import key_report
+    from bast.jobs.runtime import runtime
+
+    return await key_report(runtime().driver)
+
+
+@main.command("key:reseal")
+@click.pass_context
+def key_reseal(ctx: click.Context) -> None:
+    """Re-sign with APP_KEY every waiting or parked job a previous key signed (re-encrypting queued mail)."""
+    spec, app = _queue_app(ctx, what=_MEMORY_COMMAND)
+    result = _run_queue_command(app, spec, _reseal_all(), "Could not reseal the queue")
+    click.echo(f"Resealed: {result.resealed}")
+    click.echo(f"Skipped (taken or changed meanwhile): {result.skipped}")
+    click.echo(f"{_UNOPENABLE_MAIL}: {result.unopenable}")
+    click.echo(f"Left for review (no configured key verifies them): {result.unverifiable}")
+
+
+async def _reseal_all() -> Any:
+    from bast.jobs.reseal import reseal_all
+    from bast.jobs.runtime import runtime
+
+    return await reseal_all(runtime().driver)
 
 
 def _playground_url(host: str, port: int) -> str:

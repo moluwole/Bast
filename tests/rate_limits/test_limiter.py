@@ -10,7 +10,7 @@ from starlette.datastructures import Headers
 
 from bast._client import parse_trusted
 from bast._context import ANONYMOUS, Actor
-from bast.errors import Busy, RateLimited
+from bast.errors import Busy, RateLimited, RateLimitUnavailable
 from bast.hooks import AuditRecord, get_hooks, install
 from bast.rate_limits.limiter import CallInfo, Limiter
 from bast.rate_limits.limits import Fail, RateLimit
@@ -364,8 +364,10 @@ async def test_store_down_warning_repeats_after_a_minute(caplog: pytest.LogCaptu
 
 async def test_store_down_closed():
     lim = limiter(DownStore(), {"login": (RateLimit("1/minute", by="ip", fail="closed"),)})
-    with pytest.raises(Busy) as caught:
+    with pytest.raises(RateLimitUnavailable) as caught:
         await lim.check(call())
+    assert isinstance(caught.value, Busy)  # answered as Busy: 503 `busy`, Retry-After 1
+    assert (caught.value.code, caught.value.retry_after) == ("busy", 1)
     assert caught.value.message == "Rate limiting is unavailable; try again in a moment"
 
 

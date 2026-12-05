@@ -2,8 +2,10 @@
 the REST, GraphQL and MCP tool doors refuse a caller over a limit before the action runs, and jobs (which no
 action middleware wraps) are never limited."""
 
+import logging
 import os
 import sys
+from collections.abc import Sequence
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -22,6 +24,7 @@ from bast.hooks import get_hooks
 from bast.middleware import CallNext
 from bast.models import registry
 from bast.pipeline import run_action
+from bast.rate_limits.store import Decision, Hit, MemoryStore, StoreUnavailable
 from tests.conftest import ALL_FEATURES
 from tests.support.mcp import body, error, mcp_client, running
 from tests.support.mcp_tokens import MINISHOP, define_tools, make_token, make_world
@@ -32,7 +35,6 @@ FEATURES = ("database", "auth", "audit", "rate_limits")
 EMAIL = "ada@x.io"
 WRONG = {"email": EMAIL, "password": "not the right password"}
 PROXY = "127.0.0.1"
-
 
 
 @pytest.fixture
@@ -235,3 +237,59 @@ async def test_tool_door_limited_per_mcp_token(tmp_path: Path, settings: Setting
             await conn.run_sync(registry.metadata.drop_all)
         await engine.dispose()
         bast_db.reset()
+
+
+# --- a store outage -----------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def store_down(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every memory store answers as an unreachable Redis would."""
+
+    async def hit(self: MemoryStore, hits: Sequence[Hit]) -> Decision:
+        raise StoreUnavailable("connection refused")
+
+    monkeypatch.setattr(MemoryStore, "hit", hit)
+
+
+def database_busy_logged(caplog: pytest.LogCaptureFixture) -> bool:
+    return any("database was busy" in record.getMessage() for record in caplog.records)
+
+
+async def test_store_down_fails_closed_through_rest(
+    serve: Any, store_down: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    client: httpx.AsyncClient = await serve()
+    await make_user()
+    with caplog.at_level(logging.WARNING):
+        response = await client.post("/api/auth/login", json=WRONG)
+    assert response.status_code == 503, response.text
+    assert response.json()["error"] == {
+        "code": "busy",
+        "message": "Rate limiting is unavailable; try again in a moment",
+        "details": None,
+    }
+    assert response.headers["Retry-After"] == "1"
+    assert not database_busy_logged(caplog)
+    assert any("Rate-limit store unavailable" in record.getMessage() for record in caplog.records)
+
+
+async def test_store_down_fails_closed_through_graphql(
+    serve: Any, store_down: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    client: httpx.AsyncClient = await serve()
+    await make_user()
+    query = f'mutation {{ login(email: "{EMAIL}", password: "{WRONG["password"]}") }}'
+    with caplog.at_level(logging.WARNING):
+        response = await client.post("/graphql", json={"query": query})
+    assert response.status_code == 200, response.text
+    [error] = response.json()["errors"]
+    assert error["extensions"] == {"code": "busy", "retryAfter": 1}
+    assert response.headers["Retry-After"] == "1"
+    assert not database_busy_logged(caplog)
+
+
+async def test_store_down_fails_open_through_rest(serve: Any, store_down: None) -> None:
+    define_ping()  # no `fail`, and the app default is open
+    client: httpx.AsyncClient = await serve()
+    assert [(await client.post("/api/rl/ping")).status_code for _ in range(3)] == [200, 200, 200]

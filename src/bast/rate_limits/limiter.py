@@ -22,7 +22,7 @@ from bast._action_chain import ActionCall, ActionMiddleware, CallNext
 from bast._client import address_bucket, client_address
 from bast._context import Actor
 from bast.actions import ActionSpec
-from bast.errors import Busy, RateLimited
+from bast.errors import RateLimited, RateLimitUnavailable
 from bast.hooks import AuditRecord, get_hooks
 from bast.rate_limits.limits import RateLimit
 from bast.rate_limits.store import Hit, StoreUnavailable
@@ -30,7 +30,6 @@ from bast.rate_limits.table import LimiterConfig
 
 logger = logging.getLogger("bast.rate_limits")
 
-UNAVAILABLE_MESSAGE: Final = "Rate limiting is unavailable; try again in a moment"
 OUTAGE_LOG_EVERY: Final = 60.0
 """Seconds between two warnings about an unreachable store: an outage must not flood the log."""
 
@@ -153,7 +152,7 @@ class Limiter:
         self._outage_logged_at: float | None = None
 
     async def check(self, call: CallInfo) -> None:
-        """Return if the call may run; raise `RateLimited` if it is over a limit, or `Busy` if the store is
+        """Return if the call may run; raise `RateLimited` if it is over a limit, or `RateLimitUnavailable` (a `Busy`) if the store is
         unreachable and an applicable limit fails closed."""
         limits = [limit for limit in self._config.table.get(call.action, ()) if call.via in limit.doors]
         if not limits:
@@ -182,7 +181,7 @@ class Limiter:
         except StoreUnavailable as exc:
             self._log_outage(exc)
             if any((limit.fail or self._config.fail) == "closed" for limit in charged):
-                raise Busy(UNAVAILABLE_MESSAGE) from exc
+                raise RateLimitUnavailable() from exc
             return
         if decision.allowed:
             return

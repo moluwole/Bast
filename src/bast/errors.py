@@ -121,6 +121,15 @@ class Busy(BastError):
     """Seconds a client should wait before it retries (the `Retry-After` header)."""
 
 
+class RateLimitUnavailable(Busy):
+    """The rate-limit store could not be reached and a limit on the action fails closed: nothing ran, and the
+    same request may well succeed in a moment. Answered exactly as `Busy` (503 `busy`, `Retry-After: 1`), but
+    its own class so the doors do not log it as a database lock wait; the limiter logs the outage itself, at
+    most once a minute."""
+
+    default_message = "Rate limiting is unavailable; try again in a moment"
+
+
 class RateLimited(BastError):
     """The caller is over a rate limit (429, `rate_limited`): nothing ran, and the same request will succeed
     once `retry_after` seconds have passed. The doors answer it like `Busy`: a `Retry-After` header (REST), and

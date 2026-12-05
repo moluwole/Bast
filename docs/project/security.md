@@ -62,8 +62,7 @@ These behaviours are built in. They are facts about this version, not settings.
   the routes that serve them send `X-Content-Type-Options: nosniff` and
   `Cache-Control: private, no-store`. Bast does not write a link or a signature into a log or error.
 - **GraphQL is bounded.** Query depth (10), root fields (20) and relation loads (2000) are limited.
-  `GRAPHQL_MAX_DEPTH` and `GRAPHQL_MAX_RELATION_LOADS` set two of them; the root-field limit is fixed
-  at 20 (`GRAPHQL_MAX_ROOT_FIELDS` changes nothing). The GraphiQL page is on when `DEBUG` is on, unless
+  `GRAPHQL_MAX_DEPTH`, `GRAPHQL_MAX_ROOT_FIELDS` and `GRAPHQL_MAX_RELATION_LOADS` set them. The GraphiQL page is on when `DEBUG` is on, unless
   `GRAPHQL_IDE=false`, or when `GRAPHQL_IDE=true`; leave both off in production.
 
 ## What Bast leaves to you

@@ -68,7 +68,7 @@ settings in your own code, call `bast.settings.get_settings()`.
 | `DEFAULT_PAGE_SIZE` | integer | `25` | Kernel (lists) | Page size when `first` is not given |
 | `MAX_PAGE_SIZE` | integer | `100` | Kernel (lists, GraphQL relations) | The largest page. A larger `first` is capped. A GraphQL has-many relation returns at most this many records |
 | `GRAPHQL_MAX_DEPTH` | integer | `10` | GraphQL | Deepest selection nesting. Deeper queries are refused before they run |
-| `GRAPHQL_MAX_ROOT_FIELDS` | integer | `20` | GraphQL | Most root fields (aliases and fragments counted). **The setting changes nothing**: the app does not pass it to the schema, so the limit is always 20. See [limitations](../limitations.md#graphql) |
+| `GRAPHQL_MAX_ROOT_FIELDS` | integer | `20` | GraphQL | Most root fields (aliases and fragments counted) in one operation; a larger operation is refused before it runs, as `bad_request` |
 | `GRAPHQL_MAX_RELATION_LOADS` | integer | `2000` | GraphQL | Most relation fields one request may load. Past it, further ones are `null` with a `bad_request` error |
 | `GRAPHQL_IDE` | true or false | none | GraphQL | Serve GraphiQL at `GET /graphql`. No fixed default: unset or empty, it follows `DEBUG`; `true` or `false` overrides it. Introspection is always on |
 

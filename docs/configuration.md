@@ -180,7 +180,7 @@ and `SPACES_PATH_STYLE` are not in it). The tables below explain them all.
 | `STORAGE_DISK` | `local` | The default disk; see [Storage](features/storage.md) for `STORAGE_ROOT` and the `SPACES_*` settings |
 | `UPLOAD_MAX_BYTES` | `10485760` | The largest file an upload link may allow (10 MB) |
 | `GRAPHQL_MAX_DEPTH` | `10` | Deepest selection nesting a GraphQL query may have |
-| `GRAPHQL_MAX_ROOT_FIELDS` | `20` | Not applied: the root-field limit is fixed at 20 ([limitations](limitations.md#graphql)) |
+| `GRAPHQL_MAX_ROOT_FIELDS` | `20` | Most root fields (aliases and root fragments included) in one GraphQL operation |
 | `GRAPHQL_MAX_RELATION_LOADS` | `2000` | Most relation fields one GraphQL request may load |
 | `GRAPHQL_IDE` | follows `DEBUG` | Serve the GraphiQL page at `GET /graphql`. Unset or empty, it follows `DEBUG`; `true` or `false` overrides it. Queries are never served over `GET` either way |
 

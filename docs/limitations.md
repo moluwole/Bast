@@ -12,15 +12,11 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
 
 ## GraphQL
 
-- **The root-field limit is fixed at 20; `GRAPHQL_MAX_ROOT_FIELDS` changes nothing.** The limit is always
-  enforced: an operation with more than 20 root fields is refused as `bad_request`. But the app builds
-  its schema without passing the setting on (`Bast.__init__` calls `build_schema` with the depth limit
-  only), so a different value is ignored. You can neither raise nor lower the limit from settings.
-- GraphQL requests are bounded by depth (10, `GRAPHQL_MAX_DEPTH`), by relation loads per request (2000,
+- GraphQL requests are bounded by depth (10, `GRAPHQL_MAX_DEPTH`), by root fields per operation (20,
+  aliases and root fragments included; `GRAPHQL_MAX_ROOT_FIELDS`), by relation loads per request (2000,
   past which relation fields fail with `bad_request`; `GRAPHQL_MAX_RELATION_LOADS`) and by the has-many
-  cap (100 records). The root-field limit (20, aliases and root fragments included; fixed) is
-  described above. There is no finer cost analysis, and a query's root
-  fields still run concurrently, so a wide query can use many connections at once.
+  cap (100 records). There is no finer cost analysis, and a query's root fields still run concurrently,
+  so a wide query can use many connections at once.
 - The GraphQL door takes `POST` with a JSON body only: no `GET` queries, no batching, no multipart
   uploads, and no subscriptions or WebSockets. Introspection is always on and cannot be turned off from
   settings. GraphiQL is served at `GET /graphql` only when `GRAPHQL_IDE` is on, which by default means

@@ -604,7 +604,17 @@ def _pascal_case(name: str) -> str:
 # Every built-in policy (bast.policies._BUILTINS once every feature is imported), listed here because the
 # CLI must not import the features; tests/test_scaffold.py fails if the two ever differ.
 _BUILT_IN_POLICIES = frozenset(
-    {"public", "authenticated", "members.invite", "api_keys.create", "roles.assign", "jobs.view", "jobs.status", "mail.send"}
+    {
+        "public",
+        "authenticated",
+        "members.invite",
+        "api_keys.create",
+        "roles.assign",
+        "email.verified",
+        "jobs.view",
+        "jobs.status",
+        "mail.send",
+    }
 )
 _CRUD_OPERATIONS = ("list", "get", "create", "update", "delete")
 

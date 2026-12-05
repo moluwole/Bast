@@ -3,7 +3,7 @@
 - "members.invite": owners and admins of the current organization may invite members.
 - "api_keys.create": owners and admins of the current organization may create API keys (without
   `organizations`: global owners and admins create global keys).
-- "verified": a user whose email is verified (see `is_verified`); system actors pass, anonymous and API keys do not.
+- "email.verified": a user whose email is verified (see `is_verified`); system actors pass, anonymous and API keys do not.
 - "roles.assign": global owners and admins may assign app-wide roles (apps without `organizations`).
 """
 
@@ -12,6 +12,7 @@ from typing import Any
 from sqlalchemy import select
 
 from bast._context import Actor, current_context
+from bast.auth.actions import user_id_of
 from bast.auth.models import User
 from bast.policies import register_builtin
 
@@ -32,10 +33,11 @@ async def is_verified(actor: Actor, record: Any | None = None) -> bool:
     """
     if actor.type == "system":
         return True
-    if actor.type != "user" or actor.id is None or not actor.id.isdecimal():
+    user_id = user_id_of(actor)
+    if user_id is None:
         return False
     table = User.__table__
-    result = await current_context().session.execute(select(table.c.email_verified).where(table.c.id == int(actor.id)))
+    result = await current_context().session.execute(select(table.c.email_verified).where(table.c.id == user_id))
     row = result.first()
     return row is not None and row[0] is not False
 
@@ -43,4 +45,4 @@ async def is_verified(actor: Actor, record: Any | None = None) -> bool:
 register_builtin("members.invite", is_manager)
 register_builtin("api_keys.create", is_manager)
 register_builtin("roles.assign", is_manager)
-register_builtin("verified", is_verified)
+register_builtin("email.verified", is_verified)

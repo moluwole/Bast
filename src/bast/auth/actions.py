@@ -11,7 +11,8 @@ in mail); the database stores their sha256 hashes, and passwords only as argon2 
   rotated in the current session generation again (and not yet expired) is treated as theft: the user is
   signed out everywhere. Any other revoked token (logged out, signed out, older generation) is a plain 401.
 - Every refresh and access token carries the user's `session_generation` from when it was issued.
-  Signing a user out everywhere (reuse detection, a password reset) increments it, with the user row
+  Signing a user out everywhere (reuse detection, a password reset, a confirmed email verification link
+  or address change: `bast.auth.verification`) increments it, with the user row
   locked: a refresh token or access token of an older generation is refused, including one issued
   while the sign-out ran. No clock is involved. Every live refresh token is also revoked, as cleanup.
 - Tokens are only ever issued under the user row's lock, stamped with its current generation; Login
@@ -36,7 +37,7 @@ from bast.database.dialect import for_update
 from bast.auth.models import ApiKey, PasswordReset, RefreshToken, User, UserRole, email_verified
 from bast.auth.passwords import hash_password, verify_password
 from bast.auth.tokens import hash_token, issue_access_token, new_api_key, new_opaque_token
-from bast._context import Context, system
+from bast._context import Actor, Context, system
 from bast._naming import slugify
 from bast._address import check_address
 from bast.hooks import get_hooks
@@ -52,6 +53,8 @@ PASSWORD_RESET_TTL: Final = timedelta(hours=1)
 _AUTH_ACTOR: Final = system("auth")
 _BAD_CREDENTIALS: Final = "Invalid email or password"
 _BAD_REFRESH: Final = "Invalid or expired refresh token"
+EMAIL_TAKEN: Final = "An account with this email already exists"
+"""The answer when another account holds an address (Register, and confirming an address change)."""
 REVOKE_BATCH: Final = 1000
 """Refresh tokens revoked per UPDATE, at most: SQL Server takes at most 2100 parameters a statement."""
 
@@ -110,6 +113,14 @@ async def hash_new_password(password: str) -> str:
 
 async def _verify(password: str, password_hash: str) -> bool:
     return await asyncio.to_thread(verify_password, password, password_hash)
+
+
+def user_id_of(actor: Actor) -> int | None:
+    """The id of the user `actor` is; None for any other actor (anonymous, an API key, an agent, the system)
+    or a user id that is not a number."""
+    if actor.type != "user" or actor.id is None or not actor.id.isdecimal():
+        return None
+    return int(actor.id)
 
 
 def generation_of(user: User) -> int:
@@ -196,11 +207,16 @@ async def _revoke_refresh_tokens(ctx: Context, user_id: int) -> None:
 async def locked_user(ctx: Context, user_id: int) -> User | None:
     """The user, read current and locked for update until the action ends (replacing any copy the session holds).
 
-    Every path that signs a user out or checks their marker locks the user row last, after any refresh
-    token row it locks: Refresh (presented token, then user), reuse detection and ResetPassword (the
-    tokens they revoke, then user; Login: the user alone). One order, so they never deadlock. Every token is
-    issued under this lock, and every sign-out increments the generation under it, so a token always carries
-    the generation that was current when it was issued.
+    Every path that signs a user out or checks their marker locks the user row last, after any token row it
+    locks: Refresh (presented token, then user), reuse detection (the tokens it revokes, then user),
+    ResetPassword (its reset row, the user's other reset rows, the refresh tokens, then user), ConfirmEmail
+    (its verification row, for a change the user's reset rows, the refresh tokens, then user); Login: the user
+    alone. The user row is never locked before a token row, so no two of them wait on each other through it.
+    Two deadlocks remain possible, and are accepted (the database detects them, one request fails, and the data
+    stays consistent): two links of one account confirmed at once, and a confirmed address change racing a
+    password reset while the account has several unused reset links (see `bast.auth.verification`). Every
+    token is issued under this lock, and every sign-out increments the generation under it, so a token always
+    carries the generation that was current when it was issued.
 
     On PostgreSQL the lock is FOR NO KEY UPDATE: it does not block a concurrent insert of a row that
     references the user (a foreign key takes FOR KEY SHARE), as FOR UPDATE would."""
@@ -280,7 +296,7 @@ async def _unique_slug(name: str) -> str:
 async def _create_user(email: str, password: str, name: str) -> User:
     """A new account, stored unverified when `EMAIL_VERIFICATION` is on (`_registered` then mails the link)."""
     if await User.where(email=email).first() is not None:
-        raise InvalidInput("An account with this email already exists", details={"email": "Already registered"})
+        raise InvalidInput(EMAIL_TAKEN, details={"email": "Already registered"})
     user = User(email=email, password_hash=await hash_new_password(password), name=name)
     if get_settings().email_verification != "off":
         user.email_verified = False
@@ -575,6 +591,7 @@ class AssignRole(Action):
 
 
 __all__ = [
+    "EMAIL_TAKEN",
     "MIN_PASSWORD_LENGTH",
     "AssignRole",
     "CreateApiKey",

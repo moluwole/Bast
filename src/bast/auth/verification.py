@@ -5,15 +5,19 @@ the account unverified and mails it a verification link; `required` does the sam
 A link is a single-use token (only its sha256 hex is stored, in an `EmailVerification` row) valid for
 `EMAIL_VERIFICATION_TTL` seconds.
 
-`ChangeEmail` (a signed-in user, with their password) mails a link to a new address; the account keeps its
-old address until that link is confirmed.
+`ChangeEmail` (a signed-in user, with their password) mails a link to a new address, and a notice to the
+current one (which says a password reset cancels the request); the account keeps its old address until that
+link is confirmed. Each row records its `purpose` ("register" or "change") and the user's session generation
+when it was written.
 
 `ConfirmEmail` takes the token. It never signs its holder in (a forwarded mail must not become a session).
-A link for the account's current address (a registration) marks it verified, signs the account out
+A "register" link, while the account still has its address, marks it verified, signs the account out
 everywhere, and mails the owner a notice that tells them to reset the password if they did not create the
-account (someone may have registered their address first, with a password of their own). A link for another
-address (a change) voids the account's unused password reset tokens (they went to the old address), signs it
-out everywhere, sets the new address, verified, and mails a notice to the old one.
+account (someone may have registered their address first, with a password of their own). A "change" link,
+while the account does not have the address yet and has not been signed out everywhere since the request (a
+password reset, reuse detection, a confirmed link), voids the account's unused password reset tokens (they
+went to the old address), signs it out everywhere, sets the new address, verified, and mails a notice to the
+old one. Any other link is refused as invalid.
 
 Lock order, as everywhere: the token row (`locked_by_hash`), then (a change) the user's password reset rows,
 then the user's refresh tokens and the user row (`_sign_out_everywhere`, `locked_user`). `ResetPassword` takes
@@ -26,7 +30,7 @@ consistent (as with two links of one account confirmed at once).
 
 import logging
 from datetime import datetime, timedelta
-from typing import Annotated, Any, Final, cast
+from typing import Annotated, Any, Final, Literal, cast
 
 from pydantic import Field
 from sqlalchemy import CursorResult, Select, Table, select, update
@@ -35,14 +39,17 @@ from sqlalchemy.exc import IntegrityError
 from bast._context import Context, current_context
 from bast.actions import Action
 from bast.auth.actions import (
+    EMAIL_TAKEN,
     REVOKE_BATCH,
     Email,
     Password,
     Token,
     _normalise_email,  # pyright: ignore[reportPrivateUsage]
+    generation_of,
     locked_by_hash,
     locked_user,
     user_by_email,
+    user_id_of,
     utcnow,
 )
 from bast.auth.actions import _sign_out_everywhere  # pyright: ignore[reportPrivateUsage]  # the one sign-out
@@ -56,6 +63,8 @@ logger = logging.getLogger("bast.auth")
 
 BAD_VERIFICATION: Final = "Invalid or expired verification token"
 
+type Purpose = Literal["register", "change"]
+
 
 def _refused() -> InvalidInput:
     return InvalidInput(BAD_VERIFICATION, details={"token": "Invalid or expired"})
@@ -63,7 +72,7 @@ def _refused() -> InvalidInput:
 
 def _taken() -> InvalidInput:
     """The answer when another account holds the address: Register's, word for word."""
-    return InvalidInput("An account with this email already exists", details={"email": "Already registered"})
+    return InvalidInput(EMAIL_TAKEN, details={"email": "Already registered"})
 
 
 def _lifetime(seconds: int) -> str:
@@ -96,11 +105,8 @@ def verification_mail_body(token: str, *, change: bool = False) -> str:
     )
 
 
-async def _spend_unused(
-    ctx: Context, user_id: int, now: datetime, *, email: str | None = None, other_than: str | None = None
-) -> None:
-    """Mark the user's unused verification rows (for `email` only, or for any address but `other_than`, when
-    given) used at `now`.
+async def _spend_unused(ctx: Context, user_id: int, now: datetime, *, purpose: Purpose | None = None) -> None:
+    """Mark the user's unused verification rows (of `purpose` only, when given) used at `now`.
 
     The ids are read first and the update goes by primary key, as `_revoke_refresh_tokens` does: an UPDATE
     through the `user_id` index makes InnoDB (MySQL, MariaDB) lock every row it scans and, when it matches
@@ -108,10 +114,8 @@ async def _spend_unused(
     deadlock (1213) on each other's insert of their new row. With no ids there is no UPDATE at all."""
     table = EmailVerification.__table__
     unused = select(table.c.id).where(table.c.user_id == user_id, table.c.used_at.is_(None))
-    if email is not None:
-        unused = unused.where(table.c.email == email)
-    if other_than is not None:
-        unused = unused.where(table.c.email != other_than)
+    if purpose is not None:
+        unused = unused.where(table.c.purpose == purpose)
     await _spend_by_id(ctx, table, unused, now)
 
 
@@ -139,11 +143,11 @@ async def _void_password_resets(ctx: Context, user_id: int, now: datetime) -> No
 async def start_verification(user: User, email: str) -> None:
     """Mail `email` a new verification link for `user`, in the current action.
 
-    The mail is queued first, then earlier unused tokens are marked used and a new row is written. For the
-    user's own address (a registration, a resend) those are the tokens for that address; for another address
-    (a change, `ChangeEmail`) every earlier change link, whatever its address: only the newest link works. A
-    mail that cannot be queued raises before any write. `email` is an address stored in the database, or (a
-    change) the new address, stored on the row the link proves."""
+    The user's own address (a registration, a resend) gets a "register" link; another address (`ChangeEmail`)
+    a "change" link. The mail is queued first, then the user's earlier unused links of that purpose are marked
+    used (only the newest works) and a new row is written, stamped with the user's session generation. A mail
+    that cannot be queued raises before any write. `email` is an address stored in the database, or (a change)
+    the new address, stored on the row the link proves."""
     ctx = current_context()
     now = utcnow()
     plaintext, token_hash = new_opaque_token()
@@ -153,14 +157,20 @@ async def start_verification(user: User, email: str) -> None:
     # commits, so a rollback after it sends nothing. A mail that cannot be queued then raises before anything is
     # written: the user's earlier link still works, and no row is left for a link nobody received.
     change = email != user.email
+    purpose: Purpose = "change" if change else "register"
     subject = "Confirm your new email address" if change else "Confirm your email address"
     await send(email, subject, verification_mail_body(plaintext, change=change))
-    if change:
-        await _spend_unused(ctx, user.id, now, other_than=user.email)
-    else:
-        await _spend_unused(ctx, user.id, now, email=email)
+    await _spend_unused(ctx, user.id, now, purpose=purpose)
     expires_at = now + timedelta(seconds=get_settings().email_verification_ttl)
-    await EmailVerification(user_id=user.id, email=email, token_hash=token_hash, expires_at=expires_at).save()
+    row = EmailVerification(
+        user_id=user.id,
+        email=email,
+        purpose=purpose,
+        generation=generation_of(user),
+        token_hash=token_hash,
+        expires_at=expires_at,
+    )
+    await row.save()
 
 
 _CHANGED_SUBJECT: Final = "Your email address was changed"
@@ -169,6 +179,14 @@ _CHANGED_BODY: Final = (
     "out. This address no longer signs in to it.\n\n"
     "If you did not change it, contact the app's support straight away: a password reset would now go to the "
     "new address, not this one."
+)
+
+_CHANGE_REQUESTED_SUBJECT: Final = "Someone asked to change your email address"
+_CHANGE_REQUESTED_BODY: Final = (
+    "Someone signed in to your account asked to change its email address to a new one. The address changes "
+    "only once the link mailed to the new address is opened.\n\n"
+    "If it was not you, reset your password now: that cancels the request, and signs the account out "
+    "everywhere."
 )
 
 _CONFIRMED_BODY: Final = (
@@ -181,13 +199,15 @@ _CONFIRMED_BODY: Final = (
 class ConfirmEmail(Action):
     """Confirm an email address with the token from a verification mail. Never signs the caller in.
 
-    A link for the account's current address marks it verified and signs the account out of every session,
-    then mails the owner a notice (which says to reset the password if they did not create the account). A
-    link from `ChangeEmail` voids the account's password reset tokens, signs it out of every session, sets
-    the new address, verified, and mails a notice to the old address; an address another account holds by
-    then is refused ("An account with this email already exists") and nothing changes. An unknown, used or
-    expired token, or an account that is gone or disabled, is refused. Served whatever `EMAIL_VERIFICATION`
-    is: a link mailed before the app switched verification off still confirms.
+    A registration link (purpose "register") marks the account verified and signs it out of every session,
+    then mails the owner a notice (which says to reset the password if they did not create the account); it is
+    refused once the account's address is no longer the one it was sent to. A link from `ChangeEmail` (purpose
+    "change") voids the account's password reset tokens, signs it out of every session, sets the new address,
+    verified, and mails a notice to the old address; an address another account holds by then is refused ("An
+    account with this email already exists") and nothing changes. A change link is refused once the account
+    has the address already, or was signed out everywhere after the request (a password reset cancels it). An
+    unknown, used or expired token, or an account that is gone or disabled, is refused. Served whatever
+    `EMAIL_VERIFICATION` is: a link mailed before the app switched verification off still confirms.
     """
 
     policy = "public"
@@ -207,15 +227,9 @@ class ConfirmEmail(Action):
         # databases without row locks (SQLite), where the loser simply fails.
         if cast(CursorResult[Any], spent).rowcount != 1:
             raise _refused()
-        # Which link this is: one for the account's current address (a registration) or another (a change). A
-        # plain read, which on MySQL and MariaDB may be older than the row lock: each branch checks again once
-        # the user row is locked, and refuses (rolling everything back) if the account changed meanwhile.
-        users = User.__table__
-        found = await ctx.session.execute(select(users.c.email).where(users.c.id == row.user_id))
-        current = found.scalar_one_or_none()
-        if current is None:
-            raise _refused()
-        if row.email == current:
+        # Each branch checks the account once its row is locked, and refuses (rolling everything back) if it is
+        # gone, disabled, or no longer in the state the link was made for.
+        if row.purpose == "register":
             await _confirm_registration(ctx, row, now)
         else:
             await _confirm_change(ctx, row, now)
@@ -260,6 +274,10 @@ async def _confirm_change(ctx: Context, row: EmailVerification, now: datetime) -
     user = await locked_user(ctx, row.user_id)
     if user is None or not user.is_active or row.email == user.email:
         raise _refused()  # gone, disabled, or already moved to this address
+    # The sign-out above moved the generation on by one, under this lock. Any other difference is a sign-out
+    # everywhere since the request (a password reset, reuse detection, a confirmed link): it cancelled it.
+    if generation_of(user) != row.generation + 1:
+        raise _refused()
     old_email = user.email
     user.email = row.email
     user.email_verified = True
@@ -307,6 +325,9 @@ class RequestEmailVerification(Action):
         try:
             await start_verification(user, user.email)  # the stored address, never the typed one
         except Exception as error:  # never told to the caller: it would say the account exists
+            # A failure at the statement level (spending the earlier links, or writing the new row) after the
+            # mail was queued can leave a link that does not work, and the earlier ones may be spent. Caught all
+            # the same, so the answer stays identical; asking for another link recovers.
             logger.error("Could not queue the verification mail: %s", type(error).__name__)
         return {"ok": True}
 
@@ -314,9 +335,11 @@ class RequestEmailVerification(Action):
 class ChangeEmail(Action):
     """Change the signed-in user's email address: mails a confirmation link to the new address.
 
-    Needs the account's current password. The account keeps its old address (and signs in with it) until the
-    link is confirmed with `ConfirmEmail`, which sets the new address, verified, signs the account out of every
-    session, and mails a notice to the old address. Only a signed-in user can change their address: an API key,
+    Needs the account's current password. Also mails the current address a notice (never naming the new one)
+    that says to reset the password if it was not them: a reset, like any sign-out everywhere, cancels the
+    request. The account keeps its old address (and signs in with it) until the link is confirmed with
+    `ConfirmEmail`, which sets the new address, verified, signs the account out of every session, and mails a
+    notice to the old address. Only a signed-in user can change their address: an API key,
     an agent or a system actor is refused. An address registered to another account answers ok and sends
     nothing. Served whatever `EMAIL_VERIFICATION` is.
     """
@@ -335,19 +358,21 @@ class ChangeEmail(Action):
             return {"ok": True}  # confirming would be refused; a signed-in caller learns nothing new from it
         # A mail that cannot be handed over fails the action: the caller asked for it and can try again.
         await start_verification(user, new_email)
+        from bast.mail import send  # only apps with the `mail` feature serve this action
+
+        try:
+            await send(user.email, _CHANGE_REQUESTED_SUBJECT, _CHANGE_REQUESTED_BODY)
+        except Exception as error:  # a notice: the request stands either way
+            logger.error("Could not queue the email change requested mail: %s", type(error).__name__)
         return {"ok": True}
 
 
 async def _signed_in_user(ctx: Context) -> User:
     """The active user the actor is; PolicyDenied for any other actor."""
-    actor = ctx.actor
     denied = PolicyDenied("Only a signed-in user can change their email")
-    if actor.type != "user" or actor.id is None:
+    user_id = user_id_of(ctx.actor)
+    if user_id is None:
         raise denied
-    try:
-        user_id = int(actor.id)
-    except ValueError:
-        raise denied from None
     user = await User.find(user_id)
     if user is None or not user.is_active:
         raise denied

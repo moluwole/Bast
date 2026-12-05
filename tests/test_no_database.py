@@ -102,6 +102,8 @@ def test_auth_actions_need_mail(settings: Settings, fresh_process: None) -> None
         "/api/auth/password-reset/request",
         "/api/auth/password-reset/confirm",
         "/api/auth/email-verification/confirm",
+        "/api/auth/email-verification/resend",
+        "/api/auth/email/change",
         "/api/auth/invitations",
         "/api/auth/invitations/accept",
     ):

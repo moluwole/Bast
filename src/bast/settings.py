@@ -8,6 +8,8 @@ from typing import Annotated, Final, Literal
 from pydantic import AfterValidator, BeforeValidator, Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from bast._net import is_safe_endpoint
+
 
 DEFAULT_APP_URL: Final = "http://127.0.0.1:8000"
 
@@ -23,8 +25,16 @@ def _lock_timeout(value: float | None) -> float | None:
 
 
 def _verification_url(value: str | None) -> str | None:
-    if value is not None and value.count("{token}") != 1:
+    if value is None:
+        return None
+    if value.count("{token}") != 1:
         raise ValueError("EMAIL_VERIFICATION_URL must contain {token} exactly once")
+    # The link carries a token that proves an address: never a relative link, another scheme, or plain http
+    # to anything but this machine.
+    if not is_safe_endpoint(value):
+        raise ValueError(
+            "EMAIL_VERIFICATION_URL must be an absolute https URL (plain http only to localhost, 127.0.0.1 or ::1)"
+        )
     return value
 
 
@@ -65,8 +75,8 @@ class Settings(BaseSettings):
     """Email verification (`EMAIL_VERIFICATION`, the `auth` feature with `mail`): `off`; `optional` (a
     verification email is sent, nothing is blocked); `required` (an unverified user cannot sign in)."""
     email_verification_url: Annotated[str | None, BeforeValidator(_empty_is_unset), AfterValidator(_verification_url)] = None
-    """The link mailed to verify an address (`EMAIL_VERIFICATION_URL`), containing `{token}` exactly once; unset
-    (or empty), the mail carries the token alone."""
+    """The link mailed to verify an address (`EMAIL_VERIFICATION_URL`): an absolute https URL (plain http only to
+    localhost, 127.0.0.1 or ::1) containing `{token}` exactly once; unset (or empty), the mail carries the token alone."""
     email_verification_ttl: int = Field(default=86400, ge=60)
     """Seconds a verification token stays valid (`EMAIL_VERIFICATION_TTL`, a day; at least 60)."""
     organization_header: str = "X-Organization"

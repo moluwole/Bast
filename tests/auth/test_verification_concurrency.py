@@ -6,9 +6,9 @@ the winner's row lock (PostgreSQL, MySQL, MariaDB, SQL Server) and then reads th
 confirmation mail is sent.
 
 A confirmed address change racing a password reset (the user has one unused reset link): both lock the reset
-rows before the user's refresh tokens and the user row, so one waits for the other, and the end state is one of
-the two orders. With several unused reset links the two can deadlock; the database detects it, one request
-fails, and the data stays consistent.
+rows before the user's refresh tokens and the user row, so one waits for the other, and exactly one succeeds:
+a confirmed change voids the reset link, and a password reset cancels the pending change. With several unused
+reset links the two can deadlock; the database detects it, one request fails, and the data stays consistent.
 """
 
 import asyncio
@@ -122,15 +122,16 @@ async def test_confirmed_change_racing_password_reset(
     """A confirmed change and a password reset (its token requested before the change) at once.
 
     "reset": both hold their token row before either goes on. The confirm then waits on the reset row the
-    reset holds (to void it); the reset finishes, then the confirm. Voiding the resets after the user lock
-    instead would deadlock here: the confirm would hold the user's refresh tokens and row while waiting for the
-    reset row, and the reset would hold that row while waiting for them.
+    reset holds (to void it); the reset finishes (a sign-out everywhere), then the confirm reads the user's new
+    session generation under the user lock and is refused: the reset cancelled the change. Voiding the resets
+    after the user lock instead would deadlock here: the confirm would hold the user's refresh tokens and row
+    while waiting for the reset row, and the reset would hold that row while waiting for them.
 
     "confirm": the confirm has voided the reset rows when the reset starts; the reset waits for it, then
     reads its row as used and is refused.
 
-    Either way: no deadlock, the address is the new one, verified, and the password is the new one exactly
-    when the reset succeeded."""
+    Either way: no deadlock, exactly one succeeds, and the account has the new address (verified) exactly when
+    the confirm succeeded, and the new password exactly when the reset did."""
     registered = await register()
     await run(RequestPasswordReset, {"email": "owner@example.com"})
     reset_token = token_in(outbox()[-1].text or "")
@@ -138,7 +139,8 @@ async def test_confirmed_change_racing_password_reset(
         before = await User.where(email="owner@example.com").first_or_fail()
     actor = user_actor(before.id)
     await run(ChangeEmail, {"password": PASSWORD, "new_email": NEW_EMAIL}, actor=actor)
-    change_token = token_in(outbox()[-1].text or "")
+    [link] = [m for m in outbox() if m.to == (NEW_EMAIL,)]
+    change_token = token_in(link.text or "")
 
     def reset() -> Any:
         return _outcome(run(ResetPassword, {"token": reset_token, "password": NEW_PASSWORD}))
@@ -183,20 +185,31 @@ async def test_confirmed_change_racing_password_reset(
         [reset_task] = started
         reset_result = await asyncio.wait_for(reset_task, timeout=30)
 
-    assert confirmed == {"ok": True}, confirmed
-    assert reset_result == {"ok": True} or (
+    confirm_won = confirmed == {"ok": True}
+    reset_won = reset_result == {"ok": True}
+    assert confirm_won or (
+        isinstance(confirmed, InvalidInput) and confirmed.message == "Invalid or expired verification token"
+    ), confirmed
+    assert reset_won or (
         isinstance(reset_result, InvalidInput) and reset_result.message == "Invalid or expired reset token"
     ), reset_result
-    reset_won = reset_result == {"ok": True}
+    assert confirm_won or reset_won, (confirmed, reset_result)
     if not sqlite:
+        assert confirm_won is not reset_won, (confirmed, reset_result)  # exactly one: each cancels the other
         assert reset_won is (first == "reset")
+    # SQLite has no row locks: a reset that read its row before the confirm committed still succeeds after it
+    # (its link went to the old address; the existing SQLite limit of ResetPassword). A reset committed first
+    # still cancels the change there, so both succeeding means the confirm went first.
     async with context(actor=SYSTEM, org=None):
         after = await User.find_or_fail(before.id)
         unused_resets = await PasswordReset.where(user_id=before.id, used_at=None).count()
-    assert (after.email, after.email_verified) == (NEW_EMAIL, True)
-    assert (after.session_generation or 0) == (before.session_generation or 0) + 1 + int(reset_won)
+    if confirm_won:
+        assert (after.email, after.email_verified) == (NEW_EMAIL, True)
+    else:
+        assert (after.email, after.email_verified) == (before.email, before.email_verified)
+    assert (after.session_generation or 0) == (before.session_generation or 0) + int(confirm_won) + int(reset_won)
     assert unused_resets == 0
-    assert await _signs_in(NEW_EMAIL, NEW_PASSWORD if reset_won else PASSWORD)
-    assert not await _signs_in(NEW_EMAIL, PASSWORD if reset_won else NEW_PASSWORD)
+    assert await _signs_in(after.email, NEW_PASSWORD if reset_won else PASSWORD)
+    assert not await _signs_in(after.email, PASSWORD if reset_won else NEW_PASSWORD)
     with pytest.raises(Unauthenticated):
         await run(Refresh, {"refresh_token": registered["refresh_token"]})

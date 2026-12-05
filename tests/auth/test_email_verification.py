@@ -24,6 +24,7 @@ from bast.errors import ConfigurationError, InvalidInput, PolicyDenied, Unauthen
 from bast.hooks import get_hooks
 from bast.organizations import AcceptInvitation, InviteMember
 from bast.pipeline import run_action
+from bast.policies import _policies, policy  # pyright: ignore[reportPrivateUsage]
 from bast.settings import Settings
 from tests.auth.test_auth_actions import PASSWORD, SYSTEM, outbox, register, run, token_in, user_actor
 
@@ -54,6 +55,27 @@ def test_empty_url_reads_as_unset(settings: Settings) -> None:
 def test_url_with_one_placeholder_accepted(settings: Settings) -> None:
     s = Settings(email_verification_url="https://a.example.com/verify?t={token}")
     assert s.email_verification_url == "https://a.example.com/verify?t={token}"
+
+
+@pytest.mark.parametrize(
+    "url", ["javascript:alert('{token}')", "http://example.com/verify?t={token}", "/verify?t={token}", "verify/{token}"]
+)
+def test_url_not_absolute_https_refused(settings: Settings, url: str) -> None:
+    with pytest.raises(ValidationError, match="https"):
+        Settings(email_verification_url=url)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://app.example.com/verify#token={token}",
+        "http://localhost:3000/verify?t={token}",
+        "http://127.0.0.1:8000/verify?t={token}",
+        "http://[::1]:8000/verify?t={token}",
+    ],
+)
+def test_url_https_or_local_http_accepted(settings: Settings, url: str) -> None:
+    assert Settings(email_verification_url=url).email_verification_url == url
 
 
 def test_ttl_below_60_refused(settings: Settings) -> None:
@@ -103,12 +125,16 @@ async def test_email_verification_row_round_trips(database: Database) -> None:
         user = User(email="c@example.com", password_hash="x", name="C")
         await user.save()
         row = EmailVerification(
-            user_id=user.id, email="c@example.com", token_hash="a" * 64, expires_at=datetime.now(UTC) + timedelta(days=1)
+            user_id=user.id,
+            email="c@example.com",
+            purpose="register",
+            token_hash="a" * 64,
+            expires_at=datetime.now(UTC) + timedelta(days=1),
         )
         await row.save()
         stored = await EmailVerification.where(user_id=user.id).first()
     assert stored is not None
-    assert stored.email == "c@example.com" and stored.used_at is None
+    assert (stored.email, stored.purpose, stored.generation, stored.used_at) == ("c@example.com", "register", 0, None)
 
 
 # --- registration mails a link; ConfirmEmail (registration) ---------------------------------------
@@ -516,8 +542,7 @@ async def _change(new_email: str = NEW_EMAIL, password: str = PASSWORD, *, actor
 async def _change_token(new_email: str = NEW_EMAIL) -> str:
     """Ask to change the account's address to `new_email`; the token mailed there."""
     assert await _change(new_email) == {"ok": True}
-    message = outbox()[-1]
-    assert message.to == (new_email,)
+    message = next(m for m in reversed(outbox()) if m.to == (new_email,))
     return token_in(message.text or "")
 
 
@@ -537,8 +562,10 @@ def test_change_email_is_registered() -> None:
 async def test_change_email_mails_new_address_only(database: Database) -> None:
     await register()
     assert await _change(" NEW@Example.com ") == {"ok": True}
-    [message] = outbox()
+    message, notice = outbox()
     assert message.to == (NEW_EMAIL,)
+    assert notice.to == ("owner@example.com",)  # the request notice (no link in it)
+    assert "token:" not in (notice.text or "")
     assert message.subject == "Confirm your new email address"
     assert "Someone asked to use this email address for their account" in (message.text or "")
     assert "If it was not you, ignore this email." in (message.text or "")
@@ -632,7 +659,7 @@ async def test_confirm_change_swaps_and_signs_out(database: Database) -> None:
         await run(Refresh, {"refresh_token": registered["refresh_token"]})
     assert all(row.used_at is not None for row in await _rows(after.id))
     notice = outbox()[-1]
-    assert len(outbox()) == 2 and notice.to == ("owner@example.com",)
+    assert len(outbox()) == 3 and notice.to == ("owner@example.com",)  # link, request notice, changed notice
     assert notice.subject == "Your email address was changed"
     text = notice.text or ""
     assert "changed" in text and "contact the app's support straight away" in text
@@ -664,7 +691,7 @@ async def _assert_nothing_changed(before: User, refresh_token: str, change_token
     async with context(actor=SYSTEM, org=None):
         row = await EmailVerification.where(token_hash=hash_token(change_token)).first_or_fail()
     assert row.used_at is None
-    assert len(outbox()) == 1  # the link only: no notice
+    assert len(outbox()) == 2  # the link and the request notice only: no changed notice
 
 
 async def _refused_as_taken(token: str) -> None:
@@ -757,7 +784,7 @@ async def test_change_password_redacted_in_audit(database: Database) -> None:
     assert PASSWORD not in json.dumps(entry.inputs)
 
 
-# --- invitations verify the address; the "verified" policy ----------------------------------------
+# --- invitations verify the address they create; the "email.verified" policy ------------------------
 
 
 async def _invite(email: str) -> str:
@@ -774,12 +801,28 @@ async def test_invitation_creates_verified_user(database: Database) -> None:
     assert (await _stored("new@example.com")).email_verified is True
 
 
-async def test_invitation_verifies_existing_unverified_user(database: Database) -> None:
+async def test_invitation_leaves_existing_unverified_user_unverified(database: Database) -> None:
     await register("new@example.com", "Other Org")
     await _set_verified("new@example.com", False)
     token = await _invite("new@example.com")
     await run(AcceptInvitation, {"token": token})
-    assert (await _stored("new@example.com")).email_verified is True
+    assert (await _stored("new@example.com")).email_verified is False
+
+
+async def test_invitation_does_not_verify_an_account_someone_else_registered(
+    database: Database, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Under `required` an attacker registers the victim's address; the victim accepts an invitation to it with
+    the token alone. The attacker's account must stay unverified: accepting proves the mailbox, not the password."""
+    use(settings, monkeypatch, email_verification="required")
+    await register("victim@example.com", "Attacker Org")
+    use(settings, monkeypatch, email_verification="off")  # an owner who can invite (no tokens under required)
+    token = await _invite("victim@example.com")
+    use(settings, monkeypatch, email_verification="required")
+    await run(AcceptInvitation, {"token": token})
+    with pytest.raises(PolicyDenied, match="Email address not verified"):
+        await _login(email="victim@example.com")
+    assert (await _stored("victim@example.com")).email_verified is False
 
 
 async def test_invitation_leaves_unknown_verification_alone(database: Database) -> None:
@@ -811,7 +854,7 @@ async def test_verified_policy_guards_an_action(database: Database) -> None:
     class Guarded(Action):
         """Test-only: needs a verified account."""
 
-        policy = "verified"
+        policy = "email.verified"
 
         async def handle(self, ctx: Context) -> dict[str, bool]:
             return {"ok": True}
@@ -823,3 +866,122 @@ async def test_verified_policy_guards_an_action(database: Database) -> None:
     assert await run(Guarded, {}, actor=user_actor(yes)) == {"ok": True}
     with pytest.raises(PolicyDenied):
         await run(Guarded, {}, actor=user_actor(no))
+
+
+def test_app_policy_named_verified_registers_alongside() -> None:
+    """The built-in is namespaced ("email.verified"), so an app may name its own policy "verified"."""
+
+    @policy("verified")
+    def mine(actor: Actor, record: Any | None = None) -> bool:
+        return True
+
+    assert _policies["verified"] is mine
+    assert _policies["email.verified"] is is_verified
+
+
+# --- a pending change dies on any sign-out everywhere; links carry their purpose ---------------------
+
+
+async def test_change_request_notifies_current_address(database: Database) -> None:
+    await register()
+    await _change()
+    [notice] = [m for m in outbox() if m.to == ("owner@example.com",)]
+    assert notice.subject == "Someone asked to change your email address"
+    text = notice.text or ""
+    assert "reset your password" in text and "cancels the request" in text
+    assert NEW_EMAIL not in text and "new@" not in text
+
+
+async def test_change_request_notice_failure_logged(
+    database: Database, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    await register()
+    import bast.mail
+
+    real_send = bast.mail.send
+
+    async def refusing_old_address(to: str, *args: Any, **kwargs: Any) -> Any:
+        if to == "owner@example.com":
+            raise InvalidInput("cannot send")
+        return await real_send(to, *args, **kwargs)
+
+    monkeypatch.setattr("bast.mail.send", refusing_old_address)
+    with caplog.at_level(logging.ERROR, logger="bast.auth"):
+        assert await _change() == {"ok": True}
+    assert "Could not queue the email change requested mail: InvalidInput" in caplog.text
+    assert "cannot send" not in caplog.text
+    assert [m.to for m in outbox()] == [(NEW_EMAIL,)]
+
+
+async def test_password_reset_cancels_pending_change(database: Database) -> None:
+    await register()
+    token = await _change_token()
+    await run(RequestPasswordReset, {"email": "owner@example.com"})
+    reset_token = token_in(outbox()[-1].text or "")
+    await run(ResetPassword, {"token": reset_token, "password": "an entirely new passphrase"})
+    await _refused(token)
+    assert (await _stored()).email == "owner@example.com"
+
+
+async def test_confirmed_registration_cancels_pending_change(
+    database: Database, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, registration = await _registered_token(settings, monkeypatch)
+    change = await _change_token()
+    assert await run(ConfirmEmail, {"token": registration}) == {"ok": True}
+    await _refused(change)
+    assert (await _stored()).email == "owner@example.com"
+
+
+async def test_rows_record_purpose_and_generation(
+    database: Database, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _registered_token(settings, monkeypatch)
+    await _change_token()
+    user = await _stored()
+    rows = sorted(await _rows(user.id), key=lambda row: row.id)
+    assert [(row.purpose, row.email) for row in rows] == [("register", "owner@example.com"), ("change", NEW_EMAIL)]
+    assert {row.generation for row in rows} == {user.session_generation or 0}
+
+
+async def _set_email(old: str, new: str) -> None:
+    """App code moving an account to another address directly (an admin tool, a script)."""
+    async with context(actor=SYSTEM, org=None):
+        user = await User.where(email=old).first_or_fail()
+        user.email = new
+        await user.save()
+
+
+async def test_registration_link_refused_after_app_changes_address(
+    database: Database, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, token = await _registered_token(settings, monkeypatch)
+    await _set_email("owner@example.com", "b@example.com")
+    await _refused(token)
+    after = await _stored("b@example.com")
+    assert (after.email, after.email_verified) == ("b@example.com", False)
+
+
+async def test_change_link_refused_once_address_already_applied(database: Database) -> None:
+    await register()
+    token = await _change_token()
+    await _set_email("owner@example.com", NEW_EMAIL)
+    await _refused(token)
+    assert (await _stored(NEW_EMAIL)).email_verified is None
+
+
+@pytest.mark.parametrize(
+    ("actor", "expected"),
+    [
+        (Actor(type="user", id="42"), 42),
+        (Actor(type="user", id="x42"), None),
+        (Actor(type="user", id=None), None),
+        (Actor(type="api_key", id="42"), None),
+        (SYSTEM, None),
+        (ANONYMOUS, None),
+    ],
+)
+def test_user_id_of(actor: Actor, expected: int | None) -> None:
+    from bast.auth.actions import user_id_of
+
+    assert user_id_of(actor) == expected

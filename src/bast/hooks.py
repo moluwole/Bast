@@ -22,7 +22,9 @@ hook here:
 - `shutdown`: callbacks the app's lifespan awaits on shutdown, last registered first (a module
   that holds a connection closes it there);
 - `middleware`: request middleware (`bast.middleware.Middleware`) wrapping the whole app, outside
-  its server-error handling and outside the app's own middleware; the first is the outermost.
+  its server-error handling and outside the app's own middleware; the first is the outermost;
+- `action_middleware`: action middleware (`bast.middleware.ActionMiddleware`) around each action a
+  door runs, outside the app's own (`Bast(action_middleware=...)`); the first is the outermost.
 
 A hook left `None` (or no caller steps) means the feature is off: contexts have no session, actions
 take no record parameters, every request is anonymous in no organization, nothing is audited.
@@ -47,7 +49,7 @@ if TYPE_CHECKING:
     from bast.actions import ActionSpec
     from bast.actors import ActorRef
     from bast.mail.mailers import Mailers
-    from bast.middleware import Middleware
+    from bast.middleware import ActionMiddleware, Middleware
     from bast.storage.disks import Disks
 
 
@@ -206,6 +208,7 @@ class Hooks:
     lifespans: tuple[Callable[[], AbstractAsyncContextManager[None]], ...] = ()
     shutdown: tuple[Callable[[], Awaitable[None]], ...] = ()
     middleware: tuple["Middleware", ...] = ()
+    action_middleware: tuple["ActionMiddleware", ...] = ()
 
 
 _hooks: Hooks = Hooks()

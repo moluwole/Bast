@@ -1,11 +1,12 @@
-"""What every door (REST, GraphQL, MCP tools) does the same way: which actions it serves, who is calling, and
-what an error may show.
+"""What every door (REST, GraphQL, MCP tools) does the same way: which actions it serves, who is calling,
+how an action is run (`run_served`: inside the action middleware), and what an error may show.
 """
 
 import asyncio
-from collections.abc import Generator, Iterable, Sequence
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
+from types import MappingProxyType
 from typing import Any, Final
 
 from starlette.datastructures import Headers
@@ -14,6 +15,7 @@ from bast._context import ANONYMOUS, Via, caller_lookup
 from bast.actions import ActionSpec, runs_with
 from bast.errors import BastError, ConfigurationError, InvalidInput, PolicyDenied, Unauthenticated
 from bast.hooks import AuditRecord, Caller, CallerDenied, CallerStep, get_hooks
+from bast.pipeline import run_action
 from bast.serialization import to_jsonable
 from bast.settings import Settings
 
@@ -158,3 +160,40 @@ def error_details(exc: BastError) -> Any:
         return to_jsonable(getattr(exc, "details", None))
     except TypeError:
         return None
+
+
+async def run_served(
+    spec: ActionSpec,
+    raw: Mapping[str, Any],
+    caller: Caller,
+    *,
+    via: Via,
+    headers: Headers,
+    client: str | None,
+    render: Callable[[Any], Any] | None = None,
+) -> Any:
+    """Run `spec` for a door's request: `run_action` inside the installed action middleware
+    (`Hooks.action_middleware`, the first the outermost; see `bast.middleware`). With none, exactly
+    `run_action(...)`. `client`: the client's address as the server saw it."""
+    entries = get_hooks().action_middleware
+    if not entries:
+        return await run_action(
+            spec, raw, actor=caller.actor, organization_id=caller.organization_id, via=via, render=render
+        )
+    # Imported here: `bast.middleware` imports the doors' paths (`bast.graphql`, which imports this module).
+    from bast.middleware import ActionCall, run_chain
+
+    call = ActionCall(
+        action=spec.name,
+        via=via,
+        actor=caller.actor,
+        organization_id=caller.organization_id,
+        headers=headers,
+        client=client,
+        input=MappingProxyType(dict(raw)),
+    )
+
+    def action() -> Any:
+        return run_action(spec, raw, actor=caller.actor, organization_id=caller.organization_id, via=via, render=render)
+
+    return await run_chain(entries, call, action)

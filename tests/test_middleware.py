@@ -261,8 +261,12 @@ class FromConfig:
         await self.app(scope, receive, tagged)
 
 
+async def from_config(call, call_next):
+    return await call_next()
+
+
 middleware = [FromConfig]
-action_middleware = ["kept for later"]
+action_middleware = [from_config]
 '''
 
 
@@ -284,11 +288,15 @@ def config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
         sys.modules.update(saved)
 
 
+def _action_names(app: Bast) -> list[str]:
+    return [getattr(entry, "__name__", "") for entry in app._action_entries]  # pyright: ignore[reportPrivateUsage]
+
+
 async def test_config_lists_are_read(config: None) -> None:
     app = Bast(modules=[BARE], settings=Settings())
     async with client_for(app) as c:
         assert (await c.get("/health")).headers.get("x-config") == "1"
-    assert app._action_entries == ("kept for later",)  # pyright: ignore[reportPrivateUsage]
+    assert _action_names(app) == ["from_config"]
 
 
 async def test_given_empty_list_skips_config(config: None) -> None:
@@ -297,14 +305,14 @@ async def test_given_empty_list_skips_config(config: None) -> None:
         assert "x-config" not in (await c.get("/health")).headers
     assert app.middleware == ()
     # Each list is independent: the action list is still read from config.
-    assert app._action_entries == ("kept for later",)  # pyright: ignore[reportPrivateUsage]
+    assert _action_names(app) == ["from_config"]
 
 
 async def test_features_in_code_without_config_package_read_no_config(config: None) -> None:
     app = build()
     async with client_for(app) as c:
         assert "x-config" not in (await c.get("/health")).headers
-    assert app.middleware == () and app._action_entries == ()  # pyright: ignore[reportPrivateUsage]
+    assert app.middleware == () and _action_names(app) == []
 
 
 async def test_config_package_given_with_features_is_read(config: None) -> None:

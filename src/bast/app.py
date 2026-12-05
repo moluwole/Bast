@@ -34,7 +34,9 @@ the app for migrations):
    constructor raises here: the app's own inside Starlette's server-error handling, outside
    routing; the features' (`Hooks.middleware`) outside that, around the whole app. The first listed
    is the outermost, and the features' are outside the app's (`Bast.middleware`). With none, the
-   app is served exactly as without the middleware API.
+   app is served exactly as without the middleware API. The action middleware is checked before
+   anything is imported; the installed hooks' `action_middleware` becomes the features' then the
+   app's, run by every door around each action it runs.
 
 On startup the modules' lifespans (`Hooks.lifespans`) are entered; on shutdown they are exited (last
 first), then the modules' shutdown callbacks run (last registered first), then the database
@@ -67,6 +69,7 @@ from bast.errors import ConfigurationError
 from bast.graphql import PATH as GRAPHQL_PATH
 from bast.graphql import GraphQLApp, build_schema
 from bast.middleware import Middleware, request_middleware, wrap
+from bast.middleware import action_middleware as _action_middleware
 from bast.modules import import_packages, install_modules, resolve
 from bast.rest import build_routes, http_exception_handler, json_response, unhandled_exception_handler
 from bast.settings import Settings, configure_settings, get_settings
@@ -133,7 +136,7 @@ class Bast:
             action_middleware = configured_action if action_middleware is None else action_middleware
         served_doors = _served_doors(self.features)
         app_middleware = request_middleware(middleware or (), served_doors)
-        self._action_entries: tuple[object, ...] = tuple(action_middleware or ())
+        self._action_entries = _action_middleware(action_middleware or ())
         configure_settings(self.settings)
         self._database: Database | None = None
 
@@ -158,6 +161,7 @@ class Bast:
 
         self._hooks = install_modules(self.features, self)
         feature_middleware = request_middleware(self._hooks.middleware, served_doors)
+        self._hooks.action_middleware = (*_action_middleware(self._hooks.action_middleware), *self._action_entries)
         self.middleware = (*feature_middleware, *app_middleware)
         self._starlette = Starlette(
             routes=[*routes, *self._hooks.routes],

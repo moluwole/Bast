@@ -25,7 +25,7 @@ if TYPE_CHECKING:
     )
     from bast.events import on
     from bast.jobs import Job, Schedule, daily, every_minutes, hourly, monthly, weekly
-    from bast.middleware import Middleware
+    from bast.middleware import ActionCall, Middleware
     from bast.models import HasMany, Model, field
     from bast.models.query import Page, Query
     from bast.pipeline import run_action
@@ -37,6 +37,7 @@ __version__ = "2.0.0.dev0"
 # Each public name and the module it comes from.
 _EXPORTS: Final[dict[str, str]] = {
     "Action": "bast.actions",
+    "ActionCall": "bast.middleware",
     "ActionSpec": "bast.actions",
     "Actor": "bast._context",
     "AuditEntry": "bast.audit",
@@ -102,6 +103,7 @@ def __dir__() -> list[str]:
 
 __all__ = [
     "Action",
+    "ActionCall",
     "ActionSpec",
     "Actor",
     "AuditEntry",

@@ -6,9 +6,10 @@ from typing import Any
 
 import pytest
 
-from bast.audit import AuditEntry, record
+from bast.audit import AuditEntry, DatabaseAuditSink, record
 from bast._context import Actor, context, current_context, system
 from bast.database import Database
+from bast.hooks import AuditRecord
 from bast.organizations import Organization
 from tests.support.shop_models import Customer
 
@@ -169,3 +170,27 @@ async def test_for_current_org_is_scoped(database: Database) -> None:
     assert [e.action for e in await entries(a)] == ["a.one"]
     assert [e.action for e in await entries(b)] == ["b.one"]
     assert await entries(None) == []
+
+
+async def test_audit_entry_records_the_credential(database: Database) -> None:
+    sink = DatabaseAuditSink()
+    long_name = "n" * 200
+
+    def audit_record(credential: str | None = None, **fields: Any) -> AuditRecord:
+        values: dict[str, Any] = {
+            "actor": AGENT,
+            "organization_id": None,
+            "action": "orders.create",
+            "via": "tool",
+            "record_id": None,
+            "inputs": {},
+            "outcome": "succeeded",
+        }
+        return AuditRecord(**(values | fields), credential=credential)
+
+    await sink.record(audit_record("Ada's Claude", action="a.named"))
+    await sink.record(audit_record(action="a.plain"))
+    await sink.record(audit_record(long_name, action="a.long"))
+    async with context(actor=SYSTEM, org=None):
+        found = {entry.action: entry.credential for entry in await AuditEntry.where(action__in=["a.named", "a.plain", "a.long"]).get()}
+    assert found == {"a.named": "Ada's Claude", "a.plain": None, "a.long": long_name}

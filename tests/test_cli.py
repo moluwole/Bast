@@ -13,12 +13,13 @@ from pathlib import Path
 from typing import Any, TypeVar
 from urllib.parse import quote_plus
 
+import httpx
 import pytest
 from click.testing import CliRunner, Result
 from sqlalchemy import Connection, MetaData, inspect, make_url, text
 from sqlalchemy.ext.asyncio import create_async_engine
 
-from bast import cli
+from bast import Bast, cli
 from bast.database import engine as bast_db
 
 APP_MODULE = "tests.apps.minishop"
@@ -282,6 +283,75 @@ def test_run_defaults_and_factory(project: Path, monkeypatch: pytest.MonkeyPatch
     assert call["address"] == "127.0.0.1"
     assert call["port"] == 8000
     assert call["reload"] is False
+
+
+MIDDLEWARE_APP_SOURCE = """
+from bast import Bast, Middleware
+
+
+class Stamp:
+    def __init__(self, app, value="yes"):
+        self.app = app
+        self.value = value.encode()
+
+    async def __call__(self, scope, receive, send):
+        async def stamped(message):
+            if message["type"] == "http.response.start":
+                message = {**message, "headers": [*message.get("headers", []), (b"x-stamp", self.value)]}
+            await send(message)
+
+        await self.app(scope, receive, stamped)
+
+
+async def passthrough(call, call_next):
+    return await call_next()
+
+
+app = Bast(
+    modules=["tests.apps.bare"],
+    middleware=[Middleware(Stamp, value="served")],
+    action_middleware=[passthrough],
+)
+"""
+
+
+def test_run_serves_app_with_middleware(
+    project: Path, monkeypatch: pytest.MonkeyPatch, fresh_process: None
+) -> None:
+    """An app built with `middleware=` is a `Bast`: `panther run` serves it as an instance, no wrapper needed."""
+    (project / "middlewareapp.py").write_text(MIDDLEWARE_APP_SOURCE)
+    sys.modules.pop("middlewareapp", None)
+    sys.modules.pop("tests.apps.bare", None)
+    calls: list[dict[str, Any]] = []
+
+    class FakeGranian:
+        def __init__(self, target: str, **kwargs: Any) -> None:
+            calls.append({"target": target, **kwargs})
+
+        def serve(self) -> None:
+            pass
+
+    monkeypatch.setattr(cli, "Granian", FakeGranian)
+    try:
+        result = invoke("--app", "middlewareapp:app", "run")
+        assert result.exit_code == 0, result.output
+        (call,) = calls
+        assert call["target"] == "middlewareapp:app"
+        assert call["factory"] is False
+
+        app = cli.load_app("middlewareapp:app")
+        assert isinstance(app, Bast)
+
+        async def health() -> httpx.Response:
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                return await client.get("/health")
+
+        response = asyncio.run(health())
+        assert response.status_code == 200
+        assert response.headers["x-stamp"] == "served"
+    finally:
+        sys.modules.pop("middlewareapp", None)
 
 
 class _QuietGranian:

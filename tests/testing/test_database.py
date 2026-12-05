@@ -135,10 +135,57 @@ def test_guard_never_shows_an_unreadable_url(monkeypatch: pytest.MonkeyPatch) ->
     assert refused.value.__cause__ is None and refused.value.__context__ is None
 
 
-def test_guard_ignores_sqlite(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("url", "key"),
+    [
+        ("postgresql+asyncpg://u:s3cret-pw@h/bast_test?database=production", "database"),
+        ("mysql+asyncmy://u:s3cret-pw@h/bast_test?db=production", "db"),
+        ("mysql+aiomysql://u:s3cret-pw@h/bast_test?DB=production", "DB"),
+        ("postgresql+psycopg://u:s3cret-pw@h/bast_test?dbname=production", "dbname"),
+        ("mssql+aioodbc://u:s3cret-pw@h/bast_test?odbc_connect=DRIVER%3D%7BX%7D%3BDATABASE%3Dproduction", "odbc_connect"),
+        ("mssql+aioodbc://u:s3cret-pw@h/bast_test?Odbc_Connect=DATABASE%3Dproduction", "Odbc_Connect"),
+    ],
+)
+def test_guard_refuses_a_url_query_that_overrides_the_database(
+    url: str, key: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.delenv("BAST_TEST_ALLOW_ANY_DATABASE", raising=False)
-    check_safe_to_empty(f"sqlite+aiosqlite:///{tmp_path}/app.db")
+    with pytest.raises(RuntimeError, match=key) as refused:
+        check_safe_to_empty(url)
+    assert "s3cret-pw" not in str(refused.value) and "production" not in str(refused.value)
+    monkeypatch.setenv("BAST_TEST_ALLOW_ANY_DATABASE", "1")
+    check_safe_to_empty(url)
+
+
+def test_guard_sqlite(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("BAST_TEST_ALLOW_ANY_DATABASE", raising=False)
     check_safe_to_empty("sqlite+aiosqlite://")
+    check_safe_to_empty("sqlite+aiosqlite:///:memory:")
+    check_safe_to_empty(f"sqlite+aiosqlite:///{tmp_path}/test.db")  # a test word in the file name
+    check_safe_to_empty(f"sqlite+aiosqlite:///{tmp_path}/shop_tests.sqlite")
+    check_safe_to_empty(f"sqlite+aiosqlite:///{tmp_path}/app.db", allowed_root=tmp_path.parent)  # under the root
+    for url in (f"sqlite+aiosqlite:///{tmp_path}/app.db", f"sqlite+aiosqlite:///{tmp_path}/latest.db"):
+        with pytest.raises(RuntimeError, match="SQLite file"):
+            check_safe_to_empty(url)
+    elsewhere = tmp_path / "elsewhere"
+    with pytest.raises(RuntimeError, match="SQLite file"):
+        check_safe_to_empty(f"sqlite+aiosqlite:///{tmp_path}/app.db", allowed_root=elsewhere)
+    monkeypatch.setenv("BAST_TEST_ALLOW_ANY_DATABASE", "1")
+    check_safe_to_empty(f"sqlite+aiosqlite:///{tmp_path}/app.db")
+
+
+@pytest.mark.parametrize("operation", [empty_tables, drop_tables])
+async def test_destructive_operations_refuse_a_sqlite_file_that_is_not_a_test_one(
+    operation: Callable[[AsyncEngine], Awaitable[None]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("BAST_TEST_ALLOW_ANY_DATABASE", raising=False)
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path}/real.db")
+    try:
+        with pytest.raises(RuntimeError, match="SQLite file"):
+            await operation(engine)
+    finally:
+        await engine.dispose()
+    assert not (tmp_path / "real.db").exists()
 
 
 def test_worker_database_url_without_a_server_database(tmp_path: Path) -> None:

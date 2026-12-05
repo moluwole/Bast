@@ -1,7 +1,7 @@
 """A clean database for each test: which database, a guard against emptying a real one, and the tables.
 
     url = test_database_url(tmp_path)        # BAST_TEST_DATABASE_URL, TEST_DATABASE_URL, else SQLite in tmp_path
-    check_safe_to_empty(url)                 # a server database must have `test` in its name
+    check_safe_to_empty(url)                 # a server database or SQLite file must have `test` in its name
     await create_tables(engine)              # once
     await empty_tables(engine)               # after each test: no rows, ids start again at 1
     await drop_tables(engine)                # at the end
@@ -10,7 +10,7 @@ The tables are those of `bast.models.registry.metadata` as it is configured: bui
 (`Bast(...)`) configures it for the app's features, so build the app first.
 
 Under pytest-xdist, `worker_database_url(url, worker)` gives each worker its own database on
-Postgres, MySQL and MariaDB. SQL Server is not supported under xdist yet: run its tests serially.
+Postgres, MySQL and MariaDB (the pytest plugin does it itself). SQL Server is not supported under xdist yet: run its tests serially.
 
 SQLAlchemy and pytest are imported when a function needs them, so importing this module costs nothing.
 """
@@ -61,29 +61,69 @@ def test_database_url(tmp_path: Path) -> str:
 test_database_url.__test__ = False  # pyright: ignore[reportFunctionMemberAccess]  # not a test, whatever its name
 
 
-def check_safe_to_empty(url: str) -> None:
+def check_safe_to_empty(url: str, *, allowed_root: Path | None = None) -> None:
     """Raise RuntimeError unless the tests may empty the database `url` names.
 
     A server database may be emptied only when its name has the word `test`, `tests` or `testing` in
     it (any case): the whole name, or bounded by its start or end, `_`, `-`, `.` or a digit, so
     `bast_test`, `test_app` and `app-tests-2` pass and `latest` or `contest` do not. Or when
     `BAST_TEST_ALLOW_ANY_DATABASE=1`. This is what stops a leaked `DATABASE_URL` from wiping a real
-    database. A SQLite URL always passes. The error names the database, never the URL or its password.
-    `empty_tables` and `drop_tables` check it themselves."""
-    _check_safe(_parse(url))
+    database.
+
+    A URL whose query carries `database`, `db`, `dbname` or `odbc_connect` is refused too: drivers let
+    those override the database the URL names (SQL Server's `odbc_connect` ignores the host and path
+    altogether), so the name checked would not be the one connected to.
+
+    A SQLite database passes when it is in memory, when its file lies under `allowed_root` (the plugin
+    passes pytest's base temporary directory), or when the file's name has the word `test` in it by the
+    same rule as above (`test.db`, `app_test.sqlite`); any other file is refused. The error names the
+    database, never the URL or its password. `empty_tables` and `drop_tables` check it themselves (they
+    take the same `allowed_root`)."""
+    _check_safe(_parse(url), allowed_root)
 
 
-def _check_safe(parsed: "URL") -> None:
-    if parsed.get_backend_name() == "sqlite":
+_URL_DATABASE_KEYS: Final = ("database", "db", "dbname", "odbc_connect")
+"""URL query keys that some drivers read as the database to connect to, whatever the URL's path says."""
+
+
+def _check_safe(parsed: "URL", allowed_root: Path | None = None) -> None:
+    if os.environ.get(ALLOW_ANY_DATABASE) == "1":
         return
+    backend = parsed.get_backend_name()
+    if backend == "sqlite":
+        _check_safe_sqlite(parsed, allowed_root)
+        return
+    for key in parsed.query:
+        if key.lower() in _URL_DATABASE_KEYS:
+            raise RuntimeError(
+                f"Refusing to empty the {backend} database: the test database URL has the query option {key!r}, "
+                "which the driver reads as the database to connect to, so the database the URL names is not "
+                f"the one the tests would empty. Put the database in the URL's path, or set {ALLOW_ANY_DATABASE}=1."
+            )
     name = parsed.database or ""
-    if _TEST_WORD.search(name) or os.environ.get(ALLOW_ANY_DATABASE) == "1":
+    if _TEST_WORD.search(name):
         return
     shown = repr(name) if name else "with no name"
     raise RuntimeError(
         f"Refusing to empty the {parsed.get_backend_name()} database {shown}: its name does not have test, tests or "
         "testing in it as a word (the whole name, or next to _, -, . or a digit), so it may be a real database. "
         f"Point BAST_TEST_DATABASE_URL at a test database, or set {ALLOW_ANY_DATABASE}=1."
+    )
+
+
+def _check_safe_sqlite(parsed: "URL", allowed_root: Path | None) -> None:
+    name = parsed.database or ""
+    if name in ("", ":memory:") or name.startswith("file::memory:"):
+        return
+    path = Path(name).resolve()
+    if allowed_root is not None and path.is_relative_to(allowed_root.resolve()):
+        return
+    if _TEST_WORD.search(path.name):
+        return
+    raise RuntimeError(
+        f"Refusing to empty the SQLite file {path.name!r}: it is not in memory, not under pytest's temporary "
+        "directory and its name does not have test, tests or testing in it as a word, so it may be a real "
+        f"database. Use a file named like test.db, or set {ALLOW_ANY_DATABASE}=1."
     )
 
 
@@ -95,19 +135,20 @@ async def create_tables(engine: "AsyncEngine") -> None:
         await conn.run_sync(registry.metadata.create_all)
 
 
-async def drop_tables(engine: "AsyncEngine") -> None:
-    """Drop every table of the configured model registry, once the guard (`check_safe_to_empty`) allows it."""
+async def drop_tables(engine: "AsyncEngine", *, allowed_root: Path | None = None) -> None:
+    """Drop every table of the configured model registry, once the guard (`check_safe_to_empty`, with
+    `allowed_root`) allows it."""
     from bast.models import registry
 
-    _check_safe(engine.url)
+    _check_safe(engine.url, allowed_root)
 
     async with engine.begin() as conn:
         await conn.run_sync(registry.metadata.drop_all)
 
 
-async def empty_tables(engine: "AsyncEngine") -> None:
+async def empty_tables(engine: "AsyncEngine", *, allowed_root: Path | None = None) -> None:
     """Delete every row of every table of the configured model registry, and start ids again at 1, once
-    the guard (`check_safe_to_empty`) allows it.
+    the guard (`check_safe_to_empty`, with `allowed_root`) allows it.
 
     - Postgres: one `TRUNCATE ... RESTART IDENTITY CASCADE`.
     - MySQL and MariaDB: `DELETE` and `AUTO_INCREMENT = 1` per table, foreign key checks off meanwhile.
@@ -116,7 +157,7 @@ async def empty_tables(engine: "AsyncEngine") -> None:
     - SQLite: `DELETE`, children first, and `sqlite_sequence` when it exists."""
     from bast.models import registry
 
-    _check_safe(engine.url)
+    _check_safe(engine.url, allowed_root)
     tables = list(reversed(registry.metadata.sorted_tables))  # children before parents
     if not tables:
         return

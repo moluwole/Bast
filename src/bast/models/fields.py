@@ -62,8 +62,9 @@ def field(
     `read_only=True` (ruling R16) keeps the field out of every create and update input
     (`Model.input_model()`, and so the generated CRUD actions and all three doors: REST, GraphQL and
     the MCP tool door): clients cannot send it, and sending it is a validation error. It is still in
-    the output. Its value comes from the default or from an action's code (`order.status = "approved"`), e.g. a status only a guarded
-    action may change. Plain fields only, not belongs-to relations or their id columns.
+    the output. Its value comes from the default or from an action's code
+    (`order.status = "approved"`), e.g. a status only a guarded action may change. Plain fields
+    only, not belongs-to relations or their id columns.
 
     `hidden=True` keeps the field out of every output (`Model.output_model()`, REST responses,
     GraphQL types) and out of the generated list filters, so it can never be read or probed through a
@@ -71,7 +72,8 @@ def field(
     A hidden field is read-only unless you say otherwise: clients cannot send it to the generated
     create and update either, so a secret cannot be mass-assigned (give it a default or `| None`
     when `create` is exposed). `field(hidden=True, read_only=False)` is the explicit opt-in for a
-    write-only field, such as a PIN or a webhook secret that clients set but never read back.
+    write-only field, such as a PIN or a webhook secret that clients set but never read back; it is
+    then writable on both create and update, so anyone allowed to update can replace it.
     Plain fields only, not belongs-to relations or their id columns.
 
     `requires="organizations"` makes the field exist only in apps with that feature on: without it

@@ -6,6 +6,7 @@ import asyncio
 import json
 from collections.abc import AsyncIterator
 from dataclasses import replace
+from typing import Any
 
 import pytest
 
@@ -206,14 +207,19 @@ async def test_park_sets_the_job_aside_and_requeue_brings_it_back(redis_driver: 
 async def test_an_untrusted_park_never_writes_a_status_from_the_envelope(
     redis_driver: RedisDriver, clock: Clock
 ) -> None:
-    forged = replace(envelope(clock, "forged"), actor=ActorRef(type="user", id="1", organization_id=7), organization_id=7)
+    forged = replace(
+        envelope(clock, "forged"), actor=ActorRef(type="user", id="1", organization_id=7), organization_id=7
+    )
     await redis_driver.push(forged)
     taken = await redis_driver.reserve(["default"], wait=0)
     assert taken is not None
     await redis_driver.park(taken, state="failed", error="EnvelopeRejected", trusted=False)
     assert await redis_driver.get_status("forged") is None
     [parked] = await redis_driver.parked()
-    assert (parked.queued_by, parked.organization_id) == (ActorRef(type="anonymous", id=None, organization_id=None), None)
+    assert (parked.queued_by, parked.organization_id) == (
+        ActorRef(type="anonymous", id=None, organization_id=None),
+        None,
+    )
     assert await redis_driver.requeue("forged") is True
     assert await redis_driver.get_status("forged") is None
 
@@ -260,7 +266,11 @@ async def test_an_entry_that_cannot_be_read_is_set_aside_and_the_queue_goes_on(
     assert (parked.id, parked.state, parked.error) == ("bad", "failed", "EnvelopeRejected")
     assert parked.queued_by == ActorRef(type="anonymous", id=None, organization_id=None)
     status = await redis_driver.get_status("bad")
-    assert status is not None and (status.state, status.error, status.queued_by) == ("failed", "EnvelopeRejected", SYSTEM_REF)
+    assert status is not None and (status.state, status.error, status.queued_by) == (
+        "failed",
+        "EnvelopeRejected",
+        SYSTEM_REF,
+    )
     assert await in_flight(redis_driver) == ["good"]
     assert await redis_driver.reserve(["default"], wait=0) is None
 
@@ -342,6 +352,8 @@ async def test_an_unreadable_entry_without_delivery_state_is_parked_on_its_first
     [parked] = await redis_driver.parked()
     assert (parked.id, parked.error) == ("bare", "EnvelopeRejected")
     assert await in_flight(redis_driver) == []  # not left in flight until its deadline
+    assert await redis_driver.parked_envelope("bare") is None  # parked, but no envelope to read
+    assert await redis_driver.is_parked("bare") is True
 
 
 async def _tamper_hash(queue: RedisDriver, job_id: str, **fields: str) -> None:
@@ -415,3 +427,102 @@ async def test_a_negative_attempt_is_rejected_like_the_take_script_treats_it(
     assert taken is not None and taken.job_id == "good"
     assert await redis_driver.reserve(["default"], wait=0) is None
     assert [(p.id, p.error) for p in await redis_driver.parked()] == [("bad", "EnvelopeRejected")]
+
+
+async def test_stored_envelopes_skips_entries_that_are_not_envelopes(redis_driver: RedisDriver, clock: Clock) -> None:
+    for job_id in ("bad", "other-id", "good"):
+        await redis_driver.push(envelope(clock, job_id))
+    await _tamper_hash(redis_driver, "bad", envelope="not json")
+    await _tamper_hash(redis_driver, "other-id", envelope=envelope(clock, "someone-else").to_json())
+    await redis_driver.push(envelope(clock, "delayed", delay=60))
+    await _tamper_hash(redis_driver, "delayed", envelope="{}")
+    assert [(stored.job_id, where) for stored, where in await redis_driver.stored_envelopes()] == [("good", "ready")]
+
+
+async def test_stored_envelopes_lists_a_job_queued_twice_once(redis_driver: RedisDriver, clock: Clock) -> None:
+    await redis_driver.push(envelope(clock))
+    await redis_driver.redis.rpush(f"{REDIS_PREFIX}q:default", "job-1")  # pyright: ignore[reportGeneralTypeIssues]
+    taken = await redis_driver.reserve(["default"], wait=0)
+    assert taken is not None
+    assert [(stored.job_id, where) for stored, where in await redis_driver.stored_envelopes()] == [
+        ("job-1", "in_flight")
+    ]
+
+
+async def test_replace_envelope_rewrites_only_the_envelope(redis_driver: RedisDriver, clock: Clock) -> None:
+    job = envelope(clock)
+    await redis_driver.push(job, status=JobStatus.queued(job))
+    taken = await redis_driver.reserve(["default"], wait=0)
+    assert taken is not None and await redis_driver.retry(taken, delay=30) is True
+    key = redis_driver.job_key("job-1")
+    before: dict[str, str] = await redis_driver.redis.hgetall(key)  # pyright: ignore[reportGeneralTypeIssues]
+    [(current, where)] = await redis_driver.stored_envelopes()
+    assert where == "delayed"
+
+    new = replace(current, inputs={"label": "resealed"}, signature="new-signature", attempt=5, not_before=0.0)
+    assert await redis_driver.replace_envelope(current, new) is True
+    after: dict[str, str] = await redis_driver.redis.hgetall(key)  # pyright: ignore[reportGeneralTypeIssues]
+    assert {k: v for k, v in after.items() if k != "envelope"} == {k: v for k, v in before.items() if k != "envelope"}
+    # The JSON keeps the delivery state it was pushed with: the hash's fields stay the ones that count.
+    pushed = Envelope.from_json(before["envelope"])
+    kept = replace(new, attempt=pushed.attempt, not_before=pushed.not_before, delivery=pushed.delivery)
+    assert after["envelope"] == kept.to_json()
+    assert await redis_driver.redis.zscore(f"{REDIS_PREFIX}delayed", "job-1") == clock() + 30  # pyright: ignore[reportGeneralTypeIssues]
+    assert await redis_driver.redis.pttl(key) == -1  # pyright: ignore[reportGeneralTypeIssues]
+
+
+async def test_parked_envelope_of_a_corrupt_entry_is_none(redis_driver: RedisDriver, clock: Clock) -> None:
+    for job_id in ("bad-envelope", "bad-status"):
+        await redis_driver.push(envelope(clock, job_id))
+        taken = await redis_driver.reserve(["default"], wait=0)
+        assert taken is not None and await redis_driver.park(taken, state="failed", error="Boom") is True
+    await _tamper_hash(redis_driver, "bad-envelope", envelope="not json")
+    await _tamper_hash(redis_driver, "bad-status", parked="not a status")
+    assert await redis_driver.parked_envelope("bad-envelope") is None
+    assert await redis_driver.parked_envelope("bad-status") is None
+
+
+@pytest.mark.parametrize("move", ["take", "requeue", "retry"])
+async def test_stored_envelopes_never_misses_a_job_moving_as_it_lists(
+    redis_driver: RedisDriver, clock: Clock, monkeypatch: pytest.MonkeyPatch, move: str
+) -> None:
+    """A job moves just as the listing's script is called: taken from its queue; or requeued, or
+    retried at once, into a queue list Redis had deleted when it emptied. It is listed where it went."""
+    await redis_driver.push(envelope(clock))
+    if move != "take":
+        taken = await redis_driver.reserve(["default"], wait=0)
+        assert taken is not None
+        if move == "requeue":
+            assert await redis_driver.park(taken, state="failed", error="Boom") is True
+        held = taken
+    queue_list = f"{REDIS_PREFIX}q:default"
+    exists_at_call: list[int] = []
+    snapshot = redis_driver._snapshot  # pyright: ignore[reportPrivateUsage]
+
+    async def move_then_snapshot(*args: Any, **kwargs: Any) -> Any:
+        exists_at_call.append(await redis_driver.redis.exists(queue_list))
+        if move == "take":
+            assert await redis_driver.reserve(["default"], wait=0) is not None
+        elif move == "requeue":
+            assert await redis_driver.requeue("job-1") is True
+        else:
+            assert await redis_driver.retry(held, delay=0) is True
+        return await snapshot(*args, **kwargs)
+
+    monkeypatch.setattr(redis_driver, "_snapshot", move_then_snapshot)
+    found = [(stored.job_id, where) for stored, where in await redis_driver.stored_envelopes()]
+    assert exists_at_call == [1 if move == "take" else 0]  # emptied, so deleted, before the moves below
+    assert found == [("job-1", "in_flight" if move == "take" else "ready")]
+
+
+async def test_stored_envelopes_reads_queues_under_a_prefix_with_glob_characters(redis_url: str, clock: Clock) -> None:
+    driver = RedisDriver(redis_url, prefix=f"{REDIS_PREFIX}[x]*:", status_retention=RETENTION, clock=clock)
+    try:
+        await driver.push(envelope(clock))
+        assert [(stored.job_id, where) for stored, where in await driver.stored_envelopes()] == [("job-1", "ready")]
+    finally:
+        await driver.close()
+
+
+async def test_redis_driver_ping(redis_driver: RedisDriver) -> None:
+    assert await redis_driver.ping() is None

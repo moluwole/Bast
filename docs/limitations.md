@@ -1,10 +1,10 @@
 # Known limitations
 
 Bast 2 is a first release. Know these before you depend on it. The list is grouped by where you will meet
-each limit. What Bast does not have at all (CORS, rate limiting, sessions, OAuth, WebSockets and the
+each limit. What Bast does not have at all (sessions, OAuth, WebSockets and the
 rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that exist but have an edge.
 
-- Eight features exist (`database`, `auth`, `organizations`, `audit`, `jobs`, `mail`, `storage`, `mcp`).
+- Ten features exist (`observability`, `database`, `auth`, `organizations`, `audit`, `jobs`, `mail`, `storage`, `mcp`, `rate_limits`).
   Notifications and reports are planned, not built.
 - The `mcp` tool door has no approval step (a mutating tool runs straight away), serves tools only (no resources
   or prompts), and has no OAuth sign-in for MCP clients yet: see [MCP](features/mcp.md#not-built-yet) and
@@ -56,8 +56,6 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
 - Organization isolation holds for what goes through Bast's model API in a context. Raw SQL and
   statements you build yourself on the session are not filtered or checked
   ([tenant isolation](architecture/tenant-isolation.md#what-you-can-still-get-wrong)).
-- `field(hidden=True)` keeps a field out of outputs and list filters only; a model exposed for
-  `create`/`update` still accepts it as input.
 - Bast sets no transaction isolation level and has no optimistic locking: two actions that read then write
   the same row race, and the last one wins. SQL Server must have `READ_COMMITTED_SNAPSHOT` on.
 - Without `DATABASE_LOCK_TIMEOUT`, lock waits are not limited on PostgreSQL and SQL Server (SQL Server
@@ -72,11 +70,20 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
 
 ## Auth
 
-- There is no rate limiting and no lockout on login, registration or password reset. Registration
+- Login, registration and password reset are rate limited only with the `rate_limits` feature on. Registration
   reveals whether an email is already registered.
-- No cookies or sessions, no email verification, no OAuth or single sign-on, no multi-factor
+- With the feature on, the built-in per-email limits on `login` and `request_password_reset` count every
+  attempt, not only failed ones, from any address. Someone who knows a user's email can keep that account
+  refused at sign-in and password reset for as long as they keep trying. To trade some of that protection for
+  availability, override `login` with `by=("input:email", "ip")` and keep `fail="closed"` (see
+  [the built-in auth limits](features/rate-limiting.md#the-built-in-auth-limits)). Counting only failed
+  attempts is planned.
+- No cookies or sessions, no OAuth or single sign-on, no multi-factor
   authentication. See [Not in Bast yet](project/not-yet.md).
-- Rotating `APP_KEY` invalidates every outstanding access token.
+- Replacing a leaked `APP_KEY` refuses every access token it signed (clients refresh). A planned rotation does not: see [Rotating `APP_KEY`](deployment/configuration.md#rotating-app_key).
+- Email verification has its own limits (access tokens and API keys are not re-checked, rare deadlocks
+  under concurrent confirms): see [Email verification](features/auth.md#email-verification) and the
+  auth [limitations](features/auth.md#limitations).
 - Policies can answer "may this actor touch this record?" only. They get neither the input values nor the
   request. Check input-dependent rules in `handle`.
 
@@ -88,8 +95,8 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
   serves by default) and retried; the queued message is encrypted with a key from `APP_KEY` (which
   `mail` with `jobs` therefore requires), and mail jobs are not audited. A queued message's attachments are capped at 10 MiB. See
   [Mail](features/mail.md).
-- Jobs: rotating `APP_KEY` invalidates every job still queued (each is refused and parked as
-  `EnvelopeRejected`); drain the queue first. Delivery is at least once: a job whose worker dies is
+- Jobs: a planned `APP_KEY` rotation keeps queued jobs valid; replacing a leaked key parks the jobs it
+  signed as `EnvelopeRejected` until you review each with `jobs:reseal`. Delivery is at least once: a job whose worker dies is
   run again, so write jobs that can safely run twice. A job queued from an action is queued after
   the commit; if Redis is down at that moment the job is lost and the failure is logged. A read-only
   action (`mutates = False`) cannot queue a job that writes (`ConfigurationError`, audited like a
@@ -118,15 +125,28 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
 
 ## Operations
 
-- There is no rate limiting and no CORS handling; put them in front (a proxy) or add them
-  yourself as [middleware](features/middleware.md). Action middleware cannot use the database, does
-  not run for jobs, and cannot change an action's input or result.
+- Rate limits ([Rate limiting](features/rate-limiting.md)) are opt-in. The memory store counts per process, so each
+  worker has its own allowance; use Redis in production, a single Redis or Valkey server, not a cluster. Failed
+  credentials (a bad token or API key) are refused with `401` before the limiter runs and are not counted. Jobs,
+  `run_action` calls, storage links and `/health` are never limited.
+- Per-address limits count an IPv6 client per `/64`, so a holder of a larger allocation (a `/48` holds 65,536
+  of them) gets that many separate allowances. They are no defence against large allocations or botnets; keep
+  a limit at the proxy or the network edge too.
+- With no peer address (a server on a unix socket behind a proxy), every client counts as one address and a
+  per-address limit applies site-wide. Connect the proxy over TCP.
+- The Redis key prefix of the rate limiter is fixed (`bast:rl:`): give each app its own Redis database.
+- CORS is built in and closed by default ([how](how-to/cors.md)). Action middleware cannot use the
+  database, does not run for jobs, and cannot change an action's input or result.
 - Bast sets no limit on the size of a request body, and none on how long a request action may run. The
   body of a `POST` or `PATCH` is read in full before the caller is resolved, so an unauthenticated
   request's body is read before it is refused. Set both limits in the proxy in front.
 - `GET /health` answers `{"status": "ok"}` and checks nothing: not the database, not the queue. It tells
-  you the process is up and nothing more. Check dependencies yourself.
-- Bast uses Python's `logging` and has no structured logging, metrics or tracing. Server errors are
+  you the process is up and nothing more. With the `observability` feature on, `GET /ready` checks the
+  database and Redis (when `jobs` uses Redis) and nothing else: not workers, the scheduler, mail or storage.
+- Bast uses Python's `logging`. `bast.logging` gives JSON logs with no feature; a request id, HTTP and
+  action spans and metrics, job spans and job metrics come with the opt-in `observability` feature. The
+  spans and metrics record nothing until your app sets up an OpenTelemetry SDK; the request id does not
+  need one. Server errors are
   logged on the `bast.rest` and `bast.graphql` loggers with their traceback; their messages are never
   sent to the client.
 - The build does not check that the database or Redis is reachable, that migrations have been applied, or

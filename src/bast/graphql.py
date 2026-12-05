@@ -123,6 +123,7 @@ from bast.doors import (
     error_details,
     is_public,
     resolve_caller,
+    retry_after,
     run_served,
     served,
 )
@@ -143,6 +144,9 @@ logger = logging.getLogger("bast.graphql")
 PATH: Final = "/graphql"
 DEFAULT_MAX_DEPTH: Final = 10
 DEFAULT_MAX_ROOT_FIELDS: Final = 20
+INPUT_KEY: Final = "bast.input_key"
+"""The `metadata` key of each field of a generated input type holding the key REST accepts for it
+(what the resolver passes on): read by clients that build variables from REST-shaped values."""
 _INTERNAL_MESSAGE: Final = "Internal server error"
 _NAME_RE: Final = re.compile(r"[_A-Za-z][_0-9A-Za-z]*")
 _RESERVED_TYPE_NAMES: Final = frozenset(
@@ -533,6 +537,9 @@ def _client_error(exc: BastError) -> GraphQLError:
     extensions: dict[str, Any] = {"code": exc.code}
     if isinstance(exc, InvalidInput):
         extensions["details"] = error_details(exc)
+    wait = retry_after(exc)
+    if wait is not None:
+        extensions["retryAfter"] = wait
     return GraphQLError(exc.message, extensions=extensions)
 
 
@@ -679,6 +686,11 @@ class GraphQLApp(GraphQL[_RequestContext, None]):
         response: GraphQLHTTPResponse = {"data": result.data}
         if result.errors:
             response["errors"] = [_format_error(error) for error in result.errors]
+            waits = [
+                wait for error in result.errors if isinstance(wait := (error.extensions or {}).get("retryAfter"), int)
+            ]
+            if waits:
+                request.state.retry_after = max(waits)  # `__call__` turns it into the `Retry-After` header
         return response
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -686,7 +698,11 @@ class GraphQLApp(GraphQL[_RequestContext, None]):
             return
         response: Response
         try:
-            response = await self.run(Request(scope, receive))
+            request = Request(scope, receive)
+            response = await self.run(request)
+            wait = getattr(request.state, "retry_after", None)
+            if wait is not None:
+                response.headers["Retry-After"] = str(wait)
         except StrawberryHTTPException as exc:
             from bast.rest import error_body, json_response
 
@@ -711,6 +727,40 @@ def _check_name(name: str, what: str) -> str:
     if not _NAME_RE.fullmatch(name) or name.startswith("__"):
         raise ConfigurationError(f"GraphQL: {what} {name!r} is not a valid GraphQL name")
     return name
+
+
+@dataclass(frozen=True)
+class RootField:
+    """Where an action sits in the GraphQL schema: its root type, field name and argument names."""
+
+    root: Literal["query", "mutation"]
+    name: str
+    arguments: dict[str, str]
+    """Input field name to GraphQL argument name, in input order."""
+
+
+def root_field(spec: ActionSpec) -> RootField:
+    """The root field serving `spec`: the one rule the schema builder and the test client share."""
+    if spec.crud_op == "list" and spec.resource is not None:
+        name = camel(spec.resource.__bast__.plural)
+    elif spec.crud_op == "get" and spec.resource is not None:
+        name = camel(snake_case(spec.resource.__name__))
+    else:
+        name = spec.graphql_name or camel(spec.name)
+    name = _check_name(name, f"field name of action {spec.name}")
+    first = next(iter(spec.record_params), None)
+    id_field = f"{first}_id" if first is not None and spec.crud_op in ("get", "update", "delete") else None
+    arguments: dict[str, str] = {}
+    seen: dict[str, str] = {}
+    for field in spec.input_model.model_fields:
+        graphql_name = _check_name("id" if field == id_field else camel(field), f"argument of {spec.name}")
+        if graphql_name in seen:
+            raise ConfigurationError(
+                f"GraphQL argument name clash on {spec.name}: {graphql_name} ({field} and {seen[graphql_name]})"
+            )
+        seen[graphql_name] = field
+        arguments[field] = graphql_name
+    return RootField("mutation" if spec.mutates else "query", name, arguments)
 
 
 def _strongly_connected_components(nodes: list[type], successors: Mapping[type, list[type]]) -> list[list[type]]:
@@ -835,7 +885,13 @@ class _Builder:
             tp, nullable = _unwrap_optional(field.annotation)
             annotations[field.attr] = _nullable(self.input_type(tp, inheriting, children), nullable or field.optional)
             default = strawberry.UNSET if nullable or field.optional else dataclasses.MISSING
-            setattr(input_cls, field.attr, strawberry.field(name=field.graphql_name, default=default, description=field.description))
+            setattr(
+                input_cls,
+                field.attr,
+                strawberry.field(
+                    name=field.graphql_name, default=default, description=field.description, metadata={INPUT_KEY: field.key}
+                ),
+            )
         input_cls.__annotations__ = annotations
         return input_cls
 
@@ -1054,29 +1110,13 @@ class _Builder:
 
     # root fields
 
-    def root_field_name(self, spec: ActionSpec) -> str:
-        if spec.crud_op == "list" and spec.resource is not None:
-            name = camel(spec.resource.__bast__.plural)
-        elif spec.crud_op == "get" and spec.resource is not None:
-            name = camel(snake_case(spec.resource.__name__))
-        else:
-            name = spec.graphql_name or camel(spec.name)
-        return _check_name(name, f"field name of action {spec.name}")
-
     def arguments(self, spec: ActionSpec) -> list[_Arg]:
-        first = next(iter(spec.record_params), None)
-        id_field = f"{first}_id" if first is not None and spec.crud_op in ("get", "update", "delete") else None
+        names = root_field(spec).arguments
         args: list[_Arg] = []
-        seen: dict[str, str] = {}
         fields = spec.input_model.model_fields
         inheriting = _inheriting_typeddicts(spec.input_model.model_config, (info.annotation for info in fields.values()))
         for index, (name, info) in enumerate(fields.items()):
-            graphql_name = _check_name("id" if name == id_field else camel(name), f"argument of {spec.name}")
-            if graphql_name in seen:
-                raise ConfigurationError(
-                    f"GraphQL argument name clash on {spec.name}: {graphql_name} ({name} and {seen[graphql_name]})"
-                )
-            seen[graphql_name] = name
+            graphql_name = names[name]
             tp, nullable = _unwrap_optional(info.annotation)
             optional = nullable or not info.is_required()
             args.append(_Arg(f"arg{index}", name, graphql_name, _nullable(self.input_type(tp, inheriting), optional), optional))
@@ -1115,7 +1155,7 @@ class _Builder:
             )
         resolve.__signature__ = inspect.Signature(params, return_annotation=returns)  # pyright: ignore[reportFunctionMemberAccess]
         resolve.__annotations__ = {p.name: p.annotation for p in params} | {"return": returns}
-        return strawberry.field(resolver=resolve, name=self.root_field_name(spec), description=spec.description)
+        return strawberry.field(resolver=resolve, name=root_field(spec).name, description=spec.description)
 
 
 def _root_type(name: str, fields: Mapping[str, StrawberryField]) -> type:
@@ -1142,7 +1182,7 @@ def build_schema(
     roots: dict[str, dict[str, StrawberryField]] = {"Query": {}, "Mutation": {}}
     owners: dict[tuple[str, str], str] = {}
     for spec in exposed:
-        root = "Mutation" if spec.mutates else "Query"
+        root = root_field(spec).root.capitalize()
         field = builder.action_field(spec)
         name = cast(str, field.graphql_name)
         if (root, name) in owners:
@@ -1176,4 +1216,4 @@ def build_app(specs: Iterable[ActionSpec], settings: Settings) -> GraphQLApp:
     return GraphQLApp(schema, settings)
 
 
-__all__: list[str] = ["PATH", "GraphQLApp", "build_app", "build_schema", "camel"]
+__all__: list[str] = ["INPUT_KEY", "PATH", "GraphQLApp", "RootField", "build_app", "build_schema", "camel", "root_field"]

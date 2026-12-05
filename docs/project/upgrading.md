@@ -43,6 +43,20 @@ the wrong host, or show part of the password in a connection error. SQLite URLs 
 The error names what to change and never shows the URL. See
 [Database notes](../features/database.md#database-notes).
 
+### Access tokens are signed with a derived key, so each is refused once
+
+**Likelihood of impact: high, with a small effect.** Access tokens are now signed with a key derived from `APP_KEY`
+(labelled `bast.auth`), not with `APP_KEY` itself. This is what lets a rotation keep tokens valid. The
+price is paid once, when you upgrade: every access token issued before the upgrade is refused.
+
+- Clients get a 401 and ask for a new access token with their refresh token. Refresh tokens are
+  unaffected, so nobody has to log in again.
+- Nothing to change in your code or settings. If you serve long-lived clients that do not refresh on a
+  401, tell them first.
+- The same release adds `APP_KEY_NEXT` and `APP_KEY_PREVIOUS`, `panther key:rotate`, `key:status`,
+  `key:reseal` and `jobs:reseal`, so later rotations do not repeat this. See
+  [Rotating `APP_KEY`](../deployment/configuration.md#rotating-app_key).
+
 ## Upgrading to 2.0 from 1.x
 
 **Likelihood of impact: high.** Bast 2 is a rewrite, not an update. No 1.x application runs on it
@@ -63,7 +77,7 @@ What 2.0 needs:
 | A Tornado server | An ASGI app, served by Granian with `panther run` |
 | Controllers and routes | Actions, served for you as REST endpoints and GraphQL fields; see [Concepts](../concepts.md#define-once) |
 | Checks written inside controllers | Policies and scopes, applied the same way through every door |
-| Route middleware (`panther create:middleware`) | [Middleware](../features/middleware.md) for what runs around requests (headers, CORS, logging); who may call an action is a policy. There is no `create:middleware` command |
+| Route middleware (`panther create:middleware`) | [Middleware](../features/middleware.md) for what runs around requests (headers, logging); CORS is built in ([settings](../how-to/cors.md)); who may call an action is a policy. There is no `create:middleware` command |
 | Orator models and migrations | `bast.Model` and the `database` feature, with `panther migration:create` and `panther migration:run`; see [Database](../features/database.md) |
 | The validator module | Typed action inputs and model fields, validated before your action runs |
 | Sessions | The `auth` feature: login with access and rotating refresh tokens, and API keys; see [Auth](../features/auth.md) |

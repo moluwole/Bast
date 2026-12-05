@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING, Final
 from bast import hooks as _hooks
 from bast.errors import ConfigurationError
 from bast.hooks import Hooks
+from bast.keys import check_keys
 from bast.settings import Settings
 
 if TYPE_CHECKING:
@@ -37,8 +38,12 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("bast")
 
-FEATURES: tuple[str, ...] = ("database", "auth", "organizations", "audit", "jobs", "mail", "storage", "mcp")
-"""Every feature module, in the order they are checked and installed."""
+FEATURES: tuple[str, ...] = (
+    "observability", "database", "auth", "organizations", "audit", "jobs", "mail", "storage", "mcp", "rate_limits"
+)
+"""Every feature module, in the order they are checked and installed (`observability` first, so its middleware
+is the outermost: the request id and the HTTP span cover the rest of the middleware; `rate_limits` last, so
+the limiter is the innermost feature action middleware)."""
 
 _WHERE: Final = "add it to features in config/app.py"
 
@@ -108,6 +113,7 @@ def resolve(features: Iterable[str], settings: Settings) -> frozenset[str]:
                     f"'{mod.name}' needs: pip install 'Bast[{extra}]' ({mod.driven_by} uses {package})"
                 )
 
+    check_keys(settings)
     for mod in modules:
         mod.check(settings)
 
@@ -135,6 +141,8 @@ def install_modules(features: frozenset[str], app: "Bast") -> Hooks:
     """Have every enabled module install itself into `app` and a fresh `Hooks`; make those the
     process-wide hooks and return them."""
     hooks = Hooks(features=features)
+    if "bast.jobs.runtime" in sys.modules:  # job instruments belong to the app that installed them: start clean
+        sys.modules["bast.jobs.runtime"].set_instruments(None)
     for name in FEATURES:
         if name in features:
             module(name).install(app, hooks)

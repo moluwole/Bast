@@ -177,7 +177,7 @@ jobs:
           enable-cache: true
           cache-dependency-glob: uv.lock
       - run: uv sync --locked --extra dev --extra mysql
-      - run: uv run pytest -v  # serial: tests/conftest.py gives xdist workers their own database on Postgres only
+      - run: uv run pytest -v  # serial: tests/conftest.py gives xdist workers their own database on Postgres, MySQL and MariaDB, not on SQL Server
 
   test-mariadb:
     runs-on: ubuntu-latest
@@ -219,7 +219,7 @@ jobs:
           enable-cache: true
           cache-dependency-glob: uv.lock
       - run: uv sync --locked --extra dev --extra mysql
-      - run: uv run pytest -v  # serial: tests/conftest.py gives xdist workers their own database on Postgres only
+      - run: uv run pytest -v  # serial: tests/conftest.py gives xdist workers their own database on Postgres, MySQL and MariaDB, not on SQL Server
 
   test-mssql:
     # Pinned: Microsoft's apt repository fails its signature check on newer runner images.
@@ -294,7 +294,7 @@ jobs:
             tests/auth/test_email_identity.py tests/auth/test_many_tokens.py tests/models/test_nullable_unique.py \
             "tests/models/test_portable_ordering.py::test_contains_treats_brackets_literally" | tee proofs.txt
           if grep -q SKIPPED proofs.txt; then echo "a live SQL Server proof was skipped" >&2; exit 1; fi
-      - run: uv run pytest -v  # serial: tests/conftest.py gives xdist workers their own database on Postgres only
+      - run: uv run pytest -v  # serial: tests/conftest.py gives xdist workers their own database on Postgres, MySQL and MariaDB, not on SQL Server
 
   # CPython 3.12.3 is Ubuntu 24.04's system Python; its email parser differs from later 3.12 releases
   # (it crashes on some malformed addresses and accepts domain literals), so the address rule runs on it too.

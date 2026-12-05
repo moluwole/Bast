@@ -64,7 +64,7 @@ environment variable beats `.env`. Never commit the production values.
 
 | Setting | Development | Production |
 |---|---|---|
-| `APP_KEY` | the key `panther generate:key` wrote | a new key, from your secret store. Changing it signs everyone out and invalidates queued jobs and links |
+| `APP_KEY` | the key `panther generate:key` wrote | a new key, from your secret store. Rotate it with `APP_KEY_NEXT` and `APP_KEY_PREVIOUS` and nothing breaks; a key that is replaced or leaked refuses what it signed. See [Rotating `APP_KEY`](../deployment/configuration.md#rotating-app_key) |
 | `DATABASE_URL` | `sqlite+aiosqlite:///notes.db` | `postgresql+asyncpg://user:password@host/notes` (needs the `postgres` extra) |
 | `REDIS_URL` | `redis://localhost:6379/0` | your managed Redis or Valkey |
 | `APP_URL` | `http://127.0.0.1:8000` | `https://notes.example.com`, the public address: links point at it |
@@ -147,7 +147,7 @@ panther scheduler
 | `panther scheduler` | queues the recurring jobs | one or more |
 
 Put a reverse proxy (nginx, Caddy or your host's) in front of `panther run` for TLS: Bast does not
-terminate TLS, set CORS headers, or rate-limit ([Reverse proxy](../deployment/reverse-proxy.md)).
+terminate TLS ([Reverse proxy](../deployment/reverse-proxy.md)).
 Keep them running with your platform's supervisor; [Docker](../how-to/docker.md) and the pages under
 [Deployment](../deployment/checklist.md) show the shapes. Give people a role the way you did in
 [Teams](organizations.md): `panther users:grant EMAIL ROLE --organization SLUG`.
@@ -157,9 +157,10 @@ Keep them running with your platform's supervisor; [Docker](../how-to/docker.md)
 Read [Limitations](../limitations.md) before you promise anything to users. For this app, the ones
 that matter most:
 
-- No deep health check, metrics or tracing: watch the process and the logs.
-- No rate limiting and no CORS: do both in the proxy.
-- No email verification flow, and no sign-in with another provider. (Password reset exists, with `auth` and `mail`.)
+- No deep health check, metrics or tracing unless you turn on `observability` (see [Observability](../deployment/observability.md)): by default, watch the process and the logs.
+- Rate limiting is the opt-in [`rate_limits`](../features/rate-limiting.md) feature, off in this app. CORS is built in;
+  name your front end's origin in `CORS_ALLOWED_ORIGINS` ([how](../how-to/cors.md)).
+- No sign-in with another provider. (Password reset and email verification exist, with `auth` and `mail`.)
 - A Redis outage can lose a job that a committed action tried to queue ([Background work](background-work.md#what-bast-does-not-do-here)).
 
 ## The notes app so far
@@ -179,5 +180,5 @@ holds the work of all 11 chapters, and its tests pass.
 **Where to go next**
 
 - [Deploying](../deploying.md) and [the checklist](../deployment/checklist.md) for the full path to production.
-- [Features](../features/index.md), for each of the eight features in depth.
+- [Features](../features/index.md), for each of the ten features in depth.
 - [How-to guides](../how-to/index.md), for one task at a time.

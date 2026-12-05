@@ -6,7 +6,7 @@ app, worker and scheduler commands and the migrations below were run, in order, 
 to completion; the output shown is what they printed.
 
 In this section: this page, then [Configuration and secrets](deployment/configuration.md),
-[Reverse proxy and HTTPS](deployment/reverse-proxy.md), [Logging and health checks](deployment/observability.md)
+[Reverse proxy and HTTPS](deployment/reverse-proxy.md), [Observability](deployment/observability.md)
 and the [Production checklist](deployment/checklist.md).
 
 A deployed Bast app is up to three kinds of process, all started from the same code and the same
@@ -22,7 +22,7 @@ settings:
 
 ```mermaid
 flowchart LR
-    client["Clients"] -->|HTTPS| proxy["Reverse proxy<br/>TLS, rate limits, CORS"]
+    client["Clients"] -->|HTTPS| proxy["Reverse proxy<br/>TLS, rate limits"]
     proxy -->|HTTP| app["panther run<br/>one or more processes"]
     app --> db[("Database<br/>PostgreSQL, MySQL,<br/>MariaDB or SQL Server")]
     app -->|queues jobs| redis[("Redis or Valkey 7+")]
@@ -45,8 +45,8 @@ Where each part is covered:
 | Part | Page |
 |---|---|
 | Settings and secrets | [Configuration and secrets](deployment/configuration.md) |
-| TLS, rate limits, CORS | [Reverse proxy and HTTPS](deployment/reverse-proxy.md) |
-| Logs, `/health`, what to monitor | [Logging and health checks](deployment/observability.md) |
+| TLS, rate limits | [Reverse proxy and HTTPS](deployment/reverse-proxy.md) |
+| Logs, `/health`, what to monitor | [Observability](deployment/observability.md) |
 | Everything, as a list | [Production checklist](deployment/checklist.md) |
 | A container image | [Deploy with Docker](how-to/docker.md) |
 
@@ -58,7 +58,7 @@ platform and keep secrets out of files you deploy. Every process needs the same 
 
 | Setting | In production |
 |---|---|
-| `APP_KEY` | At least 32 random bytes (`panther generate:key` writes one). It signs access tokens, jobs and local storage links. Keep it secret and stable: rotating it invalidates every access token (clients must use their refresh token), every job still queued (drain the queue first) and every local storage link already handed out. |
+| `APP_KEY` | At least 32 random bytes (`panther generate:key` writes one). It signs access tokens, jobs and local storage links. Keep it secret. To change it, rotate with `APP_KEY_NEXT` and `APP_KEY_PREVIOUS` (see [Rotating `APP_KEY`](deployment/configuration.md#rotating-app_key)): then nothing breaks. Replacing it in place, or after a leak, refuses what the old key signed. |
 | `DATABASE_URL` | A server database, such as `postgresql+asyncpg://user:password@host/dbname`, with `pip install "Bast[postgres]"`. SQLite allows a single writer: it is for development and tests. |
 | `DATABASE_LOCK_TIMEOUT` | Recommended on PostgreSQL and SQL Server: the seconds a statement may wait for a lock before the request fails with a 503, such as `5`. Unset, those databases wait with no limit, so one stuck transaction can hang requests, and `panther run` warns at start-up. MySQL and MariaDB already give up after their own `innodb_lock_wait_timeout`. See [Database](features/database.md). |
 | `APP_MODULE` | Where your app is, such as `app:app` (the default) or `shop.app:app`. This one is read by the `panther` command itself, not from `.env`: set it as a real environment variable, or pass `--app shop.app:app`. |
@@ -124,12 +124,13 @@ Run the app behind a reverse proxy or load balancer (nginx, Caddy, your platform
 Bast does not. [Reverse proxy and HTTPS](deployment/reverse-proxy.md) has example configuration:
 
 - **TLS.** `panther run` speaks plain HTTP.
-- **Rate limiting.** Bast has none, including on login and registration.
-- **CORS.** Bast sends no CORS headers. If a browser app on another origin calls the API, the proxy
-  must answer its preflight requests and add the headers.
+- **Rate limiting at the edge.** Bast's own [rate limits](features/rate-limiting.md) are opt-in (the `rate_limits` feature); keep a limit at the proxy as well.
+
+CORS is not the proxy's job: Bast answers preflights and adds the headers when `CORS_ALLOWED_ORIGINS` is
+set. See [Call Bast from a browser](how-to/cors.md). Do not add CORS headers at the proxy as well.
 
 The proxy can check that the process is alive with `GET /health`. It answers `200` whenever the app is
-serving and does not test the database or Redis; see [Logging and health checks](deployment/observability.md#the-health-endpoint).
+serving and does not test the database or Redis. With the `observability` feature on, `GET /ready` does, so use it as the readiness probe; see [Observability](deployment/observability.md#the-health-and-ready-endpoints).
 
 ## Workers
 
@@ -192,7 +193,8 @@ SIGTERM. More in [Recurring jobs](features/scheduling.md#recurring-jobs).
 - [ ] On SQL Server, the database has `READ_COMMITTED_SNAPSHOT ON` (Bast refuses to start without it; see
       [Database](features/database.md)).
 - [ ] `panther run` listens where your proxy can reach it, without `--reload`.
-- [ ] TLS, rate limiting and (if browsers call the API from another origin) CORS are handled in front.
+- [ ] TLS, the `rate_limits` feature (with Redis) or proxy rate limiting are handled in front. If browsers
+      call the API from another origin, `CORS_ALLOWED_ORIGINS` names them and the proxy adds no CORS headers.
 - [ ] With `jobs`: Redis is private and has a password; at least one `panther worker` is running.
 - [ ] With recurring jobs: `panther scheduler` is running.
 - [ ] With `storage`: `APP_URL` is the public address; with `mail`: a real mailer is set.
@@ -206,7 +208,7 @@ For everything Bast does not do yet, see [Known limitations](limitations.md) and
 
 - [Configuration and secrets](deployment/configuration.md)
 - [Reverse proxy and HTTPS](deployment/reverse-proxy.md)
-- [Logging and health checks](deployment/observability.md)
+- [Observability](deployment/observability.md)
 - [Production checklist](deployment/checklist.md)
 - [Deploy with Docker](how-to/docker.md)
 - [The Panther CLI](cli/index.md)

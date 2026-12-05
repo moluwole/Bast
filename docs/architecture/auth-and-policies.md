@@ -41,7 +41,7 @@ policies: Bast ships the names `owner` and `admin` for its own built-in policies
 ## Who is calling: the auth boundary
 
 Bast's `auth` feature authenticates two kinds of credential and nothing else. There is no session
-cookie, no OAuth or single sign-on, and no email verification. See
+cookie, and no OAuth or single sign-on. See
 [limitations](../limitations.md#auth).
 
 ### Access tokens
@@ -85,10 +85,10 @@ verification that cannot be completed (a malformed hash, say) is a plain mismatc
 
 ### What auth does not do
 
-- **No rate limiting and no lockout.** Login can be tried as often as the client likes. Register
-  reveals whether an email is already registered. Put a rate limiter in front.
+- **No lockout.** Without the [`rate_limits`](../features/rate-limiting.md) feature, login can be tried as often as the
+  client likes: turn it on, or put a rate limiter in front. Register reveals whether an email is already registered.
 - **No cookies or server sessions.** A client holds the tokens.
-- **No email verification.** An address is not confirmed before use.
+- **Email verification is off by default.** Set `EMAIL_VERIFICATION` to turn it on; see [Auth](../features/auth.md#email-verification).
 - **No OAuth, SSO or multi-factor authentication.**
 
 ### Organizations
@@ -121,6 +121,7 @@ A **policy** is a named function `(actor, record) -> bool`, sync or async, regis
 | `authenticated` | Any actor that is not anonymous |
 | `members.invite` | Owners and admins of the current organization |
 | `api_keys.create` | Owners and admins of the current organization (without `organizations`: global owners and admins) |
+| `api_keys.manage` | Owners and admins of the current organization (without `organizations`: global owners and admins). Lists, revokes and rotates API keys |
 | `roles.assign` | Global owners and admins (apps without `organizations`) |
 | `mcp_tokens.manage` | Any signed-in user (actor type `"user"`), for their own [personal MCP tokens](../features/mcp-tokens.md); not an API key or an anonymous caller (`mcp` with `auth`) |
 
@@ -175,7 +176,9 @@ Read these as a map of where to be careful, not as a security review.
   still resolved, and the action runs in no organization. It still runs `handle`: do not return
   records from a public action unless you mean to.
 - **APP_KEY is the root secret.** It signs access tokens, and it signs and seals queued jobs and sealed
-  mail ([jobs](jobs.md)). Rotating it invalidates every outstanding access token and every queued job.
+  mail ([jobs](jobs.md)). Access tokens are signed with a key derived from it (`bast.auth`). A planned rotation keeps tokens
+  and queued jobs valid; replacing a leaked key refuses what it signed
+  ([Rotating `APP_KEY`](../deployment/configuration.md#rotating-app_key)).
 - **Audit entries redact by name.** A secret in an input field that is not marked `hidden` and has an
   unlisted name is stored as sent ([pipeline](action-pipeline.md#what-an-entry-holds)).
 - **Error messages of 5xx are hidden,** so an exception cannot leak a value to a client

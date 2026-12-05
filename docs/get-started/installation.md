@@ -109,7 +109,9 @@ These are the extras `pyproject.toml` defines:
 | `resend` | httpx | The Resend mail transport |
 | `ses` | httpx and aiobotocore | The Amazon SES mail transport |
 | `s3` | aiobotocore | The S3 storage disk (S3, Spaces, R2, MinIO) |
-| `all` | `postgres`, `sqlite`, `mysql`, `auth`, `jobs`, `mailgun`, `resend`, `ses`, `s3` | Everything a deployment might need (not `mssql` or `oracle`) |
+| `otel` | opentelemetry-api | The `observability` feature. Your app picks the SDK and exporter |
+| `all` | `postgres`, `sqlite`, `mysql`, `auth`, `jobs`, `mailgun`, `resend`, `ses`, `s3`, `otel` | Everything a deployment might need (not `mssql` or `oracle`) |
+| `testing` | httpx, pytest and pytest-asyncio | `bast.testing`: the test client, fakes and pytest plugin. See [Testing](../testing/index.md) |
 | `bench` | FastAPI | The benchmark apps, for contributors |
 | `docs` | Zensical, mkdocstrings, sybil | Building this documentation site |
 | `dev` | `all`, `bench`, `docs`, pytest, httpx, pyright and more | Working on Bast itself |

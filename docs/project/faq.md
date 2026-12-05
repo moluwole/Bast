@@ -35,8 +35,8 @@ async databases are best-effort: nothing tests them. See [Database](../features/
 
 ### What are the features?
 
-Eight, each off until you list it in `config/app.py`: `database`, `auth`, `organizations`, `audit`,
-`jobs`, `mail`, `storage` and `mcp`. Events are part of the kernel. See [Features](../features/index.md).
+Ten, each off until you list it in `config/app.py`: `observability`, `database`, `auth`, `organizations`, `audit`,
+`jobs`, `mail`, `storage`, `mcp` and `rate_limits`. Events are part of the kernel. See [Features](../features/index.md).
 
 ### Where do I start?
 
@@ -78,9 +78,9 @@ links. All of it goes through the one pipeline. See [Architecture](../architectu
 
 ### What does it not do?
 
-Bast has no CORS handling, no rate limiting, no sessions or cookies, no OAuth or
-SSO, no email verification, no WebSockets or GraphQL subscriptions, no templating, no caching, no
-translation (i18n) support and no test client. Planned but unbuilt: notifications, reports, and an
+Bast has no sessions or cookies, no OAuth or
+SSO, no WebSockets or GraphQL subscriptions, no templating, no caching, no
+translation (i18n) support. Planned but unbuilt: notifications, reports, and an
 approval step and OAuth sign-in for the AI tool door. Each has a line in [Not in Bast yet](not-yet.md), with what to use instead.
 
 ### Can I add a middleware, or my own route?
@@ -89,7 +89,7 @@ Middleware, yes: standard ASGI middleware around every request, and action middl
 action a door runs, both listed in `Bast(...)` or `config/app.py`. See
 [Middleware](../features/middleware.md). Your own routes, no: there is no documented way to mount
 them. The way in is an action, which every door serves. For things that belong in front of the app
-(TLS, rate limits at the edge), use a reverse proxy: see [Reverse proxy and
+(TLS, floods at the edge), use a reverse proxy: see [Reverse proxy and
 HTTPS](../deployment/reverse-proxy.md).
 
 ### Does it have an admin interface or a frontend?
@@ -99,8 +99,8 @@ when `DEBUG` is on (`panther new` sets it in your local `.env`) or you set `GRAP
 
 ### Can a browser app on another domain call it?
 
-Yes, once your proxy answers the CORS preflight and adds the headers: Bast sends none. See
-[Reverse proxy and HTTPS](../deployment/reverse-proxy.md#cors-in-nginx).
+Yes. CORS is closed by default; set `CORS_ALLOWED_ORIGINS` to the front end's origin and Bast answers the
+preflight and adds the headers. See [Call Bast from a browser](../how-to/cors.md).
 
 ### How is access controlled?
 

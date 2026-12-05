@@ -22,7 +22,7 @@ See [the database feature](../features/database.md).
 ## Access control
 
 - [Protect an action](protect-an-action.md): a policy by role or ownership, a scope, and 401 versus 403 versus 404.
-- [Manage API keys and roles](api-keys-and-roles.md): the first owner, creating and using a key, and revoking one by hand.
+- [Manage API keys and roles](api-keys-and-roles.md): the first owner, creating, using, listing, revoking and rotating a key.
 - [One action, REST and GraphQL](rest-and-graphql.md): how one action becomes a route and a field.
 
 ## Organizations
@@ -48,7 +48,5 @@ See [the database feature](../features/database.md).
 
 ## Not here yet
 
-Bast has no guide for CORS or rate limiting, because it has no such feature yet: see
-[Not in Bast yet](../project/not-yet.md). Revoking an API key has no endpoint either; do it by hand, as
-[Manage API keys and roles](api-keys-and-roles.md#revoke-an-api-key) shows. Missing a guide you need? Open an issue
+Rate limiting has a [feature page](../features/rate-limiting.md) rather than a guide. Missing a guide you need? Open an issue
 on the [repository](https://github.com/moluwole/Bast/issues).

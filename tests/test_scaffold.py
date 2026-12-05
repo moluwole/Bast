@@ -19,7 +19,8 @@ runner = CliRunner()
 SETTINGS = (
     "APP_NAME APP_KEY DEBUG DATABASE_URL MAIL_MAILER MAIL_HOST MAIL_PORT MAIL_USERNAME MAIL_PASSWORD "
     "MAIL_FROM_ADDRESS ACCESS_TOKEN_TTL REFRESH_TOKEN_TTL ORGANIZATION_HEADER MAX_PAGE_SIZE DEFAULT_PAGE_SIZE "
-    "GRAPHQL_MAX_DEPTH GRAPHQL_MAX_ROOT_FIELDS GRAPHQL_MAX_RELATION_LOADS GRAPHQL_IDE"
+    "GRAPHQL_MAX_DEPTH GRAPHQL_MAX_ROOT_FIELDS GRAPHQL_MAX_RELATION_LOADS GRAPHQL_IDE "
+    "CORS_ALLOWED_ORIGINS CORS_ALLOWED_METHODS CORS_ALLOWED_HEADERS CORS_EXPOSED_HEADERS CORS_MAX_AGE"
 ).split()
 
 SERVE = """
@@ -89,12 +90,60 @@ def test_new_project_starts_with_no_features_and_serves(tmp_path: Path, monkeypa
     assert stat.S_IMODE((root / ".env").stat().st_mode) == 0o600
     for setting in SETTINGS:
         assert re.search(rf"^(# )?{setting}=", env, re.M), setting
+    for line in (
+        "# CORS_ALLOWED_ORIGINS=",
+        "# CORS_ALLOWED_METHODS=GET,POST,PUT,PATCH,DELETE",
+        "# CORS_ALLOWED_HEADERS=Authorization,Content-Type",
+        "# CORS_EXPOSED_HEADERS=Retry-After",
+        "# CORS_MAX_AGE=600",
+    ):
+        assert re.search(rf"^{re.escape(line)}$", env, re.M), line  # CORS stays off, defaults shown
     ignored = (root / ".gitignore").read_text().split()
     assert {".env", ".venv/", "__pycache__/", "*.db"} <= set(ignored)
 
     served = _python(root, SERVE.format(checks='print(client.get("/health").status_code)'))
     assert served.returncode == 0, served.stderr
     assert served.stdout.strip() == "200"
+
+
+def test_new_writes_test_setup(new_project: Path) -> None:
+    for name in ("pytest.ini", "tests/__init__.py", "tests/conftest.py", "tests/test_health.py"):
+        assert (new_project / name).is_file(), name
+    conftest = (new_project / "tests" / "conftest.py").read_text()
+    assert 'pip install "bast[sqlite,testing]"' in conftest
+    for name in ("DATABASE_URL", "APP_URL", "APP_KEY", "QUEUE_DRIVER", "MAIL_MAILER"):
+        assert name in conftest
+    assert 'pytest_plugins = ["bast.testing.pytest"]' in conftest
+    ini = (new_project / "pytest.ini").read_text()
+    for line in ("asyncio_mode = auto", "asyncio_default_fixture_loop_scope = function", "pythonpath = .", "testpaths = tests"):
+        assert line in ini
+
+
+def test_new_project_app_has_factory(new_project: Path) -> None:
+    text = (new_project / "app.py").read_text()
+    assert "def create_app(settings: Settings | None = None) -> Bast:" in text
+    assert "app = create_app()" in text
+    served = _python(new_project, "import app; print(callable(app.create_app), app.app is not None)")
+    assert served.returncode == 0, served.stderr
+    assert served.stdout.strip() == "True True"
+
+
+def test_new_project_tests_pass(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    assert runner.invoke(main, ["new", "demo"]).exit_code == 0
+    demo = tmp_path / "demo"
+    src = str(Path(__file__).resolve().parent.parent / "src")
+    done = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"],
+        cwd=demo,
+        env={"PATH": "/usr/bin:/bin", "HOME": str(demo), "PYTHONPATH": src},
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "1 passed" in done.stdout
 
 
 def test_new_project_env_turns_debug_on_and_example_keeps_it_off(new_project: Path) -> None:
@@ -392,7 +441,6 @@ def test_create_mailer_refuses_overwrite(new_project: Path) -> None:
 
 
 def test_create_mailer_writes_nothing_when_only_the_test_exists(new_project: Path) -> None:
-    (new_project / "tests").mkdir()
     (new_project / "tests" / "test_postmark_mailer.py").write_text("# mine")
     assert runner.invoke(main, ["create:mailer", "Postmark"]).exit_code != 0
     assert not (new_project / "mailers" / "postmark.py").exists()
@@ -425,7 +473,7 @@ def test_the_generated_mailer_test_passes_under_plain_pytest(new_project: Path) 
     found = shutil.which("pytest", path=str(Path(sys.executable).parent))
     if found is None:
         pytest.skip("the pytest script is not installed beside this Python")
-    assert not (new_project / "tests" / "__init__.py").exists()
+    assert (new_project / "tests" / "__init__.py").read_text() == ""
     assert runner.invoke(main, ["create:mailer", "Postmark"]).exit_code == 0
     assert (new_project / "tests" / "__init__.py").read_text() == ""
     done = subprocess.run(

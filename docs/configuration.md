@@ -38,6 +38,7 @@ imported. With no features, Bast is a plain action server, with no database and 
 | `jobs` | background jobs, progress, schedules | `REDIS_URL` and `Bast[jobs]`, or `QUEUE_DRIVER=memory` |
 | `mail` | outgoing mail through named mailers | nothing for the console mailer; a from address and credentials to deliver. With `jobs` on too (mail is then sent from the queue): `APP_KEY` (32+ bytes) and `Bast[jobs]`, because queued mail is signed and encrypted with the key |
 | `storage` | files on named disks with expiring links | `APP_KEY` for the local disk; `Bast[s3]` for S3-compatible disks |
+| `rate_limits` | limits on how often an action may be called, with built-in limits on login, registration and password reset ([details](features/rate-limiting.md)) | `REDIS_URL` and `Bast[rate-limits]`, or `RATE_LIMIT_STORE=memory` |
 | `mcp` | actions marked `tool = True` served to AI agents as tools at `/mcp` ([details](features/mcp.md)); with `auth`, people can create personal tokens for their AI clients ([details](features/mcp-tokens.md)) | `Bast[mcp]`, and an ASGI server that runs the app's lifespan |
 
 Order in the list does not matter. Bast always loads features in dependency order. Each feature's
@@ -168,12 +169,28 @@ and `SPACES_PATH_STYLE` are not in it). The tables below explain them all.
 | `DEFAULT_PAGE_SIZE` | `25` | Items per page when a list call does not say |
 | `MAX_PAGE_SIZE` | `100` | The most items one page may hold |
 
-### Jobs, mail, storage and GraphQL
+### CORS
+
+Closed by default. The list settings take a comma-separated value or a JSON list. See
+[Call Bast from a browser](how-to/cors.md).
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `CORS_ALLOWED_ORIGINS` | empty | The origins whose pages may read responses. Empty means CORS is off. A pattern under a shared-hosting domain (`https://*.github.io`) is refused |
+| `CORS_ALLOWED_METHODS` | `GET, POST, PUT, PATCH, DELETE` | The methods a preflight may ask for. `*` is refused |
+| `CORS_ALLOWED_HEADERS` | `Authorization, Content-Type` | The request headers a preflight may ask for. `ORGANIZATION_HEADER` is always added. Add `X-API-Key` for a page that sends an API key. `*` is refused |
+| `CORS_EXPOSED_HEADERS` | `Retry-After` | The response headers a page may read. `*` alone exposes every one |
+| `CORS_MAX_AGE` | `600` | Seconds a browser may cache a preflight answer |
+
+### Jobs, rate limits, mail, storage and GraphQL
 
 | Setting | Default | Meaning |
 |---|---|---|
 | `QUEUE_DRIVER` | `redis` | `redis` (shared with `panther worker`) or `memory` (this process only) |
-| `REDIS_URL` | none | The Redis server for `QUEUE_DRIVER=redis` |
+| `REDIS_URL` | none | The Redis server for `QUEUE_DRIVER=redis` and `RATE_LIMIT_STORE=redis` |
+| `RATE_LIMIT_STORE` | `redis` | With `rate_limits`: `redis` (uses `REDIS_URL`, shared by every process) or `memory` (counts per process) |
+| `RATE_LIMIT_FAIL` | `open` | With `rate_limits`: let calls through (`open`) or refuse them (`closed`) when the store is down |
+| `TRUSTED_PROXIES` | empty | Reverse proxies whose `X-Forwarded-For` is believed when counting by client address |
 | `JOB_STATUS_RETENTION` | `604800` | Seconds a finished job's status can be read (7 days) |
 | `JOB_VISIBILITY_MARGIN` | `30` | Seconds after a job's time limit before it is handed out again (at least 10) |
 | `MAIL_MAILER` | `console` | The default mailer; see [Mail](features/mail.md) for the `MAIL_*`, `MAILGUN_*`, `RESEND_KEY` and `SES_*` settings |
@@ -230,12 +247,14 @@ panther generate:key          # only if APP_KEY is empty
 panther generate:key --force  # replace an existing key
 ```
 
-Replacing the key invalidates everything signed with the old one: access tokens are refused at
-their next use, and old links stop working. It does **not** sign anyone out. Refresh tokens are not
-signed with `APP_KEY`, so each client refreshes and carries on. Bast has no switch that ends every
-user's sessions at once; a password reset signs one user out everywhere (see [`auth`](features/auth.md)).
-Jobs signed with the old key need care; see [Signed jobs, and rotating
-`APP_KEY`](features/jobs.md#signed-jobs-and-rotating-app_key).
+Replacing the key like this keeps no copy of the old one, so everything it signed is refused: access
+tokens at their next use, old links, and queued jobs. It does **not** sign anyone out. Refresh tokens
+are not signed with `APP_KEY`, so each client refreshes and carries on. Bast has no switch that ends
+every user's sessions at once; a password reset signs one user out everywhere (see
+[`auth`](features/auth.md)).
+
+To change the key without that, use `panther key:rotate`: see [Rotating
+`APP_KEY`](deployment/configuration.md#rotating-app_key).
 
 ## Databases
 
@@ -344,6 +363,7 @@ see, and the fix for each:
 | `APP_KEY must be at least 32 bytes long` | If the line is empty (`APP_KEY=`), `panther generate:key`. If it holds a short key, `panther generate:key --force` |
 | `'auth' needs: pip install 'Bast[auth]'` | Install the extra it names (each feature names its own) |
 | `'jobs' needs REDIS_URL (or QUEUE_DRIVER=memory)` | Set `REDIS_URL`, or use the memory queue for development |
+| `'rate_limits' needs REDIS_URL (or RATE_LIMIT_STORE=memory)` | Set `REDIS_URL`, or use the memory store for development |
 | `'mail' with 'jobs' needs APP_KEY: queued mail is signed and encrypted with it` | `panther generate:key` |
 | `'mail' with 'jobs' needs an APP_KEY of at least 32 bytes` | `panther generate:key --force` |
 | `'mail' with 'jobs' needs: pip install 'Bast[jobs]'` | Install the extra: queued mail is encrypted with `cryptography` |

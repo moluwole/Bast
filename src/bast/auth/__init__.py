@@ -1,9 +1,11 @@
 """Authentication core (the `auth` feature): accounts, tokens, API keys, and resolving who a request is from.
 
 Importing `bast.auth` registers the built-in account actions (`Register`, `Login`, `Refresh`,
-`Logout`, `RequestPasswordReset`, `ResetPassword`, `CreateApiKey`; see `bast.auth.actions`) and the
-built-in policies "members.invite" and "api_keys.create" (owners and admins). Organizations,
-memberships and invitations are the `organizations` feature's (`bast.organizations`).
+`Logout`, `RequestPasswordReset`, `ResetPassword`, `CreateApiKey`; see `bast.auth.actions`), the email
+verification actions (`ConfirmEmail`, `RequestEmailVerification`, `ChangeEmail`; see `bast.auth.verification`) and the
+built-in policies "members.invite", "api_keys.create", "api_keys.manage", "roles.assign" (owners and admins) and
+"email.verified" (`is_verified`).
+Organizations, memberships and invitations are the `organizations` feature's (`bast.organizations`).
 
 `AuthStep` is the caller step resolving a request's credentials; `resolve_request(headers,
 settings)` runs it (and the organization step, with `organizations`) to give the `Actor` and the
@@ -25,6 +27,7 @@ a tenant model for per-organization data. Load it with `Profile.where(user_id=..
 from bast.auth.actions import (
     AssignRole,
     CreateApiKey,
+    ListApiKeys,
     Login,
     Logout,
     Refresh,
@@ -32,11 +35,18 @@ from bast.auth.actions import (
     RegisterWithoutOrganizations,
     RequestPasswordReset,
     ResetPassword,
+    RevokeApiKey,
+    RotateApiKey,
 )
-from bast.auth.models import ApiKey, PasswordReset, RefreshToken, User, UserRole
-from bast.auth.policies import MANAGER_ROLES  # importing it registers "members.invite", "api_keys.create"
+from bast.auth.models import ApiKey, EmailVerification, PasswordReset, RefreshToken, User, UserRole
+from bast.auth.policies import MANAGER_ROLES, is_verified  # importing it registers the built-in policies
 from bast.auth.passwords import hash_password, verify_password
 from bast.auth.request import AuthStep, Headers, resolve_request
+from bast.auth.verification import (  # importing it registers the verification actions
+    ChangeEmail,
+    ConfirmEmail,
+    RequestEmailVerification,
+)
 from bast.auth.tokens import (
     decode_access_claims,
     decode_access_token,
@@ -52,8 +62,12 @@ __all__ = [
     "ApiKey",
     "AssignRole",
     "AuthStep",
+    "ChangeEmail",
+    "ConfirmEmail",
     "CreateApiKey",
+    "EmailVerification",
     "Headers",
+    "ListApiKeys",
     "Login",
     "Logout",
     "PasswordReset",
@@ -61,14 +75,18 @@ __all__ = [
     "RefreshToken",
     "Register",
     "RegisterWithoutOrganizations",
+    "RequestEmailVerification",
     "RequestPasswordReset",
     "ResetPassword",
+    "RevokeApiKey",
+    "RotateApiKey",
     "User",
     "UserRole",
     "decode_access_claims",
     "decode_access_token",
     "hash_password",
     "hash_token",
+    "is_verified",
     "issue_access_token",
     "new_api_key",
     "new_opaque_token",

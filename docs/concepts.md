@@ -117,7 +117,7 @@ modules, **all off by default**. You switch on the ones a project needs in `conf
 
 ```python
 # config/app.py
-features = ["database", "auth", "organizations", "audit", "jobs", "mail", "storage", "mcp"]
+features = ["database", "auth", "organizations", "audit", "jobs", "mail", "storage", "mcp", "rate_limits"]
 ```
 
 | Feature | Gives you | Needs |
@@ -130,6 +130,7 @@ features = ["database", "auth", "organizations", "audit", "jobs", "mail", "stora
 | `mail` | outgoing mail through named mailers (console, SMTP, Mailgun, Resend, SES, failover, or your own transport), retried as jobs on the `mail` queue | nothing for the console mailer; a from address and the mailer's credentials to deliver (`MAIL_MAILER`, `MAIL_FROM_ADDRESS`) |
 | `storage` | files on named disks (local, or S3, DigitalOcean Spaces, R2, MinIO) with expiring download and upload links, kept apart per organization | `APP_KEY` (32+ bytes) for the local disk; `Bast[s3]` for S3-compatible disks |
 | `mcp` | the actions you mark as tools, served to AI clients at `/mcp` under the caller's own rights | `Bast[mcp]` |
+| `rate_limits` | limits on how often an action may be called, refused with a 429; login and registration are limited out of the box | `RATE_LIMIT_STORE=redis` (the default) needs `REDIS_URL` and `Bast[rate-limits]`; `memory` needs nothing |
 
 With no features Bast is a plain action server: no database, nobody signed in. A feature that is
 off costs nothing (it is not even imported). A feature that is missing something it needs stops
@@ -158,5 +159,5 @@ async with bast.context(org=1, actor=bast.system("seed"), label="seed"):
 ```
 
 Secrets stay in the database: mark a field `field(hidden=True)` and it is never in any output
-(REST, GraphQL) and cannot be used as a list filter. The built-in password, API key and token
-hashes are hidden.
+(REST, GraphQL) and cannot be used as a list filter. It is also read-only, so the generated create
+and update refuse it. The built-in password, API key and token hashes are hidden.

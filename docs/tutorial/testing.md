@@ -2,33 +2,27 @@
 
 !!! note "Where we are in the notes app"
     **Start:** the end of [Attachments](attachments.md): every feature of the notes app works when you
-    call it by hand. **End of this page:** a `tests/` folder holds 13 tests that run the real app in
-    memory: policy rules, REST and GraphQL calls, organization isolation, a digest mail from a job,
-    and a file upload. `pytest` runs them in about a second, with no server, no Redis and no
-    mail server. Arriving here first? Copy
+    call it by hand. **End of this page:** a `tests/` folder holds 15 tests that run the real app in
+    memory: policy rules, calls through REST, GraphQL and the in-process door, organization isolation, a
+    digest mail from a job, and a file upload. `pytest` runs them in about a second, with no server, no
+    Redis and no mail server. Arriving here first? Copy
     [`examples/notes`](https://github.com/moluwole/Bast/tree/main/examples/notes) and read this
     chapter against it.
 
-Bast has no test client of its own. The app is an ASGI application, so you call it the way any ASGI
-app is called in tests: with `httpx`, which can talk to an app in the same process. That is a real
-call through the whole pipeline (validation, policy, handler, database, events), not a mock.
+Bast has a test client of its own, in `bast.testing`. It runs your app in the test process and calls an
+action through any of its doors, with the real pipeline behind it (validation, policy, handler, database,
+events). It is not a mock. This chapter uses it for the notes app. The
+[Testing section](../testing/index.md) covers all of it.
 
 ## Install the test tools
 
-=== "venv"
+```sh
+python -m pip install "bast[sqlite,auth,jobs,testing]"
+```
 
-    ```sh
-    python -m pip install pytest pytest-asyncio httpx
-    ```
-
-=== "uv"
-
-    ```sh
-    uv pip install pytest pytest-asyncio httpx
-    ```
-
-Tests that call `async` code need `pytest-asyncio`. Tell it to run every `async def test_...`
-without a marker:
+(From a checkout of Bast: `pip install -e ".[sqlite,auth,jobs,testing]"`.) The `testing` extra adds
+`httpx`, `pytest` and `pytest-asyncio`. Tests that call `async` code need `pytest-asyncio` to run
+every `async def test_...` without a marker:
 
 ```ini title="pytest.ini"
 --8<-- "examples/notes/pytest.ini"
@@ -37,50 +31,46 @@ without a marker:
 ## One app for each test
 
 A test should start from nothing: an empty database, a queue that nobody else filled, and no real
-mail. Three things make that so.
+mail. Bast ships a pytest plugin that does it. It is opt-in: you load it in `tests/conftest.py`.
 
-1. **Settings come from the test, not from `.env`.** `create_app` takes a `Settings` object. The
-   notes app gains it in `app.py`, in place of a bare `Bast(...)` call at the top level:
+1. **The app comes from a factory.** `create_app` takes a `Settings` object. The notes app has one in
+   `app.py`, next to the module-level `app` that `panther run` serves, so nothing changes for the
+   server:
 
     ```python title="app.py"
     --8<-- "examples/notes/app.py"
     ```
 
-    `panther run` still reads `app:app`, so nothing changes for the server.
-
-2. **The memory drivers.** `queue_driver="memory"` keeps jobs in the process, and
-   `mail_mailer="memory"` keeps mail in a list. No worker and no mail server are needed, and the
-   tests choose when a job runs.
-3. **A database per test.** The `app` fixture points at a new SQLite file in pytest's temporary
-   folder and creates the tables from the models.
+2. **The plugin builds that app for each test**, with settings of its own, not from `.env`: a new
+   SQLite file in pytest's temporary folder, `queue_driver="memory"` (jobs stay in the process, and the
+   test chooses when they run), `mail_mailer="memory"` (mail goes to a list) and files under the
+   temporary folder. The plugin creates the tables from the models and drops them after.
 
 ```python title="tests/conftest.py"
 --8<-- "examples/notes/tests/conftest.py"
 ```
 
-Four details are worth knowing:
+Two details are worth knowing:
 
 - **The environment is set before `app` is imported.** Importing `app.py` builds the module-level
   `app` from the environment, and a real environment variable beats `.env`. Setting `DATABASE_URL`
-  first means the tests can never touch your development database, even when a test forgets to build
-  its own app.
-- **`create_all` replaces migrations in tests.** It builds the tables from the models in one call.
-  `bast.models.registry.metadata` is an internal handle, not a documented API, so it may move. The
-  alternative is to run your migrations against the test database, which is slower and checks them as
-  well.
-- **`database.reset()` closes the book on the app.** The fixture disposes the engine and resets
-  the database handle so that the next test can build its own app.
-- **`outbox` is the memory mailer's transport.** The fixture registers its own `MemoryTransport`
-  under the name `memory` with `register_transport` before the app is built, so the app sends
-  through it. A test that asks for `outbox` reads what the app tried to send in `outbox.sent`, as
-  `(message, sender)` pairs.
+  first means the tests can never touch your development database, even by accident.
+- **The plugin finds the factory at `app:create_app`.** If yours is elsewhere, set `bast_app_factory`
+  in `pytest.ini`.
 
-A shared helper registers a user with a new organization and returns the headers that act as them,
+The plugin gives each test these fixtures: `client` (a running `TestClient`), `jobs`, `mail`,
+`storage` and `events`.
+
+A shared helper makes a user who owns a new organization and a view of the client that calls as them,
 so each test says only what it is about:
 
 ```python title="tests/helpers.py"
 --8<-- "examples/notes/tests/helpers.py"
 ```
+
+`client.orgs.create` and `client.users.create` seed the database directly, so a test that is about pinning
+a note does not depend on sign-up working. `client.as_user(user, org)` is a view: the same app, calling
+with that user's access token in that organization.
 
 ## Test a policy without the app
 
@@ -109,7 +99,11 @@ root.
 
 ## Test the doors
 
-Every other test goes through HTTP. Read the file once, then the notes below it:
+Every other test calls an action with `view.call(name, inputs, via=...)`. The inputs are what REST takes:
+snake_case, and a record as `<param>_id`. `via` is `"rest"` (the default), `"graphql"`, `"tool"` or
+`"internal"`; the notes app has no tool door, because it does not turn `mcp` on. `.ok()` gives the data of
+a call that worked, and fails the test, with the error code and message, if it did not. Read the file
+once, then the notes below it:
 
 ```python title="tests/test_notes.py"
 --8<-- "examples/notes/tests/test_notes.py"
@@ -120,45 +114,46 @@ python -m pytest
 ```
 
 ```text
-tests/test_notes.py .........                                            [ 69%]
+tests/test_notes.py ...........                                          [ 73%]
 tests/test_policies.py ....                                              [100%]
 
-============================== 13 passed in 0.63s ==============================
+============================== 15 passed in 0.63s ==============================
 ```
 
 (Your timings will differ.) What each group shows:
 
 - **Both doors.** `test_create_a_note_over_rest` and `test_the_same_note_over_graphql` call actions
-  through `/api` and `/graphql`. A change that breaks one door and not the other shows up here.
-- **Errors are data.** `test_invalid_input_is_refused_with_details` asserts on the status and on
+  through `/api` and `/graphql`, and `test_every_door_gives_the_same_answer` checks that REST,
+  GraphQL and the in-process door return the same data. A change that breaks one door and not the
+  others shows up here.
+- **Errors are data.** `test_invalid_input_is_refused_with_details` asserts on the error code and on
   `details`, the contract a client codes against ([Validation and errors](validation-and-errors.md)).
 - **Organization isolation.** `test_one_organization_never_sees_another` is the test to keep for
   any app with organizations. It checks reads, lists and the attempt to act in an organization you
   do not belong to.
 - **Files.** `test_attach_upload_and_download_a_file` goes through the whole three-step flow and
-  checks that another organization gets a `404`.
+  checks that another organization gets a `not_found`.
 
 ## Jobs and mail without a worker
 
-With `QUEUE_DRIVER=memory`, nothing runs a job until your test says so. `run_pending` runs what is
-queued and returns how many jobs it ran:
+With `QUEUE_DRIVER=memory`, nothing runs a job until your test says so. The `jobs` fixture runs what is
+queued, and the `mail` fixture reads what was sent:
 
 ```python
-from bast.jobs import run_pending
-
-await client.post(f"/api/notes/{note_id}/pin", headers=ada)
-assert await run_pending() == 1                  # the MailDigest job, on the default queue
-assert outbox.sent == []                         # it queued the mail; it did not send it
-assert await run_pending(queues=("mail",)) == 1  # the mail.send job, on the mail queue
+jobs.assert_queued("mail_digest")  # queued by the note.pinned handler
+mail.assert_nothing_sent()  # nothing runs until the test says so
+await jobs.run_all()  # the digest job, then the mail job it queued
+mail.assert_sent(to="ada@example.com", subject="Your pinned notes", count=1)
 ```
 
-`run_pending()` serves the `default` queue unless you name queues, which is why mail needs its own
-call. With `jobs` on, every mail is a job, so a test that sends mail through the memory mailer must
-run the `mail` queue before it looks in `outbox.sent`.
-`test_an_invited_member_shares_notebooks_but_not_notes` does this to read the invitation token out
-of the mail, then accepts it. That is how a test signs a second person into an organization.
+That is `test_pinning_mails_a_digest` in the file above. `run_all` runs every due job, the ones they queue
+too, and returns how many ran. With `jobs` on, every mail is a job, so a test that sends mail must run
+the queue before it looks at what was sent. `test_an_invitation_is_mailed_and_accepted` does this to read
+the invitation token out of the mail, then accepts it. That is how a test signs a second person into an
+organization.
 
-`run_pending` is for tests only. With the Redis driver, `panther worker` runs the jobs.
+`run_all` is for tests only. With the Redis driver, `panther worker` runs the jobs. A job that ends
+failed or denied makes `run_all` fail the test, naming it, so a broken job is not silent.
 
 ## What these tests do not cover
 
@@ -167,7 +162,7 @@ of the mail, then accepts it. That is how a test signs a second person into an o
   ship.
 - **S3.** The upload test uses the local disk, which serves its own links. An S3 disk's links go to
   the bucket, so an upload test against one needs the bucket (or MinIO).
-- **Migrations.** `create_all` builds tables from the models, so a migration that does not match them
+- **Migrations.** The plugin builds tables from the models, so a migration that does not match them
   is not caught here. [Shipping](shipping.md) runs the real migrations on the real database.
 - **Time.** Link expiry and job timeouts are not tested here.
 
@@ -178,11 +173,15 @@ notes/
 ├── app.py                  create_app(settings), and app = create_app()
 ├── pytest.ini              asyncio_mode = auto
 └── tests/
-    ├── conftest.py         env first, then the app, client and outbox fixtures
-    ├── helpers.py          register(client, email, organization)
+    ├── conftest.py         env first, then the bast.testing.pytest plugin
+    ├── helpers.py          sign_up(client, email, organization), make_note(who)
     ├── test_policies.py    4 tests, no app
-    └── test_notes.py       9 tests through REST and GraphQL
+    └── test_notes.py       11 tests through REST, GraphQL and the in-process door
 ```
+
+The finished example also has `test_factories.py`, `test_fakes.py` and `test_failing_mail.py`. They
+are the examples of the [Testing section](../testing/index.md): factories, the fakes for jobs, mail and
+storage, and a failing mail provider.
 
 **Next:** [Shipping](shipping.md) moves the app to production settings, runs the worker and the
 scheduler, and cleans up after unfinished uploads.

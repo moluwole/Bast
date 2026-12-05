@@ -124,3 +124,12 @@ def test_mcp_token_default_ttl_days_out_of_range_is_refused(days: int, monkeypat
     monkeypatch.setenv("MCP_TOKEN_DEFAULT_TTL_DAYS", str(days))
     with pytest.raises(ValidationError, match="mcp_token_default_ttl_days"):
         Settings()
+
+
+def test_trusted_proxies(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert Settings().trusted_proxies == ""
+    monkeypatch.setenv("TRUSTED_PROXIES", "10.0.0.0/8, ::1")
+    assert Settings().trusted_proxies == "10.0.0.0/8, ::1"
+    monkeypatch.setenv("TRUSTED_PROXIES", "nonsense")
+    with pytest.raises(ValidationError, match="nonsense"):
+        Settings()

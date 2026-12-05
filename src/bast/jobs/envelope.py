@@ -29,7 +29,7 @@ from dataclasses import asdict, dataclass, replace
 from typing import Any, Final, Literal
 
 from bast.actors import ActorRef
-from bast.settings import get_settings
+from bast.keys import derived_key
 
 type JobState = Literal["queued", "running", "retrying", "succeeded", "failed", "denied"]
 
@@ -174,21 +174,6 @@ class JobStatus:
             created_at=envelope.enqueued_at,
             finished_at=None,
         )
-
-
-def derived_key(label: bytes) -> bytes | None:
-    """A key for one purpose (`label`), derived from APP_KEY with HMAC-SHA256; None without APP_KEY,
-    and None for an APP_KEY that is empty or shorter than `MIN_APP_KEY_BYTES` (treated as unset: a
-    key that can be guessed must not make anything computable)."""
-    from bast.modules.auth import MIN_APP_KEY_BYTES
-
-    app_key = get_settings().app_key
-    if app_key is None:
-        return None
-    secret = app_key.get_secret_value().encode()
-    if len(secret) < MIN_APP_KEY_BYTES:
-        return None
-    return hmac.new(secret, label, hashlib.sha256).digest()
 
 
 def _key() -> bytes | None:

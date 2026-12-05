@@ -8,7 +8,17 @@ Import these from `bast.auth` (the `auth` feature).
 
 ::: bast.auth.request.AuthStep
 
+::: bast.auth.verification.ChangeEmail
+
+::: bast.auth.verification.ConfirmEmail
+
+::: bast.auth.models.EmailVerification
+
+::: bast.auth.policies.is_verified
+
 ::: bast.auth.actions.CreateApiKey
+
+::: bast.auth.actions.ListApiKeys
 
 ::: bast.auth.actions.Login
 
@@ -26,7 +36,13 @@ Import these from `bast.auth` (the `auth` feature).
 
 ::: bast.auth.actions.RequestPasswordReset
 
+::: bast.auth.verification.RequestEmailVerification
+
 ::: bast.auth.actions.ResetPassword
+
+::: bast.auth.actions.RevokeApiKey
+
+::: bast.auth.actions.RotateApiKey
 
 ::: bast.auth.models.User
 

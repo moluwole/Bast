@@ -1,4 +1,4 @@
-"""Network helpers shared by the mail transports and the storage disks."""
+"""Network helpers shared by the mail transports, the storage disks and the settings."""
 
 import ipaddress
 from urllib.parse import urlsplit

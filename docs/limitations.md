@@ -34,6 +34,11 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
   accepts other shapes, only receives the declared shape over GraphQL. A few aliasing configurations
   keep the field as `JSON`, and so does the field closing a cycle of required object fields (such
   as `next: "Chain"` on `Chain`, which GraphQL cannot type): its value is written with REST keys.
+  A string forward reference is resolved when the schema is built, as Pydantic resolves it at the
+  model's first validation (rebuilding the model). If any of a model's references cannot be
+  resolved, all of its references not resolved yet stay `JSON` (Pydantic cannot validate that model
+  either). A model defined in a function that names a local class defined after it stays `JSON`
+  for that field, unless a class of that name exists at module level, which is then used.
 - Has-many relation fields load parent by parent (there is no dataloader). The relation-load limit
   bounds the cost, and nothing finer does.
 

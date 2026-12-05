@@ -41,6 +41,9 @@ _UNENCODED_PASSWORD: Final = (
 )
 
 
+_UNREADABLE_URL: Final = "DATABASE_URL could not be read as a database URL (dialect+driver://...)"
+
+
 def connection_url(url: "str | URL") -> URL:
     """The URL Bast connects with (the engine, and the migration environment): `url` as given, except that
 
@@ -50,10 +53,23 @@ def connection_url(url: "str | URL") -> URL:
     - on SQL Server, a password with an unencoded `&`, `;` or `#` (in the user part or in `odbc_connect`)
       is refused, with how to fix it.
 
+    A URL that cannot be read (including a non-numeric port, which SQLAlchemy reports as a bare
+    ValueError that quotes it) is refused as a ConfigurationError.
+
+    The slash-in-the-user-name check applies only to string URLs: a URL object is already parsed.
+
     ConfigurationError never shows the URL or its password."""
     raw = url if isinstance(url, str) else url.render_as_string(hide_password=False)
-    _refuse_ambiguous_user_part(raw)
-    parsed = make_url(url)
+    parsed: URL | None = None
+    try:
+        _refuse_ambiguous_user_part(raw)
+        if isinstance(url, str):  # a URL object is already parsed: nothing in it is ambiguous
+            _refuse_a_slash_in_the_user_name(raw)
+        parsed = make_url(url)
+    except (ArgumentError, ValueError):  # not ConfigurationError, which is not a ValueError
+        pass
+    if parsed is None:  # raised outside the `except`, so the exception has no __context__ (the URL text)
+        raise ConfigurationError(_UNREADABLE_URL)
     backend = parsed.get_backend_name()
     if backend == "mssql":
         _refuse_unencoded_odbc_password(raw)
@@ -86,10 +102,7 @@ DIALECT_PACKAGES: Final[dict[str, str]] = {"cockroachdb": "sqlalchemy-cockroachd
 def create_engine(url: "str | URL", **options: Any) -> AsyncEngine:
     """`create_async_engine(connection_url(url), **options)` (the engine and the migration environment), with a
     URL it cannot use refused as a ConfigurationError that names the scheme and what to change, never the URL."""
-    try:
-        target = connection_url(url)
-    except ArgumentError:
-        raise ConfigurationError("DATABASE_URL could not be read as a database URL (dialect+driver://...)") from None
+    target = connection_url(url)
     scheme = target.drivername
     backend = target.get_backend_name()
     try:
@@ -121,9 +134,9 @@ def create_engine(url: "str | URL", **options: Any) -> AsyncEngine:
 
 
 _AMBIGUOUS_USER_PART: Final = (
-    "DATABASE_URL: the user part has more than one unencoded '@', so where the password ends is ambiguous "
-    "(part of it could be read as the host, and shown): percent-encode '@' in the password as %40 "
-    "(urllib.parse.quote_plus)"
+    "DATABASE_URL: where the password ends is ambiguous (part of it could be read as the host or the "
+    "query, and shown): percent-encode the whole user name and password with urllib.parse.quote_plus (it "
+    "encodes '@', '#', '/' and '?'), and write any '@' in a query value as %40"
 )
 
 
@@ -160,6 +173,29 @@ def _refuse_ambiguous_user_part(raw: str) -> None:
     except ArgumentError:
         return  # unreadable: reported where the URL is parsed
     if host is not None and "@" in host:
+        raise ConfigurationError(_AMBIGUOUS_USER_PART)
+
+
+def _refuse_a_slash_in_the_user_name(raw: str) -> None:
+    """Refuse `us/er:pw@h/db`: a `/` in the user name ends the authority early, so SQLAlchemy reads host
+    `us`, no user name, and database `er:pw@h/db` (the password, shown in a connect error). With no user
+    name read, refused when an `@` lands in the host, the database or a query key, or the database holds a
+    `:` (the `user:password` shape: `us/er:Zq9?Sec@h/db` is database `er:Zq9`, `us/er:Zq9Sec` has no `@`),
+    or a query key holds one (`us/e?r:Zq9Sec=x@h/db`).
+    Never for an `@` in a query value, so `h/db?application_name=a/b@c` is fine, as is any URL with a user
+    name. Server databases only, and strings only (a `URL` object is already parsed).
+
+    Residual, accepted: a `/` in a user name with no password (`us/er?x=1@h/db`: nothing secret to show).
+    Refused though legitimate: a real database name containing `:` with no user (`h/my:db`); rename it
+    or give the URL a user name."""
+    if raw.split("://", 1)[0].split("+", 1)[0] == "sqlite":
+        return
+    parsed = make_url(raw)
+    if parsed.username is not None:
+        return
+    if any(":" in key for key in parsed.query) or (parsed.database and ":" in parsed.database):
+        raise ConfigurationError(_AMBIGUOUS_USER_PART)
+    if any("@" in part for part in (parsed.host, parsed.database, *parsed.query) if part):
         raise ConfigurationError(_AMBIGUOUS_USER_PART)
 
 
@@ -300,10 +336,13 @@ class Database:
 
     def __init__(self, url: str, settings: Settings | None = None) -> None:
         self.url = url
+        parsed: URL | None = None
         try:
             parsed = make_url(url)
-        except ArgumentError:
-            raise ConfigurationError("DATABASE_URL could not be read as a database URL (dialect+driver://...)") from None
+        except (ArgumentError, ValueError):
+            pass
+        if parsed is None:
+            raise ConfigurationError(_UNREADABLE_URL)
         options = engine_options(parsed, settings or get_settings())
         self.engine: AsyncEngine = create_engine(url, **options)
         executor = options.get("connect_args", {}).get("executor")

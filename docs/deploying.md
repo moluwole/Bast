@@ -60,6 +60,7 @@ platform and keep secrets out of files you deploy. Every process needs the same 
 | `APP_MODULE` | Where your app is, such as `app:app` (the default) or `shop.app:app`. This one is read by the `panther` command itself, not from `.env`: set it as a real environment variable, or pass `--app shop.app:app`. |
 | `QUEUE_DRIVER`, `REDIS_URL` | With the `jobs` feature: `redis` (the default) and a URL with a password, such as `redis://:PASSWORD@host:6379/0`. `memory` is for tests; `panther worker` refuses it. |
 | `APP_URL` | With the `storage` feature's local disk: where users reach the app (`https://api.example.com`). Local download and upload links point there. Bast warns at start-up while it is still the default. |
+| `DEBUG` | Off (unset or `false`). It is for local development: it turns on the GraphiQL playground at `GET /graphql`. `panther new` writes `DEBUG=true` into the project's local `.env` only, not into `.env.example`, so do not deploy that `.env`. `GRAPHQL_IDE=false` forces the playground off whatever `DEBUG` says. |
 | `MAIL_MAILER`, `MAIL_FROM_ADDRESS` | With the `mail` feature: a real mailer and its credentials. The default, `console`, only logs messages. See [Mail](features/mail.md). |
 
 Each feature's full list of settings is in [Features](features/index.md). A feature that is missing

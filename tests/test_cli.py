@@ -284,6 +284,54 @@ def test_run_defaults_and_factory(project: Path, monkeypatch: pytest.MonkeyPatch
     assert call["reload"] is False
 
 
+class _QuietGranian:
+    def __init__(self, target: str, **kwargs: Any) -> None:
+        pass
+
+    def serve(self) -> None:
+        pass
+
+
+@pytest.mark.parametrize(
+    ("args", "url"),
+    [
+        ((), "http://127.0.0.1:8000/graphql"),
+        (("--host", "0.0.0.0", "--port", "9001"), "http://localhost:9001/graphql"),
+        (("--host", "::"), "http://localhost:8000/graphql"),
+        (("--host", "::1"), "http://[::1]:8000/graphql"),
+        (("--host", "192.168.1.5", "--port", "8080"), "http://192.168.1.5:8080/graphql"),
+        (("--host", "0:0:0:0:0:0:0:0"), "http://localhost:8000/graphql"),
+        (("--host", "[::1]"), "http://[::1]:8000/graphql"),
+        (("--host", "[::]"), "http://localhost:8000/graphql"),
+        (("--host", "fe80::1%en0"), "http://[fe80::1%25en0]:8000/graphql"),
+        (("--host", "localhost"), "http://localhost:8000/graphql"),
+        (("--host", "api.example.test"), "http://api.example.test:8000/graphql"),
+    ],
+)
+def test_run_prints_the_playground_url_in_development(
+    project: Path, monkeypatch: pytest.MonkeyPatch, args: tuple[str, ...], url: str
+) -> None:
+    """DEBUG=true in ./.env and GRAPHQL_IDE unset: the app serves GraphiQL, and `run` says where."""
+    monkeypatch.delenv("DEBUG", raising=False)
+    monkeypatch.delenv("GRAPHQL_IDE", raising=False)
+    (project / ".env").write_text("DEBUG=true\n")
+    monkeypatch.setattr(cli, "Granian", _QuietGranian)
+    result = invoke("--app", "shopapp:app", "run", *args)
+    assert result.exit_code == 0, result.output
+    assert f"GraphiQL playground: {url}\n" in result.output
+
+
+@pytest.mark.parametrize("env", ["", "DEBUG=false\n", "DEBUG=true\nGRAPHQL_IDE=false\n"])
+def test_run_prints_no_playground_url_when_it_is_off(project: Path, monkeypatch: pytest.MonkeyPatch, env: str) -> None:
+    monkeypatch.delenv("DEBUG", raising=False)
+    monkeypatch.delenv("GRAPHQL_IDE", raising=False)
+    (project / ".env").write_text(env)
+    monkeypatch.setattr(cli, "Granian", _QuietGranian)
+    result = invoke("--app", "shopapp:app", "run")
+    assert result.exit_code == 0, result.output
+    assert "GraphiQL" not in result.output and "/graphql" not in result.output
+
+
 def _migrated(project: Path) -> None:
     assert invoke("--app", "shopapp:app", "migration:create", "-m", "initial").exit_code == 0
     assert invoke("--app", "shopapp:app", "migration:run").exit_code == 0

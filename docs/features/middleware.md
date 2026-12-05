@@ -157,12 +157,16 @@ leaves through it last. Bast places the two sources of request middleware like t
 
 ```mermaid
 flowchart LR
-    server[Server] --> feature["Features' middleware<br/>(Hooks.middleware)"]
+    server[Server] --> cors["Built-in CORS<br/>(when CORS_ALLOWED_ORIGINS is set)"]
+    cors --> feature["Features' middleware<br/>(Hooks.middleware)"]
     feature --> errors["Bast's JSON 500 handling"]
     errors --> app["Your middleware<br/>(middleware=...)"]
     app --> routing[Routing] --> door["REST / GraphQL / MCP /<br/>storage / health"]
 ```
 
+- **Built-in CORS**, when `CORS_ALLOWED_ORIGINS` is set, is the first feature middleware, outside every
+  other: it answers preflight requests before any other middleware sees them (see [Where it
+  runs](../how-to/cors.md#where-it-runs)).
 - **Your middleware** sits inside Bast's server-error handling and outside routing. An exception
   escaping it is logged and answered as Bast's usual JSON 500
   (`{"error": {"code": "internal_error", ...}}`), like any other unexpected error.

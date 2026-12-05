@@ -16,8 +16,10 @@ from starlette.routing import Route
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from bast import Bast, Middleware
+from bast import app as bast_app
 from bast.cors import CorsLayer, cors_config, parse_origin
 from bast.errors import ConfigurationError
+from bast.hooks import Hooks
 from bast.rest import unhandled_exception_handler
 from bast.settings import Settings
 from bast.mcp import PATH as MCP_PATH
@@ -304,19 +306,48 @@ class _Stamp:
         await self.app(scope, receive, stamped)
 
 
-async def test_cors_is_the_first_outermost_feature_middleware(fresh_process: None) -> None:
+class _FeatStamp(_Stamp):
+    """A feature's request middleware: the same, recorded separately."""
+
+    seen: list[str] = []
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http":
+            _FeatStamp.seen.append(scope["method"])
+        await self.app(scope, receive, send)
+
+
+def _with_feature_middleware(monkeypatch: pytest.MonkeyPatch, *entries: Middleware) -> None:
+    """Have the modules' install add `entries` to `Hooks.middleware`, as a feature module would."""
+    install = bast_app.install_modules
+
+    def installing(features: frozenset[str], app: Bast) -> Hooks:
+        hooks = install(features, app)
+        hooks.middleware = (*hooks.middleware, *entries)
+        return hooks
+
+    monkeypatch.setattr(bast_app, "install_modules", installing)
+
+
+async def test_cors_is_the_first_outermost_feature_middleware(
+    monkeypatch: pytest.MonkeyPatch, fresh_process: None
+) -> None:
     _Stamp.seen = []
+    _FeatStamp.seen = []
+    _with_feature_middleware(monkeypatch, Middleware(_FeatStamp))
     app = Bast(
         modules=[BARE], features=[], settings=Settings(cors_allowed_origins=[ORIGIN]), middleware=[Middleware(_Stamp)]
     )
-    assert [entry.cls for entry in app.middleware] == [CorsLayer, _Stamp]
+    assert [entry.cls for entry in app.middleware] == [CorsLayer, _FeatStamp, _Stamp]
     assert app.middleware[0].doors is None
+    assert type(app._asgi) is CorsLayer  # pyright: ignore[reportPrivateUsage]
     async with _client(app) as client:
         preflight = await client.options("/api/quote", headers=PREFLIGHT)
         served = await client.get("/health", headers={"Origin": ORIGIN})
     assert preflight.status_code == 204 and "x-stamped" not in preflight.headers
     assert served.headers["access-control-allow-origin"] == ORIGIN and served.headers["x-stamped"] == "yes"
-    assert _Stamp.seen == ["GET"]  # the preflight never reached the app's middleware
+    # the preflight reached neither the feature's middleware nor the app's
+    assert _FeatStamp.seen == ["GET"] and _Stamp.seen == ["GET"]
 
 
 async def test_closed_app_has_no_cors_middleware(fresh_process: None) -> None:

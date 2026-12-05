@@ -179,9 +179,10 @@ class Bast:
         self._hooks = install_modules(self.features, self)
         if cors is not None:
             # CORS goes first, outermost, so a preflight is answered before any other middleware sees it
-            # and every response gets its headers. A feature middleware that must see preflights too
-            # (observability, say) goes before it. No `doors=`: CorsLayer skips /mcp itself, below any
-            # root_path, and passes the lifespan through.
+            # and every response gets its headers. Nothing can go before it today: a future feature
+            # middleware that must see preflights too (observability) needs this line changed to put
+            # CORS after it. No `doors=`: CorsLayer skips /mcp itself, below any root_path, and passes
+            # the lifespan through.
             self._hooks.middleware = (Middleware(CorsLayer, config=cors), *self._hooks.middleware)
         feature_middleware = request_middleware(self._hooks.middleware, served_doors)
         self._hooks.action_middleware = (*_action_middleware(self._hooks.action_middleware), *self._action_entries)

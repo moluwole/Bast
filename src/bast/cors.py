@@ -2,7 +2,7 @@
 
 CORS is closed by default: with `CORS_ALLOWED_ORIGINS` empty no CORS header is ever sent. Settings:
 
-- `CORS_ALLOWED_ORIGINS`: comma-separated origins (or a list) allowed to read responses.
+- `CORS_ALLOWED_ORIGINS`: comma-separated origins (or a JSON list) allowed to read responses.
 - `CORS_ALLOWED_METHODS` (default `GET, POST, PUT, PATCH, DELETE`): methods a preflight may ask for, upper-cased.
 - `CORS_ALLOWED_HEADERS` (default `Authorization, Content-Type`): request headers a preflight may ask for. The
   organization header (`ORGANIZATION_HEADER`) is always allowed, even when this setting is overridden.
@@ -20,8 +20,8 @@ An entry of `CORS_ALLOWED_ORIGINS` is one of:
   are redundant.
 
 Start-up refuses (`ConfigurationError` naming the entry) an entry with no scheme, a scheme other than http or https,
-a path (a trailing `/` included), a query, a fragment, user information, or a `*` anywhere but the whole leftmost
-label.
+a path (a trailing `/` included), a query, a fragment, user information, an empty port (a trailing `:`), or a `*`
+anywhere but the whole leftmost label.
 
 A request `Origin` that is `null`, or is not an http(s) origin in this exact form, never matches, not even `*`.
 """
@@ -41,7 +41,7 @@ _DEFAULT_PORTS = {"http": 80, "https": 443}
 
 def _split(value: str) -> tuple[str, str, int] | None:
     """`(scheme, host, port)` of a bare http(s) origin, lower-cased with the default port filled in, else `None`."""
-    if "?" in value or "#" in value or any(c.isspace() for c in value):
+    if "?" in value or "#" in value or value.endswith(":") or any(c.isspace() for c in value):
         return None
     try:
         parts = urlsplit(value)

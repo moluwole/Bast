@@ -2,8 +2,9 @@
 
 Real environment variables override `.env`. Every setting is optional: each module checks the ones it needs."""
 
+import json
 import math
-from typing import Annotated, Final, Literal
+from typing import Annotated, Final, Literal, cast
 
 from pydantic import AfterValidator, BeforeValidator, Field, SecretStr
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
@@ -28,14 +29,23 @@ def _empty_is_unset(value: object) -> object:
 
 
 def _comma_list(value: object) -> object:
-    """`A, B,` (a comma-separated string, as an environment variable gives it) reads as `["A", "B"]`: items trimmed, empties dropped."""
-    if isinstance(value, str):
-        return [item.strip() for item in value.split(",") if item.strip()]
-    return value
+    """`A, B,` (a comma-separated string, as an environment variable gives it) reads as `["A", "B"]`: items trimmed,
+    empties dropped. A string starting with `[` is read as a JSON list of strings instead (ValueError otherwise)."""
+    if not isinstance(value, str):
+        return value
+    items: object = value.split(",")
+    if value.strip().startswith("["):
+        try:
+            items = json.loads(value)
+        except ValueError:
+            raise ValueError("a value starting with '[' must be a JSON list of strings") from None
+        if not isinstance(items, list) or not all(isinstance(item, str) for item in cast("list[object]", items)):
+            raise ValueError("a value starting with '[' must be a JSON list of strings")
+    return [item.strip() for item in cast("list[str]", items) if item.strip()]
 
 
 CommaList = Annotated[list[str], NoDecode, BeforeValidator(_comma_list)]
-"""A list setting that takes a comma-separated string from the environment or a list."""
+"""A list setting that takes a comma-separated string or a JSON list from the environment, or a list."""
 
 
 class Settings(BaseSettings):

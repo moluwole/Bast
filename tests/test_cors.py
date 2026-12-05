@@ -27,6 +27,7 @@ def test_closed_by_default() -> None:
         ("http://localhost:5173", True),
         ("null", False),
         ("https://app.example.com/", False),
+        ("https://app.example.com:", False),
     ],
 )
 def test_allows(origin: str, expected: bool) -> None:
@@ -50,6 +51,7 @@ def test_allows(origin: str, expected: bool) -> None:
         "https://*.com",
         "*.example.com",
         "https://*",
+        "https://a.example.com:",
     ],
 )
 def test_bad_origin_entries_refused(entry: str) -> None:
@@ -91,6 +93,18 @@ def test_lists_read_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> Non
     assert config is not None and config.methods == {"GET", "POST"} and config.allow_methods == "GET, POST"
     monkeypatch.setenv("CORS_ALLOWED_ORIGINS", "")
     assert cors_config(Settings(_env_file=None)) is None
+
+
+def test_json_list_read_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CORS_ALLOWED_ORIGINS", ' ["https://a.example.com","https://b.example.com"]')
+    assert Settings(_env_file=None).cors_allowed_origins == ["https://a.example.com", "https://b.example.com"]
+
+
+@pytest.mark.parametrize("value", ['["https://a.example.com",', '["a", 1]', '[["a"]]', "[null]"])
+def test_bad_json_list_refused(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    monkeypatch.setenv("CORS_ALLOWED_ORIGINS", value)
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None)
 
 
 def test_max_age_cannot_be_negative() -> None:

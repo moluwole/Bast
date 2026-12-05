@@ -351,11 +351,15 @@ and it may change. In your app, use `middleware=` and `action_middleware=`.
 
 ## What builds on this
 
-CORS, rate limiting and observability are planned as middleware on this API: CORS as request
-middleware answering preflight requests before routing, per-caller rate limits as action middleware, and
-request ids, timing and tracing spans across both layers. None of them is built yet (see [Not in Bast
-yet](../project/not-yet.md)). Until then, add them yourself as above. For CORS, Starlette's own class
-works as it is:
+The [`observability` feature](../deployment/observability.md) is built on this API. It adds a request
+middleware, the outermost of the features', that gives each HTTP request an id, a span and a duration,
+and an action middleware, the outermost of the features', that gives each action a span and a duration.
+Your own middleware runs inside both.
+
+CORS and rate limiting are planned as middleware on this API: CORS as request middleware answering
+preflight requests before routing, and per-caller rate limits as action middleware. Neither is built
+yet (see [Not in Bast yet](../project/not-yet.md)). Until then, add them yourself as above. For CORS,
+Starlette's own class works as it is:
 
 ```python
 from starlette.middleware.cors import CORSMiddleware

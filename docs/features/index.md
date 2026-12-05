@@ -89,11 +89,12 @@ nobody listens.
 
 ## `observability`
 
-`GET /ready`, which checks the database and Redis; OpenTelemetry spans and metrics for jobs (with `jobs`
-on) and the database pool gauge (with `database` on). It is off by default and needs `Bast[otel]`. The
-JSON log formatter and context filter (action, actor, job and trace on each line) are always available
-and need neither the feature nor the extra. A request id and HTTP and action telemetry come later, with
-the request and action middleware. [Read the full page](../deployment/observability.md).
+A request id on every HTTP response and in every log line; an OpenTelemetry span and a duration metric
+for every HTTP request and for every action a door runs; `GET /ready`, which checks the database and
+Redis; spans and metrics for jobs (with `jobs` on) and the database pool gauge (with `database` on). It
+is off by default and needs `Bast[otel]`. The JSON log formatter and context filter (action, actor, job
+and trace on each line) are always available and need neither the feature nor the extra. [Read the full
+page](../deployment/observability.md).
 
 ## `database`
 

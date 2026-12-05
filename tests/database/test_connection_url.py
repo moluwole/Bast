@@ -211,6 +211,9 @@ def test_a_non_numeric_port_is_one_configuration_error_that_shows_nothing(url: s
         "postgresql+asyncpg://us/er:pZq9?Sec=x@db.internal/app",
         "postgresql+asyncpg://us/er:Zq9#Sec@h/db",
         "postgresql+asyncpg://us/er:Zq9Sec",
+        # the password tail becomes a query key (a connect keyword argument, shown in its error)
+        "postgresql+asyncpg://us/e?r:Zq9Sec=x@h/db",
+        "postgresql+asyncpg://us/e?r:Zq9?Sec=x@h/db",
     ],
 )
 def test_a_slash_in_the_user_name_is_refused(url: str) -> None:
@@ -226,6 +229,9 @@ def test_a_slash_in_the_user_name_is_refused(url: str) -> None:
         "postgresql+asyncpg://h/db?application_name=a/b@c",
         "postgresql+asyncpg://u:p@h/db?application_name=a@b",
         "sqlite+aiosqlite:///dir/x@y.db",
+        "postgresql+asyncpg://h/db?options=-c a:b",
+        "oracle+oracledb://h:1521/?service_name=x",
+        "mssql+aioodbc://h/db?odbc_connect=DRIVER%3D%7BODBC+Driver+18%7D%3BSERVER%3Dh%3BUID%3Du%3BPWD%3Dp",
     ],
 )
 def test_an_at_in_a_query_value_or_a_file_name_is_not_read_as_a_slash_in_the_user(url: str) -> None:

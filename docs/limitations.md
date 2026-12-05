@@ -56,8 +56,6 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
 - Organization isolation holds for what goes through Bast's model API in a context. Raw SQL and
   statements you build yourself on the session are not filtered or checked
   ([tenant isolation](architecture/tenant-isolation.md#what-you-can-still-get-wrong)).
-- `field(hidden=True)` keeps a field out of outputs and list filters only; a model exposed for
-  `create`/`update` still accepts it as input.
 - Bast sets no transaction isolation level and has no optimistic locking: two actions that read then write
   the same row race, and the last one wins. SQL Server must have `READ_COMMITTED_SNAPSHOT` on.
 - Without `DATABASE_LOCK_TIMEOUT`, lock waits are not limited on PostgreSQL and SQL Server (SQL Server
@@ -74,9 +72,12 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
 
 - There is no rate limiting and no lockout on login, registration or password reset. Registration
   reveals whether an email is already registered.
-- No cookies or sessions, no email verification, no OAuth or single sign-on, no multi-factor
+- No cookies or sessions, no OAuth or single sign-on, no multi-factor
   authentication. See [Not in Bast yet](project/not-yet.md).
 - Rotating `APP_KEY` invalidates every outstanding access token.
+- Email verification has its own limits (access tokens and API keys are not re-checked, rare deadlocks
+  under concurrent confirms): see [Email verification](features/auth.md#email-verification) and the
+  auth [limitations](features/auth.md#limitations).
 - Policies can answer "may this actor touch this record?" only. They get neither the input values nor the
   request. Check input-dependent rules in `handle`.
 

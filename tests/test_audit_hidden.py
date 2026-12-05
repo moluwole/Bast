@@ -39,7 +39,7 @@ def vault() -> Any:
 
     class AuditVault(Model):
         label: str
-        pin_code: str = field(hidden=True)
+        pin_code: str = field(hidden=True, read_only=False)
         note: str | None = None
 
         class Meta:

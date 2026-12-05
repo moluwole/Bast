@@ -101,6 +101,9 @@ def test_auth_actions_need_mail(settings: Settings, fresh_process: None) -> None
     for needs_mail in (
         "/api/auth/password-reset/request",
         "/api/auth/password-reset/confirm",
+        "/api/auth/email-verification/confirm",
+        "/api/auth/email-verification/resend",
+        "/api/auth/email/change",
         "/api/auth/invitations",
         "/api/auth/invitations/accept",
     ):
@@ -110,7 +113,12 @@ def test_auth_actions_need_mail(settings: Settings, fresh_process: None) -> None
 
 def test_auth_actions_with_mail_are_served(settings: Settings, fresh_process: None) -> None:
     app = Bast(features=["database", "auth", "organizations", "mail"], settings=settings)
-    assert {"/api/auth/login", "/api/auth/password-reset/request", "/api/auth/invitations/accept"} <= _paths(app)
+    assert {
+        "/api/auth/login",
+        "/api/auth/password-reset/request",
+        "/api/auth/email-verification/confirm",
+        "/api/auth/invitations/accept",
+    } <= _paths(app)
 
 
 def test_kernel_only_app_serves_no_auth_actions(fresh_process: None) -> None:

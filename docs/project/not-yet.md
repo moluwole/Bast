@@ -10,7 +10,6 @@ promise or a date. If a page elsewhere in these docs describes something as work
 |---|---|
 | **Notifications** (a feature for telling users about events, on top of mail and jobs) | Nothing. Send [mail](../features/mail.md) from an action, or queue a [job](../features/jobs.md). |
 | **Reports** (a feature for building and delivering reports) | Nothing. Write an action that returns the data, or a [scheduled job](../features/scheduling.md) that produces it. |
-| **Revoking an API key** (an action to list and revoke a user's keys) | Delete the key's row from a script; a deleted key is refused on its next use. See [Manage API keys and roles](../how-to/api-keys-and-roles.md). |
 | **Approval and OAuth for the tool door** (a pending-approval step for mutating tools, OAuth sign-in for MCP clients) | The [`mcp` feature](../features/mcp.md) serves marked actions as tools now; a mutating tool runs straight away, and a client uses a [personal MCP token](../features/mcp-tokens.md), an access token or an API key. See [AI safety](../ai-safety.md). |
 
 Only eight features exist: `database`, `auth`, `organizations`, `audit`, `jobs`, `mail`,
@@ -25,7 +24,6 @@ For each, the way to get the result today.
 | **Rate limiting**, including on login, registration and password reset. | Limit at the proxy or load balancer, or write your own [middleware](../features/middleware.md). |
 | **Sessions and cookies.** | Bearer tokens: a short-lived access token and a rotating refresh token, or an API key. See [Auth](../features/auth.md). |
 | **OAuth or single sign-on.** | The `auth` feature has its own accounts (email and password) and API keys. Federated login is not provided. |
-| **Email verification.** Registering does not send a confirmation mail. | Password reset by mail exists (with `mail` on). Anything beyond that is yours to build in an action. |
 | **WebSockets or GraphQL subscriptions.** GraphQL has queries and mutations only. | Poll, or run a separate real-time service. |
 | **Templating, views or static files.** Bast serves APIs. | Serve a frontend from your own server, in front of Bast. |
 | **Caching.** | Cache in your own code, or at the proxy. |
@@ -42,8 +40,6 @@ that people ask about:
 - Jobs have no priorities. Delivery is at least once. The Redis queue needs one Redis or Valkey 7+
   server, not a cluster.
 - GraphQL has depth, root-field and relation-load limits, and no finer cost analysis.
-- `field(hidden=True)` keeps a field out of outputs and list filters. A model exposed for create or
-  update still accepts it as input.
 - A key cannot be rotated without invalidating tokens, queued jobs and storage links: see
   [Configuration and secrets](../deployment/configuration.md#rotating-app_key).
 - Bast 2 is `2.0.0.dev0`, not on PyPI, and may change before 2.0.0.

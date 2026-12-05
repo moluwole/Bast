@@ -160,7 +160,7 @@ that matter most:
 - No deep health check, metrics or tracing: watch the process and the logs.
 - No rate limiting: do it in the proxy. CORS is built in; name your front end's origin in
   `CORS_ALLOWED_ORIGINS` ([how](../how-to/cors.md)).
-- No email verification flow, and no sign-in with another provider. (Password reset exists, with `auth` and `mail`.)
+- No sign-in with another provider. (Password reset and email verification exist, with `auth` and `mail`.)
 - A Redis outage can lose a job that a committed action tried to queue ([Background work](background-work.md#what-bast-does-not-do-here)).
 
 ## The notes app so far

@@ -18,7 +18,7 @@ from pydantic import SecretStr
 from starlette.datastructures import Headers
 
 from bast import Bast, Settings
-from bast import rest as rest_door
+from bast import doors as bast_doors
 from bast._context import ANONYMOUS, Actor, caller_lookup, context, current_context, system
 from bast.actions import ActionSpec
 from bast.actions import registry as action_registry
@@ -408,7 +408,7 @@ async def test_pending_caller_never_reaches_run_action(
         reached.append("run_action")
         raise AssertionError("a pending caller reached run_action")
 
-    monkeypatch.setattr(rest_door, "run_action", spy)
+    monkeypatch.setattr(bast_doors, "run_action", spy)  # every door runs actions through `run_served`
     async with _client(app_all) as client:
         response = await client.post("/api/me", headers=bearer(world.member))
     assert response.status_code == 500

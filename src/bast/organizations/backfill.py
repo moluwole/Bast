@@ -14,7 +14,8 @@ migration environment) and points here instead.
    constraints (in place of the app-wide ones) and makes it `NOT NULL`; other tables get the
    constraints the feature gives them (the audit log's foreign key; its entries stay app-wide);
 4. makes every user a member of the new organization (with their app-wide role, one per user, or
-   `member` when they have none) and drops `user_roles`.
+   `member` when they have none; each membership dated to its user's `created_at`, as the user's
+   original one, so personal MCP tokens keep working) and drops `user_roles`.
 
 Its downgrade undoes these steps (`member` memberships do not become app-wide roles; audit
 entries written in the organization lose its id, which would otherwise point at a deleted row),
@@ -322,7 +323,7 @@ memberships = sa.table(
     sa.column("created_at", sa.DateTime(timezone=True)),
     sa.column("updated_at", sa.DateTime(timezone=True)),
 )
-users = sa.table("users", sa.column("id", sa.BigInteger()))
+users = sa.table("users", sa.column("id", sa.BigInteger()), sa.column("created_at", sa.DateTime(timezone=True)))
 user_roles = sa.table(
     "user_roles",
     sa.column("user_id", sa.BigInteger()),
@@ -390,6 +391,13 @@ def _memberships_for_users(organization_id: int, existing: set[str]) -> None:
                       "created_at": now, "updated_at": now}})
     if rows:
         bind.execute(memberships.insert(), rows)
+        # Each membership is its user's original one: it dates from the user, so it is no newer than the
+        # user's personal MCP tokens (a token counts only for a membership no newer than itself). Copied in
+        # SQL, so the value is the database's own.
+        joined = sa.select(users.c.created_at).where(users.c.id == memberships.c.user_id).scalar_subquery()
+        bind.execute(
+            memberships.update().where(memberships.c.organization_id == organization_id).values(created_at=joined)
+        )
 
 
 def _organization_to_undo(existing: set[str]) -> int:

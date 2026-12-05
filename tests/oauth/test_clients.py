@@ -1,6 +1,8 @@
 """Client ID Metadata Documents: the client's `client_id` is a URL, its document says who it is."""
 
+import asyncio
 import json
+import threading
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from typing import Any
 
@@ -48,6 +50,7 @@ def _clean() -> Iterator[None]:  # pyright: ignore[reportUnusedFunction]
     yield
     set_fetch(None)
     clients.clear_cache()
+    clients.close_lookups()
 
 
 async def test_valid_document() -> None:
@@ -491,3 +494,71 @@ async def test_other_redirect_kinds_refused(uri: str) -> None:
         await load_client(URL)
     assert refused.value.code == "invalid_client"
     assert "https" in str(refused.value)
+
+
+# Slow DNS: lookups run on a small pool of their own, and fetches past its size are refused at once, so a client
+# whose name never resolves cannot hold the event loop's default executor (password hashing, mail, storage).
+
+
+class _BlockingLookup:
+    """A stand-in for `getaddrinfo` that blocks until released, recording the thread it ran on."""
+
+    def __init__(self) -> None:
+        self.release = threading.Event()
+        self.started = threading.Semaphore(0)
+        self.threads: list[str] = []
+
+    def __call__(self, host: str) -> list[str]:
+        self.threads.append(threading.current_thread().name)
+        self.started.release()
+        self.release.wait(timeout=10)
+        return ["93.184.216.34"]
+
+
+@pytest.fixture
+def blocking_lookup(monkeypatch: pytest.MonkeyPatch) -> Iterator[_BlockingLookup]:
+    lookup = _BlockingLookup()
+    monkeypatch.setattr(clients, "_lookup", lookup)
+    yield lookup
+    lookup.release.set()
+    clients.close_lookups()
+
+
+async def _saturate(lookup: _BlockingLookup) -> list[asyncio.Task[ClientDocument]]:
+    tasks = [asyncio.create_task(load_client(f"{URL}/{n}")) for n in range(clients.FETCH_WORKERS)]
+    for _ in tasks:
+        assert await asyncio.to_thread(lookup.started.acquire, timeout=5)
+    return tasks
+
+
+async def _finish(lookup: _BlockingLookup, tasks: list[asyncio.Task[ClientDocument]]) -> None:
+    lookup.release.set()
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def test_saturated_fetches_refused_at_once(blocking_lookup: _BlockingLookup, transport: Transport) -> None:
+    tasks = await _saturate(blocking_lookup)
+    try:
+        async with asyncio.timeout(1):
+            with pytest.raises(ClientRefused) as refused:
+                await load_client(URL)
+        assert refused.value.code == "invalid_client"
+    finally:
+        await _finish(blocking_lookup, tasks)
+    assert all(name.startswith("bast-oauth-lookup") for name in blocking_lookup.threads)
+
+
+async def test_saturated_lookups_leave_the_default_executor_free(
+    blocking_lookup: _BlockingLookup, transport: Transport
+) -> None:
+    tasks = await _saturate(blocking_lookup)
+    try:
+        async with asyncio.timeout(1):
+            assert await asyncio.to_thread(lambda: 42) == 42
+    finally:
+        await _finish(blocking_lookup, tasks)
+
+
+async def test_a_slot_frees_when_a_fetch_ends(blocking_lookup: _BlockingLookup, transport: Transport) -> None:
+    await _finish(blocking_lookup, await _saturate(blocking_lookup))
+    assert (await load_client(URL)).client_name == "Example client"

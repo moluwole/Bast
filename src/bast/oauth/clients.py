@@ -6,13 +6,20 @@ the network: the host must be a name (not an IP literal), every address it resol
 the connection goes to the vetted address itself (no second lookup an attacker could answer differently),
 with TLS still checking the certificate against the name. Redirects are not followed, the body is capped,
 and the whole fetch has a deadline.
+
+Fetches are few at a time: name lookups run on a small thread pool of their own (`FETCH_WORKERS` threads), and
+a fetch that would make more than `FETCH_WORKERS` at once is refused at once (`invalid_client`), not queued.
+A name that never resolves holds a lookup thread past the deadline (the deadline ends the wait, not the
+thread), so it must not hold the event loop's default executor, which password hashing, mail and storage use.
 """
 
 import asyncio
 import ipaddress
 import json
 import re
+import socket
 import time
+from concurrent.futures import ThreadPoolExecutor
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Final, cast
@@ -32,6 +39,8 @@ TIMEOUT: Final = 5
 """Seconds, for each of connect, read and write."""
 DEADLINE: Final = 10
 """Seconds for the whole fetch, lookup included, so a server trickling bytes cannot hold it open."""
+FETCH_WORKERS: Final = 4
+"""Client documents fetched at once, and threads for their name lookups; a fetch past this is refused."""
 
 type Fetch = Callable[[str], Awaitable[tuple[int, Mapping[str, str], bytes]]]
 """Fetch a URL: (status, headers, body). The body may be cut just past `MAX_DOCUMENT`."""
@@ -109,10 +118,41 @@ def is_public_address(address: str) -> bool:
     )
 
 
+_lookup_pool: ThreadPoolExecutor | None = None
+_fetch_slots: asyncio.Semaphore | None = None
+
+
+def _lookup(host: str) -> list[str]:
+    """Every address `host` resolves to (blocking; runs on the lookup pool)."""
+    return [str(info[4][0]) for info in socket.getaddrinfo(host, None, type=0, proto=0)]
+
+
+def _lookups() -> ThreadPoolExecutor:
+    global _lookup_pool
+    if _lookup_pool is None:
+        _lookup_pool = ThreadPoolExecutor(max_workers=FETCH_WORKERS, thread_name_prefix="bast-oauth-lookup")
+    return _lookup_pool
+
+
+def _slots() -> asyncio.Semaphore:
+    # Never waited on (a full one refuses), so it binds to no event loop and one serves them all.
+    global _fetch_slots
+    if _fetch_slots is None:
+        _fetch_slots = asyncio.Semaphore(FETCH_WORKERS)
+    return _fetch_slots
+
+
+def close_lookups() -> None:
+    """Stop the lookup pool's threads (it starts again when next needed)."""
+    global _lookup_pool
+    pool, _lookup_pool = _lookup_pool, None
+    if pool is not None:
+        pool.shutdown(wait=True, cancel_futures=True)
+
+
 async def _resolve(host: str) -> list[str]:
-    """Every address `host` resolves to."""
-    infos = await asyncio.get_running_loop().getaddrinfo(host, None, type=0, proto=0)
-    return [str(info[4][0]) for info in infos]
+    """Every address `host` resolves to, looked up on the lookup pool."""
+    return await asyncio.get_running_loop().run_in_executor(_lookups(), _lookup, host)
 
 
 async def _real_fetch(url: str) -> tuple[int, Mapping[str, str], bytes]:
@@ -152,8 +192,11 @@ async def _real_fetch(url: str) -> tuple[int, Mapping[str, str], bytes]:
 
 
 async def _guarded_fetch(url: str) -> tuple[int, Mapping[str, str], bytes]:
+    slots = _slots()
+    if slots.locked():
+        raise ClientRefused("Too many sign-ins are being checked at once; try again shortly.")
     try:
-        async with asyncio.timeout(DEADLINE):
+        async with slots, asyncio.timeout(DEADLINE):
             return await _real_fetch(url)
     except ClientRefused:
         raise

@@ -12,8 +12,11 @@ from opentelemetry.trace import SpanKind, StatusCode
 
 from bast import Bast
 from bast._context import context, system
+from bast.actors import ActorRef
 from bast.jobs import worker
+from bast.jobs.envelope import Envelope
 from bast.jobs.runtime import runtime
+from bast.observability.jobs import JobInstruments
 from bast.settings import Settings
 from tests.observability.conftest import Telemetry
 
@@ -132,3 +135,37 @@ async def test_jobs_without_feature_unchanged(build: Any, otel: Telemetry) -> No
     assert (await run_worker(1))[0].endswith(" succeeded attempts=1")
     assert jobs_runtime.instruments is None
     assert [span for span in otel.spans() if span.name.startswith("job ")] == []
+
+
+async def test_an_exception_in_the_instrumented_block_ends_the_span_failed(otel: Telemetry) -> None:
+    """The job itself failing (the block raising, whatever the worker usually settles): the exception is re-raised,
+    the span ends in ERROR with the class name only, and the metrics are recorded."""
+    envelope = Envelope(
+        job_id="j-1",
+        name="obs_raises",
+        queue="default",
+        inputs={},
+        actor=ActorRef(type="system", id="test", organization_id=None),
+        organization_id=None,
+        max_retries=0,
+        timeout=5,
+        enqueued_at=0,
+        not_before=0,
+    )
+    instruments = JobInstruments()
+    with pytest.raises(RuntimeError):
+        async with instruments.run(envelope) as job:
+            job.state = "failed"
+            raise RuntimeError("needle-in-the-block")
+    span = next(span for span in otel.spans() if span.name == "job obs_raises")
+    assert span.status.status_code is StatusCode.ERROR
+    assert span.status.description is None
+    assert span.events == ()
+    assert span.attributes is not None
+    assert span.attributes["error.type"] == "RuntimeError"
+    assert span.attributes["bast.job.state"] == "failed"
+    assert "needle-in-the-block" not in repr(dict(span.attributes))
+    assert [dict(p.attributes) for p in points(otel, "bast.jobs.completed", "obs_raises")] == [
+        {"bast.job": "obs_raises", "bast.job.state": "failed"}
+    ]
+    assert len(points(otel, "bast.jobs.duration", "obs_raises")) == 1

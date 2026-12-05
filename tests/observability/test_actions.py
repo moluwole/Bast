@@ -1,5 +1,6 @@
 """The action middleware: one INTERNAL span per action a door runs, and the action duration."""
 
+import asyncio
 import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -11,8 +12,12 @@ from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.trace import SpanKind, StatusCode
 
 from bast import Bast, Settings, policies
-from bast._context import context, system
+from bast._action_chain import ActionCall
+from bast._context import Actor, ActorType, context, system
 from bast.hooks import get_hooks
+from bast.jobs import worker
+from bast.jobs.runtime import runtime
+from bast.observability.actions import action_telemetry
 from tests.observability.conftest import Telemetry
 from tests.support.mcp import TOOLBOX, mcp_client, running
 
@@ -159,13 +164,14 @@ async def test_no_input_or_identity_in_any_attribute(client: httpx.AsyncClient, 
 
 
 async def test_cancellation_is_re_raised_and_is_no_outcome(app: Bast, otel: Telemetry) -> None:
-    import asyncio
-
-    from bast._action_chain import ActionCall
-    from bast.observability.actions import action_telemetry
-
     call = ActionCall(
-        action="obs_cancelled", via="rest", actor=system("test"), organization_id=None, headers={}, client=None, input={}
+        action="obs_cancelled",
+        via="rest",
+        actor=system("test"),
+        organization_id=None,
+        headers={},
+        client=None,
+        input={},
     )
 
     async def cancelled() -> Any:
@@ -181,9 +187,6 @@ async def test_cancellation_is_re_raised_and_is_no_outcome(app: Bast, otel: Tele
 
 
 async def test_value_is_returned_unchanged(app: Bast, otel: Telemetry) -> None:
-    from bast._action_chain import ActionCall
-    from bast.observability.actions import action_telemetry
-
     call = ActionCall(
         action="obs_value", via="tool", actor=system("test"), organization_id=None, headers={}, client=None, input={}
     )
@@ -216,33 +219,53 @@ JOBS_APP = "tests.apps.obsjobs"
 
 
 async def test_a_job_run_has_a_job_span_and_no_action_span(otel: Telemetry) -> None:
-    from bast.jobs import worker
-    from bast.jobs.runtime import runtime
-    import asyncio
-
     sys.modules.pop(JOBS_APP, None)
-    built = Bast(modules=[JOBS_APP], features=["observability", "jobs"], settings=Settings(queue_driver="memory"))
+    Bast(modules=[JOBS_APP], features=["observability", "jobs"], settings=Settings(queue_driver="memory"))
     try:
         async with context(actor=system("test"), org=None):
             await getattr(sys.modules[JOBS_APP], "ObsQuiet").dispatch()
         stop = asyncio.Event()
         await asyncio.wait_for(
-            worker.work(
-                runtime(), ("default",), concurrency=1, stop=stop, report=lambda line: stop.set(), wait=0.01
-            ),
+            worker.work(runtime(), ("default",), concurrency=1, stop=stop, report=lambda line: stop.set(), wait=0.01),
             timeout=10,
         )
     finally:
         await runtime().close()
     assert [s.name for s in otel.spans() if s.name == "job obs_quiet"] == ["job obs_quiet"]
     assert action_spans(otel) == []
-    assert built.features >= {"jobs"}
 
 
 def test_feature_installs_the_middleware_only_when_on(app: Bast) -> None:
-    from bast.observability.actions import action_telemetry
-
     assert action_telemetry in get_hooks().action_middleware
-    off = Bast(modules=[APP], features=[], settings=Settings())
-    assert off is not None
+    Bast(modules=[APP], features=[], settings=Settings())  # a second app, without the feature, resets the hooks
     assert action_telemetry not in get_hooks().action_middleware
+
+
+async def test_actor_kind_is_recorded_and_the_actor_id_is_not(otel: Telemetry) -> None:
+    """A user and an API key as the caller: `bast.actor_type` says which, and neither id (nor organization, header
+    or input) is in any span attribute or metric attribute."""
+    needles = ("user-id-7788", "key-id-9911", "4321", "tok-SECRET-456", SECRET_TEXT)
+    kinds: list[tuple[ActorType, str]] = [("user", "user-id-7788"), ("api_key", "key-id-9911")]
+    for actor_type, actor_id in kinds:
+        call = ActionCall(
+            action=f"obs_as_{actor_type}",
+            via="rest",
+            actor=Actor(type=actor_type, id=actor_id, roles=frozenset({"admin"})),
+            organization_id=4321,
+            headers={"authorization": "tok-SECRET-456"},
+            client="203.0.113.9",
+            input={"text": SECRET_TEXT},
+        )
+
+        async def call_next() -> str:
+            return "done"
+
+        await action_telemetry(call, call_next)
+    spans = {s.name: s for s in action_spans(otel)}
+    assert spans["obs_as_user"].attributes is not None
+    assert spans["obs_as_user"].attributes["bast.actor_type"] == "user"
+    assert spans["obs_as_api_key"].attributes is not None
+    assert spans["obs_as_api_key"].attributes["bast.actor_type"] == "api_key"
+    shown = [repr(dict(s.attributes or {})) + s.name for s in spans.values()]
+    shown += [repr(dict(p.attributes)) for p in points(otel)]
+    assert not any(needle in text for needle in needles for text in shown)

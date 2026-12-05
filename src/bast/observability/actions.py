@@ -12,6 +12,9 @@ the headers, the organization, the actor's id or an error's message. The outcome
 - `invalid`: the input was refused (InvalidInput, NotFound);
 - `failed`: any other Exception.
 
+The outcome describes the action and the middleware inside it (the app's own action middleware), not feature
+middleware outside it.
+
 Only `failed` sets the span status to ERROR (no description, no recorded exception) and `error.type` (the class
 name): a refusal is the caller's mistake, as a 4xx is, and is not an error to page anyone for. A BaseException that is
 not an Exception (a cancellation: the client went away) is no outcome; it is re-raised with the status unset and no

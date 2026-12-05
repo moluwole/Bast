@@ -1,7 +1,7 @@
 """The `bast.db.pool.connections` gauge: one point per pool state, read when the metrics are collected; nothing
 for a pool that cannot say (SQLite's default) or an app with no database yet, and never an error."""
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -10,8 +10,8 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlalchemy.pool import AsyncAdaptedQueuePool
 
 from bast import Bast
-from bast.errors import ConfigurationError
 from bast.database.engine import create_engine
+from bast.errors import ConfigurationError
 from bast.observability.pool import register_pool_gauge
 from bast.settings import Settings
 from tests.observability.conftest import Telemetry
@@ -45,6 +45,13 @@ async def current(otel: Telemetry) -> AsyncIterator[Current]:
     holder = Current(None)
     yield holder
     holder.retire()
+
+
+@pytest.fixture
+def app_gauge_reset() -> Iterator[None]:
+    """The reader an app registers stays registered for the process: leave the gauge reading nothing afterwards."""
+    yield
+    register_pool_gauge(lambda: None)
 
 
 def sqlite_url(tmp_path: Path) -> str:
@@ -92,6 +99,7 @@ async def test_pool_gauge_never_raises(otel: Telemetry, current: Current) -> Non
     assert states(otel) == {}
 
 
+@pytest.mark.usefixtures("app_gauge_reset")
 async def test_app_gauge_reads_the_engine_installed_after_it(otel: Telemetry, tmp_path: Path) -> None:
     """`observability` installs before `database`: the gauge finds the engine only once it exists."""
     settings = Settings(database_url=sqlite_url(tmp_path), queue_driver="memory")
@@ -106,7 +114,6 @@ async def test_app_gauge_reads_the_engine_installed_after_it(otel: Telemetry, tm
         app.database.engine = original
         await engine.dispose()
         await original.dispose()
-        register_pool_gauge(lambda: None)  # the app's reader stays registered: leave the gauge reading nothing
 
 
 async def test_app_without_database_reports_nothing(otel: Telemetry, current: Current) -> None:
@@ -115,14 +122,14 @@ async def test_app_without_database_reports_nothing(otel: Telemetry, current: Cu
     assert states(otel) == {}
 
 
+@pytest.mark.usefixtures("app_gauge_reset")
 async def test_app_reader_returns_nothing_before_the_database_is_set(otel: Telemetry, tmp_path: Path) -> None:
     """The reader the module registers meets an app whose `database` raises ConfigurationError: no points, no error."""
     settings = Settings(database_url=sqlite_url(tmp_path), queue_driver="memory")
     app = Bast(features=["observability", "database"], settings=settings)
     await app.database.engine.dispose()
-    app_state: Any = app
+    app_state: Any = app  # no public way to unset the database (its setter takes a Database): clear the private slot
     app_state._database = None
     with pytest.raises(ConfigurationError):
         app.database  # noqa: B018
     assert states(otel) == {}
-    register_pool_gauge(lambda: None)

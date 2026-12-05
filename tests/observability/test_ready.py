@@ -12,6 +12,8 @@ import httpx
 import pytest
 from pydantic import SecretStr
 from sqlalchemy.exc import OperationalError
+from starlette.requests import Request
+from starlette.routing import Route
 
 from bast import Bast
 from bast.jobs.drivers.memory import MemoryDriver
@@ -135,6 +137,20 @@ async def test_ready_redis_down(
     assert len(records) == 1
     assert "redis" in records[0].getMessage() and "ConnectionError" in records[0].getMessage()
     assert "s3cret" not in caplog.text and all(r.exc_info is None for r in caplog.records)
+
+
+async def test_cancellation_of_a_check_propagates_and_is_not_logged_as_a_failure(
+    with_redis: Bast, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def ping() -> None:
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(runtime().driver, "ping", ping)
+    route = next(r for r in with_redis.routes if isinstance(r, Route) and r.path == "/ready")
+    request = Request({"type": "http", "method": "GET", "path": "/ready", "headers": [], "query_string": b""})
+    with caplog.at_level(logging.DEBUG), pytest.raises(asyncio.CancelledError):
+        await route.endpoint(request)
+    assert [r for r in caplog.records if r.name == "bast.health"] == []
 
 
 async def test_ready_redis_up(with_redis: Bast, monkeypatch: pytest.MonkeyPatch) -> None:

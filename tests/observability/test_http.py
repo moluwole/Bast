@@ -76,6 +76,13 @@ def points(otel: Telemetry, **attributes: Any) -> list[Any]:
     ]
 
 
+def routeless_404s(otel: Telemetry) -> int:
+    """How many 404s the duration histogram has counted so far with no `http.route` attribute."""
+    return sum(
+        p.count for p in points(otel, **{"http.response.status_code": 404}) if "http.route" not in p.attributes
+    )
+
+
 def server_spans(otel: Telemetry) -> list[ReadableSpan]:
     """The request spans: the action spans under them are the action middleware's (test_actions.py)."""
     return [span for span in otel.spans() if span.kind is SpanKind.SERVER]
@@ -195,6 +202,7 @@ async def test_options_request_gets_a_request_id(client: httpx.AsyncClient) -> N
 
 
 async def test_unmatched_route_has_no_route_attribute(client: httpx.AsyncClient, otel: Telemetry) -> None:
+    before = routeless_404s(otel)  # metrics are cumulative across the tests of a process: compare the delta
     response = await client.get("/nope/12345")
     assert response.status_code == 404
     assert HEX32.fullmatch(response.headers["x-request-id"])
@@ -203,8 +211,7 @@ async def test_unmatched_route_has_no_route_attribute(client: httpx.AsyncClient,
     assert "http.route" not in (span.attributes or {})
     for point in otel.metrics()[DURATION]:
         assert "12345" not in repr(dict(point.attributes))
-    # Metrics are cumulative across the tests of a process: other tests' 404s carry their routes.
-    assert any("http.route" not in p.attributes for p in points(otel, **{"http.response.status_code": 404}))
+    assert routeless_404s(otel) - before == 1
 
 
 async def test_server_error_marks_the_span_without_the_message(client: httpx.AsyncClient, otel: Telemetry) -> None:

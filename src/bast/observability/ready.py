@@ -35,6 +35,9 @@ def ready_route(app: "Bast") -> Route:
 
     async def ready(request: Request) -> Response:
         results = await asyncio.gather(*(_run(check, timeout) for check in checks.values()), return_exceptions=True)
+        for result in results:
+            if isinstance(result, asyncio.CancelledError):  # not a failed check: the request is being cancelled
+                raise result
         failed = False
         for name, result in zip(checks, results, strict=True):
             if result is not None:

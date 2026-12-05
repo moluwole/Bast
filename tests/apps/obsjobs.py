@@ -1,0 +1,31 @@
+"""Two jobs for the job observability tests (tests/observability/test_jobs.py): one that succeeds, one that fails
+with no retry and a message the telemetry must never carry."""
+
+from bast import Context, Job, policy
+from bast._context import Actor
+
+FAILURE_MESSAGE = "needle-in-the-failure-message"
+
+
+@policy("obsjobs.anyone")
+def _anyone(actor: Actor, record: object | None) -> bool:
+    return True
+
+
+class ObsSucceeds(Job):
+    """Succeed."""
+
+    policy = "obsjobs.anyone"
+
+    async def handle(self, ctx: Context) -> None:
+        return None
+
+
+class ObsFails(Job):
+    """Fail once, with no retry."""
+
+    policy = "obsjobs.anyone"
+    retries = 0
+
+    async def handle(self, ctx: Context) -> None:
+        raise RuntimeError(FAILURE_MESSAGE)

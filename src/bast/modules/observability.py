@@ -10,7 +10,8 @@ if TYPE_CHECKING:
 
 
 class ObservabilityModule(Module):
-    """Installs `GET /ready`; the later observability steps add their hooks and middleware here.
+    """Installs `GET /ready` and, with `jobs`, the job instruments; the later observability steps add their
+    hooks and middleware here.
 
     It installs before `database` and `jobs`, so only the route is built here; its checks read the
     database and the queue driver when a request arrives."""
@@ -20,6 +21,11 @@ class ObservabilityModule(Module):
         from bast.observability.ready import ready_route
 
         hooks.routes = (*hooks.routes, ready_route(app))
+        if "jobs" in app.features:
+            from bast.jobs.runtime import set_instruments
+            from bast.observability.jobs import JobInstruments
+
+            set_instruments(JobInstruments())  # only sets what the jobs code checks: its runtime installs later
 
 
 MODULE: Final = ObservabilityModule(

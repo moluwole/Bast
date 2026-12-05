@@ -492,6 +492,35 @@ async def test_graphql_ide_setting(tmp_path: Path) -> None:
         bast_db.reset()
 
 
+@pytest.mark.parametrize(
+    ("overrides", "served"),
+    [
+        ({"debug": False}, False),
+        ({"debug": True}, True),
+        ({"debug": True, "graphql_ide": False}, False),
+        ({"debug": False, "graphql_ide": True}, True),
+    ],
+)
+async def test_graphql_ide_follows_debug_unless_set(tmp_path: Path, overrides: dict[str, Any], served: bool) -> None:
+    """GRAPHQL_IDE unset follows DEBUG (the playground is on in development); an explicit value wins."""
+    _fresh_import()
+    built = Bast(modules=[APP_MODULE], features=ALL_FEATURES, settings=_settings(tmp_path, **overrides))
+    try:
+        transport = httpx.ASGITransport(app=built)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+            page = await c.get("/graphql", headers={"Accept": "text/html"})
+            query = await c.get("/graphql", params={"query": "{ ping }"})
+        if served:
+            assert page.status_code == 200 and "graphiql" in page.text.lower()
+        else:
+            assert page.status_code == 405
+        # Never queries over GET, playground or not.
+        assert query.status_code >= 400 and "pong" not in query.text, query.text
+    finally:
+        await built.database.engine.dispose()
+        bast_db.reset()
+
+
 # --- the schema -----------------------------------------------------------------------------------
 
 

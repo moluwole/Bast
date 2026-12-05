@@ -58,13 +58,15 @@ uv run pytest -q
 scripts/test-db stop mysql               # removes the container and its data
 ```
 
-`scripts/test-db` takes a subcommand and a database (`postgres`, `mysql`, `mariadb` or `mssql`):
+`scripts/test-db` takes a subcommand and a database (`postgres`, `mysql`, `mariadb` or `mssql`; add `-oldest`, as in `mysql-oldest`, for the oldest version Bast supports):
 
 | Command | What it does |
 |---|---|
 | `scripts/test-db start <database>` | starts the container on a free port (127.0.0.1 only) and prints `export TEST_DATABASE_URL='...'` |
 | `scripts/test-db test <database> [pytest args]` | runs the suite in a Linux container (Python 3.13, with Microsoft's ODBC driver) on the database's network; the container for the database must be started first |
 | `scripts/test-db stop <database>` | removes the container and its data |
+
+The `-oldest` variants run the oldest versions Bast supports: Postgres 12, MySQL 8.0.24, MariaDB 10.6, SQL Server 2017 (SQLite 3.35 is tested in CI only). MySQL 8.0.13 to 8.0.23 are not used because they reject `CREATE INDEX` on a table with an expression default (error 1067). A weekly workflow, `.github/workflows/oldest-databases.yml` (also runnable by hand, and not a required check), runs the full suite on them. Their containers are named like `bast-test-mysql-oldest`, so they can run beside the current ones. The MySQL and SQL Server images are amd64 only and run under emulation on Apple Silicon (slow).
 
 The containers are named `bast-test-<database>` and use the same images as CI, pinned by digest. Set `BAST_TEST_PREFIX` (default `bast`) to run a second set alongside, from another checkout or by another person on the same machine: `BAST_TEST_PREFIX=mine scripts/test-db start mysql` names the container `mine-test-mysql`, and the `test` runner's image and cache volume follow the prefix too. Use the same prefix for `start`, `test` and `stop`. The SQL Server URL carries `TrustServerCertificate=yes` because the container's TLS certificate is self-signed; never use that setting in production. Each database needs its driver extra: `--extra postgres` for Postgres, `--extra mysql` for MySQL and MariaDB (`dev` already includes both), and `--extra mssql` for SQL Server. SQL Server also needs Microsoft's ODBC driver installed on your machine (`msodbcsql18`, from Microsoft's package repository or `brew install microsoft/mssql-release/msodbcsql18`); on Apple Silicon its image runs under emulation. Without the driver, run the suite inside a Linux container that has it and shares the database's network (the first run builds the image and installs the dependencies):
 

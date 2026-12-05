@@ -54,9 +54,9 @@ fields, bad variables, and so a value the schema refuses: a wrong scalar, an unk
 non-null input field) get code `bad_request`; anything else is logged on the `bast.graphql`
 logger and shown only as "Internal server error" with code `internal_error`.
 
-Transport: POST with a JSON body only (no GET queries, no batching, no multipart); GraphiQL only
-when `Settings.graphql_ide` is set; introspection is on; queries nested deeper than
-`Settings.graphql_max_depth`, or selecting more than `Settings.graphql_max_root_fields` root fields
+Transport: POST with a JSON body only (no GET queries, no batching, no multipart); GraphiQL at
+GET only when `Settings.graphql_ide_enabled` (`GRAPHQL_IDE`, or `DEBUG` when that is unset);
+introspection is on; queries nested deeper than `Settings.graphql_max_depth`, or selecting more than `Settings.graphql_max_root_fields` root fields
 (aliases and root fragments included), are refused before anything runs (`bad_request`); past
 `Settings.graphql_max_relation_loads` relation fields in one request, further relation fields
 resolve to null with a `bad_request` error. GraphQL answers 200 even when a field
@@ -665,7 +665,7 @@ class GraphQLApp(GraphQL[_RequestContext, None]):
     def __init__(self, schema: strawberry.Schema, settings: Settings) -> None:
         super().__init__(
             schema,
-            graphql_ide="graphiql" if settings.graphql_ide else None,
+            graphql_ide="graphiql" if settings.graphql_ide_enabled else None,
             allow_queries_via_get=False,
             multipart_uploads_enabled=False,
         )

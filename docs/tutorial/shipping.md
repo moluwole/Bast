@@ -147,7 +147,7 @@ panther scheduler
 | `panther scheduler` | queues the recurring jobs | one or more |
 
 Put a reverse proxy (nginx, Caddy or your host's) in front of `panther run` for TLS: Bast does not
-terminate TLS, set CORS headers, or rate-limit ([Reverse proxy](../deployment/reverse-proxy.md)).
+terminate TLS or set CORS headers ([Reverse proxy](../deployment/reverse-proxy.md)).
 Keep them running with your platform's supervisor; [Docker](../how-to/docker.md) and the pages under
 [Deployment](../deployment/checklist.md) show the shapes. Give people a role the way you did in
 [Teams](organizations.md): `panther users:grant EMAIL ROLE --organization SLUG`.
@@ -158,7 +158,7 @@ Read [Limitations](../limitations.md) before you promise anything to users. For 
 that matter most:
 
 - No deep health check, metrics or tracing: watch the process and the logs.
-- No rate limiting and no CORS: do both in the proxy.
+- No CORS: do it in the proxy. Rate limiting is the opt-in [`rate_limits`](../features/rate-limiting.md) feature, off in this app.
 - No email verification flow, and no sign-in with another provider. (Password reset exists, with `auth` and `mail`.)
 - A Redis outage can lose a job that a committed action tried to queue ([Background work](background-work.md#what-bast-does-not-do-here)).
 
@@ -179,5 +179,5 @@ holds the work of all 11 chapters, and its tests pass.
 **Where to go next**
 
 - [Deploying](../deploying.md) and [the checklist](../deployment/checklist.md) for the full path to production.
-- [Features](../features/index.md), for each of the eight features in depth.
+- [Features](../features/index.md), for each of the nine features in depth.
 - [How-to guides](../how-to/index.md), for one task at a time.

@@ -124,7 +124,7 @@ Run the app behind a reverse proxy or load balancer (nginx, Caddy, your platform
 Bast does not. [Reverse proxy and HTTPS](deployment/reverse-proxy.md) has example configuration:
 
 - **TLS.** `panther run` speaks plain HTTP.
-- **Rate limiting.** Bast has none, including on login and registration.
+- **Rate limiting at the edge.** Bast's own [rate limits](features/rate-limiting.md) are opt-in (the `rate_limits` feature); keep a limit at the proxy as well.
 - **CORS.** Bast sends no CORS headers. If a browser app on another origin calls the API, the proxy
   must answer its preflight requests and add the headers.
 
@@ -192,7 +192,7 @@ SIGTERM. More in [Recurring jobs](features/scheduling.md#recurring-jobs).
 - [ ] On SQL Server, the database has `READ_COMMITTED_SNAPSHOT ON` (Bast refuses to start without it; see
       [Database](features/database.md)).
 - [ ] `panther run` listens where your proxy can reach it, without `--reload`.
-- [ ] TLS, rate limiting and (if browsers call the API from another origin) CORS are handled in front.
+- [ ] TLS, the `rate_limits` feature (with Redis) or proxy rate limiting, and (if browsers call the API from another origin) CORS are handled in front.
 - [ ] With `jobs`: Redis is private and has a password; at least one `panther worker` is running.
 - [ ] With recurring jobs: `panther scheduler` is running.
 - [ ] With `storage`: `APP_URL` is the public address; with `mail`: a real mailer is set.

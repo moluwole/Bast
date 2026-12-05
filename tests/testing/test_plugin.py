@@ -152,3 +152,18 @@ def test_plugin_is_not_a_pytest11_entry_point() -> None:
 
     project_file = Path(__file__).resolve().parents[2] / "pyproject.toml"
     assert "pytest11" not in tomllib.loads(project_file.read_text()).get("project", {}).get("entry-points", {})
+
+
+def test_plugin_serves_an_app_without_a_database(pytester: pytest.Pytester) -> None:
+    app = (
+        "from bast import Bast\n\n\n"
+        "def create_app(settings=None):\n    return Bast(features=[], settings=settings)\n"
+    )
+    tests = (
+        "async def test_health(client):\n"
+        "    response = await client.rest.get('/health')\n"
+        "    assert response.status_code == 200\n"
+    )
+    project(pytester, tests=tests)
+    pytester.makepyfile(app=app)
+    pytester.runpytest_subprocess("-p", "no:cacheprovider").assert_outcomes(passed=1)

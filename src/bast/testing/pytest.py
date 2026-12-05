@@ -148,7 +148,6 @@ async def bast_app(
 
     url = bast_settings.database_url
     assert url is not None
-    check_safe_to_empty(url)
     factory = _import_factory(bast_app_factory)
 
     real_load: Callable[..., dict[str, dict[str, Any]] | None] = config.load_storage_config
@@ -158,6 +157,10 @@ async def bast_app(
 
     monkeypatch.setattr(config, "load_storage_config", load_storage_config)
     app = factory(bast_settings)
+    if "database" not in app.features:
+        yield app  # no database: nothing to create, empty or dispose
+        return
+    check_safe_to_empty(url)
     engine = app.database.engine
     on_server = engine.dialect.name != "sqlite"
     try:

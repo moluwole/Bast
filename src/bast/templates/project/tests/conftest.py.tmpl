@@ -1,0 +1,20 @@
+"""Test setup. Install the test tools with:
+
+    pip install "bast[sqlite,testing]"
+
+The `bast.testing.pytest` plugin gives each test a fresh app built by `create_app` in app.py, with a
+throwaway database, memory queue and mail, and these fixtures: `client`, `mail`, `jobs`, `storage`,
+`events`. It does not read your .env.
+
+The variables below are set before anything is imported, because app.py builds `app = create_app()`
+when it is imported and that must not need your real .env.
+"""
+
+import os
+
+os.environ.setdefault("DATABASE_URL", "sqlite+aiosqlite:///:memory:")
+os.environ.setdefault("APP_KEY", "test-key-test-key-test-key-test-key-0000")
+os.environ.setdefault("QUEUE_DRIVER", "memory")
+os.environ.setdefault("MAIL_MAILER", "memory")
+
+pytest_plugins = ["bast.testing.pytest"]

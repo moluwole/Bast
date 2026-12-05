@@ -1,0 +1,6 @@
+from bast.testing import TestClient
+
+
+async def test_health(client: TestClient) -> None:
+    response = await client.rest.get("/health")
+    assert response.status_code == 200

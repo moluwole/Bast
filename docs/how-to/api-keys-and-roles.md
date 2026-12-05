@@ -245,4 +245,5 @@ is active. To stop a user's jobs, deactivate the account or remove the membershi
 
 - [The auth feature](../features/auth.md)
 - [Protect an action](protect-an-action.md)
-- [Testing auth, policies and tenancy](../testing/auth-and-tenancy.md#api-keys)
+- [Testing auth, policies and tenancy](../testing/auth-and-tenancy.md#seed-users-organizations-and-api-keys)
+- [Not in Bast yet](../project/not-yet.md)

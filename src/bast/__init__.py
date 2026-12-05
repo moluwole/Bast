@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     )
     from bast.events import on
     from bast.jobs import Job, Schedule, daily, every_minutes, hourly, monthly, weekly
+    from bast.middleware import Middleware
     from bast.models import HasMany, Model, field
     from bast.models.query import Page, Query
     from bast.pipeline import run_action
@@ -46,6 +47,7 @@ _EXPORTS: Final[dict[str, str]] = {
     "HasMany": "bast.models",
     "InvalidInput": "bast.errors",
     "Job": "bast.jobs",
+    "Middleware": "bast.middleware",
     "MissingContextError": "bast.errors",
     "Model": "bast.models",
     "NotFound": "bast.errors",
@@ -110,6 +112,7 @@ __all__ = [
     "HasMany",
     "InvalidInput",
     "Job",
+    "Middleware",
     "MissingContextError",
     "Model",
     "NotFound",

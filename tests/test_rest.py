@@ -17,7 +17,7 @@ from bast import Action, Bast, Context, Settings
 from bast.database import engine as bast_db
 from bast.auth import User, hash_password, issue_access_token
 from bast._context import context, system
-from bast.errors import ConfigurationError
+from bast.errors import ConfigurationError, RateLimited
 from bast.models import registry
 from bast.models.query import Page
 import orjson
@@ -462,3 +462,26 @@ async def test_crud_create_and_update_enforce_max_length(client: httpx.AsyncClie
 
     unchanged = await client.get(f"/api/customers/{customer_id}", headers=auth)
     assert unchanged.json()["name"] == at_limit
+
+
+async def test_rate_limited_is_a_429_with_retry_after(app: Bast) -> None:
+    """Any retryable refusal (an int `retry_after`) tells the client when to come back, not only Busy."""
+
+    class Throttled(Action):
+        """Refuse as the limiter would."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context) -> None:
+            raise RateLimited(7)
+
+    assert RateLimited(0).retry_after == 1
+    rebuilt = Bast(modules=[APP_MODULE], features=ALL_FEATURES, settings=app.settings)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=rebuilt), base_url="http://test") as c:
+        response = await c.post("/api/throttled", json={})
+    assert response.status_code == 429, response.text
+    assert response.headers["Retry-After"] == "7"
+    assert response.json() == {
+        "error": {"code": "rate_limited", "message": "Too many requests", "details": {"retry_after": 7}}
+    }
+    await rebuilt.database.engine.dispose()

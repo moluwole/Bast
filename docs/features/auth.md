@@ -188,8 +188,8 @@ password and signs the account out of every session. A used, expired or unknown 
 An email is trimmed and lower-cased, then checked by the same rule `mail` uses for every recipient. It
 must be a bare address (`ada@example.com`, never `Ada <ada@example.com>`) and at most 320 characters.
 Registering an address that exists is refused (`An account with this email already exists`), which
-tells a caller the account exists. Bast has no rate limiting; put one in front of the app
-([reverse proxy](../deployment/reverse-proxy.md)).
+tells a caller the account exists. With the [`rate_limits`](rate-limiting.md) feature on, registration is limited per address; without it, put a limiter
+in front of the app ([reverse proxy](../deployment/reverse-proxy.md)).
 
 ## Security considerations
 
@@ -202,7 +202,8 @@ tells a caller the account exists. Bast has no rate limiting; put one in front o
 - **Passwords:** at least 12 characters and at most 1024, argon2-hashed. Login verifies a hash even for
   an unknown address, so timing does not tell whether an account exists.
 - **Refresh-token theft is detected**: presenting a rotated token again signs the user out everywhere.
-- **No rate limiting, no lockout, no CAPTCHA.** Brute-force protection belongs in front of the app.
+- **No lockout and no CAPTCHA.** Turn on the [`rate_limits`](rate-limiting.md) feature to limit login, refresh, registration
+  and password reset (its built-in limits); without it, brute-force protection belongs in front of the app.
 - **No email verification.** Registration does not check the address belongs to the registrant.
 - **Sessions are tokens, not cookies.** There is no session cookie and so no CSRF surface; the client
   holds the tokens. Bast does not do OAuth or single sign-on.

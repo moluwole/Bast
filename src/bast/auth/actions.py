@@ -290,7 +290,7 @@ class Register(Action):
     """Create an account and a new organization owned by it; returns access and refresh tokens.
 
     An email that is already registered is refused, which reveals that the account exists
-    (accepted for now; rate limiting is outside Core's scope).
+    (accepted for now; the `rate_limits` feature limits registration per address).
     """
 
     policy = "public"

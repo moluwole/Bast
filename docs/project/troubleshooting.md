@@ -66,7 +66,8 @@ Every REST error has this shape:
 | 403 | `forbidden` | A policy said no. The caller may be signed in or not. |
 | 404 | `not_found` | No such route, or no such record (or, with organizations, none the caller can see). |
 | 422 | `validation_error` | The input is invalid; `details` lists the fields. |
-| 503 | `busy` | A lock wait timed out; the response has a `Retry-After` header. |
+| 429 | `rate_limited` | The caller is over a [rate limit](../features/rate-limiting.md); `Retry-After` says how many seconds to wait. |
+| 503 | `busy` | A lock wait timed out, or the rate-limit store is unreachable and a limit fails closed; the response has a `Retry-After` header. |
 | 500 | `internal_error` | A server error; the message is always `Internal server error`. The cause is in the log. |
 
 ### I sent no token and got 403, not 401

@@ -35,8 +35,8 @@ async databases are best-effort: nothing tests them. See [Database](../features/
 
 ### What are the features?
 
-Eight, each off until you list it in `config/app.py`: `database`, `auth`, `organizations`, `audit`,
-`jobs`, `mail`, `storage` and `mcp`. Events are part of the kernel. See [Features](../features/index.md).
+Nine, each off until you list it in `config/app.py`: `database`, `auth`, `organizations`, `audit`,
+`jobs`, `mail`, `storage`, `mcp` and `rate_limits`. Events are part of the kernel. See [Features](../features/index.md).
 
 ### Where do I start?
 
@@ -78,7 +78,7 @@ links. All of it goes through the one pipeline. See [Architecture](../architectu
 
 ### What does it not do?
 
-Bast has no CORS handling, no rate limiting, no sessions or cookies, no OAuth or
+Bast has no CORS handling, no sessions or cookies, no OAuth or
 SSO, no email verification, no WebSockets or GraphQL subscriptions, no templating, no caching, no
 translation (i18n) support and no test client. Planned but unbuilt: notifications, reports, and an
 approval step and OAuth sign-in for the AI tool door. Each has a line in [Not in Bast yet](not-yet.md), with what to use instead.
@@ -89,7 +89,7 @@ Middleware, yes: standard ASGI middleware around every request, and action middl
 action a door runs, both listed in `Bast(...)` or `config/app.py`. See
 [Middleware](../features/middleware.md). Your own routes, no: there is no documented way to mount
 them. The way in is an action, which every door serves. For things that belong in front of the app
-(TLS, rate limits at the edge), use a reverse proxy: see [Reverse proxy and
+(TLS, floods at the edge), use a reverse proxy: see [Reverse proxy and
 HTTPS](../deployment/reverse-proxy.md).
 
 ### Does it have an admin interface or a frontend?

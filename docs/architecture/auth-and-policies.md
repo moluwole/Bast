@@ -85,8 +85,8 @@ verification that cannot be completed (a malformed hash, say) is a plain mismatc
 
 ### What auth does not do
 
-- **No rate limiting and no lockout.** Login can be tried as often as the client likes. Register
-  reveals whether an email is already registered. Put a rate limiter in front.
+- **No lockout.** Without the [`rate_limits`](../features/rate-limiting.md) feature, login can be tried as often as the
+  client likes: turn it on, or put a rate limiter in front. Register reveals whether an email is already registered.
 - **No cookies or server sessions.** A client holds the tokens.
 - **No email verification.** An address is not confirmed before use.
 - **No OAuth, SSO or multi-factor authentication.**

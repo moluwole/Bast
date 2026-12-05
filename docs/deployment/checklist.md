@@ -36,8 +36,12 @@ a feature apply only when that feature is on in `config/app.py`.
 - [ ] `panther run` listens where your proxy can reach it (`--host`), without `--reload`.
       [The app](../deploying.md#the-app)
 - [ ] TLS ends at the proxy: Bast speaks plain HTTP. [Reverse proxy](reverse-proxy.md)
-- [ ] Rate limiting is set at the proxy, especially on login, registration and password reset: Bast
-      has none. [Reverse proxy](reverse-proxy.md#what-bast-does-not-do)
+- [ ] With `rate_limits` on: `RATE_LIMIT_STORE=redis` (the memory store counts per process) on a single
+      Redis or Valkey server, and `TRUSTED_PROXIES` set to your proxy, so limits count clients, not the proxy.
+      The proxy reaches the app over TCP, not a unix socket. Each app has its own Redis database: the
+      limiter's key prefix (`bast:rl:`) is the same in every app. [Rate limiting](../features/rate-limiting.md)
+- [ ] A limit at the proxy as well, especially on login, registration and password reset: Bast does not
+      count failed credentials or floods. [Reverse proxy](reverse-proxy.md#what-bast-does-not-do)
 - [ ] If a browser app on another origin calls the API, the proxy answers preflight requests and adds
       the CORS headers: Bast sends none. [CORS in nginx](reverse-proxy.md#cors-in-nginx)
 - [ ] The proxy's body limit is a little above `UPLOAD_MAX_BYTES` if you accept uploads to a local disk.

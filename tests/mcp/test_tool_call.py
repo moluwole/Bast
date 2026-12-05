@@ -25,7 +25,7 @@ from bast import Action, ActionCall, Bast, Context, Settings
 from bast._context import context, system
 from bast.audit import AuditEntry
 from bast.database import engine as bast_db
-from bast.errors import Busy, PolicyDenied
+from bast.errors import Busy, PolicyDenied, RateLimited
 from bast.events import on
 from bast.hooks import get_hooks
 from bast.mcp import PATH
@@ -377,6 +377,22 @@ async def test_busy_is_a_retryable_tool_error(settings: Settings, fresh_process:
     found = error(await call_tool("jammed", {}, NO_HEADERS, app.settings))
     assert found == {"code": "busy", "message": Busy.default_message, "details": {"retry_after": Busy.retry_after}}
     del Jammed
+
+
+async def test_rate_limited_is_a_retryable_tool_error(settings: Settings, fresh_process: None) -> None:
+    class Throttled(Action):
+        """Refuse as the limiter would."""
+
+        policy = "public"
+        tool = True
+
+        async def handle(self, ctx: Context) -> None:
+            raise RateLimited(7)
+
+    app = build_toolbox(settings)
+    found = error(await call_tool("throttled", {}, NO_HEADERS, app.settings))
+    assert found == {"code": "rate_limited", "message": "Too many requests", "details": {"retry_after": 7}}
+    del Throttled
 
 
 async def test_get_on_mcp_runs_nothing(toolbox: Bast, monkeypatch: pytest.MonkeyPatch) -> None:

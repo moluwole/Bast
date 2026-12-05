@@ -111,6 +111,12 @@ the name alone proves nothing: the redirect host and the `client_id` (the URL th
 what the person can check. Render them as text (`textContent`, never `innerHTML`): they are written by
 whoever runs the client.
 
+Before the page follows `redirect_to`, it must **check the scheme**: parse it (`new URL(...)` in a browser) and
+navigate only when the protocol is `https:`, `http:`, or a private-use scheme that contains a dot (such as
+`com.example.app:`). Anything else (`javascript:`, `data:` and the like) must show an error and not navigate.
+Bast already refuses such addresses in a client's document (below), so this is a second line of defence: a
+script scheme followed by a page of yours would run in your app's origin.
+
 ### Phishing
 
 An attacker can start a sign-in and send the person the link. A person should **approve only a sign-in they
@@ -150,7 +156,8 @@ is needed.
 An unknown, expired, approved or denied request is one `404 not_found` ("Sign-in request not found or
 expired"). A request is decided once, however many calls race for it. Approving for an organization the person
 does not belong to is `403 forbidden` ("You are not a member of this organization") and leaves the request
-pending. Send the browser to `redirect_to` as it is; it always points at the client's registered redirect.
+pending. `redirect_to` is the client's redirect address with the code or error added, but it comes from a document the
+client wrote, so **check it before you follow it** (next section).
 
 ### A worked consent page
 
@@ -195,6 +202,15 @@ const errors = {
 const signIn = () =>
   location.assign("/login?next=" + encodeURIComponent(location.pathname + location.search));
 
+// Follow only https, http, or a reverse-domain app scheme (com.example.app:); never javascript:, data: and the like.
+function followable(address) {
+  const url = new URL(address);  // throws on a value that is not a URL
+  if (url.protocol === "https:" || url.protocol === "http:" || url.protocol.slice(0, -1).includes(".")) {
+    return url.href;
+  }
+  throw new Error("This app asked to send you somewhere that is not allowed. Nothing was followed.");
+}
+
 async function call(path, body) {
   const response = await fetch("/api/oauth/requests/" + path, {
     method: "POST",
@@ -222,6 +238,15 @@ async function main() {
   if (!request) { say(errors.invalid_request); return; }
   if (!sessionStorage.getItem("access_token")) { signIn(); return; }
 
+  const decide = (path, body) => async () => {
+    try {
+      const { redirect_to } = await call(path, { request, ...body() });
+      location.assign(followable(redirect_to));
+    } catch (error) {
+      say(error.message);
+    }
+  };
+
   const read = await call("read", { request });
   if (read === null) return;
   // textContent, never innerHTML: these values are written by whoever runs the client.
@@ -232,6 +257,12 @@ async function main() {
   $("warning").hidden = !read.localhost_only;
   $("advice").hidden = false;
   if (read.organizations) {  // the `organizations` feature is on
+    if (read.organizations.length === 0) {  // an empty list is truthy: check its length
+      say("You are not a member of any organization, so this app cannot be connected.");
+      $("deny").hidden = false;
+      $("deny").onclick = decide("deny", () => ({}));
+      return;
+    }
     for (const organization of read.organizations) {
       const option = document.createElement("option");
       option.value = organization.id;
@@ -243,14 +274,6 @@ async function main() {
   $("approve").hidden = false;
   $("deny").hidden = false;
 
-  const decide = (path, body) => async () => {
-    try {
-      const { redirect_to } = await call(path, { request, ...body() });
-      location.assign(redirect_to);
-    } catch (error) {
-      say(error.message);
-    }
-  };
   $("approve").onclick = decide("approve", () =>
     read.organizations ? { organization_id: Number($("organization").value) } : {});
   $("deny").onclick = decide("deny", () => ({}));
@@ -337,9 +360,10 @@ twice: the connection it made is ended.
   does not recognise as an OAuth token, are answered by the caller steps as a tool error instead.
 - **Other credentials keep working.** A personal MCP token, an API key, an access token and your own
   `mcp_caller_steps` are handled as before, for requests that carry `Authorization` or `X-API-Key`.
-- **One credential per request.** An OAuth token sent together with `X-API-Key` is refused
-  (`validation_error`, "Send either an Authorization header or an X-API-Key header, not both") before any other
-  caller step runs, as is a repeated `Authorization` or `X-API-Key` header. Bast's own steps refuse the other
+- **One credential per request.** Both refusals are `validation_error` and happen before any other caller step
+  runs. An OAuth token sent together with `X-API-Key` gets "Send either an Authorization header or an X-API-Key
+  header, not both". A repeated `Authorization` or `X-API-Key` header gets "The <name> header must be sent
+  only once". Bast's own steps refuse the other
   combinations; a custom `mcp_caller_steps` step that reads both headers must make that choice itself.
 
 ### Audit
@@ -353,7 +377,12 @@ person. A refusal records the client once its token's secret matched. See [Audit
 ## Client documents, and testing locally
 
 A client's `client_id` is an **https URL**, and the JSON document there names the client (`client_name`), the
-same `client_id`, the `redirect_uris` it may be sent back to, and `token_endpoint_auth_method: none`. Bast
+same `client_id`, the `redirect_uris` it may be sent back to, and `token_endpoint_auth_method: none`. A
+redirect URI may be only one of: an `https` URL with a host; an `http` URL to a loopback host (`localhost`,
+`127.0.0.1`, `[::1]`); or a private-use scheme containing a dot, a reverse-domain name such as
+`com.example.app:/callback`. Everything else is refused, and so is the whole document: `javascript:`, `data:`,
+`vbscript:`, `file:`, `blob:`, `about:`, a custom scheme without a dot, plain `http` to any other host, and any
+address with control, whitespace or non-ASCII characters. The page then gets `error=invalid_client`. Bast
 fetches it, caches it (as the document's `Cache-Control` says: five minutes by default, an hour at most, so a
 change to its redirect addresses can take that long to show), and only ever redirects to an address the
 document lists **exactly**.
@@ -386,13 +415,14 @@ how desktop clients work; your consent page warns about it.
 | Message | Where | Cause and fix |
 |---|---|---|
 | `OAUTH_CONSENT_URL is not set: it is the page of your front end where a person approves an MCP client` | start-up | set `OAUTH_CONSENT_URL` |
-| `OAUTH_CONSENT_URL must be an https URL (http only to localhost)` | start-up | use https |
-| `APP_URL must be an https URL (http only to localhost) with oauth` | start-up | set the public https URL |
-| `APP_URL must have no path with oauth` | start-up | use the bare origin |
+| `OAUTH_CONSENT_URL must be an https URL (http only to localhost): the request's id travels in it` | start-up | use https |
+| `APP_URL must be an https URL (http only to localhost) with oauth: tokens are issued from it` | start-up | set the public https URL |
+| `APP_URL must have no path with oauth: the well-known metadata is served at the root` | start-up | use the bare origin |
 | `'oauth' needs: pip install 'Bast[oauth]'` | start-up | install the extra |
 | `error=invalid_client` on the consent page | `/oauth/authorize` | the client's document was refused (above) |
 | `Sign-in request not found or expired` | consent actions | the request is older than 10 minutes, or already decided |
-| `Invalid OAuth token` | `/mcp` | the token is unknown, expired, or its person is deactivated; the client signs in again or refreshes |
+| `401` with `WWW-Authenticate`, error "Sign in required" | `/mcp` | no credentials, or an OAuth access token that is unknown, expired or whose connection was deleted; the client signs in or refreshes |
+| `Invalid OAuth token` (a tool error, `unauthenticated`) | `/mcp` | a deactivated person's token, or a refresh token sent as an access token. Reactivate the person, or the client must use its access token |
 
 ## Settings
 

@@ -1,0 +1,191 @@
+"""A clean database for each test: the URL, the guard, and creating, emptying and dropping tables.
+
+The table tests run on whichever database `TEST_DATABASE_URL` names (SQLite in `tmp_path` without
+one); CI runs them on all four."""
+
+import asyncio
+import os
+import subprocess
+import sys
+from collections.abc import AsyncIterator
+from datetime import UTC, datetime
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+import pytest
+from sqlalchemy import Table, func, insert, select
+from sqlalchemy.engine import make_url
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
+
+from bast.database.engine import create_engine
+from bast.testing.database import (
+    check_safe_to_empty,
+    create_tables,
+    drop_tables,
+    empty_tables,
+    test_database_url,
+    worker_database_url,
+)
+from tests.support.shop_models import Country, Customer, Order
+
+REPO = Path(__file__).resolve().parents[2]
+URL_VARIABLES = ("BAST_TEST_DATABASE_URL", "TEST_DATABASE_URL")
+
+
+def test_url_precedence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in (*URL_VARIABLES, "BAST_TEST_ALLOW_ANY_DATABASE"):
+        monkeypatch.delenv(name, raising=False)
+    assert test_database_url(tmp_path) == f"sqlite+aiosqlite:///{tmp_path}/test.db"
+    monkeypatch.setenv("TEST_DATABASE_URL", "postgresql+asyncpg://u@h/ci_test")
+    assert test_database_url(tmp_path) == "postgresql+asyncpg://u@h/ci_test"
+    monkeypatch.setenv("BAST_TEST_DATABASE_URL", "postgresql+asyncpg://u@h/app_test")
+    assert test_database_url(tmp_path) == "postgresql+asyncpg://u@h/app_test"
+    monkeypatch.setenv("BAST_TEST_DATABASE_URL", "")  # empty is unset
+    assert test_database_url(tmp_path) == "postgresql+asyncpg://u@h/ci_test"
+
+
+def test_guard_refuses_non_test_database_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("BAST_TEST_ALLOW_ANY_DATABASE", raising=False)
+    with pytest.raises(RuntimeError, match="production") as refused:
+        check_safe_to_empty("postgresql+asyncpg://u:s3cret-pw@h/production")
+    assert "s3cret-pw" not in str(refused.value)
+    assert refused.value.__cause__ is None and refused.value.__context__ is None
+    for url in ("mysql+asyncmy://u@h/app", "mssql+aioodbc://u@h/", "postgresql+asyncpg://u@h"):
+        with pytest.raises(RuntimeError):
+            check_safe_to_empty(url)  # no database name is no test database either
+    check_safe_to_empty("postgresql+asyncpg://u:pw@h/bast_test")
+    check_safe_to_empty("mysql+asyncmy://u:pw@h/test_shop?charset=utf8mb4")
+    check_safe_to_empty("mssql+aioodbc://u:pw@h/Shop_Test?driver=ODBC+Driver+18+for+SQL+Server")
+    monkeypatch.setenv("BAST_TEST_ALLOW_ANY_DATABASE", "true")  # only "1" allows it
+    with pytest.raises(RuntimeError):
+        check_safe_to_empty("postgresql+asyncpg://u@h/production")
+    monkeypatch.setenv("BAST_TEST_ALLOW_ANY_DATABASE", "1")
+    check_safe_to_empty("postgresql+asyncpg://u@h/production")
+
+
+def test_guard_never_shows_an_unreadable_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("BAST_TEST_ALLOW_ANY_DATABASE", raising=False)
+    with pytest.raises(RuntimeError) as refused:
+        check_safe_to_empty("not a url, password s3cret-pw")
+    assert "s3cret-pw" not in str(refused.value)
+    assert refused.value.__cause__ is None and refused.value.__context__ is None
+
+
+def test_guard_ignores_sqlite(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("BAST_TEST_ALLOW_ANY_DATABASE", raising=False)
+    check_safe_to_empty(f"sqlite+aiosqlite:///{tmp_path}/app.db")
+    check_safe_to_empty("sqlite+aiosqlite://")
+
+
+def test_worker_database_url_without_a_server_database(tmp_path: Path) -> None:
+    sqlite = f"sqlite+aiosqlite:///{tmp_path}/test.db"
+    assert worker_database_url(sqlite, "gw0") == sqlite  # a SQLite file is per test already
+    mssql = "mssql+aioodbc://sa:pw@h:1433/bast_test?driver=ODBC+Driver+18+for+SQL+Server"
+    assert worker_database_url(mssql, "") == mssql  # not under xdist
+    with pytest.raises(pytest.UsageError, match="SQL Server") as refused:
+        worker_database_url(mssql, "gw0")
+    assert "pw@" not in str(refused.value)
+    with pytest.raises(pytest.UsageError, match="must name a database"):
+        worker_database_url("postgresql+asyncpg://u@h", "gw0")
+
+
+def test_importing_the_module_imports_no_optional_dependency() -> None:
+    code = (
+        "import sys, bast.testing.database\n"
+        "bad = [m for m in ('sqlalchemy', 'pytest', 'asyncpg', 'asyncmy') if m in sys.modules]\n"
+        "assert not bad, bad\n"
+    )
+    done = subprocess.run([sys.executable, "-c", code], cwd=REPO, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+
+
+@pytest.fixture
+async def engine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[AsyncEngine]:
+    """An engine on the test database with every registered table created; dropped afterwards."""
+    monkeypatch.delenv("BAST_TEST_DATABASE_URL", raising=False)
+    url = test_database_url(tmp_path)
+    check_safe_to_empty(url)
+    built = create_engine(url)
+    try:
+        await create_tables(built)
+        yield built
+    finally:
+        await drop_tables(built)
+        await built.dispose()
+
+
+def table(model: type[Any]) -> Table:
+    return model.__table__
+
+
+def stamps() -> dict[str, datetime]:
+    now = datetime.now(UTC)
+    return {"created_at": now, "updated_at": now}
+
+
+async def add(conn: AsyncConnection, model: type[Any], **values: Any) -> int:
+    result = await conn.execute(insert(table(model)).values(**values, **stamps()))
+    (new_id,) = result.inserted_primary_key or (None,)
+    assert isinstance(new_id, int)
+    return new_id
+
+
+async def count(conn: AsyncConnection, model: type[Any]) -> int:
+    return (await conn.execute(select(func.count()).select_from(table(model)))).scalar_one()
+
+
+async def test_ids_restart_after_empty_tables(engine: AsyncEngine) -> None:
+    async with engine.begin() as conn:
+        await add(conn, Country, name="A", code="A")
+        second = await add(conn, Country, name="B", code="B")
+    assert second == 2
+    await empty_tables(engine)
+    async with engine.begin() as conn:
+        assert await count(conn, Country) == 0
+        assert await add(conn, Country, name="C", code="C") == 1
+
+
+async def test_ids_start_at_one_on_a_table_never_written(engine: AsyncEngine) -> None:
+    await empty_tables(engine)  # SQL Server: reseeding an unused identity would make its first id 0
+    async with engine.begin() as conn:
+        assert await add(conn, Country, name="A", code="A") == 1
+
+
+async def test_empty_tables_handles_foreign_keys(engine: AsyncEngine) -> None:
+    from bast.organizations.models import Organization
+
+    async with engine.begin() as conn:
+        org = await add(conn, Organization, name="Acme", slug="acme")
+        customer = await add(conn, Customer, name="Ada", email="ada@x.test", organization_id=org)
+        await add(conn, Order, customer_id=customer, total=Decimal("1.00"), status="pending", organization_id=org)
+    await empty_tables(engine)
+    await empty_tables(engine)  # emptying empty tables is fine too
+    async with engine.begin() as conn:
+        assert [await count(conn, model) for model in (Order, Customer, Organization)] == [0, 0, 0]
+        org = await add(conn, Organization, name="Acme", slug="acme")
+        customer = await add(conn, Customer, name="Ada", email="ada@x.test", organization_id=org)
+        assert (org, customer) == (1, 1)
+
+
+@pytest.mark.skipif(
+    not os.environ.get("TEST_DATABASE_URL", "").startswith(("postgresql", "mysql", "mariadb")),
+    reason="needs a Postgres, MySQL or MariaDB TEST_DATABASE_URL",
+)
+def test_worker_database_url_creates_the_worker_database() -> None:
+    # Synchronous, as in pytest_configure: it runs its own event loop.
+    url = os.environ["TEST_DATABASE_URL"]
+    worker_url = worker_database_url(url, "gw99")
+    base = make_url(url)
+    assert make_url(worker_url).database == f"{base.database}_gw99"
+    assert worker_database_url(url, "gw99") == worker_url  # it exists now: no error
+
+    async def probe() -> int:
+        engine = create_engine(worker_url)
+        try:
+            async with engine.connect() as conn:
+                return (await conn.execute(select(1))).scalar_one()
+        finally:
+            await engine.dispose()
+
+    assert asyncio.run(probe()) == 1

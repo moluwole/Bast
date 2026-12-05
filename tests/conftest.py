@@ -20,6 +20,7 @@ from bast.app import Bast
 from bast.models import registry
 from bast.models.base import Model
 from bast.modules import install_modules
+from bast.testing.database import worker_database_url
 
 APP_PACKAGES: Final = ("tests.apps.", "bench.ladder.bast_rungs.")
 """The modules `fresh_process` evicts: the test apps' and the benchmark ladder's Bast modules."""
@@ -72,54 +73,17 @@ def pytest_configure(config: pytest.Config) -> None:
 
     The suite shares one `TEST_DATABASE_URL` database (fixtures create and drop every table in it) and
     one `TEST_REDIS_URL` keyspace (flushed around each Redis test), so parallel workers would wipe each
-    other's state. Each worker rewrites both variables before any test reads them: Postgres gets
-    `<name>_<worker>`, created when missing; Redis gets db `<worker number> + 1`. Serial runs are unchanged."""
+    other's state. Each worker rewrites both variables before any test reads them: the database becomes
+    `<name>_<worker>`, created when missing (`bast.testing.database.worker_database_url`: Postgres,
+    MySQL and MariaDB; SQL Server is refused); Redis gets db `<worker number> + 1`. Serial runs are unchanged."""
     worker = os.environ.get("PYTEST_XDIST_WORKER")  # gw0, gw1, ... in a worker; unset otherwise
     if not worker:
         return
     number = int(worker.removeprefix("gw"))
     if database_url := os.environ.get("TEST_DATABASE_URL"):
-        os.environ["TEST_DATABASE_URL"] = _worker_database(database_url, worker)
+        os.environ["TEST_DATABASE_URL"] = worker_database_url(database_url, worker)
     if redis_url := os.environ.get("TEST_REDIS_URL"):
         os.environ["TEST_REDIS_URL"] = _worker_redis(redis_url, number)
-
-
-def _worker_database(url: str, worker: str) -> str:
-    """`url` naming the database `<name>_<worker>` on the same Postgres server, created if missing.
-
-    The worker databases are kept between runs (a local server collects `<name>_gw0`, `_gw1`, ...)."""
-    from sqlalchemy.engine import make_url
-
-    base = make_url(url)
-    if not base.drivername.startswith("postgresql"):
-        return url  # a SQLite file is per test already
-    if not base.database:
-        raise pytest.UsageError("TEST_DATABASE_URL must name a database to run under pytest -n")
-    name = f"{base.database}_{worker}"
-    # Create it from the `postgres` maintenance database, so the URL's own database need not exist. The
-    # URL's query holds SQLAlchemy dialect options (prepared_statement_cache_size, ...) that asyncpg would
-    # send to the server as settings: connect with the server address and credentials only.
-    admin = base.set(drivername="postgresql", database="postgres", query={}).render_as_string(hide_password=False)
-    ssl = base.query.get("ssl")
-
-    async def create() -> None:
-        import asyncpg  # pyright: ignore[reportMissingTypeStubs]
-
-        conn = await asyncpg.connect(admin, ssl=ssl)
-        try:
-            if not await conn.fetchval("SELECT 1 FROM pg_database WHERE datname = $1", name):
-                quoted = name.replace('"', '""')
-                try:
-                    await conn.execute(f'CREATE DATABASE "{quoted}"')
-                except asyncpg.DuplicateDatabaseError:
-                    pass  # created by another process since the check
-        finally:
-            await conn.close()
-
-    import asyncio
-
-    asyncio.run(create())
-    return base.set(database=name).render_as_string(hide_password=False)
 
 
 def _worker_redis(url: str, number: int) -> str:

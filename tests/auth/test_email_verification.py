@@ -17,6 +17,7 @@ from bast.audit import AuditEntry
 from bast.auth import ConfirmEmail, EmailVerification, RefreshToken, User, decode_access_token, hash_token
 from bast.auth.actions import Refresh, RegisterWithoutOrganizations
 from bast.auth.models import email_verified
+from bast.auth.verification import RequestEmailVerification
 from bast.database import Database
 from bast.errors import ConfigurationError, InvalidInput, Unauthenticated
 from bast.hooks import get_hooks
@@ -332,3 +333,96 @@ async def test_confirm_user_id_matches_token(database: Database, settings: Setti
     assert (await _stored("a@example.com")).id == decode_access_token(first["access_token"])
     assert (await _stored("a@example.com")).email_verified is True
     assert (await _stored("b@example.com")).email_verified is False
+
+
+# --- RequestEmailVerification (resend) -------------------------------------------------------------
+
+
+async def _set_verified(email: str, value: bool | None, *, active: bool = True) -> None:
+    async with context(actor=SYSTEM, org=None):
+        user = await User.where(email=email).first_or_fail()
+        user.email_verified = value
+        user.is_active = active
+        await user.save()
+
+
+async def test_resend_mails_unverified_account(
+    database: Database, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, first = await _registered_token(settings, monkeypatch)
+    assert await run(RequestEmailVerification, {"email": "owner@example.com"}) == {"ok": True}
+    assert len(outbox()) == 2 and outbox()[-1].to == ("owner@example.com",)
+    newest = token_in(outbox()[-1].text or "")
+    await _refused(first)
+    assert await run(ConfirmEmail, {"token": newest}) == {"ok": True}
+    assert (await _stored()).email_verified is True
+
+
+async def test_resend_same_answer_for_unknown_verified_inactive_and_odd(
+    database: Database, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    use(settings, monkeypatch, email_verification="optional")
+    await register("owner@example.com")
+    await register("verified@example.com")
+    await register("inactive@example.com")
+    await _set_verified("verified@example.com", True)
+    await _set_verified("inactive@example.com", False, active=False)
+    sent = len(outbox())
+    answers = [
+        await run(RequestEmailVerification, {"email": address})
+        for address in (
+            "not-an-address",
+            "nobody@example.com",
+            "verified@example.com",
+            "inactive@example.com",
+            " Owner@Example.COM ",
+        )
+    ]
+    assert answers == [{"ok": True}] * 5
+    new = outbox()[sent:]
+    assert [m.to for m in new] == [("owner@example.com",)]  # only the unverified one, at the stored address
+
+
+async def test_resend_sends_nothing_when_off(
+    database: Database, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _registered_token(settings, monkeypatch)
+    use(settings, monkeypatch, email_verification="off")
+    sent = len(outbox())
+    assert await run(RequestEmailVerification, {"email": "owner@example.com"}) == {"ok": True}
+    assert len(outbox()) == sent
+    assert len(await _rows((await _stored()).id)) == 1
+
+
+async def test_resend_mail_failure_still_ok(
+    database: Database, settings: Settings, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    _, first = await _registered_token(settings, monkeypatch)
+
+    async def refusing(*args: Any, **kwargs: Any) -> None:
+        raise InvalidInput("secret detail for owner@example.com")
+
+    monkeypatch.setattr("bast.mail.send", refusing)
+    with caplog.at_level(logging.ERROR, logger="bast.auth"):
+        assert await run(RequestEmailVerification, {"email": "owner@example.com"}) == {"ok": True}
+    assert "InvalidInput" in caplog.text
+    assert "secret detail" not in caplog.text and "owner@example.com" not in caplog.text
+    # No new link went out, so the one already mailed still works.
+    assert await run(ConfirmEmail, {"token": first}) == {"ok": True}
+
+
+async def test_resend_for_null_user_sends_nothing(
+    database: Database, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _registered_token(settings, monkeypatch)
+    await _set_verified("owner@example.com", None)
+    sent = len(outbox())
+    assert await run(RequestEmailVerification, {"email": "owner@example.com"}) == {"ok": True}
+    assert len(outbox()) == sent
+
+
+def test_request_email_verification_is_registered() -> None:
+    spec = spec_for(RequestEmailVerification)
+    assert spec.path == "/auth/email-verification/resend"
+    assert spec.policy == "public"
+    assert set(spec.requires) == {"auth", "mail"}

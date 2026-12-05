@@ -16,15 +16,24 @@ Lock order, as everywhere: the token row (`locked_by_hash`), then the user's ref
 
 import logging
 from datetime import datetime, timedelta
-from typing import Any, Final, cast
+from typing import Annotated, Any, Final, cast
 
+from pydantic import Field
 from sqlalchemy import CursorResult, select, update
 
 from bast._context import Context, current_context
 from bast.actions import Action
-from bast.auth.actions import REVOKE_BATCH, Token, locked_by_hash, locked_user, utcnow
+from bast.auth.actions import (  # pyright: ignore[reportPrivateUsage]
+    REVOKE_BATCH,
+    Token,
+    _normalise_email,
+    locked_by_hash,
+    locked_user,
+    user_by_email,
+    utcnow,
+)
 from bast.auth.actions import _sign_out_everywhere  # pyright: ignore[reportPrivateUsage]  # the one sign-out
-from bast.auth.models import EmailVerification, User
+from bast.auth.models import EmailVerification, User, email_verified
 from bast.auth.tokens import hash_token, new_opaque_token
 from bast.errors import InvalidInput
 from bast.settings import get_settings
@@ -151,4 +160,43 @@ class ConfirmEmail(Action):
         return {"ok": True}
 
 
-__all__ = ["BAD_VERIFICATION", "ConfirmEmail", "start_verification", "verification_mail_body"]
+class RequestEmailVerification(Action):
+    """Mail a new verification link to an account whose address is not yet verified. Always answers ok.
+
+    The same answer for an address of any shape, an unknown or inactive account, a verified one, and a mail
+    that cannot be sent: it must not say which accounts exist. Only an active account whose
+    `email_verified` is False is mailed, at its stored address; its earlier unused links stop working. With
+    `EMAIL_VERIFICATION` off it sends nothing. As with the password reset, a mailed answer takes longer than
+    an unmailed one (documented).
+    """
+
+    policy = "public"
+    requires = ("auth", "mail")
+    path = "/auth/email-verification/resend"
+
+    async def handle(self, ctx: Context, email: Annotated[str, Field(max_length=320)]) -> dict[str, Any]:
+        if get_settings().email_verification == "off":
+            return {"ok": True}
+        try:
+            email = _normalise_email(email)
+        except ValueError:
+            return {"ok": True}
+        user = await user_by_email(email)
+        if user is None or not user.is_active or email_verified(user):
+            return {"ok": True}
+        try:
+            # A savepoint: a mail that cannot be handed over leaves the earlier link working.
+            async with ctx.session.begin_nested():
+                await start_verification(user, user.email)  # the stored address, never the typed one
+        except Exception as error:  # never told to the caller: it would say the account exists
+            logger.error("Could not queue the verification mail: %s", type(error).__name__)
+        return {"ok": True}
+
+
+__all__ = [
+    "BAD_VERIFICATION",
+    "ConfirmEmail",
+    "RequestEmailVerification",
+    "start_verification",
+    "verification_mail_body",
+]

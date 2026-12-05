@@ -14,7 +14,7 @@ from bast.errors import Busy, RateLimited
 from bast.hooks import AuditRecord, get_hooks, install
 from bast.rate_limits.limiter import CallInfo, Limiter
 from bast.rate_limits.limits import Fail, RateLimit
-from bast.rate_limits.store import Decision, Hit, MemoryStore, StoreUnavailable
+from bast.rate_limits.store import Decision, Hit, MemoryStore, Store, StoreUnavailable
 from bast.rate_limits.table import LimiterConfig
 
 USER = Actor(type="user", id="7")
@@ -69,7 +69,7 @@ def sink() -> Sink:
 
 
 def limiter(
-    store: MemoryStore,
+    store: Store,
     table: Mapping[str, tuple[RateLimit, ...]],
     *,
     fail: Fail = "open",
@@ -121,13 +121,51 @@ async def test_refuses_with_retry_after(store: RecordingStore, now: list[float],
     await lim.check(call())
 
 
-async def test_one_batch_per_call_keyed_by_action_and_index(store: RecordingStore):
+async def test_one_batch_per_call_keyed_by_action_and_limit(store: RecordingStore):
     lim = limiter(store, {"login": (RateLimit("5/minute", by="ip"), RateLimit("5/minute", by="input:email"))})
     await lim.check(call(input={"email": "a@x.com"}))
     [batch] = store.batches
-    assert [h.key.split(":")[:2] for h in batch] == [["login", "0"], ["login", "1"]]
+    assert [h.key.split(":")[0] for h in batch] == ["login", "login"]
+    assert batch[0].key != batch[1].key
     assert batch[0].interval == pytest.approx(12.0)
     assert batch[0].tolerance == pytest.approx(48.0)
+
+
+V1 = (RateLimit("100/minute", by="ip"), RateLimit("1000/day", by="ip"))
+
+
+async def reorder_then_call(store: Store) -> None:
+    """30 calls under V1, then one under V1 reordered: each limit must keep its own counter."""
+    for _ in range(30):
+        await limiter(store, {"export": V1}).check(call("export"))
+    await limiter(store, {"export": V1[::-1]}).check(call("export"))
+
+
+async def test_reordering_limits_keeps_each_counter(store: RecordingStore):
+    await reorder_then_call(store)
+
+
+async def test_reordering_limits_keeps_each_counter_in_redis(redis_url: str):
+    from bast.rate_limits.redis_store import RedisStore
+    from tests.conftest import REDIS_PREFIX
+
+    redis_store = RedisStore(redis_url, prefix=f"{REDIS_PREFIX}rl:")
+    try:
+        await reorder_then_call(redis_store)
+    finally:
+        await redis_store.close()
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        (RateLimit("1/minute", by="ip"), RateLimit("1/hour", by="ip")),  # the rate changed
+        (RateLimit("2/minute", by="ip", burst=2), RateLimit("2/minute", by="ip", burst=1)),  # the burst changed
+    ],
+)
+async def test_changed_limit_gets_a_fresh_counter(store: RecordingStore, old: RateLimit, new: RateLimit):
+    await limiter(store, {"export": (old,)}).check(call("export"))
+    await limiter(store, {"export": (new,)}).check(call("export"))  # not judged by the old limit's TAT
 
 
 async def test_door_filter(store: RecordingStore):
@@ -157,7 +195,8 @@ async def test_input_missing_skips_limit(store: RecordingStore):
     lim = limiter(store, {"login": (RateLimit("1/minute", by="input:email"), RateLimit("5/minute", by="ip"))})
     await lim.check(call(input={}))
     await lim.check(call(input={"email": None}))
-    assert [[h.key.split(":")[1] for h in batch] for batch in store.batches] == [["1"], ["1"]]
+    ip_key = store.batches[0][0].key
+    assert [[h.key for h in batch] for batch in store.batches] == [[ip_key], [ip_key]]
 
 
 async def test_organization_none_skips(store: RecordingStore):

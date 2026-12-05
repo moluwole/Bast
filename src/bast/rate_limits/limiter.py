@@ -155,26 +155,25 @@ class Limiter:
     async def check(self, call: CallInfo) -> None:
         """Return if the call may run; raise `RateLimited` if it is over a limit, or `Busy` if the store is
         unreachable and an applicable limit fails closed."""
-        limits = [
-            (index, limit)
-            for index, limit in enumerate(self._config.table.get(call.action, ()))
-            if call.via in limit.doors
-        ]
+        limits = [limit for limit in self._config.table.get(call.action, ()) if call.via in limit.doors]
         if not limits:
             return
         parts = _Parts(call, self._config)
         charged: list[RateLimit] = []
         hits: list[Hit] = []
-        for index, limit in limits:
+        for limit in limits:
             values = [parts.value(part) for part in limit.parts]
             if any(v is None for v in values):
                 continue
-            # JSON keeps the pairs apart: no value can be crafted to read as another part.
+            # The key names the limit by what it is, not where it sits in the table: reordering limits or
+            # changing a rate must never judge a call by a TAT another limit left. JSON keeps the pairs
+            # apart: no value can be crafted to read as another part.
+            identity = (limit.count, limit.period, limit.burst_size, values)
             digest = hashlib.blake2b(
-                orjson.dumps(values), key=self._config.digest_key or b"", digest_size=16
+                orjson.dumps(identity), key=self._config.digest_key or b"", digest_size=16
             ).hexdigest()
             charged.append(limit)
-            hits.append(Hit(f"{call.action}:{index}:{digest}", limit.interval, limit.tolerance))
+            hits.append(Hit(f"{call.action}:{digest}", limit.interval, limit.tolerance))
         if not hits:
             return
 

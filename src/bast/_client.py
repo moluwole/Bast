@@ -5,12 +5,16 @@ real client, but anyone can send that header: it is believed only when the peer 
 listed in `TRUSTED_PROXIES`, and then only the part the trusted proxies appended (read right to left)."""
 
 import ipaddress
+import re
 from collections.abc import Mapping
 
 type Address = ipaddress.IPv4Address | ipaddress.IPv6Address
 type Network = ipaddress.IPv4Network | ipaddress.IPv6Network
 
 FORWARDED_FOR = "x-forwarded-for"
+_IPV4_WITH_PORT = re.compile(r"(\d{1,3}(?:\.\d{1,3}){3}):\d+")
+_BRACKETED_IPV6 = re.compile(r"\[([^\]]+)\](?::\d+)?")
+_MAPPED = ipaddress.IPv6Network("::ffff:0:0/96")
 
 
 def parse_trusted(value: str) -> tuple[Network, ...]:
@@ -22,16 +26,27 @@ def parse_trusted(value: str) -> tuple[Network, ...]:
         if not entry:
             continue
         try:
-            networks.append(ipaddress.ip_network(entry, strict=False))
+            network = ipaddress.ip_network(entry, strict=False)
         except ValueError:
             raise ValueError(f"TRUSTED_PROXIES entry {entry!r} is not an IP address or network") from None
+        # Addresses are matched as IPv4 once unmapped (see `_parse`), so a mapped network must be one too.
+        if isinstance(network, ipaddress.IPv6Network) and network.prefixlen >= 96 and network.subnet_of(_MAPPED):
+            network = ipaddress.IPv4Network((int(network.network_address) & 0xFFFFFFFF, network.prefixlen - 96))
+        networks.append(network)
     return tuple(networks)
 
 
 def _parse(text: str) -> Address | None:
-    """`text` as an address (an IPv4-mapped IPv6 one as its IPv4, so it matches IPv4 networks), else None."""
+    """`text` as an address, else None. A port is dropped where it is unambiguous (`1.2.3.4:80`, `[v6]:80`,
+    which some proxies write), an IPv6 scope id always (it is client-chosen text that would reach logs), and
+    an IPv4-mapped IPv6 address becomes its IPv4, so it matches IPv4 networks."""
+    text = text.strip()
+    if (match := _IPV4_WITH_PORT.fullmatch(text) or _BRACKETED_IPV6.fullmatch(text)) is not None:
+        text = match.group(1)
+    if ":" in text:
+        text = text.partition("%")[0]
     try:
-        address = ipaddress.ip_address(text.strip())
+        address = ipaddress.ip_address(text)
     except ValueError:
         return None
     if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:

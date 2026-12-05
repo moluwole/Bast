@@ -1,3 +1,5 @@
+import re
+
 import pytest
 from starlette.datastructures import Headers
 
@@ -78,7 +80,53 @@ def test_parse_trusted() -> None:
     assert parse_trusted("") == ()
 
 
-@pytest.mark.parametrize("value", ["nonsense", "10.0.0.0/33", "10.0.0.1, bad"])
-def test_parse_trusted_rejects_garbage(value: str) -> None:
-    with pytest.raises(ValueError, match="nonsense|10.0.0.0/33|bad"):
+@pytest.mark.parametrize(
+    ("value", "bad"),
+    [("nonsense", "nonsense"), ("10.0.0.0/33", "10.0.0.0/33"), ("10.0.0.1, bad", "bad")],
+)
+def test_parse_trusted_rejects_garbage(value: str, bad: str) -> None:
+    with pytest.raises(ValueError, match=re.escape(repr(bad))):
         parse_trusted(value)
+
+
+def test_mapped_trusted_network_is_read_as_ipv4() -> None:
+    assert [str(n) for n in parse_trusted("::ffff:10.0.0.1")] == ["10.0.0.1/32"]
+    assert [str(n) for n in parse_trusted("::ffff:10.0.0.0/104")] == ["10.0.0.0/8"]
+    trusted = parse_trusted("::ffff:10.0.0.0/104")
+    assert client_address("10.0.0.5", {"x-forwarded-for": "1.2.3.4"}, trusted) == "1.2.3.4"
+
+
+def test_mapped_peer_and_entry_through_client_address() -> None:
+    headers = {"x-forwarded-for": "::ffff:1.2.3.4, ::ffff:10.0.0.9"}
+    assert client_address("::ffff:10.0.0.5", headers, TEN) == "1.2.3.4"
+
+
+@pytest.mark.parametrize(
+    ("entry", "expected"),
+    [
+        ("1.2.3.4:5678", "1.2.3.4"),
+        ("[2001:db8::1]:80", "2001:db8::1"),
+        ("[2001:db8::1]", "2001:db8::1"),
+        ("2001:db8::1", "2001:db8::1"),
+    ],
+)
+def test_port_is_stripped_in_unambiguous_forms(entry: str, expected: str) -> None:
+    assert client_address("10.0.0.5", {"x-forwarded-for": f"{entry}, 10.0.0.9"}, TEN) == expected
+
+
+@pytest.mark.parametrize("entry", ["1.2.3.4:", "1.2.3.4:x", "[1.2.3.4]:80x", "2001:db8::1:80:"])
+def test_other_port_forms_are_malformed(entry: str) -> None:
+    assert client_address("10.0.0.5", {"x-forwarded-for": entry}, TEN) == "10.0.0.5"
+
+
+def test_scope_id_is_dropped() -> None:
+    trusted = parse_trusted("::1")
+    assert client_address("::1", {"x-forwarded-for": "2001:db8::1%a b<c>"}, trusted) == "2001:db8::1"
+    assert client_address("::1", {"x-forwarded-for": "[fe80::1%eth0]:80"}, trusted) == "fe80::1"
+    assert client_address("fe80::1%eth0", {}, ()) == "fe80::1"
+
+
+def test_clients_bad_line_before_the_proxys_line() -> None:
+    for first in ("garbage", "", "6.6.6.6"):
+        headers = Headers(raw=[(b"x-forwarded-for", first.encode()), (b"x-forwarded-for", b"1.2.3.4, 10.0.0.9")])
+        assert client_address("10.0.0.5", headers, TEN) == "1.2.3.4"

@@ -41,11 +41,12 @@ resend = ["httpx>=0.28"]  # the resend mail transport
 ses = ["httpx>=0.28", "aiobotocore>=3.0"]  # the ses mail transport; aiobotocore resolves AWS credentials
 s3 = ["aiobotocore>=3.0"]  # the s3 storage disk (S3, DigitalOcean Spaces, Cloudflare R2, MinIO); aiobotocore pins an exact botocore
 mcp = ["mcp>=2.3,<3"]  # the mcp feature: the MCP tool door (the official MCP SDK)
+testing = ["httpx>=0.29"]  # bast.testing: the TestClient (an in-process httpx client)
 all = ["Bast[postgres,sqlite,mysql,auth,jobs,mailgun,resend,ses,s3,mcp]"]
 bench = ["fastapi>=0.115"]  # the benchmark apps (bench/run.sh, bench/ladder)
 docs = ["zensical>=0.1.5", "mkdocstrings[python]>=1.0", "sybil>=10.2"]  # the docs site (mkdocs.yml); the API reference is read from source
 dev = [
-    "Bast[all,bench,docs]",
+    "Bast[all,bench,docs,testing]",
     "pytest>=9.2",
     "pytest-asyncio>=1.5",
     "pytest-xdist>=3.8",  # `pytest -n auto`: CI runs the suite across every CPU

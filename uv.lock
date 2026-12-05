@@ -564,6 +564,9 @@ sqlite = [
     { name = "alembic" },
     { name = "sqlalchemy", extra = ["asyncio"] },
 ]
+testing = [
+    { name = "httpx" },
+]
 
 [package.metadata]
 requires-dist = [
@@ -575,7 +578,7 @@ requires-dist = [
     { name = "argon2-cffi", marker = "extra == 'auth'", specifier = ">=25.1" },
     { name = "asyncmy", marker = "extra == 'mysql'", specifier = ">=0.2.10" },
     { name = "asyncpg", marker = "extra == 'postgres'", specifier = ">=0.32" },
-    { name = "bast", extras = ["all", "bench", "docs"], marker = "extra == 'dev'" },
+    { name = "bast", extras = ["all", "bench", "docs", "testing"], marker = "extra == 'dev'" },
     { name = "bast", extras = ["database"], marker = "extra == 'auth'" },
     { name = "bast", extras = ["database"], marker = "extra == 'mssql'" },
     { name = "bast", extras = ["database"], marker = "extra == 'mysql'" },
@@ -593,6 +596,7 @@ requires-dist = [
     { name = "httpx", marker = "extra == 'mailgun'", specifier = ">=0.28" },
     { name = "httpx", marker = "extra == 'resend'", specifier = ">=0.28" },
     { name = "httpx", marker = "extra == 'ses'", specifier = ">=0.28" },
+    { name = "httpx", marker = "extra == 'testing'", specifier = ">=0.29" },
     { name = "mcp", marker = "extra == 'mcp'", specifier = ">=2.3,<3" },
     { name = "mkdocstrings", extras = ["python"], marker = "extra == 'docs'", specifier = ">=1.0" },
     { name = "oracledb", marker = "extra == 'oracle'", specifier = ">=2.4" },
@@ -612,7 +616,7 @@ requires-dist = [
     { name = "sybil", marker = "extra == 'docs'", specifier = ">=10.2" },
     { name = "zensical", marker = "extra == 'docs'", specifier = ">=0.1.5" },
 ]
-provides-extras = ["database", "auth", "postgres", "sqlite", "mysql", "mssql", "oracle", "jobs", "mailgun", "resend", "ses", "s3", "mcp", "all", "bench", "docs", "dev"]
+provides-extras = ["database", "auth", "postgres", "sqlite", "mysql", "mssql", "oracle", "jobs", "mailgun", "resend", "ses", "s3", "mcp", "testing", "all", "bench", "docs", "dev"]
 
 [[package]]
 name = "botocore"

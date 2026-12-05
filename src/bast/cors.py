@@ -206,6 +206,7 @@ class CorsLayer:
 
         async def send_with_cors(message: Message) -> None:
             if message["type"] == "http.response.start":
+                message.setdefault("headers", [])  # optional in ASGI; MutableHeaders needs the key
                 response_headers = MutableHeaders(scope=message)
                 _vary_on_origin(response_headers)
                 if allowed:

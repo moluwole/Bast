@@ -327,7 +327,6 @@ async def test_real_mcp_door_keeps_its_own_origin_check(settings: Settings, fres
 
 
 async def test_non_http_scope_passes_through() -> None:
-    inner = _Inner()
     seen: list[str] = []
 
     async def record(scope: Scope, receive: Receive, send: Send) -> None:
@@ -340,7 +339,7 @@ async def test_non_http_scope_passes_through() -> None:
         return None
 
     await _layer(record)({"type": "lifespan"}, receive, send)
-    assert seen == ["lifespan"] and inner.paths == []
+    assert seen == ["lifespan"]
 
 
 async def test_server_error_gets_headers_and_still_raises() -> None:
@@ -357,6 +356,19 @@ async def test_server_error_gets_headers_and_still_raises() -> None:
     async with _client(app) as client:
         with pytest.raises(RuntimeError, match="boom"):
             await client.get("/boom", headers={"Origin": ORIGIN})
+
+
+async def test_start_message_without_headers_gets_them() -> None:
+    """`headers` is optional in an ASGI start message: the layer adds the CORS headers all the same."""
+
+    async def bare(scope: Scope, receive: Receive, send: Send) -> None:
+        await send({"type": "http.response.start", "status": 200})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    async with _client(_layer(bare)) as client:
+        response = await client.get("/x", headers={"Origin": ORIGIN})
+    assert response.status_code == 200 and response.headers["access-control-allow-origin"] == ORIGIN
+    assert _vary(response) == ["origin"]
 
 
 @pytest.mark.parametrize(

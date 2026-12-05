@@ -107,6 +107,9 @@ unknown address.
   | confirm email | `POST /api/auth/email-verification/confirm` (needs `mail`) | public |
   | change email | `POST /api/auth/email/change` (needs `mail`) | `authenticated`, and only a signed-in user |
   | create API key | `POST /api/auth/api-keys` | `api_keys.create`: owner or admin |
+  | list API keys | `POST /api/auth/api-keys/list` | `api_keys.manage`: owner or admin |
+  | revoke API key | `POST /api/auth/api-keys/revoke` (`{"id": 2}`, answers `{"ok": true}`) | `api_keys.manage`: owner or admin |
+  | rotate API key | `POST /api/auth/api-keys/rotate` (`{"id": 1}`; a new key with a new id, the old one refused) | `api_keys.manage`: owner or admin |
   | assign role | `POST /api/auth/roles` (only without `organizations`) | `roles.assign`: owner or admin |
 
   An owner may grant any role; an admin any role except `owner` (`Only an owner can grant the owner
@@ -161,10 +164,9 @@ clients refresh.
 
 What a sign-out does **not** end:
 
-- **API keys.** They are not tied to a user's sessions, so a reset leaves them working. To revoke one
-  today, delete its row (a deleted key is refused on its next use), for example in a script:
-  `async with bast.context(actor=bast.system("ops"), org=None): await (await ApiKey.find_or_fail(key_id)).delete()`.
-  A revocation action is planned: see [Not in Bast yet](../project/not-yet.md).
+- **API keys.** They are not tied to a user's sessions, so a reset leaves them working. To end one,
+  revoke it with `POST /api/auth/api-keys/revoke`, or replace it with `POST /api/auth/api-keys/rotate`:
+  see [Manage API keys and roles](../how-to/api-keys-and-roles.md#revoke-or-rotate-an-api-key).
 - **Queued jobs.** A job runs as the actor that queued it, looked up again before each run: it still runs
   after a sign-out, as long as the user exists, is active (and, with `organizations`, is still a member).
   To stop a user's jobs, deactivate the account (`users.is_active = false`) or remove the membership.
@@ -258,7 +260,7 @@ account is unverified. Refresh refuses an unverified user as an invalid refresh 
 not checked again on each request. When you switch from `optional` to `required`, tokens already issued
 keep working for at most `ACCESS_TOKEN_TTL` seconds. API keys are not tied to a user's verification: a
 key an unverified owner created under `optional` keeps working after the switch, and so does a
-[personal MCP token](mcp-tokens.md) an unverified user created. Delete such keys, and revoke such
+[personal MCP token](mcp-tokens.md) an unverified user created. Revoke such keys and
 tokens, if that matters to you.
 
 **Switching back to `off`.** Accounts registered unverified stay unverified (`false`). With
@@ -371,7 +373,8 @@ tells a caller the account exists. Bast has no rate limiting; put one in front o
 - Two links of one user confirmed at the same moment can deadlock, and so can a confirmed email change
   racing a password reset when the user has several unused reset links. The database detects it, one
   request fails, and the data stays consistent. Retry.
-- No API-key revocation action yet; delete the row (above).
+- API keys do not expire and do not record when they were last used (`last_used_at` stays null);
+  revoke or rotate them by hand (above).
 - Roles are plain names. Bast knows `owner` and `admin` (the managing roles); anything else (like the
   shop's `manager` and `clerk`) means whatever your policies say.
 - One role per membership with `organizations`; app-wide roles are a set without it.

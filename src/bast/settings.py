@@ -124,6 +124,13 @@ class Settings(BaseSettings):
     """Reverse proxies whose `X-Forwarded-For` is believed (`TRUSTED_PROXIES`): comma-separated addresses or CIDR
     ranges. Empty: the socket peer is the client. Read through `bast._client.parse_trusted`."""
 
+    rate_limit_store: Literal["redis", "memory"] = "redis"
+    """Where the `rate_limits` feature keeps its counters (`RATE_LIMIT_STORE`): Redis (`REDIS_URL`), shared by every
+    process, or memory, which counts per process (one worker, tests, development)."""
+    rate_limit_fail: Literal["open", "closed"] = "open"
+    """What a limit does when the store cannot be reached (`RATE_LIMIT_FAIL`): let the call through (open) or refuse it
+    (closed). A limit that sets its own `fail` keeps it; the built-in auth limits fail closed."""
+
     @property
     def graphql_ide_enabled(self) -> bool:
         """Whether GraphiQL is served at GET /graphql: `graphql_ide` when set, otherwise `debug`."""

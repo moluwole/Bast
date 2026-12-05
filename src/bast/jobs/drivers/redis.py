@@ -262,14 +262,22 @@ redis.call('HSET', KEYS[1], 'envelope', ARGV[3])
 return 1
 """
 
-# KEYS: inflight, parked, delayed, then every queue list. The ids of each, read in one atomic step:
-# {in-flight ids, parked ids, delayed ids and scores (flat), ids in the queue lists}. A job always
-# sits in one of these (scripts move it atomically), so none is missed while it moves.
+# KEYS: inflight, parked, delayed. ARGV: the SCAN pattern of the queue lists (the prefix escaped,
+# then "q:*"). The ids of each place a job can be, read in one atomic step: {in-flight ids, parked
+# ids, delayed ids and scores (flat), ids in the queue lists}. The queue lists are found by SCAN
+# inside the script, so a list Redis deleted when it emptied and a script then made again (a
+# requeue, a retry, a take moving due or expired jobs back) is found too. A job always sits in one
+# of these places (every script moves it atomically), so none is missed while it moves.
 _SNAPSHOT: Final = """
 local ready = {}
-for i = 4, #KEYS do
-  for _, id in ipairs(redis.call('LRANGE', KEYS[i], 0, -1)) do table.insert(ready, id) end
-end
+local cursor = '0'
+repeat
+  local page = redis.call('SCAN', cursor, 'MATCH', ARGV[1], 'COUNT', 1000)
+  cursor = page[1]
+  for _, list in ipairs(page[2]) do
+    for _, id in ipairs(redis.call('LRANGE', list, 0, -1)) do table.insert(ready, id) end
+  end
+until cursor == '0'
 return {
   redis.call('ZRANGE', KEYS[1], 0, -1),
   redis.call('ZRANGE', KEYS[2], 0, -1),
@@ -547,13 +555,17 @@ class RedisDriver:
         return bool(requeued)
 
     async def stored_envelopes(self) -> list[tuple[Envelope, Stored]]:
-        """Which jobs are where is read in one script, so a job moving meanwhile (taken, retried,
-        parked) is listed in one place or the other, never missed. The queue lists are found by
-        SCAN first: a queue first used after that holds only jobs pushed since, signed with the
-        current key. Each job's hash is read after: one that finished in between is left out."""
+        """Which jobs are where is read in one script, queue lists found inside it, so a job moving
+        meanwhile (taken, retried, parked, requeued) is listed in one place or the other, never
+        missed. Each job's hash is read after: one that finished in between is left out.
+
+        The script is one blocking call on the server, its time proportional to the keyspace it
+        scans and the jobs it lists: fine for an operator's command (`key:status`, `key:reseal`),
+        not for a request path."""
         client: Any = self.redis  # redis-py leaves these partly untyped
-        lists = [key async for key in client.scan_iter(match=f"{self.prefix}q:*")]
-        snapshot = await self._snapshot(keys=[self._in_flight, self._parked, self._delayed, *lists], args=[])
+        snapshot = await self._snapshot(
+            keys=[self._in_flight, self._parked, self._delayed], args=[f"{_glob_escape(self.prefix)}q:*"]
+        )
         in_flight, parked, delayed, ready = cast(list[list[str]], snapshot)
         now = self.clock()
         where: dict[str, Stored] = {}
@@ -650,6 +662,11 @@ def _whole(text: str | None, otherwise: int) -> int:
     if text is None or not (text.isascii() and text.isdigit()):
         return otherwise
     return int(text)
+
+
+def _glob_escape(text: str) -> str:
+    """`text` matched literally in a SCAN pattern."""
+    return "".join(f"\\{c}" if c in "*?[]\\" else c for c in text)
 
 
 def _float(text: str) -> float:

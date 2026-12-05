@@ -471,32 +471,45 @@ async def test_parked_envelope_of_a_corrupt_entry_is_none(redis_driver: RedisDri
     assert await redis_driver.parked_envelope("bad-status") is None
 
 
-async def test_stored_envelopes_never_misses_a_job_taken_while_it_lists(
-    redis_driver: RedisDriver, clock: Clock, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("move", ["take", "requeue", "retry"])
+async def test_stored_envelopes_never_misses_a_job_moving_as_it_lists(
+    redis_driver: RedisDriver, clock: Clock, monkeypatch: pytest.MonkeyPatch, move: str
 ) -> None:
-    """A worker takes the job between the listing's reads (after the first set is read, or after
-    the queue lists are found, whichever comes first): it is listed in flight, not lost."""
+    """A job moves just as the listing's script is called: taken from its queue; or requeued, or
+    retried at once, into a queue list Redis had deleted when it emptied. It is listed where it went."""
     await redis_driver.push(envelope(clock))
-    client: Any = redis_driver.redis
-    zrange, scan_iter = client.zrange, client.scan_iter
-    taken: list[Envelope | None] = []
+    if move != "take":
+        taken = await redis_driver.reserve(["default"], wait=0)
+        assert taken is not None
+        if move == "requeue":
+            assert await redis_driver.park(taken, state="failed", error="Boom") is True
+        held = taken
+    queue_list = f"{REDIS_PREFIX}q:default"
+    exists_at_call: list[int] = []
+    snapshot = redis_driver._snapshot  # pyright: ignore[reportPrivateUsage]
 
-    async def take_once() -> None:
-        if not taken:
-            taken.append(await redis_driver.reserve(["default"], wait=0))
+    async def move_then_snapshot(*args: Any, **kwargs: Any) -> Any:
+        exists_at_call.append(await redis_driver.redis.exists(queue_list))
+        if move == "take":
+            assert await redis_driver.reserve(["default"], wait=0) is not None
+        elif move == "requeue":
+            assert await redis_driver.requeue("job-1") is True
+        else:
+            assert await redis_driver.retry(held, delay=0) is True
+        return await snapshot(*args, **kwargs)
 
-    async def zrange_then_take(*args: Any, **kwargs: Any) -> Any:
-        result = await zrange(*args, **kwargs)
-        await take_once()
-        return result
+    monkeypatch.setattr(redis_driver, "_snapshot", move_then_snapshot)
+    found = [(stored.job_id, where) for stored, where in await redis_driver.stored_envelopes()]
+    assert exists_at_call == [1 if move == "take" else 0]  # emptied, so deleted, before the moves below
+    assert found == [("job-1", "in_flight" if move == "take" else "ready")]
 
-    async def scan_then_take(*args: Any, **kwargs: Any) -> AsyncIterator[str]:
-        async for key in scan_iter(*args, **kwargs):
-            yield key
-        await take_once()
 
-    monkeypatch.setattr(client, "zrange", zrange_then_take)
-    monkeypatch.setattr(client, "scan_iter", scan_then_take)
-    found = [(stored.job_id, where, stored.delivery) for stored, where in await redis_driver.stored_envelopes()]
-    assert [t.job_id for t in taken if t is not None] == ["job-1"]
-    assert found == [("job-1", "in_flight", 1)]
+async def test_stored_envelopes_reads_queues_under_a_prefix_with_glob_characters(
+    redis_url: str, clock: Clock
+) -> None:
+    driver = RedisDriver(redis_url, prefix=f"{REDIS_PREFIX}[x]*:", status_retention=RETENTION, clock=clock)
+    try:
+        await driver.push(envelope(clock))
+        assert [(stored.job_id, where) for stored, where in await driver.stored_envelopes()] == [("job-1", "ready")]
+    finally:
+        await driver.close()

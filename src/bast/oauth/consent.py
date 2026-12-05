@@ -119,7 +119,11 @@ async def _approve(ctx: Context, key: str, organization_id: int | None) -> dict[
 class ReadAuthorization(Action):
     """A pending sign-in request, for the consent page: the client, where it sends the browser back to (warn
     when that is this machine), and (with `organizations`) the organizations the person may choose from.
-    Reading does not use the request up."""
+    Reading does not use the request up.
+
+    `redirect_scheme` is the redirect URI's scheme, lower-cased: `https`, `http` (this machine only), or a
+    reverse-domain name such as `com.example.app`, an app on the person's device. For the last kind
+    `redirect_host` is empty or a word the app chose, so the page names the app by its scheme instead."""
 
     policy = "oauth.consent"
     requires = ("oauth",)
@@ -128,10 +132,12 @@ class ReadAuthorization(Action):
 
     async def handle(self, ctx: Context, request: RequestKey) -> dict[str, Any]:
         row = await _pending(ctx, request)
-        host = urlsplit(row.redirect_uri).hostname or ""
+        parts = urlsplit(row.redirect_uri)
+        host = parts.hostname or ""
         answer: dict[str, Any] = {
             "client_name": row.client_name,
             "client_id": row.client_id,
+            "redirect_scheme": parts.scheme.lower(),
             "redirect_host": host,
             # This request's redirect URI, which the client's document lists: true whenever every listed one
             # is local (the spec's warning), and also when the client asked for a local one among others.

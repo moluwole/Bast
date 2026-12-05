@@ -86,6 +86,7 @@ async def test_read_shows_client(client: httpx.AsyncClient, world: World) -> Non
     assert body == {
         "client_name": "Example client",
         "client_id": CLIENT_ID,
+        "redirect_scheme": "https",
         "redirect_host": "client.example",
         "localhost_only": False,
         "organizations": [{"id": world.org_a, "name": "A"}, {"id": world.org_b, "name": "B"}],
@@ -97,6 +98,23 @@ async def test_read_shows_client(client: httpx.AsyncClient, world: World) -> Non
     assert r.json()["redirect_host"] == "127.0.0.1"
     # Reading does not consume the request.
     assert (await _row(key)).decided_at is None
+
+
+@pytest.mark.parametrize(
+    ("redirect_uri", "scheme", "host"),
+    [("com.example.app:/callback", "com.example.app", ""), ("Com.Example.App://callback", "com.example.app", "callback")],
+)
+async def test_read_shows_an_app_scheme(
+    client: httpx.AsyncClient, world: World, redirect_uri: str, scheme: str, host: str
+) -> None:
+    # A reverse-domain redirect goes to an app on the person's device: the page names the app by its scheme.
+    ada = await _login(client, "ada@x.io")
+    r = await client.post(
+        "/api/oauth/requests/read", json={"request": await _pending(redirect_uri=redirect_uri)}, headers=ada
+    )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert (body["redirect_scheme"], body["redirect_host"], body["localhost_only"]) == (scheme, host, False)
 
 
 async def test_read_lists_only_own_organizations(client: httpx.AsyncClient, world: World) -> None:

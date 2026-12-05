@@ -2,8 +2,8 @@
 
 Importing `bast.auth` registers the built-in account actions (`Register`, `Login`, `Refresh`,
 `Logout`, `RequestPasswordReset`, `ResetPassword`, `CreateApiKey`; see `bast.auth.actions`) and the
-built-in policies "members.invite" and "api_keys.create" (owners and admins). Organizations,
-memberships and invitations are the `organizations` feature's (`bast.organizations`).
+built-in policies "members.invite", "api_keys.create" and "api_keys.manage" (owners and admins).
+Organizations, memberships and invitations are the `organizations` feature's (`bast.organizations`).
 
 `AuthStep` is the caller step resolving a request's credentials; `resolve_request(headers,
 settings)` runs it (and the organization step, with `organizations`) to give the `Actor` and the
@@ -25,6 +25,7 @@ a tenant model for per-organization data. Load it with `Profile.where(user_id=..
 from bast.auth.actions import (
     AssignRole,
     CreateApiKey,
+    ListApiKeys,
     Login,
     Logout,
     Refresh,
@@ -32,9 +33,11 @@ from bast.auth.actions import (
     RegisterWithoutOrganizations,
     RequestPasswordReset,
     ResetPassword,
+    RevokeApiKey,
+    RotateApiKey,
 )
 from bast.auth.models import ApiKey, PasswordReset, RefreshToken, User, UserRole
-from bast.auth.policies import MANAGER_ROLES  # importing it registers "members.invite", "api_keys.create"
+from bast.auth.policies import MANAGER_ROLES  # importing it registers the "api_keys.*" and "members.invite" policies
 from bast.auth.passwords import hash_password, verify_password
 from bast.auth.request import AuthStep, Headers, resolve_request
 from bast.auth.tokens import (
@@ -54,6 +57,7 @@ __all__ = [
     "AuthStep",
     "CreateApiKey",
     "Headers",
+    "ListApiKeys",
     "Login",
     "Logout",
     "PasswordReset",
@@ -63,6 +67,8 @@ __all__ = [
     "RegisterWithoutOrganizations",
     "RequestPasswordReset",
     "ResetPassword",
+    "RevokeApiKey",
+    "RotateApiKey",
     "User",
     "UserRole",
     "decode_access_claims",

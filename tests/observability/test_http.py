@@ -230,6 +230,9 @@ async def test_exception_from_the_inner_app_is_reraised(otel: Telemetry) -> None
     assert span.status.status_code == StatusCode.ERROR
     assert (span.attributes or {})["error.type"] == "ValueError"
     assert "secret detail" not in repr(span.attributes) and span.events == ()
+    from bast import _request_id
+
+    assert _request_id.request_id() is None
 
 
 async def test_duration_attributes_are_bounded(client: httpx.AsyncClient, otel: Telemetry) -> None:
@@ -240,10 +243,61 @@ async def test_duration_attributes_are_bounded(client: httpx.AsyncClient, otel: 
     assert otel.metrics()[DURATION][0].sum >= 0
 
 
-async def test_non_http_scopes_pass_through(app: Bast, otel: Telemetry) -> None:
-    async with app._starlette.router.lifespan_context(app._starlette):  # pyright: ignore[reportPrivateUsage]
-        pass
+@pytest.mark.parametrize("kind", ["lifespan", "websocket"])
+async def test_non_http_scopes_pass_through(kind: str, otel: Telemetry) -> None:
+    from bast import _request_id
+    from bast.observability.http import RequestTelemetry
+
+    seen: list[Any] = []
+
+    async def inner(scope: Any, receive: Any, send: Any) -> None:
+        seen.extend([scope, receive, send, _request_id.request_id()])
+
+    async def receive() -> Any:
+        return {}
+
+    async def send(message: Any) -> None:
+        return None
+
+    scope = {"type": kind}
+    before = sum(p.count for p in otel.metrics().get(DURATION, []))
+    await RequestTelemetry(inner)(scope, receive, send)
+    assert seen[0] is scope and seen[1] is receive and seen[2] is send
+    assert seen[3] is None
     assert otel.spans() == []
+    assert sum(p.count for p in otel.metrics().get(DURATION, [])) == before
+
+
+async def test_unknown_method_is_other(client: httpx.AsyncClient, otel: Telemetry) -> None:
+    response = await client.request("FOO", "/api/obs-say")
+    assert "x-request-id" in response.headers
+    (span,) = otel.spans()
+    assert span.name.startswith("_OTHER")
+    assert (span.attributes or {})["http.request.method"] == "_OTHER"
+    assert "http.request.method_original" not in (span.attributes or {})
+    assert "FOO" not in repr(span.name) + repr(dict(span.attributes or {}))
+    assert points(otel, **{"http.request.method": "_OTHER"})
+    assert not [p for p in otel.metrics()[DURATION] if "FOO" in repr(dict(p.attributes))]
+
+
+async def test_cancellation_is_not_an_error(otel: Telemetry) -> None:
+    import asyncio
+
+    from bast import _request_id
+    from bast.observability.http import RequestTelemetry
+
+    async def inner(scope: Any, receive: Any, send: Any) -> None:
+        raise asyncio.CancelledError
+
+    scope = {"type": "http", "method": "GET", "path": "/x", "headers": [], "scheme": "http", "query_string": b""}
+    before = count(otel, **{"http.request.method": "GET"})
+    with pytest.raises(asyncio.CancelledError):
+        await RequestTelemetry(inner)(scope, None, None)  # type: ignore[arg-type]
+    (span,) = otel.spans()
+    assert span.status.status_code != StatusCode.ERROR
+    assert "error.type" not in (span.attributes or {})
+    assert count(otel, **{"http.request.method": "GET"}) == before + 1
+    assert _request_id.request_id() is None
 
 
 async def test_feature_off_has_no_middleware() -> None:
@@ -251,4 +305,3 @@ async def test_feature_off_has_no_middleware() -> None:
     async with client_for(app) as c:
         response = await c.post("/api/obs-say")
     assert "x-request-id" not in response.headers
-

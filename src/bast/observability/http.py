@@ -15,6 +15,7 @@ a query string, a header or an exception's message. A 5xx, or an exception from 
 with no description and `error.type` (the status code, or the exception's class name).
 """
 
+import asyncio
 import time
 from contextlib import AbstractContextManager, nullcontext
 
@@ -25,6 +26,8 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from bast import _request_id
 from bast.observability.telemetry import meter, tracer
 
+_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "CONNECT", "TRACE"})
+_OTHER = "_OTHER"
 _PROBES = frozenset({"/health", "/ready"})
 _REQUEST_ID_HEADER = b"x-request-id"
 
@@ -44,9 +47,11 @@ class RequestTelemetry:
             return
 
         headers: list[tuple[bytes, bytes]] = list(scope["headers"])
-        incoming = next((value.decode("latin-1") for name, value in headers if name.lower() == _REQUEST_ID_HEADER), None)
+        incoming = next(
+            (value.decode("latin-1") for name, value in headers if name.lower() == _REQUEST_ID_HEADER), None
+        )
         request_id = _request_id.accept_request_id(incoming)
-        method: str = scope["method"]
+        method = scope["method"] if scope["method"] in _METHODS else _OTHER  # a client picks the text: bound it
         status: int | None = None
 
         async def send_with_id(message: Message) -> None:
@@ -64,7 +69,7 @@ class RequestTelemetry:
                 try:
                     await self.app(scope, receive, send_with_id)
                 except BaseException as exc:
-                    if span is not None:
+                    if span is not None and not isinstance(exc, asyncio.CancelledError):  # a disconnect is no error
                         span.set_attribute("error.type", type(exc).__name__)
                         span.set_status(Status(StatusCode.ERROR))  # the class only: the message can hold anything
                     raise

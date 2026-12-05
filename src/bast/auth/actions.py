@@ -562,6 +562,40 @@ class ListApiKeys(Action):
         return rows
 
 
+async def locked_api_key(ctx: Context, key_id: int) -> ApiKey | None:
+    """The key with this id among those the caller manages, locked for update until the action ends,
+    or None. It is read by primary key, so MariaDB locks the row alone (no next-key gap lock, see
+    `locked_by_hash`), and `populate_existing` replaces any older copy the session holds."""
+    table = ApiKey.__table__
+    scope = (table.c[name] == value for name, value in _api_key_scope(ctx).items())
+    statement = select(ApiKey).where(table.c.id == key_id, *scope)
+    statement = for_update(statement, table).execution_options(populate_existing=True)
+    return (await ctx.session.execute(statement)).scalars().first()
+
+
+def _check_owner_key(ctx: Context, key: ApiKey, verb: str) -> None:
+    """Only an owner may act on an owner's key: an admin must not be able to cut off, or replace, an owner."""
+    if key.role == "owner" and not ctx.actor.has_role("owner"):
+        raise PolicyDenied(f"Only an owner can {verb} an owner key")
+
+
+class RevokeApiKey(Action):
+    """Revoke an API key of the current organization: it is deleted, so the next request with it, and a
+    job it queued before, are refused. An owner's key can be revoked only by an owner."""
+
+    policy = "api_keys.manage"
+    requires = ("auth",)
+    path = "/auth/api-keys/revoke"
+
+    async def handle(self, ctx: Context, id: int) -> dict[str, Any]:
+        key = await locked_api_key(ctx, id)
+        if key is None:
+            raise NotFound("API key not found")
+        _check_owner_key(ctx, key, "revoke")
+        await key.delete()
+        return {"ok": True}
+
+
 class AssignRole(Action):
     """Give a user an app-wide role (apps without the `organizations` feature; assigning twice is fine).
 
@@ -594,4 +628,5 @@ __all__ = [
     "RegisterWithoutOrganizations",
     "RequestPasswordReset",
     "ResetPassword",
+    "RevokeApiKey",
 ]

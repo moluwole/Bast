@@ -10,6 +10,7 @@ from bast.testing.result import ALL_DOORS, Result, Via, status_for
 
 if TYPE_CHECKING:
     from bast.testing.acting import TestApiKey
+    from bast.testing.asserts import CapturedEvents, assert_audited, assert_not_audited, captured_events
     from bast.testing.client import TestClient
     from bast.testing.doors import doors_for
     from bast.testing.factories import Factory, Sequence, SubFactory, reset_all_sequences
@@ -17,6 +18,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "ALL_DOORS",
+    "CapturedEvents",
     "Factory",
     "JobsFake",
     "MailFake",
@@ -27,6 +29,9 @@ __all__ = [
     "TestApiKey",
     "TestClient",
     "Via",
+    "assert_audited",
+    "assert_not_audited",
+    "captured_events",
     "doors_for",
     "reset_all_sequences",
     "status_for",
@@ -34,6 +39,7 @@ __all__ = [
 ]
 
 _FACTORY_NAMES = ("Factory", "Sequence", "SubFactory", "reset_all_sequences")
+_ASSERT_NAMES = ("CapturedEvents", "assert_audited", "assert_not_audited", "captured_events")
 _FAKE_NAMES = ("JobsFake", "MailFake", "StorageFake", "test_storage_config")
 
 
@@ -58,4 +64,8 @@ def __getattr__(name: str) -> Any:
         from bast.testing import fakes
 
         return getattr(fakes, name)
+    if name in _ASSERT_NAMES:
+        from bast.testing import asserts
+
+        return getattr(asserts, name)
     raise AttributeError(f"module 'bast.testing' has no attribute {name!r}")

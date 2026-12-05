@@ -330,7 +330,7 @@ class Register(Action):
     `required` the answer is `{"ok": true, "verification": "sent", "organization_id": ...}`, with no tokens.
 
     An email that is already registered is refused, which reveals that the account exists
-    (accepted for now; rate limiting is outside Core's scope).
+    (accepted for now; the `rate_limits` feature limits registration per address).
     """
 
     policy = "public"

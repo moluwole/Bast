@@ -40,7 +40,7 @@ door (request middleware can be limited to a door's paths, but runs in front of 
 
 ## Why features are opt-in
 
-The kernel knows nothing about databases, accounts, organizations or audit. Each of the eight features is
+The kernel knows nothing about databases, accounts, organizations or audit. Each of the ten features is
 off until you list it in `config/app.py`. A feature that is off imports none of its packages, adds no
 per-request work and creates no tables.
 
@@ -51,7 +51,7 @@ feature you do not use cannot fail at start-up, cannot be misconfigured and cann
 
 **What it costs.** The features interlock through hooks, so a feature that is on constrains the others
 (`organizations` needs `auth`, which needs `database`). You decide each time. The hook layer is internal,
-so third parties cannot add an eighth feature
+so third parties cannot add a tenth feature
 ([extension points](extension-points.md#internal-may-change)).
 
 ## Why NotFound for another organization's records

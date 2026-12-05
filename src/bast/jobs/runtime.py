@@ -4,10 +4,10 @@ progress, and queuing a job once the transaction that dispatched it has committe
 import logging
 import time
 from collections.abc import Callable, Generator
-from contextlib import contextmanager
+from contextlib import AbstractAsyncContextManager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, Protocol
 
 from bast.errors import ConfigurationError
 from bast.events import register_builtin
@@ -25,6 +25,36 @@ QUEUE_EVENT: Final = "bast.jobs.queue"
 """The event a job dispatched inside a context is emitted as; its handler queues it after commit."""
 
 
+class JobRunLike(Protocol):
+    """What the worker sets on a job run's instrumentation before it ends."""
+
+    state: str
+
+
+class JobInstrumentsLike(Protocol):
+    """What the jobs code calls on the `observability` feature's job instruments; it never imports OpenTelemetry."""
+
+    def run(self, envelope: Envelope) -> AbstractAsyncContextManager[JobRunLike]: ...
+
+    def enqueued(self, name: str) -> None: ...
+
+
+instruments: JobInstrumentsLike | None = None
+"""The job instruments, set by the `observability` feature when the app has `jobs`; None leaves the worker and
+`enqueue` exactly as they are without it."""
+
+
+def set_instruments(value: JobInstrumentsLike | None) -> None:
+    """Install (or, with None, remove) the job instruments."""
+    global instruments
+    instruments = value
+
+
+def current_instruments() -> JobInstrumentsLike | None:
+    """The installed job instruments, else None."""
+    return instruments
+
+
 @dataclass(frozen=True)
 class _Running:
     driver: QueueDriver
@@ -32,6 +62,14 @@ class _Running:
 
 
 _running: ContextVar[_Running | None] = ContextVar("bast_running_job", default=None)
+
+
+def current_job() -> tuple[str, str, int] | None:
+    """`(name, job_id, attempt)` of the job this task is running, else None. `attempt` counts from 1."""
+    running = _running.get()
+    if running is None:
+        return None
+    return running.envelope.name, running.envelope.job_id, running.envelope.attempt + 1
 
 
 class JobsRuntime:
@@ -47,7 +85,10 @@ class JobsRuntime:
     async def enqueue(self, envelope: Envelope) -> bool:
         """Push the job with its `queued` status, in one step: a failed push leaves no status.
         False if a job with its id already existed (nothing was stored)."""
-        return await self.driver.push(envelope, status=JobStatus.queued(envelope))
+        pushed = await self.driver.push(envelope, status=JobStatus.queued(envelope))
+        if pushed and instruments is not None:
+            instruments.enqueued(envelope.name)
+        return pushed
 
     async def progress(self, done: int, total: int | None, note: str | None) -> None:
         """Record the running job's progress in its status (`Context.progress`)."""

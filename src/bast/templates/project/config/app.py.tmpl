@@ -3,6 +3,10 @@
 Add a name to `features` to turn that feature on. A feature that needs settings or packages tells
 you which when the app starts.
 
+    "observability"  a request id on every response, HTTP and action spans and durations, GET /ready
+                     (checks the database and Redis), job spans and metrics, and a pool gauge, through
+                     OpenTelemetry. Needs `pip install 'Bast[otel]'`; READY_TIMEOUT (default 2).
+                     JSON logs (bast.logging) need no feature.
     "database"       models and the database. Needs DATABASE_URL and the driver's extra:
                        sqlite+aiosqlite:///app.db                   Bast[sqlite]
                        postgresql+asyncpg://user:pw@host/db         Bast[postgres]
@@ -20,6 +24,9 @@ you which when the app starts.
                      any S3-compatible service with `pip install 'Bast[s3]'`). Local disks need APP_KEY.
     "mcp"            actions marked `tool = True` served to AI agents over MCP at /mcp. Needs
                      `pip install 'Bast[mcp]'` and an ASGI server that runs the app's lifespan.
+    "rate_limits"    limits on how often an action may be called (login and password reset are limited
+                     out of the box). With RATE_LIMIT_STORE=redis (the default) it needs REDIS_URL and
+                     `pip install 'Bast[rate-limits]'`; RATE_LIMIT_STORE=memory needs neither.
 """
 
 features: list[str] = []

@@ -41,6 +41,7 @@ nav:
       - Jobs: features/jobs.md
       - Scheduling: features/scheduling.md
       - Mail: features/mail.md
+      - Rate limiting: features/rate-limiting.md
       - Storage: features/storage.md
       - Middleware: features/middleware.md
       - MCP (AI tools): features/mcp.md
@@ -77,7 +78,7 @@ nav:
       - Deploying: deploying.md
       - Configuration and secrets: deployment/configuration.md
       - Reverse proxy and HTTPS: deployment/reverse-proxy.md
-      - Logging and health checks: deployment/observability.md
+      - Observability: deployment/observability.md
       - Production checklist: deployment/checklist.md
   - Architecture:
       - architecture/index.md

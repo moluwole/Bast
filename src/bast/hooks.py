@@ -15,6 +15,7 @@ hook here:
   `organizations` extends it);
 - `mail`: the named mailers (`mail`);
 - `storage`: the named disks (`storage`);
+- `rate_limiter`: checks each action call against its limits (`rate_limits`);
 - `routes`: extra routes the app serves outside the action pipeline (no caller steps, no session):
   `storage` mounts its signed-link routes here;
 - `lifespans`: async context managers the app's lifespan enters on startup, in order, and exits on
@@ -50,6 +51,7 @@ if TYPE_CHECKING:
     from bast.actors import ActorRef
     from bast.mail.mailers import Mailers
     from bast.middleware import ActionMiddleware, Middleware
+    from bast.rate_limits.limiter import Limiter
     from bast.storage.disks import Disks
 
 
@@ -222,6 +224,7 @@ class Hooks:
     actors: ActorResolver | None = None
     mail: "Mailers | None" = None
     storage: "Disks | None" = None
+    rate_limiter: "Limiter | None" = None
     routes: tuple["BaseRoute", ...] = ()
     lifespans: tuple[Callable[[], AbstractAsyncContextManager[None]], ...] = ()
     shutdown: tuple[Callable[[], Awaitable[None]], ...] = ()

@@ -9,6 +9,7 @@ from typing import Annotated, Final, Literal, cast
 from pydantic import AfterValidator, BeforeValidator, Field, SecretStr
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
+from bast._client import parse_trusted
 from bast._net import is_safe_endpoint
 
 
@@ -22,6 +23,11 @@ Postgres' lock_timeout are 32-bit milliseconds."""
 def _lock_timeout(value: float | None) -> float | None:
     if value is not None and not (math.isfinite(value) and 0 < value <= MAX_LOCK_TIMEOUT):
         raise ValueError(f"DATABASE_LOCK_TIMEOUT must be a finite number of seconds above 0 and at most {MAX_LOCK_TIMEOUT}")
+    return value
+
+
+def _trusted_proxies(value: str) -> str:
+    parse_trusted(value)
     return value
 
 
@@ -90,6 +96,8 @@ class Settings(BaseSettings):
     database_lock_timeout: Annotated[float | None, AfterValidator(_lock_timeout)] = None
     """Seconds a statement may wait on a lock before it fails (`DATABASE_LOCK_TIMEOUT`); unset: the database's own
     default (SQL Server waits forever). MySQL and MariaDB round up to whole seconds."""
+    ready_timeout: float = Field(default=2, gt=0, allow_inf_nan=False)
+    """Seconds `/ready` waits for its dependency checks before it answers 503 (`READY_TIMEOUT`)."""
     access_token_ttl: int = 900
     refresh_token_ttl: int = 2_592_000
     email_verification: Literal["off", "optional", "required"] = "off"
@@ -167,6 +175,17 @@ class Settings(BaseSettings):
     """Response headers a page may read."""
     cors_max_age: int = Field(default=600, ge=0)
     """Seconds a browser may cache a preflight answer."""
+
+    trusted_proxies: Annotated[str, AfterValidator(_trusted_proxies)] = ""
+    """Reverse proxies whose `X-Forwarded-For` is believed (`TRUSTED_PROXIES`): comma-separated addresses or CIDR
+    ranges. Empty: the socket peer is the client. Read through `bast._client.parse_trusted`."""
+
+    rate_limit_store: Literal["redis", "memory"] = "redis"
+    """Where the `rate_limits` feature keeps its counters (`RATE_LIMIT_STORE`): Redis (`REDIS_URL`), shared by every
+    process, or memory, which counts per process (one worker, tests, development)."""
+    rate_limit_fail: Literal["open", "closed"] = "open"
+    """What a limit does when the store cannot be reached (`RATE_LIMIT_FAIL`): let the call through (open) or refuse it
+    (closed). A limit that sets its own `fail` keeps it; the built-in auth limits fail closed."""
 
     @property
     def graphql_ide_enabled(self) -> bool:

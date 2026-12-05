@@ -1,0 +1,180 @@
+# Performance
+
+This page says what Bast's benchmark measures, the numbers with the conditions they were measured under,
+and where the costs are. It makes no claim beyond those measurements. If a number is not here, Bast has
+not measured it.
+
+Source: [`bench/`](https://github.com/moluwole/Bast/tree/main/bench). The full record, with raw numbers, is
+[`bench/RESULTS.md`](https://github.com/moluwole/Bast/blob/main/bench/RESULTS.md).
+
+## What is measured
+
+The benchmark is a **ladder**: five rungs of one shop API, each switching on one more Bast feature. At each
+rung a parity FastAPI app, written the way a typical team writes it (Pydantic models, an async SQLAlchemy
+session per request, `Depends` for auth, its own tenancy filters and audit insert), answers the same
+requests. A test
+([`tests/bench/test_ladder_parity.py`](https://github.com/moluwole/Bast/blob/main/tests/bench/test_ladder_parity.py))
+checks that both apps return the same status and body and leave the same rows behind.
+
+| Rung | Bast features | Endpoints |
+|---|---|---|
+| 1 | none | `POST /api/quote` |
+| 2 | database | `GET /api/orders?first=25`, `POST /api/orders/{id}/approve` (public) |
+| 3 | + auth | the same, bearer token, a global role approves |
+| 4 | + organizations | the same, with `X-Organization` and membership roles |
+| 5 | + audit | the same, with an audit row and an event |
+
+The code is in [`bench/ladder`](https://github.com/moluwole/Bast/tree/main/bench/ladder). The run command
+is `python -m bench.ladder.run --runs 3 --duration 15 --connections 64` (it needs Docker).
+
+### Conditions
+
+- **PostgreSQL 16 with asyncpg, only.** The ladder's tests run on PostgreSQL and SQLite and are skipped on
+  MySQL, MariaDB and SQL Server. **Nothing here says how fast Bast is on any other database.**
+- Docker Desktop's Linux VM on a laptop (10 CPUs, 10.7 GiB): the load generator (`oha`), PostgreSQL and the
+  app share the VM's CPUs. Absolute numbers are that VM's. The comparison between the two apps, run on
+  the same data in the same VM, is the point.
+- Each app runs under Granian with **one worker**. 64 connections, 15 seconds per endpoint, after a
+  5-second warm-up. Each figure is the median of three runs, and the order of the apps rotates between
+  runs.
+- Runs in the VM vary by about 20% (its vCPUs land on faster or slower cores). Differences of a few
+  percent are noise.
+
+## What the measurements changed
+
+The headline "Results" table at the top of `RESULTS.md` is **stale**. It records the first full run, in
+which Bast was behind at rungs 2 to 5, and says the target was not met. The sections after it record the
+work that followed and its results. Read them, not the headline. This is a documentation inconsistency in
+`RESULTS.md`, not in Bast.
+
+Four changes came from the measurements. They explain behaviour you can see in the code.
+
+1. **Caller resolution is one lookup on one session.** The caller step and the action share one session and
+   one transaction, so a request needs one connection and the user is loaded once. The largest drop in the
+   first run was at rung 3, where the user was loaded per request. See the "Caller resolution" sections of
+   `RESULTS.md`.
+2. **Rendering happens before the commit.** Profiling showed Bast keeping the rows of a list alive across
+   the commit round trip, which filled Python's young generation and made the garbage collector work
+   harder: about 61 to 63 µs per request against 38 to 44 for FastAPI. `run_action` now takes an optional
+   `render`, and the REST door passes its JSON writer, so the rows are dropped before the commit is
+   awaited ([pipeline step 7](action-pipeline.md#7-flush-and-render)). The cost is that the transaction
+   stays open for the serialization. A result that cannot be serialized now fails the action (rolled
+   back, audited `failed`) where before it was committed behind a `500`.
+3. **Serialization writes JSON straight from the model.** A record, or a page of records of one model, is
+   written with Pydantic's `dump_json`: one validation and one dump per page. The bytes are the same as
+   `orjson.dumps(to_jsonable(...))`, and a test pins that.
+4. **The request session pins a connection only with an audit sink.** Without `audit`, the transaction
+   takes a connection with its first statement and returns it at the commit. A request still uses at most
+   one connection. Other changes: no explicit `BEGIN`, no shielded task when there is no audit sink, a
+   one-statement `find`, and a flush check that returns early when `organizations` is off.
+
+### The numbers after those changes
+
+From the ladder run after early rendering (commit `0e6bced`, clean tree), same command and VM. Ratios are
+Bast divided by FastAPI: above 1 is better for requests per second, below 1 for p99.
+
+| Rung | Endpoint | Bast req/s | FastAPI req/s | req/s ratio | Bast p99 (ms) | FastAPI p99 (ms) | p99 ratio |
+|---|---|---:|---:|---:|---:|---:|---:|
+| 2 | `GET /api/orders?first=25` | 2,325 | 2,149 | 1.08 | 113.1 | 130.9 | 0.86 |
+| 2 | `POST /api/orders/{id}/approve` | 1,652 | 1,824 | 0.91 | 111.4 | 146.1 | 0.76 |
+| 3 | `GET /api/orders?first=25` | 1,485 | 1,347 | 1.10 | 174.5 | 175.0 | 1.00 |
+| 3 | `POST /api/orders/{id}/approve` | 1,260 | 1,146 | 1.10 | 161.5 | 190.4 | 0.85 |
+| 4 | `GET /api/orders?first=25` | 1,405 | 1,113 | 1.26 | 182.8 | 259.1 | 0.71 |
+| 4 | `POST /api/orders/{id}/approve` | 1,175 | 1,099 | 1.07 | 166.0 | 199.5 | 0.83 |
+| 5 | `GET /api/orders?first=25` | 1,418 | 1,214 | 1.17 | 113.7 | 188.7 | 0.60 |
+| 5 | `POST /api/orders/{id}/approve` | 896 | 815 | 1.10 | 145.7 | 263.7 | 0.55 |
+
+How to read it:
+
+- **Requests per second: Bast ahead in 7 of 8 rows,** behind in rung 2 approve (0.91).
+- **p99: Bast ahead in 7 of 8 rows,** level in the rung 3 list.
+- **FastAPI drifted between runs.** Part of the leads at the rung 4 list and rung 5 approve is FastAPI
+  being slower in that run (its p99 at the rung 4 list rose 46%). The run also had two disturbed
+  sub-runs. The medians absorb one bad run, but treat a few percent as noise.
+- **A later run on a busy machine,** recorded in `RESULTS.md` as "disturbed", moved every row by more than
+  the code could explain, in both directions. It is not evidence either way, and the file says to re-run
+  on a quiet machine before quoting any row.
+- **Rung 1 (no database):** in the first full run Bast served `POST /api/quote` at 21,412 requests per
+  second against FastAPI's 16,124 (ratio 1.33), p99 8.1 against 13.1 ms.
+- **The approve endpoint at rung 2** is about 2% behind FastAPI on worker CPU under the server (496 to 507
+  against 484 to 488 µs). The file attributes it to Bast's flush listeners: write tracking, and the
+  tenancy and reference checks that `save()` runs. These are guarantees of the core, so they stay.
+- **Single laptop VM, indicative.** The numbers were not measured on a CI runner or on production hardware.
+
+The CI job `bench.yml` compares each pull request that touches `src/bast/**` or `bench/**` with
+`bench/ladder/baseline.json` and fails on a drop of more than 10% in requests per second or a rise of more
+than 15% in p99. The baseline is marked provisional: it came from the laptop VM, so slower numbers
+produce warnings, not failures, until it is replaced by a CI run.
+
+## Where the costs are
+
+What follows is read from the profiles in `RESULTS.md` and the code. It is not a model of your app.
+
+| Cost | Where | Notes |
+|---|---|---|
+| Database round trips | Per request | A list is `BEGIN`, `SELECT`, `COMMIT`. An approve is `BEGIN`, `SELECT`, `UPDATE`, `COMMIT`, one connection checkout. A test pins the counts |
+| Caller lookup | Every authenticated request | One query (the user, or the user joined to the membership) on the request's own transaction |
+| Audit entry | Every mutating action, with `audit` | A second write after the commit, in a transaction of its own on the pinned connection |
+| Flush checks | Every flush | Write tracking always. Tenancy and reference checks only with `organizations` on |
+| Serialization | Every response | Pydantic `dump_json` for models and pages, orjson for the rest |
+| Garbage collection | Under load | Rows kept alive across a commit raised it. Rendering before the commit removed that |
+| Start-up | Once | Schema generation, route planning and the checks run at build, not per request |
+
+## Paging
+
+Lists are keyset-paginated: the cursor is an opaque token that encodes the sort key of the last item, and
+the next page asks for rows after it. There is no offset, so the cost of a page does not grow with how far
+you have paged. A query asks for one more row than the page size to know whether a next page exists.
+
+- `first` sets the page size. `DEFAULT_PAGE_SIZE` is 25 and `MAX_PAGE_SIZE` is 100. A larger `first` is
+  capped, not refused. A `first` that is not a positive integer is `422`.
+- A GraphQL has-many relation field returns at most `MAX_PAGE_SIZE` records.
+- There is no total count in a page. Count with a query of your own.
+- A bad or tampered cursor is `422` (`details.after`).
+
+## Pool settings
+
+The pool belongs to the SQLAlchemy engine. It is sized by `DATABASE_POOL_SIZE` (5) plus
+`DATABASE_MAX_OVERFLOW` (10), so at most 15 connections per process. A request that cannot get one waits
+`DATABASE_POOL_TIMEOUT` seconds (30) and then fails. A process uses at most one connection per request, and
+a worker process has its own pool, so `workers x 15` is the most connections the database sees from the app
+(a job worker and a scheduler have their own pools as well). Set `DATABASE_LOCK_TIMEOUT` so a slow lock
+does not hold a connection for long. See [transactions and events](transactions-and-events.md#isolation-and-locking)
+and the [settings reference](../reference/settings.md).
+
+## GraphQL limits
+
+These bound the shape of a query, not its cost.
+
+- `GRAPHQL_MAX_DEPTH` (10): deeper queries are refused before anything runs.
+- `GRAPHQL_MAX_RELATION_LOADS` (2000): past it, further relation fields resolve to `null` with an error.
+- `GRAPHQL_MAX_ROOT_FIELDS` (20): **not enforced in this version** ([doors](doors.md#limits)).
+
+Each relation field is loaded through `Model.related()` in a context of its own, parent by parent. The
+GraphQL door contains no dataloader, so a query that selects a relation on every item of a list loads it
+once per item. The relation-load limit is the cap on that. This was not measured.
+
+## Granian
+
+Bast runs under [Granian](https://github.com/emmett-framework/granian), a Rust ASGI server. The benchmark
+ran one worker per app. `panther run` passes the host, port and reload flag and no worker count, so it
+runs Granian's default. For more workers, start Granian yourself. Each worker is a separate process and
+has its own pool, its own hooks and its own copy of the app.
+
+## What is not measured
+
+- Any database other than PostgreSQL.
+- GraphQL throughput, and any query with relations.
+- Jobs, mail and storage throughput.
+- A multi-worker or multi-host setup.
+- Memory use.
+- Latency on production hardware, or under an unreliable network.
+
+If performance matters to you, measure your own app: run `python -m bench.ladder.run` for the reference
+numbers, then load-test your own actions with the features you use.
+
+## Related
+
+- [The action pipeline](action-pipeline.md): the steps whose costs are listed above.
+- [Transactions and events](transactions-and-events.md): the session and the connection.
+- [Known limitations](../limitations.md#operations).

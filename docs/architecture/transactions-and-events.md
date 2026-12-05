@@ -1,0 +1,161 @@
+# Transactions and events
+
+This page says what one action's transaction covers, when the database connection is taken and
+returned, and what happens to side effects that are not part of the transaction: the audit entry,
+events and queued jobs. If you need to reason about "what if the process dies here", start with the
+[table of edges](#consistency-edges).
+
+Source: [`database/session.py`](https://github.com/moluwole/Bast/blob/main/src/bast/database/session.py),
+[`database/engine.py`](https://github.com/moluwole/Bast/blob/main/src/bast/database/engine.py),
+[`database/dialect.py`](https://github.com/moluwole/Bast/blob/main/src/bast/database/dialect.py),
+[`_context.py`](https://github.com/moluwole/Bast/blob/main/src/bast/_context.py),
+[`events.py`](https://github.com/moluwole/Bast/blob/main/src/bast/events.py).
+
+## One action, one transaction
+
+An action runs in one `Context`. With the `database` feature on, the context holds one session and one
+transaction. It commits when `handle` (and the render step) finish without an error, and rolls back on
+any error, cancellation included. There is no nested transaction and no savepoint API: a `try` in
+`handle` that swallows a failed write does not undo it. The flush-time checks refuse a bad write and
+take it back from the session, so a caught refusal leaves nothing to commit.
+
+Without the `database` feature there is no session, and no transaction.
+
+### Writes are noticed, not declared
+
+The session watches what runs. A flush that inserts, updates or deletes, and any write statement
+(including a textual statement that does not start with `SELECT`, `WITH`, `PRAGMA`, `SHOW`, `EXPLAIN` or
+`VALUES`), marks the context as having written. In a read-only context (an action with
+`mutates = False`), such a statement is refused with a `ConfigurationError`. This is how
+`mutates = False` is enforced rather than trusted.
+
+## The request session and the connection
+
+For a REST request, the door opens one request session that the caller lookup and the action share.
+Its life, in order:
+
+1. **Opened with no connection.** A request that runs no SQL (a `public` action, say) takes none.
+2. **The caller lookup** runs on it. Its transaction begins with its first statement and stays open.
+3. **The action** runs on the same session, in the same transaction, and commits or rolls it back where
+   its own transaction would end. So the caller lookup and the action are one transaction. A request
+   needs one connection, not two.
+4. **The audit entry** is written on the same session after the action's transaction ended, in a
+   transaction of its own. With the `audit` feature on, the session is pinned to one connection from
+   its first use, so the entry follows on the same connection. Without `audit`, the transaction
+   itself holds the connection, taken at its first statement and returned at its end.
+5. **The session is released** once the entry is written, before the events are dispatched. An event
+   handler never holds the request's connection and never needs a second one.
+
+A failed action's follow-ups also run on the request session, each in a transaction of its own, after
+the rollback. A refusal therefore never waits for a second connection while it holds one. This is what
+keeps a request from deadlocking on a small pool.
+
+Any context that does not join the request session opens its own session. That includes
+`bast.context(...)` in a script or a handler, and a context opened inside `handle` while the action
+owns the request session.
+
+GraphQL differs here: each root field runs its own `run_action`. See [doors](doors.md#graphql).
+
+### Pool settings and the connection
+
+The pool is the engine's. Its size is `DATABASE_POOL_SIZE` (5) plus `DATABASE_MAX_OVERFLOW` (10); a
+request waits `DATABASE_POOL_TIMEOUT` seconds (30) for a connection before it fails. Connections are
+tested before use (`DATABASE_POOL_PRE_PING`) and replaced after `DATABASE_POOL_RECYCLE` seconds (1800).
+SQLite keeps its own pool. See the [settings reference](../reference/settings.md).
+
+## Isolation and locking
+
+Bast does not set a transaction isolation level. Each database runs at its own default.
+
+Two things Bast does set:
+
+- **SQL Server must have `READ_COMMITTED_SNAPSHOT` on.** Without it a read waits on another
+  transaction's uncommitted write, and a request can wait on itself. The app checks at start-up and on
+  the first connection, and refuses to run with the command that fixes it.
+- **A lock timeout, if you set `DATABASE_LOCK_TIMEOUT`.** It is applied to each new connection:
+  `lock_timeout` on PostgreSQL, `LOCK_TIMEOUT` on SQL Server, `innodb_lock_wait_timeout` on MySQL and
+  MariaDB (whole seconds, rounded up), `busy_timeout` on SQLite. Unset, the database's own default
+  applies, and **SQL Server then waits forever**. Bast warns at start-up when it is unset on PostgreSQL
+  or SQL Server. Other dialects get no statement.
+
+A statement that times out waiting for a lock becomes `Busy`: `503` with a `Retry-After` header (1
+second), not logged as a server error. Nothing was changed by that statement's transaction, which is
+rolled back. A client may retry.
+
+Where Bast itself needs a row lock, it takes it explicitly. The built-in auth actions lock the user
+row (`FOR UPDATE`, or the table hint on SQL Server) before they issue or revoke tokens, in one fixed
+order, so they cannot deadlock each other. Your own actions take no locks unless you write them to.
+Bast gives you no optimistic-locking or version column. Two actions that read then write the same row
+race, and the last one wins.
+
+## The audit entry
+
+The entry is a second write, after the transaction ended, so it is not atomic with the change. The
+[pipeline page](action-pipeline.md#9-audit) has its rules. In short:
+
+- A failed or denied action whose entry cannot be written surfaces the audit failure.
+- A succeeded action whose entry cannot be written: the change is committed, and the caller sees an
+  error.
+- A cancellation does not lose an entry: the write is shielded.
+
+If you need an audit trail that can never disagree with the data, Bast does not give you that: the
+two are separate commits.
+
+## Events
+
+`ctx.emit(name, payload)` appends to a list on the context. `@on(name)` registers an async handler.
+After the action is audited and the request session is released, the pipeline calls each handler for
+each event, in the order the events were emitted and then in registration order.
+
+What that means:
+
+- **Events fire after the commit, and only on success.** A rolled-back action emits nothing.
+  Follow-ups' events fire when the follow-up committed.
+- **Handlers run in the same process, one after another,** in the request task. A slow handler slows
+  the response, because the response is returned after the dispatch.
+- **A handler's failure is logged and swallowed** (logger `bast.events`). It does not change the
+  response and does not stop the other handlers.
+- **Handlers have no context.** They run after the commit, with none open. A handler that needs the
+  database opens its own `bast.context(...)`. The payload may be a model from a closed session, with its
+  relationships not loaded.
+- **Events are at most once.** If the process dies between the commit and the dispatch, or a handler
+  is cancelled, the event is never delivered. Nothing records that it was pending.
+
+### Events and jobs
+
+Jobs are queued the same way: a handler registered by the `jobs` feature, run in the after-commit
+dispatch. So a job is queued only for a change that committed. The other side of that promise is in
+[jobs](jobs.md#where-a-job-can-still-be-lost): a crash between the commit and the queue write loses the
+job. The delivery of the job once queued is at least once.
+
+| | Events | Jobs |
+|---|---|---|
+| Delivered when | After commit, in the request process | After commit, by a worker process |
+| Guarantee | At most once | At least once, once queued |
+| Survives a crash after commit | No | No, if the crash is before the queue write |
+| Retries | None | Per the job's `retries` and backoff |
+| Visible state | None | Status, kept for `JOB_STATUS_RETENTION` seconds |
+
+Choose an event for a light, loss-tolerant reaction (cache warm-up, a log line). Choose a job for work
+that must happen, and write it to be safe to run twice.
+
+## Consistency edges
+
+| If the process fails... | Then |
+|---|---|
+| Before the commit | The change is rolled back. No audit entry, no events, no jobs |
+| After the commit, before the audit write | The change is stored, with no audit entry. Events and jobs are not dispatched |
+| After the audit write, before the dispatch | The change and the entry are stored. Events and jobs are lost |
+| During the dispatch | Handlers that already ran have run. The rest are lost |
+| After the job was queued | The job is delivered at least once |
+
+Every row but the first is a case where the data changed and a side effect did not follow. Bast
+chooses not to hide that behind a distributed-transaction promise it cannot keep. The structural fix, a
+transactional outbox written inside the action's transaction, is not part of Bast.
+
+## Related
+
+- [The action pipeline](action-pipeline.md): the order of commit, audit, release and events.
+- [Jobs](jobs.md): the queue, and where a job can still be lost.
+- [Settings reference](../reference/settings.md): the pool and lock settings.
+- [Known limitations](../limitations.md#data-and-databases).

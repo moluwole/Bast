@@ -1,0 +1,182 @@
+# REST and GraphQL doors
+
+Bast serves every action through two doors, REST and GraphQL. Neither is hand-written per action.
+Both are generated from the same list of `ActionSpec`s when the app is built, and both call
+`run_action` ([the pipeline](action-pipeline.md)). This page says how the generation works, what the
+two doors have in common and where they differ.
+
+Source: [`doors.py`](https://github.com/moluwole/Bast/blob/main/src/bast/doors.py),
+[`rest.py`](https://github.com/moluwole/Bast/blob/main/src/bast/rest.py),
+[`graphql.py`](https://github.com/moluwole/Bast/blob/main/src/bast/graphql.py).
+
+```mermaid
+flowchart LR
+    spec[(ActionSpec list<br/>served actions)] --> plan["plan_routes<br/>rest.py"]
+    spec --> schema["build_schema<br/>graphql.py"]
+    plan --> routes["Starlette routes<br/>under /api"]
+    schema --> gql["POST /graphql"]
+    routes --> shared["resolve_caller<br/>doors.py"]
+    gql --> shared
+    shared --> run["run_action<br/>pipeline.py"]
+```
+
+## What the doors share
+
+[`doors.py`](https://github.com/moluwole/Bast/blob/main/src/bast/doors.py) holds the logic that must
+not differ between doors:
+
+- **Which actions are served:** every registered action that is not `internal`, whose `requires`
+  features are on and whose `excluded_by` features are off.
+- **Caller resolution:** headers to actor and organization, including the organization header rules,
+  the `public` policy case and the audit of a refused caller. See the [request
+  lifecycle](request-lifecycle.md#5-resolve-the-caller).
+- **Error details:** the `details` of a validation error are built by one function, so a client sees
+  the same shape over both doors.
+
+Everything after the caller is resolved is the pipeline. The consequence is the main promise of
+Bast: **there is no second code path for a policy to be missing from.** If a rule holds over REST, it
+holds over GraphQL, because both reach the same `policies.check` call.
+
+## REST
+
+Every route is under `/api`. `{plural}` and `{name}` are kebab-cased (`order_items` becomes
+`order-items`).
+
+| Action | Method and path | Success |
+|---|---|---|
+| Generated list | `GET /api/{plural}` | 200, a page |
+| Generated get | `GET /api/{plural}/{id}` | 200 |
+| Generated create | `POST /api/{plural}` | 201 |
+| Generated update | `PATCH /api/{plural}/{id}` | 200 |
+| Generated delete | `DELETE /api/{plural}/{id}` | 204, empty body |
+| Your action with a record parameter | `POST /api/{plural}/{id}/{verb}` | 200 |
+| Your action with a `path` | `POST /api{path}` | 200 |
+| Any other action | `POST /api/{name}` | 200 |
+
+Rules that follow from the code:
+
+- **One route per action.** Two actions that could match the same method and path are a
+  `ConfigurationError` at build time that names both. A path with a `{` or `}`, a `//`, or a bare `/`
+  is refused too.
+- **The URL id fills the first record parameter.** It must match `[0-9]{1,18}`; anything else is
+  `404 not_found`. The same field in the body or the query is `422`.
+- **`GET` and `DELETE` read query parameters** (each at most once). **`POST` and `PATCH` read a JSON
+  object body.**
+- **A non-mutating custom action is still a `POST`.** `mutates = False` makes its context read-only
+  (and stops it being audited by default). It does not change its method. Only the generated list
+  and get routes are `GET`.
+- **Pages** are `{"items": [...], "next_cursor": "..." | null}`. The cursor is passed back as the
+  `after` query parameter, and `first` sets the page size (see [performance](performance.md#paging)).
+
+The steps from socket to response are in the [request lifecycle](request-lifecycle.md).
+
+## GraphQL
+
+[`graphql.py`](https://github.com/moluwole/Bast/blob/main/src/bast/graphql.py) builds one Strawberry
+schema from the specs. It is served at `POST /graphql`.
+
+### Naming
+
+Field and argument names are camelCase (`customer_id` becomes `customerId`).
+
+| Action | Root | Field |
+|---|---|---|
+| Generated list | `Query` | `<plural>(first, after, <filters>)`, returning `<Type>Page!` |
+| Generated get | `Query` | `<singular>(id)`, returning `<Type>!` |
+| Any other action that does not mutate | `Query` | `<camelName>(<inputs>)` |
+| Every mutating action, generated create, update and delete included | `Mutation` | `<camelName>(<inputs>)` |
+
+So the `Query` and `Mutation` split follows `mutates`, not the HTTP method. `<Type>Page` has `items`
+and `nextCursor`. For the generated get, update and delete, `id` fills the first record parameter.
+Other actions take their record parameters as `<param>Id`. An action that returns nothing answers
+`true`. A result that is not a model, a page or a scalar is the `JSON` scalar.
+
+Two fields or types with the same name are a `ConfigurationError` when the schema is built.
+
+Every root field is nullable, so one failing field does not erase the data of its siblings.
+
+### Types
+
+- A model is an object type with its output fields. `Decimal` is `String`, datetimes are `DateTime`
+  in the REST spelling, JSON dicts are `JSON`, a `Literal` is `String`.
+- A relation becomes a field when the target model is itself served through a `get` or `list`:
+  belongs-to as a nullable object, has-many as a nullable list of at most `max_page_size` records.
+- **Typed inputs.** An argument annotated with a Pydantic model (not a Bast model or a `RootModel`) or
+  a `TypedDict` becomes an input object type named `<ClassName>Input`, once per class however many
+  actions use it. Lists and nested objects work. Constraints stay with the Pydantic model, so
+  validation errors carry the same `details` as over REST.
+- **Where a type has no GraphQL shape,** it stays `JSON`: `dict` annotations, a class whose names are
+  not valid GraphQL names, and a field that would close a cycle of required object fields (it stays
+  non-null `JSON`, because GraphQL refuses a type that no finite value can fill).
+
+### Relation fields run the policies again
+
+A relation field loads the related records in a new, ordinary context for the same actor and
+organization as the field that produced the parent. The organization filter and the target model's
+scopes apply as they do to a top-level query, and the target's own `get` (or `list`) policy is
+checked too. A record hidden by either resolves to `null`. A relation does not leak what a direct
+query would refuse.
+
+### Limits
+
+| Limit | Setting | Default | What happens past it |
+|---|---|---|---|
+| Selection depth | `GRAPHQL_MAX_DEPTH` | 10 | Refused before anything runs, `bad_request` |
+| Root fields (aliases and root fragments included) | `GRAPHQL_MAX_ROOT_FIELDS` | 20 | See the warning below |
+| Relation loads per request | `GRAPHQL_MAX_RELATION_LOADS` | 2000 | Further relation fields resolve to `null`, with a `bad_request` error |
+
+!!! warning "`GRAPHQL_MAX_ROOT_FIELDS` is not applied in this version"
+    `Bast.__init__` builds the schema without passing the root-field limit, so the setting is read but
+    not enforced. A request with more root fields than the setting allows still runs. This is a known
+    gap (see [limitations](../limitations.md#graphql)). The depth and relation-load limits are
+    enforced. Until the gap is closed, do not rely on the root-field limit to bound the work of one
+    request.
+
+The limits bound the shape of a query. They are not a cost model: a query within them can still ask
+for 2000 relation loads. Pagination caps (`MAX_PAGE_SIZE`) apply per list.
+
+### What the GraphQL door does not do
+
+- **No batching.** One operation per request.
+- **No `GET` queries.** The door is `POST` with a JSON body only.
+- **No multipart uploads.** Files go through [storage](../limitations.md#storage) links.
+- **No subscriptions, and no WebSockets.** Only HTTP requests are served. Other ASGI scopes are
+  ignored.
+- **Introspection is always on.** It cannot be turned off from settings. GraphiQL (the browser IDE) is
+  off by default and served at `GET /graphql` only with `GRAPHQL_IDE`.
+
+### Status codes and errors
+
+GraphQL answers `200` even when a field fails. The errors are in the body:
+
+- A `BastError` becomes a GraphQL error with its message and `extensions.code` (and
+  `extensions.details` for `validation_error`).
+- A problem with the request itself (syntax, an unknown field, bad variables, a value the schema
+  refuses) is code `bad_request`.
+- Anything else is logged on the `bast.graphql` logger and shown as `Internal server error` with code
+  `internal_error`.
+
+See the [errors reference](../reference/errors.md) for the full shape.
+
+## Why one pipeline
+
+Bast could have given each door its own handler and tested them to agree. It did not, for three
+reasons:
+
+1. **A guarantee that depends on two implementations agreeing is a guarantee you re-test on every
+   change.** One pipeline means one place to audit.
+2. **Adding a door is adding a translator**, not a copy of the rules. The `via` value in the audit
+   entry says which door it was; nothing else differs.
+3. **Policies and scopes are written once.** An action's policy name is on the spec, and the same name
+   is checked whichever door ran it.
+
+The cost: the doors are as capable as the pipeline and no more. Anything REST or GraphQL could do on
+its own (a custom middleware, a streaming response, a WebSocket) is something Bast does not offer.
+The [design decisions](design-decisions.md) page covers this trade.
+
+## Related
+
+- [The action pipeline](action-pipeline.md): what both doors call.
+- [Request lifecycle](request-lifecycle.md): REST step by step.
+- [Errors reference](../reference/errors.md): the error body and the GraphQL error shape.
+- [Settings reference](../reference/settings.md): the limit settings.

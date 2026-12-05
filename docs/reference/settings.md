@@ -1,0 +1,134 @@
+# Settings
+
+Bast reads its settings from environment variables and a `.env` file. This page lists every one. The class
+is [`bast.settings.Settings`](https://github.com/moluwole/Bast/blob/main/src/bast/settings.py). To use the
+settings in your own code, call `bast.settings.get_settings()`.
+
+## How settings are loaded
+
+- Each field of `Settings` is one environment variable: the field name in capitals (`database_url` is
+  `DATABASE_URL`). Names are not case-sensitive.
+- A `.env` file in the **working directory** of the process is read as the fallback. It is looked for
+  relative to where you start the command, not where `app.py` is.
+- **Real environment variables win over `.env`.**
+- Variables Bast does not know are ignored, in the environment and in `.env`. `Settings` takes no custom
+  fields. Read your own variables yourself.
+- Every setting is optional in `Settings`. Each feature checks the ones it needs when the app is built, and
+  refuses to start with a message naming what is missing ([build](../architecture/build.md#feature-resolution)).
+- A value that cannot be parsed or breaks a limit below is a `ValidationError` when `Settings` is created.
+- `SecretStr` settings hold secrets. Their value is hidden in logs and `repr`.
+- Booleans accept the usual forms (`true`, `false`, `1`, `0`, `yes`, `no`, `on`, `off`).
+- Files in `config/` (`mail.py`, `storage.py`, `schedule.py`) see the settings through `get_settings()`. A
+  config file that reads `os.environ` sees only real environment variables, not `.env`.
+- Pass your own `Settings(...)` to `Bast(settings=...)` to set values in code, such as in tests.
+
+!!! note "Two settings do nothing"
+    `APP_NAME` and `DEBUG` are read into `Settings` but no code in Bast uses them. Setting them changes
+    nothing. They are listed so that you do not look for an effect.
+
+## `APP_MODULE`
+
+`APP_MODULE` is not a `Settings` field. The `panther` command reads it to find the app: `module:attr`, where
+`attr` is a `Bast` instance or a zero-argument factory that returns one. The default is `app:app`. The
+`--app` option overrides it. See the [CLI](../cli/index.md).
+
+## Core and security
+
+| Variable | Type | Default | Used by | Description |
+|---|---|---|---|---|
+| `APP_NAME` | text | `Bast` | Nothing | Not used |
+| `APP_KEY` | secret text | none | `auth`, `jobs`, `mail`, `storage` | The root secret. At least 32 bytes. Signs access tokens, signs queued jobs, encrypts queued mail, signs local storage links. `panther generate:key` writes a new one into `./.env`. Rotating it invalidates tokens, queued jobs and links |
+| `DEBUG` | true or false | `false` | Nothing | Not used |
+| `APP_URL` | text | `http://127.0.0.1:8000` | `storage` | Where the app is reached. Local disks' download and upload links point here. An absolute `http` or `https` URL with a host and no query or fragment |
+
+## Database
+
+| Variable | Type | Default | Used by | Description |
+|---|---|---|---|---|
+| `DATABASE_URL` | text | none | `database` | The database. Required with `database` on. See [Database](../features/database.md) for the schemes. Set but with `database` off: Bast warns that nothing uses it |
+| `DATABASE_POOL_SIZE` | integer, at least 1 | `5` | `database` | Connections each server database's pool keeps open. SQLite keeps its own pool |
+| `DATABASE_MAX_OVERFLOW` | integer, at least 0 | `10` | `database` | Extra connections the pool may open under load |
+| `DATABASE_POOL_RECYCLE` | integer, at least -1 | `1800` | `database` | Seconds after which a pooled connection is replaced. `-1` for never |
+| `DATABASE_POOL_TIMEOUT` | number above 0 | `30` | `database` | Seconds a request waits for a pooled connection before it fails |
+| `DATABASE_POOL_PRE_PING` | true or false | `true` | `database` | Test a pooled connection before use, and replace it if the server dropped it |
+| `DATABASE_LOCK_TIMEOUT` | number above 0, at most 2147483 | none | `database` | Seconds a statement may wait on a lock before it fails with `Busy` (`503`). Unset: the database's own default, and SQL Server then waits forever. MySQL and MariaDB round up to whole seconds. Bast warns at start-up when unset on PostgreSQL or SQL Server |
+
+## Auth and organizations
+
+| Variable | Type | Default | Used by | Description |
+|---|---|---|---|---|
+| `ACCESS_TOKEN_TTL` | integer (seconds) | `900` | `auth` | Lifetime of an access token |
+| `REFRESH_TOKEN_TTL` | integer (seconds) | `2592000` | `auth` | Lifetime of a refresh token (30 days) |
+| `ORGANIZATION_HEADER` | text | `X-Organization` | `organizations` (and every app) | The request header that names the organization. On an app without `organizations`, sending it is a `422` |
+
+## API
+
+| Variable | Type | Default | Used by | Description |
+|---|---|---|---|---|
+| `DEFAULT_PAGE_SIZE` | integer | `25` | Kernel (lists) | Page size when `first` is not given |
+| `MAX_PAGE_SIZE` | integer | `100` | Kernel (lists, GraphQL relations) | The largest page. A larger `first` is capped. A GraphQL has-many relation returns at most this many records |
+| `GRAPHQL_MAX_DEPTH` | integer | `10` | GraphQL | Deepest selection nesting. Deeper queries are refused before they run |
+| `GRAPHQL_MAX_ROOT_FIELDS` | integer | `20` | GraphQL | Most root fields (aliases and fragments counted). **Not enforced in this version**: the app does not pass the setting to the schema. See [limitations](../limitations.md#graphql) |
+| `GRAPHQL_MAX_RELATION_LOADS` | integer | `2000` | GraphQL | Most relation fields one request may load. Past it, further ones are `null` with a `bad_request` error |
+| `GRAPHQL_IDE` | true or false | `false` | GraphQL | Serve GraphiQL at `GET /graphql`. Introspection is always on |
+
+## Jobs
+
+| Variable | Type | Default | Used by | Description |
+|---|---|---|---|---|
+| `QUEUE_DRIVER` | `redis` or `memory` | `redis` | `jobs` | Where work is queued. `memory` is one process, for tests and scripts |
+| `REDIS_URL` | secret text | none | `jobs` | The Redis (or Valkey) server. Required with `QUEUE_DRIVER=redis` |
+| `JOB_STATUS_RETENTION` | integer (seconds) | `604800` | `jobs` | How long a finished job's status is kept (seven days) |
+| `JOB_VISIBILITY_MARGIN` | integer, at least 10 | `30` | `jobs` | Seconds added to a job's time limit before an unsettled job is delivered again |
+
+## Mail
+
+| Variable | Type | Default | Used by | Description |
+|---|---|---|---|---|
+| `MAIL_MAILER` | text | `console` | `mail` | The default mailer. A mailer named in `config/mail.py`, or (without that file) one of `console`, `memory`, `smtp`, `mailgun`, `resend`, `ses` |
+| `MAIL_FROM_ADDRESS` | text | none | `mail` | The sender. Required by every mailer except `console` and `memory` |
+| `MAIL_HOST` | text | none | `smtp` | SMTP host. Required for `smtp` |
+| `MAIL_PORT` | integer | `587` | `smtp` | SMTP port |
+| `MAIL_USERNAME` | text | none | `smtp` | SMTP user |
+| `MAIL_PASSWORD` | secret text | none | `smtp` | SMTP password |
+| `MAILGUN_DOMAIN` | text | none | `mailgun` | Required for `mailgun` |
+| `MAILGUN_SECRET` | secret text | none | `mailgun` | Required for `mailgun` |
+| `MAILGUN_ENDPOINT` | text | `https://api.mailgun.net` | `mailgun` | The Mailgun API URL. Must be `https`, or `http` to this machine only |
+| `RESEND_KEY` | secret text | none | `resend` | Required for `resend` |
+| `SES_REGION` | text | none | `ses` | Required for `ses` |
+| `SES_KEY` | text | none | `ses` | Access key. With `SES_SECRET`, both or neither. Neither means AWS's credential chain |
+| `SES_SECRET` | secret text | none | `ses` | Secret key |
+| `SES_PROFILE` | text | none | `ses` | The `~/.aws` profile used when no key is set |
+
+## Storage
+
+| Variable | Type | Default | Used by | Description |
+|---|---|---|---|---|
+| `STORAGE_DISK` | text | `local` | `storage` | The default disk. A disk named in `config/storage.py`, or (without that file) `local` or `spaces` |
+| `STORAGE_ROOT` | text | `storage` | `storage` | The `local` disk's directory without `config/storage.py`, relative to the working directory at start-up |
+| `UPLOAD_MAX_BYTES` | integer above 0 | `10485760` | `storage` | The largest file an upload link allows (10 MB). Zero or less is refused at start-up |
+| `SPACES_KEY` | text | none | `storage` | DigitalOcean Spaces access key, with `STORAGE_DISK=spaces` and no `config/storage.py` |
+| `SPACES_SECRET` | secret text | none | `storage` | Spaces secret key |
+| `SPACES_REGION` | text | none | `storage` | Spaces region, such as `nyc3`. The endpoint is `https://<region>.digitaloceanspaces.com` unless `SPACES_ENDPOINT` says otherwise |
+| `SPACES_BUCKET` | text | none | `storage` | The bucket |
+| `SPACES_ENDPOINT` | text | none | `storage` | A custom S3-compatible endpoint, such as MinIO |
+| `SPACES_PATH_STYLE` | true or false | `false` | `storage` | Put the bucket in the URL path, not the host name. For a MinIO endpoint without a domain |
+
+## Which settings each feature needs
+
+| Feature | Needs |
+|---|---|
+| `database` | `DATABASE_URL` |
+| `auth` | `APP_KEY` of at least 32 bytes |
+| `organizations` | Nothing of its own (needs `auth`) |
+| `audit` | Nothing of its own (needs `database`) |
+| `jobs` | `REDIS_URL`, unless `QUEUE_DRIVER=memory`. `APP_KEY` for signing envelopes: without it (or if shorter than 32 bytes) envelopes are unsigned |
+| `mail` | `MAIL_MAILER` and what that mailer needs. With `jobs`, also `APP_KEY` and the `cryptography` package |
+| `storage` | For a local disk, `APP_KEY` of at least 32 bytes (its links are signed with a key derived from it) |
+
+## Related
+
+- [Configuration](../configuration.md) for how an app is set up.
+- [Configuration and secrets](../deployment/configuration.md) for production.
+- [Build](../architecture/build.md#1-settings): when settings are read.
+- [The kernel reference](bast.md) lists the `Settings` class.

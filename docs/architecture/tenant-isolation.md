@@ -1,0 +1,146 @@
+# Tenant isolation
+
+With the `organizations` feature on, Bast keeps one organization's data from another's. (This is the
+one place the page uses the word "tenant": a tenant model is a model whose rows belong to an
+organization.) This page says where the filter is applied, what it cannot see, and the ways a
+developer can still step around it.
+
+Source: [`models/query.py`](https://github.com/moluwole/Bast/blob/main/src/bast/models/query.py),
+[`models/persistence.py`](https://github.com/moluwole/Bast/blob/main/src/bast/models/persistence.py),
+[`organizations/request.py`](https://github.com/moluwole/Bast/blob/main/src/bast/organizations/request.py),
+[`storage/disks.py`](https://github.com/moluwole/Bast/blob/main/src/bast/storage/disks.py),
+[`actors.py`](https://github.com/moluwole/Bast/blob/main/src/bast/actors.py).
+
+The model is **shared database, shared schema, one `organization_id` column.** Bast does not give
+each organization its own database or schema.
+
+```mermaid
+flowchart TD
+    req[Request with X-Organization] --> step["organization step<br/>user is a member? API key's own org?"]
+    step -->|no| deny[403 forbidden]
+    step -->|yes| ctx["Context<br/>organization_id fixed"]
+    ctx --> read["Reads: query gets<br/>organization_id = ctx.org<br/>after the scopes"]
+    ctx --> write["Writes: flush check<br/>row.org = ctx.org, refs exist<br/>in ctx.org"]
+    ctx --> disk["Files: disk view<br/>stores under org-id/"]
+    ctx --> job["Jobs: ActorRef carries<br/>the organization"]
+    read -->|row of another org| nf[not found]
+    write -->|row of another org| pd[PolicyDenied or InvalidInput]
+```
+
+## What the feature switches on
+
+With `organizations` on, every model gets an `organization_id` column, except models declared
+`Meta.global_model = True`. With it off, no model has the column and none of what follows applies. A
+model's `tenant` flag is `not global_model and "organizations" in features`.
+
+The organization of a request comes from the organization header after the membership check (see the
+[request lifecycle](request-lifecycle.md#the-organization-step)). From then on it is fixed in the
+`Context`. An action cannot change it, and it is not read from input.
+
+## Reads: the filter is added last
+
+Every query on a tenant model, however it is built (`Model.where`, `Model.query()`, `find`, the record
+loader of the pipeline, a GraphQL relation field), goes through one function that assembles its
+conditions:
+
+1. The model's [scopes](auth-and-policies.md#scopes) narrow the query. System actors skip this step.
+2. The filter `organization_id = <the context's organization>` is added, **after** the scopes.
+
+Because it is added after, no scope can remove or widen it, and a scope that drops the conditions it
+was given is a `ConfigurationError`. System actors bypass scopes but not this filter.
+
+When the context has no organization, the condition is `false`: the query returns nothing. So a
+`system` actor opened with `org=None` sees no tenant rows. It must name an organization to work on
+tenant data.
+
+### Other organizations' records are `not_found`
+
+A record outside the organization is invisible to the query, so loading it is `NotFound`
+(`404 not_found`), exactly as for an id that never existed. A client cannot tell the two apart. That
+is deliberate: a `403` would confirm the record exists.
+
+The one `403` in this area is the organization step: a **user** who sends an organization header
+naming an organization they are not a member of gets `403 forbidden`. That reveals that the
+organization exists, but nothing in it, and only to someone holding a valid account.
+
+## Writes: the flush check
+
+Writes are checked at the flush, by a `before_flush` listener on every Bast session. It checks
+everything about to be written, however it got into the session: `save()`, an attribute changed
+without `save()` and then autoflushed or committed, a cascade, `session.add`. The rules:
+
+- A new tenant row takes the context's organization. With none in the context: `PolicyDenied`.
+- `organization_id` never changes, and must equal the context's organization, for inserts, updates and
+  deletes alike. Else `PolicyDenied`.
+- Every new or changed belongs-to id that points at a tenant model must exist in the context's
+  organization. Else `InvalidInput` naming the field. With no organization in the context, such a
+  reference is `PolicyDenied`.
+- Nothing at all is written in a read-only context (`ConfigurationError`).
+
+`save()` and `delete()` also pre-check the organization rule without I/O, so a foreign instance is
+refused even when it has no pending changes.
+
+The belongs-to rule is what stops this: a client sends `notebook_id` for a notebook of another
+organization when creating a note. The note would be created in the caller's organization, pointing
+at a foreign notebook. The check refuses it.
+
+## Global models
+
+A model with `Meta.global_model = True` has no `organization_id` and is shared by every organization.
+The filter and the flush check do not apply. Use it for data that is the same for everyone, such as
+the built-in `User` (an account belongs to no single organization). What a global model returns is
+limited only by its scopes and the policies of the actions that expose it.
+
+## Files
+
+With `storage` and `organizations` on, `disk()` called in a context that acts in an organization
+returns that organization's view. Every path is stored under `org-<id>/`, and links are given only to
+paths there. Paths are cleaned first: `..`, a leading `/`, backslashes, control characters and
+percent-escapes are refused, and `org-2/x` used in organization 1 is stored as `org-1/org-2/x`.
+
+Where Bast cannot tell whose files are meant, `disk()` fails closed with `PolicyDenied`: with no
+context (event handlers run with none), in a context that came through a door without an
+organization (such as a `public` action), and in an anonymous context without an organization. The
+explicit ways out are `disk(unscoped=True)` (the whole disk, paths as given) and
+`.for_organization(id)` on it.
+
+## Jobs
+
+A queued job keeps who queued it as an `ActorRef`: type, id and organization, never the roles. When the
+job runs, the actor is looked up again, so a user removed from the organization, or deactivated, is
+refused. The job then runs in the organization it was queued in, so its queries, writes and disk
+are scoped like the request that queued it. A schedule entry with `per_organization` queues one job in
+each organization. See [jobs](jobs.md).
+
+## What you can still get wrong
+
+The filter protects the paths that go through Bast's model API with a context. It cannot protect what
+bypasses that API.
+
+| You do | Result |
+|---|---|
+| Run raw SQL, or build a SQLAlchemy `select` yourself | No filter and no flush check. You must add `organization_id` yourself |
+| Run an `update()` or `delete()` statement on `ctx.session` yourself (Bast's query API has no bulk update or delete) | The flush check sees ORM objects in the session, not these statements |
+| Use a system actor with a context that names the wrong organization | The filter applies faithfully to that organization. System actors have every role |
+| Take an organization id from request input to open a context or a disk view | You have replaced the header's membership check with whatever you read. Never do it |
+| Declare a model global when it holds customer data | Every organization can read it, subject only to scopes and policies |
+| Use `disk(unscoped=True)` with a path from client input | The whole disk is open to that path |
+| Queue a job from a request that has no organization, then use paths from client input in it | The job runs without an organization: its disk is unscoped |
+| Write a policy that ignores the record | The record was found under the filter, so the record is in the caller's organization. The policy only decides on top of that |
+| Put organization-specific data in an event payload and handle it with no context | Handlers run with no context: they must open one with the payload's organization |
+
+The belt and braces are the same in each case: **the organization id must come from the `Context`, not
+from input.**
+
+!!! note "What is not tested here"
+    The behaviour of reads and writes above is covered by the repository's tests and was checked on
+    SQLite. Cross-organization behaviour on the other databases relies on the same SQLAlchemy code, not
+    on database features such as row-level security. Bast does not set up row-level security on any
+    database.
+
+## Related
+
+- [Authentication and policies](auth-and-policies.md): scopes, and the actor.
+- [Request lifecycle](request-lifecycle.md): where the organization comes from.
+- [Jobs](jobs.md): the organization of a queued job.
+- [Known limitations](../limitations.md#data-and-databases).

@@ -20,6 +20,7 @@ if TYPE_CHECKING:
         MissingContextError,
         NotFound,
         PolicyDenied,
+        RateLimited,
         RelationNotLoaded,
         Unauthenticated,
     )
@@ -31,6 +32,7 @@ if TYPE_CHECKING:
     from bast.models.query import Page, Query
     from bast.pipeline import run_action
     from bast.policies import policy, scope
+    from bast.rate_limits import RateLimit
     from bast.settings import Settings
 
 __version__ = "2.0.0.dev0"
@@ -58,6 +60,8 @@ _EXPORTS: Final[dict[str, str]] = {
     "Page": "bast.models.query",
     "PolicyDenied": "bast.errors",
     "Query": "bast.models.query",
+    "RateLimit": "bast.rate_limits",
+    "RateLimited": "bast.errors",
     "RelationNotLoaded": "bast.errors",
     "Schedule": "bast.jobs",
     "Settings": "bast.settings",
@@ -126,6 +130,8 @@ __all__ = [
     "Page",
     "PolicyDenied",
     "Query",
+    "RateLimit",
+    "RateLimited",
     "RelationNotLoaded",
     "Schedule",
     "Settings",

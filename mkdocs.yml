@@ -76,7 +76,7 @@ nav:
       - Deploying: deploying.md
       - Configuration and secrets: deployment/configuration.md
       - Reverse proxy and HTTPS: deployment/reverse-proxy.md
-      - Logging and health checks: deployment/observability.md
+      - Observability: deployment/observability.md
       - Production checklist: deployment/checklist.md
   - Architecture:
       - architecture/index.md

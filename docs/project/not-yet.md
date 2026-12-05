@@ -13,7 +13,7 @@ promise or a date. If a page elsewhere in these docs describes something as work
 | **Revoking an API key** (an action to list and revoke a user's keys) | Delete the key's row from a script; a deleted key is refused on its next use. See [Manage API keys and roles](../how-to/api-keys-and-roles.md). |
 | **Approval and OAuth for the tool door** (a pending-approval step for mutating tools, OAuth sign-in for MCP clients) | The [`mcp` feature](../features/mcp.md) serves marked actions as tools now; a mutating tool runs straight away, and a client uses a [personal MCP token](../features/mcp-tokens.md), an access token or an API key. See [AI safety](../ai-safety.md). |
 
-Only eight features exist: `database`, `auth`, `organizations`, `audit`, `jobs`, `mail`,
+Only nine features exist: `observability`, `database`, `auth`, `organizations`, `audit`, `jobs`, `mail`,
 `storage` and `mcp`.
 
 ## Not part of Bast
@@ -32,8 +32,6 @@ For each, the way to get the result today.
 | **Caching.** | Cache in your own code, or at the proxy. |
 | **Internationalisation.** Messages are in English. | Translate in your client. |
 | **A test client.** | Test the app over HTTP with `httpx` and an ASGI transport. See [Testing](../testing/index.md). |
-| **Structured logging, metrics or tracing.** Bast uses Python's `logging`. | Configure handlers and formatters yourself. See [Logging and health checks](../deployment/observability.md). |
-| **A deep health check.** `GET /health` is liveness only. | Your own check; see [the health endpoint](../deployment/observability.md#the-health-endpoint). |
 
 ## Smaller limits
 

@@ -157,7 +157,7 @@ Keep them running with your platform's supervisor; [Docker](../how-to/docker.md)
 Read [Limitations](../limitations.md) before you promise anything to users. For this app, the ones
 that matter most:
 
-- No deep health check, metrics or tracing: watch the process and the logs.
+- No deep health check, metrics or tracing unless you turn on `observability` (see [Observability](../deployment/observability.md)): by default, watch the process and the logs.
 - No rate limiting and no CORS: do both in the proxy.
 - No email verification flow, and no sign-in with another provider. (Password reset exists, with `auth` and `mail`.)
 - A Redis outage can lose a job that a committed action tried to queue ([Background work](background-work.md#what-bast-does-not-do-here)).
@@ -179,5 +179,5 @@ holds the work of all 11 chapters, and its tests pass.
 **Where to go next**
 
 - [Deploying](../deploying.md) and [the checklist](../deployment/checklist.md) for the full path to production.
-- [Features](../features/index.md), for each of the eight features in depth.
+- [Features](../features/index.md), for each of the nine features in depth.
 - [How-to guides](../how-to/index.md), for one task at a time.

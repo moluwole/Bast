@@ -53,6 +53,8 @@ class Settings(BaseSettings):
     database_lock_timeout: Annotated[float | None, AfterValidator(_lock_timeout)] = None
     """Seconds a statement may wait on a lock before it fails (`DATABASE_LOCK_TIMEOUT`); unset: the database's own
     default (SQL Server waits forever). MySQL and MariaDB round up to whole seconds."""
+    ready_timeout: float = Field(default=2, gt=0, allow_inf_nan=False)
+    """Seconds `/ready` waits for its dependency checks before it answers 503 (`READY_TIMEOUT`)."""
     access_token_ttl: int = 900
     refresh_token_ttl: int = 2_592_000
     mcp_token_default_ttl_days: int = Field(default=90, ge=1, le=3650)

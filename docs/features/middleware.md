@@ -98,6 +98,12 @@ door runs is logged:
 INFO:shop:greet via rest by anonymous None took 0.000s
 ```
 
+!!! note "With `observability` on"
+    The `observability` feature puts its own `X-Request-ID` on every response and replaces any header of
+    that name your middleware adds, so `RequestId` above has no visible effect. Drop it, or name your
+    header something else, when you turn the feature on. See [The request
+    id](../deployment/observability.md#the-request-id).
+
 Without a logging configuration Python drops `INFO` records, so `logging.basicConfig` above is what makes
 the line appear. For a real deployment, configure logging as [Logging and health
 checks](../deployment/observability.md#configure-logging) shows.
@@ -351,11 +357,15 @@ and it may change. In your app, use `middleware=` and `action_middleware=`.
 
 ## What builds on this
 
-CORS, rate limiting and observability are planned as middleware on this API: CORS as request
-middleware answering preflight requests before routing, per-caller rate limits as action middleware, and
-request ids, timing and tracing spans across both layers. None of them is built yet (see [Not in Bast
-yet](../project/not-yet.md)). Until then, add them yourself as above. For CORS, Starlette's own class
-works as it is:
+The [`observability` feature](../deployment/observability.md) is built on this API. It adds a request
+middleware, the outermost of the features', that gives each HTTP request an id, a span and a duration,
+and an action middleware, the outermost of the features', that gives each action a span and a duration.
+Your own middleware runs inside both.
+
+CORS and rate limiting are planned as middleware on this API: CORS as request middleware answering
+preflight requests before routing, and per-caller rate limits as action middleware. Neither is built
+yet (see [Not in Bast yet](../project/not-yet.md)). Until then, add them yourself as above. For CORS,
+Starlette's own class works as it is:
 
 ```python
 from starlette.middleware.cors import CORSMiddleware

@@ -115,10 +115,17 @@ settings in your own code, call `bast.settings.get_settings()`.
 | `SPACES_ENDPOINT` | text | none | `storage` | A custom S3-compatible endpoint, such as MinIO |
 | `SPACES_PATH_STYLE` | true or false | `false` | `storage` | Put the bucket in the URL path, not the host name. For a MinIO endpoint without a domain |
 
+## Observability
+
+| Variable | Type | Default | Used by | Description |
+|---|---|---|---|---|
+| `READY_TIMEOUT` | number above 0 | `2` | `observability` | Seconds `GET /ready` waits for each dependency check (database, Redis) before it answers `503`. `0`, a negative number, `nan` and `inf` are refused at start-up, for every app, with or without the feature |
+
 ## Which settings each feature needs
 
 | Feature | Needs |
 |---|---|
+| `observability` | Nothing (the `otel` extra must be installed) |
 | `database` | `DATABASE_URL` |
 | `auth` | `APP_KEY` of at least 32 bytes |
 | `organizations` | Nothing of its own (needs `auth`) |

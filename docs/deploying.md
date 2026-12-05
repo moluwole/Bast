@@ -6,7 +6,7 @@ app, worker and scheduler commands and the migrations below were run, in order, 
 to completion; the output shown is what they printed.
 
 In this section: this page, then [Configuration and secrets](deployment/configuration.md),
-[Reverse proxy and HTTPS](deployment/reverse-proxy.md), [Logging and health checks](deployment/observability.md)
+[Reverse proxy and HTTPS](deployment/reverse-proxy.md), [Observability](deployment/observability.md)
 and the [Production checklist](deployment/checklist.md).
 
 A deployed Bast app is up to three kinds of process, all started from the same code and the same
@@ -46,7 +46,7 @@ Where each part is covered:
 |---|---|
 | Settings and secrets | [Configuration and secrets](deployment/configuration.md) |
 | TLS, rate limits, CORS | [Reverse proxy and HTTPS](deployment/reverse-proxy.md) |
-| Logs, `/health`, what to monitor | [Logging and health checks](deployment/observability.md) |
+| Logs, `/health`, what to monitor | [Observability](deployment/observability.md) |
 | Everything, as a list | [Production checklist](deployment/checklist.md) |
 | A container image | [Deploy with Docker](how-to/docker.md) |
 
@@ -129,7 +129,7 @@ Bast does not. [Reverse proxy and HTTPS](deployment/reverse-proxy.md) has exampl
   must answer its preflight requests and add the headers.
 
 The proxy can check that the process is alive with `GET /health`. It answers `200` whenever the app is
-serving and does not test the database or Redis; see [Logging and health checks](deployment/observability.md#the-health-endpoint).
+serving and does not test the database or Redis. With the `observability` feature on, `GET /ready` does, so use it as the readiness probe; see [Observability](deployment/observability.md#the-health-and-ready-endpoints).
 
 ## Workers
 
@@ -206,7 +206,7 @@ For everything Bast does not do yet, see [Known limitations](limitations.md) and
 
 - [Configuration and secrets](deployment/configuration.md)
 - [Reverse proxy and HTTPS](deployment/reverse-proxy.md)
-- [Logging and health checks](deployment/observability.md)
+- [Observability](deployment/observability.md)
 - [Production checklist](deployment/checklist.md)
 - [Deploy with Docker](how-to/docker.md)
 - [The Panther CLI](cli/index.md)

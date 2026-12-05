@@ -10,7 +10,7 @@ promise or a date. If a page elsewhere in these docs describes something as work
 |---|---|
 | **Notifications** (a feature for telling users about events, on top of mail and jobs) | Nothing. Send [mail](../features/mail.md) from an action, or queue a [job](../features/jobs.md). |
 | **Reports** (a feature for building and delivering reports) | Nothing. Write an action that returns the data, or a [scheduled job](../features/scheduling.md) that produces it. |
-| **Approval, OAuth and MCP tokens for the tool door** (a pending-approval step for mutating tools, OAuth sign-in for MCP clients, personal MCP tokens) | The [`mcp` feature](../features/mcp.md) serves marked actions as tools now; a mutating tool runs straight away, and a client uses an access token or API key. See [AI safety](../ai-safety.md). |
+| **Approval and OAuth for the tool door** (a pending-approval step for mutating tools, OAuth sign-in for MCP clients) | The [`mcp` feature](../features/mcp.md) serves marked actions as tools now; a mutating tool runs straight away, and a client uses a [personal MCP token](../features/mcp-tokens.md), an access token or an API key. See [AI safety](../ai-safety.md). |
 
 Only eight features exist: `database`, `auth`, `organizations`, `audit`, `jobs`, `mail`,
 `storage` and `mcp`.

@@ -252,4 +252,4 @@ tells a caller the account exists. Bast has no rate limiting; put one in front o
   [send an email](../how-to/send-email.md), [test auth and tenancy](../testing/auth-and-tenancy.md).
 - Concepts: [policies](../policies.md),
   [authentication and policies](../architecture/auth-and-policies.md),
-  [organizations](organizations.md).
+  [organizations](organizations.md), [personal MCP tokens](mcp-tokens.md) (with `mcp`).

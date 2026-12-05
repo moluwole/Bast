@@ -20,7 +20,7 @@ are emitted. Nothing is skipped or weakened because the caller is an agent.
 So the worst case is bounded: **an agent can do what the person whose credentials it holds could already do**,
 and nothing more. It cannot reach another organization's records or get past a policy, and through `/mcp` it can call
 only the actions you marked as tools. But the credential it holds is not limited to `/mcp`: the same
-access token or API key works on REST and GraphQL, so treat it as the user's full credential. Its calls are audited with `via = "tool"` when the `audit` feature is on and the action changes data
+access token or API key works on REST and GraphQL, so treat it as the user's full credential. A [personal MCP token](features/mcp-tokens.md) is the exception on that side: it works on `/mcp` only. It is still the user's full rights there, nothing narrower. Its calls are audited with `via = "tool"` when the `audit` feature is on and the action changes data
 (or sets `audit_reads`), so you can tell them from the same user's REST calls.
 
 What this does not do:
@@ -39,6 +39,18 @@ What this does not do:
   person's own login.
 - A credential has no read-only mode and no per-tool permissions: the agent has all of its user's rights.
   Give an agent a user or API key whose role is as narrow as the job.
+- **A personal MCP token narrows nothing.** It is the person's own rights in one organization, only reachable
+  through `/mcp`. Every new personal token expires (90 days unless you pass `expires_in_days`, or the operator
+  changes `MCP_TOKEN_DEFAULT_TTL_DAYS`). Tokens created before that rule may have no expiry: list your tokens
+  and revoke and re-create any that show `expires_at: null`. Name it after the client, pick a shorter expiry when the client is
+  short-lived, and revoke it when that client is no longer used. Signing out everywhere does not cut it off:
+  revoke it yourself.
+- **Remaining risk: a stolen sign-in token can mint a personal token.** Someone holding a stolen short-lived
+  access token can create a personal MCP token without the password. That token stays valid until its expiry
+  (90 days by default), survives a password reset, and nobody is notified. The person creating the token picks
+  its lifetime, up to 3650 days, so someone holding a stolen sign-in token can choose the maximum. To cut it off, revoke the token.
+  This is a deliberate decision: creating a token does not ask for the password again, and a password reset
+  does not revoke personal tokens. After a suspected compromise, list and revoke the person's personal tokens.
 
 ## Which actions to mark as tools
 
@@ -62,11 +74,12 @@ what the action changes and what it does not undo, so the model, and anyone read
 A few habits help, none of them enforced by Bast:
 
 - Start with read-only tools and add mutating ones one at a time.
-- Give agents their own users or API keys with narrow roles, so the audit log shows which agent acted.
+- Give agents their own users or API keys with narrow roles, so the audit log shows which agent acted. For a
+  person's own AI client, a named personal token does the same job: the audit entry's `credential` is its name.
 - Review the audit entries with `via = "tool"`, and treat content from outside the app (uploads, imported
   text, messages from customers) as untrusted whenever an agent reads it.
 
 ## Not built
 
-Human approval for chosen actions, MCP resources and prompts, and OAuth sign-in for MCP clients are not
-built. Until they exist, the guarantee above and your choice of what to mark are your protection.
+Human approval for chosen actions, MCP resources and prompts, and OAuth sign-in for MCP clients (personal
+tokens are the sign-in until then) are not built. Until they exist, the guarantee above and your choice of what to mark are your protection.

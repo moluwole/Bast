@@ -48,6 +48,6 @@ See [the database feature](../features/database.md).
 
 ## Not here yet
 
-Bast has no guide for CORS or rate limiting, because it has no such feature yet: see
+Bast has no guide for rate limiting, because it has no such feature yet: see
 [Not in Bast yet](../project/not-yet.md). Missing a guide you need? Open an issue
 on the [repository](https://github.com/moluwole/Bast/issues).

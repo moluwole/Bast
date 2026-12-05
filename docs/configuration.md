@@ -143,7 +143,7 @@ and `SPACES_PATH_STYLE` are not in it). The tables below explain them all.
 |---|---|---|
 | `APP_NAME` | `Bast` | The app's name. Bast itself does not use it yet; your code can read it |
 | `APP_KEY` | none | Signs access tokens, signed links and job envelopes. At least 32 bytes. See [`APP_KEY`](#app_key) |
-| `DEBUG` | `false` | Reserved: nothing in Bast reads it yet, so it changes nothing. Error details are never sent to clients either way |
+| `DEBUG` | `false` | Local development: turns on the GraphiQL playground (see `GRAPHQL_IDE`). `panther new` sets it to `true` in the project's `.env`, not in `.env.example`; keep it off in production. Error details are never sent to clients either way |
 
 ### Database
 
@@ -183,7 +183,7 @@ and `SPACES_PATH_STYLE` are not in it). The tables below explain them all.
 | `GRAPHQL_MAX_DEPTH` | `10` | Deepest selection nesting a GraphQL query may have |
 | `GRAPHQL_MAX_ROOT_FIELDS` | `20` | Most root fields in one GraphQL operation |
 | `GRAPHQL_MAX_RELATION_LOADS` | `2000` | Most relation fields one GraphQL request may load |
-| `GRAPHQL_IDE` | `false` | Serve the GraphiQL page at `GET /graphql` |
+| `GRAPHQL_IDE` | follows `DEBUG` | Serve the GraphiQL page at `GET /graphql`. Unset or empty, it follows `DEBUG`; `true` or `false` overrides it. Queries are never served over `GET` either way |
 
 ### Reading settings in your code
 
@@ -253,7 +253,7 @@ an extra you install alongside Bast:
 Bast is not on PyPI yet, so while you install from a checkout, the extra goes on the editable
 install instead: `pip install -e ".[postgres]"` from the checkout.
 
-SQLite is fine for development and small single-server apps. PostgreSQL, MySQL 8.0.13+, MariaDB
+SQLite is fine for development and small single-server apps. PostgreSQL, MySQL 8.0.24+, MariaDB
 10.6+ and SQL Server 2017+ are supported for production. A password that contains `@` or other
 URL-special characters must be percent-encoded (`urllib.parse.quote_plus`). Per-database notes,
 such as SQL Server's snapshot-isolation requirement and MySQL's `utf8mb4`, are in

@@ -134,6 +134,7 @@ Generating .../migrations/versions/20261203_f9b97e4d09b1_initial.py ...  done
 Created migrations/versions/20261203_f9b97e4d09b1_initial.py
 Migrated to head
 APP_URL is still the default (http://127.0.0.1:8000): the links of local disk 'local' point there. Set APP_URL to where the app is reached
+GraphiQL playground: http://127.0.0.1:8000/graphql
 [INFO] Starting granian (main PID: 41502)
 [INFO] Listening at: http://127.0.0.1:8000
 [INFO] Spawning worker-1 with PID: 41505
@@ -148,6 +149,10 @@ your machine the default is right; set `APP_URL` in `.env` when the app runs any
 `migration:create` writes a migration for the difference between your models and the database;
 `migration:run` applies it. Leave the server running and use a second terminal for the rest (it listens
 on port 8000; `--port` changes that). In the second terminal, `cd` into `myshop` again.
+
+Open <http://127.0.0.1:8000/graphql> in a browser for the GraphiQL playground: `panther new` set
+`DEBUG=true` in `.env`, and the playground follows `DEBUG` unless `GRAPHQL_IDE` says otherwise. Keep
+`DEBUG` off in production.
 
 ## 4. Register, and create some data over REST
 

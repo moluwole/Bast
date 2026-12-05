@@ -65,3 +65,42 @@ def test_configure_settings_overrides() -> None:
     s = Settings(app_name="configured")
     configure_settings(s)
     assert get_settings() is s
+
+
+@pytest.mark.parametrize(
+    ("env", "enabled"),
+    [
+        ({}, False),
+        ({"DEBUG": "false"}, False),
+        ({"DEBUG": "true"}, True),
+        ({"DEBUG": "true", "GRAPHQL_IDE": ""}, True),
+        ({"DEBUG": "false", "GRAPHQL_IDE": ""}, False),
+        ({"DEBUG": "true", "GRAPHQL_IDE": "false"}, False),
+        ({"DEBUG": "false", "GRAPHQL_IDE": "true"}, True),
+        ({"GRAPHQL_IDE": "true"}, True),
+    ],
+)
+def test_graphql_ide_follows_debug_unless_set(
+    env: dict[str, str], enabled: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unset (or empty) GRAPHQL_IDE follows DEBUG; an explicit true or false wins."""
+    monkeypatch.delenv("DEBUG", raising=False)
+    monkeypatch.delenv("GRAPHQL_IDE", raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    assert Settings().graphql_ide_enabled is enabled
+
+
+def test_graphql_ide_follows_debug_from_dotenv(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("DEBUG", raising=False)
+    monkeypatch.delenv("GRAPHQL_IDE", raising=False)
+    (tmp_path / ".env").write_text("DEBUG=true\n# GRAPHQL_IDE=false\n")
+    monkeypatch.chdir(tmp_path)
+    s = Settings()
+    assert s.graphql_ide is None and s.graphql_ide_enabled is True
+
+
+def test_graphql_ide_from_constructor() -> None:
+    assert Settings(debug=True).graphql_ide_enabled is True
+    assert Settings(debug=True, graphql_ide=False).graphql_ide_enabled is False
+    assert Settings(debug=False, graphql_ide=True).graphql_ide_enabled is True

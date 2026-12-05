@@ -97,6 +97,32 @@ def test_new_project_starts_with_no_features_and_serves(tmp_path: Path, monkeypa
     assert served.stdout.strip() == "200"
 
 
+def test_new_project_env_turns_debug_on_and_example_keeps_it_off(new_project: Path) -> None:
+    """The local .env is for development (DEBUG=true, so the GraphiQL playground is on); .env.example is the
+    template for every other environment and keeps DEBUG off. Otherwise .env is .env.example with a key."""
+    env = (new_project / ".env").read_text()
+    example = (new_project / ".env.example").read_text()
+    assert re.search(r"^DEBUG=true$", env, re.M)
+    assert not re.search(r"^#? ?DEBUG=false$", env, re.M)
+    assert re.search(r"^# DEBUG=false$", example, re.M)
+    assert not re.search(r"^DEBUG=", example, re.M)
+    assert re.search(r"^# GRAPHQL_IDE=", env, re.M)  # unset: follows DEBUG
+    normalized = re.sub(r"^APP_KEY=\S+$", "APP_KEY=", env, flags=re.M)
+    normalized = re.sub(r"^DEBUG=true$", "# DEBUG=false", normalized, flags=re.M)
+    assert normalized == example
+
+
+def test_new_project_serves_the_graphql_playground(new_project: Path) -> None:
+    """Out of the box (DEBUG=true in .env, GRAPHQL_IDE unset) GET /graphql is the GraphiQL page."""
+    check = (
+        'page = client.get("/graphql", headers={"Accept": "text/html"}); '
+        'print(page.status_code, "graphiql" in page.text.lower())'
+    )
+    served = _python(new_project, SERVE.format(checks=check))
+    assert served.returncode == 0, served.stderr
+    assert served.stdout.strip() == "200 True"
+
+
 def test_new_refuses_non_empty_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(tmp_path)
     (tmp_path / "acme").mkdir()

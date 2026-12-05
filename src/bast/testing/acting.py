@@ -13,7 +13,7 @@ an app without `auth`) loads none of them.
 
 import asyncio
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Final, Literal
 from uuid import uuid4
 
@@ -41,12 +41,13 @@ Kind = Literal["client", "system", "anonymous", "user", "api_key"]
 @dataclass(frozen=True)
 class TestApiKey:
     """An API key made by `client.api_keys.create`: its row (`model`, holding only the secret's
-    hash) and the plain `secret`, which is what `as_api_key` sends."""
+    hash) and the plain `secret`, which is what `as_api_key` sends. The secret is left out of its
+    repr (and so of `Acting`'s), which pytest prints in failures and CI keeps in its logs."""
 
     __test__ = False  # not a pytest test class
 
     model: "ApiKey"
-    secret: str
+    secret: str = field(repr=False)
 
 
 @dataclass(frozen=True)
@@ -130,8 +131,9 @@ async def organization_of(app: "Bast", acting: Acting) -> int | None:
 
 
 async def internal_caller(app: "Bast", spec: ActionSpec, acting: Acting) -> Caller:
-    """Who an internal call of `spec` runs as, for a user, an API key or no one: the caller the doors
-    resolve from `acting`'s headers (`bast.doors.resolve_caller`; it raises their errors). A system
+    """Who an internal call of `spec` runs as, for a user, an API key or no one: the caller the REST and
+    GraphQL doors resolve from `acting`'s headers (`bast.doors.resolve_caller` with the installed caller
+    steps, `Hooks.callers`, not the MCP door's `Hooks.tool_callers`; it raises their errors). A system
     actor (the client's own, `as_system`) has no headers: the client runs it as it is."""
     headers = await caller_headers(app, acting)
     return await resolve_caller(spec, Headers(headers=headers), app.settings)

@@ -14,6 +14,7 @@ from bast.auth.tokens import hash_token
 from bast.errors import ConfigurationError
 from bast.organizations.models import Membership, Organization
 from bast.testing import ALL_DOORS, TestApiKey, TestClient, Via
+from bast.testing.acting import Acting, caller_headers
 from bast.testing.doors import rest_routes
 
 BARE = "tests.apps.bare"
@@ -142,7 +143,14 @@ async def test_views_do_not_share_caller(auth_client: TestClient) -> None:
         assert (await as_ada.call("who_am_i", via=via)).ok()["id"] == str(ada.id)
         assert (await as_bob.call("who_am_i", via=via)).ok()["id"] == str(bob.id)
         assert (await as_ada.call("who_am_i", via=via)).ok()["id"] == str(ada.id)
-    assert (await as_bob.rest.get("/api/memos/1")).status_code == 404
+    memo = (await as_ada.call("write_memo", {"text": "Ada's"})).ok()
+    for via in ALL_DOORS:
+        assert (await as_bob.call("get_memo", {"memo_id": memo["id"]}, via=via)).failed_with("not_found"), via
+        assert (await as_ada.call("get_memo", {"memo_id": memo["id"]}, via=via)).ok()["text"] == "Ada's", via
+    get_memo = rest_routes(auth_client.app)["get_memo"]
+    path = get_memo.path.replace("{id}", str(memo["id"]))
+    assert (await as_bob.rest.request(get_memo.method, path)).status_code == 404
+    assert (await as_ada.rest.request(get_memo.method, path)).status_code == 200
     # The client itself is unchanged: anonymous over HTTP, the system actor "test" inside.
     assert (await auth_client.call("who_am_i")).failed_with("forbidden")
     assert (await auth_client.call("who_am_i", via="internal")).ok()["id"] == "test"
@@ -231,6 +239,23 @@ async def test_api_keys_create_stores_only_the_hash(auth_client: TestClient) -> 
         await auth_client.api_keys.create()
 
 
+async def test_no_secret_or_token_in_any_repr(auth_client: TestClient) -> None:
+    """pytest prints reprs in failures, and CI keeps them: the key's secret and the user's access token stay out."""
+    acme = await auth_client.orgs.create("Acme")
+    key = await auth_client.api_keys.create(org=acme)
+    ada = await auth_client.users.create(email="ada@example.test", org=acme)
+    as_key, as_ada = auth_client.as_api_key(key), auth_client.as_user(ada)
+    token = (await caller_headers(auth_client.app, Acting(kind="user", user=ada)))["Authorization"].removeprefix("Bearer ")
+    sent = (await as_ada.rest.get("/nowhere")).request.headers["authorization"]
+
+    assert sent.startswith("Bearer ")
+    for shown in (repr(key), repr(Acting(kind="api_key", key=key)), repr(as_key), repr(as_key.in_org(acme))):
+        assert key.secret not in shown
+    for shown in (repr(Acting(kind="user", user=ada)), repr(as_ada), repr(as_ada.in_org(acme))):
+        assert token not in shown and sent.removeprefix("Bearer ") not in shown
+        assert ada.password_hash not in shown
+
+
 async def test_api_key_view_sends_the_key_header(auth_client: TestClient) -> None:
     key = await auth_client.api_keys.create(org=await auth_client.orgs.create("Acme"))
     response = await auth_client.as_api_key(key).rest.get("/nowhere")
@@ -239,13 +264,16 @@ async def test_api_key_view_sends_the_key_header(auth_client: TestClient) -> Non
     assert "authorization" not in response.request.headers
 
 
-async def test_seed_helpers_need_their_features(client: TestClient, plain_auth_client: TestClient) -> None:
+async def test_seed_helpers_need_the_auth_feature(client: TestClient) -> None:
     with pytest.raises(ConfigurationError, match="'auth'"):
         await client.users.create()
     with pytest.raises(ConfigurationError, match="'auth'"):
         await client.api_keys.create()
     with pytest.raises(ConfigurationError, match="'organizations'"):
         await client.orgs.create("Acme")
+
+
+async def test_seed_helpers_need_the_organizations_feature(plain_auth_client: TestClient) -> None:
     with pytest.raises(ConfigurationError, match="'organizations'"):
         await plain_auth_client.orgs.create("Acme")
     with pytest.raises(ConfigurationError, match="'organizations'"):

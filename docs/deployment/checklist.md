@@ -89,8 +89,9 @@ a feature apply only when that feature is on in `config/app.py`.
 
 - [ ] Logging is configured for the `bast` logger and goes somewhere you read, and tracebacks in it
       are kept private. [Configure logging](observability.md#configure-logging)
-- [ ] The load balancer uses `GET /health`, and you know it checks only that the process is alive, not the
-      database or Redis. [The health endpoint](observability.md#the-health-endpoint)
+- [ ] The load balancer uses `GET /health` for liveness, and you know it checks only that the process is
+      alive, not the database or Redis. With `observability` on, readiness uses `GET /ready`, which does.
+      [The health and ready endpoints](observability.md#the-health-and-ready-endpoints)
 - [ ] You watch the 5xx and 503 rates, the worker and scheduler processes and Redis.
       [What to monitor](observability.md#what-to-monitor)
 
@@ -111,4 +112,4 @@ a feature apply only when that feature is on in `config/app.py`.
 - [Deploying](../deploying.md)
 - [Configuration and secrets](configuration.md)
 - [Reverse proxy and HTTPS](reverse-proxy.md)
-- [Logging and health checks](observability.md)
+- [Observability](observability.md)

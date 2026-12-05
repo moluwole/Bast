@@ -132,10 +132,17 @@ a JSON list. See [Call Bast from a browser (CORS)](../how-to/cors.md).
 | `CORS_EXPOSED_HEADERS` | list | `Retry-After` | every app | The response headers a page may read. Each must be a header token; `*` alone exposes every response header |
 | `CORS_MAX_AGE` | integer, 0 or more | `600` | every app | Seconds a browser may cache a preflight answer |
 
+## Observability
+
+| Variable | Type | Default | Used by | Description |
+|---|---|---|---|---|
+| `READY_TIMEOUT` | number above 0 | `2` | `observability` | Seconds `GET /ready` waits for each dependency check (database, Redis) before it answers `503`. `0`, a negative number, `nan` and `inf` are refused at start-up, for every app, with or without the feature |
+
 ## Which settings each feature needs
 
 | Feature | Needs |
 |---|---|
+| `observability` | Nothing (the `otel` extra must be installed) |
 | `database` | `DATABASE_URL` |
 | `auth` | `APP_KEY` of at least 32 bytes |
 | `organizations` | Nothing of its own (needs `auth`) |

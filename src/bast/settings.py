@@ -22,6 +22,12 @@ def _lock_timeout(value: float | None) -> float | None:
     return value
 
 
+def _verification_url(value: str | None) -> str | None:
+    if value is not None and value.count("{token}") != 1:
+        raise ValueError("EMAIL_VERIFICATION_URL must contain {token} exactly once")
+    return value
+
+
 def _empty_is_unset(value: object) -> object:
     """`GRAPHQL_IDE=` (an empty value) reads as unset rather than as an invalid boolean."""
     return None if isinstance(value, str) and not value.strip() else value
@@ -55,6 +61,14 @@ class Settings(BaseSettings):
     default (SQL Server waits forever). MySQL and MariaDB round up to whole seconds."""
     access_token_ttl: int = 900
     refresh_token_ttl: int = 2_592_000
+    email_verification: Literal["off", "optional", "required"] = "off"
+    """Email verification (`EMAIL_VERIFICATION`, the `auth` feature with `mail`): `off`; `optional` (a
+    verification email is sent, nothing is blocked); `required` (an unverified user cannot sign in)."""
+    email_verification_url: Annotated[str | None, AfterValidator(_verification_url)] = None
+    """The link mailed to verify an address (`EMAIL_VERIFICATION_URL`), containing `{token}` exactly once; unset,
+    the mail carries the token alone."""
+    email_verification_ttl: int = Field(default=86400, ge=60)
+    """Seconds a verification token stays valid (`EMAIL_VERIFICATION_TTL`, a day; at least 60)."""
     organization_header: str = "X-Organization"
     max_page_size: int = 100
     default_page_size: int = 25

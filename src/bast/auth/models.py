@@ -28,6 +28,9 @@ class User(Model):
     `session_generation` signs it out everywhere: every refresh and access token carries the generation
     it was issued in, and one of another generation is refused. A password reset and refresh-token reuse
     increment it. NULL (a row from before the column) counts as 0.
+
+    `email_verified` is NULL for an account that predates email verification (or was made with it off):
+    verified is `email_verified is not False`, so only an explicit False is unverified (`email_verified()`).
     """
 
     email: str = field(unique=True, max_length=320)
@@ -35,10 +38,16 @@ class User(Model):
     name: str
     is_active: bool = True
     session_generation: int | None = field(default=0, hidden=True, read_only=True)
+    email_verified: bool | None = field(default=None, read_only=True)
 
     class Meta:
         global_model = True
         requires = ("auth",)
+
+
+def email_verified(user: User) -> bool:
+    """Whether the user's email counts as verified: anything but an explicit False (NULL: from before verification)."""
+    return user.email_verified is not False
 
 
 class RefreshToken(Model):
@@ -65,6 +74,24 @@ class PasswordReset(Model):
 
     user: User
     user_id: int
+    token_hash: str = field(unique=True, hidden=True, max_length=64)
+    expires_at: datetime
+    used_at: datetime | None = None
+
+    class Meta:
+        global_model = True
+        requires = ("auth",)
+
+
+class EmailVerification(Model):
+    """A single-use email verification token; only the sha256 hex of the token is stored.
+
+    `email` is the address the token was sent to: it verifies only while the user's email is still that one.
+    """
+
+    user: User
+    user_id: int
+    email: str = field(max_length=320)
     token_hash: str = field(unique=True, hidden=True, max_length=64)
     expires_at: datetime
     used_at: datetime | None = None

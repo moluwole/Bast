@@ -33,7 +33,7 @@ from bast.auth.actions import (
     RequestPasswordReset,
     ResetPassword,
 )
-from bast.auth.models import ApiKey, PasswordReset, RefreshToken, User, UserRole
+from bast.auth.models import ApiKey, EmailVerification, PasswordReset, RefreshToken, User, UserRole
 from bast.auth.policies import MANAGER_ROLES  # importing it registers "members.invite", "api_keys.create"
 from bast.auth.passwords import hash_password, verify_password
 from bast.auth.request import AuthStep, Headers, resolve_request
@@ -53,6 +53,7 @@ __all__ = [
     "AssignRole",
     "AuthStep",
     "CreateApiKey",
+    "EmailVerification",
     "Headers",
     "Login",
     "Logout",

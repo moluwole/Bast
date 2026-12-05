@@ -292,6 +292,17 @@ async def test_without_organizations_token_carries_app_wide_roles(roleshop: Bast
     assert (await quick(roleshop, bearer(token)))["code"] == "unauthenticated"
 
 
+async def test_without_organizations_an_expired_token_is_refused(roleshop: Bast) -> None:
+    async with context(actor=SYSTEM, org=None):
+        ada = User(email="ada@x.io", password_hash=hash_password("correct horse battery"), name="Ada")
+        await ada.save()
+    expired = await make_token(ada.id, None, expires_at=datetime.now(UTC) - timedelta(microseconds=1))
+    refused = await quick(roleshop, bearer(expired))
+    assert (refused["code"], refused["message"]) == ("unauthenticated", "Invalid MCP token")
+    later = await make_token(ada.id, None, name="later", expires_at=datetime.now(UTC) + timedelta(minutes=5))
+    assert await quick(roleshop, bearer(later)) == as_user(ada.id, (), None)
+
+
 # --- the app's own MCP caller steps ---------------------------------------------------------------------
 
 

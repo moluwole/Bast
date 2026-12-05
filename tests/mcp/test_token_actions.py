@@ -235,3 +235,65 @@ def test_token_actions_are_never_tools(shop: Bast) -> None:
 
 def test_list_does_not_mutate(shop: Bast) -> None:
     assert action_registry["list_mcp_tokens"].mutates is False
+
+
+# --- an app without organizations -------------------------------------------------------------------------
+
+
+@pytest.fixture
+async def roleshop(tmp_path: Path, fresh_process: None) -> AsyncIterator[Bast]:
+    """tests/apps/roleshop.py (database, auth, audit: no organizations) with `mcp`."""
+    sys.modules.pop("tests.apps.roleshop", None)
+    url = os.environ.get("TEST_DATABASE_URL") or f"sqlite+aiosqlite:///{tmp_path}/roles.db"
+    app = Bast(
+        modules=["tests.apps.roleshop"],
+        features=["database", "auth", "audit", "mcp"],
+        settings=Settings(database_url=url, app_key=SECRET),
+    )
+    engine = app.database.engine
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(registry.metadata.create_all)
+        yield app
+    finally:
+        async with engine.begin() as conn:
+            await conn.run_sync(registry.metadata.drop_all)
+        await engine.dispose()
+        bast_db.reset()
+
+
+async def _two_users() -> tuple[int, int]:
+    async with context(actor=SYSTEM, org=None):
+        ada = User(email="ada@x.io", password_hash=hash_password("correct horse battery"), name="Ada")
+        bo = User(email="bo@x.io", password_hash=hash_password("correct horse battery"), name="Bo")
+        await ada.save()
+        await bo.save()
+        return ada.id, bo.id
+
+
+async def test_without_organizations_create_list_and_revoke_my_own_tokens(roleshop: Bast) -> None:
+    ada_id, bo_id = await _two_users()
+    ada, bo = user(ada_id, None), user(bo_id, None)
+    made = await create(roleshop, ada)
+    assert made.status_code == 200, made.text
+    assert "organization_id" not in made.json()
+    assert SHAPE.fullmatch(made.json()["token"])
+    theirs = (await create(roleshop, bo)).json()["id"]
+    assert [item["id"] for item in await listed(roleshop, ada)] == [made.json()["id"]]
+    refused = await revoke(roleshop, ada, theirs)
+    assert refused.json()["error"]["code"] == "not_found", refused.text
+    assert [row.id for row in await rows(id=theirs)] == [theirs]
+    assert (await revoke(roleshop, ada, made.json()["id"])).json() == {"ok": True}
+    assert await listed(roleshop, ada) == []
+    assert [item["id"] for item in await listed(roleshop, bo)] == [theirs]
+
+
+async def test_without_organizations_token_names_are_unique_per_user(roleshop: Bast) -> None:
+    ada_id, bo_id = await _two_users()
+    ada = user(ada_id, None)
+    assert (await create(roleshop, ada)).status_code == 200
+    refused = await create(roleshop, ada)
+    assert refused.json()["error"]["code"] == "validation_error", refused.text
+    assert set(refused.json()["error"]["details"]) == {"name"}
+    assert len(await rows(user_id=ada_id)) == 1
+    assert (await create(roleshop, user(bo_id, None))).status_code == 200

@@ -38,7 +38,7 @@ imported. With no features, Bast is a plain action server, with no database and 
 | `jobs` | background jobs, progress, schedules | `REDIS_URL` and `Bast[jobs]`, or `QUEUE_DRIVER=memory` |
 | `mail` | outgoing mail through named mailers | nothing for the console mailer; a from address and credentials to deliver. With `jobs` on too (mail is then sent from the queue): `APP_KEY` (32+ bytes) and `Bast[jobs]`, because queued mail is signed and encrypted with the key |
 | `storage` | files on named disks with expiring links | `APP_KEY` for the local disk; `Bast[s3]` for S3-compatible disks |
-| `mcp` | actions marked `tool = True` served to AI agents as tools at `/mcp` ([details](features/mcp.md)) | `Bast[mcp]`, and an ASGI server that runs the app's lifespan |
+| `mcp` | actions marked `tool = True` served to AI agents as tools at `/mcp` ([details](features/mcp.md)); with `auth`, people can create personal tokens for their AI clients ([details](features/mcp-tokens.md)) | `Bast[mcp]`, and an ASGI server that runs the app's lifespan |
 
 Order in the list does not matter. Bast always loads features in dependency order. Each feature's
 full story is in [Features](features/index.md).
@@ -74,7 +74,7 @@ Set the database URL in `.env`. A SQLite file needs no server, which suits devel
 echo 'DATABASE_URL=sqlite+aiosqlite:///notes.db' >> .env
 ```
 
-The `auth` feature brings its own tables: users, refresh tokens, API keys and roles. Create them
+The `auth` feature brings its own tables: users, refresh tokens, API keys and roles (and, with `mcp` on too, personal MCP tokens). Create them
 with a migration ([Models](models.md#migrations) explains migrations), and start the server:
 
 ```sh
@@ -163,6 +163,7 @@ and `SPACES_PATH_STYLE` are not in it). The tables below explain them all.
 |---|---|---|
 | `ACCESS_TOKEN_TTL` | `900` | Seconds an access token is valid (15 minutes) |
 | `REFRESH_TOKEN_TTL` | `2592000` | Seconds a refresh token is valid (30 days) |
+| `MCP_TOKEN_DEFAULT_TTL_DAYS` | `90` | Days a personal MCP token lasts when created without `expires_in_days` (`mcp` with `auth`). Must be 1 to 3650; every token expires |
 | `ORGANIZATION_HEADER` | `X-Organization` | The request header that names the organization (`organizations` feature) |
 | `DEFAULT_PAGE_SIZE` | `25` | Items per page when a list call does not say |
 | `MAX_PAGE_SIZE` | `100` | The most items one page may hold |

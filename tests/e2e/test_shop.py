@@ -14,9 +14,7 @@ from typing import Any
 import pytest
 
 from bast import AuditEntry, Bast, on, run_action
-from bast import graphql as graphql_door
-from bast import rest as rest_door
-from bast.mcp import door as tool_door
+from bast import doors as bast_doors
 from bast._context import context, system
 from bast.jobs import run_pending
 from bast.mail.transports.memory import MemoryTransport
@@ -348,9 +346,7 @@ async def test_concurrent_requests_different_orgs(
         finally:
             in_flight -= 1
 
-    monkeypatch.setattr(rest_door, "run_action", counted)
-    monkeypatch.setattr(graphql_door, "run_action", counted)
-    monkeypatch.setattr(tool_door, "run_action", counted)
+    monkeypatch.setattr(bast_doors, "run_action", counted)  # every door runs actions through `run_served`
 
     results = await asyncio.gather(*(door.call("list_orders", auth) for _, auth in callers))
 

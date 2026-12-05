@@ -42,7 +42,8 @@ on which actions or other types use them: an `A`/`B` cycle is always `AInput.b: 
 type, is a `ConfigurationError`.
 
 Every action field: the request's caller (resolved at most once per request for public fields
-and once for the others, see `_RequestContext`) -> `run_action(..., via="graphql")`. Relation fields load through
+and once for the others, see `_RequestContext`) -> `run_served(..., via="graphql")` (`run_action` inside the
+action middleware, see `bast.middleware`, once per root field). Relation fields load through
 `Model.related()` inside a new context (an ordinary one; resolvers only read) for the same actor and organization as the field that
 produced the parent, so organization scoping and policy scopes apply exactly as they do to a
 top-level query; the target's own `get` (or `list`) policy is checked too. A record hidden by
@@ -122,11 +123,11 @@ from bast.doors import (
     error_details,
     is_public,
     resolve_caller,
+    run_served,
     served,
 )
 from bast.errors import BastError, Busy, ConfigurationError, InvalidInput
 from bast.hooks import Caller
-from bast.pipeline import run_action
 from bast.serialization import to_jsonable
 from bast.settings import Settings
 
@@ -1093,8 +1094,10 @@ class _Builder:
             request = cast(_RequestContext, info.context)
             try:
                 caller = await request.caller(spec)
-                result = await run_action(
-                    spec, raw, actor=caller.actor, organization_id=caller.organization_id, via="graphql"
+                http = request.request
+                result = await run_served(
+                    spec, raw, Caller(caller.actor, caller.organization_id), via="graphql", headers=http.headers,
+                    client=http.client.host if http.client else None,
                 )
                 return output.present(result, caller)
             except Exception as exc:

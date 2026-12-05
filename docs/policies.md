@@ -67,7 +67,8 @@ caller. Read the `@policy("...")` line it writes, and tighten the rule before yo
 | `email.verified` | a user whose email counts as verified, and a system actor. API keys and the anonymous actor are denied. A user whose `email_verified` is NULL counts as verified. See [email verification](features/auth.md#email-verification) |
 
 Features register a few more for their own actions, such as `api_keys.create` and `roles.assign`
-from `auth`, and `jobs.view` from `jobs`. You do not write those.
+from `auth`, `jobs.view` from `jobs`, and `mcp_tokens.manage` (any signed-in user, for their own
+[personal MCP tokens](features/mcp-tokens.md)) from `mcp` with `auth`. You do not write those.
 
 ### Every name must exist
 
@@ -93,7 +94,7 @@ Names are just strings, but sticking to one pattern keeps them easy to find:
 
 | Member | Meaning |
 |---|---|
-| `actor.type` | `"user"` (signed in with a token), `"api_key"` (an `X-API-Key` header), `"system"` (your own code, `bast.system("name")`), `"anonymous"` (no credentials), or `"agent"` (reserved and unused: a tool call over [MCP](features/mcp.md) keeps the caller's own actor type, `"user"` or `"api_key"`) |
+| `actor.type` | `"user"` (signed in with an access token, or an AI client acting for a user with a personal MCP token), `"api_key"` (an `X-API-Key` header), `"system"` (your own code, `bast.system("name")`), `"anonymous"` (no credentials), or `"agent"` (reserved and unused: a tool call over [MCP](features/mcp.md) keeps the caller's own actor type: `"user"` for a person and for their [personal MCP token](features/mcp-tokens.md), `"api_key"` for a key; so a policy cannot tell an agent from its user, and gives it exactly the user's rights) |
 | `actor.id` | The user's or API key's id, as a string (`"1"`). `None` when anonymous |
 | `actor.roles` | The caller's roles |
 | `actor.has_role("manager")` | Whether the caller holds that role. A system actor holds every role |

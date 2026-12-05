@@ -35,6 +35,8 @@ _ERROR_CLASS: Final = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9
 _OUTCOMES: Final = ("succeeded", "denied", "failed")
 ERROR_LENGTH: Final = 200
 """The `error` column's length; a longer exception class name is cut to it."""
+CREDENTIAL_LENGTH: Final = 200
+"""The `credential` column's length; a longer name is cut to it (a token's name is at most this long)."""
 
 
 class AuditEntry(Model):
@@ -54,6 +56,8 @@ class AuditEntry(Model):
     inputs: dict[str, Any]
     outcome: Literal["succeeded", "denied", "failed"]
     error: str | None = field(max_length=ERROR_LENGTH)
+    credential: str | None = field(max_length=CREDENTIAL_LENGTH)
+    """The credential a call came through when it is not the actor itself: a personal MCP token's name."""
 
     class Meta:
         table = "bast_audit_entries"
@@ -108,12 +112,15 @@ async def record(
     inputs: Mapping[str, Any],
     outcome: str,
     error: str | None = None,
+    credential: str | None = None,
 ) -> None:
     """Write one audit entry in its own transaction and commit it immediately.
 
     `error` is the exception class name only (optionally dotted), never `str(exc)`: exception text
     can carry secrets, so anything else raises ValueError. Redaction of `inputs` is key-based;
-    secrets inside free-text values are not redacted.
+    secrets inside free-text values are not redacted. `credential` is the name of the credential the
+    call came through (never the credential itself); it is a column of its own, so key-based
+    redaction does not touch it.
     """
     if error is not None and not _ERROR_CLASS.fullmatch(error):
         raise ValueError("Audit error must be an exception class name, not exception text")
@@ -129,6 +136,7 @@ async def record(
         inputs=redact(inputs),
         outcome=outcome,
         error=error if error is None else error[:ERROR_LENGTH],
+        credential=credential if credential is None else credential[:CREDENTIAL_LENGTH],
     )
     async with write_session() as session:
         session.add(entry)
@@ -148,4 +156,5 @@ class DatabaseAuditSink:
             inputs=entry.inputs,
             outcome=entry.outcome,
             error=entry.error,
+            credential=entry.credential,
         )

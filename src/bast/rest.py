@@ -17,8 +17,8 @@ else is `not_found` (a route never reveals what an id looks like). POST and PATC
 object body (an empty body is `{}`); GET and DELETE take query parameters, each at most once. The
 URL's id may not also be sent as input.
 
-Every handler: `resolve_caller` (the installed caller steps) -> `run_action(..., via="rest")`, whose
-result is written as JSON inside the action's context (before its commit), all on one database session with the `database` feature (the caller lookup and the action in one
+Every handler: `resolve_caller` (the installed caller steps) -> `run_served(..., via="rest")` (`run_action`
+inside the action middleware, see `bast.middleware`), whose result is written as JSON inside the action's context (before its commit), all on one database session with the `database` feature (the caller lookup and the action in one
 transaction, the audit entry in a second). For actions whose
 policy is "public" the organization header is ignored (ruling R14): credentials are still
 resolved, but the action runs in no organization. A `BastError` becomes the standard error body
@@ -39,10 +39,9 @@ from starlette.responses import Response
 from starlette.routing import Route
 
 from bast.actions import ActionSpec
-from bast.doors import audit_refused_caller, error_details, resolve_caller, served
+from bast.doors import audit_refused_caller, error_details, resolve_caller, run_served, served
 from bast.errors import BastError, Busy, ConfigurationError, InvalidInput, NotFound
 from bast.hooks import get_hooks
-from bast.pipeline import run_action
 from bast.serialization import dumps
 from bast.settings import Settings
 
@@ -183,8 +182,9 @@ async def _handle(route: RestRoute, request: Request, settings: Settings) -> Res
         raw = await _read_input(route, request, record_id)
         # The JSON is written inside the action's context, before its commit is awaited: the
         # records it was made from are not kept alive across that round trip.
-        body = await run_action(
-            route.spec, raw, actor=caller.actor, organization_id=caller.organization_id, via="rest",
+        body = await run_served(
+            route.spec, raw, caller, via="rest", headers=request.headers,
+            client=request.client.host if request.client else None,
             render=None if route.status == 204 else dumps,
         )
         if route.status == 204:

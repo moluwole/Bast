@@ -257,8 +257,9 @@ not verified", and only after the password was correct, so a wrong password neve
 account is unverified. Refresh refuses an unverified user as an invalid refresh token. Access tokens are
 not checked again on each request. When you switch from `optional` to `required`, tokens already issued
 keep working for at most `ACCESS_TOKEN_TTL` seconds. API keys are not tied to a user's verification: a
-key an unverified owner created under `optional` keeps working after the switch. Delete such keys if
-that matters to you.
+key an unverified owner created under `optional` keeps working after the switch, and so does a
+[personal MCP token](mcp-tokens.md) an unverified user created. Delete such keys, and revoke such
+tokens, if that matters to you.
 
 **Switching back to `off`.** Accounts registered unverified stay unverified (`false`). With
 `EMAIL_VERIFICATION=off` they can sign in, but resend sends nothing, so they cannot get a new link. A
@@ -345,7 +346,8 @@ tells a caller the account exists. Bast has no rate limiting; put one in front o
   their own, and wait. If you later confirm the mailed link, the account is yours in name only: they
   still know the password. That is why confirming a registration signs the account out everywhere and
   mails a notice that says to reset the password if you did not create the account. Resetting takes the
-  account over. Under `optional`, an unverified account can sign in meanwhile; use `required`, or guard
+  account over, except for any [personal MCP token](mcp-tokens.md) the squatter created: a reset does
+  not revoke those, so list and revoke them too. Under `optional`, an unverified account can sign in meanwhile; use `required`, or guard
   sensitive actions with the `"email.verified"` policy.
 - **Resend answers `ok` for every address, but not in the same time.** A mailed answer takes longer than
   an unmailed one, as with password reset. A database failure that kills the transaction (a deadlock,
@@ -353,7 +355,7 @@ tells a caller the account exists. Bast has no rate limiting; put one in front o
   reset.
 - **Switching to `required` is not instant for access tokens.** They are not re-checked per request, so
   tokens already issued keep working for at most `ACCESS_TOKEN_TTL` seconds. Refresh tokens are checked.
-  API keys are not: a key an unverified owner created under `optional` keeps working.
+  API keys and personal MCP tokens are not: one an unverified user created under `optional` keeps working.
 - **A stolen session can ask to change the address, but not quietly.** The request needs the password,
   the current address is told at once, and a password reset cancels the pending change.
 - **Sessions are tokens, not cookies.** There is no session cookie and so no CSRF surface; the client
@@ -415,4 +417,4 @@ tells a caller the account exists. Bast has no rate limiting; put one in front o
   [send an email](../how-to/send-email.md), [test auth and tenancy](../testing/auth-and-tenancy.md).
 - Concepts: [policies](../policies.md),
   [authentication and policies](../architecture/auth-and-policies.md),
-  [organizations](organizations.md).
+  [organizations](organizations.md), [personal MCP tokens](mcp-tokens.md) (with `mcp`).

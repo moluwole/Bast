@@ -21,14 +21,15 @@ from mcp.types import TextContent
 from pydantic import SecretStr
 from starlette.datastructures import Headers
 
-from bast import Action, Bast, Context, Settings
+from bast import Action, ActionCall, Bast, Context, Settings
 from bast._context import context, system
 from bast.audit import AuditEntry
 from bast.database import engine as bast_db
-from bast.errors import Busy
+from bast.errors import Busy, PolicyDenied
 from bast.events import on
 from bast.hooks import get_hooks
 from bast.mcp import PATH
+from bast import doors as bast_doors
 from bast.mcp import door
 from bast.mcp.door import call_tool
 from bast.models import registry
@@ -286,6 +287,34 @@ async def test_origin_check_fails_closed_without_a_valid_app_url(
     assert served.status_code == 200, served.text
 
 
+async def test_tool_call_runs_action_middleware(settings: Settings, fresh_process: None) -> None:
+    seen: list[ActionCall] = []
+
+    async def record(call: ActionCall, call_next: Callable[[], Awaitable[Any]]) -> Any:
+        seen.append(call)
+        return await call_next()
+
+    app = build_toolbox(settings, action_middleware=[record])
+    async with running(app), mcp_client(app) as client:
+        result = await client.call_tool("echo", {"text": "hi"})
+    assert body(result) == {"text": "hi"}
+    [call] = seen
+    assert (call.action, call.via, call.input) == ("echo", "tool", {"text": "hi"})
+    assert call.client == "127.0.0.1"  # what httpx2's ASGITransport reports as the client
+
+
+async def test_action_middleware_refusal_is_a_forbidden_tool_error(settings: Settings, fresh_process: None) -> None:
+    async def refuse(call: ActionCall, call_next: Callable[[], Awaitable[Any]]) -> Any:
+        raise PolicyDenied("no")
+
+    app = build_toolbox(settings, action_middleware=[refuse])
+    assert error(await call_tool("echo", {"text": "hi"}, NO_HEADERS, app.settings)) == {
+        "code": "forbidden",
+        "message": "no",
+        "details": None,
+    }
+
+
 async def test_unknown_tool_is_a_tool_error(toolbox: Bast) -> None:
     result = await call_tool("hidden", {}, NO_HEADERS, toolbox.settings)
     assert result.is_error is True
@@ -359,7 +388,7 @@ async def test_get_on_mcp_runs_nothing(toolbox: Bast, monkeypatch: pytest.Monkey
         ran.append("run_action")
         raise AssertionError("a non-POST request to /mcp ran an action")
 
-    monkeypatch.setattr(door, "run_action", recording)
+    monkeypatch.setattr(bast_doors, "run_action", recording)
     stream = "application/json, text/event-stream"
     async with running(toolbox), http(toolbox) as client:
         bare = client.build_request("GET", PATH)

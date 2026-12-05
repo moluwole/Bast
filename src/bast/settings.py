@@ -79,6 +79,8 @@ class Settings(BaseSettings):
     localhost, 127.0.0.1 or ::1) containing `{token}` exactly once; unset (or empty), the mail carries the token alone."""
     email_verification_ttl: int = Field(default=86400, ge=60)
     """Seconds a verification token stays valid (`EMAIL_VERIFICATION_TTL`, a day; at least 60)."""
+    mcp_token_default_ttl_days: int = Field(default=90, ge=1, le=3650)
+    """Days a personal MCP token lasts when it is created without `expires_in_days` (1-3650; every token expires)."""
     organization_header: str = "X-Organization"
     max_page_size: int = 100
     default_page_size: int = 25

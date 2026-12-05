@@ -35,7 +35,7 @@ async databases are best-effort: nothing tests them. See [Database](../features/
 
 ### What are the features?
 
-Nine, each off until you list it in `config/app.py`: `database`, `auth`, `organizations`, `audit`,
+Ten, each off until you list it in `config/app.py`: `observability`, `database`, `auth`, `organizations`, `audit`,
 `jobs`, `mail`, `storage`, `mcp` and `rate_limits`. Events are part of the kernel. See [Features](../features/index.md).
 
 ### Where do I start?

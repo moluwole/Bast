@@ -89,6 +89,10 @@ class QueueDriver(Protocol):
         """Forget the claim of `key`: the next `claim` of it is True (nothing to forget is fine)."""
         ...
 
+    async def ping(self) -> None:
+        """Return if the backing store answers; raise if it does not (the readiness check)."""
+        ...
+
     async def close(self) -> None:
         """Release what the driver holds."""
         ...

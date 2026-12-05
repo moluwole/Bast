@@ -1,11 +1,70 @@
-# Logging and health checks
+# Observability
 
-This page says what Bast logs, how to see those logs, what the `/health` endpoint does and does not
-tell you, and what to watch in production.
+This page says what Bast logs, how to get those logs as JSON, how to send traces and metrics to an
+OpenTelemetry backend, what the `/health` and `/ready` endpoints tell you, and what to watch in
+production.
 
-Bast uses Python's standard `logging` module and nothing more. It has no structured (JSON) logging,
-no metrics endpoint and no tracing. If you need those, add them in your own code or your platform;
-anything that reads Python log records, or watches your processes, works with Bast.
+Bast logs through Python's standard `logging` module. The JSON formatter and the log context filter are
+always available: they need no feature and no extra. The opt-in `observability` feature, off until you
+list it, adds a request id and a request duration for every request, an HTTP span for every request
+except `/health` and `/ready`, an action span and duration for every action a door runs, the `/ready`
+endpoint, OpenTelemetry spans and metrics for jobs (with `jobs` on) and the database pool gauge (with `database` on). Anything that reads Python log
+records, or watches your processes, works with Bast with or without it.
+
+## Turn it on
+
+List the feature in `config/app.py` (or in `features=` when you build `Bast(...)`) and install the
+`otel` extra, which adds `opentelemetry-api`:
+
+```sh
+pip install "Bast[otel]"
+```
+
+With `observability` on, Bast gives every HTTP request an [id](#the-request-id) and a duration, gives
+every request except `/health` and `/ready` a span, gives every action a door runs a span, and adds
+`GET /ready`. With `jobs` also on, it records a span and metrics for
+every job a worker runs. With `database` also on, it reports the database pool's connections.
+
+Bast depends only on the OpenTelemetry **API**. Until your app sets up an SDK (see
+[OpenTelemetry](#opentelemetry)), every span and metric is a no-op that goes nowhere; the request id
+still works. With the feature off, Bast imports no OpenTelemetry code, adds no route, adds no
+middleware and records nothing.
+
+Listing the feature without the extra refuses to start, with a message that names the fix:
+
+```text
+ConfigurationError: 'observability' needs: pip install 'Bast[otel]'
+```
+
+The JSON log formatter does not need the feature or the extra: `bast.logging` uses only the standard
+library, and it adds a trace id to a line only if your app has already imported OpenTelemetry.
+
+## The request id
+
+With `observability` on, every HTTP request has an id, and the id is on every response and in every
+[JSON log line](#json-logs) written while the request is served, when the context filter is on the
+handler.
+
+- If the request has an `X-Request-ID` header whose value is 1 to 64 letters, digits, `_` or `-`, Bast
+  uses it. This lets a proxy or a caller pass its own id through.
+- Otherwise (no header, or a value that is empty, longer than 64 characters or has any other
+  character), Bast makes a new one: a random UUID as 32 hex characters.
+- The id comes back as the `X-Request-ID` header on every HTTP response: the `404` and `405` answers,
+  the `500`s, the answers to `OPTIONS` and the `/health` and `/ready` probes included, but not a CORS
+  preflight that [built-in CORS](../how-to/cors.md#where-it-runs) answers, which never reaches it. A header of that
+  name that your own code or middleware set on the response is replaced.
+- The same id is the `request_id` field of the [JSON log lines](#json-logs) written during the request,
+  and the `bast.request_id` attribute of the request's [span](#spans). The field exists only with the
+  feature on; without it no line has `request_id`.
+
+Bast does not check that a caller's id is unique or trusted: any caller can choose it. Use it to follow
+one request through your logs and traces, not to identify a caller. Treat a `request_id` in a log line
+as caller-influenced. To have your own id on every request, set the header at the proxy, which replaces
+whatever the caller sent. With nginx:
+
+```nginx
+proxy_set_header X-Request-ID $request_id;
+```
 
 ## Loggers
 
@@ -23,6 +82,7 @@ configures them all, and you can set one subtree (`bast.jobs`) on its own.
 | `bast.auth` | A password-reset mail that could not be queued. |
 | `bast.mail` | A message that could not be sent, and (with the `console` mailer) each message it would have sent, at `INFO`. |
 | `bast.storage` | The start-up warning that `APP_URL` is still the default, and a disk that failed to close. |
+| `bast.health` | With `observability`: a `/ready` check that failed, as `Readiness check database failed: OperationalError` (the check's name and the exception's class, at `WARNING`). |
 | `bast.jobs` | Worker and scheduler trouble: a job that could not be reserved or reported, a schedule entry that was skipped or not queued, a job handed out again. |
 
 The clients never see these details. A server error is answered with the fixed message
@@ -30,9 +90,11 @@ The clients never see these details. A server error is answered with the fixed m
 `bast.graphql`. When a user reports a 500, the log is where the cause is.
 
 !!! warning "Tracebacks are sensitive"
-    A logged traceback can name your tables, paths and values. Keep application logs somewhere
-    only your team can read, and do not send them to a third party without thinking about what is
-    in them.
+    A logged traceback can name your tables, paths and values. A database integrity error can echo
+    the value that conflicted, such as a customer's email address. A driver or HTTP client error can
+    echo a URL that carries credentials or a token. JSON logs are often shipped to a third-party
+    log service. Keep application logs somewhere only your team can read, and send them to a third
+    party only after you have thought about what is in them.
 
 ## Configure logging
 
@@ -69,9 +131,8 @@ logging.config.dictConfig(
 app = Bast(modules=["models", "policies", "actions"])
 ```
 
-With that in place, a server error looks like this in the output of `panther run` (this one was
-produced by pointing `DATABASE_URL` at a directory that does not exist and calling the login
-route; the traceback that follows the first line is cut):
+With that in place, a server error looks like this in the output of `panther run` (the traceback that
+follows the first line is cut here):
 
 ```text
 2026-12-05 00:47:42,780 ERROR bast.rest Unhandled error in action login
@@ -83,15 +144,275 @@ The client received `{"error":{"code":"internal_error","message":"Internal serve
 with status 500.
 
 Send the output to your platform. Under a process manager or a container runtime, standard error is
-collected for you. To log in JSON, give `dictConfig` a JSON formatter class from a package you
-choose; Bast does not ship one.
+collected for you. For one JSON object per line, use Bast's own formatter, below.
+
+## JSON logs
+
+`bast.logging.JsonFormatter` writes each record as one JSON object on one line, and
+`bast.logging.ContextFilter` adds what Bast knows about where the line was logged from. Use them
+together in the same `dictConfig`, in `app.py` before `Bast(...)`:
+
+```python
+# app.py
+import logging.config
+
+from bast import Bast
+
+logging.config.dictConfig(
+    {
+        "version": 1,
+        "disable_existing_loggers": False,
+        "filters": {"context": {"()": "bast.logging.ContextFilter"}},
+        "formatters": {"json": {"()": "bast.logging.JsonFormatter"}},
+        "handlers": {
+            "stderr": {
+                "class": "logging.StreamHandler",
+                "formatter": "json",
+                "filters": ["context"],
+            },
+        },
+        "loggers": {
+            "bast": {"level": "INFO", "handlers": ["stderr"], "propagate": False},
+        },
+    }
+)
+
+app = Bast(features=["observability", "database"])
+```
+
+The filter belongs on the **handler**, so it runs for records from every `bast.*` logger. For example,
+`log.info("seeding", extra={"rows": 3})` and then `log.exception("seed failed")` after a
+`ZeroDivisionError`, inside `bast.context(actor=bast.system("seed"), org=None, label="seed")`, give these
+lines (the traceback's file path and line are shortened):
+
+```text
+{"time": "2026-12-05T10:43:54.420Z", "level": "INFO", "logger": "bast.demo", "message": "starting"}
+{"time": "2026-12-05T10:43:54.420Z", "level": "INFO", "logger": "bast.demo", "message": "seeding", "action": "seed", "via": "internal", "actor_type": "system", "actor_id": "seed", "rows": 3}
+{"time": "2026-12-05T10:43:54.421Z", "level": "ERROR", "logger": "bast.demo", "message": "seed failed", "action": "seed", "via": "internal", "actor_type": "system", "actor_id": "seed", "exc_type": "ZeroDivisionError", "traceback": "Traceback (most recent call last):\n  File \"app.py\", line 32, in main\n    1 / 0\n    ~~^~~\nZeroDivisionError: division by zero"}
+```
+
+Every line has these fields:
+
+| Field | Value |
+|---|---|
+| `time` | UTC, to the millisecond, ending in `Z`. |
+| `level` | The level name, such as `INFO`. |
+| `logger` | The logger's name, such as `bast.rest`. |
+| `message` | The formatted message. |
+
+The filter adds these fields when they apply, each only when it has a value at that point:
+
+| Field | Value |
+|---|---|
+| `request_id` | The id of the HTTP request being served (see [The request id](#the-request-id)). Only with `observability` on, and only while a request is being served. |
+| `action` | The context's label: the action's name inside an action; another label (`scheduler`, `cli.users.grant`, or the `label=` you gave `bast.context`) in other contexts. Absent in a plain `bast.context()` with the default label. |
+| `via` | How the work arrived: `rest`, `graphql`, `tool`, `internal` or `job`. |
+| `actor_type` | `user`, `api_key`, `agent`, `system` or `anonymous`. |
+| `actor_id` | `Actor.id`, as it is: a numeric id for users and API keys, the name for a system actor. Absent for an anonymous actor. |
+| `organization_id` | The organization the context acts in. |
+| `job`, `job_id`, `attempt` | The job a worker is running: its name, its id and the attempt number, counted from 1. Only inside a job. |
+| `trace_id`, `span_id` | The active OpenTelemetry span (a request's, an action's or a job's), as lowercase hex (32 and 16 characters). Only when a span is active and your app has imported OpenTelemetry. |
+
+On a line logged inside a span, with an SDK set up, the last two look like this:
+
+```text
+{"time": "2026-12-05T10:44:08.707Z", "level": "INFO", "logger": "bast.demo", "message": "inside a span", "trace_id": "9b738d22b7429ccf28d8277fec2b2b9b", "span_id": "3c81fa9663122f59"}
+```
+
+A record logged with an exception also gets `exc_type` (the exception's class name) and `traceback`.
+A record logged with `stack_info=True` gets a `stack` field with the stack text.
+Any other key you pass in `extra=` is written as given; a value JSON cannot hold is written as its
+`str()`. Newlines in values are escaped, so a line is always one line. If a record cannot be
+formatted at all, the line is `{"level": "ERROR", "logger": "bast.logging", "message": "log record
+could not be formatted"}` rather than an error in your code.
+
+### What Bast does not put in a log field
+
+The fields and log calls Bast adds never carry action inputs, headers, tokens, email addresses, record
+contents, exception messages or URLs with credentials. The `ERROR` lines Bast writes name the exception's
+class, and `/ready` failures log only the check's name and the class. Three things are yours to keep
+safe:
+
+- **`traceback` and `stack` are standard Python text**, and they can include exception messages and
+  values. They are as sensitive as the tracebacks in the "Tracebacks are sensitive" warning above.
+  Keep these logs private.
+- **Values you pass in `extra=` are written as given.** Never pass inputs, headers, tokens or emails
+  there.
+- **`actor_id` is `Actor.id` as it is.** Anything that builds an `Actor` (your caller steps, an actor
+  resolver, `bast.system(name)`) must keep the id an opaque identifier, never an email address, a
+  token or a secret.
+
+The context field names (`request_id`, `action`, `via`, `actor_type`, `actor_id`, `organization_id`,
+`job`, `job_id`, `attempt`, `trace_id`, `span_id`) are reserved. An `extra=` key with one of those names
+is kept only when the context has no value for it, so do not use them in `extra=`.
 
 `panther worker` and `panther scheduler` also print to the console on purpose, apart from logging:
 the worker prints one line to standard output for each job it finishes
 (`<name> <id> <state> attempts=<n>`, never the inputs) and the scheduler one line for each job it
 queues. Keep that output; it is your record of what ran.
 
-## The health endpoint
+## Where the middleware sits
+
+The request middleware is the outermost of the feature middleware (`observability` is the first
+feature) except built-in CORS, which, when `CORS_ALLOWED_ORIGINS` is set, goes outside it. Feature
+middleware wraps the app's own `middleware=` entries. So the request id and the request span cover
+everything inside: your own middleware and Bast's JSON `500` answers. A CORS preflight is answered by
+the CORS layer before it reaches this middleware, so it has no request id, span or duration point; the
+CORS headers are added outside it, to every other response. The action middleware is the outermost of the
+feature action middleware, and your own action middleware runs inside it, so its time is part of the
+action span and `bast.action.duration`. See [Order](../features/middleware.md#order) and
+[Middleware from a feature](../features/middleware.md#middleware-from-a-feature).
+
+## OpenTelemetry
+
+With `observability` on, Bast records through the OpenTelemetry API: a tracer and a meter, both named
+`bast` and versioned with Bast's package version. Spans are started from the global tracer provider
+each time. The request duration histogram, the job instruments and the pool gauge are created when
+`Bast(...)` is built, and OpenTelemetry's proxy hands them to an SDK set up later. Still, set the SDK
+up first, before `Bast(...)`, as below. Bast does not choose an SDK, an exporter or a backend. That is
+your decision, made in `app.py` before `Bast(...)` is built, so it applies to the server, the workers
+and the scheduler alike.
+
+This sets up the SDK to send traces and metrics over OTLP/HTTP. It needs two more packages,
+`opentelemetry-sdk` and `opentelemetry-exporter-otlp-proto-http`:
+
+```python
+# app.py
+from opentelemetry import metrics, trace
+from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
+from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
+from opentelemetry.sdk.resources import Resource
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import BatchSpanProcessor
+
+from bast import Bast
+
+# The endpoint and headers come from OTEL_EXPORTER_OTLP_ENDPOINT and OTEL_EXPORTER_OTLP_HEADERS.
+resource = Resource.create({"service.name": "shop-api"})
+
+tracer_provider = TracerProvider(resource=resource)
+tracer_provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter()))
+trace.set_tracer_provider(tracer_provider)
+
+metrics.set_meter_provider(
+    MeterProvider(resource=resource, metric_readers=[PeriodicExportingMetricReader(OTLPMetricExporter())])
+)
+
+app = Bast(features=["observability", "database"])
+```
+
+The same setup applies to the worker (`panther worker`) and the scheduler, because they import the
+same `app.py`. If the collector cannot be reached, the exporter reports that it could not connect, and
+the app keeps serving.
+
+### Logs and traces
+
+With an SDK set up and the [JSON log setup](#json-logs), every line logged inside a span has that
+span's `trace_id` and `span_id`. A line logged while a request is served carries the ids of the
+innermost active span: the action's span inside an action, the request's span elsewhere in the request.
+Both are in the request's trace, so you can go from a log line to its trace and back, and a
+`request_id` in the same line ties it to the response header the caller saw. A line logged by a
+worker inside a job carries the job span's ids. Without an SDK nothing is recorded, and a line has a
+`trace_id` only when the request carried a `traceparent` header, in which case it is the caller's
+trace id.
+
+The trace context comes from the caller: `traceparent`, `tracestate` and `baggage` are read from the
+request, so treat a `trace_id` in a log line as caller-influenced too. A caller that sends a
+`traceparent` with the sampled flag set can force sampling if your sampler follows the parent's
+decision (a parent-based sampler). At the proxy, strip these three headers from untrusted clients, or
+use a sampler that ignores the caller's sampled flag. With nginx:
+
+```nginx
+proxy_set_header traceparent "";
+proxy_set_header tracestate "";
+proxy_set_header baggage "";
+```
+
+### Spans
+
+| Span | Kind | Attributes |
+|---|---|---|
+| `{METHOD} {route}`, for example `GET /api/orders/{id}` | server | `http.request.method`, `http.route`, `http.response.status_code`, `url.scheme` and `bast.request_id` |
+| the action's name, for example `create_order` | internal | `bast.action` (the name), `bast.via` (`rest`, `graphql` or `tool`), `bast.actor_type` (`user`, `api_key`, `agent`, `system` or `anonymous`), `bast.outcome` and, for a failure, `error.type` |
+| `job <name>` | consumer | `bast.job` (the name of a registered job, else `_OTHER`), `bast.attempt` (counted from 1) and `bast.job.state` (the state the run ended in) |
+
+**The request span** is one per HTTP request, for every door: REST, GraphQL, MCP and storage links. Its
+name is the method and the route template as the router matched it, never the path a caller sent, so
+`/api/orders/7` is `GET /api/orders/{id}`. A request no route matched (a `404`) has only the method as
+its name and no `http.route`. A method outside `GET`, `HEAD`, `POST`, `PUT`, `DELETE`, `PATCH`,
+`OPTIONS`, `CONNECT` and `TRACE` is recorded as `_OTHER`, because a client picks that text. If the
+request has a W3C `traceparent` header, the span is a child of that trace (Bast reads it with the
+propagator you set globally with OpenTelemetry; the default one reads `traceparent`). `/health` and
+`/ready` get no span, since they are polled, but they are counted in the duration histogram.
+
+**The action span** is one per action a door runs: each REST request, each GraphQL root field (a query
+with three root fields makes three) and each MCP tool call. It is a child of the request's span. Jobs get
+no action span: a job run does not pass through action middleware, and the job span covers it. Neither
+does an action you run from your own code with `run_action`, because that does not pass through action
+middleware.
+
+The outcome of an action is one of:
+
+| `bast.outcome` | When | Span status |
+|---|---|---|
+| `succeeded` | The action returned. | Unset |
+| `denied` | The caller was refused: `PolicyDenied` or `Unauthenticated`. | Unset |
+| `invalid` | The input was refused: `InvalidInput` or `NotFound`. | Unset |
+| `failed` | Any other error. | `ERROR`, with `error.type` set to the exception's class name |
+
+A refusal is the caller's mistake, like a `4xx`, so it does not set an error status. The outcome
+describes the action and the middleware inside it (your own action middleware); feature middleware outside it is
+not part of it. An action's span includes the time your own action
+middleware takes, because it runs inside.
+
+**Errors** are the same on every span: the status is `ERROR` with no description and the exception is
+not recorded. Where Bast has the exception it keeps only the class name as `error.type`, because the
+message of an exception can hold anything the code saw. The request span is `ERROR` for a response with status `500` or above
+(`error.type` is then the status code, such as `500`) and for an exception that escaped the app
+(`error.type` is the class name). A caller that disconnects mid-request is not an error: the span has no error status,
+and neither has an action that was cancelled.
+
+**The job span** is one per job run in the worker. Its status is `ERROR` when the job was settled as
+`failed` or `retrying`; it has no `error.type`, because the worker handles the job's exception before the
+span ends. A job that is cancelled ends its span with no status and no `bast.job.state`, and records no
+completed count and no duration. The job name in the span name and in `bast.job` (on the span and on all
+three job metrics, `bast.jobs.enqueued` included) is the name of a registered job; an unregistered name
+(a forged job in the queue, for example) is recorded as `_OTHER`.
+
+Job spans and metrics cover jobs run by `panther worker`. They do not cover `bast.jobs.run_pending()`,
+which is meant for tests and scripts.
+
+### Metrics
+
+| Instrument | Type | Unit | Attributes | What it counts |
+|---|---|---|---|---|
+| `bast.jobs.duration` | histogram | `s` | `bast.job`, `bast.job.state` | How long a job run took, in seconds. A cancelled run records none. |
+| `bast.jobs.completed` | counter | `{job}` | `bast.job`, `bast.job.state` | Job runs that ended. A cancelled run is not counted. |
+| `bast.jobs.enqueued` | counter | `{job}` | `bast.job` | Jobs actually put on the queue. A job with an id that already exists is not queued, and is not counted. |
+| `bast.db.pool.connections` | gauge | `{connection}` | `bast.db.pool.state` | The database pool's connections: `in_use` (checked out), `idle` (checked in) and `overflow` (beyond the pool size, never negative). |
+| `http.server.request.duration` | histogram | `s` | `http.request.method`, `http.route` (when a route matched), `http.response.status_code` (when a response started) | How long an HTTP request took to serve, in seconds. Every request is counted, `/health` and `/ready` included. |
+| `bast.action.duration` | histogram | `s` | `bast.action`, `bast.via`, `bast.outcome` | How long an action took to run, in seconds, from entering Bast's action middleware, so including your own. |
+
+An exception that escapes the app before any response starts is recorded in the request duration with
+no status code. A request that is cancelled (the client went away) still records its duration; a
+cancelled action records none.
+
+The attributes are bounded: job and action names, route templates and a few fixed values. No metric
+attribute is ever an organization, user, record, job or request id. `bast.job.state` is the state the
+job was left in (for example `succeeded`, `retrying`, `failed` or `denied`, or `unknown` when the status
+could not be read).
+
+The pool gauge reports the app of the process (in a process that builds several apps with `database`,
+the last one). A pool that cannot say reports nothing: in-memory SQLite has no pool to report, while
+file SQLite and server databases report all three states.
+
+There is no queue-depth metric. For the length of the queue, use Redis's own tools.
+
+## The health and ready endpoints
+
+### `/health`: is the process up
 
 `GET /health` always exists, needs no authentication and returns:
 
@@ -108,19 +429,99 @@ mail provider or the storage disk. An app whose database is down still answers `
 and so does a process that starts with an unreachable database: starting does not require it.
 
 Use it to answer "is this process up and serving?": for a load balancer's health check, a
-container's liveness probe or an uptime monitor. Do not read it as "the service works". To know
-that, watch for errors in your logs and proxy (below), or add a check of your own: a read-only
-action over a cheap query, or a script that calls an authenticated route.
+container's liveness probe or an uptime monitor. Do not read it as "the service works". For that, use
+`/ready` (below, with `observability` on), or watch for errors in your logs and proxy.
 
-Bast has no `/ready` endpoint. A GraphQL schema with no queries gets a `health` field that returns
-`ok`; it is only there so the schema is valid, and says nothing about the app.
+A GraphQL schema with no queries gets a `health` field that returns `ok`; it is only there so the schema
+is valid, and says nothing about the app.
+
+### `/ready`: can it do its work
+
+With the `observability` feature on, `GET /ready` also exists. It needs no authentication, and it
+checks the dependencies that the app's features use:
+
+| Check | Runs when | What it does |
+|---|---|---|
+| Database | `database` is on | Opens a connection and runs `SELECT 1`. |
+| Redis | `jobs` is on with `QUEUE_DRIVER=redis` | Sends a `PING`. |
+
+With nothing to check (neither condition holds), `/ready` answers `200`. The checks run together, and
+each may take up to `READY_TIMEOUT` seconds, a number above 0 (`2` unless you set it). A check that fails,
+or does not answer in time, makes the answer a `503`. The answer is one of exactly two bodies, always
+with `Cache-Control: no-store`:
+
+| Status | Body | Meaning |
+|---|---|---|
+| `200` | `{"status":"ready"}` | Every check passed. |
+| `503` | `{"status":"unavailable"}` | At least one check failed or timed out. |
+
+Requests to `/ready` that arrive while a run of the checks is in progress (in one process) share it, so
+they make one database query and one `PING` between them. Nothing is kept once the run finishes: the next
+request starts a new run.
+
+The body never says which check failed or why: an exception's message can carry a connection URL, and
+`/ready` is open to anyone who can reach it. The reason goes to the `bast.health` logger instead, at
+`WARNING`, as the check's name and the exception's class only. With a database that cannot be opened:
+
+```text
+WARNING bast.health Readiness check database failed: OperationalError
+```
+
+With the database reachable, `/ready` answers `200` and `/health` answers `200`:
+
+```text
+/ready 200 {"status":"ready"} cache-control: no-store
+/health 200 {"status":"ok"} cache-control: None
+```
+
+With the database unreachable, `/ready` answers `503`, the failure is logged, and `/health` still
+answers `200`:
+
+```text
+WARNING bast.health Readiness check database failed: OperationalError
+/ready 503 {"status":"unavailable"} cache-control: no-store
+/health 200 {"status":"ok"} cache-control: None
+```
+
+`/health` stays `200` in both. Use `/ready` for a readiness probe, which decides whether to send traffic
+to an instance, and `/health` for a liveness probe, which decides whether to restart it. Do not use
+`/ready` as a liveness probe: a database outage would then restart every instance for something a restart
+does not fix. `/ready` checks the database and Redis only. It does not look at workers, the scheduler,
+the mail provider or the storage disk.
+
+When `jobs` uses Redis, the Redis check sends a `PING` to `REDIS_URL`. If Redis answers, `/ready` is
+`200`. If the connection fails or the `PING` does not answer within `READY_TIMEOUT`, `/ready` answers
+`503` and logs one line on `bast.health`:
+
+```text
+WARNING bast.health Readiness check redis failed: ConnectionError
+```
+
+The line names the check and the exception's class only. The `REDIS_URL`, which can hold a password, is
+in neither the log line nor the response. Each run logs one `WARNING` for each check that
+fails, and requests that share a run share those lines.
+
+`/ready` is anonymous, and each run does a database query and a Redis `PING`. Serve it only to the
+orchestrator or load balancer that probes it, on an internal port or with a proxy rule, or rate-limit
+it at the proxy. With nginx:
+
+```nginx
+location = /ready {
+    allow 10.0.0.0/8;
+    deny all;
+    proxy_pass http://bast_app;
+}
+```
 
 ## What to monitor
 
 | Watch | How | Why |
 |---|---|---|
 | The app process is up | `GET /health` from the load balancer or an uptime monitor | A dead or hung process. |
-| Server errors | The 5xx rate at your proxy, and `ERROR` records from `bast.rest` and `bast.graphql` | A bug, or a dependency (database, Redis) that is down. |
+| The app can reach its dependencies | `GET /ready` (with `observability`), as a readiness probe | The database or Redis is down or too slow. `bast.health` warnings name which. |
+| Server errors | The 5xx rate at your proxy, `http.server.request.duration` by `http.response.status_code` (with `observability`), and `ERROR` records from `bast.rest` and `bast.graphql` | A bug, or a dependency (database, Redis) that is down. |
+| Slow requests and actions | The `http.server.request.duration` and `bast.action.duration` histograms (with `observability` and an SDK), by route and by action | A slow route or action. Open a slow request's trace to see which action it ran. |
+| One failing request | Its `X-Request-ID` response header, searched in your logs (the `request_id` field), or its `trace_id` | Finding the log lines and the trace of the request a user reports. |
 | 503 responses | The proxy's 503 count; `bast.rest` warnings about a busy database; `bast.rate_limits` warnings that the rate-limit store is unavailable | The database is holding locks longer than `DATABASE_LOCK_TIMEOUT`, or the [rate-limit store](../features/rate-limiting.md) is unreachable and a limit fails closed (the built-in sign-in limits do). Both carry a `Retry-After` header. The store outage is logged at most once a minute, not per request. |
 | The worker is running | Your process manager's state for `panther worker`, and the console lines it prints for finished jobs | Queued jobs and mail run only while a worker is. A stopped worker is silent. |
 | The scheduler is running | Your process manager's state for `panther scheduler` | Recurring jobs are only queued while it runs. |
@@ -153,20 +554,17 @@ jobs`. The `ERROR` column is the exception's class name, never its message. Find
 `bast.jobs` log (the worker logs the failure with its class, and the job's own logging says the
 rest), fix it, and run `panther jobs:retry JOB_ID`. See [Jobs](../features/jobs.md).
 
-!!! note "Not run for this page"
-    The empty-list message and the header line are the ones the command prints (see
-    [Commands](../cli/commands.md#jobsfailed)). They need a Redis server, and none was available
-    when this page was written.
-
 ### What Bast does not watch for you
 
-Bast has no queue-depth command, no per-job metrics and no alerting. A job's status can be read with
-the `job_status` action (see [Jobs](../features/jobs.md)); statuses are kept for
+Bast has no queue-depth command and no alerting. With `observability` it records
+[request, action and job metrics](#metrics), but nothing reads them for you. A job's status can be read
+with the `job_status` action (see [Jobs](../features/jobs.md)); statuses are kept for
 `JOB_STATUS_RETENTION` seconds (seven days by default). For queue depth, use Redis's own tools.
 
 ## Related
 
 - [Production checklist](checklist.md)
+- [Configuration and secrets: `READY_TIMEOUT`](configuration.md#ready_timeout)
 - [Deploying](../deploying.md)
 - [The Panther CLI: `jobs:failed`](../cli/commands.md#jobsfailed)
 - [Jobs](../features/jobs.md)

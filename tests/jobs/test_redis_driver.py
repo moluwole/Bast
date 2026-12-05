@@ -415,3 +415,7 @@ async def test_a_negative_attempt_is_rejected_like_the_take_script_treats_it(
     assert taken is not None and taken.job_id == "good"
     assert await redis_driver.reserve(["default"], wait=0) is None
     assert [(p.id, p.error) for p in await redis_driver.parked()] == [("bad", "EnvelopeRejected")]
+
+
+async def test_redis_driver_ping(redis_driver: RedisDriver) -> None:
+    assert await redis_driver.ping() is None

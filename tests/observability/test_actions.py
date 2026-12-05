@@ -269,3 +269,21 @@ async def test_actor_kind_is_recorded_and_the_actor_id_is_not(otel: Telemetry) -
     shown = [repr(dict(s.attributes or {})) + s.name for s in spans.values()]
     shown += [repr(dict(p.attributes)) for p in points(otel)]
     assert not any(needle in text for needle in needles for text in shown)
+
+
+async def test_unauthenticated_is_the_outcome_denied(app: Bast, otel: Telemetry) -> None:
+    from bast.errors import Unauthenticated
+
+    call = ActionCall(
+        action="obs_unauth", via="rest", actor=system("test"), organization_id=None, headers={}, client=None, input={}
+    )
+
+    async def refuse() -> Any:
+        raise Unauthenticated("no")
+
+    with pytest.raises(Unauthenticated):
+        await action_telemetry(call, refuse)
+    [span] = [s for s in action_spans(otel) if s.name == "obs_unauth"]
+    assert span.attributes is not None and span.attributes["bast.outcome"] == "denied"
+    assert span.status.status_code is StatusCode.UNSET
+    assert count(otel, **{"bast.action": "obs_unauth", "bast.outcome": "denied"}) == 1

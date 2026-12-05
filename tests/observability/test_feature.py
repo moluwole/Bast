@@ -56,6 +56,30 @@ def test_feature_off_imports_no_opentelemetry() -> None:
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_feature_off_imports_no_opentelemetry_with_other_features_on() -> None:
+    """The anti-goal for a real app: `database`, `auth` and `jobs` on (and the logging classes used) pull in
+    neither OpenTelemetry nor anything of `bast.observability`."""
+    result = _run(
+        """
+        import logging, sys
+        from bast import Bast
+        from bast.logging import ContextFilter, JsonFormatter
+        from bast.settings import Settings
+
+        settings = Settings(
+            database_url="sqlite+aiosqlite:///:memory:", app_key="k" * 48, queue_driver="memory"
+        )
+        Bast(features=["database", "auth", "jobs"], settings=settings)
+        record = logging.LogRecord("x", logging.INFO, "x.py", 1, "m", None, None)
+        assert ContextFilter().filter(record) is True
+        assert JsonFormatter().format(record)
+        loaded = [m for m in sys.modules if m == "opentelemetry" or m.startswith(("opentelemetry.", "bast.observability"))]
+        assert not loaded, loaded
+        """
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def test_ready_timeout_setting() -> None:
     assert Settings().ready_timeout == 2
     assert Settings(ready_timeout=0.5).ready_timeout == 0.5

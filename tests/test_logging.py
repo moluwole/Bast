@@ -172,6 +172,48 @@ def test_exception_fields(capture: Capture) -> None:
     assert "ValueError" in record["traceback"]
 
 
+def test_stack_info_is_written_as_stack(capture: Capture) -> None:
+    capture.logger.warning("where am i", stack_info=True)
+    record = capture.last()
+    assert len(capture.lines()) == 1
+    assert record["stack"].startswith("Stack (most recent call last):")
+    assert "test_stack_info_is_written_as_stack" in record["stack"]
+    capture.logger.warning("no stack")
+    assert "stack" not in capture.last()
+
+
+@pytest.mark.usefixtures("fresh_process")
+async def test_no_input_or_header_in_any_log_line() -> None:
+    """Whatever a request carries (an action's input, a header), the lines logged while it runs, context fields
+    included, never hold it."""
+    import httpx
+
+    marker = "needle-in-the-log-marker"
+    stream = StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.setFormatter(JsonFormatter())
+    handler.addFilter(ContextFilter())
+    root = logging.getLogger()
+    level = root.level
+    root.addHandler(handler)
+    root.setLevel(logging.DEBUG)
+    try:
+        app = bast.Bast(modules=["tests.apps.obshttp"], features=["observability"], settings=bast.Settings())
+        transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            headers = {"x-note": marker, "authorization": f"Bearer {marker}", "cookie": f"s={marker}"}
+            await client.post("/api/obs-echo", json={"text": marker}, headers=headers)
+            await client.post("/api/obs-say", headers=headers)
+            await client.post("/api/obs-deny", json={"text": marker}, headers=headers)
+            await client.post("/api/obs-break", json={"text": marker}, headers=headers)
+    finally:
+        root.removeHandler(handler)
+        root.setLevel(level)
+    lines = stream.getvalue().splitlines()
+    assert any(json.loads(line).get("action") for line in lines), lines  # the context fields were on the lines
+    assert marker not in stream.getvalue()
+
+
 def test_filter_never_raises_without_app() -> None:
     env = {key: value for key, value in os.environ.items() if not key.startswith("PYTEST_")}
     code = textwrap.dedent(

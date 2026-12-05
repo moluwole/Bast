@@ -14,8 +14,7 @@ if TYPE_CHECKING:
 
 class ObservabilityModule(Module):
     """Installs the request middleware (request id, HTTP span and duration), the action middleware (action span and
-    duration), `GET /ready` and, with `jobs`, the job instruments; the later observability steps add their hooks
-    here.
+    duration), `GET /ready`, with `jobs` the job instruments, and with `database` the pool gauge.
 
     It installs before `database` and `jobs`, so only the route is built here; its checks read the
     database and the queue driver when a request arrives."""
@@ -30,7 +29,7 @@ class ObservabilityModule(Module):
         hooks.middleware = (*hooks.middleware, Middleware(RequestTelemetry))  # no doors: probes are counted too
         hooks.action_middleware = (*hooks.action_middleware, action_telemetry)
         hooks.routes = (*hooks.routes, ready_route(app))
-        if "jobs" in app.features:
+        if "jobs" in app.features:  # without `observability` `install_modules` has already cleared them
             from bast.jobs.runtime import set_instruments
             from bast.observability.jobs import JobInstruments
 

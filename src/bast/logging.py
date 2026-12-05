@@ -78,7 +78,8 @@ class ContextFilter(Filter):
 class JsonFormatter(Formatter):
     """One JSON object per line: `time` (UTC, milliseconds, `Z`), `level`, `logger`, `message`, the context
     fields, any `extra=` keys (a value JSON cannot hold is written as its `str()`), and for a record logged
-    with an exception `exc_type` and `traceback`. Newlines in values are escaped, so a line stays one line."""
+    with an exception `exc_type` and `traceback`, and for one logged with `stack_info` the `stack`. Newlines in
+    values are escaped, so a line stays one line."""
 
     def format(self, record: LogRecord) -> str:
         try:
@@ -108,4 +109,6 @@ class JsonFormatter(Formatter):
         if record.exc_info and record.exc_info[0] is not None:
             out["exc_type"] = record.exc_info[0].__name__
             out["traceback"] = self.formatException(record.exc_info)
+        if record.stack_info:
+            out["stack"] = self.formatStack(record.stack_info)
         return json.dumps(out, default=str)

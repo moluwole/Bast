@@ -1,7 +1,10 @@
 """`GET /ready`: whether the database and the Redis queue answer, and nothing about what failed.
 
 The answer is exactly 200 `{"status": "ready"}` or 503 `{"status": "unavailable"}`, never cached. Which
-check failed, and why, goes to the log by class name only: an exception's message can carry a connection URL."""
+check failed, and why, goes to the log by class name only: an exception's message can carry a connection URL.
+
+Requests that arrive while the checks are running share that one run (the endpoint is unauthenticated, so callers
+cannot make it do dependency work or log a warning for each of them); once it finishes nothing is kept."""
 
 import asyncio
 import logging
@@ -33,7 +36,10 @@ def ready_route(app: "Bast") -> Route:
         checks["redis"] = _redis
     timeout = app.settings.ready_timeout
 
-    async def ready(request: Request) -> Response:
+    flight: asyncio.Task[bool] | None = None
+
+    async def run_checks() -> bool:
+        """Run every check once; True if any failed (one warning per failing check)."""
         results = await asyncio.gather(*(_run(check, timeout) for check in checks.values()), return_exceptions=True)
         for result in results:
             if isinstance(result, asyncio.CancelledError):  # not a failed check: the request is being cancelled
@@ -43,6 +49,20 @@ def ready_route(app: "Bast") -> Route:
             if result is not None:
                 failed = True
                 logger.warning("Readiness check %s failed: %s", name, type(result).__name__)  # class name only
+        return failed
+
+    def landed(task: asyncio.Task[bool]) -> None:
+        nonlocal flight
+        if flight is task:
+            flight = None
+
+    async def ready(request: Request) -> Response:
+        nonlocal flight
+        if flight is None or flight.done():
+            flight = asyncio.ensure_future(run_checks())
+            flight.add_done_callback(landed)
+        # Shielded: a waiter that goes away (the first included) must not cancel the run the others wait on.
+        failed = await asyncio.shield(flight)
         if failed:
             return json_response({"status": "unavailable"}, 503, NO_STORE)
         return json_response({"status": "ready"}, 200, NO_STORE)

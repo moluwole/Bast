@@ -41,7 +41,7 @@ FEATURES: tuple[str, ...] = (
     "observability", "database", "auth", "organizations", "audit", "jobs", "mail", "storage", "mcp"
 )
 """Every feature module, in the order they are checked and installed (`observability` first, so its middleware
-is the outermost, outside CORS and rate limiting)."""
+is the outermost: the request id and the HTTP span cover the rest of the middleware)."""
 
 _WHERE: Final = "add it to features in config/app.py"
 
@@ -138,6 +138,8 @@ def install_modules(features: frozenset[str], app: "Bast") -> Hooks:
     """Have every enabled module install itself into `app` and a fresh `Hooks`; make those the
     process-wide hooks and return them."""
     hooks = Hooks(features=features)
+    if "bast.jobs.runtime" in sys.modules:  # job instruments belong to the app that installed them: start clean
+        sys.modules["bast.jobs.runtime"].set_instruments(None)
     for name in FEATURES:
         if name in features:
             module(name).install(app, hooks)

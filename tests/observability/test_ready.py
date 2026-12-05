@@ -224,3 +224,68 @@ async def test_ready_absent_without_feature(tmp_path: Path) -> None:
 async def test_memory_driver_ping() -> None:
     driver = MemoryDriver(status_retention=60, visibility_margin=30)
     assert await driver.ping() is None
+
+
+class CountingEngine(Engine):
+    """An engine whose connection takes `delay` seconds to open and counts the checks that ran."""
+
+    def __init__(self, delay: float, *, fail: bool = False) -> None:
+        self.runs = 0
+        self.delay = delay
+        self.fail = fail
+        super().__init__(self._connect)
+
+    def _connect(self) -> Any:
+        engine = self
+
+        class Connection:
+            async def __aenter__(self) -> Any:
+                engine.runs += 1
+                await asyncio.sleep(engine.delay)
+                if engine.fail:
+                    raise OperationalError("SELECT 1", {}, Exception("down"))
+                return self
+
+            async def __aexit__(self, *exc: object) -> None:
+                return None
+
+            async def execute(self, *args: object) -> None:
+                return None
+
+        return Connection()
+
+
+async def test_concurrent_requests_share_one_run_of_the_checks(
+    with_database: Bast, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    engine = CountingEngine(0.2, fail=True)
+    monkeypatch.setattr(with_database.database, "engine", engine)
+    with caplog.at_level(logging.DEBUG):
+        responses = await asyncio.gather(*(get_ready(with_database) for _ in range(8)))
+    assert engine.runs == 1
+    assert {r.status_code for r in responses} == {503}
+    assert [r.json() for r in responses] == [UNAVAILABLE] * 8
+    assert len([r for r in caplog.records if r.name == "bast.health"]) == 1  # one warning per run, not per waiter
+
+
+async def test_nothing_is_cached_once_the_run_has_finished(with_database: Bast, monkeypatch: pytest.MonkeyPatch) -> None:
+    engine = CountingEngine(0.01)
+    monkeypatch.setattr(with_database.database, "engine", engine)
+    assert (await get_ready(with_database)).status_code == 200
+    assert (await get_ready(with_database)).status_code == 200
+    assert engine.runs == 2
+
+
+async def test_a_cancelled_waiter_does_not_cancel_the_shared_run(
+    with_database: Bast, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine = CountingEngine(0.2)
+    monkeypatch.setattr(with_database.database, "engine", engine)
+    first = asyncio.create_task(get_ready(with_database))
+    await asyncio.sleep(0.05)  # the first request is running the checks
+    second = asyncio.create_task(get_ready(with_database))
+    await asyncio.sleep(0.05)
+    first.cancel()  # the runner of the shared checks goes away
+    response = await second
+    assert response.status_code == 200
+    assert engine.runs == 1

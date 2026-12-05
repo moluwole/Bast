@@ -2,7 +2,11 @@
 
 A job run is one CONSUMER span named `job <name>` (the action span the run opens is its child), and on its end one
 point on `bast.jobs.duration` and `bast.jobs.completed`. Attributes are the job's name and its final state, never an
-id, an input or an exception's message: a failed job's span gets status ERROR with no description and no event."""
+id, an input or an exception's message: a failed or retrying job's span gets status ERROR with no description and no
+event. A run that is cancelled is no outcome: the span ends with its status unset and nothing is recorded.
+
+The name is only used if it is a registered job's; anything else (an envelope nobody signed can name anything) is
+`_OTHER`, so a forged name never reaches a span name or a metric attribute."""
 
 import time
 from collections.abc import AsyncGenerator
@@ -10,8 +14,18 @@ from contextlib import AbstractAsyncContextManager, asynccontextmanager
 
 from opentelemetry.trace import SpanKind, Status, StatusCode
 
+from bast.actions import registry
 from bast.jobs.envelope import Envelope
+from bast.jobs.job import Job
 from bast.observability.telemetry import meter, tracer
+
+_OTHER = "_OTHER"
+"""What a name that is not a registered job's is recorded as."""
+
+
+def _bounded(name: str) -> str:
+    spec = registry.get(name)
+    return name if spec is not None and issubclass(spec.action_cls, Job) else _OTHER
 
 
 class _JobRun:
@@ -19,6 +33,8 @@ class _JobRun:
 
     def __init__(self) -> None:
         self.state: str = "unknown"
+        self.error: str | None = None
+        """The class name of the error that ended the run, if the caller knows it."""
 
 
 class JobInstruments:
@@ -36,8 +52,9 @@ class JobInstruments:
 
     @asynccontextmanager
     async def _run(self, envelope: Envelope) -> AsyncGenerator[_JobRun]:
-        name = envelope.name
+        name = _bounded(envelope.name)
         job = _JobRun()
+        cancelled = False
         started = time.perf_counter()
         with tracer().start_as_current_span(
             f"job {name}",
@@ -48,19 +65,25 @@ class JobInstruments:
         ) as span:
             try:
                 yield job
-            except BaseException as exc:
+            except Exception as exc:
                 # Only the class: an exception's message can hold anything the job saw.
                 span.set_attribute("error.type", type(exc).__name__)
                 span.set_status(Status(StatusCode.ERROR))
                 raise
+            except BaseException:  # a cancellation is no outcome of the job
+                cancelled = True
+                raise
             finally:
-                attributes = {"bast.job": name, "bast.job.state": job.state}
-                span.set_attribute("bast.job.state", job.state)
-                if job.state == "failed":
-                    span.set_status(Status(StatusCode.ERROR))
-                self._duration.record(time.perf_counter() - started, attributes)
-                self._completed.add(1, attributes)
+                if not cancelled:
+                    attributes = {"bast.job": name, "bast.job.state": job.state}
+                    span.set_attribute("bast.job.state", job.state)
+                    if job.state in ("failed", "retrying"):  # the attempt failed, whether or not another follows
+                        span.set_status(Status(StatusCode.ERROR))
+                        if job.error is not None:
+                            span.set_attribute("error.type", job.error)
+                    self._duration.record(time.perf_counter() - started, attributes)
+                    self._completed.add(1, attributes)
 
     def enqueued(self, name: str) -> None:
         """Count one job of `name` put on the queue."""
-        self._enqueued.add(1, {"bast.job": name})
+        self._enqueued.add(1, {"bast.job": _bounded(name)})

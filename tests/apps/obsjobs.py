@@ -39,3 +39,14 @@ class ObsFails(Job):
 
     async def handle(self, ctx: Context) -> None:
         raise RuntimeError(FAILURE_MESSAGE)
+
+
+class ObsRetries(Job):
+    """Fail on every attempt, with one retry: its first attempt settles as `retrying`."""
+
+    policy = "obsjobs.anyone"
+    retries = 1
+    backoff = 3600.0
+
+    async def handle(self, ctx: Context) -> None:
+        raise RuntimeError(FAILURE_MESSAGE)

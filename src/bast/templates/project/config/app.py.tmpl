@@ -3,8 +3,9 @@
 Add a name to `features` to turn that feature on. A feature that needs settings or packages tells
 you which when the app starts.
 
-    "observability"  GET /ready (checks the database and Redis), job spans and metrics, and a pool gauge
-                     through OpenTelemetry. Needs `pip install 'Bast[otel]'`; READY_TIMEOUT (default 2).
+    "observability"  a request id on every response, HTTP and action spans and durations, GET /ready
+                     (checks the database and Redis), job spans and metrics, and a pool gauge, through
+                     OpenTelemetry. Needs `pip install 'Bast[otel]'`; READY_TIMEOUT (default 2).
                      JSON logs (bast.logging) need no feature.
     "database"       models and the database. Needs DATABASE_URL and the driver's extra:
                        sqlite+aiosqlite:///app.db                   Bast[sqlite]

@@ -137,12 +137,12 @@ async def test_jobs_without_feature_unchanged(build: Any, otel: Telemetry) -> No
     assert [span for span in otel.spans() if span.name.startswith("job ")] == []
 
 
-async def test_an_exception_in_the_instrumented_block_ends_the_span_failed(otel: Telemetry) -> None:
+async def test_an_exception_in_the_instrumented_block_ends_the_span_failed(build: Any, otel: Telemetry) -> None:
     """The job itself failing (the block raising, whatever the worker usually settles): the exception is re-raised,
     the span ends in ERROR with the class name only, and the metrics are recorded."""
     envelope = Envelope(
         job_id="j-1",
-        name="obs_raises",
+        name="obs_quiet",
         queue="default",
         inputs={},
         actor=ActorRef(type="system", id="test", organization_id=None),
@@ -152,12 +152,13 @@ async def test_an_exception_in_the_instrumented_block_ends_the_span_failed(otel:
         enqueued_at=0,
         not_before=0,
     )
+    build(["observability", "jobs"])
     instruments = JobInstruments()
     with pytest.raises(RuntimeError):
         async with instruments.run(envelope) as job:
             job.state = "failed"
             raise RuntimeError("needle-in-the-block")
-    span = next(span for span in otel.spans() if span.name == "job obs_raises")
+    span = next(span for span in otel.spans() if span.name == "job obs_quiet")
     assert span.status.status_code is StatusCode.ERROR
     assert span.status.description is None
     assert span.events == ()
@@ -165,7 +166,90 @@ async def test_an_exception_in_the_instrumented_block_ends_the_span_failed(otel:
     assert span.attributes["error.type"] == "RuntimeError"
     assert span.attributes["bast.job.state"] == "failed"
     assert "needle-in-the-block" not in repr(dict(span.attributes))
-    assert [dict(p.attributes) for p in points(otel, "bast.jobs.completed", "obs_raises")] == [
-        {"bast.job": "obs_raises", "bast.job.state": "failed"}
+    assert [dict(p.attributes) for p in points(otel, "bast.jobs.completed", "obs_quiet")] == [
+        {"bast.job": "obs_quiet", "bast.job.state": "failed"}
     ]
-    assert len(points(otel, "bast.jobs.duration", "obs_raises")) == 1
+    assert len(points(otel, "bast.jobs.duration", "obs_quiet")) == 1
+
+
+def envelope_named(name: str) -> Envelope:
+    return Envelope(
+        job_id="j-x",
+        name=name,
+        queue="default",
+        inputs={},
+        actor=ActorRef(type="system", id="test", organization_id=None),
+        organization_id=None,
+        max_retries=0,
+        timeout=5,
+        enqueued_at=0,
+        not_before=0,
+    )
+
+
+async def test_an_unregistered_job_name_is_in_no_span_or_metric(build: Any, otel: Telemetry) -> None:
+    """A forged envelope (nobody signed it) can name anything: only a registered job's name may reach telemetry."""
+    from bast.jobs.envelope import JobStatus
+
+    build(["observability", "jobs"])
+    forged = "forged\nname-needle"
+    envelope = envelope_named(forged)
+    assert await runtime().driver.push(envelope, status=JobStatus.queued(envelope))
+    assert " failed attempts=" in (await run_worker(1))[0]
+    spans = [span for span in otel.spans() if span.name.startswith("job ")]
+    assert [span.name for span in spans] == ["job _OTHER"]
+    assert spans[0].attributes is not None and spans[0].attributes["bast.job"] == "_OTHER"
+    seen = [dict(point.attributes) for name, found in otel.metrics().items() if name.startswith("bast.jobs.") for point in found]
+    assert {"bast.job": "_OTHER", "bast.job.state": "failed"} in seen
+    shown = " ".join(span.name + repr(dict(span.attributes or {})) for span in otel.spans()) + repr(seen)
+    assert "needle" not in shown and "forged" not in shown
+
+
+async def test_enqueued_counts_only_registered_names(build: Any, otel: Telemetry) -> None:
+    build(["observability", "jobs"])
+    instruments = jobs_runtime.current_instruments()
+    instruments.enqueued("not\nregistered-needle")
+    shown = repr([dict(p.attributes) for p in otel.metrics().get("bast.jobs.enqueued", [])])
+    assert "needle" not in shown
+    assert "_OTHER" in shown
+
+
+async def test_a_retrying_attempt_is_an_error_span(build: Any, otel: Telemetry) -> None:
+    build(["observability", "jobs"])
+    await dispatch("ObsRetries")
+    assert (await run_worker(1))[0].endswith(" retrying attempts=1")
+    span = next(span for span in otel.spans() if span.name == "job obs_retries")
+    assert span.attributes is not None
+    assert span.attributes["bast.job.state"] == "retrying"
+    assert span.status.status_code is StatusCode.ERROR
+    assert span.status.description is None
+    assert span.events == ()
+    assert [dict(p.attributes) for p in points(otel, "bast.jobs.completed", "obs_retries")] == [
+        {"bast.job": "obs_retries", "bast.job.state": "retrying"}
+    ]
+
+
+async def test_a_cancelled_run_is_no_outcome(build: Any, otel: Telemetry) -> None:
+    build(["observability", "jobs"])
+    def recorded() -> tuple[float, int]:  # cumulative across the process: compare before and after
+        return (
+            sum(p.value for p in points(otel, "bast.jobs.completed", "obs_quiet")),
+            sum(p.count for p in points(otel, "bast.jobs.duration", "obs_quiet")),
+        )
+
+    before = recorded()
+    with pytest.raises(asyncio.CancelledError):
+        async with jobs_runtime.current_instruments().run(envelope_named("obs_quiet")):
+            raise asyncio.CancelledError
+    span = next(span for span in otel.spans() if span.name == "job obs_quiet")
+    assert span.status.status_code is StatusCode.UNSET
+    assert span.attributes is not None and "error.type" not in span.attributes
+    assert "bast.job.state" not in span.attributes
+    assert recorded() == before
+
+
+async def test_instruments_do_not_outlive_their_app(build: Any) -> None:
+    build(["observability", "jobs"])
+    assert jobs_runtime.current_instruments() is not None
+    Bast(features=["jobs"], settings=Settings(queue_driver="memory"))  # no modules: nothing to import twice
+    assert jobs_runtime.current_instruments() is None

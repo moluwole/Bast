@@ -32,7 +32,8 @@ In order, the command:
 3. **Writes the project files** listed below. They are the same for every project: the name you
    gave appears nowhere inside them.
 4. **Creates `.env`** as a copy of `.env.example`, readable only by you (mode `0600`), with a fresh
-   random `APP_KEY`. The key is never printed.
+   random `APP_KEY` and `DEBUG=true` (this machine is for development, so the GraphiQL playground is
+   on). The key is never printed.
 
 A name that is a path is refused with a message that says what to do instead:
 
@@ -106,7 +107,8 @@ Once running, the app answers on three kinds of path:
 
 - `GET /health` for health checks
 - `/api/...` for REST
-- `POST /graphql` for GraphQL
+- `POST /graphql` for GraphQL, and `GET /graphql` for the GraphiQL playground: served when `DEBUG` is on
+  unless `GRAPHQL_IDE=false`, or when `GRAPHQL_IDE=true`; `panther run` prints its address
 
 ### `config/`
 
@@ -152,8 +154,8 @@ name in `.env`.
 - **`.env.example`** lists nearly every setting Bast reads, with its default and what it is for. Most are
   commented out. Commit it: it is the reference for whoever sets up the project next.
 - **`.env`** is this machine's copy, with real values. It starts as a copy of `.env.example` plus a
-  generated `APP_KEY`. **Never commit it.** `APP_KEY` signs access tokens and links, and anyone who
-  has it can forge them.
+  generated `APP_KEY` and `DEBUG=true`, which is for development only: keep `DEBUG` off anywhere else.
+  **Never commit it.** `APP_KEY` signs access tokens and links, and anyone who has it can forge them.
 - **`.gitignore`** already lists `.env`, `.venv/`, `__pycache__/` and `*.db` (SQLite database
   files).
 

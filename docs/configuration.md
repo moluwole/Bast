@@ -142,7 +142,7 @@ and `SPACES_PATH_STYLE` are not in it). The tables below explain them all.
 |---|---|---|
 | `APP_NAME` | `Bast` | The app's name. Bast itself does not use it yet; your code can read it |
 | `APP_KEY` | none | Signs access tokens, signed links and job envelopes. At least 32 bytes. See [`APP_KEY`](#app_key) |
-| `DEBUG` | `false` | Reserved: nothing in Bast reads it yet, so it changes nothing. Error details are never sent to clients either way |
+| `DEBUG` | `false` | Local development: turns on the GraphiQL playground (see `GRAPHQL_IDE`). `panther new` sets it to `true` in the project's `.env`, not in `.env.example`; keep it off in production. Error details are never sent to clients either way |
 
 ### Database
 
@@ -182,7 +182,7 @@ and `SPACES_PATH_STYLE` are not in it). The tables below explain them all.
 | `GRAPHQL_MAX_DEPTH` | `10` | Deepest selection nesting a GraphQL query may have |
 | `GRAPHQL_MAX_ROOT_FIELDS` | `20` | Most root fields in one GraphQL operation |
 | `GRAPHQL_MAX_RELATION_LOADS` | `2000` | Most relation fields one GraphQL request may load |
-| `GRAPHQL_IDE` | `false` | Serve the GraphiQL page at `GET /graphql` |
+| `GRAPHQL_IDE` | follows `DEBUG` | Serve the GraphiQL page at `GET /graphql`. Unset or empty, it follows `DEBUG`; `true` or `false` overrides it. Queries are never served over `GET` either way |
 
 ### Reading settings in your code
 

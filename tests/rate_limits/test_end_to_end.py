@@ -6,19 +6,16 @@ import logging
 import os
 import sys
 from collections.abc import Sequence
-from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
-from pydantic import SecretStr
 
 from bast import Action, ActionCall, Bast, Context, RateLimit, Settings
 from bast import actions as bast_actions
-from bast._context import context, system
+from bast._context import context
 from bast.audit import AuditEntry
-from bast.auth import User, hash_password
 from bast.database import engine as bast_db
 from bast.hooks import get_hooks
 from bast.middleware import CallNext
@@ -28,79 +25,13 @@ from bast.rate_limits.store import Decision, Hit, MemoryStore, StoreUnavailable
 from tests.conftest import ALL_FEATURES
 from tests.support.mcp import body, error, mcp_client, running
 from tests.support.mcp_tokens import MINISHOP, define_tools, make_token, make_world
-
-SYSTEM = system("test")
-SECRET = SecretStr("rate-limits-end-to-end-secret-key-32-bytes")
-FEATURES = ("database", "auth", "audit", "rate_limits")
-EMAIL = "ada@x.io"
-WRONG = {"email": EMAIL, "password": "not the right password"}
-PROXY = "127.0.0.1"
-
-
-@pytest.fixture
-async def serve(tmp_path: Path, fresh_process: None) -> AsyncIterator[Any]:
-    """`await serve(features=..., action_middleware=..., **settings)`: an app (no modules: Bast's own
-    actions and any the test defined) with its tables made, the memory store, and a client whose
-    transport reports address `PROXY`. Tables dropped and clients closed afterwards."""
-    apps: list[Bast] = []
-    clients: list[httpx.AsyncClient] = []
-
-    async def make(
-        features: tuple[str, ...] = FEATURES, action_middleware: tuple[object, ...] = (), **settings: Any
-    ) -> httpx.AsyncClient:
-        url = os.environ.get("TEST_DATABASE_URL") or f"sqlite+aiosqlite:///{tmp_path}/rate_limits_e2e.db"
-        app = Bast(
-            features=features,
-            settings=Settings(database_url=url, app_key=SECRET, rate_limit_store="memory", **settings),
-            action_middleware=action_middleware,
-        )
-        async with app.database.engine.begin() as conn:
-            await conn.run_sync(registry.metadata.create_all)
-        apps.append(app)
-        transport = httpx.ASGITransport(app=app, client=(PROXY, 50000))
-        client = httpx.AsyncClient(transport=transport, base_url="http://test")
-        clients.append(client)
-        return client
-
-    try:
-        yield make
-    finally:
-        for client in clients:
-            await client.aclose()
-        for app in apps:
-            async with app.database.engine.begin() as conn:
-                await conn.run_sync(registry.metadata.drop_all)
-            await app.database.engine.dispose()
-        bast_db.reset()
-
-
-async def make_user(email: str = EMAIL) -> None:
-    async with context(actor=SYSTEM, org=None):
-        await User(email=email, password_hash=hash_password("correct horse battery"), name="Ada").save()
-
-
-def define_ping() -> None:
-    """`rl_ping` (POST /api/rl/ping), public, two calls a minute per address."""
-
-    class RlPing(Action):
-        """Answer, at most twice a minute per address."""
-
-        policy = "public"
-        mutates = False
-        path = "/rl/ping"
-        rate_limits = (RateLimit("2/minute", by="ip"),)
-
-        async def handle(self, ctx: Context) -> dict[str, bool]:
-            return {"ok": True}
-
-    del RlPing
-
+from tests.support.rate_limits import EMAIL, PROXY, SYSTEM, WRONG, Served, define_ping, make_user
 
 # --- REST: login ------------------------------------------------------------------------------------
 
 
-async def test_login_brute_force_by_email(serve: Any) -> None:
-    client: httpx.AsyncClient = await serve()
+async def test_login_brute_force_by_email(serve: Served) -> None:
+    client = await serve()
     await make_user()
     codes = [(await client.post("/api/auth/login", json=WRONG)).status_code for _ in range(5)]
     assert codes == [401] * 5
@@ -112,16 +43,16 @@ async def test_login_brute_force_by_email(serve: Any) -> None:
     assert other.status_code == 401, other.text
 
 
-async def test_feature_off_no_limit(serve: Any) -> None:
-    client: httpx.AsyncClient = await serve(features=("database", "auth", "audit"))
+async def test_feature_off_no_limit(serve: Served) -> None:
+    client = await serve(features=("database", "auth", "audit"))
     await make_user()
     assert get_hooks().action_middleware == ()
     codes = [(await client.post("/api/auth/login", json=WRONG)).status_code for _ in range(8)]
     assert codes == [401] * 8
 
 
-async def test_refusal_audited_once(serve: Any) -> None:
-    client: httpx.AsyncClient = await serve()
+async def test_refusal_audited_once(serve: Served) -> None:
+    client = await serve()
     await make_user()
     codes = [(await client.post("/api/auth/login", json=WRONG)).status_code for _ in range(9)]
     assert codes == [401] * 5 + [429] * 4
@@ -130,15 +61,15 @@ async def test_refusal_audited_once(serve: Any) -> None:
     assert [(entry.outcome, entry.via) for entry in found] == [("denied", "rest")]
 
 
-async def test_read_refusal_not_audited(serve: Any) -> None:
+async def test_read_refusal_not_audited(serve: Served) -> None:
     define_ping()  # mutates = False, no audit_reads
-    client: httpx.AsyncClient = await serve()
+    client = await serve()
     assert [(await client.post("/api/rl/ping")).status_code for _ in range(3)] == [200, 200, 429]
     async with context(actor=SYSTEM, org=None):
         assert await AuditEntry.where(action="rl_ping").get() == []
 
 
-async def test_app_middleware_runs_inside_the_limiter(serve: Any) -> None:
+async def test_app_middleware_runs_inside_the_limiter(serve: Served) -> None:
     define_ping()
     seen: list[str] = []
 
@@ -146,7 +77,7 @@ async def test_app_middleware_runs_inside_the_limiter(serve: Any) -> None:
         seen.append(call.action)
         return await call_next()
 
-    client: httpx.AsyncClient = await serve(action_middleware=(record,))
+    client = await serve(action_middleware=(record,))
     assert [(await client.post("/api/rl/ping")).status_code for _ in range(3)] == [200, 200, 429]
     assert seen == ["rl_ping", "rl_ping"]  # the refused call never reached the app's middleware
 
@@ -154,8 +85,8 @@ async def test_app_middleware_runs_inside_the_limiter(serve: Any) -> None:
 # --- GraphQL: each root field is one call -----------------------------------------------------------
 
 
-async def test_graphql_batching_counts_each_field(serve: Any) -> None:
-    client: httpx.AsyncClient = await serve()
+async def test_graphql_batching_counts_each_field(serve: Served) -> None:
+    client = await serve()
     await make_user()
     fields = " ".join(f'f{i}: login(email: "{EMAIL}", password: "{WRONG["password"]}")' for i in range(20))
     response = await client.post("/graphql", json={"query": f"mutation {{ {fields} }}"})
@@ -168,9 +99,9 @@ async def test_graphql_batching_counts_each_field(serve: Any) -> None:
 # --- addresses behind a trusted proxy ---------------------------------------------------------------
 
 
-async def test_trusted_proxy_end_to_end(serve: Any) -> None:
+async def test_trusted_proxy_end_to_end(serve: Served) -> None:
     define_ping()
-    client: httpx.AsyncClient = await serve(trusted_proxies=PROXY)
+    client = await serve(trusted_proxies=PROXY)
 
     async def ping(address: str) -> int:
         return (await client.post("/api/rl/ping", headers={"X-Forwarded-For": address})).status_code
@@ -182,9 +113,9 @@ async def test_trusted_proxy_end_to_end(serve: Any) -> None:
 # --- jobs are not limited -----------------------------------------------------------------------------
 
 
-async def test_job_not_limited(serve: Any) -> None:
+async def test_job_not_limited(serve: Served) -> None:
     define_ping()
-    client: httpx.AsyncClient = await serve()
+    client = await serve()
     assert [(await client.post("/api/rl/ping")).status_code for _ in range(3)] == [200, 200, 429]
     spec = bast_actions.registry["rl_ping"]
     for _ in range(3):  # as the job runner runs a job: `run_action` via "job", no door, no middleware
@@ -257,9 +188,9 @@ def database_busy_logged(caplog: pytest.LogCaptureFixture) -> bool:
 
 
 async def test_store_down_fails_closed_through_rest(
-    serve: Any, store_down: None, caplog: pytest.LogCaptureFixture
+    serve: Served, store_down: None, caplog: pytest.LogCaptureFixture
 ) -> None:
-    client: httpx.AsyncClient = await serve()
+    client = await serve()
     await make_user()
     with caplog.at_level(logging.WARNING):
         response = await client.post("/api/auth/login", json=WRONG)
@@ -275,9 +206,9 @@ async def test_store_down_fails_closed_through_rest(
 
 
 async def test_store_down_fails_closed_through_graphql(
-    serve: Any, store_down: None, caplog: pytest.LogCaptureFixture
+    serve: Served, store_down: None, caplog: pytest.LogCaptureFixture
 ) -> None:
-    client: httpx.AsyncClient = await serve()
+    client = await serve()
     await make_user()
     query = f'mutation {{ login(email: "{EMAIL}", password: "{WRONG["password"]}") }}'
     with caplog.at_level(logging.WARNING):
@@ -289,7 +220,96 @@ async def test_store_down_fails_closed_through_graphql(
     assert not database_busy_logged(caplog)
 
 
-async def test_store_down_fails_open_through_rest(serve: Any, store_down: None) -> None:
+async def test_store_down_fails_open_through_rest(serve: Served, store_down: None) -> None:
     define_ping()  # no `fail`, and the app default is open
-    client: httpx.AsyncClient = await serve()
+    client = await serve()
     assert [(await client.post("/api/rl/ping")).status_code for _ in range(3)] == [200, 200, 200]
+
+
+# --- the Redis store, wired by the feature ------------------------------------------------------------
+
+
+async def test_login_brute_force_by_email_in_redis(serve: Served, redis_url: str) -> None:
+    import redis.asyncio as aioredis
+
+    from bast.rate_limits.redis_store import RedisStore
+
+    raw = aioredis.from_url(redis_url)
+
+    async def keys(pattern: str) -> list[bytes]:
+        return [key async for key in raw.scan_iter(match=pattern)]
+
+    async def forget() -> None:
+        for key in await keys("bast:rl:*"):  # the store's own, fixed prefix (one Redis db per test worker)
+            await raw.delete(key)
+
+    await forget()
+    try:
+        client = await serve(rate_limit_store="redis", redis_url=redis_url)
+        await make_user()
+        codes = [(await client.post("/api/auth/login", json=WRONG)).status_code for _ in range(8)]
+        assert codes == [401] * 5 + [429] * 3
+        assert len(await keys("bast:rl:audit:*")) == 1  # three refusals, one audit marker
+        async with context(actor=SYSTEM, org=None):
+            assert len(await AuditEntry.where(action="login", error="RateLimited").get()) == 1
+
+        limiter = get_hooks().rate_limiter
+        assert limiter is not None
+        store = limiter._config.store  # pyright: ignore[reportPrivateUsage]
+        assert isinstance(store, RedisStore)
+        pool = store._redis.connection_pool  # pyright: ignore[reportPrivateUsage]
+        assert any(connection.is_connected for connection in pool._available_connections)  # pyright: ignore[reportPrivateUsage]
+        async with running(serve.apps[-1]):
+            pass  # startup, then shutdown: the feature's shutdown hook closes the store
+        assert not any(connection.is_connected for connection in pool._available_connections)  # pyright: ignore[reportPrivateUsage]
+    finally:
+        await forget()
+        await raw.aclose()
+
+
+# --- config/rate_limits.py, through a door ------------------------------------------------------------
+
+
+def define_open() -> None:
+    """`rl_open` (POST /api/rl/open), public, with no limits of its own: the app default applies."""
+
+    class RlOpen(Action):
+        """Answer."""
+
+        policy = "public"
+        mutates = False
+        path = "/rl/open"
+
+        async def handle(self, ctx: Context) -> dict[str, bool]:
+            return {"ok": True}
+
+    del RlOpen
+
+
+async def test_config_file_override_removal_and_default(
+    serve: Served, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    package = tmp_path / "rlcfg_e2e"
+    package.mkdir()
+    (package / "__init__.py").write_text("")
+    (package / "rate_limits.py").write_text(
+        "from bast import RateLimit\n"
+        "default = (RateLimit('1/minute', by='ip'),)\n"
+        "limits = {\n"
+        "    'login': (RateLimit('2/minute', by='ip', fail='closed'),),\n"  # replaces the built-in pair
+        "    'refresh': (),\n"  # removes the built-in limit
+        "}\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    define_open()
+    client = await serve(config_package="rlcfg_e2e")
+    await make_user()
+
+    # The override: two a minute per address, whatever the email (the built-in allowed five per email).
+    logins = [{**WRONG, "email": f"u{i}@x.io"} for i in range(3)]
+    assert [(await client.post("/api/auth/login", json=body)).status_code for body in logins] == [401, 401, 429]
+    # `()`: refresh is not limited at all (its built-in limit is 30 a minute).
+    refreshes = [(await client.post("/api/auth/refresh", json={"refresh_token": "x"})).status_code for _ in range(35)]
+    assert 429 not in refreshes
+    # `default`: an action with no limits of its own gets it.
+    assert [(await client.post("/api/rl/open")).status_code for _ in range(2)] == [200, 429]

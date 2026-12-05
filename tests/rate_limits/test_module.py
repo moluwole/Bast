@@ -3,6 +3,7 @@
 import hashlib
 import hmac
 import logging
+import subprocess
 import sys
 from pathlib import Path
 from types import ModuleType
@@ -123,3 +124,24 @@ def test_bad_override_stops_startup(fresh_process: None, tmp_path: Path, monkeyp
 def test_unknown_feature_list_mentions_rate_limits() -> None:
     with pytest.raises(ConfigurationError, match="rate_limits"):
         resolve(["nope"], Settings())
+
+
+@pytest.mark.parametrize(
+    ("features", "settings"),
+    [
+        ('["database", "auth", "audit"]', 'app_key="k" * 40'),  # the feature off
+        ('["database", "auth", "audit", "rate_limits"]', 'app_key="k" * 40, rate_limit_store="memory"'),
+    ],
+    ids=["off", "on-with-the-memory-store"],
+)
+def test_redis_not_imported_without_the_redis_store(features: str, settings: str) -> None:
+    # A fresh interpreter: this process has long since imported redis for other tests.
+    script = f"""
+import subprocess
+import sys
+from bast import Bast, Settings
+Bast(features={features}, settings=Settings(database_url="sqlite+aiosqlite://", {settings}))
+print("redis" in sys.modules)
+"""
+    out = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True)
+    assert out.stdout.strip() == "False"

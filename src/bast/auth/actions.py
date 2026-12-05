@@ -527,6 +527,41 @@ class CreateApiKey(Action):
         return {"id": key.id, "name": name, "prefix": prefix, "role": role, "api_key": plaintext}
 
 
+def _api_key_scope(ctx: Context) -> dict[str, Any]:
+    """The filter that limits a query to the keys the caller manages: the current organization's, or
+    every key without the `organizations` feature."""
+    if "organizations" in get_hooks().features:
+        return {"organization_id": require_organization(ctx)}
+    return {}
+
+
+class ListApiKeys(Action):
+    """List the API keys of the current organization (every key without the `organizations` feature),
+    oldest first. A key's secret is never returned: only its prefix, which names it."""
+
+    policy = "api_keys.manage"
+    requires = ("auth",)
+    path = "/auth/api-keys/list"
+    mutates = False
+
+    async def handle(self, ctx: Context) -> list[dict[str, Any]]:
+        keys = await ApiKey.where(**_api_key_scope(ctx)).order_by("id").get()
+        rows: list[dict[str, Any]] = []
+        for key in keys:
+            row: dict[str, Any] = {
+                "id": key.id,
+                "name": key.name,
+                "prefix": key.prefix,
+                "role": key.role,
+                "last_used_at": key.last_used_at,
+                "created_at": key.created_at,
+            }
+            if "organizations" in get_hooks().features:
+                row["organization_id"] = key.organization_id  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+            rows.append(row)
+        return rows
+
+
 class AssignRole(Action):
     """Give a user an app-wide role (apps without the `organizations` feature; assigning twice is fine).
 
@@ -551,6 +586,7 @@ __all__ = [
     "MIN_PASSWORD_LENGTH",
     "AssignRole",
     "CreateApiKey",
+    "ListApiKeys",
     "Login",
     "Logout",
     "Refresh",

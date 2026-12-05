@@ -10,20 +10,21 @@ import pytest
 from pydantic import ValidationError
 
 from bast import settings as bast_settings
-from bast._context import ANONYMOUS, context
+from bast._context import ANONYMOUS, Actor, context
 from bast.actions import spec_for
 from bast.app import Bast
 from bast.audit import AuditEntry
 from bast.auth import ConfirmEmail, EmailVerification, RefreshToken, User, decode_access_token, hash_token
-from bast.auth.actions import Login, Refresh, RegisterWithoutOrganizations
+from bast.auth import verification
+from bast.auth.actions import Login, Refresh, RegisterWithoutOrganizations, RequestPasswordReset, ResetPassword
 from bast.auth.models import email_verified
-from bast.auth.verification import RequestEmailVerification
+from bast.auth.verification import ChangeEmail, RequestEmailVerification
 from bast.database import Database
 from bast.errors import ConfigurationError, InvalidInput, PolicyDenied, Unauthenticated
 from bast.hooks import get_hooks
 from bast.pipeline import run_action
 from bast.settings import Settings
-from tests.auth.test_auth_actions import PASSWORD, SYSTEM, outbox, register, run, token_in
+from tests.auth.test_auth_actions import PASSWORD, SYSTEM, outbox, register, run, token_in, user_actor
 
 BAD_TOKEN = "Invalid or expired verification token"
 
@@ -495,3 +496,253 @@ async def test_switch_to_required_refuses_refresh(
     use(settings, monkeypatch, email_verification="required")
     with pytest.raises(Unauthenticated, match="Invalid or expired refresh token"):
         await run(Refresh, {"refresh_token": result["refresh_token"]})
+    async with context(actor=SYSTEM, org=None):
+        presented = await RefreshToken.where(token_hash=hash_token(result["refresh_token"])).first_or_fail()
+    assert presented.revoked_at is None  # refused, not rotated
+
+
+# --- ChangeEmail, and ConfirmEmail confirming a change ----------------------------------------------
+
+NEW_EMAIL = "new@example.com"
+
+
+async def _change(new_email: str = NEW_EMAIL, password: str = PASSWORD, *, actor: Actor | None = None) -> Any:
+    if actor is None:
+        actor = user_actor((await _stored()).id)
+    return await run(ChangeEmail, {"password": password, "new_email": new_email}, actor=actor)
+
+
+async def _change_token(new_email: str = NEW_EMAIL) -> str:
+    """Ask to change the account's address to `new_email`; the token mailed there."""
+    assert await _change(new_email) == {"ok": True}
+    message = outbox()[-1]
+    assert message.to == (new_email,)
+    return token_in(message.text or "")
+
+
+async def _refresh_revoked(refresh_token: str) -> bool:
+    async with context(actor=SYSTEM, org=None):
+        row = await RefreshToken.where(token_hash=hash_token(refresh_token)).first_or_fail()
+    return row.revoked_at is not None
+
+
+def test_change_email_is_registered() -> None:
+    spec = spec_for(ChangeEmail)
+    assert spec.path == "/auth/email/change"
+    assert spec.policy == "authenticated"
+    assert set(spec.requires) == {"auth", "mail"}
+
+
+async def test_change_email_mails_new_address_only(database: Database) -> None:
+    await register()
+    assert await _change(" NEW@Example.com ") == {"ok": True}
+    [message] = outbox()
+    assert message.to == (NEW_EMAIL,)
+    token = token_in(message.text or "")
+    user = await _stored()  # the address is unchanged until confirmed
+    [row] = await _rows(user.id)
+    assert (row.email, row.token_hash, row.used_at) == (NEW_EMAIL, hash_token(token), None)
+
+
+async def test_change_wrong_password_refused(database: Database) -> None:
+    await register()
+    with pytest.raises(InvalidInput) as refused:
+        await _change(password="not the password at all")
+    assert refused.value.message == "Incorrect password"
+    assert refused.value.details == {"password": "Incorrect password"}
+    assert outbox() == []
+    assert await _rows((await _stored()).id) == []
+
+
+async def test_change_to_same_address_refused(database: Database) -> None:
+    await register()
+    with pytest.raises(InvalidInput) as refused:
+        await _change(" OWNER@example.com")
+    assert refused.value.message == "This is already the account's email"
+    assert refused.value.details == {"new_email": "Unchanged"}
+    assert outbox() == []
+
+
+async def test_change_to_taken_address_answers_ok_and_sends_nothing(database: Database) -> None:
+    await register()
+    await register(NEW_EMAIL, "Other Org")
+    assert await _change() == {"ok": True}
+    assert outbox() == []
+    assert await _rows((await _stored()).id) == []
+
+
+@pytest.mark.parametrize("actor", [Actor(type="api_key", id="1", roles=frozenset({"owner"})), SYSTEM])
+async def test_change_by_api_key_or_system_refused(database: Database, actor: Actor) -> None:
+    await register()
+    with pytest.raises(PolicyDenied) as refused:
+        await _change(actor=actor)
+    assert refused.value.message == "Only a signed-in user can change their email"
+    assert outbox() == []
+
+
+async def test_change_by_missing_or_inactive_user_refused(database: Database) -> None:
+    await register()
+    with pytest.raises(PolicyDenied, match="Only a signed-in user can change their email"):
+        await _change(actor=user_actor(999_999))
+    await _set_verified("owner@example.com", None, active=False)
+    with pytest.raises(PolicyDenied, match="Only a signed-in user can change their email"):
+        await _change()
+    assert outbox() == []
+
+
+@pytest.mark.parametrize("mode", ["off", "optional", "required"])
+async def test_change_works_when_setting_off(
+    database: Database, settings: Settings, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """Served whatever `EMAIL_VERIFICATION` is: a change is confirmed from the new address in every mode."""
+    use(settings, monkeypatch, email_verification=mode)
+    await register()
+    token = await _change_token()
+    assert await run(ConfirmEmail, {"token": token}) == {"ok": True}
+    user = await _stored(NEW_EMAIL)
+    assert user.email_verified is True
+
+
+async def test_old_address_stays_until_confirmed(database: Database) -> None:
+    await register()
+    await _change_token()
+    assert "access_token" in await _login()
+    with pytest.raises(Unauthenticated):
+        await _login(email=NEW_EMAIL)
+
+
+async def test_confirm_change_swaps_and_signs_out(database: Database) -> None:
+    registered = await register()
+    before = await _stored()
+    token = await _change_token()
+    assert await run(ConfirmEmail, {"token": token}) == {"ok": True}
+    after = await _stored(NEW_EMAIL)
+    assert after.id == before.id
+    assert after.email_verified is True
+    assert (after.session_generation or 0) == (before.session_generation or 0) + 1
+    with pytest.raises(Unauthenticated):
+        await run(Refresh, {"refresh_token": registered["refresh_token"]})
+    assert all(row.used_at is not None for row in await _rows(after.id))
+    notice = outbox()[-1]
+    assert len(outbox()) == 2 and notice.to == ("owner@example.com",)
+    assert notice.subject == "Your email address was changed"
+    text = (notice.text or "").lower()
+    assert "changed" in text and "reset" in text and "password" in text and "support" in text
+    assert NEW_EMAIL not in text
+    assert "access_token" in await _login(email=NEW_EMAIL)
+    with pytest.raises(Unauthenticated):
+        await _login()
+
+
+async def test_confirm_change_voids_password_resets(database: Database) -> None:
+    await register()
+    await run(RequestPasswordReset, {"email": "owner@example.com"})
+    reset_token = token_in(outbox()[-1].text or "")
+    token = await _change_token()
+    await run(ConfirmEmail, {"token": token})
+    with pytest.raises(InvalidInput, match="Invalid or expired reset token"):
+        await run(ResetPassword, {"token": reset_token, "password": "an entirely new passphrase"})
+
+
+async def _assert_nothing_changed(before: User, refresh_token: str, change_token: str) -> None:
+    after = await _stored()
+    assert (after.email, after.email_verified, after.session_generation) == (
+        before.email,
+        before.email_verified,
+        before.session_generation,
+    )
+    assert not await _refresh_revoked(refresh_token)
+    async with context(actor=SYSTEM, org=None):
+        row = await EmailVerification.where(token_hash=hash_token(change_token)).first_or_fail()
+    assert row.used_at is None
+    assert len(outbox()) == 1  # the link only: no notice
+
+
+async def _refused_as_taken(token: str) -> None:
+    with pytest.raises(InvalidInput) as refused:
+        await run(ConfirmEmail, {"token": token})
+    assert refused.value.message == "An account with this email already exists"
+    assert refused.value.details == {"email": "Already registered"}
+
+
+async def test_confirm_change_refused_if_address_taken_meanwhile(database: Database) -> None:
+    registered = await register()
+    before = await _stored()
+    token = await _change_token()
+    async with context(actor=SYSTEM, org=None):  # another account takes the address (no mail)
+        await User(email=NEW_EMAIL, password_hash="x", name="Other").save()
+    await _refused_as_taken(token)
+    await _assert_nothing_changed(before, registered["refresh_token"], token)
+
+
+async def test_confirm_change_unique_violation_refused_as_taken(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An account registered between the check and the update: the unique constraint refuses it, with the same
+    answer, and nothing changes."""
+    registered = await register()
+    before = await _stored()
+    token = await _change_token()
+    async with context(actor=SYSTEM, org=None):
+        await User(email=NEW_EMAIL, password_hash="x", name="Other").save()
+
+    async def nobody(email: str) -> None:  # the check ran before the other account committed
+        return None
+
+    monkeypatch.setattr(verification, "user_by_email", nobody)
+    await _refused_as_taken(token)
+    await _assert_nothing_changed(before, registered["refresh_token"], token)
+
+
+async def test_second_change_supersedes_first(database: Database) -> None:
+    await register()
+    first = await _change_token("first@example.com")
+    second = await _change_token("second@example.com")
+    await _refused(first)
+    assert await run(ConfirmEmail, {"token": second}) == {"ok": True}
+    assert (await _stored("second@example.com")).email_verified is True
+
+
+async def test_change_keeps_registration_link(
+    database: Database, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A change link supersedes earlier change links only: the link for the current address still works."""
+    _, registration = await _registered_token(settings, monkeypatch)
+    await _change_token()
+    assert await run(ConfirmEmail, {"token": registration}) == {"ok": True}
+    assert (await _stored()).email_verified is True
+
+
+async def test_registration_link_refused_after_change_confirmed(
+    database: Database, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, registration = await _registered_token(settings, monkeypatch)
+    change = await _change_token()
+    await run(ConfirmEmail, {"token": change})
+    await _refused(registration)
+
+
+async def test_confirm_change_notice_failure_logged(
+    database: Database, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    await register()
+    token = await _change_token()
+
+    async def refusing(*args: Any, **kwargs: Any) -> None:
+        raise InvalidInput("cannot send")
+
+    monkeypatch.setattr("bast.mail.send", refusing)
+    with caplog.at_level(logging.ERROR, logger="bast.auth"):
+        assert await run(ConfirmEmail, {"token": token}) == {"ok": True}
+    assert "Could not queue the email changed mail: InvalidInput" in caplog.text
+    assert "cannot send" not in caplog.text
+    assert (await _stored(NEW_EMAIL)).email_verified is True
+
+
+async def test_change_password_redacted_in_audit(database: Database) -> None:
+    await register()
+    await _change()
+    async with context(actor=SYSTEM, org=None):
+        [entry] = await AuditEntry.where(action="change_email").get()
+    assert entry.inputs["password"] == "[redacted]"
+    assert PASSWORD not in json.dumps(entry.inputs)

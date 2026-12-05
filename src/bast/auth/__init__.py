@@ -2,7 +2,7 @@
 
 Importing `bast.auth` registers the built-in account actions (`Register`, `Login`, `Refresh`,
 `Logout`, `RequestPasswordReset`, `ResetPassword`, `CreateApiKey`; see `bast.auth.actions`), the email
-verification actions (`ConfirmEmail`; see `bast.auth.verification`) and the
+verification actions (`ConfirmEmail`, `RequestEmailVerification`, `ChangeEmail`; see `bast.auth.verification`) and the
 built-in policies "members.invite" and "api_keys.create" (owners and admins). Organizations,
 memberships and invitations are the `organizations` feature's (`bast.organizations`).
 
@@ -39,6 +39,7 @@ from bast.auth.policies import MANAGER_ROLES  # importing it registers "members.
 from bast.auth.passwords import hash_password, verify_password
 from bast.auth.request import AuthStep, Headers, resolve_request
 from bast.auth.verification import (  # importing it registers the verification actions
+    ChangeEmail,
     ConfirmEmail,
     RequestEmailVerification,
 )
@@ -57,6 +58,7 @@ __all__ = [
     "ApiKey",
     "AssignRole",
     "AuthStep",
+    "ChangeEmail",
     "ConfirmEmail",
     "CreateApiKey",
     "EmailVerification",

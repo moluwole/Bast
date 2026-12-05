@@ -4,6 +4,10 @@ Two confirms of one token race: exactly one verifies the account, the other is r
 the winner's row lock (PostgreSQL, MySQL, MariaDB, SQL Server) and then reads the row as used, or fails the
 `rowcount` guard (SQLite, which has no row locks); either way the account is signed out once and one
 confirmation mail is sent.
+
+A confirmed address change racing a password reset never deadlocks: both lock the reset rows before the
+user's refresh tokens and the user row, so one waits for the other, and the end state is one of the two
+orders.
 """
 
 import asyncio
@@ -13,11 +17,13 @@ import pytest
 
 from bast import settings as bast_settings
 from bast._context import context, system
-from bast.auth import ConfirmEmail, EmailVerification, User
+from bast.auth import ChangeEmail, ConfirmEmail, EmailVerification, PasswordReset, User, verification
+from bast.auth import actions as auth_actions
+from bast.auth.actions import Login, Refresh, RequestPasswordReset, ResetPassword
 from bast.database import Database
-from bast.errors import InvalidInput
+from bast.errors import InvalidInput, Unauthenticated
 from bast.settings import Settings
-from tests.auth.test_auth_actions import outbox, register, run, token_in
+from tests.auth.test_auth_actions import PASSWORD, outbox, register, run, token_in, user_actor
 
 SYSTEM = system("test")
 
@@ -87,3 +93,109 @@ async def test_concurrent_registrations_both_mail_a_link(
 
     assert all(isinstance(r, dict) and r["verification"] == "sent" for r in results), results
     assert sorted(m.to for m in outbox()) == [("user0@example.com",), ("user1@example.com",)]
+
+
+NEW_EMAIL = "new@example.com"
+NEW_PASSWORD = "an entirely new passphrase"
+
+
+async def _outcome(coroutine: Any) -> Any:
+    try:
+        return await coroutine
+    except InvalidInput as refused:
+        return refused
+
+
+async def _signs_in(email: str, password: str) -> bool:
+    try:
+        await run(Login, {"email": email, "password": password})
+    except Unauthenticated:
+        return False
+    return True
+
+
+@pytest.mark.parametrize("first", ["reset", "confirm"])
+async def test_confirmed_change_racing_password_reset(
+    database: Database, monkeypatch: pytest.MonkeyPatch, first: str
+) -> None:
+    """A confirmed change and a password reset (its token requested before the change) at once.
+
+    "reset": both hold their token row before either goes on. The confirm then waits on the reset row the
+    reset holds (to void it); the reset finishes, then the confirm. Voiding the resets after the user lock
+    instead would deadlock here: the confirm would hold the user's refresh tokens and row while waiting for the
+    reset row, and the reset would hold that row while waiting for them.
+
+    "confirm": the confirm has voided the reset rows when the reset starts; the reset waits for it, then
+    reads its row as used and is refused.
+
+    Either way: no deadlock, the address is the new one, verified, and the password is the new one exactly
+    when the reset succeeded."""
+    registered = await register()
+    await run(RequestPasswordReset, {"email": "owner@example.com"})
+    reset_token = token_in(outbox()[-1].text or "")
+    async with context(actor=SYSTEM, org=None):
+        before = await User.where(email="owner@example.com").first_or_fail()
+    actor = user_actor(before.id)
+    await run(ChangeEmail, {"password": PASSWORD, "new_email": NEW_EMAIL}, actor=actor)
+    change_token = token_in(outbox()[-1].text or "")
+
+    def reset() -> Any:
+        return _outcome(run(ResetPassword, {"token": reset_token, "password": NEW_PASSWORD}))
+
+    def confirm() -> Any:
+        return _outcome(run(ConfirmEmail, {"token": change_token}))
+
+    sqlite = database.engine.dialect.name == "sqlite"
+    if first == "reset":
+        if not sqlite:  # SQLite has one writer at a time: there one action must finish before the other writes
+            both_locked = asyncio.Barrier(2)
+            real_locked_by_hash = verification.locked_by_hash
+            real_hash = auth_actions.hash_new_password
+
+            async def locked_then_wait(*args: Any) -> Any:
+                row = await real_locked_by_hash(*args)
+                await asyncio.wait_for(both_locked.wait(), timeout=10)
+                return row
+
+            async def hash_once_both_locked(password: str) -> str:
+                await asyncio.wait_for(both_locked.wait(), timeout=10)
+                return await real_hash(password)
+
+            monkeypatch.setattr(verification, "locked_by_hash", locked_then_wait)
+            monkeypatch.setattr(auth_actions, "hash_new_password", hash_once_both_locked)
+        tasks = [asyncio.create_task(confirm(), name="confirm"), asyncio.create_task(reset(), name="reset")]
+        confirmed, reset_result = await asyncio.wait_for(asyncio.gather(*tasks), timeout=30)
+    else:
+        if sqlite:
+            pytest.skip("SQLite has one writer at a time: the reset cannot start while the confirm holds the write")
+        real_sign_out = verification._sign_out_everywhere  # pyright: ignore[reportPrivateUsage]
+        started: list[asyncio.Task[Any]] = []
+
+        async def sign_out_once_the_reset_waits(*args: Any, **kwargs: Any) -> bool:
+            # The reset rows are voided (and locked): start the reset, and give it time to queue on its row.
+            started.append(asyncio.create_task(reset(), name="reset"))
+            await asyncio.sleep(0.5)
+            return await real_sign_out(*args, **kwargs)
+
+        monkeypatch.setattr(verification, "_sign_out_everywhere", sign_out_once_the_reset_waits)
+        confirmed = await asyncio.wait_for(confirm(), timeout=30)
+        [reset_task] = started
+        reset_result = await asyncio.wait_for(reset_task, timeout=30)
+
+    assert confirmed == {"ok": True}, confirmed
+    assert reset_result == {"ok": True} or (
+        isinstance(reset_result, InvalidInput) and reset_result.message == "Invalid or expired reset token"
+    ), reset_result
+    reset_won = reset_result == {"ok": True}
+    if not sqlite:
+        assert reset_won is (first == "reset")
+    async with context(actor=SYSTEM, org=None):
+        after = await User.find_or_fail(before.id)
+        unused_resets = await PasswordReset.where(user_id=before.id, used_at=None).count()
+    assert (after.email, after.email_verified) == (NEW_EMAIL, True)
+    assert (after.session_generation or 0) == (before.session_generation or 0) + 1 + int(reset_won)
+    assert unused_resets == 0
+    assert await _signs_in(NEW_EMAIL, NEW_PASSWORD if reset_won else PASSWORD)
+    assert not await _signs_in(NEW_EMAIL, PASSWORD if reset_won else NEW_PASSWORD)
+    with pytest.raises(Unauthenticated):
+        await run(Refresh, {"refresh_token": registered["refresh_token"]})

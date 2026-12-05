@@ -4,6 +4,8 @@ Import these from `bast`. They are always available; models and queries need the
 
 ::: bast.actions.Action
 
+::: bast._action_chain.ActionCall
+
 ::: bast.actions.ActionSpec
 
 ::: bast._context.Actor
@@ -21,6 +23,8 @@ Import these from `bast`. They are always available; models and queries need the
 ::: bast.models.base.HasMany
 
 ::: bast.errors.InvalidInput
+
+::: bast.middleware.Middleware
 
 ::: bast.errors.MissingContextError
 

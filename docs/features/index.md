@@ -2,7 +2,7 @@
 
 Bast is a small kernel plus eight features. The **kernel** is always there: settings, actions,
 policies, the pipeline, the REST and GraphQL doors, validation, errors, in-process
-[events](events.md) and the `panther` command. Everything else is **off until you list it** in your
+[events](events.md), [middleware](middleware.md) and the `panther` command. Everything else is **off until you list it** in your
 project's `config/app.py`:
 
 ```python

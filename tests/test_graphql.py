@@ -649,6 +649,29 @@ async def test_root_fields_and_aliases_are_capped(
     assert calls == []
 
 
+@pytest.mark.parametrize("limit", [3, 100])
+async def test_root_field_limit_follows_the_setting(tmp_path: Path, limit: int) -> None:
+    """`GRAPHQL_MAX_ROOT_FIELDS` sets the cap the app's schema enforces, lower or higher than 20."""
+    _fresh_import()
+    built = Bast(
+        modules=[APP_MODULE], features=ALL_FEATURES, settings=_settings(tmp_path, graphql_max_root_fields=limit)
+    )
+    try:
+        transport = httpx.ASGITransport(app=built)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+            allowed = "{ " + " ".join(f"p{i}: ping" for i in range(limit)) + " }"
+            body = await gql(c, allowed)
+            assert body.get("errors") is None and len(body["data"]) == limit
+
+            over = "{ " + " ".join(f"p{i}: ping" for i in range(limit + 1)) + " }"
+            body = await gql(c, over)
+            assert body["data"] is None and codes(body) == ["bad_request"]
+            assert f"at most {limit} are allowed" in body["errors"][0]["message"]
+    finally:
+        await built.database.engine.dispose()
+        bast_db.reset()
+
+
 async def test_relation_loads_are_capped_per_request(
     app: Bast, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -662,3 +685,27 @@ async def test_relation_loads_are_capped_per_request(
     customers = [item["customer"] for item in body["data"]["orders"]["items"]]
     assert customers[:2] == [{"name": "Ada"}, {"name": "Bob"}] and customers[2] is None
     assert codes(body) == ["bad_request"]
+
+
+async def test_crud_create_and_update_enforce_max_length(client: httpx.AsyncClient) -> None:
+    """`field(max_length=...)` bounds the generated createX/updateX arguments: one character over is
+    a validation_error on both, and exactly the limit is accepted."""
+    _, auth = await make_member("owner@shop.io")
+    too_long, at_limit = "x" * 201, "x" * 200
+    create = "mutation($name: String!) { createCustomer(name: $name, email: \"a@x.io\") { id name } }"
+
+    refused = await gql(client, create, auth, name=too_long)
+    assert refused["data"] == {"createCustomer": None}
+    assert codes(refused) == ["validation_error"]
+    assert [d["loc"] for d in refused["errors"][0]["extensions"]["details"]] == [["name"]]
+
+    created = await gql(client, create, auth, name=at_limit)
+    customer_id = created["data"]["createCustomer"]["id"]
+
+    update = "mutation($id: Int!, $name: String!) { updateCustomer(id: $id, name: $name) { name } }"
+    patched = await gql(client, update, auth, id=customer_id, name=too_long)
+    assert codes(patched) == ["validation_error"]
+    assert [d["loc"] for d in patched["errors"][0]["extensions"]["details"]] == [["name"]]
+
+    fetched = await gql(client, "query($id: Int!) { customer(id: $id) { name } }", auth, id=customer_id)
+    assert fetched["data"]["customer"]["name"] == at_limit

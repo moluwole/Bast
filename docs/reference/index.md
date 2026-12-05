@@ -1,10 +1,12 @@
 # API reference
 
-These pages are generated from the docstrings and type hints in Bast's source. They cover what
-`bast` and each feature package export (their `__all__`): that is Bast's public API. Anything else
-is internal and may change without notice.
+The class and function pages are generated from the docstrings and type hints in Bast's source. They
+cover what `bast` and each feature package export (their `__all__`): that is Bast's public API.
+Anything else is internal and may change without notice.
 
 - [The kernel](bast.md): `bast`: actions, models and queries, policies, contexts, errors, settings.
+- [Errors](errors.md): every error class, its status and code, and the REST and GraphQL error shapes.
+- [Settings](settings.md): every environment variable, its default and which feature uses it.
 - [Auth](auth.md): `bast.auth`
 - [Organizations](organizations.md): `bast.organizations`
 - [Database](database.md): `bast.database`
@@ -14,4 +16,4 @@ is internal and may change without notice.
 - [MCP](mcp.md): `bast.mcp`
 
 For how the pieces fit together, start with the [quickstart](../quickstart.md) and the
-[features](../modules.md).
+[architecture overview](../architecture/index.md).

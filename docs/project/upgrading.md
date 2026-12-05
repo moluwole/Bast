@@ -1,0 +1,94 @@
+# Upgrading from 1.x
+
+This page covers moving to Bast 2 from Bast 1.x, and the rules for upgrading between Bast 2
+releases later. The same guide is kept in the repository as
+[`UPGRADE.md`](https://github.com/moluwole/Bast/blob/main/UPGRADE.md). Each section lists the
+changes one release needs, and says how likely each is to affect you.
+
+## The version policy
+
+Bast follows [semantic versioning](https://semver.org) from 2.0.0:
+
+- A new **major** version (3.0) is the only kind that may change the public API in a way that breaks
+  your application.
+- **Minor** releases (2.1) add features. **Patch** releases (2.0.1) fix bugs. Neither needs changes
+  to your application.
+- Until 2.0.0 is released, the `2.0.0.devN` and `2.0.0rcN` releases may change anything.
+
+To upgrade, change the Bast version your project requires (in `pyproject.toml`, or with
+`uv add "Bast==2.*"`), then work through the section for the new version. See [Releases](releases.md)
+for how releases are made and where their notes are.
+
+!!! warning "Bast 2 is not on PyPI yet"
+    The `Bast` package on PyPI is 1.x. Until 2.0.0 is published, install Bast 2 from a git checkout, as
+    the [quickstart](../quickstart.md) shows. A requirement such as `Bast==2.*` will not resolve
+    from PyPI until then.
+
+## Unreleased
+
+### `DATABASE_URL` needs `@`, `#` and `?` percent-encoded on server databases
+
+**Likelihood of impact: low.** On PostgreSQL, MySQL, MariaDB and SQL Server, start-up refuses a
+`DATABASE_URL` in which Bast cannot tell where the password ends. Earlier, such a URL could connect to
+the wrong host, or show part of the password in a connection error. SQLite URLs are not affected.
+
+- A raw `@` in a query value must be written as `%40`: write
+  `postgresql+asyncpg://u:p@h/db?application_name=a%40b`, not `...application_name=a@b`.
+- A user name or password that contains `#`, `?` or `@`, or a user name that contains `/`, is refused
+  unless percent-encoded: `u:a#b@h/db` becomes `u:a%23b@h/db`, and an Azure-style `user@server` becomes
+  `user%40server`. Running `urllib.parse.quote_plus` on the whole user name and the whole password
+  always works.
+- For SQL Server's `odbc_connect`, use three slashes (`mssql+aioodbc:///?odbc_connect=...`).
+
+The error names what to change and never shows the URL. See
+[Database notes](../features/database.md#database-notes).
+
+## Upgrading to 2.0 from 1.x
+
+**Likelihood of impact: high.** Bast 2 is a rewrite, not an update. No 1.x application runs on it
+unchanged, and there is no automatic way to port one. If you cannot port yet, stay on 1.x: the last 1.x
+release is preserved at the [`v1-final`](https://github.com/moluwole/Bast/tree/v1-final) tag.
+
+What 2.0 needs:
+
+- **Python 3.12 or newer.**
+- **A new project layout.** Start one with `panther new` and move your code into it, rather than
+  editing a 1.x project in place. The [quickstart](../quickstart.md) walks through it, and
+  [The Panther CLI](../cli/index.md) covers the commands.
+
+### What replaces what
+
+| 1.x | 2.0 |
+|---|---|
+| A Tornado server | An ASGI app, served by Granian with `panther run` |
+| Controllers and routes | Actions, served for you as REST endpoints and GraphQL fields; see [Concepts](../concepts.md#define-once) |
+| Checks written inside controllers | Policies and scopes, applied the same way through every door |
+| Route middleware (`panther create:middleware`) | None. Who may call an action is a policy; CORS and rate limiting go in a proxy in front (see [Not in Bast yet](not-yet.md)) |
+| Orator models and migrations | `bast.Model` and the `database` feature, with `panther migration:create` and `panther migration:run`; see [Database](../features/database.md) |
+| The validator module | Typed action inputs and model fields, validated before your action runs |
+| Sessions | The `auth` feature: login with access and rotating refresh tokens, and API keys; see [Auth](../features/auth.md) |
+| Jinja2 views and static files | None: Bast 2 serves APIs. Put a frontend or a template server in front of it |
+
+Bast 2 also adds what 1.x did not have: tenancy, audit, background jobs, mail and file storage, each
+switched on in `config/app.py` (see [opt-in features](../concepts.md#features-are-opt-in)).
+
+### A suggested order
+
+1. Read [Concepts](../concepts.md) and [Known limitations](../limitations.md) before you move a
+   production application.
+2. Run `panther new` for a fresh project, and work through the [tutorial](../tutorial/index.md) so
+   the shape is familiar.
+3. Port your data model: one `Model` per table, and a migration with `panther migration:create`.
+   Moving existing data is yours to plan; Bast 2 does not read Orator's migration history.
+4. Port each controller as an action, and write the policy that guards it.
+5. Replace middleware with policies, or with your proxy ([Reverse proxy and HTTPS](../deployment/reverse-proxy.md)).
+6. Replace views and static files with a frontend served elsewhere.
+7. Test over HTTP ([Testing](../testing/index.md)) and deploy following the
+   [production checklist](../deployment/checklist.md).
+
+## Related
+
+- [Releases](releases.md)
+- [Concepts](../concepts.md)
+- [Not in Bast yet](not-yet.md)
+- [`UPGRADE.md` on GitHub](https://github.com/moluwole/Bast/blob/main/UPGRADE.md)

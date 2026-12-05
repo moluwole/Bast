@@ -1,7 +1,7 @@
 # Concepts
 
 What a Bast app is made of, shown on the reference shop. Each feature has its own section in
-[Features](modules.md); the [quickstart](quickstart.md) runs the shop end to end.
+[Features](features/index.md); the [quickstart](quickstart.md) runs the shop end to end.
 
 ## Define once
 
@@ -77,11 +77,20 @@ class ApproveOrder(Action):
 ```
 
 ```python
-# app.py (which features are on comes from config/app.py, next section)
+# shop/app.py (which features are on comes from config/app.py, next section)
 from bast import Bast
 
-app = Bast(modules=["shop.models", "shop.policies", "shop.actions"])
+# config_package says where this app's config/ lives: here, inside the shop package. A project
+# with config/ at its top level leaves it out and uses Bast(modules=[...]), as the notes app does.
+app = Bast(
+    modules=["shop.models", "shop.policies", "shop.actions"],
+    config_package="shop.config",
+)
 ```
+
+The real file is [`examples/shop/app.py`](https://github.com/moluwole/Bast/blob/main/examples/shop/app.py).
+It wraps the same call in a `create_app()` function, so tests and scripts can build an app from
+explicit settings.
 
 From that, with no further code:
 
@@ -96,7 +105,7 @@ From that, with no further code:
 - Built-in accounts: register, login with rotating refresh tokens, invitations, API keys.
 - `panther migration:create`, `panther migration:run` and `panther run` (Granian) from the command line.
 
-That list is the shop with every feature switched on (the jobs feature is in [Features](modules.md#jobs)). Each of those pieces is optional.
+That list is the shop with every feature switched on (the jobs feature is in [Features](features/jobs.md)). Each of those pieces is optional.
 
 Each building block has its own guide: [Models](models.md), [Actions](actions.md) and
 [Policies](policies.md).
@@ -126,7 +135,7 @@ With no features Bast is a plain action server: no database, nobody signed in. A
 off costs nothing (it is not even imported). A feature that is missing something it needs stops
 the app at start-up with a message naming the fix, never at the first request. Settings are plain
 environment variables (`DATABASE_URL`, `APP_KEY`, ...) read from the environment and a `.env` file.
-Each feature, its settings and the `panther` commands are in [Features](modules.md); how features and
+Each feature, its settings and the `panther` commands are in [Features](features/index.md); how features and
 settings fit together is in [Configuration](configuration.md).
 
 (Snippets are abridged from the real files in [`examples/shop`](https://github.com/moluwole/Bast/tree/main/examples/shop), which also hold

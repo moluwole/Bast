@@ -1,0 +1,265 @@
+# Validation and errors
+
+!!! note "Where we are in the notes app"
+    **Start:** the end of [Policies](../policies.md): people see and edit only their own notes, and a
+    pinned note is locked. **End of this page:** titles are trimmed and checked, a refused call tells
+    the client which field is wrong, and a notebook holds at most three pinned notes per author.
+    Arriving here first? The start state is the notes app after chapter 5. The
+    [finished app](https://github.com/moluwole/Bast/tree/main/examples/notes) has every file in
+    its end state, and the code on this page is taken from it.
+
+!!! tip "A `401` on a call that used to work?"
+    Access tokens last 15 minutes. Run the `TOKEN=` and `AUTH=` lines from
+    [Configuration](../configuration.md#turning-on-the-database-and-sign-in) again for a fresh one.
+
+Until now the notes app has refused bad calls only because a field type or a policy said no. Real
+clients send blank titles, duplicate titles and ids that do not exist, and they need answers they can
+act on. This chapter shows where Bast checks input, how your own code refuses a call, and what the
+client receives over REST and over GraphQL.
+
+## Where a call is checked
+
+A call can be refused at five points. Each has its own status and `code`, so a client can tell them
+apart:
+
+| Step | Refuses when | Status | `code` |
+|---|---|---|---|
+| Caller | A token is present but invalid or expired | 401 | `unauthenticated` |
+| Input | The body is not JSON, a type is wrong, a field is missing, or an unknown field is sent | 422 | `validation_error` |
+| Records | An id names a row that does not exist, or that this caller cannot see | 404 | `not_found` |
+| Policy | The action's policy returns `False` | 403 | `forbidden` |
+| Your code | `handle` raises `InvalidInput`, `NotFound` or `PolicyDenied` | 422, 404, 403 | as above |
+
+These are steps 1 to 5 of [How a request reaches your code](../project-structure.md#how-a-request-reaches-your-code).
+Everything before `handle` is Bast's. Your code runs only when the call has got that far, and
+anything it raises rolls back its transaction: nothing it wrote is kept, and no events are
+delivered.
+
+## Check input with types
+
+An action's parameters are its input rules. [Actions](../actions.md#inputs) used
+`Annotated[str, Field(min_length=1, max_length=200)]` for a note's title. That still accepts `"   "`,
+three spaces, as a title. This chapter replaces it with a type that trims the spaces first:
+
+```python
+Title = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
+```
+
+`StringConstraints` is pydantic's. Bast builds its input model from your annotations, so anything
+pydantic can validate behaves the same way over REST and over GraphQL. Replace `actions/notes.py`
+with this file. It also makes the duplicate-title error say which field is wrong:
+
+```python title="actions/notes.py"
+--8<-- "examples/notes/actions/notes.py"
+```
+
+Restart `panther run` and send a blank title:
+
+=== "REST"
+
+    ```sh
+    curl -s -w ' [%{http_code}]\n' localhost:8000/api/notes "${AUTH[@]}" \
+      -d '{"notebook_id":1,"title":"   "}'
+    ```
+
+    ```text
+    {"error":{"code":"validation_error","message":"Invalid input","details":[{"type":"string_too_short","loc":["title"],"msg":"String should have at least 1 character"}]}} [422]
+    ```
+
+=== "GraphQL"
+
+    ```sh
+    curl -s localhost:8000/graphql "${AUTH[@]}" \
+      -d '{"query":"mutation { createNote(notebookId: 1, title: \"   \") { id } }"}'
+    ```
+
+    ```json
+    {"data":{"createNote":null},"errors":[{"message":"Invalid input","locations":[{"line":1,"column":12}],"path":["createNote"],"extensions":{"code":"validation_error","details":[{"type":"string_too_short","loc":["title"],"msg":"String should have at least 1 character"}]}}]}
+    ```
+
+A title with spaces around it is stored without them:
+
+```sh
+curl -s localhost:8000/api/notes "${AUTH[@]}" -d '{"notebook_id":1,"title":"  Groceries "}'
+```
+
+```json
+{"id":2,"notebook_id":1,"title":"Groceries","body":"","pinned":false,"author_id":"1","created_at":"...","updated_at":"..."}
+```
+
+For input that fails a type check, `details` is a list with one item per problem. Each has a `type`
+(pydantic's name for the rule), a `loc` (the path to the field) and a `msg`. The error never
+echoes back the value the client sent. Two more cases, both refused before your code runs:
+
+```sh
+curl -s localhost:8000/api/notes "${AUTH[@]}" -d '{"notebook_id":1,"title":"X","pinned":true}'
+```
+
+```json
+{"error":{"code":"validation_error","message":"Invalid input","details":[{"type":"extra_forbidden","loc":["pinned"],"msg":"Extra inputs are not permitted"}]}}
+```
+
+```sh
+curl -s localhost:8000/api/notes "${AUTH[@]}" -d '{"notebook_id":1,'
+```
+
+```json
+{"error":{"code":"validation_error","message":"The request body is not valid JSON","details":null}}
+```
+
+## Refuse a rule with `InvalidInput`
+
+Some rules cannot be written as a type, because they depend on the database. A title must be unique
+within a notebook, for one author. `CreateNote` already counts the author's notes with that title
+(the scope narrows the count to the caller's notes). Now it raises `InvalidInput` with `details`
+naming the field, in a shape a form can show next to the input:
+
+```python
+raise InvalidInput(
+    "This notebook already has a note with that title",
+    details={"title": "Already used in this notebook"},
+)
+```
+
+`details` is any JSON value you choose. Bast's own checks use a list (input types) or a dict keyed
+by field (registering an email that is taken, for example). Pick one shape for your app and keep to
+it.
+
+=== "REST"
+
+    ```sh
+    curl -s -w ' [%{http_code}]\n' localhost:8000/api/notes "${AUTH[@]}" \
+      -d '{"notebook_id":1,"title":"Plan the week"}'
+    ```
+
+    ```text
+    {"error":{"code":"validation_error","message":"This notebook already has a note with that title","details":{"title":"Already used in this notebook"}}} [422]
+    ```
+
+=== "GraphQL"
+
+    ```sh
+    curl -s localhost:8000/graphql "${AUTH[@]}" \
+      -d '{"query":"mutation { createNote(notebookId: 1, title: \"Plan the week\") { id } }"}'
+    ```
+
+    ```json
+    {"data":{"createNote":null},"errors":[{"message":"This notebook already has a note with that title","locations":[{"line":1,"column":12}],"path":["createNote"],"extensions":{"code":"validation_error","details":{"title":"Already used in this notebook"}}}]}
+    ```
+
+Over GraphQL the HTTP status is always 200. The failed field is `null`, and the error's
+`extensions` carry the same `code` and `details` that REST puts in the body.
+
+## Add a business rule: three pins
+
+Pinning is where the notes app needs a rule of its own: a notebook may hold at most three pinned
+notes per author. The count reads the database, so it belongs in `handle`. Replace
+`actions/pin_note.py`:
+
+```python title="actions/pin_note.py"
+--8<-- "examples/notes/actions/pin_note.py"
+```
+
+Two details are worth reading:
+
+- **Pinning twice is harmless.** A note that is already pinned is returned as it is, without
+  emitting the event again. A client that retries after a timeout cannot cause two events.
+- **The count sees the caller's notes only.** `Note.where(...)` goes through the `own_notes_only`
+  scope from [Policies](../policies.md#scopes), so each author has their own three.
+
+Restart the server, then fill the notebook. Note 1 is already pinned from chapter 4. Create three
+more notes (they get ids 3, 4 and 5 after the "Groceries" note above), and pin two of them:
+
+```sh
+for title in Two Three Four; do
+  curl -s localhost:8000/api/notes "${AUTH[@]}" -d "{\"notebook_id\":1,\"title\":\"$title\"}" | jq -c '{id, title}'
+done
+for id in 2 3; do curl -s -X POST localhost:8000/api/notes/$id/pin "${AUTH[@]}" | jq -c '{id, pinned}'; done
+```
+
+```json
+{"id":3,"title":"Two"}
+{"id":4,"title":"Three"}
+{"id":5,"title":"Four"}
+{"id":2,"pinned":true}
+{"id":3,"pinned":true}
+```
+
+Three notes are pinned now (1, 2 and 3). Pin a fourth:
+
+=== "REST"
+
+    ```sh
+    curl -s -w ' [%{http_code}]\n' -X POST localhost:8000/api/notes/5/pin "${AUTH[@]}"
+    ```
+
+    ```text
+    {"error":{"code":"validation_error","message":"A notebook can hold at most 3 pinned notes","details":{"note_id":"Unpin another note in this notebook first"}}} [422]
+    ```
+
+=== "GraphQL"
+
+    ```sh
+    curl -s localhost:8000/graphql "${AUTH[@]}" \
+      -d '{"query":"mutation { pinNote(noteId: 5) { id pinned } }"}'
+    ```
+
+    ```json
+    {"data":{"pinNote":null},"errors":[{"message":"A notebook can hold at most 3 pinned notes","locations":[{"line":1,"column":12}],"path":["pinNote"],"extensions":{"code":"validation_error","details":{"note_id":"Unpin another note in this notebook first"}}}]}
+    ```
+
+The refused call wrote nothing: note 5 is still unpinned. The notes app has no action to unpin a
+note, so the advice in the message is something you cannot yet follow. An `UnpinNote` action beside
+`PinNote` is a short exercise that uses everything in [Actions](../actions.md).
+
+## The other refusals
+
+Your code can raise `NotFound` and `PolicyDenied` in the same way (see [Errors](../actions.md#errors)),
+and Bast raises them for you when a record is missing or a policy says no. These three calls are
+all refused before your code runs:
+
+```sh
+curl -s -w ' [%{http_code}]\n' -X POST localhost:8000/api/notes/99/pin "${AUTH[@]}"
+curl -s -w ' [%{http_code}]\n' -X PATCH localhost:8000/api/notes/1 "${AUTH[@]}" -d '{"title":"x"}'
+curl -s -w ' [%{http_code}]\n' -X DELETE localhost:8000/api/notes/1 "${AUTH[@]}"
+```
+
+```text
+{"error":{"code":"not_found","message":"Note not found","details":null}} [404]
+{"error":{"code":"forbidden","message":"You are not allowed to do this","details":null}} [403]
+{"error":{"code":"method_not_allowed","message":"Method not allowed","details":null}} [405]
+```
+
+Note 99 does not exist. Note 1 is pinned, so `notes.update` refuses the edit. `DELETE` is a `405`
+because `Note` does not list `delete` in `expose`.
+
+A client can handle every refusal in three steps:
+
+1. Read the HTTP status over REST, or `extensions.code` over GraphQL.
+2. Show `message` to a person, or `details` to mark the fields at fault.
+3. Treat `401` as "sign in again", and never retry a `403`, `404` or `422` unchanged.
+
+An exception that is not one of Bast's errors is a bug as far as the caller is concerned. They get
+`500 internal_error` with the message `Internal server error`, and the details go to your server log
+(see [Errors](../actions.md#errors)).
+
+!!! warning "The generated `PATCH` checks types and lengths only"
+    `PATCH /api/notes/{id}` takes any string as a title, including an empty one. The generated
+    create and update check each field's type and refuse text longer than its `max_length`, with
+    `422 validation_error`, but `Note.title` has no `max_length`, and no model field can say "not
+    blank". A rule like that belongs in an action, as in `CreateNote`. To apply the same rules to edits, take `update` out of `Note`'s
+    `expose` and write an action of your own.
+
+## The notes app so far
+
+```text
+notes/
+├── actions/notes.py       Title (trimmed, 1 to 200 characters); CreateNote with field-level details
+├── actions/pin_note.py    PinNote: idempotent, at most three pinned per author per notebook
+└── (models, policies, config and the rest, as at the end of Policies)
+```
+
+There is no migration: nothing about the tables changed.
+
+**Next:** [Teams](organizations.md) turns on organizations, so that several people can share
+notebooks without seeing each other's notes.

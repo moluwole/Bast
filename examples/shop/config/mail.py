@@ -1,4 +1,4 @@
-"""The shop's mailers (see docs/modules.md, "Mailers"). `MAIL_MAILER` names the default; it is
+"""The shop's mailers (see docs/features/mail.md, "Mailers"). `MAIL_MAILER` names the default; it is
 `console` unless set, so the shop sends nothing until you point it at a real provider.
 
 To deliver, add a mailer with a `from` address, install its extra (`pip install "Bast[mailgun]"`)

@@ -138,7 +138,11 @@ class Bast:
         policies.ensure_registered(spec.policy for spec in runnable)
         self.specs = served(runnable, self.features)
         # Route and name clashes are configuration errors too, raised before any side effect.
-        self.graphql_schema = build_schema(self.specs, max_depth=self.settings.graphql_max_depth)
+        self.graphql_schema = build_schema(
+            self.specs,
+            max_depth=self.settings.graphql_max_depth,
+            max_root_fields=self.settings.graphql_max_root_fields,
+        )
         routes = self._routes()
 
         self._hooks = install_modules(self.features, self)

@@ -1,0 +1,221 @@
+# How jobs are delivered
+
+A job is an action that runs later, in a worker process, as whoever queued it. This page follows a job
+from `dispatch` to its end state, and says what Bast promises at each step and where the promise stops.
+It is for people deciding whether to depend on the queue. The task-level guide is the
+[jobs feature page](../features/jobs.md).
+
+Source: [`jobs/`](https://github.com/moluwole/Bast/tree/main/src/bast/jobs),
+[`mail/`](https://github.com/moluwole/Bast/tree/main/src/bast/mail).
+
+```mermaid
+stateDiagram-v2
+    [*] --> queued: dispatch (after commit)
+    queued --> running: worker reserves
+    running --> succeeded: handle returns
+    running --> retrying: error, retries left
+    retrying --> queued: after backoff
+    running --> failed: error, no retries left,<br/>or not retryable
+    running --> denied: actor gone, or policy refuses
+    running --> queued: worker died or hung,<br/>delivered again after the deadline
+    failed --> queued: panther jobs:retry
+    denied --> queued: panther jobs:retry
+    succeeded --> [*]
+```
+
+`failed` and `denied` are the **parked** states: the job is set aside and not run again until a person
+queues it.
+
+## 1. Dispatch
+
+`MyJob.dispatch(**inputs)` validates the inputs now, checks the job's policy for the current actor,
+builds a signed envelope and queues it. A job is an ordinary action: the same policy and the same
+input validation. No door serves it.
+
+**Inside a context** (an action, `bast.context()`), the envelope is emitted as an event and queued only
+after the context commits. If the action rolls back, the job never existed. The job will run as the
+actor of that context, in its organization.
+
+**Outside any context**, it is queued at once, as a system actor named `dispatch` (or the `actor` you
+pass), in no organization. Its policy is checked when it runs, not at dispatch.
+
+A read-only action cannot dispatch a job that mutates.
+
+## 2. The signed envelope
+
+The queue holds an **envelope**: job id, action name, queue, the validated inputs, the actor reference
+(type, id, organization), retries, timeout, and delivery state.
+
+- **Signed, not encrypted.** With `APP_KEY` set, the envelope carries an HMAC-SHA256 signature over its
+  canonical JSON, keyed from `APP_KEY`. The worker verifies it before it looks the actor up or runs
+  anything. Someone who can write to Redis but does not hold `APP_KEY` cannot change who a job runs as
+  or what it is given. **They can still read the inputs.** Do not put secrets in job inputs, or pass an
+  id and load the secret in the job.
+- **The signature does not cover delivery state:** `attempt`, `not_before` and `delivery`. Changing them
+  changes only when, and how many more times, the same job runs.
+- **Without `APP_KEY`** (an app without `auth`, or one shorter than 32 bytes), envelopes are unsigned and
+  unchecked, and only system and anonymous actors can be stored.
+- **Rotating `APP_KEY`** makes every queued envelope fail its check. They are parked as
+  `EnvelopeRejected`, not run. Drain the queue first, or queue the jobs again afterwards.
+
+The actor reference holds no roles. The worker looks the actor up again, so a user deactivated or
+removed from the organization in the meantime is refused ([tenant isolation](tenant-isolation.md#jobs)).
+
+## 3. The Redis driver
+
+`QUEUE_DRIVER=redis` is the default and the only driver that works across processes. It needs Redis 7
+or Valkey 7 or 8, and a single server, not a cluster (the Lua scripts build key names themselves).
+`QUEUE_DRIVER=memory` keeps everything in one process, for tests and scripts: nothing survives the
+process.
+
+| Key (under `bast:jobs:`) | Holds |
+|---|---|
+| `q:{queue}` | A list of ids of due jobs |
+| `delayed` | A sorted set of jobs not yet due, scored by `not_before` |
+| `inflight` | A sorted set of reserved jobs, scored by the deadline after which they are delivered again |
+| `job:{id}` | A hash: the envelope as pushed, its delivery state, its status |
+| `parked` | A sorted set of parked jobs |
+| `claim:{key}` | A scheduler claim (`SET NX PX`) |
+
+**Every change across keys is one Lua script, so it is atomic.** The reserve step moves due delayed
+jobs and expired in-flight jobs back to their queues, takes the next job and marks it in flight, all in
+one script. Two workers never take the same job. The worker polls this script rather than using a
+blocking pop, because a blocking pop could not mark the job in flight in the same step: a worker
+that died between the two would lose it.
+
+Pushing a job id that already exists changes nothing.
+
+## 4. The worker
+
+`panther worker` runs `concurrency` loops. Each reserves a job and runs it with `run_action`, `via="job"`.
+The loops stop reserving when asked to stop, and the jobs already running finish first.
+
+A reserve that raises (Redis restarting, a network blip) never stops a worker: the error is logged by
+class name only, because its message can hold the Redis URL. The loop waits longer after each consecutive
+failure, then tries again.
+
+What becomes of one run:
+
+| Outcome | State | Retried? |
+|---|---|---|
+| Signature missing or wrong | `failed`, `EnvelopeRejected` | No, never run |
+| Delivered more than `retries` + 1 times without being settled | `failed`, `AttemptsExhausted` | No, never run |
+| A feature it requires is off in this worker | `failed`, `ConfigurationError` | No |
+| The actor is gone, inactive, or left the organization | `denied` | No |
+| The job's policy refuses the actor | `denied` | No |
+| Inputs no longer validate, or a record they name is gone | `failed` | No: the same inputs would fail the same way |
+| A `ConfigurationError` in the run | `failed` | No: retrying cannot fix configuration |
+| A `NotRetryable` error (a mail the provider refused for good) | `failed` | No |
+| Any other error, including `TimeoutError` | `retrying`, then `failed` | Yes, while retries are left |
+| `handle` returns | `succeeded` | |
+
+**Every attempt is audited** (with the `audit` feature), once. The audit entry names the action,
+the actor and the outcome, `via` is `job`.
+
+### Retries, backoff and timeout
+
+The defaults of a `Job` are `retries = 3`, `backoff = 5.0` seconds and `timeout = 300.0` seconds. Retry
+number *n* waits `backoff * 2**(n-1)` seconds, at most an hour. `timeout` cancels the run, rolls its
+transaction back and counts it as a failure with `TimeoutError`.
+
+### Where the time limit is enforced
+
+The timeout is `asyncio.timeout` around the action's context. It works on the awaits of your code. A
+handler that blocks the event loop with synchronous work (a CPU loop, a blocking library call) cannot be
+interrupted by it. For such work the **visibility deadline** is the backstop: see the next section.
+
+## 5. At-least-once delivery
+
+A reserved job is in flight until it is acknowledged, retried or parked. A job that is not settled within
+its `timeout` plus `JOB_VISIBILITY_MARGIN` (30 seconds by default, at least 10) is delivered again, with
+`attempt` one higher. So if a worker dies, hangs or loses its Redis connection, the job runs again on
+another worker.
+
+That is the definition of **at least once**: a job can run more than once. Write jobs to be safe to run
+twice (a unique key, an `if already done` check, an idempotent write).
+
+**Fencing.** Every take counts a `delivery` number up. Acknowledging, retrying and parking apply only
+while the caller holds the current delivery. A worker that ran past the deadline, whose job was meanwhile
+delivered to another, changes nothing and logs "stale delivery". The status it writes is fenced the same
+way. Fencing protects the queue's state. It does not undo what the slow worker's handler did: if the
+handler had side effects outside the database, they happened.
+
+**Clocks.** Deadlines come from each worker's own clock. Keep the clock skew between worker hosts well
+under the margin, or a job may be delivered again while it is still running.
+
+**A Redis outage at the start of a run** can use up a retry: a job whose worker cannot reach Redis before
+it starts is delivered again after its deadline with `attempt` one higher.
+
+## 6. Parked jobs and status
+
+A parked job's hash does not expire, so it can always be queued again. `panther jobs:failed` lists parked
+jobs and `panther jobs:retry JOB_ID` queues one again; the attempt count resets, and counts again
+against `retries`.
+
+A finished job's status is readable for `JOB_STATUS_RETENTION` seconds (seven days by default). The
+parked job stays; its status stops being readable after that.
+
+## 7. The scheduler
+
+`panther scheduler` queues the jobs of the entries in `config/schedule.py`. With several schedulers
+running, a fire is claimed first, under a key made of the entry and the UTC minute (and the organization
+for a `per_organization` entry). The scheduler that wins the claim queues the job.
+
+- **At most once per fire**, not exactly once: a scheduler that dies between the claim and the queue write
+  loses that fire. A failed queue write releases the claim and the next pass tries again.
+- The job id of a fire is derived from its claim key with `APP_KEY`, so a queue write that failed
+  after the job was in fact stored does not queue it twice.
+- **No backfill.** Fires missed while no scheduler ran are not queued. A running scheduler catches up on at
+  most 60 minutes that it slept through, and logs how many older fires it dropped.
+- Claims last 10,800 seconds. Schedulers whose clocks are more than two hours apart could queue a fire
+  twice.
+- Entries in a pass run concurrently, each with a 50-second budget. A slow or failing entry does not
+  delay the others.
+
+## 8. Mail
+
+With `jobs` on, a mail sent in an action travels as a built-in event and is queued after the commit as a
+`SendMail` job on the `mail` queue (retries 5, backoff 30 seconds, timeout 120 seconds). It runs as the
+system actor `mail`, in no organization.
+
+**The message is sealed.** It is encrypted with AES-256-GCM, with a key derived from `APP_KEY`, before it
+goes into the envelope. Someone who can read Redis learns nothing of it, not even a password reset token
+in its body. Rotating `APP_KEY` makes queued mail unreadable: drain the `mail` queue first.
+`SendMail` declares `mutates = False`, so its attempts are not audited: an audit entry would hold the
+message.
+
+A mail refused for good by the provider (`PermanentMailError`, which is `NotRetryable`) is parked at once.
+A queued message may carry at most 10 MB of attachments, because it travels base64-encoded in the
+envelope.
+
+Without `jobs`, the transport is called directly, and a failure after the commit is logged: the action has
+already succeeded.
+
+## Where a job can still be lost
+
+Bast never runs a job for a change that rolled back, and a failing job is parked, not dropped. These are
+the places where a job can still go missing or run unexpectedly.
+
+| Where | What happens | What to do |
+|---|---|---|
+| The process dies after the commit, before the queue write | The job is never queued. Nothing records it was pending | Make the work discoverable from data (a status column and a sweep job), or accept the loss |
+| The queue write fails after the commit (Redis is down) | The failure is logged by class name. The caller has already succeeded. The job is lost | Same. Alert on the `bast.jobs` error log |
+| A scheduler dies between the claim and the queue write | That fire is lost | Make scheduled work catch up from data, not from "one per minute" |
+| A fire is missed while no scheduler runs, or is older than 60 minutes | Not queued | Same |
+| A worker dies or hangs | The job is delivered again, after timeout plus margin | Write jobs idempotently |
+| Two schedulers' clocks differ by over two hours | A fire may be queued twice | Keep clocks synced |
+| `APP_KEY` is rotated with jobs queued | They are parked as `EnvelopeRejected` | Drain first, or `panther jobs:retry` them after |
+| Redis loses data (no persistence, failover without replication) | Queued jobs are gone | Run Redis with persistence appropriate to your tolerance. Bast does not configure it |
+| A parked job nobody looks at | It stays parked | Watch `panther jobs:failed` |
+| The `memory` driver | Everything is lost when the process ends | Use it only in tests and scripts |
+
+The design is transactional about what is queued, and at least once about what runs. It is not
+transactional between the database and Redis: that would need an outbox table written inside the action's
+transaction, which Bast does not have (see [transactions and events](transactions-and-events.md#consistency-edges)).
+
+## Related
+
+- [The jobs feature](../features/jobs.md): defining, dispatching, scheduling and running jobs.
+- [Transactions and events](transactions-and-events.md): the after-commit step.
+- [Settings reference](../reference/settings.md): the queue and retention settings.
+- [Known limitations](../limitations.md#jobs-and-mail).

@@ -1,0 +1,159 @@
+# Features
+
+Bast is a small kernel plus eight features. The **kernel** is always there: settings, actions,
+policies, the pipeline, the REST and GraphQL doors, validation, errors, in-process
+[events](events.md) and the `panther` command. Everything else is **off until you list it** in your
+project's `config/app.py`:
+
+```python
+--8<-- "examples/shop/config/app.py:features-list"
+```
+
+A project with no `config/app.py` (or an empty list) is a kernel-only app: plain actions that take
+and return typed values, no database, no accounts. A feature that is off is not imported, adds no
+middleware or routes, runs no queries and creates no tables.
+
+`Bast(...)` checks the list when the app is built, before anything is imported, and refuses to
+start with a message naming the fix. It never waits for the first request:
+
+| Mistake | What Bast says (abridged) |
+|---|---|
+| A misspelled feature | `Unknown feature 'databse': the features are database, auth, organizations, audit, jobs, mail, storage, mcp` |
+| A missing dependency | `'auth' needs 'database': add it to features in config/app.py` |
+| A missing setting | `DATABASE_URL is not set: the 'database' feature needs it` |
+| A weak or missing key | `APP_KEY is not set: it signs access tokens`, `APP_KEY must be at least 32 bytes long` |
+| A missing install extra | `'auth' needs: pip install 'Bast[auth]'` |
+| A missing queue setting | `'jobs' needs REDIS_URL (or QUEUE_DRIVER=memory)` |
+| A missing database driver | `'database' needs: pip install 'Bast[sqlite]' (DATABASE_URL uses aiosqlite)` |
+| A `Model` with `database` off | `... needs the 'database' feature: add it to features in config/app.py` |
+
+One case only warns: `DATABASE_URL` set while `database` is not in `features` (usually a copied
+`.env`). The app starts and logs that nothing uses the URL.
+
+Settings are plain environment variable names, read from the environment and from a `.env` file
+in the working directory; real environment variables win. `panther new` writes `.env.example`
+and a `.env` with a fresh `APP_KEY`. Every setting, with its default, is in the
+[settings reference](../reference/settings.md).
+
+## At a glance
+
+| Feature | Needs | Install extra | Settings |
+|---|---|---|---|
+| `database` | `DATABASE_URL` | `Bast[database]`, plus a driver: `Bast[postgres]`, `Bast[mysql]` (MariaDB too), `Bast[mssql]`, `Bast[sqlite]` or `Bast[oracle]` | `DATABASE_URL`, `DATABASE_POOL_*`, `DATABASE_LOCK_TIMEOUT` |
+| `auth` | `database` | `Bast[auth]` | `APP_KEY` (at least 32 bytes), `ACCESS_TOKEN_TTL`, `REFRESH_TOKEN_TTL` |
+| `organizations` | `auth` | none beyond `auth` | `ORGANIZATION_HEADER` |
+| `audit` | `database` | none beyond `database` | none |
+| `jobs` | nothing (`database` for jobs with record parameters) | `Bast[jobs]` with `QUEUE_DRIVER=redis` (the default); none with `memory` | `QUEUE_DRIVER`, `REDIS_URL`, `JOB_STATUS_RETENTION`, `JOB_VISIBILITY_MARGIN` |
+| `mail` | nothing (a delivering mailer needs a from address) | none for console and SMTP; `Bast[mailgun]`, `Bast[resend]` or `Bast[ses]` for those | `MAIL_MAILER`, `MAIL_FROM_ADDRESS`, `APP_KEY` (with `jobs`), `MAIL_HOST`, `MAIL_PORT`, `MAIL_USERNAME`, `MAIL_PASSWORD`, `MAILGUN_*`, `RESEND_KEY`, `SES_*` |
+| `storage` | nothing (a local disk needs `APP_KEY`, at least 32 bytes) | none for local disks; `Bast[s3]` for S3, Spaces, R2 and MinIO | `STORAGE_DISK`, `STORAGE_ROOT`, `APP_URL`, `APP_KEY`, `SPACES_*`, `UPLOAD_MAX_BYTES` |
+| `mcp` | nothing (`database` and `auth` if tools need records and callers) | `Bast[mcp]` | `MCP_TOKEN_DEFAULT_TTL_DAYS` (personal MCP tokens, with `auth`) |
+
+The kernel's own settings (`APP_NAME`, `DEBUG`, `DEFAULT_PAGE_SIZE`, `MAX_PAGE_SIZE`,
+`GRAPHQL_MAX_DEPTH`, `GRAPHQL_MAX_ROOT_FIELDS`, `GRAPHQL_MAX_RELATION_LOADS`, `GRAPHQL_IDE`) apply
+whatever is on; `.env.example` lists them with their defaults. `GRAPHQL_IDE` has no fixed default: unset,
+it follows `DEBUG`.
+
+## How the features depend on each other
+
+An arrow means "needs": `Bast(...)` refuses to start if the feature at the arrow's start is on and
+the one at its end is not. A dashed arrow means "works with, but does not require".
+
+```mermaid
+flowchart LR
+    organizations --> auth
+    auth --> database
+    audit --> database
+    jobs -.-> database
+    jobs -.-> auth
+    mail -.->|queues through| jobs
+    storage -.->|scopes files by| organizations
+    mcp -.-> database
+    mcp -.-> auth
+```
+
+- `organizations` needs `auth`, and `auth` needs `database`. So `organizations` also needs `database`.
+- `audit` needs `database`: the log is a table.
+- `jobs` needs no other feature to start. A job that takes a record needs `database`; jobs queued
+  by signed-in users need `auth`, so a worker can look the user up again.
+- `mail` and `storage` start alone. With `jobs`, mail is queued and retried; with
+  `organizations`, files are kept apart per organization.
+- `mcp` starts alone. Its tools need `database` when they touch records, and `auth` for callers
+  other than anonymous ones, exactly as on REST.
+- The invitation action (`InviteMember`) needs `mail` too, because it mails the token.
+
+[Events](events.md) are part of the kernel, not a feature: they need nothing and cost nothing when
+nobody listens.
+
+## `database`
+
+Models, the query API, one session and transaction per action, record parameters and the
+`panther migration:*` commands, on PostgreSQL, MySQL, MariaDB, SQL Server and SQLite (Oracle and
+CockroachDB best-effort). It needs `DATABASE_URL` and the driver extra for your database.
+[Read the full page](database.md).
+
+## `auth`
+
+Users, register, login with rotating refresh tokens, API keys, and an actor on every request so
+policies can ask who is calling. It needs `database` and an `APP_KEY` of at least 32 bytes.
+[Read the full page](auth.md).
+
+## `organizations`
+
+Tenancy: every model gets an `organization_id`, every query and save is confined to the caller's
+organization, and another organization's record is `not_found`, never `forbidden`. Registering
+creates an organization, and invitations bring others in. [Read the full page](organizations.md).
+
+## `audit`
+
+One audit entry for every mutating action, whether it succeeded, was denied or failed, with the
+door, the actor and the record, and with secrets redacted from the stored inputs. It needs
+`database` and has no settings. [Read the full page](audit.md).
+
+## `jobs`
+
+Background work: a `Job` is an action that is queued instead of run, and a worker runs it later with
+retries, a time limit, progress and a status you can read over REST and GraphQL. It needs Redis, or
+the in-process queue for tests. [Read the full page](jobs.md); recurring jobs are on the
+[scheduling page](scheduling.md).
+
+## `mail`
+
+Outgoing mail through named mailers (console, SMTP, Mailgun, Resend, SES, failover or your own):
+invitations, password resets and `bast.mail.send` for your own messages. It starts with a console
+mailer that delivers nothing. [Read the full page](mail.md).
+
+## `storage`
+
+Files on named disks (`local`, or S3, Spaces, R2 and MinIO): put, read, stream, delete, and expiring
+links to download a file or upload one straight to the disk. Inside an organization a disk sees only
+that organization's files. [Read the full page](storage.md).
+
+## `mcp`
+
+The actions you mark as tools, served to AI clients over MCP at `/mcp`, through the same pipeline as
+REST: an agent acts as exactly the caller whose credentials it holds. It needs `Bast[mcp]`. With `auth`,
+people can give their AI clients [personal MCP tokens](mcp-tokens.md). [Read the full page](mcp.md), and
+[AI safety](../ai-safety.md) before you mark anything.
+
+## The `panther` command
+
+`panther` creates projects, writes code stubs, runs migrations, serves the app, and runs workers
+and the scheduler. Every command, its flags and what it needs are in the
+[command reference](../cli/commands.md).
+
+## Not here yet
+
+Only the eight features above exist. What is planned but not built is listed on
+[Not in Bast yet](../project/not-yet.md).
+
+<script>
+// Old links to the single Features page (modules.md#...) land here: send sub-section
+// anchors on to the page that now holds them.
+(function () {
+  var moved = {"a-job": "jobs/#a-job", "a-unique-or-indexed-string-needs-max_length": "database/#a-unique-or-indexed-string-needs-max_length", "connection-settings": "database/#connection-settings", "database-notes": "database/#database-notes", "digitalocean-spaces": "storage/#digitalocean-spaces", "disks-and-configstoragepy": "storage/#disks-and-configstoragepy", "downloads": "storage/#downloads", "errors-in-actions-and-jobs": "storage/#errors-in-actions-and-jobs", "keeping-a-bucket-private": "storage/#keeping-a-bucket-private", "limits-in-one-place": "storage/#limits-in-one-place", "links-and-lifetimes": "storage/#links-and-lifetimes", "local-disk": "storage/#local-disk", "mailers": "mail/#mailers", "migrations": "database/#migrations", "ordering-by-a-column-that-can-be-null": "database/#ordering-by-a-column-that-can-be-null", "organization-scoping": "storage/#organization-scoping", "password-reset-and-unmailable-addresses": "mail/#password-reset-and-unmailable-addresses", "progress-and-status": "jobs/#progress-and-status", "queueing-a-job": "jobs/#queueing-a-job", "recurring-jobs": "scheduling/#recurring-jobs", "refusals-that-leave-work-behind": "database/#refusals-that-leave-work-behind", "retries-jobs-and-the-mail-queue": "mail/#retries-jobs-and-the-mail-queue", "retries-redelivery-and-time-limits": "jobs/#retries-redelivery-and-time-limits", "running-jobs": "jobs/#running-jobs", "s3-and-compatible-services": "storage/#s3-and-compatible-services", "sending": "mail/#sending", "signed-jobs-and-rotating-app_key": "jobs/#signed-jobs-and-rotating-app_key", "strings-types-collation-and-case": "database/#strings-types-collation-and-case", "testing-against-minio": "storage/#testing-against-minio", "tests-and-scripts": "jobs/#tests-and-scripts", "turning-organizations-on-later": "organizations/#turning-organizations-on-later", "uploads": "storage/#uploads", "using-a-disk": "storage/#using-a-disk", "what-becomes-of-a-job": "jobs/#what-becomes-of-a-job", "marking-tools": "mcp/#marking-tools", "startup-refusals": "mcp/#common-errors", "what-a-tool-looks-like": "mcp/#what-a-tool-looks-like", "connecting-a-client": "mcp/#connecting-a-client", "not-built-yet": "mcp/#not-built-yet", "signing-in-an-agent": "mcp-tokens/", "what-is-never-logged": "storage/#what-is-never-logged", "writing-a-transport": "mail/#writing-a-transport"};
+  var anchor = window.location.hash.slice(1);
+  if (anchor && moved[anchor] && !document.getElementById(anchor)) {
+    window.location.replace(moved[anchor]);
+  }
+})();
+</script>

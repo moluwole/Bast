@@ -11,6 +11,9 @@ You need Python 3.12+ and Bast installed with the `panther` command on your path
 
 ## What `panther new` does
 
+Run it from a folder outside the Bast checkout (`cd ..` first, as the quickstart does), so the project is
+not made inside Bast's own repository.
+
 ```sh
 panther new notes
 ```
@@ -282,7 +285,9 @@ to the built-in `public`, which always says yes:
     policy = "public"
 ```
 
-Restart `panther run` (or start it with `--reload`) and call it again:
+Restart `panther run` (or start it with `--reload`) and call it again. Stop the old one with ++ctrl+c++
+first: a second `panther run` on the same port starts without an error and your calls may reach the old
+server ([troubleshooting](project/troubleshooting.md#a-stale-server-still-answers)).
 
 ```sh
 curl -s -X POST localhost:8000/api/ping

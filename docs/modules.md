@@ -1748,7 +1748,7 @@ expect to outgrow.
   that organization, or the call is refused (`forbidden`, "This token belongs to another organization").
 - The caller is the token's user (actor type `"user"`) with their role in that organization, read on every
   call: a role change applies on the next call.
-- Send it alone: with an `X-API-Key` header as well, the call is refused as invalid input.
+- Send it alone: with an `X-API-Key` header as well, the call is refused with `validation_error`.
 
 **What cuts a token off.** On the next call after any of: the token is revoked, it expires, the user is
 deactivated, or the user leaves the organization. The caller then gets `unauthenticated` ("Invalid MCP token";
@@ -1765,8 +1765,9 @@ a machine or partner agent that is not a person, use an [API key](#auth) with a 
 
 **Using an outside identity provider.** The personal-token check is the MCP door's caller step, and an app can
 replace it: `Bast(..., mcp_caller_steps=[...])` gives the door your own steps, and personal tokens are then
-not accepted (Bast's own check is gone with them). After your steps, Bast always runs an organization guard, so
-a custom step cannot put a user in an organization they do not belong to:
+not accepted (Bast's own check is gone with them). With `organizations` on, Bast
+always runs an organization guard after your steps, so a custom step cannot put a user in an organization
+they do not belong to:
 
 - A user acting in an organization must be an active member of it, and gets that membership's role. A
   deactivated user is refused.
@@ -1774,6 +1775,9 @@ a custom step cannot put a user in an organization they do not belong to:
   inside an organization; outside any organization it runs as your step returned it, with the roles your step
   gave it.
 - An API key your step puts in an organization is trusted, as on REST.
+
+Without `organizations` there is no guard: the caller your steps return is used exactly as returned, so your
+step must check the account itself (that the user exists and is active).
 
 `mcp_caller_steps` needs the `mcp` feature, or startup stops with a `ConfigurationError`.
 

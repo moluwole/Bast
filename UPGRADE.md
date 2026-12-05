@@ -42,7 +42,7 @@ Bast 2 also adds what 1.x did not have: tenancy, audit, background jobs, mail an
 each switched on in `config/app.py` (see [opt-in features](docs/concepts.md#features-are-opt-in)).
 Read the [known limitations](docs/limitations.md) before you move a production application.
 
-### Personal MCP tokens
+## Upgrading between 2.0 development releases: personal MCP tokens
 
 **Likelihood of impact: low.** Only an app with `auth` and `mcp` both on, or with `audit` on, has anything to
 do, and only if it already has a database created by an earlier 2.0 development release (a new project gets

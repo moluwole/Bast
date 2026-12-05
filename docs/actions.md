@@ -339,7 +339,7 @@ class NoteAction(Action, abstract=True):
 | `ctx.features` | The features that are on |
 | `ctx.emit(name, payload)` | Queue an event, delivered after the commit |
 | `ctx.session` | The SQLAlchemy `AsyncSession`, for queries the model API cannot express |
-| `await ctx.progress(done, total, note)` | Report progress, inside a [job](modules.md#progress-and-status) only |
+| `await ctx.progress(done, total, note)` | Report progress, inside a [job](features/jobs.md#progress-and-status) only |
 
 Models use the current context automatically, so you never pass `ctx` to `Note.where(...)`.
 
@@ -396,7 +396,7 @@ async def log_pin(note: Note) -> None:
   registered.
 
 For slow work, such as sending email, resizing images or calling another service, do not do it in
-the request. Queue a [job](modules.md#jobs) instead. A job is an action that runs later, in a
+the request. Queue a [job](features/jobs.md) instead. A job is an action that runs later, in a
 worker, with retries.
 
 ## The notes app so far

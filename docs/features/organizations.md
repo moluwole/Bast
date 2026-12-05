@@ -113,8 +113,11 @@ The invitee sends the token from the mail to `POST /api/auth/invitations/accept`
       use its personal MCP token on the MCP door. Then no password is needed, and one you send is not checked.
     - Send `{"token": "...", "password": "..."}` with that account's current password.
 
-  An API key or an agent is not proof. Being signed in as a different account is not proof either, but
-  the invited account's password still works. An account that is already a member needs proof too.
+  An API key or an agent is not proof. An AI client that uses the user's own personal MCP token does
+  count as the user, because it is signed in as them. Being signed in as a different account is not proof
+  either, but the invited account's password still works. A client that proves control by password should
+  not send a stale or expired bearer token with it: the request layer refuses that with `401` `Invalid or
+  expired access token` before the password is checked. An account that is already a member needs proof too.
   The account's email verification is left as it is.
 
 If the proof is missing, the request is refused with `422` and nothing is written. The invitation stays
@@ -122,11 +125,24 @@ usable, so the invitee can try again. Without proof the message is `This invitat
 account: sign in as that account, or send its password` (details: `password`). A wrong password gives
 `Incorrect password`. A password reset that commits while the request runs makes the old password fail.
 
-**If someone else registered the address first,** the real owner resets the password (the reset mail goes
-to the address, so only the owner can finish it). That takes the account back. Then they accept the invitation.
+**If someone else registered the address first,** a password reset alone does not give the account
+back. Follow these steps in order:
+
+1. Reset the password. The reset mail goes to the address, so only the real owner can finish it. The reset
+   signs out every session.
+2. Revoke the account's personal MCP tokens. A reset does not revoke them. In each organization the account
+   belongs to, list them with `POST /api/auth/mcp-tokens/list` and revoke each with
+   `POST /api/auth/mcp-tokens/revoke` (see [List and revoke](mcp-tokens.md#list-and-revoke)).
+3. Revoke or rotate the API keys in each of those organizations with `POST /api/auth/api-keys/list` and
+   `POST /api/auth/api-keys/revoke` (see
+   [Manage API keys and roles](../how-to/api-keys-and-roles.md#revoke-or-rotate-an-api-key)).
+4. Leave or delete any organization the real owner did not create. The squatter may have made
+   organizations where the account is the owner, with keys and tokens bound to them.
+5. Accept the invitation.
 
 The token is stored only as a hash and appears only in the mail. An unknown, used or expired token is
-refused with `Invalid or expired invitation`. The invitation role is checked like any grant: only an
+refused with `Invalid or expired invitation`. An invitation works once: if two accepts of the same
+invitation run at the same time, one succeeds and the other gets this error. The invitation role is checked like any grant: only an
 owner can invite an `owner`.
 
 ## Turning organizations on later

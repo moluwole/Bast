@@ -48,16 +48,24 @@ and someone else may have registered the address first. Now the caller must prov
   `details: {"password": "Sign in as the invited account, or send its password"}`). Nothing is written and
   the invitation stays usable. Send the user's access token as a bearer (a personal MCP token on the MCP
   door), or send `password` with the account's current password. A wrong password gives `422`
-  `Incorrect password`. API keys and agents are not proof, and being signed in as a different account is
-  not proof. An account that is already a member needs proof too.
+  `Incorrect password`. API keys and agents are not proof. An AI client using the user's own personal MCP token
+  counts as the user. Being signed in as a different account is not proof. A client that proves control
+  by password should not send a stale or expired bearer token: it gets `401` `Invalid or expired access
+  token` before the password is checked. An account that is already a member needs proof too.
 - **New accounts work as before** (`password` and `name`), with two client-visible changes. The 12-character
   minimum is now checked in the action: a short password gives `The password must be at least 12 characters`
   with `details: {"password": "Must be at least 12 characters"}`, a dict instead of the list of errors
   pydantic gave. The API schema now shows `password` with `minLength` 1 instead of 12, because the
   action also takes the password of an existing account, which may be shorter. Update any client that
   reads the old error shape or the schema's `minLength`.
-- **A squatted address:** the real owner resets the password (the reset mail goes to the address), which
-  takes the account back, then accepts the invitation.
+- **A squatted address:** a password reset alone does not give the account back. The real owner resets the
+  password (the reset mail goes to the address, and it signs out every session), then revokes the account's
+  [personal MCP tokens](docs/features/mcp-tokens.md#list-and-revoke) and
+  [API keys](docs/how-to/api-keys-and-roles.md#revoke-or-rotate-an-api-key) in each organization it belongs
+  to, leaves or deletes organizations they did not create, and only then accepts the invitation. See
+  [Invitations](docs/features/organizations.md#invitations).
+- **An invitation works once.** If two accepts of the same invitation run at the same time, one succeeds and
+  the other gets `Invalid or expired invitation`.
 - An existing account's email verification is unchanged by accepting.
 
 See [Invitations](docs/features/organizations.md#invitations).

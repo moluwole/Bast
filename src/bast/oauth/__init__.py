@@ -44,3 +44,7 @@ def issuer(settings: Settings) -> str:
 def resource(settings: Settings) -> str:
     """The protected resource the tokens are for: the MCP door's URL."""
     return issuer(settings) + PATH
+
+
+# Last: it reads the names above. Importing it registers the internal action `StartAuthorization`.
+from bast.oauth import authorize as authorize  # noqa: E402

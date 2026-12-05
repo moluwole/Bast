@@ -18,14 +18,14 @@ APP_URL = "https://api.example.com"
 PASSWORD = "correct horse battery"
 
 
-def oauth_app(tmp_path: Path, features: tuple[str, ...] = FEATURES) -> Bast:
+def oauth_app(tmp_path: Path, features: tuple[str, ...] = FEATURES, consent_url: str = CONSENT_URL) -> Bast:
     """An app with `features` on a test database (`TEST_DATABASE_URL`, else SQLite in `tmp_path`)."""
     url = os.environ.get("TEST_DATABASE_URL") or f"sqlite+aiosqlite:///{tmp_path}/oauth.db"
     settings = Settings(
         database_url=url,
         app_key="oauth-tests-secret-key-at-least-32-bytes",  # pyright: ignore[reportArgumentType]
         mail_mailer="memory",
-        oauth_consent_url=CONSENT_URL,
+        oauth_consent_url=consent_url,
         app_url=APP_URL,
     )
     return Bast(features=features, settings=settings)

@@ -32,7 +32,10 @@ class OAuthModule(Module):
 
     @override
     def install(self, app: "Bast", hooks: Hooks) -> None:
-        """Nothing yet: the routes and the caller step arrive with later changes."""
+        from bast.oauth import authorize, metadata
+
+        # Outside the action pipeline, as the MCP door is: OAuth and its discovery have fixed wire formats.
+        hooks.routes = (*hooks.routes, *metadata.routes(app.settings), *authorize.routes(app.settings))
 
 
 MODULE: Final = OAuthModule(name="oauth", requires=("auth", "mcp"), packages=(("httpx", "oauth"),), imports=("bast.oauth",))

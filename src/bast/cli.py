@@ -848,7 +848,19 @@ def _pascal_case(name: str) -> str:
 # Every built-in policy (bast.policies._BUILTINS once every feature is imported), listed here because the
 # CLI must not import the features; tests/test_scaffold.py fails if the two ever differ.
 _BUILT_IN_POLICIES = frozenset(
-    {"public", "authenticated", "members.invite", "api_keys.create", "roles.assign", "jobs.view", "jobs.status", "mail.send", "mcp_tokens.manage"}
+    {
+        "public",
+        "authenticated",
+        "members.invite",
+        "api_keys.create",
+        "api_keys.manage",
+        "roles.assign",
+        "email.verified",
+        "jobs.view",
+        "jobs.status",
+        "mail.send",
+        "mcp_tokens.manage",
+    }
 )
 _CRUD_OPERATIONS = ("list", "get", "create", "update", "delete")
 
@@ -933,8 +945,9 @@ def create_action(name: str) -> None:
     "orders.list" (a last word ending in -s, other than -ss, -us or -is, is taken as already plural;
     a model named like a plural, such as Series, needs Meta.plural set to match). A one-word NAME has no
     noun and names the policy after itself: Ping is "ping". A name that would be a built-in policy's
-    (public, authenticated, members.invite, api_keys.create, roles.assign, jobs.view, jobs.status, mail.send, mcp_tokens.manage) is
-    refused, and a name that is also a model operation's policy (orders.list) is pointed out.
+    (public, authenticated, members.invite, api_keys.create, api_keys.manage, roles.assign, jobs.view,
+    jobs.status, mail.send, mcp_tokens.manage) is refused, and a name that is also a model operation's
+    policy (orders.list) is pointed out.
     """
     _create("action", name)
     _create("policy", name, keep_existing=True)
@@ -950,8 +963,9 @@ def create_policy(name: str) -> None:
     "orders.list" (a last word ending in -s, other than -ss, -us or -is, is taken as already plural;
     a model named like a plural, such as Series, needs Meta.plural set to match). A one-word NAME has no
     noun and names the policy after itself: Ping is "ping". A name that would be a built-in policy's
-    (public, authenticated, members.invite, api_keys.create, roles.assign, jobs.view, jobs.status, mail.send, mcp_tokens.manage) is
-    refused, and a name that is also a model operation's policy (orders.list) is pointed out.
+    (public, authenticated, members.invite, api_keys.create, api_keys.manage, roles.assign, jobs.view,
+    jobs.status, mail.send, mcp_tokens.manage) is refused, and a name that is also a model operation's
+    policy (orders.list) is pointed out.
     """
     _create("policy", name)
 

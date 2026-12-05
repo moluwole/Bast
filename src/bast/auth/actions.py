@@ -11,7 +11,8 @@ in mail); the database stores their sha256 hashes, and passwords only as argon2 
   rotated in the current session generation again (and not yet expired) is treated as theft: the user is
   signed out everywhere. Any other revoked token (logged out, signed out, older generation) is a plain 401.
 - Every refresh and access token carries the user's `session_generation` from when it was issued.
-  Signing a user out everywhere (reuse detection, a password reset) increments it, with the user row
+  Signing a user out everywhere (reuse detection, a password reset, a confirmed email verification link
+  or address change: `bast.auth.verification`) increments it, with the user row
   locked: a refresh token or access token of an older generation is refused, including one issued
   while the sign-out ran. No clock is involved. Every live refresh token is also revoked, as cleanup.
 - Tokens are only ever issued under the user row's lock, stamped with its current generation; Login
@@ -29,19 +30,20 @@ from functools import cache
 from typing import Annotated, Any, Final, cast
 
 from pydantic import AfterValidator, Field, StringConstraints
-from sqlalchemy import CursorResult, Select, or_, select, update
+from sqlalchemy import CursorResult, Select, delete, or_, select, update
 
 from bast.actions import Action
 from bast.database.dialect import for_update
-from bast.auth.models import ApiKey, PasswordReset, RefreshToken, User, UserRole
+from bast.auth.models import ApiKey, PasswordReset, RefreshToken, User, UserRole, email_verified
 from bast.auth.passwords import hash_password, verify_password
 from bast.auth.tokens import hash_token, issue_access_token, new_api_key, new_opaque_token
-from bast._context import Context, system
+from bast._context import Actor, Context, system
 from bast._naming import slugify
 from bast._address import check_address
 from bast.hooks import get_hooks
 from bast.errors import InvalidInput, NotFound, PolicyDenied, Unauthenticated
 from bast.models.base import Model
+from bast.models.query import BIGINT_MAX
 from bast.settings import get_settings
 
 logger = logging.getLogger("bast.auth")
@@ -52,6 +54,8 @@ PASSWORD_RESET_TTL: Final = timedelta(hours=1)
 _AUTH_ACTOR: Final = system("auth")
 _BAD_CREDENTIALS: Final = "Invalid email or password"
 _BAD_REFRESH: Final = "Invalid or expired refresh token"
+EMAIL_TAKEN: Final = "An account with this email already exists"
+"""The answer when another account holds an address (Register, and confirming an address change)."""
 REVOKE_BATCH: Final = 1000
 """Refresh tokens revoked per UPDATE, at most: SQL Server takes at most 2100 parameters a statement."""
 
@@ -110,6 +114,14 @@ async def hash_new_password(password: str) -> str:
 
 async def _verify(password: str, password_hash: str) -> bool:
     return await asyncio.to_thread(verify_password, password, password_hash)
+
+
+def user_id_of(actor: Actor) -> int | None:
+    """The id of the user `actor` is; None for any other actor (anonymous, an API key, an agent, the system)
+    or a user id that is not a number."""
+    if actor.type != "user" or actor.id is None or not actor.id.isdecimal():
+        return None
+    return int(actor.id)
 
 
 def generation_of(user: User) -> int:
@@ -196,11 +208,16 @@ async def _revoke_refresh_tokens(ctx: Context, user_id: int) -> None:
 async def locked_user(ctx: Context, user_id: int) -> User | None:
     """The user, read current and locked for update until the action ends (replacing any copy the session holds).
 
-    Every path that signs a user out or checks their marker locks the user row last, after any refresh
-    token row it locks: Refresh (presented token, then user), reuse detection and ResetPassword (the
-    tokens they revoke, then user; Login: the user alone). One order, so they never deadlock. Every token is
-    issued under this lock, and every sign-out increments the generation under it, so a token always carries
-    the generation that was current when it was issued.
+    Every path that signs a user out or checks their marker locks the user row last, after any token row it
+    locks: Refresh (presented token, then user), reuse detection (the tokens it revokes, then user),
+    ResetPassword (its reset row, the user's other reset rows, the refresh tokens, then user), ConfirmEmail
+    (its verification row, for a change the user's reset rows, the refresh tokens, then user); Login: the user
+    alone. The user row is never locked before a token row, so no two of them wait on each other through it.
+    Two deadlocks remain possible, and are accepted (the database detects them, one request fails, and the data
+    stays consistent): two links of one account confirmed at once, and a confirmed address change racing a
+    password reset while the account has several unused reset links (see `bast.auth.verification`). Every
+    token is issued under this lock, and every sign-out increments the generation under it, so a token always
+    carries the generation that was current when it was issued.
 
     On PostgreSQL the lock is FOR NO KEY UPDATE: it does not block a concurrent insert of a row that
     references the user (a foreign key takes FOR KEY SHARE), as FOR UPDATE would."""
@@ -278,15 +295,35 @@ async def _unique_slug(name: str) -> str:
 
 
 async def _create_user(email: str, password: str, name: str) -> User:
+    """A new account, stored unverified when `EMAIL_VERIFICATION` is on (`_registered` then mails the link)."""
     if await User.where(email=email).first() is not None:
-        raise InvalidInput("An account with this email already exists", details={"email": "Already registered"})
+        raise InvalidInput(EMAIL_TAKEN, details={"email": "Already registered"})
     user = User(email=email, password_hash=await hash_new_password(password), name=name)
+    if get_settings().email_verification != "off":
+        user.email_verified = False
     await user.save()
     return user
 
 
+async def _registered(user: User) -> dict[str, Any]:
+    """What registering `user` answers: tokens, after mailing a verification link unless verification is
+    off; under `required`, no tokens (`{"ok": True, "verification": "sent"}`). A link that cannot be handed
+    over fails the registration."""
+    mode = get_settings().email_verification
+    if mode != "off":
+        from bast.auth.verification import start_verification
+
+        await start_verification(user, user.email)
+    if mode == "required":
+        return {"ok": True, "verification": "sent"}
+    return await _issue_tokens(user)
+
+
 class Register(Action):
     """Create an account and a new organization owned by it; returns access and refresh tokens.
+
+    With `EMAIL_VERIFICATION` on, the account is stored unverified and mailed a verification link; under
+    `required` the answer is `{"ok": true, "verification": "sent", "organization_id": ...}`, with no tokens.
 
     An email that is already registered is refused, which reveals that the account exists
     (accepted for now; rate limiting is outside Core's scope).
@@ -305,13 +342,15 @@ class Register(Action):
         organization = Organization(name=organization_name, slug=await _unique_slug(organization_name))
         await organization.save()
         await Membership(user_id=user.id, organization_id=organization.id, role="owner").save()
-        tokens = await _issue_tokens(user)
-        return {**tokens, "organization_id": organization.id}
+        return {**await _registered(user), "organization_id": organization.id}
 
 
 class RegisterWithoutOrganizations(Action):
     """Create an account with no roles (an owner grants them with `AssignRole`); returns access and
     refresh tokens. The `register` of apps without the `organizations` feature (same path and field).
+
+    With `EMAIL_VERIFICATION` on, the account is stored unverified and mailed a verification link; under
+    `required` the answer is `{"ok": true, "verification": "sent"}`, with no tokens.
 
     An email that is already registered is refused, as for `Register`.
     """
@@ -324,7 +363,7 @@ class RegisterWithoutOrganizations(Action):
 
     async def handle(self, ctx: Context, email: Email, password: NewPassword, name: Name) -> dict[str, Any]:
         user = await _create_user(email, password, name)
-        return await _issue_tokens(user)
+        return await _registered(user)
 
 
 class Login(Action):
@@ -350,6 +389,9 @@ class Login(Action):
         locked = await locked_user(ctx, user.id)
         if locked is None or locked.password_hash != verified_hash or not locked.is_active:
             raise Unauthenticated(_BAD_CREDENTIALS)
+        # Only after the password verified, so a wrong password never learns the account is unverified.
+        if get_settings().email_verification == "required" and not email_verified(locked):
+            raise PolicyDenied("Email address not verified")
         return await _issue_tokens(locked)
 
 
@@ -406,6 +448,8 @@ class Refresh(Action):
             raise Unauthenticated(_BAD_REFRESH)
         if (token.generation or 0) != generation_of(user):
             raise Unauthenticated(_BAD_REFRESH)  # issued before the user was signed out everywhere
+        if get_settings().email_verification == "required" and not email_verified(user):
+            raise Unauthenticated(_BAD_REFRESH)  # switched to `required` after this session began
         table = RefreshToken.__table__
         result = await ctx.session.execute(
             update(table)
@@ -509,6 +553,23 @@ class ResetPassword(Action):
 # --- API keys ------------------------------------------------------------------------------------
 
 
+KeyId = Annotated[int, Field(ge=1, le=BIGINT_MAX)]
+"""An API key's id: positive and within the 64-bit column, so an id no key can have is invalid input,
+never a database error."""
+
+
+async def _issue_api_key(name: str, role: str, organization_id: int | None) -> dict[str, Any]:
+    """Save a new API key and return its response: the plaintext key is in it, and only there. The key
+    belongs to an organization only with the `organizations` feature, so `organization_id` is ignored
+    without it."""
+    plaintext, prefix, secret_hash = new_api_key()
+    key = ApiKey(name=name, prefix=prefix, secret_hash=secret_hash, role=role)
+    if "organizations" in get_hooks().features:
+        key.organization_id = organization_id  # pyright: ignore[reportAttributeAccessIssue]
+    await key.save()
+    return {"id": key.id, "name": name, "prefix": prefix, "role": role, "api_key": plaintext}
+
+
 class CreateApiKey(Action):
     """Create an API key with a role, for the current organization (app-wide, a global key, without the
     `organizations` feature). The key is shown only in this response."""
@@ -519,12 +580,137 @@ class CreateApiKey(Action):
 
     async def handle(self, ctx: Context, name: Name, role: Role) -> dict[str, Any]:
         check_grantable(ctx, role)
-        plaintext, prefix, secret_hash = new_api_key()
-        key = ApiKey(name=name, prefix=prefix, secret_hash=secret_hash, role=role)
+        organization_id = require_organization(ctx) if "organizations" in get_hooks().features else None
+        return await _issue_api_key(name, role, organization_id)
+
+
+def _api_key_scope(ctx: Context) -> dict[str, Any]:
+    """The filter that limits a query to the keys the caller manages: the current organization's, or
+    every key without the `organizations` feature."""
+    if "organizations" in get_hooks().features:
+        return {"organization_id": require_organization(ctx)}
+    return {}
+
+
+class ListApiKeys(Action):
+    """List the API keys of the current organization (every key without the `organizations` feature),
+    oldest first. A key's secret is never returned: only its prefix, which names it. Bast does not record
+    key use yet, so `last_used_at` is always None."""
+
+    policy = "api_keys.manage"
+    requires = ("auth",)
+    path = "/auth/api-keys/list"
+    mutates = False
+
+    async def handle(self, ctx: Context) -> list[dict[str, Any]]:
+        keys = await ApiKey.where(**_api_key_scope(ctx)).order_by("id").get()
+        in_organizations = "organizations" in get_hooks().features
+        rows: list[dict[str, Any]] = []
+        for key in keys:
+            row: dict[str, Any] = {
+                "id": key.id,
+                "name": key.name,
+                "prefix": key.prefix,
+                "role": key.role,
+                "last_used_at": key.last_used_at,
+                "created_at": key.created_at,
+            }
+            if in_organizations:
+                row["organization_id"] = key.organization_id  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+            rows.append(row)
+        return rows
+
+
+async def locked_api_key(ctx: Context, key_id: int) -> ApiKey | None:
+    """The key with this id among those the caller manages, locked for update until the action ends,
+    or None.
+
+    The key is first looked up without a lock, with the scope: a key of another organization, or a
+    missing id, is None and nothing is locked. A locking read filtered by organization would still lock
+    another organization's row on InnoDB (or take a gap lock for a missing id), which lets one tenant
+    queue behind another and shows by timing that the id exists. Only a key in scope is then locked,
+    by primary key, so MariaDB locks the row alone (no next-key gap lock, see `locked_by_hash`); the
+    scope stays in that statement, and `populate_existing` replaces any older copy the session holds."""
+    table = ApiKey.__table__
+    scope = [table.c[name] == value for name, value in _api_key_scope(ctx).items()]
+    found = await ctx.session.execute(select(table.c.id).where(table.c.id == key_id, *scope))
+    if found.scalar_one_or_none() is None:
+        return None
+    statement = for_update(select(ApiKey).where(table.c.id == key_id, *scope), table)
+    statement = statement.execution_options(populate_existing=True)
+    return (await ctx.session.execute(statement)).scalars().first()
+
+
+async def _delete_api_key(ctx: Context, key: ApiKey) -> None:
+    """Delete this key, scoped to the keys the caller manages; NotFound (rolling the action back) unless
+    exactly this row went.
+
+    The row lock of `locked_api_key` makes a concurrent revoke or rotate wait and then find the key gone on
+    databases with row locks; this guard covers those without (SQLite), where every racer read the key and
+    only the first delete removes it. The secret hash is matched too, so a key that has since taken a
+    freed id on SQLite is never deleted in the old key's place."""
+    table = ApiKey.__table__
+    scope = [table.c[name] == value for name, value in _api_key_scope(ctx).items()]
+    result = await ctx.session.execute(
+        delete(table).where(table.c.id == key.id, table.c.secret_hash == key.secret_hash, *scope)
+    )
+    if cast(CursorResult[Any], result).rowcount != 1:
+        raise NotFound("API key not found")
+
+
+def _check_owner_key(ctx: Context, key: ApiKey, verb: str) -> None:
+    """Only an owner may act on an owner's key: an admin must not be able to cut off, or replace, an owner."""
+    if key.role == "owner" and not ctx.actor.has_role("owner"):
+        raise PolicyDenied(f"Only an owner can {verb} an owner key")
+
+
+class RevokeApiKey(Action):
+    """Revoke an API key of the current organization: it is deleted, so the next request with it, and a
+    job it queued before, are refused (on SQLite, a job only until a later key takes the freed id). An
+    owner's key can be revoked only by an owner."""
+
+    policy = "api_keys.manage"
+    requires = ("auth",)
+    path = "/auth/api-keys/revoke"
+
+    async def handle(self, ctx: Context, id: KeyId) -> dict[str, Any]:
+        key = await locked_api_key(ctx, id)
+        if key is None:
+            raise NotFound("API key not found")
+        _check_owner_key(ctx, key, "revoke")
+        await _delete_api_key(ctx, key)
+        return {"ok": True}
+
+
+class RotateApiKey(Action):
+    """Replace an API key of the current organization with a new one of the same name and role: the old
+    key is deleted, so it, and a job it queued, are refused from now on (on SQLite, a job only until a
+    later key takes the freed id). The new key is shown only in this response. An owner's key can be
+    rotated only by an owner."""
+
+    policy = "api_keys.manage"
+    requires = ("auth",)
+    path = "/auth/api-keys/rotate"
+
+    async def handle(self, ctx: Context, id: KeyId) -> dict[str, Any]:
+        old = await locked_api_key(ctx, id)
+        if old is None:
+            raise NotFound("API key not found")
+        _check_owner_key(ctx, old, "rotate")
+        organization_id: int | None = None
         if "organizations" in get_hooks().features:
-            key.organization_id = require_organization(ctx)  # pyright: ignore[reportAttributeAccessIssue]
-        await key.save()
-        return {"id": key.id, "name": name, "prefix": prefix, "role": role, "api_key": plaintext}
+            organization_id = cast(int, old.organization_id)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+        name, role = old.name, old.role
+        # Out of the session, so a new key that takes its id on SQLite (a concurrent revoke freed it) does
+        # not clash with it in the identity map; the guarded delete below then refuses that rotation.
+        ctx.session.expunge(old)
+        # Save the new key before deleting the old one: SQLite hands the highest rowid out again once its
+        # row is gone, so deleting first would give the new key the old key's own id. That is all this
+        # order prevents: on SQLite a later key can still take a freed id (see the API-keys how-to). Both
+        # writes are in the action's transaction, so they commit or roll back together.
+        issued = await _issue_api_key(name, role, organization_id)
+        await _delete_api_key(ctx, old)
+        return issued
 
 
 class AssignRole(Action):
@@ -548,9 +734,11 @@ class AssignRole(Action):
 
 
 __all__ = [
+    "EMAIL_TAKEN",
     "MIN_PASSWORD_LENGTH",
     "AssignRole",
     "CreateApiKey",
+    "ListApiKeys",
     "Login",
     "Logout",
     "Refresh",
@@ -558,4 +746,6 @@ __all__ = [
     "RegisterWithoutOrganizations",
     "RequestPasswordReset",
     "ResetPassword",
+    "RevokeApiKey",
+    "RotateApiKey",
 ]

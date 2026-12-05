@@ -694,6 +694,40 @@ $ panther jobs:retry -abc
 Error: Could not queue the job again: ConnectionError (details withheld: they may contain the Redis URL)
 ```
 
+## `key:status`
+
+Report what in the queue still needs a staged or previous `APP_KEY`, after a rotation.
+
+```text
+panther key:status
+```
+
+It takes no options. **Needs the `jobs` feature, with `QUEUE_DRIVER=redis`.** It prints counts,
+never a key: whether a key is staged, how many previous keys are configured, how many stored jobs
+(ready, delayed, in flight or parked) are signed with `APP_KEY`, how many still need a previous key
+(waiting or parked, and in flight, counted apart), and how many no configured key verifies (they
+are refused when they run; review them with `jobs:failed`). A `mail.send` job whose message is still
+sealed with an old key counts as needing it. When no job needs a previous key it prints
+`Safe to remove APP_KEY_PREVIOUS from the queue's side`; otherwise it says to run
+[`key:reseal`](#keyreseal) and check again. Either way it ends with a reminder: access tokens
+(`ACCESS_TOKEN_TTL`) and storage links (up to 7 days) signed with the old key also need it until
+they expire.
+
+## `key:reseal`
+
+Re-sign with `APP_KEY` every waiting or parked job a previous key signed.
+
+```text
+panther key:reseal
+```
+
+It takes no options. **Needs the `jobs` feature, with `QUEUE_DRIVER=redis`.** For a `mail.send` job
+it also re-encrypts the queued message with `APP_KEY` first. Each job is written back only if
+nobody took or changed it in the meantime; one that was is counted as skipped. Jobs in flight are
+left alone (the worker re-signs one it retries or parks), and so are jobs no configured key
+verifies: they are left for review. It prints three counts, `Resealed`, `Skipped` and
+`Left for review`. Running it again reseals nothing more.
+
 ## Related
 
 - [The Panther CLI](index.md)

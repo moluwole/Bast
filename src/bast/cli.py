@@ -27,6 +27,9 @@ zero-argument factory returning one. The current directory is importable, as wit
 - `panther jobs:failed [--limit N]`: lists the parked jobs; `panther jobs:retry JOB_ID` queues one again,
   re-signed with `APP_KEY` if a staged or previous key signed it; it refuses a job parked as
   `EnvelopeRejected`, or one no configured key verifies (those are for `jobs:reseal`).
+- `panther key:status`: after an APP_KEY rotation, counts the stored jobs that still need a staged or
+  previous key (never prints a key); `panther key:reseal` re-signs the waiting and parked ones with
+  `APP_KEY` (re-encrypting queued mail), each in a compare-and-set (`bast.jobs.reseal`).
 - `panther new NAME`: creates a project directory (kernel-only: no features on, a fresh `APP_KEY`,
   `DEBUG=true` in its `.env` but not in `.env.example`).
 - `panther create:model|action|policy NAME`: (`create:action` also writes the policy stub) writes `models/`, `actions/` or `policies/<name>.py`
@@ -38,7 +41,7 @@ zero-argument factory returning one. The current directory is importable, as wit
   A generated mailer must be registered: `register_transport` in app code, or a `bast.mail.transports` entry point.
 
 Commands that need a feature the app has off (`migration:*` need `database`, `users:grant`
-needs `auth`, `organizations:backfill` needs `organizations`, `worker`, `scheduler` and `jobs:*` need `jobs`) exit with code 2 and say which
+needs `auth`, `organizations:backfill` needs `organizations`, `worker`, `scheduler`, `jobs:*`, `key:status` and `key:reseal` need `jobs`) exit with code 2 and say which
 feature to add to `config/app.py`.
 
 Alembic's configuration is built in memory; no `alembic.ini` is written.
@@ -1184,6 +1187,59 @@ async def _requeue(job_id: str) -> bool:
             "Check `panther jobs:failed` and try again"
         )
     return await driver.requeue(job_id)
+
+
+@main.command("key:status")
+@click.pass_context
+def key_status(ctx: click.Context) -> None:
+    """Report what in the queue still needs a staged or previous APP_KEY (counts, never keys)."""
+    from bast.storage.base import MAX_LINK_LIFETIME
+
+    spec, app = _queue_app(ctx, what=_MEMORY_COMMAND)
+    report = _run_queue_command(app, spec, _key_report(), "Could not read the queue")
+    click.echo(f"Staged key: {'yes' if report.staged else 'no'}")
+    click.echo(f"Previous keys: {report.previous}")
+    click.echo(f"Jobs signed with APP_KEY: {report.current}")
+    click.echo(f"Jobs that need a previous key (ready, delayed or parked): {report.old_key_only}")
+    click.echo(f"Jobs that need a previous key (in flight): {report.in_flight_old}")
+    click.echo(f"Jobs no configured key verifies: {report.unverifiable}")
+    if report.old_key_only == report.in_flight_old == 0:
+        click.echo("Safe to remove APP_KEY_PREVIOUS from the queue's side")
+    else:
+        click.echo(
+            "Not yet: run `panther key:reseal` (a job in flight moves to APP_KEY when it is retried or "
+            "finishes), then `panther key:status` again"
+        )
+    click.echo(
+        f"Also wait until access tokens signed with an old key have expired ({app.settings.access_token_ttl} seconds, "
+        f"ACCESS_TOKEN_TTL) and no storage link it signed is still needed (they last up to "
+        f"{MAX_LINK_LIFETIME.days} days) before removing it"
+    )
+
+
+async def _key_report() -> Any:
+    from bast.jobs.reseal import key_report
+    from bast.jobs.runtime import runtime
+
+    return await key_report(runtime().driver)
+
+
+@main.command("key:reseal")
+@click.pass_context
+def key_reseal(ctx: click.Context) -> None:
+    """Re-sign with APP_KEY every waiting or parked job a previous key signed (re-encrypting queued mail)."""
+    spec, app = _queue_app(ctx, what=_MEMORY_COMMAND)
+    result = _run_queue_command(app, spec, _reseal_all(), "Could not reseal the queue")
+    click.echo(f"Resealed: {result.resealed}")
+    click.echo(f"Skipped (taken or changed meanwhile, or a mail message no key opens): {result.skipped}")
+    click.echo(f"Left for review (no configured key verifies them): {result.unverifiable}")
+
+
+async def _reseal_all() -> Any:
+    from bast.jobs.reseal import reseal_all
+    from bast.jobs.runtime import runtime
+
+    return await reseal_all(runtime().driver)
 
 
 def _playground_url(host: str, port: int) -> str:

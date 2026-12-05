@@ -8,6 +8,8 @@ from bast import Schedule, hourly
 
 from ..actions import CountPendingOrders  # relative: the shop works wherever it is copied (`shop.config`)
 
+# --8<-- [start:schedule-entry]
 schedule = [
     Schedule("pending-orders", CountPendingOrders, hourly(), per_organization=True),
 ]
+# --8<-- [end:schedule-entry]

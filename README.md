@@ -14,23 +14,23 @@ every door enforces the same rules without you wiring them up again. It gives yo
 
 - [Models, actions and policies defined once](docs/concepts.md#define-once), served over REST and GraphQL.
 - [Opt-in features](docs/concepts.md#features-are-opt-in): a small kernel, with everything else off until you list it.
-- [Database models, queries and migrations](docs/modules.md#database), with a transaction per action, on PostgreSQL,
+- [Database models, queries and migrations](https://bast.readthedocs.io/en/latest/features/database/), with a transaction per action, on PostgreSQL,
   MySQL/MariaDB, SQL Server or SQLite (other SQLAlchemy async databases best-effort).
-- [Users, login and API keys](docs/modules.md#auth), with roles.
-- [Tenancy](docs/modules.md#organizations): every record and role belongs to an organization.
-- [An audit entry](docs/modules.md#audit) for every mutating action.
-- [Background jobs](docs/modules.md#jobs), workers and [recurring jobs](docs/modules.md#recurring-jobs).
-- [Mail](docs/modules.md#mail) through named mailers (SMTP, Mailgun, Resend, SES, failover).
-- [File storage](docs/modules.md#storage) on local or S3-compatible disks, with expiring links.
+- [Users, login and API keys](https://bast.readthedocs.io/en/latest/features/auth/), with roles.
+- [Tenancy](https://bast.readthedocs.io/en/latest/features/organizations/): every record and role belongs to an organization.
+- [An audit entry](https://bast.readthedocs.io/en/latest/features/audit/) for every mutating action.
+- [Background jobs](https://bast.readthedocs.io/en/latest/features/jobs/), workers and [recurring jobs](https://bast.readthedocs.io/en/latest/features/scheduling/).
+- [Mail](https://bast.readthedocs.io/en/latest/features/mail/) through named mailers (SMTP, Mailgun, Resend, SES, failover).
+- [File storage](https://bast.readthedocs.io/en/latest/features/storage/) on local or S3-compatible disks, with expiring links.
 - [Scripts, seeds and tests](docs/concepts.md#outside-actions-bastcontext) under the same rules.
-- [The `panther` command](docs/modules.md#the-panther-command) for projects, migrations, the server and workers.
+- [The `panther` command](https://bast.readthedocs.io/en/latest/cli/commands/) for projects, migrations, the server and workers.
 
 **Status:** `2.0.0.dev0`, under active development and not yet on PyPI.
 
 ## Learning Bast
 
 Start with the [quickstart](docs/quickstart.md): it installs Bast, runs the reference shop and calls it over REST and
-GraphQL. Then read the [concepts](docs/concepts.md), the [features](docs/modules.md) and the
+GraphQL. Then read the [concepts](docs/concepts.md), the [features](https://bast.readthedocs.io/en/latest/features/) and the
 [known limitations](docs/limitations.md). The [shop](examples/shop) is the reference app, and
 [`bench/RESULTS.md`](bench/RESULTS.md) is a first performance baseline.
 

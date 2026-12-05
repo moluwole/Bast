@@ -429,3 +429,31 @@ async def test_without_organizations_the_cap_is_per_user(roleshop: Bast, monkeyp
     assert (await create(roleshop, ada, name="extra")).status_code == 200  # an expired token does not count
     assert (await revoke(roleshop, ada, ids[1])).json() == {"ok": True}
     assert (await create(roleshop, ada, name="after-revoke")).status_code == 200
+
+
+# --- the cap over GraphQL, and at 1 -----------------------------------------------------------------------
+
+
+async def test_graphql_create_at_the_cap_is_refused(shop: Bast, world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_cap(shop, monkeypatch)
+    headers = user(world.ada, world.org_a)
+    await fill(shop, headers)
+    async with client(shop) as http:
+        response = await http.post(
+            "/graphql", json={"query": 'mutation { createMcpToken(name: "gql") }'}, headers=headers
+        )
+    body = response.json()
+    assert body["data"] is None or body["data"].get("createMcpToken") is None, body
+    [err] = body["errors"]
+    assert err["extensions"]["code"] == "validation_error"
+    assert err["message"] == CAP_MESSAGE
+    assert len(await rows(user_id=world.ada)) == CAP
+
+
+async def test_a_cap_of_one(shop: Bast, world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_cap(shop, monkeypatch, 1)
+    headers = user(world.ada, world.org_a)
+    assert (await create(shop, headers, name="first")).status_code == 200
+    refused = await create(shop, headers, name="second")
+    assert refused.status_code == 422
+    assert refused.json()["error"]["message"] == "You already have the maximum of 1 personal MCP tokens; revoke one first"

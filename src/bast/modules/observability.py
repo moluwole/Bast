@@ -2,6 +2,9 @@
 
 from typing import TYPE_CHECKING, Final, override
 
+from sqlalchemy.ext.asyncio import AsyncEngine
+
+from bast.errors import ConfigurationError
 from bast.hooks import Hooks
 from bast.modules import Module
 
@@ -26,6 +29,16 @@ class ObservabilityModule(Module):
             from bast.observability.jobs import JobInstruments
 
             set_instruments(JobInstruments())  # only sets what the jobs code checks: its runtime installs later
+        if "database" in app.features:
+            from bast.observability.pool import register_pool_gauge
+
+            def engine() -> AsyncEngine | None:
+                try:
+                    return app.database.engine  # the database installs after this module: read it when asked
+                except ConfigurationError:
+                    return None
+
+            register_pool_gauge(engine)
 
 
 MODULE: Final = ObservabilityModule(

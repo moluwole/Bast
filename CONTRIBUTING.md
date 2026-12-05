@@ -106,7 +106,16 @@ uv sync --extra docs
 uv run zensical serve      # http://localhost:8000, rebuilt as you save
 ```
 
-CI builds the site with `uv run zensical build --strict`, which fails on any warning, such as a link to a page that does not exist. Run it before you push. A link from a page in `docs/` to anything outside `docs/` (`examples/`, `bench/`, this file) must be a full GitHub URL, such as `https://github.com/moluwole/Bast/tree/main/examples/shop`: a relative `../` link works on GitHub but not on the site, and a test (`tests/docs/test_site_links.py`) refuses it.
+**A change to public behaviour needs a change to the docs, in the same pull request.** That means a new or changed feature, setting, command, error message, default or limit, and a deprecation or a breaking change (which also goes in `UPGRADE.md`). The pull request template has a checkbox for it.
+
+[Writing the docs](https://bast.readthedocs.io/en/latest/project/writing-docs/) is the guide to how the site is organised, how to add a page, how to include code from `examples/`, how to update the API reference and what each docs check does. The docs checks to run before you push:
+
+```sh
+uv run pytest tests/docs tests/test_docs_database.py -q   # links, docstrings, CLI docs, examples
+uv run zensical build --strict                            # fails on any warning
+```
+
+CI builds the site with `uv run zensical build --strict`, which fails on any warning, such as a link to a page or an anchor that does not exist. A link from a page in `docs/` to anything outside `docs/` (`examples/`, `bench/`, this file) must be a full GitHub URL, such as `https://github.com/moluwole/Bast/tree/main/examples/shop`: a relative `../` link works on GitHub but not on the site, and a test (`tests/docs/test_site_links.py`) refuses it. The same guide is in the repository as `docs/project/writing-docs.md`.
 
 ### Commit messages
 

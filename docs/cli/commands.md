@@ -1,0 +1,669 @@
+# Commands
+
+This page lists every `panther` command, in the groups below. Each command has its own section
+with the synopsis, arguments, options, what it does, the feature it needs and an example.
+
+Global option, which belongs to `panther` itself (commands that do not load your app ignore it):
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--app module:attr` | `app:app` (or the `APP_MODULE` environment variable) | The app to load: a `Bast` instance, or a function that takes no arguments and returns one. Goes before the command name. See [how Panther finds your app](index.md#how-panther-finds-your-app). |
+
+Commands marked "needs a feature" exit with code 2 when the feature is off. Every example below was
+run against Bast 2.0.0.dev0 in a scratch project on SQLite, except where a section says it was not.
+
+| Group | Commands |
+|---|---|
+| Project | [`new`](#new), [`generate:key`](#generatekey) |
+| Starter files | [`create:model`](#createmodel), [`create:action`](#createaction), [`create:policy`](#createpolicy), [`create:mailer`](#createmailer) |
+| Database | [`migration:create`](#migrationcreate), [`migration:run`](#migrationrun), [`migration:rollback`](#migrationrollback), [`migration:reset`](#migrationreset), [`organizations:backfill`](#organizationsbackfill) |
+| Server | [`run`](#run) |
+| Users | [`users:grant`](#usersgrant) |
+| Jobs | [`worker`](#worker), [`scheduler`](#scheduler), [`jobs:failed`](#jobsfailed), [`jobs:retry`](#jobsretry) |
+
+## `new`
+
+Create a project directory.
+
+```text
+panther new NAME
+```
+
+| Argument | Meaning |
+|---|---|
+| `NAME` | One directory name, made of letters, digits, `.`, `_` and `-`. It starts with a letter or digit, does not end with `.`, and is at most 255 characters. Not a path, and not a Windows device name (`con`, `nul`, `com1` and so on). |
+
+It takes no options. **Needs no feature.**
+
+The directory is made in the current directory. An existing empty directory is used; a directory
+that has files in it, a file, or a symbolic link is refused. The project has no features on, a
+`.env` that holds a fresh `APP_KEY` (mode `0600`), a `.env.example`, a `.gitignore`, `app.py`,
+`config/app.py` and empty `models/`, `actions/` and `policies/` packages.
+
+```text
+$ panther new notes
+Created notes/ with a new APP_KEY in notes/.env
+Next: cd notes && panther run   (features are chosen in config/app.py)
+```
+
+The files it writes:
+
+```text
+notes/
+  .env
+  .env.example
+  .gitignore
+  app.py
+  actions/__init__.py
+  config/__init__.py
+  config/app.py
+  models/__init__.py
+  policies/__init__.py
+```
+
+Refusals:
+
+```text
+$ panther new ../x
+Error: '../x' is a path; give one directory name and run `panther new` from the folder it should go in.
+$ panther new con
+Error: 'con' cannot be a project name: Windows reserves it for a device.
+$ panther new notes
+Error: notes already exists and is not an empty directory.
+```
+
+Related: [Your project](../project-structure.md), [Quickstart](../quickstart.md).
+
+## `generate:key`
+
+Write a new random `APP_KEY` into `./.env`.
+
+```text
+panther generate:key [--force]
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--force` | off | Replace an `APP_KEY` that is already set. |
+
+**Needs no feature**, and does not load your app. It edits `.env` in the current directory: it
+sets the `APP_KEY=` line, adds one if there is none, and creates the file (mode `0600`) if it is
+missing. The key is 48 random bytes in URL-safe base64. Panther never prints it.
+
+```text
+$ panther generate:key
+Error: APP_KEY is already set in .env; pass --force to replace it (this invalidates tokens).
+$ panther generate:key --force
+Application key set in .env
+```
+
+Replacing a key in a running system has consequences: see
+[Configuration and secrets](../deployment/configuration.md#rotating-app_key).
+
+## `create:model`
+
+Write `models/<name>.py` with a model class.
+
+```text
+panther create:model NAME
+```
+
+| Argument | Meaning |
+|---|---|
+| `NAME` | The class name, such as `Note` or `invoice_line`. Panther turns it into a class name (`InvoiceLine`) and a file name (`invoice_line.py`). A name that cannot be a Python class name is refused. |
+
+It takes no options. **Needs no feature** to run, but a model needs the `database` feature to start:
+if it is off, Panther warns on standard error.
+
+It creates the `models/` package (with an empty `__init__.py`) if needed, and never overwrites a file.
+
+```text
+$ panther create:model Note
+WARNING: the 'database' feature is off, so the app will not start with a model: add 'database' to features in config/app.py
+Created models/note.py
+$ panther create:model Note
+Error: models/note.py already exists; nothing was written.
+```
+
+The file it writes:
+
+```python
+"""The Note model. Needs the "database" feature (config/app.py)."""
+
+from bast import Model
+
+
+class Note(Model):
+    name: str
+
+    # Serve it over REST and GraphQL by listing the operations to expose; each one needs a policy
+    # named "<table>.<operation>" (for example "notes.list") registered in policies/.
+    #
+    # class Meta:
+    #     expose = ["list", "get", "create"]
+```
+
+Related: [Models](../models.md).
+
+## `create:action`
+
+Write `actions/<name>.py` with an action class, and a policy stub for it.
+
+```text
+panther create:action NAME
+```
+
+| Argument | Meaning |
+|---|---|
+| `NAME` | The class name, such as `PinNote`. |
+
+It takes no options. **Needs no feature.**
+
+The policy is named `<plural noun>.<verb>`: the first word of `NAME` is the verb and the rest is the
+noun, so `PinNote` is `notes.pin`, `ApproveOrder` is `orders.approve` and `ListOrders` is
+`orders.list`. A last word that ends in `s` (but not `ss`, `us` or `is`) counts as already plural. A
+one-word name such as `Ping` names the policy after itself: `ping`. A name that would be a
+built-in policy's (`public`, `authenticated`, `members.invite`, `api_keys.create`, `roles.assign`,
+`jobs.view`, `jobs.status`, `mail.send`) is refused.
+
+The command writes `actions/<name>.py`, then `policies/<name>.py` unless that file already exists
+(it prints `Kept existing policies/<name>.py` then). It never overwrites an action file.
+
+```text
+$ panther create:action PinNote
+Created actions/pin_note.py
+Created policies/pin_note.py
+$ panther create:action ListNotes
+Created actions/list_notes.py
+Created policies/list_notes.py
+NOTE: 'notes.list' is also the policy of the list operation of a model whose plural is 'notes': if there is one, this stub guards that endpoint too.
+```
+
+The generated action and policy:
+
+```python
+# actions/pin_note.py
+"""The PinNote action: served by REST and GraphQL, and run through the one action pipeline."""
+
+from bast import Action, Context
+
+
+class PinNote(Action):
+    """Describe what PinNote does; this text is its description in the API."""
+
+    # Who may run it. "notes.pin" is a placeholder: register a policy under that name in
+    # policies/ (`panther create:policy PinNote` writes one), or use "public" or "authenticated".
+    policy = "notes.pin"
+    # Add `mutates = False` below the policy for an action that only reads.
+
+    async def handle(self, ctx: Context) -> dict[str, bool]:
+        # Add inputs as parameters (`name: str`) and records as Model parameters (`order: Order`).
+        return {"ok": True}
+```
+
+```python
+# policies/pin_note.py
+"""The "notes.pin" policy: who may do what. Registered when the app starts."""
+
+from typing import Any
+
+from bast import Actor, policy
+
+
+@policy("notes.pin")
+def pin_note(actor: Actor, record: Any | None = None) -> bool:
+    """Allow any signed-in caller; tighten this (roles, ownership of `record`) before shipping."""
+    return actor.type != "anonymous"
+```
+
+The stub lets any signed-in caller run the action. Tighten it before you ship. Related:
+[Actions](../actions.md), [Policies](../policies.md).
+
+## `create:policy`
+
+Write `policies/<name>.py` with a policy stub.
+
+```text
+panther create:policy NAME
+```
+
+| Argument | Meaning |
+|---|---|
+| `NAME` | The action or model operation the policy is for, named as in [`create:action`](#createaction): `ApproveNote` writes the policy `notes.approve`. |
+
+It takes no options. **Needs no feature.** It refuses to overwrite `policies/<name>.py`, and refuses
+a name that would be a built-in policy's:
+
+```text
+$ panther create:policy ApproveNote
+Created policies/approve_note.py
+$ panther create:policy Public
+Error: 'Public' would name its policy 'public', a built-in policy; pick another name.
+```
+
+If the policy is also the policy of a model operation (`notes.list`, `notes.get`, `notes.create`,
+`notes.update`, `notes.delete`), Panther says so on standard error: the stub guards that endpoint
+too. Related: [Policies](../policies.md).
+
+## `create:mailer`
+
+Write a mail transport and the test for it.
+
+```text
+panther create:mailer NAME
+```
+
+| Argument | Meaning |
+|---|---|
+| `NAME` | The transport's name, such as `postmark`. The built-in names (`console`, `memory`, `smtp`, `mailgun`, `resend`, `ses`, `failover`) are refused. |
+
+It takes no options. **Needs no feature** to run; the transport is used by the `mail` feature.
+
+It writes `mailers/<name>.py` and `tests/test_<name>_mailer.py`, and an empty `__init__.py` in
+`mailers/` and `tests/` if there is none. If either file exists, it writes neither.
+
+```text
+$ panther create:mailer Postmark
+Created mailers/postmark.py
+Created tests/test_postmark_mailer.py
+```
+
+The generated transport works as written: it records what it sends in memory, so the generated
+test passes at once. You replace the body of `send` with real provider calls. It must also be
+registered: call `register_transport` in your app code, or publish a `bast.mail.transports` entry
+point. The comments at the top of the generated file show both. See
+[Write a mail transport](../how-to/mail-transport.md).
+
+## `migration:create`
+
+Write a migration for the changes in your models.
+
+```text
+panther migration:create [-m MESSAGE] [--allow-drop-tables]
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `-m`, `--message TEXT` | none | A short description of the change. It becomes part of the file name. |
+| `--allow-drop-tables` | off | Also write `drop_table` for tables in the database that no model declares. Without it, such tables are left alone. |
+
+**Needs the `database` feature.**
+
+On first use it creates `migrations/` (`env.py`, `script.py.mako` and `versions/`) in the current
+directory. It compares your registered models with the database and writes a revision into
+`migrations/versions/`, named `<date>_<revision>_<message>.py`. It connects to the database to do
+so, and the database must be up to date: if migrations are waiting, it stops and tells you to run
+[`migration:run`](#migrationrun) first. When nothing differs, it writes nothing.
+
+```text
+$ panther migration:create -m "add notes"
+Generating /home/you/notes/migrations/versions/20261205_4ff8b1c08aec_add_notes.py ...  done
+Created migrations/versions/20261205_4ff8b1c08aec_add_notes.py
+$ panther migration:run
+Migrated to head
+$ panther migration:create -m "nothing"
+No changes detected
+```
+
+The `Generating ... done` line is Alembic's. Always read the file it writes before you run it.
+
+A table in the database that no model declares is not dropped unless you ask. With the flag, the
+revision drops it, and Panther warns on standard error:
+
+```text
+$ panther migration:create -m "drop legacy" --allow-drop-tables
+Generating /home/you/notes/migrations/versions/20261205_16fc9ecae5f6_drop_legacy.py ...  done
+Created migrations/versions/20261205_16fc9ecae5f6_drop_legacy.py
+WARNING: this migration drops data: table legacy
+Review it before running `panther migration:run`.
+```
+
+If you turned on `organizations` in a project whose tables already have rows, the command refuses
+(exit code 2) and points to [`organizations:backfill`](#organizationsbackfill). If the database is
+behind:
+
+```text
+$ panther migration:create -m "again"
+Error: Target database is not up to date. Run `panther migration:run` first.
+```
+
+Related: [Database](../features/database.md).
+
+## `migration:run`
+
+Apply migrations to the database.
+
+```text
+panther migration:run [--to REVISION]
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--to TEXT` | `head` | The revision to migrate to. `head` is the newest. `base` undoes every migration. |
+
+**Needs the `database` feature**, and a `migrations/` directory (made by `migration:create`).
+
+```text
+$ panther migration:run
+Migrated to head
+$ panther migration:run --to base
+Migrated to base
+$ panther migration:run --to nosuch
+Error: Can't locate revision identified by 'nosuch'
+```
+
+With no `migrations/` directory:
+
+```text
+$ panther migration:run
+Error: No migrations directory here; run `panther migration:create` first.
+```
+
+A migration that fails in the database prints the driver's own message, with any database URL or
+password in it replaced by `***`. On MySQL, MariaDB and Oracle a migration that fails part-way
+leaves the tables half-migrated, because DDL is not transactional there: back up first. See
+[Deploying](../deploying.md#migrations).
+
+## `migration:rollback`
+
+Undo the latest migration.
+
+```text
+panther migration:rollback
+```
+
+It takes no options. **Needs the `database` feature** and a `migrations/` directory. It undoes one
+revision, whatever it was. Run it while the code that holds the migration file is still deployed:
+the downgrade is in that file.
+
+```text
+$ panther migration:rollback
+Rolled back one migration
+```
+
+## `migration:reset`
+
+Undo every migration. This drops the tables the migrations created and their data.
+
+```text
+panther migration:reset [-y | --yes]
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `-y`, `--yes` | off | Do not ask for confirmation. |
+
+**Needs the `database` feature** and a `migrations/` directory. Without `--yes` it asks, and
+anything other than `y` aborts with exit code 1:
+
+```text
+$ panther migration:reset
+This undoes every migration and drops their tables and data. Continue? [y/N]: n
+Aborted!
+$ panther migration:reset --yes
+Reset to base
+```
+
+Use it in development. Do not run it against a production database.
+
+## `organizations:backfill`
+
+Write the migration that moves every existing row and user into one organization.
+
+```text
+panther organizations:backfill --name NAME [--slug SLUG]
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--name TEXT` | required | The organization every existing row and user moves into: 1 to 200 printable characters. |
+| `--slug TEXT` | made from the name | Its slug: lower-case letters and digits joined by `-`, at most 100 characters. |
+
+**Needs the `database` and `organizations` features.** It is for a project that already has data
+and is turning `organizations` on: [`migration:create`](#migrationcreate) refuses to add
+`organization_id` to tables that have rows and points here. The command writes the migration; it
+does not run it.
+
+```text
+$ panther organizations:backfill --name "Acme Inc"
+Generating /home/you/notes/migrations/versions/20261205_d45dc11511cf_organizations_backfill.py ...  done
+Created migrations/versions/20261205_d45dc11511cf_organizations_backfill.py
+Every existing row and user moves into the organization 'Acme Inc' (acme-inc).
+Review it, then run `panther migration:run`.
+```
+
+On a database whose failed DDL cannot be rolled back (MySQL, MariaDB, Oracle) it also warns on
+standard error. See [Add organizations to an existing app](../how-to/add-organizations.md).
+
+## `run`
+
+Serve the app with Granian.
+
+```text
+panther run [--host HOST] [--port PORT] [--reload]
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--host TEXT` | `127.0.0.1` | The address to listen on. The default is reachable only from this machine; use `0.0.0.0` (or a specific address) for a proxy or container to reach it. |
+| `--port INTEGER` | `8000` | The port to listen on. |
+| `--reload` | off | Restart when source files change. For development only. |
+
+**Needs no feature.** With the `database` feature on, it first checks the database server's
+settings (SQL Server without `READ_COMMITTED_SNAPSHOT`, or a TLS refusal), and a refusal is one
+error line. An unreachable database does not stop the server from starting.
+
+```text
+$ panther run --port 8123
+[INFO] Starting granian (main PID: 81528)
+[INFO] Listening at: http://127.0.0.1:8123
+[INFO] Spawning worker-1 with PID: 81538
+[INFO] Started worker-1
+```
+
+`panther run` speaks plain HTTP, with no TLS. `--host` and `--port` are the only server options it
+passes on. Bast serves `GET /health`, REST under `/api` and GraphQL at `/graphql`:
+
+```text
+$ curl -si localhost:8123/health
+HTTP/1.1 200 OK
+content-length: 15
+content-type: application/json
+server: granian
+
+{"status":"ok"}
+```
+
+Stop it with `Ctrl+C` (`SIGINT`) or `SIGTERM`. For production see [Deploying](../deploying.md) and
+[Reverse proxy and HTTPS](../deployment/reverse-proxy.md).
+
+## `users:grant`
+
+Give an existing user a role.
+
+```text
+panther users:grant EMAIL ROLE [--organization SLUG]
+```
+
+| Argument or option | Default | Meaning |
+|---|---|---|
+| `EMAIL` | required | The user's email. It is trimmed and lower-cased before the lookup. |
+| `ROLE` | required | A role name: a letter, then letters, digits, `_` or `-`, at most 64 characters. |
+| `--organization SLUG` | none | The organization to give the role in. Required when the `organizations` feature is on; refused when it is off. |
+
+**Needs the `auth` feature** (and `organizations` for `--organization`). It runs as the system
+actor `cli`, and does not create users: the user must have registered.
+
+Without `organizations`, the role applies app-wide. Granting a role a user already has changes
+nothing. With `organizations`, the user gets a membership in that organization with that role (an
+existing membership has its role replaced).
+
+```text
+$ panther users:grant ADA@example.com owner
+Granted owner to ada@example.com
+$ panther users:grant nobody@example.com owner
+Error: No user with the email nobody@example.com
+```
+
+Other refusals, as printed:
+
+```text
+Error: This app has organizations: pass --organization SLUG.
+Error: --organization needs the 'organizations' feature: add it to features in config/app.py
+Error: Invalid role: Must be a role name: a letter, then letters, digits, '_' or '-' (at most 64)
+Error: No organization with the slug acme
+```
+
+See [Manage API keys and roles](../how-to/api-keys-and-roles.md).
+
+## `worker`
+
+Run queued jobs until you stop it.
+
+```text
+panther worker [--queue NAME ...] [--concurrency N]
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--queue NAME` | `default` and `mail` | A queue to serve. Repeat it to serve several; earlier ones are served first. Giving any `--queue` replaces both defaults. |
+| `--concurrency INTEGER` | `4` | Jobs to run at once, from 1 to 256. |
+
+**Needs the `jobs` feature, with `QUEUE_DRIVER=redis`** and a reachable Redis or Valkey 7+ server.
+`mail` is a built-in queue; the default serves it so queued mail is sent.
+
+On start it prints one line to standard error. For each job it finishes it prints one line to
+standard output, with the job name, id, final state and attempts, never its inputs. On `SIGTERM`
+or `SIGINT` it stops taking jobs, lets the running ones finish and exits with code 0; a second
+signal quits at once.
+
+```text
+Worker serving default, mail (concurrency 4)
+import_customers 7rQ2xk0V3m9uYb1HcPzE_A succeeded attempts=1
+Stopping: waiting for the running jobs to finish (signal again to quit now)
+```
+
+!!! note "Not run for this page"
+    No Redis server was available when this page was written, so the lines above are the
+    messages the source prints (and the first and last match what [Deploying](../deploying.md#workers)
+    records from a run against Redis 7). The refusals below were run.
+
+```text
+$ panther worker      # QUEUE_DRIVER=memory
+Error: the memory driver keeps jobs in one process and runs nothing by itself; use QUEUE_DRIVER=redis for a worker
+$ panther worker      # Redis not reachable
+Error: Could not reach Redis: ConnectionError (details withheld: they may contain the Redis URL)
+$ panther worker --concurrency 0
+Error: Invalid value for '--concurrency': 0 is not in the range 1<=x<=256.
+$ panther worker --queue ""
+Error: --queue needs a name.
+```
+
+Run as many workers as you need, on one host or several. Delivery is at least once, so write jobs
+that can run twice. See [Jobs](../features/jobs.md) and [Run a background job](../how-to/background-job.md).
+
+## `scheduler`
+
+Queue the recurring jobs of `config/schedule.py` until you stop it.
+
+```text
+panther scheduler
+```
+
+It takes no options. **Needs the `jobs` feature, with `QUEUE_DRIVER=redis`.** The scheduler only
+queues jobs; a [worker](#worker) runs them. On start it prints one line per entry (name, cron,
+time zone, next fire in UTC) and `Scheduler serving N entries` on standard error, then one line
+for each job it queues. Several schedulers may run for availability: each fire is queued once.
+`SIGTERM` or `SIGINT` stops it.
+
+```text
+pending-orders 0 * * * * UTC 2026-12-04T17:00:00Z
+Scheduler serving 1 entry
+```
+
+!!! note "Not run for this page"
+    Without Redis, only the refusals could be run. The lines above are from
+    [Deploying](../deploying.md#the-scheduler), which records a run against Redis 7.
+
+Refusals, as printed:
+
+```text
+Error: the memory driver keeps jobs in one process; use QUEUE_DRIVER=redis for the scheduler
+Error: config/schedule.py has no entries: nothing to schedule
+Error: Could not reach Redis: ConnectionError (details withheld: they may contain the Redis URL)
+```
+
+The second message was run; the first and third are the same checks as `worker`. See
+[Scheduling](../features/scheduling.md) and [Schedule a recurring job](../how-to/recurring-job.md).
+
+## `jobs:failed`
+
+List the parked jobs: jobs that failed for good or were denied, and will not run again unless you
+queue them.
+
+```text
+panther jobs:failed [--limit N]
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--limit INTEGER` | `100` | The most jobs to list. At least 1. |
+
+**Needs the `jobs` feature, with `QUEUE_DRIVER=redis`.** With none parked it prints `No parked
+jobs`. Otherwise it prints a header and one line per job: id, name, state, error, attempts and
+when it finished (UTC). The error is the exception's class name, never its message. A missing value
+is `-`.
+
+```text
+ID NAME STATE ERROR ATTEMPTS FINISHED
+```
+
+!!! note "Not run for this page"
+    The header line is from the source. No parked job could be listed without Redis, so there is
+    no example row. The refusals were run:
+
+```text
+$ panther jobs:failed     # QUEUE_DRIVER=memory
+Error: the memory driver keeps jobs in one process, so this command cannot see them; use QUEUE_DRIVER=redis
+$ panther jobs:failed     # Redis not reachable
+Error: Could not list the parked jobs: ConnectionError (details withheld: they may contain the Redis URL)
+$ panther jobs:failed --limit 0
+Error: Invalid value for '--limit': 0 is not in the range x>=1.
+```
+
+See [What becomes of a job](../features/jobs.md).
+
+## `jobs:retry`
+
+Queue a parked job again, with its attempts reset.
+
+```text
+panther jobs:retry JOB_ID
+```
+
+| Argument | Meaning |
+|---|---|
+| `JOB_ID` | The id from [`jobs:failed`](#jobsfailed). An id that starts with `-` works as it is; you do not need `--`. |
+
+It takes no options. **Needs the `jobs` feature, with `QUEUE_DRIVER=redis`.** Fix the cause of the
+failure first, or the job will park again. On success it prints
+`Queued JOB_ID again with its attempts reset`. An id that is not parked is an error:
+
+```text
+Error: No parked job with that id
+```
+
+!!! note "Not run for this page"
+    Both messages above come from the source. The refusals for the memory driver and an
+    unreachable Redis are the same as for `jobs:failed`, and the unreachable case was run:
+
+```text
+$ panther jobs:retry -abc
+Error: Could not queue the job again: ConnectionError (details withheld: they may contain the Redis URL)
+```
+
+## Related
+
+- [The Panther CLI](index.md)
+- [Troubleshooting the CLI](troubleshooting.md)
+- [Deploying](../deploying.md)

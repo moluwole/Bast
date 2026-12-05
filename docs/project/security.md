@@ -1,0 +1,89 @@
+# Security
+
+This page says how to report a vulnerability, which versions get fixes, and what Bast does for
+security by itself. It also says what it leaves to you. The policy itself is
+[`SECURITY.md`](https://github.com/moluwole/Bast/blob/main/SECURITY.md) in the repository.
+
+## Supported versions
+
+| Version | Supported |
+|---|---|
+| 2.x | Yes. Until 2.0.0 is released, fixes go to the `main` branch. |
+| 1.x (`v1-final`) | No |
+
+## Report a vulnerability
+
+Do not report a security vulnerability in a public issue, pull request or discussion.
+
+Report it privately through GitHub: open the repository's **Security** tab and choose **Report a
+vulnerability**. If that option is missing, open an issue that asks for a private way to send a
+security report, and leave every detail of the vulnerability out of it. In the private report,
+include:
+
+- what the vulnerability is and what an attacker could do with it;
+- the Bast version or commit, and which features are switched on;
+- the smallest steps or code that reproduce it.
+
+Do not include real secrets (`APP_KEY`, database passwords, tokens) in the report.
+
+You will get an acknowledgement, and the report stays private until a fix is released. Bast is
+maintained by volunteers, so there is no fixed response time.
+
+## What Bast does for you
+
+These behaviours are built in. They are facts about this version, not settings.
+
+- **Policies guard every action, through every door.** An action names a policy, and REST and GraphQL
+  both apply it before the action runs. See [Policies](../policies.md).
+- **Organizations are isolated.** With `organizations` on, every record and role belongs to one
+  organization, and data does not cross between them. See
+  [Tenant isolation](../architecture/tenant-isolation.md).
+- **Passwords are hashed** with Argon2 (the `auth` feature depends on `argon2-cffi`), and refresh
+  tokens and API keys are stored as hashes. Refresh tokens rotate, and reusing a rotated one
+  signs the user out everywhere. See [Auth](../features/auth.md).
+- **Server errors hide their cause.** An error answered with a 5xx status always says
+  `Internal server error` (code `internal_error`). The real error goes to the log. Errors below 500, such as a
+  refusal or a validation failure, say what is wrong.
+- **Hidden fields stay out of outputs.** A model field declared `hidden=True` is left out of the
+  fields an action returns and out of list filters. It is not a defence against input: a model
+  exposed for create or update still accepts a hidden field. See [Models](../models.md).
+- **The audit log redacts secrets.** With `audit` on, the stored inputs of an action replace the value
+  of any key whose name contains `password`, `passwd`, `secret`, `token`, `authorization`, `api key`
+  (`api_key`, `api-key`, `apikey`), `credential`, `cookie`, `private key` or `session`
+  (in any case) with `[redacted]`, and do the same for every hidden field of the action's
+  models. Secrets written inside free text are not redacted. See [Audit](../features/audit.md).
+- **Errors from the command line and the database never hold URLs or passwords.** `panther` withholds
+  details of database, Redis and settings errors, and replaces a configured URL or password that
+  appears in other text with `***`.
+- **Jobs and queued mail are protected from a writer to Redis who lacks `APP_KEY`.** Jobs are signed
+  with a key derived from `APP_KEY`, and queued mail is encrypted with one. See
+  [Configuration and secrets](../deployment/configuration.md#app_key).
+- **Storage links are signed, expire and do not leak.** Local links carry a signature from `APP_KEY`;
+  the routes that serve them send `X-Content-Type-Options: nosniff` and
+  `Cache-Control: private, no-store`. Bast does not write a link or a signature into a log or error.
+- **GraphQL is bounded.** Query depth (10), root fields (20) and relation loads (2000) are limited,
+  and the settings that set them are `GRAPHQL_MAX_DEPTH`, `GRAPHQL_MAX_ROOT_FIELDS` and
+  `GRAPHQL_MAX_RELATION_LOADS`. The GraphiQL page is off unless `GRAPHQL_IDE=true`.
+
+## What Bast leaves to you
+
+- **`APP_KEY`.** Generate it, keep it secret, keep it stable, and know what rotating it breaks.
+  [Configuration and secrets](../deployment/configuration.md).
+- **TLS, rate limiting and CORS.** Bast has none of them; do them at your proxy.
+  [Reverse proxy and HTTPS](../deployment/reverse-proxy.md).
+- **Redis.** Keep it private and password-protected. Jobs are signed, not encrypted (mail jobs
+  excepted): their inputs sit in it as plain JSON. Without an `APP_KEY`, nothing is signed, and anyone who
+  can write to Redis can run any job as a system actor with every role.
+- **Introspection.** GraphQL introspection is always on: treat your schema as public.
+- **Logs.** Tracebacks can hold details of your environment, and access logs record storage links.
+  Keep logs private. [Logging and health checks](../deployment/observability.md).
+- **Your policies.** The stub `panther create:action` writes lets any signed-in caller in. Tighten it.
+- **Paths of stored files.** They appear in errors and logs. Name files by id, not by a person's name.
+
+See also [Known limitations](../limitations.md).
+
+## Related
+
+- [Production checklist](../deployment/checklist.md)
+- [Troubleshooting](troubleshooting.md)
+- [`SECURITY.md` on GitHub](https://github.com/moluwole/Bast/blob/main/SECURITY.md)

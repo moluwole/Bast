@@ -1,0 +1,113 @@
+# Production checklist
+
+Use this list before the first real user reaches your app, and again before each release that
+changes settings or infrastructure. Each item links to the page that explains it. Items marked with
+a feature apply only when that feature is on in `config/app.py`.
+
+## Secrets and settings
+
+- [ ] `APP_KEY` is random, at least 32 bytes, identical in every process (app, workers, scheduler)
+      and kept in a secret store. [Why and how](configuration.md#app_key)
+- [ ] You know what rotating `APP_KEY` would break (tokens, queued jobs and mail, storage links), and
+      you have a plan for it. [Rotation](configuration.md#rotating-app_key)
+- [ ] No `.env` with secrets is deployed or committed; settings arrive as real environment
+      variables. [Where settings come from](configuration.md#where-settings-come-from)
+- [ ] `GRAPHQL_IDE` is `false`, and you treat the GraphQL schema as public.
+      [`GRAPHQL_IDE`](configuration.md#graphql_ide)
+- [ ] `DEBUG` is unset. It has no effect in this version. [`DEBUG`](configuration.md#debug)
+
+## Database
+
+- [ ] `DATABASE_URL` points at a server database, not SQLite. [Settings](../deploying.md#settings)
+- [ ] Migrations were written in development and committed, and `panther migration:run` runs once
+      per release, before the new version starts serving. [Migrations](../deploying.md#migrations)
+- [ ] On MySQL and MariaDB, the database is backed up before `migration:run`: DDL is not
+      transactional there, so a migration that fails part-way leaves tables half-migrated.
+      [Migrations](../deploying.md#migrations)
+- [ ] On PostgreSQL and SQL Server, `DATABASE_LOCK_TIMEOUT` is set, so a stuck transaction cannot
+      hang requests. [Settings](../deploying.md#settings)
+- [ ] On SQL Server, the database has `READ_COMMITTED_SNAPSHOT ON`: Bast refuses to start without it.
+      [Connect SQL Server](../how-to/connect-sql-server.md)
+- [ ] Backups run, and you have restored one. A backup holds password hashes and the audit log, so
+      protect it as you protect the database.
+
+## The app and what is in front
+
+- [ ] `panther run` listens where your proxy can reach it (`--host`), without `--reload`.
+      [The app](../deploying.md#the-app)
+- [ ] TLS ends at the proxy: Bast speaks plain HTTP. [Reverse proxy](reverse-proxy.md)
+- [ ] Rate limiting is set at the proxy, especially on login, registration and password reset: Bast
+      has none. [Reverse proxy](reverse-proxy.md#what-bast-does-not-do)
+- [ ] If a browser app on another origin calls the API, the proxy answers preflight requests and adds
+      the CORS headers: Bast sends none. [CORS in nginx](reverse-proxy.md#cors-in-nginx)
+- [ ] The proxy's body limit is a little above `UPLOAD_MAX_BYTES` if you accept uploads to a local disk.
+      [Upload size](reverse-proxy.md#upload-size)
+- [ ] The app's port is closed to the outside; only the proxy reaches it.
+- [ ] Your process manager restarts crashed processes and gives workers time to finish on stop.
+      [Workers](../deploying.md#workers)
+
+## Jobs (`jobs`)
+
+- [ ] `QUEUE_DRIVER=redis` and `REDIS_URL` has a password. `memory` is for tests: `panther worker`
+      refuses it. [Settings](../deploying.md#settings)
+- [ ] Redis is private (not reachable from the internet) and is one Redis or Valkey 7+ server, not a
+      cluster. Jobs are signed, not encrypted: their inputs sit there as plain JSON.
+      [Workers](../deploying.md#workers)
+- [ ] At least one `panther worker` is running, with the same settings as the app. Queued jobs, and
+      queued mail, run only while one is. [Workers](../deploying.md#workers)
+- [ ] The process manager's stop timeout is longer than your longest job's `timeout`.
+      [Workers](../deploying.md#workers)
+- [ ] Your jobs can safely run twice: delivery is at least once. [Jobs](../features/jobs.md)
+- [ ] The clocks of worker hosts agree to well within `JOB_VISIBILITY_MARGIN` (30 seconds by default),
+      for example with NTP. [Workers](../deploying.md#workers)
+- [ ] Something checks `panther jobs:failed` and alerts on parked jobs.
+      [Failed jobs](observability.md#failed-jobs)
+
+## Recurring jobs (`config/schedule.py` has entries)
+
+- [ ] `panther scheduler` is running, one or more of them. [The scheduler](../deploying.md#the-scheduler)
+- [ ] If you run several schedulers, their clocks agree within two hours.
+      [The scheduler](../deploying.md#the-scheduler)
+
+## Mail (`mail`)
+
+- [ ] `MAIL_MAILER` names a real mailer with its credentials, and `MAIL_FROM_ADDRESS` is set. The
+      default, `console`, only logs messages. [Settings](../deploying.md#settings)
+- [ ] With `jobs` too, `APP_KEY` is set: queued mail is encrypted with a key from it, and a worker is
+      running to send it. [Send an email](../how-to/send-email.md)
+
+## Storage (`storage`)
+
+- [ ] `APP_URL` is the public address. [Settings](../deploying.md#settings)
+- [ ] If more than one host runs the app, the disk is S3-compatible: a local disk is a directory on one
+      host. [The app](../deploying.md#the-app)
+- [ ] You treat storage links as secrets until they expire, keep personal data out of file paths, and
+      keep a bucket private. [Storage](../features/storage.md)
+
+## Observability
+
+- [ ] Logging is configured for the `bast` logger and goes somewhere you read, and tracebacks in it
+      are kept private. [Configure logging](observability.md#configure-logging)
+- [ ] The load balancer uses `GET /health`, and you know it checks only that the process is alive, not the
+      database or Redis. [The health endpoint](observability.md#the-health-endpoint)
+- [ ] You watch the 5xx and 503 rates, the worker and scheduler processes and Redis.
+      [What to monitor](observability.md#what-to-monitor)
+
+## Accounts and access
+
+- [ ] The first owner has a role: `panther users:grant EMAIL owner` (with `--organization SLUG` when
+      `organizations` is on). [`users:grant`](../cli/commands.md#usersgrant)
+- [ ] Your policies were reviewed. The stub from `panther create:action` lets any signed-in caller in:
+      tighten it. [`create:action`](../cli/commands.md#createaction)
+
+## Last, read about the gaps
+
+- [ ] You have read [Known limitations](../limitations.md) and [Not in Bast yet](../project/not-yet.md), and
+      nothing there is something your application needs from Bast itself.
+
+## Related
+
+- [Deploying](../deploying.md)
+- [Configuration and secrets](configuration.md)
+- [Reverse proxy and HTTPS](reverse-proxy.md)
+- [Logging and health checks](observability.md)

@@ -14,9 +14,41 @@ settings:
 | A worker | `panther worker` | with the `jobs` feature (mail with `jobs` too) |
 | The scheduler | `panther scheduler` | when `config/schedule.py` has recurring jobs |
 
+## What a production deployment looks like
+
+```mermaid
+flowchart LR
+    client["Clients"] -->|HTTPS| proxy["Reverse proxy<br/>TLS, rate limits, CORS"]
+    proxy -->|HTTP| app["panther run<br/>one or more processes"]
+    app --> db[("Database<br/>PostgreSQL, MySQL,<br/>MariaDB or SQL Server")]
+    app -->|queues jobs| redis[("Redis or Valkey 7+")]
+    app -->|signs links| s3[("S3-compatible storage<br/>or a local directory")]
+    worker["panther worker<br/>one or more"] --> db
+    worker -->|takes jobs| redis
+    worker --> s3
+    worker -->|sends mail| mail["Mail provider"]
+    scheduler["panther scheduler"] -->|queues recurring jobs| redis
+    scheduler --> db
+```
+
+Every box in the middle is the same code started with a different command and the same settings.
+The proxy is the only part that faces the internet. The database, Redis and the storage bucket
+should be reachable only from the processes that use them. Workers, the scheduler and the mail
+provider apply only with the `jobs` and `mail` features; the bucket only with `storage`.
+
+Where each part is covered:
+
+| Part | Page |
+|---|---|
+| Settings and secrets | [Configuration and secrets](deployment/configuration.md) |
+| TLS, rate limits, CORS | [Reverse proxy and HTTPS](deployment/reverse-proxy.md) |
+| Logs, `/health`, what to monitor | [Logging and health checks](deployment/observability.md) |
+| Everything, as a list | [Production checklist](deployment/checklist.md) |
+| A container image | [Deploy with Docker](how-to/docker.md) |
+
 ## Settings
 
-Settings are environment variables. Bast also reads a `.env` file in the working directory, but
+Settings are environment variables. [Configuration and secrets](deployment/configuration.md) goes deeper on keys and rotation. Bast also reads a `.env` file in the working directory, but
 real environment variables win, so in production set them in your process manager, container or
 platform and keep secrets out of files you deploy. Every process needs the same values.
 
@@ -24,13 +56,13 @@ platform and keep secrets out of files you deploy. Every process needs the same 
 |---|---|
 | `APP_KEY` | At least 32 random bytes (`panther generate:key` writes one). It signs access tokens, jobs and local storage links. Keep it secret and stable: rotating it invalidates every access token (clients must use their refresh token), every job still queued (drain the queue first) and every local storage link already handed out. |
 | `DATABASE_URL` | A server database, such as `postgresql+asyncpg://user:password@host/dbname`, with `pip install "Bast[postgres]"`. SQLite allows a single writer: it is for development and tests. |
-| `DATABASE_LOCK_TIMEOUT` | Recommended on PostgreSQL and SQL Server: the seconds a statement may wait for a lock before the request fails with a 503, such as `5`. Unset, those databases wait with no limit, so one stuck transaction can hang requests, and `panther run` warns at start-up. MySQL and MariaDB already give up after their own `innodb_lock_wait_timeout`. See [Database](modules.md#database). |
+| `DATABASE_LOCK_TIMEOUT` | Recommended on PostgreSQL and SQL Server: the seconds a statement may wait for a lock before the request fails with a 503, such as `5`. Unset, those databases wait with no limit, so one stuck transaction can hang requests, and `panther run` warns at start-up. MySQL and MariaDB already give up after their own `innodb_lock_wait_timeout`. See [Database](features/database.md). |
 | `APP_MODULE` | Where your app is, such as `app:app` (the default) or `shop.app:app`. This one is read by the `panther` command itself, not from `.env`: set it as a real environment variable, or pass `--app shop.app:app`. |
 | `QUEUE_DRIVER`, `REDIS_URL` | With the `jobs` feature: `redis` (the default) and a URL with a password, such as `redis://:PASSWORD@host:6379/0`. `memory` is for tests; `panther worker` refuses it. |
 | `APP_URL` | With the `storage` feature's local disk: where users reach the app (`https://api.example.com`). Local download and upload links point there. Bast warns at start-up while it is still the default. |
-| `MAIL_MAILER`, `MAIL_FROM_ADDRESS` | With the `mail` feature: a real mailer and its credentials. The default, `console`, only logs messages. See [Mail](modules.md#mail). |
+| `MAIL_MAILER`, `MAIL_FROM_ADDRESS` | With the `mail` feature: a real mailer and its credentials. The default, `console`, only logs messages. See [Mail](features/mail.md). |
 
-Each feature's full list of settings is in [Features](modules.md). A feature that is missing
+Each feature's full list of settings is in [Features](features/index.md). A feature that is missing
 something it needs stops the process at start-up with a message naming the fix, so a bad setting
 shows up when you deploy, not at the first request.
 
@@ -79,17 +111,20 @@ The `DATABASE_LOCK_TIMEOUT` warning appears on PostgreSQL and SQL Server when `D
 `127.0.0.1`, which a proxy or load balancer on another machine cannot reach. Never pass `--reload`
 in production. To serve more traffic, run more app processes behind your load balancer. They share the
 database and Redis, but not files: the `storage` feature's local disk is a directory on one host,
-so app processes on several hosts need an S3-compatible disk (see [Storage](modules.md#storage)).
+so app processes on several hosts need an S3-compatible disk (see [Storage](features/storage.md)).
 
 ### What to put in front
 
 Run the app behind a reverse proxy or load balancer (nginx, Caddy, your platform's) that does what
-Bast does not:
+Bast does not. [Reverse proxy and HTTPS](deployment/reverse-proxy.md) has example configuration:
 
 - **TLS.** `panther run` speaks plain HTTP.
 - **Rate limiting.** Bast has none, including on login and registration.
 - **CORS.** Bast sends no CORS headers. If a browser app on another origin calls the API, the proxy
   must answer its preflight requests and add the headers.
+
+The proxy can check that the process is alive with `GET /health`. It answers `200` whenever the app is
+serving and does not test the database or Redis; see [Logging and health checks](deployment/observability.md#the-health-endpoint).
 
 ## Workers
 
@@ -120,7 +155,8 @@ Worker serving default, mail (concurrency 4)
   agree to well within `JOB_VISIBILITY_MARGIN` (30 seconds by default).
 
 `panther jobs:failed` lists jobs that failed for good, and `panther jobs:retry JOB_ID` queues one
-again. More in [Jobs](modules.md#jobs).
+again; check it regularly, as nothing alerts you to a parked job (see
+[what to monitor](deployment/observability.md#what-to-monitor)). More in [Jobs](features/jobs.md).
 
 ## The scheduler
 
@@ -138,7 +174,7 @@ Scheduler serving 1 entry
 
 It prints each entry with its next run. You may run more than one scheduler for availability: each
 run is still queued at most once. Their hosts' clocks must agree within two hours. It stops on
-SIGTERM. More in [Recurring jobs](modules.md#recurring-jobs).
+SIGTERM. More in [Recurring jobs](features/scheduling.md#recurring-jobs).
 
 ## Before you go live
 
@@ -149,7 +185,7 @@ SIGTERM. More in [Recurring jobs](modules.md#recurring-jobs).
       transactional there, so a migration that fails part-way leaves the tables half-migrated.
 - [ ] On PostgreSQL and SQL Server, `DATABASE_LOCK_TIMEOUT` is set, so a stuck transaction cannot hang requests.
 - [ ] On SQL Server, the database has `READ_COMMITTED_SNAPSHOT ON` (Bast refuses to start without it; see
-      [Database](modules.md#database)).
+      [Database](features/database.md)).
 - [ ] `panther run` listens where your proxy can reach it, without `--reload`.
 - [ ] TLS, rate limiting and (if browsers call the API from another origin) CORS are handled in front.
 - [ ] With `jobs`: Redis is private and has a password; at least one `panther worker` is running.
@@ -157,4 +193,15 @@ SIGTERM. More in [Recurring jobs](modules.md#recurring-jobs).
 - [ ] With `storage`: `APP_URL` is the public address; with `mail`: a real mailer is set.
 - [ ] Your process manager restarts crashed processes and gives workers time to finish on stop.
 
-For everything Bast does not do yet, see [Known limitations](limitations.md).
+The same list with links to the explanation of each item is the [production checklist](deployment/checklist.md).
+
+For everything Bast does not do yet, see [Known limitations](limitations.md) and [Not in Bast yet](project/not-yet.md).
+
+## Related
+
+- [Configuration and secrets](deployment/configuration.md)
+- [Reverse proxy and HTTPS](deployment/reverse-proxy.md)
+- [Logging and health checks](deployment/observability.md)
+- [Production checklist](deployment/checklist.md)
+- [Deploy with Docker](how-to/docker.md)
+- [The Panther CLI](cli/index.md)

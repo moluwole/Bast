@@ -6,6 +6,8 @@ Import these from `bast`. They are always available; models and queries need the
 
 ::: bast._action_chain.ActionCall
 
+::: bast._action_chain.ActionMiddleware
+
 ::: bast.actions.ActionSpec
 
 ::: bast._context.Actor
@@ -15,6 +17,8 @@ Import these from `bast`. They are always available; models and queries need the
 ::: bast.app.Bast
 
 ::: bast.errors.BastError
+
+::: bast._action_chain.CallNext
 
 ::: bast.errors.ConfigurationError
 

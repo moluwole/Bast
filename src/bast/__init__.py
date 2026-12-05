@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     )
     from bast.events import on
     from bast.jobs import Job, Schedule, daily, every_minutes, hourly, monthly, weekly
+    from bast._action_chain import ActionMiddleware, CallNext
     from bast.middleware import ActionCall, Middleware
     from bast.models import HasMany, Model, field
     from bast.models.query import Page, Query
@@ -38,11 +39,13 @@ __version__ = "2.0.0.dev0"
 _EXPORTS: Final[dict[str, str]] = {
     "Action": "bast.actions",
     "ActionCall": "bast.middleware",
+    "ActionMiddleware": "bast._action_chain",
     "ActionSpec": "bast.actions",
     "Actor": "bast._context",
     "AuditEntry": "bast.audit",
     "Bast": "bast.app",
     "BastError": "bast.errors",
+    "CallNext": "bast._action_chain",
     "ConfigurationError": "bast.errors",
     "Context": "bast._context",
     "HasMany": "bast.models",
@@ -104,11 +107,13 @@ def __dir__() -> list[str]:
 __all__ = [
     "Action",
     "ActionCall",
+    "ActionMiddleware",
     "ActionSpec",
     "Actor",
     "AuditEntry",
     "Bast",
     "BastError",
+    "CallNext",
     "ConfigurationError",
     "Context",
     "HasMany",

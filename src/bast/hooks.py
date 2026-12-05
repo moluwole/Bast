@@ -23,7 +23,7 @@ hook here:
   that holds a connection closes it there);
 - `middleware`: request middleware (`bast.middleware.Middleware`) wrapping the whole app, outside
   its server-error handling and outside the app's own middleware; the first is the outermost;
-- `action_middleware`: action middleware (`bast.middleware.ActionMiddleware`) around each action a
+- `action_middleware`: action middleware (`bast.ActionMiddleware`) around each action a
   door runs, outside the app's own (`Bast(action_middleware=...)`); the first is the outermost.
 
 A hook left `None` (or no caller steps) means the feature is off: contexts have no session, actions

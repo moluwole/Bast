@@ -205,7 +205,8 @@ async def log_calls(call: ActionCall, call_next):
 
 `call_next()` runs the rest of the chain and then the action, through the whole
 [pipeline](../architecture/action-pipeline.md): validation, the policy, `handle`, the commit, the audit.
-Its type, for annotations, is `bast.middleware.CallNext`.
+Its type, for annotations, is `bast.CallNext`; the type of a whole action middleware is
+`bast.ActionMiddleware`.
 
 **Order:** the first listed is the outermost. Feature action middleware (`Hooks.action_middleware`, in
 the order the features are installed) sits outside all of yours.

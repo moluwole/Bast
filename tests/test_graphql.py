@@ -649,6 +649,29 @@ async def test_root_fields_and_aliases_are_capped(
     assert calls == []
 
 
+@pytest.mark.parametrize("limit", [3, 100])
+async def test_root_field_limit_follows_the_setting(tmp_path: Path, limit: int) -> None:
+    """`GRAPHQL_MAX_ROOT_FIELDS` sets the cap the app's schema enforces, lower or higher than 20."""
+    _fresh_import()
+    built = Bast(
+        modules=[APP_MODULE], features=ALL_FEATURES, settings=_settings(tmp_path, graphql_max_root_fields=limit)
+    )
+    try:
+        transport = httpx.ASGITransport(app=built)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+            allowed = "{ " + " ".join(f"p{i}: ping" for i in range(limit)) + " }"
+            body = await gql(c, allowed)
+            assert body.get("errors") is None and len(body["data"]) == limit
+
+            over = "{ " + " ".join(f"p{i}: ping" for i in range(limit + 1)) + " }"
+            body = await gql(c, over)
+            assert body["data"] is None and codes(body) == ["bad_request"]
+            assert f"at most {limit} are allowed" in body["errors"][0]["message"]
+    finally:
+        await built.database.engine.dispose()
+        bast_db.reset()
+
+
 async def test_relation_loads_are_capped_per_request(
     app: Bast, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:

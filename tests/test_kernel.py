@@ -23,6 +23,7 @@ KERNEL = [
     "bast.rest",
     "bast.graphql",
     "bast.settings",
+    "bast.cors",
     "bast.errors",
     "bast.events",
     "bast.app",

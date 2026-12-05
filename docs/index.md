@@ -103,7 +103,7 @@ Bast fits an **API-first, multi-tenant business application**: a backend for a w
 front end, where most of the work is "who may do what to which records".
 
 Bast is probably not the right choice today if you need server-rendered HTML pages, WebSockets or
-GraphQL subscriptions, built-in CORS, or a stable release with
+GraphQL subscriptions, or a stable release with
 a long support history. [Not in Bast yet](project/not-yet.md) and
 [Known limitations](limitations.md) list the details.
 

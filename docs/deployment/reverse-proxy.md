@@ -14,7 +14,6 @@ of them is built in. So these are not in Bast:
 |---|---|
 | **TLS (HTTPS)** | End TLS at the proxy. `panther run` does not pass a certificate to Granian, so it cannot serve HTTPS itself. |
 | **Flood limits** | Bast's [rate limits](../features/rate-limiting.md) are opt-in and limit actions, not raw requests: failed credentials and floods are not counted. Keep a limit at the proxy on the routes an attacker would guess at. |
-| **CORS** | Bast sends no CORS headers, and a preflight (`OPTIONS`) request gets a 405. If a browser app on another origin calls the API, the proxy must do both, or add Starlette's `CORSMiddleware` as [middleware](../features/middleware.md#what-builds-on-this). |
 | **Request size limits** | Set them at the proxy. Remember local storage uploads: see [below](#upload-size). |
 | **Access logs** | `panther run` does not print an access log. The proxy's is the record of who asked for what. |
 | **Compression, caching, static files** | Bast serves JSON from an API; do these in the proxy if you want them. |
@@ -23,7 +22,7 @@ of them is built in. So these are not in Bast:
 
 ```mermaid
 flowchart LR
-    client["Client"] -->|HTTPS| proxy["Reverse proxy<br/>TLS, rate limits, CORS"]
+    client["Client"] -->|HTTPS| proxy["Reverse proxy<br/>TLS, rate limits"]
     proxy -->|HTTP| app["panther run<br/>127.0.0.1:8000"]
 ```
 
@@ -121,51 +120,14 @@ proxy_set_header X-Forwarded-Proto $scheme;
 
 nginx passes the `Authorization` and `X-Organization` headers through by default.
 
-### CORS in nginx
+### CORS
 
-Only add this if a browser app on another origin calls the API. Without it, browsers block those
-calls. Bast never adds these headers, so there is nothing to duplicate. The origin below is a
-placeholder: name your own, and do not use `*` with credentials.
+Do not add CORS headers at the proxy. Bast answers preflights and adds the headers itself when
+`CORS_ALLOWED_ORIGINS` is set: see [Call Bast from a browser](../how-to/cors.md). If the proxy adds
+`Access-Control-Allow-Origin` as well, the response carries two values and browsers refuse it.
 
-Put the CORS directives in a file of their own and `include` it in **every** location that proxies API
-calls. nginx picks one location per request, and a regular-expression location (the account-route
-limiter above) wins over a plain prefix one, so a login call never reaches `location /api/`; without
-the `include` in the limiter too, login would be the one route with no CORS headers.
-
-```nginx
-# /etc/nginx/bast_cors.conf (example)
-if ($request_method = OPTIONS) {
-    add_header Access-Control-Allow-Origin  "https://app.example.com" always;
-    add_header Access-Control-Allow-Methods "GET, POST, PATCH, PUT, DELETE, OPTIONS" always;
-    add_header Access-Control-Allow-Headers "Authorization, Content-Type, X-Organization" always;
-    add_header Access-Control-Max-Age 600 always;
-    return 204;
-}
-add_header Access-Control-Allow-Origin "https://app.example.com" always;
-```
-
-```nginx
-# Inside the server block (example): the limiter location gains one line ...
-location ~ ^/api/auth/(login|register|password-reset) {
-    limit_req zone=bast_auth burst=10 nodelay;
-    include /etc/nginx/bast_cors.conf;
-    proxy_pass http://bast_app;
-    include /etc/nginx/bast_proxy_headers.conf;
-}
-
-# ... and so do these two (add the second only if the browser app calls GraphQL)
-location /api/ {
-    include /etc/nginx/bast_cors.conf;
-    proxy_pass http://bast_app;
-    include /etc/nginx/bast_proxy_headers.conf;
-}
-
-location = /graphql {
-    include /etc/nginx/bast_cors.conf;
-    proxy_pass http://bast_app;
-    include /etc/nginx/bast_proxy_headers.conf;
-}
-```
+The proxy must pass the `Origin` header and the `OPTIONS` method through to the app, and must not strip
+the CORS headers from its answers. nginx and Caddy do this by default.
 
 ## Example: Caddy
 
@@ -215,8 +177,8 @@ content-type: application/json
 {"status":"ok"}
 ```
 
-Then check, from a browser's developer tools or `curl -si -X OPTIONS`, that a preflight from your
-frontend gets the CORS headers, and that plain HTTP redirects to HTTPS.
+Then check that plain HTTP redirects to HTTPS. If a browser app calls the API, also check a preflight
+through the proxy: [Call Bast from a browser](../how-to/cors.md#verify-it).
 
 ## Related
 

@@ -1,7 +1,7 @@
 # Known limitations
 
 Bast 2 is a first release. Know these before you depend on it. The list is grouped by where you will meet
-each limit. What Bast does not have at all (CORS, sessions, OAuth, WebSockets and the
+each limit. What Bast does not have at all (sessions, OAuth, WebSockets and the
 rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that exist but have an edge.
 
 - Nine features exist (`database`, `auth`, `organizations`, `audit`, `jobs`, `mail`, `storage`, `mcp`, `rate_limits`).
@@ -135,9 +135,8 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
 - With no peer address (a server on a unix socket behind a proxy), every client counts as one address and a
   per-address limit applies site-wide. Connect the proxy over TCP.
 - The Redis key prefix of the rate limiter is fixed (`bast:rl:`): give each app its own Redis database.
-- There is no CORS handling; put it in front (a proxy) or add it yourself as
-  [middleware](features/middleware.md). Action middleware cannot use the database, does
-  not run for jobs, and cannot change an action's input or result.
+- CORS is built in and closed by default ([how](how-to/cors.md)). Action middleware cannot use the
+  database, does not run for jobs, and cannot change an action's input or result.
 - Bast sets no limit on the size of a request body, and none on how long a request action may run. The
   body of a `POST` or `PATCH` is read in full before the caller is resolved, so an unauthenticated
   request's body is read before it is refused. Set both limits in the proxy in front.

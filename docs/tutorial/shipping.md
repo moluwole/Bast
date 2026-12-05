@@ -147,7 +147,7 @@ panther scheduler
 | `panther scheduler` | queues the recurring jobs | one or more |
 
 Put a reverse proxy (nginx, Caddy or your host's) in front of `panther run` for TLS: Bast does not
-terminate TLS or set CORS headers ([Reverse proxy](../deployment/reverse-proxy.md)).
+terminate TLS ([Reverse proxy](../deployment/reverse-proxy.md)).
 Keep them running with your platform's supervisor; [Docker](../how-to/docker.md) and the pages under
 [Deployment](../deployment/checklist.md) show the shapes. Give people a role the way you did in
 [Teams](organizations.md): `panther users:grant EMAIL ROLE --organization SLUG`.
@@ -158,7 +158,8 @@ Read [Limitations](../limitations.md) before you promise anything to users. For 
 that matter most:
 
 - No deep health check, metrics or tracing: watch the process and the logs.
-- No CORS: do it in the proxy. Rate limiting is the opt-in [`rate_limits`](../features/rate-limiting.md) feature, off in this app.
+- Rate limiting is the opt-in [`rate_limits`](../features/rate-limiting.md) feature, off in this app. CORS is built in;
+  name your front end's origin in `CORS_ALLOWED_ORIGINS` ([how](../how-to/cors.md)).
 - No sign-in with another provider. (Password reset and email verification exist, with `auth` and `mail`.)
 - A Redis outage can lose a job that a committed action tried to queue ([Background work](background-work.md#what-bast-does-not-do-here)).
 

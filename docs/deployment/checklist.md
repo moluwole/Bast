@@ -42,8 +42,9 @@ a feature apply only when that feature is on in `config/app.py`.
       limiter's key prefix (`bast:rl:`) is the same in every app. [Rate limiting](../features/rate-limiting.md)
 - [ ] A limit at the proxy as well, especially on login, registration and password reset: Bast does not
       count failed credentials or floods. [Reverse proxy](reverse-proxy.md#what-bast-does-not-do)
-- [ ] If a browser app on another origin calls the API, the proxy answers preflight requests and adds
-      the CORS headers: Bast sends none. [CORS in nginx](reverse-proxy.md#cors-in-nginx)
+- [ ] If a browser app on another origin calls the API, `CORS_ALLOWED_ORIGINS` names its exact origins
+      (not `*`, unless the API is public), and the proxy adds no CORS headers of its own.
+      [Call Bast from a browser](../how-to/cors.md)
 - [ ] The proxy's body limit is a little above `UPLOAD_MAX_BYTES` if you accept uploads to a local disk.
       [Upload size](reverse-proxy.md#upload-size)
 - [ ] The app's port is closed to the outside; only the proxy reaches it.

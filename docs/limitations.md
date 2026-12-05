@@ -1,7 +1,7 @@
 # Known limitations
 
 Bast 2 is a first release. Know these before you depend on it. The list is grouped by where you will meet
-each limit. What Bast does not have at all (a middleware API, CORS, sessions, OAuth, WebSockets and the
+each limit. What Bast does not have at all (a middleware API, sessions, OAuth, WebSockets and the
 rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that exist but have an edge.
 
 - Eight features exist (`database`, `auth`, `organizations`, `audit`, `jobs`, `mail`, `storage`, `mcp`).
@@ -118,8 +118,8 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
 
 ## Operations
 
-- There is no rate limiting and no CORS handling; put them in front (a proxy) or add them
-  yourself. Bast has no middleware API: wrap the ASGI app for headers and similar, but note that
+- There is no rate limiting; put it in front (a proxy) or add it
+  yourself. CORS is built in and closed by default ([how](how-to/cors.md)). Bast has no middleware API: wrap the ASGI app for headers and similar, but note that
   `panther run` cannot start a wrapped app, so you start Granian yourself
   ([how](architecture/extension-points.md#wrapping-the-asgi-app)).
 - Bast sets no limit on the size of a request body, and none on how long a request action may run. The

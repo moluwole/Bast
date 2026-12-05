@@ -93,7 +93,7 @@ yourself.
 
 | You want | Status |
 |---|---|
-| A middleware API (logging, CORS, rate limiting, compression, request ids) | Bast has none. Wrap the ASGI app (below) |
+| A middleware API (logging, rate limiting, compression, request ids) | Bast has none. Wrap the ASGI app (below) |
 | A hook before or after the pipeline on every request | None. Put it in a policy, or wrap the ASGI app |
 | Your own door (WebSocket, gRPC, subscriptions) | Bast serves HTTP only. Other ASGI scopes are ignored |
 | Your own caller step (cookie sessions, OAuth) | It exists internally (`CallerStep`) but is not supported |
@@ -108,8 +108,9 @@ guarantees can be stated. See [design decisions](design-decisions.md#why-no-midd
 ### Wrapping the ASGI app
 
 A `Bast` object is an ASGI application. Any ASGI middleware can wrap it. This works under Granian (checked, see below). Bast has no test of its own for it, and does not promise it
-as an API, but the ASGI interface is the stable boundary. Use it to add CORS, request ids, timing headers,
-compression or a body-size limit.
+as an API, but the ASGI interface is the stable boundary. Use it to add request ids, timing headers,
+compression or a body-size limit. CORS is built in: set `CORS_ALLOWED_ORIGINS` instead
+([how](../how-to/cors.md)).
 
 ```python
 # wrapped.py
@@ -143,6 +144,10 @@ wrapped = CORSMiddleware(
     allow_headers=["*"],
 )
 ```
+
+The `CORSMiddleware` here only shows how wrapping works. Bast does CORS itself, so leave
+`CORS_ALLOWED_ORIGINS` empty if you wrap the app like this: two layers would each add
+`Access-Control-Allow-Origin`, and browsers refuse a response that has two. See [CORS](../how-to/cors.md).
 
 Serve it with Granian directly:
 

@@ -114,6 +114,19 @@ settings in your own code, call `bast.settings.get_settings()`.
 | `SPACES_ENDPOINT` | text | none | `storage` | A custom S3-compatible endpoint, such as MinIO |
 | `SPACES_PATH_STYLE` | true or false | `false` | `storage` | Put the bucket in the URL path, not the host name. For a MinIO endpoint without a domain |
 
+## CORS
+
+Closed until `CORS_ALLOWED_ORIGINS` names an origin. The four list settings take a comma-separated value or
+a JSON list. See [Call Bast from a browser (CORS)](../how-to/cors.md).
+
+| Variable | Type | Default | Used by | Description |
+|---|---|---|---|---|
+| `CORS_ALLOWED_ORIGINS` | list | empty | every app | The origins whose pages may read responses: an exact origin, a `https://*.example.com` pattern, or `*`. Empty means CORS is off. A malformed entry is refused at start-up |
+| `CORS_ALLOWED_METHODS` | list | `GET, POST, PUT, PATCH, DELETE` | every app | The methods a preflight may ask for |
+| `CORS_ALLOWED_HEADERS` | list | `Authorization, Content-Type` | every app | The request headers a preflight may ask for. `ORGANIZATION_HEADER` is always allowed too |
+| `CORS_EXPOSED_HEADERS` | list | `Retry-After` | every app | The response headers a page may read |
+| `CORS_MAX_AGE` | integer, 0 or more | `600` | every app | Seconds a browser may cache a preflight answer |
+
 ## Which settings each feature needs
 
 | Feature | Needs |

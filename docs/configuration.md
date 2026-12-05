@@ -167,6 +167,19 @@ and `SPACES_PATH_STYLE` are not in it). The tables below explain them all.
 | `DEFAULT_PAGE_SIZE` | `25` | Items per page when a list call does not say |
 | `MAX_PAGE_SIZE` | `100` | The most items one page may hold |
 
+### CORS
+
+Closed by default. The list settings take a comma-separated value or a JSON list. See
+[Call Bast from a browser](how-to/cors.md).
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `CORS_ALLOWED_ORIGINS` | empty | The origins whose pages may read responses. Empty means CORS is off |
+| `CORS_ALLOWED_METHODS` | `GET, POST, PUT, PATCH, DELETE` | The methods a preflight may ask for |
+| `CORS_ALLOWED_HEADERS` | `Authorization, Content-Type` | The request headers a preflight may ask for. `ORGANIZATION_HEADER` is always added |
+| `CORS_EXPOSED_HEADERS` | `Retry-After` | The response headers a page may read |
+| `CORS_MAX_AGE` | `600` | Seconds a browser may cache a preflight answer |
+
 ### Jobs, mail, storage and GraphQL
 
 | Setting | Default | Meaning |

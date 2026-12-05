@@ -317,7 +317,8 @@ the same way.
 
    Or use `config/storage.py` as above, which lets you have several disks.
 5. Add a lifecycle rule on the Space that deletes incomplete multipart uploads after a few days.
-6. If browsers will upload straight to the Space with an upload link, add a CORS rule that allows your
+6. If browsers will upload straight to the Space with an upload link, add a CORS rule on the Space (it is the
+   provider's, not Bast's) that allows your
    site's origin and the `POST` method (upload links are presigned POSTs).
 
 Keep the files private. The `spaces` disk signs `acl: private` into every upload link, so a client
@@ -370,6 +371,11 @@ In a browser, build a `FormData`, append every field of `link.fields` in order, 
 last, and `fetch(link.url, {method: "POST", body: form})` without setting `Content-Type` yourself
 (the browser adds the multipart boundary). The file must come last: the provider ignores fields
 after it.
+
+**From another origin.** A local disk's links point at your app, so a page on another origin needs its origin
+in `CORS_ALLOWED_ORIGINS`: the upload is a `PUT` under `/storage`, which gets a preflight. To read the file name
+of a download, add `Content-Disposition` to `CORS_EXPOSED_HEADERS`. An S3 or Spaces link points at the provider,
+which needs its own CORS rule. See [Call Bast from a browser](../how-to/cors.md).
 
 Links carry their signature in the URL, so treat them as secrets. Your web server, proxy and load
 balancer access logs record the full URL, and so can browsers, referrers and chat tools. Keep

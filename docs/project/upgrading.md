@@ -63,7 +63,7 @@ What 2.0 needs:
 | A Tornado server | An ASGI app, served by Granian with `panther run` |
 | Controllers and routes | Actions, served for you as REST endpoints and GraphQL fields; see [Concepts](../concepts.md#define-once) |
 | Checks written inside controllers | Policies and scopes, applied the same way through every door |
-| Route middleware (`panther create:middleware`) | None. Who may call an action is a policy; CORS and rate limiting go in a proxy in front (see [Not in Bast yet](not-yet.md)) |
+| Route middleware (`panther create:middleware`) | None. Who may call an action is a policy; CORS is built in ([settings](../how-to/cors.md)); rate limiting goes in a proxy in front (see [Not in Bast yet](not-yet.md)) |
 | Orator models and migrations | `bast.Model` and the `database` feature, with `panther migration:create` and `panther migration:run`; see [Database](../features/database.md) |
 | The validator module | Typed action inputs and model fields, validated before your action runs |
 | Sessions | The `auth` feature: login with access and rotating refresh tokens, and API keys; see [Auth](../features/auth.md) |

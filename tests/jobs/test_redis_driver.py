@@ -6,6 +6,7 @@ import asyncio
 import json
 from collections.abc import AsyncIterator
 from dataclasses import replace
+from typing import Any
 
 import pytest
 
@@ -468,3 +469,34 @@ async def test_parked_envelope_of_a_corrupt_entry_is_none(redis_driver: RedisDri
     await _tamper_hash(redis_driver, "bad-status", parked="not a status")
     assert await redis_driver.parked_envelope("bad-envelope") is None
     assert await redis_driver.parked_envelope("bad-status") is None
+
+
+async def test_stored_envelopes_never_misses_a_job_taken_while_it_lists(
+    redis_driver: RedisDriver, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A worker takes the job between the listing's reads (after the first set is read, or after
+    the queue lists are found, whichever comes first): it is listed in flight, not lost."""
+    await redis_driver.push(envelope(clock))
+    client: Any = redis_driver.redis
+    zrange, scan_iter = client.zrange, client.scan_iter
+    taken: list[Envelope | None] = []
+
+    async def take_once() -> None:
+        if not taken:
+            taken.append(await redis_driver.reserve(["default"], wait=0))
+
+    async def zrange_then_take(*args: Any, **kwargs: Any) -> Any:
+        result = await zrange(*args, **kwargs)
+        await take_once()
+        return result
+
+    async def scan_then_take(*args: Any, **kwargs: Any) -> AsyncIterator[str]:
+        async for key in scan_iter(*args, **kwargs):
+            yield key
+        await take_once()
+
+    monkeypatch.setattr(client, "zrange", zrange_then_take)
+    monkeypatch.setattr(client, "scan_iter", scan_then_take)
+    found = [(stored.job_id, where, stored.delivery) for stored, where in await redis_driver.stored_envelopes()]
+    assert [t.job_id for t in taken if t is not None] == ["job-1"]
+    assert found == [("job-1", "in_flight", 1)]

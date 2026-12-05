@@ -88,9 +88,13 @@ class QueueDriver(Protocol):
         ...
 
     async def stored_envelopes(self) -> list[tuple[Envelope, Stored]]:
-        """Every stored envelope, with where it is: waiting (`ready`, or `delayed` while not yet
-        due), `in_flight`, or `parked`. An entry that is not an envelope is left out. Envelopes are
-        not checked: what they claim is unverified. A snapshot, not atomic across jobs."""
+        """Every stored envelope, with where it is: waiting (`ready` once due, by the driver's
+        clock, or `delayed` until then), `in_flight`, or `parked`; its delivery state is the
+        current one (`delivery` the last given out). An entry that is not an envelope is left out.
+        Envelopes are not checked: what they claim is unverified.
+
+        No job that exists throughout the call is missed, even one that moves meanwhile (taken,
+        retried, parked); one that finishes, or is first pushed, meanwhile may or may not be listed."""
         ...
 
     async def parked_envelope(self, job_id: str) -> tuple[Envelope, JobStatus] | None:

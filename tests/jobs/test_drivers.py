@@ -243,6 +243,16 @@ async def test_stored_envelopes_lists_ready_delayed_in_flight_and_parked(queue: 
     assert found["delayed"][0] == job(clock, "delayed", delay=60)
     for job_id in ("in-flight", "parked"):
         assert found[job_id][0].signature == job(clock, job_id).signature
+    assert found["in-flight"][0].delivery == taken.delivery == 1  # the last delivery given out
+    assert found["parked"][0].delivery == to_park.delivery == 1
+    assert (found["ready"][0].delivery, found["delayed"][0].delivery) == (0, 0)  # never taken
+
+
+async def test_a_delayed_job_once_due_is_listed_ready(queue: QueueDriver, clock: Clock) -> None:
+    await queue.push(job(clock, "job-1", delay=60))
+    clock.advance(60)  # due, though no take has moved it to its queue yet
+    [(stored, where)] = await queue.stored_envelopes()
+    assert (stored.job_id, where) == ("job-1", "ready")
 
 
 async def test_stored_envelopes_is_empty_without_jobs(queue: QueueDriver) -> None:

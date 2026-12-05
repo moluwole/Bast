@@ -186,15 +186,15 @@ class MemoryDriver:
         now = self.clock()
         found: list[tuple[Envelope, Stored]] = []
         for text in self._ready.values():
-            envelope = _readable(text)
+            envelope = self._readable(text)
             if envelope is not None:
                 found.append((envelope, "ready" if envelope.not_before <= now else "delayed"))
         for text, _ in self._in_flight.values():
-            envelope = _readable(text)
+            envelope = self._readable(text)
             if envelope is not None:
                 found.append((envelope, "in_flight"))
         for text, _ in self._parked.values():
-            envelope = _readable(text)
+            envelope = self._readable(text)
             if envelope is not None:
                 found.append((envelope, "parked"))
         return found
@@ -203,8 +203,15 @@ class MemoryDriver:
         stored = self._parked.get(job_id)
         if stored is None:
             return None
-        envelope = _readable(stored[0])
+        envelope = self._readable(stored[0])
         return None if envelope is None else (envelope, stored[1])
+
+    def _readable(self, text: str) -> Envelope | None:
+        """The stored envelope with the last delivery given out, or None if the entry is not one."""
+        envelope = _readable(text)
+        if envelope is None:
+            return None
+        return replace(envelope, delivery=self._deliveries.get(envelope.job_id, envelope.delivery))
 
     async def replace_envelope(self, current: Envelope, new: Envelope) -> bool:
         check_replacement(current, new)

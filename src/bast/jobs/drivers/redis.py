@@ -9,9 +9,10 @@ Keys (under `prefix`, "bast:jobs:" by default):
   that was not acknowledged, retried or parked is delivered again (its `timeout` plus
   `job_visibility_margin`): at-least-once delivery, whatever happens to the worker;
 - `job:{id}`: a hash of one job: its envelope as it was pushed (`envelope`, the signed JSON,
-  rewritten only by `replace_envelope`, to re-sign it), its delivery state beside it (`attempt`, `not_before`, which the signature does not
-  cover, and `delivery`, counted up on every take and never reset), what routing needs (`queue`, `timeout`), its status (`status`, `status_expires`), and, while
-  it is parked, its parked status (`parked`);
+  rewritten only by `replace_envelope`, to re-sign it), its delivery state beside it (`attempt`,
+  `not_before`, which the signature does not cover, and `delivery`, counted up on every take and
+  never reset), what routing needs (`queue`, `timeout`), its status (`status`, `status_expires`),
+  and, while it is parked, its parked status (`parked`);
 - `parked`: a sorted set of the ids of parked jobs, scored by when they were parked;
 - `claim:{key}`: a claim (`SET NX PX`), expiring on the server's clock.
 
@@ -129,8 +130,9 @@ return false
 """ % {"limit": _PROMOTE_LIMIT}
 
 # Lua helpers the settling scripts share. `current`: whether the caller holds the job's current
-# delivery (in flight, and its `delivery` the last one given out). `write_status`: store a status ('' for none), with its
-# expiry time ('' while unfinished) and, unless the job is parked, the hash's expiry (ms).
+# delivery (in flight, and its `delivery` the last one given out). `write_status`: store a status
+# ('' for none), with its expiry time ('' while unfinished) and, unless the job is parked, the
+# hash's expiry (ms).
 _HELPERS: Final = """
 local function current(job, inflight, id, delivery)
   return redis.call('ZSCORE', inflight, id) and redis.call('HGET', job, 'delivery') == delivery
@@ -260,6 +262,22 @@ redis.call('HSET', KEYS[1], 'envelope', ARGV[3])
 return 1
 """
 
+# KEYS: inflight, parked, delayed, then every queue list. The ids of each, read in one atomic step:
+# {in-flight ids, parked ids, delayed ids and scores (flat), ids in the queue lists}. A job always
+# sits in one of these (scripts move it atomically), so none is missed while it moves.
+_SNAPSHOT: Final = """
+local ready = {}
+for i = 4, #KEYS do
+  for _, id in ipairs(redis.call('LRANGE', KEYS[i], 0, -1)) do table.insert(ready, id) end
+end
+return {
+  redis.call('ZRANGE', KEYS[1], 0, -1),
+  redis.call('ZRANGE', KEYS[2], 0, -1),
+  redis.call('ZRANGE', KEYS[3], 0, -1, 'WITHSCORES'),
+  ready,
+}
+"""
+
 _READ_BATCH: Final = 500
 """Hashes read per round trip when listing every stored envelope."""
 
@@ -314,6 +332,7 @@ class RedisDriver:
         self._requeue = self._script(_REQUEUE)
         self._parked_statuses = self._script(_PARKED)
         self._replace = self._script(_REPLACE)
+        self._snapshot = self._script(_SNAPSHOT)
 
     def __repr__(self) -> str:
         return f"RedisDriver(prefix={self.prefix!r})"
@@ -528,39 +547,47 @@ class RedisDriver:
         return bool(requeued)
 
     async def stored_envelopes(self) -> list[tuple[Envelope, Stored]]:
+        """Which jobs are where is read in one script, so a job moving meanwhile (taken, retried,
+        parked) is listed in one place or the other, never missed. The queue lists are found by
+        SCAN first: a queue first used after that holds only jobs pushed since, signed with the
+        current key. Each job's hash is read after: one that finished in between is left out."""
         client: Any = self.redis  # redis-py leaves these partly untyped
+        lists = [key async for key in client.scan_iter(match=f"{self.prefix}q:*")]
+        snapshot = await self._snapshot(keys=[self._in_flight, self._parked, self._delayed, *lists], args=[])
+        in_flight, parked, delayed, ready = cast(list[list[str]], snapshot)
+        now = self.clock()
         where: dict[str, Stored] = {}
-        # An id seen twice (queued twice, or listed while it moved) counts where it matters most.
-        for job_id in await client.zrange(self._in_flight, 0, -1):
+        # An id seen twice (queued twice, say) counts where it matters most.
+        for job_id in in_flight:
             where.setdefault(job_id, "in_flight")
-        for job_id in await client.zrange(self._parked, 0, -1):
+        for job_id in parked:
             where.setdefault(job_id, "parked")
-        for job_id in await client.zrange(self._delayed, 0, -1):
-            where.setdefault(job_id, "delayed")
-        async for key in client.scan_iter(match=f"{self.prefix}q:*"):
-            for job_id in await client.lrange(key, 0, -1):
-                where.setdefault(job_id, "ready")
+        for job_id, score in zip(delayed[::2], delayed[1::2], strict=True):
+            # Due but not yet moved to its queue (the next take does that): ready, as in the memory driver.
+            where.setdefault(job_id, "ready" if _float(score) <= now else "delayed")
+        for job_id in ready:
+            where.setdefault(job_id, "ready")
         ids = list(where)
         found: list[tuple[Envelope, Stored]] = []
         for start in range(0, len(ids), _READ_BATCH):
             batch = ids[start : start + _READ_BATCH]
             pipe = client.pipeline(transaction=False)
             for job_id in batch:
-                pipe.hmget(self.job_key(job_id), ["envelope", "attempt", "not_before"])
-            for job_id, (text, attempt, not_before) in zip(batch, await pipe.execute(), strict=True):
-                envelope = None if text is None else _envelope(job_id, text, attempt, not_before)
+                pipe.hmget(self.job_key(job_id), ["envelope", "attempt", "not_before", "delivery"])
+            for job_id, (text, attempt, not_before, delivery) in zip(batch, await pipe.execute(), strict=True):
+                envelope = None if text is None else _envelope(job_id, text, attempt, not_before, delivery)
                 if envelope is not None:
                     found.append((envelope, where[job_id]))
         return found
 
     async def parked_envelope(self, job_id: str) -> tuple[Envelope, JobStatus] | None:
         # The `parked` field exists exactly while the job is parked: one read sees both.
-        text, attempt, not_before, parked = await _result(
-            self.redis.hmget(self.job_key(job_id), ["envelope", "attempt", "not_before", "parked"])
+        text, attempt, not_before, delivery, parked = await _result(
+            self.redis.hmget(self.job_key(job_id), ["envelope", "attempt", "not_before", "delivery", "parked"])
         )
         if text is None or parked is None:
             return None
-        envelope = _envelope(job_id, text, attempt, not_before)
+        envelope = _envelope(job_id, text, attempt, not_before, delivery)
         if envelope is None:
             return None
         try:
@@ -596,9 +623,12 @@ class RedisDriver:
         await self.redis.aclose(close_connection_pool=True)
 
 
-def _envelope(job_id: str, text: str, attempt: str | None, not_before: str | None) -> Envelope | None:
+def _envelope(
+    job_id: str, text: str, attempt: str | None, not_before: str | None, delivery: str | None = None
+) -> Envelope | None:
     """The stored envelope with its current delivery state, or None if it is not one (or not this
-    job's)."""
+    job's). `delivery`, the last one given out, is used only if it is a whole number (the take script
+    resets one that is not)."""
     try:
         envelope = Envelope.from_json(text)
         if envelope.job_id != job_id:
@@ -609,9 +639,17 @@ def _envelope(job_id: str, text: str, attempt: str | None, not_before: str | Non
             envelope,
             attempt=envelope.attempt if attempt is None else int(attempt),
             not_before=envelope.not_before if not_before is None else float(not_before),
+            delivery=_whole(delivery, envelope.delivery),
         )
     except (ValueError, TypeError, KeyError):
         return None
+
+
+def _whole(text: str | None, otherwise: int) -> int:
+    """`text` as a whole number from 0, or `otherwise` (none stored, or not one)."""
+    if text is None or not (text.isascii() and text.isdigit()):
+        return otherwise
+    return int(text)
 
 
 def _float(text: str) -> float:

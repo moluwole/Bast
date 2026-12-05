@@ -34,7 +34,7 @@ def mint_token(user_id: int, app_key: str, *, ttl: int = 24 * 3600) -> str:
     now = int(time.time())
     # "gen": the user's session generation (seeded users are in generation 0).
     claims = {"sub": str(user_id), "iat": now, "exp": now + ttl, "typ": ACCESS_TOKEN_TYPE, "gen": 0}
-    return jwt.encode(claims, app_key, algorithm="HS256")  # pyright: ignore[reportUnknownMemberType]
+    return jwt.encode(claims, common.auth_key(app_key), algorithm="HS256")  # pyright: ignore[reportUnknownMemberType]
 
 
 async def seed(

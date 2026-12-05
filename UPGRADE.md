@@ -53,6 +53,20 @@ the wrong host, or show part of the password in a connection error. SQLite URLs 
 The error names what to change and never shows the URL. See
 [Database notes](docs/features/database.md#database-notes).
 
+### Access tokens are signed with a derived key, so each is refused once
+
+**Likelihood of impact: high, with a small effect.** Access tokens are now signed with a key derived from `APP_KEY`
+(labelled `bast.auth`), not with `APP_KEY` itself. This is what lets a rotation keep tokens valid. The
+price is paid once, when you upgrade: every access token issued before the upgrade is refused.
+
+- Clients get a 401 and ask for a new access token with their refresh token. Refresh tokens are
+  unaffected, so nobody has to log in again.
+- Nothing to change in your code or settings. If you serve long-lived clients that do not refresh on a
+  401, tell them first.
+- The same release adds `APP_KEY_NEXT` and `APP_KEY_PREVIOUS`, `panther key:rotate`, `key:status`,
+  `key:reseal` and `jobs:reseal`, so later rotations do not repeat this. See
+  [Rotating `APP_KEY`](docs/deployment/configuration.md#rotating-app_key).
+
 ## Upgrading to 2.0 from 1.x
 
 **Likelihood of impact: high.** Bast 2 is a rewrite, not an update. No 1.x application runs on it

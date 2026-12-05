@@ -34,10 +34,10 @@ from typing import Final
 from bast._context import context, current_context, system
 from bast.actors import ref_of
 from bast.jobs.cron import fires_between
-from bast.jobs.envelope import derived_key
 from bast.jobs.job import new_job_id, queue_as
 from bast.jobs.runtime import runtime
 from bast.jobs.schedule import Schedule
+from bast.keys import derived_key
 
 logger = logging.getLogger("bast.jobs")
 

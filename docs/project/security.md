@@ -68,7 +68,8 @@ These behaviours are built in. They are facts about this version, not settings.
 
 ## What Bast leaves to you
 
-- **`APP_KEY`.** Generate it, keep it secret, keep it stable, and know what rotating it breaks.
+- **`APP_KEY`.** Generate it, keep it secret, and rotate it with `APP_KEY_NEXT` and `APP_KEY_PREVIOUS`, so a planned
+  rotation breaks nothing and a leak has a plan.
   [Configuration and secrets](../deployment/configuration.md).
 - **TLS, rate limiting and CORS.** Bast has none of them; do them at your proxy.
   [Reverse proxy and HTTPS](../deployment/reverse-proxy.md).

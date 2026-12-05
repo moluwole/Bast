@@ -343,6 +343,7 @@ A feature module adds its own middleware in its `install`, through two fields of
 
 - `Hooks.middleware`: request middleware (`Middleware` entries). It wraps the whole app, outside Bast's
   JSON 500 handling and outside the app's own middleware, in the order the features are installed.
+  Built-in CORS, when on, goes before all of them, so it is the outermost.
 - `Hooks.action_middleware`: action middleware, outside the app's own.
 
 Both are checked by the same rules as yours, when the app is built. `bast.hooks` is
@@ -351,8 +352,10 @@ and it may change. In your app, use `middleware=` and `action_middleware=`.
 
 ## What builds on this
 
-CORS is built in: set `CORS_ALLOWED_ORIGINS` and Bast answers preflight requests and adds the CORS
-headers itself (see [Call Bast from a browser](../how-to/cors.md)). Do not also add a CORS middleware,
+CORS is built in, on this API: set `CORS_ALLOWED_ORIGINS` and Bast adds its CORS layer as the first
+feature request middleware, the outermost of all, which answers preflight requests before any other
+middleware sees them and adds the CORS headers to every response (see [Call Bast from a
+browser](../how-to/cors.md#where-it-runs)). Do not also add a CORS middleware,
 such as Starlette's `CORSMiddleware`: two CORS layers would each add `Access-Control-Allow-Origin`, and
 browsers refuse a response that has two.
 

@@ -15,7 +15,7 @@ from starlette.responses import Response
 from starlette.routing import Route
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from bast import Bast
+from bast import Bast, Middleware
 from bast.cors import CorsLayer, cors_config, parse_origin
 from bast.errors import ConfigurationError
 from bast.rest import unhandled_exception_handler
@@ -280,6 +280,48 @@ async def test_closed_app_unchanged(fresh_process: None) -> None:
     assert response.status_code == 405 and _cors_headers(response) == {}
     assert _cors_headers(served) == {} and "origin" not in _vary(served)
     assert app._asgi is app._starlette  # pyright: ignore[reportPrivateUsage]
+
+
+class _Stamp:
+    """An app request middleware: records the methods it sees and stamps `x-stamped` on every response."""
+
+    seen: list[str] = []
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        _Stamp.seen.append(scope["method"])
+
+        async def stamped(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                message["headers"] = [*message.get("headers", []), (b"x-stamped", b"yes")]
+            await send(message)
+
+        await self.app(scope, receive, stamped)
+
+
+async def test_cors_is_the_first_outermost_feature_middleware(fresh_process: None) -> None:
+    _Stamp.seen = []
+    app = Bast(
+        modules=[BARE], features=[], settings=Settings(cors_allowed_origins=[ORIGIN]), middleware=[Middleware(_Stamp)]
+    )
+    assert [entry.cls for entry in app.middleware] == [CorsLayer, _Stamp]
+    assert app.middleware[0].doors is None
+    async with _client(app) as client:
+        preflight = await client.options("/api/quote", headers=PREFLIGHT)
+        served = await client.get("/health", headers={"Origin": ORIGIN})
+    assert preflight.status_code == 204 and "x-stamped" not in preflight.headers
+    assert served.headers["access-control-allow-origin"] == ORIGIN and served.headers["x-stamped"] == "yes"
+    assert _Stamp.seen == ["GET"]  # the preflight never reached the app's middleware
+
+
+async def test_closed_app_has_no_cors_middleware(fresh_process: None) -> None:
+    app = Bast(modules=[BARE], features=[], settings=Settings(), middleware=[Middleware(_Stamp)])
+    assert [entry.cls for entry in app.middleware] == [_Stamp]
 
 
 class _Inner:

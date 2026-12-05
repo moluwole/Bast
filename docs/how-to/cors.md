@@ -179,6 +179,15 @@ const response = await fetch("https://api.example.com/api/notes", {
 Links to an S3, Spaces or MinIO bucket point at the provider, not at Bast. The bucket needs its own CORS
 rule: see [Use S3, Spaces or MinIO](s3.md).
 
+## Where it runs
+
+Bast's CORS runs as [request middleware](../features/middleware.md): the first, outermost one, outside
+every other middleware, yours included. So a preflight is answered before any of your middleware sees
+it, and every response your middleware lets through, an error included, gets the CORS headers. It is in
+the app's `middleware` list (`app.middleware[0]`) only while `CORS_ALLOWED_ORIGINS` is set. Do not add a
+CORS middleware of your own as well: two layers would each add `Access-Control-Allow-Origin`, and
+browsers refuse a response that has two.
+
 ## Verify it
 
 Send a preflight the way a browser does, from the origin you allowed:
@@ -206,6 +215,7 @@ origin you did not list: expect `403`.
 
 ## Related
 
+- [Middleware](../features/middleware.md)
 - [Reverse proxy and HTTPS](../deployment/reverse-proxy.md)
 - [Settings reference](../reference/settings.md#cors)
 - [Storage](../features/storage.md)

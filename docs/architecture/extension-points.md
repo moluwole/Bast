@@ -79,7 +79,8 @@ factory twice in a process replaces the first app's hooks and database
 Request middleware (standard ASGI classes) around every request, and action middleware (`async def`
 functions) around every action a door runs, seeing the caller. Given to `Bast(middleware=...,
 action_middleware=...)` or in `config/app.py`, checked when the app is built, served by `panther run`.
-See [Middleware](../features/middleware.md).
+See [Middleware](../features/middleware.md). Built-in CORS, when `CORS_ALLOWED_ORIGINS` is set, is the
+first and outermost feature middleware, outside every other ([CORS](../how-to/cors.md#where-it-runs)).
 
 ### Database dialect helpers
 

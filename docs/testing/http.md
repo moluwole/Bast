@@ -149,8 +149,10 @@ door as an MCP client sees it:
 
 An action is a tool when it says `tool = True`, and a model's CRUD actions are tools when they are in
 `Meta.tools`; see [MCP](../features/mcp.md). The tool door takes the same credentials as the other
-doors: a user's access token or an API key. Signing in to it with personal MCP tokens is
-[not in Bast yet](../project/not-yet.md).
+doors: a user's access token or an API key. It also takes a
+[personal MCP token](../features/mcp-tokens.md), which only `/mcp` accepts: to test one, create it
+through its action and send it with `client.with_headers({"Authorization": f"Bearer {token}"})` and
+`via="tool"`.
 
 ## Raw HTTP
 

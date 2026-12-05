@@ -65,8 +65,8 @@ caller. Read the `@policy("...")` line it writes, and tighten the rule before yo
 | `public` | everyone, signed in or not. A `public` action also ignores the organization header |
 | `authenticated` | any caller who is not anonymous |
 
-Features register a few more for their own actions, such as `api_keys.create` and `roles.assign`
-from `auth`, `jobs.view` from `jobs`, and `mcp_tokens.manage` (any signed-in user, for their own
+Features register a few more for their own actions, such as `api_keys.create`, `api_keys.manage` and
+`roles.assign` from `auth`, `jobs.view` from `jobs`, and `mcp_tokens.manage` (any signed-in user, for their own
 [personal MCP tokens](features/mcp-tokens.md)) from `mcp` with `auth`. You do not write those.
 
 ### Every name must exist

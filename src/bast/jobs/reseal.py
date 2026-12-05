@@ -15,18 +15,30 @@ worker taking the job, or anyone changing it, between the read and the write win
 counted as skipped. Running it again finds nothing more to do.
 
 Neither function reads, returns or reports a key, a signature, or a message's content: counts only.
+
+After a leak the old key is configured nowhere, so what it signed is refused (parked as
+"EnvelopeRejected") and `reseal_all` leaves it alone: it might be a forgery made with the leaked key.
+Such a job comes back one at a time, reviewed (`panther jobs:reseal`): `review_of` is what the
+operator sees, and `reseal_one` re-signs exactly the envelope they saw (a compare-and-set) and queues
+it again. For a `mail.send` job the message was sealed with the leaked key too: the operator gives
+it (`mail_keys`, from `bast.mail.sealed.mail_key_from`) for that one run, so the recipients and
+subject can be shown and the message sealed again with APP_KEY.
 """
 
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
-from typing import Final, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 from bast.jobs.drivers import QueueDriver
-from bast.jobs.envelope import Envelope, sign, signed_with_current, verify
-from bast.keys import derived_key, previous_keys
+from bast.jobs.envelope import Envelope, JobStatus, sign, signed_with_current, verify
+from bast.keys import candidate_keys, derived_key, previous_keys
 from bast.settings import get_settings
 
 MAIL_JOB: Final = "mail.send"
 """The job whose `inputs["message"]` is sealed with a key from APP_KEY (`bast.mail.sealed`)."""
+
+if TYPE_CHECKING:
+    from bast.mail.message import Message
 
 type _Standing = Literal["current", "old", "unverifiable", "unopenable"]
 
@@ -56,6 +68,90 @@ class ResealResult:
     resealed: int
     skipped: int
     unverifiable: int
+
+
+@dataclass(frozen=True)
+class Review:
+    """What `panther jobs:reseal` shows of a parked job before it is re-signed.
+
+    The envelope it comes from is not trusted (usually no configured key verifies it), so
+    `claimed_actor`, `claimed_organization`, `mail_to` and `mail_subject` are only what it claims.
+    Other inputs are named (sorted), never shown: a value may be a secret. `mail_to` is every
+    recipient of a `mail.send` job (to, then cc, then bcc: a forged mail could hide one in bcc), and
+    with `mail_subject` is None for any other job; the body is never read out. `attempts` comes from
+    the parked status. Nothing in it is cleaned for a terminal: whoever prints it neutralises control
+    characters."""
+
+    job_id: str
+    name: str
+    queue: str
+    enqueued_at: float
+    attempts: int
+    claimed_actor: str
+    claimed_organization: int | None
+    input_names: tuple[str, ...]
+    mail_to: tuple[str, ...] | None
+    mail_subject: str | None
+
+
+def review_of(envelope: Envelope, status: JobStatus, *, mail_keys: Sequence[bytes] = ()) -> Review:
+    """What to show of the parked `envelope` (its parked `status` beside it). A `mail.send` job's
+    message is opened with `mail_keys` (mail keys, `bast.mail.sealed.mail_key_from`) or a configured
+    key; ValueError (never quoting the message or a key) when none opens it or it is not a message."""
+    mail_to: tuple[str, ...] | None = None
+    mail_subject: str | None = None
+    if envelope.name == MAIL_JOB:
+        _, message = _opened(envelope, mail_keys)
+        mail_to = (*message.to, *message.cc, *message.bcc)
+        mail_subject = message.subject
+    actor = envelope.actor
+    return Review(
+        job_id=envelope.job_id,
+        name=envelope.name,
+        queue=envelope.queue,
+        enqueued_at=envelope.enqueued_at,
+        attempts=status.attempts,
+        claimed_actor=actor.type if actor.id is None else f"{actor.type}:{actor.id}",
+        claimed_organization=envelope.organization_id,
+        input_names=tuple(sorted(envelope.inputs)),
+        mail_to=mail_to,
+        mail_subject=mail_subject,
+    )
+
+
+async def reseal_one(driver: QueueDriver, envelope: Envelope, *, mail_keys: Sequence[bytes] = ()) -> bool:
+    """Re-sign the parked `envelope` (as `parked_envelope` read it, and the operator reviewed it) with
+    APP_KEY, a `mail.send` job's message sealed again with it first (opened with `mail_keys` or a
+    configured key), and queue it again. False, and nothing changed, if the stored job is no longer
+    exactly `envelope` (changed, taken or requeued since it was read); False too if it was written
+    but someone queued it meanwhile. ValueError, nothing changed, if a mail job's message does not open.
+
+    It does not check that `envelope` verifies: re-signing what nobody can vouch for is the point, and
+    the review before it is the check. So only call it for an envelope a person has just reviewed."""
+    resealed = envelope
+    if envelope.name == MAIL_JOB:
+        from bast.mail.sealed import seal
+
+        data, _ = _opened(envelope, mail_keys)  # sealed again as it was, not as `Message` would write it
+        resealed = replace(envelope, inputs={**envelope.inputs, "message": seal(data)})
+    if not await driver.replace_envelope(envelope, sign(resealed)):
+        return False
+    return await driver.requeue(envelope.job_id)
+
+
+def _opened(envelope: Envelope, mail_keys: Sequence[bytes]) -> tuple[dict[str, Any], "Message"]:
+    """A mail job's message (its data, and parsed), opened with `mail_keys` or any configured key.
+    ValueError (naming the problem, never quoting the message or a key) when none opens it or it is not
+    a valid message."""
+    from bast.mail.message import Message
+    from bast.mail.sealed import KEY_LABEL, unseal
+
+    text = envelope.inputs.get("message")
+    try:  # anything but text is no sealed message: as "" it opens with no key
+        data = unseal(text if isinstance(text, str) else "", keys=(*mail_keys, *candidate_keys(KEY_LABEL)))
+    except ValueError:
+        raise ValueError("The job's message does not open with the key given or any configured key") from None
+    return data, Message.from_json(data)
 
 
 async def key_report(driver: QueueDriver) -> KeyReport:

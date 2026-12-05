@@ -10,8 +10,8 @@ import pytest
 from bast.actors import ActorRef
 from bast.jobs.drivers import QueueDriver, Stored
 from bast.jobs.drivers.memory import MemoryDriver
-from bast.jobs.envelope import Envelope, JobStatus, sign, signed_with_current, verify
-from bast.jobs.reseal import KeyReport, ResealResult, key_report, reseal_all
+from bast.jobs.envelope import REJECTED, Envelope, JobStatus, sign, signed_with_current, verify
+from bast.jobs.reseal import KeyReport, ResealResult, Review, key_report, reseal_all, reseal_one, review_of
 from bast.keys import derived_key
 from bast.mail.sealed import KEY_LABEL, mail_key_from, seal, unseal
 from tests.conftest import REDIS_PREFIX
@@ -228,3 +228,119 @@ async def test_nothing_to_do_on_an_empty_queue(queue: QueueDriver) -> None:
     assert await key_report(queue) == KeyReport(
         staged=False, previous=1, current=0, old_key_only=0, unverifiable=0, in_flight_old=0
     )
+
+
+# --- review_of and reseal_one (jobs:reseal, the leak path) ------------------------------------------
+
+LEAKED = "a-leaked-key-nobody-configures-any-more-32-bytes"
+
+
+async def parked_rejected(queue: QueueDriver, envelope: Envelope) -> tuple[Envelope, JobStatus]:
+    """`envelope` pushed, taken and parked as the runner parks one it refuses (EnvelopeRejected)."""
+    await queue.push(envelope, status=JobStatus.queued(envelope))
+    taken = await queue.reserve([envelope.queue], wait=0)
+    assert taken is not None
+    assert await queue.park(taken, state="failed", error=REJECTED, trusted=False) is True
+    found = await queue.parked_envelope(envelope.job_id)
+    assert found is not None
+    return found
+
+
+def leaked_job(clock: Clock, job_id: str, **fields: Any) -> Envelope:
+    """A job signed with LEAKED (configured nowhere once the test switches to NEW)."""
+    use_keys(LEAKED)
+    made = job(clock, job_id, **fields)
+    use_keys(NEW)
+    return made
+
+
+def leaked_mail(clock: Clock, job_id: str, data: dict[str, Any] = MAIL) -> Envelope:
+    use_keys(LEAKED)
+    made = job(clock, job_id, queue="mail", name="mail.send", inputs={"message": seal(data), "mailer": None})
+    use_keys(NEW)
+    return made
+
+
+async def test_review_shows_the_claims_and_the_input_names_only(queue: QueueDriver, clock: Clock) -> None:
+    actor = ActorRef(type="user", id="42", organization_id=7)
+    envelope, status = await parked_rejected(
+        queue, leaked_job(clock, "job-1", actor=actor, organization_id=7, inputs={"label": "x", "count": 3})
+    )
+    assert not verify(envelope)
+
+    review = review_of(envelope, status)
+
+    assert review == Review(
+        job_id="job-1", name="record_run", queue="default", enqueued_at=envelope.enqueued_at,
+        attempts=status.attempts, claimed_actor="user:42", claimed_organization=7,
+        input_names=("count", "label"), mail_to=None, mail_subject=None,
+    )  # fmt: skip
+
+
+async def test_review_of_a_mail_opens_it_with_the_old_key_and_shows_every_recipient(
+    queue: QueueDriver, clock: Clock
+) -> None:
+    data = {**MAIL, "cc": ["copy@example.com"], "bcc": ["hidden@example.com"]}
+    envelope, status = await parked_rejected(queue, leaked_mail(clock, "mail-1", data))
+
+    review = review_of(envelope, status, mail_keys=[mail_key_from(LEAKED)])
+
+    assert review.mail_to == ("someone@example.com", "copy@example.com", "hidden@example.com")
+    assert review.mail_subject == "Reset"
+    assert review.input_names == ("mailer", "message")
+    assert "token 123" not in repr(review)
+
+
+async def test_review_of_a_mail_without_the_key_that_opens_it_is_refused(queue: QueueDriver, clock: Clock) -> None:
+    envelope, status = await parked_rejected(queue, leaked_mail(clock, "mail-1"))
+    with pytest.raises(ValueError, match="does not open") as raised:
+        review_of(envelope, status, mail_keys=[mail_key_from(UNKNOWN)])
+    assert UNKNOWN not in str(raised.value) and envelope.inputs["message"] not in str(raised.value)
+    with pytest.raises(ValueError, match="does not open"):
+        review_of(envelope, status)
+
+
+async def test_reseal_one_resigns_and_queues_the_job_again(queue: QueueDriver, clock: Clock) -> None:
+    envelope, _ = await parked_rejected(queue, leaked_job(clock, "job-1"))
+
+    assert await reseal_one(queue, envelope) is True
+
+    assert await queue.parked() == []
+    [(held, where)] = await queue.stored_envelopes()
+    assert where == "ready" and held.attempt == 0
+    assert signed_with_current(held) and held.inputs == envelope.inputs and held.actor == envelope.actor
+
+
+async def test_reseal_one_moves_a_mail_to_the_current_key(queue: QueueDriver, clock: Clock) -> None:
+    envelope, _ = await parked_rejected(queue, leaked_mail(clock, "mail-1"))
+
+    assert await reseal_one(queue, envelope, mail_keys=[mail_key_from(LEAKED)]) is True
+
+    [(held, _)] = await queue.stored_envelopes()
+    assert signed_with_current(held)
+    current = derived_key(KEY_LABEL)
+    assert current is not None
+    assert unseal(held.inputs["message"], keys=[current]) == MAIL
+
+
+async def test_reseal_one_with_the_wrong_mail_key_changes_nothing(queue: QueueDriver, clock: Clock) -> None:
+    envelope, _ = await parked_rejected(queue, leaked_mail(clock, "mail-1"))
+
+    with pytest.raises(ValueError):
+        await reseal_one(queue, envelope, mail_keys=[mail_key_from(UNKNOWN)])
+
+    assert [s.id for s in await queue.parked()] == ["mail-1"]
+    [(held, _)] = await queue.stored_envelopes()
+    assert held.signature == envelope.signature and held.inputs == envelope.inputs
+
+
+async def test_reseal_one_stops_when_the_job_changed_since_it_was_read(queue: QueueDriver, clock: Clock) -> None:
+    envelope, _ = await parked_rejected(queue, leaked_job(clock, "job-1"))
+    changed = sign(replace(envelope, inputs={"label": "changed"}))
+    assert await queue.replace_envelope(envelope, changed) is True  # someone else, meanwhile
+
+    assert await reseal_one(queue, envelope) is False
+
+    assert [s.id for s in await queue.parked()] == ["job-1"]  # not queued again
+    [(held, _)] = await queue.stored_envelopes()
+    assert held.inputs == {"label": "changed"}

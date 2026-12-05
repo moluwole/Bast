@@ -1,20 +1,30 @@
 """`panther key:rotate` (stage a key, promote it, or replace a leaked one, editing ./.env only), and
-`key:status` and `key:reseal` (what in the queue still needs an old key; move it to the current one)."""
+`key:status` and `key:reseal` (what in the queue still needs an old key; move it to the current one),
+and `jobs:reseal` (one parked job, reviewed, re-signed after a leak)."""
 
+import asyncio
 import re
 import stat
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import pytest
 from click.testing import CliRunner, Result
 from pydantic import SecretStr
 
 from bast import cli
-from bast.jobs.envelope import signed_with_current
+from bast.actors import ActorRef
+from bast.jobs import run_pending
+from bast.jobs.drivers import QueueDriver
+from bast.jobs.envelope import REJECTED, Envelope, JobStatus, sign, signed_with_current
+from bast.jobs.runtime import runtime
+from bast.keys import derived_key
+from bast.mail.sealed import KEY_LABEL, seal, unseal
 from bast.settings import configure_settings, get_settings
-from tests.jobs.conftest import SECRET, Build, Clock, build, clock, queue_driver, queued  # noqa: F401  (fixtures)
+from tests.jobs.conftest import SECRET, Build, Clock, build, clock, queue_driver, queued, shop  # noqa: F401  (fixtures)
 from tests.test_cli_jobs import REPO, cli_run, dispatch, env_for, project, redis_only  # noqa: F401  (fixtures)
 
 OLD = "old-key-" + "o" * 40
@@ -258,3 +268,319 @@ def test_key_status_and_reseal_refuse_the_memory_driver(
         assert result.exit_code == 2, result.output
         assert "use QUEUE_DRIVER=redis" in result.output
     sys.modules.pop("jobapp", None)
+
+
+# --- jobs:reseal (the leak path: the old key is configured nowhere) --------------------------------
+
+LEAKED = "a-leaked-key-for-jobs-reseal-at-least-32-bytes"
+MAIL = {"to": ["someone@example.com"], "subject": "Reset your password", "text": "the-body-token-123"}
+
+
+def use_key(app_key: str) -> None:
+    configure_settings(
+        get_settings().model_copy(
+            update={"app_key": SecretStr(app_key), "app_key_previous": None, "app_key_next": None}
+        )
+    )
+
+
+async def park_rejected(envelope: Envelope) -> None:
+    """`envelope` queued, taken and parked as the runner parks one it refuses."""
+    queue = runtime().driver
+    assert await queue.push(envelope, status=JobStatus.queued(envelope))
+    taken = await queue.reserve([envelope.queue], wait=0)
+    assert taken is not None
+    assert await queue.park(taken, state="failed", error=REJECTED, trusted=False)
+
+
+def leaked_envelope(job_id: str, *, name: str = "record_run", queue: str = "default", **inputs: Any) -> Envelope:
+    """A job signed with LEAKED (a mail job's message sealed with it too); APP_KEY is ROTATED after."""
+    use_key(LEAKED)
+    if name == "mail.send":
+        inputs = {"message": seal(MAIL), "mailer": None}
+    made = sign(
+        Envelope(
+            job_id=job_id, name=name, queue=queue, inputs=inputs, actor=ActorRef(type="user", id="42", organization_id=None),
+            organization_id=None, max_retries=3, timeout=60, enqueued_at=time.time(), not_before=0,
+        )
+    )  # fmt: skip
+    use_key(ROTATED)
+    return made
+
+
+async def cli_with_input(directory: Path, env: dict[str, str], text: str, *args: str) -> tuple[int, str]:
+    """A command run as a subprocess with `text` on its standard input (a pipe: not a terminal)."""
+    process = await asyncio.create_subprocess_exec(
+        sys.executable, "-m", "bast.cli", "--app", "jobapp:app", *args,
+        cwd=directory, env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT,
+    )  # fmt: skip
+    out, _ = await asyncio.wait_for(process.communicate(text.encode()), timeout=60)
+    return process.returncode or 0, out.decode()
+
+
+@redis_only
+async def test_jobs_reseal_shows_a_rejected_job_and_on_confirmation_queues_it_to_run(
+    build: Build,  # noqa: F811  (a fixture, imported)
+    clock: Clock,  # noqa: F811
+    redis_url: str,
+    project: Path,  # noqa: F811
+) -> None:
+    app = await build()  # jobs signed with SECRET, which then leaks
+    clock.now = time.time()
+    job_id = await dispatch("RecordRun", label="needle-in-the-inputs")
+    use_key(ROTATED)
+    await run_pending()  # refused: parked as EnvelopeRejected
+    assert [s.error for s in await runtime().driver.parked()] == [REJECTED]
+    env = env_for(project, app.settings.database_url or "", redis_url=redis_url)
+    env.update(APP_KEY=ROTATED)
+
+    code, out = await cli_with_input(project, env, "y\n", "jobs:reseal", job_id)
+
+    assert code == 0, out
+    assert f"Job: {job_id}" in out and "Name: record_run" in out and "Queue: default" in out
+    assert "Actor (unverified): system:test" in out
+    assert "Organization (unverified): -" in out
+    assert "Inputs (names only): label" in out
+    assert "needle-in-the-inputs" not in out
+    assert "Re-sign with the current key and queue it again?" in out
+    for secret in (ROTATED, SECRET.get_secret_value()):
+        assert secret not in out
+    assert await runtime().driver.parked() == []
+    await run_pending()  # this process holds ROTATED: the resealed job runs
+    assert [(run.job, run.inputs) for run in shop().runs] == [("record_run", {"label": "needle-in-the-inputs"})]
+
+
+@redis_only
+async def test_jobs_reseal_declined_leaves_the_job_parked(
+    build: Build,  # noqa: F811
+    redis_url: str,
+    project: Path,  # noqa: F811
+) -> None:
+    app = await build()
+    envelope = leaked_envelope("job-1", label="x")
+    await park_rejected(envelope)
+    env = env_for(project, app.settings.database_url or "", redis_url=redis_url)
+    env.update(APP_KEY=ROTATED)
+
+    code, out = await cli_with_input(project, env, "n\n", "jobs:reseal", "job-1")
+
+    assert code == 1, out
+    assert "still parked" in out
+    assert [s.id for s in await runtime().driver.parked()] == ["job-1"]
+    found = await runtime().driver.parked_envelope("job-1")
+    assert found is not None and found[0].signature == envelope.signature
+
+
+@redis_only
+async def test_jobs_reseal_of_a_mail_opens_it_with_the_old_key_from_stdin(
+    build: Build,  # noqa: F811
+    redis_url: str,
+    project: Path,  # noqa: F811
+) -> None:
+    app = await build()
+    await park_rejected(leaked_envelope("mail-1", name="mail.send", queue="mail"))
+    env = env_for(project, app.settings.database_url or "", redis_url=redis_url)
+    env.update(APP_KEY=ROTATED)
+
+    code, out = await cli_with_input(
+        project, env, f"  {LEAKED}  \n", "jobs:reseal", "mail-1", "--yes", "--old-key-stdin"
+    )
+
+    assert code == 0, out
+    assert "Recipients (unverified): someone@example.com" in out
+    assert "Subject (unverified): Reset your password" in out
+    assert "Inputs (names only): mailer, message" in out
+    assert "the-body-token-123" not in out
+    for secret in (LEAKED, ROTATED, SECRET.get_secret_value()):
+        assert secret not in out
+    [held] = await queued()
+    assert signed_with_current(held)
+    current = derived_key(KEY_LABEL)
+    assert current is not None
+    assert unseal(held.inputs["message"], keys=[current]) == MAIL
+
+
+@redis_only
+async def test_jobs_reseal_with_the_wrong_old_key_changes_nothing(
+    build: Build,  # noqa: F811
+    redis_url: str,
+    project: Path,  # noqa: F811
+) -> None:
+    app = await build()
+    envelope = leaked_envelope("mail-1", name="mail.send", queue="mail")
+    await park_rejected(envelope)
+    env = env_for(project, app.settings.database_url or "", redis_url=redis_url)
+    env.update(APP_KEY=ROTATED)
+    wrong = "not-the-key-that-sealed-this-message-32-bytes"
+
+    code, out = await cli_with_input(project, env, f"{wrong}\n", "jobs:reseal", "mail-1", "--yes", "--old-key-stdin")
+
+    assert code == 1, out
+    assert "does not open" in out and "nothing was changed" in out
+    assert wrong not in out and "someone@example.com" not in out
+    found = await runtime().driver.parked_envelope("mail-1")
+    assert found is not None
+    assert (found[0].signature, found[0].inputs) == (envelope.signature, envelope.inputs)
+
+
+@redis_only
+async def test_jobs_reseal_of_a_job_that_is_not_parked_is_refused(
+    build: Build,  # noqa: F811
+    clock: Clock,  # noqa: F811
+    redis_url: str,
+    project: Path,  # noqa: F811
+) -> None:
+    app = await build()
+    clock.now = time.time()
+    job_id = await dispatch("RecordRun", label="x")  # waiting, not parked
+    env = env_for(project, app.settings.database_url or "", redis_url=redis_url)
+
+    for some_id in (job_id, "no-such-job"):
+        code, out = await cli_with_input(project, env, "y\n", "jobs:reseal", some_id, "--yes")
+        assert code == 1, out
+        assert "not parked" in out
+    [held] = await queued()
+    assert held.job_id == job_id
+
+
+@redis_only
+async def test_jobs_reseal_neutralises_control_characters_in_what_it_shows(
+    build: Build,  # noqa: F811
+    redis_url: str,
+    project: Path,  # noqa: F811
+) -> None:
+    app = await build()
+    forged = replace(
+        leaked_envelope("job-1", label="x"),
+        actor=ActorRef(type="user", id="evil\x1b[2J\x07", organization_id=None),
+        inputs={"label\x1b]0;owned\x07": "x"},
+    )
+    await park_rejected(forged)
+    env = env_for(project, app.settings.database_url or "", redis_url=redis_url)
+    env.update(APP_KEY=ROTATED)
+
+    code, out = await cli_with_input(project, env, "n\n", "jobs:reseal", "job-1")
+
+    assert code == 1, out
+    assert "\x1b" not in out and "\x07" not in out
+    assert "Actor (unverified): user:evil??2J?" in out
+    assert "Inputs (names only): label??0?owned?" in out
+
+
+@redis_only
+async def test_jobs_reseal_of_a_job_a_configured_key_verifies_still_asks_and_names_jobs_retry(
+    build: Build,  # noqa: F811
+    clock: Clock,  # noqa: F811
+    redis_url: str,
+    project: Path,  # noqa: F811
+) -> None:
+    app = await build()
+    clock.now = time.time()
+    job_id = await dispatch("AlwaysFails")
+    await run_pending()  # parked as failed, signed with SECRET (still APP_KEY)
+    env = env_for(project, app.settings.database_url or "", redis_url=redis_url)
+
+    code, out = await cli_with_input(project, env, "y\n", "jobs:reseal", job_id)
+
+    assert code == 0, out
+    assert "jobs:retry" in out
+    assert "Re-sign with the current key and queue it again?" in out
+    assert [e.job_id for e in await queued()] == [job_id]
+
+
+# In-process (memory queue, the command run in a thread): the hidden prompt, which needs a terminal.
+
+
+@pytest.fixture
+def in_process(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`jobs:reseal` run against this process's queue, with no app to load."""
+    monkeypatch.setattr(cli, "_queue_app", lambda ctx, what: (None, None))
+    monkeypatch.setattr(cli, "_run_queue_command", lambda app, spec, work, what: asyncio.run(work))
+
+
+async def reseal_in_process(text: str, *args: str) -> Result:
+    return await asyncio.to_thread(CliRunner().invoke, cli.main, ["jobs:reseal", *args], input=text)
+
+
+async def test_reseal_one_never_prints_keys(
+    build: Build,  # noqa: F811
+    in_process: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await build()
+    await park_rejected(leaked_envelope("mail-1", name="mail.send", queue="mail"))
+    monkeypatch.setattr(cli, "_stdin_is_terminal", lambda: True)
+
+    result = await reseal_in_process(f"{LEAKED}\ny\n", "mail-1")
+
+    assert result.exit_code == 0, result.output
+    assert "Subject (unverified): Reset your password" in result.output
+    for secret in (LEAKED, ROTATED, SECRET.get_secret_value(), "the-body-token-123"):
+        assert secret not in result.output
+    [held] = await queued()
+    assert signed_with_current(held)
+
+
+async def test_jobs_reseal_of_a_mail_without_a_terminal_or_stdin_option_fails_at_once(
+    build: Build,  # noqa: F811
+    in_process: None,
+) -> None:
+    await build()
+    await park_rejected(leaked_envelope("mail-1", name="mail.send", queue="mail"))
+
+    result = await reseal_in_process(f"{LEAKED}\n", "mail-1", "--yes")
+
+    assert result.exit_code == 1, result.output
+    assert "--old-key-stdin" in result.output and "terminal" in result.output
+    assert [s.id for s in await runtime().driver.parked()] == ["mail-1"]
+
+
+class ChangesFirst:
+    """A queue on which someone replaces the job's envelope between the review and the write."""
+
+    def __init__(self, inner: QueueDriver) -> None:
+        self.inner = inner
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.inner, name)
+
+    async def replace_envelope(self, current: Envelope, new: Envelope) -> bool:
+        assert await self.inner.replace_envelope(current, sign(replace(current, inputs={"label": "changed"})))
+        return await self.inner.replace_envelope(current, new)
+
+
+async def test_jobs_reseal_stops_when_the_job_changed_during_review(
+    build: Build,  # noqa: F811
+    in_process: None,
+) -> None:
+    await build()
+    await park_rejected(leaked_envelope("job-1", label="x"))
+    jobs = runtime()
+    inner = jobs.driver
+    jobs.driver = ChangesFirst(inner)  # pyright: ignore[reportAttributeAccessIssue]
+    try:
+        result = await reseal_in_process("y\n", "job-1")
+    finally:
+        jobs.driver = inner
+
+    assert result.exit_code == 1, result.output
+    assert "changed" in result.output and "not queued" in result.output
+    assert [s.id for s in await inner.parked()] == ["job-1"]
+
+
+@pytest.mark.parametrize("args", [["-abc", "--yes"], ["--yes", "-abc"], ["--", "-abc"]])
+def test_jobs_reseal_reads_a_leading_dash_as_the_id_and_still_takes_its_flags(
+    monkeypatch: pytest.MonkeyPatch, args: list[str]
+) -> None:
+    seen: list[tuple[str, bool, bool]] = []
+
+    async def reviewed(job_id: str, *, yes: bool, old_key_stdin: bool) -> None:
+        seen.append((job_id, yes, old_key_stdin))
+
+    monkeypatch.setattr(cli, "_queue_app", lambda ctx, what: (None, None))
+    monkeypatch.setattr(cli, "_run_queue_command", lambda app, spec, work, what: asyncio.run(work))
+    monkeypatch.setattr(cli, "_reseal_reviewed", reviewed)
+    result = CliRunner().invoke(cli.main, ["jobs:reseal", *args])
+    assert result.exit_code == 0, result.output
+    assert seen == [("-abc", "--yes" in args, False)]

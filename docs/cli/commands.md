@@ -19,7 +19,7 @@ run against Bast 2.0.0.dev0 in a scratch project on SQLite, except where a secti
 | Database | [`migration:create`](#migrationcreate), [`migration:run`](#migrationrun), [`migration:rollback`](#migrationrollback), [`migration:reset`](#migrationreset), [`organizations:backfill`](#organizationsbackfill) |
 | Server | [`run`](#run) |
 | Users | [`users:grant`](#usersgrant) |
-| Jobs | [`worker`](#worker), [`scheduler`](#scheduler), [`jobs:failed`](#jobsfailed), [`jobs:retry`](#jobsretry) |
+| Jobs | [`worker`](#worker), [`scheduler`](#scheduler), [`jobs:failed`](#jobsfailed), [`jobs:retry`](#jobsretry), [`jobs:reseal`](#jobsreseal) |
 
 ## `new`
 
@@ -678,7 +678,8 @@ panther jobs:retry JOB_ID
 | `JOB_ID` | The id from [`jobs:failed`](#jobsfailed). An id that starts with `-` works as it is; you do not need `--`. |
 
 It takes no options. **Needs the `jobs` feature, with `QUEUE_DRIVER=redis`.** Fix the cause of the
-failure first, or the job will park again. On success it prints
+failure first, or the job will park again. A job parked as `EnvelopeRejected`, or one no configured
+key verifies, is refused: review it with [`jobs:reseal`](#jobsreseal). On success it prints
 `Queued JOB_ID again with its attempts reset`. An id that is not parked is an error:
 
 ```text
@@ -693,6 +694,53 @@ Error: No parked job with that id
 $ panther jobs:retry -abc
 Error: Could not queue the job again: ConnectionError (details withheld: they may contain the Redis URL)
 ```
+
+## `jobs:reseal`
+
+Review one parked job, then re-sign it with `APP_KEY` and queue it again.
+
+```text
+panther jobs:reseal JOB_ID [--yes] [--old-key-stdin]
+```
+
+| Argument | Meaning |
+|---|---|
+| `JOB_ID` | The id from [`jobs:failed`](#jobsfailed). An id that starts with `-` works as it is; put the options before a `--` if you use one. |
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--yes` | off | Do not ask before re-signing, for scripts. The job is still shown. |
+| `--old-key-stdin` | off | For a `mail.send` job, read the old `APP_KEY` from the first line of standard input instead of a hidden prompt. |
+
+**Needs the `jobs` feature, with `QUEUE_DRIVER=redis`.** This is the way back for jobs refused after
+a leaked key was replaced ([`key:rotate --leaked`](#keyrotate)): the old key is configured nowhere,
+so whatever it signed is parked as `EnvelopeRejected`, and [`jobs:retry`](#jobsretry) refuses it.
+Anyone who held the leaked key could have written such a job, so this command shows it first and
+re-signs it only once you confirm.
+
+It prints the job's id, name, queue, when it was queued, its attempts and why it was parked, then
+the actor and organization the job claims, marked `(unverified)`, and the names of its inputs, never
+their values. Control characters in what it shows are printed as `?`. It then asks
+`Re-sign with the current key and queue it again?` (default no). Only a yes re-signs the job and
+queues it again, with its attempts reset. A no, or no answer, leaves it parked as it was.
+
+A `mail.send` job's message was encrypted with the leaked key too. The command asks for the old
+`APP_KEY` with a hidden prompt, uses it for this run only, and never prints or stores it
+(surrounding spaces and the final newline are dropped). It then shows the message's recipients
+(to, cc and bcc) and subject, marked `(unverified)`, never its body, and encrypts the message again
+with `APP_KEY`. A key that does not open the message stops the command, and nothing is changed.
+Without the old key the mail job cannot be resealed. With no terminal, pass the key on standard
+input with `--old-key-stdin`, so it is never in the command line or your shell history, for example
+`panther jobs:reseal JOB_ID --old-key-stdin < old-key.txt`. Without either, the command stops
+rather than wait for a key.
+
+What is re-signed is exactly what was shown: if the job changed while you reviewed it, nothing is
+queued and the command says so. Run it again to review the job as it is now. An id that is not
+parked is an error. A parked job that a configured key already verifies can be resealed too, after
+the same confirmation. The command says that [`jobs:retry`](#jobsretry) would also queue it.
+
+!!! note "Not run for this page"
+    The messages above come from the source and the tests, not from a run against a real queue.
 
 ## `key:status`
 

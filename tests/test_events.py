@@ -123,3 +123,78 @@ async def test_failing_partial_handler_is_logged_and_others_still_run(caplog: py
         await dispatch([("thing", 1)])
     assert seen == [1]
     assert "failed for 'thing'" in caplog.text
+
+
+async def test_observer_sees_events_in_order_before_handlers() -> None:
+    order: list[Any] = []
+
+    @on("a")
+    async def handler(payload: Any) -> None:
+        order.append(("handler", payload))
+
+    stop = events.observe(lambda name, payload: order.append(("observer", name, payload)))
+    try:
+        await dispatch([("a", 1), ("b", 2)])
+    finally:
+        stop()
+    assert order == [("observer", "a", 1), ("handler", 1), ("observer", "b", 2)]
+
+
+async def test_removing_an_observer_stops_it() -> None:
+    seen: list[str] = []
+    stop = events.observe(lambda name, payload: seen.append(name))
+    await dispatch([("a", None)])
+    stop()
+    stop()  # removing twice is harmless
+    await dispatch([("b", None)])
+    assert seen == ["a"]
+
+
+async def test_failing_observer_is_logged_and_handlers_still_run(caplog: pytest.LogCaptureFixture) -> None:
+    ran: list[str] = []
+    later: list[str] = []
+
+    def bad(name: str, payload: Any) -> None:
+        raise ValueError("observer broke")
+
+    @on("x")
+    async def handler(payload: Any) -> None:
+        ran.append("handler")
+
+    stop_bad = events.observe(bad)
+    stop_later = events.observe(lambda name, payload: later.append(name))
+    try:
+        with caplog.at_level(logging.ERROR, logger="bast.events"):
+            await dispatch([("x", None)])
+    finally:
+        stop_bad()
+        stop_later()
+    assert ran == ["handler"]
+    assert later == ["x"]
+    assert any(r.name == "bast.events" and r.exc_info for r in caplog.records)
+
+
+async def test_observer_sees_events_dispatched_by_the_pipeline(database: Database) -> None:
+    from bast import Action, Context, run_action
+    from bast.actions import spec_for
+    from bast.policies import policy
+
+    @policy("events.ping")
+    def anyone(actor: Any, record: Any | None) -> bool:  # pyright: ignore[reportUnusedFunction]
+        return True
+
+    class Ping(Action):
+        """Emit one event."""
+
+        policy = "events.ping"
+
+        async def handle(self, ctx: Context) -> None:
+            ctx.emit("test.pinged", {"n": 1})
+
+    seen: list[tuple[str, Any]] = []
+    stop = events.observe(lambda name, payload: seen.append((name, payload)))
+    try:
+        await run_action(spec_for(Ping), {}, actor=system("t"), organization_id=None, via="internal")
+    finally:
+        stop()
+    assert seen == [("test.pinged", {"n": 1})]

@@ -59,9 +59,9 @@ every change; 2017 is the oldest supported.
     ```
 
     The check runs for `panther run`, `panther worker` and `panther scheduler`, not for the
-    `migration:*` commands, so migrations succeed on a database the app will later refuse. It does
-    not run under `httpx.ASGITransport` in tests, which does not run the app's start-up (see
-    [Testing over HTTP](../testing/http.md)).
+    `migration:*` commands, so migrations succeed on a database the app will later refuse. In tests the check is made when
+    the engine first connects, so a run on SQL Server (see
+    [the test database](../testing/index.md#the-test-database)) meets it too.
 
 4. **Create the tables:**
 

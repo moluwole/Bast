@@ -1,157 +1,155 @@
-import httpx
-from bast.jobs import run_pending
-from bast.mail.transports.memory import MemoryTransport
+from bast.testing import JobsFake, MailFake, TestClient
 
-from tests.helpers import PASSWORD, register
+from tests.helpers import PASSWORD, make_note, sign_up
 
 
-async def make_note(client: httpx.AsyncClient, who: dict[str, str], title: str = "Plan the week") -> int:
-    notebook = await client.post("/api/notebooks", headers=who, json={"name": "Work"})
-    assert notebook.status_code == 201, notebook.text
-    note = await client.post(
-        "/api/notes", headers=who, json={"notebook_id": notebook.json()["id"], "title": title, "body": "Mon: write docs"}
-    )
-    assert note.status_code == 200, note.text
-    return note.json()["id"]
+# --8<-- [start:first]
+async def test_create_a_note_over_rest(client: TestClient) -> None:
+    ada, _acme = await sign_up(client, "ada@example.com", "Acme")
+    note_id = await make_note(ada, "  Plan the week  ")
 
-
-async def test_create_a_note_over_rest(client: httpx.AsyncClient) -> None:
-    ada = await register(client, "ada@example.com", "Acme")
-    note_id = await make_note(client, ada, "  Plan the week  ")
-
-    note = (await client.get(f"/api/notes/{note_id}", headers=ada)).json()
+    note = (await ada.call("get_note", {"note_id": note_id}, via="rest")).ok()
     assert note["title"] == "Plan the week"  # the spaces around it were removed
     assert note["author_id"] == "1" and note["pinned"] is False
+# --8<-- [end:first]
 
 
-async def test_the_same_note_over_graphql(client: httpx.AsyncClient) -> None:
-    ada = await register(client, "ada@example.com", "Acme")
-    note_id = await make_note(client, ada)
+async def test_the_same_note_over_graphql(client: TestClient) -> None:
+    ada, _acme = await sign_up(client, "ada@example.com", "Acme")
+    note_id = await make_note(ada)
 
-    response = await client.post(
-        "/graphql", headers=ada, json={"query": f"mutation {{ pinNote(noteId: {note_id}) {{ id pinned }} }}"}
-    )
-    assert response.json() == {"data": {"pinNote": {"id": note_id, "pinned": True}}}
+    pinned = (await ada.call("pin_note", {"note_id": note_id}, via="graphql")).ok()
+    assert pinned["id"] == note_id and pinned["pinned"] is True
 
 
-async def test_invalid_input_is_refused_with_details(client: httpx.AsyncClient) -> None:
-    ada = await register(client, "ada@example.com", "Acme")
-    await make_note(client, ada)
+async def test_every_door_gives_the_same_answer(client: TestClient) -> None:
+    ada, _acme = await sign_up(client, "ada@example.com", "Acme")
+    note_id = await make_note(ada)
 
-    blank = await client.post("/api/notes", headers=ada, json={"notebook_id": 1, "title": "   "})
-    assert blank.status_code == 422
-    assert blank.json()["error"]["details"][0]["loc"] == ["title"]
-
-    duplicate = await client.post("/api/notes", headers=ada, json={"notebook_id": 1, "title": "Plan the week"})
-    assert duplicate.status_code == 422
-    assert duplicate.json()["error"]["details"] == {"title": "Already used in this notebook"}
+    answers = [(await ada.call("get_note", {"note_id": note_id}, via=door)).ok() for door in ("rest", "graphql", "internal")]
+    assert answers[0] == answers[1] == answers[2]
 
 
-async def test_a_notebook_holds_three_pinned_notes(client: httpx.AsyncClient) -> None:
-    ada = await register(client, "ada@example.com", "Acme")
-    first = await make_note(client, ada, "One")
+# --8<-- [start:invalid]
+async def test_invalid_input_is_refused_with_details(client: TestClient) -> None:
+    ada, _acme = await sign_up(client, "ada@example.com", "Acme")
+    await make_note(ada)
+
+    blank = await ada.call("create_note", {"notebook_id": 1, "title": "   "}, via="rest")
+    assert blank.failed_with("validation_error")
+    assert blank.details[0]["loc"] == ["title"]
+
+    duplicate = await ada.call("create_note", {"notebook_id": 1, "title": "Plan the week"}, via="rest")
+    assert duplicate.failed_with("validation_error")
+    assert duplicate.details == {"title": "Already used in this notebook"}
+# --8<-- [end:invalid]
+
+
+async def test_a_notebook_holds_three_pinned_notes(client: TestClient) -> None:
+    ada, _acme = await sign_up(client, "ada@example.com", "Acme")
+    first = await make_note(ada, "One")
     ids = [first]
     for title in ("Two", "Three", "Four"):
-        response = await client.post("/api/notes", headers=ada, json={"notebook_id": 1, "title": title})
-        ids.append(response.json()["id"])
+        ids.append((await ada.call("create_note", {"notebook_id": 1, "title": title})).ok()["id"])
 
     for note_id in ids[:3]:
-        assert (await client.post(f"/api/notes/{note_id}/pin", headers=ada)).status_code == 200
-    fourth = await client.post(f"/api/notes/{ids[3]}/pin", headers=ada)
-    assert fourth.status_code == 422
-    assert fourth.json()["error"]["message"] == "A notebook can hold at most 3 pinned notes"
+        (await ada.call("pin_note", {"note_id": note_id})).ok()
+    fourth = await ada.call("pin_note", {"note_id": ids[3]})
+    assert fourth.failed_with("validation_error")
+    assert fourth.message == "A notebook can hold at most 3 pinned notes"
 
 
-async def test_one_organization_never_sees_another(client: httpx.AsyncClient) -> None:
-    ada = await register(client, "ada@example.com", "Acme")
-    bob = await register(client, "bob@example.com", "Bob Co")
-    note_id = await make_note(client, ada)
+# --8<-- [start:isolation]
+async def test_one_organization_never_sees_another(client: TestClient) -> None:
+    ada, acme = await sign_up(client, "ada@example.com", "Acme")
+    bob, _bob_co = await sign_up(client, "bob@example.com", "Bob Co")
+    note_id = await make_note(ada)
 
-    assert (await client.get("/api/notebooks/1", headers=bob)).status_code == 404
-    assert (await client.get(f"/api/notes/{note_id}", headers=bob)).status_code == 404
-    assert (await client.get("/api/notes", headers=bob)).json() == {"items": [], "next_cursor": None}
+    assert (await bob.call("get_notebook", {"notebook_id": 1})).failed_with("not_found")
+    assert (await bob.call("get_note", {"note_id": note_id})).failed_with("not_found")
+    assert (await bob.call("list_notes")).ok() == {"items": [], "next_cursor": None}
 
     # Bob cannot act in Ada's organization by naming it
-    sneaky = {**bob, "X-Organization": ada["X-Organization"]}
-    assert (await client.get("/api/notebooks", headers=sneaky)).status_code == 403
+    assert (await bob.in_org(acme).call("list_notebooks")).failed_with("forbidden")
+# --8<-- [end:isolation]
 
 
-async def test_an_invited_member_shares_notebooks_but_not_notes(
-    client: httpx.AsyncClient, outbox: MemoryTransport
-) -> None:
-    ada = await register(client, "ada@example.com", "Acme")
-    note_id = await make_note(client, ada)
+# --8<-- [start:member]
+async def test_a_member_shares_notebooks_but_not_notes(client: TestClient) -> None:
+    ada, acme = await sign_up(client, "ada@example.com", "Acme")
+    note_id = await make_note(ada)
+    bob = client.as_user(await client.users.create(email="bob@example.com", org=acme, role="member"), acme)
 
-    invited = await client.post("/api/auth/invitations", headers=ada, json={"email": "bob@example.com", "role": "member"})
-    assert invited.status_code == 200
-    assert await run_pending(queues=("mail",)) == 1  # `jobs` is on, so the invitation waits on the mail queue
-    [(message, _sender)] = outbox.sent
-    assert message.to == ("bob@example.com",)
-    token = (message.text or "").split("token: ")[1].split()[0]
-
-    accepted = await client.post(
-        "/api/auth/invitations/accept", json={"token": token, "password": PASSWORD, "name": "Bob"}
-    )
-    assert accepted.json() == {"ok": True, "organization_id": 1}
-    login = await client.post("/api/auth/login", json={"email": "bob@example.com", "password": PASSWORD})
-    bob = {"Authorization": f"Bearer {login.json()['access_token']}", "X-Organization": "1"}
-
-    assert (await client.get("/api/notebooks/1", headers=bob)).status_code == 200  # notebooks are shared
-    assert (await client.get(f"/api/notes/{note_id}", headers=bob)).status_code == 404  # notes are not
-    refused = await client.post("/api/notebooks", headers=bob, json={"name": "Mine"})
-    assert refused.status_code == 403  # only owners and admins create notebooks
+    assert (await bob.call("get_notebook", {"notebook_id": 1})).ok()["name"] == "Work"  # notebooks are shared
+    assert (await bob.call("get_note", {"note_id": note_id})).failed_with("not_found")  # notes are not
+    refused = await bob.call("create_notebook", {"name": "Mine"})
+    assert refused.failed_with("forbidden")  # only owners and admins create notebooks
+# --8<-- [end:member]
 
 
-async def test_pinning_mails_a_digest(client: httpx.AsyncClient, outbox: MemoryTransport) -> None:
-    ada = await register(client, "ada@example.com", "Acme")
-    note_id = await make_note(client, ada)
+# --8<-- [start:invitation]
+async def test_an_invitation_is_mailed_and_accepted(client: TestClient, jobs: JobsFake, mail: MailFake) -> None:
+    ada, _acme = await sign_up(client, "ada@example.com", "Acme")
 
-    await client.post(f"/api/notes/{note_id}/pin", headers=ada)
-    assert await run_pending() == 1  # the MailDigest job, queued by the note.pinned handler
-    assert outbox.sent == []  # it queued the mail, which waits on the mail queue
-    assert await run_pending(queues=("mail",)) == 1
+    invited = await ada.call("invite_member", {"email": "bob@example.com", "role": "member"})
+    assert invited.ok()["role"] == "member"
+    await jobs.run_all()  # `jobs` is on, so the invitation waits on the mail queue
+    token = (mail.assert_sent(to="bob@example.com").text or "").split("token: ")[1].split()[0]
 
-    [(message, _sender)] = outbox.sent
-    assert message.to == ("ada@example.com",)
-    assert message.subject == "Your pinned notes"
+    accepted = await client.anonymous().call("accept_invitation", {"token": token, "password": PASSWORD, "name": "Bob"})
+    assert accepted.ok() == {"ok": True, "organization_id": 1}
+    login = await client.anonymous().call("login", {"email": "bob@example.com", "password": PASSWORD})
+    assert login.ok()["access_token"]
+
+
+# --8<-- [start:digest]
+async def test_pinning_mails_a_digest(client: TestClient, jobs: JobsFake, mail: MailFake) -> None:
+    ada, _acme = await sign_up(client, "ada@example.com", "Acme")
+    note_id = await make_note(ada)
+
+    await ada.call("pin_note", {"note_id": note_id})
+    jobs.assert_queued("mail_digest")  # queued by the note.pinned handler
+    mail.assert_nothing_sent()  # nothing runs until the test says so
+    await jobs.run_all()
+
+    message = mail.assert_sent(to="ada@example.com", subject="Your pinned notes", count=1)
     assert "- Plan the week" in (message.text or "")
+# --8<-- [end:digest]
+# --8<-- [end:invitation]
 
 
-async def test_request_a_digest_and_read_its_status(client: httpx.AsyncClient) -> None:
-    ada = await register(client, "ada@example.com", "Acme")
+# --8<-- [start:status]
+async def test_request_a_digest_and_read_its_status(client: TestClient, jobs: JobsFake) -> None:
+    ada, _acme = await sign_up(client, "ada@example.com", "Acme")
 
-    queued = (await client.post("/api/notes/digest", headers=ada)).json()
-    status = await client.post("/api/jobs/status", headers=ada, json={"job_id": queued["job_id"]})
-    assert status.json()["state"] == "queued"
+    queued = (await ada.call("request_digest")).ok()
+    assert (await ada.call("job_status", {"job_id": queued["job_id"]})).ok()["state"] == "queued"
 
-    await run_pending()
-    status = await client.post("/api/jobs/status", headers=ada, json={"job_id": queued["job_id"]})
-    assert status.json()["state"] == "succeeded"
+    await jobs.run_all()
+    assert (await ada.call("job_status", {"job_id": queued["job_id"]})).ok()["state"] == "succeeded"
 
 
-async def test_attach_upload_and_download_a_file(client: httpx.AsyncClient) -> None:
-    ada = await register(client, "ada@example.com", "Acme")
-    bob = await register(client, "bob@example.com", "Bob Co")
-    note_id = await make_note(client, ada)
+# --8<-- [start:upload]
+async def test_attach_upload_and_download_a_file(client: TestClient) -> None:
+    ada, _acme = await sign_up(client, "ada@example.com", "Acme")
+    bob, _bob_co = await sign_up(client, "bob@example.com", "Bob Co")
+    note_id = await make_note(ada)
 
-    ticket = (
-        await client.post(
-            f"/api/notes/{note_id}/attach-file", headers=ada, json={"filename": "agenda.txt", "content_type": "text/plain"}
-        )
-    ).json()
+    ticket = (await ada.call("attach_file", {"note_id": note_id, "filename": "agenda.txt", "content_type": "text/plain"})).ok()
     file_id = ticket["file_id"]
 
     # Nothing has been uploaded yet
-    early = await client.post(f"/api/note-files/{file_id}/download-file", headers=ada)
-    assert early.status_code == 404
+    assert (await ada.call("download_file", {"note_file_id": file_id})).failed_with("not_found")
 
-    uploaded = await client.put(ticket["url"], content=b"Mon: write docs", headers=ticket["headers"])
+    uploaded = await client.rest.put(ticket["url"], content=b"Mon: write docs", headers=ticket["headers"])
     assert uploaded.status_code == 200
 
-    link = (await client.post(f"/api/note-files/{file_id}/download-file", headers=ada)).json()
-    downloaded = await client.get(link["url"])  # a signed link needs no token
+    link = (await ada.call("download_file", {"note_file_id": file_id})).ok()
+    downloaded = await client.rest.get(link["url"])  # a signed link needs no token
     assert downloaded.content == b"Mon: write docs"
     assert "agenda.txt" in downloaded.headers["content-disposition"]
 
     # Another organization cannot reach the file
-    assert (await client.post(f"/api/note-files/{file_id}/download-file", headers=bob)).status_code == 404
+    assert (await bob.call("download_file", {"note_file_id": file_id})).failed_with("not_found")
+# --8<-- [end:upload]
+# --8<-- [end:status]

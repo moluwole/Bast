@@ -14,6 +14,7 @@ Handler = Callable[[Any], Awaitable[None]]
 
 _handlers: dict[str, list[Handler]] = {}
 _builtin_handlers: dict[str, list[Handler]] = {}
+_observers: list[Callable[[str, Any], None]] = []
 
 
 @contextmanager
@@ -62,9 +63,32 @@ def on[F: Handler](name: str) -> Callable[[F], F]:
     return decorator
 
 
+def observe(callback: Callable[[str, Any], None]) -> Callable[[], None]:
+    """Test hook: call `callback(name, payload)` for every dispatched event, whatever its name.
+
+    Observers run synchronously, in the order they were added, before the handlers of
+    that event. An observer that raises is logged and swallowed, like a handler. They are
+    not part of the registry snapshot, so remove them yourself. Returns a function that
+    removes this observer (calling it again is harmless).
+    """
+    _observers.append(callback)
+
+    def stop() -> None:
+        if callback in _observers:
+            _observers.remove(callback)
+
+    return stop
+
+
 async def dispatch(events: list[tuple[str, Any]]) -> None:
     """Run the handlers for each event in order; log and swallow handler exceptions."""
     for name, payload in events:
+        for observer in list(_observers):
+            try:
+                observer(name, payload)
+            except Exception:
+                label = getattr(observer, "__qualname__", None) or repr(observer)
+                logger.exception("Event observer %s failed for %r", label, name)
         for handler in list(_handlers.get(name, [])):
             try:
                 await handler(payload)

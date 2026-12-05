@@ -2,8 +2,7 @@
 
 An API key lets a program call your app without a person's password. A role is a name your policies ask
 about (`actor.has_role("manager")`). This page bootstraps the first owner, creates and uses an API key,
-assigns roles, and revokes a key. Bast has **no revoke endpoint yet**: the last section shows what to
-do instead.
+assigns roles, lists keys, and revokes or rotates a key.
 
 ## Before you start
 
@@ -38,7 +37,7 @@ do instead.
     ```
 
     ```json
-    {"id":3,"name":"ci","prefix":"olrwkFM5","role":"clerk","api_key":"bast_olrwkFM5_..."}
+    {"id":1,"name":"ci","prefix":"FrAKKDFy","role":"clerk","api_key":"bast_FrAKKDFy_..."}
     ```
 
     - **The key is shown once**, in `api_key`. Bast stores only a hash, so a lost key cannot be shown
@@ -70,7 +69,23 @@ do instead.
     {"error":{"code":"forbidden","message":"You are not allowed to do this","details":null}}
     ```
 
-4. **Assign a role to a user** (without `organizations`). An owner, or an admin for any role but
+4. **List the keys.** An owner or admin sees the keys of the organization they act in (without
+   `organizations`, every key), oldest first:
+
+    ```sh
+    curl -s -X POST localhost:8000/api/auth/api-keys/list -H "Authorization: Bearer $TOKEN" \
+      -H "X-Organization: 1"
+    ```
+
+    ```json
+    [{"id":1,"name":"ci","prefix":"FrAKKDFy","role":"clerk","last_used_at":null,"created_at":"2026-12-05T10:11:48.845298Z","organization_id":1},{"id":2,"name":"deploy","prefix":"R96FTbP7","role":"clerk","last_used_at":null,"created_at":"2026-12-05T10:11:48.855459Z","organization_id":1}]
+    ```
+
+    The secret is never returned, only the `prefix`. `last_used_at` is `null` for a key that was never
+    used. `organization_id` is there only with `organizations` on. The policy is `api_keys.manage`: owner
+    or admin.
+
+5. **Assign a role to a user** (without `organizations`). An owner, or an admin for any role but
    `owner`, calls:
 
     ```sh
@@ -95,7 +110,7 @@ do instead.
     The invitee sends the token from the mail to `POST /api/auth/invitations/accept`. The `mail`
     feature must be on to deliver it. See [the organizations feature](../features/organizations.md).
 
-5. **Use the role in a policy:**
+6. **Use the role in a policy:**
 
     ```python
     # policies/notes.py
@@ -109,30 +124,50 @@ do instead.
 
     A system actor holds every role. See [Protect an action](protect-an-action.md).
 
-## Revoke an API key
+## Revoke or rotate an API key
 
-There is no endpoint to revoke a key yet; a revocation action is planned. Today, delete the key's row. A deleted key is refused on its next use. List the keys, then delete one,
-in a script run from the project root (see [Write scripts and seeds](scripts-and-seeds.md)):
+**Revoke** a key to cut it off. Send its `id` (from the list):
 
-```python
-# list_keys.py
-import asyncio
-
-import bast
-from bast.auth.models import ApiKey
-
-from app import app
-
-
-async def main() -> None:
-    async with bast.context(actor=bast.system("ops"), org=None):
-        for key in await ApiKey.query().order_by("id").get():
-            print(key.id, key.name, key.role, key.prefix, key.last_used_at)
-    await app.database.engine.dispose()
-
-
-asyncio.run(main())
+```sh
+curl -s -X POST localhost:8000/api/auth/api-keys/revoke -H "Authorization: Bearer $TOKEN" \
+  -H "X-Organization: 1" -d '{"id": 2}'
 ```
+
+```json
+{"ok":true}
+```
+
+The key is deleted. The next request with it answers `401`, and a job it queued before is refused when it
+runs:
+
+```json
+{"error":{"code":"unauthenticated","message":"Invalid API key","details":null}}
+```
+
+**Rotate** a key to replace it with a new one of the same name and role. The old key is deleted and
+refused from then on; the new key has a **new id** and is shown once:
+
+```sh
+curl -s -X POST localhost:8000/api/auth/api-keys/rotate -H "Authorization: Bearer $TOKEN" \
+  -H "X-Organization: 1" -d '{"id": 1}'
+```
+
+```json
+{"id":4,"name":"ci","prefix":"dOOCgpGZ","role":"clerk","api_key":"bast_dOOCgpGZ_..."}
+```
+
+- Both need the `api_keys.manage` policy: owner or admin.
+- An unknown id, or the id of a key in another organization, is `404` `API key not found`.
+- An owner's key can be revoked or rotated only by an owner: an admin gets `403` `Only an owner can revoke
+  an owner key` (`rotate` for a rotation).
+- A rotation is one transaction: the new key is saved and the old one deleted together, or neither.
+- With `audit` on, both are audited. The audit entry of a rotation does not hold the new key.
+- **Known limit.** On SQLite, ids are reused when the newest row is deleted, so a key created after
+  revoking the newest key can take its id. A rotation is not affected: the new key is saved first.
+
+If an app has no HTTP access (a script run on the server), delete the row instead; a deleted key is
+refused on its next use. In a script run from the project root (see
+[Write scripts and seeds](scripts-and-seeds.md)):
 
 ```python
 # revoke.py
@@ -155,23 +190,11 @@ asyncio.run(main(int(sys.argv[1])))
 ```
 
 ```sh
-PYTHONPATH=. python list_keys.py
-PYTHONPATH=. python revoke.py 3
-```
-
-```text
-2 gql viewer BqFctd7W None
-3 ci clerk olrwkFM5 None
-```
-
-After the delete, the key answers `401`:
-
-```json
-{"error":{"code":"unauthenticated","message":"Invalid API key","details":null}}
+PYTHONPATH=. python revoke.py 2
 ```
 
 `prefix` is the middle part of the key, `bast_<prefix>_<secret>`, so a key's id is found from the
-prefix the owner still has. With `audit` on, the context that deleted the row is audited under its label.
+prefix its owner still has. With `audit` on, the context that deleted the row is audited under its label.
 
 ## What a sign-out does not end
 
@@ -184,7 +207,9 @@ is active. To stop a user's jobs, deactivate the account or remove the membershi
 - `panther users:grant` prints `Granted <role> to <email>`.
 - The key creation response has an `api_key` that starts with `bast_`, and a call with it as
   `X-API-Key` answers `200`.
-- After revoking, the same call answers `401` `Invalid API key`.
+- The list shows the key, with its `prefix` and no secret.
+- After revoking, the same call answers `401` `Invalid API key`. After rotating, the old key answers
+  `401` and the new one works.
 
 ## Troubleshooting
 
@@ -194,7 +219,9 @@ is active. To stop a user's jobs, deactivate the account or remove the membershi
 | `Only an owner can grant the owner role` | An admin tried to grant `owner` |
 | `422` with a role-name message | A role name is a lower-case letter, then letters, digits, `_` or `-` |
 | `422` `Send either an Authorization header or an X-API-Key header, not both` | Send one credential |
-| `401` `Invalid API key` | The key is wrong, was deleted, or the `bast_<prefix>_<secret>` was cut short |
+| `404` `API key not found` | Revoking or rotating: the id does not exist, or the key belongs to another organization. List the keys for the right id |
+| `403` `Only an owner can revoke an owner key` (or `rotate`) | An admin tried to act on an owner's key. Ask an owner |
+| `401` `Invalid API key` | The key is wrong, was revoked or rotated, or the `bast_<prefix>_<secret>` was cut short |
 | `404` on `POST /api/auth/roles` | `organizations` is on: roles come from memberships. Invite the user with a role |
 | A role-guarded action refuses everyone | New users have no roles. Run `panther users:grant` |
 
@@ -203,4 +230,3 @@ is active. To stop a user's jobs, deactivate the account or remove the membershi
 - [The auth feature](../features/auth.md)
 - [Protect an action](protect-an-action.md)
 - [Testing auth, policies and tenancy](../testing/auth-and-tenancy.md#api-keys)
-- [Not in Bast yet](../project/not-yet.md)

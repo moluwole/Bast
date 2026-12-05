@@ -165,7 +165,7 @@ The policy is named `<plural noun>.<verb>`: the first word of `NAME` is the verb
 noun, so `PinNote` is `notes.pin`, `ApproveOrder` is `orders.approve` and `ListOrders` is
 `orders.list`. A last word that ends in `s` (but not `ss`, `us` or `is`) counts as already plural. A
 one-word name such as `Ping` names the policy after itself: `ping`. A name that would be a
-built-in policy's (`public`, `authenticated`, `members.invite`, `api_keys.create`, `roles.assign`,
+built-in policy's (`public`, `authenticated`, `members.invite`, `api_keys.create`, `api_keys.manage`, `roles.assign`,
 `jobs.view`, `jobs.status`, `mail.send`) is refused.
 
 The command writes `actions/<name>.py`, then `policies/<name>.py` unless that file already exists

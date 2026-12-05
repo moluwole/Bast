@@ -20,7 +20,7 @@ from bast.auth.request import lookup, lookup_rows, single_valued
 from bast.auth.tokens import hash_token
 from bast.doors import API_KEY_HEADER
 from bast.errors import InvalidInput, Unauthenticated
-from bast.hooks import Caller, CallerDenied, CallerStep, get_hooks
+from bast.hooks import Caller, CallerDenied, CallerStep, CredentialRefused, get_hooks
 from bast.models.base import Model
 from bast.models.fields import field
 from bast.settings import Settings
@@ -90,6 +90,12 @@ def _invalid_token() -> Unauthenticated:
     return Unauthenticated("Invalid MCP token")
 
 
+def _refused_token(name: str) -> CredentialRefused:
+    """`_invalid_token` for a token whose secret matched (expired, or its user inactive): the client sees the
+    same error; the audit entry of the refusal names the token."""
+    return CredentialRefused("Invalid MCP token", name)
+
+
 class PersonalTokenStep:
     """The MCP door's caller step (`bast.hooks.CallerStep`) with the `auth` feature: a personal MCP token, or
     else the REST caller steps (`inner`).
@@ -103,7 +109,8 @@ class PersonalTokenStep:
     touch personal tokens: it is never read here.
 
     In order: the secret (`hmac.compare_digest` of its hash), the expiry, the account: any of them wrong is
-    `Unauthenticated`, "Invalid MCP token". Then the organization header: if sent, it must name the token's
+    `Unauthenticated`, "Invalid MCP token" (`CredentialRefused` once the secret matched). Every refusal after
+    the secret matched carries the token's name, so its audit entry names the token. Then the organization header: if sent, it must name the token's
     organization (`CallerDenied`, "This token belongs to another organization"; not an organization id, or
     sent twice: `InvalidInput`). Then the membership (`CallerDenied`, "You are not a member of this
     organization"). A personal token with an `X-API-Key` header, or either header sent twice, is
@@ -141,9 +148,9 @@ class PersonalTokenStep:
         if not hmac.compare_digest(hash_token(token), row.secret_hash):
             raise _invalid_token()
         if row.expires_at is not None and row.expires_at <= utcnow():
-            raise _invalid_token()
+            raise _refused_token(row.name)
         if not row.is_active:
-            raise _invalid_token()
+            raise _refused_token(row.name)
         actor = Actor(type="user", id=str(row.user_id))
         if not organizations:
             roles = frozenset(r.role for r in rows if r.role is not None)
@@ -153,9 +160,9 @@ class PersonalTokenStep:
         org_id: int = row.organization_id
         claimed = claimed_organization(headers, self._settings)
         if claimed is not None and claimed != org_id:
-            raise CallerDenied("This token belongs to another organization", actor)
+            raise CallerDenied("This token belongs to another organization", actor, credential=row.name)
         if row.role is None:
-            raise CallerDenied("You are not a member of this organization", actor)
+            raise CallerDenied("You are not a member of this organization", actor, credential=row.name)
         return Caller(Actor(type="user", id=actor.id, roles=frozenset({row.role})), org_id, credential=row.name)
 
 

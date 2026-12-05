@@ -5,14 +5,30 @@ leave it empty.
 """
 
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
 import pytest
 
 from bast import Action, Bast, Context, Settings
+from bast._context import context
 from bast.auth import issue_access_token
-from tests.support.mcp_tokens import World, bearer, built, database_url, entries, make_token, make_world, quick, token_shop
+from bast.mcp.tokens import new_mcp_token
+from bast.organizations import Membership
+from tests.support.mcp_tokens import (
+    SYSTEM,
+    World,
+    bearer,
+    built,
+    database_url,
+    deactivate,
+    entries,
+    make_token,
+    make_world,
+    quick,
+    token_shop,
+)
 
 NAME = "Ada's Claude"
 
@@ -112,3 +128,50 @@ async def test_a_refused_token_is_audited_without_a_credential(shop: Bast, world
     [entry] = await entries("token_audit_write")
     assert entry.outcome == "denied"
     assert entry.credential is None
+
+
+# --- refusals after the token's secret matched name the token (final review I1) ---------------------------
+
+
+async def _refused_entry(shop: Bast, headers: dict[str, str], code: str) -> tuple[str, str, str | None, str | None]:
+    result = await quick(shop, headers, "token_audit_write")
+    assert result["code"] == code, result
+    [entry] = await entries("token_audit_write")
+    return entry.outcome, entry.via, entry.error, entry.credential
+
+
+async def test_token_used_with_another_organizations_header_is_audited_with_its_name(shop: Bast, world: World) -> None:
+    token = await make_token(world.ada, world.org_a, name=NAME)
+    entry = await _refused_entry(shop, bearer(token, world.org_b), "forbidden")
+    assert entry == ("denied", "tool", "PolicyDenied", NAME)
+
+
+async def test_former_members_token_is_audited_with_its_name(shop: Bast, world: World) -> None:
+    token = await make_token(world.ada, world.org_a, name=NAME)
+    async with context(actor=SYSTEM, org=world.org_a):
+        await (await Membership.where(user_id=world.ada).first_or_fail()).delete()
+    entry = await _refused_entry(shop, bearer(token), "forbidden")
+    assert entry == ("denied", "tool", "PolicyDenied", NAME)
+
+
+async def test_expired_token_is_audited_with_its_name(shop: Bast, world: World) -> None:
+    expired = datetime.now(UTC) - timedelta(microseconds=1)
+    token = await make_token(world.ada, world.org_a, name=NAME, expires_at=expired)
+    entry = await _refused_entry(shop, bearer(token), "unauthenticated")
+    assert entry == ("denied", "tool", "Unauthenticated", NAME)
+
+
+async def test_inactive_users_token_is_audited_with_its_name(shop: Bast, world: World) -> None:
+    token = await make_token(world.ada, world.org_a, name=NAME)
+    await deactivate(world.ada)
+    entry = await _refused_entry(shop, bearer(token), "unauthenticated")
+    assert entry == ("denied", "tool", "Unauthenticated", NAME)
+
+
+async def test_token_whose_secret_does_not_match_is_audited_without_a_name(shop: Bast, world: World) -> None:
+    good = await make_token(world.ada, world.org_a, name=NAME)
+    wrong_secret = good[:-1] + ("A" if good[-1] != "A" else "B")
+    for token in (wrong_secret, new_mcp_token()[0]):
+        assert (await quick(shop, bearer(token), "token_audit_write"))["code"] == "unauthenticated"
+    found = await entries("token_audit_write")
+    assert [(entry.outcome, entry.credential) for entry in found] == [("denied", None), ("denied", None)]

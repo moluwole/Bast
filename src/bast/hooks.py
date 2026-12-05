@@ -35,7 +35,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from bast._context import ANONYMOUS, Actor, RequestJoin
-from bast.errors import BastError, ConfigurationError, PolicyDenied
+from bast.errors import BastError, ConfigurationError, PolicyDenied, Unauthenticated
 
 if TYPE_CHECKING:
     from starlette.datastructures import Headers
@@ -81,11 +81,24 @@ class Caller:
 
 
 class CallerDenied(PolicyDenied):
-    """PolicyDenied for a caller whose credentials were valid: `actor` is who they are."""
+    """PolicyDenied for a caller whose credentials were valid: `actor` is who they are, and `credential` the
+    name of the credential they presented when it has one worth recording (`Caller.credential`), for the
+    audit entry of the refusal. Neither reaches the client."""
 
-    def __init__(self, message: str, actor: Actor) -> None:
+    def __init__(self, message: str, actor: Actor, *, credential: str | None = None) -> None:
         super().__init__(message)
         self.actor = actor
+        self.credential = credential
+
+
+class CredentialRefused(Unauthenticated):
+    """Unauthenticated for a named credential that was found and whose secret matched, but that may not be
+    used (expired, or its user inactive): `credential` is its name, for the audit entry of the refusal. The
+    client sees only the message, the same as for an unknown credential."""
+
+    def __init__(self, message: str, credential: str) -> None:
+        super().__init__(message)
+        self.credential = credential
 
 
 class CallerStep(Protocol):

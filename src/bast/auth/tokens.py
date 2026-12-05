@@ -10,6 +10,7 @@ from typing import Any, Final
 import jwt
 
 from bast.errors import ConfigurationError, Unauthenticated
+from bast.keys import candidate_keys, derived_key
 from bast.settings import get_settings
 
 ALGORITHM: Final = "HS256"
@@ -26,11 +27,15 @@ _API_KEY_RE: Final = re.compile(
 _USER_ID_RE: Final = re.compile(r"[1-9][0-9]{0,17}")
 
 
-def _signing_key() -> str:
-    key = get_settings().app_key
+AUTH_KEY_LABEL: Final = b"bast.auth"
+"""The label the access token key is derived under (see `bast.keys`)."""
+
+
+def _signing_key() -> bytes:
+    key = derived_key(AUTH_KEY_LABEL)
     if key is None:
         raise ConfigurationError("APP_KEY is not set: it signs access tokens")
-    return key.get_secret_value()
+    return key
 
 
 GENERATION_CLAIM: Final = "gen"
@@ -70,16 +75,26 @@ def decode_access_claims(token: str) -> tuple[int, int]:
     """(user id, session generation) of a valid access token; `Unauthenticated` for anything else (a token
     without a generation included: it was issued before generations, and is refused). Like
     `decode_access_token`, it does not look at the account: compare the generation with the user row's."""
-    try:
-        claims: dict[str, Any] = jwt.decode(  # pyright: ignore[reportUnknownMemberType]
-            token,
-            _signing_key(),
-            algorithms=[ALGORITHM],
-            options={"require": ["exp", "iat", "sub", GENERATION_CLAIM]},
-            leeway=0,
-        )
-    except jwt.PyJWTError:
-        raise Unauthenticated("Invalid or expired access token") from None
+    keys = candidate_keys(AUTH_KEY_LABEL)
+    if not keys:
+        raise ConfigurationError("APP_KEY is not set: it signs access tokens")
+    claims: dict[str, Any] | None = None
+    for key in keys:
+        try:
+            claims = jwt.decode(  # pyright: ignore[reportUnknownMemberType]
+                token,
+                key,
+                algorithms=[ALGORITHM],
+                options={"require": ["exp", "iat", "sub", GENERATION_CLAIM]},
+                leeway=0,
+            )
+            break
+        except jwt.InvalidSignatureError:
+            continue  # signed by another key: try the next; any other failure is final
+        except jwt.PyJWTError:
+            raise Unauthenticated("Invalid or expired access token") from None
+    if claims is None:
+        raise Unauthenticated("Invalid or expired access token")
     sub = claims.get("sub")
     generation = claims.get(GENERATION_CLAIM)
     if (

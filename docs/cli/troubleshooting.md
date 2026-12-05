@@ -349,8 +349,9 @@ built-in mail transports are `console`, `memory`, `smtp`, `mailgun`, `resend`, `
 Error: APP_KEY is already set in .env; pass --force to replace it (this invalidates tokens).
 ```
 
-**Fix.** Pass `--force` only if you mean to replace the key. Read
-[rotating `APP_KEY`](../deployment/configuration.md#rotating-app_key) first.
+**Fix.** `--force` replaces the key and keeps no copy of the old one, so what it signed is refused. To
+change a key in a running system, use [`key:rotate`](commands.md#keyrotate) instead: see
+[rotating `APP_KEY`](../deployment/configuration.md#rotating-app_key).
 
 ## The server
 
@@ -432,6 +433,16 @@ Error: No parked job with that id
 that finished, is not parked.
 
 **Fix.** Copy the id from `panther jobs:failed`.
+
+`jobs:retry` says something else when the id is parked but cannot be queued:
+
+```text
+Error: Job ID is parked, but its entry is not a job envelope: it cannot be retried (or resealed), as there is no job to run
+Error: Job ID is no longer parked: someone else already queued it again (or removed it) meanwhile
+```
+
+The first is an entry a worker could not read: there is nothing to run. The second means another
+command queued the job between the check and the write; `panther jobs:failed` shows where it is now.
 
 ### Bad option values
 

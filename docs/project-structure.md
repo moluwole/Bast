@@ -162,9 +162,10 @@ name in `.env`.
 - **`.gitignore`** already lists `.env`, `.venv/`, `__pycache__/` and `*.db` (SQLite database
   files).
 
-To replace the key, run `panther generate:key --force`. Access tokens and links signed with the
-old key stop working, but users are not signed out: their refresh tokens still work. See
-[Configuration](configuration.md#app_key).
+To change the key, run `panther key:rotate`: a planned rotation keeps tokens and links working. See
+[Rotating `APP_KEY`](deployment/configuration.md#rotating-app_key). `panther generate:key --force`
+replaces it and keeps no copy of the old one, so what it signed is refused (users are not signed out:
+their refresh tokens still work).
 
 ## Folders that appear later
 

@@ -202,8 +202,10 @@ addresses, attachments) as AES-256-GCM ciphertext under a key derived from `APP_
 can read Redis cannot read a reset token or a body, and a parked mail job keeps only ciphertext. A
 ciphertext that does not decrypt parks the job at once, with no retries. And so `mail` with `jobs`
 needs `APP_KEY` (at least 32 bytes; `panther generate:key`) and `Bast[jobs]` (which installs
-`cryptography`): startup stops without them. Rotating `APP_KEY` leaves queued mail unreadable as
-well as unsigned, so drain the `mail` queue first.
+`cryptography`): startup stops without them. A planned rotation does not strand queued mail: a message sealed with a
+previous or staged key still opens, and `panther key:reseal` seals waiting messages again with
+`APP_KEY`. Only a leaked key leaves it unreadable, until you review the job with `panther jobs:reseal`
+(which asks for the old key). See [Rotating `APP_KEY`](../deployment/configuration.md#rotating-app_key).
 
 ## Writing a transport
 
@@ -255,7 +257,8 @@ under [`auth`](auth.md#password-reset).
 - **Secrets stay out of logs and errors**: bodies, attachments, keys, passwords and URLs with
   credentials are never logged (see above). The console mailer logs only recipients and subject.
 - **Queued mail is encrypted and signed** with a key derived from `APP_KEY`; keep Redis private
-  anyway. Rotating `APP_KEY` makes queued mail unreadable: drain the `mail` queue first.
+  anyway. A planned rotation keeps queued mail readable (the old key goes in `APP_KEY_PREVIOUS`); a leaked key does
+  not: see [Rotating `APP_KEY`](../deployment/configuration.md#rotating-app_key).
 - **Provider endpoints must be `https`**, so keys and signatures do not travel in the clear. Plain
   `http` is allowed only to this machine, for a local fake.
 - **SMTP never sends credentials without TLS.**

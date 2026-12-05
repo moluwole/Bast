@@ -60,7 +60,7 @@ def _bounded_lock_waits(dbapi_connection: Any, connection_record: Any) -> None:
 
 event.listen(Pool, "connect", _bounded_lock_waits)
 
-ENVIRONMENT_CLEARED: Final = ("DEBUG", "GRAPHQL_IDE")
+ENVIRONMENT_CLEARED: Final = ("DEBUG", "GRAPHQL_IDE", "APP_KEY_NEXT", "APP_KEY_PREVIOUS")
 """Environment variables the `settings` fixture removes for every test: they change what the app serves."""
 
 REDIS_PREFIX: Final = "bast:test:"

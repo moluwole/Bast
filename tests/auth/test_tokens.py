@@ -1,6 +1,7 @@
 """Passwords, access tokens, opaque tokens and API key material."""
 
 import hashlib
+import hmac
 import time
 
 import jwt
@@ -20,9 +21,10 @@ from bast.errors import Unauthenticated
 from bast.settings import Settings
 
 
-def _key(settings: Settings) -> str:
+def _key(settings: Settings) -> bytes:
+    """The key access tokens are signed with: derived from APP_KEY for "bast.auth"."""
     assert settings.app_key is not None
-    return settings.app_key.get_secret_value()
+    return hmac.new(settings.app_key.get_secret_value().encode(), b"bast.auth", hashlib.sha256).digest()
 
 
 def test_access_token_roundtrip() -> None:
@@ -71,7 +73,7 @@ def test_alg_none_rejected() -> None:
 
 def test_other_hmac_alg_rejected(settings: Settings) -> None:
     now = int(time.time())
-    secret = _key(settings).ljust(64, "x")
+    secret = _key(settings).ljust(64, b"x")
     token = jwt.encode({"sub": "42", "iat": now, "exp": now + 60, "typ": "access"}, secret, algorithm="HS512")
     with pytest.raises(Unauthenticated):
         decode_access_token(token)
@@ -161,19 +163,19 @@ def test_an_access_token_without_a_session_generation_is_refused() -> None:
 
     import jwt as _jwt
 
-    from bast.auth.tokens import decode_access_claims
-    from bast.settings import get_settings
+    from bast.auth.tokens import AUTH_KEY_LABEL, decode_access_claims
+    from bast.keys import derived_key
 
-    key = get_settings().app_key
+    key = derived_key(AUTH_KEY_LABEL)
     assert key is not None
     now = int(_time.time())
     for extra in ({}, {"gen": "1"}, {"gen": -1}, {"gen": True}):
         token = _jwt.encode(  # pyright: ignore[reportUnknownMemberType]
-            {"sub": "42", "iat": now, "exp": now + 60, "typ": "access", **extra}, key.get_secret_value(), algorithm="HS256"
+            {"sub": "42", "iat": now, "exp": now + 60, "typ": "access", **extra}, key, algorithm="HS256"
         )
         with pytest.raises(Unauthenticated):
             decode_access_claims(token)
     good = _jwt.encode(  # pyright: ignore[reportUnknownMemberType]
-        {"sub": "42", "iat": now, "exp": now + 60, "typ": "access", "gen": 2}, key.get_secret_value(), algorithm="HS256"
+        {"sub": "42", "iat": now, "exp": now + 60, "typ": "access", "gen": 2}, key, algorithm="HS256"
     )
     assert decode_access_claims(good) == (42, 2)

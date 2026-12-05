@@ -95,7 +95,8 @@ async def start_verification(user: User, email: str) -> None:
     """Mail `email` a new verification link for `user`, in the current action.
 
     The mail is queued first, then the user's earlier unused tokens for `email` are marked used (only the newest
-    link works) and a new row is written. A mail that cannot be queued raises before any write. `email` must be an address stored in the database."""
+    link works) and a new row is written. A mail that cannot be queued raises before any write.
+    `email` must be an address stored in the database."""
     ctx = current_context()
     now = utcnow()
     plaintext, token_hash = new_opaque_token()

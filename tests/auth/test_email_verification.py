@@ -15,11 +15,11 @@ from bast.actions import spec_for
 from bast.app import Bast
 from bast.audit import AuditEntry
 from bast.auth import ConfirmEmail, EmailVerification, RefreshToken, User, decode_access_token, hash_token
-from bast.auth.actions import Refresh, RegisterWithoutOrganizations
+from bast.auth.actions import Login, Refresh, RegisterWithoutOrganizations
 from bast.auth.models import email_verified
 from bast.auth.verification import RequestEmailVerification
 from bast.database import Database
-from bast.errors import ConfigurationError, InvalidInput, Unauthenticated
+from bast.errors import ConfigurationError, InvalidInput, PolicyDenied, Unauthenticated
 from bast.hooks import get_hooks
 from bast.pipeline import run_action
 from bast.settings import Settings
@@ -191,7 +191,12 @@ async def test_required_register_without_organizations_returns_no_tokens(
 async def test_url_template_used_in_mail(
     database: Database, settings: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    use(settings, monkeypatch, email_verification="optional", email_verification_url="https://app.test/verify?token={token}")
+    use(
+        settings,
+        monkeypatch,
+        email_verification="optional",
+        email_verification_url="https://app.test/verify?token={token}",
+    )
     await register()
     [mail] = outbox()
     match = re.search(r"https://app\.test/verify\?token=(\S+)", mail.text or "")
@@ -444,3 +449,49 @@ async def test_mail_queued_before_a_failed_write_is_not_delivered(
     assert outbox() == []
     async with context(actor=SYSTEM, org=None):
         assert await User.query().count() == 0
+
+
+# --- Login and Refresh under `required` ------------------------------------------------------------
+
+
+async def _login(password: str = PASSWORD, email: str = "owner@example.com") -> dict[str, Any]:
+    return await run(Login, {"email": email, "password": password})
+
+
+async def test_required_login_unverified_refused(
+    database: Database, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _registered_token(settings, monkeypatch)  # registered under optional: unverified
+    use(settings, monkeypatch, email_verification="required")
+    with pytest.raises(PolicyDenied, match="Email address not verified"):
+        await _login()
+    # Only the right password learns the account is unverified.
+    with pytest.raises(Unauthenticated, match="Invalid email or password"):
+        await _login("wrong password entirely")
+
+
+@pytest.mark.parametrize("value", [True, None])
+async def test_required_login_verified_and_null_ok(
+    database: Database, settings: Settings, monkeypatch: pytest.MonkeyPatch, value: bool | None
+) -> None:
+    await _registered_token(settings, monkeypatch)
+    await _set_verified("owner@example.com", value)
+    use(settings, monkeypatch, email_verification="required")
+    assert "access_token" in await _login()
+
+
+async def test_optional_login_unverified_ok(
+    database: Database, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _registered_token(settings, monkeypatch)
+    assert (await _stored()).email_verified is False
+    assert "access_token" in await _login()
+
+
+async def test_switch_to_required_refuses_refresh(
+    database: Database, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result, _ = await _registered_token(settings, monkeypatch)
+    use(settings, monkeypatch, email_verification="required")
+    with pytest.raises(Unauthenticated, match="Invalid or expired refresh token"):
+        await run(Refresh, {"refresh_token": result["refresh_token"]})

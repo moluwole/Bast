@@ -33,7 +33,7 @@ from sqlalchemy import CursorResult, Select, or_, select, update
 
 from bast.actions import Action
 from bast.database.dialect import for_update
-from bast.auth.models import ApiKey, PasswordReset, RefreshToken, User, UserRole
+from bast.auth.models import ApiKey, PasswordReset, RefreshToken, User, UserRole, email_verified
 from bast.auth.passwords import hash_password, verify_password
 from bast.auth.tokens import hash_token, issue_access_token, new_api_key, new_opaque_token
 from bast._context import Context, system
@@ -372,6 +372,9 @@ class Login(Action):
         locked = await locked_user(ctx, user.id)
         if locked is None or locked.password_hash != verified_hash or not locked.is_active:
             raise Unauthenticated(_BAD_CREDENTIALS)
+        # Only after the password verified, so a wrong password never learns the account is unverified.
+        if get_settings().email_verification == "required" and not email_verified(locked):
+            raise PolicyDenied("Email address not verified")
         return await _issue_tokens(locked)
 
 
@@ -428,6 +431,8 @@ class Refresh(Action):
             raise Unauthenticated(_BAD_REFRESH)
         if (token.generation or 0) != generation_of(user):
             raise Unauthenticated(_BAD_REFRESH)  # issued before the user was signed out everywhere
+        if get_settings().email_verification == "required" and not email_verified(user):
+            raise Unauthenticated(_BAD_REFRESH)  # switched to `required` after this session began
         table = RefreshToken.__table__
         result = await ctx.session.execute(
             update(table)

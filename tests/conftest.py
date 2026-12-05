@@ -1,8 +1,8 @@
 import os
 import sys
 from collections.abc import AsyncIterator, Iterator
-from pathlib import Path
 from importlib import import_module
+from pathlib import Path
 from types import ModuleType
 from typing import Any, Final, cast
 

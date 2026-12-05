@@ -3,8 +3,8 @@ enqueue; names and states only, never ids, inputs or an exception's message."""
 
 import asyncio
 import sys
-from importlib import import_module
 from collections.abc import AsyncIterator
+from importlib import import_module
 from typing import Any
 
 import pytest
@@ -101,12 +101,13 @@ async def test_failed_job(build: Any, otel: Telemetry) -> None:
 
 async def test_enqueued_counter(build: Any, otel: Telemetry) -> None:
     build(["observability", "jobs"])
+    before = points(otel, "bast.jobs.enqueued", "obs_succeeds")  # cumulative across the process: compare the delta
     await dispatch("ObsSucceeds")
     await dispatch("ObsSucceeds")
-    enqueued = points(otel, "bast.jobs.enqueued", "obs_succeeds")
-    assert len(enqueued) == 1
-    assert enqueued[0].value >= 2  # cumulative across the process; the attribute set is what matters
-    assert dict(enqueued[0].attributes) == {"bast.job": "obs_succeeds"}
+    after = points(otel, "bast.jobs.enqueued", "obs_succeeds")
+    assert len(after) == 1
+    assert dict(after[0].attributes) == {"bast.job": "obs_succeeds"}
+    assert after[0].value - (before[0].value if before else 0) == 2
 
 
 async def test_no_ids_in_metric_attributes(build: Any, otel: Telemetry) -> None:
@@ -125,7 +126,7 @@ async def test_no_ids_in_metric_attributes(build: Any, otel: Telemetry) -> None:
 
 
 async def test_jobs_without_feature_unchanged(build: Any, otel: Telemetry) -> None:
-    jobs_runtime.instruments = None
+    jobs_runtime.set_instruments(None)
     build(["jobs"])
     await dispatch("ObsSucceeds")
     assert (await run_worker(1))[0].endswith(" succeeded attempts=1")

@@ -72,10 +72,14 @@ async def log_calls(call: ActionCall, call_next):
 ```
 
 ```python title="app.py"
+import logging
+
 from starlette.middleware.gzip import GZipMiddleware
 
 from bast import Bast, Middleware
 from middleware import RequestId, log_calls
+
+logging.basicConfig(level=logging.INFO)  # show INFO records; see "Logging and health checks"
 
 app = Bast(
     modules=["actions"],
@@ -91,8 +95,12 @@ Every response now carries an `x-request-id` header, large responses are compres
 door runs is logged:
 
 ```text
-INFO shop: greet via rest by anonymous None took 0.000s
+INFO:shop:greet via rest by anonymous None took 0.000s
 ```
+
+Without a logging configuration Python drops `INFO` records, so `logging.basicConfig` above is what makes
+the line appear. For a real deployment, configure logging as [Logging and health
+checks](../deployment/observability.md#configure-logging) shows.
 
 Start it as any other app: `panther run`. There is no wrapper object and no second entry point.
 
@@ -138,7 +146,9 @@ Middleware(GZipMiddleware, minimum_size=1000)              # GZipMiddleware(app,
 Middleware(BodyLimit, doors=("rest",), max_bytes=1_000_000)  # only for REST paths
 ```
 
-`doors` is Bast's own keyword: it is never passed to the class. Every other keyword is.
+`doors` is Bast's own keyword: it is never passed to the class. Every other keyword is. A `Middleware`
+shows its options by name only, as in `Middleware(Session, secret_key=...)`, so an error message naming
+it never prints an option's value.
 
 ### Order
 
@@ -191,6 +201,13 @@ that strips a prefix) is matched correctly.
 
 ## Action middleware
 
+!!! warning "Action middleware cannot filter or refuse a write's result"
+    It sees a call before the action runs, not the result after. It cannot filter or replace what an
+    action returns, and a refusal raised **after** `call_next()` on an action that writes is only logged:
+    the write has committed, so its result is answered. On a read (`mutates = False`) a late refusal is
+    answered, since nothing was committed. Checks on what an action may return belong in its
+    [policy](../policies.md) and the action itself.
+
 An action middleware is an `async def` function (or an object whose `__call__` is one) taking two
 positional arguments, the call and `call_next`:
 
@@ -211,6 +228,10 @@ Its type, for annotations, is `bast.CallNext`; the type of a whole action middle
 **Order:** the first listed is the outermost. Feature action middleware (`Hooks.action_middleware`, in
 the order the features are installed) sits outside all of yours.
 
+**One set per process:** action middleware is installed process-wide, like Bast's other hooks. Building a
+`Bast(...)` installs its list, so when one process builds several apps, the last one built wins, for all of
+them. Build one app per process (as `panther run` does).
+
 ### What a call carries
 
 `ActionCall` is a frozen dataclass, imported from `bast`:
@@ -221,9 +242,9 @@ the order the features are installed) sits outside all of yours.
 | `via` | The door: `"rest"`, `"graphql"` or `"tool"` (MCP) |
 | `actor` | The resolved caller, an `Actor` (`type`, `id`, `roles`) |
 | `organization_id` | The organization the call acts in, or `None` |
-| `headers` | The request's headers, read-only, with lower-case names |
-| `client` | The client's address as the server saw it, or `None`. No proxy header is read, so behind a proxy it is the proxy's address |
-| `input` | The raw input as the door read it, read-only. Nested values are not frozen: do not change them |
+| `headers` | The request's headers, read-only, with lower-case names. Left out of `repr(call)` |
+| `client` | The client's address as the ASGI server reported it, or `None`. Bast reads no proxy header; see [Security considerations](#security-considerations) |
+| `input` | The raw input as the door read it, read-only. Nested values are not frozen: do not change them. Left out of `repr(call)` |
 
 ### Where it runs, and where it does not
 
@@ -251,8 +272,10 @@ storage links or for `/health`. Use request middleware for those requests.
   answers it exactly as it answers the same error from the pipeline (a `403` with
   `{"error": {"code": "forbidden", ...}}` over REST). A refusal from action middleware is **not
   audited**: nothing was attempted, as with invalid input.
-- **A refusal raised after `call_next()` is too late.** The action has already committed and been
-  audited as succeeded, so the error is only logged, and the action's real result is answered.
+- **A refusal raised after `call_next()` is too late for a write.** An action that writes has already
+  committed and been audited as succeeded, so the error is only logged, and the action's real result is
+  answered. On a read (an action declared `mutates = False`) nothing was committed, so a `BastError`
+  raised after `call_next()` is answered as the refusal. Refuse before `call_next()` either way.
 
 ```python
 import os
@@ -269,15 +292,17 @@ async def read_only_switch(call: ActionCall, call_next):
 
 ### When the rules are broken
 
-Bast enforces the rules so that a committed write is never answered as a failure:
+Bast enforces the rules so that a committed write is never answered as a failure. The error log line
+names the middleware, the action and the actor's type and id.
 
 | What the middleware did | What happens |
 |---|---|
 | Raised before `call_next()` | The door answers the error. A `BastError` is a refusal; any other exception is a 500 |
 | Returned without calling `call_next()` | Nothing ran. A `ConfigurationError` is logged and the caller gets a 500 |
 | Caught the action's error and returned anything | The action already failed, rolled back and was audited. A `ConfigurationError` is logged and the caller gets a 500 |
-| Called `call_next()` a second time | The second call raises a `ConfigurationError` at once, before the action runs again. Raised after the first call succeeded, it is logged and the real result answered |
-| Raised any exception after a successful `call_next()` (a refusal, a failing log call in `finally`) | Logged as an error; the action's real result is answered |
+| Called `call_next()` a second time | The second call raises a `ConfigurationError` at once, before the action runs again. Raised after the first call succeeded, it is treated as the next row says |
+| Raised a `BastError` after a successful `call_next()` (a late refusal, the second-call error) | On a write: logged as an error, and the action's real result is answered. On a read (`mutates = False`): the door answers the error (a `ConfigurationError` is a 500) |
+| Raised any other exception after a successful `call_next()` (a failing log call in `finally`) | Logged as an error; the action's real result is answered |
 | Returned a different value after a successful `call_next()` | Logged as an error; the action's real result is answered |
 
 A task cancellation is never caught: it always propagates.
@@ -289,6 +314,28 @@ middleware runs **while the request holds a database connection**. Keep it quick
 counter, a log line, a span. It runs outside the action's context, and it **must not open
 `bast.context(...)`**: that would take a second connection from the pool while the request holds one,
 and under load the pool runs dry. Middleware that needs the database is not supported yet.
+
+A slow middleware holds that connection for as long as it waits. Put a time limit on any call it makes
+outside the process (a Redis counter, a remote check), so that a slow service cannot hold connections
+until the pool runs dry:
+
+```python
+import asyncio
+
+from bast import ActionCall, PolicyDenied
+from limits import counter  # your own Redis-backed counter
+
+
+async def limit_calls(call: ActionCall, call_next):
+    try:
+        async with asyncio.timeout(0.05):  # 50 ms, then stop waiting for the counter
+            allowed = await counter.allow(call.actor.id)
+    except TimeoutError:
+        allowed = True  # fail open on a slow counter; set it False to fail closed
+    if not allowed:
+        raise PolicyDenied("Too many requests")
+    return await call_next()
+```
 
 ## Middleware from a feature
 
@@ -332,11 +379,20 @@ app = Bast(
 
 - Middleware runs before the pipeline, so nothing it does is audited and no policy sees it. Do not move
   permission checks into it: a refusal there leaves no audit entry.
-- `call.client` is the address the server saw. Behind a proxy it is the proxy's address, so a limit keyed
-  on it limits everyone at once. Bast reads no `X-Forwarded-For` header for you.
+- `call.client` is the client address the ASGI server put in the request. Bast reads no
+  `X-Forwarded-For` header itself, but the server (or a request middleware) may: if it is set to trust
+  proxy headers, `call.client` is the address those headers name; if not, behind a proxy it is the
+  proxy's address, and a limit keyed on it limits everyone at once. A limit keyed on IP is only as good
+  as that setting: trust forwarded headers from your own proxy only, or a client can choose its address.
+- A `doors=` middleware matches the path as the request reaches it. A middleware listed **after** it
+  (inside it) that rewrites `scope["path"]` can route around it: rewrite `/old/orders` to `/api/orders`
+  and an outer `doors=("rest",)` check saw `/old/orders`, skipped, and the request still reaches the REST
+  door. List any path-rewriting middleware first, outside every scoped check you rely on.
 - `call.headers` includes `authorization`. Do not log the headers whole.
 - `call.input` is the raw input, before validation and before [redaction](audit.md). Do not log it
   whole either: it may hold passwords and tokens.
+- `repr(call)` (and so `logger.info("%r", call)`) leaves out `headers` and `input`, but logging
+  `call.headers` or `call.input` directly still writes them out in full.
 - A request middleware sees every request body and response before Bast does. Use classes you trust.
 
 ## Limitations
@@ -363,7 +419,9 @@ app = Bast(
 | `config/app.py: middleware must be a list, got ...` | a single class, not a list | wrap it in a list |
 | A 500 and `action middleware NAME returned without calling call_next()` in the log | a code path that returns early | raise a `BastError` to refuse, or call `call_next()` |
 | A 500 and `action middleware NAME swallowed the action's error` in the log | `except` without re-raising | re-raise the error |
-| `action middleware NAME raised after the action succeeded; the action's result was used` in the log | an error after `call_next()`, such as a late refusal or a failing log call | refuse before `call_next()`; make the code after it unable to fail |
+| `action middleware NAME raised after action ACTION succeeded (actor TYPE ID); the action's result was used` in the log | an error after `call_next()` on a write, such as a late refusal, or a failing log call on any action | refuse before `call_next()`; make the code after it unable to fail |
+| `middleware must be a list of middleware classes, got ...` or `action_middleware must be a list of async functions, got ...` | a single entry given bare: `middleware=RequestId` | wrap it in a list: `middleware=[RequestId]` |
+| `middleware entry Middleware(...) failed to build: ...` | the middleware's constructor raised (a wrong option name, say) | fix the options; the original error is chained |
 
 ## Related
 

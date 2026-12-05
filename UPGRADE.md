@@ -68,6 +68,9 @@ and someone else may have registered the address first. Now the caller must prov
 - **An invitation works once.** If two accepts of the same invitation run at the same time, one succeeds and
   the other gets `Invalid or expired invitation`.
 - An existing account's email verification is unchanged by accepting.
+- **Limited out of the box:** with the `rate_limits` feature on, `accept_invitation` is limited (20 a minute
+  per address; 10 an hour per invitation token), because the password proof makes it a guessing door. See
+  [the built-in auth limits](docs/features/rate-limiting.md#the-built-in-auth-limits).
 
 See [Invitations](docs/features/organizations.md#invitations).
 

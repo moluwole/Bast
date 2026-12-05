@@ -11,13 +11,13 @@ from pydantic import SecretStr
 from sqlalchemy import event
 from sqlalchemy.pool import Pool
 
-from bast.database import engine as bast_db
 from bast import settings as bast_settings
 from bast import actions, events, hooks, policies
 from bast import audit as _audit  # noqa: F401  # registers the built-in models and actions before any snapshot
 from bast import auth as _auth  # noqa: F401
 from bast import organizations as _organizations  # noqa: F401
 from bast.app import Bast
+from bast.database import engine as bast_db
 from bast.models import registry
 from bast.models.base import Model
 from bast.modules import install_modules

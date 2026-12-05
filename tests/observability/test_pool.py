@@ -3,12 +3,14 @@ for a pool that cannot say (SQLite's default) or an app with no database yet, an
 
 from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlalchemy.pool import AsyncAdaptedQueuePool
 
 from bast import Bast
+from bast.errors import ConfigurationError
 from bast.database.engine import create_engine
 from bast.observability.pool import register_pool_gauge
 from bast.settings import Settings
@@ -101,12 +103,26 @@ async def test_app_gauge_reads_the_engine_installed_after_it(otel: Telemetry, tm
         async with engine.connect():
             assert states(otel)["in_use"] == 1
     finally:
-        app.database.engine = original  # this app's gauge stays registered for the process: leave it silent
+        app.database.engine = original
         await engine.dispose()
         await original.dispose()
+        register_pool_gauge(lambda: None)  # the app's reader stays registered: leave the gauge reading nothing
 
 
 async def test_app_without_database_reports_nothing(otel: Telemetry, current: Current) -> None:
     register_pool_gauge(current)  # nothing to read: building an app without `database` must not change that
     Bast(features=["observability"], settings=Settings(queue_driver="memory"))
     assert states(otel) == {}
+
+
+async def test_app_reader_returns_nothing_before_the_database_is_set(otel: Telemetry, tmp_path: Path) -> None:
+    """The reader the module registers meets an app whose `database` raises ConfigurationError: no points, no error."""
+    settings = Settings(database_url=sqlite_url(tmp_path), queue_driver="memory")
+    app = Bast(features=["observability", "database"], settings=settings)
+    await app.database.engine.dispose()
+    app_state: Any = app
+    app_state._database = None
+    with pytest.raises(ConfigurationError):
+        app.database  # noqa: B018
+    assert states(otel) == {}
+    register_pool_gauge(lambda: None)

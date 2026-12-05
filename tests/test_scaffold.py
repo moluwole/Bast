@@ -19,7 +19,8 @@ runner = CliRunner()
 SETTINGS = (
     "APP_NAME APP_KEY DEBUG DATABASE_URL MAIL_MAILER MAIL_HOST MAIL_PORT MAIL_USERNAME MAIL_PASSWORD "
     "MAIL_FROM_ADDRESS ACCESS_TOKEN_TTL REFRESH_TOKEN_TTL ORGANIZATION_HEADER MAX_PAGE_SIZE DEFAULT_PAGE_SIZE "
-    "GRAPHQL_MAX_DEPTH GRAPHQL_MAX_ROOT_FIELDS GRAPHQL_MAX_RELATION_LOADS GRAPHQL_IDE"
+    "GRAPHQL_MAX_DEPTH GRAPHQL_MAX_ROOT_FIELDS GRAPHQL_MAX_RELATION_LOADS GRAPHQL_IDE "
+    "CORS_ALLOWED_ORIGINS CORS_ALLOWED_METHODS CORS_ALLOWED_HEADERS CORS_EXPOSED_HEADERS CORS_MAX_AGE"
 ).split()
 
 SERVE = """
@@ -89,6 +90,14 @@ def test_new_project_starts_with_no_features_and_serves(tmp_path: Path, monkeypa
     assert stat.S_IMODE((root / ".env").stat().st_mode) == 0o600
     for setting in SETTINGS:
         assert re.search(rf"^(# )?{setting}=", env, re.M), setting
+    for line in (
+        "# CORS_ALLOWED_ORIGINS=",
+        "# CORS_ALLOWED_METHODS=GET,POST,PUT,PATCH,DELETE",
+        "# CORS_ALLOWED_HEADERS=Authorization,Content-Type",
+        "# CORS_EXPOSED_HEADERS=Retry-After",
+        "# CORS_MAX_AGE=600",
+    ):
+        assert re.search(rf"^{re.escape(line)}$", env, re.M), line  # CORS stays off, defaults shown
     ignored = (root / ".gitignore").read_text().split()
     assert {".env", ".venv/", "__pycache__/", "*.db"} <= set(ignored)
 

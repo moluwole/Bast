@@ -522,3 +522,7 @@ async def test_stored_envelopes_reads_queues_under_a_prefix_with_glob_characters
         assert [(stored.job_id, where) for stored, where in await driver.stored_envelopes()] == [("job-1", "ready")]
     finally:
         await driver.close()
+
+
+async def test_redis_driver_ping(redis_driver: RedisDriver) -> None:
+    assert await redis_driver.ping() is None

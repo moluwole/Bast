@@ -120,10 +120,30 @@ settings in your own code, call `bast.settings.get_settings()`.
 | `SPACES_ENDPOINT` | text | none | `storage` | A custom S3-compatible endpoint, such as MinIO |
 | `SPACES_PATH_STYLE` | true or false | `false` | `storage` | Put the bucket in the URL path, not the host name. For a MinIO endpoint without a domain |
 
+## CORS
+
+Closed until `CORS_ALLOWED_ORIGINS` names an origin. The four list settings take a comma-separated value or
+a JSON list. See [Call Bast from a browser (CORS)](../how-to/cors.md).
+
+| Variable | Type | Default | Used by | Description |
+|---|---|---|---|---|
+| `CORS_ALLOWED_ORIGINS` | list | empty | every app | The origins whose pages may read responses: an exact origin, a `https://*.example.com` pattern, or `*`. Empty means CORS is off. A malformed entry, a pattern under a shared-hosting domain (`https://*.github.io`), a non-ASCII host (use punycode), a trailing dot, a backslash or port 0 is refused at start-up. With CORS on, every response carries `Vary: Origin` |
+| `CORS_ALLOWED_METHODS` | list | `GET, POST, PUT, PATCH, DELETE` | every app | The methods a preflight may ask for. Each must be a header token; `*` is refused |
+| `CORS_ALLOWED_HEADERS` | list | `Authorization, Content-Type` | every app | The request headers a preflight may ask for. `ORGANIZATION_HEADER` is always allowed too. Add `X-API-Key` for a page that sends an API key. Each must be a header token; `*` is refused |
+| `CORS_EXPOSED_HEADERS` | list | `Retry-After` | every app | The response headers a page may read. Each must be a header token; `*` alone exposes every response header |
+| `CORS_MAX_AGE` | integer, 0 or more | `600` | every app | Seconds a browser may cache a preflight answer |
+
+## Observability
+
+| Variable | Type | Default | Used by | Description |
+|---|---|---|---|---|
+| `READY_TIMEOUT` | number above 0 | `2` | `observability` | Seconds `GET /ready` waits for each dependency check (database, Redis) before it answers `503`. `0`, a negative number, `nan` and `inf` are refused at start-up, for every app, with or without the feature |
+
 ## Which settings each feature needs
 
 | Feature | Needs |
 |---|---|
+| `observability` | Nothing (the `otel` extra must be installed) |
 | `database` | `DATABASE_URL` |
 | `auth` | `APP_KEY` of at least 32 bytes |
 | `organizations` | Nothing of its own (needs `auth`) |

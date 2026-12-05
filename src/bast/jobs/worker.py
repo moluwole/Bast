@@ -20,7 +20,7 @@ from typing import Final
 from bast.jobs.drivers import QueueDriver
 from bast.jobs.envelope import Envelope
 from bast.jobs.runner import run_one
-from bast.jobs.runtime import JobsRuntime
+from bast.jobs.runtime import JobsRuntime, current_instruments
 
 logger = logging.getLogger("bast.jobs")
 
@@ -65,14 +65,32 @@ async def reserve(
         return None, failures + 1
 
 
-async def finished_line(driver: QueueDriver, envelope: Envelope) -> str:
-    """`<name> <id> <state> attempts=<n>` for a job `run_one` has settled: never its inputs."""
+async def finished_status(driver: QueueDriver, envelope: Envelope) -> tuple[str, int]:
+    """`(state, attempts)` of a job `run_one` has settled; `("unknown", attempts so far)` if the status is unreadable."""
     try:
         status = await driver.get_status(envelope.job_id)
     except Exception:  # a status that cannot be read: the line still says the job ended
         status = None
-    state, attempts = ("unknown", envelope.attempt + 1) if status is None else (status.state, status.attempts)
+    return ("unknown", envelope.attempt + 1) if status is None else (status.state, status.attempts)
+
+
+def finished_line(envelope: Envelope, state: str, attempts: int) -> str:
+    """`<name> <id> <state> attempts=<n>` for a settled job: never its inputs."""
     return f"{clean(envelope.name)} {clean(envelope.job_id)} {state} attempts={attempts}"
+
+
+async def _settle(jobs: JobsRuntime, envelope: Envelope) -> str:
+    """Run `envelope` to its end and return its `finished_line`; with the `observability` feature, inside the job's
+    span, whose state is the one `finished_status` read (no second read)."""
+    instruments = current_instruments()
+    if instruments is None:
+        await run_one(jobs.driver, envelope, clock=jobs.clock)
+        return finished_line(envelope, *await finished_status(jobs.driver, envelope))
+    async with instruments.run(envelope) as job:
+        await run_one(jobs.driver, envelope, clock=jobs.clock)
+        state, attempts = await finished_status(jobs.driver, envelope)
+        job.state = state
+    return finished_line(envelope, state, attempts)
 
 
 async def work(
@@ -100,8 +118,7 @@ async def _loop(
                 await _pause(stop, error_delay(failures))
             continue
         try:
-            await run_one(jobs.driver, envelope, clock=jobs.clock)
-            line = await finished_line(jobs.driver, envelope)
+            line = await _settle(jobs, envelope)
         except Exception as exc:
             logger.error(
                 "Job %s (id %s) could not be settled: %s",

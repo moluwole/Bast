@@ -66,6 +66,7 @@ settings in your own code, call `bast.settings.get_settings()`.
 | `EMAIL_VERIFICATION_URL` | text | unset | `auth` with `mail` | The link mailed to verify an address. Must contain `{token}` exactly once and be an absolute `https` URL (plain `http` only to `localhost`, `127.0.0.1` or `[::1]`); an empty value reads as unset. Unset: the mail carries the bare token |
 | `EMAIL_VERIFICATION_TTL` | integer (seconds), at least 60 | `86400` | `auth` with `mail` | Lifetime of a verification link |
 | `MCP_TOKEN_DEFAULT_TTL_DAYS` | integer (days), 1 to 3650 | `90` | `mcp` with `auth` | Lifetime of a [personal MCP token](../features/mcp-tokens.md) created without `expires_in_days`. Every token expires |
+| `MCP_TOKEN_MAX_PER_USER` | integer, 1 to 1000 | `25` | `mcp` with `auth` | Live (unexpired) [personal MCP tokens](../features/mcp-tokens.md#the-cap-on-live-tokens) one user may hold, per organization when there are any. At the cap, creating another is a `422` until one is revoked |
 | `ORGANIZATION_HEADER` | text | `X-Organization` | `organizations` (and every app) | The request header that names the organization. On an app without `organizations`, sending it is a `422` |
 
 ## API

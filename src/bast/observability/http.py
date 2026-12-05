@@ -12,7 +12,9 @@ included. Per request it
 
 Attributes are the method, the route template, the status code, the scheme and the request id; never a path with ids,
 a query string, a header or an exception's message. A 5xx, or an exception from the app, sets the span status to ERROR
-with no description and `error.type` (the status code, or the exception's class name).
+with no description and `error.type` (the status code, or the exception's class name). An exception raised before
+any response starts records the duration with no status code. A method outside the standard nine is `_OTHER`, and a
+cancelled request (a client that went away) is not an error.
 """
 
 import asyncio

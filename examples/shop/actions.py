@@ -43,6 +43,9 @@ class ApproveOrder(Action):
 
     policy = "orders.approve"
     tool = True
+    tool_description = """Approve a pending order of the caller's organization, by its id: the order's status
+    becomes "approved" and the shop is told (the order.approved event). This cannot be undone: there is no
+    tool, or any other action, that sets an order back to pending."""
 
     async def handle(self, ctx: Context, order: Order) -> Order:
         order.status = "approved"
@@ -68,6 +71,11 @@ class Checkout(Action):
     policy = "orders.create"
     path = "/checkout"
     tool = True
+    tool_description = """Place a new order for one of the caller's organization's customers, by the customer's
+    id, with 1 to 100 lines (sku, quantity, unit price): the order and its lines are created together and the
+    total is computed from the lines. This cannot be undone: an order once placed cannot be deleted, so check
+    the customer and the lines before calling, and do not call again after a timeout without first checking
+    the customer's orders (a second call places a second order)."""
 
     async def handle(
         self, ctx: Context, customer: Customer, items: Annotated[list[CheckoutItem], Field(min_length=1, max_length=100)]

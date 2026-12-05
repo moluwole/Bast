@@ -47,18 +47,33 @@ def test_marked_action_carries_tool_and_description() -> None:
     assert spec.tool_description == "Find orders."
 
 
-def test_marking_is_inherited() -> None:
+def test_marking_is_not_inherited() -> None:
+    """Like `name` and `graphql_name`, the mark is read from the class itself: a subclass of a tool is a
+    tool only when it says so, and never inherits the parent's `tool_description`."""
+
     class ToolBase(Action, abstract=True):
         policy = "things.base"
         tool = True
+        tool_description = "The base's description."
 
-    class InheritedTool(ToolBase):
-        """Inherit the mark."""
+    class InheritingSubclass(ToolBase):
+        """Inherit no mark."""
 
         async def handle(self, ctx: Context) -> int:
             return 1
 
-    assert spec_for(InheritedTool).tool is True
+    class MarkedSubclass(ToolBase):
+        """Say so."""
+
+        tool = True
+
+        async def handle(self, ctx: Context) -> int:
+            return 1
+
+    inherited = spec_for(InheritingSubclass)
+    assert (inherited.tool, inherited.tool_description) == (False, None)
+    marked = spec_for(MarkedSubclass)
+    assert (marked.tool, marked.tool_description) == (True, None)
 
 
 def test_tool_description_without_tool_is_refused() -> None:

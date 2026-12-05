@@ -100,9 +100,11 @@ class Action:
     excluded_by: ClassVar[tuple[str, ...]] = ()
     """Features that replace the action (e.g. `("organizations",)`): an app with one does not serve it."""
     tool: ClassVar[bool] = False
-    """True to offer the action as a tool on the MCP door (never with `internal`)."""
+    """True to offer the action as a tool on the MCP door (never with `internal`). Not inherited: a subclass
+    of a tool is a tool only when it says so too."""
     tool_description: ClassVar[str | None] = None
-    """What an AI client is told the tool does, when that should differ from the docstring (needs `tool = True`)."""
+    """What an AI client is told the tool does, when that should differ from the docstring (needs `tool = True`;
+    not inherited)."""
     graphql_name: ClassVar[str | None] = None
     """The GraphQL field name, when it must differ from the camel-cased action name: two actions that
     are never served together (by `requires` / `excluded_by`) may share one field name and REST `path`."""
@@ -228,10 +230,12 @@ def _build_spec(cls: type[Action]) -> ActionSpec:
 
 
 def _tool_marking(cls: type[Action], label: str) -> tuple[bool, str | None]:
-    tool: object = getattr(cls, "tool", False)
+    """`tool` and `tool_description` as the class itself sets them (like `name`): not inherited, so a
+    subclass of a tool is a tool only when it says `tool = True`."""
+    tool: object = cls.__dict__.get("tool", False)
     if not isinstance(tool, bool):
         raise ConfigurationError(f"Action {label}: `tool` must be True or False, got {tool!r}")
-    description: object = getattr(cls, "tool_description", None)
+    description: object = cls.__dict__.get("tool_description", None)
     if description is not None and not isinstance(description, str):
         raise ConfigurationError(f"Action {label}: `tool_description` must be a string, got {description!r}")
     if description is not None and not tool:

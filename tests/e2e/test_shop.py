@@ -91,6 +91,17 @@ def test_shop_app_is_importable_as_instance_and_factory(shop: ModuleType) -> Non
     assert not {"delete_order", "update_customer", "delete_customer"} & names
 
 
+def test_shop_tools_say_what_cannot_be_undone(shop: ModuleType) -> None:
+    """The shop's two hand-written tools are the ones an agent can change things with: each tells the
+    agent what it does and what it cannot take back (the shop has no unapprove, and no order delete)."""
+    specs = {spec.name: spec for spec in shop.app.specs}
+    for name, does in (("approve_order", "approve"), ("checkout", "place")):
+        description = specs[name].tool_description
+        assert description is not None, name
+        assert does in description.lower(), description
+        assert "cannot be undone" in description, description
+
+
 # --- policies -----------------------------------------------------------------------------------------
 
 

@@ -6,11 +6,11 @@ and driven by the SDK's own client over `httpx2.ASGITransport` (no network). An 
 breaks the door fails here first.
 """
 
-from collections.abc import AsyncGenerator, Awaitable, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from contextvars import ContextVar
 from typing import Any
 
+import anyio
 import httpx2
 import pytest
 from mcp import Client
@@ -18,6 +18,7 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp.server.context import ServerRequestContext
 from mcp.server.lowlevel import Server
 from mcp.server.streamable_http_manager import StreamableHTTPASGIApp, StreamableHTTPSessionManager
+from mcp.server.transport_security import DEFAULT_MAX_REQUEST_BODY_SIZE, RequestBodyLimitMiddleware
 from mcp.types import (
     CallToolRequestParams,
     CallToolResult,
@@ -27,8 +28,10 @@ from mcp.types import (
     Tool,
 )
 from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import Response
 from starlette.routing import Route
-from starlette.types import ASGIApp, Receive, Scope, Send
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 PATH = "/mcp"
 URL = f"http://test{PATH}"
@@ -61,9 +64,9 @@ def _manager(call: CallHandler = _ok) -> StreamableHTTPSessionManager:
     return StreamableHTTPSessionManager(app=server, json_response=True, stateless=True)
 
 
-def _app(manager: StreamableHTTPSessionManager, wrap: Callable[[ASGIApp], ASGIApp] | None = None) -> Starlette:
+def _app(manager: StreamableHTTPSessionManager) -> Starlette:
     endpoint: ASGIApp = StreamableHTTPASGIApp(manager)
-    return Starlette(routes=[Route(PATH, endpoint=wrap(endpoint) if wrap else endpoint)])
+    return Starlette(routes=[Route(PATH, endpoint=endpoint)])
 
 
 @asynccontextmanager
@@ -135,32 +138,45 @@ async def test_sdk_leaves_argument_validation_to_the_handler() -> None:
     assert result.is_error is False and unknown.is_error is False
 
 
-async def test_request_headers_reach_the_call_handler() -> None:
-    caller: ContextVar[str | None] = ContextVar("caller", default=None)
-    seen: list[str | None] = []
-
-    class Wrap:  # a class instance, not a function: Starlette's `Route` treats a function as a request handler
-        def __init__(self, inner: ASGIApp) -> None:
-            self.inner = inner
-
-        async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-            headers = dict(scope["headers"])
-            token = caller.set(headers.get(b"authorization", b"").decode() or None)
-            try:
-                await self.inner(scope, receive, send)
-            finally:
-                caller.reset(token)
+@pytest.mark.parametrize("protocol", [PROTOCOL, "2025-06-18"])
+async def test_call_handler_reads_the_requests_headers_from_its_context(protocol: str) -> None:
+    """The door reads the caller's credentials from `ctx.request` (the Starlette request the transport
+    attached to this message), on the 2026-07-28 path and on the legacy (handshake-era) stateless path,
+    where the handler runs in the session manager's task group, not the request's task: each of many
+    concurrent requests sees its own headers."""
+    seen: list[tuple[str | None, str]] = []
 
     async def reading(ctx: Ctx, params: CallToolRequestParams) -> CallToolResult:
-        seen.append(caller.get())
+        assert isinstance(ctx.request, Request)
+        tag = (params.arguments or {})["tag"]
+        await anyio.sleep(0.01)  # let the other requests interleave
+        seen.append((ctx.request.headers.get("authorization"), tag))
         return CallToolResult(content=[TextContent(text="ok")])
 
     manager = _manager(reading)
-    async with manager.run(), _http(_app(manager, Wrap)) as http:
-        http.headers["Authorization"] = "Bearer t0ken"
-        async with Client(streamable_http_client(URL, http_client=http)) as client:
-            await client.call_tool("count", {"n": 1})
-    assert seen == ["Bearer t0ken"]
+
+    async def call(http: httpx2.AsyncClient, i: int) -> None:
+        params: dict[str, Any] = {"name": "count", "arguments": {"n": 1, "tag": str(i)}}
+        headers = {"Accept": "application/json, text/event-stream", "Authorization": f"Bearer {i}"}
+        if protocol == PROTOCOL:
+            params["_meta"] = {
+                "io.modelcontextprotocol/protocolVersion": PROTOCOL,
+                "io.modelcontextprotocol/clientCapabilities": {},
+            }
+            headers |= {"MCP-Protocol-Version": PROTOCOL, "Mcp-Method": "tools/call", "Mcp-Name": "count"}
+        else:
+            headers["MCP-Protocol-Version"] = protocol
+        payload = {"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": params}
+        response = await http.post(PATH, json=payload, headers=headers)
+        assert response.status_code == 200, response.text
+        assert response.json()["result"]["content"] == [{"type": "text", "text": "ok"}]
+
+    async with manager.run(), _http(_app(manager)) as http:
+        async with anyio.create_task_group() as tg:
+            for i in range(24):
+                tg.start_soon(call, http, i)
+    assert len(seen) == 24
+    assert all(auth == f"Bearer {tag}" for auth, tag in seen), seen
 
 
 async def test_stateless_json_responses() -> None:
@@ -201,3 +217,41 @@ async def test_sdk_app_lifespan() -> None:
     with pytest.raises(RuntimeError, match="can only be called once"):
         async with manager.run():
             pass
+
+
+async def test_legacy_path_echoes_a_malformed_envelope() -> None:
+    """Why the door checks the JSON-RPC envelope itself, before the SDK: on the legacy (handshake-era) path
+    the SDK answers a malformed envelope with its validator's message, which quotes the input and names the
+    pydantic version. If this ever stops failing, the SDK has fixed it (the door's check can stay)."""
+    manager = _manager()
+    payload = {"jsonrpc": "2.0", "id": 1, "method": {"secret": "hunter2"}}
+    headers = {"Accept": "application/json, text/event-stream", "MCP-Protocol-Version": "2025-06-18"}
+    async with manager.run(), _http(_app(manager)) as http:
+        response = await http.post(PATH, json=payload, headers=headers)
+    assert response.status_code == 400
+    assert "hunter2" in response.text and "pydantic.dev" in response.text
+
+
+async def test_body_limit_middleware() -> None:
+    """The door reuses the SDK's body limit before its own envelope check: a body past the limit, declared or
+    streamed, is answered 413 "Request body too large"; one within it reaches the app whole, in one message."""
+    received: list[Message] = []
+
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
+        received.append(await receive())
+        await Response(status_code=204)(scope, receive, send)
+
+    limited = RequestBodyLimitMiddleware(app, 10)
+
+    async def streamed() -> AsyncIterator[bytes]:
+        for chunk in (b"123456", b"789012"):
+            yield chunk
+
+    async with _http(limited) as http:
+        declared = await http.post("/", content=b"x" * 11)
+        chunked = await http.post("/", content=streamed())
+        within = await http.post("/", content=b"0123456789")
+    assert [(r.status_code, r.text) for r in (declared, chunked)] == [(413, "Request body too large")] * 2
+    assert within.status_code == 204
+    assert received == [{"type": "http.request", "body": b"0123456789", "more_body": False}]
+    assert DEFAULT_MAX_REQUEST_BODY_SIZE == 4 * 1024 * 1024

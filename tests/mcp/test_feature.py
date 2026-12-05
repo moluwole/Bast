@@ -115,3 +115,17 @@ def test_feature_off_never_imports_the_sdk_or_the_door(features: tuple[str, ...]
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert "LOADED=[]" in result.stdout, result.stdout + result.stderr
+
+
+def test_internal_spec_marked_as_a_tool_stops_startup(settings: Settings, fresh_process: None) -> None:
+    """Defence in depth: declaring one is refused already (`internal` with `tool = True`); a spec that is both
+    anyway (built by hand, or a later change to the spec builder) is refused here too."""
+    from dataclasses import replace
+
+    from bast import actions
+    from bast.mcp.tools import check_tools
+
+    _mail_tool()
+    spec = replace(actions.registry["send_receipt"], internal=True)
+    with pytest.raises(ConfigurationError, match=r"send_receipt.*internal"):
+        check_tools([spec], frozenset({"mcp"}))

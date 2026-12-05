@@ -10,28 +10,43 @@ JSON REST would send, as one text item. Errors come back as tool errors (`isErro
 error body: a client error with its code and safe details, `busy` as it is, anything else as
 `internal_error` with no message of its own, logged on the `bast.mcp` logger.
 
-Only POST reaches the SDK: the door answers any other method itself, 405 with `Allow: POST`. It is
-stateless and never pushes, so the SDK's standalone event stream (a GET, which its legacy path would
-hold open, carrying nothing) and session deletion (a DELETE) have nothing to serve.
+Before the SDK, in order, the door itself answers:
+- a request whose `Origin` header is not the origin of `Settings.app_url`: 403 `forbidden` (REST's error
+  body). A request with no `Origin` (any client but a browser) goes on; the Host is not checked.
+- any method but POST: 405 with `Allow: POST`. It is stateless and never pushes, so the SDK's standalone
+  event stream (a GET, which its legacy path would hold open, carrying nothing) and session deletion (a
+  DELETE) have nothing to serve.
+- a request while the SDK's session manager is not running (the app served without its lifespan): 503
+  `unavailable`, logged.
+- a body over 4 MiB (`MAX_BODY_SIZE`): 413, as the SDK answers it. A body that is not JSON: a fixed
+  -32700 "Parse error"; one that is not a single, well-formed JSON-RPC request or notification object: a
+  fixed -32600 "Invalid Request" (both 400, echoing nothing: the SDK's legacy path quotes the input).
+
+The caller's headers reach the call handler on the SDK's per-request context (`ctx.request`, the HTTP
+request the message came in), on the 2026-07-28 path and the handshake-era one alike.
 
 The SDK's session manager runs once and must be running before it serves: the door's `lifespan()`
 (entered by the app's lifespan, `Hooks.lifespans`) builds a fresh one each time the app starts.
 """
 
 import logging
+from collections import deque
 from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
-from contextvars import ContextVar
-from typing import Any, Final
+from functools import partial
+from typing import Any, Final, cast
+from urllib.parse import urlsplit
 
 import orjson
 from mcp.server.context import ServerRequestContext
 from mcp.server.lowlevel import Server
 from mcp.server.streamable_http_manager import StreamableHTTPASGIApp, StreamableHTTPSessionManager
+from mcp.server.transport_security import DEFAULT_MAX_REQUEST_BODY_SIZE, RequestBodyLimitMiddleware
 from mcp.types import CallToolRequestParams, CallToolResult, ListToolsResult, PaginatedRequestParams, TextContent, Tool
 from starlette.datastructures import Headers
+from starlette.requests import Request
 from starlette.responses import Response
-from starlette.types import ASGIApp, Receive, Scope, Send
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from bast import actions
 from bast.actions import ActionSpec, runs_with
@@ -40,16 +55,19 @@ from bast.errors import BastError, Busy
 from bast.hooks import get_hooks
 from bast.mcp.tools import tool_definitions
 from bast.pipeline import run_action
-from bast.rest import error_body
+from bast.rest import error_body, json_response
 from bast.serialization import dumps
 from bast.settings import Settings
 
 logger = logging.getLogger("bast.mcp")
 
 _INTERNAL_MESSAGE: Final = "Internal server error"
+_UNAVAILABLE_MESSAGE: Final = "Service unavailable"
+_PARSE_ERROR: Final = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}
+_INVALID_REQUEST: Final = {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}
 
-_request_headers: ContextVar[Headers] = ContextVar("bast_mcp_request_headers")
-"""The headers of the HTTP request the SDK is handling, for the call handler (set by `McpDoor`)."""
+MAX_BODY_SIZE: Final = DEFAULT_MAX_REQUEST_BODY_SIZE
+"""The largest request body the door reads (4 MiB, the SDK's default); a larger one is answered 413."""
 
 type _Ctx = ServerRequestContext[dict[str, Any]]
 
@@ -62,12 +80,15 @@ class McpDoor:
     def __init__(self, specs: Sequence[ActionSpec], settings: Settings) -> None:
         self._tools: list[Tool] = tool_definitions(specs)  # computed once, at build
         self._settings = settings
+        self._origin = _origin(settings.app_url)  # the only Origin a browser request may carry
         self._endpoint: ASGIApp | None = None
 
     @asynccontextmanager
     async def lifespan(self) -> AsyncGenerator[None]:
         """Run a fresh SDK session manager while entered (one runs once only, and an app may start again)."""
-        manager = StreamableHTTPSessionManager(app=self._server(), json_response=True, stateless=True)
+        manager = StreamableHTTPSessionManager(
+            app=self._server(), json_response=True, stateless=True, max_request_body_size=MAX_BODY_SIZE
+        )
         async with manager.run():
             self._endpoint = StreamableHTTPASGIApp(manager)
             try:
@@ -82,7 +103,12 @@ class McpDoor:
             return ListToolsResult(tools=tools)
 
         async def on_call_tool(ctx: _Ctx, params: CallToolRequestParams) -> CallToolResult:
-            return await call_tool(params.name, params.arguments, _request_headers.get(), settings)
+            # The caller's headers from the request this message came in (the transport attaches it to the
+            # message, on the 2026-07-28 path and the legacy one alike: tests/mcp/test_sdk_surface.py).
+            request = ctx.request
+            if not isinstance(request, Request):
+                raise RuntimeError("The MCP door got a tool call without its HTTP request")
+            return await call_tool(params.name, params.arguments, request.headers, settings)
 
         # `get_tool_input_schema` answering None: the SDK never looks the schema up to check arguments.
         return Server(
@@ -93,17 +119,80 @@ class McpDoor:
         )
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        origin = Headers(scope=scope).get("origin")
+        if origin is not None and _origin(origin) != self._origin:
+            # A browser page on another origin (DNS rebinding, a malicious page aimed at a local app): refused
+            # before anything else. A request with no Origin (any non-browser client) is served.
+            await json_response(error_body("forbidden", "Origin not allowed"), 403)(scope, receive, send)
+            return
         if scope["method"] != "POST":
             await Response(status_code=405, headers={"Allow": "POST"})(scope, receive, send)
             return
         endpoint = self._endpoint
         if endpoint is None:
-            raise RuntimeError("The MCP door is not running: serve the app with its lifespan (ASGI lifespan events)")
-        token = _request_headers.set(Headers(scope=scope))
-        try:
-            await endpoint(scope, receive, send)
-        finally:
-            _request_headers.reset(token)
+            logger.error("The MCP door is not running: serve the app with its lifespan (ASGI lifespan events)")
+            await json_response(error_body("unavailable", _UNAVAILABLE_MESSAGE), 503)(scope, receive, send)
+            return
+        # The SDK's own body limit (413 past it), then the envelope check, then the SDK with the same bytes.
+        await RequestBodyLimitMiddleware(partial(_checked, endpoint), MAX_BODY_SIZE)(scope, receive, send)
+
+
+async def _checked(endpoint: ASGIApp, scope: Scope, receive: Receive, send: Send) -> None:
+    """Read the whole body; answer a body that is not one JSON-RPC request or notification object with a
+    fixed error (the SDK's legacy path would echo the input, and its validator's version, back); hand
+    anything else to `endpoint` as it came."""
+    messages: list[Message] = []
+    while True:
+        message = await receive()
+        messages.append(message)
+        if message["type"] != "http.request" or not message.get("more_body", False):
+            break
+    rejection = _envelope_rejection(b"".join(m.get("body", b"") for m in messages if m["type"] == "http.request"))
+    if rejection is not None:
+        await json_response(rejection, 400)(scope, receive, send)
+        return
+    replay = deque(messages)
+
+    async def replayed() -> Message:
+        return replay.popleft() if replay else await receive()
+
+    await endpoint(scope, replayed, send)
+
+
+def _envelope_rejection(body: bytes) -> dict[str, Any] | None:
+    """The fixed JSON-RPC error for a body that is not JSON (-32700) or not one well-formed request or
+    notification object (-32600: a batch, a response, a method that is not a string, an id that is
+    neither a string nor an integer, params that are not an object); None for a body to serve."""
+    try:
+        decoded: object = orjson.loads(body)
+    except orjson.JSONDecodeError:
+        return _PARSE_ERROR
+    if not isinstance(decoded, dict):
+        return _INVALID_REQUEST
+    message = cast(dict[str, object], decoded)
+    if message.get("jsonrpc") != "2.0" or not isinstance(message.get("method"), str):
+        return _INVALID_REQUEST
+    if "id" in message and (isinstance(message["id"], bool) or not isinstance(message["id"], str | int)):
+        return _INVALID_REQUEST
+    if message.get("params") is not None and not isinstance(message["params"], dict):
+        return _INVALID_REQUEST
+    return None
+
+
+_DEFAULT_PORTS: Final = {"http": 80, "https": 443}
+
+
+def _origin(url: str) -> tuple[str, str, int] | None:
+    """The origin of `url` (scheme, host, port; case and default port normalised), or None when it has none
+    (not an http(s) URL with a host, or the `null` origin)."""
+    try:
+        parts = urlsplit(url.strip())
+        scheme, host, port = parts.scheme.lower(), parts.hostname, parts.port
+    except ValueError:
+        return None
+    if scheme not in _DEFAULT_PORTS or not host:
+        return None
+    return scheme, host.lower(), port if port is not None else _DEFAULT_PORTS[scheme]
 
 
 def build_mcp_app(specs: Sequence[ActionSpec], settings: Settings) -> McpDoor:
@@ -159,9 +248,9 @@ async def _call(
 
 def _tool(name: str) -> ActionSpec | None:
     """The marked action served as the tool `name`, if there is one (`check_tools` refused at startup
-    every marked action the app cannot serve)."""
+    every marked action the app cannot serve; an `internal` one is refused here again, in depth)."""
     spec = actions.registry.get(name)
-    if spec is None or not spec.tool or not runs_with(spec, get_hooks().features):
+    if spec is None or not spec.tool or spec.internal or not runs_with(spec, get_hooks().features):
         return None
     return spec
 

@@ -15,9 +15,12 @@ TOOL_NAME_RE: Final = re.compile(r"[A-Za-z0-9_.-]{1,128}")
 
 def check_tools(specs: Iterable[ActionSpec], features: frozenset[str]) -> tuple[ActionSpec, ...]:
     """The tools the app serves, in registry order; `ConfigurationError` when a marked action cannot be
-    served with `features`, or its name is not a valid MCP tool name."""
+    served with `features`, is `internal` (refused when declared too: defence in depth), or its name is not
+    a valid MCP tool name."""
     marked = [spec for spec in specs if spec.tool]
     for spec in marked:
+        if spec.internal:
+            raise ConfigurationError(f"Action {spec.name!r} is `internal`, so it cannot be a tool: remove `tool = True`")
         if runs_with(spec, features):
             continue
         for feature in spec.requires:

@@ -11,10 +11,11 @@ promise or a date. If a page elsewhere in these docs describes something as work
 | **Notifications** (a feature for telling users about events, on top of mail and jobs) | Nothing. Send [mail](../features/mail.md) from an action, or queue a [job](../features/jobs.md). |
 | **Reports** (a feature for building and delivering reports) | Nothing. Write an action that returns the data, or a [scheduled job](../features/scheduling.md) that produces it. |
 | **Revoking an API key** (an action to list and revoke a user's keys) | Delete the key's row from a script; a deleted key is refused on its next use. See [Manage API keys and roles](../how-to/api-keys-and-roles.md). |
+| **HTTP and action telemetry** (a request id, an HTTP span and request duration, and an action span and duration for the `observability` feature, which waits for the middleware API) | JSON logs, job spans and metrics and `GET /ready` exist today. See [Observability](../deployment/observability.md). |
 | **An AI tool door** (a way for AI agents to call actions, next to REST and GraphQL) | Nothing is served for agents. The actor model already has an `agent` type, but no door uses it. |
 
-Only seven features exist: `database`, `auth`, `organizations`, `audit`, `jobs`, `mail` and
-`storage`.
+Only eight features exist: `observability`, `database`, `auth`, `organizations`, `audit`, `jobs`,
+`mail` and `storage`.
 
 ## Not part of Bast
 
@@ -33,8 +34,6 @@ For each, the way to get the result today.
 | **Caching.** | Cache in your own code, or at the proxy. |
 | **Internationalisation.** Messages are in English. | Translate in your client. |
 | **A test client.** | Test the app over HTTP with `httpx` and an ASGI transport. See [Testing](../testing/index.md). |
-| **Structured logging, metrics or tracing.** Bast uses Python's `logging`. | Configure handlers and formatters yourself. See [Logging and health checks](../deployment/observability.md). |
-| **A deep health check.** `GET /health` is liveness only. | Your own check; see [the health endpoint](../deployment/observability.md#the-health-endpoint). |
 
 ## Smaller limits
 

@@ -4,7 +4,7 @@ Bast 2 is a first release. Know these before you depend on it. The list is group
 each limit. What Bast does not have at all (a middleware API, CORS, sessions, OAuth, WebSockets and the
 rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that exist but have an edge.
 
-- Seven features exist (`database`, `auth`, `organizations`, `audit`, `jobs`, `mail`, `storage`).
+- Eight features exist (`observability`, `database`, `auth`, `organizations`, `audit`, `jobs`, `mail`, `storage`).
   Notifications and reports are planned, not built.
 - Bast runs one app per process. Settings, hooks, registries and the database configuration are
   process-wide, so a second `Bast(...)` in the same process replaces the first one's state
@@ -123,8 +123,11 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
   body of a `POST` or `PATCH` is read in full before the caller is resolved, so an unauthenticated
   request's body is read before it is refused. Set both limits in the proxy in front.
 - `GET /health` answers `{"status": "ok"}` and checks nothing: not the database, not the queue. It tells
-  you the process is up and nothing more. Check dependencies yourself.
-- Bast uses Python's `logging` and has no structured logging, metrics or tracing. Server errors are
+  you the process is up and nothing more. With the `observability` feature on, `GET /ready` checks the
+  database and Redis (when `jobs` uses Redis) and nothing else: not workers, the scheduler, mail or storage.
+- Bast uses Python's `logging`. JSON logs, job spans and job metrics come with the opt-in `observability`
+  feature; HTTP and action telemetry and a request id are not there yet (they wait for the request and
+  action middleware). Server errors are
   logged on the `bast.rest` and `bast.graphql` loggers with their traceback; their messages are never
   sent to the client.
 - The build does not check that the database or Redis is reachable, that migrations have been applied, or

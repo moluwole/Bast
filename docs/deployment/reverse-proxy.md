@@ -188,7 +188,7 @@ straight to the provider, so the proxy never carries them. See [Storage](../feat
 ## Health checks
 
 Point your load balancer at `GET /health`. It returns `200` with `{"status":"ok"}` whenever the
-process is serving. It does not check the database or Redis: see [Logging and health checks](observability.md#the-health-endpoint).
+process is serving. It does not check the database or Redis; `GET /ready` does, with the `observability` feature on. See [Observability](observability.md#the-health-and-ready-endpoints).
 
 ## Verify
 
@@ -215,4 +215,4 @@ frontend gets the CORS headers, and that plain HTTP redirects to HTTPS.
 - [Deploying](../deploying.md)
 - [Production checklist](checklist.md)
 - [Configuration and secrets](configuration.md)
-- [Logging and health checks](observability.md)
+- [Observability](observability.md)

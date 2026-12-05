@@ -1,6 +1,6 @@
 # Features
 
-Bast is a small kernel plus seven features. The **kernel** is always there: settings, actions,
+Bast is a small kernel plus eight features. The **kernel** is always there: settings, actions,
 policies, the pipeline, the REST and GraphQL doors, validation, errors, in-process
 [events](events.md) and the `panther` command. Everything else is **off until you list it** in your
 project's `config/app.py`:
@@ -18,7 +18,7 @@ start with a message naming the fix. It never waits for the first request:
 
 | Mistake | What Bast says (abridged) |
 |---|---|
-| A misspelled feature | `Unknown feature 'databse': the features are database, auth, organizations, audit, jobs, mail, storage` |
+| A misspelled feature | `Unknown feature 'databse': the features are observability, database, auth, organizations, audit, jobs, mail, storage` |
 | A missing dependency | `'auth' needs 'database': add it to features in config/app.py` |
 | A missing setting | `DATABASE_URL is not set: the 'database' feature needs it` |
 | A weak or missing key | `APP_KEY is not set: it signs access tokens`, `APP_KEY must be at least 32 bytes long` |
@@ -39,6 +39,7 @@ and a `.env` with a fresh `APP_KEY`. Every setting, with its default, is in the
 
 | Feature | Needs | Install extra | Settings |
 |---|---|---|---|
+| `observability` | nothing | `Bast[otel]` | `READY_TIMEOUT` |
 | `database` | `DATABASE_URL` | `Bast[database]`, plus a driver: `Bast[postgres]`, `Bast[mysql]` (MariaDB too), `Bast[mssql]`, `Bast[sqlite]` or `Bast[oracle]` | `DATABASE_URL`, `DATABASE_POOL_*`, `DATABASE_LOCK_TIMEOUT` |
 | `auth` | `database` | `Bast[auth]` | `APP_KEY` (at least 32 bytes), `ACCESS_TOKEN_TTL`, `REFRESH_TOKEN_TTL` |
 | `organizations` | `auth` | none beyond `auth` | `ORGANIZATION_HEADER` |
@@ -72,12 +73,21 @@ flowchart LR
 - `audit` needs `database`: the log is a table.
 - `jobs` needs no other feature to start. A job that takes a record needs `database`; jobs queued
   by signed-in users need `auth`, so a worker can look the user up again.
+- `observability` starts alone and needs no other feature. Its `/ready` checks the database when
+  `database` is on, and Redis when `jobs` runs on Redis; its job spans and metrics need `jobs`.
 - `mail` and `storage` start alone. With `jobs`, mail is queued and retried; with
   `organizations`, files are kept apart per organization.
 - The invitation action (`InviteMember`) needs `mail` too, because it mails the token.
 
 [Events](events.md) are part of the kernel, not a feature: they need nothing and cost nothing when
 nobody listens.
+
+## `observability`
+
+JSON logs with the request, action, actor, job and trace on each line; OpenTelemetry spans and metrics
+for jobs and for the database pool; and `GET /ready`, which checks the database and Redis. It is off
+by default and needs `Bast[otel]`. HTTP and action telemetry come later, with the request and action
+middleware. [Read the full page](../deployment/observability.md).
 
 ## `database`
 
@@ -131,7 +141,7 @@ and the scheduler. Every command, its flags and what it needs are in the
 
 ## Not here yet
 
-Only the seven features above exist. What is planned but not built is listed on
+Only the eight features above exist. What is planned but not built is listed on
 [Not in Bast yet](../project/not-yet.md).
 
 <script>

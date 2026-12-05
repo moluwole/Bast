@@ -10,6 +10,7 @@ from typing import Any
 
 import httpx
 import pytest
+from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.trace import SpanKind, StatusCode
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
@@ -75,6 +76,11 @@ def points(otel: Telemetry, **attributes: Any) -> list[Any]:
     ]
 
 
+def server_spans(otel: Telemetry) -> list[ReadableSpan]:
+    """The request spans: the action spans under them are the action middleware's (test_actions.py)."""
+    return [span for span in otel.spans() if span.kind is SpanKind.SERVER]
+
+
 def count(otel: Telemetry, **attributes: Any) -> int:
     return sum(p.count for p in points(otel, **attributes))
 
@@ -82,7 +88,7 @@ def count(otel: Telemetry, **attributes: Any) -> int:
 async def test_request_id_generated(client: httpx.AsyncClient, otel: Telemetry) -> None:
     response = await client.post("/api/obs-say")
     assert HEX32.fullmatch(response.headers["x-request-id"])
-    assert otel.spans()[0].attributes["bast.request_id"] == response.headers["x-request-id"]  # type: ignore[index]
+    assert server_spans(otel)[0].attributes["bast.request_id"] == response.headers["x-request-id"]  # type: ignore[index]
 
 
 async def test_request_id_accepted(client: httpx.AsyncClient) -> None:
@@ -120,7 +126,7 @@ async def test_request_id_reset_after_the_request(client: httpx.AsyncClient) -> 
 
 async def test_rest_span(client: httpx.AsyncClient, otel: Telemetry) -> None:
     await client.post("/api/obs-say?token=secret", headers={"authorization": "Bearer s3cret"})
-    (span,) = otel.spans()
+    (span,) = server_spans(otel)
     assert span.name == "POST /api/obs-say"
     assert span.kind == SpanKind.SERVER
     attributes = dict(span.attributes or {})
@@ -134,7 +140,7 @@ async def test_rest_span(client: httpx.AsyncClient, otel: Telemetry) -> None:
 
 async def test_graphql_span(client: httpx.AsyncClient, otel: Telemetry) -> None:
     await client.post("/graphql", json={"query": "{ __typename }"})
-    (span,) = otel.spans()
+    (span,) = server_spans(otel)
     assert span.name == "POST /graphql"
     assert (span.attributes or {})["http.route"] == "/graphql"
 
@@ -143,7 +149,7 @@ async def test_route_template_not_the_path(client: httpx.AsyncClient, otel: Tele
     before = count(otel, **{"http.route": "/orders/{id}"})
     response = await client.get("/orders/7")
     assert response.status_code == 200
-    (span,) = otel.spans()
+    (span,) = server_spans(otel)
     assert span.name == "GET /orders/{id}"
     assert (span.attributes or {})["http.route"] == "/orders/{id}"
     assert count(otel, **{"http.route": "/orders/{id}"}) == before + 1
@@ -154,7 +160,7 @@ async def test_traceparent_is_the_parent(client: httpx.AsyncClient, otel: Teleme
     trace_id = "0af7651916cd43dd8448eb211c80319c"
     parent = "b7ad6b7169203331"
     await client.post("/api/obs-say", headers={"traceparent": f"00-{trace_id}-{parent}-01"})
-    (span,) = otel.spans()
+    (span,) = server_spans(otel)
     assert format(span.context.trace_id, "032x") == trace_id  # type: ignore[union-attr]
     assert span.parent is not None and format(span.parent.span_id, "016x") == parent
 
@@ -164,7 +170,7 @@ async def test_no_span_for_probes_but_they_are_counted(client: httpx.AsyncClient
     ready = count(otel, **{"http.route": "/ready"})
     assert (await client.get("/health")).status_code == 200
     assert (await client.get("/ready")).status_code == 200
-    assert otel.spans() == []
+    assert server_spans(otel) == []
     assert count(otel, **{"http.route": "/health"}) == health + 1
     assert count(otel, **{"http.route": "/ready"}) == ready + 1
 
@@ -177,7 +183,7 @@ async def test_401_gets_a_request_id(client: httpx.AsyncClient, otel: Telemetry)
     response = await client.get("/denied")
     assert response.status_code == 401
     assert HEX32.fullmatch(response.headers["x-request-id"])
-    (span,) = otel.spans()
+    (span,) = server_spans(otel)
     assert (span.attributes or {})["http.response.status_code"] == 401
     assert span.status.status_code != StatusCode.ERROR  # a 4xx is not a server error
 
@@ -192,13 +198,13 @@ async def test_unmatched_route_has_no_route_attribute(client: httpx.AsyncClient,
     response = await client.get("/nope/12345")
     assert response.status_code == 404
     assert HEX32.fullmatch(response.headers["x-request-id"])
-    (span,) = otel.spans()
+    (span,) = server_spans(otel)
     assert span.name == "GET"
     assert "http.route" not in (span.attributes or {})
     for point in otel.metrics()[DURATION]:
         assert "12345" not in repr(dict(point.attributes))
-    assert points(otel, **{"http.response.status_code": 404})
-    assert all("http.route" not in p.attributes for p in points(otel, **{"http.response.status_code": 404}))
+    # Metrics are cumulative across the tests of a process: other tests' 404s carry their routes.
+    assert any("http.route" not in p.attributes for p in points(otel, **{"http.response.status_code": 404}))
 
 
 async def test_server_error_marks_the_span_without_the_message(client: httpx.AsyncClient, otel: Telemetry) -> None:
@@ -207,7 +213,7 @@ async def test_server_error_marks_the_span_without_the_message(client: httpx.Asy
     response = await client.post("/api/obs-break")
     assert response.status_code == 500
     assert "x-request-id" in response.headers
-    (span,) = otel.spans()
+    (span,) = server_spans(otel)
     assert span.status.status_code == StatusCode.ERROR
     assert span.status.description is None
     assert (span.attributes or {})["error.type"] == "500"
@@ -226,7 +232,7 @@ async def test_exception_from_the_inner_app_is_reraised(otel: Telemetry) -> None
     scope = {"type": "http", "method": "GET", "path": "/x", "headers": [], "scheme": "http", "query_string": b""}
     with pytest.raises(ValueError):
         await wrapped(scope, None, None)  # type: ignore[arg-type]
-    (span,) = otel.spans()
+    (span,) = server_spans(otel)
     assert span.status.status_code == StatusCode.ERROR
     assert (span.attributes or {})["error.type"] == "ValueError"
     assert "secret detail" not in repr(span.attributes) and span.events == ()
@@ -264,14 +270,14 @@ async def test_non_http_scopes_pass_through(kind: str, otel: Telemetry) -> None:
     await RequestTelemetry(inner)(scope, receive, send)
     assert seen[0] is scope and seen[1] is receive and seen[2] is send
     assert seen[3] is None
-    assert otel.spans() == []
+    assert server_spans(otel) == []
     assert sum(p.count for p in otel.metrics().get(DURATION, [])) == before
 
 
 async def test_unknown_method_is_other(client: httpx.AsyncClient, otel: Telemetry) -> None:
     response = await client.request("FOO", "/api/obs-say")
     assert "x-request-id" in response.headers
-    (span,) = otel.spans()
+    (span,) = server_spans(otel)
     assert span.name.startswith("_OTHER")
     assert (span.attributes or {})["http.request.method"] == "_OTHER"
     assert "http.request.method_original" not in (span.attributes or {})
@@ -293,7 +299,7 @@ async def test_cancellation_is_not_an_error(otel: Telemetry) -> None:
     before = count(otel, **{"http.request.method": "GET"})
     with pytest.raises(asyncio.CancelledError):
         await RequestTelemetry(inner)(scope, None, None)  # type: ignore[arg-type]
-    (span,) = otel.spans()
+    (span,) = server_spans(otel)
     assert span.status.status_code != StatusCode.ERROR
     assert "error.type" not in (span.attributes or {})
     assert count(otel, **{"http.request.method": "GET"}) == before + 1

@@ -1,5 +1,6 @@
-"""Two jobs for the job observability tests (tests/observability/test_jobs.py): one that succeeds, one that fails
-with no retry and a message the telemetry must never carry."""
+"""Jobs for the job observability tests (tests/observability/test_jobs.py): one that succeeds, one that fails with
+no retry and a message the telemetry must never carry, and one for the action tests, whose metric points are its own
+(metrics are cumulative across a process)."""
 
 from bast import Context, Job, policy
 from bast._context import Actor
@@ -14,6 +15,15 @@ def _anyone(actor: Actor, record: object | None) -> bool:
 
 class ObsSucceeds(Job):
     """Succeed."""
+
+    policy = "obsjobs.anyone"
+
+    async def handle(self, ctx: Context) -> None:
+        return None
+
+
+class ObsQuiet(Job):
+    """Succeed, for the test that a job run has no action span."""
 
     policy = "obsjobs.anyone"
 

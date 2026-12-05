@@ -1751,16 +1751,18 @@ expect to outgrow.
 - Send it alone: with an `X-API-Key` header as well, the call is refused with `validation_error`.
 
 **What cuts a token off.** On the next call after any of: the token is revoked, it expires, the user is
-deactivated, or the user leaves the organization. The caller then gets `unauthenticated` ("Invalid MCP token";
+deactivated, or the user leaves the organization. Leaving cuts a token off for good: a token counts only for a
+membership no newer than the token, so when the user rejoins, their old tokens stay refused and they must
+create new ones. The caller then gets `unauthenticated` ("Invalid MCP token";
 nothing says whether the token was unknown, expired or its user inactive) or, for a former member, `forbidden`.
 **Signing out everywhere does not cut a token off**, by design: a password reset or refresh-token reuse
 invalidates the person's access and refresh tokens, but a personal token is a named, long-lived credential
 revoked one by one. After a suspected compromise, revoke the person's tokens as well as resetting the password.
 
-**Which clients this suits.** A personal token connects any MCP client that can send an `Authorization` header
-you set yourself: header-capable desktop and command-line clients, individual Claude plans, and the Claude
-and OpenAI API MCP connectors. Clients that sign in with OAuth instead (ChatGPT, and shared Claude Team or
-Enterprise workspaces) cannot use a personal token; OAuth sign-in is the next unit and is not built yet. For
+**Which clients this suits.** A personal token connects any MCP client that lets you set the `Authorization`
+header yourself, such as desktop and command-line clients and hosted MCP connectors that accept a custom
+header. A client that can only sign in with OAuth, such as one shared across a team or a workspace, cannot
+use a personal token. OAuth sign-in is the next unit and is not built yet. For
 a machine or partner agent that is not a person, use an [API key](#auth) with a narrow role, as before.
 
 **Using an outside identity provider.** The personal-token check is the MCP door's caller step, and an app can
@@ -1772,7 +1774,8 @@ they do not belong to:
 - A user acting in an organization must be an active member of it, and gets that membership's role. A
   deactivated user is refused.
 - A user identity that is not a local user (an identity provider's subject such as `auth0|abc`) is refused
-  inside an organization; outside any organization it runs as your step returned it, with the roles your step
+  inside an organization. An actor id of 1 to 18 digits and nothing else is always treated as a local user's id, so give
+  an outside identity an id with a letter or a prefix in it; outside any organization it runs as your step returned it, with the roles your step
   gave it.
 - An API key your step puts in an organization is trusted, as on REST.
 
@@ -1780,6 +1783,17 @@ Without `organizations` there is no guard: the caller your steps return is used 
 step must check the account itself (that the user exists and is active).
 
 `mcp_caller_steps` needs the `mcp` feature, or startup stops with a `ConfigurationError`.
+
+**Writing your own caller step.** A step refuses a call by raising `Unauthenticated`, `PolicyDenied` or
+`InvalidInput` from `bast.hooks`. Two details matter for the audit log:
+
+- `CallerDenied` is a `PolicyDenied` for a caller whose credentials were valid. It takes the `actor` and an
+  optional keyword `credential`, the name of the credential the caller presented.
+- `CredentialRefused` is an `Unauthenticated` for a named credential that was found and whose secret matched
+  but may not be used (expired, or its user inactive). It takes the credential's name. The client sees the
+  same message as for an unknown credential.
+
+Neither the actor nor the credential name reaches the client. A refusal with no credential name records none.
 
 ### Errors
 
@@ -1803,9 +1817,12 @@ A body over 4 MiB gets `413`.
 
 An audited tool call is an audit entry like any other, with `via = "tool"`, so an agent's changes are told
 apart from a person's REST calls. A refused caller (bad credentials) is audited too. The actor is the
-caller's own: the user or API key, never a separate "agent" actor. For a call made with a personal MCP token,
+caller's own: the user or API key, never a separate "agent" actor (for an expired token or an inactive user
+the actor is anonymous). For a call made with a personal MCP token,
 the entry's `credential` column holds the token's name ("Claude on my laptop"), so you can tell which
-client acted, including for public actions when `audit` is on; for any other call `credential` is empty.
+client acted, including for public actions when `audit` is on; for any other call `credential` is empty. A refused call records the token's name once the token's secret
+matched: an expired token, an inactive user, the wrong organization header, or a user who is not a member.
+A refusal where no token matched (an unknown token, a wrong secret) records no credential.
 Revoking a token deletes it, but its name stays in the entries it already wrote. Name tokens after the
 client and the person, since the audit log shows only the name.
 

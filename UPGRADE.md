@@ -44,8 +44,8 @@ Read the [known limitations](docs/limitations.md) before you move a production a
 
 ## Upgrading between 2.0 development releases: personal MCP tokens
 
-**Likelihood of impact: low.** Only an app with `auth` and `mcp` both on, or with `audit` on, has anything to
-do, and only if it already has a database created by an earlier 2.0 development release (a new project gets
+**Likelihood of impact: low for most apps, but not for an app with `audit` on.** Only an app with `auth` and
+`mcp` both on, or with `audit` on, has anything to do, and only if it already has a database created by an earlier 2.0 development release (a new project gets
 everything from its first migration). Bast 2.0 is not released yet, so this is a change between
 `2.0.0.devN` releases, not between published versions. Two schema changes arrive:
 
@@ -54,7 +54,8 @@ everything from its first migration). Bast 2.0 is not released yet, so this is a
 - **A new nullable column, `bast_audit_entries.credential`**, with `audit` on. It holds the name of the
   personal token a tool call came through; it is empty for existing rows and for every other call.
 
-Neither needs code changes. Generate and apply a migration as for any model change, with the new Bast
+Neither needs code changes. With `audit` on, **audited writes fail until the `credential` column is
+migrated**, because the new code writes to it. Apply the migration before the new version serves traffic. Generate and apply a migration as for any model change, with the new Bast
 installed and your `features` as they will run:
 
 ```sh

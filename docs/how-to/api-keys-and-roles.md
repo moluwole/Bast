@@ -107,7 +107,8 @@ assigns roles, lists keys, and revokes or rotates a key.
       -H "X-Organization: 1" -d '{"email": "clara@example.com", "role": "clerk"}'
     ```
 
-    The invitee sends the token from the mail to `POST /api/auth/invitations/accept`. The `mail`
+    The invitee sends the token from the mail to `POST /api/auth/invitations/accept`. If the address
+    already has an account, the invitee must also sign in as it or send its password. The `mail`
     feature must be on to deliver it. See [the organizations feature](../features/organizations.md).
 
 6. **Use the role in a policy:**

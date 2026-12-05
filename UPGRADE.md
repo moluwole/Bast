@@ -36,6 +36,32 @@ set `EMAIL_VERIFICATION` to `optional` or `required`.
 
 See [Email verification](docs/features/auth.md#email-verification).
 
+### Accepting an invitation for an existing account needs proof
+
+**Likelihood of impact: medium.** `AcceptInvitation` (`POST /api/auth/invitations/accept`, the GraphQL
+mutation and the MCP tool) used to ignore `password` when the invited address already had an account, so
+the token alone joined that account to the organization. The token proves only who reads the mailbox,
+and someone else may have registered the address first. Now the caller must prove control of the account.
+
+- **Clients that accept for an existing user with the token only now get `422`**
+  (`This invitation is for an existing account: sign in as that account, or send its password`, with
+  `details: {"password": "Sign in as the invited account, or send its password"}`). Nothing is written and
+  the invitation stays usable. Send the user's access token as a bearer (a personal MCP token on the MCP
+  door), or send `password` with the account's current password. A wrong password gives `422`
+  `Incorrect password`. API keys and agents are not proof, and being signed in as a different account is
+  not proof. An account that is already a member needs proof too.
+- **New accounts work as before** (`password` and `name`), with two client-visible changes. The 12-character
+  minimum is now checked in the action: a short password gives `The password must be at least 12 characters`
+  with `details: {"password": "Must be at least 12 characters"}`, a dict instead of the list of errors
+  pydantic gave. The API schema now shows `password` with `minLength` 1 instead of 12, because the
+  action also takes the password of an existing account, which may be shorter. Update any client that
+  reads the old error shape or the schema's `minLength`.
+- **A squatted address:** the real owner resets the password (the reset mail goes to the address), which
+  takes the account back, then accepts the invitation.
+- An existing account's email verification is unchanged by accepting.
+
+See [Invitations](docs/features/organizations.md#invitations).
+
 ### `field(hidden=True)` is no longer accepted as input
 
 **Likelihood of impact: low.** A hidden field is now read-only unless you declare it

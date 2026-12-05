@@ -303,9 +303,10 @@ users made by seeds or scripts. Only an explicit `false` is unverified.
 
 **Invitations.** Accepting an [invitation](organizations.md#invitations) proves the address, because
 the token was mailed there. A new account made that way is stored verified. An existing account is left
-as it is: the invitation proves who reads the mailbox, not who set the account's password. Someone else
+as it is: the invitation proves who reads the mailbox, not who set the account's password. So to accept
+for an existing account, the caller must also be signed in as it or send its password. Someone else
 may have registered the address first; the mailbox owner takes such an account over with a password reset
-(under `required`, they also resend the verification link and confirm it before they can sign in).
+(under `required`, they also resend the verification link and confirm it before they can sign in), then accepts.
 
 **The `email.verified` policy.** Use the built-in policy `"email.verified"` to guard an action behind a
 verified address, for example under `optional`:

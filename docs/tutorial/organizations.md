@@ -332,7 +332,9 @@ curl -s -w ' [%{http_code}]\n' localhost:8000/api/auth/invitations/accept -H 'co
 {"ok":true,"organization_id":1} [200]
 ```
 
-Use your own token from `outbox/`. The token works once, and it expires after seven days. Using it a
+If Carol already had an account at that address, the token alone would not be enough. She would sign in
+as that account and send its bearer token, or send its `password` (no `name` needed). Use your own token
+from `outbox/`. The token works once, and it expires after seven days. Using it a
 second time is refused:
 
 ```text

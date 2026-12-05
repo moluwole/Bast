@@ -10,11 +10,11 @@ import pytest
 from pydantic import ValidationError
 
 from bast import settings as bast_settings
-from bast._context import ANONYMOUS, Actor, context
-from bast.actions import spec_for
+from bast._context import ANONYMOUS, Actor, Context, context
+from bast.actions import Action, spec_for
 from bast.app import Bast
 from bast.audit import AuditEntry
-from bast.auth import ConfirmEmail, EmailVerification, RefreshToken, User, decode_access_token, hash_token
+from bast.auth import ConfirmEmail, EmailVerification, RefreshToken, User, decode_access_token, hash_token, is_verified
 from bast.auth import verification
 from bast.auth.actions import Login, Refresh, RegisterWithoutOrganizations, RequestPasswordReset, ResetPassword
 from bast.auth.models import email_verified
@@ -24,6 +24,7 @@ from bast.errors import ConfigurationError, InvalidInput, PolicyDenied, Unauthen
 from bast.hooks import get_hooks
 from bast.pipeline import run_action
 from bast.settings import Settings
+from bast.organizations import AcceptInvitation, InviteMember
 from tests.auth.test_auth_actions import PASSWORD, SYSTEM, outbox, register, run, token_in, user_actor
 
 BAD_TOKEN = "Invalid or expired verification token"
@@ -754,3 +755,71 @@ async def test_change_password_redacted_in_audit(database: Database) -> None:
         [entry] = await AuditEntry.where(action="change_email").get()
     assert entry.inputs["password"] == "[redacted]"
     assert PASSWORD not in json.dumps(entry.inputs)
+
+
+# --- invitations verify the address; the "verified" policy ----------------------------------------
+
+
+async def _invite(email: str) -> str:
+    """Register an owner and invite `email`; the invitation token."""
+    result = await register()
+    owner_id, org_id = decode_access_token(result["access_token"]), result["organization_id"]
+    await run(InviteMember, {"email": email, "role": "member"}, actor=user_actor(owner_id, "owner"), org=org_id)
+    return token_in(outbox()[-1].text or "")
+
+
+async def test_invitation_creates_verified_user(database: Database) -> None:
+    token = await _invite("new@example.com")
+    await run(AcceptInvitation, {"token": token, "password": PASSWORD, "name": "New"})
+    assert (await _stored("new@example.com")).email_verified is True
+
+
+async def test_invitation_verifies_existing_unverified_user(database: Database) -> None:
+    await register("new@example.com", "Other Org")
+    await _set_verified("new@example.com", False)
+    token = await _invite("new@example.com")
+    await run(AcceptInvitation, {"token": token})
+    assert (await _stored("new@example.com")).email_verified is True
+
+
+async def test_invitation_leaves_unknown_verification_alone(database: Database) -> None:
+    await register("new@example.com", "Other Org")
+    token = await _invite("new@example.com")
+    await run(AcceptInvitation, {"token": token})
+    assert (await _stored("new@example.com")).email_verified is None
+
+
+async def test_verified_policy(database: Database) -> None:
+    await register("unknown@example.com", "A Org")
+    await register("yes@example.com", "B Org")
+    await register("no@example.com", "C Org")
+    await _set_verified("yes@example.com", True)
+    await _set_verified("no@example.com", False)
+    async with context(actor=SYSTEM, org=None):
+        ids = {e: (await User.where(email=e + "@example.com").first_or_fail()).id for e in ("unknown", "yes", "no")}
+    async with context(actor=SYSTEM, org=None):
+        assert await is_verified(user_actor(ids["yes"])) is True
+        assert await is_verified(user_actor(ids["unknown"])) is True
+        assert await is_verified(user_actor(ids["no"])) is False
+        assert await is_verified(user_actor(999_999)) is False  # no such user
+        assert await is_verified(ANONYMOUS) is False
+        assert await is_verified(Actor(type="api_key", id=str(ids["yes"]))) is False
+        assert await is_verified(SYSTEM) is True
+
+
+async def test_verified_policy_guards_an_action(database: Database) -> None:
+    class Guarded(Action):
+        """Test-only: needs a verified account."""
+
+        policy = "verified"
+
+        async def handle(self, ctx: Context) -> dict[str, bool]:
+            return {"ok": True}
+
+    await register("yes@example.com", "B Org")
+    await register("no@example.com", "C Org")
+    await _set_verified("no@example.com", False)
+    yes, no = (await _stored("yes@example.com")).id, (await _stored("no@example.com")).id
+    assert await run(Guarded, {}, actor=user_actor(yes)) == {"ok": True}
+    with pytest.raises(PolicyDenied):
+        await run(Guarded, {}, actor=user_actor(no))

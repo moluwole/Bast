@@ -3,7 +3,7 @@
 Importing `bast.auth` registers the built-in account actions (`Register`, `Login`, `Refresh`,
 `Logout`, `RequestPasswordReset`, `ResetPassword`, `CreateApiKey`; see `bast.auth.actions`), the email
 verification actions (`ConfirmEmail`, `RequestEmailVerification`, `ChangeEmail`; see `bast.auth.verification`) and the
-built-in policies "members.invite" and "api_keys.create" (owners and admins). Organizations,
+built-in policies "members.invite" and "api_keys.create" (owners and admins) and "verified" (`is_verified`). Organizations,
 memberships and invitations are the `organizations` feature's (`bast.organizations`).
 
 `AuthStep` is the caller step resolving a request's credentials; `resolve_request(headers,
@@ -35,7 +35,7 @@ from bast.auth.actions import (
     ResetPassword,
 )
 from bast.auth.models import ApiKey, EmailVerification, PasswordReset, RefreshToken, User, UserRole
-from bast.auth.policies import MANAGER_ROLES  # importing it registers "members.invite", "api_keys.create"
+from bast.auth.policies import MANAGER_ROLES, is_verified  # importing it registers the built-in policies
 from bast.auth.passwords import hash_password, verify_password
 from bast.auth.request import AuthStep, Headers, resolve_request
 from bast.auth.verification import (  # importing it registers the verification actions
@@ -79,6 +79,7 @@ __all__ = [
     "decode_access_token",
     "hash_password",
     "hash_token",
+    "is_verified",
     "issue_access_token",
     "new_api_key",
     "new_opaque_token",

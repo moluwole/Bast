@@ -87,7 +87,13 @@ class AcceptInvitation(Action):
                 given = (("password", password), ("name", name))
                 missing = {field: "Required to create the account" for field, value in given if value is None}
                 raise InvalidInput("A password and a name are needed to create the account", details=missing)
-            user = User(email=invitation.email, password_hash=await hash_new_password(password), name=name)
+            # The invitation was mailed to this address and its token presented: the address is proven.
+            user = User(
+                email=invitation.email, password_hash=await hash_new_password(password), name=name, email_verified=True
+            )
+            await user.save()
+        elif user.email_verified is False:
+            user.email_verified = True
             await user.save()
         organization_id = invitation.organization_id
         if await Membership.where(user_id=user.id, organization_id=organization_id).first() is None:

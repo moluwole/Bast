@@ -121,13 +121,19 @@ Use `credential` where each token or key is a separate client you want to cap, s
 ([Personal MCP tokens](mcp-tokens.md)) and API keys. For a short-lived access token it resets on every
 refresh, so do not rely on it there.
 
-If a call has no value for a part, that limit is skipped for it: `"input:email"` when the action has no
-such input or it was not sent, `"organization"` outside an organization. Combine parts with a tuple when
-you want both to hold at once: `by=("ip", "input:email")` counts each address and email pair.
+An `"input:<name>"` must name one of the action's input fields: `by="input:emial"` stops the app at start-up
+(`config/rate_limits.py: login has no input field named 'emial'`), because a limit on a field that never
+has a value would never count. If a call has no value for a part, that limit is skipped for it:
+`"input:email"` when the input was not sent, `"organization"` outside an organization. Combine parts with
+a tuple when you want both to hold at once: `by=("ip", "input:email")` counts each address and email pair.
 
 What is counted is kept only as a digest, never the value, so Redis does not hold email addresses or tokens.
-The digest is keyed from `APP_KEY` when it is set, and unkeyed when it is not. Set `APP_KEY` so a digest cannot be
-guessed from a known value.
+The digest is keyed by a key derived from `APP_KEY` for this purpose alone. Without `APP_KEY` (or with one
+shorter than 32 bytes) it is unkeyed, and the app logs a warning at start-up: anyone who can read the store
+could then check a guessed email against it. Set `APP_KEY`.
+
+A counter belongs to the limit as declared: its rate, burst and `by`. Change any of them, or add a limit,
+and that limit starts counting from zero. Reordering an action's limits changes nothing.
 
 ## Where the limits are set
 
@@ -139,6 +145,14 @@ Bast picks the limits for an action in this order and stops at the first that ap
 4. `default` in `config/rate_limits.py`.
 
 `()` means no limit at all, and it wins like any other entry, so it is how you turn a built-in limit off.
+
+An entry **replaces** what the action would otherwise have; it does not add to it or inherit from it. In
+particular, an override of a built-in auth limit that leaves out `fail="closed"` fails open (or as
+`RATE_LIMIT_FAIL` says) when the store is down. Keep `fail="closed"` on any limit that guards sign-in or
+password reset.
+
+`default` gives **each** action it reaches its own counters: `RateLimit("600/minute")` as the default is 600 a
+minute per caller for every action, not one budget of 600 shared across them.
 
 ```python title="config/rate_limits.py"
 from bast import RateLimit
@@ -175,6 +189,29 @@ store is down, an attacker does not get unlimited guesses.
 | `request_password_reset` | 5 an hour per address; 3 an hour per email |
 | `reset_password` | 10 an hour per address |
 
+!!! warning "The per-email limits can lock an account out"
+    The per-email limits on `login` and `request_password_reset` count **every** attempt, right or wrong,
+    from any address. Someone who knows a user's email can keep sending bad passwords (or reset requests)
+    for it, and that user is then refused sign-in and reset too, until the limit lets calls through again.
+    This trades availability for protection against password guessing. Counting only failed attempts is
+    the planned follow-up ([Not in Bast yet](../project/not-yet.md)).
+
+    If availability matters more to you, count the email per address, so a stranger's attempts use up only
+    their own allowance (this also lets a distributed attacker guess more per email):
+
+    ```python title="config/rate_limits.py"
+    from bast import RateLimit
+
+    limits = {
+        "login": (
+            RateLimit("20/minute", by="ip", fail="closed"),
+            RateLimit("10/hour", by=("input:email", "ip"), burst=5, fail="closed"),
+        ),
+    }
+    ```
+
+    Keep `fail="closed"`: the entry replaces the built-in one whole.
+
 ## Stores
 
 | `RATE_LIMIT_STORE` | Counts | Use |
@@ -182,12 +219,18 @@ store is down, an attacker does not get unlimited guesses.
 | `redis` (the default) | in Redis or Valkey, shared by every process and host | production |
 | `memory` | in the process | tests, development, one worker |
 
-The memory store counts **per process**. Run four workers and each has its own allowance, so a limit of 10 a
-minute lets through up to 40. Use Redis in production.
+The memory store counts **per process**, and is meant for development and tests. Run four workers and each has
+its own allowance, so a limit of 10 a minute lets through up to 40. Its memory grows with the number of
+counters in use, roughly one per client and limit seen within that limit's period, so it is bounded by the
+traffic it allows. Use Redis in production.
 
 The Redis store needs a single Redis 7 or Valkey 7 or 8 server, **not a cluster**: one script touches
 several keys at once. It reads the time from the server, so workers with different clocks still agree. It
 uses `REDIS_URL`, shared with the [`jobs` feature](jobs.md), under its own keys.
+
+The key prefix is fixed (`bast:rl:`), not per app. Two apps that share one Redis database share their
+counters for any action and limit they have in common. Give each app its own Redis database (`/1`, `/2` at
+the end of `REDIS_URL`) or its own server.
 
 ### When the store is down
 
@@ -244,7 +287,14 @@ bare addresses or CIDR ranges, and a port there is refused. With
 the limit for all. See [Reverse proxy and HTTPS](../deployment/reverse-proxy.md).
 
 An IPv6 client is counted per `/64`, the block one subscriber usually holds, so it cannot get a fresh
-allowance by changing the low bits of its address.
+allowance by changing the low bits of its address. A holder of a larger block gets one allowance per `/64` in
+it: a `/48` holds 65,536 of them. Per-address limits are not a defence against large IPv6 allocations or
+botnets; keep a limit at the proxy or the network edge as well.
+
+The address comes from the connection. When there is none, as with a server listening on a unix socket
+behind nginx, every client is counted as one, and `TRUSTED_PROXIES` cannot help, because there is no peer
+to trust. A per-address limit then applies to the whole site at once. Connect the proxy to the app over
+TCP (`uvicorn --host 127.0.0.1`) and list it in `TRUSTED_PROXIES`.
 
 ## What is not limited
 

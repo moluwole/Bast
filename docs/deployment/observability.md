@@ -121,7 +121,7 @@ Bast has no `/ready` endpoint. A GraphQL schema with no queries gets a `health` 
 |---|---|---|
 | The app process is up | `GET /health` from the load balancer or an uptime monitor | A dead or hung process. |
 | Server errors | The 5xx rate at your proxy, and `ERROR` records from `bast.rest` and `bast.graphql` | A bug, or a dependency (database, Redis) that is down. |
-| 503 responses | The proxy's 503 count; `bast.rest` warnings about a busy database | The database is holding locks longer than `DATABASE_LOCK_TIMEOUT`. They carry a `Retry-After` header. |
+| 503 responses | The proxy's 503 count; `bast.rest` warnings about a busy database; `bast.rate_limits` warnings that the rate-limit store is unavailable | The database is holding locks longer than `DATABASE_LOCK_TIMEOUT`, or the [rate-limit store](../features/rate-limiting.md) is unreachable and a limit fails closed (the built-in sign-in limits do). Both carry a `Retry-After` header. The store outage is logged at most once a minute, not per request. |
 | The worker is running | Your process manager's state for `panther worker`, and the console lines it prints for finished jobs | Queued jobs and mail run only while a worker is. A stopped worker is silent. |
 | The scheduler is running | Your process manager's state for `panther scheduler` | Recurring jobs are only queued while it runs. |
 | Failed jobs | `panther jobs:failed`, run on a schedule | A job that failed for good is parked and waits for a person. |

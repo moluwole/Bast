@@ -59,6 +59,10 @@ Set `TRUSTED_PROXIES` to the proxy's address (for example `TRUSTED_PROXIES=10.0.
 address limit for everyone. `X-Forwarded-For` entries with a port (`1.2.3.4:5678`, `[2001:db8::1]:443`) are understood; `TRUSTED_PROXIES` itself takes
 bare addresses or CIDR ranges, with no port.
 
+Connect the proxy to the app over TCP (`proxy_pass http://127.0.0.1:8000`), not a unix socket. Over a unix
+socket the app has no peer address at all, so there is no proxy to trust and every client is counted as the
+same one: with `rate_limits` on, a per-address limit then applies to the whole site at once.
+
 ## Example: nginx
 
 This is an example to adapt, not a tested production configuration. It ends TLS, forwards to the app,

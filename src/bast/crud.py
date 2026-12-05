@@ -29,6 +29,7 @@ from bast.errors import ConfigurationError
 from bast._naming import snake_case
 from bast.models.base import Model
 from bast.models.fields import FieldSpec, is_json_dict
+from bast.models.schema import input_type
 from bast.models.query import Page
 
 _ORDER: tuple[CrudOp, ...] = ("list", "get", "create", "update", "delete")
@@ -158,7 +159,7 @@ def _make_handle(model: type[Model], op: CrudOp, singular: str) -> Callable[...,
                 default = spec.make_default()
             elif spec.nullable:
                 default = None
-            params.append(_param(spec.name, spec.python_type | None if spec.nullable else spec.python_type, default))
+            params.append(_param(spec.name, input_type(spec), default))
         returns = model
 
         async def create_handle(self: Action, ctx: Context, **kwargs: Any) -> Any:
@@ -170,7 +171,7 @@ def _make_handle(model: type[Model], op: CrudOp, singular: str) -> Callable[...,
     elif op == "update":
         params = [_param(singular, model)]
         for spec in writable:
-            annotation: Any = spec.python_type | None if spec.nullable else spec.python_type
+            annotation: Any = input_type(spec)
             # A FieldInfo as the default: pydantic uses it as the field (factory default, so no
             # non-serialisable default reaches the JSON schema).
             params.append(_param(spec.name, annotation, Field(default_factory=_new_unset, exclude_if=_is_unset)))

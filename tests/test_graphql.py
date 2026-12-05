@@ -685,3 +685,27 @@ async def test_relation_loads_are_capped_per_request(
     customers = [item["customer"] for item in body["data"]["orders"]["items"]]
     assert customers[:2] == [{"name": "Ada"}, {"name": "Bob"}] and customers[2] is None
     assert codes(body) == ["bad_request"]
+
+
+async def test_crud_create_and_update_enforce_max_length(client: httpx.AsyncClient) -> None:
+    """`field(max_length=...)` bounds the generated createX/updateX arguments: one character over is
+    a validation_error on both, and exactly the limit is accepted."""
+    _, auth = await make_member("owner@shop.io")
+    too_long, at_limit = "x" * 201, "x" * 200
+    create = "mutation($name: String!) { createCustomer(name: $name, email: \"a@x.io\") { id name } }"
+
+    refused = await gql(client, create, auth, name=too_long)
+    assert refused["data"] == {"createCustomer": None}
+    assert codes(refused) == ["validation_error"]
+    assert [d["loc"] for d in refused["errors"][0]["extensions"]["details"]] == [["name"]]
+
+    created = await gql(client, create, auth, name=at_limit)
+    customer_id = created["data"]["createCustomer"]["id"]
+
+    update = "mutation($id: Int!, $name: String!) { updateCustomer(id: $id, name: $name) { name } }"
+    patched = await gql(client, update, auth, id=customer_id, name=too_long)
+    assert codes(patched) == ["validation_error"]
+    assert [d["loc"] for d in patched["errors"][0]["extensions"]["details"]] == [["name"]]
+
+    fetched = await gql(client, "query($id: Int!) { customer(id: $id) { name } }", auth, id=customer_id)
+    assert fetched["data"]["customer"]["name"] == at_limit

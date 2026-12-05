@@ -119,7 +119,7 @@ Pick the flow that fits why you are rotating.
 |---|---|---|
 | Why | Routine hygiene, or a person who knew the key has left. | The key was exposed, or might have been. |
 | Disruption | None, if you follow the steps. | Access tokens and storage links stop working. Waiting jobs park until you review them. |
-| The old key | Kept in `APP_KEY_PREVIOUS` until you remove it. | Not kept. Nothing accepts it. |
+| The old key | Kept in `APP_KEY_PREVIOUS` until you remove it. | Not kept, and neither are the keys in `APP_KEY_PREVIOUS`. Nothing accepts them. |
 | Restart | Staggered is fine. | Stop everything, then restart together. |
 
 #### A planned rotation
@@ -162,9 +162,9 @@ safe: by the time any process signs with the new key, every process already know
 6. **Check that the old key is no longer needed.** Run `panther key:status`. When no job needs a
    previous key, it says `Safe to remove APP_KEY_PREVIOUS from the queue's side`. A job a worker holds
    at that moment is counted apart and is re-signed when it is retried or finishes, so run it
-   again once those jobs are done if it says `Not yet`. It also reminds you of two more things to wait for:
-   access tokens signed with the old key must expire (`ACCESS_TOKEN_TTL`, in seconds), and so must
-   any storage link it signed (links last up to 7 days). See
+   again once those jobs are done if it says `Not yet`. It also reminds you of what else to wait for:
+   any storage link the old key signed must expire (links last up to 7 days), and, with the `auth`
+   feature, so must access tokens it signed (`ACCESS_TOKEN_TTL`, in seconds). See
    [`key:status`](../cli/commands.md#keystatus).
 7. **Remove the old key yourself.** Delete it from `APP_KEY_PREVIOUS` in your settings, and restart.
    No command does this for you, and nothing removes it on a timer: the old key stays accepted until
@@ -187,40 +187,73 @@ the `jobs` feature.
 #### A leaked key
 
 If the key leaked, anyone holding it can forge access tokens and jobs. So the old key must not be
-accepted for anything, and `key:rotate --leaked` does it in one step:
+accepted for anything. Whoever saw `APP_KEY` most likely saw the keys beside it in `APP_KEY_PREVIOUS`
+too, so `key:rotate --leaked` drops those as well. It does it all in one step:
 
-1. **Replace the key.** This writes a new `APP_KEY` to `.env`, does not keep the old one, removes it
-   from `APP_KEY_PREVIOUS` if it was listed, and clears any staged `APP_KEY_NEXT`:
+1. **Save the old key if mail is queued.** Queued mail is encrypted with the leaked key, and
+   resealing it later (step 5) needs that key once more. If any `mail.send` job is waiting, copy the
+   current `APP_KEY` from `.env` somewhere safe first. The command says so and asks before it
+   changes anything.
+2. **Replace the key.** This writes a new `APP_KEY` to `.env`, does not keep the old one, removes
+   every key from `APP_KEY_PREVIOUS`, and clears any staged `APP_KEY_NEXT`. It prints how many
+   previous keys it removed, never which:
 
     ```sh
     panther key:rotate --leaked
     ```
 
     ```text
+    Queued mail was sealed with the current APP_KEY: resealing it later (`panther jobs:reseal`) needs that old key, and this replaces it. If mail is queued, copy the current APP_KEY from .env somewhere safe first.
+    Replace APP_KEY now? [y/N]: y
     APP_KEY replaced in .env; the old key was not kept.
+    Removed 1 previous key from APP_KEY_PREVIOUS.
     Next: stop every process and restart them together, then run `panther jobs:failed` and `panther jobs:reseal JOB_ID` to review parked jobs.
     ```
 
-2. **Stop every process, then start them together** (the app, every worker and the scheduler).
+    In a script, pass `--yes`: without a terminal it will not ask, and refuses without it. If you
+    are sure the older keys in `APP_KEY_PREVIOUS` were not exposed, `--keep-previous` keeps them.
+    Kept keys stay fully trusted: they still verify and decrypt everything they signed. When in
+    doubt, leave them out.
+
+3. **Stop every process, then start them together** (the app, every worker and the scheduler).
    Do not stagger: a process still on the leaked key would go on signing with it, and the
    restarted ones would refuse what it signs.
-3. **Find the jobs that were refused.** Jobs that were waiting are signed with the leaked key, so a
+4. **Find the jobs that were refused.** Jobs that were waiting are signed with the leaked key, so a
    worker refuses each one and parks it as `EnvelopeRejected`. List them:
 
     ```sh
     panther jobs:failed
     ```
 
-4. **Review each one, and re-sign only the ones you expect.** `panther jobs:reseal JOB_ID` shows the
-   job, marked unverified, and asks you to confirm. Anyone who held the leaked key could have
-   written a job, so Bast does not re-sign them in bulk, and [`jobs:retry`](../cli/commands.md#jobsretry)
-   refuses them. A queued mail job also needs the old key once more: the command asks for it,
-   hidden, to read the message and seal it again, and never stores it. See
-   [`jobs:reseal`](../cli/commands.md#jobsreseal).
+    A delayed job is refused only when it comes due. Until then it is not parked, `jobs:failed`
+    does not list it and `jobs:reseal` cannot reseal it. `panther key:status` counts it under `Jobs
+    no configured key verifies`. Check `jobs:failed` again after the longest delay you queue.
 
-`--leaked` removes only the current `APP_KEY` from the list. Any other key in `APP_KEY_PREVIOUS`
-stays accepted. If it was an earlier key that leaked, not the current one, you do not need `--leaked`:
-delete that key from `APP_KEY_PREVIOUS` and restart, and whatever it signed is refused.
+5. **Review each one, and re-sign only the ones you expect.** `panther jobs:reseal JOB_ID` shows the
+   job, every field marked unverified, with a digest of each input (`--show-inputs` shows the values),
+   and asks you to confirm. Anyone who held the leaked key could have written a job, so Bast does not
+   re-sign them in bulk, and [`jobs:retry`](../cli/commands.md#jobsretry) refuses them. Do not script
+   `jobs:reseal --yes` over every row of `jobs:failed`: that re-signs, unseen, whatever a forger
+   wrote, the bulk re-sign this flow exists to avoid. A queued mail job also needs the old key you
+   saved in step 1: the command asks for it, hidden, to read the recipients and subject and seal the
+   message again, and never stores it. See [`jobs:reseal`](../cli/commands.md#jobsreseal).
+6. **Delete the parked mail you will not reseal.** A parked `mail.send` job still holds its message,
+   encrypted with the leaked key, so anyone with that key and access to Redis can read it. No command
+   deletes a parked job yet. With the default key prefix, remove it from Redis by hand:
+
+    ```sh
+    redis-cli ZREM bast:jobs:parked JOB_ID
+    redis-cli DEL bast:jobs:job:JOB_ID
+    ```
+
+If it was an earlier key that leaked, not the current one, you do not need `--leaked`: delete that
+key from `APP_KEY_PREVIOUS` and restart, and whatever it signed is refused.
+
+`key:rotate` refuses, and changes nothing, when it cannot be sure its edit will take effect: when
+any of the three keys is also set as a real environment variable (which wins over `.env`), or when
+`.env` sets one twice or in a form it does not edit (`export APP_KEY=...`, spaces around `=`).
+Fix the line by hand and run it again; do not run `generate:key` to fix it, since that adds another
+line. See [`key:rotate`](../cli/commands.md#keyrotate).
 
 #### What stays invalid on purpose
 
@@ -240,11 +273,13 @@ password reset signs one user out everywhere: see [Auth](../features/auth.md).
 
 #### When the keys are real environment variables
 
-`panther key:rotate` edits `./.env`, and nothing else. If `APP_KEY` is set in the real environment
-and not in `.env`, as it should be in production, the command refuses and changes nothing:
+`panther key:rotate` edits `./.env`, and nothing else. If `APP_KEY`, `APP_KEY_NEXT` or
+`APP_KEY_PREVIOUS` is set in the real environment, as it should be in production, the command
+refuses and changes nothing: a variable set there wins over `.env`, so the edit would not take
+effect. It names the variable, never its value:
 
 ```text
-Error: APP_KEY is set in the environment, not in .env: this deployment's keys live in the environment, so key:rotate cannot edit them. Set APP_KEY, APP_KEY_NEXT and APP_KEY_PREVIOUS there yourself.
+Error: APP_KEY is set in the environment, which wins over .env: key:rotate cannot rotate it. Set APP_KEY, APP_KEY_NEXT and APP_KEY_PREVIOUS where the environment is set, or unset them there and keep the keys in .env
 ```
 
 Do the same steps by hand in your secret store or process manager. Make a key with
@@ -254,7 +289,7 @@ Do the same steps by hand in your secret store or process manager. Make a key wi
 |---|---|
 | Stage | `APP_KEY_NEXT` to the new key. Restart every process. |
 | Promote | `APP_KEY` to the value that was in `APP_KEY_NEXT`. `APP_KEY_PREVIOUS` to the old `APP_KEY`, then a comma and any keys it already held. Remove `APP_KEY_NEXT`. Restart every process. |
-| Leaked | `APP_KEY` to the new key. Remove the leaked key from `APP_KEY_PREVIOUS` if it is there, and remove `APP_KEY_NEXT`. Stop everything and restart together. |
+| Leaked | Save the old `APP_KEY` first if mail is queued. `APP_KEY` to the new key. Remove `APP_KEY_PREVIOUS` (keep an older key only if you are sure it was not exposed) and `APP_KEY_NEXT`. Stop everything and restart together. |
 
 The rest is the same: `panther key:reseal`, `panther key:status` and `panther jobs:reseal` read the
 keys from the environment, so run them with the same settings as your workers.

@@ -157,5 +157,5 @@ async with bast.context(org=1, actor=bast.system("seed"), label="seed"):
 ```
 
 Secrets stay in the database: mark a field `field(hidden=True)` and it is never in any output
-(REST, GraphQL) and cannot be used as a list filter. It is also read-only, so the generated create and update refuse
-it. The built-in password, API key and token hashes are hidden.
+(REST, GraphQL) and cannot be used as a list filter. It is also read-only, so the generated create
+and update refuse it. The built-in password, API key and token hashes are hidden.

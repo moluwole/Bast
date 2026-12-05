@@ -26,7 +26,12 @@ because the argument does not exist. Your own code can still set it.
   now refuses to start with a `ConfigurationError`: a read-only field needs a default, since
   clients cannot send it. Give the field a default or `| None`.
 - If clients are meant to send the value but never read it back (a PIN, a webhook secret), write
-  `field(hidden=True, read_only=False)`. That is the explicit opt-in for a write-only field.
+  `field(hidden=True, read_only=False)`. That is the explicit opt-in for a write-only field. It makes
+  the field writable on both create and update, so use it only when every caller allowed to update
+  may also replace the secret.
+- `Model.input_model()`, as used in a custom action, no longer includes hidden fields. A custom action
+  that builds a record from it must set the hidden value in code, or the insert fails if the column
+  has no default.
 - `field(hidden=True, read_only=True)` keeps working and needs no change; the `read_only=True` is now
   redundant.
 

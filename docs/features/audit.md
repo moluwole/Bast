@@ -111,8 +111,9 @@ The value becomes `"[redacted]"`; the key stays:
 - every `field(hidden=True)` of the action's models (its resource, its record parameters, and any
   model whose `input_model()`, or a subclass of it, it takes), whatever the field is called: as an
   argument, inside a model input, or nested in a list, dict, type alias, TypedDict or dataclass.
-  Any key with that name is redacted at any depth. A hidden field is read-only, so a secret that
-  clients send to a generated create or update needs `field(hidden=True, read_only=False)`.
+  Any key with that name is redacted at any depth. A hidden field is redacted whether or not it is
+  read-only. `read_only=False` is needed only for a generated create or update, or `Model.input_model()`,
+  to accept the value, not for redaction.
   Hidden fields are found from the declared parameter types, so a model validated only inside a
   custom validator is not covered.
 
@@ -137,7 +138,7 @@ Secrets written inside free-text values are not redacted.
   can read the table, and decide how long to keep it.
 - **Redaction is by key name.** A secret passed under an ordinary key (`note`, `body`) or inside a
   free-text string is stored as written. Name secret fields `password`, `token` and so on, or mark
-  them `field(hidden=True)` (`field(hidden=True, read_only=False)` for a secret clients send).
+  them `field(hidden=True)`: that is redacted whether or not the field is read-only.
 - **Errors are class names only.** The `error` column never holds an exception's text, since a message
   can carry anything the action saw.
 - **Entries are not signed or write-once.** Anyone with write access to the database can change them.

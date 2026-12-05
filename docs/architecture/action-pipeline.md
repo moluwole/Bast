@@ -169,8 +169,10 @@ inputs. The inputs are cleaned twice before they are stored.
   `private_key` (same variants) or `session`, ignoring case.
 
 An input field that holds a secret, is not marked `hidden` and has a name that matches none of those
-patterns is stored in the audit log as it was sent. Mark such fields `hidden=True`: that is
-`hidden=True, read_only=False` for a secret the client sends, since a plain hidden field is read-only.
+patterns is stored in the audit log as it was sent. Mark such fields `hidden=True`. A hidden field is redacted
+whether or not it is read-only; `read_only=False` is needed only for a generated create or update, or
+`Model.input_model()`, to accept the value, not for redaction. It also lets anyone allowed to update
+replace the value.
 
 ## 10. Release, then events
 

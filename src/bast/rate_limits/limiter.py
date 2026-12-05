@@ -1,0 +1,187 @@
+"""The limiter: turns one action call into store hits, and a refusal into a `RateLimited`, a log line and
+(once per key per period) an audit entry.
+
+Every counted value (an address, an email, a credential) reaches the store only as a keyed digest, and
+the log names what a limit counts by, never the value, so neither Redis nor the logs hold personal data
+or secrets beyond the client address the log is meant to show.
+"""
+
+import asyncio
+import hashlib
+import logging
+import math
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from typing import Any, Final
+
+import orjson
+
+from bast._client import address_bucket, client_address
+from bast._context import Actor
+from bast.errors import Busy, RateLimited
+from bast.hooks import AuditRecord, get_hooks
+from bast.rate_limits.limits import RateLimit
+from bast.rate_limits.store import Hit, StoreUnavailable
+from bast.rate_limits.table import LimiterConfig
+
+logger = logging.getLogger("bast.rate_limits")
+
+UNAVAILABLE_MESSAGE: Final = "Rate limiting is unavailable; try again in a moment"
+OUTAGE_LOG_EVERY: Final = 60.0
+"""Seconds between two warnings about an unreachable store: an outage must not flood the log."""
+
+_CREDENTIAL_HEADERS: Final = ("authorization", "x-api-key")  # the bearer value first, as the doors read it
+_INPUT_PREFIX: Final = "input:"
+
+
+@dataclass(frozen=True)
+class CallInfo:
+    """One action call as the limiter sees it. The field names are those of `bast.ActionCall`, plus
+    `audited`: the action mutates or sets `audit_reads`, so a refusal of it is audited."""
+
+    action: str
+    via: str
+    actor: Actor
+    organization_id: int | None
+    headers: Mapping[str, str] = field(repr=False)
+    """The door's headers as they are: `client_address` needs every `X-Forwarded-For` line."""
+    client: str | None
+    input: Mapping[str, Any] = field(repr=False)
+    audited: bool
+
+
+def _header(headers: Mapping[str, str], name: str) -> str | None:
+    """The first non-empty value of header `name` (lower case), whatever case the mapping uses: a
+    Starlette `Headers` and a plain dict alike."""
+    for key, value in headers.items():
+        if key.lower() == name and value.strip():
+            return value
+    return None
+
+
+class _Parts:
+    """The values one call is counted by, each worked out once however many limits use it."""
+
+    def __init__(self, call: CallInfo, config: LimiterConfig) -> None:
+        self._call = call
+        self._config = config
+        self.address = client_address(call.client, call.headers, config.trusted)
+        self._ip = ("ip", address_bucket(self.address))
+        self._credential = self._find_credential()
+
+    def _find_credential(self) -> tuple[str, str] | None:
+        for name in _CREDENTIAL_HEADERS:
+            value = _header(self._call.headers, name)
+            if value is not None:
+                digest = hashlib.blake2b(value.encode(), key=self._config.digest_key or b"", digest_size=16)
+                return ("credential", digest.hexdigest())
+        return None
+
+    def _actor(self) -> tuple[str, str]:
+        actor = self._call.actor
+        if actor.type == "anonymous":
+            return self._ip
+        return ("actor", f"{actor.type}:{actor.id}")
+
+    def value(self, part: str) -> tuple[str, str] | None:
+        """`part` as (kind, text), the kind being what was actually counted; None when it has no value
+        for this call, which leaves the limit out."""
+        if part == "ip":
+            return self._ip
+        if part == "actor":
+            return self._actor()
+        if part in ("credential", "caller"):
+            return self._credential or self._actor()
+        if part == "organization":
+            org = self._call.organization_id
+            return None if org is None else ("organization", str(org))
+        name = part.removeprefix(_INPUT_PREFIX)
+        raw = self._call.input.get(name)
+        if raw is None:
+            return None
+        if isinstance(raw, str):
+            return (part, raw.strip().casefold())
+        return (part, orjson.dumps(raw, option=orjson.OPT_SORT_KEYS, default=str).decode())
+
+
+class Limiter:
+    """Checks an action call against its limits. Installed once at startup with the resolved config."""
+
+    def __init__(self, config: LimiterConfig, *, clock: Callable[[], float] = time.monotonic) -> None:
+        self._config = config
+        self._clock = clock
+        self._outage_logged_at: float | None = None
+
+    async def check(self, call: CallInfo) -> None:
+        """Return if the call may run; raise `RateLimited` if it is over a limit, or `Busy` if the store is
+        unreachable and an applicable limit fails closed."""
+        limits = [
+            (index, limit)
+            for index, limit in enumerate(self._config.table.get(call.action, ()))
+            if call.via in limit.doors
+        ]
+        if not limits:
+            return
+        parts = _Parts(call, self._config)
+        charged: list[RateLimit] = []
+        hits: list[Hit] = []
+        for index, limit in limits:
+            values = [parts.value(part) for part in limit.parts]
+            if any(v is None for v in values):
+                continue
+            # JSON keeps the pairs apart: no value can be crafted to read as another part.
+            digest = hashlib.blake2b(
+                orjson.dumps(values), key=self._config.digest_key or b"", digest_size=16
+            ).hexdigest()
+            charged.append(limit)
+            hits.append(Hit(f"{call.action}:{index}:{digest}", limit.interval, limit.tolerance))
+        if not hits:
+            return
+
+        try:
+            decision = await self._config.store.hit(hits)
+        except StoreUnavailable as exc:
+            self._log_outage(exc)
+            if any((limit.fail or self._config.fail) == "closed" for limit in charged):
+                raise Busy(UNAVAILABLE_MESSAGE) from exc
+            return
+        if decision.allowed:
+            return
+
+        refused = decision.refused if decision.refused is not None else 0  # a refusal is never let through
+        limit, key = charged[refused], hits[refused].key
+        error = RateLimited(math.ceil(decision.retry_after))
+        logger.warning(
+            "Rate limited %s via %s: %s by %s from %s; retry after %ss",
+            call.action,
+            call.via,
+            limit.rate,
+            "+".join(limit.parts),
+            parts.address or "unknown",
+            error.retry_after,
+        )
+        if call.audited:
+            await self._audit(call, key, limit)
+        raise error
+
+    async def _audit(self, call: CallInfo, key: str, limit: RateLimit) -> None:
+        """One audit entry for the first refusal per key per period; a failure here is logged, never raised
+        (the refusal stands either way)."""
+        sink = get_hooks().audit
+        if sink is None:
+            return
+        try:
+            if not await self._config.store.first_refusal(key, limit.period):
+                return
+            entry = AuditRecord(call.actor, None, call.action, call.via, None, {}, "denied", "RateLimited")
+            await asyncio.shield(sink.record(entry))  # cancelling the request must not lose the entry
+        except Exception:
+            logger.warning("Could not audit a rate-limit refusal of %s", call.action, exc_info=True)
+
+    def _log_outage(self, exc: StoreUnavailable) -> None:
+        now = self._clock()
+        if self._outage_logged_at is not None and now - self._outage_logged_at < OUTAGE_LOG_EVERY:
+            return
+        self._outage_logged_at = now
+        logger.warning("Rate-limit store unavailable (%s); limits fail open or closed as configured", exc)

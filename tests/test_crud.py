@@ -340,3 +340,132 @@ async def test_create_and_update_enforce_max_length(database: Database) -> None:
     created = await call(specs["create_customer"], org, name="x" * 200, email="a@x.io")
     with pytest.raises(InvalidInput):
         await call(specs["update_customer"], org, customer_id=created.id, name="x" * 201)
+
+
+# --- hidden implies read-only ---------------------------------------------------------------------
+
+
+def test_hidden_field_is_read_only_by_default() -> None:
+    class CrudKey(Model):
+        label: str
+        digest: str | None = field(default=None, hidden=True)
+
+        class Meta:
+            expose = ["create", "update"]
+
+    try:
+        models_registry.configure(features=frozenset(ALL_FEATURES))
+        assert CrudKey.__bast__.fields["digest"].read_only is True
+        assert "digest" not in CrudKey.input_model().model_fields
+        assert "digest" not in CrudKey.input_model(partial=True).model_fields
+        specs = by_name(generate_crud(CrudKey))
+        assert "digest" not in specs["create_crud_key"].input_model.model_fields
+        assert "digest" not in specs["update_crud_key"].input_model.model_fields
+    finally:
+        models_registry.unregister("CrudKey")
+
+
+def test_hidden_field_with_read_only_false_is_write_only() -> None:
+    class CrudPin(Model):
+        label: str
+        pin: str = field(hidden=True, read_only=False)
+
+    try:
+        models_registry.configure(features=frozenset(ALL_FEATURES))
+        assert CrudPin.__bast__.fields["pin"].read_only is False
+        assert "pin" in CrudPin.input_model().model_fields
+        assert "pin" not in CrudPin.output_model().model_fields
+    finally:
+        models_registry.unregister("CrudPin")
+
+
+def test_explicit_read_only_flags_unchanged_for_plain_fields() -> None:
+    class CrudPlain(Model):
+        plain: str
+        ro: str = field(read_only=True, default="x")
+
+    try:
+        fields = CrudPlain.__bast__.fields
+        assert fields["plain"].read_only is False
+        assert fields["ro"].read_only is True
+    finally:
+        models_registry.unregister("CrudPlain")
+
+
+def test_hidden_field_without_default_fails_when_create_is_exposed() -> None:
+    class CrudSecret(Model):
+        secret: str = field(hidden=True)
+
+        class Meta:
+            expose = ["create"]
+
+    try:
+        with pytest.raises(ConfigurationError, match="read_only=False"):
+            generate_crud(CrudSecret)
+    finally:
+        models_registry.unregister("CrudSecret")
+
+
+async def test_hidden_field_is_refused_by_generated_create_and_update(database: Database) -> None:
+    class CrudToken(Model):
+        label: str
+        digest: str | None = field(default=None, hidden=True)
+
+        class Meta:
+            expose = ["create", "update"]
+
+    try:
+        models_registry.configure(features=frozenset(ALL_FEATURES))
+        async with database.engine.begin() as conn:
+            await conn.run_sync(CrudToken.__table__.create)
+        policy("crud_tokens.create")(lambda actor, record: True)
+        policy("crud_tokens.update")(lambda actor, record: True)
+        specs = by_name(generate_crud(CrudToken))
+        org = await make_org("acme")
+        with pytest.raises(InvalidInput) as refused:
+            await call(specs["create_crud_token"], org, label="a", digest="x")
+        assert refused.value.code == "validation_error"
+        created = await call(specs["create_crud_token"], org, label="a")
+        with pytest.raises(InvalidInput):
+            await call(specs["update_crud_token"], org, crud_token_id=created.id, digest="x")
+        async with context(actor=SYSTEM, org=org):
+            token = await CrudToken.find_or_fail(created.id)
+            assert token.digest is None
+            token.digest = "set-by-code"
+            await token.save()
+        async with context(actor=SYSTEM, org=org):
+            assert (await CrudToken.find_or_fail(created.id)).digest == "set-by-code"
+    finally:
+        async with database.engine.begin() as conn:
+            await conn.run_sync(CrudToken.__table__.drop, checkfirst=True)
+        models_registry.unregister("CrudToken")
+
+
+def test_hidden_field_requiring_a_feature_is_read_only() -> None:
+    class CrudGated(Model):
+        label: str
+        digest: str | None = field(default=None, hidden=True, requires="organizations")
+
+    try:
+        models_registry.configure(features=frozenset(ALL_FEATURES))
+        assert CrudGated.__bast__.fields["digest"].read_only is True
+        assert "digest" not in CrudGated.input_model().model_fields
+    finally:
+        models_registry.unregister("CrudGated")
+
+
+def test_feature_gated_hidden_field_without_default_needs_the_feature_to_refuse_create() -> None:
+    class CrudGatedSecret(Model):
+        secret: str = field(hidden=True, requires="organizations")
+
+        class Meta:
+            expose = ["create"]
+
+    try:
+        models_registry.configure(features=frozenset(ALL_FEATURES))
+        with pytest.raises(ConfigurationError, match="read_only=False"):
+            generate_crud(CrudGatedSecret)
+        models_registry.configure(features=frozenset(set(ALL_FEATURES) - {"organizations"}))
+        generate_crud(CrudGatedSecret)  # the field does not exist with the feature off
+    finally:
+        models_registry.unregister("CrudGatedSecret")

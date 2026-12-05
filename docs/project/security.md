@@ -45,8 +45,9 @@ These behaviours are built in. They are facts about this version, not settings.
   `Internal server error` (code `internal_error`). The real error goes to the log. Errors below 500, such as a
   refusal or a validation failure, say what is wrong.
 - **Hidden fields stay out of outputs.** A model field declared `hidden=True` is left out of the
-  fields an action returns and out of list filters. It is not a defence against input: a model
-  exposed for create or update still accepts a hidden field. See [Models](../models.md).
+  fields an action returns and out of list filters. It is also read-only, so the generated create
+  and update refuse it as input, unless you declare it `read_only=False` for a write-only value.
+  See [Models](../models.md).
 - **The audit log redacts secrets.** With `audit` on, the stored inputs of an action replace the value
   of any key whose name contains `password`, `passwd`, `secret`, `token`, `authorization`, `api key`
   (`api_key`, `api-key`, `apikey`), `credential`, `cookie`, `private key` or `session`

@@ -38,8 +38,9 @@ a feature apply only when that feature is on in `config/app.py`.
 - [ ] TLS ends at the proxy: Bast speaks plain HTTP. [Reverse proxy](reverse-proxy.md)
 - [ ] Rate limiting is set at the proxy, especially on login, registration and password reset: Bast
       has none. [Reverse proxy](reverse-proxy.md#what-bast-does-not-do)
-- [ ] If a browser app on another origin calls the API, the proxy answers preflight requests and adds
-      the CORS headers: Bast sends none. [CORS in nginx](reverse-proxy.md#cors-in-nginx)
+- [ ] If a browser app on another origin calls the API, `CORS_ALLOWED_ORIGINS` names its exact origins
+      (not `*`, unless the API is public), and the proxy adds no CORS headers of its own.
+      [Call Bast from a browser](../how-to/cors.md)
 - [ ] The proxy's body limit is a little above `UPLOAD_MAX_BYTES` if you accept uploads to a local disk.
       [Upload size](reverse-proxy.md#upload-size)
 - [ ] The app's port is closed to the outside; only the proxy reaches it.
@@ -88,8 +89,9 @@ a feature apply only when that feature is on in `config/app.py`.
 
 - [ ] Logging is configured for the `bast` logger and goes somewhere you read, and tracebacks in it
       are kept private. [Configure logging](observability.md#configure-logging)
-- [ ] The load balancer uses `GET /health`, and you know it checks only that the process is alive, not the
-      database or Redis. [The health endpoint](observability.md#the-health-endpoint)
+- [ ] The load balancer uses `GET /health` for liveness, and you know it checks only that the process is
+      alive, not the database or Redis. With `observability` on, readiness uses `GET /ready`, which does.
+      [The health and ready endpoints](observability.md#the-health-and-ready-endpoints)
 - [ ] You watch the 5xx and 503 rates, the worker and scheduler processes and Redis.
       [What to monitor](observability.md#what-to-monitor)
 
@@ -110,4 +112,4 @@ a feature apply only when that feature is on in `config/app.py`.
 - [Deploying](../deploying.md)
 - [Configuration and secrets](configuration.md)
 - [Reverse proxy and HTTPS](reverse-proxy.md)
-- [Logging and health checks](observability.md)
+- [Observability](observability.md)

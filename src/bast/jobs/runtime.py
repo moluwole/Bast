@@ -34,6 +34,14 @@ class _Running:
 _running: ContextVar[_Running | None] = ContextVar("bast_running_job", default=None)
 
 
+def current_job() -> tuple[str, str, int] | None:
+    """`(name, job_id, attempt)` of the job this task is running, else None. `attempt` counts from 1."""
+    running = _running.get()
+    if running is None:
+        return None
+    return running.envelope.name, running.envelope.job_id, running.envelope.attempt + 1
+
+
 class JobsRuntime:
     """What `hooks.jobs` holds with the `jobs` feature on: the queue driver and the clock (seconds)
     that job times are taken from."""

@@ -328,3 +328,15 @@ def test_built_in_secret_hashes_are_hidden() -> None:
     assert "secret_hash" not in ApiKey.output_model().model_fields
     for model in (RefreshToken, PasswordReset, Invitation):
         assert "token_hash" not in model.output_model().model_fields
+
+
+async def test_create_and_update_enforce_max_length(database: Database) -> None:
+    """The generated input carries `field(max_length=...)`, like `Model.input_model()` does."""
+    org = await make_org("acme")
+    specs = by_name(generate_crud(Customer))
+    with pytest.raises(InvalidInput) as refused:
+        await call(specs["create_customer"], org, name="x" * 201, email="a@x.io")
+    assert refused.value.code == "validation_error"
+    created = await call(specs["create_customer"], org, name="x" * 200, email="a@x.io")
+    with pytest.raises(InvalidInput):
+        await call(specs["update_customer"], org, customer_id=created.id, name="x" * 201)

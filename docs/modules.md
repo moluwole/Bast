@@ -340,7 +340,9 @@ request, so policies can ask who is calling and which roles they hold.
 
 **Needs:** `database`, `APP_KEY` (at least 32 bytes; it signs access tokens; `panther generate:key`
 writes one), `pip install "Bast[auth]"`. `ACCESS_TOKEN_TTL` (default 900 seconds) and
-`REFRESH_TOKEN_TTL` (default 2592000) are the token lifetimes.
+`REFRESH_TOKEN_TTL` (default 2592000) are the token lifetimes. With `mcp` on as well,
+`MCP_TOKEN_DEFAULT_TTL_DAYS` (default 90, from 1 to 3650) is how many days a [personal MCP
+token](#signing-in-an-agent) lasts when it is created without `expires_in_days`.
 
 Without `organizations`, roles are **app-wide**: a user holds a set of roles that apply
 everywhere (the `user_roles` table), and an API key is an app-wide key with one role.
@@ -1725,8 +1727,11 @@ curl -s localhost:8000/api/auth/mcp-tokens -H "Authorization: Bearer $TOKEN" -H 
 
 Illustrative values. `name` is required (the audit log shows it) and is unique among your own tokens in the
 organization (among all your own tokens with `organizations` off): a duplicate is refused with
-`validation_error` on `name`, and a name can be reused after its token is revoked. `expires_in_days` is optional, from 1 to
-3650, and a token without it never expires. **The `token` is in this response only.** Bast stores a hash and
+`validation_error` on `name`, and a name can be reused after its token is revoked. **Every token expires.**
+`expires_in_days` is optional: a value from 1 to 3650 sets the lifetime in days, and when it is left out or
+`null` the token lasts `MCP_TOKEN_DEFAULT_TTL_DAYS` days (90 unless you change it; the setting must be between
+1 and 3650). There is no way to create a token that never expires, and a value outside 1 to 3650 is refused with
+`validation_error`. **The `token` is in this response only.** Bast stores a hash and
 the first eight characters (`prefix`), so a lost token cannot be shown again: revoke it and create another.
 Only a signed-in user can create tokens; an API key cannot. The same action is a GraphQL mutation.
 
@@ -1743,8 +1748,9 @@ machine; do not paste it into chats or commit it.
 tokens in the current organization: `id`, `name`, `prefix`, `created_at`, `expires_at`, never the token itself.
 `POST /api/auth/mcp-tokens/revoke` with `{"id": 3}` deletes one of them; an id that is not yours (or not in this
 organization) is `not_found`. Everyone manages only their own tokens; there is no listing of other people's.
-Revoke a token when its client is no longer used, and set `expires_in_days` for a token you
-expect to outgrow.
+Revoke a token when its client is no longer used, and set a shorter `expires_in_days` for a token you
+expect to outgrow. Tokens created before every token had to expire may have no expiry: the list shows them
+with `expires_at: null` and they keep working. Revoke and re-create them to give them one.
 
 **What a token can and cannot do.**
 
@@ -1765,6 +1771,12 @@ nothing says whether the token was unknown, expired or its user inactive) or, fo
 **Signing out everywhere does not cut a token off**, by design: a password reset or refresh-token reuse
 invalidates the person's access and refresh tokens, but a personal token is a named, long-lived credential
 revoked one by one. After a suspected compromise, revoke the person's tokens as well as resetting the password.
+
+**Remaining risk.** Creating a token needs only a valid access token, not the password. Someone holding a stolen
+short-lived access token can therefore create a personal MCP token without knowing the password. That token stays
+valid until its expiry (90 days by default), survives a password reset, and nobody is notified. To cut it off,
+revoke the token. This is a deliberate decision: there is no password re-check when a token is created, and a
+password reset does not revoke personal tokens.
 
 **Which clients this suits.** A personal token connects any MCP client that lets you set the `Authorization`
 header yourself, such as desktop and command-line clients and hosted MCP connectors that accept a custom

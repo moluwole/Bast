@@ -55,7 +55,7 @@ everything from its first migration). Bast 2.0 is not released yet, so this is a
   personal token a tool call came through; it is empty for existing rows and for every other call.
 
 Neither needs code changes. With `audit` on, **until the `credential` column is migrated, every mutating
-request returns a 500**, because the new code writes the column on every audit entry, and a refused call is
+request returns a 500** (requests refused for invalid input still get 422), because the new code writes the column on every audit entry, and a refused call is
 audited too. That includes sign-in and token refresh, so nobody can sign in. An audited call's own data change is
 committed before the audit write fails, so the 500 does not mean the change was rolled back. Generate and apply a
 migration as for any model change, with the new Bast installed and your `features` as they will run:
@@ -68,7 +68,11 @@ panther migration:run
 Read the generated file before you commit it (it should hold only these two changes), and apply it on each
 deploy before the new version starts serving, as the [deploying guide](docs/deploying.md#migrations) describes.
 
-Two other things to know about personal tokens:
+Three other things to know about personal tokens:
+
+- **Every new token expires.** A token created without `expires_in_days` (or with `null`) now lasts
+  `MCP_TOKEN_DEFAULT_TTL_DAYS` days, 90 by default (set it between 1 and 3650). Tokens created earlier with no
+  expiry keep working and the list shows them with `expires_at: null`; revoke and re-create them to give them one.
 
 - **Turning `organizations` off later unbinds tokens.** Without `organizations`, a token's stored organization is
   ignored and the token acts with its user's app-wide roles. If you ever switch the feature off, revoke the

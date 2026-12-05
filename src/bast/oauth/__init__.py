@@ -46,7 +46,8 @@ def resource(settings: Settings) -> str:
     return issuer(settings) + PATH
 
 
-# Last: they read the names above. Importing them registers the internal action `StartAuthorization`, the
-# consent actions and the `oauth.consent` policy.
+# Last: they read the names above. Importing them registers the internal actions `StartAuthorization`,
+# `ExchangeCode` and `RefreshConnection`, the consent actions and the `oauth.consent` policy.
 from bast.oauth import authorize as authorize  # noqa: E402
 from bast.oauth import consent as consent  # noqa: E402
+from bast.oauth import token as token  # noqa: E402

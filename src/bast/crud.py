@@ -57,7 +57,8 @@ def generate_crud(model: type[Model]) -> list[ActionSpec]:
         if unset:
             raise ConfigurationError(
                 f"{model.__name__}: read_only field(s) {', '.join(unset)} need a default (or `| None`) "
-                "when `create` is exposed: clients cannot send them"
+                "when `create` is exposed: clients cannot send them "
+                "(a hidden field is read-only unless declared `read_only=False`)"
             )
     specs: list[ActionSpec] = []
     for op in _ORDER:

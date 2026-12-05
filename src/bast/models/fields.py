@@ -40,7 +40,7 @@ class FieldOptions:
     unique: bool = False
     index: bool = False
     max_length: int | None = None
-    read_only: bool = False
+    read_only: bool | None = None  # None: resolved from `hidden` (hidden implies read-only)
     hidden: bool = False
     requires: str | None = None
 
@@ -51,7 +51,7 @@ def field(
     unique: bool = False,
     index: bool = False,
     max_length: int | None = None,
-    read_only: bool = False,
+    read_only: bool | None = None,
     hidden: bool = False,
     requires: str | None = None,
 ) -> Any:
@@ -67,8 +67,11 @@ def field(
 
     `hidden=True` keeps the field out of every output (`Model.output_model()`, REST responses,
     GraphQL types) and out of the generated list filters, so it can never be read or probed through a
-    door; code still reads and writes it. Use it for secrets such as password and token hashes. It
-    is still accepted as input wherever the model is (the built-in auth models are never CRUD-exposed).
+    door; code still reads and writes it. Use it for secrets such as password and token hashes.
+    A hidden field is read-only unless you say otherwise: clients cannot send it to the generated
+    create and update either, so a secret cannot be mass-assigned (give it a default or `| None`
+    when `create` is exposed). `field(hidden=True, read_only=False)` is the explicit opt-in for a
+    write-only field, such as a PIN or a webhook secret that clients set but never read back.
     Plain fields only, not belongs-to relations or their id columns.
 
     `requires="organizations"` makes the field exist only in apps with that feature on: without it

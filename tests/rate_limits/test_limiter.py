@@ -156,6 +156,37 @@ async def test_reordering_limits_keeps_each_counter_in_redis(redis_url: str):
         await redis_store.close()
 
 
+@pytest.mark.parametrize("other", ["credential", "actor", "caller"])
+async def test_limits_resolving_to_one_counter_charge_it_once(store: RecordingStore, other: str):
+    # For an anonymous caller each of these counts the address, as `ip` does: one counter, charged once a call.
+    await allows_exactly_ten(store, (RateLimit("10/minute", by="ip"), RateLimit("10/minute", by=other)), call("export"))
+
+
+async def test_actor_and_caller_charge_a_signed_in_users_counter_once(store: RecordingStore):
+    table = (RateLimit("10/minute", by="actor"), RateLimit("10/minute", by="caller"))
+    await allows_exactly_ten(store, table, call("export", actor=USER))
+
+
+async def test_limits_resolving_to_one_counter_charge_it_once_in_redis(redis_url: str):
+    from bast.rate_limits.redis_store import RedisStore
+    from tests.conftest import REDIS_PREFIX
+
+    redis_store = RedisStore(redis_url, prefix=f"{REDIS_PREFIX}rl:")
+    try:
+        await allows_exactly_ten(
+            redis_store, (RateLimit("10/minute", by="ip"), RateLimit("10/minute", by="credential")), call("export")
+        )
+    finally:
+        await redis_store.close()
+
+
+async def allows_exactly_ten(store: Store, limits: tuple[RateLimit, ...], info: CallInfo) -> None:
+    lim = limiter(store, {"export": limits})
+    for _ in range(10):
+        await lim.check(info)
+    await refused(lim, info)
+
+
 @pytest.mark.parametrize(
     ("old", "new"),
     [

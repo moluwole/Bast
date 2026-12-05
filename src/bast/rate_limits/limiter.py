@@ -168,6 +168,7 @@ class Limiter:
         parts = _Parts(call, self._config)
         charged: list[RateLimit] = []
         hits: list[Hit] = []
+        seen: set[str] = set()
         for limit in limits:
             values = [parts.value(part) for part in limit.parts]
             if any(v is None for v in values):
@@ -179,8 +180,14 @@ class Limiter:
             digest = hashlib.blake2b(
                 orjson.dumps(identity), key=self._config.digest_key or b"", digest_size=16
             ).hexdigest()
+            key = f"{call.action}:{digest}"
+            # Two limits that count the same thing at the same rate (`ip` and `credential` for an anonymous
+            # caller) are one counter: charge it once, or it would allow half its count.
+            if key in seen:
+                continue
+            seen.add(key)
             charged.append(limit)
-            hits.append(Hit(f"{call.action}:{digest}", *limit_timings(limit)))
+            hits.append(Hit(key, *limit_timings(limit)))
         if not hits:
             return
 

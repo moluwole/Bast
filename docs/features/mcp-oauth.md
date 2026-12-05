@@ -100,7 +100,9 @@ The page is yours, but it is the only thing between a client and the person's ri
 Call **read** and show, at least:
 
 - the **client name** (`client_name`),
-- the **host the person will be sent back to** (`redirect_host`),
+- **where the person will be sent back to**: the host (`redirect_host`) for an `https` or `http` redirect, or,
+  when `redirect_scheme` is neither, the app on their device that the scheme names ("the app
+  `com.example.app` on your device"): for such a redirect `redirect_host` is empty or a word the app chose,
 - with `organizations`, **which organization** the client will act in, as a choice among the organizations
   the person belongs to (`organizations`),
 - a **warning when `localhost_only` is `true`**: the client is a program on the person's own machine, which
@@ -117,6 +119,24 @@ navigate only when the protocol is `https:`, `http:`, or a private-use scheme th
 Bast already refuses such addresses in a client's document (below), so this is a second line of defence: a
 script scheme followed by a page of yours would run in your app's origin.
 
+### Protect the page itself
+
+The page holds a live request key in its address, and its Approve button hands the person's rights to a
+client. Serve it with these response headers, and load **no third-party scripts** on it (no analytics, tag
+managers or chat widgets):
+
+```text
+Content-Security-Policy: frame-ancestors 'none'
+Referrer-Policy: no-referrer
+```
+
+- `frame-ancestors 'none'` stops another site showing your page in a frame and tricking the person into
+  clicking Approve (clickjacking). It works only as a header, not in a `<meta>` tag.
+- `Referrer-Policy: no-referrer` keeps the request key, which is in the page's address, out of the `Referer`
+  header of anything the page loads or links to. A third-party script can read the address directly, which
+  is why there must be none. A leaked key lets anyone signed in to your app read the request, and approve or
+  deny it before the person does.
+
 ### Phishing
 
 An attacker can start a sign-in and send the person the link. A person should **approve only a sign-in they
@@ -125,20 +145,25 @@ as easy as Approve, and never approve automatically. Bast cannot tell which sign
 
 ### Errors in place of a request key
 
-When Bast cannot trust the client's redirect, it never sends the browser to the client. It sends it to your
-page with `?error=<code>` instead of `?request=<key>`. There is nothing to approve, so show a message, offer
-no Approve button, and offer no link back to the client.
+Bast never sends the browser to the client from `/oauth/authorize`. Any error it finds there goes to your page
+as `?error=<code>` instead of `?request=<key>`, with no other parameter (not the client's `state`). A client
+document can list any redirect address, so sending errors there would let anyone use your app's domain to
+bounce a browser to any site. Only the person's decision (approve or deny) sends the browser to the client.
+There is nothing to approve, so show a message, offer no Approve button, and offer no link back to the client.
+
+These are all the codes your page can receive:
 
 | `error` | Meaning | What the page should show |
 |---|---|---|
-| `invalid_request` | The link is malformed: no `client_id`, or a parameter sent twice. | "This sign-in link is not valid. Go back to the app and start again." |
-| `invalid_client` | The `client_id` or the document it names was refused: not an https URL, not reachable, not valid, or its host resolves to a private address. | "We could not verify the app asking to sign in, so nothing was connected." |
+| `invalid_request` | The link is malformed: no `client_id`, a parameter sent twice, no PKCE challenge or not `S256`, or a `state` over 1024 characters. | "This sign-in link is not valid. Go back to the app and start again." |
+| `invalid_client` | The `client_id` or the document it names was refused: not an https URL, not reachable, not valid, its host resolves to a private address, or too many sign-ins are being checked at once. | "We could not verify the app asking to sign in, so nothing was connected." |
 | `invalid_redirect_uri` | The address the client wants to send you back to is not one its document lists. | "This app asked to send you to an address it has not registered. Nothing was connected." Treat it as a likely attack. |
-| `server_error` | Checking the client failed unexpectedly (logged on the `bast.oauth` logger). | "Something went wrong on our side. Try again; if it keeps happening, contact support." |
+| `unsupported_response_type` | The client asked for something other than an authorization code (`response_type` is not `code`). | "This app asked to sign in in a way we do not support. Nothing was connected." |
+| `invalid_target` | The client asked for tokens for something other than this app's MCP address (`resource`). | "This app asked for access to something this app does not offer. Nothing was connected." |
+| `server_error` | Checking the client, or storing the request, failed unexpectedly (logged on the `bast.oauth` logger). | "Something went wrong on our side. Try again; if it keeps happening, contact support." |
 
-Anything else gets the same generic message. Once the redirect is trusted, later problems (a wrong
-`response_type`, a missing PKCE challenge) go back to the client with the standard `error`, `state` and `iss`
-parameters, not to your page.
+Anything else gets the same generic message. A client therefore never learns from `/oauth/authorize` why a
+sign-in failed: the person sees it on your page, and the client sees no answer.
 
 ### The consent actions
 
@@ -149,7 +174,7 @@ is needed.
 
 | Action | REST | Body | Answers |
 |---|---|---|---|
-| Read | `POST /api/oauth/requests/read` | `{"request": "..."}` | `client_name`, `client_id`, `redirect_host`, `localhost_only`, and with `organizations` a list `organizations` of `{id, name}`. Does not use the request up. |
+| Read | `POST /api/oauth/requests/read` | `{"request": "..."}` | `client_name`, `client_id`, `redirect_scheme`, `redirect_host`, `localhost_only`, and with `organizations` a list `organizations` of `{id, name}`. Does not use the request up. |
 | Approve | `POST /api/oauth/requests/approve` | `{"request": "...", "organization_id": 1}` (`organization_id` only with `organizations`) | `{"redirect_to": "https://..."}`: the client's redirect with the code |
 | Deny | `POST /api/oauth/requests/deny` | `{"request": "..."}` | `{"redirect_to": "https://..."}`: the client's redirect with `error=access_denied` |
 
@@ -164,11 +189,12 @@ client wrote, so **check it before you follow it** (next section).
 A page in plain HTML and `fetch`, with no framework. Serve it from the origin your API is on (Bast sends no
 CORS headers, see [Not in Bast yet](../project/not-yet.md)), or put both behind one proxy. It assumes your
 sign-in stored the person's Bast access token in `sessionStorage` under `access_token`, and that your sign-in
-page is `/login`. Illustrative: adapt the wording and the styling.
+page is `/login`. Serve it with the headers above. Illustrative: adapt the wording and the styling.
 
 ```html
 <!doctype html>
 <meta charset="utf-8">
+<meta name="referrer" content="no-referrer">
 <title>Connect an app</title>
 <main id="page">
   <p id="message"></p>
@@ -190,11 +216,13 @@ const $ = (id) => document.getElementById(id);
 const say = (text) => { $("message").textContent = text; };
 const params = new URLSearchParams(location.search);
 
-// What to say when Bast could not trust the client's redirect: no request to approve.
+// What to say when Bast refused the sign-in before the person saw it: no request to approve.
 const errors = {
   invalid_request: "This sign-in link is not valid. Go back to the app and start again.",
   invalid_client: "We could not verify the app asking to sign in, so nothing was connected.",
   invalid_redirect_uri: "This app asked to send you to an address it has not registered. Nothing was connected.",
+  unsupported_response_type: "This app asked to sign in in a way we do not support. Nothing was connected.",
+  invalid_target: "This app asked for access to something this app does not offer. Nothing was connected.",
   server_error: "Something went wrong on our side. Try again; if it keeps happening, contact support.",
 };
 
@@ -251,7 +279,9 @@ async function main() {
   if (read === null) return;
   // textContent, never innerHTML: these values are written by whoever runs the client.
   $("client-name").textContent = read.client_name;
-  $("redirect-host").textContent = read.redirect_host;
+  // An https or http redirect goes to a host; a reverse-domain scheme (com.example.app) to an app on this device.
+  const web = read.redirect_scheme === "https" || read.redirect_scheme === "http";
+  $("redirect-host").textContent = web ? read.redirect_host : `the app ${read.redirect_scheme} on your device`;
   $("client-id").textContent = read.client_id;
   $("details").hidden = false;
   $("warning").hidden = !read.localhost_only;
@@ -371,8 +401,9 @@ twice: the connection it made is ended.
 An audited call made through a connection is an audit entry with `via = "tool"`, the person as the actor, and
 `credential` set to the client: its name and the host of its `client_id`, such as `ChatGPT (chatgpt.com)`. The
 host comes from the URL, which a client cannot fake; the name it can. The token exchange and refresh are
-audited too, for the system actor `oauth`, in the connection's organization. Disconnecting is audited as the
-person. A refusal records the client once its token's secret matched. See [Audit](audit.md).
+audited too, for the system actor `oauth`, in the connection's organization. Approving is audited as the
+person with `organization_id` empty: the organization they chose is in the entry's inputs (`organization_id`),
+and the exchange that follows is filed under it. Disconnecting is audited as the person. A refusal records the client once its token's secret matched. See [Audit](audit.md).
 
 ## Client documents, and testing locally
 
@@ -382,7 +413,11 @@ redirect URI may be only one of: an `https` URL with a host; an `http` URL to a 
 `127.0.0.1`, `[::1]`); or a private-use scheme containing a dot, a reverse-domain name such as
 `com.example.app:/callback`. Everything else is refused, and so is the whole document: `javascript:`, `data:`,
 `vbscript:`, `file:`, `blob:`, `about:`, a custom scheme without a dot, plain `http` to any other host, and any
-address with control, whitespace or non-ASCII characters. The page then gets `error=invalid_client`. Bast
+address with control, whitespace or non-ASCII characters or a backslash. For `https` and `http` the part after
+`//` must be exactly a host name, an IPv4 address or an `[IPv6]` address, with an optional `:port`: no user name
+or password (`https://chatgpt.com@evil.example/`), no `%` (`https://a%2eb.example/`). Browsers and servers
+read such addresses differently, so the host your consent page shows could differ from where the browser
+goes. The page then gets `error=invalid_client`. Bast
 fetches it, caches it (as the document's `Cache-Control` says: five minutes by default, an hour at most, so a
 change to its redirect addresses can take that long to show), and only ever redirects to an address the
 document lists **exactly**.
@@ -393,6 +428,8 @@ Because the person's browser lets an outsider choose a URL for your server to fe
 - The host must resolve to **public addresses only**. A private, loopback or link-local address, in any form,
   is refused (an SSRF guard), as `invalid_client`.
 - It does not follow redirects, takes at most 64 KiB, and gives up after 10 seconds.
+- At most four documents are fetched at once (their host lookups run on four threads of their own); a sign-in
+  arriving while four are in flight is refused at once as `invalid_client`, and the client can try again.
 - It uses `trust_env=False`: **proxy environment variables (`HTTPS_PROXY` and the rest) and
   `SSL_CERT_FILE` / `SSL_CERT_DIR` are ignored.** An app that can reach the internet only through a proxy, or
   that trusts a private certificate authority, cannot fetch client documents.
@@ -407,6 +444,11 @@ how desktop clients work; your consent page warns about it.
 
 - **Rate limit `/oauth/*` at your proxy.** Bast does no rate limiting on these endpoints in this release, and
   `GET /oauth/authorize` makes your server fetch a URL an outsider chose. Limit by client address.
+  [Middleware](middleware.md) reaches them only partly: request middleware limited with `doors=` cannot name
+  `/oauth/*` or `/.well-known/*` (they belong to no door), so only request middleware **without** `doors`
+  sees them; action middleware wraps the consent and connection actions (REST and GraphQL) but not the
+  authorize and token endpoints, whose actions run internally. A proxy, or unscoped request middleware, is
+  the place for these limits.
 - Keep `/.well-known/*` and `/oauth/*` reachable on the public host, and use TLS everywhere.
 - A person who is not signed in to your app is sent to your own sign-in by your consent page, as in the example.
 

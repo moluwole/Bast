@@ -105,7 +105,7 @@ async def test_revoke_unknown_id_is_not_found(database: Database) -> None:
         await run(RevokeApiKey, {"id": 999999}, actor=user_actor(owner_id, "owner"), org=org_id)
 
 
-async def test_admin_cannot_revoke_an_owner_key_but_an_owner_can(database: Database) -> None:
+async def test_admin_cannot_revoke_an_owner_key_but_an_owner_can(database: Database, settings: Settings) -> None:
     owner_id, org_id = await _owner_org()
     key = await _create_key(owner_id, org_id, "root", "owner")
 
@@ -113,6 +113,7 @@ async def test_admin_cannot_revoke_an_owner_key_but_an_owner_can(database: Datab
         await run(RevokeApiKey, {"id": key["id"]}, actor=user_actor(owner_id, "admin"), org=org_id)
     async with context(actor=system("test"), org=None):
         assert await ApiKey.where(id=key["id"]).first() is not None
+    await resolve_request({"X-API-Key": key["api_key"]}, settings)
 
     assert await run(RevokeApiKey, {"id": key["id"]}, actor=user_actor(owner_id, "owner"), org=org_id) == {
         "ok": True

@@ -565,12 +565,21 @@ class ListApiKeys(Action):
 
 async def locked_api_key(ctx: Context, key_id: int) -> ApiKey | None:
     """The key with this id among those the caller manages, locked for update until the action ends,
-    or None. It is read by primary key, so MariaDB locks the row alone (no next-key gap lock, see
-    `locked_by_hash`), and `populate_existing` replaces any older copy the session holds."""
+    or None.
+
+    The key is first looked up without a lock, with the scope: a key of another organization, or a
+    missing id, is None and nothing is locked. A locking read filtered by organization would still lock
+    another organization's row on InnoDB (or take a gap lock for a missing id), which lets one tenant
+    queue behind another and shows by timing that the id exists. Only a key in scope is then locked,
+    by primary key, so MariaDB locks the row alone (no next-key gap lock, see `locked_by_hash`); the
+    scope stays in that statement, and `populate_existing` replaces any older copy the session holds."""
     table = ApiKey.__table__
-    scope = (table.c[name] == value for name, value in _api_key_scope(ctx).items())
-    statement = select(ApiKey).where(table.c.id == key_id, *scope)
-    statement = for_update(statement, table).execution_options(populate_existing=True)
+    scope = [table.c[name] == value for name, value in _api_key_scope(ctx).items()]
+    found = await ctx.session.execute(select(table.c.id).where(table.c.id == key_id, *scope))
+    if found.scalar_one_or_none() is None:
+        return None
+    statement = for_update(select(ApiKey).where(table.c.id == key_id, *scope), table)
+    statement = statement.execution_options(populate_existing=True)
     return (await ctx.session.execute(statement)).scalars().first()
 
 

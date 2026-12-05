@@ -16,6 +16,7 @@ class Customer(Model):
 
     class Meta:
         expose = ["list", "get", "create"]
+        tools = ["list", "get", "create"]
 
 
 class Order(Model):
@@ -30,6 +31,7 @@ class Order(Model):
 
     class Meta:
         expose = ["list", "get", "create", "update"]
+        tools = ["list", "get", "create", "update"]
 
 
 class OrderItem(Model):

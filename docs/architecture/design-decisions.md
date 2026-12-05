@@ -40,7 +40,7 @@ middleware.
 
 ## Why features are opt-in
 
-The kernel knows nothing about databases, accounts, organizations or audit. Each of the seven features is
+The kernel knows nothing about databases, accounts, organizations or audit. Each of the eight features is
 off until you list it in `config/app.py`. A feature that is off imports none of its packages, adds no
 per-request work and creates no tables.
 

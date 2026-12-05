@@ -18,6 +18,8 @@ you which when the app starts.
                      and MAIL_FROM_ADDRESS.
     "storage"        files on named disks with expiring links (local by default, DigitalOcean Spaces or
                      any S3-compatible service with `pip install 'Bast[s3]'`). Local disks need APP_KEY.
+    "mcp"            actions marked `tool = True` served to AI agents over MCP at /mcp. Needs
+                     `pip install 'Bast[mcp]'` and an ASGI server that runs the app's lifespan.
 """
 
 features: list[str] = []

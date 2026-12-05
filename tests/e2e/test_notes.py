@@ -157,6 +157,12 @@ async def app(notes: ModuleType, tmp_path: Path) -> AsyncIterator[Bast]:  # repl
         bast_db.reset()
 
 
+@pytest.fixture(params=["rest", "graphql"])
+def door(request: pytest.FixtureRequest, client: httpx.AsyncClient) -> Door:  # replaces the shop's three-door `door`
+    """The notes app through REST or GraphQL. It does not turn `mcp` on, so it has no tool door."""
+    return Door(client, request.param)
+
+
 async def sign_up(door: Door, email: str, organization: str) -> dict[str, str]:
     registered = (
         await door.call(

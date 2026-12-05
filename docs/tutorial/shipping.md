@@ -179,5 +179,5 @@ holds the work of all 11 chapters, and its tests pass.
 **Where to go next**
 
 - [Deploying](../deploying.md) and [the checklist](../deployment/checklist.md) for the full path to production.
-- [Features](../features/index.md), for each of the seven features in depth.
+- [Features](../features/index.md), for each of the eight features in depth.
 - [How-to guides](../how-to/index.md), for one task at a time.

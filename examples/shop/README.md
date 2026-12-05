@@ -10,19 +10,19 @@ examples/shop/
   policies.py  who may do what, and what a clerk can see
   actions.py   ApproveOrder, Checkout, OrderInvoiceLink, QueueCustomerImport and the ImportCustomers and CountPendingOrders jobs
   app.py       app = create_app()  (and the create_app factory)
-  config/app.py   features = ["database", "auth", "organizations", "audit", "jobs", "mail", "storage"]
+  config/app.py   features = ["database", "auth", "organizations", "audit", "jobs", "mail", "storage", "mcp"]
   config/schedule.py   one recurring job: CountPendingOrders, hourly in each organization
   .env.example    the settings it reads
 ```
 
-The shop uses all seven features (see [Features](../../docs/features/index.md)); `create_app`
+The shop uses all eight features (see [Features](../../docs/features/index.md)); `create_app`
 reads them from this package's `config/app.py`, so it behaves the same from any working directory.
 The [quickstart](../../docs/quickstart.md) runs it end to end.
 
 ## Run it
 
 ```sh
-pip install -e ".[sqlite,auth,jobs]"     # from the repository root
+pip install -e ".[sqlite,auth,jobs,mcp]"     # from the repository root
 export DATABASE_URL=sqlite+aiosqlite:///shop.db
 export APP_KEY=change-me-to-at-least-32-random-bytes
 export QUEUE_DRIVER=memory                # or redis with REDIS_URL: see Background jobs below

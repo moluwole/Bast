@@ -1,8 +1,8 @@
 # Audit
 
 The `audit` feature gives you **one audit entry for every mutating action** (create, update, any
-custom action), whether it succeeded, was denied or failed, with the door (`rest`, `graphql`, `job` or
-`internal`), the actor and the record, in the `bast_audit_entries` table. Reads are not audited unless
+custom action), whether it succeeded, was denied or failed, with the door (`rest`, `graphql`, `tool`, `job`
+or `internal`), the actor and the record, in the `bast_audit_entries` table. Reads are not audited unless
 an action asks for it. Turn it on when you need to answer "who did what, and when?".
 
 ## Turning it on
@@ -70,7 +70,7 @@ An entry has these columns:
 | `organization_id` | the organization the action acted in (empty for actions with none, such as login) |
 | `actor_type`, `actor_id` | who: `user`, `api_key`, `system` or `anonymous`, and the id |
 | `action` | the action's name, such as `invite_member` |
-| `via` | the door: `rest`, `graphql`, `job` or `internal` (a `bast.context()` block) |
+| `via` | the door: `rest`, `graphql`, `tool` ([MCP](mcp.md)), `job` or `internal` (a `bast.context()` block) |
 | `record_id` | the id of the first record parameter, or of the record the action returned |
 | `inputs` | the action's inputs as JSON, with secrets redacted |
 | `outcome` | `succeeded`, `denied` or `failed` |

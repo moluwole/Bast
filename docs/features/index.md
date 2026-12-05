@@ -1,6 +1,6 @@
 # Features
 
-Bast is a small kernel plus seven features. The **kernel** is always there: settings, actions,
+Bast is a small kernel plus eight features. The **kernel** is always there: settings, actions,
 policies, the pipeline, the REST and GraphQL doors, validation, errors, in-process
 [events](events.md) and the `panther` command. Everything else is **off until you list it** in your
 project's `config/app.py`:
@@ -18,7 +18,7 @@ start with a message naming the fix. It never waits for the first request:
 
 | Mistake | What Bast says (abridged) |
 |---|---|
-| A misspelled feature | `Unknown feature 'databse': the features are database, auth, organizations, audit, jobs, mail, storage` |
+| A misspelled feature | `Unknown feature 'databse': the features are database, auth, organizations, audit, jobs, mail, storage, mcp` |
 | A missing dependency | `'auth' needs 'database': add it to features in config/app.py` |
 | A missing setting | `DATABASE_URL is not set: the 'database' feature needs it` |
 | A weak or missing key | `APP_KEY is not set: it signs access tokens`, `APP_KEY must be at least 32 bytes long` |
@@ -46,6 +46,7 @@ and a `.env` with a fresh `APP_KEY`. Every setting, with its default, is in the
 | `jobs` | nothing (`database` for jobs with record parameters) | `Bast[jobs]` with `QUEUE_DRIVER=redis` (the default); none with `memory` | `QUEUE_DRIVER`, `REDIS_URL`, `JOB_STATUS_RETENTION`, `JOB_VISIBILITY_MARGIN` |
 | `mail` | nothing (a delivering mailer needs a from address) | none for console and SMTP; `Bast[mailgun]`, `Bast[resend]` or `Bast[ses]` for those | `MAIL_MAILER`, `MAIL_FROM_ADDRESS`, `APP_KEY` (with `jobs`), `MAIL_HOST`, `MAIL_PORT`, `MAIL_USERNAME`, `MAIL_PASSWORD`, `MAILGUN_*`, `RESEND_KEY`, `SES_*` |
 | `storage` | nothing (a local disk needs `APP_KEY`, at least 32 bytes) | none for local disks; `Bast[s3]` for S3, Spaces, R2 and MinIO | `STORAGE_DISK`, `STORAGE_ROOT`, `APP_URL`, `APP_KEY`, `SPACES_*`, `UPLOAD_MAX_BYTES` |
+| `mcp` | nothing (`database` and `auth` if tools need records and callers) | `Bast[mcp]` | none |
 
 The kernel's own settings (`APP_NAME`, `DEBUG`, `DEFAULT_PAGE_SIZE`, `MAX_PAGE_SIZE`,
 `GRAPHQL_MAX_DEPTH`, `GRAPHQL_MAX_ROOT_FIELDS`, `GRAPHQL_MAX_RELATION_LOADS`, `GRAPHQL_IDE`) apply
@@ -66,6 +67,8 @@ flowchart LR
     jobs -.-> auth
     mail -.->|queues through| jobs
     storage -.->|scopes files by| organizations
+    mcp -.-> database
+    mcp -.-> auth
 ```
 
 - `organizations` needs `auth`, and `auth` needs `database`. So `organizations` also needs `database`.
@@ -74,6 +77,8 @@ flowchart LR
   by signed-in users need `auth`, so a worker can look the user up again.
 - `mail` and `storage` start alone. With `jobs`, mail is queued and retried; with
   `organizations`, files are kept apart per organization.
+- `mcp` starts alone. Its tools need `database` when they touch records, and `auth` for callers
+  other than anonymous ones, exactly as on REST.
 - The invitation action (`InviteMember`) needs `mail` too, because it mails the token.
 
 [Events](events.md) are part of the kernel, not a feature: they need nothing and cost nothing when
@@ -123,6 +128,12 @@ Files on named disks (`local`, or S3, Spaces, R2 and MinIO): put, read, stream, 
 links to download a file or upload one straight to the disk. Inside an organization a disk sees only
 that organization's files. [Read the full page](storage.md).
 
+## `mcp`
+
+The actions you mark as tools, served to AI clients over MCP at `/mcp`, through the same pipeline as
+REST: an agent acts as exactly the caller whose credentials it holds. It needs `Bast[mcp]` and has no
+settings. [Read the full page](mcp.md), and [AI safety](../ai-safety.md) before you mark anything.
+
 ## The `panther` command
 
 `panther` creates projects, writes code stubs, runs migrations, serves the app, and runs workers
@@ -131,14 +142,14 @@ and the scheduler. Every command, its flags and what it needs are in the
 
 ## Not here yet
 
-Only the seven features above exist. What is planned but not built is listed on
+Only the eight features above exist. What is planned but not built is listed on
 [Not in Bast yet](../project/not-yet.md).
 
 <script>
 // Old links to the single Features page (modules.md#...) land here: send sub-section
 // anchors on to the page that now holds them.
 (function () {
-  var moved = {"a-job": "jobs/#a-job", "a-unique-or-indexed-string-needs-max_length": "database/#a-unique-or-indexed-string-needs-max_length", "connection-settings": "database/#connection-settings", "database-notes": "database/#database-notes", "digitalocean-spaces": "storage/#digitalocean-spaces", "disks-and-configstoragepy": "storage/#disks-and-configstoragepy", "downloads": "storage/#downloads", "errors-in-actions-and-jobs": "storage/#errors-in-actions-and-jobs", "keeping-a-bucket-private": "storage/#keeping-a-bucket-private", "limits-in-one-place": "storage/#limits-in-one-place", "links-and-lifetimes": "storage/#links-and-lifetimes", "local-disk": "storage/#local-disk", "mailers": "mail/#mailers", "migrations": "database/#migrations", "ordering-by-a-column-that-can-be-null": "database/#ordering-by-a-column-that-can-be-null", "organization-scoping": "storage/#organization-scoping", "password-reset-and-unmailable-addresses": "mail/#password-reset-and-unmailable-addresses", "progress-and-status": "jobs/#progress-and-status", "queueing-a-job": "jobs/#queueing-a-job", "recurring-jobs": "scheduling/#recurring-jobs", "refusals-that-leave-work-behind": "database/#refusals-that-leave-work-behind", "retries-jobs-and-the-mail-queue": "mail/#retries-jobs-and-the-mail-queue", "retries-redelivery-and-time-limits": "jobs/#retries-redelivery-and-time-limits", "running-jobs": "jobs/#running-jobs", "s3-and-compatible-services": "storage/#s3-and-compatible-services", "sending": "mail/#sending", "signed-jobs-and-rotating-app_key": "jobs/#signed-jobs-and-rotating-app_key", "strings-types-collation-and-case": "database/#strings-types-collation-and-case", "testing-against-minio": "storage/#testing-against-minio", "tests-and-scripts": "jobs/#tests-and-scripts", "turning-organizations-on-later": "organizations/#turning-organizations-on-later", "uploads": "storage/#uploads", "using-a-disk": "storage/#using-a-disk", "what-becomes-of-a-job": "jobs/#what-becomes-of-a-job", "what-is-never-logged": "storage/#what-is-never-logged", "writing-a-transport": "mail/#writing-a-transport"};
+  var moved = {"a-job": "jobs/#a-job", "a-unique-or-indexed-string-needs-max_length": "database/#a-unique-or-indexed-string-needs-max_length", "connection-settings": "database/#connection-settings", "database-notes": "database/#database-notes", "digitalocean-spaces": "storage/#digitalocean-spaces", "disks-and-configstoragepy": "storage/#disks-and-configstoragepy", "downloads": "storage/#downloads", "errors-in-actions-and-jobs": "storage/#errors-in-actions-and-jobs", "keeping-a-bucket-private": "storage/#keeping-a-bucket-private", "limits-in-one-place": "storage/#limits-in-one-place", "links-and-lifetimes": "storage/#links-and-lifetimes", "local-disk": "storage/#local-disk", "mailers": "mail/#mailers", "migrations": "database/#migrations", "ordering-by-a-column-that-can-be-null": "database/#ordering-by-a-column-that-can-be-null", "organization-scoping": "storage/#organization-scoping", "password-reset-and-unmailable-addresses": "mail/#password-reset-and-unmailable-addresses", "progress-and-status": "jobs/#progress-and-status", "queueing-a-job": "jobs/#queueing-a-job", "recurring-jobs": "scheduling/#recurring-jobs", "refusals-that-leave-work-behind": "database/#refusals-that-leave-work-behind", "retries-jobs-and-the-mail-queue": "mail/#retries-jobs-and-the-mail-queue", "retries-redelivery-and-time-limits": "jobs/#retries-redelivery-and-time-limits", "running-jobs": "jobs/#running-jobs", "s3-and-compatible-services": "storage/#s3-and-compatible-services", "sending": "mail/#sending", "signed-jobs-and-rotating-app_key": "jobs/#signed-jobs-and-rotating-app_key", "strings-types-collation-and-case": "database/#strings-types-collation-and-case", "testing-against-minio": "storage/#testing-against-minio", "tests-and-scripts": "jobs/#tests-and-scripts", "turning-organizations-on-later": "organizations/#turning-organizations-on-later", "uploads": "storage/#uploads", "using-a-disk": "storage/#using-a-disk", "what-becomes-of-a-job": "jobs/#what-becomes-of-a-job", "marking-tools": "mcp/#marking-tools", "startup-refusals": "mcp/#common-errors", "what-a-tool-looks-like": "mcp/#what-a-tool-looks-like", "connecting-a-client": "mcp/#connecting-a-client", "not-built-yet": "mcp/#not-built-yet", "what-is-never-logged": "storage/#what-is-never-logged", "writing-a-transport": "mail/#writing-a-transport"};
   var anchor = window.location.hash.slice(1);
   if (anchor && moved[anchor] && !document.getElementById(anchor)) {
     window.location.replace(moved[anchor]);

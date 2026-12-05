@@ -84,7 +84,8 @@ the rest of the connection.
 ## List and revoke
 
 `POST /api/auth/mcp-tokens/list` (an empty JSON object as the body) returns your own tokens in the current
-organization: `id`, `name`, `prefix`, `created_at`, `expires_at`, never the token itself.
+organization: `id`, `name`, `prefix`, `created_at`, `expires_at`, never the token itself. Expired tokens stay
+in the list until you next create a token in that organization, which deletes them.
 `POST /api/auth/mcp-tokens/revoke` with `{"id": 3}` deletes one of them; an id that is not yours (or not in this
 organization) is `not_found`. Everyone manages only their own tokens; there is no listing of other people's.
 Revoke a token when its client is no longer used, and set a shorter `expires_in_days` for a token you

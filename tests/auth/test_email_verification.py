@@ -538,6 +538,10 @@ async def test_change_email_mails_new_address_only(database: Database) -> None:
     assert await _change(" NEW@Example.com ") == {"ok": True}
     [message] = outbox()
     assert message.to == (NEW_EMAIL,)
+    assert message.subject == "Confirm your new email address"
+    assert "Someone asked to use this email address for their account" in (message.text or "")
+    assert "If it was not you, ignore this email." in (message.text or "")
+    assert "create an account" not in (message.text or "")
     token = token_in(message.text or "")
     user = await _stored()  # the address is unchanged until confirmed
     [row] = await _rows(user.id)
@@ -561,6 +565,7 @@ async def test_change_to_same_address_refused(database: Database) -> None:
     assert refused.value.message == "This is already the account's email"
     assert refused.value.details == {"new_email": "Unchanged"}
     assert outbox() == []
+    assert await _rows((await _stored()).id) == []
 
 
 async def test_change_to_taken_address_answers_ok_and_sends_nothing(database: Database) -> None:
@@ -571,7 +576,9 @@ async def test_change_to_taken_address_answers_ok_and_sends_nothing(database: Da
     assert await _rows((await _stored()).id) == []
 
 
-@pytest.mark.parametrize("actor", [Actor(type="api_key", id="1", roles=frozenset({"owner"})), SYSTEM])
+@pytest.mark.parametrize(
+    "actor", [Actor(type="api_key", id="1", roles=frozenset({"owner"})), Actor(type="agent", id="1"), SYSTEM]
+)
 async def test_change_by_api_key_or_system_refused(database: Database, actor: Actor) -> None:
     await register()
     with pytest.raises(PolicyDenied) as refused:
@@ -626,8 +633,9 @@ async def test_confirm_change_swaps_and_signs_out(database: Database) -> None:
     notice = outbox()[-1]
     assert len(outbox()) == 2 and notice.to == ("owner@example.com",)
     assert notice.subject == "Your email address was changed"
-    text = (notice.text or "").lower()
-    assert "changed" in text and "reset" in text and "password" in text and "support" in text
+    text = notice.text or ""
+    assert "changed" in text and "contact the app's support straight away" in text
+    assert "a password reset would now go to the new address" in text
     assert NEW_EMAIL not in text
     assert "access_token" in await _login(email=NEW_EMAIL)
     with pytest.raises(Unauthenticated):

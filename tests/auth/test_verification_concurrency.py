@@ -5,9 +5,10 @@ the winner's row lock (PostgreSQL, MySQL, MariaDB, SQL Server) and then reads th
 `rowcount` guard (SQLite, which has no row locks); either way the account is signed out once and one
 confirmation mail is sent.
 
-A confirmed address change racing a password reset never deadlocks: both lock the reset rows before the
-user's refresh tokens and the user row, so one waits for the other, and the end state is one of the two
-orders.
+A confirmed address change racing a password reset (the user has one unused reset link): both lock the reset
+rows before the user's refresh tokens and the user row, so one waits for the other, and the end state is one of
+the two orders. With several unused reset links the two can deadlock; the database detects it, one request
+fails, and the data stays consistent.
 """
 
 import asyncio

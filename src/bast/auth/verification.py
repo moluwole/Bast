@@ -17,8 +17,11 @@ out everywhere, sets the new address, verified, and mails a notice to the old on
 
 Lock order, as everywhere: the token row (`locked_by_hash`), then (a change) the user's password reset rows,
 then the user's refresh tokens and the user row (`_sign_out_everywhere`, `locked_user`). `ResetPassword` takes
-its reset row, the user's reset rows, the refresh tokens and the user in the same order, so the two never
-deadlock.
+its own reset row first, then the user's other reset rows, the refresh tokens and the user. With one unused
+reset link the two serialize. With several, no order on the reset rows avoids a cycle (the reset holds the row
+it was given while the change waits on it, and the change may hold another the reset updates next), so a
+confirmed change and a reset can deadlock: the database detects it, one request fails, and the data stays
+consistent (as with two links of one account confirmed at once).
 """
 
 import logging
@@ -72,19 +75,24 @@ def _lifetime(seconds: int) -> str:
     return f"{seconds} seconds"
 
 
-def verification_mail_body(token: str) -> str:
+def verification_mail_body(token: str, *, change: bool = False) -> str:
     """The text of a verification mail: the `EMAIL_VERIFICATION_URL` link with `token` in it, or (unset)
-    the bare token on a `token: ...` line."""
+    the bare token on a `token: ...` line. With `change`, the mail for a new address (`ChangeEmail`)."""
     settings = get_settings()
     template = settings.email_verification_url
     if template is None:
         proof = f"Use this verification\ntoken: {token}"
     else:
         proof = f"Open this link to confirm it:\n{template.replace('{token}', token)}"
+    expires = f"It expires in {_lifetime(settings.email_verification_ttl)}. "
+    if change:
+        return (
+            f"Someone asked to use this email address for their account. To confirm it: {proof}\n\n"
+            f"{expires}If it was not you, ignore this email."
+        )
     return (
         f"Please confirm this email address for your account. {proof}\n\n"
-        f"It expires in {_lifetime(settings.email_verification_ttl)}. "
-        "If you did not create an account, ignore this email."
+        f"{expires}If you did not create an account, ignore this email."
     )
 
 
@@ -121,7 +129,9 @@ async def _spend_by_id(ctx: Context, table: Table, unused: Select[Any], now: dat
 async def _void_password_resets(ctx: Context, user_id: int, now: datetime) -> None:
     """Mark the user's unused password reset rows used at `now`: they were mailed to an address the account no
     longer has. By id, as `_spend_unused` (no gap locks on MySQL and MariaDB). A reset whose row `ResetPassword`
-    holds makes this wait for it to finish; the row is then read as used and left alone."""
+    holds makes this wait for it to finish; the row is then read as used and left alone. With several unused
+    reset rows a concurrent `ResetPassword` can deadlock with this (see the module docstring): the database
+    detects it, one request fails, and the data stays consistent."""
     table = PasswordReset.__table__
     await _spend_by_id(ctx, table, select(table.c.id).where(table.c.user_id == user_id, table.c.used_at.is_(None)), now)
 
@@ -142,11 +152,13 @@ async def start_verification(user: User, email: str) -> None:
     # The mail goes first. Inside an action `send` only queues the message, which is delivered when the action
     # commits, so a rollback after it sends nothing. A mail that cannot be queued then raises before anything is
     # written: the user's earlier link still works, and no row is left for a link nobody received.
-    await send(email, "Confirm your email address", verification_mail_body(plaintext))
-    if email == user.email:
-        await _spend_unused(ctx, user.id, now, email=email)
-    else:
+    change = email != user.email
+    subject = "Confirm your new email address" if change else "Confirm your email address"
+    await send(email, subject, verification_mail_body(plaintext, change=change))
+    if change:
         await _spend_unused(ctx, user.id, now, other_than=user.email)
+    else:
+        await _spend_unused(ctx, user.id, now, email=email)
     expires_at = now + timedelta(seconds=get_settings().email_verification_ttl)
     await EmailVerification(user_id=user.id, email=email, token_hash=token_hash, expires_at=expires_at).save()
 
@@ -155,7 +167,8 @@ _CHANGED_SUBJECT: Final = "Your email address was changed"
 _CHANGED_BODY: Final = (
     "The email address of your account was changed to a new one, and every session of the account was signed "
     "out. This address no longer signs in to it.\n\n"
-    "If you did not change it, reset your password, or contact support."
+    "If you did not change it, contact the app's support straight away: a password reset would now go to the "
+    "new address, not this one."
 )
 
 _CONFIRMED_BODY: Final = (
@@ -238,8 +251,9 @@ async def _confirm_change(ctx: Context, row: EmailVerification, now: datetime) -
     holder = await user_by_email(row.email)
     if holder is not None and holder.id != row.user_id:
         raise _taken()
-    # Before the user's refresh tokens and row: `ResetPassword` locks its reset row, then the user's refresh
-    # tokens and row, so voiding the resets after those locks would deadlock with it.
+    # Before the user's refresh tokens and row: `ResetPassword` locks its reset rows, then the user's refresh
+    # tokens and row, so voiding the resets after those locks would always risk a deadlock with it (with several
+    # unused reset rows one remains possible; see the module docstring).
     await _void_password_resets(ctx, row.user_id, now)
     if not await _sign_out_everywhere(ctx, row.user_id):
         raise _refused()
@@ -249,6 +263,8 @@ async def _confirm_change(ctx: Context, row: EmailVerification, now: datetime) -
     old_email = user.email
     user.email = row.email
     user.email_verified = True
+    # Only `email` and `email_verified` are unsaved here (the generation was saved by the sign-out), and
+    # `email_verified` has no constraint: an IntegrityError from this save can only be the unique `users.email`.
     try:
         await user.save()
     except InvalidInput as error:
@@ -346,4 +362,3 @@ __all__ = [
     "start_verification",
     "verification_mail_body",
 ]
-

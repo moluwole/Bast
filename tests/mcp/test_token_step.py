@@ -122,11 +122,13 @@ async def test_bad_tokens_are_unauthenticated(shop: Bast, world: World) -> None:
     good = await make_token(world.ada, world.org_a)
     unknown_prefix = new_mcp_token()[0]
     wrong_secret = good[: -1] + ("A" if good[-1] != "A" else "B")
-    expired = await make_token(world.ada, world.org_a, expires_at=datetime.now(UTC) - timedelta(microseconds=1))
+    expired = await make_token(
+        world.ada, world.org_a, name="expired", expires_at=datetime.now(UTC) - timedelta(microseconds=1)
+    )
     for token in (unknown_prefix, wrong_secret, expired):
         refused = await quick(shop, bearer(token))
         assert (refused["code"], refused["message"]) == ("unauthenticated", "Invalid MCP token"), token
-    later = await make_token(world.ada, world.org_a, expires_at=datetime.now(UTC) + timedelta(minutes=5))
+    later = await make_token(world.ada, world.org_a, name="later", expires_at=datetime.now(UTC) + timedelta(minutes=5))
     assert (await quick(shop, bearer(later)))["id"] == str(world.ada)
 
 
@@ -177,7 +179,7 @@ async def test_rejoining_the_organization_does_not_revive_an_old_token(shop: Bas
     for headers in (bearer(old), bearer(old, world.org_a)):
         refused = await quick(shop, headers)
         assert (refused["code"], refused["message"]) == ("forbidden", "You are not a member of this organization")
-    new = await make_token(world.ada, world.org_a)
+    new = await make_token(world.ada, world.org_a, name="new laptop")
     with count_caller_queries(shop.database.engine) as counts:
         assert await quick(shop, bearer(new)) == as_user(world.ada, ("owner",), world.org_a)
     assert counts.caller_statements == 1, counts

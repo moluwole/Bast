@@ -12,7 +12,7 @@ from pydantic import Field
 from bast._context import Actor, Context
 from bast.actions import Action
 from bast.auth.actions import Name, require_organization, utcnow
-from bast.errors import NotFound
+from bast.errors import InvalidInput, NotFound
 from bast.hooks import get_hooks
 from bast.mcp.tokens import McpToken, new_mcp_token
 from bast.policies import register_builtin
@@ -35,7 +35,9 @@ def _own(ctx: Context) -> dict[str, Any]:
 
 
 class CreateMcpToken(Action):
-    """Create a personal token for AI clients, bound to the current organization. The token is shown only in this response."""
+    """Create a personal token for AI clients, bound to the current organization. The token is shown only in this response.
+
+    A name you already use for a token in this organization is refused (`validation_error` on `name`)."""
 
     policy = "mcp_tokens.manage"
     requires = ("auth", "mcp")
@@ -44,6 +46,10 @@ class CreateMcpToken(Action):
     async def handle(
         self, ctx: Context, name: Name, expires_in_days: Annotated[int, Field(ge=1, le=3650)] | None = None
     ) -> dict[str, Any]:
+        if await McpToken.where(**_own(ctx), name=name).first() is not None:
+            raise InvalidInput(
+                "You already have a token with this name", details={"name": "You already have a token with this name"}
+            )
         plaintext, prefix, secret_hash = new_mcp_token()
         expires_at = None if expires_in_days is None else utcnow() + timedelta(days=expires_in_days)
         token = McpToken(

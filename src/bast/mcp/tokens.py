@@ -7,7 +7,7 @@ import secrets
 import string
 from collections.abc import Sequence
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, ClassVar, Final
 
 from sqlalchemy import and_, select
 from starlette.datastructures import Headers
@@ -45,6 +45,7 @@ class McpToken(Model):
 
     Global (read before an organization is known, like `ApiKey`): code reading it filters by organization
     itself. Looked up by `prefix`; `secret_hash` is the sha256 hex of the full token. Revoking deletes the row.
+    A user's token names are unique in an organization (without `organizations`, unique per user).
     """
 
     user: User
@@ -54,6 +55,8 @@ class McpToken(Model):
     prefix: str = field(unique=True, max_length=16)
     secret_hash: str = field(hidden=True, max_length=64)
     expires_at: datetime | None = None
+
+    _bast_unique_together: ClassVar[tuple[tuple[str, ...], ...]] = (("user_id", "organization_id", "name"),)
 
     class Meta:
         table = "bast_mcp_tokens"

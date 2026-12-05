@@ -110,3 +110,35 @@ def test_model_exists_only_with_auth_and_mcp() -> None:
     assert "bast_mcp_tokens" in registry.metadata.tables
     registry.configure(features=frozenset({"database", "mcp"}))
     assert "bast_mcp_tokens" not in registry.metadata.tables
+
+
+def _unique_keys(table_name: str) -> set[tuple[str, ...]]:
+    from sqlalchemy import Index, UniqueConstraint
+
+    table = registry.metadata.tables[table_name]
+    keys = {tuple(c.name for c in uq.columns) for uq in table.constraints if isinstance(uq, UniqueConstraint)}
+    keys |= {tuple(c.name for c in ix.columns) for ix in table.indexes if isinstance(ix, Index) and ix.unique}
+    return keys
+
+
+def test_names_are_unique_per_user_and_organization() -> None:
+    """One token name per user in an organization; without organizations, one per user."""
+    registry.configure(features=frozenset((*ALL_FEATURES, "mcp")))
+    assert ("user_id", "organization_id", "name") in _unique_keys("bast_mcp_tokens")
+    registry.configure(features=frozenset({"database", "auth", "mcp"}))
+    keys = _unique_keys("bast_mcp_tokens")
+    assert ("user_id", "name") in keys
+    assert not any("organization_id" in key for key in keys)
+
+
+async def test_a_duplicate_name_is_refused_by_the_database(mcp_database: Database) -> None:
+    user_id, org_id = await _owner()
+    _, first, first_hash = new_mcp_token()
+    _, second, second_hash = new_mcp_token()
+    async with context(actor=SYSTEM, org=None):
+        await McpToken(user_id=user_id, organization_id=org_id, name="laptop", prefix=first, secret_hash=first_hash).save()
+    with pytest.raises(InvalidInput):
+        async with context(actor=SYSTEM, org=None):
+            await McpToken(
+                user_id=user_id, organization_id=org_id, name="laptop", prefix=second, secret_hash=second_hash
+            ).save()

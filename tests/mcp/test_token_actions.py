@@ -156,9 +156,32 @@ async def test_expiry(shop: Bast, world: World) -> None:
     expires = datetime.fromisoformat(made["expires_at"])
     assert expires.tzinfo is not None and expires.utcoffset() == timedelta(0)
     assert abs(expires - (datetime.now(UTC) + timedelta(days=30))) < timedelta(seconds=1)
+    for days in (1, 3650):
+        made = await create(shop, headers, name=f"for {days} days", expires_in_days=days)
+        assert made.status_code == 200, made.text
+        expires = datetime.fromisoformat(made.json()["expires_at"])
+        assert abs(expires - (datetime.now(UTC) + timedelta(days=days))) < timedelta(seconds=1)
     for bad in (0, 3651):
         assert (await create(shop, headers, expires_in_days=bad)).json()["error"]["code"] == "validation_error"
-    assert (await create(shop, headers)).json()["expires_at"] is None
+    assert (await create(shop, headers, name="forever")).json()["expires_at"] is None
+
+
+async def test_token_names_are_unique_per_user_in_an_organization(shop: Bast, world: World) -> None:
+    ada_a, ada_b, bo_a = user(world.ada, world.org_a), user(world.ada, world.org_b), user(world.bo, world.org_a)
+    first = (await create(shop, ada_a)).json()
+    refused = await create(shop, ada_a)
+    assert refused.status_code == 422, refused.text
+    error = refused.json()["error"]
+    assert (error["code"], error["details"]) == ("validation_error", {"name": "You already have a token with this name"})
+    assert [row.id for row in await rows(user_id=world.ada, name="laptop")] == [first["id"]]
+    # The same name in another organization, and another user's, is fine.
+    assert (await create(shop, ada_b)).status_code == 200
+    assert (await create(shop, bo_a)).status_code == 200
+    # Revoked, the name is free again.
+    assert (await revoke(shop, ada_a, first["id"])).json() == {"ok": True}
+    again = await create(shop, ada_a)
+    assert again.status_code == 200, again.text
+    assert len(await rows(name="laptop")) == 3
 
 
 async def test_list_shows_only_my_tokens_in_this_organization(shop: Bast, world: World) -> None:

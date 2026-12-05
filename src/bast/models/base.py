@@ -561,10 +561,13 @@ def build_table(model: type[Model], metadata: MetaData) -> Table:
     """The table of `model` as its features left it (`ModelInfo.apply_features`), in `metadata`.
 
     Foreign keys of belongs-to relations are added by `registry.configure()` once targets resolve.
-    A model may list extra unique column sets in a private `_bast_unique_together` class attribute.
+    A model may list extra unique column sets in a private `_bast_unique_together` class attribute; a
+    column of a field its features leave out is left out of the set.
     """
     info = model.__bast__
-    together: tuple[tuple[str, ...], ...] = getattr(model, "_bast_unique_together", ())
+    absent = info.declared_fields.keys() - info.fields.keys()
+    declared: tuple[tuple[str, ...], ...] = getattr(model, "_bast_unique_together", ())
+    together = tuple(tuple(name for name in columns if name not in absent) for columns in declared)
     keyed = {name for columns in together for name in columns}
     keys: list[tuple[str, ...]] = list(together)
     for spec in info.fields.values():

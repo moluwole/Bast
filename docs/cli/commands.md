@@ -123,12 +123,16 @@ and Panther never prints a key. The new key is 48 random bytes in URL-safe base6
 [`generate:key`](#generatekey) writes.
 
 It writes the whole file at once: to a temporary file beside it, then renamed over it, so a failure
-part-way leaves the old `.env` as it was. The file is left readable by its owner only. If other users
-could read it before, it says so:
+part-way leaves the old `.env` as it was. The file keeps its owner permissions and loses any group or
+other access. If it had any, it says so, with the modes before and after:
 
 ```text
-.env could be read by other users: its permissions were tightened to 0600 (owner only).
+.env was open to other users: its permissions were changed from 0644 to 0600 (owner only).
 ```
+
+Run `key:rotate` as the user that owns `.env`: the new file belongs to whoever runs it. Group and
+other read access is removed, so an app that reads `.env` through a shared group needs that access
+restored.
 
 After writing, it reads `.env` back the way your app will, and fails loudly if the keys are not what it
 wrote.

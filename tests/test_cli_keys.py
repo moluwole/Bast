@@ -3,6 +3,7 @@
 and `jobs:reseal` (one parked job, reviewed, re-signed after a leak)."""
 
 import asyncio
+import os
 import re
 import stat
 import sys
@@ -36,9 +37,11 @@ P1 = "prev-key-" + "p" * 40
 
 @pytest.fixture(autouse=True)
 def _no_key_in_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
-    """key:rotate refuses when a key is a real environment variable: a developer's exported APP_KEY must
-    not decide these tests."""
-    monkeypatch.delenv("APP_KEY", raising=False)
+    """key:rotate refuses when a key is a real environment variable: a developer's exported key (in any
+    case, as settings match names) must not decide these tests."""
+    for name in list(os.environ):
+        if name.upper() in ("APP_KEY", "APP_KEY_NEXT", "APP_KEY_PREVIOUS"):
+            monkeypatch.delenv(name)
 
 
 def invoke(*args: str) -> Result:
@@ -271,6 +274,32 @@ def test_env_file_is_left_private(tmp_path: Path, flags: tuple[str, ...]) -> Non
     assert result.exit_code == 0, result.output
     assert stat.S_IMODE(env.stat().st_mode) == 0o600
     assert "permissions" in result.output and "0600" in result.output
+
+
+def test_the_permissions_warning_names_the_mode_actually_written(tmp_path: Path) -> None:
+    env = write_env(tmp_path, f"APP_KEY={OLD}\n")
+    env.chmod(0o744)
+    result = invoke("--stage")
+    assert result.exit_code == 0, result.output
+    assert stat.S_IMODE(env.stat().st_mode) == 0o700
+    assert "from 0744 to 0700" in result.output and "0600" not in result.output
+
+
+def test_a_mode_with_no_owner_bits_is_written_0600_and_reported_as_it_was(tmp_path: Path) -> None:
+    env = write_env(tmp_path, f"APP_KEY={OLD}\n")
+    env.chmod(0o040)
+    assert cli._write_env_file(env, "APP_KEY=x\n") == (0o040, 0o600)  # pyright: ignore[reportPrivateUsage]
+    assert stat.S_IMODE(env.stat().st_mode) == 0o600
+
+
+def test_an_env_file_the_owner_cannot_read_is_refused_cleanly(tmp_path: Path) -> None:
+    env = write_env(tmp_path, f"APP_KEY={OLD}\n")
+    env.chmod(0o040)
+    result = invoke("--stage")
+    assert result.exit_code == 1
+    assert "Could not read .env (PermissionError)" in result.output
+    env.chmod(0o600)
+    assert env.read_text() == f"APP_KEY={OLD}\n"
 
 
 def test_env_file_mode_without_group_or_other_bits_is_kept_and_not_warned_about(tmp_path: Path) -> None:

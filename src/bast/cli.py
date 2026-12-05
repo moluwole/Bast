@@ -583,12 +583,12 @@ def _effective_env(path: Path) -> dict[str, str | None]:
     return dict(dotenv_values(path, encoding="utf-8"))
 
 
-def _write_env_file(path: Path, text: str) -> bool:
+def _write_env_file(path: Path, text: str) -> tuple[int, int]:
     """Replace the env file at `path` with `text` in one step, private: written to a temporary file
     beside it (mode 0600, or the file's own mode with group and other bits cleared), synced, then
     renamed over it, so a failure part-way leaves the old file whole and no reader sees half a file.
-    A symbolic link is followed (its target is replaced; the link stays). True when the old mode let
-    group or others read it and was tightened."""
+    A symbolic link is followed (its target is replaced; the link stays). The new file belongs to
+    whoever runs this. Returns the file's mode before and after."""
     import tempfile
 
     path = path.resolve()
@@ -605,7 +605,7 @@ def _write_env_file(path: Path, text: str) -> bool:
     except BaseException:
         Path(temporary).unlink(missing_ok=True)
         raise
-    return private != mode
+    return mode, private
 
 
 @main.command("key:rotate")
@@ -648,7 +648,10 @@ def key_rotate(stage: bool, leaked: bool, keep_previous: bool, yes: bool) -> Non
     path = Path.cwd() / ".env"
     if not path.exists():
         raise click.ClickException("No ./.env to rotate; run `panther generate:key` first.")
-    text = path.read_text(encoding="utf-8")
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:  # unreadable to this user: the reason, never the content
+        raise click.ClickException(f"Could not read .env ({type(exc).__name__}): nothing was changed") from None
     problem = _env_problem(text)
     if problem is not None:
         raise click.ClickException(f"{problem}. Nothing was changed")
@@ -712,11 +715,13 @@ def key_rotate(stage: bool, leaked: bool, keep_previous: bool, yes: bool) -> Non
     if _env_problem(text) is not None:  # never write what this command would itself refuse to read
         raise click.ClickException("key:rotate could not edit .env safely: fix it by hand. Nothing was changed")
     try:
-        tightened = _write_env_file(path, text)
+        before, after = _write_env_file(path, text)
     except OSError as exc:  # the file's path and the reason, never its content
         raise click.ClickException(f"Could not write .env ({type(exc).__name__}): it was left as it was") from None
-    if tightened:
-        click.echo(".env could be read by other users: its permissions were tightened to 0600 (owner only).")
+    if before & 0o077:  # group or other bits were set: say what they were and what was written
+        click.echo(
+            f".env was open to other users: its permissions were changed from {before:04o} to {after:04o} (owner only)."
+        )
     effective = _effective_env(path)
     if any(effective.get(name) != value for name, value in expected.items()):
         raise click.ClickException(

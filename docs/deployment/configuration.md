@@ -122,6 +122,10 @@ Pick the flow that fits why you are rotating.
 | The old key | Kept in `APP_KEY_PREVIOUS` until you remove it. | Not kept, and neither are the keys in `APP_KEY_PREVIOUS`. Nothing accepts them. |
 | Restart | Staggered is fine. | Stop everything, then restart together. |
 
+Run `key:rotate` as the user that owns `.env`: it writes a new file, owned by whoever
+runs it. Group and other read access is removed, so an app that reads `.env` through a shared group
+needs that access restored.
+
 #### A planned rotation
 
 A planned rotation takes two restarts, one after each phase. That is what makes a staggered restart

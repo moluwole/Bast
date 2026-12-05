@@ -1651,7 +1651,8 @@ returns nothing).
 
 ### Connecting a client
 
-Point any Streamable HTTP MCP client at `https://<host>/mcp`. Send the credentials as on REST, in HTTP
+Point any Streamable HTTP MCP client at `https://<host>/mcp`. The URL is exactly `/mcp`, with no trailing
+slash: `/mcp/` is a `404`. Send the credentials as on REST, in HTTP
 headers on every request:
 
 - `Authorization: Bearer <access token>`, or `X-API-Key: <key>` (not both), and
@@ -1669,11 +1670,22 @@ Illustrative: an MCP client runs the initialize handshake and builds these calls
 - **Only POST is served.** The door is stateless and answers with JSON; there is no event stream and no
   session. Any other method gets `405` with `Allow: POST`.
 - **The ASGI lifespan must run.** The door starts the SDK's session manager in the app's lifespan. A server
-  started with lifespan events off (`uvicorn --lifespan off`, for instance) answers `/mcp` with a 500 and logs
-  why. Serve the app with them on, which is how ASGI servers run by default.
+  started with lifespan events off (`uvicorn --lifespan off`, for instance) answers `/mcp` with `503` and the
+  error code `unavailable` ("Service unavailable"), and logs why on the `bast.mcp` logger. Serve the app with
+  lifespan events on, which is how ASGI servers run by default.
+- **A foreign `Origin` is refused.** A request that carries an `Origin` header which is not the origin of
+  `APP_URL` (scheme, host and port; scheme and host compared without case, default ports normalised) gets
+  `403` with the error code `forbidden` and the message "Origin not allowed". A request with no `Origin`,
+  which is what command-line and desktop MCP clients send, is not affected. Two consequences: a
+  browser-based MCP client served from another origin is refused, and an `APP_URL` that is wrong or is not an
+  http(s) URL refuses every request that carries an `Origin`. Set `APP_URL` to the address people really use.
 - **Host checks are yours.** As with REST, the door does no `Host` header (DNS-rebinding) checking; do it
   where you terminate requests (your reverse proxy or server) if the app can be reached from a browser's
-  network.
+  network. The `Origin` check above is the only request-origin check the door makes.
+- **A dropped connection does not cancel the call.** As on REST, a client that disconnects or times out does
+  not stop the action: it runs to the end and commits. Treat a timeout as an unknown outcome, not a failure.
+  Retrying a call that mutates can repeat its effect (a second order, a second charge), so check the result
+  first, or leave retry-unsafe actions off the door.
 - Use TLS: the credentials travel in the headers.
 
 ### Errors
@@ -1683,7 +1695,16 @@ REST's code and safe details: `validation_error` for a bad argument, `not_found`
 name or another organization's record), `forbidden`, `unauthenticated`, and the rest. `busy` is returned
 as it is, with `{"retry_after": N}` in `details` (the seconds REST sends as `Retry-After`), so a client may retry. Any other server-side error is `internal_error` with the message
 "Internal server error": its real message is logged on the `bast.mcp` logger and never sent. A request that
-is not valid MCP at all is the SDK's protocol error, not a tool error.
+is not valid MCP at all is the SDK's protocol error, not a tool error. Two of those the door answers itself,
+with fixed bodies that never echo what the client sent:
+
+- A body that is a JSON-RPC envelope but malformed (not an object, a batch, a `method` that is not a string,
+  an `id` that is not a string or integer, a `jsonrpc` other than `"2.0"`, `params` that are not an object)
+  gets `400` with `{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request"}}`.
+- A body that is not parsable JSON (including JSON nested deeper than 1024 levels) gets `400` with
+  `{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}`.
+
+A body over 4 MiB gets `413`.
 
 ### Audit
 

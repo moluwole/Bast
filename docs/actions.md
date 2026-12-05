@@ -321,8 +321,9 @@ REST still calls it with `POST`.
 | `requires` | `()` | Features the action needs; without them it is not served |
 | `excluded_by` | `()` | Features that switch the action off |
 
-Marking is inherited: a subclass of an action marked `tool = True` is a tool too, and inherits its
-`tool_description` unless it sets its own.
+Marking is not inherited: a subclass of an action marked `tool = True` is not a tool unless it sets
+`tool = True` itself, and it does not take its parent's `tool_description` (it falls back to its own
+docstring). Every tool is an explicit choice on its own class, like `name`.
 
 To share code between actions, write a base class with `abstract=True`. It is not served itself:
 

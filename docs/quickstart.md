@@ -78,7 +78,7 @@ Every module is off until it is listed in `features`. The shop carries its own l
 `shop/config/app.py` (a project of your own puts it in its `config/app.py`):
 
 ```python
-features = ["database", "auth", "organizations", "audit", "jobs", "mail", "storage"]
+features = ["database", "auth", "organizations", "audit", "jobs", "mail", "storage", "mcp"]
 ```
 
 The `database` feature needs `DATABASE_URL`. A SQLite file keeps the quickstart free of setup; use

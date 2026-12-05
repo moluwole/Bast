@@ -18,8 +18,9 @@ validated, the work runs in one transaction, an audit entry is written for a mut
 are emitted. Nothing is skipped or weakened because the caller is an agent.
 
 So the worst case is bounded: **an agent can do what the person whose credentials it holds could already do**,
-and nothing more. It cannot reach another organization's records, call an action that is not marked as a
-tool, or get past a policy. Its calls are audited with `via = "tool"` when the `audit` feature is on and the action changes data
+and nothing more. It cannot reach another organization's records or get past a policy, and through `/mcp` it can call
+only the actions you marked as tools. But the credential it holds is not limited to `/mcp`: the same
+access token or API key works on REST and GraphQL, so treat it as the user's full credential. Its calls are audited with `via = "tool"` when the `audit` feature is on and the action changes data
 (or sets `audit_reads`), so you can tell them from the same user's REST calls.
 
 What this does not do:
@@ -27,6 +28,15 @@ What this does not do:
 - It does not stop an agent doing something its user is allowed to do but did not intend. If the user can
   delete every customer, a steered agent holding their credentials can try to.
 - There is no approval step. A mutating tool runs the moment it is called.
+- A call is not cancelled when the client disconnects or times out, as on REST: the action still runs to
+  the end. Treat a timeout as an unknown outcome, not a failure, and check before retrying, because a retry
+  of a mutating tool can repeat its effect.
+- **Reading is not harmless.** An agent that reads private data and can also send data out (a web fetch,
+  mail, another MCP server) can be steered into leaking whatever its credential can read. Use narrow API
+  keys, and avoid pairing Bast tools with outbound tools on content you do not trust.
+- A credential pasted into an MCP client's configuration is stored in plain text on the machine of the
+  person who set it up. Treat that file like a password, and prefer a narrow, revocable API key over a
+  person's own login.
 - A credential has no read-only mode and no per-tool permissions: the agent has all of its user's rights.
   Give an agent a user or API key whose role is as narrow as the job.
 

@@ -76,7 +76,7 @@ def redis_fails(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def headers_of(response: httpx.Response) -> dict[str, str]:
-    return {name: value for name, value in response.headers.items() if name != "date"}
+    return {name: value for name, value in response.headers.items() if name not in ("date", "x-request-id")}  # the request id differs per request
 
 
 async def test_ready_without_checks(tmp_path: Path) -> None:

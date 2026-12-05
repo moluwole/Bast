@@ -13,16 +13,19 @@ if TYPE_CHECKING:
 
 
 class ObservabilityModule(Module):
-    """Installs `GET /ready` and, with `jobs`, the job instruments; the later observability steps add their
-    hooks and middleware here.
+    """Installs the request middleware (request id, HTTP span and duration), `GET /ready` and, with `jobs`, the job
+    instruments; the later observability steps add their hooks here.
 
     It installs before `database` and `jobs`, so only the route is built here; its checks read the
     database and the queue driver when a request arrives."""
 
     @override
     def install(self, app: "Bast", hooks: Hooks) -> None:
+        from bast.middleware import Middleware
+        from bast.observability.http import RequestTelemetry
         from bast.observability.ready import ready_route
 
+        hooks.middleware = (*hooks.middleware, Middleware(RequestTelemetry))  # no doors: probes are counted too
         hooks.routes = (*hooks.routes, ready_route(app))
         if "jobs" in app.features:
             from bast.jobs.runtime import set_instruments

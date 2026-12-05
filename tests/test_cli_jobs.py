@@ -15,15 +15,18 @@ from pathlib import Path
 import click
 import pytest
 from click.testing import CliRunner
+from pydantic import SecretStr
 
 from bast import cli
 from bast._context import context
 from bast.jobs import run_pending
+from bast.jobs.envelope import signed_with_current, verify
 from bast.jobs.runtime import runtime
 from bast.jobs.schedule import Schedule
+from bast.settings import configure_settings, get_settings
 from tests.conftest import REDIS_PREFIX
 from tests.jobs.conftest import (  # noqa: F401  (fixtures)
-    SECRET, SYSTEM, Build, Clock, build, clock, queued, queue_driver, shop,
+    SECRET, SYSTEM, Build, Clock, build, clock, queued, queue_driver, shop, tamper,
 )  # fmt: skip
 
 REPO = Path(__file__).resolve().parents[1]
@@ -181,14 +184,19 @@ async def test_a_worker_serves_only_the_queues_it_is_given(
     assert [e.name for e in await queued()] == ["record_run"]  # the default queue was left alone
 
 
-def test_the_memory_driver_is_refused_with_exit_2(fresh_process: None, project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_memory_driver_is_refused_with_exit_2(
+    fresh_process: None, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     env = env_for(project, f"sqlite+aiosqlite:///{project}/w.db", redis_url=None, driver="memory")
     for name, value in env.items():
         monkeypatch.setenv(name, value)
     monkeypatch.chdir(project)
     monkeypatch.syspath_prepend(str(REPO))
     for command, message in (
-        (["worker"], "the memory driver keeps jobs in one process and runs nothing by itself; use QUEUE_DRIVER=redis for a worker"),
+        (
+            ["worker"],
+            "the memory driver keeps jobs in one process and runs nothing by itself; use QUEUE_DRIVER=redis for a worker",
+        ),
         (["scheduler"], "the memory driver keeps jobs in one process; use QUEUE_DRIVER=redis for the scheduler"),
         (["jobs:failed"], "use QUEUE_DRIVER=redis"),
         (["jobs:retry", "abc"], "use QUEUE_DRIVER=redis"),
@@ -251,9 +259,8 @@ def requeued(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     """The ids `jobs:retry` asks to requeue, with no app or queue behind it (every one is found)."""
     ids: list[str] = []
 
-    async def requeue(job_id: str) -> bool:
+    async def requeue(job_id: str) -> None:
         ids.append(job_id)
-        return True
 
     monkeypatch.setattr(cli, "_queue_app", lambda ctx, what: (None, None))
     monkeypatch.setattr(cli, "_requeue", requeue)
@@ -314,6 +321,48 @@ async def test_jobs_retry_of_an_unknown_id_exits_1(build: Build, redis_url: str,
     assert "No parked job with that id" in out
 
 
+ROTATED_KEY = "the-new-cli-jobs-key-at-least-32-bytes-long"
+
+
+@redis_only
+async def test_jobs_retry_resigns_a_parked_job_signed_with_a_previous_key(
+    build: Build, clock: Clock, redis_url: str, project: Path
+) -> None:
+    app = await build()  # the jobs are signed with SECRET
+    clock.now = time.time()
+    job_id = await dispatch("AlwaysFails")
+    await run_pending()
+    env = env_for(project, app.settings.database_url or "", redis_url=redis_url)
+    env.update(APP_KEY=ROTATED_KEY, APP_KEY_PREVIOUS=SECRET.get_secret_value())
+
+    code, out = await cli_run(project, env, "jobs:retry", job_id)
+    assert code == 0, out
+    [held] = await queued()
+    assert (held.job_id, held.attempt) == (job_id, 0)
+    assert not verify(held)  # this process holds only SECRET: re-signed with the rotated key
+    configure_settings(get_settings().model_copy(update={"app_key": SecretStr(ROTATED_KEY)}))
+    assert signed_with_current(held)
+
+
+@redis_only
+async def test_jobs_retry_refuses_a_rejected_job_and_points_to_jobs_reseal(
+    build: Build, clock: Clock, redis_url: str, project: Path
+) -> None:
+    app = await build()
+    clock.now = time.time()
+    job_id = await dispatch("RecordRun", label="x")
+    await tamper(job_id, {"inputs": {"label": "changed"}})
+    await run_pending()  # parked: EnvelopeRejected
+    env = env_for(project, app.settings.database_url or "", redis_url=redis_url)
+
+    code, out = await cli_run(project, env, "jobs:retry", job_id)
+    assert code != 0
+    assert "jobs:reseal" in out
+    assert "changed" not in out and SECRET.get_secret_value() not in out
+    assert [s.id for s in await runtime().driver.parked()] == [job_id]
+    assert await queued() == []
+
+
 @pytest.mark.parametrize("command", [["worker"], ["scheduler"], ["jobs:failed"], ["jobs:retry", "some-id"]])
 async def test_the_redis_url_never_appears_in_output(project: Path, command: list[str]) -> None:
     url = f"redis://:{PASSWORD}@127.0.0.1:1/0"  # nothing listens on port 1
@@ -360,10 +409,10 @@ def test_mask_and_describe_hide_the_redis_url_and_its_password(
         sys.modules.pop("jobapp", None)
 
 
-def test_the_jobs_commands_need_the_jobs_feature(fresh_process: None, project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    (project / "plainapp.py").write_text(
-        "from bast import Bast\napp = Bast(features=('database',))\n"
-    )
+def test_the_jobs_commands_need_the_jobs_feature(
+    fresh_process: None, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (project / "plainapp.py").write_text("from bast import Bast\napp = Bast(features=('database',))\n")
     monkeypatch.chdir(project)
     monkeypatch.setenv("DATABASE_URL", f"sqlite+aiosqlite:///{project}/p.db")
     monkeypatch.syspath_prepend(str(REPO))
@@ -523,7 +572,7 @@ async def test_the_scheduler_stops_when_its_stop_is_set(
     build: Build, redis_url: str, project: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:  # the command's loop, driven without signals
     await build()
-    runtime().schedule = (Schedule('nightly', shop().ScheduledTick, '0 3 * * *'),)
+    runtime().schedule = (Schedule("nightly", shop().ScheduledTick, "0 3 * * *"),)
     stop = asyncio.Event()
     asyncio.get_running_loop().call_later(0.2, stop.set)
     await asyncio.wait_for(cli._schedule(stop), timeout=10)  # pyright: ignore[reportPrivateUsage]

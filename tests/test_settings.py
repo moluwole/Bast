@@ -126,6 +126,24 @@ def test_mcp_token_default_ttl_days_out_of_range_is_refused(days: int, monkeypat
         Settings()
 
 
+def test_mcp_token_max_per_user(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Live personal MCP tokens one user may hold: 25, set by environment."""
+    monkeypatch.delenv("MCP_TOKEN_MAX_PER_USER", raising=False)
+    assert Settings().mcp_token_max_per_user == 25
+    monkeypatch.setenv("MCP_TOKEN_MAX_PER_USER", "3")
+    assert Settings().mcp_token_max_per_user == 3
+
+
+@pytest.mark.parametrize("cap", [0, 1001])
+def test_mcp_token_max_per_user_out_of_range_is_refused(cap: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    """There is no "unlimited": 0 (or anything outside 1-1000) is refused when settings load."""
+    with pytest.raises(ValidationError, match="mcp_token_max_per_user"):
+        Settings(mcp_token_max_per_user=cap)
+    monkeypatch.setenv("MCP_TOKEN_MAX_PER_USER", str(cap))
+    with pytest.raises(ValidationError, match="mcp_token_max_per_user"):
+        Settings()
+
+
 def test_trusted_proxies(monkeypatch: pytest.MonkeyPatch) -> None:
     assert Settings().trusted_proxies == ""
     monkeypatch.setenv("TRUSTED_PROXIES", "10.0.0.0/8, ::1")

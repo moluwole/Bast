@@ -38,7 +38,7 @@ import json
 import os
 import secrets
 import time
-from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import IO, Final
@@ -98,7 +98,8 @@ class LocalDisk:
 
     `signing_key` signs those links (`bast.storage.links.storage_key()` derives it from APP_KEY); without
     one the disk still stores files, but `download_link`/`upload_link` raise ConfigurationError and
-    the routes refuse every link. `clock` (Unix seconds) sets and checks link expiry.
+    the routes refuse every link (`verify_keys` alone never makes a disk accept links). Links are also
+    accepted when signed with any of `verify_keys` (the staged and previous keys during a rotation). `clock` (Unix seconds) sets and checks link expiry.
     """
 
     def __init__(
@@ -108,14 +109,18 @@ class LocalDisk:
         *,
         url: str,
         signing_key: bytes | None,
+        verify_keys: Sequence[bytes] = (),
         clock: Callable[[], float] = time.time,
     ) -> None:
         if signing_key is not None and len(signing_key) < MIN_KEY_BYTES:
             raise ValueError(f"a link-signing key must be at least {MIN_KEY_BYTES} bytes")
+        if any(len(key) < MIN_KEY_BYTES for key in verify_keys):
+            raise ValueError(f"a link-verification key must be at least {MIN_KEY_BYTES} bytes")
         self.name = name
         self._root = Path(root)
         self._base_url = url.rstrip("/")
         self._key = signing_key  # signs local links; never shown in repr
+        self._verify_keys = tuple(verify_keys)  # also accepted when verifying; never shown in repr
         self._clock = clock
 
     def __repr__(self) -> str:
@@ -282,9 +287,12 @@ class LocalDisk:
             cleaned = self._check(path)
         except ValueError:
             return None
-        valid = verify_link(
-            self._key, signature, method=method, disk=self.name, path=cleaned, expires=expires, extra=extra
-        )
+        valid = False
+        for key in (self._key, *self._verify_keys):  # every key is tried: no early exit on the first match
+            matched = verify_link(
+                key, signature, method=method, disk=self.name, path=cleaned, expires=expires, extra=extra
+            )
+            valid = valid or matched
         if not valid or self._clock() >= expires:
             return None
         return cleaned

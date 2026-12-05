@@ -65,7 +65,7 @@ def test_feature_off_does_not_warn_about_app_key(fresh_process: None, caplog: py
 
 
 def test_derived_key_importable_from_jobs_and_neutral_module() -> None:
-    from bast._keys import derived_key as neutral
+    from bast.keys import derived_key as neutral
     from bast.jobs.envelope import derived_key as from_jobs
 
     assert neutral is from_jobs

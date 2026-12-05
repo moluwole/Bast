@@ -336,10 +336,11 @@ in front of the app ([reverse proxy](../deployment/reverse-proxy.md)).
 
 - **Keep `APP_KEY` secret and at least 32 bytes.** It signs access tokens and queued jobs, signs
   local storage links, and encrypts queued mail. Anyone who has it can forge an access token for any
-  user. Rotating it refuses every access token (clients refresh: refresh tokens are random strings
-  kept in the database, not signed with the key), invalidates queued jobs and queued mail, and ends
-  every outstanding local storage link; see
-  [Signed jobs, and rotating `APP_KEY`](jobs.md#signed-jobs-and-rotating-app_key).
+  user. Access tokens are signed with a key derived from it (`bast.auth`), not with `APP_KEY` itself. A
+  planned rotation (`APP_KEY_NEXT`, then `APP_KEY_PREVIOUS`) keeps every access token valid. If the key
+  leaks, replace it and every access token it signed is refused: clients refresh, because refresh tokens
+  are random strings kept in the database, not signed with the key. See
+  [Rotating `APP_KEY`](../deployment/configuration.md#rotating-app_key).
 - **Passwords:** at least 12 characters and at most 1024, argon2-hashed. Login verifies a hash even for
   an unknown address, so timing does not tell whether an account exists.
 - **Refresh-token theft is detected**: presenting a rotated token again signs the user out everywhere.

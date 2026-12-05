@@ -165,6 +165,7 @@ and `SPACES_PATH_STYLE` are not in it). The tables below explain them all.
 | `ACCESS_TOKEN_TTL` | `900` | Seconds an access token is valid (15 minutes) |
 | `REFRESH_TOKEN_TTL` | `2592000` | Seconds a refresh token is valid (30 days) |
 | `MCP_TOKEN_DEFAULT_TTL_DAYS` | `90` | Days a personal MCP token lasts when created without `expires_in_days` (`mcp` with `auth`). Must be 1 to 3650; every token expires |
+| `MCP_TOKEN_MAX_PER_USER` | `25` | Live personal MCP tokens one user may hold, per organization with `organizations` (`mcp` with `auth`). Must be 1 to 1000 |
 | `ORGANIZATION_HEADER` | `X-Organization` | The request header that names the organization (`organizations` feature) |
 | `DEFAULT_PAGE_SIZE` | `25` | Items per page when a list call does not say |
 | `MAX_PAGE_SIZE` | `100` | The most items one page may hold |
@@ -247,12 +248,14 @@ panther generate:key          # only if APP_KEY is empty
 panther generate:key --force  # replace an existing key
 ```
 
-Replacing the key invalidates everything signed with the old one: access tokens are refused at
-their next use, and old links stop working. It does **not** sign anyone out. Refresh tokens are not
-signed with `APP_KEY`, so each client refreshes and carries on. Bast has no switch that ends every
-user's sessions at once; a password reset signs one user out everywhere (see [`auth`](features/auth.md)).
-Jobs signed with the old key need care; see [Signed jobs, and rotating
-`APP_KEY`](features/jobs.md#signed-jobs-and-rotating-app_key).
+Replacing the key like this keeps no copy of the old one, so everything it signed is refused: access
+tokens at their next use, old links, and queued jobs. It does **not** sign anyone out. Refresh tokens
+are not signed with `APP_KEY`, so each client refreshes and carries on. Bast has no switch that ends
+every user's sessions at once; a password reset signs one user out everywhere (see
+[`auth`](features/auth.md)).
+
+To change the key without that, use `panther key:rotate`: see [Rotating
+`APP_KEY`](deployment/configuration.md#rotating-app_key).
 
 ## Databases
 

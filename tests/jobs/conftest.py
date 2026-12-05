@@ -24,6 +24,7 @@ from bast.jobs.drivers.memory import MemoryDriver
 from bast.jobs.envelope import Envelope
 from bast.jobs.runtime import JobsRuntime, runtime
 from bast.models import registry
+from bast.settings import configure_settings, get_settings
 from tests.conftest import REDIS_PREFIX
 
 APP_MODULE = "tests.apps.jobshop"
@@ -130,6 +131,18 @@ async def build(tmp_path: Path, fresh_process: None, clock: Clock, queue_driver:
                 await conn.run_sync(registry.metadata.drop_all)
             await app.database.engine.dispose()
         bast_db.reset()
+
+
+def use_keys(app_key: str, *, next_key: str | None = None, previous: str | None = None) -> None:
+    configure_settings(
+        get_settings().model_copy(
+            update={
+                "app_key": SecretStr(app_key),
+                "app_key_next": None if next_key is None else SecretStr(next_key),
+                "app_key_previous": None if previous is None else SecretStr(previous),
+            }
+        )
+    )
 
 
 def driver() -> QueueDriver:

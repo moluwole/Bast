@@ -151,4 +151,4 @@ environment is the one the app uses.
 - [Concepts: outside actions](../concepts.md#outside-actions-bastcontext)
 - [Models: the context rule](../models.md#the-context-rule)
 - [Add organizations to an existing app](add-organizations.md)
-- [Testing over HTTP](../testing/http.md#tips): seed through `bast.context` in tests
+- [Calling actions through every door](../testing/http.md#tips): seed through `bast.context` in tests

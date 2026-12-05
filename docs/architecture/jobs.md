@@ -55,8 +55,12 @@ The queue holds an **envelope**: job id, action name, queue, the validated input
   changes only when, and how many more times, the same job runs.
 - **Without `APP_KEY`** (an app without `auth`, or one shorter than 32 bytes), envelopes are unsigned and
   unchecked, and only system and anonymous actors can be stored.
-- **Rotating `APP_KEY`** makes every queued envelope fail its check. They are parked as
-  `EnvelopeRejected`, not run. Drain the queue first, or queue the jobs again afterwards.
+- **Rotating `APP_KEY`.** An envelope is signed with the current key and checked against the current
+  key, then `APP_KEY_NEXT`, then each `APP_KEY_PREVIOUS` in order. A planned rotation therefore leaves
+  every queued envelope valid, and a retry or `panther key:reseal` moves it to the current key. An
+  envelope no listed key verifies (after a leak) is parked as `EnvelopeRejected`, not run, and comes
+  back only through `panther jobs:reseal`, one reviewed job at a time. See
+  [Rotating `APP_KEY`](../deployment/configuration.md#rotating-app_key).
 
 The actor reference holds no roles. The worker looks the actor up again, so a user deactivated or
 removed from the organization in the meantime is refused ([tenant isolation](tenant-isolation.md#jobs)).
@@ -180,7 +184,8 @@ system actor `mail`, in no organization.
 
 **The message is sealed.** It is encrypted with AES-256-GCM, with a key derived from `APP_KEY`, before it
 goes into the envelope. Someone who can read Redis learns nothing of it, not even a password reset token
-in its body. Rotating `APP_KEY` makes queued mail unreadable: drain the `mail` queue first.
+in its body. Opening it tries the same keys as an envelope's signature, so a planned rotation keeps queued mail
+readable; `panther key:reseal` seals it again with the current key.
 `SendMail` declares `mutates = False`, so its attempts are not audited: an audit entry would hold the
 message.
 
@@ -204,7 +209,7 @@ the places where a job can still go missing or run unexpectedly.
 | A fire is missed while no scheduler runs, or is older than 60 minutes | Not queued | Same |
 | A worker dies or hangs | The job is delivered again, after timeout plus margin | Write jobs idempotently |
 | Two schedulers' clocks differ by over two hours | A fire may be queued twice | Keep clocks synced |
-| `APP_KEY` is rotated with jobs queued | They are parked as `EnvelopeRejected` | Drain first, or `panther jobs:retry` them after |
+| `APP_KEY` is replaced because it leaked, with jobs queued | Jobs it signed are parked as `EnvelopeRejected` | Review each with `panther jobs:reseal`. A planned rotation parks nothing |
 | Redis loses data (no persistence, failover without replication) | Queued jobs are gone | Run Redis with persistence appropriate to your tolerance. Bast does not configure it |
 | A parked job nobody looks at | It stays parked | Watch `panther jobs:failed` |
 | The `memory` driver | Everything is lost when the process ends | Use it only in tests and scripts |

@@ -5,8 +5,9 @@ seconds) and the link's extra parameters (`filename` for a download; `content_ty
 for an upload), encoded together as one JSON array, so no field can be shifted into another and a
 link for one path, method or disk is invalid for any other. It is base64url without padding.
 
-The key is derived from APP_KEY with the label "bast.storage" (`storage_key`): rotating APP_KEY
-invalidates every outstanding link. Signatures are never logged or put in an error.
+The key is derived from APP_KEY with the label "bast.storage" (`storage_key`). Links are signed with
+that key only; during a rotation they are also verified against the keys derived from APP_KEY_NEXT and
+APP_KEY_PREVIOUS (`storage_keys`), so outstanding links stay valid until the old key is dropped. Signatures are never logged or put in an error.
 """
 
 import base64
@@ -22,9 +23,17 @@ _VERSION: Final = "bast.storage.v1"
 
 def storage_key() -> bytes | None:
     """The link-signing key derived from APP_KEY; None without an APP_KEY of at least 32 bytes."""
-    from bast.jobs.envelope import derived_key
+    from bast.keys import derived_key
 
     return derived_key(KEY_LABEL)
+
+
+def storage_keys() -> tuple[bytes, ...]:
+    """Every key a link may be verified with, current first (see `bast.keys.candidate_keys`); empty
+    without a usable APP_KEY. Sign with `storage_key()` only."""
+    from bast.keys import candidate_keys
+
+    return candidate_keys(KEY_LABEL)
 
 
 def _message(method: str, disk: str, path: str, expires: int, extra: Mapping[str, str]) -> bytes:

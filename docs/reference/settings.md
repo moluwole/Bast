@@ -37,7 +37,9 @@ settings in your own code, call `bast.settings.get_settings()`.
 | Variable | Type | Default | Used by | Description |
 |---|---|---|---|---|
 | `APP_NAME` | text | `Bast` | Nothing | Not used |
-| `APP_KEY` | secret text | none | `auth`, `jobs`, `mail`, `storage` | The root secret. At least 32 bytes. Signs access tokens, signs queued jobs, encrypts queued mail, signs local storage links. `panther generate:key` writes a new one into `./.env`. Rotating it invalidates tokens, queued jobs and links |
+| `APP_KEY` | secret text | none | `auth`, `jobs`, `mail`, `storage` | The root secret. At least 32 bytes. Signs access tokens, signs queued jobs, encrypts queued mail, signs local storage links. `panther generate:key` writes a new one into `./.env`. To change it, see [Rotating `APP_KEY`](../deployment/configuration.md#rotating-app_key) |
+| `APP_KEY_NEXT` | secret text | none | `auth`, `jobs`, `mail`, `storage` | One staged key, at least 32 bytes, not the same as any other key. Only verifies and decrypts; it signs nothing until promoted to `APP_KEY`. Needs `APP_KEY`. `panther key:rotate --stage` writes it |
+| `APP_KEY_PREVIOUS` | secret text | none | `auth`, `jobs`, `mail`, `storage` | Retired keys, comma-separated, most recent first, each at least 32 bytes and listed once. Only verify and decrypt. Needs `APP_KEY`. `panther key:rotate` fills it. Remove a key yourself once nothing it signed is still needed |
 | `DEBUG` | true or false | `false` | GraphQL | Local development. Turns on the GraphiQL playground at `GET /graphql` unless `GRAPHQL_IDE` says otherwise. `panther new` sets it to `true` in the project's `.env` (not in `.env.example`). Keep it off in production |
 | `TRUSTED_PROXIES` | comma-separated addresses or CIDR ranges | empty | `rate_limits` | Reverse proxies whose `X-Forwarded-For` header Bast believes when it works out the client address. Empty: the socket peer is the client |
 | `APP_URL` | text | `http://127.0.0.1:8000` | `storage` | Where the app is reached. Local disks' download and upload links point here. An absolute `http` or `https` URL with a host and no query or fragment |
@@ -64,6 +66,7 @@ settings in your own code, call `bast.settings.get_settings()`.
 | `EMAIL_VERIFICATION_URL` | text | unset | `auth` with `mail` | The link mailed to verify an address. Must contain `{token}` exactly once and be an absolute `https` URL (plain `http` only to `localhost`, `127.0.0.1` or `[::1]`); an empty value reads as unset. Unset: the mail carries the bare token |
 | `EMAIL_VERIFICATION_TTL` | integer (seconds), at least 60 | `86400` | `auth` with `mail` | Lifetime of a verification link |
 | `MCP_TOKEN_DEFAULT_TTL_DAYS` | integer (days), 1 to 3650 | `90` | `mcp` with `auth` | Lifetime of a [personal MCP token](../features/mcp-tokens.md) created without `expires_in_days`. Every token expires |
+| `MCP_TOKEN_MAX_PER_USER` | integer, 1 to 1000 | `25` | `mcp` with `auth` | Live (unexpired) [personal MCP tokens](../features/mcp-tokens.md#the-cap-on-live-tokens) one user may hold, per organization when there are any. At the cap, creating another is a `422` until one is revoked |
 | `ORGANIZATION_HEADER` | text | `X-Organization` | `organizations` (and every app) | The request header that names the organization. On an app without `organizations`, sending it is a `422` |
 
 ## API

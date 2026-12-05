@@ -111,3 +111,23 @@ async def test_unreachable_raises_store_unavailable():
             await s.first_refusal("k", 1.0)
     finally:
         await s.close()
+
+
+async def test_out_of_range_tat_is_refused_before_any_write(store: RedisStore, redis_url: str):
+    # A TAT too large for a Redis expiry must fail whole: no key, and above all no key without a TTL.
+    with pytest.raises(StoreUnavailable):
+        await store.hit([Hit("ok", 10.0, 0.0), Hit("big", 1e16, 0.0)])
+    client = aioredis.from_url(redis_url)
+    try:
+        assert await client.exists(f"{PREFIX}ok", f"{PREFIX}big") == 0
+    finally:
+        await client.aclose()
+
+
+async def test_sub_microsecond_interval_still_limits(store: RedisStore):
+    # Within one script the clock is fixed, so a floored 1 µs interval refuses the key's second charge;
+    # an interval rounded down to 0 would let any number through.
+    tiny = Hit("tiny", 1e-7, 0.0)
+    decision = await store.hit([tiny, tiny])
+    assert not decision.allowed
+    assert decision.refused == 1

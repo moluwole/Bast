@@ -1,7 +1,7 @@
 """The Redis (or Valkey) rate-limit store: GCRA in one Lua script, shared by every process.
 
 A TAT lives in Redis as integer microseconds since the epoch, one string key per limit, expiring at the
-TAT itself (past it the key means the same as no key). The script reads the server's own `TIME`, never
+TAT itself, written together with it in one `SET ... PXAT` (past it the key means the same as no key). The script reads the server's own `TIME`, never
 a worker's clock, so every worker agrees however their clocks drift; that is why this store uses wall
 time where the memory store uses a monotonic clock.
 
@@ -13,8 +13,6 @@ Any Redis error, timeout or connection failure surfaces as `StoreUnavailable`; t
 whether that fails open or closed.
 """
 
-import asyncio
-import math
 from collections.abc import Sequence
 from typing import Final
 
@@ -27,9 +25,10 @@ _MICROS: Final = 1_000_000
 
 # KEYS: one per hit. ARGV: for each hit, its interval then its tolerance, in integer microseconds.
 # Returns {allowed (1 or 0), retry_after in microseconds, index of the refusing hit with the largest
-# wait (0-based, -1 when allowed)}. Numbers are formatted with %.0f: epoch microseconds are far under
+# wait (0-based, -1 when allowed)}; errors, writing nothing, when a TAT would be out of range. Numbers are formatted with %.0f: epoch microseconds are far under
 # 2^53, so doubles hold them exactly, and `tostring` would render large ones in exponent form.
 _HIT: Final = """
+local MAX_TAT = 9007199254740991 -- 2^53 - 1: the most a Lua double holds exactly (about 285 years)
 local t = redis.call('TIME')
 local now = t[1] * 1000000 + t[2]
 local pending = {}
@@ -60,16 +59,22 @@ end
 if worst ~= -1 then
   return {0, string.format('%.0f', worst_wait), worst}
 end
+-- Check every TAT before writing any: a Redis error midway is not rolled back, so a key written
+-- without its expiry would lock its limit out for good.
 for _, key in ipairs(order) do
-  redis.call('SET', key, string.format('%.0f', pending[key]))
-  redis.call('PEXPIREAT', key, string.format('%.0f', math.ceil(pending[key] / 1000)))
+  if pending[key] > MAX_TAT then
+    return redis.error_reply('rate limit interval out of range')
+  end
+end
+for _, key in ipairs(order) do
+  redis.call('SET', key, string.format('%.0f', pending[key]), 'PXAT', string.format('%.0f', math.ceil(pending[key] / 1000)))
 end
 return {1, '0', -1}
 """
 
 
 class RedisStore:
-    """Rate-limit store on Redis or Valkey. Needs the `Bast[jobs]` extra (the redis client)."""
+    """Rate-limit store on Redis or Valkey. Needs the `Bast[rate-limits]` extra (the redis client)."""
 
     def __init__(self, url: str, *, prefix: str = "bast:rl:", timeout: float = 0.5) -> None:
         self._prefix = prefix
@@ -86,21 +91,21 @@ class RedisStore:
         keys = [f"{self._prefix}{h.key}" for h in hits]
         args: list[int] = []
         for h in hits:
-            args += [round(h.interval * _MICROS), round(h.tolerance * _MICROS)]
+            # At least 1 µs, or a sub-microsecond interval would round to 0 and never refuse.
+            args += [max(1, round(h.interval * _MICROS)), round(h.tolerance * _MICROS)]
         try:
             reply = await self._evalsha(keys, args)
-        except (RedisError, OSError, asyncio.TimeoutError) as exc:
+        except (RedisError, OSError) as exc:
             raise StoreUnavailable(str(exc)) from exc
         allowed, wait, index = reply
         if int(allowed):
             return Decision(True, 0.0, None)
-        # Round the wait up to the microsecond so a caller that sleeps for it is never early.
-        return Decision(False, math.ceil(float(wait)) / _MICROS, int(index))
+        return Decision(False, int(wait) / _MICROS, int(index))
 
     async def first_refusal(self, key: str, ttl: float) -> bool:
         try:
             created = await self._redis.set(f"{self._prefix}audit:{key}", 1, nx=True, px=max(1, round(ttl * 1000)))
-        except (RedisError, OSError, asyncio.TimeoutError) as exc:
+        except (RedisError, OSError) as exc:
             raise StoreUnavailable(str(exc)) from exc
         return bool(created)
 

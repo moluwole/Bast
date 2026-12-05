@@ -7,6 +7,8 @@ MySQL, MariaDB and SQL Server). `compare_type` stops autogenerate reporting the 
 a database reflects it under another name (MySQL's `TINYINT(1)` for a boolean, `LONGTEXT` for text).
 """
 
+import logging
+import re
 import sys
 from typing import Any, Literal, cast
 
@@ -182,23 +184,46 @@ def _without_index_drops_of_dropped_tables(operations: list[Any]) -> list[Any]:
 
 _BATCH_TEMP_PREFIX = "_alembic_tmp_"
 _BATCH_TEMP_NAME_LENGTH = 50  # Alembic's `_calc_temp_name`: ("_alembic_tmp_%s" % name)[0:50]
-
-
 _BATCH_ORIGINAL_KEY = "bast_batch_original"  # `Table.info` key: the name of the table being rebuilt
 
+# SQLite's column constraint: PRIMARY KEY [ASC | DESC] [ON CONFLICT <resolution>] AUTOINCREMENT.
+_AUTOINCREMENT = re.compile(
+    r"\bPRIMARY\s+KEY(?:\s+(?:ASC|DESC))?(?:\s+ON\s+CONFLICT\s+\w+)?\s+AUTOINCREMENT\b", re.IGNORECASE
+)
 
-def _batch_original(connection: Connection, temp_name: str) -> tuple[str, str] | None:
-    """The name and `CREATE TABLE` SQL of the table Alembic's batch mode is rebuilding as `temp_name`."""
-    suffix = temp_name[len(_BATCH_TEMP_PREFIX) :]
-    rows = connection.execute(text("SELECT name, sql FROM sqlite_master WHERE type = 'table'")).all()
-    exact = [(name, sql) for name, sql in rows if _BATCH_TEMP_PREFIX + name == temp_name]
-    if exact:
-        return exact[0]
-    if len(temp_name) < _BATCH_TEMP_NAME_LENGTH:
-        return None
-    # The temp name was cut: accept only a single table whose name starts with what is left of it.
-    cut = [(name, sql) for name, sql in rows if name.startswith(suffix) and not name.startswith(_BATCH_TEMP_PREFIX)]
-    return cut[0] if len(cut) == 1 else None
+logger = logging.getLogger(__name__)
+
+
+def _sqlite_schema(connection: Connection, schema: str | None) -> str:
+    """The prefix that names `schema`'s own catalog tables (`"aux".`), or none for the main database."""
+    return "" if schema is None else connection.dialect.identifier_preparer.quote_identifier(schema) + "."
+
+
+def _batch_original(connection: Connection, temp: Table) -> tuple[str, str] | None:
+    """The name and `CREATE TABLE` SQL of the table Alembic's batch mode is rebuilding as `temp`.
+
+    Alembic names the temp table `_alembic_tmp_<name>` cut to 50 characters. A shorter temp name is
+    matched exactly. A 50-character one may have been cut, so every table whose name starts with what is
+    left of it is a candidate, and one is taken only if it is the only one. Otherwise `None`, with a
+    warning: the rebuilt table then gets neither `AUTOINCREMENT` nor the counter.
+    """
+    suffix = temp.name[len(_BATCH_TEMP_PREFIX) :]
+    catalog = _sqlite_schema(connection, temp.schema) + "sqlite_master"
+    rows = connection.execute(text(f"SELECT name, sql FROM {catalog} WHERE type = 'table'")).all()  # noqa: S608
+    if len(temp.name) < _BATCH_TEMP_NAME_LENGTH:
+        candidates = [(name, sql) for name, sql in rows if name == suffix]
+    else:
+        candidates = [(name, sql) for name, sql in rows if name.startswith(suffix) and name != temp.name]
+    if len(candidates) == 1:
+        return candidates[0]
+    found = ", ".join(repr(name) for name, _ in candidates) or "none"
+    logger.warning(
+        "SQLite batch rebuild: could not tell which table %r copies (candidates: %s); AUTOINCREMENT and the "
+        "id counter were not carried over, so the rebuilt table may hand out a deleted row's id again.",
+        temp.name if temp.schema is None else f"{temp.schema}.{temp.name}",
+        found,
+    )
+    return None
 
 
 @event.listens_for(Table, "before_create")
@@ -208,17 +233,17 @@ def keep_sqlite_autoincrement(target: Table, connection: Connection, **_: Any) -
     Batch mode builds `_alembic_tmp_<name>` from reflection, and SQLAlchemy does not reflect
     `AUTOINCREMENT`, so the rebuilt table would lose it and SQLite would start handing out a deleted
     row's id again (a revoked API key's id must never go to a later key). Before that temp table is
-    created, look the original up in `sqlite_master` and, if it was `AUTOINCREMENT`, say so on the temp
-    table (and remember the original's name for `keep_sqlite_id_counter`). A table without the keyword
-    is left without it.
+    created, look the original up in its schema's `sqlite_master` and, if its primary key was
+    `AUTOINCREMENT`, say so on the temp table (and remember the original's name for
+    `keep_sqlite_id_counter`). A table without the keyword is left without it.
 
     It lives in this module because `env.py` (the template and every existing project's) imports it, so
     registering it at import is what makes it active in every project's migrations.
     """
     if connection.dialect.name != "sqlite" or not target.name.startswith(_BATCH_TEMP_PREFIX):
         return
-    original = _batch_original(connection, target.name)
-    if original and "AUTOINCREMENT" in original[1].upper():
+    original = _batch_original(connection, target)
+    if original and _AUTOINCREMENT.search(original[1] or ""):
         target.dialect_options["sqlite"]["autoincrement"] = True
         target.info[_BATCH_ORIGINAL_KEY] = original[0]
 
@@ -235,7 +260,8 @@ def keep_sqlite_id_counter(target: Table, connection: Connection, **_: Any) -> N
     original = target.info.pop(_BATCH_ORIGINAL_KEY, None)
     if original is None or connection.dialect.name != "sqlite":
         return
+    sequence = _sqlite_schema(connection, target.schema) + "sqlite_sequence"
     connection.execute(
-        text("INSERT INTO sqlite_sequence (name, seq) SELECT :temp, seq FROM sqlite_sequence WHERE name = :original"),
+        text(f"INSERT INTO {sequence} (name, seq) SELECT :temp, seq FROM {sequence} WHERE name = :original"),  # noqa: S608
         {"temp": target.name, "original": original},
     )

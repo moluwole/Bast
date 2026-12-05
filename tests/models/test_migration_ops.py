@@ -3,14 +3,19 @@
 Alembic writes a `drop_index` before each `drop_table` (the reverse of creating the table and then
 its indexes). MySQL and MariaDB refuse to drop an index a foreign key needs (error 1553), so the
 initial migration's downgrade failed there; dropping the table drops its indexes on every database.
+
+`keep_sqlite_autoincrement` and `keep_sqlite_id_counter`: an Alembic batch rebuild on SQLite keeps a
+table's AUTOINCREMENT and its id counter, finds the table it copies only when it can tell which one it
+is, and warns when it cannot.
 """
 
+import logging
 from typing import Any
 
 import pytest
 from alembic.migration import MigrationContext
 from alembic.operations import Operations, ops
-from sqlalchemy import Column, String, create_engine, text
+from sqlalchemy import Column, Integer, MetaData, String, Table, create_engine, text
 from sqlalchemy.engine import Connection
 
 from bast.models.migrate import drop_tables_whole
@@ -135,3 +140,81 @@ def test_a_batch_rebuild_keeps_the_id_counter(rebuild: Any) -> None:
         assert [tuple(row) for row in sequence] == [("x", 5)]
         conn.execute(text("INSERT INTO x (a) VALUES ('new')"))
         assert conn.execute(text("SELECT max(id) FROM x")).scalar_one() == 6
+
+
+SHORT = "a" * 37  # `_alembic_tmp_` plus this is exactly Alembic's 50-character cut
+LONG = SHORT + "b"
+
+
+@pytest.mark.parametrize(("short_flag", "long_flag"), [("AUTOINCREMENT", ""), ("", "AUTOINCREMENT")])
+def test_a_cut_temp_name_matching_two_tables_carries_nothing_and_warns(
+    short_flag: str, long_flag: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Two tables share the 37 characters left of the cut name: neither's setting is taken for the other."""
+    with create_engine("sqlite://").begin() as conn:
+        conn.execute(text(f"CREATE TABLE {SHORT} (id INTEGER NOT NULL PRIMARY KEY {short_flag}, a VARCHAR)"))
+        conn.execute(text(f"CREATE TABLE {LONG} (id INTEGER NOT NULL PRIMARY KEY {long_flag}, a VARCHAR)"))
+        with caplog.at_level(logging.WARNING, logger="bast.models.migrate"):
+            sql = _rebuilt_sql(conn, LONG)
+    assert "AUTOINCREMENT" not in sql.upper()
+    assert any(
+        "_alembic_tmp_" + SHORT in record.getMessage() and "AUTOINCREMENT" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_a_temp_table_without_an_original_warns(caplog: pytest.LogCaptureFixture) -> None:
+    with create_engine("sqlite://").begin() as conn, caplog.at_level(logging.WARNING, logger="bast.models.migrate"):
+        Table("_alembic_tmp_gone", MetaData(), Column("id", Integer, primary_key=True)).create(conn)
+    assert any("_alembic_tmp_gone" in record.getMessage() for record in caplog.records)
+
+
+def test_a_column_named_autoincrement_does_not_add_it() -> None:
+    with create_engine("sqlite://").begin() as conn:
+        conn.execute(text("CREATE TABLE x (id INTEGER NOT NULL PRIMARY KEY, autoincrement_note VARCHAR)"))
+        conn.execute(text("CREATE TABLE y (id INTEGER NOT NULL PRIMARY KEY, a VARCHAR DEFAULT 'autoincrement')"))
+        assert "PRIMARY KEY AUTOINCREMENT" not in _rebuilt_sql(conn, "x").upper()
+        assert "PRIMARY KEY AUTOINCREMENT" not in _rebuilt_sql(conn, "y").upper()
+
+
+@pytest.mark.parametrize(
+    "column",
+    [
+        "id INTEGER PRIMARY KEY AUTOINCREMENT",
+        "id integer primary   key\n autoincrement",
+        "id INTEGER PRIMARY KEY ON CONFLICT REPLACE AUTOINCREMENT",
+        "id INTEGER PRIMARY KEY ASC ON CONFLICT ABORT AUTOINCREMENT",
+    ],
+)
+def test_every_spelling_of_autoincrement_is_kept(column: str) -> None:
+    with create_engine("sqlite://").begin() as conn:
+        conn.execute(text(f"CREATE TABLE x ({column}, a VARCHAR)"))
+        assert "AUTOINCREMENT" in _rebuilt_sql(conn, "x").upper()
+
+
+def test_a_rebuild_in_an_attached_schema_keeps_autoincrement_and_the_counter() -> None:
+    with create_engine("sqlite://").begin() as conn:
+        conn.execute(text("ATTACH DATABASE ':memory:' AS aux"))
+        conn.execute(text("CREATE TABLE aux.x (id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT, a VARCHAR)"))
+        conn.execute(text("INSERT INTO aux.x (a) VALUES ('1'), ('2'), ('3')"))
+        conn.execute(text("DELETE FROM aux.x WHERE id = 3"))
+        with Operations.context(MigrationContext.configure(conn)) as operations:
+            with operations.batch_alter_table("x", schema="aux", recreate="always") as batch:
+                batch.add_column(Column("b", String))
+        sql = conn.execute(text("SELECT sql FROM aux.sqlite_master WHERE name = 'x'")).scalar_one()
+        assert "b VARCHAR" in sql
+        assert "AUTOINCREMENT" in sql.upper()
+        conn.execute(text("INSERT INTO aux.x (a) VALUES ('new')"))
+        assert conn.execute(text("SELECT max(id) FROM aux.x")).scalar_one() == 4
+
+
+def test_an_attached_schema_does_not_take_main_s_setting() -> None:
+    with create_engine("sqlite://").begin() as conn:
+        conn.execute(text("ATTACH DATABASE ':memory:' AS aux"))
+        conn.execute(text("CREATE TABLE x (id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT, a VARCHAR)"))
+        conn.execute(text("CREATE TABLE aux.x (id INTEGER NOT NULL PRIMARY KEY, a VARCHAR)"))
+        with Operations.context(MigrationContext.configure(conn)) as operations:
+            with operations.batch_alter_table("x", schema="aux", recreate="always") as batch:
+                batch.add_column(Column("b", String))
+        sql = conn.execute(text("SELECT sql FROM aux.sqlite_master WHERE name = 'x'")).scalar_one()
+        assert "AUTOINCREMENT" not in sql.upper()

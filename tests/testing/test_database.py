@@ -161,10 +161,15 @@ def test_guard_sqlite(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("BAST_TEST_ALLOW_ANY_DATABASE", raising=False)
     check_safe_to_empty("sqlite+aiosqlite://")
     check_safe_to_empty("sqlite+aiosqlite:///:memory:")
+    check_safe_to_empty("sqlite+aiosqlite:///file::memory:?cache=shared&uri=true")
     check_safe_to_empty(f"sqlite+aiosqlite:///{tmp_path}/test.db")  # a test word in the file name
     check_safe_to_empty(f"sqlite+aiosqlite:///{tmp_path}/shop_tests.sqlite")
     check_safe_to_empty(f"sqlite+aiosqlite:///{tmp_path}/app.db", allowed_root=tmp_path.parent)  # under the root
-    for url in (f"sqlite+aiosqlite:///{tmp_path}/app.db", f"sqlite+aiosqlite:///{tmp_path}/latest.db"):
+    for url in (
+        f"sqlite+aiosqlite:///{tmp_path}/app.db",
+        f"sqlite+aiosqlite:///{tmp_path}/latest.db",
+        "sqlite+aiosqlite:///file::memory:/../app.db?uri=true",  # a real file to SQLite, not memory
+    ):
         with pytest.raises(RuntimeError, match="SQLite file"):
             check_safe_to_empty(url)
     elsewhere = tmp_path / "elsewhere"

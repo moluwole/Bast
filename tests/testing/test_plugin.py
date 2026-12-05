@@ -251,6 +251,15 @@ def test_worker_server_url_selection(monkeypatch: pytest.MonkeyPatch) -> None:
     assert made == [(server, "gw1")]
 
 
+def test_worker_server_url_never_shows_an_unreadable_url() -> None:
+    from bast.testing import pytest as plugin
+
+    with pytest.raises(RuntimeError) as raised:
+        plugin._worker_server_url("postgresql+asyncpg://u:pa@ss:SEKRET99@h/bast_test", "gw0")  # pyright: ignore[reportPrivateUsage]
+    assert "SEKRET" not in str(raised.value)
+    assert raised.value.__context__ is None
+
+
 @pytest.mark.skipif(
     not os.environ.get("BAST_TEST_DATABASE_URL"), reason="needs a server database in BAST_TEST_DATABASE_URL"
 )

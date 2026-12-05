@@ -105,6 +105,21 @@ def bast_app_factory(request: pytest.FixtureRequest) -> str:
     return str(request.config.getini("bast_app_factory"))
 
 
+def _backend_name(url: str) -> str:
+    """`url`'s backend; RuntimeError without the URL (it may hold a password) when it cannot be read."""
+    from sqlalchemy.engine import make_url
+    from sqlalchemy.exc import ArgumentError
+
+    name: str | None = None
+    try:
+        name = make_url(url).get_backend_name()
+    except (ArgumentError, ValueError):
+        pass
+    if name is None:  # raised outside the `except`, so the exception has no __context__ (the URL text)
+        raise RuntimeError("The test database URL could not be read (not shown: it may hold a password).")
+    return name
+
+
 def _worker_server_url(url: str | None, worker: str) -> str | None:
     """Under xdist, `url`'s own database for `worker` when `url` names a server database; None when the
     test database needs no splitting (no worker, no URL, or SQLite, which is per test already).
@@ -112,9 +127,7 @@ def _worker_server_url(url: str | None, worker: str) -> str | None:
     The guard runs on `url` first, so no database is created on a server the tests may not touch."""
     if not url or not worker:
         return None
-    from sqlalchemy.engine import make_url
-
-    if make_url(url).get_backend_name() == "sqlite":
+    if _backend_name(url) == "sqlite":
         return None
     check_safe_to_empty(url)
     return worker_database_url(url, worker)

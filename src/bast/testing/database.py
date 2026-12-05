@@ -113,7 +113,7 @@ def _check_safe(parsed: "URL", allowed_root: Path | None = None) -> None:
 
 def _check_safe_sqlite(parsed: "URL", allowed_root: Path | None) -> None:
     name = parsed.database or ""
-    if name in ("", ":memory:") or name.startswith("file::memory:"):
+    if name in ("", ":memory:", "file::memory:"):
         return
     path = Path(name).resolve()
     if allowed_root is not None and path.is_relative_to(allowed_root.resolve()):

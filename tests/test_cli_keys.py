@@ -479,12 +479,16 @@ async def test_status_then_reseal_then_status(
 
     code, out = await cli_run(project, env, "key:reseal")
     assert code == 0, out
-    assert counts(out) == {
+    # Compare only the reseal counts: the app's start-up may add its own "label: value" lines, such as
+    # PostgreSQL's DATABASE_LOCK_TIMEOUT warning.
+    expected = {
         "Resealed": "1",
         "Skipped (taken or changed meanwhile)": "0",
         "Mail no configured key opens": "0",
         "Left for review (no configured key verifies them)": "0",
     }
+    found = counts(out)
+    assert {label: found.get(label) for label in expected} == expected
     [held] = await queued()
     assert held.job_id == job_id
     configure_settings(get_settings().model_copy(update={"app_key": SecretStr(ROTATED)}))

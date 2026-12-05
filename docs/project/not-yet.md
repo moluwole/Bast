@@ -32,7 +32,6 @@ For each, the way to get the result today.
 | **Templating, views or static files.** Bast serves APIs. | Serve a frontend from your own server, in front of Bast. |
 | **Caching.** | Cache in your own code, or at the proxy. |
 | **Internationalisation.** Messages are in English. | Translate in your client. |
-| **A test client.** | Test the app over HTTP with `httpx` and an ASGI transport. See [Testing](../testing/index.md). |
 | **Structured logging, metrics or tracing.** Bast uses Python's `logging`. | Configure handlers and formatters yourself. See [Logging and health checks](../deployment/observability.md). |
 | **A deep health check.** `GET /health` is liveness only. | Your own check; see [the health endpoint](../deployment/observability.md#the-health-endpoint). |
 

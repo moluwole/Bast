@@ -1,20 +1,6 @@
-from bast.organizations.models import Organization
 from bast.testing import JobsFake, MailFake, TestClient
 
-PASSWORD = "correct horse battery"
-
-
-async def sign_up(client: TestClient, email: str, organization: str) -> tuple[TestClient, Organization]:
-    """A user who owns a new organization, and a view of the client that calls as them."""
-    org = await client.orgs.create(organization)
-    user = await client.users.create(email=email, name=email.split("@")[0], password=PASSWORD, org=org, role="owner")
-    return client.as_user(user, org), org
-
-
-async def make_note(who: TestClient, title: str = "Plan the week") -> int:
-    notebook = (await who.call("create_notebook", {"name": "Work"})).ok()
-    note = (await who.call("create_note", {"notebook_id": notebook["id"], "title": title, "body": "Mon: write docs"})).ok()
-    return note["id"]
+from tests.helpers import PASSWORD, make_note, sign_up
 
 
 async def test_create_a_note_over_rest(client: TestClient) -> None:
@@ -42,6 +28,7 @@ async def test_every_door_gives_the_same_answer(client: TestClient) -> None:
     assert answers[0] == answers[1] == answers[2]
 
 
+# --8<-- [start:invalid]
 async def test_invalid_input_is_refused_with_details(client: TestClient) -> None:
     ada, _acme = await sign_up(client, "ada@example.com", "Acme")
     await make_note(ada)
@@ -53,6 +40,7 @@ async def test_invalid_input_is_refused_with_details(client: TestClient) -> None
     duplicate = await ada.call("create_note", {"notebook_id": 1, "title": "Plan the week"}, via="rest")
     assert duplicate.failed_with("validation_error")
     assert duplicate.details == {"title": "Already used in this notebook"}
+# --8<-- [end:invalid]
 
 
 async def test_a_notebook_holds_three_pinned_notes(client: TestClient) -> None:
@@ -69,6 +57,7 @@ async def test_a_notebook_holds_three_pinned_notes(client: TestClient) -> None:
     assert fourth.message == "A notebook can hold at most 3 pinned notes"
 
 
+# --8<-- [start:isolation]
 async def test_one_organization_never_sees_another(client: TestClient) -> None:
     ada, acme = await sign_up(client, "ada@example.com", "Acme")
     bob, _bob_co = await sign_up(client, "bob@example.com", "Bob Co")
@@ -80,8 +69,10 @@ async def test_one_organization_never_sees_another(client: TestClient) -> None:
 
     # Bob cannot act in Ada's organization by naming it
     assert (await bob.in_org(acme).call("list_notebooks")).failed_with("forbidden")
+# --8<-- [end:isolation]
 
 
+# --8<-- [start:member]
 async def test_a_member_shares_notebooks_but_not_notes(client: TestClient) -> None:
     ada, acme = await sign_up(client, "ada@example.com", "Acme")
     note_id = await make_note(ada)
@@ -91,8 +82,10 @@ async def test_a_member_shares_notebooks_but_not_notes(client: TestClient) -> No
     assert (await bob.call("get_note", {"note_id": note_id})).failed_with("not_found")  # notes are not
     refused = await bob.call("create_notebook", {"name": "Mine"})
     assert refused.failed_with("forbidden")  # only owners and admins create notebooks
+# --8<-- [end:member]
 
 
+# --8<-- [start:invitation]
 async def test_an_invitation_is_mailed_and_accepted(client: TestClient, jobs: JobsFake, mail: MailFake) -> None:
     ada, _acme = await sign_up(client, "ada@example.com", "Acme")
 
@@ -107,6 +100,7 @@ async def test_an_invitation_is_mailed_and_accepted(client: TestClient, jobs: Jo
     assert login.ok()["access_token"]
 
 
+# --8<-- [start:digest]
 async def test_pinning_mails_a_digest(client: TestClient, jobs: JobsFake, mail: MailFake) -> None:
     ada, _acme = await sign_up(client, "ada@example.com", "Acme")
     note_id = await make_note(ada)
@@ -118,8 +112,11 @@ async def test_pinning_mails_a_digest(client: TestClient, jobs: JobsFake, mail: 
 
     message = mail.assert_sent(to="ada@example.com", subject="Your pinned notes", count=1)
     assert "- Plan the week" in (message.text or "")
+# --8<-- [end:digest]
+# --8<-- [end:invitation]
 
 
+# --8<-- [start:status]
 async def test_request_a_digest_and_read_its_status(client: TestClient, jobs: JobsFake) -> None:
     ada, _acme = await sign_up(client, "ada@example.com", "Acme")
 
@@ -130,6 +127,7 @@ async def test_request_a_digest_and_read_its_status(client: TestClient, jobs: Jo
     assert (await ada.call("job_status", {"job_id": queued["job_id"]})).ok()["state"] == "succeeded"
 
 
+# --8<-- [start:upload]
 async def test_attach_upload_and_download_a_file(client: TestClient) -> None:
     ada, _acme = await sign_up(client, "ada@example.com", "Acme")
     bob, _bob_co = await sign_up(client, "bob@example.com", "Bob Co")
@@ -151,3 +149,5 @@ async def test_attach_upload_and_download_a_file(client: TestClient) -> None:
 
     # Another organization cannot reach the file
     assert (await bob.call("download_file", {"note_file_id": file_id})).failed_with("not_found")
+# --8<-- [end:upload]
+# --8<-- [end:status]

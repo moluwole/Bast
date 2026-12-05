@@ -39,8 +39,11 @@ The directory is made in the current directory. An existing empty directory is u
 that has files in it, a file, or a symbolic link is refused. The project has no features on, a
 `.env` that holds a fresh `APP_KEY` (mode `0600`) and `DEBUG=true` (the local `.env` is for development;
 `DEBUG=true` turns on the GraphiQL playground, see [`run`](#run)), a `.env.example` (with `DEBUG`
-off), a `.gitignore`, `app.py`,
-`config/app.py` and empty `models/`, `actions/` and `policies/` packages.
+off), a `.gitignore`, `app.py` (with a `create_app(settings)` factory),
+`config/app.py`, empty `models/`, `actions/` and `policies/` packages, and a test setup: `pytest.ini`
+and a `tests/` package with a `conftest.py` that loads the `bast.testing.pytest` plugin and a passing
+`test_health.py`. Install the test tools with `pip install "bast[sqlite,testing]"` and run
+`python -m pytest`. See [Testing a Bast app](../testing/index.md).
 
 ```text
 $ panther new notes
@@ -61,6 +64,10 @@ notes/
   config/app.py
   models/__init__.py
   policies/__init__.py
+  pytest.ini
+  tests/__init__.py
+  tests/conftest.py
+  tests/test_health.py
 ```
 
 Refusals:

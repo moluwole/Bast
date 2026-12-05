@@ -333,7 +333,7 @@ proxy_set_header baggage "";
 |---|---|---|
 | `{METHOD} {route}`, for example `GET /api/orders/{id}` | server | `http.request.method`, `http.route`, `http.response.status_code`, `url.scheme` and `bast.request_id` |
 | the action's name, for example `create_order` | internal | `bast.action` (the name), `bast.via` (`rest`, `graphql` or `tool`), `bast.actor_type` (`user`, `api_key`, `agent`, `system` or `anonymous`), `bast.outcome` and, for a failure, `error.type` |
-| `job <name>` | consumer | `bast.job` (the job's name), `bast.attempt` (counted from 1), `bast.job.state` (the state the run ended in) and, if the run raised, `error.type` (the exception's class name) |
+| `job <name>` | consumer | `bast.job` (the name of a registered job, else `_OTHER`), `bast.attempt` (counted from 1) and `bast.job.state` (the state the run ended in) |
 
 **The request span** is one per HTTP request, for every door: REST, GraphQL, MCP and storage links. Its
 name is the method and the route template as the router matched it, never the path a caller sent, so
@@ -364,17 +364,19 @@ describes the action and the middleware inside it (your own action middleware); 
 not part of it. An action's span includes the time your own action
 middleware takes, because it runs inside.
 
-**Errors** are the same on every span: the status is `ERROR` with no description, the exception is not
-recorded, and only its class name is kept as `error.type`, because the message of an exception can hold
-anything the code saw. The request span is `ERROR` for a response with status `500` or above
+**Errors** are the same on every span: the status is `ERROR` with no description and the exception is
+not recorded. Where Bast has the exception it keeps only the class name as `error.type`, because the
+message of an exception can hold anything the code saw. The request span is `ERROR` for a response with status `500` or above
 (`error.type` is then the status code, such as `500`) and for an exception that escaped the app
 (`error.type` is the class name). A caller that disconnects mid-request is not an error: the span has no error status,
 and neither has an action that was cancelled.
 
-**The job span** is one per job run in the worker. Its status is `ERROR` when the run raised or the job
-was settled as `failed` or `retrying`. A job that is cancelled records no completed count and no
-duration. The job name in the span name and in `bast.job` is the name of a registered job; an
-unregistered name (a forged job in the queue, for example) is recorded as `_OTHER`.
+**The job span** is one per job run in the worker. Its status is `ERROR` when the job was settled as
+`failed` or `retrying`; it has no `error.type`, because the worker handles the job's exception before the
+span ends. A job that is cancelled ends its span with no status and no `bast.job.state`, and records no
+completed count and no duration. The job name in the span name and in `bast.job` (on the span and on all
+three job metrics, `bast.jobs.enqueued` included) is the name of a registered job; an unregistered name
+(a forged job in the queue, for example) is recorded as `_OTHER`.
 
 Job spans and metrics cover jobs run by `panther worker`. They do not cover `bast.jobs.run_pending()`,
 which is meant for tests and scripts.
@@ -450,8 +452,9 @@ with `Cache-Control: no-store`:
 | `200` | `{"status":"ready"}` | Every check passed. |
 | `503` | `{"status":"unavailable"}` | At least one check failed or timed out. |
 
-Concurrent requests to `/ready` in one process share one run of the checks, so a burst makes one
-database query and one `PING`, not one for each request.
+Requests to `/ready` that arrive while a run of the checks is in progress (in one process) share it, so
+they make one database query and one `PING` between them. Nothing is kept once the run finishes: the next
+request starts a new run.
 
 The body never says which check failed or why: an exception's message can carry a connection URL, and
 `/ready` is open to anyone who can reach it. The reason goes to the `bast.health` logger instead, at
@@ -492,8 +495,8 @@ WARNING bast.health Readiness check redis failed: ConnectionError
 ```
 
 The line names the check and the exception's class only. The `REDIS_URL`, which can hold a password, is
-in neither the log line nor the response. A failed check logs one `WARNING` for each failing run, and
-concurrent requests share a run.
+in neither the log line nor the response. Each run logs one `WARNING` for each check that
+fails, and requests that share a run share those lines.
 
 `/ready` is anonymous, and each run does a database query and a Redis `PING`. Serve it only to the
 orchestrator or load balancer that probes it, on an internal port or with a proxy rule, or rate-limit

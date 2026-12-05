@@ -58,7 +58,7 @@ def ready_route(app: "Bast") -> Route:
 
     async def ready(request: Request) -> Response:
         nonlocal flight
-        if flight is None or flight.done():
+        if flight is None or flight.done() or flight.get_loop() is not asyncio.get_running_loop():
             flight = asyncio.ensure_future(run_checks())
             flight.add_done_callback(landed)
         # Shielded: a waiter that goes away (the first included) must not cancel the run the others wait on.

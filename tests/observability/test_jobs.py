@@ -154,6 +154,7 @@ async def test_an_exception_in_the_instrumented_block_ends_the_span_failed(build
     )
     build(["observability", "jobs"])
     instruments = JobInstruments()
+    failed_before, runs_before = failed_count(otel), duration_count(otel)
     with pytest.raises(RuntimeError):
         async with instruments.run(envelope) as job:
             job.state = "failed"
@@ -166,10 +167,19 @@ async def test_an_exception_in_the_instrumented_block_ends_the_span_failed(build
     assert span.attributes["error.type"] == "RuntimeError"
     assert span.attributes["bast.job.state"] == "failed"
     assert "needle-in-the-block" not in repr(dict(span.attributes))
-    assert [dict(p.attributes) for p in points(otel, "bast.jobs.completed", "obs_quiet")] == [
-        {"bast.job": "obs_quiet", "bast.job.state": "failed"}
-    ]
-    assert len(points(otel, "bast.jobs.duration", "obs_quiet")) == 1
+    # Deltas: metrics are cumulative per process, and other tests run obs_quiet too.
+    assert failed_count(otel) == failed_before + 1
+    assert duration_count(otel) == runs_before + 1
+
+
+def failed_count(otel: Telemetry) -> int:
+    return sum(
+        p.value for p in points(otel, "bast.jobs.completed", "obs_quiet") if p.attributes["bast.job.state"] == "failed"
+    )
+
+
+def duration_count(otel: Telemetry) -> int:
+    return sum(p.count for p in points(otel, "bast.jobs.duration", "obs_quiet"))
 
 
 def envelope_named(name: str) -> Envelope:

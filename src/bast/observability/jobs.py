@@ -1,7 +1,7 @@
 """Job spans and job metrics: what the worker records around each run and `enqueue` records on each push.
 
-A job run is one CONSUMER span named `job <name>` (the action span the run opens is its child), and on its end one
-point on `bast.jobs.duration` and `bast.jobs.completed`. Attributes are the job's name and its final state, never an
+A job run is one CONSUMER span named `job <name>` (no action span: a job run does not pass through action
+middleware), and on its end one point on `bast.jobs.duration` and `bast.jobs.completed`. Attributes are the job's name and its final state, never an
 id, an input or an exception's message: a failed or retrying job's span gets status ERROR with no description and no
 event. A run that is cancelled is no outcome: the span ends with its status unset and nothing is recorded.
 

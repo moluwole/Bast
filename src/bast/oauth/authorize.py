@@ -19,6 +19,7 @@ from typing import Annotated, Final
 from urllib.parse import quote, urlencode
 
 from pydantic import Field
+from sqlalchemy import and_, delete, or_, select
 from starlette.requests import Request
 from starlette.responses import Response
 from starlette.routing import BaseRoute, Route
@@ -38,6 +39,8 @@ logger = logging.getLogger("bast.oauth")
 
 MAX_REDIRECT_URI: Final = 2048
 MAX_STATE: Final = 1024
+CLEANUP_BATCH: Final = 100
+"""Expired requests removed at most per new request: far more than the one it adds, so a backlog drains."""
 _CHALLENGE: Final = re.compile(r"[A-Za-z0-9._~-]{43,128}")
 """RFC 7636's `code_challenge`: 43 to 128 unreserved characters (an S256 challenge is 43)."""
 _PARAMETERS: Final = (
@@ -52,8 +55,32 @@ _PARAMETERS: Final = (
 _NO_STORE: Final = {"Cache-Control": "no-store"}
 
 
+async def _remove_expired(ctx: Context) -> None:
+    """Delete the requests nobody can use any more, so unauthenticated sign-ins cannot grow the table forever.
+
+    A request without a code goes once it expires (`expires_at`). A request carrying a code stays until
+    `REQUEST_TTL` past the code's expiry (`code_expires_at`): the token endpoint finds a code's row by its hash
+    to notice a code presented twice and end the connection it made (RFC 6749 section 4.1.2); once the row is
+    gone, a replayed code is only an unknown one (`invalid_grant`, the connection stays). Codes live
+    `CODE_TTL` (a minute), so the margin keeps that detection for ten minutes after any code dies, long past
+    when its client would exchange it or anyone would replay a code taken from that exchange."""
+    table = OAuthRequest.__table__
+    now = datetime.now(UTC)
+    expired = or_(
+        and_(table.c.code_hash.is_(None), table.c.expires_at <= now),
+        and_(table.c.code_hash.is_not(None), table.c.code_expires_at <= now - timedelta(seconds=REQUEST_TTL)),
+    )
+    # Found first, then deleted by primary key with the condition repeated (as `bast.oauth.consent._claim`
+    # does): a ranged DELETE would lock the gaps a concurrent insert needs on MariaDB. Bounded per call.
+    found = await ctx.session.execute(select(table.c.id).where(expired).limit(CLEANUP_BATCH))
+    ids = list(found.scalars())
+    if ids:
+        await ctx.session.execute(delete(table).where(table.c.id.in_(ids), expired))
+
+
 class StartAuthorization(Action):
-    """Store an MCP client's authorization request, to wait for the person to approve it; returns its key."""
+    """Store an MCP client's authorization request, to wait for the person to approve it; returns its key.
+    First removes expired requests (`_remove_expired`)."""
 
     policy = "public"
     internal = True
@@ -68,6 +95,7 @@ class StartAuthorization(Action):
         state: Annotated[str | None, Field(max_length=MAX_STATE)],
         code_challenge: Annotated[str, Field(max_length=128)],
     ) -> str:
+        await _remove_expired(ctx)
         key = new_request_key()
         await OAuthRequest(
             key=key,

@@ -20,7 +20,7 @@ from bast._context import Context, context, system
 from bast.audit import AuditEntry
 from bast.auth import User, hash_password
 from bast.auth.tokens import hash_token
-from bast.oauth import ACCESS_TOKEN_TTL, AUTHORIZE_PATH, TOKEN_PATH, OAuthConnection, OAuthRequest, OAuthToken
+from bast.oauth import ACCESS_TOKEN_TTL, AUTHORIZE_PATH, REQUEST_TTL, TOKEN_PATH, OAuthConnection, OAuthRequest, OAuthToken
 from bast.oauth import clients
 from bast.oauth import token as token_module
 from bast.oauth.clients import set_fetch
@@ -383,6 +383,59 @@ async def test_no_secrets_audited(http: httpx.AsyncClient, world: World) -> None
         assert entry.organization_id == world.org_b
     assert by_action["exchange_code"].inputs["code_hash"] == "[redacted]"
     assert by_action["refresh_connection"].inputs["refresh_token"] == "[redacted]"
+
+
+# --- expired requests are cleaned up as new ones arrive -----------------------------------------------
+
+
+async def _request_row(name: str, expires_in: int, code_expires_in: int | None = None) -> str:
+    """A request row named `name`: expiring `expires_in` seconds from now, with a code expiring
+    `code_expires_in` seconds from now (when given)."""
+    now = datetime.now(UTC)
+    fields: dict[str, Any] = {
+        "key": f"row-{name}",
+        "client_id": CLIENT_ID,
+        "client_name": "Example client",
+        "redirect_uri": REDIRECT,
+        "code_challenge": "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+        "expires_at": now + timedelta(seconds=expires_in),
+    }
+    if code_expires_in is not None:
+        fields["code_hash"] = hashlib.sha256(name.encode()).hexdigest()
+        fields["code_expires_at"] = now + timedelta(seconds=code_expires_in)
+    async with context(actor=SYSTEM, org=None):
+        await OAuthRequest(**fields).save()
+    return f"row-{name}"
+
+
+async def _request_keys() -> set[str]:
+    async with context(actor=SYSTEM, org=None):
+        return {row.key for row in await OAuthRequest.query().get()}
+
+
+async def test_starting_a_request_removes_expired_ones(http: httpx.AsyncClient, world: World) -> None:
+    stale = await _request_row("stale", expires_in=-1)
+    live = await _request_row("live", expires_in=60)
+    old_code = await _request_row("old-code", expires_in=-2 * REQUEST_TTL, code_expires_in=-REQUEST_TTL - 5)
+    recent_code = await _request_row("recent-code", expires_in=-60, code_expires_in=-30)
+    live_code = await _request_row("live-code", expires_in=300, code_expires_in=30)
+    grant = await _grant(http, world.org_a)
+    keys = await _request_keys()
+    assert stale not in keys and old_code not in keys
+    assert {live, recent_code, live_code, grant.key} <= keys
+
+
+async def test_code_reuse_detected_after_the_code_expired(http: httpx.AsyncClient, world: World) -> None:
+    grant = await _grant(http, world.org_a)
+    assert (await _post(http, _exchange_form(grant))).status_code == 200
+    async with context(actor=SYSTEM, org=None):
+        row = await OAuthRequest.where(key=grant.key).first_or_fail()
+        row.expires_at = datetime.now(UTC) - timedelta(seconds=REQUEST_TTL)
+        row.code_expires_at = datetime.now(UTC) - timedelta(seconds=REQUEST_TTL - 30)
+        await row.save()
+    await _grant(http, world.org_a)  # starting another request cleans up; the used code's row stays
+    _assert_error(await _post(http, _exchange_form(grant)), "invalid_grant")
+    assert await _connections() == []
 
 
 # --- without the `organizations` feature ---------------------------------------------------------

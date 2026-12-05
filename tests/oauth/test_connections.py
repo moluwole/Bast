@@ -115,8 +115,11 @@ async def test_not_ones_own_is_not_found(shop: Bast, world: World) -> None:
         response = await disconnect(shop, caller, target.connection_id)
         assert response.status_code == 404, response.text
         assert response.json()["error"]["code"] == "not_found"
+        # The action's own refusal, not a 404 from a route that is not there.
+        assert response.json()["error"]["message"] == "Connection not found"
     unknown = await disconnect(shop, user(world.ada, world.org_a), 99999)
     assert unknown.json()["error"]["code"] == "not_found"
+    assert unknown.json()["error"]["message"] == "Connection not found"
     assert len(await connection_rows()) == 2 and len(await token_rows()) == 4
 
 

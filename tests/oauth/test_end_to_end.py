@@ -172,6 +172,10 @@ async def test_sdk_client_signs_in_and_calls_a_tool(shop: Bast, world: World) ->
 
                 # The access token runs out, on the server and (as time passes) for the client too.
                 await _expire_access_tokens()
+                # The SDK refreshes only before a request, when it believes its token has expired; it never
+                # refreshes after a 401. So the token is expired on both sides: the client's clock makes the
+                # SDK refresh, and the server-side expiry (the access token no longer accepted) is what is
+                # under test.
                 provider.context.token_expiry_time = time.time() - 1
 
                 again = body(await client.call_tool("token_who", {}))

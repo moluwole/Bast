@@ -3,9 +3,13 @@
 from typing import Final
 
 from bast.mcp import PATH
+from bast.oauth.models import OAuthConnection, OAuthRequest, OAuthToken
 from bast.settings import Settings
 
 __all__ = [
+    "OAuthConnection",
+    "OAuthRequest",
+    "OAuthToken",
     "ACCESS_TOKEN_TTL",
     "AUTHORIZE_PATH",
     "CODE_TTL",

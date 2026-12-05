@@ -157,12 +157,16 @@ def test_plugin_is_not_a_pytest11_entry_point() -> None:
 def test_plugin_serves_an_app_without_a_database(pytester: pytest.Pytester) -> None:
     app = (
         "from bast import Bast\n\n\n"
-        "def create_app(settings=None):\n    return Bast(features=[], settings=settings)\n"
+        "def create_app(settings=None):\n    return Bast(features=['storage'], settings=settings)\n"
     )
     tests = (
-        "async def test_health(client):\n"
+        "async def test_health(client, storage, tmp_path):\n"
         "    response = await client.rest.get('/health')\n"
         "    assert response.status_code == 200\n"
+        "    from bast.storage import disk\n"
+        "    await disk(unscoped=True).put('hello.txt', b'hi')\n"
+        "    await storage.assert_stored('hello.txt', content=b'hi')\n"
+        "    assert [p for p in tmp_path.rglob('hello.txt')], 'the file did not land under tmp_path'\n"
     )
     project(pytester, tests=tests)
     pytester.makepyfile(app=app)

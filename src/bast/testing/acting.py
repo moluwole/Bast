@@ -35,7 +35,7 @@ SEED_ACTOR: Final = system("seed")
 
 SYSTEM_ONLY_INTERNAL: Final = "A system actor can only call via='internal'"
 
-Kind = Literal["client", "system", "anonymous", "user", "api_key"]
+Kind = Literal["client", "system", "anonymous", "user", "api_key", "headers"]
 
 
 @dataclass(frozen=True)
@@ -57,6 +57,7 @@ class Acting:
     - "client": the client itself: anonymous over HTTP, the system actor "test" inside.
     - "system": the system actor `name`, inside only.
     - "anonymous", "user" (`user`), "api_key" (`key`): what the doors resolve from their headers.
+    - "headers" (`headers`): exactly those headers, as given (a forged credential, say).
 
     `org`: the organization id the view acts in; None with `org_given` is none at all, and a user
     without `org_given` acts in their only membership (looked up at each call).
@@ -68,6 +69,7 @@ class Acting:
     key: TestApiKey | None = None
     org: int | None = None
     org_given: bool = False
+    headers: tuple[tuple[str, str], ...] = ()
 
     def in_org(self, org: int) -> "Acting":
         return replace(self, org=org, org_given=True)
@@ -93,6 +95,8 @@ def require_feature(app: "Bast", feature: str, what: str) -> None:
 async def caller_headers(app: "Bast", acting: Acting) -> dict[str, str]:
     """The headers `acting` sends on every HTTP request: its credentials and its organization."""
     headers: dict[str, str] = {}
+    if acting.kind == "headers":
+        return dict(acting.headers)
     if acting.user is not None:
         from bast.auth.tokens import issue_access_token
 

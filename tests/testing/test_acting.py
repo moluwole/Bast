@@ -296,3 +296,46 @@ async def test_roles_are_app_wide_without_organizations(plain_auth_client: TestC
 async def test_app_wide_roles_are_refused_with_organizations(auth_client: TestClient) -> None:
     with pytest.raises(ConfigurationError, match="role="):
         await auth_client.users.create(roles=["admin"])
+
+
+# --- exactly these headers ---------------------------------------------------------------------------
+
+
+@EVERY_DOOR
+async def test_with_headers_sends_a_forged_credential_through_every_door(auth_client: TestClient, via: Via) -> None:
+    """A deliberately bad credential, for a test of what the doors do with one: it reaches every door
+    (internal included) as it is, and each refuses it as unauthenticated."""
+    acme = await auth_client.orgs.create("Acme")
+    org_header = auth_client.app.settings.organization_header
+
+    forged_token = auth_client.with_headers({"Authorization": "Bearer not-a-token", org_header: str(acme.id)})
+    forged_key = auth_client.with_headers({API_KEY_HEADER: "bast_nope_nope"})
+
+    assert (await forged_token.call("who_am_i", via=via)).failed_with("unauthenticated")
+    assert (await forged_key.call("who_am_i", via=via)).failed_with("unauthenticated")
+
+
+@EVERY_DOOR
+async def test_with_headers_sends_nothing_else(auth_client: TestClient, via: Via) -> None:
+    """The view does not add a user's or key's credentials of its own: with only an organization
+    header, the caller has no credentials."""
+    acme = await auth_client.orgs.create("Acme")
+    only_org = auth_client.with_headers({auth_client.app.settings.organization_header: str(acme.id)})
+
+    assert (await only_org.call("who_am_i", via=via)).failed_with("unauthenticated")
+
+
+async def test_with_headers_is_a_view_that_never_changes(auth_client: TestClient) -> None:
+    view = auth_client.with_headers({"X-Test": "1"})
+    assert (await view._headers()) == {"X-Test": "1"}  # pyright: ignore[reportPrivateUsage]
+    with pytest.raises(AttributeError):
+        view.base_url = "http://elsewhere"
+    assert (await auth_client.with_headers({})._headers()) == {}  # pyright: ignore[reportPrivateUsage]
+    ada = await auth_client.users.create(email="ada@example.test", org="Acme")
+    assert "Authorization" in await auth_client.as_user(ada)._headers()  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_with_headers_is_sent_on_raw_http_too(auth_client: TestClient) -> None:
+    route = rest_routes(auth_client.app)["who_am_i"]
+    response = await auth_client.with_headers({"X-Test": "1"}).rest.request(route.method, route.path)
+    assert response.request.headers["X-Test"] == "1"

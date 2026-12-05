@@ -184,17 +184,20 @@ _BATCH_TEMP_PREFIX = "_alembic_tmp_"
 _BATCH_TEMP_NAME_LENGTH = 50  # Alembic's `_calc_temp_name`: ("_alembic_tmp_%s" % name)[0:50]
 
 
-def _batch_original_sql(connection: Connection, temp_name: str) -> str | None:
-    """The `CREATE TABLE` SQL of the table Alembic's batch mode is rebuilding as `temp_name`, if found."""
+_BATCH_ORIGINAL_KEY = "bast_batch_original"  # `Table.info` key: the name of the table being rebuilt
+
+
+def _batch_original(connection: Connection, temp_name: str) -> tuple[str, str] | None:
+    """The name and `CREATE TABLE` SQL of the table Alembic's batch mode is rebuilding as `temp_name`."""
     suffix = temp_name[len(_BATCH_TEMP_PREFIX) :]
     rows = connection.execute(text("SELECT name, sql FROM sqlite_master WHERE type = 'table'")).all()
-    exact = [sql for name, sql in rows if _BATCH_TEMP_PREFIX + name == temp_name]
+    exact = [(name, sql) for name, sql in rows if _BATCH_TEMP_PREFIX + name == temp_name]
     if exact:
         return exact[0]
     if len(temp_name) < _BATCH_TEMP_NAME_LENGTH:
         return None
     # The temp name was cut: accept only a single table whose name starts with what is left of it.
-    cut = [sql for name, sql in rows if name.startswith(suffix) and not name.startswith(_BATCH_TEMP_PREFIX)]
+    cut = [(name, sql) for name, sql in rows if name.startswith(suffix) and not name.startswith(_BATCH_TEMP_PREFIX)]
     return cut[0] if len(cut) == 1 else None
 
 
@@ -206,13 +209,33 @@ def keep_sqlite_autoincrement(target: Table, connection: Connection, **_: Any) -
     `AUTOINCREMENT`, so the rebuilt table would lose it and SQLite would start handing out a deleted
     row's id again (a revoked API key's id must never go to a later key). Before that temp table is
     created, look the original up in `sqlite_master` and, if it was `AUTOINCREMENT`, say so on the temp
-    table. A table without the keyword is left without it.
+    table (and remember the original's name for `keep_sqlite_id_counter`). A table without the keyword
+    is left without it.
 
     It lives in this module because `env.py` (the template and every existing project's) imports it, so
     registering it at import is what makes it active in every project's migrations.
     """
     if connection.dialect.name != "sqlite" or not target.name.startswith(_BATCH_TEMP_PREFIX):
         return
-    original = _batch_original_sql(connection, target.name)
-    if original and "AUTOINCREMENT" in original.upper():
+    original = _batch_original(connection, target.name)
+    if original and "AUTOINCREMENT" in original[1].upper():
         target.dialect_options["sqlite"]["autoincrement"] = True
+        target.info[_BATCH_ORIGINAL_KEY] = original[0]
+
+
+@event.listens_for(Table, "after_create")
+def keep_sqlite_id_counter(target: Table, connection: Connection, **_: Any) -> None:
+    """Carry the rebuilt table's id counter (its `sqlite_sequence` row) over to Alembic's temp table.
+
+    The temp table's counter would otherwise start at the highest id of the rows copied into it, so the
+    ids of rows deleted from the top of the table before the rebuild would be handed out again. SQLite
+    keeps `seq` at the larger of its value and every id inserted, so the copy of the rows cannot lower it;
+    dropping the original deletes its row, and renaming the temp table renames the temp table's row.
+    """
+    original = target.info.pop(_BATCH_ORIGINAL_KEY, None)
+    if original is None or connection.dialect.name != "sqlite":
+        return
+    connection.execute(
+        text("INSERT INTO sqlite_sequence (name, seq) SELECT :temp, seq FROM sqlite_sequence WHERE name = :original"),
+        {"temp": target.name, "original": original},
+    )

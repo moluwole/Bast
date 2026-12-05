@@ -5,6 +5,8 @@ its indexes). MySQL and MariaDB refuse to drop an index a foreign key needs (err
 initial migration's downgrade failed there; dropping the table drops its indexes on every database.
 """
 
+from typing import Any
+
 import pytest
 from alembic.migration import MigrationContext
 from alembic.operations import Operations, ops
@@ -103,3 +105,33 @@ def test_an_unrelated_table_is_left_alone(name: str) -> None:
         conn.execute(text("CREATE TABLE other (id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT)"))
         conn.execute(text(f"CREATE TABLE {name} (id INTEGER NOT NULL PRIMARY KEY, a VARCHAR)"))
         assert "AUTOINCREMENT" not in _rebuilt_sql(conn, name).upper()
+
+
+def _rebuild_alter(operations: Operations, name: str) -> None:
+    """A change Alembic can only make on SQLite by rebuilding the table (`recreate="auto"`)."""
+    with operations.batch_alter_table(name) as batch:
+        batch.alter_column("a", existing_type=String(), nullable=False)
+
+
+def _rebuild_always(operations: Operations, name: str) -> None:
+    with operations.batch_alter_table(name, recreate="always") as batch:
+        batch.add_column(Column("b", String))
+
+
+@pytest.mark.parametrize("rebuild", [_rebuild_always, _rebuild_alter])
+def test_a_batch_rebuild_keeps_the_id_counter(rebuild: Any) -> None:
+    """Ids freed at the top of the table before a rebuild are not handed out again after it."""
+    with create_engine("sqlite://").begin() as conn:
+        original = "CREATE TABLE x (id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT, a VARCHAR)"
+        conn.execute(text(original))
+        conn.execute(text("INSERT INTO x (a) VALUES ('1'), ('2'), ('3'), ('4'), ('5')"))
+        conn.execute(text("DELETE FROM x WHERE id >= 4"))
+        with Operations.context(MigrationContext.configure(conn)) as operations:
+            rebuild(operations, "x")
+        sql = conn.execute(text("SELECT sql FROM sqlite_master WHERE name = 'x'")).scalar_one()
+        assert sql != original  # the table was rebuilt
+        assert "AUTOINCREMENT" in sql.upper()
+        sequence = conn.execute(text("SELECT name, seq FROM sqlite_sequence")).all()
+        assert [tuple(row) for row in sequence] == [("x", 5)]
+        conn.execute(text("INSERT INTO x (a) VALUES ('new')"))
+        assert conn.execute(text("SELECT max(id) FROM x")).scalar_one() == 6

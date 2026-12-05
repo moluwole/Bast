@@ -7,8 +7,8 @@ production.
 Bast logs through Python's standard `logging` module. The JSON formatter and the log context filter are
 always available: they need no feature and no extra. The opt-in `observability` feature, off until you
 list it, adds a request id and a request duration for every request, an HTTP span for every request
-except `/health` and `/ready`, an action span and duration for every action a door runs, the `/ready` endpoint, OpenTelemetry spans and metrics for jobs
-(with `jobs` on) and the database pool gauge (with `database` on). Anything that reads Python log
+except `/health` and `/ready`, an action span and duration for every action a door runs, the `/ready`
+endpoint, OpenTelemetry spans and metrics for jobs (with `jobs` on) and the database pool gauge (with `database` on). Anything that reads Python log
 records, or watches your processes, works with Bast with or without it.
 
 ## Turn it on
@@ -171,10 +171,10 @@ logging.config.dictConfig(
 app = Bast(features=["observability", "database"])
 ```
 
-The filter belongs on the **handler**, so it runs for records from every `bast.*` logger. Logging
-from a script, inside `bast.context(actor=bast.system("seed"), org=None, label="seed")`, with
+The filter belongs on the **handler**, so it runs for records from every `bast.*` logger. For example,
 `log.info("seeding", extra={"rows": 3})` and then `log.exception("seed failed")` after a
-`ZeroDivisionError`, printed these lines (the traceback's file path and line are shortened):
+`ZeroDivisionError`, inside `bast.context(actor=bast.system("seed"), org=None, label="seed")`, give these
+lines (the traceback's file path and line are shortened):
 
 ```text
 {"time": "2026-12-05T10:43:54.420Z", "level": "INFO", "logger": "bast.demo", "message": "starting"}
@@ -204,7 +204,7 @@ The filter adds these fields when they apply, each only when it has a value at t
 | `job`, `job_id`, `attempt` | The job a worker is running: its name, its id and the attempt number, counted from 1. Only inside a job. |
 | `trace_id`, `span_id` | The active OpenTelemetry span (a request's, an action's or a job's), as lowercase hex (32 and 16 characters). Only when a span is active and your app has imported OpenTelemetry. |
 
-On a line logged inside a span, with an SDK set up, the last two look like this (from a small script):
+On a line logged inside a span, with an SDK set up, the last two look like this:
 
 ```text
 {"time": "2026-12-05T10:44:08.707Z", "level": "INFO", "logger": "bast.demo", "message": "inside a span", "trace_id": "9b738d22b7429ccf28d8277fec2b2b9b", "span_id": "3c81fa9663122f59"}

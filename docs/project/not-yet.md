@@ -21,7 +21,6 @@ For each, the way to get the result today.
 
 | Bast does not have | Use instead |
 |---|---|
-| **CORS handling.** No CORS headers; a preflight request gets a 405. | Add Starlette's `CORSMiddleware` as request middleware, `Middleware(CORSMiddleware, ...)` (see [Middleware](../features/middleware.md#what-builds-on-this)), or answer preflight requests and add the headers at the proxy. |
 | **Rate limiting**, including on login, registration and password reset. | Limit at the proxy or load balancer, or write your own [middleware](../features/middleware.md). |
 | **Sessions and cookies.** | Bearer tokens: a short-lived access token and a rotating refresh token, or an API key. See [Auth](../features/auth.md). |
 | **Federated login for people** (sign in with Google, GitHub, SAML). | The `auth` feature has its own accounts (email and password) and API keys. MCP clients such as ChatGPT sign in to the app with [OAuth](../features/mcp-oauth.md), with the app as the authorization server; people do not sign in through an outside provider. |

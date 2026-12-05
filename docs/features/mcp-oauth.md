@@ -186,8 +186,8 @@ client wrote, so **check it before you follow it** (next section).
 
 ### A worked consent page
 
-A page in plain HTML and `fetch`, with no framework. Serve it from the origin your API is on (Bast sends no
-CORS headers, see [Not in Bast yet](../project/not-yet.md)), or put both behind one proxy. It assumes your
+A page in plain HTML and `fetch`, with no framework. Serve it from the origin your API is on, put both behind
+one proxy, or list the page's origin in `CORS_ALLOWED_ORIGINS` (see [CORS](../how-to/cors.md)). It assumes your
 sign-in stored the person's Bast access token in `sessionStorage` under `access_token`, and that your sign-in
 page is `/login`. Serve it with the headers above. Illustrative: adapt the wording and the styling.
 

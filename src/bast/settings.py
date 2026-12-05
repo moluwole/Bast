@@ -2,11 +2,12 @@
 
 Real environment variables override `.env`. Every setting is optional: each module checks the ones it needs."""
 
+import json
 import math
-from typing import Annotated, Final, Literal
+from typing import Annotated, Final, Literal, cast
 
 from pydantic import AfterValidator, BeforeValidator, Field, SecretStr
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from bast._net import is_safe_endpoint
 
@@ -41,6 +42,26 @@ def _verification_url(value: str | None) -> str | None:
 def _empty_is_unset(value: object) -> object:
     """An empty value (`GRAPHQL_IDE=`, `EMAIL_VERIFICATION_URL=`) reads as unset rather than as an invalid one."""
     return None if isinstance(value, str) and not value.strip() else value
+
+
+def _comma_list(value: object) -> object:
+    """`A, B,` (a comma-separated string, as an environment variable gives it) reads as `["A", "B"]`: items trimmed,
+    empties dropped. A string starting with `[` is read as a JSON list of strings instead (ValueError otherwise)."""
+    if not isinstance(value, str):
+        return value
+    items: object = value.split(",")
+    if value.strip().startswith("["):
+        try:
+            items = json.loads(value)
+        except ValueError:
+            raise ValueError("a value starting with '[' must be a JSON list of strings") from None
+        if not isinstance(items, list) or not all(isinstance(item, str) for item in cast("list[object]", items)):
+            raise ValueError("a value starting with '[' must be a JSON list of strings")
+    return [item.strip() for item in cast("list[str]", items) if item.strip()]
+
+
+CommaList = Annotated[list[str], NoDecode, BeforeValidator(_comma_list)]
+"""A list setting that takes a comma-separated string or a JSON list from the environment, or a list."""
 
 
 class Settings(BaseSettings):
@@ -139,6 +160,16 @@ class Settings(BaseSettings):
     """Put the bucket in the URL path (`SPACES_ENDPOINT` pointing at MinIO without MINIO_DOMAIN) rather than the host name."""
     upload_max_bytes: int = 10 * 1024 * 1024
     """The largest file an upload may be (10 MB)."""
+    cors_allowed_origins: CommaList = []
+    """Origins whose pages may read responses (`CORS_ALLOWED_ORIGINS`); empty: CORS is off. Rules: `bast.cors`."""
+    cors_allowed_methods: CommaList = ["GET", "POST", "PUT", "PATCH", "DELETE"]
+    """Methods a preflight may ask for."""
+    cors_allowed_headers: CommaList = ["Authorization", "Content-Type"]
+    """Request headers a preflight may ask for; the organization header is always allowed too."""
+    cors_exposed_headers: CommaList = ["Retry-After"]
+    """Response headers a page may read."""
+    cors_max_age: int = Field(default=600, ge=0)
+    """Seconds a browser may cache a preflight answer."""
 
     @property
     def graphql_ide_enabled(self) -> bool:

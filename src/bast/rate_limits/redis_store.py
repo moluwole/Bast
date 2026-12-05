@@ -1,9 +1,9 @@
 """The Redis (or Valkey) rate-limit store: GCRA in one Lua script, shared by every process.
 
 A TAT lives in Redis as integer microseconds since the epoch, one string key per limit, expiring at the
-TAT itself, written together with it in one `SET ... PXAT` (past it the key means the same as no key). The script reads the server's own `TIME`, never
-a worker's clock, so every worker agrees however their clocks drift; that is why this store uses wall
-time where the memory store uses a monotonic clock.
+TAT itself, written together with it in one `SET ... PXAT` (past it the key means the same as no key).
+The script reads the server's own `TIME`, never a worker's clock, so every worker agrees however their
+clocks drift; that is why this store uses wall time where the memory store uses a monotonic clock.
 
 The whole batch is one script, so it is atomic: every hit passes and every TAT advances, or nothing is
 written. A key repeated within a batch sees its own earlier charge, as in the memory store. The script
@@ -23,8 +23,9 @@ from bast.rate_limits.store import MICROS, Decision, Hit, StoreUnavailable, micr
 
 # KEYS: one per hit. ARGV: for each hit, its interval then its tolerance, in integer microseconds.
 # Returns {allowed (1 or 0), retry_after in microseconds, index of the refusing hit with the largest
-# wait (0-based, -1 when allowed)}; errors, writing nothing, when a TAT would be out of range. Numbers are formatted with %.0f: epoch microseconds are far under
-# 2^53, so doubles hold them exactly, and `tostring` would render large ones in exponent form.
+# wait (0-based, -1 when allowed)}; errors, writing nothing, when a TAT would be out of range.
+# Numbers are formatted with %.0f: epoch microseconds are far under 2^53, so doubles hold them exactly,
+# and `tostring` would render large ones in exponent form.
 _HIT: Final = """
 local MAX_TAT = 9007199254740991 -- 2^53 - 1: the most a Lua double holds exactly (about 285 years)
 local t = redis.call('TIME')

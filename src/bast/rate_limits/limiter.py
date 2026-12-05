@@ -221,7 +221,18 @@ class Limiter:
         try:
             if not await self._config.store.first_refusal(key, limit.period):
                 return
-            entry = AuditRecord(call.actor, None, call.action, call.via, None, {}, "denied", "RateLimited")
+            # No inputs: they may hold the very values (an email) the limiter keeps only as digests. No
+            # credential name either: an action call does not carry the MCP token's name.
+            entry = AuditRecord(
+                actor=call.actor,
+                organization_id=None,
+                action=call.action,
+                via=call.via,
+                record_id=None,
+                inputs={},
+                outcome="denied",
+                error="RateLimited",
+            )
             await asyncio.shield(sink.record(entry))  # cancelling the request must not lose the entry
         except Exception:
             logger.warning("Could not audit a rate-limit refusal of %s", call.action, exc_info=True)

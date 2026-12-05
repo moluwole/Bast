@@ -1,7 +1,7 @@
 """The `rate_limits` feature: per-action limits, checked before an action runs, with the counters kept in
 Redis (shared by every process) or in memory (one process)."""
 
-import hashlib
+import logging
 from typing import TYPE_CHECKING, Final, override
 
 from bast.errors import ConfigurationError
@@ -11,6 +11,11 @@ from bast.settings import Settings
 
 if TYPE_CHECKING:
     from bast.app import Bast
+
+logger = logging.getLogger("bast.rate_limits")
+
+DIGEST_KEY_LABEL: Final = b"bast.rate_limits"
+"""The purpose label the digest key is derived from APP_KEY under (see `bast._keys.derived_key`)."""
 
 
 class RateLimitsModule(Module):
@@ -28,6 +33,8 @@ class RateLimitsModule(Module):
     @override
     def install(self, app: "Bast", hooks: Hooks) -> None:
         from bast._client import parse_trusted
+        from bast._keys import derived_key
+        from bast.modules.auth import MIN_APP_KEY_BYTES
         from bast.actions import registry
         from bast.config import load_rate_limits_config
         from bast.rate_limits.limiter import Limiter, rate_limit_middleware
@@ -53,11 +60,17 @@ class RateLimitsModule(Module):
         else:
             store = MemoryStore()
 
-        # Input values (an email address) are keyed by a digest, so the store never holds them; the key
-        # is derived from APP_KEY so digests are not guessable from the value alone. Without one, inputs
-        # are digested unkeyed by the limiter.
-        key = settings.app_key.get_secret_value() if settings.app_key is not None else ""
-        digest_key = hashlib.blake2b(key.encode()).digest() if key else None
+        # Counted values (an email address, a credential) reach the store only as digests, keyed by a key
+        # derived from APP_KEY for this purpose alone, so a digest cannot be computed from a guessed value.
+        # Without APP_KEY (or with one too short to count) they are digested unkeyed: still not stored as
+        # they are, but an address or email could be confirmed by digesting a guess, so say so once.
+        digest_key = derived_key(DIGEST_KEY_LABEL)
+        if digest_key is None:
+            logger.warning(
+                "APP_KEY is unset (or under %d bytes): rate-limit counters are keyed by unkeyed digests, so a "
+                "guessed email or address can be matched to its counter. Set APP_KEY",
+                MIN_APP_KEY_BYTES,
+            )
         limiter = Limiter(
             LimiterConfig(
                 table=table,

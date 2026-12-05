@@ -13,8 +13,7 @@ of them is built in. So these are not in Bast:
 | Job | What to do |
 |---|---|
 | **TLS (HTTPS)** | End TLS at the proxy. `panther run` does not pass a certificate to Granian, so it cannot serve HTTPS itself. |
-| **Rate limiting** | Bast has none, on any route, including login, registration and password reset. Limit them at the proxy. |
-| **CORS** | Bast sends no CORS headers, and a preflight (`OPTIONS`) request gets a 405. If a browser app on another origin calls the API, the proxy must do both, or add Starlette's `CORSMiddleware` as [middleware](../features/middleware.md#what-builds-on-this). |
+| **Flood limits** | Bast's [rate limits](../features/rate-limiting.md) are opt-in and limit actions, not raw requests: failed credentials and floods are not counted. Keep a limit at the proxy on the routes an attacker would guess at. |
 | **Request size limits** | Set them at the proxy. Remember local storage uploads: see [below](#upload-size). |
 | **Access logs** | `panther run` does not print an access log. The proxy's is the record of who asked for what. |
 | **Compression, caching, static files** | Bast serves JSON from an API; do these in the proxy if you want them. |
@@ -23,7 +22,7 @@ of them is built in. So these are not in Bast:
 
 ```mermaid
 flowchart LR
-    client["Client"] -->|HTTPS| proxy["Reverse proxy<br/>TLS, rate limits, CORS"]
+    client["Client"] -->|HTTPS| proxy["Reverse proxy<br/>TLS, rate limits"]
     proxy -->|HTTP| app["panther run<br/>127.0.0.1:8000"]
 ```
 
@@ -46,15 +45,22 @@ Know this when you choose what the proxy passes on and what it adds:
   with `organizations` off, refuses a request that has it at all. Do not let the proxy add it.
 - **The URL, method and body**, of course.
 
-Bast does **not** read `X-Forwarded-For`, `X-Forwarded-Proto`, `X-Real-IP`, `Forwarded` or `Host`.
-It does not trust them, so a client cannot use them to change what Bast does, and it does not use
-the client's address or the request's scheme for anything: not for the audit log (an audit entry
-records the actor, the door, the action and the record, with no address), not for rate limiting
-(there is none) and not for building links. Links to local storage files are built from `APP_URL`,
+Bast reads `X-Forwarded-For` **only** from the proxies you list in `TRUSTED_PROXIES` (comma-separated addresses
+or CIDR ranges), and only to count calls by client address for the [`rate_limits`](../features/rate-limiting.md)
+feature. From any other peer it ignores the header, so a client cannot choose its own address. It does not read
+`X-Forwarded-Proto`, `X-Real-IP`, `Forwarded` or `Host`, and it uses the client's address and the request's scheme
+for nothing else: not for the audit log (an audit entry records the actor, the door, the action and the record, with
+no address) and not for building links. Links to local storage files are built from `APP_URL`,
 so set `APP_URL` to the public address, such as `https://api.example.com`.
 
-The app sees the proxy as the client. Adding `X-Forwarded-*` headers is still good practice, for
-your own code and for anything else behind the proxy, but nothing in Bast depends on them.
+Set `TRUSTED_PROXIES` to the proxy's address (for example `TRUSTED_PROXIES=10.0.0.5`) and make the proxy send
+`X-Forwarded-For`. Without it the app sees the proxy as the client, and with `rate_limits` on, one client can use up an
+address limit for everyone. `X-Forwarded-For` entries with a port (`1.2.3.4:5678`, `[2001:db8::1]:443`) are understood; `TRUSTED_PROXIES` itself takes
+bare addresses or CIDR ranges, with no port.
+
+Connect the proxy to the app over TCP (`proxy_pass http://127.0.0.1:8000`), not a unix socket. Over a unix
+socket the app has no peer address at all, so there is no proxy to trust and every client is counted as the
+same one: with `rate_limits` on, a per-address limit then applies to the whole site at once.
 
 ## Example: nginx
 
@@ -114,51 +120,14 @@ proxy_set_header X-Forwarded-Proto $scheme;
 
 nginx passes the `Authorization` and `X-Organization` headers through by default.
 
-### CORS in nginx
+### CORS
 
-Only add this if a browser app on another origin calls the API. Without it, browsers block those
-calls. Bast never adds these headers, so there is nothing to duplicate. The origin below is a
-placeholder: name your own, and do not use `*` with credentials.
+Do not add CORS headers at the proxy. Bast answers preflights and adds the headers itself when
+`CORS_ALLOWED_ORIGINS` is set: see [Call Bast from a browser](../how-to/cors.md). If the proxy adds
+`Access-Control-Allow-Origin` as well, the response carries two values and browsers refuse it.
 
-Put the CORS directives in a file of their own and `include` it in **every** location that proxies API
-calls. nginx picks one location per request, and a regular-expression location (the account-route
-limiter above) wins over a plain prefix one, so a login call never reaches `location /api/`; without
-the `include` in the limiter too, login would be the one route with no CORS headers.
-
-```nginx
-# /etc/nginx/bast_cors.conf (example)
-if ($request_method = OPTIONS) {
-    add_header Access-Control-Allow-Origin  "https://app.example.com" always;
-    add_header Access-Control-Allow-Methods "GET, POST, PATCH, PUT, DELETE, OPTIONS" always;
-    add_header Access-Control-Allow-Headers "Authorization, Content-Type, X-Organization" always;
-    add_header Access-Control-Max-Age 600 always;
-    return 204;
-}
-add_header Access-Control-Allow-Origin "https://app.example.com" always;
-```
-
-```nginx
-# Inside the server block (example): the limiter location gains one line ...
-location ~ ^/api/auth/(login|register|password-reset) {
-    limit_req zone=bast_auth burst=10 nodelay;
-    include /etc/nginx/bast_cors.conf;
-    proxy_pass http://bast_app;
-    include /etc/nginx/bast_proxy_headers.conf;
-}
-
-# ... and so do these two (add the second only if the browser app calls GraphQL)
-location /api/ {
-    include /etc/nginx/bast_cors.conf;
-    proxy_pass http://bast_app;
-    include /etc/nginx/bast_proxy_headers.conf;
-}
-
-location = /graphql {
-    include /etc/nginx/bast_cors.conf;
-    proxy_pass http://bast_app;
-    include /etc/nginx/bast_proxy_headers.conf;
-}
-```
+The proxy must pass the `Origin` header and the `OPTIONS` method through to the app, and must not strip
+the CORS headers from its answers. nginx and Caddy do this by default.
 
 ## Example: Caddy
 
@@ -189,7 +158,7 @@ straight to the provider, so the proxy never carries them. See [Storage](../feat
 ## Health checks
 
 Point your load balancer at `GET /health`. It returns `200` with `{"status":"ok"}` whenever the
-process is serving. It does not check the database or Redis: see [Logging and health checks](observability.md#the-health-endpoint).
+process is serving. It does not check the database or Redis; `GET /ready` does, with the `observability` feature on. See [Observability](observability.md#the-health-and-ready-endpoints).
 
 ## Verify
 
@@ -208,12 +177,12 @@ content-type: application/json
 {"status":"ok"}
 ```
 
-Then check, from a browser's developer tools or `curl -si -X OPTIONS`, that a preflight from your
-frontend gets the CORS headers, and that plain HTTP redirects to HTTPS.
+Then check that plain HTTP redirects to HTTPS. If a browser app calls the API, also check a preflight
+through the proxy: [Call Bast from a browser](../how-to/cors.md#verify-it).
 
 ## Related
 
 - [Deploying](../deploying.md)
 - [Production checklist](checklist.md)
 - [Configuration and secrets](configuration.md)
-- [Logging and health checks](observability.md)
+- [Observability](observability.md)

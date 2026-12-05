@@ -79,7 +79,8 @@ factory twice in a process replaces the first app's hooks and database
 Request middleware (standard ASGI classes) around every request, and action middleware (`async def`
 functions) around every action a door runs, seeing the caller. Given to `Bast(middleware=...,
 action_middleware=...)` or in `config/app.py`, checked when the app is built, served by `panther run`.
-See [Middleware](../features/middleware.md).
+See [Middleware](../features/middleware.md). Built-in CORS, when `CORS_ALLOWED_ORIGINS` is set, is the
+first and outermost feature middleware, outside every other ([CORS](../how-to/cors.md#where-it-runs)).
 
 ### Database dialect helpers
 
@@ -116,7 +117,9 @@ guarantees can be stated. See [design decisions](design-decisions.md#why-middlew
 
 To run code around requests, use [middleware](../features/middleware.md): `Bast(middleware=[...])` takes
 standard ASGI middleware classes, and `panther run app:app` serves the app with them. Wrapping the app
-yourself is only for serving it with a server or framework of your own.
+yourself is only for serving it with a server or framework of your own. CORS is built in: set
+`CORS_ALLOWED_ORIGINS` rather than adding a CORS middleware ([how](../how-to/cors.md)); two CORS layers
+would each add `Access-Control-Allow-Origin`, and browsers refuse a response that has two.
 
 A `Bast` object is an ASGI application, so any ASGI server can serve it and any ASGI middleware can wrap
 it. A wrapped object is not a `Bast`, though, so `panther run` cannot serve it: `panther` treats any

@@ -167,6 +167,13 @@ def error_details(exc: BastError) -> Any:
         return None
 
 
+def retry_after(exc: BastError) -> int | None:
+    """Seconds after which a retry may succeed, for an error that says so (`Busy`, `RateLimited`): any
+    `BastError` with an int `retry_after`. None for the rest."""
+    value = getattr(exc, "retry_after", None)
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
 async def run_served(
     spec: ActionSpec,
     raw: Mapping[str, Any],

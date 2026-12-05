@@ -123,6 +123,7 @@ from bast.doors import (
     error_details,
     is_public,
     resolve_caller,
+    retry_after,
     run_served,
     served,
 )
@@ -533,6 +534,9 @@ def _client_error(exc: BastError) -> GraphQLError:
     extensions: dict[str, Any] = {"code": exc.code}
     if isinstance(exc, InvalidInput):
         extensions["details"] = error_details(exc)
+    wait = retry_after(exc)
+    if wait is not None:
+        extensions["retryAfter"] = wait
     return GraphQLError(exc.message, extensions=extensions)
 
 
@@ -679,6 +683,11 @@ class GraphQLApp(GraphQL[_RequestContext, None]):
         response: GraphQLHTTPResponse = {"data": result.data}
         if result.errors:
             response["errors"] = [_format_error(error) for error in result.errors]
+            waits = [
+                wait for error in result.errors if isinstance(wait := (error.extensions or {}).get("retryAfter"), int)
+            ]
+            if waits:
+                request.state.retry_after = max(waits)  # `__call__` turns it into the `Retry-After` header
         return response
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -686,7 +695,11 @@ class GraphQLApp(GraphQL[_RequestContext, None]):
             return
         response: Response
         try:
-            response = await self.run(Request(scope, receive))
+            request = Request(scope, receive)
+            response = await self.run(request)
+            wait = getattr(request.state, "retry_after", None)
+            if wait is not None:
+                response.headers["Retry-After"] = str(wait)
         except StrawberryHTTPException as exc:
             from bast.rest import error_body, json_response
 

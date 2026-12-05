@@ -41,6 +41,7 @@ nav:
       - Jobs: features/jobs.md
       - Scheduling: features/scheduling.md
       - Mail: features/mail.md
+      - Rate limiting: features/rate-limiting.md
       - Storage: features/storage.md
       - Middleware: features/middleware.md
       - MCP (AI tools): features/mcp.md
@@ -66,6 +67,7 @@ nav:
       - Upload and download files: how-to/files.md
       - Use S3, Spaces or MinIO: how-to/s3.md
       - Manage API keys and roles: how-to/api-keys-and-roles.md
+      - Call Bast from a browser (CORS): how-to/cors.md
       - Deploy with Docker: how-to/docker.md
   - Testing:
       - testing/index.md
@@ -76,7 +78,7 @@ nav:
       - Deploying: deploying.md
       - Configuration and secrets: deployment/configuration.md
       - Reverse proxy and HTTPS: deployment/reverse-proxy.md
-      - Logging and health checks: deployment/observability.md
+      - Observability: deployment/observability.md
       - Production checklist: deployment/checklist.md
   - Architecture:
       - architecture/index.md

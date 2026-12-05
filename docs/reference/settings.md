@@ -39,6 +39,7 @@ settings in your own code, call `bast.settings.get_settings()`.
 | `APP_NAME` | text | `Bast` | Nothing | Not used |
 | `APP_KEY` | secret text | none | `auth`, `jobs`, `mail`, `storage` | The root secret. At least 32 bytes. Signs access tokens, signs queued jobs, encrypts queued mail, signs local storage links. `panther generate:key` writes a new one into `./.env`. Rotating it invalidates tokens, queued jobs and links |
 | `DEBUG` | true or false | `false` | GraphQL | Local development. Turns on the GraphiQL playground at `GET /graphql` unless `GRAPHQL_IDE` says otherwise. `panther new` sets it to `true` in the project's `.env` (not in `.env.example`). Keep it off in production |
+| `TRUSTED_PROXIES` | comma-separated addresses or CIDR ranges | empty | `rate_limits` | Reverse proxies whose `X-Forwarded-For` header Bast believes when it works out the client address. Empty: the socket peer is the client |
 | `APP_URL` | text | `http://127.0.0.1:8000` | `storage` | Where the app is reached. Local disks' download and upload links point here. An absolute `http` or `https` URL with a host and no query or fragment |
 
 ## Database
@@ -82,7 +83,7 @@ settings in your own code, call `bast.settings.get_settings()`.
 | Variable | Type | Default | Used by | Description |
 |---|---|---|---|---|
 | `QUEUE_DRIVER` | `redis` or `memory` | `redis` | `jobs` | Where work is queued. `memory` is one process, for tests and scripts |
-| `REDIS_URL` | secret text | none | `jobs` | The Redis (or Valkey) server. Required with `QUEUE_DRIVER=redis` |
+| `REDIS_URL` | secret text | none | `jobs`, `rate_limits` | The Redis (or Valkey) server. Required with `QUEUE_DRIVER=redis`; also used by `rate_limits`. With `rate_limits`, a single Redis or Valkey server, not Cluster |
 | `JOB_STATUS_RETENTION` | integer (seconds) | `604800` | `jobs` | How long a finished job's status is kept (seven days) |
 | `JOB_VISIBILITY_MARGIN` | integer, at least 10 | `30` | `jobs` | Seconds added to a job's time limit before an unsettled job is delivered again |
 
@@ -105,6 +106,16 @@ settings in your own code, call `bast.settings.get_settings()`.
 | `SES_SECRET` | secret text | none | `ses` | Secret key |
 | `SES_PROFILE` | text | none | `ses` | The `~/.aws` profile used when no key is set |
 
+## Rate limits
+
+| Variable | Type | Default | Used by | Description |
+|---|---|---|---|---|
+| `RATE_LIMIT_STORE` | `redis` or `memory` | `redis` | `rate_limits` | Where the counters are kept. `memory` counts per process: for tests, development and one worker |
+| `RATE_LIMIT_FAIL` | `open` or `closed` | `open` | `rate_limits` | What a limit does when the store cannot be reached: let the call through, or refuse it. A limit's own `fail` wins; the built-in auth limits fail closed |
+| `REDIS_URL` | secret text | none | `jobs`, `rate_limits` | The Redis (or Valkey) server. Shared with `jobs`. Required with `RATE_LIMIT_STORE=redis`. A single Redis or Valkey server, not Cluster |
+
+See [Rate limiting](../features/rate-limiting.md). `TRUSTED_PROXIES`, under Core and security, sets which proxies are believed.
+
 ## Storage
 
 | Variable | Type | Default | Used by | Description |
@@ -119,16 +130,37 @@ settings in your own code, call `bast.settings.get_settings()`.
 | `SPACES_ENDPOINT` | text | none | `storage` | A custom S3-compatible endpoint, such as MinIO |
 | `SPACES_PATH_STYLE` | true or false | `false` | `storage` | Put the bucket in the URL path, not the host name. For a MinIO endpoint without a domain |
 
+## CORS
+
+Closed until `CORS_ALLOWED_ORIGINS` names an origin. The four list settings take a comma-separated value or
+a JSON list. See [Call Bast from a browser (CORS)](../how-to/cors.md).
+
+| Variable | Type | Default | Used by | Description |
+|---|---|---|---|---|
+| `CORS_ALLOWED_ORIGINS` | list | empty | every app | The origins whose pages may read responses: an exact origin, a `https://*.example.com` pattern, or `*`. Empty means CORS is off. A malformed entry, a pattern under a shared-hosting domain (`https://*.github.io`), a non-ASCII host (use punycode), a trailing dot, a backslash or port 0 is refused at start-up. With CORS on, every response carries `Vary: Origin` |
+| `CORS_ALLOWED_METHODS` | list | `GET, POST, PUT, PATCH, DELETE` | every app | The methods a preflight may ask for. Each must be a header token; `*` is refused |
+| `CORS_ALLOWED_HEADERS` | list | `Authorization, Content-Type` | every app | The request headers a preflight may ask for. `ORGANIZATION_HEADER` is always allowed too. Add `X-API-Key` for a page that sends an API key. Each must be a header token; `*` is refused |
+| `CORS_EXPOSED_HEADERS` | list | `Retry-After` | every app | The response headers a page may read. Each must be a header token; `*` alone exposes every response header |
+| `CORS_MAX_AGE` | integer, 0 or more | `600` | every app | Seconds a browser may cache a preflight answer |
+
+## Observability
+
+| Variable | Type | Default | Used by | Description |
+|---|---|---|---|---|
+| `READY_TIMEOUT` | number above 0 | `2` | `observability` | Seconds `GET /ready` waits for each dependency check (database, Redis) before it answers `503`. `0`, a negative number, `nan` and `inf` are refused at start-up, for every app, with or without the feature |
+
 ## Which settings each feature needs
 
 | Feature | Needs |
 |---|---|
+| `observability` | Nothing (the `otel` extra must be installed) |
 | `database` | `DATABASE_URL` |
 | `auth` | `APP_KEY` of at least 32 bytes |
 | `organizations` | Nothing of its own (needs `auth`) |
 | `audit` | Nothing of its own (needs `database`) |
 | `jobs` | `REDIS_URL`, unless `QUEUE_DRIVER=memory`. `APP_KEY` for signing envelopes: without it (or if shorter than 32 bytes) envelopes are unsigned |
 | `mail` | `MAIL_MAILER` and what that mailer needs. With `jobs`, also `APP_KEY` and the `cryptography` package |
+| `rate_limits` | `REDIS_URL`, unless `RATE_LIMIT_STORE=memory`. `TRUSTED_PROXIES` when behind a proxy |
 | `storage` | For a local disk, `APP_KEY` of at least 32 bytes (its links are signed with a key derived from it) |
 
 ## Related

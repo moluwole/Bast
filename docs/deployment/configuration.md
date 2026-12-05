@@ -39,8 +39,11 @@ environment variable or pass `--app`. See [The Panther CLI](../cli/index.md#how-
 | `DATABASE_URL` | A server database (PostgreSQL, MySQL, MariaDB or SQL Server). SQLite allows a single writer and is for development and tests. |
 | `DATABASE_LOCK_TIMEOUT` | Set it on PostgreSQL and SQL Server, for example `5`: a statement that waits longer for a lock fails and the request gets a 503, instead of hanging. |
 | `QUEUE_DRIVER`, `REDIS_URL` | With `jobs`: `redis`, with a password in the URL. `memory` is for tests and scripts. |
+| `RATE_LIMIT_STORE`, `RATE_LIMIT_FAIL`, `TRUSTED_PROXIES` | With `rate_limits`: `redis` (the default; `memory` counts per process, so each worker has its own allowance), the same `REDIS_URL` as `jobs` (a single Redis or Valkey server, not Cluster, when rate limiting uses it; a Redis database of its own per app, since the limiter's key prefix is fixed), and the proxy addresses in `TRUSTED_PROXIES` so limits count clients, not the proxy. See [Rate limiting](../features/rate-limiting.md). |
 | `APP_URL` | With the `storage` feature on a local disk: the public address, such as `https://api.example.com`. Bast warns at start-up while it is still the default. |
+| `CORS_ALLOWED_ORIGINS` | If a browser app on another origin calls the API: its exact origins. Empty means closed. Avoid `*` unless the API is public: `*` makes it public over the internet even when only a private network can reach it. See [Call Bast from a browser](../how-to/cors.md). |
 | `MAIL_MAILER`, `MAIL_FROM_ADDRESS` | With `mail`: a real mailer. The default, `console`, only logs messages. |
+| `READY_TIMEOUT` | With `observability`: seconds `GET /ready` waits for each check, `2` by default. Raise it if a healthy database sometimes answers slower than that; see [`READY_TIMEOUT`](#ready_timeout). |
 | `DEBUG`, `GRAPHQL_IDE` | Leave `DEBUG` unset and `GRAPHQL_IDE` unset or `false`. See [`DEBUG`](#debug) and [`GRAPHQL_IDE`](#graphql_ide). |
 
 Everything else (pool sizes, token lifetimes, page sizes, GraphQL limits, upload size) has a default
@@ -108,6 +111,10 @@ leaked key lets someone forge access tokens.
     system actor, which holds every role. Keep Redis private and password-protected, and set an
     `APP_KEY`. See [Deploying](../deploying.md#workers).
 
+## `READY_TIMEOUT`
+
+`READY_TIMEOUT` applies to the `observability` feature (install the `otel` extra: `pip install "Bast[otel]"`). `GET /ready` runs the database check and, with `jobs` on Redis, the Redis check, and gives each this many seconds. A check that has not answered by then counts as failed and `/ready` answers `503`. The setting is checked for every app, with or without the feature: `READY_TIMEOUT=0` stops an app from starting even when `observability` is off. It is a number of seconds above 0 and the default is `2`; `0`, a negative number, `nan` and `inf` stop the app from starting. Keep it below your readiness probe's own timeout, so `/ready` answers before the probe gives up. See [Observability](observability.md#the-health-and-ready-endpoints).
+
 ## `DEBUG`
 
 `DEBUG` is for local development (default `false`). It turns on the GraphiQL playground at
@@ -157,6 +164,8 @@ DATABASE_URL=postgresql+asyncpg://bast:change-me@db.internal:5432/bast
 DATABASE_LOCK_TIMEOUT=5
 QUEUE_DRIVER=redis
 REDIS_URL=redis://:change-me@redis.internal:6379/0
+RATE_LIMIT_STORE=redis
+TRUSTED_PROXIES=10.0.0.0/8
 APP_URL=https://api.example.com
 MAIL_MAILER=smtp
 MAIL_HOST=smtp.example.com

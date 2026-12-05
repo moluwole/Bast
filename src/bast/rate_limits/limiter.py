@@ -1,0 +1,278 @@
+"""The limiter: turns one action call into store hits, and a refusal into a `RateLimited`, a log line and
+(once per key per period) an audit entry.
+
+Every counted value (an address, an email, a credential) reaches the store only as a keyed digest, and
+the log names what a limit counts by, never the value, so neither Redis nor the logs hold personal data
+or secrets beyond the client address the log is meant to show.
+"""
+
+import asyncio
+import hashlib
+import json
+import logging
+import math
+import time
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field
+from typing import Any, Final
+
+import orjson
+
+from bast._action_chain import ActionCall, ActionMiddleware, CallNext
+from bast._client import address_bucket, client_address
+from bast._context import Actor
+from bast.actions import ActionSpec
+from bast.errors import RateLimited, RateLimitUnavailable
+from bast.hooks import AuditRecord, get_hooks
+from bast.rate_limits.limits import RateLimit
+from bast.rate_limits.store import MICROS, Hit, StoreUnavailable
+from bast.rate_limits.table import LimiterConfig
+
+logger = logging.getLogger("bast.rate_limits")
+
+OUTAGE_LOG_EVERY: Final = 60.0
+"""Seconds between two warnings about an unreachable store: an outage must not flood the log."""
+
+_CREDENTIAL_HEADERS: Final = ("authorization", "x-api-key")  # the bearer value first, as the doors read it
+_INPUT_PREFIX: Final = "input:"
+
+
+@dataclass(frozen=True)
+class CallInfo:
+    """One action call as the limiter sees it. The field names are those of `bast.ActionCall`, plus
+    `audited`: the action mutates or sets `audit_reads`, so a refusal of it is audited."""
+
+    action: str
+    via: str
+    actor: Actor
+    organization_id: int | None
+    headers: Mapping[str, str] = field(repr=False)
+    """The door's headers as they are: `client_address` needs every `X-Forwarded-For` line."""
+    client: str | None
+    input: Mapping[str, Any] = field(repr=False)
+    audited: bool
+
+
+def _header(headers: Mapping[str, str], name: str) -> str | None:
+    """The first non-empty value of header `name` (lower case), whatever case the mapping uses: a
+    Starlette `Headers` and a plain dict alike."""
+    for key, value in headers.items():
+        if key.lower() == name and value.strip():
+            return value
+    return None
+
+
+def _canonical_credential(header: str, value: str) -> str:
+    """One text per credential however it is spelled, so `Bearer tok`, `bearer tok` and `BEARER  tok` count
+    as one. Deliberately at least as lenient as the doors, which take the scheme in any case but split on a
+    single space and refuse anything else: spellings a door would refuse may share a counter with the one it
+    accepts, so canonicalizing can only merge counters, never split one credential across several."""
+    if header != "authorization":
+        return f"{header}:{value.strip()}"
+    scheme, *rest = value.split(None, 1)
+    return f"{header}:{scheme.lower()} {rest[0].strip() if rest else ''}"
+
+
+def _encode(value: object) -> str:
+    """A stable text for a non-string input value: JSON with sorted keys, so key order does not matter. orjson
+    first; what it cannot encode (an int beyond 64 bits) goes through the stdlib `json`, and what neither can
+    (keys of mixed types) falls back to `repr`, so the value is still counted rather than turning the request
+    into a server error."""
+    try:
+        return orjson.dumps(value, option=orjson.OPT_SORT_KEYS | orjson.OPT_NON_STR_KEYS, default=str).decode()
+    except TypeError:
+        pass
+    try:
+        return json.dumps(value, sort_keys=True, default=str)
+    except (TypeError, ValueError):
+        return f"repr:{value!r}"
+
+
+def limit_timings(limit: RateLimit) -> tuple[float, float]:
+    """`limit`'s GCRA interval and tolerance in seconds, both whole microseconds, with the tolerance exactly
+    `burst_size - 1` intervals. Both stores count in integer microseconds; rounding the two apart (1/6 s is
+    166,667 µs, but 5/6 s is 833,333 µs, not 5 x 166,667) would refuse the last call of a full burst."""
+    interval = max(1, round(limit.interval * MICROS))  # at least 1 µs: a 0 interval would never refuse
+    return interval / MICROS, interval * (limit.burst_size - 1) / MICROS
+
+
+class _Parts:
+    """The values one call is counted by, each worked out once however many limits use it."""
+
+    def __init__(self, call: CallInfo, config: LimiterConfig) -> None:
+        self._call = call
+        self._config = config
+        self.address = client_address(call.client, call.headers, config.trusted)
+        self._ip = ("ip", address_bucket(self.address))
+        self._credential = self._find_credential()
+
+    def _find_credential(self) -> tuple[str, str] | None:
+        """The digest of the credential the caller presented, in the form the doors read it. None for an
+        anonymous actor: it holds no verified credential, and counting whatever it sent would hand it a
+        fresh counter per made-up key."""
+        if self._call.actor.type == "anonymous":
+            return None
+        for name in _CREDENTIAL_HEADERS:
+            value = _header(self._call.headers, name)
+            if value is not None:
+                material = _canonical_credential(name, value).encode()
+                digest = hashlib.blake2b(material, key=self._config.digest_key or b"", digest_size=16)
+                return ("credential", digest.hexdigest())
+        return None
+
+    def _actor(self) -> tuple[str, str]:
+        actor = self._call.actor
+        if actor.type == "anonymous":
+            return self._ip
+        return ("actor", f"{actor.type}:{actor.id}")
+
+    def value(self, part: str) -> tuple[str, str] | None:
+        """`part` as (kind, text), the kind being what was actually counted; None when it has no value
+        for this call, which leaves the limit out."""
+        if part == "ip":
+            return self._ip
+        if part == "actor":
+            return self._actor()
+        if part == "credential":
+            return self._credential or self._actor()
+        if part == "caller":
+            # The actor, not the credential: refreshing mints a new access token, and a per-token count would
+            # let a signed-in user reset theirs. An API key is its own actor, so each key still counts apart.
+            return self._actor()
+        if part == "organization":
+            org = self._call.organization_id
+            return None if org is None else ("organization", str(org))
+        name = part.removeprefix(_INPUT_PREFIX)
+        raw = self._call.input.get(name)
+        if raw is None:
+            return None
+        if isinstance(raw, str):
+            return (part, raw.strip().casefold())
+        return (part, _encode(raw))
+
+
+class Limiter:
+    """Checks an action call against its limits. Installed once at startup with the resolved config."""
+
+    def __init__(self, config: LimiterConfig, *, clock: Callable[[], float] = time.monotonic) -> None:
+        self._config = config
+        self._clock = clock
+        self._outage_logged_at: float | None = None
+
+    async def check(self, call: CallInfo) -> None:
+        """Return if the call may run; raise `RateLimited` if it is over a limit, or `RateLimitUnavailable`
+        (a `Busy`) if the store is unreachable or answers nonsense and an applicable limit fails closed."""
+        limits = [limit for limit in self._config.table.get(call.action, ()) if call.via in limit.doors]
+        if not limits:
+            return
+        parts = _Parts(call, self._config)
+        charged: list[RateLimit] = []
+        hits: list[Hit] = []
+        seen: set[str] = set()
+        for limit in limits:
+            values = [parts.value(part) for part in limit.parts]
+            if any(v is None for v in values):
+                continue
+            # The key names the limit by what it is, not where it sits in the table: reordering limits or
+            # changing a rate must never judge a call by a TAT another limit left. JSON keeps the pairs
+            # apart: no value can be crafted to read as another part.
+            identity = (limit.count, limit.period, limit.burst_size, values)
+            digest = hashlib.blake2b(
+                orjson.dumps(identity), key=self._config.digest_key or b"", digest_size=16
+            ).hexdigest()
+            key = f"{call.action}:{digest}"
+            # Two limits that count the same thing at the same rate (`ip` and `credential` for an anonymous
+            # caller) are one counter: charge it once, or it would allow half its count.
+            if key in seen:
+                continue
+            seen.add(key)
+            charged.append(limit)
+            hits.append(Hit(key, *limit_timings(limit)))
+        if not hits:
+            return
+
+        try:
+            decision = await self._config.store.hit(hits)
+            refused = decision.refused if decision.refused is not None else 0  # a refusal is never let through
+            if not decision.allowed and not 0 <= refused < len(hits):
+                raise StoreUnavailable(f"refusal names hit {refused} of {len(hits)}")
+        except StoreUnavailable as exc:
+            self._log_outage(exc)
+            if any((limit.fail or self._config.fail) == "closed" for limit in charged):
+                raise RateLimitUnavailable() from exc
+            return
+        if decision.allowed:
+            return
+
+        limit, key = charged[refused], hits[refused].key
+        error = RateLimited(math.ceil(decision.retry_after))
+        logger.warning(
+            "Rate limited %s via %s: %s by %s from %s; retry after %ss",
+            call.action,
+            call.via,
+            limit.rate,
+            "+".join(limit.parts),
+            parts.address or "unknown",
+            error.retry_after,
+        )
+        if call.audited:
+            await self._audit(call, key, limit)
+        raise error
+
+    async def _audit(self, call: CallInfo, key: str, limit: RateLimit) -> None:
+        """One audit entry for the first refusal per key per period; a failure here is logged, never raised
+        (the refusal stands either way)."""
+        sink = get_hooks().audit
+        if sink is None:
+            return
+        try:
+            if not await self._config.store.first_refusal(key, limit.period):
+                return
+            # No inputs: they may hold the very values (an email) the limiter keeps only as digests. No
+            # credential name either: an action call does not carry the MCP token's name.
+            entry = AuditRecord(
+                actor=call.actor,
+                organization_id=None,
+                action=call.action,
+                via=call.via,
+                record_id=None,
+                inputs={},
+                outcome="denied",
+                error="RateLimited",
+            )
+            await asyncio.shield(sink.record(entry))  # cancelling the request must not lose the entry
+        except Exception:
+            logger.warning("Could not audit a rate-limit refusal of %s", call.action, exc_info=True)
+
+    def _log_outage(self, exc: StoreUnavailable) -> None:
+        now = self._clock()
+        if self._outage_logged_at is not None and now - self._outage_logged_at < OUTAGE_LOG_EVERY:
+            return
+        self._outage_logged_at = now
+        logger.warning("Rate-limit store unavailable (%s); limits fail open or closed as configured", exc)
+
+
+def rate_limit_middleware(limiter: Limiter, specs: Iterable[ActionSpec]) -> ActionMiddleware:
+    """The feature's action middleware: checks each call before it runs, then runs it.
+
+    It refuses only before `call_next()`: a refusal raised after it would not be answered for an action that
+    mutates (it has committed). Whether a refusal is audited is read from the served specs once, here, so a
+    call costs a dict lookup."""
+    audited = {spec.name: spec.mutates or spec.audit_reads for spec in specs}
+
+    async def rate_limit(call: ActionCall, call_next: CallNext) -> Any:
+        await limiter.check(
+            CallInfo(
+                action=call.action,
+                via=call.via,
+                actor=call.actor,
+                organization_id=call.organization_id,
+                headers=call.headers,
+                client=call.client,
+                input=call.input,
+                audited=audited.get(call.action, True),  # doors run served specs only; unknown: audit
+            )
+        )
+        return await call_next()
+
+    return rate_limit

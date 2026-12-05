@@ -172,7 +172,8 @@ The codes, and what produces each:
 | `not_found` | 404 | The record does not exist, is in another organization, or a scope hides it; also an unknown route |
 | `validation_error` | 422 | The input is invalid, including a body that is not a JSON object and a bad organization header |
 | `method_not_allowed` | 405 | The path exists but not for that method (REST only; the response has an `Allow` header) |
-| `busy` | 503 | The database could not give a lock in time; `Retry-After: 1`. No `details` |
+| `rate_limited` | 429 | The caller is over a [rate limit](../features/rate-limiting.md); `Retry-After` and `details: {"retry_after": n}` give the wait in seconds |
+| `busy` | 503 | The database could not give a lock in time, or the rate-limit store is down and a limit fails closed; `Retry-After: 1`. No `details` |
 | `bad_request` | 400 (Starlette's own) or 200 (GraphQL) | A request GraphQL refuses, such as an unknown field or a query that is too deep |
 | `internal_error` | 500 | Anything else. The message is always `Internal server error`; the real error is logged |
 

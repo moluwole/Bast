@@ -142,3 +142,12 @@ def test_mcp_token_max_per_user_out_of_range_is_refused(cap: int, monkeypatch: p
     monkeypatch.setenv("MCP_TOKEN_MAX_PER_USER", str(cap))
     with pytest.raises(ValidationError, match="mcp_token_max_per_user"):
         Settings()
+
+
+def test_trusted_proxies(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert Settings().trusted_proxies == ""
+    monkeypatch.setenv("TRUSTED_PROXIES", "10.0.0.0/8, ::1")
+    assert Settings().trusted_proxies == "10.0.0.0/8, ::1"
+    monkeypatch.setenv("TRUSTED_PROXIES", "nonsense")
+    with pytest.raises(ValidationError, match="nonsense"):
+        Settings()

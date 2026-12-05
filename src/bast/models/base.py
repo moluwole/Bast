@@ -562,9 +562,25 @@ def build_table(model: type[Model], metadata: MetaData) -> Table:
 
     Foreign keys of belongs-to relations are added by `registry.configure()` once targets resolve.
     A model may list extra unique column sets in a private `_bast_unique_together` class attribute.
+    Only `organization_id`, when the `organizations` feature that its field requires is off, is left out of a set (a set left empty
+    is a `ConfigurationError`); any other column the features leave out fails as an unknown column.
     """
     info = model.__bast__
-    together: tuple[tuple[str, ...], ...] = getattr(model, "_bast_unique_together", ())
+    organization = info.declared_fields.get("organization_id")
+    drop_organization = (
+        organization is not None and organization.requires == "organizations" and "organization_id" not in info.fields
+    )
+    declared: tuple[tuple[str, ...], ...] = getattr(model, "_bast_unique_together", ())
+    together = tuple(
+        tuple(name for name in columns if not (drop_organization and name == "organization_id"))
+        for columns in declared
+    )
+    for columns in together:
+        if not columns:
+            raise ConfigurationError(
+                f"{model.__name__}: _bast_unique_together is left empty without the organizations feature "
+                "(it names only organization_id)"
+            )
     keyed = {name for columns in together for name in columns}
     keys: list[tuple[str, ...]] = list(together)
     for spec in info.fields.values():

@@ -156,8 +156,10 @@ curl -s -X POST localhost:8000/api/auth/api-keys/rotate -H "Authorization: Beare
 {"id":3,"name":"ci","prefix":"eADKC2i8","role":"clerk","api_key":"bast_eADKC2i8_..."}
 ```
 
-That answer is after creating keys 1 and 2 and revoking 2: the new key gets id 3, on every database. A
-deleted key's id is never given to a later key.
+That answer is after creating keys 1 and 2 and revoking 2: the new key gets id 3, not the revoked key's 2.
+A deleted key's id is not given to a later key, on any database. A SQLite database made by an earlier Bast
+release is the exception: it keeps reusing ids until you rebuild its tables, as
+[`UPGRADE.md`](https://github.com/moluwole/Bast/blob/main/UPGRADE.md#unreleased) shows.
 
 - Both need the `api_keys.manage` policy: owner or admin. That includes an API key with the `admin`
   role, which can list, revoke and rotate the organization's keys other than owner keys: keep such keys

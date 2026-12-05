@@ -17,17 +17,23 @@ the [quickstart](docs/quickstart.md) shows.
 
 ### SQLite no longer hands out a deleted row's id again
 
-**Likelihood of impact: low.** On SQLite, Bast tables are now created with `AUTOINCREMENT`, so the id of a
-deleted row is never given to a later row. Before, SQLite reused the highest id once its row was deleted.
-A revoked or rotated API key's id could then go to a newly created key, and a job queued by the old key
-would run as the new one. PostgreSQL, MySQL 8 and later, MariaDB 10.2.4 and later, and SQL Server never
+**Likelihood of impact: low.** On SQLite, Bast tables are now created with `AUTOINCREMENT`, so in a table
+created this way the id of a deleted row is not given to a later row. Before, SQLite reused the highest
+id once its row was deleted. A revoked or rotated API key's id could then go to a newly created key, and a
+job queued by the old key would run as the new one. PostgreSQL, MySQL 8 and later, MariaDB 10.2.4 and later, and SQL Server never
 reused ids. **If you use one of those, there is nothing to do.**
 
 A SQLite database that already exists keeps its old tables, and they keep reusing ids. `migration:create`
 does not see the difference, so it writes no migration for it.
 
 - **Development database:** delete the database file and run `panther migration:run` again. The tables
-  are created new, with `AUTOINCREMENT`.
+  are created new, with `AUTOINCREMENT`. Empty the job queue too: the new file hands out ids from 1 again,
+  and a job queued against the old file (it names its user or API key by id) would run as whoever has
+  that id now. Bast has no command for this: with `QUEUE_DRIVER=redis`, delete the Redis keys that start
+  with `bast:jobs:` (`redis-cli --scan --pattern 'bast:jobs:*' | xargs redis-cli del`), or flush your
+  development Redis. `QUEUE_DRIVER=memory` loses its queue when the process stops. Restoring an older
+  backup has the same effect on any database, since the backup's id counters are older too: empty the
+  queue then as well.
 - **A database you must keep:** rebuild its tables with a migration. `migration:create` writes nothing
   here, so add the file yourself in `migrations/versions/`. Give it a new `revision`, and set
   `down_revision` to the revision of your latest migration (it is in that file's name). Put this in
@@ -48,10 +54,17 @@ does not see the difference, so it writes no migration for it.
               pass
   ```
 
-  This copies each table and keeps its rows, indexes and constraints. A table of your own without a single
-  integer primary key cannot take `AUTOINCREMENT`: leave it out of the loop. An id freed *before* the
-  rebuild can still be handed out once; an id freed after it never is. Back up the file first. Later
-  migrations that change one of these tables keep `AUTOINCREMENT`.
+  This copies each table and keeps its rows, columns, indexes, foreign keys and unique constraints. The
+  primary key's constraint name (`pk_<table>`) is not kept; nothing in Bast uses it on SQLite. A table
+  without a single integer primary key (a composite or text key) is rebuilt as it was, without
+  `AUTOINCREMENT`, which SQLite allows only on an integer primary key. An id freed *before* the rebuild can
+  still be handed out once; an id freed after it is not. Back up the file first.
+
+  A later migration that rebuilds one of these tables on SQLite (Alembic does this to drop or alter a
+  column, or to change a constraint) keeps both `AUTOINCREMENT` and the table's id counter. That is done by
+  `bast.models.migrate`, which the generated `env.py` imports: keep that import if you edit `env.py`. If a
+  rebuild cannot tell which table it copies (two tables whose names share their first 37 characters), it
+  carries neither over and prints a warning naming the table: check that table afterwards.
 
 See [Database notes](docs/features/database.md#database-notes).
 

@@ -1,5 +1,6 @@
 """Listing, revoking and rotating API keys (`api_keys.manage`)."""
 
+import json
 from typing import Any
 
 import pytest
@@ -8,7 +9,7 @@ from bast._context import Actor, context, system
 from bast.actions import registry
 from bast.audit import AuditEntry
 from bast.auth import ApiKey, decode_access_token, resolve_request
-from bast.auth.actions import CreateApiKey, ListApiKeys, RevokeApiKey
+from bast.auth.actions import CreateApiKey, ListApiKeys, RevokeApiKey, RotateApiKey
 from bast.auth.request import resolve_stored_api_key
 from bast.database import Database
 from bast.errors import NotFound, PolicyDenied, Unauthenticated
@@ -151,8 +152,88 @@ async def test_revoke_is_audited(database: Database) -> None:
     assert all(e.organization_id == org_id and e.inputs == {"id": key["id"]} for e in entries)
 
 
+async def test_rotate_replaces_the_key(database: Database, settings: Settings) -> None:
+    owner_id, org_id = await _owner_org()
+    old = await _create_key(owner_id, org_id, "ci", "clerk")
+
+    new = await run(RotateApiKey, {"id": old["id"]}, actor=user_actor(owner_id, "admin"), org=org_id)
+
+    assert set(new) == {"id", "name", "prefix", "role", "api_key"}
+    assert new["name"] == "ci" and new["role"] == "clerk"
+    assert new["id"] != old["id"] and new["prefix"] != old["prefix"]
+    assert new["api_key"].startswith("bast_")
+    async with context(actor=system("test"), org=None):
+        assert await ApiKey.where(id=old["id"]).first() is None
+        row = await ApiKey.where(id=new["id"]).first()
+    assert row is not None and row.last_used_at is None
+    assert row.organization_id == org_id  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+    with pytest.raises(Unauthenticated):
+        await resolve_request({"X-API-Key": old["api_key"]}, settings)
+    actor, organization_id = await resolve_request({"X-API-Key": new["api_key"]}, settings)
+    assert actor == Actor(type="api_key", id=str(new["id"]), roles=frozenset({"clerk"}))
+    assert organization_id == org_id
+    with pytest.raises(Unauthenticated):
+        await resolve_stored_api_key(old["id"])
+
+
+async def test_rotate_twice_with_the_same_id(database: Database) -> None:
+    owner_id, org_id = await _owner_org()
+    old = await _create_key(owner_id, org_id, "ci")
+    admin = user_actor(owner_id, "admin")
+
+    await run(RotateApiKey, {"id": old["id"]}, actor=admin, org=org_id)
+    with pytest.raises(NotFound, match="API key not found"):
+        await run(RotateApiKey, {"id": old["id"]}, actor=admin, org=org_id)
+
+    async with context(actor=system("test"), org=None):
+        assert len(await ApiKey.where(name="ci", organization_id=org_id).get()) == 1
+
+
+async def test_rotate_a_key_in_another_organization_is_not_found(database: Database, settings: Settings) -> None:
+    owner_id, org_id = await _owner_org()
+    other = await register("other@example.com", "Other Corp")
+    other_owner = decode_access_token(other["access_token"])
+    foreign = await _create_key(other_owner, other["organization_id"], "foreign")
+
+    with pytest.raises(NotFound, match="API key not found"):
+        await run(RotateApiKey, {"id": foreign["id"]}, actor=user_actor(owner_id, "owner"), org=org_id)
+
+    await resolve_request({"X-API-Key": foreign["api_key"]}, settings)
+
+
+async def test_admin_cannot_rotate_an_owner_key(database: Database, settings: Settings) -> None:
+    owner_id, org_id = await _owner_org()
+    key = await _create_key(owner_id, org_id, "root", "owner")
+
+    with pytest.raises(PolicyDenied, match="Only an owner can rotate an owner key"):
+        await run(RotateApiKey, {"id": key["id"]}, actor=user_actor(owner_id, "admin"), org=org_id)
+    async with context(actor=system("test"), org=None):
+        assert await ApiKey.where(id=key["id"]).first() is not None
+    await resolve_request({"X-API-Key": key["api_key"]}, settings)
+
+    new = await run(RotateApiKey, {"id": key["id"]}, actor=user_actor(owner_id, "owner"), org=org_id)
+    assert new["role"] == "owner" and new["id"] != key["id"]
+
+
+async def test_rotate_is_audited_without_the_new_key(database: Database) -> None:
+    owner_id, org_id = await _owner_org()
+    old = await _create_key(owner_id, org_id, "ci")
+
+    new = await run(RotateApiKey, {"id": old["id"]}, actor=user_actor(owner_id, "admin"), org=org_id)
+
+    async with context(actor=system("test"), org=None):
+        entries = await AuditEntry.where(action="rotate_api_key").get()
+        every = await AuditEntry.query().get()
+    assert [e.outcome for e in entries] == ["succeeded"]
+    for entry in every:
+        dumped = json.dumps(entry.inputs)
+        assert new["api_key"] not in dumped and old["api_key"] not in dumped
+
+
 def test_api_key_management_actions_are_registered() -> None:
     assert registry["revoke_api_key"].path == "/auth/api-keys/revoke"
     assert registry["revoke_api_key"].policy == "api_keys.manage"
     assert registry["list_api_keys"].path == "/auth/api-keys/list"
     assert registry["list_api_keys"].policy == "api_keys.manage"
+    assert registry["rotate_api_key"].path == "/auth/api-keys/rotate"
+    assert registry["rotate_api_key"].policy == "api_keys.manage"

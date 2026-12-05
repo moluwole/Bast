@@ -34,6 +34,7 @@ from bast.auth.actions import (
     RequestPasswordReset,
     ResetPassword,
     RevokeApiKey,
+    RotateApiKey,
 )
 from bast.auth.models import ApiKey, PasswordReset, RefreshToken, User, UserRole
 from bast.auth.policies import MANAGER_ROLES  # importing it registers the "api_keys.*" and "members.invite" policies
@@ -67,6 +68,7 @@ __all__ = [
     "RequestPasswordReset",
     "ResetPassword",
     "RevokeApiKey",
+    "RotateApiKey",
     "User",
     "UserRole",
     "decode_access_claims",

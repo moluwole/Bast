@@ -606,6 +606,32 @@ class RevokeApiKey(Action):
         return {"ok": True}
 
 
+class RotateApiKey(Action):
+    """Replace an API key of the current organization with a new one of the same name and role: the old
+    key is deleted, so it, and a job it queued, are refused from now on. The new key is shown only in
+    this response. An owner's key can be rotated only by an owner."""
+
+    policy = "api_keys.manage"
+    requires = ("auth",)
+    path = "/auth/api-keys/rotate"
+
+    async def handle(self, ctx: Context, id: int) -> dict[str, Any]:
+        old = await locked_api_key(ctx, id)
+        if old is None:
+            raise NotFound("API key not found")
+        _check_owner_key(ctx, old, "rotate")
+        plaintext, prefix, secret_hash = new_api_key()
+        key = ApiKey(name=old.name, prefix=prefix, secret_hash=secret_hash, role=old.role)
+        if "organizations" in get_hooks().features:
+            key.organization_id = old.organization_id  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+        # Save the new key before deleting the old one: SQLite hands the highest rowid out again once its
+        # row is gone, and a job queued by the old key would then run as the new one. Both writes are in
+        # the action's transaction, so they commit or roll back together.
+        await key.save()
+        await old.delete()
+        return {"id": key.id, "name": key.name, "prefix": prefix, "role": key.role, "api_key": plaintext}
+
+
 class AssignRole(Action):
     """Give a user an app-wide role (apps without the `organizations` feature; assigning twice is fine).
 
@@ -639,4 +665,5 @@ __all__ = [
     "RequestPasswordReset",
     "ResetPassword",
     "RevokeApiKey",
+    "RotateApiKey",
 ]

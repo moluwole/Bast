@@ -276,7 +276,7 @@ curl -s localhost:8000/api/auth/email/change -H "Authorization: Bearer $ACCESS_T
 
 The link goes to the **new** address, and the account keeps its old address until it is confirmed. The
 **current** address gets a notice, "Someone asked to change your email address", which says to reset the
-password now if it was not them. It never names the new address. A password reset cancels the request:
+password now if it was not them. It never names the new address. A password reset cancels the request;
 so does any sign-out everywhere (refresh-token theft detected, a confirmed link), after which the change
 link is refused as "Invalid or expired verification token". Only
 a signed-in user can do this: an API key or system actor is refused. A wrong password is `422`,
@@ -302,7 +302,8 @@ users made by seeds or scripts. Only an explicit `false` is unverified.
 **Invitations.** Accepting an [invitation](organizations.md#invitations) proves the address, because
 the token was mailed there. A new account made that way is stored verified. An existing account is left
 as it is: the invitation proves who reads the mailbox, not who set the account's password. Someone else
-may have registered the address first; the mailbox owner takes such an account over with a password reset.
+may have registered the address first; the mailbox owner takes such an account over with a password reset
+(under `required`, they also resend the verification link and confirm it before they can sign in).
 
 **The `email.verified` policy.** Use the built-in policy `"email.verified"` to guard an action behind a
 verified address, for example under `optional`:

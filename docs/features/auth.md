@@ -329,8 +329,8 @@ the new code. Nothing changes for anyone until you set `EMAIL_VERIFICATION`. See
 An email is trimmed and lower-cased, then checked by the same rule `mail` uses for every recipient. It
 must be a bare address (`ada@example.com`, never `Ada <ada@example.com>`) and at most 320 characters.
 Registering an address that exists is refused (`An account with this email already exists`), which
-tells a caller the account exists. Bast has no rate limiting; put one in front of the app
-([reverse proxy](../deployment/reverse-proxy.md)).
+tells a caller the account exists. With the [`rate_limits`](rate-limiting.md) feature on, registration is limited per address; without it, put a limiter
+in front of the app ([reverse proxy](../deployment/reverse-proxy.md)).
 
 ## Security considerations
 
@@ -344,7 +344,8 @@ tells a caller the account exists. Bast has no rate limiting; put one in front o
 - **Passwords:** at least 12 characters and at most 1024, argon2-hashed. Login verifies a hash even for
   an unknown address, so timing does not tell whether an account exists.
 - **Refresh-token theft is detected**: presenting a rotated token again signs the user out everywhere.
-- **No rate limiting, no lockout, no CAPTCHA.** Brute-force protection belongs in front of the app.
+- **No lockout and no CAPTCHA.** Turn on the [`rate_limits`](rate-limiting.md) feature to limit login, refresh, registration
+  and password reset (its built-in limits); without it, brute-force protection belongs in front of the app.
 - **Registering an address does not prove you own it.** With `EMAIL_VERIFICATION` off (the default)
   nothing checks it. Even with it on, someone can register **your** address first, with a password of
   their own, and wait. If you later confirm the mailed link, the account is yours in name only: they

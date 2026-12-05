@@ -17,7 +17,7 @@ def _paths(app: Bast) -> set[str]:
 
 
 def test_mcp_is_a_feature_and_off_by_default(settings: Settings, fresh_process: None) -> None:
-    assert FEATURES[-1] == "mcp"
+    assert "mcp" in FEATURES
     sys.modules.pop("bast.mcp", None)
     app = Bast(features=("database",), settings=settings)
     assert "/mcp" not in _paths(app)

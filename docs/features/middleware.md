@@ -368,6 +368,9 @@ outermost of the features', that gives each action a span and a duration. Its re
 outermost of the features' after built-in CORS, so a preflight CORS answers gets none of them. Your own
 middleware runs inside both.
 
+[Rate limiting](rate-limiting.md) is built on this API too, as feature action middleware: the innermost of
+the features', so the observability span and duration cover a refused call.
+
 CORS is built in, on this API: set `CORS_ALLOWED_ORIGINS` and Bast adds its CORS layer as the first
 feature request middleware, the outermost of all, which answers preflight requests before any other
 middleware sees them and adds the CORS headers to every response (see [Call Bast from a
@@ -375,8 +378,6 @@ browser](../how-to/cors.md#where-it-runs)). Do not also add a CORS middleware,
 such as Starlette's `CORSMiddleware`: two CORS layers would each add `Access-Control-Allow-Origin`, and
 browsers refuse a response that has two.
 
-Rate limiting is planned as middleware on this API: per-caller rate limits as action middleware. It is
-not built yet (see [Not in Bast yet](../project/not-yet.md)). Until then, add it yourself as above.
 
 ## Security considerations
 

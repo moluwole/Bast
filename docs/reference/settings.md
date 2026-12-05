@@ -41,6 +41,7 @@ settings in your own code, call `bast.settings.get_settings()`.
 | `APP_KEY_NEXT` | secret text | none | `auth`, `jobs`, `mail`, `storage` | One staged key, at least 32 bytes, not the same as any other key. Only verifies and decrypts; it signs nothing until promoted to `APP_KEY`. Needs `APP_KEY`. `panther key:rotate --stage` writes it |
 | `APP_KEY_PREVIOUS` | secret text | none | `auth`, `jobs`, `mail`, `storage` | Retired keys, comma-separated, most recent first, each at least 32 bytes and listed once. Only verify and decrypt. Needs `APP_KEY`. `panther key:rotate` fills it. Remove a key yourself once nothing it signed is still needed |
 | `DEBUG` | true or false | `false` | GraphQL | Local development. Turns on the GraphiQL playground at `GET /graphql` unless `GRAPHQL_IDE` says otherwise. `panther new` sets it to `true` in the project's `.env` (not in `.env.example`). Keep it off in production |
+| `TRUSTED_PROXIES` | comma-separated addresses or CIDR ranges | empty | `rate_limits` | Reverse proxies whose `X-Forwarded-For` header Bast believes when it works out the client address. Empty: the socket peer is the client |
 | `APP_URL` | text | `http://127.0.0.1:8000` | `storage` | Where the app is reached. Local disks' download and upload links point here. An absolute `http` or `https` URL with a host and no query or fragment |
 
 ## Database
@@ -83,7 +84,7 @@ settings in your own code, call `bast.settings.get_settings()`.
 | Variable | Type | Default | Used by | Description |
 |---|---|---|---|---|
 | `QUEUE_DRIVER` | `redis` or `memory` | `redis` | `jobs` | Where work is queued. `memory` is one process, for tests and scripts |
-| `REDIS_URL` | secret text | none | `jobs` | The Redis (or Valkey) server. Required with `QUEUE_DRIVER=redis` |
+| `REDIS_URL` | secret text | none | `jobs`, `rate_limits` | The Redis (or Valkey) server. Required with `QUEUE_DRIVER=redis`; also used by `rate_limits`. With `rate_limits`, a single Redis or Valkey server, not Cluster |
 | `JOB_STATUS_RETENTION` | integer (seconds) | `604800` | `jobs` | How long a finished job's status is kept (seven days) |
 | `JOB_VISIBILITY_MARGIN` | integer, at least 10 | `30` | `jobs` | Seconds added to a job's time limit before an unsettled job is delivered again |
 
@@ -105,6 +106,16 @@ settings in your own code, call `bast.settings.get_settings()`.
 | `SES_KEY` | text | none | `ses` | Access key. With `SES_SECRET`, both or neither. Neither means AWS's credential chain |
 | `SES_SECRET` | secret text | none | `ses` | Secret key |
 | `SES_PROFILE` | text | none | `ses` | The `~/.aws` profile used when no key is set |
+
+## Rate limits
+
+| Variable | Type | Default | Used by | Description |
+|---|---|---|---|---|
+| `RATE_LIMIT_STORE` | `redis` or `memory` | `redis` | `rate_limits` | Where the counters are kept. `memory` counts per process: for tests, development and one worker |
+| `RATE_LIMIT_FAIL` | `open` or `closed` | `open` | `rate_limits` | What a limit does when the store cannot be reached: let the call through, or refuse it. A limit's own `fail` wins; the built-in auth limits fail closed |
+| `REDIS_URL` | secret text | none | `jobs`, `rate_limits` | The Redis (or Valkey) server. Shared with `jobs`. Required with `RATE_LIMIT_STORE=redis`. A single Redis or Valkey server, not Cluster |
+
+See [Rate limiting](../features/rate-limiting.md). `TRUSTED_PROXIES`, under Core and security, sets which proxies are believed.
 
 ## Storage
 
@@ -150,6 +161,7 @@ a JSON list. See [Call Bast from a browser (CORS)](../how-to/cors.md).
 | `audit` | Nothing of its own (needs `database`) |
 | `jobs` | `REDIS_URL`, unless `QUEUE_DRIVER=memory`. `APP_KEY` for signing envelopes: without it (or if shorter than 32 bytes) envelopes are unsigned |
 | `mail` | `MAIL_MAILER` and what that mailer needs. With `jobs`, also `APP_KEY` and the `cryptography` package |
+| `rate_limits` | `REDIS_URL`, unless `RATE_LIMIT_STORE=memory`. `TRUSTED_PROXIES` when behind a proxy |
 | `storage` | For a local disk, `APP_KEY` of at least 32 bytes (its links are signed with a key derived from it) |
 
 ## Related

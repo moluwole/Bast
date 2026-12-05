@@ -1,0 +1,235 @@
+"""The limit table: built-in auth limits, the precedence rule, and `config/rate_limits.py`."""
+
+import sys
+from collections.abc import Iterator
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+import pytest
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field
+
+import bast.auth.actions  # noqa: F401  (registers the auth actions)
+from bast.actions import ActionSpec, registry
+from bast.config import load_rate_limits_config
+from bast.errors import ConfigurationError
+from bast.rate_limits import RateLimit
+from bast.rate_limits.table import BUILT_IN, resolve_table
+
+DEFAULT = (RateLimit("100/minute"),)
+
+
+def _spec(name: str, own: tuple[RateLimit, ...] | None = None) -> ActionSpec:
+    return replace(registry["login"], name=name, rate_limits=own)
+
+
+def test_table_precedence() -> None:
+    override = (RateLimit("1/minute"),)
+    own = (RateLimit("2/minute"),)
+    table = resolve_table(
+        registered=[_spec("a"), _spec("b"), _spec("login"), _spec("c"), _spec("d")],
+        served=[_spec("a", own), _spec("b", own), _spec("login"), _spec("c"), _spec("d", own)],
+        default=DEFAULT,
+        overrides={"a": override, "d": ()},
+    )
+    assert table["a"] == override  # override beats own
+    assert table["b"] == own  # own beats default
+    assert table["login"] == BUILT_IN["login"]  # built-in beats default
+    assert table["c"] == DEFAULT  # default last
+    assert "d" not in table  # () override removes (even over own)
+
+
+def test_empty_override_removes_built_in() -> None:
+    table = resolve_table(registry.values(), [registry["login"]], DEFAULT, {"login": ()})
+    assert "login" not in table
+
+
+def test_empty_default_omits_actions() -> None:
+    assert resolve_table([_spec("x")], [_spec("x")], (), {}) == {}
+
+
+def test_unknown_override_refused() -> None:
+    with pytest.raises(ConfigurationError, match=r"config/rate_limits\.py: no action named 'nope'"):
+        resolve_table(registry.values(), [registry["login"]], (), {"nope": DEFAULT})
+
+
+def test_unknown_input_field_in_override_refused() -> None:
+    bad = (RateLimit("5/minute", by="input:emial"),)
+    with pytest.raises(ConfigurationError, match=r"config/rate_limits\.py: login has no input field named 'emial'"):
+        resolve_table(registry.values(), [registry["login"]], (), {"login": bad})
+
+
+def test_unknown_input_field_in_unserved_override_refused() -> None:
+    bad = (RateLimit("5/minute", by=("ip", "input:emial")),)
+    with pytest.raises(ConfigurationError, match=r"register has no input field named 'emial'"):
+        resolve_table(registry.values(), [registry["register_without_organizations"]], (), {"register": bad})
+
+
+def test_unknown_input_field_in_own_limits_refused() -> None:
+    own = _spec("mine", (RateLimit("5/minute", by="input:emial"),))
+    with pytest.raises(ConfigurationError, match=r"Login\.rate_limits: mine has no input field named 'emial'"):
+        resolve_table([own], [own], (), {})
+
+
+def test_unknown_input_field_in_built_in_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(BUILT_IN, "refresh", (RateLimit("5/minute", by="input:emial"),))  # pyright: ignore[reportArgumentType]
+    with pytest.raises(ConfigurationError, match=r"built-in limits: refresh has no input field named 'emial'"):
+        resolve_table(registry.values(), [registry["refresh"]], (), {})
+
+
+def test_default_input_field_checked_per_action() -> None:
+    default = (RateLimit("5/minute", by="input:email"),)
+    # The default reaches every served action without limits of its own; `x` is login's spec, so has `email`.
+    no_email = replace(registry["refresh"], name="y", rate_limits=None)
+    assert resolve_table([_spec("x"), no_email], [_spec("x")], default, {}) == {"x": default}
+    with pytest.raises(ConfigurationError, match=r"config/rate_limits\.py \(default\): y has no input field named 'email'"):
+        resolve_table([_spec("x"), no_email], [_spec("x"), no_email], default, {})
+
+
+class Aliased(BaseModel):
+    email: str = Field(alias="emailAddress")
+    code: str = Field(validation_alias="codeIn")
+    pick: str = Field(validation_alias=AliasChoices("pickIn", "pick2"))
+    plain: str = ""
+
+
+class AliasedByName(Aliased):
+    model_config = ConfigDict(populate_by_name=True)
+
+
+def _limited(model: type[BaseModel], part: str) -> dict[str, tuple[RateLimit, ...]]:
+    spec = replace(registry["login"], name="x", input_model=model, rate_limits=None)
+    return resolve_table([spec], [spec], (), {"x": (RateLimit("5/minute", by=part),)})
+
+
+@pytest.mark.parametrize("key", ["emailAddress", "codeIn", "pickIn", "pick2", "plain"])
+def test_input_keys_the_client_sends_accepted(key: str) -> None:
+    # The limiter reads the raw input, keyed as the client sent it: the alias, never the field name.
+    assert "x" in _limited(Aliased, f"input:{key}")
+
+
+@pytest.mark.parametrize("name", ["email", "code", "pick"])
+def test_aliased_field_name_refused(name: str) -> None:
+    with pytest.raises(ConfigurationError, match=rf"x has no input field named '{name}'"):
+        _limited(Aliased, f"input:{name}")
+
+
+@pytest.mark.parametrize("name", ["email", "code", "pick", "emailAddress"])
+def test_field_name_accepted_when_the_model_validates_by_name(name: str) -> None:
+    assert "x" in _limited(AliasedByName, f"input:{name}")
+
+
+def test_alias_refused_when_the_model_does_not_validate_by_alias() -> None:
+    class NamesOnly(BaseModel):
+        model_config = ConfigDict(validate_by_alias=False, validate_by_name=True)
+        email: str = Field(alias="emailAddress")
+
+    assert "x" in _limited(NamesOnly, "input:email")
+    with pytest.raises(ConfigurationError, match="no input field named 'emailAddress'"):
+        _limited(NamesOnly, "input:emailAddress")
+
+
+def test_config_package_named_in_errors() -> None:
+    with pytest.raises(ConfigurationError, match=r"myapp/config/rate_limits\.py: no action named 'nope'"):
+        resolve_table(registry.values(), [], (), {"nope": DEFAULT}, where="myapp/config/rate_limits.py")
+
+
+def test_registered_unserved_override_accepted() -> None:
+    table = resolve_table(registry.values(), [registry["register_without_organizations"]], (), {"register": DEFAULT})
+    assert "register" not in table
+    assert "register_without_organizations" in table
+
+
+def test_register_variants_have_builtins() -> None:
+    assert BUILT_IN["register"] == BUILT_IN["register_without_organizations"] == (RateLimit("10/hour", by="ip", fail="closed"),)
+    for name in BUILT_IN:
+        assert name in registry
+
+
+def test_built_in_values() -> None:
+    assert BUILT_IN["login"] == (
+        RateLimit("20/minute", by="ip", fail="closed"),
+        RateLimit("10/hour", by="input:email", burst=5, fail="closed"),
+    )
+    assert BUILT_IN["refresh"] == (RateLimit("30/minute", by="ip", fail="closed"),)
+    assert BUILT_IN["request_password_reset"] == (
+        RateLimit("5/hour", by="ip", fail="closed"),
+        RateLimit("3/hour", by="input:email", fail="closed"),
+    )
+    assert BUILT_IN["reset_password"] == (RateLimit("10/hour", by="ip", fail="closed"),)
+
+
+# --- config/rate_limits.py -------------------------------------------------------------------------
+
+
+def _write(root: Path, source: str) -> None:
+    (root / "config").mkdir(exist_ok=True)
+    (root / "config" / "__init__.py").write_text("")
+    (root / "config" / "rate_limits.py").write_text(source)
+
+
+def _config_modules() -> dict[str, Any]:
+    return {n: m for n, m in sys.modules.items() if n == "config" or n.startswith("config.")}
+
+
+@pytest.fixture
+def fresh_config_modules() -> Iterator[None]:
+    """No `config` package imported before the test, and none left behind by it."""
+    saved = _config_modules()
+    for name in saved:
+        del sys.modules[name]
+    try:
+        yield
+    finally:
+        for name in _config_modules():
+            del sys.modules[name]
+        sys.modules.update(saved)
+
+
+def test_config_file_absent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fresh_config_modules: None) -> None:
+    monkeypatch.chdir(tmp_path)
+    assert load_rate_limits_config() is None
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config" / "__init__.py").write_text("")
+    assert load_rate_limits_config() is None
+
+
+def test_config_file_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fresh_config_modules: None) -> None:
+    _write(
+        tmp_path,
+        "from bast import RateLimit\n"
+        'default = (RateLimit("60/minute", by="ip"),)\n'
+        'limits = {"login": (RateLimit("5/minute", by="ip"),), "refresh": ()}\n',
+    )
+    monkeypatch.chdir(tmp_path)
+    assert load_rate_limits_config() == (
+        (RateLimit("60/minute", by="ip"),),
+        {"login": (RateLimit("5/minute", by="ip"),), "refresh": ()},
+    )
+    assert str(tmp_path) not in sys.path
+
+
+def test_config_file_defaults(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fresh_config_modules: None) -> None:
+    _write(tmp_path, "")
+    monkeypatch.chdir(tmp_path)
+    assert load_rate_limits_config() == ((), {})
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "default = 'x'\n",
+        "default = [1]\n",
+        "limits = ['a']\n",
+        "limits = {1: ()}\n",
+        "limits = {'a': 'x'}\n",
+        "limits = {'a': (1,)}\n",
+    ],
+)
+def test_config_file_bad_types_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fresh_config_modules: None, source: str
+) -> None:
+    _write(tmp_path, source)
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(ConfigurationError, match=r"config/rate_limits\.py"):
+        load_rate_limits_config()

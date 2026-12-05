@@ -2,7 +2,6 @@
 database, and a running `TestClient` onto it; and the acting tests' app (tests/apps/testing_auth_app.py)
 with `auth` and `organizations` (`auth_client`), or `auth` alone (`plain_auth_client`)."""
 
-import os
 import sys
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
@@ -12,8 +11,8 @@ import pytest
 
 from bast import Bast, Settings
 from bast.database import engine as bast_db
-from bast.models import registry
 from bast.testing import TestClient
+from bast.testing.database import create_tables, drop_tables, test_database_url
 
 APP_MODULE = "tests.apps.testing_app"
 AUTH_APP_MODULE = "tests.apps.testing_auth_app"
@@ -23,18 +22,18 @@ AUTH_APP_MODULE = "tests.apps.testing_auth_app"
 async def built_app(module: str, features: Sequence[str], tmp_path: Path, settings: Settings) -> AsyncIterator[Bast]:
     """`module` built as an app with `features`, its tables created on a fresh database and dropped after."""
     sys.modules.pop(module, None)
-    url = os.environ.get("TEST_DATABASE_URL") or f"sqlite+aiosqlite:///{tmp_path}/testing_app.db"
+    url = test_database_url(tmp_path)
     built = Bast(modules=[module], features=tuple(features), settings=settings.model_copy(update={"database_url": url}))
     engine = built.database.engine
     try:
-        async with engine.begin() as conn:
-            await conn.run_sync(registry.metadata.create_all)
+        await create_tables(engine)
         yield built
     finally:
-        async with engine.begin() as conn:
-            await conn.run_sync(registry.metadata.drop_all)
-        await engine.dispose()
-        bast_db.reset()
+        try:
+            await drop_tables(engine)
+        finally:
+            await engine.dispose()
+            bast_db.reset()
 
 
 @pytest.fixture

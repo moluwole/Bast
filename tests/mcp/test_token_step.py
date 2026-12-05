@@ -167,6 +167,23 @@ async def test_user_who_leaves_the_organization_loses_access(shop: Bast, world: 
         assert (refused["code"], refused["message"]) == ("forbidden", "You are not a member of this organization")
 
 
+async def test_rejoining_the_organization_does_not_revive_an_old_token(shop: Bast, world: World) -> None:
+    """Final review I2: leaving cuts a token off for good. A token counts only for a membership that is no
+    newer than the token, so after rejoining the user needs a new token."""
+    old = await make_token(world.ada, world.org_a)
+    async with context(actor=SYSTEM, org=world.org_a):
+        await (await Membership.where(user_id=world.ada).first_or_fail()).delete()
+        await Membership(user_id=world.ada, organization_id=world.org_a, role="owner").save()
+    for headers in (bearer(old), bearer(old, world.org_a)):
+        refused = await quick(shop, headers)
+        assert (refused["code"], refused["message"]) == ("forbidden", "You are not a member of this organization")
+    new = await make_token(world.ada, world.org_a)
+    with count_caller_queries(shop.database.engine) as counts:
+        assert await quick(shop, bearer(new)) == as_user(world.ada, ("owner",), world.org_a)
+    assert counts.caller_statements == 1, counts
+    assert (await quick(shop, bearer(old)))["code"] == "forbidden"
+
+
 async def test_role_changes_apply_on_the_next_call(shop: Bast, world: World) -> None:
     token = await make_token(world.ada, world.org_a)
     assert (await quick(shop, bearer(token)))["roles"] == ["owner"]

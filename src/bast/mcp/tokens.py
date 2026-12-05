@@ -104,7 +104,8 @@ class PersonalTokenStep:
     organization the token is bound to (with `organizations`, with that membership's role; without it, in
     no organization with the user's app-wide `UserRole`s), and `Caller.credential` the token's name. The
     token, its user and the membership (or roles) come back in one query, so a revoked token, a deactivated
-    user, a user who left the organization and a changed role all apply on the next call. The caller
+    user, a user who left the organization and a changed role all apply on the next call. Only a membership
+    created no later than the token counts: a user who leaves and rejoins needs a new token. The caller
     returned is checked (never pending). Signing out everywhere (`users.session_generation`) does not
     touch personal tokens: it is never read here.
 
@@ -178,7 +179,7 @@ def _personal_token(authorization: str | None) -> str | None:
 
 async def _token_rows(prefix: str, *, organizations: bool) -> Sequence[Any]:
     """The token `prefix` names with its user and, with `organizations`, the user's membership in the token's
-    organization (one row, role None if there is none), else with the user's app-wide roles (a row per role,
+    organization if it is no newer than the token (one row, role None if there is none), else with the user's app-wide roles (a row per role,
     one with role None if there are none): one query, in the current lookup. No row: no such token."""
     tokens, users = McpToken.__table__, User.__table__
     joined = tokens.join(users, users.c.id == tokens.c.user_id)
@@ -187,7 +188,12 @@ async def _token_rows(prefix: str, *, organizations: bool) -> Sequence[Any]:
         from bast.organizations.models import Membership
 
         memberships = Membership.__table__
-        on = and_(memberships.c.user_id == tokens.c.user_id, memberships.c.organization_id == tokens.c.organization_id)
+        # A membership newer than the token is not the one it was minted under: leaving cuts a token off for good.
+        on = and_(
+            memberships.c.user_id == tokens.c.user_id,
+            memberships.c.organization_id == tokens.c.organization_id,
+            memberships.c.created_at <= tokens.c.created_at,
+        )
         statement = select(*columns, tokens.c.organization_id, memberships.c.role).select_from(
             joined.outerjoin(memberships, on)
         )

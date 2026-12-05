@@ -47,7 +47,7 @@ and a `.env` with a fresh `APP_KEY`. Every setting, with its default, is in the
 | `mail` | nothing (a delivering mailer needs a from address) | none for console and SMTP; `Bast[mailgun]`, `Bast[resend]` or `Bast[ses]` for those | `MAIL_MAILER`, `MAIL_FROM_ADDRESS`, `APP_KEY` (with `jobs`), `MAIL_HOST`, `MAIL_PORT`, `MAIL_USERNAME`, `MAIL_PASSWORD`, `MAILGUN_*`, `RESEND_KEY`, `SES_*` |
 | `storage` | nothing (a local disk needs `APP_KEY`, at least 32 bytes) | none for local disks; `Bast[s3]` for S3, Spaces, R2 and MinIO | `STORAGE_DISK`, `STORAGE_ROOT`, `APP_URL`, `APP_KEY`, `SPACES_*`, `UPLOAD_MAX_BYTES` |
 | `mcp` | nothing (`database` and `auth` if tools need records and callers) | `Bast[mcp]` | `MCP_TOKEN_DEFAULT_TTL_DAYS` (personal MCP tokens, with `auth`) |
-| `rate_limits` | nothing (`REDIS_URL` with the default Redis store) | `Bast[rate-limits]` with `RATE_LIMIT_STORE=redis` (the default); none with `memory` | `RATE_LIMIT_STORE`, `RATE_LIMIT_FAIL`, `REDIS_URL`, `TRUSTED_PROXIES` |
+| `rate_limits` | nothing (`REDIS_URL` with the default Redis store: a single Redis or Valkey server, not Cluster) | `Bast[rate-limits]` with `RATE_LIMIT_STORE=redis` (the default); none with `memory` | `RATE_LIMIT_STORE`, `RATE_LIMIT_FAIL`, `REDIS_URL`, `TRUSTED_PROXIES` |
 
 The kernel's own settings (`APP_NAME`, `DEBUG`, `DEFAULT_PAGE_SIZE`, `MAX_PAGE_SIZE`,
 `GRAPHQL_MAX_DEPTH`, `GRAPHQL_MAX_ROOT_FIELDS`, `GRAPHQL_MAX_RELATION_LOADS`, `GRAPHQL_IDE`) apply

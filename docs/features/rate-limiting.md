@@ -125,8 +125,9 @@ If a call has no value for a part, that limit is skipped for it: `"input:email"`
 such input or it was not sent, `"organization"` outside an organization. Combine parts with a tuple when
 you want both to hold at once: `by=("ip", "input:email")` counts each address and email pair.
 
-What is counted is kept as a keyed digest (from `APP_KEY`), never the value, so Redis does not hold email
-addresses or tokens.
+What is counted is kept only as a digest, never the value, so Redis does not hold email addresses or tokens.
+The digest is keyed from `APP_KEY` when it is set, and unkeyed when it is not. Set `APP_KEY` so a digest cannot be
+guessed from a known value.
 
 ## Where the limits are set
 
@@ -237,7 +238,8 @@ export TRUSTED_PROXIES=10.0.0.0/8,203.0.113.7
 
 From a peer listed there Bast reads `X-Forwarded-For` and takes the nearest address that is not itself a
 trusted proxy. From any other peer it ignores the header, so a client cannot choose its own address by
-sending one. Entries with a port (`1.2.3.4:5678`, `[2001:db8::1]:443`) are understood. With
+sending one. `X-Forwarded-For` entries with a port (`1.2.3.4:5678`, `[2001:db8::1]:443`) are understood; `TRUSTED_PROXIES` itself takes
+bare addresses or CIDR ranges, and a port there is refused. With
 `TRUSTED_PROXIES` empty, every request is counted against the proxy's address, and one client can use up
 the limit for all. See [Reverse proxy and HTTPS](../deployment/reverse-proxy.md).
 
@@ -265,8 +267,8 @@ calls there, because the limiter already logs and audits them. It refuses before
 refused call never changes data.
 
 Among features, the order is the install order (`database`, `auth`, `organizations`, `audit`, `jobs`, `mail`,
-`storage`, `mcp`, `rate_limits`). `rate_limits` is last, so it is the innermost feature middleware, and a
-later feature that adds action middleware would wrap it.
+`storage`, `mcp`, `rate_limits`), and the first installed is the outermost. `rate_limits` is last, so it is the
+innermost feature middleware. A feature installed after it would run inside the limiter, not around it.
 
 ## Related
 

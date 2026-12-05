@@ -56,7 +56,8 @@ so set `APP_URL` to the public address, such as `https://api.example.com`.
 
 Set `TRUSTED_PROXIES` to the proxy's address (for example `TRUSTED_PROXIES=10.0.0.5`) and make the proxy send
 `X-Forwarded-For`. Without it the app sees the proxy as the client, and with `rate_limits` on, one client can use up an
-address limit for everyone. Entries with a port (`1.2.3.4:5678`, `[2001:db8::1]:443`) are understood.
+address limit for everyone. `X-Forwarded-For` entries with a port (`1.2.3.4:5678`, `[2001:db8::1]:443`) are understood; `TRUSTED_PROXIES` itself takes
+bare addresses or CIDR ranges, with no port.
 
 ## Example: nginx
 

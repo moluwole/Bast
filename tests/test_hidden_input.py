@@ -67,3 +67,42 @@ async def test_write_only_hidden_field_is_accepted_and_never_returned(client: ht
     assert "pin_code" not in r.json()
     [locker] = await stored("Locker")
     assert locker.pin_code == "1"
+
+
+async def test_graphql_update_refuses_a_hidden_field(client: httpx.AsyncClient) -> None:
+    _, auth = await make_user("f@vault.io")
+    created = await client.post("/api/keycards", json={"label": "a"}, headers=auth)
+    assert created.status_code == 201, created.text
+    r = await client.post(
+        "/graphql",
+        json={"query": f'mutation {{ updateKeycard(id: {created.json()["id"]}, digest: "x") {{ id }} }}'},
+        headers=auth,
+    )
+    assert r.json().get("errors"), r.json()
+    [card] = await stored("Keycard")
+    assert card.digest is None
+
+
+async def test_write_only_hidden_field_can_be_replaced_by_rest_update(client: httpx.AsyncClient) -> None:
+    _, auth = await make_user("g@vault.io")
+    created = await client.post("/api/lockers", json={"label": "f", "pin_code": "1"}, headers=auth)
+    assert created.status_code == 201, created.text
+    r = await client.patch(f"/api/lockers/{created.json()['id']}", json={"pin_code": "2"}, headers=auth)
+    assert r.status_code == 200, r.text
+    assert "pin_code" not in r.json()
+    [locker] = await stored("Locker")
+    assert locker.pin_code == "2"
+
+
+async def test_write_only_hidden_field_can_be_replaced_by_graphql_update(client: httpx.AsyncClient) -> None:
+    _, auth = await make_user("h@vault.io")
+    created = await client.post("/api/lockers", json={"label": "f", "pin_code": "1"}, headers=auth)
+    assert created.status_code == 201, created.text
+    r = await client.post(
+        "/graphql",
+        json={"query": f'mutation {{ updateLocker(id: {created.json()["id"]}, pinCode: "3") {{ id }} }}'},
+        headers=auth,
+    )
+    assert "errors" not in r.json(), r.json()
+    [locker] = await stored("Locker")
+    assert locker.pin_code == "3"

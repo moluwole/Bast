@@ -448,6 +448,24 @@ def test_hidden_field_requiring_a_feature_is_read_only() -> None:
 
     try:
         models_registry.configure(features=frozenset(ALL_FEATURES))
+        assert CrudGated.__bast__.fields["digest"].read_only is True
         assert "digest" not in CrudGated.input_model().model_fields
     finally:
         models_registry.unregister("CrudGated")
+
+
+def test_feature_gated_hidden_field_without_default_needs_the_feature_to_refuse_create() -> None:
+    class CrudGatedSecret(Model):
+        secret: str = field(hidden=True, requires="organizations")
+
+        class Meta:
+            expose = ["create"]
+
+    try:
+        models_registry.configure(features=frozenset(ALL_FEATURES))
+        with pytest.raises(ConfigurationError, match="read_only=False"):
+            generate_crud(CrudGatedSecret)
+        models_registry.configure(features=frozenset(set(ALL_FEATURES) - {"organizations"}))
+        generate_crud(CrudGatedSecret)  # the field does not exist with the feature off
+    finally:
+        models_registry.unregister("CrudGatedSecret")

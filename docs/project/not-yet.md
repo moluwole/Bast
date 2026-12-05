@@ -21,9 +21,8 @@ For each, the way to get the result today.
 
 | Bast does not have | Use instead |
 |---|---|
-| **A middleware API.** Bast has no hook of its own for running your code around every request. | Put the behaviour in the pipeline (a [policy](../policies.md), an [action](../actions.md)), in a reverse proxy in front (see [Reverse proxy and HTTPS](../deployment/reverse-proxy.md)), or wrap the app in standard ASGI middleware served by Granian directly (see [Wrapping the ASGI app](../architecture/extension-points.md#wrapping-the-asgi-app); `panther run` cannot serve a wrapped app). |
-| **CORS handling.** No CORS headers; a preflight request gets a 405. | Answer preflight requests and add the headers at the proxy, or wrap the app in Starlette's `CORSMiddleware` (see [Wrapping the ASGI app](../architecture/extension-points.md#wrapping-the-asgi-app)). |
-| **Rate limiting**, including on login, registration and password reset. | Limit at the proxy or load balancer. |
+| **CORS handling.** No CORS headers; a preflight request gets a 405. | Add Starlette's `CORSMiddleware` as request middleware, `Middleware(CORSMiddleware, ...)` (see [Middleware](../features/middleware.md#what-builds-on-this)), or answer preflight requests and add the headers at the proxy. |
+| **Rate limiting**, including on login, registration and password reset. | Limit at the proxy or load balancer, or write your own [middleware](../features/middleware.md). |
 | **Sessions and cookies.** | Bearer tokens: a short-lived access token and a rotating refresh token, or an API key. See [Auth](../features/auth.md). |
 | **OAuth or single sign-on.** | The `auth` feature has its own accounts (email and password) and API keys. Federated login is not provided. |
 | **Email verification.** Registering does not send a confirmation mail. | Password reset by mail exists (with `mail` on). Anything beyond that is yours to build in an action. |

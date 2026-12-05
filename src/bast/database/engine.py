@@ -180,7 +180,8 @@ def _refuse_a_slash_in_the_user_name(raw: str) -> None:
     """Refuse `us/er:pw@h/db`: a `/` in the user name ends the authority early, so SQLAlchemy reads host
     `us`, no user name, and database `er:pw@h/db` (the password, shown in a connect error). With no user
     name read, refused when an `@` lands in the host, the database or a query key, or the database holds a
-    `:` (the `user:password` shape: `us/er:Zq9?Sec@h/db` is database `er:Zq9`, `us/er:Zq9Sec` has no `@`), or a query key holds one (`us/e?r:Zq9Sec=x@h/db`).
+    `:` (the `user:password` shape: `us/er:Zq9?Sec@h/db` is database `er:Zq9`, `us/er:Zq9Sec` has no `@`),
+    or a query key holds one (`us/e?r:Zq9Sec=x@h/db`).
     Never for an `@` in a query value, so `h/db?application_name=a/b@c` is fine, as is any URL with a user
     name. Server databases only, and strings only (a `URL` object is already parsed).
 

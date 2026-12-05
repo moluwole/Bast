@@ -431,6 +431,43 @@ async def test_without_organizations_the_cap_is_per_user(roleshop: Bast, monkeyp
     assert (await create(roleshop, ada, name="after-revoke")).status_code == 200
 
 
+# --- creating a token clears the caller's own expired ones --------------------------------------------------
+
+
+async def test_an_expired_tokens_name_can_be_reused(shop: Bast, world: World) -> None:
+    headers = user(world.ada, world.org_a)
+    old = (await create(shop, headers, name="laptop")).json()["id"]
+    await expire_one(old)
+    again = await create(shop, headers, name="laptop")
+    assert again.status_code == 200, again.text
+    [row] = await rows(name="laptop")  # the expired one is gone (SQLite may hand its id to the new row)
+    assert row.prefix == again.json()["prefix"]
+
+
+async def test_create_deletes_only_the_callers_expired_rows_in_this_organization(shop: Bast, world: World) -> None:
+    from tests.support.mcp_tokens import make_token
+
+    past = datetime.now(UTC) - timedelta(days=1)
+    await make_token(world.ada, world.org_a, name="mine", expires_at=past)
+    await make_token(world.ada, world.org_a, name="forever", expires_at=None)
+    await make_token(world.ada, world.org_b, name="other-org", expires_at=past)
+    await make_token(world.bo, world.org_a, name="bos", expires_at=past)
+    assert (await create(shop, user(world.ada, world.org_a), name="fresh")).status_code == 200
+    assert sorted(r.name for r in await rows()) == ["bos", "forever", "fresh", "other-org"]
+
+
+async def test_without_organizations_create_deletes_own_expired_rows(roleshop: Bast) -> None:
+    ada_id, bo_id = await _two_users()
+    ada = user(ada_id, None)
+    old = (await create(roleshop, ada, name="old")).json()["id"]
+    theirs = (await create(roleshop, user(bo_id, None), name="old")).json()["id"]
+    await expire_one(old)
+    await expire_one(theirs)
+    assert (await create(roleshop, ada, name="old")).status_code == 200
+    assert [r.id for r in await rows(id=theirs)] == [theirs]
+    assert await rows(id=old) == []
+
+
 # --- the cap over GraphQL, and at 1 -----------------------------------------------------------------------
 
 

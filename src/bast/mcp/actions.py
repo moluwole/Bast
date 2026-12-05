@@ -43,6 +43,8 @@ class CreateMcpToken(Action):
 
     You may hold at most `MCP_TOKEN_MAX_PER_USER` live (unexpired) tokens in the organization (per user, when there are
     none); at the cap the call is refused with `validation_error` until you revoke one. Expired tokens do not count.
+    Creating a token first deletes your own expired tokens in this organization (so their names can be reused and they
+    leave the list); other users' tokens, other organizations' and tokens without an expiry are never touched.
     The check is not atomic: concurrent creates just under the cap can all succeed, overshooting it by the number of
     racing requests. That is accepted: the cap bounds abuse, it is not an accounting guarantee."""
 
@@ -53,12 +55,14 @@ class CreateMcpToken(Action):
     async def handle(
         self, ctx: Context, name: Name, expires_in_days: Annotated[int, Field(ge=1, le=3650)] | None = None
     ) -> dict[str, Any]:
+        now = utcnow()
+        for expired in await McpToken.where(**_own(ctx), expires_at__lte=now).get():
+            await expired.delete()
         if await McpToken.where(**_own(ctx), name=name).first() is not None:
             raise InvalidInput(
                 "You already have a token with this name", details={"name": "You already have a token with this name"}
             )
         cap = get_settings().mcp_token_max_per_user
-        now = utcnow()
         live = await McpToken.where(**_own(ctx), expires_at__isnull=True).count()
         live += await McpToken.where(**_own(ctx), expires_at__gt=now).count()
         if live >= cap:

@@ -14,13 +14,17 @@
     orders = await OrderFactory.create_batch(3, org=org) # each with its own customer
 
 A default is a plain value (copied for each record), a `Sequence`, a `SubFactory` (a belongs-to) or a
-callable taking a read-only mapping of the fields resolved so far, in declaration order. Overrides
-replace the defaults and are used as given. A name that is no field or relation of the model is a
-TypeError, at class definition for the defaults and at the call for the overrides. No data library
+callable taking a read-only mapping of the fields resolved so far, in declaration order: a callable
+class attribute (a lambda, or a function defined elsewhere) is always a computed default. Methods
+written in the factory body (`def`, `@classmethod`, `@staticmethod`, `@property`) are helpers, not
+defaults. Overrides replace the defaults and are used as given. A name that is no field or belongs-to
+relation of the model is a TypeError, at class definition for the defaults and at the call for the
+overrides. No data library
 is involved: values come from sequences and callables you write.
 """
 
 import copy
+import inspect
 import weakref
 from collections.abc import Callable, Mapping
 from types import MappingProxyType
@@ -70,7 +74,10 @@ class Factory[M: Model]:
         declared: dict[str, Any] = {}
         for klass in reversed(cls.__mro__):
             if klass is not Factory and issubclass(klass, Factory):
-                declared.update({name: value for name, value in vars(cast(type, klass)).items() if not name.startswith("_")})
+                owner = cast(type, klass)
+                declared.update(
+                    {name: value for name, value in vars(owner).items() if not name.startswith("_") and not _is_helper(owner, value)}
+                )
         cls._declared = declared
         info = model.__bast__
         relations = {name for name, relation in info.declared_relations.items() if relation.kind == "belongs_to"}
@@ -149,10 +156,10 @@ class Factory[M: Model]:
     @classmethod
     def _check_overrides(cls, overrides: Mapping[str, Any]) -> None:
         info = cls._model.__bast__
-        allowed = set(info.declared_fields) | set(info.declared_relations) | {"id", "created_at", "updated_at"}
+        allowed = set(info.declared_fields) | {name for name, relation in info.declared_relations.items() if relation.kind == "belongs_to"}
         unknown = sorted(set(overrides) - allowed)
         if unknown:
-            raise TypeError(f"{cls._model.__name__} has no field(s) {', '.join(unknown)}")
+            raise TypeError(f"{cls._model.__name__} has no field or belongs-to relation {', '.join(unknown)}")
 
     @classmethod
     def _plan(cls, overrides: Mapping[str, Any]) -> list[tuple[str, Any]]:
@@ -168,6 +175,18 @@ class Factory[M: Model]:
 class _Override:
     def __init__(self, value: Any) -> None:
         self.value = value
+
+
+def _is_helper(klass: type, value: Any) -> bool:
+    """A method on the factory, not a default: a classmethod, staticmethod, property, or a function
+    written with `def` in the class body. A lambda, or a function defined elsewhere, is a default."""
+    if isinstance(value, (classmethod, staticmethod, property)):
+        return True
+    return (
+        inspect.isfunction(value)
+        and value.__name__ != "<lambda>"
+        and value.__qualname__ == f"{klass.__qualname__}.{value.__name__}"
+    )
 
 
 def _resolve(default: Any, n: int, resolved: Mapping[str, Any]) -> Any:

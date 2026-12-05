@@ -151,6 +151,53 @@ def test_unknown_attribute_fails_at_class_definition() -> None:
             name = SubFactory(CustomerFactory)
 
 
+def test_helper_methods_are_not_defaults() -> None:
+    class HelperFactory(Factory[Customer]):
+        name = "Grace"
+        email = lambda f: f"{f['name']}@x.test"  # noqa: E731  # a lambda is still a computed default
+
+        def shout(self) -> str:
+            return "hi"
+
+        @classmethod
+        def vip(cls) -> Customer:
+            return cls.build(nickname="vip")
+
+        @staticmethod
+        def domain() -> str:
+            return "x.test"
+
+        @property
+        def label(self) -> str:
+            return "label"
+
+    customer = HelperFactory.vip()
+    assert (customer.name, customer.email, customer.nickname) == ("Grace", "Grace@x.test", "vip")
+    assert HelperFactory.domain() == "x.test"
+
+
+def test_a_function_defined_elsewhere_is_a_computed_default() -> None:
+    def make_email(f: object) -> str:
+        return "made@x.test"
+
+    class ElsewhereFactory(Factory[Customer]):
+        name = "Grace"
+        email = make_email
+
+    assert ElsewhereFactory.build().email == "made@x.test"
+
+
+def test_overrides_are_limited_to_fields_and_belongs_to_relations() -> None:
+    for name in ("id", "created_at", "updated_at"):
+        with pytest.raises(TypeError, match=name):
+            CustomerFactory.build(**{name: 1})
+    with pytest.raises(TypeError, match="items"):  # a has-many relation
+        OrderFactory.build(items=[])
+    assert OrderFactory.build(customer_id=7).customer_id == 7
+    parent = CustomerFactory.build()
+    assert OrderFactory.build(customer=parent).customer is parent
+
+
 async def test_org_scoped_model_without_org_raises(database: Database) -> None:
     with pytest.raises(ValueError, match=r"Customer belongs to an organization: pass org="):
         await CustomerFactory.create()

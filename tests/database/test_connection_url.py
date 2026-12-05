@@ -7,6 +7,12 @@ environment), the pool timeout, and the lock-timeout warning (final fix wave D1-
   user part or in `odbc_connect` (the URL parser and the ODBC driver disagree on where it ends).
 - `DATABASE_POOL_TIMEOUT` reaches the pool. PostgreSQL and SQL Server without `DATABASE_LOCK_TIMEOUT`
   log a warning when the app starts.
+- A URL the parser cannot read (a non-numeric port: `h:5432#/db`, `h:abc/db`) is refused by
+  `connection_url` itself as one ConfigurationError that carries no URL text (not SQLAlchemy's
+  ValueError, and no `__cause__` or `__context__`), so the migration environment is covered too.
+- A `/` in the user name (`us/er:pw@h/db`) makes the URL parser read the password into the database
+  name (shown in a connect error): refused with the ambiguous-user-part message when no user name is
+  read and an `@` lands in the host, database or a query key. An `@` in a query value is fine.
 """
 
 import logging
@@ -20,7 +26,7 @@ from sqlalchemy.engine import make_url
 
 from bast import Bast
 from bast.database import Database
-from bast.database.engine import connection_url, engine_options
+from bast.database.engine import connection_url, create_engine, engine_options
 from bast.errors import ConfigurationError
 from bast.settings import Settings
 
@@ -274,3 +280,104 @@ def test_an_encoded_at_in_the_password_is_fine() -> None:
 )
 def test_an_at_after_the_host_is_left_alone(url: str) -> None:
     connection_url(url)
+
+
+@pytest.mark.parametrize(
+    ("url", "secret"),
+    [
+        ("postgresql+asyncpg://u:Zq9Sec@h:5432#/db", "5432#"),
+        ("postgresql+asyncpg://u:Zq9Sec@h:abc/db", "abc"),
+        ("mysql+asyncmy://u:Zq9Sec@h:abc/db", "abc"),
+        ("mssql+aioodbc://u:Zq9Sec@h:5432#x/db?driver=ODBC+Driver+18+for+SQL+Server", "5432#"),
+    ],
+)
+def test_a_non_numeric_port_is_one_configuration_error_that_shows_nothing(url: str, secret: str) -> None:
+    for call in (connection_url, create_engine, lambda u: Database(u, Settings())):
+        with pytest.raises(ConfigurationError, match="could not be read as a database URL") as refused:
+            call(url)
+        exc = refused.value
+        assert url not in str(exc) and "Zq9Sec" not in str(exc) and secret not in str(exc)
+        assert exc.__cause__ is None and exc.__context__ is None
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "postgresql+asyncpg://us/er:Zq9Sec@h/db",
+        "postgresql+asyncpg://us/er@h/db",
+        "postgresql+asyncpg://us/er:Zq9Sec@h:5432/db",
+        "mysql+asyncmy://us/er:Zq9Sec@h/db",
+        "mssql+aioodbc://us/er:Zq9Sec@h/db?driver=ODBC+Driver+18+for+SQL+Server",
+        # a `?` or `#` in the password too, and no `@` at all: the database name is `user:password`-shaped
+        "postgresql+asyncpg://us/er:Zq9?Sec@h/db",
+        "postgresql+asyncpg://us/er:Zq9?x=1@h/db",
+        "postgresql+asyncpg://us/er:pZq9?Sec=x@db.internal/app",
+        "postgresql+asyncpg://us/er:Zq9#Sec@h/db",
+        "postgresql+asyncpg://us/er:Zq9Sec",
+        # the password tail becomes a query key (a connect keyword argument, shown in its error)
+        "postgresql+asyncpg://us/e?r:Zq9Sec=x@h/db",
+        "postgresql+asyncpg://us/e?r:Zq9?Sec=x@h/db",
+    ],
+)
+def test_a_slash_in_the_user_name_is_refused(url: str) -> None:
+    with pytest.raises(ConfigurationError, match="percent-encode") as refused:
+        connection_url(url)
+    assert "Zq9Sec" not in str(refused.value) and url not in str(refused.value)
+    assert "'/'" in str(refused.value)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "postgresql+asyncpg://h/db?application_name=a/b@c",
+        "postgresql+asyncpg://u:p@h/db?application_name=a%40b",  # a raw `@` here is refused (#71, T2-F3)
+        "sqlite+aiosqlite:///dir/x@y.db",
+        "postgresql+asyncpg://h/db?options=-c a:b",
+        "oracle+oracledb://h:1521/?service_name=x",
+        "mssql+aioodbc://h/db?odbc_connect=DRIVER%3D%7BODBC+Driver+18%7D%3BSERVER%3Dh%3BUID%3Du%3BPWD%3Dp",
+    ],
+)
+def test_an_at_in_a_query_value_or_a_file_name_is_not_read_as_a_slash_in_the_user(url: str) -> None:
+    connection_url(url)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        # #73 and #71 together: a '/' in the user name and a second unencoded '@'
+        "postgresql+asyncpg://us/er:Zq9Sec@h@x/db",
+        "mysql+asyncmy://us/er:Zq9@Sec@h/db",
+        # a '/' in the user name and a non-numeric port
+        "postgresql+asyncpg://us/er:Zq9Sec@h:abc/db",
+        # a non-numeric port and an '@' in a query value
+        "postgresql+asyncpg://u:Zq9Sec@h:abc/db?application_name=a@b",
+        "postgresql+asyncpg://u:Zq9Sec@h:abc?application_name=a@b",
+        "mssql+aioodbc://u:Zq9Sec@h:5432#x/db?app=a@b",
+        # a non-numeric port and a query credential that SQLAlchemy reads as a user part (T2-F4)
+        "postgresql+asyncpg://h:abc/db?password=Zq9Sec@x",
+        "postgresql+asyncpg://h:abc#?password=Zq9Sec@x",
+        # a non-numeric port with an encoded '@' still fails as unreadable
+        "postgresql+asyncpg://u:Zq9Sec@h:abc/db?application_name=a%40b",
+    ],
+)
+def test_the_url_refusals_of_both_fixes_hold_together(url: str) -> None:
+    """Each is refused by one fix or the other, whichever check runs first: a ConfigurationError that
+    shows nothing of the URL and carries no exception context (which would hold the URL text)."""
+    for call in (connection_url, create_engine):
+        with pytest.raises(ConfigurationError) as refused:
+            call(url)
+        exc = refused.value
+        assert url not in str(exc) and "Zq9" not in str(exc) and "abc" not in str(exc)
+        assert exc.__cause__ is None and exc.__context__ is None
+
+
+def test_an_encoded_slash_in_the_user_name_works() -> None:
+    parsed = connection_url(f"postgresql+asyncpg://{quote_plus('us/er')}:{quote_plus('p/w@x')}@h/db")
+    assert (parsed.username, parsed.password, parsed.host, parsed.database) == ("us/er", "p/w@x", "h", "db")
+
+
+def test_a_parsed_url_object_is_not_second_guessed() -> None:
+    from sqlalchemy.engine import URL
+
+    url = URL.create("postgresql+asyncpg", host="h", database="d@b")
+    assert connection_url(url).database == "d@b"

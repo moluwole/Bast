@@ -23,9 +23,10 @@ the wrong host, or show part of the password in a connection error. SQLite URLs 
 
 - A raw `@` in a query value must now be written as `%40`: write
   `postgresql+asyncpg://u:p@h/db?application_name=a%40b`, not `...application_name=a@b`.
-- A user name or password that contains `#`, `?` or `@` is refused unless percent-encoded: `u:a#b@h/db`
-  becomes `u:a%23b@h/db`, and an Azure-style `user@server` becomes `user%40server`. Running
-  `urllib.parse.quote_plus` on the whole user name and the whole password always works.
+- A user name or password that contains `#`, `?` or `@`, or a user name that contains `/`, is refused
+  unless percent-encoded: `u:a#b@h/db` becomes `u:a%23b@h/db`, and an Azure-style `user@server` becomes
+  `user%40server`. Running `urllib.parse.quote_plus` on the whole user name and the whole password
+  always works.
 - For SQL Server's `odbc_connect`, use three slashes (`mssql+aioodbc:///?odbc_connect=...`).
 
 The error names what to change and never shows the URL. See

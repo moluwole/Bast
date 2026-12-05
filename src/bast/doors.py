@@ -15,7 +15,7 @@ from bast._action_chain import ActionCall, run_chain
 from bast._context import ANONYMOUS, Via, caller_lookup
 from bast.actions import ActionSpec, runs_with
 from bast.errors import BastError, ConfigurationError, InvalidInput, PolicyDenied, Unauthenticated
-from bast.hooks import AuditRecord, Caller, CallerDenied, CallerStep, get_hooks
+from bast.hooks import AuditRecord, Caller, CallerDenied, CallerStep, CredentialRefused, get_hooks
 from bast.pipeline import run_action
 from bast.serialization import to_jsonable
 from bast.settings import Settings
@@ -76,7 +76,7 @@ async def resolve_caller(
         return Caller()  # no caller step installed: an anonymous caller in no organization
     if is_public(spec):
         caller = await run_caller_steps(spec, without_organization(headers, settings), steps)
-        return Caller(caller.actor, None)
+        return Caller(caller.actor, None, credential=caller.credential)
     return await run_caller_steps(spec, headers, steps)
 
 
@@ -128,8 +128,10 @@ async def audit_refused_caller(
 
     Recorded as "denied": a PolicyDenied (e.g. an organization header naming an organization the
     caller is not a member of), and an Unauthenticated when credentials were presented (a bad token
-    or API key). The actor is who the caller turned out to be, else anonymous; no organization was
-    entered, so the entry has none, and its inputs hold only the organization claimed by the header.
+    or API key). The actor is who the caller turned out to be, else anonymous. The credential is the
+    name of a credential that was found and whose secret matched (`CallerDenied.credential`,
+    `CredentialRefused`), else None. No organization was entered, so the entry has none, and its
+    inputs hold only the organization claimed by the header.
     The request's own inputs were never read. Written through the audit hook; nothing without one.
     """
     sink = get_hooks().audit
@@ -142,6 +144,7 @@ async def audit_refused_caller(
     else:
         return
     actor = exc.actor if isinstance(exc, CallerDenied) else ANONYMOUS
+    credential = exc.credential if isinstance(exc, CallerDenied | CredentialRefused) else None
     entry = AuditRecord(
         actor=actor,
         organization_id=None,
@@ -151,6 +154,7 @@ async def audit_refused_caller(
         inputs={"claimed_organization": headers.get(settings.organization_header)},
         outcome="denied",
         error=error,
+        credential=credential,
     )
     await asyncio.shield(sink.record(entry))  # cancelling the request must not lose the entry
 
@@ -179,7 +183,8 @@ async def run_served(
     entries = get_hooks().action_middleware
     if not entries:
         return await run_action(
-            spec, raw, actor=caller.actor, organization_id=caller.organization_id, via=via, render=render
+            spec, raw, actor=caller.actor, organization_id=caller.organization_id, via=via, render=render,
+            credential=caller.credential,
         )
     call = ActionCall(
         action=spec.name,
@@ -192,6 +197,9 @@ async def run_served(
     )
 
     def action() -> Any:
-        return run_action(spec, raw, actor=caller.actor, organization_id=caller.organization_id, via=via, render=render)
+        return run_action(
+            spec, raw, actor=caller.actor, organization_id=caller.organization_id, via=via, render=render,
+            credential=caller.credential,
+        )
 
     return await run_chain(entries, call, action, mutates=spec.mutates)

@@ -10,8 +10,9 @@ the app for migrations):
    a kernel-only app); `config_package` names another package to read (`"myshop.config"`), and is
    where the `jobs` feature reads `config/schedule.py` from. Features given in code without a
    `config_package` read no schedule (no file is imported from the working directory). `bast.modules.resolve` checks them (known names, dependencies, installed
-   packages, the settings each module needs); any problem is a `ConfigurationError`. The settings
-   then become the process-wide settings. `middleware` and `action_middleware` are read the same
+   packages, the settings each module needs); any problem is a `ConfigurationError`, as is
+   `mcp_caller_steps` (the MCP door's own caller steps) without `mcp`. The settings then become the
+   process-wide settings. `middleware` and `action_middleware` are read the same
    way, each independently: the given list (`[]` is none), else the same name in the config
    package's `app.py` (nothing when features were given in code without a `config_package`).
 3. The enabled modules' packages are imported (`bast.auth` registers the built-in account models,
@@ -68,6 +69,7 @@ from bast.doors import served
 from bast.errors import ConfigurationError
 from bast.graphql import PATH as GRAPHQL_PATH
 from bast.graphql import GraphQLApp, build_schema
+from bast.hooks import CallerStep
 from bast.middleware import Middleware, request_middleware, wrap
 from bast.middleware import action_middleware as _action_middleware
 from bast.modules import import_packages, install_modules, resolve
@@ -106,6 +108,9 @@ class Bast:
     specs: tuple[ActionSpec, ...]
     """Every action this app serves, collected once at build; each door is generated from these."""
     graphql_schema: strawberry.Schema
+    mcp_caller_steps: tuple[CallerStep, ...] | None
+    """The caller steps the MCP door runs instead of its own (the personal token step, then the REST steps);
+    None: its own. With `organizations`, REST's organization rules still run after them."""
     config_package: str | None
     """The package `config/schedule.py` is read from (with the `jobs` feature): the one the features
     came from, or the one given; None when the features were given in code without one, and then
@@ -122,6 +127,7 @@ class Bast:
         config_package: str | None = None,
         middleware: Iterable[object] | None = None,
         action_middleware: Iterable[object] | None = None,
+        mcp_caller_steps: Sequence[CallerStep] | None = None,
     ) -> None:
         self.settings = settings if settings is not None else get_settings()
         if features is None:
@@ -130,6 +136,9 @@ class Bast:
         else:
             self.config_package = config_package
         self.features = resolve(features, self.settings)
+        if mcp_caller_steps is not None and "mcp" not in self.features:
+            raise ConfigurationError("mcp_caller_steps needs the 'mcp' feature")
+        self.mcp_caller_steps = None if mcp_caller_steps is None else tuple(mcp_caller_steps)
         if (middleware is None or action_middleware is None) and self.config_package is not None:
             configured, configured_action = find_middleware(self.config_package)
             middleware = configured if middleware is None else middleware

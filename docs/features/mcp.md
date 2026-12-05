@@ -4,8 +4,9 @@ The `mcp` feature serves **the actions you mark as tools to AI clients** over
 [MCP](https://modelcontextprotocol.io) (the Model Context Protocol) at `/mcp`, next to `/api` and
 `/graphql`. A tool call runs through the same pipeline as a REST call: the same caller, organization,
 policy, transaction, audit entry and events. An agent that connects acts as exactly the person (or
-API key) whose credentials it holds, with no more rights. It works with any MCP client that speaks
-Streamable HTTP; none is special-cased.
+API key) whose credentials it holds, with no more rights; with `auth` on, a person can give it a
+[personal MCP token](mcp-tokens.md). It works with any MCP client that speaks Streamable HTTP; none is
+special-cased.
 
 Read [AI safety](../ai-safety.md) before you mark anything.
 
@@ -18,8 +19,11 @@ features = ["database", "auth", "organizations", "audit", "mcp"]
 
 Needs: nothing in `features` beyond `"mcp"`. A tool that reads or writes records needs `database`,
 and callers other than anonymous ones need `auth` (and `organizations` for tenancy), exactly as on REST.
+Personal MCP tokens need `auth` as well, and add one table, `bast_mcp_tokens` (see
+[Personal MCP tokens](mcp-tokens.md)).
 `pip install "Bast[mcp]"` installs the official MCP SDK; without it, startup stops with
-`'mcp' needs: pip install 'Bast[mcp]'`. There are no settings. The path, `/mcp`, is fixed.
+`'mcp' needs: pip install 'Bast[mcp]'`. The only setting is `MCP_TOKEN_DEFAULT_TTL_DAYS`, for personal
+tokens. The path, `/mcp`, is fixed.
 
 With `mcp` off, nothing is imported, mounted or checked.
 
@@ -95,8 +99,11 @@ returns nothing).
 Point any Streamable HTTP MCP client at `https://<host>/mcp`. The URL is exactly `/mcp`, with no trailing
 slash: `/mcp/` is a `404`. Send the credentials as on REST, in HTTP headers on every request:
 
-- `Authorization: Bearer <access token>`, or `X-API-Key: <key>` (not both), and
+- `Authorization: Bearer <access token>`, or `Authorization: Bearer <personal MCP token>` (see
+  [Personal MCP tokens](mcp-tokens.md)), or `X-API-Key: <key>` (never an `Authorization` and an
+  `X-API-Key` header together), and
 - with `organizations` on, the organization header (`X-Organization` unless `ORGANIZATION_HEADER` changes it).
+  A personal token already names its organization, so the header is optional with one.
 
 How the door answers:
 
@@ -134,8 +141,10 @@ A body over 4 MiB gets `413`.
 
 An audited tool call is an audit entry like any other, with `via = "tool"`, so an agent's changes are told
 apart from a person's REST calls. A refused caller (bad credentials) is audited too. The actor is the
-caller's own: the user or API key, never a separate "agent" actor. Bast has no per-token record yet, so
-the entry does not say which AI client was used. See [Audit](audit.md).
+caller's own: the user or API key, never a separate "agent" actor (for an expired token or an inactive user
+the actor is anonymous). For a call made with a personal MCP token, the entry's `credential` column holds the
+token's name ("Claude on my laptop"), so you can tell which client acted; for any other call `credential` is
+empty. [Personal MCP tokens](mcp-tokens.md#audit) says which refusals record the name. See [Audit](audit.md).
 
 ## Security considerations
 
@@ -158,8 +167,8 @@ the entry does not say which AI client was used. See [Audit](audit.md).
 
 A mutating tool runs straight away: there is **no approval step** and no pending requests, and no
 read-only or per-tool permission on a credential. MCP resources and prompts are not served, only tools.
-OAuth sign-in for MCP clients and personal MCP tokens are the next unit; until then a client needs an
-access token or API key, which you create as you would for REST. See [AI safety](../ai-safety.md) for
+OAuth sign-in for MCP clients is the next unit; until then a client needs a
+[personal MCP token](mcp-tokens.md), an access token or an API key. See [AI safety](../ai-safety.md) for
 what to mark and what to keep off the door.
 
 ## Common errors
@@ -177,7 +186,11 @@ what to mark and what to keep off the door.
 
 ## Settings
 
-None. The path is fixed at `/mcp`. The door reads `APP_URL` (for the `Origin` check) and, with
+| Setting | Default | Meaning |
+|---|---|---|
+| `MCP_TOKEN_DEFAULT_TTL_DAYS` | `90` | days a [personal MCP token](mcp-tokens.md) lasts when created without `expires_in_days` (`mcp` with `auth`); must be 1 to 3650 |
+
+The path is fixed at `/mcp`. The door also reads `APP_URL` (for the `Origin` check) and, with
 `organizations` on, `ORGANIZATION_HEADER`.
 
 ## Related
@@ -186,4 +199,5 @@ None. The path is fixed at `/mcp`. The door reads `APP_URL` (for the `Origin` ch
   `Action.tool_description`).
 - Concepts: [AI safety](../ai-safety.md), [the action pipeline](../architecture/action-pipeline.md),
   [REST and GraphQL doors](../architecture/doors.md), [actions](../actions.md), [models](../models.md).
-- Features: [auth](auth.md), [organizations](organizations.md), [audit](audit.md).
+- Features: [personal MCP tokens](mcp-tokens.md), [auth](auth.md), [organizations](organizations.md),
+  [audit](audit.md).

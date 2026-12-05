@@ -286,6 +286,11 @@ the scan.
   `migration:rollback` and `migration:reset` print a warning (once, on stderr) before they apply a
   revision, and `panther organizations:backfill` prints it when it writes its migration. On PostgreSQL,
   SQLite and SQL Server a failed migration rolls back whole.
+- **SQLite never hands out a deleted row's id again.** Bast creates its tables with `AUTOINCREMENT`, so
+  PostgreSQL, MySQL, MariaDB, SQL Server and SQLite all behave the same: a new row never takes the id
+  of a deleted one (a revoked API key's id never goes to a later key). A SQLite table made by an older
+  release keeps reusing ids until you rebuild it: see
+  [`UPGRADE.md`](https://github.com/moluwole/Bast/blob/main/UPGRADE.md#unreleased).
 - **CockroachDB (best-effort)** can end a transaction with a serialization error (SQLSTATE `40001`)
   that the client is expected to retry. Bast does not retry it for you: the request fails, so retry it
   from the client. Jobs go through the usual job retries.

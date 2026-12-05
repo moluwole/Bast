@@ -428,6 +428,9 @@ organization, puts every existing row and every user into it and makes the new c
 `NOT NULL`. Each user becomes a member: a user with no app-wide roles becomes `member`, and a
 user with several app-wide roles collapses to one (`owner` if held, else `admin`, else the first by name), which the migration
 prints as it runs. The `user_roles` table is dropped. Review the generated migration before running it.
+With `auth` and `mcp` on, existing [personal MCP tokens](#signing-in-an-agent) move into the new organization and
+keep working: the migration dates each new membership to its user's `created_at`, so no token counts as older
+than its user's membership.
 
 ## `audit`
 
@@ -1720,7 +1723,9 @@ curl -s localhost:8000/api/auth/mcp-tokens -H "Authorization: Bearer $TOKEN" -H 
 {"id": 3, "name": "Claude on my laptop", "prefix": "aB3dE5fG", "expires_at": "2027-03-04T09:15:00Z", "organization_id": 1, "token": "bast_mcp_aB3dE5fG_<32 letters and digits>"}
 ```
 
-Illustrative values. `name` is required (the audit log shows it); `expires_in_days` is optional, from 1 to
+Illustrative values. `name` is required (the audit log shows it) and is unique among your own tokens in the
+organization (among all your own tokens with `organizations` off): a duplicate is refused with
+`validation_error` on `name`, and a name can be reused after its token is revoked. `expires_in_days` is optional, from 1 to
 3650, and a token without it never expires. **The `token` is in this response only.** Bast stores a hash and
 the first eight characters (`prefix`), so a lost token cannot be shown again: revoke it and create another.
 Only a signed-in user can create tokens; an API key cannot. The same action is a GraphQL mutation.
@@ -1751,7 +1756,9 @@ expect to outgrow.
 - Send it alone: with an `X-API-Key` header as well, the call is refused with `validation_error`.
 
 **What cuts a token off.** On the next call after any of: the token is revoked, it expires, the user is
-deactivated, or the user leaves the organization. Leaving cuts a token off for good: a token counts only for a
+deactivated, or the user leaves the organization. Leaving means the `Membership` row is deleted: the rule
+below relies on that. Bast has no built-in remove-member action, so an app that "removes" a member by changing
+their role or by soft-deleting the row leaves that person's tokens working. Leaving cuts a token off for good: a token counts only for a
 membership no newer than the token, so when the user rejoins, their old tokens stay refused and they must
 create new ones. The caller then gets `unauthenticated` ("Invalid MCP token";
 nothing says whether the token was unknown, expired or its user inactive) or, for a former member, `forbidden`.
@@ -1823,8 +1830,9 @@ the entry's `credential` column holds the token's name ("Claude on my laptop"), 
 client acted, including for public actions when `audit` is on; for any other call `credential` is empty. A refused call records the token's name once the token's secret
 matched: an expired token, an inactive user, the wrong organization header, or a user who is not a member.
 A refusal where no token matched (an unknown token, a wrong secret) records no credential.
-Revoking a token deletes it, but its name stays in the entries it already wrote. Name tokens after the
-client and the person, since the audit log shows only the name.
+Revoking a token deletes it, but its name stays in the entries it already wrote, and so is subject to your
+audit retention. Name tokens after the client, and avoid personal data in a name where you can, since the audit
+log shows only the name.
 
 ### Not built yet
 

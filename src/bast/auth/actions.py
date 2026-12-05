@@ -29,7 +29,7 @@ from functools import cache
 from typing import Annotated, Any, Final, cast
 
 from pydantic import AfterValidator, Field, StringConstraints
-from sqlalchemy import CursorResult, Select, or_, select, update
+from sqlalchemy import CursorResult, Select, delete, or_, select, update
 
 from bast.actions import Action
 from bast.database.dialect import for_update
@@ -591,6 +591,23 @@ async def locked_api_key(ctx: Context, key_id: int) -> ApiKey | None:
     return (await ctx.session.execute(statement)).scalars().first()
 
 
+async def _delete_api_key(ctx: Context, key: ApiKey) -> None:
+    """Delete this key, scoped to the keys the caller manages; NotFound (rolling the action back) unless
+    exactly this row went.
+
+    The row lock of `locked_api_key` makes a concurrent revoke or rotate wait and then find the key gone on
+    databases with row locks; this guard covers those without (SQLite), where every racer read the key and
+    only the first delete removes it. The secret hash is matched too, so a key that has since taken a
+    freed id on SQLite is never deleted in the old key's place."""
+    table = ApiKey.__table__
+    scope = [table.c[name] == value for name, value in _api_key_scope(ctx).items()]
+    result = await ctx.session.execute(
+        delete(table).where(table.c.id == key.id, table.c.secret_hash == key.secret_hash, *scope)
+    )
+    if cast(CursorResult[Any], result).rowcount != 1:
+        raise NotFound("API key not found")
+
+
 def _check_owner_key(ctx: Context, key: ApiKey, verb: str) -> None:
     """Only an owner may act on an owner's key: an admin must not be able to cut off, or replace, an owner."""
     if key.role == "owner" and not ctx.actor.has_role("owner"):
@@ -610,7 +627,7 @@ class RevokeApiKey(Action):
         if key is None:
             raise NotFound("API key not found")
         _check_owner_key(ctx, key, "revoke")
-        await key.delete()
+        await _delete_api_key(ctx, key)
         return {"ok": True}
 
 
@@ -631,11 +648,16 @@ class RotateApiKey(Action):
         organization_id: int | None = None
         if "organizations" in get_hooks().features:
             organization_id = cast(int, old.organization_id)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+        name, role = old.name, old.role
+        # Out of the session, so a new key that takes its id on SQLite (a concurrent revoke freed it) does
+        # not clash with it in the identity map; the guarded delete below then refuses that rotation.
+        ctx.session.expunge(old)
         # Save the new key before deleting the old one: SQLite hands the highest rowid out again once its
-        # row is gone, and a job queued by the old key would then run as the new one. Both writes are in
-        # the action's transaction, so they commit or roll back together.
-        issued = await _issue_api_key(old.name, old.role, organization_id)
-        await old.delete()
+        # row is gone, so deleting first would give the new key the old key's own id. That is all this
+        # order prevents: on SQLite a later key can still take a freed id (see the API-keys how-to). Both
+        # writes are in the action's transaction, so they commit or roll back together.
+        issued = await _issue_api_key(name, role, organization_id)
+        await _delete_api_key(ctx, old)
         return issued
 
 

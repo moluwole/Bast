@@ -5,10 +5,11 @@ from typing import Any
 
 import pytest
 
-from bast._context import Actor, context, system
+from bast._context import Actor, Context, context, system
 from bast.actions import registry
 from bast.audit import AuditEntry
 from bast.auth import ApiKey, decode_access_token, resolve_request
+from bast.auth import actions as auth_actions
 from bast.auth.actions import CreateApiKey, ListApiKeys, RevokeApiKey, RotateApiKey
 from bast.auth.request import resolve_stored_api_key
 from bast.database import Database
@@ -180,10 +181,10 @@ async def test_rotate_is_atomic(database: Database, settings: Settings, monkeypa
     owner_id, org_id = await _owner_org()
     old = await _create_key(owner_id, org_id, "ci", "clerk")
 
-    async def failing_delete(self: ApiKey) -> None:
+    async def failing_delete(ctx: Context, key: ApiKey) -> None:
         raise RuntimeError("delete failed")
 
-    monkeypatch.setattr(ApiKey, "delete", failing_delete)
+    monkeypatch.setattr(auth_actions, "_delete_api_key", failing_delete)
     with pytest.raises(RuntimeError, match="delete failed"):
         await run(RotateApiKey, {"id": old["id"]}, actor=user_actor(owner_id, "admin"), org=org_id)
     monkeypatch.undo()

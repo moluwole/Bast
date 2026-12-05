@@ -2,6 +2,7 @@
 
 import hashlib
 import hmac
+from pathlib import Path
 
 import pytest
 from pydantic import SecretStr
@@ -142,3 +143,30 @@ def test_app_startup_runs_check_keys() -> None:
     s = Settings(app_key=SecretStr(A), app_key_previous=SecretStr("short"))
     with pytest.raises(ConfigurationError, match="APP_KEY_PREVIOUS entry 1"):
         Bast(features=[], settings=s)
+
+
+def test_key_from_derives_a_purpose_key_from_a_raw_key() -> None:
+    from bast.keys import key_from
+
+    assert key_from(P1, b"bast.mail") == h(P1, b"bast.mail")
+    make(A)
+    assert key_from(A, b"x") == derived_key(b"x")
+
+
+def test_key_from_refuses_a_short_key_without_quoting_it() -> None:
+    from bast.keys import key_from
+
+    with pytest.raises(ValueError, match="at least 32 bytes") as raised:
+        key_from("short-secret", b"bast.mail")
+    assert "short-secret" not in str(raised.value)
+
+
+def test_mail_key_from_and_the_scheduler_use_the_keyring() -> None:
+    from bast import keys
+    from bast.jobs import scheduler
+    from bast.mail.sealed import KEY_LABEL, mail_key_from
+
+    assert mail_key_from(P1) == keys.key_from(P1, KEY_LABEL)
+    assert scheduler.derived_key is keys.derived_key
+    source = Path(scheduler.__file__).read_text()
+    assert "from bast.keys import" in source and "from bast.jobs.envelope import derived_key" not in source

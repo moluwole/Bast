@@ -15,15 +15,13 @@ leak, when the old key is no longer configured).
 
 import base64
 import binascii
-import hashlib
-import hmac
 import json
 import os
 from collections.abc import Sequence
 from typing import Any, Final
 
 from bast.errors import ConfigurationError
-from bast.keys import candidate_keys, derived_key
+from bast.keys import candidate_keys, derived_key, key_from
 
 KEY_LABEL: Final = b"bast.mail"
 ASSOCIATED_DATA: Final = b"bast.mail.send"
@@ -50,12 +48,7 @@ def _cipher() -> Any:
 def mail_key_from(raw_app_key: str) -> bytes:
     """The mail key derived from a raw APP_KEY an operator typed, to pass as `keys=[...]`. ValueError
     (never quoting the value) when it is shorter than the minimum APP_KEY length."""
-    from bast.modules.auth import MIN_APP_KEY_BYTES
-
-    secret = raw_app_key.encode()
-    if len(secret) < MIN_APP_KEY_BYTES:
-        raise ValueError(f"An APP_KEY is at least {MIN_APP_KEY_BYTES} bytes")
-    return hmac.new(secret, KEY_LABEL, hashlib.sha256).digest()
+    return key_from(raw_app_key, KEY_LABEL)
 
 
 def seal(data: dict[str, Any]) -> str:

@@ -36,6 +36,15 @@ def _usable(secret: str) -> bool:
     return len(secret.encode()) >= _min_bytes()
 
 
+def key_from(raw: str, label: bytes) -> bytes:
+    """The key for `label` derived from a raw secret given outside the settings (an old APP_KEY an
+    operator types to open what it sealed), exactly as the keyring derives one. ValueError, naming
+    the minimum and never the value, when it is shorter than `MIN_APP_KEY_BYTES`."""
+    if not _usable(raw):
+        raise ValueError(f"An APP_KEY is at least {_min_bytes()} bytes")
+    return _derive(raw, label)
+
+
 def previous_keys(settings: Settings) -> tuple[str, ...]:
     """The raw APP_KEY_PREVIOUS secrets, in the order listed, each stripped and empty entries dropped."""
     raw = settings.app_key_previous

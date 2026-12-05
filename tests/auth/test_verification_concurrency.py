@@ -13,7 +13,7 @@ import pytest
 
 from bast import settings as bast_settings
 from bast._context import context, system
-from bast.auth import ConfirmEmail, User
+from bast.auth import ConfirmEmail, EmailVerification, User
 from bast.database import Database
 from bast.errors import InvalidInput
 from bast.settings import Settings
@@ -52,3 +52,38 @@ async def test_concurrent_confirms_one_wins(
     assert after.email_verified is True
     assert (after.session_generation or 0) == (before.session_generation or 0) + 1  # signed out once
     assert len(outbox()) == 2  # the link, and one confirmation (the loser's rolled back)
+
+
+async def test_concurrent_registrations_both_mail_a_link(
+    database: Database, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two new accounts registering at once both get a link. Superseding earlier links reads their ids first and
+    updates by primary key: an UPDATE through the `user_id` index that matched nothing would leave a gap lock on
+    MySQL and MariaDB, and the two registrations' inserts into that gap would deadlock (1213)."""
+    monkeypatch.setattr(bast_settings, "_settings", settings.model_copy(update={"email_verification": "required"}))
+    if database.engine.dialect.name != "sqlite":
+        # Both registrations reach the insert of their link only once both have superseded earlier links: the
+        # interleaving in which gap locks taken by the supersede step would deadlock the inserts. (SQLite has
+        # one writer at a time, so there the first registration must finish before the second can write.)
+        both_superseded = asyncio.Barrier(2)
+        save = EmailVerification.save
+
+        async def save_once_both_superseded(self: EmailVerification) -> None:
+            await asyncio.wait_for(both_superseded.wait(), timeout=10)
+            await save(self)
+
+        monkeypatch.setattr(EmailVerification, "save", save_once_both_superseded)
+
+    results = await asyncio.wait_for(
+        asyncio.gather(
+            *(
+                asyncio.create_task(register(f"user{i}@example.com", f"Org {i}"), name=f"register-{i}")
+                for i in range(2)
+            ),
+            return_exceptions=True,
+        ),
+        timeout=30,
+    )
+
+    assert all(isinstance(r, dict) and r["verification"] == "sent" for r in results), results
+    assert sorted(m.to for m in outbox()) == [("user0@example.com",), ("user1@example.com",)]

@@ -1,6 +1,7 @@
 """Email verification foundation: settings, the `users.email_verified` column, the `EmailVerification` model."""
 
 import json
+import logging
 import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -289,7 +290,7 @@ async def test_confirm_served_when_off(database: Database, settings: Settings, m
 
 
 async def test_confirm_mail_failure_still_confirms(
-    database: Database, settings: Settings, monkeypatch: pytest.MonkeyPatch
+    database: Database, settings: Settings, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """The confirmation mail is a notice: one that cannot be handed over is logged, never raised."""
     _, token = await _registered_token(settings, monkeypatch)
@@ -298,7 +299,10 @@ async def test_confirm_mail_failure_still_confirms(
         raise InvalidInput("cannot send")
 
     monkeypatch.setattr("bast.mail.send", refusing)
-    assert await run(ConfirmEmail, {"token": token}) == {"ok": True}
+    with caplog.at_level(logging.ERROR, logger="bast.auth"):
+        assert await run(ConfirmEmail, {"token": token}) == {"ok": True}
+    assert "Could not queue the email verified mail: InvalidInput" in caplog.text
+    assert "cannot send" not in caplog.text
     assert (await _stored()).email_verified is True
 
 

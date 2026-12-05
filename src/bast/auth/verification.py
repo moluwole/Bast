@@ -15,14 +15,14 @@ Lock order, as everywhere: the token row (`locked_by_hash`), then the user's ref
 """
 
 import logging
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any, Final, cast
 
-from sqlalchemy import CursorResult, update
+from sqlalchemy import CursorResult, select, update
 
 from bast._context import Context, current_context
 from bast.actions import Action
-from bast.auth.actions import Token, locked_by_hash, locked_user, utcnow
+from bast.auth.actions import REVOKE_BATCH, Token, locked_by_hash, locked_user, utcnow
 from bast.auth.actions import _sign_out_everywhere  # pyright: ignore[reportPrivateUsage]  # the one sign-out
 from bast.auth.models import EmailVerification, User
 from bast.auth.tokens import hash_token, new_opaque_token
@@ -63,6 +63,25 @@ def verification_mail_body(token: str) -> str:
     )
 
 
+async def _spend_unused(ctx: Context, user_id: int, now: datetime, *, email: str | None = None) -> None:
+    """Mark the user's unused verification rows (for `email` only, when given) used at `now`.
+
+    The ids are read first and the update goes by primary key, as `_revoke_refresh_tokens` does: an UPDATE
+    through the `user_id` index makes InnoDB (MySQL, MariaDB) lock every row it scans and, when it matches
+    nothing (a new account), the gap at the end of the index. Two registrations holding that gap then
+    deadlock (1213) on each other's insert of their new row. With no ids there is no UPDATE at all."""
+    table = EmailVerification.__table__
+    unused = select(table.c.id).where(table.c.user_id == user_id, table.c.used_at.is_(None))
+    if email is not None:
+        unused = unused.where(table.c.email == email)
+    ids = (await ctx.session.execute(unused.order_by(table.c.id))).scalars().all()
+    for start in range(0, len(ids), REVOKE_BATCH):
+        batch = ids[start : start + REVOKE_BATCH]
+        await ctx.session.execute(
+            update(table).where(table.c.id.in_(batch), table.c.used_at.is_(None)).values(used_at=now)
+        )
+
+
 async def start_verification(user: User, email: str) -> None:
     """Mail `email` a new verification link for `user`, in the current action.
 
@@ -71,12 +90,7 @@ async def start_verification(user: User, email: str) -> None:
     rolling the row back with it). `email` must be an address stored in the database."""
     ctx = current_context()
     now = utcnow()
-    table = EmailVerification.__table__
-    await ctx.session.execute(
-        update(table)
-        .where(table.c.user_id == user.id, table.c.email == email, table.c.used_at.is_(None))
-        .values(used_at=now)
-    )
+    await _spend_unused(ctx, user.id, now, email=email)
     plaintext, token_hash = new_opaque_token()
     expires_at = now + timedelta(seconds=get_settings().email_verification_ttl)
     await EmailVerification(user_id=user.id, email=email, token_hash=token_hash, expires_at=expires_at).save()
@@ -127,9 +141,7 @@ class ConfirmEmail(Action):
             raise _refused()  # gone, disabled, or a token for another address (an address change: not yet served)
         user.email_verified = True
         await user.save()
-        await ctx.session.execute(
-            update(table).where(table.c.user_id == user.id, table.c.used_at.is_(None)).values(used_at=now)
-        )
+        await _spend_unused(ctx, user.id, now)
         from bast.mail import send  # only apps with the `mail` feature serve this action
 
         try:

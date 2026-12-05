@@ -57,6 +57,8 @@ class Settings(BaseSettings):
     refresh_token_ttl: int = 2_592_000
     mcp_token_default_ttl_days: int = Field(default=90, ge=1, le=3650)
     """Days a personal MCP token lasts when it is created without `expires_in_days` (1-3650; every token expires)."""
+    mcp_token_max_per_user: int = Field(default=25, ge=1, le=1000)
+    """Live (unexpired) personal MCP tokens one user may hold, per organization when there are any (1-1000)."""
     organization_header: str = "X-Organization"
     max_page_size: int = 100
     default_page_size: int = 25

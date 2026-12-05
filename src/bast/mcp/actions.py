@@ -39,7 +39,12 @@ class CreateMcpToken(Action):
     """Create a personal token for AI clients, bound to the current organization. The token is shown only in this response.
 
     A name you already use for a token in this organization is refused (`validation_error` on `name`). Every token
-    expires: after `expires_in_days` (1-3650) days, or, when that is omitted or null, `MCP_TOKEN_DEFAULT_TTL_DAYS`."""
+    expires: after `expires_in_days` (1-3650) days, or, when that is omitted or null, `MCP_TOKEN_DEFAULT_TTL_DAYS`.
+
+    You may hold at most `MCP_TOKEN_MAX_PER_USER` live (unexpired) tokens in the organization (per user, when there are
+    none); at the cap the call is refused with `validation_error` until you revoke one. Expired tokens do not count.
+    The check is not atomic: concurrent creates just under the cap can all succeed, overshooting it by the number of
+    racing requests. That is accepted: the cap bounds abuse, it is not an accounting guarantee."""
 
     policy = "mcp_tokens.manage"
     requires = ("auth", "mcp")
@@ -52,6 +57,12 @@ class CreateMcpToken(Action):
             raise InvalidInput(
                 "You already have a token with this name", details={"name": "You already have a token with this name"}
             )
+        cap = get_settings().mcp_token_max_per_user
+        now = utcnow()
+        live = await McpToken.where(**_own(ctx), expires_at__isnull=True).count()
+        live += await McpToken.where(**_own(ctx), expires_at__gt=now).count()
+        if live >= cap:
+            raise InvalidInput(f"You already have the maximum of {cap} personal MCP tokens; revoke one first")
         plaintext, prefix, secret_hash = new_mcp_token()
         days = get_settings().mcp_token_default_ttl_days if expires_in_days is None else expires_in_days
         expires_at = utcnow() + timedelta(days=days)

@@ -2,7 +2,7 @@
 
 import asyncio
 import sys
-from collections.abc import AsyncGenerator, Mapping
+from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -74,11 +74,11 @@ def error(result: CallToolResult) -> dict[str, Any]:
     return error_body
 
 
-def build_toolbox(settings: Settings) -> Bast:
+def build_toolbox(settings: Settings, action_middleware: Sequence[object] | None = None) -> Bast:
     """The toolbox app, its module imported afresh (inside the test's registry snapshots)."""
     sys.modules.pop(TOOLBOX, None)
     # Registered for good when another test module imported the toolbox at collection; the policy
     # snapshot restores it after the test.
     policies._policies.pop("toolbox.refused", None)  # pyright: ignore[reportPrivateUsage]
     kernel = settings.model_copy(update={"database_url": None, "app_key": None})
-    return Bast(modules=[TOOLBOX], features=("mcp",), settings=kernel)
+    return Bast(modules=[TOOLBOX], features=("mcp",), settings=kernel, action_middleware=action_middleware)

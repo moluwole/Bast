@@ -7,7 +7,8 @@ nginx and Caddy.
 ## What Bast does not do
 
 `panther run` serves the app with [Granian](https://github.com/emmett-framework/granian), in plain
-HTTP, and Bast has no middleware layer for you to add behaviour to. So these are not in Bast:
+HTTP. Bast has a [middleware](../features/middleware.md) API you can add some of these with, but none
+of them is built in. So these are not in Bast:
 
 | Job | What to do |
 |---|---|

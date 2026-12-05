@@ -1,6 +1,7 @@
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from bast import settings as bast_settings
 from bast.settings import Settings, configure_settings, get_settings
@@ -104,3 +105,22 @@ def test_graphql_ide_from_constructor() -> None:
     assert Settings(debug=True).graphql_ide_enabled is True
     assert Settings(debug=True, graphql_ide=False).graphql_ide_enabled is False
     assert Settings(debug=False, graphql_ide=True).graphql_ide_enabled is True
+
+
+def test_mcp_token_default_ttl_days(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Days a personal MCP token lasts when it is created without `expires_in_days`: 90, set by environment."""
+    monkeypatch.delenv("MCP_TOKEN_DEFAULT_TTL_DAYS", raising=False)
+    assert Settings().mcp_token_default_ttl_days == 90
+    for days in (1, 3650):
+        monkeypatch.setenv("MCP_TOKEN_DEFAULT_TTL_DAYS", str(days))
+        assert Settings().mcp_token_default_ttl_days == days
+
+
+@pytest.mark.parametrize("days", [0, 3651, -1])
+def test_mcp_token_default_ttl_days_out_of_range_is_refused(days: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    """There is no "never expires": 0 (or anything outside 1-3650) is refused when settings load."""
+    with pytest.raises(ValidationError, match="mcp_token_default_ttl_days"):
+        Settings(mcp_token_default_ttl_days=days)
+    monkeypatch.setenv("MCP_TOKEN_DEFAULT_TTL_DAYS", str(days))
+    with pytest.raises(ValidationError, match="mcp_token_default_ttl_days"):
+        Settings()

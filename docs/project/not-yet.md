@@ -11,7 +11,7 @@ promise or a date. If a page elsewhere in these docs describes something as work
 | **Notifications** (a feature for telling users about events, on top of mail and jobs) | Nothing. Send [mail](../features/mail.md) from an action, or queue a [job](../features/jobs.md). |
 | **Reports** (a feature for building and delivering reports) | Nothing. Write an action that returns the data, or a [scheduled job](../features/scheduling.md) that produces it. |
 | **Revoking an API key** (an action to list and revoke a user's keys) | Delete the key's row from a script; a deleted key is refused on its next use. See [Manage API keys and roles](../how-to/api-keys-and-roles.md). |
-| **Approval, OAuth and MCP tokens for the tool door** (a pending-approval step for mutating tools, OAuth sign-in for MCP clients, personal MCP tokens) | The [`mcp` feature](../features/mcp.md) serves marked actions as tools now; a mutating tool runs straight away, and a client uses an access token or API key. See [AI safety](../ai-safety.md). |
+| **Approval and OAuth for the tool door** (a pending-approval step for mutating tools, OAuth sign-in for MCP clients) | The [`mcp` feature](../features/mcp.md) serves marked actions as tools now; a mutating tool runs straight away, and a client uses a [personal MCP token](../features/mcp-tokens.md), an access token or an API key. See [AI safety](../ai-safety.md). |
 
 Only eight features exist: `database`, `auth`, `organizations`, `audit`, `jobs`, `mail`,
 `storage` and `mcp`.
@@ -22,8 +22,7 @@ For each, the way to get the result today.
 
 | Bast does not have | Use instead |
 |---|---|
-| **A middleware API.** Bast has no hook of its own for running your code around every request. | Put the behaviour in the pipeline (a [policy](../policies.md), an [action](../actions.md)), in a reverse proxy in front (see [Reverse proxy and HTTPS](../deployment/reverse-proxy.md)), or wrap the app in standard ASGI middleware served by Granian directly (see [Wrapping the ASGI app](../architecture/extension-points.md#wrapping-the-asgi-app); `panther run` cannot serve a wrapped app). |
-| **Rate limiting**, including on login, registration and password reset. | Limit at the proxy or load balancer. |
+| **Rate limiting**, including on login, registration and password reset. | Limit at the proxy or load balancer, or write your own [middleware](../features/middleware.md). |
 | **Sessions and cookies.** | Bearer tokens: a short-lived access token and a rotating refresh token, or an API key. See [Auth](../features/auth.md). |
 | **OAuth or single sign-on.** | The `auth` feature has its own accounts (email and password) and API keys. Federated login is not provided. |
 | **Email verification.** Registering does not send a confirmation mail. | Password reset by mail exists (with `mail` on). Anything beyond that is yours to build in an action. |

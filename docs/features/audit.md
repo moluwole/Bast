@@ -75,6 +75,7 @@ An entry has these columns:
 | `inputs` | the action's inputs as JSON, with secrets redacted |
 | `outcome` | `succeeded`, `denied` or `failed` |
 | `error` | the exception's class name on `failed` and `denied` (never its message; cut at 200 characters) |
+| `credential` | the name of the [personal MCP token](mcp-tokens.md) a call came through; empty (`NULL`) for every other call |
 | `created_at`, `updated_at` | when |
 
 What gets an entry:
@@ -96,6 +97,12 @@ What gets an entry:
   actor of a [scheduled](scheduling.md) entry).
 - **`bast.context(...)` blocks** (scripts, seeds, event handlers) write one entry, named by the block's
   `label`, if anything was written inside; a block that only reads records nothing.
+- **Personal MCP tokens:** a call made with one stores the token's name in `credential`, so you can tell
+  which AI client acted, including for public actions. A refused call records the name once the token's
+  secret matched (an expired token, an inactive user, the wrong organization header, a user who is not a
+  member); a refusal where no token matched (an unknown token, a wrong secret) records none. Revoking a token
+  deletes it, but its name stays in the entries it already wrote. See
+  [Personal MCP tokens](mcp-tokens.md#audit).
 
 The entry is written **after** the action's transaction has ended, in a transaction of its own that
 commits at once, so a `denied` or `failed` entry survives the rollback of the action it describes.

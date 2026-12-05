@@ -42,7 +42,9 @@ nav:
       - Scheduling: features/scheduling.md
       - Mail: features/mail.md
       - Storage: features/storage.md
+      - Middleware: features/middleware.md
       - MCP (AI tools): features/mcp.md
+      - Personal MCP tokens: features/mcp-tokens.md
       - AI safety: ai-safety.md
   - Panther CLI:
       - cli/index.md

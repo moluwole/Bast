@@ -12,17 +12,7 @@ import pytest
 
 from bast import Action, Bast, Context, Settings
 from bast.auth import issue_access_token
-from tests.mcp.test_token_step import (  # noqa: F401  # pyright: ignore[reportUnusedImport]
-    World,
-    _built,  # pyright: ignore[reportPrivateUsage]
-    _shop,  # pyright: ignore[reportPrivateUsage]
-    _url,  # pyright: ignore[reportPrivateUsage]
-    bearer,
-    entries,
-    make_token,
-    make_world,
-    quick,
-)
+from tests.support.mcp_tokens import World, bearer, built, database_url, entries, make_token, make_world, quick, token_shop
 
 NAME = "Ada's Claude"
 
@@ -66,8 +56,8 @@ def _define() -> None:
 @pytest.fixture
 async def shop(tmp_path: Path, settings: Settings) -> AsyncIterator[Bast]:
     _define()
-    async for built in _built(_shop(settings, _url(tmp_path, "token-audit"))):
-        yield built
+    async for app in built(token_shop(settings, database_url(tmp_path, "token-audit"))):
+        yield app
 
 
 @pytest.fixture

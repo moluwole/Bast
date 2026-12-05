@@ -7,10 +7,8 @@ An app may replace the MCP door's caller steps (`Bast(..., mcp_caller_steps=...)
 return still passes REST's organization rules.
 """
 
-import os
 import sys
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -19,157 +17,50 @@ import httpx
 import pytest
 from starlette.datastructures import Headers
 
-from bast import Action, Actor, Bast, Context, Settings, policy
-from bast._context import context, system
+from bast import Actor, Bast, Settings
+from bast._context import context
 from bast.actions import ActionSpec
-from bast.audit import AuditEntry
 from bast.auth import User, hash_password, issue_access_token
 from bast.auth.actions import Login, Refresh, ResetPassword
 from bast.auth.models import UserRole
-from bast.database import engine as bast_db
 from bast.errors import ConfigurationError, Unauthenticated
 from bast.hooks import Caller, CallerStep
 from bast.mcp.door import call_tool
 from bast.mcp.tokens import McpToken, new_mcp_token
-from bast.models import registry
-from bast.organizations import Membership, Organization
+from bast.organizations import Membership
 from tests.auth.test_auth_actions import register, run
 from tests.auth.test_session_generation import EMAIL, NEW_PASSWORD, _generation, _reset_token  # pyright: ignore[reportPrivateUsage]
-from tests.conftest import ALL_FEATURES
 from tests.support.caller_counts import count_caller_queries
 from tests.support.mcp import body, error, mcp_client, running
+from tests.support.mcp_tokens import (
+    SYSTEM,
+    WHO,
+    World,
+    bearer,
+    built,
+    database_url,
+    deactivate,
+    define_tools,
+    entries,
+    make_token,
+    make_world,
+    quick,
+    token_shop,
+)
 
-SYSTEM = system("test")
-MINISHOP = "tests.apps.minishop"
 ROLESHOP = "tests.apps.roleshop"
-WHO = "/token-tests/who"
-
-
-# --- the tools: who is calling, and a mutating one ------------------------------------------------------
-
-
-def _signed_in(actor: Actor, record: Any | None) -> bool:
-    return actor.type != "anonymous"
-
-
-def _define_tools() -> None:
-    """Tools for the test apps, registered inside the test's registry snapshots."""
-    policy("token_tests.user")(_signed_in)
-
-    class TokenWho(Action):
-        """Who is calling, with which roles, in which organization."""
-
-        policy = "token_tests.user"
-        mutates = False
-        tool = True
-        path = WHO
-
-        async def handle(self, ctx: Context) -> dict[str, Any]:
-            actor = ctx.actor
-            return {"type": actor.type, "id": actor.id, "roles": sorted(actor.roles), "organization_id": ctx.organization_id}
-
-    class TokenWrite(Action):
-        """Change something, as the caller."""
-
-        policy = "token_tests.user"
-        tool = True
-
-        async def handle(self, ctx: Context) -> dict[str, bool]:
-            return {"ok": True}
-
-    del TokenWho, TokenWrite
-
-
-def _url(tmp_path: Path, name: str) -> str:
-    return os.environ.get("TEST_DATABASE_URL") or f"sqlite+aiosqlite:///{tmp_path}/{name}.db"
-
-
-async def _built(app: Bast) -> AsyncIterator[Bast]:
-    engine = app.database.engine
-    try:
-        async with engine.begin() as conn:
-            await conn.run_sync(registry.metadata.create_all)
-        yield app
-    finally:
-        async with engine.begin() as conn:
-            await conn.run_sync(registry.metadata.drop_all)
-        await engine.dispose()
-        bast_db.reset()
-
-
-def _shop(settings: Settings, url: str, **options: Any) -> Bast:
-    sys.modules.pop(MINISHOP, None)
-    _define_tools()
-    return Bast(
-        modules=[MINISHOP],
-        features=(*ALL_FEATURES, "mcp"),
-        settings=settings.model_copy(update={"database_url": url}),
-        **options,
-    )
 
 
 @pytest.fixture
 async def shop(tmp_path: Path, settings: Settings) -> AsyncIterator[Bast]:
     """tests/apps/minishop.py with every feature and `mcp` (the memory mailer of the test settings)."""
-    async for built in _built(_shop(settings, _url(tmp_path, "tokens"))):
-        yield built
-
-
-# --- the world ----------------------------------------------------------------------------------------
-
-
-@dataclass
-class World:
-    org_a: int
-    org_b: int
-    ada: int  # owner of A, member of B
-    bo: int  # member of A
-    key: str  # an API key of A
-
-
-async def make_world() -> World:
-    from bast.auth import ApiKey, new_api_key
-
-    async with context(actor=SYSTEM, org=None):
-        a = Organization(name="A", slug="a")
-        b = Organization(name="B", slug="b")
-        await a.save()
-        await b.save()
-        ada = User(email="ada@x.io", password_hash=hash_password("correct horse battery"), name="Ada")
-        bo = User(email="bo@x.io", password_hash=hash_password("correct horse battery"), name="Bo")
-        await ada.save()
-        await bo.save()
-        await Membership(user_id=ada.id, organization_id=a.id, role="owner").save()
-        await Membership(user_id=ada.id, organization_id=b.id, role="member").save()
-        await Membership(user_id=bo.id, organization_id=a.id, role="member").save()
-        plain, prefix, secret_hash = new_api_key()
-        await ApiKey(name="ci", prefix=prefix, secret_hash=secret_hash, role="agent", organization_id=a.id).save()
-        return World(a.id, b.id, ada.id, bo.id, plain)
+    async for app in built(token_shop(settings, database_url(tmp_path, "tokens"))):
+        yield app
 
 
 @pytest.fixture
 async def world(shop: Bast) -> World:
     return await make_world()
-
-
-async def make_token(
-    user_id: int, organization_id: int | None, *, name: str = "laptop", expires_at: datetime | None = None
-) -> str:
-    """A personal token stored as `CreateMcpToken` stores one; its plaintext."""
-    plaintext, prefix, secret_hash = new_mcp_token()
-    async with context(actor=SYSTEM, org=None):
-        token = McpToken(user_id=user_id, name=name, prefix=prefix, secret_hash=secret_hash, expires_at=expires_at)
-        if organization_id is not None:
-            token.organization_id = organization_id  # pyright: ignore[reportAttributeAccessIssue]
-        await token.save()
-    return plaintext
-
-
-def bearer(token: str, org: int | None = None) -> dict[str, str]:
-    headers = {"Authorization": f"Bearer {token}"}
-    if org is not None:
-        headers["X-Organization"] = str(org)
-    return headers
 
 
 async def who(app: Bast, headers: dict[str, str]) -> Any:
@@ -179,26 +70,8 @@ async def who(app: Bast, headers: dict[str, str]) -> Any:
     return error(result) if result.is_error else body(result)
 
 
-async def quick(app: Bast, headers: dict[str, str], tool: str = "token_who") -> Any:
-    """`tool` through the door's call handler, no transport: the result, or the error body."""
-    result = await call_tool(tool, {}, Headers(headers), app.settings)
-    return error(result) if result.is_error else body(result)
-
-
 def as_user(user_id: int, roles: tuple[str, ...], org: int | None) -> dict[str, Any]:
     return {"type": "user", "id": str(user_id), "roles": sorted(roles), "organization_id": org}
-
-
-async def deactivate(user_id: int) -> None:
-    async with context(actor=SYSTEM, org=None):
-        user = await User.find_or_fail(user_id)
-        user.is_active = False
-        await user.save()
-
-
-async def entries(action: str) -> list[AuditEntry]:
-    async with context(actor=SYSTEM, org=None):
-        return await AuditEntry.where(action=action).order_by("id").get()
 
 
 # --- a token acts as its user, in its organization -------------------------------------------------------
@@ -367,14 +240,14 @@ async def test_sign_out_everywhere_keeps_personal_tokens(shop: Bast) -> None:
 async def roleshop(tmp_path: Path, settings: Settings, fresh_process: None) -> AsyncIterator[Bast]:
     """tests/apps/roleshop.py (database, auth, audit: app-wide roles) with `mcp`."""
     sys.modules.pop(ROLESHOP, None)
-    _define_tools()
+    define_tools()
     app = Bast(
         modules=[ROLESHOP],
         features=["database", "auth", "audit", "mcp"],
-        settings=settings.model_copy(update={"database_url": _url(tmp_path, "roles")}),
+        settings=settings.model_copy(update={"database_url": database_url(tmp_path, "roles")}),
     )
-    async for built in _built(app):
-        yield built
+    async for ready in built(app):
+        yield ready
 
 
 async def test_without_organizations_token_carries_app_wide_roles(roleshop: Bast) -> None:
@@ -437,9 +310,9 @@ class Delegate:
 
 @pytest.fixture
 async def idp_shop(tmp_path: Path, settings: Settings, steps: list[CallerStep]) -> AsyncIterator[Bast]:
-    app = _shop(settings, _url(tmp_path, "idp"), mcp_caller_steps=[Delegate(steps)])
-    async for built in _built(app):
-        yield built
+    app = token_shop(settings, database_url(tmp_path, "idp"), mcp_caller_steps=[Delegate(steps)])
+    async for ready in built(app):
+        yield ready
 
 
 async def test_app_can_replace_the_mcp_caller_steps(idp_shop: Bast, steps: list[CallerStep]) -> None:

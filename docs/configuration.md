@@ -255,8 +255,9 @@ install instead: `pip install -e ".[postgres]"` from the checkout.
 SQLite is fine for development and small single-server apps. PostgreSQL, MySQL 8.0.24+, MariaDB
 10.6+ and SQL Server 2017+ are supported for production. A user name or password that contains `@`,
 `/`, `?`, `#` or other URL-special characters must be percent-encoded (`urllib.parse.quote_plus` does
-all of them). Per-database notes, such as SQL Server's snapshot-isolation requirement and MySQL's
-`utf8mb4`, are in [Database notes](features/database.md#database-notes).
+all of them), and so must an `@` in a query value: write it as `%40`. Per-database notes, such as SQL
+Server's snapshot-isolation requirement and MySQL's `utf8mb4`, are in
+[Database notes](features/database.md#database-notes).
 
 On PostgreSQL and SQL Server, set `DATABASE_LOCK_TIMEOUT`. Those two databases let a statement
 wait for a lock for ever, so one stuck transaction can hang every request behind it. Until you set

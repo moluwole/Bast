@@ -29,7 +29,7 @@ from functools import cache
 from typing import Annotated, Any, Final, cast
 
 from pydantic import AfterValidator, Field, StringConstraints
-from sqlalchemy import CursorResult, Select, select, update
+from sqlalchemy import CursorResult, Select, or_, select, update
 
 from bast.actions import Action
 from bast.database.dialect import for_update
@@ -210,14 +210,35 @@ async def locked_user(ctx: Context, user_id: int) -> User | None:
     return (await ctx.session.execute(statement)).scalars().first()
 
 
-async def _sign_out_everywhere(ctx: Context, user_id: int, *, password_hash: str | None = None) -> bool:
+async def _sign_out_everywhere(
+    ctx: Context, user_id: int, *, password_hash: str | None = None, expected_generation: int | None = None
+) -> bool:
     """Revoke every live refresh token of `user_id` (cleanup), then lock the user row and increment its
     `session_generation` (with `password_hash`, if given): one UPDATE of the user by primary key, in the
-    current transaction. False when the user is gone."""
+    current transaction. False when the user is gone.
+
+    With `expected_generation` (reuse detection: the generation its check saw), the increment is a
+    compare-and-set: it happens only if the generation is still that one, so reuse-eligible tokens replayed
+    at once sign the user out once, not once each. The tokens are revoked either way. It sets no password:
+    passing both is refused."""
+    if password_hash is not None and expected_generation is not None:
+        raise ValueError("_sign_out_everywhere takes password_hash or expected_generation, not both")
     await _revoke_refresh_tokens(ctx, user_id)
     user = await locked_user(ctx, user_id)
     if user is None:
         return False
+    if expected_generation is not None:
+        table = User.__table__
+        current = table.c.session_generation
+        still_seen = current == expected_generation
+        if expected_generation == 0:
+            still_seen = or_(current.is_(None), still_seen)  # NULL counts as 0 (`generation_of`)
+        await ctx.session.execute(
+            update(table)
+            .where(table.c.id == user_id, still_seen)
+            .values(session_generation=expected_generation + 1)
+        )
+        return True
     if password_hash is not None:
         user.password_hash = password_hash
     user.session_generation = generation_of(user) + 1
@@ -366,10 +387,11 @@ class Refresh(Action):
             # The refusal carries the sign-out: the pipeline runs it once this action's transaction
             # has rolled back (so it survives the refusal, and the token's row lock is released), in a
             # transaction of its own (on a REST request, on the request's own connection).
-            user_id = token.user_id
+            # `_is_reuse` held: the token's generation was the user's current one, under the user lock.
+            user_id, seen_generation = token.user_id, token.generation or 0
 
             async def revoke_family(own: Context) -> None:
-                await _sign_out_everywhere(own, user_id)
+                await _sign_out_everywhere(own, user_id, expected_generation=seen_generation)
 
             raise Unauthenticated(_BAD_REFRESH).after_rollback(
                 revoke_family, actor=_AUTH_ACTOR, label="auth.revoke_refresh_tokens"

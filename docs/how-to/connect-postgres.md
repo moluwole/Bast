@@ -28,8 +28,10 @@ on; 12 is the oldest Bast supports.
     ```
 
     The scheme must be `postgresql+asyncpg`. A plain `postgresql://` URL names a synchronous driver,
-    and Bast stops at start-up and says so. Percent-encode special characters in the password
-    (`urllib.parse.quote_plus`), as in any URL.
+    and Bast stops at start-up and says so. Percent-encode the whole user name and the whole password
+    (`urllib.parse.quote_plus`): a raw `@`, `#` or `?` in either, a `/` in the user name, or an `@`
+    in a query value is refused at start-up. See
+    [Database notes](../features/database.md#database-notes).
 
 3. **Bound lock waits.** PostgreSQL waits for a row lock with no limit by default, so one stuck
    transaction can hang every request that needs the same rows. Until you set a limit, every start

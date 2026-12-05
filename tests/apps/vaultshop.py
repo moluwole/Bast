@@ -16,7 +16,18 @@ from bast._context import Actor
 
 class Locker(Model):
     label: str
-    pin_code: str = field(hidden=True)
+    pin_code: str = field(hidden=True, read_only=False)
+
+    class Meta:
+        global_model = True
+        expose = ["get", "create", "update"]
+
+
+class Keycard(Model):
+    """A hidden field with a default: read-only by default, so the generated inputs refuse it."""
+
+    label: str
+    digest: str | None = field(default=None, hidden=True)
 
     class Meta:
         global_model = True
@@ -36,6 +47,9 @@ else:
 @policy("lockers.update")
 @policy("lockers.stash")
 @policy("lockers.seal")
+@policy("keycards.get")
+@policy("keycards.create")
+@policy("keycards.update")
 def _users(actor: Actor, record: Any | None) -> bool:
     return actor.type == "user"
 

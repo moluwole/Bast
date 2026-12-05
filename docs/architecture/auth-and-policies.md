@@ -122,6 +122,7 @@ A **policy** is a named function `(actor, record) -> bool`, sync or async, regis
 | `authenticated` | Any actor that is not anonymous |
 | `members.invite` | Owners and admins of the current organization |
 | `api_keys.create` | Owners and admins of the current organization (without `organizations`: global owners and admins) |
+| `api_keys.manage` | Owners and admins of the current organization (without `organizations`: global owners and admins). Lists, revokes and rotates API keys |
 | `roles.assign` | Global owners and admins (apps without `organizations`) |
 | `mcp_tokens.manage` | Any signed-in user (actor type `"user"`), for their own [personal MCP tokens](../features/mcp-tokens.md); not an API key or an anonymous caller (`mcp` with `auth`) |
 

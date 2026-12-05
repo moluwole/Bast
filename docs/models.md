@@ -135,7 +135,7 @@ from bast import Model, field
 class Tag(Model):
     label: str = field(max_length=64, unique=True)
     colour: Literal["red", "green", "blue"] = field(default="blue", index=True)
-    secret_hash: str | None = field(default=None, hidden=True, read_only=True)
+    secret_hash: str | None = field(default=None, hidden=True)
 ```
 
 | Option | Effect |
@@ -144,9 +144,15 @@ class Tag(Model):
 | `max_length=` | The longest text a `str` may hold, enforced on input and in the column |
 | `unique=True` | No two rows share the value. With `organizations` on, the rule is per organization |
 | `index=True` | Adds a database index, for fields you filter or sort on |
-| `read_only=True` | Returned in output, but never accepted as client input (sending it is a `422`) |
-| `hidden=True` | Never returned, never usable as a list filter, and redacted from audit records ([`audit`](features/audit.md)), but still accepted as input and usable in code. For a hash or secret that your code sets, add `read_only=True` too, so no client can overwrite it. Plain `hidden` suits a value the client sends but must never read back |
+| `read_only=True` | Returned in output, but never accepted as client input (sending it is a `422`). A hidden field is read-only unless you set `read_only=False` |
+| `hidden=True` | Never returned, never usable as a list filter, and redacted from audit records ([`audit`](features/audit.md)), but usable in code. A hidden field is also read-only: the generated create and update refuse it (a `422` on REST, an unknown argument on GraphQL, and no property in an MCP tool's input schema), so a client cannot overwrite a hash or secret. For a value the client sends but must never read back, such as a PIN, write `hidden=True, read_only=False`: that makes the field writable on both create and update, so use it only when every caller allowed to update may also replace the value |
 | `requires="feature"` | The field only exists when that feature is on |
+
+**A hidden field needs a default or `| None` when the model exposes `create`.** A hidden field is
+read-only, and clients cannot send a read-only field, so create would have nothing to fill it with.
+Without one, the app refuses to start with a `ConfigurationError` that names the field. Give it a
+default or `| None`, or declare it `read_only=False` if clients should send it. `read_only=False` makes the field writable on
+both create and update, so use it only when every caller allowed to update may also replace the secret.
 
 **A unique or indexed `str` needs `max_length`.** This holds on every database, because MySQL limits
 the length of a key. Without it, the app refuses to start:

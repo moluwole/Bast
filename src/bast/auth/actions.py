@@ -29,7 +29,7 @@ from functools import cache
 from typing import Annotated, Any, Final, cast
 
 from pydantic import AfterValidator, Field, StringConstraints
-from sqlalchemy import CursorResult, Select, or_, select, update
+from sqlalchemy import CursorResult, Select, delete, or_, select, update
 
 from bast.actions import Action
 from bast.database.dialect import for_update
@@ -42,6 +42,7 @@ from bast._address import check_address
 from bast.hooks import get_hooks
 from bast.errors import InvalidInput, NotFound, PolicyDenied, Unauthenticated
 from bast.models.base import Model
+from bast.models.query import BIGINT_MAX
 from bast.settings import get_settings
 
 logger = logging.getLogger("bast.auth")
@@ -509,6 +510,23 @@ class ResetPassword(Action):
 # --- API keys ------------------------------------------------------------------------------------
 
 
+KeyId = Annotated[int, Field(ge=1, le=BIGINT_MAX)]
+"""An API key's id: positive and within the 64-bit column, so an id no key can have is invalid input,
+never a database error."""
+
+
+async def _issue_api_key(name: str, role: str, organization_id: int | None) -> dict[str, Any]:
+    """Save a new API key and return its response: the plaintext key is in it, and only there. The key
+    belongs to an organization only with the `organizations` feature, so `organization_id` is ignored
+    without it."""
+    plaintext, prefix, secret_hash = new_api_key()
+    key = ApiKey(name=name, prefix=prefix, secret_hash=secret_hash, role=role)
+    if "organizations" in get_hooks().features:
+        key.organization_id = organization_id  # pyright: ignore[reportAttributeAccessIssue]
+    await key.save()
+    return {"id": key.id, "name": name, "prefix": prefix, "role": role, "api_key": plaintext}
+
+
 class CreateApiKey(Action):
     """Create an API key with a role, for the current organization (app-wide, a global key, without the
     `organizations` feature). The key is shown only in this response."""
@@ -519,12 +537,137 @@ class CreateApiKey(Action):
 
     async def handle(self, ctx: Context, name: Name, role: Role) -> dict[str, Any]:
         check_grantable(ctx, role)
-        plaintext, prefix, secret_hash = new_api_key()
-        key = ApiKey(name=name, prefix=prefix, secret_hash=secret_hash, role=role)
+        organization_id = require_organization(ctx) if "organizations" in get_hooks().features else None
+        return await _issue_api_key(name, role, organization_id)
+
+
+def _api_key_scope(ctx: Context) -> dict[str, Any]:
+    """The filter that limits a query to the keys the caller manages: the current organization's, or
+    every key without the `organizations` feature."""
+    if "organizations" in get_hooks().features:
+        return {"organization_id": require_organization(ctx)}
+    return {}
+
+
+class ListApiKeys(Action):
+    """List the API keys of the current organization (every key without the `organizations` feature),
+    oldest first. A key's secret is never returned: only its prefix, which names it. Bast does not record
+    key use yet, so `last_used_at` is always None."""
+
+    policy = "api_keys.manage"
+    requires = ("auth",)
+    path = "/auth/api-keys/list"
+    mutates = False
+
+    async def handle(self, ctx: Context) -> list[dict[str, Any]]:
+        keys = await ApiKey.where(**_api_key_scope(ctx)).order_by("id").get()
+        in_organizations = "organizations" in get_hooks().features
+        rows: list[dict[str, Any]] = []
+        for key in keys:
+            row: dict[str, Any] = {
+                "id": key.id,
+                "name": key.name,
+                "prefix": key.prefix,
+                "role": key.role,
+                "last_used_at": key.last_used_at,
+                "created_at": key.created_at,
+            }
+            if in_organizations:
+                row["organization_id"] = key.organization_id  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+            rows.append(row)
+        return rows
+
+
+async def locked_api_key(ctx: Context, key_id: int) -> ApiKey | None:
+    """The key with this id among those the caller manages, locked for update until the action ends,
+    or None.
+
+    The key is first looked up without a lock, with the scope: a key of another organization, or a
+    missing id, is None and nothing is locked. A locking read filtered by organization would still lock
+    another organization's row on InnoDB (or take a gap lock for a missing id), which lets one tenant
+    queue behind another and shows by timing that the id exists. Only a key in scope is then locked,
+    by primary key, so MariaDB locks the row alone (no next-key gap lock, see `locked_by_hash`); the
+    scope stays in that statement, and `populate_existing` replaces any older copy the session holds."""
+    table = ApiKey.__table__
+    scope = [table.c[name] == value for name, value in _api_key_scope(ctx).items()]
+    found = await ctx.session.execute(select(table.c.id).where(table.c.id == key_id, *scope))
+    if found.scalar_one_or_none() is None:
+        return None
+    statement = for_update(select(ApiKey).where(table.c.id == key_id, *scope), table)
+    statement = statement.execution_options(populate_existing=True)
+    return (await ctx.session.execute(statement)).scalars().first()
+
+
+async def _delete_api_key(ctx: Context, key: ApiKey) -> None:
+    """Delete this key, scoped to the keys the caller manages; NotFound (rolling the action back) unless
+    exactly this row went.
+
+    The row lock of `locked_api_key` makes a concurrent revoke or rotate wait and then find the key gone on
+    databases with row locks; this guard covers those without (SQLite), where every racer read the key and
+    only the first delete removes it. The secret hash is matched too, so a key that has since taken a
+    freed id on SQLite is never deleted in the old key's place."""
+    table = ApiKey.__table__
+    scope = [table.c[name] == value for name, value in _api_key_scope(ctx).items()]
+    result = await ctx.session.execute(
+        delete(table).where(table.c.id == key.id, table.c.secret_hash == key.secret_hash, *scope)
+    )
+    if cast(CursorResult[Any], result).rowcount != 1:
+        raise NotFound("API key not found")
+
+
+def _check_owner_key(ctx: Context, key: ApiKey, verb: str) -> None:
+    """Only an owner may act on an owner's key: an admin must not be able to cut off, or replace, an owner."""
+    if key.role == "owner" and not ctx.actor.has_role("owner"):
+        raise PolicyDenied(f"Only an owner can {verb} an owner key")
+
+
+class RevokeApiKey(Action):
+    """Revoke an API key of the current organization: it is deleted, so the next request with it, and a
+    job it queued before, are refused (on SQLite, a job only until a later key takes the freed id). An
+    owner's key can be revoked only by an owner."""
+
+    policy = "api_keys.manage"
+    requires = ("auth",)
+    path = "/auth/api-keys/revoke"
+
+    async def handle(self, ctx: Context, id: KeyId) -> dict[str, Any]:
+        key = await locked_api_key(ctx, id)
+        if key is None:
+            raise NotFound("API key not found")
+        _check_owner_key(ctx, key, "revoke")
+        await _delete_api_key(ctx, key)
+        return {"ok": True}
+
+
+class RotateApiKey(Action):
+    """Replace an API key of the current organization with a new one of the same name and role: the old
+    key is deleted, so it, and a job it queued, are refused from now on (on SQLite, a job only until a
+    later key takes the freed id). The new key is shown only in this response. An owner's key can be
+    rotated only by an owner."""
+
+    policy = "api_keys.manage"
+    requires = ("auth",)
+    path = "/auth/api-keys/rotate"
+
+    async def handle(self, ctx: Context, id: KeyId) -> dict[str, Any]:
+        old = await locked_api_key(ctx, id)
+        if old is None:
+            raise NotFound("API key not found")
+        _check_owner_key(ctx, old, "rotate")
+        organization_id: int | None = None
         if "organizations" in get_hooks().features:
-            key.organization_id = require_organization(ctx)  # pyright: ignore[reportAttributeAccessIssue]
-        await key.save()
-        return {"id": key.id, "name": name, "prefix": prefix, "role": role, "api_key": plaintext}
+            organization_id = cast(int, old.organization_id)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+        name, role = old.name, old.role
+        # Out of the session, so a new key that takes its id on SQLite (a concurrent revoke freed it) does
+        # not clash with it in the identity map; the guarded delete below then refuses that rotation.
+        ctx.session.expunge(old)
+        # Save the new key before deleting the old one: SQLite hands the highest rowid out again once its
+        # row is gone, so deleting first would give the new key the old key's own id. That is all this
+        # order prevents: on SQLite a later key can still take a freed id (see the API-keys how-to). Both
+        # writes are in the action's transaction, so they commit or roll back together.
+        issued = await _issue_api_key(name, role, organization_id)
+        await _delete_api_key(ctx, old)
+        return issued
 
 
 class AssignRole(Action):
@@ -551,6 +694,7 @@ __all__ = [
     "MIN_PASSWORD_LENGTH",
     "AssignRole",
     "CreateApiKey",
+    "ListApiKeys",
     "Login",
     "Logout",
     "Refresh",
@@ -558,4 +702,6 @@ __all__ = [
     "RegisterWithoutOrganizations",
     "RequestPasswordReset",
     "ResetPassword",
+    "RevokeApiKey",
+    "RotateApiKey",
 ]

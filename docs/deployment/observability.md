@@ -6,8 +6,8 @@ production.
 
 Bast logs through Python's standard `logging` module. The JSON formatter and the log context filter are
 always available: they need no feature and no extra. The opt-in `observability` feature, off until you
-list it, adds a request id, an HTTP span and request duration for every request, an action span and
-duration for every action a door runs, the `/ready` endpoint, OpenTelemetry spans and metrics for jobs
+list it, adds a request id and a request duration for every request, an HTTP span for every request
+except `/health` and `/ready`, an action span and duration for every action a door runs, the `/ready` endpoint, OpenTelemetry spans and metrics for jobs
 (with `jobs` on) and the database pool gauge (with `database` on). Anything that reads Python log
 records, or watches your processes, works with Bast with or without it.
 
@@ -20,8 +20,9 @@ List the feature in `config/app.py` (or in `features=` when you build `Bast(...)
 pip install "Bast[otel]"
 ```
 
-With `observability` on, Bast gives every HTTP request an [id](#the-request-id) and a span, gives every
-action a door runs a span, and adds `GET /ready`. With `jobs` also on, it records a span and metrics for
+With `observability` on, Bast gives every HTTP request an [id](#the-request-id) and a duration, gives
+every request except `/health` and `/ready` a span, gives every action a door runs a span, and adds
+`GET /ready`. With `jobs` also on, it records a span and metrics for
 every job a worker runs. With `database` also on, it reports the database pool's connections.
 
 Bast depends only on the OpenTelemetry **API**. Until your app sets up an SDK (see
@@ -40,8 +41,9 @@ library, and it adds a trace id to a line only if your app has already imported 
 
 ## The request id
 
-With `observability` on, every HTTP request has an id, and the id is on every response and in every log
-line written while the request is served.
+With `observability` on, every HTTP request has an id, and the id is on every response and in every
+[JSON log line](#json-logs) written while the request is served, when the context filter is on the
+handler.
 
 - If the request has an `X-Request-ID` header whose value is 1 to 64 letters, digits, `_` or `-`, Bast
   uses it. This lets a proxy or a caller pass its own id through.
@@ -49,7 +51,7 @@ line written while the request is served.
   character), Bast makes a new one: a random UUID as 32 hex characters.
 - The id comes back as the `X-Request-ID` header on every HTTP response: the `404` and `405` answers,
   the `500`s, the answers to `OPTIONS` and the `/health` and `/ready` probes included. A header of that
-  name that your own code set on the response is replaced.
+  name that your own code or middleware set on the response is replaced.
 - The same id is the `request_id` field of the [JSON log lines](#json-logs) written during the request,
   and the `bast.request_id` attribute of the request's [span](#spans). The field exists only with the
   feature on; without it no line has `request_id`.
@@ -120,9 +122,8 @@ logging.config.dictConfig(
 app = Bast(modules=["models", "policies", "actions"])
 ```
 
-With that in place, a server error looks like this in the output of `panther run` (this one was
-produced by pointing `DATABASE_URL` at a directory that does not exist and calling the login
-route; the traceback that follows the first line is cut):
+With that in place, a server error looks like this in the output of `panther run` (the traceback that
+follows the first line is cut here):
 
 ```text
 2026-12-05 00:47:42,780 ERROR bast.rest Unhandled error in action login
@@ -239,6 +240,16 @@ the worker prints one line to standard output for each job it finishes
 (`<name> <id> <state> attempts=<n>`, never the inputs) and the scheduler one line for each job it
 queues. Keep that output; it is your record of what ran.
 
+## Where the middleware sits
+
+The request middleware is the outermost of the feature middleware (`observability` is the first
+feature), and feature middleware wraps the app's own `middleware=` entries. So the request id and the
+request span cover everything inside: your own middleware, including a CORS middleware that answers
+preflight requests, and Bast's JSON `500` answers. The action middleware is the outermost of the
+feature action middleware, and your own action middleware runs inside it, so its time is part of the
+action span and `bast.action.duration`. See [Order](../features/middleware.md#order) and
+[Middleware from a feature](../features/middleware.md#middleware-from-a-feature).
+
 ## OpenTelemetry
 
 With `observability` on, Bast records through the OpenTelemetry API: a tracer and a meter, both named
@@ -279,12 +290,9 @@ metrics.set_meter_provider(
 app = Bast(features=["observability", "database"])
 ```
 
-!!! note "Not run for this page"
-    This block was run with the two packages installed and `OTEL_EXPORTER_OTLP_ENDPOINT` pointing at
-    an address where nothing listens: it built the providers and the app without error, and the
-    exporter reported that it could not connect. No collector was available, so nothing was received
-    by a backend. The same setup applies to the worker (`panther worker`) because it imports the same
-    `app.py`.
+The same setup applies to the worker (`panther worker`) and the scheduler, because they import the
+same `app.py`. If the collector cannot be reached, the exporter reports that it could not connect, and
+the app keeps serving.
 
 ### Logs and traces
 
@@ -293,17 +301,8 @@ span's `trace_id` and `span_id`. A line logged while a request is served carries
 innermost active span: the action's span inside an action, the job's span inside a job, the request's
 span elsewhere in the request. All of them are in the request's trace, so you can go from a log line to
 its trace and back, and a `request_id` in the same line ties it to the response header the caller saw.
-Without an SDK the spans are not recorded, so lines carry no `trace_id`.
-
-### Where the middleware sits
-
-The request middleware is the outermost of the feature middleware (`observability` is the first
-feature), and feature middleware wraps the app's own `middleware=` entries. So the request id and the
-request span cover everything inside: your own middleware, including a CORS middleware that answers
-preflight requests, and Bast's JSON `500` answers. The action middleware is the outermost of the
-feature action middleware, and your own action middleware runs inside it, so its time is part of the
-action span and `bast.action.duration`. See [Order](../features/middleware.md#order) and
-[Middleware from a feature](../features/middleware.md#middleware-from-a-feature).
+Without an SDK nothing is recorded, and a line has a `trace_id` only when the request carried a
+`traceparent` header, in which case it is the caller's trace id.
 
 ### Spans
 
@@ -325,7 +324,7 @@ propagator you set globally with OpenTelemetry; the default one reads `tracepare
 **The action span** is one per action a door runs: each REST request, each GraphQL root field (a query
 with three root fields makes three) and each MCP tool call. It is a child of the request's span. Jobs get
 no action span: the job span covers them. Neither does an action you run from your own code with
-`run_action`, or a job run, because those do not pass through action middleware.
+`run_action`, because that does not pass through action middleware.
 
 The outcome of an action is one of:
 
@@ -337,16 +336,16 @@ The outcome of an action is one of:
 | `failed` | Any other error. | `ERROR`, with `error.type` set to the exception's class name |
 
 A refusal is the caller's mistake, like a `4xx`, so it does not set an error status. The outcome
-describes the action and the middleware inside it (your own action middleware); middleware outside it,
-that Bast's features add, is not part of it. An action's span includes the time your own action
+describes the action and the middleware inside it (your own action middleware); feature middleware outside it is
+not part of it. An action's span includes the time your own action
 middleware takes, because it runs inside.
 
 **Errors** are the same on every span: the status is `ERROR` with no description, the exception is not
 recorded, and only its class name is kept as `error.type`, because the message of an exception can hold
 anything the code saw. The request span is `ERROR` for a response with status `500` or above
 (`error.type` is then the status code, such as `500`) and for an exception that escaped the app
-(`error.type` is the class name). A caller that disconnects mid-request is not an error: the span has no error status, and
-neither has an action that was cancelled.
+(`error.type` is the class name). A caller that disconnects mid-request is not an error: the span has no error status,
+and neither has an action that was cancelled.
 
 The job span's status is `ERROR` when the job ended `failed` or the run raised. The span the job's
 action opens is its child.
@@ -433,15 +432,15 @@ The body never says which check failed or why: an exception's message can carry 
 WARNING bast.health Readiness check database failed: OperationalError
 ```
 
-Here is `/ready` and `/health` on an app with `observability` and `database` and a working SQLite file,
-called in-process with `httpx` and an ASGI transport:
+With the database reachable, `/ready` answers `200` and `/health` answers `200`:
 
 ```text
 /ready 200 {"status":"ready"} cache-control: no-store
 /health 200 {"status":"ok"} cache-control: None
 ```
 
-and with `DATABASE_URL` pointing into a directory that does not exist:
+With the database unreachable, `/ready` answers `503`, the failure is logged, and `/health` still
+answers `200`:
 
 ```text
 WARNING bast.health Readiness check database failed: OperationalError

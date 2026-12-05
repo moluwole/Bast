@@ -98,6 +98,12 @@ door runs is logged:
 INFO:shop:greet via rest by anonymous None took 0.000s
 ```
 
+!!! note "With `observability` on"
+    The `observability` feature puts its own `X-Request-ID` on every response and replaces any header of
+    that name your middleware adds, so `RequestId` above has no visible effect. Drop it, or name your
+    header something else, when you turn the feature on. See [The request
+    id](../deployment/observability.md#the-request-id).
+
 Without a logging configuration Python drops `INFO` records, so `logging.basicConfig` above is what makes
 the line appear. For a real deployment, configure logging as [Logging and health
 checks](../deployment/observability.md#configure-logging) shows.

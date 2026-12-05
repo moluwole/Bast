@@ -238,6 +238,7 @@ async def _call(
             organization_id=caller.organization_id,
             via="tool",
             render=dumps,
+            credential=caller.credential,
         )
         return CallToolResult(content=[TextContent(type="text", text=body.decode())])
     except BastError as exc:

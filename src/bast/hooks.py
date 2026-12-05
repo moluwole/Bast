@@ -163,6 +163,8 @@ class AuditRecord:
     inputs: Mapping[str, Any]
     outcome: Literal["succeeded", "denied", "failed"]
     error: str | None = None
+    credential: str | None = None
+    """The credential the call came through when it is not the actor itself: a personal MCP token's name."""
 
 
 class AuditSink(Protocol):

@@ -73,7 +73,7 @@ async def resolve_caller(
         return Caller()  # no caller step installed: an anonymous caller in no organization
     if is_public(spec):
         caller = await run_caller_steps(spec, without_organization(headers, settings), steps)
-        return Caller(caller.actor, None)
+        return Caller(caller.actor, None, credential=caller.credential)
     return await run_caller_steps(spec, headers, steps)
 
 

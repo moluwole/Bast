@@ -57,6 +57,11 @@ class Middleware:
     def __init__(self, cls: Callable[..., ASGIApp], /, *, doors: Iterable[str] | None = None, **options: Any) -> None:
         if isinstance(doors, str):
             raise ConfigurationError(f"Middleware {_name(cls)}: doors must be a list of door names, not the string {doors!r}")
+        if doors is not None:
+            doors = tuple(doors)
+            for door in doors:
+                if not isinstance(door, str):  # pyright: ignore[reportUnnecessaryIsInstance]  # untyped callers
+                    raise ConfigurationError(f"Middleware {_name(cls)}: each door must be a door name, got {door!r}")
         object.__setattr__(self, "cls", cls)
         object.__setattr__(self, "doors", None if doors is None else frozenset(doors))
         object.__setattr__(self, "options", MappingProxyType(dict(options)))

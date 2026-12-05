@@ -133,6 +133,35 @@ async def test_doors_match_paths_exactly() -> None:
     assert entered == ["r"]
 
 
+async def test_rest_door_includes_the_exact_api_path() -> None:
+    app = build(middleware=[Middleware(Tag, name="r", doors=("rest",))])
+    async with client_for(app) as c:
+        assert (await c.get("/api")).headers.get("x-tag-r") == "1"
+
+
+async def test_doors_match_the_route_path_under_a_root_path() -> None:
+    app = build(middleware=[Middleware(Tag, name="r", doors=("rest",))])
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False, root_path="/prefix")
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+        quote = await c.post("/prefix/api/quote", json=QUOTE)
+        health = await c.get("/prefix/health")
+    assert quote.status_code == 200 and quote.headers.get("x-tag-r") == "1"
+    assert health.status_code == 200 and "x-tag-r" not in health.headers
+
+
+async def test_feature_door_is_matched_when_served() -> None:
+    app = build(features=["mcp"], middleware=[Middleware(Tag, name="m", doors=("mcp",))])
+    async with client_for(app) as c:
+        assert (await c.get("/mcp")).headers.get("x-tag-m") == "1"
+        assert "x-tag-m" not in (await c.get("/health")).headers
+
+
+@pytest.mark.parametrize("doors", [("rest", 1), (["rest"],)])
+def test_non_string_door_is_refused(doors: tuple[Any, ...]) -> None:
+    with pytest.raises(ConfigurationError, match="Tag"):
+        Middleware(Tag, doors=doors)
+
+
 class ScopeTypes:
     def __init__(self, app: Any, seen: list[str]) -> None:
         self.app = app

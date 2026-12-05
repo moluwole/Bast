@@ -12,9 +12,7 @@ fixture), on `bast.testing`'s `TestClient`, with memory queue and mail. `run_pen
 
 import importlib
 import shutil
-import subprocess
 import sys
-import os
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -31,6 +29,7 @@ from bast.jobs import run_pending
 from bast.models import registry as models_registry
 from bast.organizations.models import Organization
 from bast.testing import MailFake, TestClient, Via
+from tests.support.child_pytest import run_child_pytest
 from tests.e2e.conftest import SECRET, _framework_action, _framework_model, token_in  # pyright: ignore[reportPrivateUsage]
 from bast import Settings
 
@@ -140,16 +139,7 @@ def test_the_projects_own_tests_pass(tmp_path: Path) -> None:
     shutil.copytree(
         REPO / "examples" / "notes", project, ignore=shutil.ignore_patterns("__pycache__", "outbox", "storage", "*.db")
     )
-    environment = {k: v for k, v in os.environ.items() if k not in ("DATABASE_URL", "APP_KEY", "PYTEST_CURRENT_TEST")}
-    result = subprocess.run(
-        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"],
-        capture_output=True,
-        text=True,
-        cwd=project,
-        env=environment,
-        timeout=120,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
+    run_child_pytest(project)
 
 
 # --- notes, validation and errors (chapters 3 to 6) -----------------------------------------------------------

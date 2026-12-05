@@ -5,11 +5,12 @@ code the pages include, so this runs them, from a copy of the project, with the 
 The notes app's tests (the rest of what the pages show) run in `tests/e2e/test_notes.py`.
 """
 
-import os
 import shutil
-import subprocess
-import sys
 from pathlib import Path
+
+import pytest
+
+from tests.support.child_pytest import child_environment, run_child_pytest
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -17,13 +18,16 @@ REPO = Path(__file__).resolve().parents[2]
 def test_the_memos_examples_pass(tmp_path: Path) -> None:
     project = tmp_path / "memos"
     shutil.copytree(REPO / "examples" / "memos", project, ignore=shutil.ignore_patterns("__pycache__", "*.db"))
-    environment = {k: v for k, v in os.environ.items() if k not in ("DATABASE_URL", "APP_KEY", "PYTEST_CURRENT_TEST")}
-    result = subprocess.run(
-        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"],
-        capture_output=True,
-        text=True,
-        cwd=project,
-        env=environment,
-        timeout=120,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
+    run_child_pytest(project)
+
+
+def test_the_child_environment_has_nothing_of_the_parents_database(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("BAST_TEST_DATABASE_URL", "TEST_DATABASE_URL", "TEST_REDIS_URL", "DATABASE_URL", "APP_KEY"):
+        monkeypatch.setenv(name, "parent")
+    monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw0")
+    monkeypatch.setenv("PYTEST_XDIST_WORKER_COUNT", "2")
+    monkeypatch.setenv("KEEP_ME", "yes")
+    environment = child_environment()
+    assert not [k for k in environment if k.startswith(("PYTEST_XDIST_", "PYTEST_CURRENT")) or "DATABASE_URL" in k]
+    assert "TEST_REDIS_URL" not in environment and "APP_KEY" not in environment
+    assert environment["KEEP_ME"] == "yes"

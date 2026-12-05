@@ -11,10 +11,10 @@ promise or a date. If a page elsewhere in these docs describes something as work
 | **Notifications** (a feature for telling users about events, on top of mail and jobs) | Nothing. Send [mail](../features/mail.md) from an action, or queue a [job](../features/jobs.md). |
 | **Reports** (a feature for building and delivering reports) | Nothing. Write an action that returns the data, or a [scheduled job](../features/scheduling.md) that produces it. |
 | **Revoking an API key** (an action to list and revoke a user's keys) | Delete the key's row from a script; a deleted key is refused on its next use. See [Manage API keys and roles](../how-to/api-keys-and-roles.md). |
-| **An AI tool door** (a way for AI agents to call actions, next to REST and GraphQL) | Nothing is served for agents. The actor model already has an `agent` type, but no door uses it. |
+| **Approval, OAuth and MCP tokens for the tool door** (a pending-approval step for mutating tools, OAuth sign-in for MCP clients, personal MCP tokens) | The [`mcp` feature](../features/mcp.md) serves marked actions as tools now; a mutating tool runs straight away, and a client uses an access token or API key. See [AI safety](../ai-safety.md). |
 
-Only seven features exist: `database`, `auth`, `organizations`, `audit`, `jobs`, `mail` and
-`storage`.
+Only eight features exist: `database`, `auth`, `organizations`, `audit`, `jobs`, `mail`,
+`storage` and `mcp`.
 
 ## Not part of Bast
 

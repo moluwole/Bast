@@ -58,7 +58,7 @@ platform and keep secrets out of files you deploy. Every process needs the same 
 
 | Setting | In production |
 |---|---|
-| `APP_KEY` | At least 32 random bytes (`panther generate:key` writes one). It signs access tokens, jobs and local storage links. Keep it secret and stable: rotating it invalidates every access token (clients must use their refresh token), every job still queued (drain the queue first) and every local storage link already handed out. |
+| `APP_KEY` | At least 32 random bytes (`panther generate:key` writes one). It signs access tokens, jobs and local storage links. Keep it secret. To change it, rotate with `APP_KEY_NEXT` and `APP_KEY_PREVIOUS` (see [Rotating `APP_KEY`](deployment/configuration.md#rotating-app_key)): then nothing breaks. Replacing it in place, or after a leak, refuses what the old key signed. |
 | `DATABASE_URL` | A server database, such as `postgresql+asyncpg://user:password@host/dbname`, with `pip install "Bast[postgres]"`. SQLite allows a single writer: it is for development and tests. |
 | `DATABASE_LOCK_TIMEOUT` | Recommended on PostgreSQL and SQL Server: the seconds a statement may wait for a lock before the request fails with a 503, such as `5`. Unset, those databases wait with no limit, so one stuck transaction can hang requests, and `panther run` warns at start-up. MySQL and MariaDB already give up after their own `innodb_lock_wait_timeout`. See [Database](features/database.md). |
 | `APP_MODULE` | Where your app is, such as `app:app` (the default) or `shop.app:app`. This one is read by the `panther` command itself, not from `.env`: set it as a real environment variable, or pass `--app shop.app:app`. |

@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger("bast.rate_limits")
 
 DIGEST_KEY_LABEL: Final = b"bast.rate_limits"
-"""The purpose label the digest key is derived from APP_KEY under (see `bast._keys.derived_key`)."""
+"""The purpose label the digest key is derived from APP_KEY under (see `bast.keys.derived_key`)."""
 
 
 class RateLimitsModule(Module):
@@ -33,7 +33,7 @@ class RateLimitsModule(Module):
     @override
     def install(self, app: "Bast", hooks: Hooks) -> None:
         from bast._client import parse_trusted
-        from bast._keys import derived_key
+        from bast.keys import derived_key
         from bast.modules.auth import MIN_APP_KEY_BYTES
         from bast.actions import registry
         from bast.config import load_rate_limits_config

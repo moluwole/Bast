@@ -8,8 +8,8 @@ a feature apply only when that feature is on in `config/app.py`.
 
 - [ ] `APP_KEY` is random, at least 32 bytes, identical in every process (app, workers, scheduler)
       and kept in a secret store. [Why and how](configuration.md#app_key)
-- [ ] You know what rotating `APP_KEY` would break (tokens, queued jobs and mail, storage links), and
-      you have a plan for it. [Rotation](configuration.md#rotating-app_key)
+- [ ] You know how you would rotate `APP_KEY`, in a planned rotation and if it leaked, and what a leak
+      invalidates (access tokens, storage links, parked jobs). [Rotation](configuration.md#rotating-app_key)
 - [ ] No `.env` with secrets is deployed or committed; settings arrive as real environment
       variables. [Where settings come from](configuration.md#where-settings-come-from)
 - [ ] `DEBUG` is unset (it turns on the GraphiQL playground), and `GRAPHQL_IDE` is unset or `false`.

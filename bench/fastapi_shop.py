@@ -18,6 +18,8 @@ Environment: DATABASE_URL (postgresql+asyncpg://...) and APP_KEY, as for Bast.
 """
 
 import base64
+import hashlib
+import hmac
 import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -30,7 +32,8 @@ from fastapi.responses import Response
 from sqlalchemy import MetaData, Table, func, insert, select, update
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
-SECRET = os.environ["APP_KEY"]
+# Access tokens are signed with a key derived from APP_KEY for "bast.auth", as Bast derives it.
+SECRET = hmac.new(os.environ["APP_KEY"].encode(), b"bast.auth", hashlib.sha256).digest()
 STAFF = {"owner", "admin", "manager", "clerk"}
 CLERK_ORDER_LIMIT = 1000
 

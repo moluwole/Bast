@@ -247,12 +247,14 @@ panther generate:key          # only if APP_KEY is empty
 panther generate:key --force  # replace an existing key
 ```
 
-Replacing the key invalidates everything signed with the old one: access tokens are refused at
-their next use, and old links stop working. It does **not** sign anyone out. Refresh tokens are not
-signed with `APP_KEY`, so each client refreshes and carries on. Bast has no switch that ends every
-user's sessions at once; a password reset signs one user out everywhere (see [`auth`](features/auth.md)).
-Jobs signed with the old key need care; see [Signed jobs, and rotating
-`APP_KEY`](features/jobs.md#signed-jobs-and-rotating-app_key).
+Replacing the key like this keeps no copy of the old one, so everything it signed is refused: access
+tokens at their next use, old links, and queued jobs. It does **not** sign anyone out. Refresh tokens
+are not signed with `APP_KEY`, so each client refreshes and carries on. Bast has no switch that ends
+every user's sessions at once; a password reset signs one user out everywhere (see
+[`auth`](features/auth.md)).
+
+To change the key without that, use `panther key:rotate`: see [Rotating
+`APP_KEY`](deployment/configuration.md#rotating-app_key).
 
 ## Databases
 

@@ -207,3 +207,202 @@ async def test_a_parked_id_is_not_pushed_again_but_can_be_requeued(queue: QueueD
     assert await queue.requeue("job-1") is True
     again = await queue.reserve(["default"], wait=0)
     assert again is not None and again.job_id == "job-1"
+
+
+# Reseal support: every stored envelope listed, and one replaced only if nobody changed or took it.
+
+
+def job(clock: Clock, job_id: str, *, delay: float = 0) -> Envelope:
+    return sign(replace(envelope(clock), job_id=job_id, not_before=clock() + delay))
+
+
+def resealed(stored: Envelope) -> Envelope:
+    """`stored` as a reseal would write it: a new signature (and new inputs, as a mail job's
+    re-encrypted message), its delivery state left to the driver."""
+    return replace(stored, inputs={"label": "resealed"}, signature="new-signature", attempt=99, not_before=0.0)
+
+
+async def listed(queue: QueueDriver) -> dict[str, tuple[Envelope, str]]:
+    return {stored.job_id: (stored, where) for stored, where in await queue.stored_envelopes()}
+
+
+async def test_stored_envelopes_lists_ready_delayed_in_flight_and_parked(queue: QueueDriver, clock: Clock) -> None:
+    for job_id, delay in [("in-flight", 0), ("parked", 0), ("ready", 0), ("delayed", 60)]:
+        await queue.push(job(clock, job_id, delay=delay))
+    taken = await queue.reserve(["default"], wait=0)
+    assert taken is not None and taken.job_id == "in-flight"
+    to_park = await queue.reserve(["default"], wait=0)
+    assert to_park is not None and to_park.job_id == "parked"
+    assert await queue.park(to_park, state="failed", error="RuntimeError") is True
+
+    found = await listed(queue)
+    assert {job_id: where for job_id, (_, where) in found.items()} == {
+        "in-flight": "in_flight", "parked": "parked", "ready": "ready", "delayed": "delayed",
+    }  # fmt: skip
+    assert found["ready"][0] == job(clock, "ready")
+    assert found["delayed"][0] == job(clock, "delayed", delay=60)
+    for job_id in ("in-flight", "parked"):
+        assert found[job_id][0].signature == job(clock, job_id).signature
+    assert found["in-flight"][0].delivery == taken.delivery == 1  # the last delivery given out
+    assert found["parked"][0].delivery == to_park.delivery == 1
+    assert (found["ready"][0].delivery, found["delayed"][0].delivery) == (0, 0)  # never taken
+
+
+async def test_a_delayed_job_once_due_is_listed_ready(queue: QueueDriver, clock: Clock) -> None:
+    await queue.push(job(clock, "job-1", delay=60))
+    clock.advance(60)  # due, though no take has moved it to its queue yet
+    [(stored, where)] = await queue.stored_envelopes()
+    assert (stored.job_id, where) == ("job-1", "ready")
+
+
+async def test_stored_envelopes_is_empty_without_jobs(queue: QueueDriver) -> None:
+    assert await queue.stored_envelopes() == []
+
+
+async def test_replace_envelope_keeps_a_ready_job_s_place_and_status(queue: QueueDriver, clock: Clock) -> None:
+    for job_id in ("job-a", "job-b", "job-c"):
+        queued = job(clock, job_id)
+        await queue.push(queued, status=JobStatus.queued(queued))
+    current, where = (await listed(queue))["job-b"]
+    assert where == "ready"
+    assert await queue.replace_envelope(current, resealed(current)) is True
+
+    status = await queue.get_status("job-b")
+    assert status == JobStatus.queued(job(clock, "job-b"))  # the status is the job's, left as it was
+    stored, where = (await listed(queue))["job-b"]
+    assert where == "ready"
+    assert stored == replace(resealed(current), attempt=current.attempt, not_before=current.not_before)
+    taken = [await queue.reserve(["default"], wait=0) for _ in range(3)]
+    assert [t.job_id for t in taken if t is not None] == ["job-a", "job-b", "job-c"]  # same place in line
+    assert taken[1] is not None and (taken[1].signature, taken[1].inputs) == ("new-signature", {"label": "resealed"})
+
+
+async def test_replace_envelope_keeps_a_delayed_job_s_delivery_state(queue: QueueDriver, clock: Clock) -> None:
+    await queue.push(job(clock, "job-1"))
+    taken = await queue.reserve(["default"], wait=0)
+    assert taken is not None and await queue.retry(taken, delay=60) is True  # delayed, attempt 1
+    current, where = (await listed(queue))["job-1"]
+    assert (where, current.attempt, current.not_before) == ("delayed", 1, clock() + 60)
+
+    assert await queue.replace_envelope(current, resealed(current)) is True
+    stored, where = (await listed(queue))["job-1"]
+    assert (where, stored.attempt, stored.not_before, stored.signature) == ("delayed", 1, clock() + 60, "new-signature")
+    assert await queue.reserve(["default"], wait=0) is None  # still not due
+    clock.advance(60)
+    again = await queue.reserve(["default"], wait=0)
+    assert again is not None and (again.attempt, again.signature) == (1, "new-signature")
+    assert again.delivery == taken.delivery + 1
+
+
+async def test_replace_envelope_keeps_a_parked_job_parked(queue: QueueDriver, clock: Clock) -> None:
+    queued = job(clock, "job-1")
+    await queue.push(queued, status=JobStatus.queued(queued))
+    taken = await queue.reserve(["default"], wait=0)
+    assert taken is not None and await queue.park(taken, state="failed", error="EnvelopeRejected") is True
+    before = await queue.parked()
+    found = await queue.parked_envelope("job-1")
+    assert found is not None
+    current, status = found
+    assert status == before[0] and (status.state, status.error) == ("failed", "EnvelopeRejected")
+
+    assert await queue.replace_envelope(current, resealed(current)) is True
+    assert await queue.parked() == before
+    assert (await queue.get_status("job-1")) == before[0]
+    found = await queue.parked_envelope("job-1")
+    assert found is not None and found[0].signature == "new-signature" and found[1] == before[0]
+    assert await queue.reserve(["default"], wait=0) is None  # parked still
+    assert await queue.requeue("job-1") is True
+    again = await queue.reserve(["default"], wait=0)
+    assert again is not None and (again.signature, again.inputs) == ("new-signature", {"label": "resealed"})
+
+
+async def test_replace_envelope_loses_to_a_take(queue: QueueDriver, clock: Clock) -> None:
+    await queue.push(job(clock, "job-1"))
+    current, _ = (await listed(queue))["job-1"]
+    taken = await queue.reserve(["default"], wait=0)  # a worker takes it between the read and the replace
+    assert taken is not None
+
+    assert await queue.replace_envelope(current, resealed(current)) is False
+    stored, where = (await listed(queue))["job-1"]
+    assert where == "in_flight" and stored.signature == current.signature and stored.inputs == current.inputs
+    assert await queue.ack(taken) is True  # the worker's delivery is untouched
+    assert await queue.replace_envelope(current, resealed(current)) is False  # and once it is gone
+
+
+async def test_replace_envelope_fails_when_the_stored_envelope_changed(queue: QueueDriver, clock: Clock) -> None:
+    await queue.push(job(clock, "job-1"))
+    current, _ = (await listed(queue))["job-1"]
+    assert await queue.replace_envelope(replace(current, signature="other"), resealed(current)) is False
+    assert await queue.replace_envelope(replace(current, inputs={"label": "other"}), resealed(current)) is False
+    assert await queue.replace_envelope(replace(current, signature=None), resealed(current)) is False
+    stored, _ = (await listed(queue))["job-1"]
+    assert stored == current
+
+    assert await queue.replace_envelope(current, resealed(current)) is True
+    assert await queue.replace_envelope(current, replace(current, signature="third")) is False  # replaced already
+    stored, _ = (await listed(queue))["job-1"]
+    assert stored.signature == "new-signature"
+
+
+async def test_replace_envelope_ignores_delivery_state_when_comparing(queue: QueueDriver, clock: Clock) -> None:
+    await queue.push(job(clock, "job-1"))
+    current, _ = (await listed(queue))["job-1"]
+    stale = replace(current, attempt=7, not_before=current.not_before + 5, delivery=3)  # not signed
+    assert await queue.replace_envelope(stale, resealed(current)) is True
+
+
+async def test_replace_envelope_refuses_another_job(queue: QueueDriver, clock: Clock) -> None:
+    await queue.push(job(clock, "job-1"))
+    current, _ = (await listed(queue))["job-1"]
+    with pytest.raises(ValueError, match="same job"):
+        await queue.replace_envelope(current, replace(current, job_id="job-2"))
+    with pytest.raises(ValueError, match="same job"):
+        await queue.replace_envelope(current, replace(current, queue="elsewhere"))
+    with pytest.raises(ValueError, match="same job"):
+        await queue.replace_envelope(current, replace(current, timeout=current.timeout + 1))
+    assert (await listed(queue))["job-1"][0] == current
+
+
+async def test_replace_envelope_of_a_missing_job_is_false(queue: QueueDriver, clock: Clock) -> None:
+    missing = job(clock, "never-queued")
+    assert await queue.replace_envelope(missing, resealed(missing)) is False
+
+
+async def test_parked_envelope_is_not_verified(queue: QueueDriver, clock: Clock) -> None:
+    forged = replace(job(clock, "job-1"), signature="forged")
+    await queue.push(forged)
+    taken = await queue.reserve(["default"], wait=0)
+    assert taken is not None and await queue.park(taken, state="failed", error="EnvelopeRejected", trusted=False)
+    found = await queue.parked_envelope("job-1")
+    assert found is not None
+    stored, status = found
+    assert stored.signature == "forged" and stored.inputs == forged.inputs
+    assert (status.id, status.state, status.error, status.queued_by.type) == (
+        "job-1", "failed", "EnvelopeRejected", "anonymous",
+    )  # fmt: skip
+
+
+async def test_is_parked_only_while_parked(queue: QueueDriver, clock: Clock) -> None:
+    await queue.push(job(clock, "job-1"))
+    assert await queue.is_parked("job-1") is False  # waiting
+    taken = await queue.reserve(["default"], wait=0)
+    assert taken is not None
+    assert await queue.is_parked("job-1") is False  # in flight
+    assert await queue.park(taken, state="failed", error="RuntimeError") is True
+    assert await queue.is_parked("job-1") is True
+    assert await queue.requeue("job-1") is True
+    assert await queue.is_parked("job-1") is False  # queued again
+    assert await queue.is_parked("never-queued") is False
+
+
+async def test_parked_envelope_is_none_unless_parked(queue: QueueDriver, clock: Clock) -> None:
+    await queue.push(job(clock, "job-1"))
+    assert await queue.parked_envelope("job-1") is None  # waiting
+    taken = await queue.reserve(["default"], wait=0)
+    assert taken is not None
+    assert await queue.parked_envelope("job-1") is None  # in flight
+    assert await queue.park(taken, state="failed", error="RuntimeError") is True
+    assert await queue.parked_envelope("job-1") is not None
+    assert await queue.requeue("job-1") is True
+    assert await queue.parked_envelope("job-1") is None  # queued again
+    assert await queue.parked_envelope("never-queued") is None

@@ -358,3 +358,31 @@ async def test_no_secret_in_keys_or_logs(store: RecordingStore, sink: Sink, capl
     secrets = (email, email.casefold(), api_key, bearer, "tok_supersecret")
     assert not [text for text in texts for secret in secrets if secret in text]
     assert all(r.getMessage() for r in caplog.records if r.name == "bast.rate_limits")
+
+
+async def test_bearer_scheme_case_and_spacing_share_a_counter(store: RecordingStore):
+    lim = limiter(store, {"export": (RateLimit("2/minute", by="credential"),)})
+    await lim.check(call("export", actor=USER, headers={"authorization": "Bearer tok"}))
+    await lim.check(call("export", actor=USER, headers={"authorization": "bearer tok"}))
+    await refused(lim, call("export", actor=USER, headers={"authorization": "BEARER  tok "}))
+
+
+async def test_api_key_whitespace_shares_a_counter(store: RecordingStore):
+    lim = limiter(store, {"export": (RateLimit("1/minute", by="credential"),)})
+    await lim.check(call("export", actor=USER, headers={"x-api-key": "key"}))
+    await refused(lim, call("export", actor=USER, headers={"x-api-key": " key "}))
+
+
+@pytest.mark.parametrize("by", ["caller", "credential"])
+async def test_anonymous_credential_headers_are_ignored(store: RecordingStore, by: str):
+    lim = limiter(store, {"export": (RateLimit("1/minute", by=by),)})
+    await lim.check(call("export", headers={"x-api-key": "random-1"}))
+    await refused(lim, call("export", headers={"x-api-key": "random-2"}))
+    await refused(lim, call("export", headers={"authorization": "Bearer random-3"}))
+
+
+@pytest.mark.parametrize("value", [2**70, {1: "a"}, {"a": 1, 2: "b"}])
+async def test_input_values_orjson_cannot_encode_are_counted(store: RecordingStore, value: object):
+    lim = limiter(store, {"vote": (RateLimit("1/minute", by="input:choice"),)})
+    await lim.check(call("vote", input={"choice": value}))
+    await refused(lim, call("vote", input={"choice": value}))

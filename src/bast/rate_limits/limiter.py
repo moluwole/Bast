@@ -60,6 +60,25 @@ def _header(headers: Mapping[str, str], name: str) -> str | None:
     return None
 
 
+def _canonical_credential(header: str, value: str) -> str:
+    """One text per credential however it is spelled: the doors take the scheme in any case and the token
+    after a run of whitespace, so `Bearer tok`, `bearer tok` and `BEARER  tok` must count as one."""
+    if header != "authorization":
+        return f"{header}:{value.strip()}"
+    scheme, *rest = value.split(None, 1)
+    return f"{header}:{scheme.lower()} {rest[0].strip() if rest else ''}"
+
+
+def _encode(value: object) -> str:
+    """A stable text for a non-string input value. JSON with sorted keys where orjson can encode it; what it
+    cannot (an int beyond 64 bits, mixed key types) falls back to `repr`, so it is still counted rather than
+    turning the request into a server error."""
+    try:
+        return orjson.dumps(value, option=orjson.OPT_SORT_KEYS | orjson.OPT_NON_STR_KEYS, default=str).decode()
+    except TypeError:
+        return f"repr:{value!r}"
+
+
 class _Parts:
     """The values one call is counted by, each worked out once however many limits use it."""
 
@@ -71,10 +90,16 @@ class _Parts:
         self._credential = self._find_credential()
 
     def _find_credential(self) -> tuple[str, str] | None:
+        """The digest of the credential the caller presented, in the form the doors read it. None for an
+        anonymous actor: it holds no verified credential, and counting whatever it sent would hand it a
+        fresh counter per made-up key."""
+        if self._call.actor.type == "anonymous":
+            return None
         for name in _CREDENTIAL_HEADERS:
             value = _header(self._call.headers, name)
             if value is not None:
-                digest = hashlib.blake2b(value.encode(), key=self._config.digest_key or b"", digest_size=16)
+                material = _canonical_credential(name, value).encode()
+                digest = hashlib.blake2b(material, key=self._config.digest_key or b"", digest_size=16)
                 return ("credential", digest.hexdigest())
         return None
 
@@ -102,7 +127,7 @@ class _Parts:
             return None
         if isinstance(raw, str):
             return (part, raw.strip().casefold())
-        return (part, orjson.dumps(raw, option=orjson.OPT_SORT_KEYS, default=str).decode())
+        return (part, _encode(raw))
 
 
 class Limiter:

@@ -170,11 +170,27 @@ async def test_organization_none_skips(store: RecordingStore):
     await lim.check(call("report", organization_id=5))
 
 
-async def test_caller_prefers_credential(store: RecordingStore):
+async def test_caller_counts_the_user_across_access_tokens(store: RecordingStore):
+    # Refreshing mints a new access token: it must not reset the signed-in user's count.
     lim = limiter(store, {"export": (RateLimit("1/minute"),)})
-    await lim.check(call("export", actor=USER, headers={"x-api-key": "key-one"}))
-    await lim.check(call("export", actor=USER, headers={"x-api-key": "key-two"}))
-    await refused(lim, call("export", actor=USER, headers={"X-Api-Key": "key-one"}))
+    await lim.check(call("export", actor=USER, headers={"authorization": "Bearer token-one"}))
+    await refused(lim, call("export", actor=USER, headers={"authorization": "Bearer token-two"}))
+
+
+async def test_caller_counts_api_keys_apart(store: RecordingStore):
+    # An API key is its own actor, so each key counts on its own; the same key twice counts together.
+    lim = limiter(store, {"export": (RateLimit("1/minute"),)})
+    key_one, key_two = Actor(type="api_key", id="1"), Actor(type="api_key", id="2")
+    await lim.check(call("export", actor=key_one, headers={"x-api-key": "key-one"}))
+    await lim.check(call("export", actor=key_two, headers={"x-api-key": "key-two"}))
+    await refused(lim, call("export", actor=key_one, headers={"X-Api-Key": "key-one"}))
+
+
+async def test_credential_counts_each_access_token(store: RecordingStore):
+    lim = limiter(store, {"export": (RateLimit("1/minute", by="credential"),)})
+    await lim.check(call("export", actor=USER, headers={"authorization": "Bearer token-one"}))
+    await lim.check(call("export", actor=USER, headers={"authorization": "Bearer token-two"}))
+    await refused(lim, call("export", actor=USER, headers={"authorization": "Bearer token-one"}))
 
 
 async def test_caller_without_credential_counts_actor_then_ip(store: RecordingStore):
@@ -350,9 +366,13 @@ async def test_no_secret_in_keys_or_logs(store: RecordingStore, sink: Sink, capl
     }
     lim = limiter(store, table)
     with caplog.at_level(logging.DEBUG):
-        for headers, client in (({"x-api-key": api_key}, "198.51.100.1"), ({"authorization": bearer}, "198.51.100.2")):
-            await lim.check(call(actor=USER, headers=headers, client=client, input={"email": email}))
-            await refused(lim, call(actor=USER, headers=headers, client=client, input={"email": email}))
+        presented = (
+            (Actor(type="api_key", id="3"), {"x-api-key": api_key}, "198.51.100.1"),
+            (USER, {"authorization": bearer}, "198.51.100.2"),
+        )
+        for actor, headers, client in presented:
+            await lim.check(call(actor=actor, headers=headers, client=client, input={"email": email}))
+            await refused(lim, call(actor=actor, headers=headers, client=client, input={"email": email}))
     keys = [h.key for batch in store.batches for h in batch] + store.marker_keys
     texts = keys + [r.getMessage() for r in caplog.records] + [repr(e) for e in sink.entries]
     secrets = (email, email.casefold(), api_key, bearer, "tok_supersecret")
@@ -386,3 +406,16 @@ async def test_input_values_orjson_cannot_encode_are_counted(store: RecordingSto
     lim = limiter(store, {"vote": (RateLimit("1/minute", by="input:choice"),)})
     await lim.check(call("vote", input={"choice": value}))
     await refused(lim, call("vote", input={"choice": value}))
+
+
+async def test_big_int_dict_counts_the_same_in_any_key_order(store: RecordingStore):
+    lim = limiter(store, {"vote": (RateLimit("1/minute", by="input:choice"),)})
+    await lim.check(call("vote", input={"choice": {"a": 2**70, "b": 1}}))
+    await refused(lim, call("vote", input={"choice": {"b": 1, "a": 2**70}}))
+
+
+async def test_big_ints_count_apart(store: RecordingStore):
+    lim = limiter(store, {"vote": (RateLimit("1/minute", by="input:choice"),)})
+    await lim.check(call("vote", input={"choice": 2**70}))
+    await lim.check(call("vote", input={"choice": 2**70 + 1}))
+    await refused(lim, call("vote", input={"choice": 2**70}))

@@ -8,6 +8,7 @@ or secrets beyond the client address the log is meant to show.
 
 import asyncio
 import hashlib
+import json
 import logging
 import math
 import time
@@ -63,8 +64,10 @@ def _header(headers: Mapping[str, str], name: str) -> str | None:
 
 
 def _canonical_credential(header: str, value: str) -> str:
-    """One text per credential however it is spelled: the doors take the scheme in any case and the token
-    after a run of whitespace, so `Bearer tok`, `bearer tok` and `BEARER  tok` must count as one."""
+    """One text per credential however it is spelled, so `Bearer tok`, `bearer tok` and `BEARER  tok` count
+    as one. Deliberately at least as lenient as the doors, which take the scheme in any case but split on a
+    single space and refuse anything else: spellings a door would refuse may share a counter with the one it
+    accepts, so canonicalizing can only merge counters, never split one credential across several."""
     if header != "authorization":
         return f"{header}:{value.strip()}"
     scheme, *rest = value.split(None, 1)
@@ -72,12 +75,17 @@ def _canonical_credential(header: str, value: str) -> str:
 
 
 def _encode(value: object) -> str:
-    """A stable text for a non-string input value. JSON with sorted keys where orjson can encode it; what it
-    cannot (an int beyond 64 bits, mixed key types) falls back to `repr`, so it is still counted rather than
-    turning the request into a server error."""
+    """A stable text for a non-string input value: JSON with sorted keys, so key order does not matter. orjson
+    first; what it cannot encode (an int beyond 64 bits) goes through the stdlib `json`, and what neither can
+    (keys of mixed types) falls back to `repr`, so the value is still counted rather than turning the request
+    into a server error."""
     try:
         return orjson.dumps(value, option=orjson.OPT_SORT_KEYS | orjson.OPT_NON_STR_KEYS, default=str).decode()
     except TypeError:
+        pass
+    try:
+        return json.dumps(value, sort_keys=True, default=str)
+    except (TypeError, ValueError):
         return f"repr:{value!r}"
 
 
@@ -118,8 +126,12 @@ class _Parts:
             return self._ip
         if part == "actor":
             return self._actor()
-        if part in ("credential", "caller"):
+        if part == "credential":
             return self._credential or self._actor()
+        if part == "caller":
+            # The actor, not the credential: refreshing mints a new access token, and a per-token count would
+            # let a signed-in user reset theirs. An API key is its own actor, so each key still counts apart.
+            return self._actor()
         if part == "organization":
             org = self._call.organization_id
             return None if org is None else ("organization", str(org))

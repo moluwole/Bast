@@ -235,7 +235,25 @@ async def test_global_revoke_is_audited(client: httpx.AsyncClient, grant: Grant)
     assert (await client.post("/api/auth/api-keys/revoke", json={"id": key["id"]}, headers=owner)).status_code == 200
     async with bast_context(actor=system("test"), org=None):
         entries = await AuditEntry.where(action="revoke_api_key").get()
-    assert len(entries) == 1 and entries[0].organization_id is None
+    assert [(e.outcome, e.actor_type, e.actor_id, e.organization_id) for e in entries] == [
+        ("succeeded", "user", str(owner_id), None)
+    ]
+    assert entries[0].inputs == {"id": key["id"]}
+
+
+async def test_global_rotate_is_audited_without_the_new_key(client: httpx.AsyncClient, grant: Grant) -> None:
+    owner_id, owner = await _register(client, "rotaudit@example.com")
+    await grant(owner_id, "owner")
+    key = await _create_key(client, owner, "turn", "editor")
+    rotated = await client.post("/api/auth/api-keys/rotate", json={"id": key["id"]}, headers=owner)
+    assert rotated.status_code == 200, rotated.text
+    async with bast_context(actor=system("test"), org=None):
+        entries = await AuditEntry.where(action="rotate_api_key").get()
+    assert [(e.outcome, e.actor_type, e.actor_id, e.organization_id) for e in entries] == [
+        ("succeeded", "user", str(owner_id), None)
+    ]
+    assert entries[0].inputs == {"id": key["id"]}
+    assert rotated.json()["api_key"] not in str(entries[0].inputs)
 
 
 async def test_a_key_revoked_through_graphql_is_refused_over_rest(client: httpx.AsyncClient, grant: Grant) -> None:

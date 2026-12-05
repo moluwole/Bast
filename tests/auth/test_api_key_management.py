@@ -149,7 +149,10 @@ async def test_revoke_is_audited(database: Database) -> None:
 
     async with context(actor=system("test"), org=None):
         entries = await AuditEntry.where(action="revoke_api_key").order_by("id").get()
-    assert [e.outcome for e in entries] == ["denied", "succeeded"]
+    assert [(e.outcome, e.actor_type, e.actor_id) for e in entries] == [
+        ("denied", "user", str(owner_id)),
+        ("succeeded", "user", str(owner_id)),
+    ]
     assert all(e.organization_id == org_id and e.inputs == {"id": key["id"]} for e in entries)
 
 
@@ -244,7 +247,10 @@ async def test_rotate_is_audited_without_the_new_key(database: Database) -> None
     async with context(actor=system("test"), org=None):
         entries = await AuditEntry.where(action="rotate_api_key").get()
         every = await AuditEntry.query().get()
-    assert [e.outcome for e in entries] == ["succeeded"]
+    assert [(e.outcome, e.actor_type, e.actor_id, e.organization_id) for e in entries] == [
+        ("succeeded", "user", str(owner_id), org_id)
+    ]
+    assert entries[0].inputs == {"id": old["id"]}
     for entry in every:
         dumped = json.dumps(entry.inputs)
         assert new["api_key"] not in dumped and old["api_key"] not in dumped
@@ -255,6 +261,7 @@ def test_api_key_management_actions_are_registered() -> None:
     assert registry["revoke_api_key"].policy == "api_keys.manage"
     assert registry["list_api_keys"].path == "/auth/api-keys/list"
     assert registry["list_api_keys"].policy == "api_keys.manage"
+    assert registry["list_api_keys"].mutates is False
     assert registry["rotate_api_key"].path == "/auth/api-keys/rotate"
     assert registry["rotate_api_key"].policy == "api_keys.manage"
 
@@ -267,3 +274,51 @@ async def test_an_id_outside_the_key_range_is_invalid_input(
     owner_id, org_id = await _owner_org()
     with pytest.raises(InvalidInput):
         await run(action, {"id": key_id}, actor=user_actor(owner_id, "owner"), org=org_id)
+
+
+async def test_an_api_key_caller_needs_a_manager_role(database: Database, settings: Settings) -> None:
+    owner_id, org_id = await _owner_org()
+    member = await _create_key(owner_id, org_id, "reader", "member")
+    admin = await _create_key(owner_id, org_id, "ops", "admin")
+    target = await _create_key(owner_id, org_id, "ci")
+    member_actor, _ = await resolve_request({"X-API-Key": member["api_key"]}, settings)
+    admin_actor, admin_org = await resolve_request({"X-API-Key": admin["api_key"]}, settings)
+
+    with pytest.raises(PolicyDenied):
+        await run(RevokeApiKey, {"id": target["id"]}, actor=member_actor, org=org_id)
+    assert await run(RevokeApiKey, {"id": target["id"]}, actor=admin_actor, org=admin_org) == {"ok": True}
+
+    async with context(actor=system("test"), org=None):
+        assert [row.id for row in await ApiKey.where(organization_id=org_id).order_by("id").get()] == [
+            member["id"],
+            admin["id"],
+        ]
+        entry = await AuditEntry.where(action="revoke_api_key", outcome="succeeded").first_or_fail()
+    assert (entry.actor_type, entry.actor_id) == ("api_key", str(admin["id"]))
+
+
+@pytest.mark.parametrize("action", [RevokeApiKey, RotateApiKey])
+async def test_revoke_and_rotate_need_an_organization(
+    database: Database, action: type[RevokeApiKey | RotateApiKey]
+) -> None:
+    owner_id, org_id = await _owner_org()
+    key = await _create_key(owner_id, org_id, "ci")
+
+    with pytest.raises(PolicyDenied):
+        await run(action, {"id": key["id"]}, actor=user_actor(owner_id, "owner"), org=None)
+    async with context(actor=system("test"), org=None):
+        assert await ApiKey.where(id=key["id"]).first() is not None
+
+
+@pytest.mark.parametrize("action", [RevokeApiKey, RotateApiKey])
+async def test_an_owner_key_in_another_organization_is_not_found_for_an_admin(
+    database: Database, settings: Settings, action: type[RevokeApiKey | RotateApiKey]
+) -> None:
+    owner_id, org_id = await _owner_org()
+    other = await register("other@example.com", "Other Corp")
+    other_owner = decode_access_token(other["access_token"])
+    foreign = await _create_key(other_owner, other["organization_id"], "root", "owner")
+
+    with pytest.raises(NotFound, match="API key not found"):
+        await run(action, {"id": foreign["id"]}, actor=user_actor(owner_id, "admin"), org=org_id)
+    await resolve_request({"X-API-Key": foreign["api_key"]}, settings)

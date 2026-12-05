@@ -11,9 +11,11 @@ promise or a date. If a page elsewhere in these docs describes something as work
 | **Notifications** (a feature for telling users about events, on top of mail and jobs) | Nothing. Send [mail](../features/mail.md) from an action, or queue a [job](../features/jobs.md). |
 | **Reports** (a feature for building and delivering reports) | Nothing. Write an action that returns the data, or a [scheduled job](../features/scheduling.md) that produces it. |
 | **Approval for the tool door** (a pending-approval step for mutating tools) | The [`mcp` feature](../features/mcp.md) serves marked actions as tools now; a mutating tool runs straight away. MCP clients sign in with [OAuth](../features/mcp-oauth.md), a [personal MCP token](../features/mcp-tokens.md), an access token or an API key. See [AI safety](../ai-safety.md). |
+| **A per-address flood guard** on the middleware API, and **limiting of failed credentials** (a bad bearer token or API key is refused with `401` before the limiter runs and is not counted) | The [`rate_limits` feature](../features/rate-limiting.md) limits actions. Limit floods and repeated bad credentials at the proxy. |
+| **Counting only failed sign-ins** for the per-email limits on `login` and `request_password_reset`, so a stranger who knows an email cannot lock its owner out | The built-in limits count every attempt. Override them to count the email per address ([the built-in auth limits](../features/rate-limiting.md#the-built-in-auth-limits)). |
 
-Only ten features exist: `observability`, `database`, `auth`, `organizations`, `audit`, `jobs`, `mail`,
-`storage`, `mcp` and `oauth`.
+Only eleven features exist: `observability`, `database`, `auth`, `organizations`, `audit`, `jobs`, `mail`,
+`storage`, `mcp`, `oauth` and `rate_limits`.
 
 ## Not part of Bast
 
@@ -21,7 +23,6 @@ For each, the way to get the result today.
 
 | Bast does not have | Use instead |
 |---|---|
-| **Rate limiting**, including on login, registration and password reset. | Limit at the proxy or load balancer, or write your own [middleware](../features/middleware.md). |
 | **Sessions and cookies.** | Bearer tokens: a short-lived access token and a rotating refresh token, or an API key. See [Auth](../features/auth.md). |
 | **Federated login for people** (sign in with Google, GitHub, SAML). | The `auth` feature has its own accounts (email and password) and API keys. MCP clients such as ChatGPT sign in to the app with [OAuth](../features/mcp-oauth.md), with the app as the authorization server; people do not sign in through an outside provider. |
 | **WebSockets or GraphQL subscriptions.** GraphQL has queries and mutations only. | Poll, or run a separate real-time service. |

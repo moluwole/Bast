@@ -20,6 +20,7 @@ from bast.errors import ConfigurationError
 
 if TYPE_CHECKING:
     from bast.jobs.schedule import Schedule
+    from bast.rate_limits import RateLimit
 
 
 def load_features(config_package: str = "config") -> tuple[str, ...]:
@@ -147,3 +148,35 @@ def _working_directory_importable() -> Generator[None]:
         yield
     finally:
         sys.path.remove(cwd)
+
+
+def load_rate_limits_config(
+    config_package: str = "config",
+) -> "tuple[tuple[RateLimit, ...], dict[str, tuple[RateLimit, ...]]] | None":
+    """The `default` limits (a tuple of `RateLimit`, default `()`) and `limits` (action name to a tuple of
+    `RateLimit`, default `{}`) of `<config_package>.rate_limits` (`config/rate_limits.py`), found like
+    `config/mail.py`; `None` when there is no such file."""
+    from bast.rate_limits import RateLimit
+
+    importlib.invalidate_caches()
+    with _working_directory_importable():
+        if not _exists(config_package) or not _exists(f"{config_package}.rate_limits"):
+            return None
+        module = importlib.import_module(f"{config_package}.rate_limits")
+    where = f"{config_package.replace('.', '/')}/rate_limits.py"
+
+    def limits_of(value: object, what: str) -> tuple[RateLimit, ...]:
+        if not isinstance(value, (list, tuple)) or not all(isinstance(item, RateLimit) for item in cast("list[object]", value)):
+            raise ConfigurationError(f"{where}: {what} must be a tuple of RateLimit")
+        return tuple(cast("list[RateLimit]", value))
+
+    default = limits_of(getattr(module, "default", ()), "default")
+    raw: object = getattr(module, "limits", {})
+    if not isinstance(raw, dict):
+        raise ConfigurationError(f"{where}: limits must be a dict of action name to a tuple of RateLimit, got a {type(raw).__name__}")
+    limits: dict[str, tuple[RateLimit, ...]] = {}
+    for name, value in cast("dict[object, object]", raw).items():
+        if not isinstance(name, str):
+            raise ConfigurationError(f"{where}: limits must be keyed by action name (at {name!r})")
+        limits[name] = limits_of(value, f"limits[{name!r}]")
+    return default, limits

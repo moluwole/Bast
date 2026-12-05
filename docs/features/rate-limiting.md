@@ -1,0 +1,331 @@
+# Rate limiting
+
+The `rate_limits` feature gives you **limits on how often an action may be called**. You declare
+a limit on an action, such as "10 a minute per caller", and Bast refuses the calls over it with a
+`429` before the action runs. It works the same on REST, GraphQL and the MCP tool door. Login, registration and
+password reset are limited out of the box once the feature is on.
+
+Use it to slow password guessing, stop one client from using up a costly action, or cap what an
+MCP tool or API key can do. It is a limit per action, not a firewall: see
+[What is not limited](#what-is-not-limited).
+
+## Turning it on
+
+```python
+# config/app.py
+features = ["database", "auth", "rate_limits"]
+```
+
+Needs: nothing in `features`. With `RATE_LIMIT_STORE=redis` (the default) it needs `REDIS_URL` and
+`pip install "Bast[rate-limits]"`. With `RATE_LIMIT_STORE=memory` it needs neither, but each process counts
+on its own ([Stores](#stores)).
+
+```sh
+export RATE_LIMIT_STORE=redis
+export REDIS_URL=redis://localhost:6379/0
+```
+
+Without `REDIS_URL`, start-up stops with `'rate_limits' needs REDIS_URL (or RATE_LIMIT_STORE=memory): set it
+in the environment or .env`.
+
+## A basic example
+
+Declare the limit on the action:
+
+```python
+from bast import Action, Context, RateLimit
+
+
+class Ping(Action):
+    """Answer, at most twice a minute per caller."""
+
+    policy = "public"
+    mutates = False
+    path = "/ping"
+    rate_limits = (RateLimit("2/minute"),)
+
+    async def handle(self, ctx: Context) -> dict[str, bool]:
+        return {"ok": True}
+```
+
+The third call within a minute is refused (this is what the app answered with `RATE_LIMIT_STORE=memory`):
+
+=== "REST"
+
+    ```sh
+    curl -si localhost:8000/api/ping -X POST    # third call
+    # HTTP/1.1 429 Too Many Requests
+    # retry-after: 30
+    #
+    # {"error":{"code":"rate_limited","message":"Too many requests","details":{"retry_after":30}}}
+    ```
+
+=== "GraphQL"
+
+    ```graphql
+    { ping }
+    ```
+
+    ```json
+    {"data": {"ping": null}, "errors": [{"message": "Too many requests", "path": ["ping"],
+      "extensions": {"code": "rate_limited", "retryAfter": 30}}]}
+    ```
+
+    The response is HTTP 200, as for every GraphQL error, with a `Retry-After: 30` header on it.
+
+The action did not run. Wait `retry_after` seconds and the same call goes through.
+
+## Declaring limits
+
+A limit is a `RateLimit`. An action takes a tuple of them in `rate_limits`; a call must be within
+**all** of them.
+
+```python
+RateLimit("10/minute")                         # 10 a minute per caller
+RateLimit("5/15minutes", by="ip")              # 5 every 15 minutes per client address
+RateLimit("100/hour", by=("organization", "actor"), burst=10)
+RateLimit("20/day", by="credential", doors=("rest", "tool"), fail="closed")
+```
+
+| Argument | Default | Meaning |
+|---|---|---|
+| `rate` | none, required | `"<count>/<n?><unit>"`: the unit is `second`, `minute`, `hour` or `day` (a trailing `s` is fine), so `"10/minute"` and `"5/15minutes"` |
+| `by` | `"caller"` | what is counted separately: one kind, or a tuple of kinds, which counts each combination ([below](#what-a-limit-counts-by)) |
+| `burst` | the whole `count` | how many calls may arrive back to back before the steady rate applies |
+| `doors` | all three | which doors enforce it: `"rest"`, `"graphql"`, `"tool"` (MCP) |
+| `fail` | the app's `RATE_LIMIT_FAIL` | `"open"` or `"closed"`: what this limit does when the store is down ([below](#when-the-store-is-down)) |
+
+Everything is checked when the `RateLimit` is built, so a typo such as `"10/minut"` or `by="user"` stops
+the app at import time with a message naming the fix, not at the first request.
+
+The count is a steady rate with a burst allowance, not a fixed window that resets on the clock. `"10/minute"`
+allows one call every 6 seconds on average, and with the default `burst` it also lets 10 arrive together
+after a quiet spell. Set `burst` lower to smooth that out: `RateLimit("10/hour", by="input:email", burst=5)`
+allows 5 at once, then one every 6 minutes.
+
+### What a limit counts by
+
+| `by` | Counted per |
+|---|---|
+| `"caller"` (the default) | the signed-in **actor**, not the credential: all of a user's access tokens, refreshed ones included, share one counter. An API key is its own actor, so each key counts apart. An anonymous caller is counted by client address. |
+| `"actor"` | the actor, as `caller`; an anonymous caller is counted by address |
+| `"credential"` | the exact credential presented: each access token, MCP token or API key counts separately, so a refreshed access token starts a new count. An anonymous caller falls back to the client address. |
+| `"ip"` | the client address ([below](#client-addresses-and-trusted-proxies)) |
+| `"organization"` | the organization of the call (see [Organizations](organizations.md)) |
+| `"input:<name>"` | the value of one of the action's inputs, such as `"input:email"`. Text is trimmed and compared without regard to case. |
+
+Choose `caller` unless you have a reason. It follows the person, not the token: signing in again or
+refreshing mints a new access token, and a limit counted per token would start from zero each time.
+
+Use `credential` where each token or key is a separate client you want to cap, such as personal MCP tokens
+([Personal MCP tokens](mcp-tokens.md)) and API keys. For a short-lived access token it resets on every
+refresh, so do not rely on it there.
+
+An `"input:<name>"` must name one of the action's input fields as a client sends it (its alias, if it has
+one): `by="input:emial"` stops the app at start-up
+(`config/rate_limits.py: login has no input field named 'emial'`), because a limit on a field that never
+has a value would never count. If a call has no value for a part, that limit is skipped for it:
+`"input:email"` when the input was not sent, `"organization"` outside an organization. Combine parts with
+a tuple when you want both to hold at once: `by=("ip", "input:email")` counts each address and email pair.
+
+What is counted is kept only as a digest, never the value, so Redis does not hold email addresses or tokens.
+The digest is keyed by a key derived from `APP_KEY` for this purpose alone. Without `APP_KEY` (or with one
+shorter than 32 bytes) it is unkeyed, and the app logs a warning at start-up: anyone who can read the store
+could then check a guessed email against it. Set `APP_KEY`.
+
+A counter belongs to the limit as declared: its rate, burst and `by`. Change any of them, or add a limit,
+and that limit starts counting from zero. Reordering an action's limits changes nothing.
+
+## Where the limits are set
+
+Bast picks the limits for an action in this order and stops at the first that applies:
+
+1. the action's entry in `limits` in `config/rate_limits.py`;
+2. the action's own `rate_limits`;
+3. the [built-in auth limits](#the-built-in-auth-limits), for those six actions;
+4. `default` in `config/rate_limits.py`.
+
+`()` means no limit at all, and it wins like any other entry, so it is how you turn a built-in limit off.
+
+An entry **replaces** what the action would otherwise have; it does not add to it or inherit from it. In
+particular, an override of a built-in auth limit that leaves out `fail="closed"` fails open (or as
+`RATE_LIMIT_FAIL` says) when the store is down. Keep `fail="closed"` on any limit that guards sign-in or
+password reset.
+
+`default` gives **each** action it reaches its own counters: `RateLimit("600/minute")` as the default is 600 a
+minute per caller for every action, not one budget of 600 shared across them.
+Set `input:` limits per action rather than in `default`: every action the default reaches must have that
+input field, or start-up stops.
+
+```python title="config/rate_limits.py"
+from bast import RateLimit
+
+# Applies to every served action with no limits of its own.
+default = (RateLimit("600/minute"),)
+
+# Per action name: replaces whatever that action would otherwise have.
+limits = {
+    "login": (RateLimit("10/minute", by="ip", fail="closed"), RateLimit("5/hour", by="input:email", fail="closed")),
+    "create_order": (RateLimit("30/minute", by="organization"),),
+    "list_orders": (),
+}
+```
+
+The file is optional and read like `config/mail.py`. `default` and `limits` are both optional. A name in
+`limits` that no action has is refused at start-up (`config/rate_limits.py: no action named 'logn'`), and
+so is a value that is not a tuple of `RateLimit`. A name may be an action that this app does not serve
+(`register` in an app that serves `register_without_organizations`), so one file works across apps.
+
+Features given in code (`Bast(features=[...])`) without a `config` package read no file; declare limits on the
+actions instead.
+
+### The built-in auth limits
+
+With the feature on, these actions are limited unless you override them. All of them fail closed: when the
+store is down, an attacker does not get unlimited guesses.
+
+| Action | Limits |
+|---|---|
+| `login` | 20 a minute per address; 10 an hour per email, burst 5 |
+| `refresh` | 30 a minute per address |
+| `register`, `register_without_organizations` | 10 an hour per address |
+| `request_password_reset` | 5 an hour per address; 3 an hour per email |
+| `reset_password` | 10 an hour per address |
+
+!!! warning "The per-email limits can lock an account out"
+    The per-email limits on `login` and `request_password_reset` count **every** attempt, right or wrong,
+    from any address. Someone who knows a user's email can keep sending bad passwords (or reset requests)
+    for it, and that user is then refused sign-in and reset too, until the limit lets calls through again.
+    This trades availability for protection against password guessing. Counting only failed attempts is
+    the planned follow-up ([Not in Bast yet](../project/not-yet.md)).
+
+    If availability matters more to you, count the email per address, so a stranger's attempts use up only
+    their own allowance (this also lets a distributed attacker guess more per email):
+
+    ```python title="config/rate_limits.py"
+    from bast import RateLimit
+
+    limits = {
+        "login": (
+            RateLimit("20/minute", by="ip", fail="closed"),
+            RateLimit("10/hour", by=("input:email", "ip"), burst=5, fail="closed"),
+        ),
+    }
+    ```
+
+    Keep `fail="closed"`: the entry replaces the built-in one whole.
+
+## Stores
+
+| `RATE_LIMIT_STORE` | Counts | Use |
+|---|---|---|
+| `redis` (the default) | in Redis or Valkey, shared by every process and host | production |
+| `memory` | in the process | tests, development, one worker |
+
+The memory store counts **per process**, and is meant for development and tests. Run four workers and each has
+its own allowance, so a limit of 10 a minute lets through up to 40. Its memory grows with the number of
+counters in use, roughly one per client and limit seen within that limit's period, so it is bounded by the
+traffic it allows. Use Redis in production.
+
+The Redis store needs a single Redis 7 or Valkey 7 or 8 server, **not a cluster**: one script touches
+several keys at once. It reads the time from the server, so workers with different clocks still agree. It
+uses `REDIS_URL`, shared with the [`jobs` feature](jobs.md), under its own keys.
+
+The key prefix is fixed (`bast:rl:`), not per app. Two apps that share one Redis database share their
+counters for any action and limit they have in common. Give each app its own Redis database (`/1`, `/2` at
+the end of `REDIS_URL`) or its own server.
+
+### When the store is down
+
+If the store cannot be reached, a limit **fails open** by default: the call goes through and Bast logs a
+warning (at most once a minute) on the `bast.rate_limits` logger. Set `RATE_LIMIT_FAIL=closed` to refuse
+instead, or set `fail` on one `RateLimit` to decide per limit. A call that fails closed is answered
+`503` with `Retry-After: 1` and the message `Rate limiting is unavailable; try again in a moment`, the same
+`busy` error the database uses. If a call has several limits and any of them fails closed, it is refused.
+
+## What a refusal looks like
+
+| Door | Answer |
+|---|---|
+| REST | `429`, error code `rate_limited`, a `Retry-After` header, and `{"retry_after": N}` in `details` |
+| GraphQL | the field is `null` with an error of code `rate_limited` and `extensions.retryAfter`; the HTTP response is 200 with a `Retry-After` header |
+| MCP | a tool error with code `rate_limited` and `{"retry_after": N}` in `details` |
+
+`N` is whole seconds, at least 1: when to try again. When a call is over several limits, the answer carries
+the longest wait. A refused call does not use up any of the other limits.
+
+A GraphQL document with several root fields counts each field as its own call, so batching fields in one
+document does not get round a limit.
+
+## Logging and audit
+
+Each refusal is logged at WARNING on `bast.rate_limits`:
+
+```text
+Rate limited ping via rest: 2/minute by caller from 203.0.113.9; retry after 30s
+```
+
+It names the action, the door, the limit, what the limit counts by and the client address, never the
+counted value (no email, no token).
+
+An action that changes data (`mutates`) or sets `audit_reads` also gets an [audit](audit.md) entry for a
+refusal, with outcome `denied` and error `RateLimited`. It is written **once per key per period**, so a
+client hammering a limit leaves one entry, not thousands. A read-only action without `audit_reads` is only
+logged.
+
+## Client addresses and trusted proxies
+
+`by="ip"`, and `caller` for an anonymous caller, count the client address. Behind a reverse proxy the socket
+peer is the proxy, so tell Bast which proxies to believe:
+
+```sh
+export TRUSTED_PROXIES=10.0.0.0/8,203.0.113.7
+```
+
+From a peer listed there Bast reads `X-Forwarded-For` and takes the nearest address that is not itself a
+trusted proxy. From any other peer it ignores the header, so a client cannot choose its own address by
+sending one. `X-Forwarded-For` entries with a port (`1.2.3.4:5678`, `[2001:db8::1]:443`) are understood; `TRUSTED_PROXIES` itself takes
+bare addresses or CIDR ranges, and a port there is refused. With
+`TRUSTED_PROXIES` empty, every request is counted against the proxy's address, and one client can use up
+the limit for all. See [Reverse proxy and HTTPS](../deployment/reverse-proxy.md).
+
+An IPv6 client is counted per `/64`, the block one subscriber usually holds, so it cannot get a fresh
+allowance by changing the low bits of its address. A holder of a larger block gets one allowance per `/64` in
+it: a `/48` holds 65,536 of them. Per-address limits are not a defence against large IPv6 allocations or
+botnets; keep a limit at the proxy or the network edge as well.
+
+The address comes from the connection. When there is none, as with a server listening on a unix socket
+behind nginx, every client is counted as one, and `TRUSTED_PROXIES` cannot help, because there is no peer
+to trust. A per-address limit then applies to the whole site at once. Connect the proxy to the app over
+TCP (`uvicorn --host 127.0.0.1`) and list it in `TRUSTED_PROXIES`.
+
+## What is not limited
+
+- **Failed credentials.** A bad bearer token or API key is refused with `401` before the limiter runs, and it
+  is not counted. The limiter protects the actions, not the credential check. A per-address flood guard on
+  the middleware API is planned ([Not in Bast yet](../project/not-yet.md)); until then, limit at the proxy.
+- **Jobs and internal calls.** [Jobs](jobs.md), `bast.run_action` and other calls from code are never
+  limited: no door sits in front of them, and the limiter only runs for calls from REST, GraphQL and MCP.
+- **Storage links and `/health`.** They are not actions, so they have no limits.
+- **Anything with no limit declared.** An action with no `rate_limits`, no `limits` entry, no built-in limit
+  and no `default` is not limited.
+
+Keep a limit at the proxy as well. It stops floods before Bast reads the request.
+
+## How it fits with middleware
+
+The limiter is [feature action middleware](middleware.md). It runs outside all of the app's own
+`action_middleware`, so your middleware never sees a call the limiter refused: do not count or log refused
+calls there, because the limiter already logs and audits them. It refuses before the action runs, so a
+refused call never changes data.
+
+Among features, the order is the install order (`database`, `auth`, `organizations`, `audit`, `jobs`, `mail`,
+`storage`, `mcp`, `rate_limits`), and the first installed is the outermost. `rate_limits` is last, so it is the
+innermost feature middleware. A feature installed after it would run inside the limiter, not around it.
+
+## Related
+
+- [Auth](auth.md): the actions the built-in limits protect
+- [Middleware](middleware.md)
+- [Reverse proxy and HTTPS](../deployment/reverse-proxy.md)
+- [Settings reference](../reference/settings.md)

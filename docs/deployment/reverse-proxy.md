@@ -13,7 +13,7 @@ of them is built in. So these are not in Bast:
 | Job | What to do |
 |---|---|
 | **TLS (HTTPS)** | End TLS at the proxy. `panther run` does not pass a certificate to Granian, so it cannot serve HTTPS itself. |
-| **Rate limiting** | Bast has none, on any route, including login, registration and password reset. Limit them at the proxy. |
+| **Flood limits** | Bast's [rate limits](../features/rate-limiting.md) are opt-in and limit actions, not raw requests: failed credentials and floods are not counted. Keep a limit at the proxy on the routes an attacker would guess at. |
 | **Request size limits** | Set them at the proxy. Remember local storage uploads: see [below](#upload-size). |
 | **Access logs** | `panther run` does not print an access log. The proxy's is the record of who asked for what. |
 | **Compression, caching, static files** | Bast serves JSON from an API; do these in the proxy if you want them. |
@@ -45,15 +45,22 @@ Know this when you choose what the proxy passes on and what it adds:
   with `organizations` off, refuses a request that has it at all. Do not let the proxy add it.
 - **The URL, method and body**, of course.
 
-Bast does **not** read `X-Forwarded-For`, `X-Forwarded-Proto`, `X-Real-IP`, `Forwarded` or `Host`.
-It does not trust them, so a client cannot use them to change what Bast does, and it does not use
-the client's address or the request's scheme for anything: not for the audit log (an audit entry
-records the actor, the door, the action and the record, with no address), not for rate limiting
-(there is none) and not for building links. Links to local storage files are built from `APP_URL`,
+Bast reads `X-Forwarded-For` **only** from the proxies you list in `TRUSTED_PROXIES` (comma-separated addresses
+or CIDR ranges), and only to count calls by client address for the [`rate_limits`](../features/rate-limiting.md)
+feature. From any other peer it ignores the header, so a client cannot choose its own address. It does not read
+`X-Forwarded-Proto`, `X-Real-IP`, `Forwarded` or `Host`, and it uses the client's address and the request's scheme
+for nothing else: not for the audit log (an audit entry records the actor, the door, the action and the record, with
+no address) and not for building links. Links to local storage files are built from `APP_URL`,
 so set `APP_URL` to the public address, such as `https://api.example.com`.
 
-The app sees the proxy as the client. Adding `X-Forwarded-*` headers is still good practice, for
-your own code and for anything else behind the proxy, but nothing in Bast depends on them.
+Set `TRUSTED_PROXIES` to the proxy's address (for example `TRUSTED_PROXIES=10.0.0.5`) and make the proxy send
+`X-Forwarded-For`. Without it the app sees the proxy as the client, and with `rate_limits` on, one client can use up an
+address limit for everyone. `X-Forwarded-For` entries with a port (`1.2.3.4:5678`, `[2001:db8::1]:443`) are understood; `TRUSTED_PROXIES` itself takes
+bare addresses or CIDR ranges, with no port.
+
+Connect the proxy to the app over TCP (`proxy_pass http://127.0.0.1:8000`), not a unix socket. Over a unix
+socket the app has no peer address at all, so there is no proxy to trust and every client is counted as the
+same one: with `rate_limits` on, a per-address limit then applies to the whole site at once.
 
 ## Example: nginx
 

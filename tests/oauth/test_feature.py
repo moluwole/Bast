@@ -16,7 +16,7 @@ def _on(settings: Settings, **changes: object) -> Settings:
 
 
 def test_oauth_is_a_feature_after_mcp() -> None:
-    assert FEATURES[-2:] == ("mcp", "oauth")
+    assert FEATURES.index("oauth") == FEATURES.index("mcp") + 1
 
 
 def test_oauth_needs_auth_and_mcp(settings: Settings) -> None:

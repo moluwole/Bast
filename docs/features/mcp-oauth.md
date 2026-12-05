@@ -442,8 +442,10 @@ how desktop clients work; your consent page warns about it.
 
 ## Deploying
 
-- **Rate limit `/oauth/*` at your proxy.** Bast does no rate limiting on these endpoints in this release, and
-  `GET /oauth/authorize` makes your server fetch a URL an outsider chose. Limit by client address.
+- **Rate limit `/oauth/*` at your proxy.** `/oauth/authorize`, `/oauth/token` and the metadata documents are
+  plain routes, so the [`rate_limits`](rate-limiting.md) feature does not reach them (it limits actions:
+  the consent and connection actions only), and `GET /oauth/authorize` makes your server fetch a URL an
+  outsider chose. Limit by client address.
   [Middleware](middleware.md) reaches them only partly: request middleware limited with `doors=` cannot name
   `/oauth/*` or `/.well-known/*` (they belong to no door), so only request middleware **without** `doors`
   sees them; action middleware wraps the consent and connection actions (REST and GraphQL) but not the

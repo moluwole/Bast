@@ -43,7 +43,8 @@ s3 = ["aiobotocore>=3.0"]  # the s3 storage disk (S3, DigitalOcean Spaces, Cloud
 otel = ["opentelemetry-api>=1.46,<2"]  # the observability feature: traces and metrics through the OpenTelemetry API (an SDK is the app's choice)
 mcp = ["mcp>=2.3,<3"]  # the mcp feature: the MCP tool door (the official MCP SDK)
 oauth = ["Bast[auth,mcp]", "httpx>=0.28"]  # the oauth feature: sign-in for MCP clients (fetches a client's metadata document)
-all = ["Bast[postgres,sqlite,mysql,auth,jobs,mailgun,resend,ses,s3,otel,mcp,oauth]"]
+rate-limits = ["redis>=5.2"]  # RATE_LIMIT_STORE=redis (the default): the rate_limits feature's Redis store
+all = ["Bast[postgres,sqlite,mysql,auth,jobs,rate-limits,mailgun,resend,ses,s3,otel,mcp,oauth]"]
 bench = ["fastapi>=0.115"]  # the benchmark apps (bench/run.sh, bench/ladder)
 docs = ["zensical>=0.1.5", "mkdocstrings[python]>=1.0", "sybil>=10.2"]  # the docs site (mkdocs.yml); the API reference is read from source
 dev = [

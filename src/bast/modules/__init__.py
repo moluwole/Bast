@@ -37,8 +37,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("bast")
 
-FEATURES: tuple[str, ...] = ("database", "auth", "organizations", "audit", "jobs", "mail", "storage")
-"""Every feature module, in the order they are checked and installed."""
+FEATURES: tuple[str, ...] = ("observability", "database", "auth", "organizations", "audit", "jobs", "mail", "storage")
+"""Every feature module, in the order they are checked and installed (`observability` first, so its middleware
+is the outermost, outside CORS and rate limiting)."""
 
 _WHERE: Final = "add it to features in config/app.py"
 

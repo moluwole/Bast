@@ -27,4 +27,4 @@ class McpModule(Module):
         hooks.lifespans = (*hooks.lifespans, door.lifespan)  # the SDK's session manager runs while the app does
 
 
-MODULE: Final = McpModule(name="mcp", packages=(("mcp", "mcp"),), imports=("bast.mcp",), imports_with=(("auth", "bast.mcp.tokens"),))
+MODULE: Final = McpModule(name="mcp", packages=(("mcp", "mcp"),), imports=("bast.mcp",), imports_with=(("auth", "bast.mcp.tokens"), ("auth", "bast.mcp.actions")))

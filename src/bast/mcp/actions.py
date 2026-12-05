@@ -1,0 +1,87 @@
+"""Create, list and revoke personal MCP tokens: ordinary actions on REST and GraphQL, never tools.
+
+A token is shown once, in the response that creates it; only its prefix and sha256 hash are stored.
+Everyone manages only their own tokens. Revoking deletes the row. No `mcp` SDK code is imported here.
+"""
+
+from datetime import timedelta
+from typing import Annotated, Any
+
+from pydantic import Field
+
+from bast._context import Actor, Context
+from bast.actions import Action
+from bast.auth.actions import Name, require_organization, utcnow
+from bast.errors import NotFound
+from bast.hooks import get_hooks
+from bast.mcp.tokens import McpToken, new_mcp_token
+from bast.policies import register_builtin
+
+
+def _is_user(actor: Actor, record: Any | None = None) -> bool:
+    """Only a signed-in user manages personal tokens (not an API key, not anonymous)."""
+    return actor.type == "user"
+
+
+register_builtin("mcp_tokens.manage", _is_user)
+
+
+def _own(ctx: Context) -> dict[str, Any]:
+    """The filters that select the caller's own tokens (in the current organization, when there are any)."""
+    filters: dict[str, Any] = {"user_id": int(ctx.actor.id or 0)}
+    if "organizations" in get_hooks().features:
+        filters["organization_id"] = require_organization(ctx)
+    return filters
+
+
+class CreateMcpToken(Action):
+    """Create a personal token for AI clients, bound to the current organization. The token is shown only in this response."""
+
+    policy = "mcp_tokens.manage"
+    requires = ("auth", "mcp")
+    path = "/auth/mcp-tokens"
+
+    async def handle(
+        self, ctx: Context, name: Name, expires_in_days: Annotated[int, Field(ge=1, le=3650)] | None = None
+    ) -> dict[str, Any]:
+        plaintext, prefix, secret_hash = new_mcp_token()
+        expires_at = None if expires_in_days is None else utcnow() + timedelta(days=expires_in_days)
+        token = McpToken(
+            user_id=int(ctx.actor.id or 0), name=name, prefix=prefix, secret_hash=secret_hash, expires_at=expires_at
+        )
+        result: dict[str, Any] = {}
+        if "organizations" in get_hooks().features:
+            token.organization_id = result["organization_id"] = require_organization(ctx)  # pyright: ignore[reportAttributeAccessIssue]
+        await token.save()
+        return {"id": token.id, "name": name, "prefix": prefix, "expires_at": expires_at, **result, "token": plaintext}
+
+
+class ListMcpTokens(Action):
+    """List your own personal tokens in the current organization (never the token itself)."""
+
+    policy = "mcp_tokens.manage"
+    requires = ("auth", "mcp")
+    path = "/auth/mcp-tokens/list"
+    mutates = False
+
+    async def handle(self, ctx: Context) -> list[dict[str, Any]]:
+        tokens = await McpToken.where(**_own(ctx)).order_by("id").get()
+        return [
+            {"id": t.id, "name": t.name, "prefix": t.prefix, "created_at": t.created_at, "expires_at": t.expires_at}
+            for t in tokens
+        ]
+
+
+class RevokeMcpToken(Action):
+    """Revoke one of your own personal tokens by id."""
+
+    policy = "mcp_tokens.manage"
+    requires = ("auth", "mcp")
+    path = "/auth/mcp-tokens/revoke"
+
+    async def handle(self, ctx: Context, id: int) -> dict[str, Any]:  # `id`, not `token_id`: audit redacts keys containing "token"
+        token = await McpToken.where(id=id, **_own(ctx)).first()
+        if token is None:
+            raise NotFound("Token not found")
+        await token.delete()
+        return {"ok": True}

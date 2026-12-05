@@ -23,10 +23,10 @@ from sqlalchemy import CursorResult, select, update
 
 from bast._context import Context, current_context
 from bast.actions import Action
-from bast.auth.actions import (  # pyright: ignore[reportPrivateUsage]
+from bast.auth.actions import (
     REVOKE_BATCH,
     Token,
-    _normalise_email,
+    _normalise_email,  # pyright: ignore[reportPrivateUsage]
     locked_by_hash,
     locked_user,
     user_by_email,

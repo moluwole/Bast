@@ -1,6 +1,9 @@
 """`TestClient`: raw REST access to an app whose lifespan is running."""
 
 import httpx
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+from starlette.routing import Route
 
 from bast import Bast, Settings
 from bast.testing import TestClient
@@ -49,3 +52,20 @@ async def test_client_base_url_defaults_to_app_url_origin(settings: Settings, fr
         assert str(c.rest.base_url).rstrip("/") == "https://shop.example.com"
     async with TestClient(app, base_url="http://other") as c:
         assert str(c.rest.base_url).rstrip("/") == "http://other"
+
+
+async def test_rest_requests_carry_the_caller_headers(settings: Settings, fresh_process: None) -> None:
+    async def echo(request: Request) -> JSONResponse:
+        return JSONResponse({"who": request.headers.get("x-caller")})
+
+    app = Bast(modules=[BARE], features=[], settings=settings.model_copy(update={"database_url": None, "app_key": None}))
+    app.routes.append(Route("/echo", echo))
+
+    class AsAlice(TestClient):
+        def _headers(self) -> dict[str, str]:
+            return {"X-Caller": "alice"}
+
+    async with TestClient(app) as anonymous:
+        assert (await anonymous.rest.get("/echo")).json() == {"who": None}
+    async with AsAlice(app) as alice:
+        assert (await alice.rest.get("/echo")).json() == {"who": "alice"}

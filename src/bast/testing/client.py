@@ -27,6 +27,14 @@ class TestClient:
         self._stack: AsyncExitStack | None = None
         self._rest: httpx.AsyncClient | None = None
 
+    def _headers(self) -> dict[str, str]:
+        """The headers every `.rest` request carries: the caller's credentials (none yet)."""
+        return {}
+
+    async def _carry_headers(self, request: "httpx.Request") -> None:
+        for name, value in self._headers().items():
+            request.headers[name] = value
+
     @property
     def rest(self) -> "httpx.AsyncClient":
         """The httpx client onto the app, in process; its headers are the caller's."""
@@ -39,7 +47,11 @@ class TestClient:
 
         async with AsyncExitStack() as stack:
             self._rest = await stack.enter_async_context(
-                httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url=self.base_url)
+                httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=self.app),
+                    base_url=self.base_url,
+                    event_hooks={"request": [self._carry_headers]},
+                )
             )
             await stack.enter_async_context(running(self.app))
             self._stack = stack.pop_all()

@@ -11,14 +11,16 @@ import hashlib
 import logging
 import math
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Final
 
 import orjson
 
+from bast._action_chain import ActionCall, ActionMiddleware, CallNext
 from bast._client import address_bucket, client_address
 from bast._context import Actor
+from bast.actions import ActionSpec
 from bast.errors import Busy, RateLimited
 from bast.hooks import AuditRecord, get_hooks
 from bast.rate_limits.limits import RateLimit
@@ -210,3 +212,29 @@ class Limiter:
             return
         self._outage_logged_at = now
         logger.warning("Rate-limit store unavailable (%s); limits fail open or closed as configured", exc)
+
+
+def rate_limit_middleware(limiter: Limiter, specs: Iterable[ActionSpec]) -> ActionMiddleware:
+    """The feature's action middleware: checks each call before it runs, then runs it.
+
+    It refuses only before `call_next()`: a refusal raised after it would not be answered for an action that
+    mutates (it has committed). Whether a refusal is audited is read from the served specs once, here, so a
+    call costs a dict lookup."""
+    audited = {spec.name: spec.mutates or spec.audit_reads for spec in specs}
+
+    async def rate_limit(call: ActionCall, call_next: CallNext) -> Any:
+        await limiter.check(
+            CallInfo(
+                action=call.action,
+                via=call.via,
+                actor=call.actor,
+                organization_id=call.organization_id,
+                headers=call.headers,
+                client=call.client,
+                input=call.input,
+                audited=audited.get(call.action, True),  # doors run served specs only; unknown: audit
+            )
+        )
+        return await call_next()
+
+    return rate_limit

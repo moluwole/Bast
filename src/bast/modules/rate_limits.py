@@ -30,7 +30,7 @@ class RateLimitsModule(Module):
         from bast._client import parse_trusted
         from bast.actions import registry
         from bast.config import load_rate_limits_config
-        from bast.rate_limits.limiter import Limiter
+        from bast.rate_limits.limiter import Limiter, rate_limit_middleware
         from bast.rate_limits.store import MemoryStore, Store
         from bast.rate_limits.table import LimiterConfig, resolve_table
 
@@ -57,7 +57,7 @@ class RateLimitsModule(Module):
         # are digested unkeyed by the limiter.
         key = settings.app_key.get_secret_value() if settings.app_key is not None else ""
         digest_key = hashlib.blake2b(key.encode()).digest() if key else None
-        hooks.rate_limiter = Limiter(
+        limiter = Limiter(
             LimiterConfig(
                 table=table,
                 store=store,
@@ -66,6 +66,9 @@ class RateLimitsModule(Module):
                 digest_key=digest_key,
             )
         )
+        hooks.rate_limiter = limiter
+        # After the modules installed before it (FEATURES order), outside the app's own action middleware.
+        hooks.action_middleware = (*hooks.action_middleware, rate_limit_middleware(limiter, app.specs))
         hooks.shutdown = (*hooks.shutdown, store.close)
 
 

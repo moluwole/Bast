@@ -41,7 +41,9 @@ REJECTED: Final = "EnvelopeRejected"
 stored content that is not an envelope at all."""
 
 _KEY_LABEL: Final = b"bast.jobs"
-_UNSIGNED: Final = frozenset({"attempt", "not_before", "delivery", "signature"})
+DELIVERY_STATE: Final[frozenset[str]] = frozenset({"attempt", "not_before", "delivery"})
+"""The envelope fields a driver keeps up to date as it delivers the job: not signed."""
+_UNSIGNED: Final = DELIVERY_STATE | {"signature"}
 _FIELDS: Final = frozenset(
     {
         "job_id", "name", "queue", "inputs", "actor", "organization_id", "attempt", "max_retries", "timeout",

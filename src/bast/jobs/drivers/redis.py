@@ -8,8 +8,8 @@ Keys (under `prefix`, "bast:jobs:" by default):
 - `inflight`: a sorted set of the ids of reserved jobs, scored by the deadline after which a job
   that was not acknowledged, retried or parked is delivered again (its `timeout` plus
   `job_visibility_margin`): at-least-once delivery, whatever happens to the worker;
-- `job:{id}`: a hash of one job: its envelope as it was pushed (`envelope`, the signed JSON, never
-  rewritten), its delivery state beside it (`attempt`, `not_before`, which the signature does not
+- `job:{id}`: a hash of one job: its envelope as it was pushed (`envelope`, the signed JSON,
+  rewritten only by `replace_envelope`, to re-sign it), its delivery state beside it (`attempt`, `not_before`, which the signature does not
   cover, and `delivery`, counted up on every take and never reset), what routing needs (`queue`, `timeout`), its status (`status`, `status_expires`), and, while
   it is parked, its parked status (`parked`);
 - `parked`: a sorted set of the ids of parked jobs, scored by when they were parked;
@@ -23,6 +23,11 @@ polls that script (every `poll_interval` seconds, until `wait` is over) rather t
 the two would lose it), and would not see delayed jobs fall due while it waits. Scripts use only
 commands Redis 7 and Valkey 7/8 both have, and build the per-job and per-queue key names
 themselves, so they need a single Redis (or Valkey) server, not a cluster.
+
+Re-signing (`replace_envelope`) is one script too: it compares the stored `envelope` field with the
+exact text the caller read and checks the job is not in flight, so a worker taking the job in
+between wins and nothing is rewritten. A job whose hash holds an envelope and is not in flight is
+waiting (in its queue's list or `delayed`) or parked: every script that moves a job keeps it so.
 
 Statuses: a finished status expires after `status_retention` seconds (the job's hash gets that
 expiry; the driver's `clock` decides it as well, so a test clock sees it expire). A parked job's hash
@@ -58,6 +63,7 @@ import redis.asyncio as aioredis
 from redis.commands.core import AsyncScript
 
 from bast.actors import ActorRef
+from bast.jobs.drivers import Stored, check_replacement, same_seal
 from bast.jobs.envelope import FINISHED, REJECTED, Envelope, JobStatus
 
 SOCKET_TIMEOUT: Final = 5.0
@@ -244,6 +250,19 @@ end
 return found
 """
 
+# KEYS: job, inflight. ARGV: id, the stored envelope as the caller read it, the envelope to store.
+# Returns 1, or 0 if the job is in flight or its stored envelope is not the one read (nothing
+# changed). Only `envelope` is written: the job's place in line, delivery state and status stay.
+_REPLACE: Final = """
+if redis.call('ZSCORE', KEYS[2], ARGV[1]) then return 0 end
+if redis.call('HGET', KEYS[1], 'envelope') ~= ARGV[2] then return 0 end
+redis.call('HSET', KEYS[1], 'envelope', ARGV[3])
+return 1
+"""
+
+_READ_BATCH: Final = 500
+"""Hashes read per round trip when listing every stored envelope."""
+
 _ANONYMOUS: Final = ActorRef(type="anonymous", id=None, organization_id=None)
 
 
@@ -294,6 +313,7 @@ class RedisDriver:
         self._update_status = self._script(_UPDATE_STATUS)
         self._requeue = self._script(_REQUEUE)
         self._parked_statuses = self._script(_PARKED)
+        self._replace = self._script(_REPLACE)
 
     def __repr__(self) -> str:
         return f"RedisDriver(prefix={self.prefix!r})"
@@ -506,6 +526,61 @@ class RedisDriver:
             args=[job_id, self.prefix, _number(self.clock()), "" if status is None else _dump_status(status)],
         )
         return bool(requeued)
+
+    async def stored_envelopes(self) -> list[tuple[Envelope, Stored]]:
+        client: Any = self.redis  # redis-py leaves these partly untyped
+        where: dict[str, Stored] = {}
+        # An id seen twice (queued twice, or listed while it moved) counts where it matters most.
+        for job_id in await client.zrange(self._in_flight, 0, -1):
+            where.setdefault(job_id, "in_flight")
+        for job_id in await client.zrange(self._parked, 0, -1):
+            where.setdefault(job_id, "parked")
+        for job_id in await client.zrange(self._delayed, 0, -1):
+            where.setdefault(job_id, "delayed")
+        async for key in client.scan_iter(match=f"{self.prefix}q:*"):
+            for job_id in await client.lrange(key, 0, -1):
+                where.setdefault(job_id, "ready")
+        ids = list(where)
+        found: list[tuple[Envelope, Stored]] = []
+        for start in range(0, len(ids), _READ_BATCH):
+            batch = ids[start : start + _READ_BATCH]
+            pipe = client.pipeline(transaction=False)
+            for job_id in batch:
+                pipe.hmget(self.job_key(job_id), ["envelope", "attempt", "not_before"])
+            for job_id, (text, attempt, not_before) in zip(batch, await pipe.execute(), strict=True):
+                envelope = None if text is None else _envelope(job_id, text, attempt, not_before)
+                if envelope is not None:
+                    found.append((envelope, where[job_id]))
+        return found
+
+    async def parked_envelope(self, job_id: str) -> tuple[Envelope, JobStatus] | None:
+        # The `parked` field exists exactly while the job is parked: one read sees both.
+        text, attempt, not_before, parked = await _result(
+            self.redis.hmget(self.job_key(job_id), ["envelope", "attempt", "not_before", "parked"])
+        )
+        if text is None or parked is None:
+            return None
+        envelope = _envelope(job_id, text, attempt, not_before)
+        if envelope is None:
+            return None
+        try:
+            return envelope, _load_status(parked)
+        except ValueError:
+            return None
+
+    async def replace_envelope(self, current: Envelope, new: Envelope) -> bool:
+        check_replacement(current, new)
+        job_id = current.job_id
+        text: str | None = await _result(self.redis.hget(self.job_key(job_id), "envelope"))
+        if text is None:
+            return False
+        stored = _envelope(job_id, text, None, None)  # the JSON as stored, its own delivery state
+        if stored is None or not same_seal(stored, current):
+            return False
+        # The JSON keeps the delivery state it carried: the hash's own fields are the ones read.
+        written = replace(new, attempt=stored.attempt, not_before=stored.not_before, delivery=stored.delivery)
+        done = await self._replace(keys=[self.job_key(job_id), self._in_flight], args=[job_id, text, written.to_json()])
+        return bool(done)
 
     async def claim(self, key: str, *, ttl: float) -> bool:
         client: Any = self.redis

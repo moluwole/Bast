@@ -8,6 +8,7 @@ from dataclasses import replace
 from typing import Literal
 
 from bast.actors import ActorRef
+from bast.jobs.drivers import Stored, check_replacement, same_seal
 from bast.jobs.envelope import FINISHED, Envelope, JobStatus
 
 
@@ -181,6 +182,50 @@ class MemoryDriver:
         self._queue(envelope)
         return True
 
+    async def stored_envelopes(self) -> list[tuple[Envelope, Stored]]:
+        now = self.clock()
+        found: list[tuple[Envelope, Stored]] = []
+        for text in self._ready.values():
+            envelope = _readable(text)
+            if envelope is not None:
+                found.append((envelope, "ready" if envelope.not_before <= now else "delayed"))
+        for text, _ in self._in_flight.values():
+            envelope = _readable(text)
+            if envelope is not None:
+                found.append((envelope, "in_flight"))
+        for text, _ in self._parked.values():
+            envelope = _readable(text)
+            if envelope is not None:
+                found.append((envelope, "parked"))
+        return found
+
+    async def parked_envelope(self, job_id: str) -> tuple[Envelope, JobStatus] | None:
+        stored = self._parked.get(job_id)
+        if stored is None:
+            return None
+        envelope = _readable(stored[0])
+        return None if envelope is None else (envelope, stored[1])
+
+    async def replace_envelope(self, current: Envelope, new: Envelope) -> bool:
+        check_replacement(current, new)
+        job_id = current.job_id
+        # No await from here on: atomic in one event loop. An in-flight job is in neither dict.
+        if job_id in self._ready:
+            text = self._ready[job_id]
+        elif job_id in self._parked:
+            text = self._parked[job_id][0]
+        else:
+            return False
+        stored = _readable(text)
+        if stored is None or not same_seal(stored, current):
+            return False
+        written = replace(new, attempt=stored.attempt, not_before=stored.not_before, delivery=stored.delivery).to_json()
+        if job_id in self._ready:
+            self._ready[job_id] = written  # an existing key keeps its place in line
+        else:
+            self._parked[job_id] = (written, self._parked[job_id][1])
+        return True
+
     async def claim(self, key: str, *, ttl: float) -> bool:
         now = self.clock()
         expires = self._claims.get(key)
@@ -195,3 +240,11 @@ class MemoryDriver:
 
     async def close(self) -> None:
         self._pushed.set()  # wake a waiting `reserve`
+
+
+def _readable(text: str) -> Envelope | None:
+    """The stored envelope, or None if the entry is not one."""
+    try:
+        return Envelope.from_json(text)
+    except (ValueError, TypeError, KeyError):
+        return None

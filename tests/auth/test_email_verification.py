@@ -1,18 +1,29 @@
 """Email verification foundation: settings, the `users.email_verified` column, the `EmailVerification` model."""
 
+import json
+import re
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import pytest
 from pydantic import ValidationError
 
-from bast._context import context
+from bast import settings as bast_settings
+from bast._context import ANONYMOUS, context
+from bast.actions import spec_for
 from bast.app import Bast
-from bast.auth import EmailVerification, User
+from bast.audit import AuditEntry
+from bast.auth import ConfirmEmail, EmailVerification, RefreshToken, User, decode_access_token, hash_token
+from bast.auth.actions import Refresh, RegisterWithoutOrganizations
 from bast.auth.models import email_verified
 from bast.database import Database
-from bast.errors import ConfigurationError
+from bast.errors import ConfigurationError, InvalidInput, Unauthenticated
+from bast.hooks import get_hooks
+from bast.pipeline import run_action
 from bast.settings import Settings
-from tests.auth.test_auth_actions import SYSTEM
+from tests.auth.test_auth_actions import PASSWORD, SYSTEM, outbox, register, run, token_in
+
+BAD_TOKEN = "Invalid or expired verification token"
 
 
 def test_settings_defaults(settings: Settings) -> None:
@@ -32,6 +43,10 @@ def test_url_with_two_placeholders_refused(settings: Settings) -> None:
         Settings(email_verification_url="https://a.example.com/{token}?t={token}")
 
 
+def test_empty_url_reads_as_unset(settings: Settings) -> None:
+    assert Settings(email_verification_url="").email_verification_url is None
+
+
 def test_url_with_one_placeholder_accepted(settings: Settings) -> None:
     s = Settings(email_verification_url="https://a.example.com/verify?t={token}")
     assert s.email_verification_url == "https://a.example.com/verify?t={token}"
@@ -49,13 +64,13 @@ def test_unknown_mode_refused(settings: Settings) -> None:
 
 
 @pytest.mark.parametrize("mode", ["optional", "required"])
-def test_verification_without_mail_refused_at_startup(settings: Settings, mode: str) -> None:
+def test_verification_without_mail_refused_at_startup(settings: Settings, fresh_process: None, mode: str) -> None:
     cfg = settings.model_copy(update={"email_verification": mode})
     with pytest.raises(ConfigurationError, match=r"EMAIL_VERIFICATION.*mail|mail.*EMAIL_VERIFICATION"):
         Bast(features=["database", "auth"], settings=cfg)
 
 
-def test_verification_off_without_mail_starts(settings: Settings) -> None:
+def test_verification_off_without_mail_starts(settings: Settings, fresh_process: None) -> None:
     Bast(features=["database", "auth"], settings=settings)
 
 
@@ -90,3 +105,226 @@ async def test_email_verification_row_round_trips(database: Database) -> None:
         stored = await EmailVerification.where(user_id=user.id).first()
     assert stored is not None
     assert stored.email == "c@example.com" and stored.used_at is None
+
+
+# --- registration mails a link; ConfirmEmail (registration) ---------------------------------------
+
+
+def use(settings: Settings, monkeypatch: pytest.MonkeyPatch, **update: Any) -> None:
+    monkeypatch.setattr(bast_settings, "_settings", settings.model_copy(update=update))
+
+
+async def _stored(email: str = "owner@example.com") -> User:
+    async with context(actor=SYSTEM, org=None):
+        return await User.where(email=email).first_or_fail()
+
+
+async def _rows(user_id: int) -> list[EmailVerification]:
+    async with context(actor=SYSTEM, org=None):
+        return await EmailVerification.where(user_id=user_id).get()
+
+
+async def _registered_token(settings: Settings, monkeypatch: pytest.MonkeyPatch) -> tuple[dict[str, Any], str]:
+    """Register under `optional`; the result and the verification token mailed."""
+    use(settings, monkeypatch, email_verification="optional")
+    result = await register()
+    return result, token_in(outbox()[-1].text or "")
+
+
+async def test_off_register_unchanged(database: Database) -> None:
+    result = await register()
+    assert set(result) == {"access_token", "refresh_token", "token_type", "organization_id"}
+    assert outbox() == []
+    user = await _stored()
+    assert user.email_verified is None
+    assert await _rows(user.id) == []
+
+
+async def test_optional_register_returns_tokens_and_mails_link(
+    database: Database, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    use(settings, monkeypatch, email_verification="optional")
+    before = datetime.now(UTC)
+    result = await register()
+    assert set(result) == {"access_token", "refresh_token", "token_type", "organization_id"}
+    user = await _stored()
+    assert user.email_verified is False
+    [mail] = outbox()
+    assert mail.to == ("owner@example.com",)
+    [row] = await _rows(user.id)
+    assert row.email == "owner@example.com" and row.used_at is None
+    assert row.token_hash == hash_token(token_in(mail.text or ""))
+    ttl = timedelta(seconds=settings.email_verification_ttl)
+    assert before + ttl - timedelta(seconds=60) < row.expires_at <= datetime.now(UTC) + ttl
+
+
+async def test_required_register_returns_no_tokens(
+    database: Database, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    use(settings, monkeypatch, email_verification="required")
+    result = await register()
+    assert result == {"ok": True, "verification": "sent", "organization_id": result["organization_id"]}
+    assert isinstance(result["organization_id"], int)
+    user = await _stored()
+    assert user.email_verified is False
+    async with context(actor=SYSTEM, org=None):
+        assert await RefreshToken.query().count() == 0
+    assert [m.to for m in outbox()] == [("owner@example.com",)]
+
+
+async def test_required_register_without_organizations_returns_no_tokens(
+    database: Database, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    use(settings, monkeypatch, email_verification="required")
+    monkeypatch.setattr(get_hooks(), "features", get_hooks().features - {"organizations"})
+    payload = {"email": "solo@example.com", "password": PASSWORD, "name": "Solo"}
+    result = await run_action(
+        spec_for(RegisterWithoutOrganizations), payload, actor=ANONYMOUS, organization_id=None, via="internal"
+    )
+    assert result == {"ok": True, "verification": "sent"}
+    assert (await _stored("solo@example.com")).email_verified is False
+    assert [m.to for m in outbox()] == [("solo@example.com",)]
+
+
+async def test_url_template_used_in_mail(
+    database: Database, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    use(settings, monkeypatch, email_verification="optional", email_verification_url="https://app.test/verify?token={token}")
+    await register()
+    [mail] = outbox()
+    match = re.search(r"https://app\.test/verify\?token=(\S+)", mail.text or "")
+    assert match is not None, mail.text
+    [row] = await _rows((await _stored()).id)
+    assert row.token_hash == hash_token(match.group(1))
+
+
+async def test_register_mail_failure_rolls_back(
+    database: Database, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A verification mail that cannot be handed over fails the registration: no account without a link."""
+    use(settings, monkeypatch, email_verification="required")
+
+    async def refusing(*args: Any, **kwargs: Any) -> None:
+        raise ConfigurationError("no mailer")
+
+    monkeypatch.setattr("bast.mail.send", refusing)
+    with pytest.raises(ConfigurationError):
+        await register()
+    async with context(actor=SYSTEM, org=None):
+        assert await User.query().count() == 0
+        assert await EmailVerification.query().count() == 0
+
+
+async def test_confirm_marks_verified_and_signs_out(
+    database: Database, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registered, token = await _registered_token(settings, monkeypatch)
+    before = await _stored()
+    assert await run(ConfirmEmail, {"token": token}) == {"ok": True}
+    after = await _stored()
+    assert after.email_verified is True
+    assert (after.session_generation or 0) == (before.session_generation or 0) + 1
+    with pytest.raises(Unauthenticated):
+        await run(Refresh, {"refresh_token": registered["refresh_token"]})
+    assert all(row.used_at is not None for row in await _rows(after.id))
+    confirmation = outbox()[-1]
+    assert len(outbox()) == 2 and confirmation.to == ("owner@example.com",)
+    assert "reset" in (confirmation.text or "").lower() and "password" in (confirmation.text or "").lower()
+
+
+async def _refused(token: str) -> None:
+    with pytest.raises(InvalidInput) as refused:
+        await run(ConfirmEmail, {"token": token})
+    assert refused.value.message == BAD_TOKEN
+    assert refused.value.details == {"token": "Invalid or expired"}
+
+
+async def test_confirm_twice_refused(database: Database, settings: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
+    _, token = await _registered_token(settings, monkeypatch)
+    await run(ConfirmEmail, {"token": token})
+    await _refused(token)
+
+
+async def test_confirm_expired_refused(database: Database, settings: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
+    _, token = await _registered_token(settings, monkeypatch)
+    async with context(actor=SYSTEM, org=None):
+        row = await EmailVerification.where(token_hash=hash_token(token)).first_or_fail()
+        row.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+        await row.save()
+    await _refused(token)
+    assert (await _stored()).email_verified is False
+
+
+async def test_confirm_unknown_refused(database: Database, settings: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
+    await _registered_token(settings, monkeypatch)
+    await _refused("not-a-token-anyone-was-sent")
+
+
+async def test_confirm_inactive_user_refused(
+    database: Database, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, token = await _registered_token(settings, monkeypatch)
+    async with context(actor=SYSTEM, org=None):
+        user = await User.where(email="owner@example.com").first_or_fail()
+        user.is_active = False
+        await user.save()
+    generation = (await _stored()).session_generation
+    await _refused(token)
+    after = await _stored()
+    assert after.email_verified is False and after.session_generation == generation
+    assert len(outbox()) == 1  # no confirmation mail
+
+
+async def test_confirm_returns_no_tokens(database: Database, settings: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
+    _, token = await _registered_token(settings, monkeypatch)
+    assert await run(ConfirmEmail, {"token": token}) == {"ok": True}
+
+
+async def test_confirm_served_when_off(database: Database, settings: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A link mailed before an app switched verification off still confirms."""
+    _, token = await _registered_token(settings, monkeypatch)
+    use(settings, monkeypatch, email_verification="off")
+    assert await run(ConfirmEmail, {"token": token}) == {"ok": True}
+    assert (await _stored()).email_verified is True
+
+
+async def test_confirm_mail_failure_still_confirms(
+    database: Database, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The confirmation mail is a notice: one that cannot be handed over is logged, never raised."""
+    _, token = await _registered_token(settings, monkeypatch)
+
+    async def refusing(*args: Any, **kwargs: Any) -> None:
+        raise InvalidInput("cannot send")
+
+    monkeypatch.setattr("bast.mail.send", refusing)
+    assert await run(ConfirmEmail, {"token": token}) == {"ok": True}
+    assert (await _stored()).email_verified is True
+
+
+async def test_token_redacted_in_audit(database: Database, settings: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
+    _, token = await _registered_token(settings, monkeypatch)
+    await run(ConfirmEmail, {"token": token})
+    async with context(actor=SYSTEM, org=None):
+        [entry] = await AuditEntry.where(action="confirm_email").get()
+    assert entry.inputs["token"] == "[redacted]"
+    assert token not in json.dumps(entry.inputs)
+
+
+def test_confirm_email_is_registered() -> None:
+    spec = spec_for(ConfirmEmail)
+    assert spec.path == "/auth/email-verification/confirm"
+    assert spec.policy == "public"
+    assert set(spec.requires) == {"auth", "mail"}
+
+
+async def test_confirm_user_id_matches_token(database: Database, settings: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Confirming one account's token verifies that account only."""
+    use(settings, monkeypatch, email_verification="optional")
+    first = await register("a@example.com", "A")
+    await register("b@example.com", "B")
+    token = token_in(outbox()[0].text or "")
+    await run(ConfirmEmail, {"token": token})
+    assert (await _stored("a@example.com")).id == decode_access_token(first["access_token"])
+    assert (await _stored("a@example.com")).email_verified is True
+    assert (await _stored("b@example.com")).email_verified is False

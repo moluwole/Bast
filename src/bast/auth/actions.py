@@ -278,15 +278,35 @@ async def _unique_slug(name: str) -> str:
 
 
 async def _create_user(email: str, password: str, name: str) -> User:
+    """A new account, stored unverified when `EMAIL_VERIFICATION` is on (`_registered` then mails the link)."""
     if await User.where(email=email).first() is not None:
         raise InvalidInput("An account with this email already exists", details={"email": "Already registered"})
     user = User(email=email, password_hash=await hash_new_password(password), name=name)
+    if get_settings().email_verification != "off":
+        user.email_verified = False
     await user.save()
     return user
 
 
+async def _registered(user: User) -> dict[str, Any]:
+    """What registering `user` answers: tokens, after mailing a verification link unless verification is
+    off; under `required`, no tokens (`{"ok": True, "verification": "sent"}`). A link that cannot be handed
+    over fails the registration."""
+    mode = get_settings().email_verification
+    if mode != "off":
+        from bast.auth.verification import start_verification
+
+        await start_verification(user, user.email)
+    if mode == "required":
+        return {"ok": True, "verification": "sent"}
+    return await _issue_tokens(user)
+
+
 class Register(Action):
     """Create an account and a new organization owned by it; returns access and refresh tokens.
+
+    With `EMAIL_VERIFICATION` on, the account is stored unverified and mailed a verification link; under
+    `required` the answer is `{"ok": true, "verification": "sent", "organization_id": ...}`, with no tokens.
 
     An email that is already registered is refused, which reveals that the account exists
     (accepted for now; rate limiting is outside Core's scope).
@@ -305,13 +325,15 @@ class Register(Action):
         organization = Organization(name=organization_name, slug=await _unique_slug(organization_name))
         await organization.save()
         await Membership(user_id=user.id, organization_id=organization.id, role="owner").save()
-        tokens = await _issue_tokens(user)
-        return {**tokens, "organization_id": organization.id}
+        return {**await _registered(user), "organization_id": organization.id}
 
 
 class RegisterWithoutOrganizations(Action):
     """Create an account with no roles (an owner grants them with `AssignRole`); returns access and
     refresh tokens. The `register` of apps without the `organizations` feature (same path and field).
+
+    With `EMAIL_VERIFICATION` on, the account is stored unverified and mailed a verification link; under
+    `required` the answer is `{"ok": true, "verification": "sent"}`, with no tokens.
 
     An email that is already registered is refused, as for `Register`.
     """
@@ -324,7 +346,7 @@ class RegisterWithoutOrganizations(Action):
 
     async def handle(self, ctx: Context, email: Email, password: NewPassword, name: Name) -> dict[str, Any]:
         user = await _create_user(email, password, name)
-        return await _issue_tokens(user)
+        return await _registered(user)
 
 
 class Login(Action):

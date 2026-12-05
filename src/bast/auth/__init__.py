@@ -1,7 +1,8 @@
 """Authentication core (the `auth` feature): accounts, tokens, API keys, and resolving who a request is from.
 
 Importing `bast.auth` registers the built-in account actions (`Register`, `Login`, `Refresh`,
-`Logout`, `RequestPasswordReset`, `ResetPassword`, `CreateApiKey`; see `bast.auth.actions`) and the
+`Logout`, `RequestPasswordReset`, `ResetPassword`, `CreateApiKey`; see `bast.auth.actions`), the email
+verification actions (`ConfirmEmail`; see `bast.auth.verification`) and the
 built-in policies "members.invite" and "api_keys.create" (owners and admins). Organizations,
 memberships and invitations are the `organizations` feature's (`bast.organizations`).
 
@@ -37,6 +38,7 @@ from bast.auth.models import ApiKey, EmailVerification, PasswordReset, RefreshTo
 from bast.auth.policies import MANAGER_ROLES  # importing it registers "members.invite", "api_keys.create"
 from bast.auth.passwords import hash_password, verify_password
 from bast.auth.request import AuthStep, Headers, resolve_request
+from bast.auth.verification import ConfirmEmail  # importing it registers the verification actions
 from bast.auth.tokens import (
     decode_access_claims,
     decode_access_token,
@@ -52,6 +54,7 @@ __all__ = [
     "ApiKey",
     "AssignRole",
     "AuthStep",
+    "ConfirmEmail",
     "CreateApiKey",
     "EmailVerification",
     "Headers",

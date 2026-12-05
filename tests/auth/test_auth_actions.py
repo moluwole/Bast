@@ -421,6 +421,7 @@ def test_auth_actions_are_registered_with_paths() -> None:
         "logout": "/auth/logout",
         "request_password_reset": "/auth/password-reset/request",
         "reset_password": "/auth/password-reset/confirm",
+        "confirm_email": "/auth/email-verification/confirm",
         "invite_member": "/auth/invitations",
         "accept_invitation": "/auth/invitations/accept",
         "create_api_key": "/auth/api-keys",

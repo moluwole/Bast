@@ -27,7 +27,7 @@ from bast.oauth.models import OAuthRequest
 from bast.pipeline import run_action
 from bast.settings import Settings
 
-__all__ = ["StartAuthorization", "routes"]
+__all__ = ["StartAuthorization", "client_redirect", "routes"]
 
 logger = logging.getLogger("bast.oauth")
 
@@ -82,6 +82,13 @@ def _with_query(url: str, params: list[tuple[str, str]]) -> str:
     return url + separator + urlencode(params, quote_via=quote)
 
 
+def client_redirect(redirect_uri: str, params: list[tuple[str, str]], state: str | None, iss: str) -> str:
+    """The client's (trusted) `redirect_uri` with `params`, then `state` (when the client sent one) and
+    `iss` (RFC 9207): where an authorization response sends the browser."""
+    params = [*params, *([("state", state)] if state is not None else []), ("iss", iss)]
+    return _with_query(redirect_uri, params)
+
+
 def _redirect(url: str) -> Response:
     # A bare Response: RedirectResponse would quote the already-encoded URL again.
     return Response(status_code=302, headers={"Location": url, **_NO_STORE})
@@ -127,11 +134,7 @@ def routes(settings: Settings) -> list[BaseRoute]:
         state = query.get("state")
 
         def to_client(error: str) -> Response:
-            params = [("error", error)]
-            if state is not None:
-                params.append(("state", state))
-            params.append(("iss", iss))
-            return _redirect(_with_query(redirect_uri, params))
+            return _redirect(client_redirect(redirect_uri, [("error", error)], state, iss))
 
         if query.get("response_type") != "code":
             return to_client("unsupported_response_type")

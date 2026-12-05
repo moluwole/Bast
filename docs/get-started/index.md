@@ -32,7 +32,7 @@ Bast 2 is `2.0.0.dev0`, installed from a git checkout rather than PyPI. It needs
     1. [Concepts](../concepts.md) says what Bast is.
     2. [Architecture](../architecture/index.md) explains the request lifecycle, the single pipeline behind
        both doors, and how organization isolation is enforced.
-    3. [Limitations](../limitations.md) lists what Bast does not do, including rate limits and
+    3. [Limitations](../limitations.md) lists what Bast does not do, including
        sessions. Read it before you commit.
     4. [Not yet](../project/not-yet.md) lists what is planned.
 

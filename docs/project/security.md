@@ -70,7 +70,7 @@ These behaviours are built in. They are facts about this version, not settings.
 
 - **`APP_KEY`.** Generate it, keep it secret, keep it stable, and know what rotating it breaks.
   [Configuration and secrets](../deployment/configuration.md).
-- **TLS and rate limiting.** Bast has neither; do them at your proxy.
+- **TLS.** Bast has none; do it at your proxy. Turn on [rate limiting](../features/rate-limiting.md), and keep a limit at the proxy too.
   [Reverse proxy and HTTPS](../deployment/reverse-proxy.md).
 - **Which origins may call the API from a browser.** CORS is closed until you set `CORS_ALLOWED_ORIGINS`.
   Name exact origins; `*` allows every origin. [Call Bast from a browser](../how-to/cors.md).

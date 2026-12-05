@@ -1,6 +1,5 @@
 """Sign-in for MCP clients (the `oauth` feature): the app is its own OAuth authorization server for its MCP door."""
 
-from datetime import timedelta
 from typing import Final
 
 from bast.mcp import PATH
@@ -19,12 +18,13 @@ __all__ = [
     "resource",
 ]
 
-ACCESS_TOKEN_TTL: Final = timedelta(hours=1)
-REFRESH_TOKEN_TTL: Final = timedelta(days=30)
+ACCESS_TOKEN_TTL: Final = 3600
+"""Seconds (as the other lifetimes below)."""
+REFRESH_TOKEN_TTL: Final = 30 * 86400
 """From its issue; each use rotates it."""
-REQUEST_TTL: Final = timedelta(minutes=10)
+REQUEST_TTL: Final = 600
 """How long a client's pending request waits for the person to approve it."""
-CODE_TTL: Final = timedelta(minutes=1)
+CODE_TTL: Final = 60
 
 AUTHORIZE_PATH: Final = "/oauth/authorize"
 TOKEN_PATH: Final = "/oauth/token"

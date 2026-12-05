@@ -80,3 +80,9 @@ def test_feature_off_adds_nothing(settings: Settings, fresh_process: None) -> No
     paths = [getattr(route, "path", "") for route in app.routes]
     assert not [p for p in paths if p.startswith(("/oauth", "/.well-known"))]
     assert not [name for name in registry.metadata.tables if name.startswith("bast_oauth_")]
+
+
+def test_lifetimes_are_seconds() -> None:
+    from bast import oauth
+
+    assert (oauth.ACCESS_TOKEN_TTL, oauth.REFRESH_TOKEN_TTL, oauth.REQUEST_TTL, oauth.CODE_TTL) == (3600, 2_592_000, 600, 60)

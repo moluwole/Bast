@@ -85,6 +85,15 @@ async def test_long_name_is_cut() -> None:
         "https://c.example/d oc",
         "https://c.example/doc\n",
         "",
+        "https://c.example/x/../doc",
+        "https://c.example/./doc",
+        "https://c.example/doc/..",
+        "https://c.example/doc/.",
+        "https://c.example/x/%2e%2e/doc",
+        "https://c.example/x/%2E%2e/doc",
+        "https://c.example/x/.%2E/doc",
+        "https://c.example/%2e/doc",
+        "https://c.example/x/..?q=1",
     ],
 )
 async def test_client_id_shapes_refused(client_id: str) -> None:
@@ -94,6 +103,12 @@ async def test_client_id_shapes_refused(client_id: str) -> None:
         await load_client(client_id)
     assert refused.value.code == "invalid_client"
     assert stub.calls == []
+
+
+async def test_dots_inside_segments_accepted() -> None:
+    url = "https://c.example/.well-known/x..y/doc.json"
+    set_fetch(Stub(body=json.dumps(_document(client_id=url)).encode()))
+    assert (await load_client(url)).client_id == url
 
 
 async def test_long_client_id_at_the_limit_accepted() -> None:
@@ -120,6 +135,8 @@ async def test_long_client_id_at_the_limit_accepted() -> None:
             id="client secret auth",
         ),
         pytest.param(Stub(body=b"not json"), id="not json"),
+        pytest.param(Stub(body=b"[" * 60000), id="deeply nested"),
+        pytest.param(Stub(body=b"1" * 5000), id="huge number"),
         pytest.param(Stub(body=b"\xff\xfe"), id="not utf-8"),
         pytest.param(Stub(body=json.dumps([_document()]).encode()), id="a list"),
         pytest.param(Stub(status=302), id="302"),
@@ -168,6 +185,18 @@ def test_cache_lifetime() -> None:
     assert clients.cache_seconds({"cache-control": "max-age=99999"}) == 3600
     assert clients.cache_seconds({"cache-control": "max-age=0"}) == 0
     assert clients.cache_seconds({"cache-control": "no-store"}) == 0
+
+
+async def test_huge_max_age_clamped() -> None:
+    huge = {"Cache-Control": "max-age=" + "9" * 5000}
+    assert clients.cache_seconds(huge) == clients.MAX_CACHE_SECONDS
+    stub = Stub(headers=huge)
+    set_fetch(stub)
+    first = await load_client(URL)
+    assert await load_client(URL) == first
+    assert len(stub.calls) == 1
+    expires, _ = clients._cache[URL]  # pyright: ignore[reportPrivateUsage]
+    assert expires <= clients._now() + clients.MAX_CACHE_SECONDS  # pyright: ignore[reportPrivateUsage]
 
 
 async def test_cache_expires(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -59,6 +59,7 @@ _transport: httpx.AsyncBaseTransport | None = None
 _cache: dict[str, tuple[float, ClientDocument]] = {}
 _MAX_AGE: Final = re.compile(r"(?:^|,)\s*max-age\s*=\s*\"?(\d+)\"?\s*(?:,|$)", re.IGNORECASE)
 _NO_STORE: Final = re.compile(r"(?:^|,)\s*no-(?:store|cache)\s*(?:[,=]|$)", re.IGNORECASE)
+_PERCENT_DOT: Final = re.compile(r"%2e", re.IGNORECASE)
 _NAT64: Final = ipaddress.IPv6Network("64:ff9b::/96")
 _IPV4_COMPATIBLE: Final = ipaddress.IPv6Network("::/96")
 
@@ -83,7 +84,9 @@ def cache_seconds(headers: Mapping[str, str]) -> int:
     match = _MAX_AGE.search(value)
     if match is None:
         return DEFAULT_CACHE_SECONDS
-    return min(int(match.group(1)), MAX_CACHE_SECONDS)
+    digits = match.group(1)
+    # A huge value is clamped before `int()`, which refuses strings past 4300 digits.
+    return MAX_CACHE_SECONDS if len(digits) > 9 else min(int(digits), MAX_CACHE_SECONDS)
 
 
 def is_public_address(address: str) -> bool:
@@ -189,6 +192,10 @@ def _check_client_id(client_id: str) -> None:
         raise ClientRefused("The client_id must not have a fragment.")
     if parts.path in ("", "/"):
         raise ClientRefused("The client_id must have a path.")
+    # A `.` or `..` segment (or its %2e form) would be normalised away before the fetch, so the document
+    # fetched would not be the one the client_id names.
+    if any(_PERCENT_DOT.sub(".", segment) in (".", "..") for segment in parts.path.split("/")):
+        raise ClientRefused("The client_id's path must not contain . or .. segments.")
     try:
         ipaddress.ip_address(host)
     except ValueError:
@@ -212,7 +219,7 @@ def _parse(client_id: str, body: bytes) -> ClientDocument:
         raise ClientRefused("The client's metadata document is larger than 64 KiB.")
     try:
         data: Any = json.loads(body.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError) as exc:
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:  # RecursionError: nesting too deep
         raise ClientRefused("The client's metadata document is not JSON.") from exc
     if not isinstance(data, dict):
         raise ClientRefused("The client's metadata document is not a JSON object.")

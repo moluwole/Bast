@@ -142,6 +142,9 @@ logger = logging.getLogger("bast.graphql")
 PATH: Final = "/graphql"
 DEFAULT_MAX_DEPTH: Final = 10
 DEFAULT_MAX_ROOT_FIELDS: Final = 20
+INPUT_KEY: Final = "bast.input_key"
+"""The `metadata` key of each field of a generated input type holding the key REST accepts for it
+(what the resolver passes on): read by clients that build variables from REST-shaped values."""
 _INTERNAL_MESSAGE: Final = "Internal server error"
 _NAME_RE: Final = re.compile(r"[_A-Za-z][_0-9A-Za-z]*")
 _RESERVED_TYPE_NAMES: Final = frozenset(
@@ -868,7 +871,13 @@ class _Builder:
             tp, nullable = _unwrap_optional(field.annotation)
             annotations[field.attr] = _nullable(self.input_type(tp, inheriting, children), nullable or field.optional)
             default = strawberry.UNSET if nullable or field.optional else dataclasses.MISSING
-            setattr(input_cls, field.attr, strawberry.field(name=field.graphql_name, default=default, description=field.description))
+            setattr(
+                input_cls,
+                field.attr,
+                strawberry.field(
+                    name=field.graphql_name, default=default, description=field.description, metadata={INPUT_KEY: field.key}
+                ),
+            )
         input_cls.__annotations__ = annotations
         return input_cls
 
@@ -1191,4 +1200,4 @@ def build_app(specs: Iterable[ActionSpec], settings: Settings) -> GraphQLApp:
     return GraphQLApp(schema, settings)
 
 
-__all__: list[str] = ["PATH", "GraphQLApp", "RootField", "build_app", "build_schema", "camel", "root_field"]
+__all__: list[str] = ["INPUT_KEY", "PATH", "GraphQLApp", "RootField", "build_app", "build_schema", "camel", "root_field"]

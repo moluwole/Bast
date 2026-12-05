@@ -94,6 +94,8 @@ class Bast:
     specs: tuple[ActionSpec, ...]
     """Every action this app serves, collected once at build; each door is generated from these."""
     graphql_schema: strawberry.Schema
+    """The GraphQL schema built from `specs`, served at `POST /graphql` (read it; never replace it:
+    the route keeps the one built here)."""
     config_package: str | None
     """The package `config/schedule.py` is read from (with the `jobs` feature): the one the features
     came from, or the one given; None when the features were given in code without one, and then

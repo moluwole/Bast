@@ -1,4 +1,4 @@
-"""One adapter per door, each answering a `Result`: REST, the MCP tool door and internal (`run_action`).
+"""One adapter per door, each answering a `Result`: REST, GraphQL, the MCP tool door and internal (`run_action`).
 
 Which door serves an action comes from the app itself: `app.specs` (what the doors expose), the REST
 routes `bast.rest.plan_routes` plans from them, the `mcp` feature and the action's `tool` marking;
@@ -6,6 +6,8 @@ internal-only actions are found in `bast.actions.registry`. A name the app does 
 that does not serve it, is a mistake in the test: a `LookupError`, never a `Result`.
 
 Nothing here imports httpx or the MCP SDK: the HTTP doors are handed the client's `httpx.AsyncClient`.
+Inputs are given as internal takes them (Python values allowed); the HTTP doors send them in their JSON
+spelling (`jsonable_input`: Decimal and UUID as strings, datetimes as REST spells them).
 """
 
 import json
@@ -17,10 +19,13 @@ from bast._context import Actor
 from bast.actions import ActionSpec, runs_with
 from bast.doors import error_details
 from bast.errors import BastError
+from bast.graphql import PATH as GRAPHQL_PATH
+from bast.graphql import root_field
 from bast.mcp import PATH as MCP_PATH
 from bast.pipeline import run_action
 from bast.rest import RestRoute, plan_routes
 from bast.serialization import to_jsonable
+from bast.testing.graphql_docs import data_for, document_for, jsonable_input
 from bast.testing.result import ALL_DOORS, Result, Via, status_for
 
 if TYPE_CHECKING:
@@ -89,7 +94,7 @@ def doors_for(app: "Bast", action: str) -> tuple[Via, ...]:
 async def call_rest(client: "httpx.AsyncClient", route: RestRoute, inputs: Mapping[str, Any]) -> Result:
     """Send `inputs` (snake_case, as REST takes them) to `route`: its `id_field` fills `{id}`; GET and
     DELETE send the rest as query parameters (None values left out), other methods as a JSON body."""
-    values = dict(inputs)
+    values = cast(dict[str, Any], jsonable_input(dict(inputs)))
     path = route.path
     if route.id_field is not None:
         if values.get(route.id_field) is None:
@@ -116,6 +121,49 @@ def rest_result(response: "httpx.Response") -> Result:
     return Result(via="rest", data=body, status=response.status_code, raw=response)
 
 
+# --- GraphQL ---------------------------------------------------------------------------------------
+
+
+async def call_graphql(
+    client: "httpx.AsyncClient", app: "Bast", spec: ActionSpec, inputs: Mapping[str, Any], select: str | None
+) -> Result:
+    """POST the document `document_for` builds from the app's schema; the answer as a `Result`: the
+    first error as its `extensions.code` (status 200, as GraphQL answers), else the field's value in
+    REST's shape (`data_for`: None for an action returning nothing, whose GraphQL value is `true`)."""
+    document, variables = document_for(app.graphql_schema, spec, inputs, select=select)
+    response = await client.post(GRAPHQL_PATH, json={"query": document, "variables": variables})
+    body = _object(_json(response, "GraphQL"))
+    errors = body.get("errors")
+    if isinstance(errors, list) and errors:
+        first = _object(cast(list[Any], errors)[0])
+        extensions = _object(first.get("extensions"))
+        return Result(
+            via="graphql",
+            error=str(extensions.get("code")),
+            message=first.get("message"),
+            details=extensions.get("details"),
+            status=response.status_code,
+            raw=response,
+        )
+    data = body.get("data")
+    if response.status_code != 200 or not isinstance(data, dict):
+        raise AssertionError(f"GraphQL answered {response.status_code} without data or errors: {response.text}")
+    value = cast(dict[str, Any], data).get(root_field(spec).name)
+    return Result(via="graphql", data=data_for(app.graphql_schema, spec, value), raw=response)
+
+
+async def post_graphql(client: "httpx.AsyncClient", document: str, variables: Mapping[str, Any] | None) -> dict[str, Any]:
+    """POST `document` with `variables` (sent as given) and answer the response body, a JSON object."""
+    payload: dict[str, Any] = {"query": document}
+    if variables is not None:
+        payload["variables"] = dict(variables)
+    response = await client.post(GRAPHQL_PATH, json=payload)
+    body = _json(response, "GraphQL")
+    if not isinstance(body, dict):
+        raise AssertionError(f"GraphQL answered {response.status_code} with a body that is not an object: {response.text}")
+    return cast(dict[str, Any], body)
+
+
 # --- the MCP tool door -----------------------------------------------------------------------------
 
 
@@ -127,7 +175,7 @@ async def call_tool(client: "httpx.AsyncClient", name: str, arguments: Mapping[s
         "jsonrpc": JSONRPC_VERSION,
         "id": rpc_id,
         "method": "tools/call",
-        "params": {"name": name, "arguments": dict(arguments)},
+        "params": {"name": name, "arguments": jsonable_input(dict(arguments))},
     }
     response = await client.post(MCP_PATH, json=payload, headers=MCP_HEADERS)
     result = _rpc_result(response, f"tools/call {name!r}")
@@ -177,7 +225,8 @@ async def call_internal(
 ) -> Result:
     """Run `spec` through `run_action(..., via="internal")`; the result rendered by `to_jsonable` (inside
     the action, as REST renders it), so `data` is what REST sends. A `BastError` becomes an error
-    `Result` with REST's status and details; anything else propagates."""
+    `Result` with REST's status and details; anything else propagates. Its message is always the
+    error's own, even for a 5xx error, whose real message REST hides behind a generic one."""
     try:
         data = await run_action(
             spec, dict(inputs), actor=actor, organization_id=organization_id, via="internal", render=to_jsonable

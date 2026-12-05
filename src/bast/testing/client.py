@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 
 from bast._context import Actor, system
 from bast.testing.doors import (
+    call_graphql,
     call_internal,
     call_rest,
     call_tool,
@@ -16,6 +17,7 @@ from bast.testing.doors import (
     find_spec,
     list_tools,
     no_mcp,
+    post_graphql,
     rest_routes,
 )
 from bast.testing.lifespan import running
@@ -30,7 +32,7 @@ if TYPE_CHECKING:
 
 class TestClient:
     """Run `app`'s lifespan, call its actions through any door (`call`), and give raw HTTP access to it
-    (`.rest`, `tool`, `tools`); needs the `testing` extra (httpx)."""
+    (`.rest`, `graphql`, `tool`, `tools`); needs the `testing` extra (httpx)."""
 
     __test__ = False  # not a pytest test class
 
@@ -49,7 +51,7 @@ class TestClient:
     # as `_actor()` in `_org_id()`.
 
     def _headers(self) -> dict[str, str]:
-        """The headers every HTTP request carries (`.rest`, REST and tool calls): the caller's credentials (none yet)."""
+        """The headers every HTTP request carries (`.rest`, REST, GraphQL and tool calls): the caller's credentials (none yet)."""
         return {}
 
     def _actor(self) -> Actor:
@@ -68,7 +70,8 @@ class TestClient:
 
         `LookupError` when the app has no such action or the door does not serve it (internal-only, not a
         tool, not served): a mistake in the test, not an outcome. `select` is the GraphQL selection, for
-        `via="graphql"` only.
+        `via="graphql"` only: it replaces the default (the return type's scalar and enum fields, through
+        a page's `items`, no relation fields, so `data` matches REST's).
         """
         if via not in ALL_DOORS:
             raise ValueError(f"via must be one of {', '.join(ALL_DOORS)}; got {via!r}")
@@ -82,12 +85,17 @@ class TestClient:
         values: Mapping[str, Any] = inputs or {}
         if via == "rest":
             return await call_rest(self.rest, routes[spec.name], values)
+        if via == "graphql":
+            return await call_graphql(self.rest, self.app, spec, values, select)
         if via == "tool":
             return await call_tool(self.rest, spec.name, values, next(self._rpc_ids))
-        if via == "internal":
-            self._require_running()
-            return await call_internal(spec, values, actor=self._actor(), organization_id=self._org_id())
-        raise NotImplementedError("call(via='graphql') is not supported yet")
+        self._require_running()
+        return await call_internal(spec, values, actor=self._actor(), organization_id=self._org_id())
+
+    async def graphql(self, document: str, variables: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        """POST `document` with `variables` (sent as given: camelCase, JSON values) to the GraphQL door
+        and answer the raw response body (`data`, and `errors` when there are any)."""
+        return await post_graphql(self.rest, document, variables)
 
     async def tool(self, name: str, arguments: Mapping[str, Any]) -> Result:
         """Call the tool `name` on the MCP door as it is (no lookup: an unknown name gets the door's own

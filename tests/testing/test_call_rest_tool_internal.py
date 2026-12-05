@@ -1,54 +1,23 @@
 """`TestClient.call` through REST, the MCP tool door and `run_action` (internal); `tool()`, `tools()`
 and `doors_for` (tests/apps/testing_app.py).
 
-The GraphQL door is Task 5's: the cross-door test below lists the doors it covers in `CROSS_DOORS`.
+The cross-door tests run through every door, GraphQL included (its own tests: test_call_graphql.py).
 """
 
-import os
-import sys
-from collections.abc import AsyncIterator
-from pathlib import Path
+from datetime import UTC, datetime
+from decimal import Decimal
 from typing import Any
+from uuid import UUID
 
 import pytest
 
 from bast import Bast, Settings
-from bast.database import engine as bast_db
-from bast.models import registry
 from bast.testing import Result, TestClient, Via
 from bast.testing.doors import doors_for
+from tests.testing.conftest import make
 
-APP_MODULE = "tests.apps.testing_app"
-CROSS_DOORS: tuple[Via, ...] = ("rest", "tool", "internal")
-"""The doors the cross-door tests run through (Task 5 adds "graphql")."""
-
-
-@pytest.fixture
-async def app(tmp_path: Path, settings: Settings, fresh_process: None) -> AsyncIterator[Bast]:
-    sys.modules.pop(APP_MODULE, None)
-    url = os.environ.get("TEST_DATABASE_URL") or f"sqlite+aiosqlite:///{tmp_path}/testing_app.db"
-    built = Bast(modules=[APP_MODULE], features=("database", "mcp"), settings=settings.model_copy(update={"database_url": url}))
-    engine = built.database.engine
-    try:
-        async with engine.begin() as conn:
-            await conn.run_sync(registry.metadata.create_all)
-        yield built
-    finally:
-        async with engine.begin() as conn:
-            await conn.run_sync(registry.metadata.drop_all)
-        await engine.dispose()
-        bast_db.reset()
-
-
-@pytest.fixture
-async def client(app: Bast) -> AsyncIterator[TestClient]:
-    async with TestClient(app) as c:
-        yield c
-
-
-async def make(client: TestClient, name: str = "sprocket") -> dict[str, Any]:
-    created: dict[str, Any] = (await client.call("create_gizmo", {"name": name})).ok()
-    return created
+CROSS_DOORS: tuple[Via, ...] = ("rest", "graphql", "tool", "internal")
+"""The doors the cross-door tests run through: every one."""
 
 
 # --- REST ------------------------------------------------------------------------------------------
@@ -187,6 +156,23 @@ async def test_list_result_has_items_and_next_cursor_via_each_door(client: TestC
     assert first == (await client.call("list_gizmos", {"first": 2})).ok()
 
 
+@pytest.mark.parametrize("via", CROSS_DOORS)
+async def test_decimal_datetime_and_uuid_inputs_work_through_each_door(client: TestClient, via: Via) -> None:
+    """Inputs are given as internal takes them (Python values); the HTTP doors send them in their JSON spelling."""
+    inputs: dict[str, Any] = {
+        "parts": [{"unit_price": Decimal("4.50"), "qty": 2}, {"unit_price": Decimal("0.25"), "qty": 4}],
+        "at": datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC),
+        "ref": UUID("12345678-1234-5678-1234-567812345678"),
+    }
+    priced = (await client.call("price_parts", inputs, via=via)).ok()
+    assert priced == {
+        "total": "10.00",
+        "at": "2026-01-02T03:04:05Z",
+        "ref": "12345678-1234-5678-1234-567812345678",
+        "lines": 2,
+    }
+
+
 # --- lookups ---------------------------------------------------------------------------------------
 
 
@@ -217,7 +203,6 @@ async def test_door_for_internal_only_action_raises_lookup_error(client: TestCli
 
 async def test_tool_door_of_an_app_without_mcp_raises_lookup_error(settings: Settings, fresh_process: None) -> None:
     app = Bast(modules=["tests.apps.bare"], features=[], settings=settings.model_copy(update={"database_url": None}))
-    sys.modules.pop("tests.apps.toolbox", None)
     async with TestClient(app) as c:
         with pytest.raises(LookupError, match=r"tool door.*'mcp' feature"):
             await c.tool("echo", {"text": "x"})

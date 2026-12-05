@@ -180,6 +180,23 @@ async def test_rotate_replaces_the_key(database: Database, settings: Settings) -
         await resolve_stored_api_key(old["id"])
 
 
+async def test_a_rotated_key_never_gets_a_freed_id(database: Database) -> None:
+    """The how-to's example: keys 1 and 2, revoke 2, rotate 1 gives id 3 on every database."""
+    owner_id, org_id = await _owner_org()
+    first = await _create_key(owner_id, org_id, "ci", "clerk")
+    second = await _create_key(owner_id, org_id, "ops")
+    actor = user_actor(owner_id, "admin")
+    await run(RevokeApiKey, {"id": second["id"]}, actor=actor, org=org_id)
+
+    rotated = await run(RotateApiKey, {"id": first["id"]}, actor=actor, org=org_id)
+
+    assert rotated["id"] == second["id"] + 1
+    with pytest.raises(Unauthenticated):
+        await resolve_stored_api_key(first["id"])
+    with pytest.raises(Unauthenticated):
+        await resolve_stored_api_key(second["id"])
+
+
 async def test_rotate_is_atomic(database: Database, settings: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
     owner_id, org_id = await _owner_org()
     old = await _create_key(owner_id, org_id, "ci", "clerk")

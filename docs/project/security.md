@@ -79,7 +79,7 @@ These behaviours are built in. They are facts about this version, not settings.
   can write to Redis can run any job as a system actor with every role.
 - **Introspection.** GraphQL introspection is always on: treat your schema as public.
 - **Logs.** Tracebacks can hold details of your environment, and access logs record storage links.
-  Keep logs private. [Logging and health checks](../deployment/observability.md).
+  Keep logs private. [Observability](../deployment/observability.md).
 - **Your policies.** The stub `panther create:action` writes lets any signed-in caller in. Tighten it.
 - **Paths of stored files.** They appear in errors and logs. Name files by id, not by a person's name.
 

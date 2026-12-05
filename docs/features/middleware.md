@@ -98,6 +98,12 @@ door runs is logged:
 INFO:shop:greet via rest by anonymous None took 0.000s
 ```
 
+!!! note "With `observability` on"
+    The `observability` feature puts its own `X-Request-ID` on every response and replaces any header of
+    that name your middleware adds, so `RequestId` above has no visible effect. Drop it, or name your
+    header something else, when you turn the feature on. See [The request
+    id](../deployment/observability.md#the-request-id).
+
 Without a logging configuration Python drops `INFO` records, so `logging.basicConfig` above is what makes
 the line appear. For a real deployment, configure logging as [Logging and health
 checks](../deployment/observability.md#configure-logging) shows.
@@ -356,6 +362,12 @@ and it may change. In your app, use `middleware=` and `action_middleware=`.
 
 ## What builds on this
 
+The [`observability` feature](../deployment/observability.md) is built on this API. It adds a request
+middleware that gives each HTTP request an id, a span and a duration, and an action middleware, the
+outermost of the features', that gives each action a span and a duration. Its request middleware is the
+outermost of the features' after built-in CORS, so a preflight CORS answers gets none of them. Your own
+middleware runs inside both.
+
 CORS is built in, on this API: set `CORS_ALLOWED_ORIGINS` and Bast adds its CORS layer as the first
 feature request middleware, the outermost of all, which answers preflight requests before any other
 middleware sees them and adds the CORS headers to every response (see [Call Bast from a
@@ -363,9 +375,8 @@ browser](../how-to/cors.md#where-it-runs)). Do not also add a CORS middleware,
 such as Starlette's `CORSMiddleware`: two CORS layers would each add `Access-Control-Allow-Origin`, and
 browsers refuse a response that has two.
 
-Rate limiting and observability are planned as middleware on this API: per-caller rate limits as action
-middleware, and request ids, timing and tracing spans across both layers. Neither is built yet (see
-[Not in Bast yet](../project/not-yet.md)). Until then, add them yourself as above.
+Rate limiting is planned as middleware on this API: per-caller rate limits as action middleware. It is
+not built yet (see [Not in Bast yet](../project/not-yet.md)). Until then, add it yourself as above.
 
 ## Security considerations
 

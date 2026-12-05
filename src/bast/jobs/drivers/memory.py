@@ -193,5 +193,8 @@ class MemoryDriver:
     async def release(self, key: str) -> None:
         self._claims.pop(key, None)
 
+    async def ping(self) -> None:
+        return None  # in this process: always there
+
     async def close(self) -> None:
         self._pushed.set()  # wake a waiting `reserve`

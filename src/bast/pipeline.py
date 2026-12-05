@@ -66,13 +66,17 @@ async def run_action(
     via: Via,
     render: Callable[[Any], Any] | None = None,
     timeout: float | None = None,
+    credential: str | None = None,
 ) -> Any:
     """Run the action described by `spec` for `actor` in `organization_id`; return what `handle`
     returns, or with `render`, `render(` that `)`, computed inside the action's context before its
     transaction ends (the audit entry still records the id of the record `handle` returned).
 
     With `timeout` (seconds), an action not done in time is cancelled, rolled back, and fails with
-    TimeoutError (audited as such): the job worker's time limit."""
+    TimeoutError (audited as such): the job worker's time limit.
+
+    `credential` is the name of the credential the call came through when it is not the actor
+    itself (a personal MCP token's name); it goes into the action's audit entries as it is."""
     _ensure_available(spec, get_hooks().features)
     deadline = None if timeout is None else asyncio.get_running_loop().time() + timeout
     try:
@@ -150,7 +154,7 @@ async def run_action(
         name = type(exc).__name__
 
         async def audit_denied() -> None:
-            await record_audit(spec, actor, organization_id, via, record_id, inputs, "denied", name)
+            await record_audit(spec, actor, organization_id, via, record_id, inputs, "denied", name, credential=credential)
 
         await _finish_failed(exc, spec.name, leaving.follow_ups, via, deadline, audit_denied)
         raise
@@ -164,7 +168,7 @@ async def run_action(
         async def audit_failed() -> None:
             if audited:
                 await record_audit(
-                    spec, actor, organization_id, via, record_id, inputs, "failed", name, force=attempted
+                    spec, actor, organization_id, via, record_id, inputs, "failed", name, force=attempted, credential=credential
                 )
 
         await _finish_failed(exc, spec.name, leaving.follow_ups, via, deadline, audit_failed)
@@ -172,7 +176,7 @@ async def run_action(
     if record_id is None:
         record_id = _record_id(result)
     # Committed: audit first, then events, so a slow or cancelled handler cannot cost the entry.
-    await record_audit(spec, actor, organization_id, via, record_id, inputs, "succeeded", None)
+    await record_audit(spec, actor, organization_id, via, record_id, inputs, "succeeded", None, credential=credential)
     await _release_request()
     await dispatch(events)
     return result
@@ -398,6 +402,7 @@ async def record_audit(
     error: str | None,
     *,
     force: bool = False,
+    credential: str | None = None,
 ) -> None:
     """Framework-internal (the pipeline, and the job runner for attempts stopped before the run):
     hand one entry to the audit hook, if the action mutates, audits its reads, or `force`. Shielded."""
@@ -406,7 +411,7 @@ async def record_audit(
     if get_hooks().audit is None:
         return  # nothing would be recorded: no shielded task for it
     # Shielded: cancelling the caller mid-write must not lose the entry.
-    await asyncio.shield(_write_audit(spec, actor, organization_id, via, record_id, inputs, outcome, error))
+    await asyncio.shield(_write_audit(spec, actor, organization_id, via, record_id, inputs, outcome, error, credential))
 
 
 async def _write_audit(
@@ -418,6 +423,7 @@ async def _write_audit(
     inputs: dict[str, Any],
     outcome: Literal["succeeded", "denied", "failed"],
     error: str | None,
+    credential: str | None,
 ) -> None:
     sink = get_hooks().audit
     if sink is None:
@@ -432,5 +438,6 @@ async def _write_audit(
             inputs=redact_hidden(spec, inputs),
             outcome=outcome,
             error=error,
+            credential=credential,
         )
     )

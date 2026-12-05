@@ -12,7 +12,7 @@ promise or a date. If a page elsewhere in these docs describes something as work
 | **Reports** (a feature for building and delivering reports) | Nothing. Write an action that returns the data, or a [scheduled job](../features/scheduling.md) that produces it. |
 | **Revoking an API key** (an action to list and revoke a user's keys) | Delete the key's row from a script; a deleted key is refused on its next use. See [Manage API keys and roles](../how-to/api-keys-and-roles.md). |
 | **HTTP and action telemetry** (a request id, an HTTP span and request duration, and an action span and duration for the `observability` feature, which waits for the middleware API) | JSON logs, job spans and metrics and `GET /ready` exist today. See [Observability](../deployment/observability.md). |
-| **Approval, OAuth and MCP tokens for the tool door** (a pending-approval step for mutating tools, OAuth sign-in for MCP clients, personal MCP tokens) | The [`mcp` feature](../features/mcp.md) serves marked actions as tools now; a mutating tool runs straight away, and a client uses an access token or API key. See [AI safety](../ai-safety.md). |
+| **Approval and OAuth for the tool door** (a pending-approval step for mutating tools, OAuth sign-in for MCP clients) | The [`mcp` feature](../features/mcp.md) serves marked actions as tools now; a mutating tool runs straight away, and a client uses a [personal MCP token](../features/mcp-tokens.md), an access token or an API key. See [AI safety](../ai-safety.md). |
 
 Only nine features exist: `observability`, `database`, `auth`, `organizations`, `audit`, `jobs`, `mail`,
 `storage` and `mcp`.

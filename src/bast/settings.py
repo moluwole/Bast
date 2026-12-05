@@ -57,6 +57,8 @@ class Settings(BaseSettings):
     """Seconds `/ready` waits for its dependency checks before it answers 503 (`READY_TIMEOUT`)."""
     access_token_ttl: int = 900
     refresh_token_ttl: int = 2_592_000
+    mcp_token_default_ttl_days: int = Field(default=90, ge=1, le=3650)
+    """Days a personal MCP token lasts when it is created without `expires_in_days` (1-3650; every token expires)."""
     organization_header: str = "X-Organization"
     max_page_size: int = 100
     default_page_size: int = 25

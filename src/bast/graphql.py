@@ -712,6 +712,40 @@ def _check_name(name: str, what: str) -> str:
     return name
 
 
+@dataclass(frozen=True)
+class RootField:
+    """Where an action sits in the GraphQL schema: its root type, field name and argument names."""
+
+    root: Literal["query", "mutation"]
+    name: str
+    arguments: dict[str, str]
+    """Input field name to GraphQL argument name, in input order."""
+
+
+def root_field(spec: ActionSpec) -> RootField:
+    """The root field serving `spec`: the one rule the schema builder and the test client share."""
+    if spec.crud_op == "list" and spec.resource is not None:
+        name = camel(spec.resource.__bast__.plural)
+    elif spec.crud_op == "get" and spec.resource is not None:
+        name = camel(snake_case(spec.resource.__name__))
+    else:
+        name = spec.graphql_name or camel(spec.name)
+    name = _check_name(name, f"field name of action {spec.name}")
+    first = next(iter(spec.record_params), None)
+    id_field = f"{first}_id" if first is not None and spec.crud_op in ("get", "update", "delete") else None
+    arguments: dict[str, str] = {}
+    seen: dict[str, str] = {}
+    for field in spec.input_model.model_fields:
+        graphql_name = _check_name("id" if field == id_field else camel(field), f"argument of {spec.name}")
+        if graphql_name in seen:
+            raise ConfigurationError(
+                f"GraphQL argument name clash on {spec.name}: {graphql_name} ({field} and {seen[graphql_name]})"
+            )
+        seen[graphql_name] = field
+        arguments[field] = graphql_name
+    return RootField("mutation" if spec.mutates else "query", name, arguments)
+
+
 def _strongly_connected_components(nodes: list[type], successors: Mapping[type, list[type]]) -> list[list[type]]:
     """Tarjan's algorithm, iterative: the strongly connected components of a graph, visiting
     `nodes` and each node's `successors` in the order given (so the result never depends on hashing)."""
@@ -1053,29 +1087,13 @@ class _Builder:
 
     # root fields
 
-    def root_field_name(self, spec: ActionSpec) -> str:
-        if spec.crud_op == "list" and spec.resource is not None:
-            name = camel(spec.resource.__bast__.plural)
-        elif spec.crud_op == "get" and spec.resource is not None:
-            name = camel(snake_case(spec.resource.__name__))
-        else:
-            name = spec.graphql_name or camel(spec.name)
-        return _check_name(name, f"field name of action {spec.name}")
-
     def arguments(self, spec: ActionSpec) -> list[_Arg]:
-        first = next(iter(spec.record_params), None)
-        id_field = f"{first}_id" if first is not None and spec.crud_op in ("get", "update", "delete") else None
+        names = root_field(spec).arguments
         args: list[_Arg] = []
-        seen: dict[str, str] = {}
         fields = spec.input_model.model_fields
         inheriting = _inheriting_typeddicts(spec.input_model.model_config, (info.annotation for info in fields.values()))
         for index, (name, info) in enumerate(fields.items()):
-            graphql_name = _check_name("id" if name == id_field else camel(name), f"argument of {spec.name}")
-            if graphql_name in seen:
-                raise ConfigurationError(
-                    f"GraphQL argument name clash on {spec.name}: {graphql_name} ({name} and {seen[graphql_name]})"
-                )
-            seen[graphql_name] = name
+            graphql_name = names[name]
             tp, nullable = _unwrap_optional(info.annotation)
             optional = nullable or not info.is_required()
             args.append(_Arg(f"arg{index}", name, graphql_name, _nullable(self.input_type(tp, inheriting), optional), optional))
@@ -1112,7 +1130,7 @@ class _Builder:
             )
         resolve.__signature__ = inspect.Signature(params, return_annotation=returns)  # pyright: ignore[reportFunctionMemberAccess]
         resolve.__annotations__ = {p.name: p.annotation for p in params} | {"return": returns}
-        return strawberry.field(resolver=resolve, name=self.root_field_name(spec), description=spec.description)
+        return strawberry.field(resolver=resolve, name=root_field(spec).name, description=spec.description)
 
 
 def _root_type(name: str, fields: Mapping[str, StrawberryField]) -> type:
@@ -1139,7 +1157,7 @@ def build_schema(
     roots: dict[str, dict[str, StrawberryField]] = {"Query": {}, "Mutation": {}}
     owners: dict[tuple[str, str], str] = {}
     for spec in exposed:
-        root = "Mutation" if spec.mutates else "Query"
+        root = root_field(spec).root.capitalize()
         field = builder.action_field(spec)
         name = cast(str, field.graphql_name)
         if (root, name) in owners:
@@ -1173,4 +1191,4 @@ def build_app(specs: Iterable[ActionSpec], settings: Settings) -> GraphQLApp:
     return GraphQLApp(schema, settings)
 
 
-__all__: list[str] = ["PATH", "GraphQLApp", "build_app", "build_schema", "camel"]
+__all__: list[str] = ["PATH", "GraphQLApp", "RootField", "build_app", "build_schema", "camel", "root_field"]

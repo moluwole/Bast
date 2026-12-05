@@ -226,6 +226,17 @@ async def test_users_create_makes_an_organization_and_membership(auth_client: Te
     assert roles == {(first.id, orgs["Ada's organization"].id, "owner"), (second.id, orgs["Acme"].id, "member")}
 
 
+async def test_users_create_joining_an_existing_organization_is_a_member_by_default(auth_client: TestClient) -> None:
+    acme = await auth_client.orgs.create("Acme")
+    founder = await auth_client.users.create(email="founder@example.test", org="Beta")  # creates the org: owner
+    joiner = await auth_client.users.create(email="joiner@example.test", org=acme)
+    boss = await auth_client.users.create(email="boss@example.test", org=acme, role="owner")  # asked for
+
+    async with context(actor=system("test"), org=None):
+        roles = {m.user_id: m.role for m in await Membership.query().get()}
+    assert roles == {founder.id: "owner", joiner.id: "member", boss.id: "owner"}
+
+
 async def test_api_keys_create_stores_only_the_hash(auth_client: TestClient) -> None:
     acme = await auth_client.orgs.create("Acme")
     key = await auth_client.api_keys.create(org=acme.id, role="admin", name="ci")

@@ -166,14 +166,16 @@ class Users:
         name: str = "Test User",
         password: str = "password-for-tests",
         org: "str | Organization | None" = None,
-        role: str = "owner",
+        role: str | None = None,
         roles: Sequence[str] = (),
     ) -> "User":
         """A saved `User` (`password` stored as its argon2 hash; `email` lower-cased, a fresh address
         by default) who can log in.
 
         With `organizations`: a member of `org` with `role`; a string `org` creates that organization,
-        None creates "<name>'s organization". `roles=` (app-wide roles) is refused there.
+        None creates "<name>'s organization". `role` defaults to "owner" when this call creates the
+        organization, and to "member" when `org` is an existing `Organization`, so a seeded user does
+        not gain the owner's rights in an organization by default. `roles=` (app-wide roles) is refused there.
         Without it: `org` must be None, `role` is unused, and each of `roles` is an app-wide `UserRole`.
         """
         require_feature(self._app, "auth", "client.users.create")
@@ -199,9 +201,11 @@ class Users:
                 if org is None or isinstance(org, str):
                     organization = await _new_organization(f"{name}'s organization" if org is None else org)
                     organization_id = _saved_id(organization)
+                    membership_role = role or "owner"
                 else:
                     organization_id = _saved_id(org)
-                await Membership(user_id=user.id, organization_id=organization_id, role=role).save()
+                    membership_role = role or "member"
+                await Membership(user_id=user.id, organization_id=organization_id, role=membership_role).save()
             for each in roles:
                 await UserRole(user_id=user.id, role=each).save()
         return user

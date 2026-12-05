@@ -32,12 +32,15 @@ changes, so you can hold several side by side.
 
 | View | Calls as | Notes |
 |---|---|---|
-| `client.as_user(user, org=None)` | The user, with an access token for them. | In `org`. With no `org`, in their only membership, looked up at each call. A user with no membership, or several, raises `ValueError` that names them: say which with `org=` or `.in_org(org)`. |
+| `client.as_user(user, org=None)` | The user, with an access token minted for them: it skips login. | In `org`. With no `org`, in their only membership, looked up at each call. A user with no membership, or several, raises `ValueError` that names them: say which with `org=` or `.in_org(org)`. |
 | `client.as_api_key(key)` | The API key, sent as `X-API-Key`. | In the key's own organization. |
 | `client.anonymous()` | No credentials, through every door. | |
 | `client.as_system(name="test")` | The system actor `name`. | Internal calls only. A system actor has no credentials, so any other door raises `ValueError`. |
 | `view.in_org(org)` | This view's caller, in `org`. | Sends the organization header. Needs the `organizations` feature, or raises `ConfigurationError`. |
 | `client.with_headers({...})` | Exactly those headers, and nothing else. | For what the doors do with a forged token, a wrong API key, or an organization named without credentials. `in_org` on it raises `ConfigurationError`: put the organization header in the dict. |
+
+Because `as_user` mints the token directly, the rules that apply at login (email verification, lockout,
+a disabled account) do not run: test those through the login action itself.
 
 An internal call as a user or an API key runs as the caller the other doors would resolve from the same
 headers: the same actor id, the same roles, the same organization. So a policy that compares the actor
@@ -57,10 +60,12 @@ user = await client.users.create(email="ada@example.com", org=org, role="owner")
 key = await client.api_keys.create(org=org, role="member")
 ```
 
-- `users.create(*, email=None, name="Test User", password="password-for-tests", org=None, role="owner", roles=())`
+- `users.create(*, email=None, name="Test User", password="password-for-tests", org=None, role=None, roles=())`
   saves a user who can log in: the password is stored as its argon2 hash and the email is lower-cased
   (a fresh address by default). With `organizations`, the user is a member of `org` with `role`; a
-  string `org` creates that organization, and `None` creates "<name>'s organization". `roles=` are
+  string `org` creates that organization, and `None` creates "<name>'s organization". `role`
+  defaults to `"owner"` when the call creates the organization and to `"member"` when `org` is an
+  existing organization: pass `role="owner"` to make a second owner. `roles=` are
   app-wide roles, which an app with `organizations` does not have: it is refused there. Without
   `organizations`, `org` must be `None` and each of `roles` is saved as an app-wide role.
 - `orgs.create(name)` saves an organization with a slug made from the name, unique.

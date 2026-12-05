@@ -35,6 +35,7 @@ from bast.errors import AUDITED_NAME_LENGTH, ConfigurationError
 
 if TYPE_CHECKING:
     from bast.models.base import Model
+    from bast.rate_limits import RateLimit
 
 type CrudOp = Literal["list", "get", "create", "update", "delete"]
 
@@ -72,6 +73,8 @@ class ActionSpec:
     """Marked as a tool: the MCP door offers it to AI clients."""
     tool_description: str | None = None
     """What the MCP door tells an AI client the tool does, when that should differ from the docstring."""
+    rate_limits: tuple[RateLimit, ...] | None = None
+    """The action's declared limits (see `bast.rate_limits`); None: none declared, so the app default applies."""
 
 
 class Action:
@@ -105,6 +108,9 @@ class Action:
     tool_description: ClassVar[str | None] = None
     """What an AI client is told the tool does, when that should differ from the docstring (needs `tool = True`;
     not inherited)."""
+    rate_limits: ClassVar[tuple[RateLimit, ...] | None] = None
+    """Limits on how often the action may run (needs the `rate_limits` feature to be enforced). None: none
+    declared, so the app's `default` applies; `()`: explicitly unlimited."""
     graphql_name: ClassVar[str | None] = None
     """The GraphQL field name, when it must differ from the camel-cased action name: two actions that
     are never served together (by `requires` / `excluded_by`) may share one field name and REST `path`."""
@@ -226,6 +232,7 @@ def _build_spec(cls: type[Action]) -> ActionSpec:
         graphql_name=cls.__dict__.get("graphql_name"),
         tool=tool,
         tool_description=tool_description,
+        rate_limits=_rate_limits(cls, label),
     )
 
 
@@ -243,6 +250,17 @@ def _tool_marking(cls: type[Action], label: str) -> tuple[bool, str | None]:
     if tool and cls.internal:
         raise ConfigurationError(f"Action {label} is `internal`, so it cannot be a tool: no door exposes it")
     return tool, inspect.cleandoc(description).strip() if description is not None else None
+
+
+def _rate_limits(cls: type[Action], label: str) -> tuple[RateLimit, ...] | None:
+    from bast.rate_limits import RateLimit
+
+    limits: object = getattr(cls, "rate_limits", None)
+    if limits is None:
+        return None
+    if not isinstance(limits, tuple) or not all(isinstance(limit, RateLimit) for limit in cast(tuple[object, ...], limits)):
+        raise ConfigurationError(f"Action {label}: `rate_limits` must be a tuple of RateLimit (or None), got {limits!r}")
+    return cast(tuple[RateLimit, ...], limits)
 
 
 def _feature_names(cls: type[Action], attribute: str) -> tuple[str, ...]:

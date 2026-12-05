@@ -555,6 +555,9 @@ postgres = [
     { name = "asyncpg" },
     { name = "sqlalchemy", extra = ["asyncio"] },
 ]
+rate-limits = [
+    { name = "redis" },
+]
 resend = [
     { name = "httpx" },
 ]
@@ -593,7 +596,7 @@ requires-dist = [
     { name = "bast", extras = ["database"], marker = "extra == 'oracle'" },
     { name = "bast", extras = ["database"], marker = "extra == 'postgres'" },
     { name = "bast", extras = ["database"], marker = "extra == 'sqlite'" },
-    { name = "bast", extras = ["postgres", "sqlite", "mysql", "auth", "jobs", "mailgun", "resend", "ses", "s3", "otel", "mcp"], marker = "extra == 'all'" },
+    { name = "bast", extras = ["postgres", "sqlite", "mysql", "auth", "jobs", "rate-limits", "mailgun", "resend", "ses", "s3", "otel", "mcp"], marker = "extra == 'all'" },
     { name = "click", specifier = ">=8.5" },
     { name = "cross-web", specifier = ">=0.9" },
     { name = "cryptography", marker = "extra == 'jobs'", specifier = ">=44" },
@@ -622,13 +625,14 @@ requires-dist = [
     { name = "pytest-xdist", marker = "extra == 'dev'", specifier = ">=3.8" },
     { name = "python-dotenv", specifier = ">=1.0" },
     { name = "redis", marker = "extra == 'jobs'", specifier = ">=5.2" },
+    { name = "redis", marker = "extra == 'rate-limits'", specifier = ">=5.2" },
     { name = "sqlalchemy", extras = ["asyncio"], marker = "extra == 'database'", specifier = ">=2.1,<2.2" },
     { name = "starlette", specifier = ">=1.10" },
     { name = "strawberry-graphql", specifier = ">=0.343,<0.350" },
     { name = "sybil", marker = "extra == 'docs'", specifier = ">=10.2" },
     { name = "zensical", marker = "extra == 'docs'", specifier = ">=0.1.5" },
 ]
-provides-extras = ["database", "auth", "postgres", "sqlite", "mysql", "mssql", "oracle", "jobs", "mailgun", "resend", "ses", "s3", "otel", "mcp", "testing", "all", "bench", "docs", "dev"]
+provides-extras = ["database", "auth", "postgres", "sqlite", "mysql", "mssql", "oracle", "jobs", "mailgun", "resend", "ses", "s3", "otel", "mcp", "rate-limits", "testing", "all", "bench", "docs", "dev"]
 
 [[package]]
 name = "botocore"

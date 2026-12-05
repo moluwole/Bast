@@ -20,7 +20,7 @@ from bast import policies
 from bast.actions import registry as action_registry
 from bast.auth import User, hash_password, issue_access_token
 from bast._context import Actor, context, current_context, system
-from bast.errors import ConfigurationError
+from bast.errors import Busy, ConfigurationError, RateLimited
 from bast.models import registry
 from bast.models.query import Query
 from bast.organizations import Membership, Organization
@@ -754,3 +754,67 @@ def test_root_field_matches_the_built_schema(app: Bast) -> None:
         root = schema.query_type if field.root == "query" else schema.mutation_type
         assert root is not None and field.name in root.fields, spec.name
         assert set(field.arguments.values()) == set(root.fields[field.name].args), spec.name
+
+
+async def test_rate_limited_fields_answer_with_the_largest_retry_after(app: Bast) -> None:
+    """Each refused field carries `extensions.retryAfter`; the response's `Retry-After` is the largest of them,
+    and a sibling field that was not refused still has its data."""
+
+    class SlowDown(Action):
+        """Refuse for three seconds."""
+
+        policy = "public"
+        mutates = False
+
+        async def handle(self, ctx: Context) -> int:
+            raise RateLimited(3)
+
+    class Wait(Action):
+        """Refuse for nine seconds."""
+
+        policy = "public"
+        mutates = False
+
+        async def handle(self, ctx: Context) -> int:
+            raise RateLimited(9)
+
+    class Fine(Action):
+        """Not refused."""
+
+        policy = "public"
+        mutates = False
+
+        async def handle(self, ctx: Context) -> int:
+            return 5
+
+    rebuilt = Bast(modules=[APP_MODULE], features=ALL_FEATURES, settings=app.settings)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=rebuilt), base_url="http://test") as c:
+        response = await c.post("/graphql", json={"query": "{ slowDown wait fine }"})
+        ok = await c.post("/graphql", json={"query": "{ fine }"})
+    body = response.json()
+    assert response.headers["Retry-After"] == "9"
+    assert body["data"] == {"slowDown": None, "wait": None, "fine": 5}
+    assert [e["extensions"] for e in body["errors"]] == [
+        {"code": "rate_limited", "retryAfter": 3},
+        {"code": "rate_limited", "retryAfter": 9},
+    ]
+    assert "Retry-After" not in ok.headers
+    await rebuilt.database.engine.dispose()
+
+
+async def test_busy_sets_retry_after_on_the_graphql_response(app: Bast) -> None:
+    class Jammed(Action):
+        """Find the database busy."""
+
+        policy = "public"
+        mutates = False
+
+        async def handle(self, ctx: Context) -> int:
+            raise Busy()
+
+    rebuilt = Bast(modules=[APP_MODULE], features=ALL_FEATURES, settings=app.settings)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=rebuilt), base_url="http://test") as c:
+        response = await c.post("/graphql", json={"query": "{ jammed }"})
+    assert response.headers["Retry-After"] == str(Busy.retry_after)
+    assert codes(response.json()) == ["busy"]
+    await rebuilt.database.engine.dispose()

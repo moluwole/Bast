@@ -1,8 +1,8 @@
 # Errors
 
 Every error Bast raises on purpose is a subclass of `BastError`, with a stable `code` and an HTTP
-`status`. Import them from `bast.errors`. `Busy` and `NotRetryable` are only available there. The others
-are also exported from `bast`.
+`status`. Import them from `bast.errors`. `Busy`, `RateLimitUnavailable` and `NotRetryable` are only
+available there. The others are also exported from `bast`.
 
 Raise one from `handle` to answer a client with that status and code. Anything that is not a `BastError`
 is a `500` with a generic message.
@@ -15,7 +15,9 @@ is a `500` with a generic message.
 | `PolicyDenied` | 403 | `forbidden` | A policy said no, or a user named an organization they are not in. Also the flush checks of [tenant isolation](../architecture/tenant-isolation.md) | No: parked as `denied` |
 | `NotFound` | 404 | `not_found` | The record does not exist, or the caller cannot see it. Also a URL id that is malformed | No: parked as `failed` |
 | `InvalidInput` | 422 | `validation_error` | Input refused: validation, a body that is not a JSON object, an organization header on an app without `organizations`, a database constraint or a bad value | No: parked as `failed` |
+| `RateLimited` | 429 | `rate_limited` | The caller is over a [rate limit](../features/rate-limiting.md). Nothing ran | Yes. Jobs are never rate limited, so a job meets it only when its own code raises it |
 | `Busy` | 503 | `busy` | A database lock wait timed out | Yes |
+| `RateLimitUnavailable` | 503 | `busy` | The rate-limit store could not be reached and a limit on the action fails closed. A `Busy`, answered the same way | Yes |
 | `MissingContextError` | 500 | `internal_error` | Database code ran outside a Bast context | Yes |
 | `ConfigurationError` | 500 | `internal_error` | The app is set up wrongly: a feature is off, a setting is missing, a read-only action wrote | No: parked as `failed` |
 | `RelationNotLoaded` | 500 | `internal_error` | A relation attribute was read directly instead of through `await obj.related(name)` | Yes |
@@ -58,8 +60,10 @@ Every error response has the same JSON shape:
 - `code` is stable and meant for programs. Branch on it, not on `message`.
 - `message` is for people. It can change between releases. For `5xx`, it is always
   `Internal server error`.
-- `details` is `null` except for `validation_error`. For a validation error it is a list of objects
-  with `type`, `loc` (the path of the field) and `msg`. It never holds the submitted values.
+- `details` is `null` except for `validation_error` and `rate_limited`. For a validation error it is a
+  list of objects with `type`, `loc` (the path of the field) and `msg`. It never holds the submitted
+  values. For `rate_limited` it is `{"retry_after": n}`, the same whole seconds as the `Retry-After`
+  header.
 
 Examples, from a running app:
 
@@ -93,6 +97,12 @@ Examples, from a running app:
     {"error":{"code":"method_not_allowed","message":"Method not allowed","details":null}}
     ```
 
+=== "Rate limited (429)"
+
+    ```json
+    {"error":{"code":"rate_limited","message":"Too many requests","details":{"retry_after":42}}}
+    ```
+
 === "Server error (500)"
 
     ```json
@@ -103,6 +113,9 @@ The message of a `500` is fixed on purpose: exception text can contain table nam
 The real error is logged on the `bast.rest` logger with its traceback.
 
 A `503` from `Busy` carries a `Retry-After: 1` header and is logged as a warning, without a traceback.
+A `RateLimitUnavailable` is answered the same way, but not logged per request: the limiter logs the store
+outage itself, at most once a minute. A `429` from `RateLimited` carries `Retry-After` with the seconds
+until the call can succeed.
 
 An empty request body for `POST` or `PATCH` is `{}`. A body that is not valid JSON, or is JSON but not an
 object, is a `422`.
@@ -133,8 +146,11 @@ array of the body, next to `data`:
 
 - `extensions.code` is the same code as over REST. `extensions.details` appears for `validation_error`
   only.
-- A `5xx` error is `Internal server error` with code `internal_error`. `Busy` is the exception: code
-  `busy`, with its message, no traceback. GraphQL has no `Retry-After` header for it.
+- A `5xx` error is `Internal server error` with code `internal_error`. `Busy` (and so
+  `RateLimitUnavailable`) is the exception: code `busy`, with its message, no traceback.
+- An error that says when to retry (`Busy`, `RateLimited`) also has `extensions.retryAfter`, in whole
+  seconds, and the response carries a `Retry-After` header: the largest wait of any field that failed
+  that way.
 - A problem with the request itself (a syntax error, an unknown field, a missing argument, a value of
   the wrong type, a query that is too deep) has `extensions.code` set to `bad_request` and no `path`.
   The message describes the query.
@@ -176,7 +192,11 @@ A batched request (a JSON array) is answered `400` with the REST error body and 
 
 ::: bast.errors.InvalidInput
 
+::: bast.errors.RateLimited
+
 ::: bast.errors.Busy
+
+::: bast.errors.RateLimitUnavailable
 
 ::: bast.errors.MissingContextError
 

@@ -1,0 +1,121 @@
+"""Which limits apply to which action: the built-in auth limits and the precedence rule.
+
+The limiter (see `bast.rate_limits.limiter`) reads one flat `{action name: limits}` table built at
+startup, so a request costs a dict lookup, not a walk through overrides.
+"""
+
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from typing import Final
+
+from pydantic import AliasChoices, BaseModel
+
+from bast._client import Network
+from bast.actions import ActionSpec
+from bast.errors import ConfigurationError
+from bast.rate_limits.limits import Fail, RateLimit
+from bast.rate_limits.store import Store
+
+_INPUT_PREFIX: Final = "input:"
+_REGISTER: Final = (RateLimit("10/hour", by="ip", fail="closed"),)
+
+BUILT_IN: Final[Mapping[str, tuple[RateLimit, ...]]] = {
+    "login": (
+        RateLimit("20/minute", by="ip", fail="closed"),
+        RateLimit("10/hour", by="input:email", burst=5, fail="closed"),
+    ),
+    "refresh": (RateLimit("30/minute", by="ip", fail="closed"),),
+    "register": _REGISTER,
+    "register_without_organizations": _REGISTER,
+    "request_password_reset": (
+        RateLimit("5/hour", by="ip", fail="closed"),
+        RateLimit("3/hour", by="input:email", fail="closed"),
+    ),
+    "reset_password": (RateLimit("10/hour", by="ip", fail="closed"),),
+}
+"""Credential-guessing and mail-sending entry points are limited out of the box, and fail closed:
+when the store is down an attacker must not get unlimited tries. Keyed by action name."""
+
+
+def resolve_table(
+    registered: Iterable[ActionSpec],
+    served: Iterable[ActionSpec],
+    default: tuple[RateLimit, ...],
+    overrides: Mapping[str, tuple[RateLimit, ...]],
+    *,
+    where: str = "config/rate_limits.py",
+) -> dict[str, tuple[RateLimit, ...]]:
+    """The limits per served action: the `overrides` entry, else the action's own `rate_limits`, else
+    its `BUILT_IN` entry, else `default`. Actions that end up with `()` are left out.
+
+    An override may name any registered action, served or not (`register` is registered even in an app
+    that serves `register_without_organizations`), so one config file works across apps; a name no
+    action has is a typo and is refused. So is an `input:<name>` part naming no input field of the action
+    it applies to: it would never have a value, and the limit would silently never count. `where` names
+    the config file (`config/rate_limits.py` in the app's config package) in those errors.
+    """
+    specs = {spec.name: spec for spec in registered}
+    for name, limits in overrides.items():
+        spec = specs.get(name)
+        if spec is None:
+            raise ConfigurationError(f"{where}: no action named {name!r}")
+        _check_inputs(spec, limits, where)
+    table: dict[str, tuple[RateLimit, ...]] = {}
+    for spec in served:
+        if spec.name in overrides:
+            limits = overrides[spec.name]
+        elif spec.rate_limits is not None:
+            limits = spec.rate_limits
+            _check_inputs(spec, limits, f"{spec.action_cls.__qualname__}.rate_limits")
+        elif spec.name in BUILT_IN:
+            limits = BUILT_IN[spec.name]
+            _check_inputs(spec, limits, "built-in limits")
+        else:
+            limits = default
+            _check_inputs(spec, limits, f"{where} (default)")
+        if limits:
+            table[spec.name] = limits
+    return table
+
+
+def _check_inputs(spec: ActionSpec, limits: tuple[RateLimit, ...], where: str) -> None:
+    """Refuse an `input:<name>` part of `limits` that is not a key `spec`'s input is accepted under."""
+    keys = _input_keys(spec.input_model)
+    for limit in limits:
+        for part in limit.parts:
+            name = part.removeprefix(_INPUT_PREFIX)
+            if part.startswith(_INPUT_PREFIX) and name not in keys:
+                raise ConfigurationError(f"{where}: {spec.name} has no input field named {name!r}")
+
+
+def _input_keys(model: type[BaseModel]) -> set[str]:
+    """The keys `model` validates its fields under, as a client sends them: the limiter reads the raw input,
+    so only these ever have a value. Each field's validation alias (every string of an `AliasChoices`), when
+    the model validates by alias; its name, when it has no alias or the model also validates by name."""
+    config = model.model_config
+    by_alias = config.get("validate_by_alias", True) is not False
+    by_name = bool(config.get("validate_by_name") or config.get("populate_by_name")) or not by_alias
+    keys: set[str] = set()
+    for name, info in model.model_fields.items():
+        alias = info.validation_alias if info.validation_alias is not None else info.alias
+        if alias is None or by_name:
+            keys.add(name)
+        if not by_alias:
+            continue
+        if isinstance(alias, str):
+            keys.add(alias)
+        elif isinstance(alias, AliasChoices):
+            keys.update(choice for choice in alias.choices if isinstance(choice, str))
+    return keys
+
+
+@dataclass(frozen=True)
+class LimiterConfig:
+    """What the limiter needs, resolved once at startup: the table, the store, the proxies whose
+    `X-Forwarded-For` is trusted, the app-wide outage behaviour, and the key that digests input values."""
+
+    table: Mapping[str, tuple[RateLimit, ...]]
+    store: Store
+    trusted: tuple[Network, ...]
+    fail: Fail
+    digest_key: bytes | None

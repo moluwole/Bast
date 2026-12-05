@@ -11,16 +11,20 @@ from typing import Any, Final
 from bast._context import Context
 from bast.actions import Action
 from bast.auth.actions import (
+    MIN_PASSWORD_LENGTH,
     Email,
     Name,
-    NewPassword,
+    Password,
     Role,
     Token,
     check_grantable,
     hash_new_password,
     locked_by_hash,
+    locked_user,
     require_organization,
+    user_id_of,
     utcnow,
+    verify_password_async,
 )
 from bast.auth.models import User
 from bast.auth.tokens import hash_token, new_opaque_token
@@ -65,18 +69,50 @@ class InviteMember(Action):
         }
 
 
+async def _proven(ctx: Context, user: User, password: str | None) -> User:
+    """`user` (current) once the caller has proven control of it; InvalidInput on `password` otherwise.
+
+    Signed in as the account is proof; only a user actor is a session (an API key, an agent or the system is
+    no one's sign-in), and being signed in as another account is not. Otherwise the account's password is.
+    As in Login, the user row is then locked and the password counts only if the locked row still has the
+    hash just verified and is still active: a password reset (or a deactivation) committed during the slow
+    verification means the password no longer proves anything. The invitation row is already locked, so
+    the user row is locked last, as on every other path."""
+    if user_id_of(ctx.actor) == user.id:
+        return user
+    if password is None:
+        raise InvalidInput(
+            "This invitation is for an existing account: sign in as that account, or send its password",
+            details={"password": "Sign in as the invited account, or send its password"},
+        )
+    verified_hash = user.password_hash
+    incorrect = InvalidInput("Incorrect password", details={"password": "Incorrect password"})
+    if not await verify_password_async(password, verified_hash):
+        raise incorrect
+    locked = await locked_user(ctx, user.id)
+    if locked is None or locked.password_hash != verified_hash or not locked.is_active:
+        raise incorrect
+    return locked
+
+
 class AcceptInvitation(Action):
     """Accept an invitation: joins its organization, creating the account (password and name needed) if there is none.
 
-    An account it creates is stored with its email verified; an existing account's verification is unchanged."""
+    If an account already has the invited address, the caller must prove control of it: be signed in as that
+    account, or send its password. The token proves only the mailbox, and whoever registered the address first
+    (or owned the mailbox before) need not be the person invited. A refusal writes nothing and leaves the
+    invitation unspent. An account it creates is stored with its email verified; an existing account's
+    verification is unchanged."""
 
     policy = "public"
     requires = ("auth", "organizations", "mail")
     path = "/auth/invitations/accept"
 
     async def handle(
-        self, ctx: Context, token: Token, password: NewPassword | None = None, name: Name | None = None
+        self, ctx: Context, token: Token, password: Password | None = None, name: Name | None = None
     ) -> dict[str, Any]:
+        # `password` is the account's password: set for an account this creates (the minimum length applies only
+        # then), checked for an existing one (which may predate the minimum).
         invitation = await locked_by_hash(ctx, Invitation, hash_token(token))
         now = utcnow()
         if invitation is None or invitation.accepted_at is not None or invitation.expires_at <= now:
@@ -84,14 +120,20 @@ class AcceptInvitation(Action):
         user = await User.where(email=invitation.email).first()
         if user is not None and not user.is_active:
             raise InvalidInput("This account is disabled", details={"token": "Account disabled"})
-        if user is None:
+        if user is not None:
+            user = await _proven(ctx, user, password)
+        else:
             if password is None or name is None:
                 given = (("password", password), ("name", name))
                 missing = {field: "Required to create the account" for field, value in given if value is None}
                 raise InvalidInput("A password and a name are needed to create the account", details=missing)
+            if len(password) < MIN_PASSWORD_LENGTH:
+                raise InvalidInput(
+                    f"The password must be at least {MIN_PASSWORD_LENGTH} characters",
+                    details={"password": f"Must be at least {MIN_PASSWORD_LENGTH} characters"},
+                )
             # The invitation was mailed to this address and its token presented: the address is proven, and the
-            # account is made with it. An existing account is left as it is: whoever holds the token owns the
-            # mailbox, not necessarily the account (someone else may have registered the address first).
+            # account is made with it.
             user = User(
                 email=invitation.email, password_hash=await hash_new_password(password), name=name, email_verified=True
             )

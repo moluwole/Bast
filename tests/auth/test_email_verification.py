@@ -805,21 +805,24 @@ async def test_invitation_leaves_existing_unverified_user_unverified(database: D
     await register("new@example.com", "Other Org")
     await _set_verified("new@example.com", False)
     token = await _invite("new@example.com")
-    await run(AcceptInvitation, {"token": token})
+    await run(AcceptInvitation, {"token": token, "password": PASSWORD})
     assert (await _stored("new@example.com")).email_verified is False
 
 
 async def test_invitation_does_not_verify_an_account_someone_else_registered(
     database: Database, settings: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Under `required` an attacker registers the victim's address; the victim accepts an invitation to it with
-    the token alone. The attacker's account must stay unverified: accepting proves the mailbox, not the password."""
+    """Under `required` an attacker registers the victim's address; the victim, holding only the token, cannot
+    accept onto the attacker's account (ClickUp 17tnw2bq3qq), and an acceptance with the account's password
+    leaves it unverified too: accepting never verifies an existing account's address."""
     use(settings, monkeypatch, email_verification="required")
     await register("victim@example.com", "Attacker Org")
     use(settings, monkeypatch, email_verification="off")  # an owner who can invite (no tokens under required)
     token = await _invite("victim@example.com")
     use(settings, monkeypatch, email_verification="required")
-    await run(AcceptInvitation, {"token": token})
+    with pytest.raises(InvalidInput, match="existing account"):
+        await run(AcceptInvitation, {"token": token})
+    await run(AcceptInvitation, {"token": token, "password": PASSWORD})
     with pytest.raises(PolicyDenied, match="Email address not verified"):
         await _login(email="victim@example.com")
     assert (await _stored("victim@example.com")).email_verified is False
@@ -828,7 +831,7 @@ async def test_invitation_does_not_verify_an_account_someone_else_registered(
 async def test_invitation_leaves_unknown_verification_alone(database: Database) -> None:
     await register("new@example.com", "Other Org")
     token = await _invite("new@example.com")
-    await run(AcceptInvitation, {"token": token})
+    await run(AcceptInvitation, {"token": token, "password": PASSWORD})
     assert (await _stored("new@example.com")).email_verified is None
 
 

@@ -116,6 +116,9 @@ async def _verify(password: str, password_hash: str) -> bool:
     return await asyncio.to_thread(verify_password, password, password_hash)
 
 
+verify_password_async = _verify  # for other features' actions (an invitation checks an existing account's password)
+
+
 def user_id_of(actor: Actor) -> int | None:
     """The id of the user `actor` is; None for any other actor (anonymous, an API key, an agent, the system)
     or a user id that is not a number."""

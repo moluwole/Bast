@@ -1,6 +1,8 @@
 """The opt-in pytest plugin `bast.testing.pytest`: each test writes a tiny project and runs pytest on it
 in a subprocess (so the plugin loads as a user's would)."""
 
+import os
+
 import pytest
 
 pytest_plugins = ["pytester"]
@@ -171,3 +173,97 @@ def test_plugin_serves_an_app_without_a_database(pytester: pytest.Pytester) -> N
     project(pytester, tests=tests)
     pytester.makepyfile(app=app)
     pytester.runpytest_subprocess("-p", "no:cacheprovider").assert_outcomes(passed=1)
+
+
+def _clear_database_variables(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("BAST_TEST_DATABASE_URL", "TEST_DATABASE_URL", "DATABASE_URL", "BAST_TEST_ALLOW_ANY_DATABASE"):
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_plugin_refuses_a_factory_that_ignores_its_settings(
+    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlite3
+
+    _clear_database_variables(monkeypatch)
+    real = pytester.path / "real.db"
+    with sqlite3.connect(real) as db:
+        db.execute("CREATE TABLE keepme (id INTEGER PRIMARY KEY)")
+        db.execute("INSERT INTO keepme DEFAULT VALUES")
+    monkeypatch.setenv("DATABASE_URL", f"sqlite+aiosqlite:///{real}")  # what a factory without settings= falls back to
+    project(pytester)
+    pytester.makepyfile(app=APP.replace("settings=settings)", ")"))
+    result = pytester.runpytest_subprocess("-p", "no:cacheprovider", "-x")
+    result.stdout.fnmatch_lines(["*did not use the settings it was given*"])
+    assert "passed" not in result.stdout.str().splitlines()[-1]
+    with sqlite3.connect(real) as db:
+        assert db.execute("SELECT COUNT(*) FROM keepme").fetchone() == (1,)
+        tables = {name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    assert tables == {"keepme"}  # nothing created, nothing dropped
+
+
+def test_plugin_refuses_a_sqlite_file_that_is_not_a_test_one(
+    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlite3
+
+    _clear_database_variables(monkeypatch)
+    real = pytester.path / "real.db"
+    with sqlite3.connect(real) as db:
+        db.execute("CREATE TABLE keepme (id INTEGER PRIMARY KEY)")
+    monkeypatch.setenv("BAST_TEST_DATABASE_URL", f"sqlite+aiosqlite:///{real}")
+    project(pytester)
+    result = pytester.runpytest_subprocess("-p", "no:cacheprovider", "-x")
+    result.stdout.fnmatch_lines(["*Refusing to empty the SQLite file 'real.db'*"])
+    with sqlite3.connect(real) as db:
+        tables = {name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    assert tables == {"keepme"}
+
+
+def test_plugin_uses_a_sqlite_file_with_test_in_its_name(
+    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _clear_database_variables(monkeypatch)
+    monkeypatch.setenv("BAST_TEST_DATABASE_URL", f"sqlite+aiosqlite:///{pytester.path}/shop_test.db")
+    project(pytester)
+    pytester.runpytest_subprocess("-p", "no:cacheprovider").assert_outcomes(passed=4)
+
+
+def test_worker_server_url_selection(monkeypatch: pytest.MonkeyPatch) -> None:
+    from bast.testing import pytest as plugin
+
+    made: list[tuple[str, str]] = []
+
+    def fake_worker_database_url(url: str, worker: str) -> str:
+        made.append((url, worker))
+        return f"{url}_{worker}"
+
+    monkeypatch.setattr(plugin, "worker_database_url", fake_worker_database_url)
+    monkeypatch.delenv("BAST_TEST_ALLOW_ANY_DATABASE", raising=False)
+    server = "postgresql+asyncpg://u:pw@h/app_test"
+    assert plugin._worker_server_url(server, "") is None  # pyright: ignore[reportPrivateUsage]  # not under xdist
+    assert plugin._worker_server_url(None, "gw0") is None  # pyright: ignore[reportPrivateUsage]  # SQLite under tmp_path
+    assert plugin._worker_server_url("sqlite+aiosqlite:///x/test.db", "gw0") is None  # pyright: ignore[reportPrivateUsage]
+    assert made == []
+    assert plugin._worker_server_url(server, "gw1") == f"{server}_gw1"  # pyright: ignore[reportPrivateUsage]
+    with pytest.raises(RuntimeError, match="Refusing"):  # guarded before any database is created
+        plugin._worker_server_url("postgresql+asyncpg://u:pw@h/production", "gw1")  # pyright: ignore[reportPrivateUsage]
+    assert made == [(server, "gw1")]
+
+
+@pytest.mark.skipif(
+    not os.environ.get("BAST_TEST_DATABASE_URL"), reason="needs a server database in BAST_TEST_DATABASE_URL"
+)
+def test_plugin_gives_each_xdist_worker_its_own_server_database(pytester: pytest.Pytester) -> None:
+    tests = '''
+import os, pytest
+
+@pytest.mark.parametrize("n", range(8))
+async def test_ids_start_at_one(client, bast_app, n):
+    result = await client.call("make_gadget", {"name": "cog"}, via="internal")
+    assert result.data["id"] == 1
+    assert bast_app.database.engine.url.database.endswith("_" + os.environ["PYTEST_XDIST_WORKER"])
+'''
+    project(pytester, tests=tests)
+    result = pytester.runpytest_subprocess("-p", "no:cacheprovider", "-p", "xdist", "-n", "2")
+    result.assert_outcomes(passed=8)

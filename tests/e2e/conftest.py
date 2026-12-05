@@ -25,6 +25,7 @@ from bast.models.base import Model
 from bast.testing import ALL_DOORS, Via
 from bast.testing.pytest import (  # the plugin's fixtures, loaded here: the repository's own conftest does not load the plugin
     _bast_clean_environment as _bast_clean_environment,  # pyright: ignore[reportPrivateUsage]
+    _bast_worker_url as _bast_worker_url,  # pyright: ignore[reportPrivateUsage]
     _drop_all,  # pyright: ignore[reportPrivateUsage]
     bast_app as bast_app,
     bast_settings as bast_settings,

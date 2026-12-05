@@ -19,11 +19,17 @@ Which database: `BAST_TEST_DATABASE_URL`, then `TEST_DATABASE_URL`, else SQLite 
 SQLite gets its tables for each test. A server database gets them once per session and is emptied after
 each test; it must have `test` in its name (see `bast.testing.database.check_safe_to_empty`). On a
 server database use one app shape per session: the tables are created once per URL, and dropped at
-the session's end from the model registry as last configured.
-The tests never read `.env`, queue to memory, send mail to memory and store files under `tmp_path`.
+the session's end from the model registry as last configured. Under pytest-xdist (`-n`) each worker
+gets its own database, `<name>_gw0`, `<name>_gw1`, ... (created when missing; not on SQL Server).
+
+`bast_settings` never reads `.env` and queue, mail and storage are in memory or under `tmp_path`. The
+factory must build the app with the settings it is given: one that ignores them would fall back to the
+environment and `.env`, so the plugin refuses it (a pytest.UsageError) before it writes anything. A
+SQLite file passes the guard only under pytest's temporary directory or with `test` in its name.
 """
 
 import importlib
+import os
 from collections.abc import AsyncIterator, Callable, Iterator
 from pathlib import Path
 from typing import Any, cast
@@ -37,11 +43,13 @@ from bast.settings import Settings
 from bast.testing.asserts import CapturedEvents, captured_events
 from bast.testing.client import TestClient
 from bast.testing.database import (
+    URL_VARIABLES,
     check_safe_to_empty,
     create_tables,
     drop_tables,
     empty_tables,
     test_database_url,
+    worker_database_url,
 )
 from bast.testing.factories import reset_all_sequences
 from bast.testing.fakes import JobsFake, MailFake, StorageFake, test_storage_config
@@ -97,13 +105,35 @@ def bast_app_factory(request: pytest.FixtureRequest) -> str:
     return str(request.config.getini("bast_app_factory"))
 
 
+def _worker_server_url(url: str | None, worker: str) -> str | None:
+    """Under xdist, `url`'s own database for `worker` when `url` names a server database; None when the
+    test database needs no splitting (no worker, no URL, or SQLite, which is per test already).
+
+    The guard runs on `url` first, so no database is created on a server the tests may not touch."""
+    if not url or not worker:
+        return None
+    from sqlalchemy.engine import make_url
+
+    if make_url(url).get_backend_name() == "sqlite":
+        return None
+    check_safe_to_empty(url)
+    return worker_database_url(url, worker)
+
+
+@pytest.fixture(scope="session")
+def _bast_worker_url() -> str | None:  # pyright: ignore[reportUnusedFunction]
+    """This xdist worker's own server database URL (created when missing), else None."""
+    url = next((value for name in URL_VARIABLES if (value := os.environ.get(name))), None)
+    return _worker_server_url(url, os.environ.get("PYTEST_XDIST_WORKER", ""))
+
+
 @pytest.fixture
-def bast_settings(tmp_path: Path) -> Settings:
+def bast_settings(tmp_path: Path, _bast_worker_url: str | None) -> Settings:
     """The settings the app is built with: the test database, memory queue and mail, files under
     `tmp_path`. `.env` is not read."""
     return Settings(
         _env_file=None,  # pyright: ignore[reportCallIssue]
-        database_url=test_database_url(tmp_path),
+        database_url=_bast_worker_url or test_database_url(tmp_path),
         app_key=SecretStr(TESTING_APP_KEY),
         queue_driver="memory",
         mail_mailer="memory",
@@ -129,7 +159,7 @@ async def _drop_all(urls: list[str]) -> None:
     for url in urls:
         engine = create_engine(url)
         try:
-            await drop_tables(engine)
+            await drop_tables(engine)  # server databases only: the guard needs no allowed root
         finally:
             await engine.dispose()
 
@@ -139,12 +169,14 @@ async def bast_app(
     bast_settings: Settings,
     bast_app_factory: str,
     tmp_path: Path,
+    tmp_path_factory: pytest.TempPathFactory,
     monkeypatch: pytest.MonkeyPatch,
     _bast_server_tables: set[str],  # pyright: ignore[reportUnusedParameter]
 ) -> AsyncIterator[Bast]:
     """The app, built by the factory with `bast_settings`, on clean tables (see the module docstring)."""
     from bast import config
     from bast.database import engine as bast_db
+    from bast.database.engine import connection_url
 
     url = bast_settings.database_url
     assert url is not None
@@ -160,8 +192,16 @@ async def bast_app(
     if "database" not in app.features:
         yield app  # no database: nothing to create, empty or dispose
         return
-    check_safe_to_empty(url)
     engine = app.database.engine
+    if engine.url != connection_url(url):
+        raise pytest.UsageError(
+            "your bast_app_factory did not use the settings it was given: the app's database is not the test "
+            "database the plugin chose (it probably built Bast without settings=, so it fell back to the "
+            "environment and .env). Build the app with the `settings` argument, "
+            "`Bast(..., settings=settings)`. Nothing was written."
+        )
+    base_temp = tmp_path_factory.getbasetemp()
+    check_safe_to_empty(engine.url.render_as_string(hide_password=False), allowed_root=base_temp)
     on_server = engine.dialect.name != "sqlite"
     try:
         if not on_server:
@@ -173,9 +213,9 @@ async def bast_app(
     finally:
         try:
             if on_server:
-                await empty_tables(engine)
+                await empty_tables(engine, allowed_root=base_temp)
             else:
-                await drop_tables(engine)
+                await drop_tables(engine, allowed_root=base_temp)
         finally:
             await engine.dispose()
             bast_db.reset()

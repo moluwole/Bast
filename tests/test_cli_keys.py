@@ -291,7 +291,8 @@ def test_a_failed_write_leaves_the_env_file_as_it_was(tmp_path: Path, monkeypatc
 
     monkeypatch.setattr(cli.os, "fsync", broken)
     result = invoke("--stage")
-    assert result.exit_code != 0
+    assert result.exit_code == 1
+    assert "Could not write .env (OSError): it was left as it was" in result.output
     assert env.read_text() == text
     assert sorted(p.name for p in tmp_path.iterdir()) == [".env"]  # no temporary file left behind
 

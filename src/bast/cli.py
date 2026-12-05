@@ -596,8 +596,8 @@ def _write_env_file(path: Path, text: str) -> bool:
     private = mode & 0o700 or 0o600
     descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:
-        os.fchmod(descriptor, private)
         with os.fdopen(descriptor, "w", encoding="utf-8", newline="") as file:
+            os.chmod(temporary, private)  # by path: os.fchmod is POSIX-only before Python 3.13
             file.write(text)
             file.flush()
             os.fsync(file.fileno())
@@ -711,7 +711,11 @@ def key_rotate(stage: bool, leaked: bool, keep_previous: bool, yes: bool) -> Non
     expected = {name: _env_value(text, name) for name in _ROTATED_NAMES}
     if _env_problem(text) is not None:  # never write what this command would itself refuse to read
         raise click.ClickException("key:rotate could not edit .env safely: fix it by hand. Nothing was changed")
-    if _write_env_file(path, text):
+    try:
+        tightened = _write_env_file(path, text)
+    except OSError as exc:  # the file's path and the reason, never its content
+        raise click.ClickException(f"Could not write .env ({type(exc).__name__}): it was left as it was") from None
+    if tightened:
         click.echo(".env could be read by other users: its permissions were tightened to 0600 (owner only).")
     effective = _effective_env(path)
     if any(effective.get(name) != value for name, value in expected.items()):

@@ -111,7 +111,7 @@ leaked key lets someone forge access tokens.
 
 ## `READY_TIMEOUT`
 
-`READY_TIMEOUT` applies to the `observability` feature (install the `otel` extra: `pip install "Bast[otel]"`). `GET /ready` runs the database check and, with `jobs` on Redis, the Redis check, and gives each this many seconds. A check that has not answered by then counts as failed and `/ready` answers `503`. It is a number of seconds above 0 and the default is `2`; `0`, a negative number, `nan` and `inf` stop the app from starting. Keep it below your readiness probe's own timeout, so `/ready` answers before the probe gives up. See [Observability](observability.md#the-health-and-ready-endpoints).
+`READY_TIMEOUT` applies to the `observability` feature (install the `otel` extra: `pip install "Bast[otel]"`). `GET /ready` runs the database check and, with `jobs` on Redis, the Redis check, and gives each this many seconds. A check that has not answered by then counts as failed and `/ready` answers `503`. The setting is checked for every app, with or without the feature: `READY_TIMEOUT=0` stops an app from starting even when `observability` is off. It is a number of seconds above 0 and the default is `2`; `0`, a negative number, `nan` and `inf` stop the app from starting. Keep it below your readiness probe's own timeout, so `/ready` answers before the probe gives up. See [Observability](observability.md#the-health-and-ready-endpoints).
 
 ## `DEBUG`
 

@@ -125,8 +125,8 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
 - `GET /health` answers `{"status": "ok"}` and checks nothing: not the database, not the queue. It tells
   you the process is up and nothing more. With the `observability` feature on, `GET /ready` checks the
   database and Redis (when `jobs` uses Redis) and nothing else: not workers, the scheduler, mail or storage.
-- Bast uses Python's `logging`. JSON logs, job spans and job metrics come with the opt-in `observability`
-  feature; HTTP and action telemetry and a request id are not there yet (they wait for the request and
+- Bast uses Python's `logging`. `bast.logging` gives JSON logs with no feature; job spans and job metrics
+  come with the opt-in `observability` feature; HTTP and action telemetry and a request id are not there yet (they wait for the request and
   action middleware). Server errors are
   logged on the `bast.rest` and `bast.graphql` loggers with their traceback; their messages are never
   sent to the client.

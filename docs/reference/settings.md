@@ -118,7 +118,7 @@ settings in your own code, call `bast.settings.get_settings()`.
 
 | Variable | Type | Default | Used by | Description |
 |---|---|---|---|---|
-| `READY_TIMEOUT` | number above 0 | `2` | `observability` | Seconds `GET /ready` waits for each dependency check (database, Redis) before it answers `503`. `0`, a negative number, `nan` and `inf` are refused at start-up |
+| `READY_TIMEOUT` | number above 0 | `2` | `observability` | Seconds `GET /ready` waits for each dependency check (database, Redis) before it answers `503`. `0`, a negative number, `nan` and `inf` are refused at start-up, for every app, with or without the feature |
 
 ## Which settings each feature needs
 

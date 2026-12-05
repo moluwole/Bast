@@ -4,9 +4,11 @@ This page says what Bast logs, how to get those logs as JSON, how to send traces
 OpenTelemetry backend, what the `/health` and `/ready` endpoints tell you, and what to watch in
 production.
 
-Bast logs through Python's standard `logging` module. JSON logs, OpenTelemetry traces and metrics, and
-the `/ready` endpoint come with the opt-in `observability` feature, which is off until you list it.
-Anything that reads Python log records, or watches your processes, works with Bast with or without it.
+Bast logs through Python's standard `logging` module. The JSON formatter and the log context filter are
+always available: they need no feature and no extra. The opt-in `observability` feature, off until you
+list it, adds the `/ready` endpoint, OpenTelemetry spans and metrics for jobs (with `jobs` on) and the
+database pool gauge (with `database` on). Anything that reads Python log records, or watches your
+processes, works with Bast with or without it.
 
 ## Turn it on
 
@@ -17,8 +19,8 @@ List the feature in `config/app.py` (or in `features=` when you build `Bast(...)
 pip install "Bast[otel]"
 ```
 
-With `observability` on, Bast adds `GET /ready`, records a span and metrics for every job a worker runs,
-and reports the database pool's connections. Bast depends only on the OpenTelemetry **API**. Until your
+With `observability` on, Bast adds `GET /ready`; with `jobs` also on, it records a span and metrics for
+every job a worker runs; with `database` also on, it reports the database pool's connections. Bast depends only on the OpenTelemetry **API**. Until your
 app sets up an SDK (see [OpenTelemetry](#opentelemetry)), every span and metric is a no-op that goes
 nowhere. With the feature off, Bast imports no OpenTelemetry code, adds no route and records nothing.
 
@@ -221,9 +223,10 @@ queues. Keep that output; it is your record of what ran.
 ## OpenTelemetry
 
 With `observability` on, Bast records through the OpenTelemetry API: a tracer and a meter, both named
-`bast` and versioned with Bast's package version. They are fetched from the global providers each time
-they are used, so an SDK that your app sets up is picked up even if it is set up after Bast is imported.
-Bast does not choose an SDK, an exporter or a backend. That is your decision, made in `app.py` before
+`bast` and versioned with Bast's package version. Spans are started from the global tracer provider
+each time. The job instruments and the pool gauge are created when `Bast(...)` is built, and
+OpenTelemetry's proxy hands them to an SDK set up later. Still, set the SDK up first, before
+`Bast(...)`, as below. Bast does not choose an SDK, an exporter or a backend. That is your decision, made in `app.py` before
 `Bast(...)` is built, so it applies to the server, the workers and the scheduler alike.
 
 This sets up the SDK to send traces and metrics over OTLP/HTTP. It needs two more packages,
@@ -378,9 +381,21 @@ to an instance, and `/health` for a liveness probe, which decides whether to res
 does not fix. `/ready` checks the database and Redis only. It does not look at workers, the scheduler,
 the mail provider or the storage disk.
 
-!!! note "Not run for this page"
-    The Redis check was not run against a Redis server, because none was available. It uses the same
-    timeout and the same failure handling as the database check, with a `PING` in place of `SELECT 1`.
+The Redis check, run against `redis:7-alpine` with `observability` and `jobs`, `QUEUE_DRIVER=redis`,
+`READY_TIMEOUT=2` and a `REDIS_URL` that contains a password. With Redis up:
+
+```text
+200 {"status":"ready"} cache-control: no-store
+```
+
+With the Redis container stopped:
+
+```text
+WARNING bast.health Readiness check redis failed: ConnectionError
+503 {"status":"unavailable"} cache-control: no-store
+```
+
+The password appeared in neither the log line nor the response.
 
 ## What to monitor
 

@@ -139,6 +139,16 @@ async def test_approve_without_state(client: httpx.AsyncClient, world: World) ->
     assert set(_query(r.json()["redirect_to"])) == {"mode", "code", "iss"}
 
 
+async def test_state_is_encoded_for_the_client(client: httpx.AsyncClient, world: World) -> None:
+    ada = await _login(client, "ada@x.io")
+    state = "a&b=c d#e"
+    r = await client.post("/api/oauth/requests/deny", json={"request": await _pending(state=state)}, headers=ada)
+    assert r.status_code == 200, r.text
+    redirect_to = r.json()["redirect_to"]
+    assert "#" not in redirect_to and " " not in redirect_to
+    assert _query(redirect_to)["state"] == [state]
+
+
 async def test_deny_returns_access_denied(client: httpx.AsyncClient, world: World) -> None:
     ada = await _login(client, "ada@x.io")
     key = await _pending()

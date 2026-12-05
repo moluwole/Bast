@@ -1,9 +1,14 @@
 """`GET /oauth/authorize`: the browser arrives from an MCP client; Bast checks the client and its redirect,
 stores a pending request, and sends the browser on to the app's consent page.
 
-Until the redirect URI is trusted (the client's document lists it exactly), every error goes to the consent
-page as `?error=<code>`, never to the client: an attacker could otherwise bounce the browser anywhere. After
-that, errors go back to the client's `redirect_uri` with `error`, `state` (when sent) and `iss` (RFC 9207).
+Every error goes to the consent page as `?error=<code>` (without the client's `state`), never to the client.
+With client ID metadata documents anyone can publish a document listing any redirect URI, so a listed one
+proves nothing about it: sending errors there would let anyone bounce a browser off the app's domain to any
+site, with no person in the loop (an open redirect, RFC 9700 section 4.11.2). Only the person's decision on the
+consent page (approve or deny) sends the browser to the client. The codes the consent page can receive:
+`invalid_request`, `invalid_client`, `invalid_redirect_uri`, `unsupported_response_type`, `invalid_target`
+and `server_error`.
+
 No response sets a cookie or carries a page, and none may be cached.
 """
 
@@ -20,7 +25,7 @@ from starlette.routing import BaseRoute, Route
 
 from bast._context import Context, system
 from bast.actions import Action, spec_for
-from bast.oauth import AUTHORIZE_PATH, REQUEST_TTL, issuer, resource
+from bast.oauth import AUTHORIZE_PATH, REQUEST_TTL, resource
 from bast.oauth.clients import ClientDocument, ClientRefused, load_client
 from bast.oauth.material import new_request_key
 from bast.oauth.models import OAuthRequest
@@ -83,8 +88,8 @@ def _with_query(url: str, params: list[tuple[str, str]]) -> str:
 
 
 def client_redirect(redirect_uri: str, params: list[tuple[str, str]], state: str | None, iss: str) -> str:
-    """The client's (trusted) `redirect_uri` with `params`, then `state` (when the client sent one) and
-    `iss` (RFC 9207): where an authorization response sends the browser."""
+    """The client's `redirect_uri` with `params`, then `state` (when the client sent one) and `iss` (RFC 9207):
+    where the person's decision (approve or deny) sends the browser."""
     params = [*params, *([("state", state)] if state is not None else []), ("iss", iss)]
     return _with_query(redirect_uri, params)
 
@@ -95,15 +100,14 @@ def _redirect(url: str) -> Response:
 
 
 def _trusted(redirect_uri: str, client: ClientDocument) -> bool:
-    """Whether the browser may be sent to `redirect_uri`: listed exactly (no normalising), usable as a base
-    for the response's query (no fragment), and short enough to store."""
+    """Whether `redirect_uri` may be stored for the person's decision to send the browser to: listed exactly
+    (no normalising), usable as a base for the response's query (no fragment), and short enough to store."""
     return redirect_uri in client.redirect_uris and "#" not in redirect_uri and len(redirect_uri) <= MAX_REDIRECT_URI
 
 
 def routes(settings: Settings) -> list[BaseRoute]:
     """The authorize route (GET)."""
     consent = settings.oauth_consent_url or ""  # `OAuthModule.check` made sure it is set
-    iss = issuer(settings)
     expected_resource = resource(settings)
     spec = spec_for(StartAuthorization)
 
@@ -129,23 +133,17 @@ def routes(settings: Settings) -> list[BaseRoute]:
         redirect_uri = query.get("redirect_uri")
         if redirect_uri is None or not _trusted(redirect_uri, client):
             return to_consent(error="invalid_redirect_uri")
-
-        # The redirect URI is trusted from here on.
-        state = query.get("state")
-
-        def to_client(error: str) -> Response:
-            return _redirect(client_redirect(redirect_uri, [("error", error)], state, iss))
-
         if query.get("response_type") != "code":
-            return to_client("unsupported_response_type")
+            return to_consent(error="unsupported_response_type")
         challenge = query.get("code_challenge")
         if challenge is None or query.get("code_challenge_method") != "S256" or not _CHALLENGE.fullmatch(challenge):
-            return to_client("invalid_request")
+            return to_consent(error="invalid_request")
+        state = query.get("state")
         if state is not None and len(state) > MAX_STATE:
-            return to_client("invalid_request")
+            return to_consent(error="invalid_request")
         sent_resource = query.get("resource")
         if sent_resource is not None and sent_resource != expected_resource:
-            return to_client("invalid_target")
+            return to_consent(error="invalid_target")
 
         inputs = {
             "client_id": client.client_id,
@@ -158,7 +156,7 @@ def routes(settings: Settings) -> list[BaseRoute]:
             key = await run_action(spec, inputs, actor=system("oauth"), organization_id=None, via="internal")
         except Exception:
             logger.exception("Storing an OAuth authorization request failed")
-            return to_client("server_error")
+            return to_consent(error="server_error")
         return to_consent(request=key)
 
     return [Route(AUTHORIZE_PATH, authorize, methods=["GET"])]

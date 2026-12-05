@@ -193,7 +193,9 @@ async def test_client_document_failures_go_to_consent(app: Bast, documents_fail:
     assert await _rows() == []
 
 
-TRUSTED: list[Any] = [
+# Ruling R13: with client ID metadata documents any document may list any redirect URI, so "listed" proves
+# nothing about it; an error found before the person decides goes to the consent page, never to the client.
+AFTER_REDIRECT_CHECK: list[Any] = [
     pytest.param(_params(response_type="token"), "unsupported_response_type", id="response-type-token"),
     pytest.param(_params(response_type=None), "unsupported_response_type", id="no-response-type"),
     pytest.param(_params(code_challenge=None), "invalid_request", id="no-challenge"),
@@ -205,30 +207,23 @@ TRUSTED: list[Any] = [
     pytest.param(_params(state="s" * 1025), "invalid_request", id="state-too-long"),
     pytest.param(_params(resource="https://other.example/mcp"), "invalid_target", id="other-resource"),
     pytest.param(_params(resource=RESOURCE + "/"), "invalid_target", id="resource-trailing-slash"),
+    pytest.param(
+        _params(state=None, redirect_uri=REDIRECT_WITH_QUERY, code_challenge_method="plain"),
+        "invalid_request",
+        id="redirect-with-a-query",
+    ),
 ]
 
 
-@pytest.mark.parametrize(("params", "error"), TRUSTED)
-async def test_trusted_errors_go_to_client(app: Bast, params: dict[str, str], error: str) -> None:
+@pytest.mark.parametrize(("params", "error"), AFTER_REDIRECT_CHECK)
+async def test_errors_after_the_redirect_check_go_to_consent(app: Bast, params: dict[str, str], error: str) -> None:
     response = await _authorize(app, params)
     _assert_plain(response)
-    expected: dict[str, list[str]] = {"error": [error], "iss": [APP_URL]}
-    if "state" in params:
-        expected["state"] = [params["state"]]
-    assert _target(response) == (REDIRECT, expected)
+    assert _target(response) == (CONSENT_URL, {"error": [error]})  # no state: it is the client's, not the page's
     assert await _rows() == []
 
 
-async def test_trusted_error_without_state_to_a_redirect_with_a_query(app: Bast) -> None:
-    response = await _authorize(app, _params(state=None, redirect_uri=REDIRECT_WITH_QUERY, code_challenge_method="plain"))
-    _assert_plain(response)
-    assert _target(response) == (
-        "https://client.example/cb",
-        {"mode": ["x"], "error": ["invalid_request"], "iss": [APP_URL]},
-    )
-
-
-async def test_failure_storing_the_request_goes_to_client_as_server_error(
+async def test_failure_storing_the_request_goes_to_consent_as_server_error(
     app: Bast, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from bast.oauth import authorize
@@ -239,14 +234,17 @@ async def test_failure_storing_the_request_goes_to_client_as_server_error(
     monkeypatch.setattr(authorize, "new_request_key", broken)
     response = await _authorize(app, _params())
     _assert_plain(response)
-    assert _target(response) == (REDIRECT, {"error": ["server_error"], "state": ["xyz"], "iss": [APP_URL]})
+    assert _target(response) == (CONSENT_URL, {"error": ["server_error"]})
     assert await _rows() == []
 
 
-async def test_state_is_encoded_for_the_client(app: Bast) -> None:
-    state = "a&b=c d#e"
-    response = await _authorize(app, _params(state=state, response_type="token"))
-    assert _target(response)[1]["state"] == [state]
+@pytest.mark.parametrize(
+    "query", [_params(), *(p.values[0] for p in UNTRUSTED), *(p.values[0] for p in AFTER_REDIRECT_CHECK)]
+)
+async def test_authorize_never_leaves_for_the_client(app: Bast, query: str | dict[str, str]) -> None:
+    response = await _authorize(app, query)
+    assert response.headers["location"].startswith(CONSENT_URL + "?")
+    assert _target(response)[0] == CONSENT_URL
 
 
 async def test_no_cookies_no_html(app: Bast) -> None:

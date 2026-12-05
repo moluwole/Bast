@@ -60,6 +60,9 @@ settings in your own code, call `bast.settings.get_settings()`.
 |---|---|---|---|---|
 | `ACCESS_TOKEN_TTL` | integer (seconds) | `900` | `auth` | Lifetime of an access token |
 | `REFRESH_TOKEN_TTL` | integer (seconds) | `2592000` | `auth` | Lifetime of a refresh token (30 days) |
+| `EMAIL_VERIFICATION` | `off`, `optional` or `required` | `off` | `auth` with `mail` | Whether registering verifies the address. `optional` mails a link and blocks nothing; `required` also returns no tokens and refuses login and refresh until verified. Anything but `off` without `mail` is refused at start-up |
+| `EMAIL_VERIFICATION_URL` | text | unset | `auth` with `mail` | The link mailed to verify an address. Must contain `{token}` exactly once and be an absolute `https` URL (plain `http` only to `localhost`, `127.0.0.1` or `[::1]`); an empty value reads as unset. Unset: the mail carries the bare token |
+| `EMAIL_VERIFICATION_TTL` | integer (seconds), at least 60 | `86400` | `auth` with `mail` | Lifetime of a verification link |
 | `MCP_TOKEN_DEFAULT_TTL_DAYS` | integer (days), 1 to 3650 | `90` | `mcp` with `auth` | Lifetime of a [personal MCP token](../features/mcp-tokens.md) created without `expires_in_days`. Every token expires |
 | `ORGANIZATION_HEADER` | text | `X-Organization` | `organizations` (and every app) | The request header that names the organization. On an app without `organizations`, sending it is a `422` |
 

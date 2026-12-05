@@ -86,3 +86,47 @@ def test_action_rate_limits_must_be_a_tuple_of_rate_limits(value: object):
             async def handle(self, ctx: Context) -> None: ...
 
     assert "bad" not in registry
+
+
+def test_bad_fail_refused():
+    with pytest.raises(ConfigurationError, match="fail"):
+        RateLimit("1/second", fail="maybe")  # type: ignore[arg-type]
+    assert RateLimit("1/second", fail="closed").fail == "closed"
+
+
+def test_bool_burst_refused():
+    with pytest.raises(ConfigurationError, match="burst"):
+        RateLimit("1/second", burst=True)
+
+
+@pytest.mark.parametrize("by", [5, ["ip"], None])
+def test_by_must_be_a_string_or_tuple(by: object):
+    with pytest.raises(ConfigurationError, match="by"):
+        RateLimit("1/second", by=by)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("rate", ["9999999999/minute", "1/9999999999minutes", "1" * 400 + "/second"])
+def test_huge_rate_numbers_refused(rate: str):
+    with pytest.raises(ConfigurationError, match="rate"):
+        RateLimit(rate)
+
+
+def test_subclass_inherits_rate_limits():
+    class Parent(Action):
+        """Parent."""
+
+        policy = "p"
+        rate_limits = (RateLimit("2/second"),)
+
+        async def handle(self, ctx: Context) -> None: ...
+
+    class Child(Parent):
+        """Child."""
+
+        async def handle(self, ctx: Context) -> None: ...
+
+    try:
+        assert registry["child"].rate_limits == (RateLimit("2/second"),)
+    finally:
+        registry.pop("parent", None)
+        registry.pop("child", None)

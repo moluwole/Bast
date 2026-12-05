@@ -1,7 +1,7 @@
 """The `RateLimit` value an action declares, and the arithmetic derived from its rate string."""
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Final, Literal, get_args
 
 from bast.errors import ConfigurationError
@@ -12,7 +12,7 @@ type Fail = Literal["open", "closed"]
 _DOORS: Final[tuple[str, ...]] = get_args(Door.__value__)
 _FAILS: Final[tuple[str, ...]] = get_args(Fail.__value__)
 _UNIT_SECONDS: Final[dict[str, int]] = {"second": 1, "minute": 60, "hour": 3600, "day": 86400}
-_RATE: Final = re.compile(r"(\d+)/(\d*)(second|minute|hour|day)s?", re.ASCII)
+_RATE: Final = re.compile(r"(\d{1,9})/(\d{0,9})(second|minute|hour|day)s?", re.ASCII)
 _PLAIN_PARTS: Final[tuple[str, ...]] = ("caller", "ip", "actor", "credential", "organization")
 _INPUT_PREFIX: Final = "input:"
 
@@ -34,6 +34,8 @@ class RateLimit:
     burst: int | None = None
     doors: tuple[Door, ...] = ("rest", "graphql", "tool")
     fail: Fail | None = None
+    _count: int = field(default=0, init=False, repr=False, compare=False)
+    _period: float = field(default=0.0, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         match = _RATE.fullmatch(self.rate) if isinstance(self.rate, str) else None  # pyright: ignore[reportUnnecessaryIsInstance]
@@ -42,6 +44,8 @@ class RateLimit:
                 f"RateLimit rate {self.rate!r} is not '<count>/<n?><unit>' with positive numbers "
                 "and a unit of second, minute, hour or day (for example '10/minute' or '5/15minutes')"
             )
+        object.__setattr__(self, "_count", int(match[1]))
+        object.__setattr__(self, "_period", float(int(match[2] or 1) * _UNIT_SECONDS[match[3]]))
         self._check_parts()
         if self.burst is not None and (isinstance(self.burst, bool) or not isinstance(self.burst, int) or self.burst < 1):  # pyright: ignore[reportUnnecessaryIsInstance]
             raise ConfigurationError(f"RateLimit burst must be a positive integer, got {self.burst!r}")
@@ -51,6 +55,8 @@ class RateLimit:
             raise ConfigurationError(f"RateLimit fail must be one of {_FAILS} or None, got {self.fail!r}")
 
     def _check_parts(self) -> None:
+        if not isinstance(self.by, (str, tuple)):  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise ConfigurationError(f"RateLimit `by` must be a string or a tuple of strings, got {self.by!r}")
         parts = self.parts
         if not parts:
             raise ConfigurationError("RateLimit `by` must name at least one part")
@@ -73,13 +79,12 @@ class RateLimit:
     @property
     def count(self) -> int:
         """Requests allowed per period."""
-        return int(_match(self.rate)[1])
+        return self._count
 
     @property
     def period(self) -> float:
         """The period in seconds."""
-        match = _match(self.rate)
-        return float(int(match[2] or 1) * _UNIT_SECONDS[match[3]])
+        return self._period
 
     @property
     def interval(self) -> float:
@@ -96,8 +101,3 @@ class RateLimit:
         """The slack the limiter allows ahead of the steady rate: `interval * (burst_size - 1)`."""
         return self.interval * (self.burst_size - 1)
 
-
-def _match(rate: str) -> re.Match[str]:
-    match = _RATE.fullmatch(rate)
-    assert match is not None  # validated in RateLimit.__post_init__
-    return match

@@ -1,4 +1,4 @@
-"""End-to-end fixtures: the reference shop app (examples/shop), served over three doors (REST, GraphQL, tools).
+"""End-to-end fixtures: the reference shop app (examples/shop), served over every door (REST, GraphQL, tools, internal).
 
 The shared test domain (tests/support, ruling R7) declares models, actions and policies with the
 same names as the shop (`Customer`, `Order`, `approve_order`, `orders.approve`, ...), and every
@@ -9,30 +9,30 @@ then restore to the shop's state after each test.
 """
 
 import asyncio
-import os
 import re
 import sys
-from collections.abc import AsyncIterator, Iterator
-from pathlib import Path
+from collections.abc import Iterator
 from types import ModuleType
 
-import httpx
-import httpx2
 import pytest
-from mcp import Client
-from mcp.client.streamable_http import streamable_http_client
 from pydantic import SecretStr
 
-from bast import Bast, Settings, actions, events, policies
+from bast import Settings, actions, events, policies
 from bast.database import engine as bast_db
-from bast import settings as bast_settings
-from bast.hooks import get_hooks
-from bast.mcp import PATH
-from bast.mail.transports.memory import MemoryTransport
+from bast import settings as settings_module
 from bast.models import registry as models_registry
 from bast.models.base import Model
-from tests.support.mcp import running
-from tests.e2e.doors import Door, Via, tool_headers
+from bast.testing import ALL_DOORS, Via
+from bast.testing.pytest import (  # the plugin's fixtures, loaded here: the repository's own conftest does not load the plugin
+    _bast_clean_environment as _bast_clean_environment,  # pyright: ignore[reportPrivateUsage]
+    _drop_all,  # pyright: ignore[reportPrivateUsage]
+    bast_app as bast_app,
+    bast_settings as bast_settings,
+    client as client,
+    jobs as jobs,
+    mail as mail,
+    storage as storage,
+)
 
 SECRET = SecretStr("e2e-tests-secret-key-at-least-32-bytes-long")
 SHOP_PACKAGE = "examples.shop"
@@ -78,8 +78,8 @@ def shop() -> Iterator[ModuleType]:
             events._handlers[event] = list(handlers)  # pyright: ignore[reportPrivateUsage]
 
         # Importing the app module builds its module-level `app` from the settings: give it some.
-        saved_settings = bast_settings._settings  # pyright: ignore[reportPrivateUsage]
-        bast_settings.configure_settings(Settings(database_url="sqlite+aiosqlite://", app_key=SECRET, queue_driver="memory", mail_mailer="memory"))
+        saved_settings = settings_module._settings  # pyright: ignore[reportPrivateUsage]
+        settings_module.configure_settings(Settings(database_url="sqlite+aiosqlite://", app_key=SECRET, queue_driver="memory", mail_mailer="memory"))
         _forget_shop_modules()
         try:
             import examples.shop.app as shop_app
@@ -87,84 +87,30 @@ def shop() -> Iterator[ModuleType]:
             yield shop_app
         finally:
             _forget_shop_modules()
-            bast_settings._settings = saved_settings  # pyright: ignore[reportPrivateUsage]
+            settings_module._settings = saved_settings  # pyright: ignore[reportPrivateUsage]
             bast_db.reset()
 
 
 @pytest.fixture
-async def app(shop: ModuleType, tmp_path: Path) -> AsyncIterator[Bast]:
-    """A fresh shop app (built by its `create_app` factory) on a fresh database file."""
-    url = os.environ.get("TEST_DATABASE_URL") or f"sqlite+aiosqlite:///{tmp_path}/shop.db"
-    built: Bast = shop.create_app(
-        Settings(
-            database_url=url,
-            app_key=SECRET,
-            queue_driver="memory",
-            mail_mailer="memory",
-            storage_root=str(tmp_path / "storage"),
-        )
-    )
-    engine = built.database.engine
-    try:
-        async with engine.begin() as conn:
-            await conn.run_sync(models_registry.metadata.create_all)
-        yield built
-    finally:
-        async with engine.begin() as conn:
-            await conn.run_sync(models_registry.metadata.drop_all)
-        await engine.dispose()
-        bast_db.reset()
+def bast_app_factory(shop: ModuleType) -> str:
+    """The plugin builds the shop with its `create_app` factory."""
+    return "examples.shop.app:create_app"
 
 
-@pytest.fixture
-def outbox(app: Bast) -> MemoryTransport:
-    """Mail sent by the app (invitation tokens are read from `outbox.sent`): the memory mailer of the shop."""
-    mailers = get_hooks().mail
-    assert mailers is not None
-    transport = mailers.get().transport
-    assert isinstance(transport, MemoryTransport)
-    return transport
+@pytest.fixture(scope="module")
+def _bast_server_tables() -> Iterator[set[str]]:  # pyright: ignore[reportUnusedFunction]
+    """The plugin's, once per module instead of once per session: the shop and the notes project are two app
+    shapes, and a server database's tables are made once per set."""
+    created: set[str] = set()
+    yield created
+    if created:
+        asyncio.run(_drop_all(sorted(created)))
 
 
-@pytest.fixture
-async def client(app: Bast) -> AsyncIterator[httpx.AsyncClient]:
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://shop.test") as c:
-        yield c
-
-
-@pytest.fixture(params=["rest", "graphql", "tool"])
-async def door(request: pytest.FixtureRequest, app: Bast, client: httpx.AsyncClient) -> AsyncIterator[Door]:
-    """The shop through one door; the tool door holds one MCP client for the test (its other ops use REST)."""
-    via: Via = request.param
-    if via != "tool":
-        yield Door(client, via)
-        return
-    # The SDK client's task group must be entered and left in one task, which pytest-asyncio's setup
-    # and teardown are not: one task of ours owns the lifespan and the client for the whole test.
-    ready: asyncio.Future[Door] = asyncio.get_running_loop().create_future()
-    done = asyncio.Event()
-
-    async def hold() -> None:
-        try:
-            async with (
-                running(app),
-                httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://shop.test", event_hooks={"request": [tool_headers]}) as http,
-                Client(streamable_http_client(f"http://shop.test{PATH}", http_client=http)) as tools,
-            ):
-                ready.set_result(Door(client, via, tools))
-                await done.wait()
-        except BaseException as exc:
-            if not ready.done():
-                ready.set_exception(exc)
-            raise
-
-    holder = asyncio.create_task(hold())
-    try:
-        yield await ready
-    finally:
-        done.set()
-        await holder
+@pytest.fixture(params=ALL_DOORS)
+def door(request: pytest.FixtureRequest) -> Via:
+    """The door a test calls through: every one the shop is served through."""
+    return request.param
 
 
 def token_in(body: str) -> str:

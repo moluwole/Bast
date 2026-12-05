@@ -141,3 +141,21 @@ async def test_captured_events_include_builtin_events(shop_app: Bast) -> None:
             await shop.RecordRun.dispatch(label="x")
     assert events.names == ["bast.jobs.queue"]
     assert isinstance(events, CapturedEvents)
+
+
+@pytest.mark.parametrize("via", ["rest", "graphql", "tool", "internal"])
+async def test_a_caller_refused_while_resolving_is_audited_through_every_door(audit_client: TestClient, via: Any) -> None:
+    """A member of one organization claiming another is refused before the action runs, and the doors
+    audit that refusal: the internal door of the client does too, so an audit assertion reads the same."""
+    acme = await audit_client.orgs.create("Acme")
+    other = await audit_client.orgs.create("Other")
+    ada = await audit_client.users.create(email="ada@example.test", org=acme)
+
+    refused = await audit_client.as_user(ada, acme).in_org(other).call("write_memo", {"text": "hi"}, via=via)
+
+    assert refused.failed_with("forbidden"), refused
+    [entry] = await assert_audited(action="write_memo", outcome="denied", via=via, actor=ada, count=1)
+    assert entry.error == "PolicyDenied" and entry.organization_id is None
+    forged = audit_client.with_headers({"Authorization": "Bearer not-a-token"})
+    assert (await forged.call("write_memo", {"text": "hi"}, via=via)).failed_with("unauthenticated")
+    await assert_audited(action="write_memo", outcome="denied", via=via, count=2)

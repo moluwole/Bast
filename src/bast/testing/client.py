@@ -7,7 +7,10 @@ from types import TracebackType
 from typing import TYPE_CHECKING, Any, Self
 from urllib.parse import urlsplit
 
+from starlette.datastructures import Headers
+
 from bast._context import Actor, system
+from bast.doors import audit_refused_caller
 from bast.errors import BastError
 from bast.testing.acting import (
     CLIENT,
@@ -205,6 +208,10 @@ class TestClient:
         try:
             caller = await internal_caller(self.app, spec, self._acting)
         except BastError as exc:
+            # As each door does: a refused caller is audited (for a mutating action) before the answer.
+            await audit_refused_caller(
+                spec, Headers(headers=await self._headers()), self.app.settings, exc, "internal"
+            )
             return internal_error(exc)
         return await call_internal(spec, values, actor=caller.actor, organization_id=caller.organization_id)
 

@@ -1,4 +1,4 @@
-"""The notes app (examples/notes), the finished app of the tutorial, end to end through both doors.
+"""The notes app (examples/notes), the finished app of the tutorial, end to end through REST, GraphQL and the in-process pipeline.
 
 The project is copied out of the checkout first and imported the way a reader's project is: its
 packages are the top-level `app`, `config`, `models`, `actions`, `policies` and `mailers`. It must import
@@ -6,82 +6,40 @@ nothing under `examples.`. Registries are process-wide and the shop (this packag
 fills them, so the module fixture sets everything that is not Bast's aside, as the shop fixture does,
 and puts it back afterwards.
 
-Every call the tutorial shows is made here, through REST and through GraphQL (the `door` fixture), on
-SQLite with QUEUE_DRIVER=memory and the memory mail transport. `run_pending` stands in for the worker.
+Every call the tutorial shows is made here, through REST, GraphQL and the pipeline itself (the `door`
+fixture), on `bast.testing`'s `TestClient`, with memory queue and mail. `run_pending` stands in for the worker.
 """
 
 import importlib
-import os
 import shutil
 import subprocess
 import sys
-from collections.abc import AsyncIterator, Iterator
+import os
+from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
 from types import ModuleType
+from typing import Any
 
-import httpx
 import pytest
 
-from bast import Bast, Settings, actions, events, policies
-from bast import settings as bast_settings
+from bast import actions, events, policies
+from bast import settings as settings_module
 from bast._context import context, system
 from bast.database import engine as bast_db
 from bast.jobs import run_pending
-from bast.mail.transports.memory import MemoryTransport
 from bast.models import registry as models_registry
+from bast.organizations.models import Organization
+from bast.testing import MailFake, TestClient, Via
 from tests.e2e.conftest import SECRET, _framework_action, _framework_model, token_in  # pyright: ignore[reportPrivateUsage]
-from tests.e2e.doors import OPS, Door, Op, bearer
+from bast import Settings
 
 REPO = Path(__file__).resolve().parents[2]
 PROJECT_MODULES = ("app", "config", "models", "actions", "policies", "mailers")
 PASSWORD = "correct horse battery"
 
-NOTE = "id notebookId title body pinned authorId organizationId"
-OPS.update(
-    {
-        "create_notebook": Op(
-            "POST", "/api/notebooks", "mutation", "createNotebook", {"name": ("name", "String!")}, "id name organizationId"
-        ),
-        "list_notebooks": Op("GET", "/api/notebooks", "query", "notebooks", {}, "items { id name } nextCursor"),
-        "get_notebook": Op("GET", "/api/notebooks/{id}", "query", "notebook", {"id": ("id", "Int!")}, "id name"),
-        "create_note": Op(
-            "POST",
-            "/api/notes",
-            "mutation",
-            "createNote",
-            {"notebook_id": ("notebookId", "Int!"), "title": ("title", "String!"), "body": ("body", "String")},
-            NOTE,
-        ),
-        "get_note": Op("GET", "/api/notes/{id}", "query", "note", {"id": ("id", "Int!")}, NOTE),
-        "list_notes": Op("GET", "/api/notes", "query", "notes", {}, f"items {{ {NOTE} }} nextCursor"),
-        "update_note": Op(
-            "PATCH",
-            "/api/notes/{id}",
-            "mutation",
-            "updateNote",
-            {"id": ("id", "Int!"), "title": ("title", "String"), "body": ("body", "String")},
-            NOTE,
-        ),
-        "pin_note": Op("POST", "/api/notes/{id}/pin", "mutation", "pinNote", {"id": ("noteId", "Int!")}, NOTE),
-        "count_notes": Op("POST", "/api/count-notes", "query", "countNotes", {}),
-        "request_digest": Op("POST", "/api/notes/digest", "mutation", "requestDigest", {}),
-        "attach_file": Op(
-            "POST",
-            "/api/notes/{id}/attach-file",
-            "mutation",
-            "attachFile",
-            {"id": ("noteId", "Int!"), "filename": ("filename", "String!"), "content_type": ("contentType", "String!")},
-        ),
-        "download_file": Op(
-            "POST", "/api/note-files/{id}/download-file", "query", "downloadFile", {"id": ("noteFileId", "Int!")}
-        ),
-        "list_files": Op(
-            "GET", "/api/note-files", "query", "noteFiles", {}, "items { id noteId filename contentType } nextCursor"
-        ),
-    }
-)
+NO_TOOLS = ("rest", "graphql", "internal")
+"""The notes app does not turn `mcp` on, so it has no tool door."""
 
 
 def _forget_project_modules() -> None:
@@ -116,8 +74,8 @@ def notes(tmp_path_factory: pytest.TempPathFactory) -> Iterator[ModuleType]:
         for event, handlers in events._builtin_handlers.items():  # pyright: ignore[reportPrivateUsage]
             events._handlers[event] = list(handlers)  # pyright: ignore[reportPrivateUsage]
 
-        saved_settings = bast_settings._settings  # pyright: ignore[reportPrivateUsage]
-        bast_settings.configure_settings(
+        saved_settings = settings_module._settings  # pyright: ignore[reportPrivateUsage]
+        settings_module.configure_settings(
             Settings(database_url="sqlite+aiosqlite://", app_key=SECRET, queue_driver="memory", mail_mailer="memory")
         )
         sys.path.insert(0, str(project))
@@ -128,63 +86,40 @@ def notes(tmp_path_factory: pytest.TempPathFactory) -> Iterator[ModuleType]:
         finally:
             sys.path.remove(str(project))
             _forget_project_modules()
-            bast_settings._settings = saved_settings  # pyright: ignore[reportPrivateUsage]
+            settings_module._settings = saved_settings  # pyright: ignore[reportPrivateUsage]
             bast_db.reset()
 
 
 @pytest.fixture
-async def app(notes: ModuleType, tmp_path: Path) -> AsyncIterator[Bast]:  # replaces the shop's `app` fixture
-    """A fresh notes app on a fresh database file, with local storage in the test's directory."""
-    built: Bast = notes.create_app(
-        Settings(
-            database_url=f"sqlite+aiosqlite:///{tmp_path}/notes.db",
-            app_key=SECRET,
-            queue_driver="memory",
-            mail_mailer="memory",
-            storage_root=str(tmp_path / "storage"),
-            app_url="http://notes.test",
-        )
-    )
-    engine = built.database.engine
-    try:
-        async with engine.begin() as conn:
-            await conn.run_sync(models_registry.metadata.create_all)
-        yield built
-    finally:
-        async with engine.begin() as conn:
-            await conn.run_sync(models_registry.metadata.drop_all)
-        await engine.dispose()
-        bast_db.reset()
+def bast_app_factory(notes: ModuleType) -> str:  # replaces the shop's
+    """The plugin builds the notes project with its `create_app` factory."""
+    return "app:create_app"
 
 
-@pytest.fixture(params=["rest", "graphql"])
-def door(request: pytest.FixtureRequest, client: httpx.AsyncClient) -> Door:  # replaces the shop's three-door `door`
-    """The notes app through REST or GraphQL. It does not turn `mcp` on, so it has no tool door."""
-    return Door(client, request.param)
+@pytest.fixture(params=NO_TOOLS)
+def door(request: pytest.FixtureRequest) -> Via:  # replaces the shop's four-door `door`
+    """The notes app through REST, GraphQL or the pipeline. It does not turn `mcp` on, so it has no tool door."""
+    return request.param
 
 
-async def sign_up(door: Door, email: str, organization: str) -> dict[str, str]:
-    registered = (
-        await door.call(
-            "register", email=email, password=PASSWORD, name=email.split("@")[0], organization_name=organization
-        )
+async def sign_up(client: TestClient, email: str, organization: str) -> tuple[TestClient, Organization]:
+    """A user who owns a new organization (seeded: the sign-up flow has its own test); a view calling as them."""
+    org = await client.orgs.create(organization)
+    user = await client.users.create(email=email, name=email.split("@")[0], password=PASSWORD, org=org, role="owner")
+    return client.as_user(user, org), org
+
+
+async def join(client: TestClient, org: Organization, email: str, role: str) -> TestClient:
+    """A member of `org` with `role` (seeded: the invitation flow has its own test)."""
+    user = await client.users.create(email=email, name=email.split("@")[0], password=PASSWORD, org=org, role=role)
+    return client.as_user(user, org)
+
+
+async def first_note(who: TestClient, door: Via, title: str = "Plan the week") -> tuple[int, int]:
+    notebook = (await who.call("create_notebook", {"name": "Work"}, via=door)).ok()
+    note = (
+        await who.call("create_note", {"notebook_id": notebook["id"], "title": title, "body": "Mon: write docs"}, via=door)
     ).ok()
-    return bearer(registered["access_token"], registered["organization_id"])
-
-
-async def join(door: Door, outbox: MemoryTransport, inviter: dict[str, str], email: str, role: str) -> dict[str, str]:
-    """Invite `email`, read the token from the mail the worker would send, accept it, and log in."""
-    assert (await door.call("invite", inviter, email=email, role=role)).ok()["role"] == role
-    assert await run_pending(queues=("mail",)) == 1
-    token = token_in(outbox.sent[-1][0].text or "")
-    accepted = (await door.call("accept", token=token, password=PASSWORD, name=email.split("@")[0])).ok()
-    tokens = (await door.call("login", email=email, password=PASSWORD)).ok()
-    return bearer(tokens["access_token"], accepted["organization_id"])
-
-
-async def first_note(door: Door, who: dict[str, str], title: str = "Plan the week") -> tuple[int, int]:
-    notebook = (await door.call("create_notebook", who, name="Work")).ok()
-    note = (await door.call("create_note", who, notebook_id=notebook["id"], title=title, body="Mon: write docs")).ok()
     return notebook["id"], note["id"]
 
 
@@ -220,190 +155,234 @@ def test_the_projects_own_tests_pass(tmp_path: Path) -> None:
 # --- notes, validation and errors (chapters 3 to 6) -----------------------------------------------------------
 
 
-async def test_notes_end_to_end(door: Door) -> None:
-    ada = await sign_up(door, "ada@example.com", "Acme")
-    notebook_id, note_id = await first_note(door, ada, "  Plan the week  ")
+async def test_notes_end_to_end(client: TestClient, door: Via) -> None:
+    ada, _acme = await sign_up(client, "ada@example.com", "Acme")
+    notebook_id, note_id = await first_note(ada, door, "  Plan the week  ")
 
-    note = (await door.call("get_note", ada, id=note_id)).ok()
+    note = (await ada.call("get_note", {"note_id": note_id}, via=door)).ok()
     assert note["title"] == "Plan the week"  # chapter 6: surrounding spaces are removed
     assert note["author_id"] == "1" and note["pinned"] is False and note["notebook_id"] == notebook_id
-    assert (await door.call("list_notes", ada)).ok()["items"][0]["id"] == note_id
-    assert (await door.call("count_notes", ada)).ok() == {"notes": 1}
+    assert (await ada.call("list_notes", via=door)).ok()["items"][0]["id"] == note_id
+    assert (await ada.call("count_notes", via=door)).ok() == {"notes": 1}
 
-    pinned = (await door.call("pin_note", ada, id=note_id)).ok()
+    pinned = (await ada.call("pin_note", {"note_id": note_id}, via=door)).ok()
     assert pinned["pinned"] is True
-    assert (await door.call("pin_note", ada, id=note_id)).ok()["pinned"] is True  # pinning twice is harmless
+    assert (await ada.call("pin_note", {"note_id": note_id}, via=door)).ok()["pinned"] is True  # pinning twice is harmless
 
-    locked = await door.call("update_note", ada, id=note_id, title="Plan next week")
+    locked = await ada.call("update_note", {"note_id": note_id, "title": "Plan next week"}, via=door)
     assert locked.failed_with("forbidden"), locked  # a pinned note is locked
 
-    other = (await door.call("create_note", ada, notebook_id=notebook_id, title="Groceries")).ok()
-    edited = (await door.call("update_note", ada, id=other["id"], title="Shopping")).ok()
+    other = (await ada.call("create_note", {"notebook_id": notebook_id, "title": "Groceries"}, via=door)).ok()
+    edited = (await ada.call("update_note", {"note_id": other["id"], "title": "Shopping"}, via=door)).ok()
     assert edited["title"] == "Shopping"
 
 
-async def test_validation_errors_carry_details(door: Door) -> None:
-    ada = await sign_up(door, "ada@example.com", "Acme")
-    notebook_id, _note = await first_note(door, ada)
+async def test_validation_errors_carry_details(client: TestClient, door: Via) -> None:
+    ada, _acme = await sign_up(client, "ada@example.com", "Acme")
+    notebook_id, _note = await first_note(ada, door)
 
-    blank = await door.call("create_note", ada, notebook_id=notebook_id, title="   ")
+    blank = await ada.call("create_note", {"notebook_id": notebook_id, "title": "   "}, via=door)
     assert blank.failed_with("validation_error"), blank
-    duplicate = await door.call("create_note", ada, notebook_id=notebook_id, title="Plan the week")
+    duplicate = await ada.call("create_note", {"notebook_id": notebook_id, "title": "Plan the week"}, via=door)
     assert duplicate.failed_with("validation_error"), duplicate
     assert duplicate.details == {"title": "Already used in this notebook"}
-    missing = await door.call("create_note", ada, notebook_id=999, title="x")
+    missing = await ada.call("create_note", {"notebook_id": 999, "title": "x"}, via=door)
     assert missing.failed_with("not_found"), missing
 
 
-async def test_a_notebook_holds_three_pinned_notes(door: Door) -> None:
-    ada = await sign_up(door, "ada@example.com", "Acme")
-    notebook_id, first = await first_note(door, ada, "One")
+async def test_a_notebook_holds_three_pinned_notes(client: TestClient, door: Via) -> None:
+    ada, _acme = await sign_up(client, "ada@example.com", "Acme")
+    notebook_id, first = await first_note(ada, door, "One")
     ids = [first]
     for title in ("Two", "Three", "Four"):
-        ids.append((await door.call("create_note", ada, notebook_id=notebook_id, title=title)).ok()["id"])
+        ids.append((await ada.call("create_note", {"notebook_id": notebook_id, "title": title}, via=door)).ok()["id"])
 
     for note_id in ids[:3]:
-        assert (await door.call("pin_note", ada, id=note_id)).ok()["pinned"] is True
-    refused = await door.call("pin_note", ada, id=ids[3])
+        assert (await ada.call("pin_note", {"note_id": note_id}, via=door)).ok()["pinned"] is True
+    refused = await ada.call("pin_note", {"note_id": ids[3]}, via=door)
     assert refused.failed_with("validation_error"), refused
     assert refused.message == "A notebook can hold at most 3 pinned notes"
     assert refused.details == {"note_id": "Unpin another note in this notebook first"}
-    assert (await door.call("get_note", ada, id=ids[3])).ok()["pinned"] is False  # nothing was written
+    assert (await ada.call("get_note", {"note_id": ids[3]}, via=door)).ok()["pinned"] is False  # nothing was written
 
 
 # --- organizations (chapter 7) ------------------------------------------------------------------------------------
 
 
-async def test_organizations_are_isolated(door: Door) -> None:
-    ada = await sign_up(door, "ada@example.com", "Acme")
-    bob = await sign_up(door, "bob@example.com", "Bob Co")
-    notebook_id, note_id = await first_note(door, ada)
+async def test_organizations_are_isolated(client: TestClient, door: Via) -> None:
+    ada, acme = await sign_up(client, "ada@example.com", "Acme")
+    bob, _bob_co = await sign_up(client, "bob@example.com", "Bob Co")
+    notebook_id, note_id = await first_note(ada, door)
 
-    assert (await door.call("get_notebook", bob, id=notebook_id)).failed_with("not_found")
-    assert (await door.call("get_note", bob, id=note_id)).failed_with("not_found")
-    assert (await door.call("list_notes", bob)).ok()["items"] == []
-    assert (await door.call("list_notebooks", bob)).ok()["items"] == []
-    assert (await door.call("count_notes", bob)).ok() == {"notes": 0}
-    assert (await door.call("pin_note", bob, id=note_id)).failed_with("not_found")
+    assert (await bob.call("get_notebook", {"notebook_id": notebook_id}, via=door)).failed_with("not_found")
+    assert (await bob.call("get_note", {"note_id": note_id}, via=door)).failed_with("not_found")
+    assert (await bob.call("list_notes", via=door)).ok()["items"] == []
+    assert (await bob.call("list_notebooks", via=door)).ok()["items"] == []
+    assert (await bob.call("count_notes", via=door)).ok() == {"notes": 0}
+    assert (await bob.call("pin_note", {"note_id": note_id}, via=door)).failed_with("not_found")
 
-    claimed = {**bob, "X-Organization": ada["X-Organization"]}  # Bob names Ada's organization
-    assert (await door.call("list_notebooks", claimed)).failed_with("forbidden")
+    claimed = bob.in_org(acme)  # Bob names Ada's organization
+    assert (await claimed.call("list_notebooks", via=door)).failed_with("forbidden")
 
 
-async def test_a_member_shares_notebooks_but_not_notes(door: Door, outbox: MemoryTransport) -> None:
-    ada = await sign_up(door, "ada@example.com", "Acme")
-    notebook_id, note_id = await first_note(door, ada)
-    member = await join(door, outbox, ada, "mia@example.com", "member")
+async def test_a_member_shares_notebooks_but_not_notes(client: TestClient, door: Via) -> None:
+    ada, acme = await sign_up(client, "ada@example.com", "Acme")
+    notebook_id, note_id = await first_note(ada, door)
+    member = await join(client, acme, "mia@example.com", "member")
 
-    assert (await door.call("get_notebook", member, id=notebook_id)).ok()["name"] == "Work"
-    assert (await door.call("get_note", member, id=note_id)).failed_with("not_found")
-    assert (await door.call("list_notes", member)).ok()["items"] == []
-    assert (await door.call("create_note", member, notebook_id=notebook_id, title="Mine")).ok()["author_id"] == "2"
-    refused = await door.call("create_notebook", member, name="Mia's")
+    assert (await member.call("get_notebook", {"notebook_id": notebook_id}, via=door)).ok()["name"] == "Work"
+    assert (await member.call("get_note", {"note_id": note_id}, via=door)).failed_with("not_found")
+    assert (await member.call("list_notes", via=door)).ok()["items"] == []
+    mine = await member.call("create_note", {"notebook_id": notebook_id, "title": "Mine"}, via=door)
+    assert mine.ok()["author_id"] == "2"
+    refused = await member.call("create_notebook", {"name": "Mia's"}, via=door)
     assert refused.failed_with("forbidden"), refused  # only owners and admins create notebooks
 
-    admin = await join(door, outbox, ada, "adi@example.com", "admin")
-    assert (await door.call("create_notebook", admin, name="Admin's")).ok()["name"] == "Admin's"
+    admin = await join(client, acme, "adi@example.com", "admin")
+    assert (await admin.call("create_notebook", {"name": "Admin's"}, via=door)).ok()["name"] == "Admin's"
+
+
+# --- accounts: sign-up and invitations (chapter 7) ----------------------------------------------------------------
+
+
+async def test_sign_up_then_invite_accept_and_log_in(client: TestClient, mail: MailFake, door: Via) -> None:
+    registered = (
+        await client.anonymous().call(
+            "register",
+            {"email": "ada@example.com", "password": PASSWORD, "name": "ada", "organization_name": "Acme"},
+            via=door,
+        )
+    ).ok()
+    org = registered["organization_id"]
+    assert registered["access_token"]
+    ada = client.as_user(await _user("ada@example.com"), org)
+
+    invited = (await ada.call("invite_member", {"email": "mia@example.com", "role": "member"}, via=door)).ok()
+    assert invited["role"] == "member"
+    assert await run_pending(queues=("mail",)) == 1  # `jobs` is on, so the invitation waits on the mail queue
+    token = token_in(mail.last(to="mia@example.com").text or "")
+    accepted = (
+        await client.anonymous().call("accept_invitation", {"token": token, "password": PASSWORD, "name": "Mia"}, via=door)
+    ).ok()
+    assert accepted["organization_id"] == org
+    tokens = (await client.anonymous().call("login", {"email": "mia@example.com", "password": PASSWORD}, via=door)).ok()
+    assert tokens["access_token"]
+
+
+async def _user(email: str) -> Any:
+    from bast.auth.models import User
+
+    async with context(actor=system("e2e"), org=None):
+        return await User.where(email=email).first()
 
 
 # --- background work (chapter 8) --------------------------------------------------------------------------------------
 
 
-async def test_pinning_queues_a_digest_that_is_mailed(door: Door, outbox: MemoryTransport) -> None:
-    ada = await sign_up(door, "ada@example.com", "Acme")
-    _notebook, note_id = await first_note(door, ada)
-    assert (await door.call("pin_note", ada, id=note_id)).ok()["pinned"] is True
+async def test_pinning_queues_a_digest_that_is_mailed(client: TestClient, mail: MailFake, door: Via) -> None:
+    ada, _acme = await sign_up(client, "ada@example.com", "Acme")
+    _notebook, note_id = await first_note(ada, door)
+    assert (await ada.call("pin_note", {"note_id": note_id}, via=door)).ok()["pinned"] is True
 
     assert await run_pending() == 1  # MailDigest, queued by the note.pinned handler as Ada
-    assert outbox.sent == []  # it only queued the mail
+    mail.assert_nothing_sent()  # it only queued the mail
     assert await run_pending(queues=("mail",)) == 1
-    [(message, _sender)] = outbox.sent
-    assert message.to == ("ada@example.com",) and message.subject == "Your pinned notes"
+    message = mail.assert_sent(to="ada@example.com", subject="Your pinned notes", count=1)
     assert "- Plan the week" in (message.text or "")
 
 
-async def test_a_digest_can_be_requested_and_its_status_read(door: Door, outbox: MemoryTransport) -> None:
-    ada = await sign_up(door, "ada@example.com", "Acme")
-    queued = (await door.call("request_digest", ada)).ok()
-    status = (await door.call("job_status", ada, job_id=queued["job_id"])).ok()
+async def test_a_digest_can_be_requested_and_its_status_read(client: TestClient, mail: MailFake, door: Via) -> None:
+    ada, _acme = await sign_up(client, "ada@example.com", "Acme")
+    queued = (await ada.call("request_digest", via=door)).ok()
+    status = (await ada.call("job_status", {"job_id": queued["job_id"]}, via=door)).ok()
     assert status["state"] == "queued" and status["name"] == "mail_digest"
 
     assert await run_pending() == 1
-    status = (await door.call("job_status", ada, job_id=queued["job_id"])).ok()
+    status = (await ada.call("job_status", {"job_id": queued["job_id"]}, via=door)).ok()
     assert status["state"] == "succeeded" and (status["done"], status["total"]) == (0, 0)
     assert await run_pending(queues=("mail",)) == 1
-    assert "You have no pinned notes." in (outbox.sent[-1][0].text or "")
+    assert "You have no pinned notes." in (mail.last().text or "")
 
-    stranger = await sign_up(door, "bob@example.com", "Bob Co")
-    assert (await door.call("job_status", stranger, job_id=queued["job_id"])).failed_with("not_found")
+    stranger, _bob_co = await sign_up(client, "bob@example.com", "Bob Co")
+    assert (await stranger.call("job_status", {"job_id": queued["job_id"]}, via=door)).failed_with("not_found")
 
 
-async def test_a_digest_is_only_for_people(door: Door) -> None:
-    ada = await sign_up(door, "ada@example.com", "Acme")
-    key = (await door.call("create_api_key", ada, name="robot", role="member")).ok()["api_key"]
-    refused = await door.call("request_digest", {"X-API-Key": key})
+async def test_a_digest_is_only_for_people(client: TestClient, door: Via) -> None:
+    _ada, acme = await sign_up(client, "ada@example.com", "Acme")
+    robot = client.as_api_key(await client.api_keys.create(org=acme, role="member", name="robot"))
+    refused = await robot.call("request_digest", via=door)
     assert refused.failed_with("forbidden"), refused
 
 
 # --- attachments (chapter 9) ---------------------------------------------------------------------------------------------
 
 
-async def test_attach_upload_and_download_a_file(door: Door, client: httpx.AsyncClient) -> None:
-    ada = await sign_up(door, "ada@example.com", "Acme")
-    bob = await sign_up(door, "bob@example.com", "Bob Co")
-    _notebook, note_id = await first_note(door, ada)
+async def test_attach_upload_and_download_a_file(client: TestClient, door: Via) -> None:
+    ada, _acme = await sign_up(client, "ada@example.com", "Acme")
+    bob, _bob_co = await sign_up(client, "bob@example.com", "Bob Co")
+    _notebook, note_id = await first_note(ada, door)
 
-    ticket = (await door.call("attach_file", ada, id=note_id, filename="agenda.txt", content_type="text/plain")).ok()
-    assert ticket["method"] == "PUT" and ticket["url"].startswith("http://notes.test/storage/local/org-1/notes/")
+    ticket = (
+        await ada.call("attach_file", {"note_id": note_id, "filename": "agenda.txt", "content_type": "text/plain"}, via=door)
+    ).ok()
+    assert ticket["method"] == "PUT" and ticket["url"].startswith(f"{client.base_url}/storage/local/org-1/notes/")
     file_id = ticket["file_id"]
 
-    early = await door.call("download_file", ada, id=file_id)
+    early = await ada.call("download_file", {"note_file_id": file_id}, via=door)
     assert early.failed_with("not_found"), early  # nothing was uploaded yet
 
-    wrong = await client.put(ticket["url"], content=b"x", headers={"Content-Type": "image/png"})
+    wrong = await client.rest.put(ticket["url"], content=b"x", headers={"Content-Type": "image/png"})
     assert wrong.status_code == 400  # the link was made for text/plain
-    uploaded = await client.put(ticket["url"], content=b"Mon: write docs", headers=ticket["headers"])
+    uploaded = await client.rest.put(ticket["url"], content=b"Mon: write docs", headers=ticket["headers"])
     assert uploaded.status_code == 200
 
-    link = (await door.call("download_file", ada, id=file_id)).ok()
+    link = (await ada.call("download_file", {"note_file_id": file_id}, via=door)).ok()
     assert link["expires_in"] == 300
-    downloaded = await client.get(link["url"])  # a signed link needs no sign-in
+    downloaded = await client.rest.get(link["url"])  # a signed link needs no sign-in
     assert downloaded.status_code == 200 and downloaded.content == b"Mon: write docs"
     assert "agenda.txt" in downloaded.headers["content-disposition"]
 
-    files = (await door.call("list_files", ada)).ok()["items"]
+    files = (await ada.call("list_note_files", via=door)).ok()["items"]
     assert [(f["filename"], f["content_type"]) for f in files] == [("agenda.txt", "text/plain")]
     assert "path" not in files[0]  # the disk path is hidden
-    assert (await door.call("list_files", bob)).ok()["items"] == []
-    assert (await door.call("download_file", bob, id=file_id)).failed_with("not_found")
+    assert (await bob.call("list_note_files", via=door)).ok()["items"] == []
+    assert (await bob.call("download_file", {"note_file_id": file_id}, via=door)).failed_with("not_found")
 
-    refused = await door.call("attach_file", ada, id=note_id, filename="a.exe", content_type="application/x-msdownload")
+    refused = await ada.call(
+        "attach_file", {"note_id": note_id, "filename": "a.exe", "content_type": "application/x-msdownload"}, via=door
+    )
     assert refused.failed_with("validation_error") or refused.failed_with("bad_request"), refused
 
 
-async def test_only_the_author_attaches_files(door: Door, outbox: MemoryTransport) -> None:
-    ada = await sign_up(door, "ada@example.com", "Acme")
-    _notebook, note_id = await first_note(door, ada)
-    member = await join(door, outbox, ada, "mia@example.com", "member")
-    refused = await door.call("attach_file", member, id=note_id, filename="a.txt", content_type="text/plain")
+async def test_only_the_author_attaches_files(client: TestClient, door: Via) -> None:
+    ada, acme = await sign_up(client, "ada@example.com", "Acme")
+    _notebook, note_id = await first_note(ada, door)
+    member = await join(client, acme, "mia@example.com", "member")
+    refused = await member.call(
+        "attach_file", {"note_id": note_id, "filename": "a.txt", "content_type": "text/plain"}, via=door
+    )
     assert refused.failed_with("not_found"), refused  # the scope hides Ada's note from Mia
 
 
 # --- shipping (chapter 11) ----------------------------------------------------------------------------------------------
 
 
-async def test_the_scheduled_job_removes_records_of_files_never_uploaded(door: Door, app: Bast) -> None:
+async def test_the_scheduled_job_removes_records_of_files_never_uploaded(client: TestClient, door: Via) -> None:
     # The copied project's own modules: pyright cannot see them, so they are typed as Any.
     NoteFile: Any = importlib.import_module("models.files").NoteFile
     PruneUnuploadedFiles: Any = importlib.import_module("actions.prune").PruneUnuploadedFiles
 
-    ada = await sign_up(door, "ada@example.com", "Acme")
-    _notebook, note_id = await first_note(door, ada)
-    pending = (await door.call("attach_file", ada, id=note_id, filename="a.txt", content_type="text/plain")).ok()
-    uploaded = (await door.call("attach_file", ada, id=note_id, filename="b.txt", content_type="text/plain")).ok()
-    await door.client.put(uploaded["url"], content=b"b", headers=uploaded["headers"])
+    ada, acme = await sign_up(client, "ada@example.com", "Acme")
+    _notebook, note_id = await first_note(ada, door)
+    pending = (
+        await ada.call("attach_file", {"note_id": note_id, "filename": "a.txt", "content_type": "text/plain"}, via=door)
+    ).ok()
+    uploaded = (
+        await ada.call("attach_file", {"note_id": note_id, "filename": "b.txt", "content_type": "text/plain"}, via=door)
+    ).ok()
+    await client.rest.put(uploaded["url"], content=b"b", headers=uploaded["headers"])
 
-    async with context(actor=system("e2e"), org=1):
+    async with context(actor=system("e2e"), org=acme.id):
         for ticket in (pending, uploaded):
             record = await NoteFile.find_or_fail(ticket["file_id"])
             record.created_at = datetime.now(UTC) - timedelta(days=2)
@@ -411,7 +390,7 @@ async def test_the_scheduled_job_removes_records_of_files_never_uploaded(door: D
         await PruneUnuploadedFiles.dispatch()
     assert await run_pending() == 1
 
-    files = (await door.call("list_files", ada)).ok()["items"]
+    files = (await ada.call("list_note_files", via=door)).ok()["items"]
     assert [f["filename"] for f in files] == ["b.txt"]
 
 
@@ -420,4 +399,3 @@ def test_the_schedule_names_the_job(notes: ModuleType) -> None:
 
     [entry] = load_schedule("config")
     assert entry.name == "prune-files" and entry.job.__name__ == "PruneUnuploadedFiles"
-

@@ -15,6 +15,20 @@ the [quickstart](docs/quickstart.md) shows.
 
 ## Unreleased
 
+### Personal MCP tokens are capped per user
+
+**Likelihood of impact: low.** With the `mcp` and `auth` features, a user can now hold at most
+`MCP_TOKEN_MAX_PER_USER` live (unexpired) personal MCP tokens, 25 by default, per organization (per user
+without `organizations`). A user who already holds that many cannot create another until they revoke one
+or one expires, and the attempt is refused with a `422` `validation_error`. Tokens that exist keep working.
+
+- To allow more, set `MCP_TOKEN_MAX_PER_USER` (1 to 1000; 0 and "unlimited" are refused at start-up).
+- Expired tokens do not count, so only users with 25 or more live tokens are affected.
+- Creating a token now deletes the caller's own expired tokens in that organization, so their names can be reused and
+  they no longer appear in the list.
+
+See [Personal MCP tokens](docs/features/mcp-tokens.md#the-cap-on-live-tokens).
+
 ### Email verification adds a column and a table
 
 **Likelihood of impact: low.** Email verification is new and off by default. It adds a nullable column,

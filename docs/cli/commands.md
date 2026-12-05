@@ -807,7 +807,7 @@ Error: Could not queue the job again: ConnectionError (details withheld: they ma
 Review one parked job, then re-sign it with `APP_KEY` and queue it again.
 
 ```text
-panther jobs:reseal JOB_ID [--yes] [--old-key-stdin]
+panther jobs:reseal JOB_ID [--yes] [--old-key-stdin] [--show-inputs]
 ```
 
 | Argument | Meaning |
@@ -817,7 +817,8 @@ panther jobs:reseal JOB_ID [--yes] [--old-key-stdin]
 | Option | Default | Meaning |
 |---|---|---|
 | `--yes` | off | Do not ask before re-signing, for scripts. The job is still shown. |
-| `--old-key-stdin` | off | For a `mail.send` job, read the old `APP_KEY` from the first line of standard input instead of a hidden prompt. |
+| `--old-key-stdin` | off | For a `mail.send` job, read the old `APP_KEY` from the first line of standard input instead of a hidden prompt. On a terminal the key is still asked for hidden, so it is never echoed. |
+| `--show-inputs` | off | Show the values of the job's inputs, cleaned and cut short, instead of a digest of each. A `mail.send` job's sealed message is never shown. |
 
 **Needs the `jobs` feature, with `QUEUE_DRIVER=redis`.** This is the way back for jobs refused after
 a leaked key was replaced ([`key:rotate --leaked`](#keyrotate)). The old key is configured nowhere,
@@ -829,30 +830,48 @@ It prints what the job is, then asks before it changes anything:
 
 ```text
 Job: 7f3c...
-Name: reports.build
-Queue: default
-Enqueued at: 2026-12-05T09:14:02Z
-Attempts: 1
-Parked as: failed EnvelopeRejected
+Name (unverified): reports.build
+Queue (unverified): default
+Enqueued at (unverified): 2026-12-05T09:14:02Z
+Attempts (unverified): 1
+Parked as (unverified): failed EnvelopeRejected
 Actor (unverified): user:12
 Organization (unverified): 3
-Inputs (names only): month, report_id
+Inputs (unverified, sha256 digests): month=8c2e6d1a90b4, report_id=4e07408562be
 No configured key verifies this job: what it claims may be forged (anyone who held the old key could have written it). Queue it again only if you expected exactly this job
 Re-sign with the current key and queue it again? [y/N]:
 ```
 
-The actor and organization come from the stored envelope, which nobody has verified, so they are
-marked `(unverified)`. Only the names of the job's inputs are shown, never their values. Control
-characters in what it prints become `?`. Only a yes re-signs the job and queues it again, with its
-attempts reset, and then it prints `Re-signed JOB_ID with APP_KEY and queued it again`. A no, or no
-answer, leaves it parked, unchanged.
+Everything but the id comes from the stored envelope and its parked status, which nobody has
+verified, so each line is marked `(unverified)`. Each input is shown by name with a digest of its
+value: the first 12 hex digits of a SHA-256 over the value as compact JSON with sorted keys. That
+tells two jobs apart, or matches a value you already know, without printing it. With
+`--show-inputs` the values themselves are shown instead, each cut to 60 characters:
 
-A `mail.send` job's message was encrypted with the leaked key too. The command asks for the old
-`APP_KEY` with a hidden prompt, uses it for this run only, and never prints or stores it
-(surrounding spaces and the final newline are dropped). It then adds two lines, marked
-`(unverified)`: `Recipients` (to, cc and bcc) and `Subject`. It never shows the body. After you
-confirm, it encrypts the message again with `APP_KEY`. A key that does not open the message stops
-the command, and nothing is changed. Without the old key the mail job cannot be resealed.
+```text
+Inputs (unverified): month=2026-11, report_id=42
+```
+
+Control characters, and most punctuation, in what it prints become `?`. Only a yes re-signs the job
+and queues it again, with its attempts reset, and then it prints `Re-signed JOB_ID with APP_KEY and
+queued it again`. A no, or no answer, leaves it parked, unchanged.
+
+A `mail.send` job's message was encrypted with the leaked key too. The command shows the job first,
+with the message as `message=(sealed message: not shown)`, then asks for the old `APP_KEY` with a
+hidden prompt. It uses the key for this run only, and never prints or stores it (surrounding spaces
+and the final newline are dropped). It then adds two lines, marked `(unverified)`: `Recipients` (to,
+then cc and bcc, each marked) and `Subject`. It never shows the body, with or without
+`--show-inputs`:
+
+```text
+Recipients (unverified): someone@example.com, copy@example.com (cc), hidden@example.com (bcc)
+Subject (unverified): Reset your password
+```
+
+After you confirm, it encrypts the message again with `APP_KEY`. A key that does not open the message
+stops the command, and nothing is changed. Without the old key the mail job cannot be resealed. A
+parked mail job you will not reseal still holds a message anyone with the leaked key can read: delete
+it, as [the leak steps](../deployment/configuration.md#a-leaked-key) show.
 
 With no terminal, pass the key on standard input with `--old-key-stdin`, so it is never in the
 command line or your shell history, for example
@@ -862,11 +881,16 @@ rather than wait for a key.
 What is re-signed is exactly what was shown. If the job changed while you reviewed it, nothing is
 queued and the command says so; run it again to review the job as it is now. An id that is not
 parked is an error. A parked job that a configured key already verifies can be resealed too, after
-the same confirmation: the command then says that [`jobs:retry`](#jobsretry) would also queue it.
+the same confirmation. If it was parked for a failure, not for its envelope, the command says that
+[`jobs:retry`](#jobsretry) would also queue it.
+
+**Review each job.** `--yes` is for a script that reseals one job you have already looked at. Running
+`jobs:reseal --yes` over every row of `jobs:failed` re-signs, unseen, whatever anyone holding the
+leaked key wrote: that is the unreviewed bulk re-sign this command exists to prevent.
 
 !!! note "Not run for this page"
     The example and messages above come from the source and the tests, not from a run against a
-    real queue. The id, name, times and names are made up.
+    real queue. The id, name, times, digests and values are made up.
 
 ## `key:status`
 

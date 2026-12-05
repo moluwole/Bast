@@ -11,7 +11,20 @@ from bast.actors import ActorRef
 from bast.jobs.drivers import QueueDriver, Stored
 from bast.jobs.drivers.memory import MemoryDriver
 from bast.jobs.envelope import REJECTED, Envelope, JobStatus, sign, signed_with_current, verify
-from bast.jobs.reseal import KeyReport, ResealResult, Review, key_report, reseal_all, reseal_one, review_of
+from bast.jobs.reseal import (
+    SEALED,
+    KeyReport,
+    MailReview,
+    MessageNotOpened,
+    ResealResult,
+    Review,
+    input_digest,
+    key_report,
+    mail_review,
+    reseal_all,
+    reseal_one,
+    review_of,
+)
 from bast.keys import derived_key
 from bast.mail.sealed import KEY_LABEL, mail_key_from, seal, unseal
 from tests.conftest import REDIS_PREFIX
@@ -261,10 +274,18 @@ def leaked_mail(clock: Clock, job_id: str, data: dict[str, Any] = MAIL) -> Envel
     return made
 
 
-async def test_review_shows_the_claims_and_the_input_names_only(queue: QueueDriver, clock: Clock) -> None:
+def test_input_digest_is_twelve_hex_of_sha256_over_canonical_json() -> None:
+    import hashlib
+
+    assert input_digest({"b": 1, "a": [1, "x"]}) == hashlib.sha256(b'{"a":[1,"x"],"b":1}').hexdigest()[:12]
+    assert input_digest("x") == hashlib.sha256(b'"x"').hexdigest()[:12]
+    assert input_digest("é") == hashlib.sha256('"é"'.encode()).hexdigest()[:12]
+
+
+async def test_review_shows_the_claims_and_a_digest_of_each_input(queue: QueueDriver, clock: Clock) -> None:
     actor = ActorRef(type="user", id="42", organization_id=7)
     envelope, status = await parked_rejected(
-        queue, leaked_job(clock, "job-1", actor=actor, organization_id=7, inputs={"label": "x", "count": 3})
+        queue, leaked_job(clock, "job-1", actor=actor, organization_id=7, inputs={"label": "x-value", "count": 3})
     )
     assert not verify(envelope)
 
@@ -273,31 +294,51 @@ async def test_review_shows_the_claims_and_the_input_names_only(queue: QueueDriv
     assert review == Review(
         job_id="job-1", name="record_run", queue="default", enqueued_at=envelope.enqueued_at,
         attempts=status.attempts, claimed_actor="user:42", claimed_organization=7,
-        input_names=("count", "label"), mail_to=None, mail_subject=None,
+        input_digests=(("count", input_digest(3)), ("label", input_digest("x-value"))),
+        input_values=(("count", "3"), ("label", "x-value")),
     )  # fmt: skip
+    assert "x-value" not in repr(review)  # values are shown only when asked for (--show-inputs)
 
 
-async def test_review_of_a_mail_opens_it_with_the_old_key_and_shows_every_recipient(
-    queue: QueueDriver, clock: Clock
-) -> None:
+async def test_review_of_a_mail_never_carries_its_sealed_message(queue: QueueDriver, clock: Clock) -> None:
+    envelope, status = await parked_rejected(queue, leaked_mail(clock, "mail-1"))
+
+    review = review_of(envelope, status)  # needs no key: the message is not opened here
+
+    assert dict(review.input_digests)["message"] == SEALED
+    assert dict(review.input_values)["message"] == SEALED
+    assert envelope.inputs["message"] not in repr(review) + str(review.input_values)
+
+
+async def test_mail_review_opens_it_with_the_old_key_and_marks_each_recipient(queue: QueueDriver, clock: Clock) -> None:
     data = {**MAIL, "cc": ["copy@example.com"], "bcc": ["hidden@example.com"]}
-    envelope, status = await parked_rejected(queue, leaked_mail(clock, "mail-1", data))
+    envelope, _ = await parked_rejected(queue, leaked_mail(clock, "mail-1", data))
 
-    review = review_of(envelope, status, mail_keys=[mail_key_from(LEAKED)])
+    review = mail_review(envelope, mail_keys=[mail_key_from(LEAKED)])
 
-    assert review.mail_to == ("someone@example.com", "copy@example.com", "hidden@example.com")
-    assert review.mail_subject == "Reset"
-    assert review.input_names == ("mailer", "message")
+    assert review == MailReview(
+        recipients=(("to", "someone@example.com"), ("cc", "copy@example.com"), ("bcc", "hidden@example.com")),
+        subject="Reset",
+    )
     assert "token 123" not in repr(review)
 
 
-async def test_review_of_a_mail_without_the_key_that_opens_it_is_refused(queue: QueueDriver, clock: Clock) -> None:
-    envelope, status = await parked_rejected(queue, leaked_mail(clock, "mail-1"))
-    with pytest.raises(ValueError, match="does not open") as raised:
-        review_of(envelope, status, mail_keys=[mail_key_from(UNKNOWN)])
+async def test_mail_review_without_the_key_that_opens_it_is_refused(queue: QueueDriver, clock: Clock) -> None:
+    envelope, _ = await parked_rejected(queue, leaked_mail(clock, "mail-1"))
+    with pytest.raises(MessageNotOpened, match="does not open") as raised:
+        mail_review(envelope, mail_keys=[mail_key_from(UNKNOWN)])
     assert UNKNOWN not in str(raised.value) and envelope.inputs["message"] not in str(raised.value)
-    with pytest.raises(ValueError, match="does not open"):
-        review_of(envelope, status)
+    with pytest.raises(MessageNotOpened, match="does not open"):
+        mail_review(envelope)
+
+
+async def test_mail_review_of_a_message_that_is_not_sealed_text_needs_no_key(queue: QueueDriver, clock: Clock) -> None:
+    envelope, _ = await parked_rejected(
+        queue, leaked_job(clock, "mail-1", queue="mail", name="mail.send", inputs={"message": 42, "mailer": None})
+    )
+    with pytest.raises(ValueError, match="not a sealed message") as raised:
+        mail_review(envelope, mail_keys=[mail_key_from(LEAKED)])
+    assert not isinstance(raised.value, MessageNotOpened)  # asking for an old key would not help
 
 
 async def test_reseal_one_resigns_and_queues_the_job_again(queue: QueueDriver, clock: Clock) -> None:

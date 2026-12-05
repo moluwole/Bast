@@ -18,15 +18,18 @@ Neither function reads, returns or reports a key, a signature, or a message's co
 
 After a leak the old key is configured nowhere, so what it signed is refused (parked as
 "EnvelopeRejected") and `reseal_all` leaves it alone: it might be a forgery made with the leaked key.
-Such a job comes back one at a time, reviewed (`panther jobs:reseal`): `review_of` is what the
-operator sees, and `reseal_one` re-signs exactly the envelope they saw (a compare-and-set) and queues
-it again. For a `mail.send` job the message was sealed with the leaked key too: the operator gives
-it (`mail_keys`, from `bast.mail.sealed.mail_key_from`) for that one run, so the recipients and
-subject can be shown and the message sealed again with APP_KEY.
+Such a job comes back one at a time, reviewed (`panther jobs:reseal`): `review_of` and, for a
+`mail.send` job, `mail_review` are what the operator sees, and `reseal_one` re-signs exactly the
+envelope they saw (a compare-and-set) and queues it again. For a `mail.send` job the message was
+sealed with the leaked key too: the operator gives it (`mail_keys`, from `bast.keys.key_from` via
+`bast.mail.sealed.mail_key_from`) for that one run, so the recipients and subject can be shown and
+the message sealed again with APP_KEY.
 """
 
+import hashlib
+import json
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Final, Literal
 
 from bast.jobs.drivers import QueueDriver
@@ -70,17 +73,22 @@ class ResealResult:
     unverifiable: int
 
 
+SEALED: Final = "(sealed message: not shown)"
+"""What a review shows for a `mail.send` job's sealed message, in place of a digest or a value."""
+
+
 @dataclass(frozen=True)
 class Review:
     """What `panther jobs:reseal` shows of a parked job before it is re-signed.
 
-    The envelope it comes from is not trusted (usually no configured key verifies it), so
-    `claimed_actor`, `claimed_organization`, `mail_to` and `mail_subject` are only what it claims.
-    Other inputs are named (sorted), never shown: a value may be a secret. `mail_to` is every
-    recipient of a `mail.send` job (to, then cc, then bcc: a forged mail could hide one in bcc), and
-    with `mail_subject` is None for any other job; the body is never read out. `attempts` comes from
-    the parked status. Nothing in it is cleaned for a terminal: whoever prints it neutralises control
-    characters."""
+    Everything here but `job_id` comes from the parked envelope or its stored status, neither of which
+    is trusted (usually no configured key verifies the envelope): it is only what they claim, and is
+    shown labelled so. Inputs are given as `input_digests` (name, first 12 hex digits of a SHA-256 over
+    the value's canonical JSON: enough to tell two jobs apart or match a value you know, without
+    showing it), and as `input_values` (name, canonical JSON) for `--show-inputs`, kept out of the repr.
+    A `mail.send` job's sealed message is neither: it is `SEALED` in both (its recipients and subject
+    come from `mail_review`; the body is never read out). Nothing in it is cleaned for a terminal:
+    whoever prints it neutralises control characters."""
 
     job_id: str
     name: str
@@ -89,22 +97,43 @@ class Review:
     attempts: int
     claimed_actor: str
     claimed_organization: int | None
-    input_names: tuple[str, ...]
-    mail_to: tuple[str, ...] | None
-    mail_subject: str | None
+    input_digests: tuple[tuple[str, str], ...]
+    input_values: tuple[tuple[str, str], ...] = field(repr=False)
 
 
-def review_of(envelope: Envelope, status: JobStatus, *, mail_keys: Sequence[bytes] = ()) -> Review:
-    """What to show of the parked `envelope` (its parked `status` beside it). A `mail.send` job's
-    message is opened with `mail_keys` (mail keys, `bast.mail.sealed.mail_key_from`) or a configured
-    key; ValueError (never quoting the message or a key) when none opens it or it is not a message."""
-    mail_to: tuple[str, ...] | None = None
-    mail_subject: str | None = None
-    if envelope.name == MAIL_JOB:
-        _, message = _opened(envelope, mail_keys)
-        mail_to = (*message.to, *message.cc, *message.bcc)
-        mail_subject = message.subject
+@dataclass(frozen=True)
+class MailReview:
+    """The recipients (kind "to", "cc" or "bcc", and address: a forged mail could hide a copy in bcc)
+    and the subject a `mail.send` job's message claims, never its body."""
+
+    recipients: tuple[tuple[str, str], ...]
+    subject: str
+
+
+class MessageNotOpened(ValueError):
+    """A mail job's message opens with none of the keys tried: the old APP_KEY that sealed it may."""
+
+
+def _canonical(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
+
+
+def _as_text(value: Any) -> str:
+    """An input's value as text to show: a string as it is, anything else as its canonical JSON."""
+    return value if isinstance(value, str) else _canonical(value)
+
+
+def input_digest(value: Any) -> str:
+    """The first 12 hex digits of SHA-256 over `value`'s canonical JSON (sorted keys, no spaces)."""
+    return hashlib.sha256(_canonical(value).encode()).hexdigest()[:12]
+
+
+def review_of(envelope: Envelope, status: JobStatus) -> Review:
+    """What to show of the parked `envelope` (its parked `status` beside it). Opens nothing: a mail
+    job's recipients and subject are `mail_review`'s, once the key that opens it is known."""
     actor = envelope.actor
+    names = sorted(envelope.inputs)
+    sealed = {"message"} if envelope.name == MAIL_JOB else set[str]()
     return Review(
         job_id=envelope.job_id,
         name=envelope.name,
@@ -113,10 +142,25 @@ def review_of(envelope: Envelope, status: JobStatus, *, mail_keys: Sequence[byte
         attempts=status.attempts,
         claimed_actor=actor.type if actor.id is None else f"{actor.type}:{actor.id}",
         claimed_organization=envelope.organization_id,
-        input_names=tuple(sorted(envelope.inputs)),
-        mail_to=mail_to,
-        mail_subject=mail_subject,
+        input_digests=tuple(
+            (name, SEALED if name in sealed else input_digest(envelope.inputs[name])) for name in names
+        ),
+        input_values=tuple((name, SEALED if name in sealed else _as_text(envelope.inputs[name])) for name in names),
     )
+
+
+def mail_review(envelope: Envelope, *, mail_keys: Sequence[bytes] = ()) -> MailReview:
+    """The recipients and subject of a `mail.send` job's message, opened with `mail_keys` (mail keys,
+    `bast.mail.sealed.mail_key_from`) or a configured key. `MessageNotOpened` when no key tried opens
+    it; ValueError when it is no sealed message or no valid message (no key would help). Neither
+    quotes the message or a key."""
+    _, message = _opened(envelope, mail_keys)
+    recipients = (
+        *(("to", address) for address in message.to),
+        *(("cc", address) for address in message.cc),
+        *(("bcc", address) for address in message.bcc),
+    )
+    return MailReview(recipients=recipients, subject=message.subject)
 
 
 async def reseal_one(driver: QueueDriver, envelope: Envelope, *, mail_keys: Sequence[bytes] = ()) -> bool:
@@ -141,17 +185,19 @@ async def reseal_one(driver: QueueDriver, envelope: Envelope, *, mail_keys: Sequ
 
 def _opened(envelope: Envelope, mail_keys: Sequence[bytes]) -> tuple[dict[str, Any], "Message"]:
     """A mail job's message (its data, and parsed), opened with `mail_keys` or any configured key.
-    ValueError (naming the problem, never quoting the message or a key) when none opens it or it is not
-    a valid message."""
+    `MessageNotOpened` when none opens it, ValueError when it is not a sealed message or not a valid
+    message; neither names more than the problem (never the message or a key)."""
     from bast.mail.message import Message
     from bast.mail.sealed import KEY_LABEL, unseal
 
     text = envelope.inputs.get("message")
-    try:  # anything but text is no sealed message: as "" it opens with no key
-        data = unseal(text if isinstance(text, str) else "", keys=(*mail_keys, *candidate_keys(KEY_LABEL)))
+    if not isinstance(text, str):
+        raise ValueError("The job's message is not a sealed message")  # noqa: TRY004  (the contract is ValueError)
+    try:
+        data = unseal(text, keys=(*mail_keys, *candidate_keys(KEY_LABEL)))
     except ValueError:
-        raise ValueError("The job's message does not open with the key given or any configured key") from None
-    return data, Message.from_json(data)
+        raise MessageNotOpened("The job's message does not open with the key given or any configured key") from None
+    return data, Message.from_json(data)  # ValueError naming the bad field, never its value
 
 
 async def key_report(driver: QueueDriver) -> KeyReport:

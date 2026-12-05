@@ -11,6 +11,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+import click
 import pytest
 from click.testing import CliRunner, Result
 from pydantic import SecretStr
@@ -20,6 +21,7 @@ from bast.actors import ActorRef
 from bast.jobs import run_pending
 from bast.jobs.drivers import QueueDriver
 from bast.jobs.envelope import REJECTED, Envelope, JobStatus, sign, signed_with_current
+from bast.jobs.reseal import input_digest
 from bast.jobs.runtime import runtime
 from bast.keys import derived_key
 from bast.mail.sealed import KEY_LABEL, seal, unseal
@@ -573,10 +575,10 @@ async def test_jobs_reseal_shows_a_rejected_job_and_on_confirmation_queues_it_to
     code, out = await cli_with_input(project, env, "y\n", "jobs:reseal", job_id)
 
     assert code == 0, out
-    assert f"Job: {job_id}" in out and "Name: record_run" in out and "Queue: default" in out
+    assert f"Job: {job_id}" in out and "Name (unverified): record_run" in out and "Queue (unverified): default" in out
     assert "Actor (unverified): system:test" in out
     assert "Organization (unverified): -" in out
-    assert "Inputs (names only): label" in out
+    assert f"Inputs (unverified, sha256 digests): label={input_digest('needle-in-the-inputs')}" in out
     assert "needle-in-the-inputs" not in out
     assert "Re-sign with the current key and queue it again?" in out
     for secret in (ROTATED, SECRET.get_secret_value()):
@@ -625,7 +627,7 @@ async def test_jobs_reseal_of_a_mail_opens_it_with_the_old_key_from_stdin(
     assert code == 0, out
     assert "Recipients (unverified): someone@example.com" in out
     assert "Subject (unverified): Reset your password" in out
-    assert "Inputs (names only): mailer, message" in out
+    assert "message=(sealed message: not shown)" in out
     assert "the-body-token-123" not in out
     for secret in (LEAKED, ROTATED, SECRET.get_secret_value()):
         assert secret not in out
@@ -700,7 +702,7 @@ async def test_jobs_reseal_neutralises_control_characters_in_what_it_shows(
     assert code == 1, out
     assert "\x1b" not in out and "\x07" not in out
     assert "Actor (unverified): user:evil??2J?" in out
-    assert "Inputs (names only): label??0?owned?" in out
+    assert "Inputs (unverified, sha256 digests): label??0?owned?=" in out
 
 
 @redis_only
@@ -771,6 +773,142 @@ async def test_jobs_reseal_of_a_mail_without_a_terminal_or_stdin_option_fails_at
     assert [s.id for s in await runtime().driver.parked()] == ["mail-1"]
 
 
+async def test_jobs_reseal_labels_everything_the_envelope_or_status_claims(
+    build: Build,  # noqa: F811
+    in_process: None,
+) -> None:
+    await build()
+    await park_rejected(leaked_envelope("job-1", label="secret-ish-value", count=3))
+
+    result = await reseal_in_process("n\n", "job-1")
+
+    assert result.exit_code == 1, result.output
+    lines = result.output.splitlines()
+    for label in ("Name", "Queue", "Enqueued at", "Attempts", "Parked as", "Actor", "Organization"):
+        assert any(line.startswith(f"{label} (unverified): ") for line in lines), label
+    assert (
+        f"Inputs (unverified, sha256 digests): count={input_digest(3)}, label={input_digest('secret-ish-value')}"
+        in lines
+    )
+    assert "secret-ish-value" not in result.output
+
+
+async def test_jobs_reseal_show_inputs_shows_cleaned_truncated_values(
+    build: Build,  # noqa: F811
+    in_process: None,
+) -> None:
+    await build()
+    await park_rejected(leaked_envelope("job-1", label="evil\x1b[2J" + "x" * 500, count=3))
+
+    result = await reseal_in_process("n\n", "job-1", "--show-inputs")
+
+    assert result.exit_code == 1, result.output
+    [line] = [line for line in result.output.splitlines() if line.startswith("Inputs (unverified): ")]
+    assert line.startswith("Inputs (unverified): count=3, label=evil??2Jxxx")
+    assert line.endswith("...")
+    assert "\x1b" not in result.output and "x" * 200 not in result.output
+
+
+async def test_jobs_reseal_of_a_mail_shows_the_job_before_asking_for_the_old_key(
+    build: Build,  # noqa: F811
+    in_process: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await build()
+    await park_rejected(leaked_envelope("mail-1", name="mail.send", queue="mail"))
+    monkeypatch.setattr(cli, "_stdin_is_terminal", lambda: True)
+
+    result = await reseal_in_process(f"{LEAKED}\nn\n", "mail-1")
+
+    out = result.output
+    assert out.index("Name (unverified): mail.send") < out.index("Old APP_KEY") < out.index("Recipients (unverified)")
+    assert out.index("Recipients (unverified)") < out.index("Re-sign with the current key")
+
+
+async def test_jobs_reseal_of_a_mail_never_shows_the_sealed_message_or_body(
+    build: Build,  # noqa: F811
+    in_process: None,
+) -> None:
+    await build()
+    envelope = leaked_envelope("mail-1", name="mail.send", queue="mail")
+    await park_rejected(envelope)
+
+    for flags in ((), ("--show-inputs",)):
+        result = await asyncio.to_thread(
+            CliRunner().invoke, cli.main, ["jobs:reseal", "mail-1", "--old-key-stdin", *flags], input=f"{LEAKED}\nn\n"
+        )
+        assert "Subject (unverified): Reset your password" in result.output
+        assert "message=(sealed message: not shown)" in result.output
+        assert envelope.inputs["message"] not in result.output
+        assert envelope.inputs["message"][:24] not in result.output
+        assert "the-body-token-123" not in result.output
+
+
+async def test_jobs_reseal_marks_cc_and_bcc_recipients(
+    build: Build,  # noqa: F811
+    in_process: None,
+) -> None:
+    await build()
+    use_key(LEAKED)
+    message = seal({**MAIL, "cc": ["copy@example.com"], "bcc": ["hidden@example.com"]})
+    envelope = sign(replace(leaked_envelope("mail-1", name="mail.send", queue="mail"), inputs={"message": message}))
+    use_key(ROTATED)
+    await park_rejected(envelope)
+
+    result = await asyncio.to_thread(
+        CliRunner().invoke, cli.main, ["jobs:reseal", "mail-1", "--old-key-stdin"], input=f"{LEAKED}\nn\n"
+    )
+
+    assert (
+        "Recipients (unverified): someone@example.com, copy@example.com (cc), hidden@example.com (bcc)" in result.output
+    )
+
+
+async def test_old_key_stdin_on_a_terminal_asks_with_a_hidden_prompt(
+    build: Build,  # noqa: F811
+    in_process: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await build()
+    await park_rejected(leaked_envelope("mail-1", name="mail.send", queue="mail"))
+    monkeypatch.setattr(cli, "_stdin_is_terminal", lambda: True)
+    hidden: list[bool] = []
+    real = click.prompt
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        hidden.append(bool(kwargs.get("hide_input")))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(click, "prompt", spy)
+
+    result = await reseal_in_process(f"{LEAKED}\ny\n", "mail-1", "--old-key-stdin")
+
+    assert result.exit_code == 0, result.output
+    assert hidden == [True]
+    assert LEAKED not in result.output
+
+
+async def test_jobs_reseal_names_jobs_retry_only_for_a_job_not_refused_for_its_envelope(
+    build: Build,  # noqa: F811
+    in_process: None,
+) -> None:
+    await build()
+    use_key(ROTATED)
+    verified = sign(replace(leaked_envelope("job-1", label="x"), job_id="job-1"))  # signed with ROTATED
+    await park_rejected(verified)  # parked as EnvelopeRejected, yet a configured key verifies it now
+    rejected = await reseal_in_process("n\n", "job-1")
+    assert "jobs:retry" not in rejected.output
+    assert "A configured key verifies this job" in rejected.output
+
+    other = sign(replace(verified, job_id="job-2"))
+    queue = runtime().driver
+    assert await queue.push(other, status=JobStatus.queued(other))
+    taken = await queue.reserve([other.queue], wait=0)
+    assert taken is not None and await queue.park(taken, state="failed", error="RuntimeError")
+    failed = await reseal_in_process("n\n", "job-2")
+    assert "`panther jobs:retry job-2` would also queue it again" in failed.output
+
+
 class ChangesFirst:
     """A queue on which someone replaces the job's envelope between the review and the write."""
 
@@ -810,7 +948,7 @@ def test_jobs_reseal_reads_a_leading_dash_as_the_id_and_still_takes_its_flags(
 ) -> None:
     seen: list[tuple[str, bool, bool]] = []
 
-    async def reviewed(job_id: str, *, yes: bool, old_key_stdin: bool) -> None:
+    async def reviewed(job_id: str, *, yes: bool, old_key_stdin: bool, show_inputs: bool) -> None:
         seen.append((job_id, yes, old_key_stdin))
 
     monkeypatch.setattr(cli, "_queue_app", lambda ctx, what: (None, None))

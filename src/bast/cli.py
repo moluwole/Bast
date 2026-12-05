@@ -27,10 +27,11 @@ zero-argument factory returning one. The current directory is importable, as wit
 - `panther jobs:failed [--limit N]`: lists the parked jobs; `panther jobs:retry JOB_ID` queues one again,
   re-signed with `APP_KEY` if a staged or previous key signed it; it refuses a job parked as
   `EnvelopeRejected`, or one no configured key verifies (those are for `jobs:reseal`).
-- `panther jobs:reseal JOB_ID [--yes] [--old-key-stdin]`: after a leaked key was replaced, shows one parked
-  job (what it claims marked unverified; input names only; a mail job's recipients and subject, opened
-  with the old APP_KEY typed hidden or read from stdin), then, confirmed, re-signs it with `APP_KEY`
-  and queues it again (`bast.jobs.reseal.review_of`, `reseal_one`).
+- `panther jobs:reseal JOB_ID [--yes] [--old-key-stdin] [--show-inputs]`: after a leaked key was replaced,
+  shows one parked job (everything it claims marked unverified; a digest of each input, or with
+  `--show-inputs` the values; a mail job's recipients and subject, opened with the old APP_KEY typed
+  hidden or read from stdin, never its body), then, confirmed, re-signs it with `APP_KEY` and queues it
+  again (`bast.jobs.reseal.review_of`, `mail_review`, `reseal_one`).
 - `panther key:status`: after an APP_KEY rotation, counts the stored jobs that still need a staged or
   previous key (never prints a key); `panther key:reseal` re-signs the waiting and parked ones with
   `APP_KEY` (re-encrypting queued mail), each in a compare-and-set (`bast.jobs.reseal`).
@@ -1354,10 +1355,17 @@ async def _requeue(job_id: str) -> bool:
 @click.option(
     "--old-key-stdin",
     is_flag=True,
-    help="For a mail.send job, read the old APP_KEY from the first line of standard input instead of a hidden prompt.",
+    help="For a mail.send job, read the old APP_KEY from the first line of standard input instead of a hidden prompt "
+    "(on a terminal it is still asked for hidden).",
+)
+@click.option(
+    "--show-inputs",
+    is_flag=True,
+    help="Show the job's input values (cleaned, cut short) instead of a digest of each. "
+    "A mail.send job's sealed message is never shown.",
 )
 @click.pass_context
-def jobs_reseal(ctx: click.Context, job_id: str, yes: bool, old_key_stdin: bool) -> None:
+def jobs_reseal(ctx: click.Context, job_id: str, yes: bool, old_key_stdin: bool, show_inputs: bool) -> None:
     """Show the parked job JOB_ID, then re-sign it with APP_KEY and queue it again.
 
     For a job refused for its signature (EnvelopeRejected) after a leaked key was replaced: what it
@@ -1366,7 +1374,10 @@ def jobs_reseal(ctx: click.Context, job_id: str, yes: bool, old_key_stdin: bool)
     only and never printed."""
     spec, app = _queue_app(ctx, what=_MEMORY_COMMAND)
     _run_queue_command(
-        app, spec, _reseal_reviewed(job_id, yes=yes, old_key_stdin=old_key_stdin), "Could not reseal the job"
+        app,
+        spec,
+        _reseal_reviewed(job_id, yes=yes, old_key_stdin=old_key_stdin, show_inputs=show_inputs),
+        "Could not reseal the job",
     )
 
 
@@ -1374,14 +1385,27 @@ def _stdin_is_terminal() -> bool:
     return sys.stdin.isatty()
 
 
-async def _reseal_reviewed(job_id: str, *, yes: bool, old_key_stdin: bool) -> None:
+_SHOWN_INPUT = 60
+"""The most characters of one input value `jobs:reseal --show-inputs` prints."""
+
+
+def _shown_value(value: str) -> str:
+    """An input's JSON for one line: control characters and whitespace but plain spaces as "?", cut short."""
+    from bast.jobs.worker import clean
+
+    cleaned = " ".join(clean(word) for word in value[: _SHOWN_INPUT + 1].split(" "))
+    return cleaned if len(cleaned) <= _SHOWN_INPUT else cleaned[:_SHOWN_INPUT] + "..."
+
+
+async def _reseal_reviewed(job_id: str, *, yes: bool, old_key_stdin: bool, show_inputs: bool = False) -> None:
     """Show the parked job, then (confirmed, or `--yes`) re-sign exactly what was shown and queue it.
 
-    Every refusal leaves the job as it was: not parked, a mail message the key given does not open,
-    declined, or the job changed between the read and the write (a compare-and-set on the envelope
-    read, so what is re-signed is what was reviewed)."""
-    from bast.jobs.envelope import verify
-    from bast.jobs.reseal import MAIL_JOB, reseal_one, review_of
+    A mail job is shown first, then the old key is asked for (only if no configured key opens its
+    message), then its recipients and subject. Every refusal leaves the job as it was: not parked, a
+    mail message the key given does not open, declined, or the job changed between the read and the
+    write (a compare-and-set on the envelope read, so what is re-signed is what was reviewed)."""
+    from bast.jobs.envelope import REJECTED, verify
+    from bast.jobs.reseal import MAIL_JOB, SEALED, MessageNotOpened, mail_review, reseal_one, review_of
     from bast.jobs.runtime import runtime
 
     shown = _clean_field(job_id)
@@ -1392,38 +1416,50 @@ async def _reseal_reviewed(job_id: str, *, yes: bool, old_key_stdin: bool) -> No
             f"Job {shown} is not parked (or not a job): only a parked job can be resealed. See `panther jobs:failed`"
         )
     envelope, status = found
-    mail_keys: tuple[bytes, ...] = ()
-    try:
-        review = review_of(envelope, status)
-    except ValueError as exc:
-        if envelope.name != MAIL_JOB:
-            raise click.ClickException(f"{exc}: nothing was changed") from None
-        mail_keys = (_old_mail_key(old_key_stdin),)
-        try:
-            review = review_of(envelope, status, mail_keys=mail_keys)
-        except ValueError as again:
-            raise click.ClickException(f"{again}: nothing was changed") from None
-    verified = verify(envelope)
+    review = review_of(envelope, status)
     click.echo(f"Job: {_clean_field(review.job_id)}")
-    click.echo(f"Name: {_clean_field(review.name)}")
-    click.echo(f"Queue: {_clean_field(review.queue)}")
-    click.echo(f"Enqueued at: {_finished_time(review.enqueued_at)}")
-    click.echo(f"Attempts: {review.attempts}")
-    click.echo(f"Parked as: {_clean_field(status.state)} {_clean_field(status.error)}")
+    click.echo(f"Name (unverified): {_clean_field(review.name)}")
+    click.echo(f"Queue (unverified): {_clean_field(review.queue)}")
+    click.echo(f"Enqueued at (unverified): {_finished_time(review.enqueued_at)}")
+    click.echo(f"Attempts (unverified): {review.attempts}")
+    click.echo(f"Parked as (unverified): {_clean_field(status.state)} {_clean_field(status.error)}")
     click.echo(f"Actor (unverified): {_clean_field(review.claimed_actor)}")
     organization = "-" if review.claimed_organization is None else str(review.claimed_organization)
     click.echo(f"Organization (unverified): {organization}")
-    click.echo(f"Inputs (names only): {', '.join(_clean_field(name) for name in review.input_names) or '-'}")
-    if review.mail_to is not None:
-        click.echo(f"Recipients (unverified): {', '.join(_clean_field(address) for address in review.mail_to)}")
-        click.echo(f"Subject (unverified): {_clean_words(review.mail_subject)}")
-    if verified:
-        click.echo(f"A configured key verifies this job: `panther jobs:retry {shown}` would also queue it again")
+    if show_inputs:
+        inputs = ", ".join(
+            f"{_clean_field(name)}={value if value == SEALED else _shown_value(value)}"
+            for name, value in review.input_values
+        )
+        click.echo(f"Inputs (unverified): {inputs or '-'}")
     else:
+        inputs = ", ".join(f"{_clean_field(name)}={digest}" for name, digest in review.input_digests)
+        click.echo(f"Inputs (unverified, sha256 digests): {inputs or '-'}")
+    mail_keys: tuple[bytes, ...] = ()
+    if envelope.name == MAIL_JOB:
+        try:
+            try:
+                mail = mail_review(envelope)
+            except MessageNotOpened:
+                mail_keys = (_old_mail_key(old_key_stdin),)
+                mail = mail_review(envelope, mail_keys=mail_keys)
+        except ValueError as exc:
+            raise click.ClickException(f"{exc}: nothing was changed") from None
+        recipients = ", ".join(
+            _clean_field(address) if kind == "to" else f"{_clean_field(address)} ({kind})"
+            for kind, address in mail.recipients
+        )
+        click.echo(f"Recipients (unverified): {recipients}")
+        click.echo(f"Subject (unverified): {_clean_words(mail.subject)}")
+    if not verify(envelope):
         click.echo(
             "No configured key verifies this job: what it claims may be forged (anyone who held the old key "
             "could have written it). Queue it again only if you expected exactly this job"
         )
+    elif status.error == REJECTED:
+        click.echo("A configured key verifies this job now, though it was refused for its envelope when it ran")
+    else:
+        click.echo(f"A configured key verifies this job: `panther jobs:retry {shown}` would also queue it again")
     if not yes and not _confirmed("Re-sign with the current key and queue it again?"):
         raise click.ClickException(f"Not queued: job {shown} is still parked, unchanged")
     if not await reseal_one(driver, envelope, mail_keys=mail_keys):
@@ -1444,14 +1480,14 @@ def _confirmed(question: str) -> bool:
 
 def _old_mail_key(from_stdin: bool) -> bytes:
     """The mail key derived from the old APP_KEY the operator gives: the first line of standard input
-    (`--old-key-stdin`), or a hidden prompt on a terminal. Surrounding whitespace is dropped (a pasted
+    (`--old-key-stdin`, when standard input is not a terminal), or a hidden prompt on a terminal. Surrounding whitespace is dropped (a pasted
     key often ends in a newline). The key is never echoed or quoted, and only its derived mail key leaves
     here. Without a terminal or `--old-key-stdin` it fails at once rather than wait on input."""
     from bast.mail.sealed import mail_key_from
 
-    if from_stdin:
+    if from_stdin and not _stdin_is_terminal():
         raw = sys.stdin.readline()
-    elif _stdin_is_terminal():
+    elif _stdin_is_terminal():  # even with --old-key-stdin: read on a terminal, a key would echo
         click.echo("This mail job's message opens only with the old APP_KEY (used for this run only, never stored)")
         try:
             raw = click.prompt("Old APP_KEY", hide_input=True, show_default=False)

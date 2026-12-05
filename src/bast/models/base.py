@@ -488,7 +488,7 @@ def _declare(cls: type[Model]) -> None:
             unique=options.unique,
             index=options.index,
             max_length=options.max_length,
-            read_only=options.read_only,
+            read_only=options.hidden if options.read_only is None else options.read_only,
             hidden=options.hidden,
             requires=options.requires,
         )

@@ -174,8 +174,8 @@ def set_fetch(fetch: Fetch | None) -> None:
 def _check_client_id(client_id: str) -> None:
     if not client_id or len(client_id) > MAX_CLIENT_ID:
         raise ClientRefused("The client_id must be a URL of at most 2048 characters.")
-    if any(c <= " " or c == "\x7f" for c in client_id) or not client_id.isascii():
-        raise ClientRefused("The client_id must not contain spaces, control or non-ASCII characters.")
+    if any(c <= " " or c in "\x7f\\" for c in client_id) or not client_id.isascii():
+        raise ClientRefused("The client_id must not contain spaces, backslashes, control or non-ASCII characters.")
     try:
         parts = urlsplit(client_id)
         host = parts.hostname
@@ -205,7 +205,30 @@ def _check_client_id(client_id: str) -> None:
 
 
 _LOOPBACK_HOSTS: Final = frozenset({"localhost", "127.0.0.1", "::1"})
-_UNSAFE_URI: Final = re.compile(r"[\x00-\x20\x7f]|[^\x00-\x7f]")  # control, whitespace, space, non-ASCII
+_UNSAFE_URI: Final = re.compile(r"[\x00-\x20\x7f\\]|[^\x00-\x7f]")  # control, space, backslash, non-ASCII
+_LABEL: Final = r"[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?"
+_HOST_NAME: Final = re.compile(rf"{_LABEL}(?:\.{_LABEL})*\.?")
+"""A DNS name (an IPv4 address is one too, by its shape); `_` allowed, as browsers allow it."""
+_AUTHORITY: Final = re.compile(r"(?P<host>\[[0-9A-Fa-f:.]+\]|[^\[\]:]+)(?::(?P<port>[0-9]{1,5}))?")
+
+
+def _plain_authority(netloc: str) -> bool:
+    """Whether `netloc` is exactly a host name, an IPv4 address or a bracketed IPv6 address, with an optional
+    port: no user name or password, no percent-encoding, nothing a browser could read as another host."""
+    match = _AUTHORITY.fullmatch(netloc)
+    if match is None:
+        return False
+    port = match.group("port")
+    if port is not None and not 0 < int(port) <= 65535:
+        return False
+    host = match.group("host")
+    if host.startswith("["):
+        try:
+            ipaddress.IPv6Address(host[1:-1])
+        except ValueError:
+            return False
+        return True
+    return len(host) <= 253 and _HOST_NAME.fullmatch(host) is not None
 
 
 def _allowed_redirect(value: str) -> bool:
@@ -215,19 +238,25 @@ def _allowed_redirect(value: str) -> bool:
     without a host. Everything else (`javascript:`, `data:`, `file:`, plain `http`, dotless custom schemes...)
     is refused, because the browser is sent to the URI and a script scheme would run in the app's origin.
     Schemes compare case-insensitively; control, whitespace and non-ASCII characters are refused outright
-    (they would reach a `Location` header)."""
+    (they would reach a `Location` header).
+
+    The host shown on the consent page must be the host the browser goes to. Python and browsers disagree on
+    some URLs (a browser reads `https://evil.example\\@chatgpt.com/` as host `evil.example`; Python as
+    `chatgpt.com`), so a backslash is refused anywhere, and for `https` and `http` the authority must be
+    exactly a host name, IPv4 or `[IPv6]` address with an optional port: no user name or password, no `%`."""
     if not value or _UNSAFE_URI.search(value):
         return False
     try:
         parts = urlsplit(value)
         host = parts.hostname
+        _ = parts.port  # raises ValueError for a bad port
     except ValueError:
         return False
     scheme = parts.scheme.lower()
-    if scheme == "https":
-        return bool(host)
-    if scheme == "http":
-        return host in _LOOPBACK_HOSTS
+    if scheme in ("https", "http"):
+        if not value[len(scheme) :].startswith("://") or not _plain_authority(parts.netloc):
+            return False
+        return bool(host) if scheme == "https" else host in _LOOPBACK_HOSTS
     return "." in scheme
 
 

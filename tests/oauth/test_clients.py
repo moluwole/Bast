@@ -94,6 +94,9 @@ async def test_long_name_is_cut() -> None:
         "https://c.example/x/.%2E/doc",
         "https://c.example/%2e/doc",
         "https://c.example/x/..?q=1",
+        "https://c.example/d\\oc",
+        "https://c.example\\x/doc",
+        "https://evil.example\\@c.example/doc",
     ],
 )
 async def test_client_id_shapes_refused(client_id: str) -> None:
@@ -424,6 +427,11 @@ ACCEPTED_REDIRECTS = [
     pytest.param("com.example.app:/callback", id="reverse-domain, no host"),
     pytest.param("cursor.example:/cb", id="dotted scheme"),
     pytest.param("com.example.app://callback", id="reverse-domain with host"),
+    pytest.param("https://c.example:8443/callback", id="https with port"),
+    pytest.param("https://93.184.216.34/cb", id="https ipv4"),
+    pytest.param("https://[2606:4700::1]:8443/cb", id="https ipv6 with port"),
+    pytest.param("http://localhost/cb", id="http localhost no port"),
+    pytest.param("https://c.example/cb?x=%2F", id="percent in the path or query"),
 ]
 
 REFUSED_REDIRECTS = [
@@ -452,6 +460,21 @@ REFUSED_REDIRECTS = [
     pytest.param("https://c.example/caf\u00e9", id="latin-1 non-ascii"),
     pytest.param("https://c.example/\u2603", id="non-latin-1"),
     pytest.param("https://\u0435xample.com/cb", id="non-ascii host"),
+    pytest.param("https://evil.example\\@chatgpt.com/cb", id="backslash before userinfo"),
+    pytest.param("http://evil.example\\@localhost/cb", id="backslash before userinfo loopback"),
+    pytest.param("https://chatgpt.com@evil.example/cb", id="userinfo"),
+    pytest.param("https://user:pass@c.example/cb", id="userinfo with password"),
+    pytest.param("http://user@localhost/cb", id="userinfo loopback"),
+    pytest.param("https://a%2eb.example/cb", id="percent in host"),
+    pytest.param("http://127.0.0.1%2f@evil.example/cb", id="percent and userinfo loopback"),
+    pytest.param("https:\\\\evil.example/cb", id="backslashes for slashes"),
+    pytest.param("https://c.example/cb\\x", id="backslash in path"),
+    pytest.param("com.example.app:\\cb", id="reverse-domain with backslash"),
+    pytest.param("https://c.example:/cb", id="empty port"),
+    pytest.param("https://c.example:99999/cb", id="port out of range"),
+    pytest.param("https://c.example:80a/cb", id="port not digits"),
+    pytest.param("https://[::1/cb", id="unclosed ipv6"),
+    pytest.param("https://[not-ipv6]/cb", id="bracketed non-ipv6"),
 ]
 
 

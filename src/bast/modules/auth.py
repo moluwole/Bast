@@ -25,6 +25,12 @@ class AuthModule(Module):
     def install(self, app: "Bast", hooks: Hooks) -> None:
         from bast.auth.request import AuthActorResolver, AuthStep
 
+        if app.settings.email_verification != "off" and "mail" not in hooks.features:
+            raise ConfigurationError(
+                f"EMAIL_VERIFICATION is {app.settings.email_verification!r} but the 'mail' feature is off: "
+                "add 'mail' to features in config/app.py or set EMAIL_VERIFICATION=off"
+            )
+
         hooks.callers = (*hooks.callers, AuthStep(app.settings))
         hooks.actors = AuthActorResolver()
 

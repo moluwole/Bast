@@ -87,7 +87,7 @@ class MailFake:
         return [
             message
             for message in self.sent
-            if (to is None or to in message.to) and (subject is None or message.subject == subject)
+            if (to is None or to.lower() in (a.lower() for a in message.to)) and (subject is None or message.subject == subject)
         ]
 
     def _sent_listing(self) -> str:
@@ -102,7 +102,7 @@ class MailFake:
         (and exactly `count` of them, when `count` is given); AssertionError listing what was sent otherwise."""
         wanted = ", ".join(f"{name}={value!r}" for name, value in (("to", to), ("subject", subject)) if value is not None)
         found = self._matching(to, subject)
-        if count is None and not found or count is not None and len(found) != count:
+        if (count is None and not found) or (count is not None and len(found) != count):
             expected = f"exactly {count}" if count is not None else "at least one"
             raise AssertionError(
                 f"Expected {expected} message(s) sent ({wanted or 'any'}), found {len(found)}; {self._sent_listing()}"
@@ -203,12 +203,15 @@ class JobsFake:
         if self.queued():
             raise AssertionError(f"Expected nothing to be queued, but {self._queue_listing()}")
 
-    async def run_all(self, *, limit: int = 100) -> int:
+    async def run_all(self, *, limit: int = 100, raise_failures: bool = True) -> int:
         """Run every due job, those they queue too, on every queue that has one (and `default` and `mail`);
         return how many ran. A job waiting for a delay or a retry backoff is not due and stays queued.
         AssertionError when `limit` jobs have run and another is still due: a job that queues itself
-        for ever would otherwise never end."""
+        for ever would otherwise never end. A run that fails (raises, or is denied) is collected, and
+        AssertionError names each such job and its error class once the queue is drained, so a failure is
+        never silent; `raise_failures=False` leaves them to the test (read them from the job's status)."""
         driver, ran = self._driver, 0
+        failures: list[str] = []
         while True:
             now = self._runtime.clock()
             queues = sorted({"default", "mail", *(envelope.queue for envelope in driver.queued())})
@@ -217,13 +220,21 @@ class JobsFake:
                     f"run_all reached its limit of {limit} jobs and more are still due: does a job queue itself "
                     f"for ever? (pass a higher limit if not); {self._queue_listing()}"
                 )
-            envelope, failures = await reserve(driver, queues, wait=0, failures=0)
+            envelope, unreachable = await reserve(driver, queues, wait=0, failures=0)
             if envelope is None:
-                if failures:
+                if unreachable:
                     raise QueueUnavailable(f"the queue could not be reached ({ran} jobs ran first)") from None
+                if failures and raise_failures:
+                    raise AssertionError(
+                        f"{len(failures)} job run(s) failed ({ran} ran):\n{_listing(failures)}\n"
+                        "(pass raise_failures=False to run_all to allow this)"
+                    )
                 return ran
             await run_one(driver, envelope, clock=self._runtime.clock)
             ran += 1
+            status = await driver.get_status(envelope.job_id)
+            if status is not None and status.state in ("retrying", "failed", "denied"):
+                failures.append(f"{envelope.name} (attempt {envelope.attempt + 1}) {status.state}: {status.error}")
 
 
 # --- storage ---------------------------------------------------------------------------------------

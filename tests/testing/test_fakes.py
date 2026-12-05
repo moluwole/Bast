@@ -208,3 +208,26 @@ def test_fakes_are_exported_lazily() -> None:
     assert testing.JobsFake is JobsFake
     assert testing.StorageFake is StorageFake
     assert testing.test_storage_config is fakes.test_storage_config
+
+
+async def test_run_all_reports_failed_jobs(jobs: JobsFake) -> None:
+    await shop().AlwaysFails.dispatch()
+    await shop().RecordElsewhere.dispatch(label="fine")
+    with pytest.raises(AssertionError) as raised:
+        await jobs.run_all()
+    text = str(raised.value)
+    assert "AlwaysFails" in text or "always_fails" in text
+    assert "RuntimeError" in text
+    assert "the secret detail" not in text
+    assert [run.job for run in shop().runs if run.job == "record_elsewhere"] == ["record_elsewhere"]  # the rest still ran
+
+
+async def test_run_all_can_leave_failures_to_the_test(jobs: JobsFake) -> None:
+    await shop().AlwaysFails.dispatch()
+    assert await jobs.run_all(raise_failures=False) == 3  # the first run and its two retries
+
+
+async def test_mail_to_matches_case_insensitively(mail: MailFake, jobs: JobsFake) -> None:
+    await mail_two(jobs)
+    assert mail.assert_sent(to="ADA@Example.com").subject == "Welcome"
+    assert mail.last(to="Bob@EXAMPLE.com").subject == "Receipt"

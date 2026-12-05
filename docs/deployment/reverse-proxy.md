@@ -7,13 +7,14 @@ nginx and Caddy.
 ## What Bast does not do
 
 `panther run` serves the app with [Granian](https://github.com/emmett-framework/granian), in plain
-HTTP, and Bast has no middleware layer for you to add behaviour to. So these are not in Bast:
+HTTP. Bast has a [middleware](../features/middleware.md) API you can add some of these with, but none
+of them is built in. So these are not in Bast:
 
 | Job | What to do |
 |---|---|
 | **TLS (HTTPS)** | End TLS at the proxy. `panther run` does not pass a certificate to Granian, so it cannot serve HTTPS itself. |
 | **Rate limiting** | Bast has none, on any route, including login, registration and password reset. Limit them at the proxy. |
-| **CORS** | Bast sends no CORS headers, and a preflight (`OPTIONS`) request gets a 405. If a browser app on another origin calls the API, the proxy must do both. |
+| **CORS** | Bast sends no CORS headers, and a preflight (`OPTIONS`) request gets a 405. If a browser app on another origin calls the API, the proxy must do both, or add Starlette's `CORSMiddleware` as [middleware](../features/middleware.md#what-builds-on-this). |
 | **Request size limits** | Set them at the proxy. Remember local storage uploads: see [below](#upload-size). |
 | **Access logs** | `panther run` does not print an access log. The proxy's is the record of who asked for what. |
 | **Compression, caching, static files** | Bast serves JSON from an API; do these in the proxy if you want them. |

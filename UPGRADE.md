@@ -74,3 +74,42 @@ What replaces what:
 Bast 2 also adds what 1.x did not have: tenancy, audit, background jobs, mail and file storage,
 each switched on in `config/app.py` (see [opt-in features](docs/concepts.md#features-are-opt-in)).
 Read the [known limitations](docs/limitations.md) before you move a production application.
+
+## Upgrading between 2.0 development releases: personal MCP tokens
+
+**Likelihood of impact: low for most apps, but not for an app with `audit` on.** Only an app with `auth` and
+`mcp` both on, or with `audit` on, has anything to do, and only if it already has a database created by an earlier 2.0 development release (a new project gets
+everything from its first migration). Bast 2.0 is not released yet, so this is a change between
+`2.0.0.devN` releases, not between published versions. Two schema changes arrive:
+
+- **A new table, `bast_mcp_tokens`**, for [personal MCP tokens](docs/features/mcp-tokens.md). It exists
+  only with both `auth` and `mcp` in `features`; with either off, nothing is created.
+- **A new nullable column, `bast_audit_entries.credential`**, with `audit` on. It holds the name of the
+  personal token a tool call came through; it is empty for existing rows and for every other call.
+
+Neither needs code changes. With `audit` on, **until the `credential` column is migrated, every mutating
+request returns a 500** (requests refused for invalid input still get 422), because the new code writes the column on every audit entry, and a refused call is
+audited too. That includes sign-in and token refresh, so nobody can sign in. An audited call's own data change is
+committed before the audit write fails, so the 500 does not mean the change was rolled back. Generate and apply a
+migration as for any model change, with the new Bast installed and your `features` as they will run:
+
+```sh
+panther migration:create -m "personal mcp tokens"
+panther migration:run
+```
+
+Read the generated file before you commit it (it should hold only these two changes), and apply it on each
+deploy before the new version starts serving, as the [deploying guide](docs/deploying.md#migrations) describes.
+
+Three other things to know about personal tokens:
+
+- **Every new token expires.** A token created without `expires_in_days` (or with `null`) now lasts
+  `MCP_TOKEN_DEFAULT_TTL_DAYS` days, 90 by default (set it between 1 and 3650). Tokens created earlier with no
+  expiry keep working and the list shows them with `expires_at: null`; revoke and re-create them to give them one.
+
+- **Turning `organizations` off later unbinds tokens.** Without `organizations`, a token's stored organization is
+  ignored and the token acts with its user's app-wide roles. If you ever switch the feature off, revoke the
+  existing tokens first, or accept that they now act with those app-wide roles.
+- **Turning `organizations` on later keeps tokens working.** `panther organizations:backfill` moves each existing
+  personal token into the new organization and dates each new membership to its user's `created_at`, so the
+  tokens do not count as belonging to a former member. Existing tokens keep working after the backfill.

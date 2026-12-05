@@ -123,6 +123,9 @@ organization, puts every existing row and every user into it and makes the new c
 `NOT NULL`. Each user becomes a member: a user with no app-wide roles becomes `member`, and a
 user with several app-wide roles collapses to one (`owner` if held, else `admin`, else the first by name), which the migration
 prints as it runs. The `user_roles` table is dropped. Review the generated migration before running it.
+With `auth` and `mcp` on, existing [personal MCP tokens](mcp-tokens.md) move into the new organization and
+keep working: the migration dates each new membership to its user's `created_at`, so no token counts as older
+than its user's membership.
 
 On MySQL, MariaDB and Oracle a migration cannot be rolled back part-way (DDL is not transactional),
 and `organizations:backfill` prints a warning when it writes the migration: back up first. Undoing
@@ -161,6 +164,9 @@ the backfill refuses if other organizations already hold rows. The step-by-step 
 - A user has one role per organization.
 - Bast does not move records between organizations, and has no API to list, rename or delete an
   organization or to remove a member (the models exist; write an action).
+- A member's [personal MCP tokens](mcp-tokens.md#what-cuts-a-token-off) stop working only when their
+  `Membership` row is deleted. An app that "removes" a member by changing their role or soft-deleting the row
+  leaves those tokens working. After a deleted membership, the old tokens stay refused even if the user rejoins.
 - Turning the feature on for an existing app needs the backfill; turning it off again is a manual
   migration.
 - No per-organization database or schema: all organizations share tables, separated by the column.

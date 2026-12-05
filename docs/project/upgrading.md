@@ -77,7 +77,7 @@ What 2.0 needs:
 | A Tornado server | An ASGI app, served by Granian with `panther run` |
 | Controllers and routes | Actions, served for you as REST endpoints and GraphQL fields; see [Concepts](../concepts.md#define-once) |
 | Checks written inside controllers | Policies and scopes, applied the same way through every door |
-| Route middleware (`panther create:middleware`) | None. Who may call an action is a policy; CORS and rate limiting go in a proxy in front (see [Not in Bast yet](not-yet.md)) |
+| Route middleware (`panther create:middleware`) | [Middleware](../features/middleware.md) for what runs around requests (headers, CORS, logging); who may call an action is a policy. There is no `create:middleware` command |
 | Orator models and migrations | `bast.Model` and the `database` feature, with `panther migration:create` and `panther migration:run`; see [Database](../features/database.md) |
 | The validator module | Typed action inputs and model fields, validated before your action runs |
 | Sessions | The `auth` feature: login with access and rotating refresh tokens, and API keys; see [Auth](../features/auth.md) |
@@ -95,7 +95,7 @@ switched on in `config/app.py` (see [opt-in features](../concepts.md#features-ar
 3. Port your data model: one `Model` per table, and a migration with `panther migration:create`.
    Moving existing data is yours to plan; Bast 2 does not read Orator's migration history.
 4. Port each controller as an action, and write the policy that guards it.
-5. Replace middleware with policies, or with your proxy ([Reverse proxy and HTTPS](../deployment/reverse-proxy.md)).
+5. Move permission checks from middleware into policies; port the rest to [middleware](../features/middleware.md), or to your proxy ([Reverse proxy and HTTPS](../deployment/reverse-proxy.md)).
 6. Replace views and static files with a frontend served elsewhere.
 7. Test over HTTP ([Testing](../testing/index.md)) and deploy following the
    [production checklist](../deployment/checklist.md).

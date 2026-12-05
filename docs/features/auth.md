@@ -213,7 +213,8 @@ tells a caller the account exists. Bast has no rate limiting; put one in front o
 ## Limitations
 
 - No OAuth, SSO, magic links, two-factor authentication or email verification.
-- No API-key revocation action yet; delete the row (above).
+- API keys do not expire and do not record when they were last used (`last_used_at` stays null);
+  revoke or rotate them by hand (above).
 - Roles are plain names. Bast knows `owner` and `admin` (the managing roles); anything else (like the
   shop's `manager` and `clerk`) means whatever your policies say.
 - One role per membership with `organizations`; app-wide roles are a set without it.

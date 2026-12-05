@@ -32,14 +32,21 @@ CHALLENGE_LOOKUP_LABEL: Final = "oauth.challenge"
 _INVALID: Final = "Invalid OAuth token"
 
 
+_HOST_LENGTH: Final = CREDENTIAL_LENGTH // 2
+"""The most of the label a host may take (a longer one is cut), so the name always has room too."""
+
+
 def client_label(client_name: str, client_id: str) -> str:
     """How the audit log names a client: its name and the host of its `client_id` URL, which a client cannot
-    fake (any client may call itself "ChatGPT"), cut to the audit column's length."""
+    fake (any client may call itself "ChatGPT"), at most the audit column's length. The name is cut, never
+    the host suffix: a long name cannot push the host out of the label (a host past `_HOST_LENGTH`, or a
+    `client_id` with none, is cut first)."""
     try:
         host = urlsplit(client_id).hostname
     except ValueError:
         host = None
-    return f"{client_name} ({host or client_id})"[:CREDENTIAL_LENGTH]
+    suffix = f" ({(host or client_id)[:_HOST_LENGTH]})"
+    return client_name[: CREDENTIAL_LENGTH - len(suffix)] + suffix
 
 
 class OAuthTokenStep:

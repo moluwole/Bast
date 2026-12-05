@@ -85,6 +85,18 @@ def test_client_label() -> None:
     assert client_label("Claude", "https://claude.ai:443/oauth/mcp-client") == "Claude (claude.ai)"
     long = client_label("x" * 300, "https://chatgpt.com/oauth/client.json")
     assert len(long) == CREDENTIAL_LENGTH
+    assert long.endswith(" (chatgpt.com)")
+
+
+def test_client_label_keeps_the_host() -> None:
+    """A client cannot push its own host out of the label with a long name: the name is cut, never the host."""
+    spoof = client_label("ChatGPT (chatgpt.com)" + " " * 179, "https://evil.example/client.json")
+    assert spoof.endswith("(evil.example)")
+    assert len(spoof) <= CREDENTIAL_LENGTH
+    named = client_label("n" * 200, "https://evil.example/client.json")
+    assert named.endswith(" (evil.example)") and len(named) <= CREDENTIAL_LENGTH
+    huge_host = client_label("ChatGPT", f"https://{'a' * 300}.example/client.json")
+    assert huge_host.startswith("ChatGPT (") and huge_host.endswith(")") and len(huge_host) <= CREDENTIAL_LENGTH
 
 
 def test_token_kinds_do_not_cross() -> None:
@@ -269,6 +281,9 @@ async def idp_shop(tmp_path: Path, settings: Settings, fresh_process: None) -> A
 
 
 async def test_custom_mcp_caller_steps(idp_shop: Bast) -> None:
+    """The OAuth step runs ahead of the app's own steps; the app's steps still resolve other credentials on a
+    tool call. (At the door itself, a request carrying neither `Authorization` nor `X-API-Key` is answered 401
+    before any caller step runs: tests/oauth/test_challenge.py, test_custom_header_alone_gets_the_challenge.)"""
     world = await make_world()
     connected = await connect(world.ada, world.org_a)
     assert await who(idp_shop, bearer(connected.access)) == as_user(world.ada, ("owner",), world.org_a)

@@ -14,8 +14,10 @@ import httpx
 import pytest
 from starlette.datastructures import Headers
 
-from bast import Bast, Settings
+from bast import Actor, Bast, Settings
+from bast.actions import ActionSpec
 from bast.auth import issue_access_token
+from bast.hooks import Caller
 from bast.mcp import PATH
 from bast.oauth.material import new_access_token
 from bast.oauth.metadata import challenge
@@ -134,3 +136,29 @@ async def test_feature_off_door_unchanged(plain_shop: Bast) -> None:
     answered = await _post(plain_shop, "tools/call", {})
     assert answered.status_code == 200, answered.text
     assert "www-authenticate" not in answered.headers
+
+
+class IdpStep:
+    """An app's own MCP caller step: `X-Idp: <user id>` is that user."""
+
+    async def resolve(self, spec: ActionSpec, headers: Headers, caller: Caller) -> Caller:
+        user = headers.get("x-idp")
+        return caller if user is None else Caller(Actor(type="user", id=user), None)
+
+
+@pytest.fixture
+async def idp_shop(tmp_path: Path, settings: Settings, fresh_process: None) -> AsyncIterator[Bast]:
+    app = oauth_shop(settings, database_url(tmp_path, "oauth-idp-door"), mcp_caller_steps=[IdpStep()])
+    async for ready in built(app):
+        yield ready
+
+
+@pytest.mark.parametrize("method", METHODS)
+async def test_custom_header_alone_gets_the_challenge(idp_shop: Bast, method: str) -> None:
+    """Controller ruling: with `oauth` on, the door answers 401 to any request carrying neither
+    `Authorization` nor `X-API-Key`, even when the app's own `mcp_caller_steps` would accept another header.
+    Such an app sends its credential as one of those two headers, or turns `oauth` off."""
+    world = await make_world()
+    answered = await _post(idp_shop, method, {"X-Idp": str(world.bo)})
+    assert answered.status_code == 401, answered.text
+    assert answered.headers["www-authenticate"] == challenge(idp_shop.settings)

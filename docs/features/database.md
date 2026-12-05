@@ -289,7 +289,8 @@ the scan.
 - **SQLite does not hand out a deleted row's id again.** Bast creates its tables with `AUTOINCREMENT`, so
   PostgreSQL, MySQL 8 and later, MariaDB 10.2.4 and later, SQL Server and SQLite behave the same: a new row
   does not take the id of a deleted one (a revoked API key's id does not go to a later key). A later
-  migration that rebuilds a table on SQLite keeps `AUTOINCREMENT` and the table's id counter. A SQLite
+  migration that rebuilds a table on SQLite keeps `AUTOINCREMENT` and the table's id counter; when it
+  cannot, it prints a warning naming the table, and `UPGRADE.md` shows how to rebuild that table. A SQLite
   table made by an older release keeps reusing ids until you rebuild it, and restoring an older backup
   rewinds the counters on any database: see
   [`UPGRADE.md`](https://github.com/moluwole/Bast/blob/main/UPGRADE.md#unreleased).

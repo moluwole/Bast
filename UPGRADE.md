@@ -29,11 +29,16 @@ does not see the difference, so it writes no migration for it.
 - **Development database:** delete the database file and run `panther migration:run` again. The tables
   are created new, with `AUTOINCREMENT`. Empty the job queue too: the new file hands out ids from 1 again,
   and a job queued against the old file (it names its user or API key by id) would run as whoever has
-  that id now. Bast has no command for this: with `QUEUE_DRIVER=redis`, delete the Redis keys that start
-  with `bast:jobs:` (`redis-cli --scan --pattern 'bast:jobs:*' | xargs redis-cli del`), or flush your
-  development Redis. `QUEUE_DRIVER=memory` loses its queue when the process stops. Restoring an older
-  backup has the same effect on any database, since the backup's id counters are older too: empty the
-  queue then as well.
+  that id now. Bast has no command for this: with `QUEUE_DRIVER=redis`, delete the keys that start with
+  `bast:jobs:` on the server your `REDIS_URL` names, or flush your development Redis:
+
+  ```sh
+  redis-cli -u "$REDIS_URL" --scan --pattern 'bast:jobs:*' | xargs -r redis-cli -u "$REDIS_URL" del
+  ```
+
+  `-r` skips the `del` when nothing matches (GNU and macOS `xargs` both accept it). `QUEUE_DRIVER=memory`
+  loses its queue when the process stops. Restoring an older backup has the same effect on any database,
+  since the backup's id counters are older too: empty the queue then as well.
 - **A database you must keep:** rebuild its tables with a migration. `migration:create` writes nothing
   here, so add the file yourself in `migrations/versions/`. Give it a new `revision`, and set
   `down_revision` to the revision of your latest migration (it is in that file's name). Put this in
@@ -63,8 +68,12 @@ does not see the difference, so it writes no migration for it.
   A later migration that rebuilds one of these tables on SQLite (Alembic does this to drop or alter a
   column, or to change a constraint) keeps both `AUTOINCREMENT` and the table's id counter. That is done by
   `bast.models.migrate`, which the generated `env.py` imports: keep that import if you edit `env.py`. If a
-  rebuild cannot tell which table it copies (two tables whose names share their first 37 characters), it
-  carries neither over and prints a warning naming the table: check that table afterwards.
+  rebuild cannot carry them over, it prints a warning on stderr naming the table: when it cannot tell which
+  table it copies (two tables whose names share their first 37 characters), or when the table spells
+  `AUTOINCREMENT` in a form Bast does not recognise (a comment between `PRIMARY KEY` and `AUTOINCREMENT`, or
+  `PRIMARY KEY (id AUTOINCREMENT)`). To repair that table, rebuild it on its own with the recipe's line,
+  `op.batch_alter_table("<table>", recreate="always", table_kwargs={"sqlite_autoincrement": True})`. That
+  restores `AUTOINCREMENT` but not the counter: an id freed before then can be handed out once.
 
 See [Database notes](docs/features/database.md#database-notes).
 

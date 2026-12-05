@@ -13,7 +13,7 @@ from bast._context import Actor, context, system
 from bast.auth import User, decode_access_token, hash_password, hash_token, verify_password
 from bast.auth.actions import Login, RequestPasswordReset, ResetPassword
 from bast.database import Database
-from bast.errors import InvalidInput
+from bast.errors import InvalidInput, Unauthenticated
 from bast.organizations import AcceptInvitation, Invitation, InviteMember, Membership
 from bast.organizations import actions as organization_actions
 from tests.auth.test_auth_actions import PASSWORD, outbox, register, run, token_in, user_actor
@@ -23,6 +23,7 @@ SYSTEM = system("test")
 ALICE = "alice@example.com"
 MISSING_PROOF = "This invitation is for an existing account: sign in as that account, or send its password"
 INCORRECT = "Incorrect password"
+NEW_PASSWORD = "the owner's new passphrase"
 
 
 async def _registered(email: str = ALICE, org_name: str = "Alice Org") -> int:
@@ -88,6 +89,15 @@ async def test_signed_in_as_invited_account_accepts(database: Database) -> None:
     alice_id = await _registered()
     _, org_id, token = await _invite()
     result = await run(AcceptInvitation, {"token": token}, actor=user_actor(alice_id, "owner"))
+    assert result == _ok(org_id)
+    assert await _role_of(alice_id, org_id) == "admin"
+
+
+async def test_session_wins_over_a_wrong_password(database: Database) -> None:
+    """Signed in as the invited account, a wrong password sent alongside does not matter: the session is proof."""
+    alice_id = await _registered()
+    _, org_id, token = await _invite()
+    result = await run(AcceptInvitation, {"token": token, "password": "not the password"}, actor=user_actor(alice_id))
     assert result == _ok(org_id)
     assert await _role_of(alice_id, org_id) == "admin"
 
@@ -162,7 +172,8 @@ async def test_new_account_still_needs_long_password(database: Database) -> None
     _, org_id, token = await _invite("new@example.com", "member")
     with pytest.raises(InvalidInput) as raised:
         await run(AcceptInvitation, {"token": token, "password": "short", "name": "New"})
-    assert "password" in raised.value.details
+    assert str(raised.value) == "The password must be at least 12 characters"
+    assert raised.value.details == {"password": "Must be at least 12 characters"}
     async with context(actor=SYSTEM, org=None):
         assert await User.where(email="new@example.com").count() == 0
     assert await run(AcceptInvitation, {"token": token, "password": PASSWORD, "name": "New"}) == {
@@ -193,16 +204,32 @@ async def test_disabled_account_refused_before_proof(database: Database) -> None
     await _nothing_written(alice_id, org_id, token)
 
 
-async def test_old_password_after_reset_is_refused(database: Database) -> None:
-    """The real owner resets the password through the mailbox; the squatter's old password proves nothing."""
+async def _reset_by_mailbox() -> None:
+    """The real owner of the mailbox resets the account's password through the mailed link."""
+    await run(RequestPasswordReset, {"email": ALICE})
+    await run(ResetPassword, {"token": token_in(outbox()[-1].text or ""), "password": NEW_PASSWORD})
+
+
+async def test_real_owner_resets_then_accepts(database: Database) -> None:
+    """The squatter's account is reclaimed by a reset; the new password proves control and joins that account."""
     alice_id = await _registered()
     _, org_id, token = await _invite()
-    await run(RequestPasswordReset, {"email": ALICE})
-    await run(ResetPassword, {"token": token_in(outbox()[-1].text or ""), "password": "the owner's new passphrase"})
+    await _reset_by_mailbox()
+    assert await run(AcceptInvitation, {"token": token, "password": NEW_PASSWORD}) == _ok(org_id)
+    assert await _role_of(alice_id, org_id) == "admin"
+    async with context(actor=SYSTEM, org=None):
+        assert await User.where(email=ALICE).count() == 1
+    with pytest.raises(Unauthenticated):
+        await run(Login, {"email": ALICE, "password": PASSWORD})
+
+
+async def test_old_password_refused_after_reset(database: Database) -> None:
+    """After the reset, the squatter's old password proves nothing."""
+    alice_id = await _registered()
+    _, org_id, token = await _invite()
+    await _reset_by_mailbox()
     await _refused({"token": token, "password": PASSWORD}, INCORRECT)
     await _nothing_written(alice_id, org_id, token)
-    await run(AcceptInvitation, {"token": token, "password": "the owner's new passphrase"})
-    assert await _role_of(alice_id, org_id) == "admin"
 
 
 async def test_a_reset_committing_during_verification_refuses_the_old_password(
@@ -219,7 +246,7 @@ async def test_a_reset_committing_during_verification_refuses_the_old_password(
     async def verify_while_the_owner_resets(password: str, password_hash: str) -> bool:
         ok = await real_verify(password, password_hash)
         if not done:
-            done["reset"] = await run(ResetPassword, {"token": reset_token, "password": "the owner's new passphrase"})
+            done["reset"] = await run(ResetPassword, {"token": reset_token, "password": NEW_PASSWORD})
         return ok
 
     monkeypatch.setattr(organization_actions, "verify_password_async", verify_while_the_owner_resets)

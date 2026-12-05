@@ -22,8 +22,8 @@ and callers other than anonymous ones need `auth` (and `organizations` for tenan
 Personal MCP tokens need `auth` as well, and add one table, `bast_mcp_tokens` (see
 [Personal MCP tokens](mcp-tokens.md)).
 `pip install "Bast[mcp]"` installs the official MCP SDK; without it, startup stops with
-`'mcp' needs: pip install 'Bast[mcp]'`. The only setting is `MCP_TOKEN_DEFAULT_TTL_DAYS`, for personal
-tokens. The path, `/mcp`, is fixed.
+`'mcp' needs: pip install 'Bast[mcp]'`. The settings are `MCP_TOKEN_DEFAULT_TTL_DAYS` and
+`MCP_TOKEN_MAX_PER_USER`, both for personal tokens. The path, `/mcp`, is fixed.
 
 With `mcp` off, nothing is imported, mounted or checked.
 
@@ -189,6 +189,7 @@ what to mark and what to keep off the door.
 | Setting | Default | Meaning |
 |---|---|---|
 | `MCP_TOKEN_DEFAULT_TTL_DAYS` | `90` | days a [personal MCP token](mcp-tokens.md) lasts when created without `expires_in_days` (`mcp` with `auth`); must be 1 to 3650 |
+| `MCP_TOKEN_MAX_PER_USER` | `25` | live tokens one user may hold, per organization with `organizations` (`mcp` with `auth`); must be 1 to 1000 |
 
 The path is fixed at `/mcp`. The door also reads `APP_URL` (for the `Origin` check) and, with
 `organizations` on, `ORGANIZATION_HEADER`.

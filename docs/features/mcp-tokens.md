@@ -18,7 +18,8 @@ features = ["database", "auth", "organizations", "audit", "mcp"]
 Needs: the [`mcp` feature](mcp.md) and [`auth`](auth.md) (and so `database`). Personal tokens add one
 table, `bast_mcp_tokens`: run `panther migration:create` and `panther migration:run` after turning them
 on. `MCP_TOKEN_DEFAULT_TTL_DAYS` (default 90, from 1 to 3650) is how many days a token lasts when it is
-created without `expires_in_days`.
+created without `expires_in_days`. `MCP_TOKEN_MAX_PER_USER` (default 25, from 1 to 1000) is how many live
+tokens one user may hold (see [the cap](#the-cap-on-live-tokens)).
 
 ## Create a token
 
@@ -44,6 +45,25 @@ organization (among all your own tokens with `organizations` off): a duplicate i
 the first eight characters (`prefix`), so a lost token cannot be shown again: revoke it and create another.
 Only a signed-in user can create tokens; an API key cannot (the policy is `mcp_tokens.manage`). The same
 action is a GraphQL mutation.
+
+### The cap on live tokens
+
+A user may hold at most `MCP_TOKEN_MAX_PER_USER` live tokens (25 unless you change it; the setting must be
+between 1 and 1000, and there is no unlimited value). A token is live until it expires or is revoked: expired
+tokens do not count. The count is per user and, with `organizations`, per organization, so the same person
+can hold up to the cap in each organization; without `organizations` it is per user. Other users' tokens
+never count.
+
+At the cap, creating another token is refused with `422` and `validation_error`, and no token is created:
+
+```json
+{"error": {"code": "validation_error", "message": "You already have the maximum of 25 personal MCP tokens; revoke one first"}}
+```
+
+(Abbreviated; the number in the message is the configured cap.) Revoke a token you no longer use, or wait for
+one to expire, and create again. Tokens you already hold keep working. The check is not atomic: several create
+requests sent at the same moment just under the cap can all succeed, so a user can briefly end up a little
+over it. The cap limits abuse; it is not an exact count.
 
 ## Give it to the client
 
@@ -170,6 +190,7 @@ Neither the actor nor the credential name reaches the client. A refusal with no 
 | Setting | Default | Meaning |
 |---|---|---|
 | `MCP_TOKEN_DEFAULT_TTL_DAYS` | `90` | days a token lasts when created without `expires_in_days`; must be 1 to 3650 |
+| `MCP_TOKEN_MAX_PER_USER` | `25` | live (unexpired) tokens one user may hold, per organization with `organizations`; must be 1 to 1000 |
 
 ## Related
 

@@ -499,3 +499,41 @@ async def test_custom_steps_cannot_put_an_anonymous_caller_in_an_organization(
 def test_mcp_caller_steps_need_mcp(settings: Settings, fresh_process: None) -> None:
     with pytest.raises(ConfigurationError, match=r"mcp_caller_steps needs the 'mcp' feature"):
         Bast(features=("database",), settings=settings, mcp_caller_steps=[StubStep(1)])
+
+
+async def test_custom_steps_deactivated_user_cannot_enter_by_header(idp_shop: Bast, steps: list[CallerStep]) -> None:
+    """Review round 1: a user the app's steps name in no organization has their account checked when the
+    header picks the organization (REST's AuthStep would have checked it; a custom step has not)."""
+    world = await make_world()
+    steps.append(StubStep(world.bo))
+    await deactivate(world.bo)
+    for headers in ({"X-Idp": "ok", "X-Organization": str(world.org_a)}, {"X-Idp": "ok"}):
+        refused = await quick(idp_shop, headers)
+        assert (refused["code"], refused["message"]) == ("unauthenticated", "Invalid or expired access token"), headers
+    bad_header = await quick(idp_shop, {"X-Idp": "ok", "X-Organization": "A"})
+    assert bad_header["code"] == "unauthenticated"  # the account is refused before the header, as on REST
+
+
+class ExternalStep:
+    """An identity provider's step naming a user by its own subject, not a local user id."""
+
+    def __init__(self, organization_id: int | None = None) -> None:
+        self.organization_id = organization_id
+
+    async def resolve(self, spec: ActionSpec, headers: Headers, caller: Caller) -> Caller:
+        return Caller(Actor(type="user", id="auth0|abc", roles=frozenset({"owner"})), self.organization_id)
+
+
+async def test_custom_steps_non_local_user_is_refused_in_an_organization(
+    idp_shop: Bast, steps: list[CallerStep]
+) -> None:
+    world = await make_world()
+    steps.append(ExternalStep())
+    by_header = await quick(idp_shop, {"X-Organization": str(world.org_a)})
+    assert (by_header["code"], by_header["message"]) == ("forbidden", "You are not a member of this organization")
+    steps[:] = [ExternalStep(world.org_a)]
+    named = await quick(idp_shop, {})
+    assert (named["code"], named["message"]) == ("forbidden", "You are not a member of this organization")
+    steps[:] = [ExternalStep()]
+    outside = await quick(idp_shop, {})  # outside any organization the step's identity stands as it is
+    assert outside == {"type": "user", "id": "auth0|abc", "roles": ["owner"], "organization_id": None}

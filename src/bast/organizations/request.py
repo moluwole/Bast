@@ -100,14 +100,19 @@ class OrganizationRulesStep:
     on the MCP door when the app replaces its caller steps (`Bast(..., mcp_caller_steps=...)`), so a custom
     identity step cannot put a caller in an organization the user is not a member of.
 
-    - A caller in no organization: exactly `OrganizationStep` (the organization header; a pending user's
-      account checked as REST checks it).
-    - A caller the steps put in an organization themselves: a header, if sent, must name that organization
-      (`CallerDenied` otherwise). A user must be an active account (`Unauthenticated`) and a member
-      (`CallerDenied`), and gets that membership's role, in one query, as on REST. An API key keeps its
-      organization (the steps vouch for the key). Anyone else: `Unauthenticated`.
+    A user (the steps' own checks are not trusted; on REST the `auth` step has checked the account):
+    - the organization is the one the steps named, else the one the header names; a header naming another
+      than the steps' is `CallerDenied`, one that is not an organization id (or is sent twice) `InvalidInput`;
+    - in an organization: an active account (`Unauthenticated`, before the header is considered) and a
+      member (`CallerDenied`), in one query, with that membership's role, as on REST. A user id that is not
+      a local user's (an identity provider's subject) is a member of nothing (`CallerDenied`);
+    - in no organization: a local user's account is checked (`Unauthenticated`); the actor is kept as the
+      steps returned it.
 
-    The caller's `credential` is kept.
+    Anyone else: in no organization, exactly `OrganizationStep`; in one the steps named, an API key keeps it
+    (the steps vouch for the key) unless the header names another (`CallerDenied`), and any other actor is
+    `Unauthenticated`. A pending user is checked with its token's session generation. The caller's
+    `credential` is kept; the caller returned is never pending.
     """
 
     def __init__(self, settings: Settings) -> None:
@@ -115,31 +120,52 @@ class OrganizationRulesStep:
 
     async def resolve(self, spec: ActionSpec, headers: RequestHeaders, caller: Caller) -> Caller:
         """`caller`, checked against the organization rules (see the class docstring)."""
-        org_id = caller.organization_id
-        if org_id is None:
-            checked = await OrganizationStep(self._settings).resolve_headers(headers, caller)
-            return replace(checked, credential=caller.credential)
         actor = caller.actor
         if actor.type == "user":
-            user_id = caller.pending_user_id
-            if user_id is None and actor.id is not None and _ORG_ID_RE.fullmatch(actor.id):
-                user_id = int(actor.id)
-            role = None
-            if user_id is not None:
-                role = await _account_and_membership(user_id, org_id, caller.pending_generation)
-            claimed = claimed_organization(headers, self._settings)
-            if claimed is not None and claimed != org_id:
-                raise CallerDenied("This caller belongs to another organization", actor)
-            if role is None:
-                raise CallerDenied("You are not a member of this organization", actor)
-            member = Actor(type="user", id=actor.id, roles=frozenset({role}))
-            return Caller(member, org_id, credential=caller.credential)
+            return await self._user(headers, caller)
+        if caller.organization_id is None:
+            checked = await OrganizationStep(self._settings).resolve_headers(headers, caller)
+            return replace(checked, credential=caller.credential)
         claimed = claimed_organization(headers, self._settings)
         if actor.type == "api_key":
-            if claimed is not None and claimed != org_id:
+            if claimed is not None and claimed != caller.organization_id:
                 raise CallerDenied("This API key belongs to another organization", actor)
             return caller
         raise Unauthenticated("Authentication is required to act in an organization")
+
+    async def _user(self, headers: Headers, caller: Caller) -> Caller:
+        actor, generation = caller.actor, caller.pending_generation
+        user_id = caller.pending_user_id
+        if user_id is None and actor.id is not None and _ORG_ID_RE.fullmatch(actor.id):
+            user_id = int(actor.id)
+        try:
+            claimed = claimed_organization(headers, self._settings)
+        except InvalidInput:
+            if user_id is not None:
+                await _check_account(user_id, generation)  # an unusable account is Unauthenticated first
+            raise
+        org_id = caller.organization_id if caller.organization_id is not None else claimed
+        if org_id is None:
+            if user_id is not None:
+                await _check_account(user_id, generation)
+            return Caller(actor, None, credential=caller.credential)
+        role = None if user_id is None else await _account_and_membership(user_id, org_id, generation)
+        if claimed is not None and claimed != org_id:
+            raise CallerDenied("This caller belongs to another organization", actor)
+        if role is None:
+            raise CallerDenied("You are not a member of this organization", actor)
+        member = Actor(type="user", id=actor.id, roles=frozenset({role}))
+        return Caller(member, org_id, credential=caller.credential)
+
+
+async def _check_account(user_id: int, generation: int | None) -> None:
+    """One query: `Unauthenticated` if the account is gone, inactive, or (with a token's `generation`)
+    signed out of that generation."""
+    users = User.__table__
+    async with lookup("organizations.resolve"):
+        rows = await lookup_rows(select(users.c.is_active, users.c.session_generation).where(users.c.id == user_id))
+    if not rows or not account_usable(rows[0], generation):
+        raise invalid_access_token()
 
 
 async def _account_and_membership(user_id: int, org_id: int, generation: int | None) -> str | None:

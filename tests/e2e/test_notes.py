@@ -268,6 +268,12 @@ async def test_sign_up_then_invite_accept_and_log_in(client: TestClient, mail: M
     tokens = (await client.anonymous().call("login", {"email": "mia@example.com", "password": PASSWORD}, via=door)).ok()
     assert tokens["access_token"]
 
+    # The tokens the auth actions return work as credentials through this door.
+    organization_header = client.app.settings.organization_header
+    for token in (registered["access_token"], tokens["access_token"]):
+        bearer = client.with_headers({"Authorization": f"Bearer {token}", organization_header: str(org)})
+        assert (await bearer.call("list_notebooks", via=door)).ok()["items"] == []
+
 
 async def _user(email: str) -> Any:
     from bast.auth.models import User

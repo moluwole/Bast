@@ -22,8 +22,9 @@ from bast import rest as rest_door
 from bast._context import context, system
 from bast.jobs import run_pending
 from bast.mcp import door as tool_door
-from bast.testing import ALL_DOORS, TestClient, Via
+from bast.testing import ALL_DOORS, JobsFake, MailFake, TestClient, Via
 from bast.testing import doors as testing_doors
+from tests.e2e.conftest import token_in
 
 SYSTEM = system("e2e")
 
@@ -188,6 +189,25 @@ async def test_cross_org_read_is_not_found(client: TestClient, door: Via) -> Non
     # Its own members still see it.
     own = (await globex.manager.call("get_order", {"order_id": theirs}, via=door)).ok()
     assert own["id"] == theirs and own["organization_id"] == globex.org
+
+
+async def test_a_shop_role_is_reached_by_invitation(client: TestClient, mail: MailFake, door: Via) -> None:
+    shop = await open_shop(client, door, "acme")
+
+    invited = (await shop.owner.call("invite_member", {"email": "new@acme.test", "role": "clerk"}, via="rest")).ok()
+    assert invited["role"] == "clerk"
+    await JobsFake.for_app(client.app).run_all()
+    token = token_in(mail.assert_sent(to="new@acme.test").text or "")
+    anonymous = client.anonymous()
+    accepted = (await anonymous.call("accept_invitation", {"token": token, "password": "correct horse battery", "name": "New"}, via="rest")).ok()
+    assert accepted["organization_id"] == shop.org
+    tokens = (await anonymous.call("login", {"email": "new@acme.test", "password": "correct horse battery"}, via="rest")).ok()
+
+    organization_header = client.app.settings.organization_header
+    newcomer = client.with_headers({"Authorization": f"Bearer {tokens['access_token']}", organization_header: str(shop.org)})
+    order = await place_order(door, shop, "10.00")
+    assert ids((await newcomer.call("list_orders", via=door)).ok()) == [order]  # a clerk sees small orders
+    assert (await newcomer.call("update_order", {"order_id": order, "total": "1.00"}, via=door)).failed_with("forbidden")
 
 
 async def test_graphql_reads_an_orders_customer_through_the_relation(client: TestClient) -> None:

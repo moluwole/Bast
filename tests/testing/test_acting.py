@@ -339,3 +339,9 @@ async def test_with_headers_is_sent_on_raw_http_too(auth_client: TestClient) -> 
     route = rest_routes(auth_client.app)["who_am_i"]
     response = await auth_client.with_headers({"X-Test": "1"}).rest.request(route.method, route.path)
     assert response.request.headers["X-Test"] == "1"
+
+
+async def test_in_org_on_a_with_headers_view_is_refused(auth_client: TestClient) -> None:
+    acme = await auth_client.orgs.create("Acme")
+    with pytest.raises(ConfigurationError, match="with_headers"):
+        auth_client.with_headers({"X-Test": "1"}).in_org(acme)

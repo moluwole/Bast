@@ -11,7 +11,7 @@ from starlette.datastructures import Headers
 
 from bast._context import Actor, system
 from bast.doors import audit_refused_caller
-from bast.errors import BastError
+from bast.errors import BastError, ConfigurationError
 from bast.testing.acting import (
     CLIENT,
     SYSTEM_ONLY_INTERNAL,
@@ -127,11 +127,16 @@ class TestClient:
     def with_headers(self, headers: Mapping[str, str]) -> "TestClient":
         """A view sending exactly `headers` and nothing else, through every door (internal calls run as
         the caller the doors resolve from them): for what the doors do with a forged token, a wrong API
-        key or an organization named without credentials."""
+        key or an organization named without credentials. Put the organization header in `headers`: `in_org`
+        on this view raises ConfigurationError (it would be ignored)."""
         return self._view(Acting(kind="headers", headers=tuple(headers.items())))
 
     def in_org(self, org: "Organization | int") -> "TestClient":
         """This view's caller, in organization `org` (sent as the organization header)."""
+        if self._acting.kind == "headers":
+            raise ConfigurationError(
+                "A with_headers view sends exactly its headers: put the organization header in the dict instead of in_org"
+            )
         return self._view(self._acting.in_org(org_id(self.app, org)))
 
     @property

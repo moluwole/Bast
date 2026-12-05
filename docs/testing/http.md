@@ -1,206 +1,200 @@
-# Testing over HTTP
+# Calling actions through every door
 
-Bast has no test client. To test a route, call the app the way a server would, with
-`httpx.AsyncClient` over `httpx.ASGITransport`. The `client` fixture in
-[the setup page](index.md#one-database-per-test) does that: it sends requests straight into the
-ASGI app, in the same process, with no port and no server. REST (`/api/...`) and GraphQL
-(`POST /graphql`) are both served by the same app object, so one client tests both doors.
+An action is served through four doors: REST, GraphQL, the MCP tool door, and an internal call that
+skips HTTP. The pipeline behind them is the same, so a test of the action should not care which door
+it came through. `TestClient.call` makes that true: it runs an action through the door you name and
+answers with the same `Result` from each.
 
-!!! note "`ASGITransport` does not run the app's lifespan"
-    httpx sends requests but not the ASGI start-up and shutdown events. So the start-up check that
-    refuses SQL Server without `READ_COMMITTED_SNAPSHOT`, and the shutdown callbacks that close
-    disks and the database, do not run in these tests. The `app` fixture disposes the engine itself.
-    Bast's own end-to-end tests use the same transport the same way.
+This page assumes the setup from [Testing a Bast app](index.md).
 
-## Get a token
-
-Most routes need a signed-in caller. Sign up through the real endpoints, in a helper:
-
-```python title="tests/helpers.py"
---8<-- "examples/notes/tests/helpers.py"
-```
-
-- `POST /api/auth/register` answers `200` with `access_token`, `refresh_token`, `token_type` and,
-  when `organizations` is on, `organization_id`. A password must be at least 12 characters. With
-  `organizations` on, registering creates an organization and makes the user its `owner`; without
-  it, the body has no `organization_name` and the response no `organization_id`, and the user has no
-  roles ([Manage API keys and roles](../how-to/api-keys-and-roles.md)).
-- `POST /api/auth/login` takes `email` and `password` and answers with the same three token fields.
-- Send the access token as `Authorization: Bearer <token>`. Access tokens last 15 minutes
-  (`ACCESS_TOKEN_TTL`), far longer than a test.
-- With `organizations` on, also send `X-Organization: <id>` (the header name is
-  `ORGANIZATION_HEADER`). Without it, a user acts in no organization.
-- An API key goes in `X-API-Key` instead, never together with `Authorization`.
-
-Returning the headers, not just the token, lets every call read `headers=headers`. Create a second
-user with a second `register` to test what someone else sees.
-
-## REST
+## Call an action
 
 ```python
-# tests/test_http.py
-import httpx
-
-from tests.helpers import PASSWORD, register
-
-
-async def test_register_then_login(client: httpx.AsyncClient) -> None:
-    await register(client, "ada@example.com", "Acme")
-    response = await client.post("/api/auth/login", json={"email": "ada@example.com", "password": PASSWORD})
-    assert response.status_code == 200
-    assert set(response.json()) == {"access_token", "refresh_token", "token_type"}
-
-
-async def test_create_and_read_a_note_over_rest(client: httpx.AsyncClient) -> None:
-    headers = await register(client, "ada@example.com", "Acme")
-    notebook = (await client.post("/api/notebooks", json={"name": "Work"}, headers=headers)).json()
-
-    created = await client.post(
-        "/api/notes", json={"notebook_id": notebook["id"], "title": "Plan"}, headers=headers
-    )
-    assert created.status_code == 200
-    note = created.json()
-    assert note["title"] == "Plan"
-    assert note["pinned"] is False
-
-    fetched = await client.get(f"/api/notes/{note['id']}", headers=headers)
-    assert fetched.status_code == 200
-    assert fetched.json()["id"] == note["id"]
+result = await client.call("write_memo", {"text": "Order paper"}, via="graphql")
 ```
 
-The routes are fixed by rules (see [One action, REST and GraphQL](../how-to/rest-and-graphql.md#how-rest-routes-are-chosen)):
-`POST /api/notebooks` is the generated `create` (status `201`); `POST /api/notes` is the `CreateNote`
-action, which names `path = "/notes"` and answers `200`. A `POST` or `PATCH` takes a JSON object body.
-A `GET` or `DELETE` takes query parameters, each at most once, and a `DELETE` answers `204` with an
-empty body (`response.json()` would fail on it).
+- The first argument is the action's name (`write_memo`, `get_note`, `list_notes`). The CRUD actions
+  of a model are named from the verb and the model: `create_note`, `get_note`, `list_notes`.
+- The inputs are a dict, spelled as REST takes them: snake_case names, and a record as `<param>_id`.
+  `get_note` takes `{"note_id": 1}`. The client does the translation for each door: URL and query
+  string or JSON body for REST, camelCase arguments and `id` for GraphQL, the tool's arguments for
+  the tool door. Values may be Python ones (`Decimal`, `datetime`, `UUID`): they are sent the way JSON
+  carries them.
+- `via` is `"rest"` (the default), `"graphql"`, `"tool"` or `"internal"`. `bast.testing.ALL_DOORS` lists
+  all four.
+
+A test that runs through every door:
+
+```python title="examples/memos/tests/test_doors.py"
+--8<-- "examples/memos/tests/test_doors.py:every-door"
+```
+
+The imports are `pytest`, `ALL_DOORS`, `TestClient` and `Via` from `bast.testing`. Each of the four
+parametrized runs makes the call through a different door and checks the same two lines.
+
+## The same data through every door
+
+`data` is the same whichever door answered: the dict REST's JSON body would be.
+
+```python title="examples/memos/tests/test_doors.py"
+--8<-- "examples/memos/tests/test_doors.py:same-data"
+```
+
+What the client does so that holds:
+
+- **GraphQL answers in the schema's own names** (`author_id`), which are REST's keys, not the camelCase
+  of the query (`authorId`). Values inside a JSON scalar are the action's own and are left as they are.
+  By default it selects the scalar and enum fields of the action's return type, through a page's
+  `items`, and no relations.
+- **A delete gives `data` of `None`** through every door (REST answers 204 with no body).
+- **A list gives a page**: `{"items": [...], "next_cursor": ...}`.
+- **The internal door** runs the same pipeline in the process and renders the result as the other doors
+  do.
+
+## Result
+
+| Member | Meaning |
+|---|---|
+| `data` | The answer, on success. |
+| `error`, `message`, `details` | On a failure: the error `code` (`forbidden`, `not_found`, `validation_error`, ...), its message, and its `details`. |
+| `status` | The HTTP status for REST. `200` for the others, which carry an error in the body. |
+| `raw` | The `httpx.Response`, for the doors that have one (not `internal`). |
+| `via` | The door that answered. |
+| `ok()` | The `data`, or an `AssertionError` that names the error code and message. |
+| `failed_with(code)` | `True` when the call failed with that `code`. |
+| `assert_error(code, details=None)` | Assert the call failed with `code` and, if given, exactly these `details`. |
+
+`failed_with` checks the status the door really uses. Over REST the status must be the code's own:
+`not_found` with a 500 is not `failed_with("not_found")`. GraphQL always answers `200`, and so do
+tool calls, so there the code in the body is what counts.
+
+```python title="examples/memos/tests/test_doors.py"
+--8<-- "examples/memos/tests/test_doors.py:status"
+```
+
+## Errors are the same, too
+
+An action that fails fails the same way through every door. A refused call:
+
+```python title="examples/memos/tests/test_doors.py"
+--8<-- "examples/memos/tests/test_doors.py:errors"
+```
+
+Validation errors carry `details`. The notes app's `create_note` refuses a blank and a duplicate title:
+
+```python title="examples/notes/tests/test_notes.py"
+--8<-- "examples/notes/tests/test_notes.py:invalid"
+```
+
+The codes and statuses are on [Errors](../reference/errors.md). A call that is not an outcome of the app
+but a mistake in the test raises instead of returning:
+
+| Raises | When |
+|---|---|
+| `LookupError` | The app has no such action, or the door does not serve it: an internal-only action (call it with `via="internal"`), an action that is not a tool, an app without `mcp`, an action with no REST route. |
+| `ValueError` | `via` is not one of the four, `select=` without `via="graphql"`, or a REST call missing the input that fills its URL. |
+| `RuntimeError` | The client is not running (`async with TestClient(app)`, or the `client` fixture). |
+
+To check which doors serve an action, ask:
+
+```python title="examples/memos/tests/test_doors.py"
+--8<-- "examples/memos/tests/test_doors.py:doors-for"
+```
+
+`doors_for(app, action)` answers the doors in `ALL_DOORS` order, so you can parametrize over only the
+doors that exist.
 
 ## GraphQL
 
-```python
-async def test_the_same_action_over_graphql(client: httpx.AsyncClient) -> None:
-    headers = await register(client, "ada@example.com", "Acme")
-    await client.post("/api/notebooks", json={"name": "Work"}, headers=headers)
+Pass `select=` to choose what to read. It is the selection set, for `via="graphql"` only, and it
+replaces the default:
 
-    response = await client.post(
-        "/graphql",
-        json={
-            "query": "mutation($id: Int!, $title: String!) { createNote(notebookId: $id, title: $title) { id title } }",
-            "variables": {"id": 1, "title": "Plan"},
-        },
-        headers=headers,
-    )
-    assert response.status_code == 200  # GraphQL answers 200 even when a field fails
-    assert response.json() == {"data": {"createNote": {"id": 1, "title": "Plan"}}}
+```python title="examples/memos/tests/test_doors.py"
+--8<-- "examples/memos/tests/test_doors.py:select"
 ```
 
-- GraphQL is `POST /graphql` with a JSON body holding `query` and optionally `variables`. The same
-  headers authenticate it.
-- Field and argument names are camelCase: `notebook_id` is `notebookId`. Actions that change data
-  are `Mutation` fields; reads are `Query` fields.
-- **The HTTP status is `200` whatever happens inside.** Look at `errors`, and at `data`, which is
-  `null` for the field that failed. A request GraphQL cannot even parse or validate (an unknown field,
-  a wrong variable type) is also `200`, with `extensions.code` of `bad_request`.
+To send a document of your own, use `client.graphql(document, variables)`. The variables are sent as you
+give them (camelCase names, JSON values), and the answer is the raw response body, with `data` and,
+when there are any, `errors`:
 
-## The error body
-
-Every refusal has one shape. Over REST it is the response body, with the HTTP status:
-
-```json
-{"error": {"code": "validation_error", "message": "Invalid input",
-           "details": [{"type": "missing", "loc": ["title"], "msg": "Field required"}]}}
+```python title="examples/memos/tests/test_doors.py"
+--8<-- "examples/memos/tests/test_doors.py:graphql-raw"
 ```
 
-Over GraphQL the same `code` is `errors[0].extensions.code`, the `message` is `errors[0].message`, and
-`extensions.details` is present for `validation_error`:
+Here the names are the schema's: `memo`, not `get_memo`, and `memoId` or `id`, not `memo_id`. To find an
+action's name in the schema without hardcoding it, ask `bast.graphql.root_field`:
 
-```python
-async def test_validation_error_over_rest(client: httpx.AsyncClient) -> None:
-    headers = await register(client, "ada@example.com", "Acme")
-    await client.post("/api/notebooks", json={"name": "Work"}, headers=headers)
-
-    response = await client.post("/api/notes", json={"notebook_id": 1}, headers=headers)
-
-    assert response.status_code == 422
-    error = response.json()["error"]
-    assert error["code"] == "validation_error"
-    assert error["message"] == "Invalid input"
-    assert error["details"] == [{"type": "missing", "loc": ["title"], "msg": "Field required"}]
-
-
-async def test_validation_error_over_graphql(client: httpx.AsyncClient) -> None:
-    headers = await register(client, "ada@example.com", "Acme")
-    await client.post("/api/notebooks", json={"name": "Work"}, headers=headers)
-
-    response = await client.post(
-        "/graphql",
-        json={"query": 'mutation { createNote(notebookId: 1, title: "") { id } }'},
-        headers=headers,
-    )
-
-    body = response.json()
-    assert body["data"] == {"createNote": None}
-    extensions = body["errors"][0]["extensions"]
-    assert extensions["code"] == "validation_error"
-    assert extensions["details"][0]["loc"] == ["title"]
-
-
-async def test_an_unknown_route_has_the_same_error_body(client: httpx.AsyncClient) -> None:
-    response = await client.get("/api/nothing-here")
-    assert response.status_code == 404
-    assert response.json() == {"error": {"code": "not_found", "message": "Not found", "details": None}}
-
-
-async def test_not_found_has_the_same_code_over_both_doors(client: httpx.AsyncClient) -> None:
-    headers = await register(client, "ada@example.com", "Acme")
-
-    rest = await client.get("/api/notes/99", headers=headers)
-    graphql = await client.post("/graphql", json={"query": "{ note(id: 99) { id } }"}, headers=headers)
-
-    assert rest.status_code == 404
-    assert graphql.status_code == 200  # the failure is in the body
-    assert graphql.json()["data"] == {"note": None}
-    assert rest.json()["error"]["code"] == graphql.json()["errors"][0]["extensions"]["code"] == "not_found"
-    assert rest.json()["error"]["message"] == graphql.json()["errors"][0]["message"] == "Note not found"
+```python title="examples/memos/tests/test_doors.py"
+--8<-- "examples/memos/tests/test_doors.py:root-field"
 ```
 
-The codes, and what produces each:
+It answers a `RootField` with the root (`query` or `mutation`), the field name and the argument names.
+It is the rule the schema builder and the client share. An input model field that REST accepts under an
+alias is found by that alias; the field's `bast.graphql.INPUT_KEY` metadata carries the key REST accepts.
 
-| `code` | REST status | Raised when |
-|---|---|---|
-| `unauthenticated` | 401 | Credentials are present but invalid or expired, or the account is inactive |
-| `forbidden` | 403 | A policy said no, or the caller is not a member of the organization named by the header |
-| `not_found` | 404 | The record does not exist, is in another organization, or a scope hides it; also an unknown route |
-| `validation_error` | 422 | The input is invalid, including a body that is not a JSON object and a bad organization header |
-| `method_not_allowed` | 405 | The path exists but not for that method (REST only; the response has an `Allow` header) |
-| `rate_limited` | 429 | The caller is over a [rate limit](../features/rate-limiting.md); `Retry-After` and `details: {"retry_after": n}` give the wait in seconds |
-| `busy` | 503 | The database could not give a lock in time, or the rate-limit store is down and a limit fails closed; `Retry-After: 1`. No `details` |
-| `bad_request` | 400 (Starlette's own) or 200 (GraphQL) | A request GraphQL refuses, such as an unknown field or a query that is too deep |
-| `internal_error` | 500 | Anything else. The message is always `Internal server error`; the real error is logged |
+## The tool door
 
-`details` is `null` unless the error has some: validation errors carry a list (pydantic's `type`,
-`loc`, `msg`) or an object keyed by field (`{"email": "Already registered"}`). Your own
-`InvalidInput("...", details={...})` fills it. See the [error reference](../reference/errors.md).
+`client.call(..., via="tool")` finds the tool for the action and calls it. Two methods give you the
+door as an MCP client sees it:
 
-!!! warning "Do not assert on the text of a 500"
-    A server error never shows its message, so a test that expects the cause in the body will fail by
-    design. To see the cause, run the action with `bast.run_action` (see
-    [Testing a Bast app](index.md#unit-test-an-action)): there the exception is raised as it is.
+- `await client.tools()` is `tools/list`: one definition (`name`, `description`, `inputSchema`, ...) per
+  tool.
+- `await client.tool(name, arguments)` calls the tool `name` with exactly these arguments, and answers a
+  `Result`. It does no lookup: a name the app does not have gets the door's own answer, not a
+  `LookupError`. It raises `LookupError` only when the app does not have the `mcp` feature.
+
+```python title="examples/memos/tests/test_doors.py"
+--8<-- "examples/memos/tests/test_doors.py:tool"
+```
+
+An action is a tool when it says `tool = True`, and a model's CRUD actions are tools when they are in
+`Meta.tools`; see [MCP](../features/mcp.md). The tool door takes the same credentials as the other
+doors: a user's access token or an API key. It also takes a
+[personal MCP token](../features/mcp-tokens.md), which only `/mcp` accepts: to test one, create it
+through its action and send it with `client.with_headers({"Authorization": f"Bearer {token}"})` and
+`via="tool"`.
+
+## Raw HTTP
+
+`client.rest` is an `httpx.AsyncClient` onto the app, in process. Use it for what is not an action:
+a health check, a signed file link, the OpenAPI document, or the exact status line.
+
+```python title="examples/memos/tests/test_doors.py"
+--8<-- "examples/memos/tests/test_doors.py:rest"
+```
+
+The client sends the caller's credentials and organization on every request. A header you give on one
+request wins over the caller's, so a test can send a deliberately wrong token:
+
+```python title="examples/memos/tests/test_acting.py"
+--8<-- "examples/memos/tests/test_acting.py:per-call-headers"
+```
+
+A system view (`as_system`) has no credentials to send, so `.rest`, `graphql`, `tool` and `tools` on
+one raise `ValueError`: it makes internal calls only. See
+[Auth, policies and tenancy](auth-and-tenancy.md).
+
+## The app's start-up runs
+
+`TestClient` runs the app's lifespan as a server does: its start-up before the first call, its shutdown
+when the client stops. If start-up fails, entering the client (`async with`, or the `client` fixture) raises `RuntimeError` with the reason.
+That is the difference from calling the app through a bare `httpx.ASGITransport`, which never runs it.
 
 ## Tips
 
-- **Assert the status and the `code`, and the `message` only when it is part of your contract.**
-  Messages can be reworded; codes are stable.
-- **Seed through the app, or through `bast.context`.** Sign up and `POST` for the flows a user can
-  do, and `async with bast.context(actor=bast.system("seed"), org=1):` for rows no endpoint creates.
-  See [Write scripts and seeds](../how-to/scripts-and-seeds.md).
-- **IDs start at 1 in a fresh database**, so `notebook_id: 1` is safe in a test that created one
-  notebook. Prefer the id from the response when a test creates several.
-- **One client, both doors.** To run a test through REST and then GraphQL, parametrize it on the
-  door and keep a small table of operations, as `tests/e2e/doors.py` in the repository does. That
-  file is Bast's own test helper, not an API; copy the idea, not the import.
+- **Seed with the client** (`client.users`, `client.orgs`, factories) rather than through the doors you
+  are not testing. A test that is about pinning a note should not depend on sign-up working. See
+  [Factories](factories.md).
+- **Seed outside the pipeline with `bast.context`** when you need a row no action creates:
+  `async with bast.context(actor=bast.system("seed"), org=1): ...`. See
+  [Write scripts and seeds](../how-to/scripts-and-seeds.md).
+- **Do not branch on the door inside a test.** If one door behaves differently, that is a finding. Give
+  it a test of its own, or leave the door out of the parametrization.
 
 ## Related
 
 - [Testing a Bast app](index.md)
 - [Auth, policies and tenancy](auth-and-tenancy.md)
-- [One action, REST and GraphQL](../how-to/rest-and-graphql.md)
+- [Errors](../reference/errors.md)
+- [REST and GraphQL doors](../architecture/doors.md)
+- [Testing reference](../reference/testing.md)

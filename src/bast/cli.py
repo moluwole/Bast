@@ -757,6 +757,10 @@ _PROJECT_FILES = (
     ("policies/__init__.py.tmpl", "policies/__init__.py"),
     ("env.example.tmpl", ".env.example"),
     ("gitignore.tmpl", ".gitignore"),
+    ("pytest.ini.tmpl", "pytest.ini"),
+    ("tests/__init__.py.tmpl", "tests/__init__.py"),
+    ("tests/conftest.py.tmpl", "tests/conftest.py"),
+    ("tests/test_health.py.tmpl", "tests/test_health.py"),
 )
 
 

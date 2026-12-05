@@ -250,6 +250,10 @@ queued with a `delay`, or waiting out a retry's backoff, is not due until its ti
 rather than answering "0 jobs" for a queue it could not reach. It needs the `jobs` feature and the
 app built; with `QUEUE_DRIVER=redis` it works too, but a worker is the usual way.
 
+In a pytest suite, use `bast.testing`'s `JobsFake` instead: it runs every queue, the jobs those jobs
+queue too, and fails the test when a job ends failed or denied. See
+[Testing jobs, mail and storage](../testing/jobs-mail-storage.md#jobs).
+
 ## Signed jobs, and rotating `APP_KEY`
 
 With `APP_KEY` set, every queued job is signed (HMAC-SHA256, with a key derived from `APP_KEY`), and

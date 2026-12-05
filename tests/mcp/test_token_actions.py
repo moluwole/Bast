@@ -183,6 +183,14 @@ async def test_revoke_my_token(shop: Bast, world: World) -> None:
     assert await rows(id=mine) == []
 
 
+async def test_revoke_only_in_the_tokens_organization(shop: Bast, world: World) -> None:
+    """Ada, acting in organization B, cannot revoke her own organization-A token."""
+    in_a = (await create(shop, user(world.ada, world.org_a))).json()["id"]
+    refused = await revoke(shop, user(world.ada, world.org_b), in_a)
+    assert refused.json()["error"]["code"] == "not_found", refused.text
+    assert [row.id for row in await rows(id=in_a)] == [in_a]
+
+
 async def test_token_actions_are_audited(shop: Bast, world: World) -> None:
     headers = user(world.ada, world.org_a)
     made = (await create(shop, headers, name="audited")).json()

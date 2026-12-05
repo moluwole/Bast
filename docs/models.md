@@ -148,6 +148,11 @@ class Tag(Model):
 | `hidden=True` | Never returned, never usable as a list filter, and redacted from audit records ([`audit`](features/audit.md)), but usable in code. A hidden field is also read-only: the generated create and update refuse it (a `422` on REST, an unknown argument on GraphQL), so a client cannot overwrite a hash or secret. For a value the client sends but must never read back, such as a PIN, write `hidden=True, read_only=False` |
 | `requires="feature"` | The field only exists when that feature is on |
 
+**A hidden field needs a default or `| None` when the model exposes `create`.** A hidden field is
+read-only, and clients cannot send a read-only field, so create would have nothing to fill it with.
+Without one, the app refuses to start with a `ConfigurationError` that names the field. Give it a
+default or `| None`, or declare it `read_only=False` if clients should send it.
+
 **A unique or indexed `str` needs `max_length`.** This holds on every database, because MySQL limits
 the length of a key. Without it, the app refuses to start:
 

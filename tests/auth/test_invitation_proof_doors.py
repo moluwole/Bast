@@ -17,7 +17,7 @@ from starlette.datastructures import Headers
 
 from bast import Bast, Settings
 from bast._context import context
-from bast.auth import User, hash_password, issue_access_token, new_opaque_token
+from bast.auth import ApiKey, User, hash_password, issue_access_token, new_api_key, new_opaque_token
 from bast.mcp.door import call_tool
 from bast.organizations import AcceptInvitation, Invitation, Membership, Organization
 from tests.support.mcp import body, error
@@ -148,6 +148,44 @@ async def test_rest_signed_in_as_alice_accepts(client: httpx.AsyncClient, world:
     response = await _rest(client, {"token": world.token}, _alice_bearer(world))
     assert response.status_code == 200, response.text
     assert await _membership_role(world) == "admin"
+
+
+async def test_rest_new_account_with_a_short_password_is_refused(client: httpx.AsyncClient, world: World) -> None:
+    plaintext, token_hash = new_opaque_token()
+    async with context(actor=SYSTEM, org=None):
+        await Invitation(
+            organization_id=world.org,
+            email="new@example.com",
+            role="member",
+            token_hash=token_hash,
+            expires_at=datetime.now(UTC) + timedelta(days=1),
+        ).save()
+    response = await _rest(client, {"token": plaintext, "password": "short", "name": "New"})
+    assert response.status_code == 422, response.text
+    assert response.json()["error"]["details"] == {"password": "Must be at least 12 characters"}
+    async with context(actor=SYSTEM, org=None):
+        assert await User.where(email="new@example.com").count() == 0
+
+
+async def test_rest_another_users_bearer_is_not_proof(client: httpx.AsyncClient, world: World) -> None:
+    async with context(actor=SYSTEM, org=None):
+        bob = User(email="bob@example.com", password_hash=hash_password(PASSWORD), name="Bob")
+        await bob.save()
+    response = await _rest(client, {"token": world.token}, {"Authorization": f"Bearer {issue_access_token(bob.id)}"})
+    assert response.status_code == 422, response.text
+    assert response.json()["error"]["message"] == MISSING_PROOF
+    assert await _unspent(world)
+
+
+async def test_rest_api_key_is_not_proof(client: httpx.AsyncClient, world: World) -> None:
+    """The REST door takes an API key in `X-API-Key` (not as a bearer); an API key is no one's sign-in."""
+    plain, prefix, secret_hash = new_api_key()
+    async with context(actor=SYSTEM, org=None):
+        await ApiKey(name="ci", prefix=prefix, secret_hash=secret_hash, role="admin", organization_id=world.org).save()
+    response = await _rest(client, {"token": world.token}, {"X-API-Key": plain})
+    assert response.status_code == 422, response.text
+    assert response.json()["error"]["message"] == MISSING_PROOF
+    assert await _unspent(world)
 
 
 async def test_rest_signed_out_token_is_not_proof(client: httpx.AsyncClient, world: World) -> None:

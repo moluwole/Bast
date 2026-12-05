@@ -5,8 +5,10 @@ with secrets redacted, events). Invitation tokens appear only in mail; the datab
 sha256 hashes.
 """
 
-from datetime import timedelta
-from typing import Any, Final
+from datetime import datetime, timedelta
+from typing import Any, Final, cast
+
+from sqlalchemy import CursorResult, update
 
 from bast._context import Context
 from bast.actions import Action
@@ -76,15 +78,20 @@ async def _proven(ctx: Context, user: User, password: str | None) -> User:
     no one's sign-in), and being signed in as another account is not. Otherwise the account's password is.
     As in Login, the user row is then locked and the password counts only if the locked row still has the
     hash just verified and is still active: a password reset (or a deactivation) committed during the slow
-    verification means the password no longer proves anything. The invitation row is already locked, so
-    the user row is locked last, as on every other path."""
+    verification means the password no longer proves anything. A session is re-checked the same way: the
+    account deactivated meanwhile is refused (as missing proof). The invitation row is already locked, so the
+    user row is locked last, as on every other path."""
+    missing = InvalidInput(
+        "This invitation is for an existing account: sign in as that account, or send its password",
+        details={"password": "Sign in as the invited account, or send its password"},
+    )
     if user_id_of(ctx.actor) == user.id:
-        return user
+        signed_in = await locked_user(ctx, user.id)
+        if signed_in is None or not signed_in.is_active:
+            raise missing
+        return signed_in
     if password is None:
-        raise InvalidInput(
-            "This invitation is for an existing account: sign in as that account, or send its password",
-            details={"password": "Sign in as the invited account, or send its password"},
-        )
+        raise missing
     verified_hash = user.password_hash
     incorrect = InvalidInput("Incorrect password", details={"password": "Incorrect password"})
     if not await verify_password_async(password, verified_hash):
@@ -93,6 +100,20 @@ async def _proven(ctx: Context, user: User, password: str | None) -> User:
     if locked is None or locked.password_hash != verified_hash or not locked.is_active:
         raise incorrect
     return locked
+
+
+async def _spend(ctx: Context, invitation: Invitation, now: datetime) -> None:
+    """Mark `invitation` accepted, only if it still is not: before anything else is written.
+
+    The row lock makes a concurrent accept wait and then read the invitation as accepted; this guard covers
+    databases without row locks (SQLite), where the loser is refused here and writes nothing (as ConfirmEmail
+    spends its link)."""
+    table = Invitation.__table__
+    spent = await ctx.session.execute(
+        update(table).where(table.c.id == invitation.id, table.c.accepted_at.is_(None)).values(accepted_at=now)
+    )
+    if cast(CursorResult[Any], spent).rowcount != 1:
+        raise InvalidInput("Invalid or expired invitation", details={"token": "Invalid or expired"})
 
 
 class AcceptInvitation(Action):
@@ -122,6 +143,7 @@ class AcceptInvitation(Action):
             raise InvalidInput("This account is disabled", details={"token": "Account disabled"})
         if user is not None:
             user = await _proven(ctx, user, password)
+            created = False
         else:
             if password is None or name is None:
                 given = (("password", password), ("name", name))
@@ -133,16 +155,18 @@ class AcceptInvitation(Action):
                     details={"password": f"Must be at least {MIN_PASSWORD_LENGTH} characters"},
                 )
             # The invitation was mailed to this address and its token presented: the address is proven, and the
-            # account is made with it.
+            # account is made with it (saved once the invitation is spent; hashed before, off the write lock).
             user = User(
                 email=invitation.email, password_hash=await hash_new_password(password), name=name, email_verified=True
             )
+            created = True
+        # Spent before anything else is written: a concurrent accept that lost is refused here.
+        await _spend(ctx, invitation, now)
+        if created:
             await user.save()
         organization_id = invitation.organization_id
         if await Membership.where(user_id=user.id, organization_id=organization_id).first() is None:
             await Membership(user_id=user.id, organization_id=organization_id, role=invitation.role).save()
-        invitation.accepted_at = now
-        await invitation.save()
         return {"ok": True, "organization_id": organization_id}
 
 

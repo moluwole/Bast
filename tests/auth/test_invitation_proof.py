@@ -5,11 +5,13 @@ may have changed hands: the token alone must not hand them the invitation's memb
 proves control by being signed in as the account, or by sending its password. A refusal writes nothing.
 """
 
+import asyncio
 from typing import Any
 
 import pytest
 
 from bast._context import Actor, context, system
+from bast.audit import REDACTED, AuditEntry
 from bast.auth import User, decode_access_token, hash_password, hash_token, verify_password
 from bast.auth.actions import Login, RequestPasswordReset, ResetPassword
 from bast.database import Database
@@ -281,3 +283,63 @@ async def test_login_still_works_after_a_refusal(database: Database) -> None:
     _, _, token = await _invite()
     await _refused({"token": token, "password": "a different long password", "name": "Alice"}, INCORRECT)
     assert "access_token" in await run(Login, {"email": ALICE, "password": PASSWORD})
+
+
+async def test_agent_and_system_actors_are_not_proof(database: Database) -> None:
+    alice_id = await _registered()
+    _, org_id, token = await _invite()
+    await _refused({"token": token}, MISSING_PROOF, actor=Actor(type="agent", id=str(alice_id)))
+    await _refused({"token": token}, MISSING_PROOF, actor=SYSTEM)
+    await _nothing_written(alice_id, org_id, token)
+
+
+async def test_session_path_rechecks_the_account_under_lock(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Signed in as the account, but it is deactivated (committed elsewhere) after the caller check and before
+    the user row is locked: the session no longer proves control, and nothing is written."""
+    alice_id = await _registered()
+    _, org_id, token = await _invite()
+    real_locked_user = organization_actions.locked_user
+
+    async def deactivated_then_locked(ctx: Any, user_id: int) -> User | None:
+        async with context(actor=SYSTEM, org=None):
+            user = await User.find_or_fail(alice_id)
+            user.is_active = False
+            await user.save()
+        return await real_locked_user(ctx, user_id)
+
+    monkeypatch.setattr(organization_actions, "locked_user", deactivated_then_locked)
+    await _refused({"token": token}, MISSING_PROOF, actor=user_actor(alice_id))
+    await _nothing_written(alice_id, org_id, token)
+
+
+async def test_concurrent_accepts_spend_the_invitation_once(database: Database) -> None:
+    """Two accepts of one invitation at once (both with the right password): one succeeds, the other is refused
+    as a spent invitation, and there is a single membership."""
+    alice_id = await _registered()
+    _, org_id, token = await _invite()
+    payload = {"token": token, "password": PASSWORD}
+    results = await asyncio.gather(
+        run(AcceptInvitation, payload), run(AcceptInvitation, payload), return_exceptions=True
+    )
+    assert sorted(type(result).__name__ for result in results) == ["InvalidInput", "dict"], results
+    [refusal] = [result for result in results if isinstance(result, BaseException)]
+    assert isinstance(refusal, InvalidInput) and str(refusal) == "Invalid or expired invitation"
+    assert _ok(org_id) in results
+    async with context(actor=SYSTEM, org=None):
+        assert await Membership.where(user_id=alice_id, organization_id=org_id).count() == 1
+
+
+async def test_audit_redacts_password_and_token(database: Database) -> None:
+    await _registered()
+    _, _, token = await _invite()
+    await _refused({"token": token, "password": "a wrong passphrase"}, INCORRECT)
+    await run(AcceptInvitation, {"token": token, "password": PASSWORD})
+    async with context(actor=SYSTEM, org=None):
+        entries = await AuditEntry.where(action="accept_invitation").order_by("id").get()
+    assert [entry.outcome for entry in entries] == ["failed", "succeeded"]
+    for entry in entries:
+        assert entry.inputs["password"] == REDACTED and entry.inputs["token"] == REDACTED
+        for secret in (token, PASSWORD, "a wrong passphrase"):
+            assert secret not in repr(entry.inputs)

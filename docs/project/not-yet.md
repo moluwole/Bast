@@ -44,8 +44,6 @@ that people ask about:
 - Jobs have no priorities. Delivery is at least once. The Redis queue needs one Redis or Valkey 7+
   server, not a cluster.
 - GraphQL has depth, root-field and relation-load limits, and no finer cost analysis.
-- `field(hidden=True)` keeps a field out of outputs and list filters. A model exposed for create or
-  update still accepts it as input.
 - A key cannot be rotated without invalidating tokens, queued jobs and storage links: see
   [Configuration and secrets](../deployment/configuration.md#rotating-app_key).
 - Bast 2 is `2.0.0.dev0`, not on PyPI, and may change before 2.0.0.

@@ -15,6 +15,21 @@ the [quickstart](docs/quickstart.md) shows.
 
 ## Unreleased
 
+### `field(hidden=True)` is no longer accepted as input
+
+**Likelihood of impact: low.** A hidden field is now read-only unless you declare it
+`read_only=False`. The generated create and update, and `Model.input_model()`, no longer take it: a
+client that sends one gets a `422` (`validation_error`) on REST, and GraphQL answers with an error
+because the argument does not exist. Your own code can still set it.
+
+- A model exposed for `create` that has a hidden field with no default, and that is not `| None`,
+  now refuses to start with a `ConfigurationError`: a read-only field needs a default, since
+  clients cannot send it. Give the field a default or `| None`.
+- If clients are meant to send the value but never read it back (a PIN, a webhook secret), write
+  `field(hidden=True, read_only=False)`. That is the explicit opt-in for a write-only field.
+- `field(hidden=True, read_only=True)` keeps working and needs no change; the `read_only=True` is now
+  redundant.
+
 ### `DATABASE_URL` needs `@`, `#` and `?` percent-encoded on server databases
 
 **Likelihood of impact: low.** On PostgreSQL, MySQL, MariaDB and SQL Server, start-up now refuses a

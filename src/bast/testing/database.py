@@ -15,7 +15,9 @@ Postgres, MySQL and MariaDB. SQL Server is not supported under xdist yet: run it
 SQLAlchemy and pytest are imported when a function needs them, so importing this module costs nothing.
 """
 
+import contextlib
 import os
+import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
@@ -41,6 +43,9 @@ URL_VARIABLES: Final = ("BAST_TEST_DATABASE_URL", "TEST_DATABASE_URL")
 ALLOW_ANY_DATABASE: Final = "BAST_TEST_ALLOW_ANY_DATABASE"
 """Set to "1" to let the tests empty a server database whose name has no `test` in it."""
 
+_TEST_WORD: Final = re.compile(r"(?:^|(?<=[_.\-0-9]))(?:testing|tests|test)(?=$|[_.\-0-9])", re.IGNORECASE)
+"""`test`, `tests` or `testing` as a word of a database name."""
+
 _UNREADABLE_URL: Final = "The test database URL could not be read as a SQLAlchemy URL (not shown: it may hold a password)"
 
 
@@ -59,19 +64,26 @@ test_database_url.__test__ = False  # pyright: ignore[reportFunctionMemberAccess
 def check_safe_to_empty(url: str) -> None:
     """Raise RuntimeError unless the tests may empty the database `url` names.
 
-    A server database may be emptied only when its name contains `test` (any case), or when
+    A server database may be emptied only when its name has the word `test`, `tests` or `testing` in
+    it (any case): the whole name, or bounded by its start or end, `_`, `-`, `.` or a digit, so
+    `bast_test`, `test_app` and `app-tests-2` pass and `latest` or `contest` do not. Or when
     `BAST_TEST_ALLOW_ANY_DATABASE=1`. This is what stops a leaked `DATABASE_URL` from wiping a real
-    database. A SQLite URL always passes. The error names the database, never the URL or its password."""
-    parsed = _parse(url)
+    database. A SQLite URL always passes. The error names the database, never the URL or its password.
+    `empty_tables` and `drop_tables` check it themselves."""
+    _check_safe(_parse(url))
+
+
+def _check_safe(parsed: "URL") -> None:
     if parsed.get_backend_name() == "sqlite":
         return
     name = parsed.database or ""
-    if "test" in name.lower() or os.environ.get(ALLOW_ANY_DATABASE) == "1":
+    if _TEST_WORD.search(name) or os.environ.get(ALLOW_ANY_DATABASE) == "1":
         return
     shown = repr(name) if name else "with no name"
     raise RuntimeError(
-        f"Refusing to empty the {parsed.get_backend_name()} database {shown}: its name has no 'test' in it, so it "
-        f"may be a real database. Point BAST_TEST_DATABASE_URL at a test database, or set {ALLOW_ANY_DATABASE}=1."
+        f"Refusing to empty the {parsed.get_backend_name()} database {shown}: its name does not have test, tests or "
+        "testing in it as a word (the whole name, or next to _, -, . or a digit), so it may be a real database. "
+        f"Point BAST_TEST_DATABASE_URL at a test database, or set {ALLOW_ANY_DATABASE}=1."
     )
 
 
@@ -84,15 +96,18 @@ async def create_tables(engine: "AsyncEngine") -> None:
 
 
 async def drop_tables(engine: "AsyncEngine") -> None:
-    """Drop every table of the configured model registry."""
+    """Drop every table of the configured model registry, once the guard (`check_safe_to_empty`) allows it."""
     from bast.models import registry
+
+    _check_safe(engine.url)
 
     async with engine.begin() as conn:
         await conn.run_sync(registry.metadata.drop_all)
 
 
 async def empty_tables(engine: "AsyncEngine") -> None:
-    """Delete every row of every table of the configured model registry, and start ids again at 1.
+    """Delete every row of every table of the configured model registry, and start ids again at 1, once
+    the guard (`check_safe_to_empty`) allows it.
 
     - Postgres: one `TRUNCATE ... RESTART IDENTITY CASCADE`.
     - MySQL and MariaDB: `DELETE` and `AUTO_INCREMENT = 1` per table, foreign key checks off meanwhile.
@@ -101,6 +116,7 @@ async def empty_tables(engine: "AsyncEngine") -> None:
     - SQLite: `DELETE`, children first, and `sqlite_sequence` when it exists."""
     from bast.models import registry
 
+    _check_safe(engine.url)
     tables = list(reversed(registry.metadata.sorted_tables))  # children before parents
     if not tables:
         return
@@ -143,20 +159,25 @@ def _empty(conn: "Connection", tables: "list[Table]") -> None:
 
 def _empty_mysql(conn: "Connection", tables: "list[Table]") -> None:
     """MySQL and MariaDB: `ALTER TABLE` commits as it goes, so the session's foreign key checks are
-    turned off around the whole run, and on again before the connection goes back to the pool."""
+    turned off around the whole run, and on again before the connection goes back to the pool.
+
+    On a failure nothing more is sent: the connection (which may still have the checks off, or be
+    dead) is invalidated so the pool never hands it out again, and the original error is raised."""
     from sqlalchemy import text
 
     preparer = conn.dialect.identifier_preparer
-    conn.execute(text("SET FOREIGN_KEY_CHECKS = 0"))
     try:
+        conn.execute(text("SET FOREIGN_KEY_CHECKS = 0"))
         for table in tables:
             name = preparer.format_table(table)
             conn.execute(text(f"DELETE FROM {name}"))
             conn.execute(text(f"ALTER TABLE {name} AUTO_INCREMENT = 1"))
-        conn.commit()
-    finally:
         conn.execute(text("SET FOREIGN_KEY_CHECKS = 1"))
         conn.commit()
+    except BaseException:
+        with contextlib.suppress(Exception):
+            conn.invalidate()
+        raise
 
 
 def worker_database_url(url: str, worker: str) -> str:

@@ -7,16 +7,16 @@ import asyncio
 import os
 import subprocess
 import sys
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
 import pytest
-from sqlalchemy import Table, func, insert, select
+from sqlalchemy import Table, event, func, insert, select
 from sqlalchemy.engine import make_url
-from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 
 from bast.database.engine import create_engine
 from bast.testing.database import (
@@ -62,6 +62,69 @@ def test_guard_refuses_non_test_database_name(monkeypatch: pytest.MonkeyPatch) -
         check_safe_to_empty("postgresql+asyncpg://u@h/production")
     monkeypatch.setenv("BAST_TEST_ALLOW_ANY_DATABASE", "1")
     check_safe_to_empty("postgresql+asyncpg://u@h/production")
+
+
+@pytest.mark.parametrize("name", ["bast_test", "test_app", "app-tests-2", "testing", "TEST", "shop.test", "test2", "Shop_Testing"])
+def test_guard_accepts_test_as_a_word(name: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("BAST_TEST_ALLOW_ANY_DATABASE", raising=False)
+    check_safe_to_empty(f"postgresql+asyncpg://u@h/{name}")
+
+
+@pytest.mark.parametrize("name", ["latest", "contest", "attestations", "production", "testy", "pretest"])
+def test_guard_refuses_test_inside_another_word(name: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("BAST_TEST_ALLOW_ANY_DATABASE", raising=False)
+    with pytest.raises(RuntimeError, match="test, tests or testing"):
+        check_safe_to_empty(f"postgresql+asyncpg://u@h/{name}")
+
+
+@pytest.mark.parametrize("operation", [empty_tables, drop_tables])
+async def test_destructive_operations_check_the_guard_before_connecting(
+    operation: Callable[[AsyncEngine], Awaitable[None]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("BAST_TEST_ALLOW_ANY_DATABASE", raising=False)
+    production = create_async_engine("postgresql+asyncpg://u:s3cret-pw@unreachable.invalid/production")
+    connected: list[object] = []
+    event.listen(production.sync_engine, "connect", lambda *args: connected.append(args))  # pyright: ignore[reportUnknownLambdaType]
+    try:
+        with pytest.raises(RuntimeError, match="production") as refused:
+            await operation(production)
+    finally:
+        await production.dispose()
+    assert "s3cret-pw" not in str(refused.value)
+    assert connected == []
+
+
+class _DyingConnection:
+    """A MySQL connection that fails at the first DELETE."""
+
+    def __init__(self) -> None:
+        from sqlalchemy.dialects import mysql
+
+        self.dialect = mysql.dialect()
+        self.statements: list[str] = []
+        self.invalidated = False
+
+    def execute(self, statement: Any) -> None:
+        self.statements.append(str(statement))
+        if str(statement).startswith("DELETE"):
+            raise ConnectionError("server has gone away")
+
+    def commit(self) -> None:
+        self.statements.append("COMMIT")
+
+    def invalidate(self) -> None:
+        self.invalidated = True
+
+
+def test_mysql_reset_failure_keeps_the_error_and_drops_the_connection() -> None:
+    from bast.models import registry
+    from bast.testing.database import _empty_mysql  # pyright: ignore[reportPrivateUsage]
+
+    conn = _DyingConnection()
+    with pytest.raises(ConnectionError, match="gone away"):
+        _empty_mysql(conn, list(registry.metadata.sorted_tables))  # type: ignore[arg-type]
+    assert conn.invalidated
+    assert conn.statements[-1].startswith("DELETE")  # nothing more was sent on the broken connection
 
 
 def test_guard_never_shows_an_unreadable_url(monkeypatch: pytest.MonkeyPatch) -> None:

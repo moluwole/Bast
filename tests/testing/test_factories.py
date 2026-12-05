@@ -1,5 +1,6 @@
 """Model factories: build and create records with sequences, sub-factories and callable defaults."""
 
+from datetime import UTC, datetime
 from decimal import Decimal
 
 import pytest
@@ -187,15 +188,46 @@ def test_a_function_defined_elsewhere_is_a_computed_default() -> None:
     assert ElsewhereFactory.build().email == "made@x.test"
 
 
-def test_overrides_are_limited_to_fields_and_belongs_to_relations() -> None:
-    for name in ("id", "created_at", "updated_at"):
-        with pytest.raises(TypeError, match=name):
-            CustomerFactory.build(**{name: 1})
+def test_overrides_are_limited_to_fields_belongs_to_relations_and_base_columns() -> None:
     with pytest.raises(TypeError, match="items"):  # a has-many relation
         OrderFactory.build(items=[])
     assert OrderFactory.build(customer_id=7).customer_id == 7
     parent = CustomerFactory.build()
     assert OrderFactory.build(customer=parent).customer is parent
+
+
+def test_base_columns_can_be_overridden() -> None:
+    assert CustomerFactory.build(id=42).id == 42
+    stamp = datetime(2020, 1, 2, 3, 4, 5, tzinfo=UTC)
+    customer = CustomerFactory.build(created_at=stamp, updated_at=stamp)
+    assert (customer.created_at, customer.updated_at) == (stamp, stamp)
+
+
+async def test_create_keeps_a_created_at_override(database: Database) -> None:
+    org = await make_org()
+    stamp = datetime(2020, 1, 2, 3, 4, 5, tzinfo=UTC)
+    customer = await CustomerFactory.create(org=org, created_at=stamp)
+    assert customer.created_at == stamp
+    async with bast.context(actor=bast.system("test"), org=org):
+        found = await Customer.find_or_fail(customer.id)
+    assert found.created_at == stamp
+
+
+def test_a_method_named_like_a_field_is_refused() -> None:
+    with pytest.raises(TypeError, match="use a lambda or a function defined outside the class"):
+
+        class MethodFactory(Factory[Customer]):
+            name = "Grace"
+
+            def email(self) -> str:
+                return "x@x.test"
+
+    with pytest.raises(TypeError, match="nickname"):
+
+        class ClassMethodFactory(Factory[Customer]):
+            @classmethod
+            def nickname(cls) -> str:
+                return "n"
 
 
 async def test_org_scoped_model_without_org_raises(database: Database) -> None:

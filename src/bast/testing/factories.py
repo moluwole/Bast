@@ -17,7 +17,8 @@ A default is a plain value (copied for each record), a `Sequence`, a `SubFactory
 callable taking a read-only mapping of the fields resolved so far, in declaration order: a callable
 class attribute (a lambda, or a function defined elsewhere) is always a computed default. Methods
 written in the factory body (`def`, `@classmethod`, `@staticmethod`, `@property`) are helpers, not
-defaults. Overrides replace the defaults and are used as given. A name that is no field or belongs-to
+defaults, and one named like a field is a TypeError. Overrides replace the defaults and are used as
+given; they may also set `id`, `created_at` and `updated_at`. A name that is no field or belongs-to
 relation of the model is a TypeError, at class definition for the defaults and at the call for the
 overrides. No data library
 is involved: values come from sequences and callables you write.
@@ -71,17 +72,22 @@ class Factory[M: Model]:
         model = _model_of(cls)
         cls._model = model
         cls._count = 0
+        allowed, relations = _settable(model)
         declared: dict[str, Any] = {}
         for klass in reversed(cls.__mro__):
             if klass is not Factory and issubclass(klass, Factory):
                 owner = cast(type, klass)
-                declared.update(
-                    {name: value for name, value in vars(owner).items() if not name.startswith("_") and not _is_helper(owner, value)}
-                )
+                for name, value in vars(owner).items():
+                    if name.startswith("_"):
+                        continue
+                    if not _is_helper(owner, value):
+                        declared[name] = value
+                    elif name in allowed:
+                        raise TypeError(
+                            f"{owner.__name__}.{name}: a method named like {model.__name__}'s field is not a default: "
+                            "use a lambda or a function defined outside the class"
+                        )
         cls._declared = declared
-        info = model.__bast__
-        relations = {name for name, relation in info.declared_relations.items() if relation.kind == "belongs_to"}
-        allowed = set(info.declared_fields) | relations
         for name, value in declared.items():
             if name not in allowed:
                 raise TypeError(f"{cls.__name__}.{name}: {model.__name__} has no field or relation {name!r}")
@@ -155,9 +161,8 @@ class Factory[M: Model]:
 
     @classmethod
     def _check_overrides(cls, overrides: Mapping[str, Any]) -> None:
-        info = cls._model.__bast__
-        allowed = set(info.declared_fields) | {name for name, relation in info.declared_relations.items() if relation.kind == "belongs_to"}
-        unknown = sorted(set(overrides) - allowed)
+        allowed, _ = _settable(cls._model)
+        unknown = sorted(set(overrides) - allowed - BASE_COLUMNS)
         if unknown:
             raise TypeError(f"{cls._model.__name__} has no field or belongs-to relation {', '.join(unknown)}")
 
@@ -175,6 +180,19 @@ class Factory[M: Model]:
 class _Override:
     def __init__(self, value: Any) -> None:
         self.value = value
+
+
+BASE_COLUMNS: frozenset[str] = frozenset({"id", "created_at", "updated_at"})
+"""Columns every model has: an override may set them, a factory default may not."""
+
+
+def _settable(model: type[Model]) -> tuple[set[str], set[str]]:
+    """What a factory default may name (the model's declared fields, `<relation>_id` columns included,
+    and its belongs-to relations), and the belongs-to relations alone. Overrides may also name
+    `BASE_COLUMNS`."""
+    info = model.__bast__
+    relations = {name for name, relation in info.declared_relations.items() if relation.kind == "belongs_to"}
+    return set(info.declared_fields) | relations, relations
 
 
 def _is_helper(klass: type, value: Any) -> bool:

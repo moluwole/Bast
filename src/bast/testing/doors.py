@@ -235,8 +235,13 @@ async def call_internal(
             spec, dict(inputs), actor=actor, organization_id=organization_id, via="internal", render=to_jsonable
         )
     except BastError as exc:
-        return Result(via="internal", error=exc.code, message=exc.message, details=error_details(exc), status=exc.status)
+        return internal_error(exc)
     return Result(via="internal", data=data)
+
+
+def internal_error(exc: BastError) -> Result:
+    """`exc` as an internal error `Result`: its code, its own message, REST's status and details."""
+    return Result(via="internal", error=exc.code, message=exc.message, details=error_details(exc), status=exc.status)
 
 
 # --- shared ----------------------------------------------------------------------------------------

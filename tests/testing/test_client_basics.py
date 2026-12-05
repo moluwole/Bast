@@ -62,7 +62,7 @@ async def test_rest_requests_carry_the_caller_headers(settings: Settings, fresh_
     app.routes.append(Route("/echo", echo))
 
     class AsAlice(TestClient):
-        def _headers(self) -> dict[str, str]:
+        async def _headers(self) -> dict[str, str]:
             return {"X-Caller": "alice"}
 
     async with TestClient(app) as anonymous:

@@ -267,6 +267,25 @@ async def test_oversized_body_is_still_413(toolbox: Bast, declared: bool) -> Non
     assert (response.status_code, response.text) == (413, "Request body too large")
 
 
+@pytest.mark.parametrize("app_url", ["not a url", "http://localhost:99999", "ftp://x"])
+@pytest.mark.parametrize("origin", ["null", "garbage", "file://", "match"])
+async def test_origin_check_fails_closed_without_a_valid_app_url(
+    settings: Settings, fresh_process: None, app_url: str, origin: str
+) -> None:
+    """An APP_URL with no origin of its own matches no Origin, not even one just as unparsable (`null` from a
+    sandboxed iframe or a file: page) or the APP_URL itself: every request carrying an Origin is refused."""
+    app = build_toolbox(settings.model_copy(update={"app_url": app_url}))
+    payload, headers = _post_list()
+    headers["Origin"] = app_url if origin == "match" else origin
+    async with running(app), http(app) as client:
+        refused = await client.post(PATH, json=payload, headers=headers)
+        del headers["Origin"]
+        served = await client.post(PATH, json=payload, headers=headers)
+    assert refused.status_code == 403, refused.text
+    assert refused.json() == {"error": {"code": "forbidden", "message": "Origin not allowed", "details": None}}
+    assert served.status_code == 200, served.text
+
+
 async def test_unknown_tool_is_a_tool_error(toolbox: Bast) -> None:
     result = await call_tool("hidden", {}, NO_HEADERS, toolbox.settings)
     assert result.is_error is True

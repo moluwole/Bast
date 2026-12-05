@@ -120,9 +120,10 @@ class McpDoor:
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         origin = Headers(scope=scope).get("origin")
-        if origin is not None and _origin(origin) != self._origin:
+        if origin is not None and (self._origin is None or _origin(origin) != self._origin):
             # A browser page on another origin (DNS rebinding, a malicious page aimed at a local app): refused
-            # before anything else. A request with no Origin (any non-browser client) is served.
+            # before anything else, failing closed: with no origin of its own (APP_URL not an http(s) URL with a
+            # host) the app matches no Origin at all. A request with no Origin (any non-browser client) is served.
             await json_response(error_body("forbidden", "Origin not allowed"), 403)(scope, receive, send)
             return
         if scope["method"] != "POST":

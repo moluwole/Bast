@@ -8,6 +8,7 @@ from typing import Any
 
 import httpx
 import pytest
+from pydantic import SecretStr
 
 from bast import Bast, ConfigurationError, Middleware, Settings
 from bast import app as bast_app
@@ -156,6 +157,25 @@ async def test_feature_door_is_matched_when_served() -> None:
         assert "x-tag-m" not in (await c.get("/health")).headers
 
 
+async def test_health_door_is_matched_exactly() -> None:
+    app = build(middleware=[Middleware(Tag, name="h", doors=("health",))])
+    async with client_for(app) as c:
+        assert (await c.get("/health")).headers.get("x-tag-h") == "1"
+        assert "x-tag-h" not in (await c.get("/healthz")).headers
+        assert "x-tag-h" not in (await c.post("/api/quote", json=QUOTE)).headers
+
+
+async def test_storage_door_is_matched_by_prefix(tmp_path: Path) -> None:
+    settings = Settings(app_key=SecretStr("middleware-tests-secret-key-at-least-32-bytes"), storage_root=str(tmp_path))
+    app = Bast(
+        modules=[BARE], features=["storage"], settings=settings, middleware=[Middleware(Tag, name="s", doors=("storage",))]
+    )
+    async with client_for(app) as c:
+        assert (await c.get("/storage/local/a.txt")).headers.get("x-tag-s") == "1"  # refused unsigned, but seen
+        assert "x-tag-s" not in (await c.get("/storagex")).headers
+        assert "x-tag-s" not in (await c.get("/health")).headers
+
+
 @pytest.mark.parametrize("doors", [("rest", 1), (["rest"],)])
 def test_non_string_door_is_refused(doors: tuple[Any, ...]) -> None:
     with pytest.raises(ConfigurationError, match="Tag"):
@@ -216,14 +236,36 @@ def test_non_callable_cls_is_refused() -> None:
 
 
 def test_failing_constructor_raises_at_build() -> None:
-    with pytest.raises(RuntimeError, match="cannot build"):
+    with pytest.raises(ConfigurationError, match="Unbuildable.*failed to build: cannot build") as raised:
         build(middleware=[Unbuildable])
+    assert isinstance(raised.value.__cause__, RuntimeError)
 
 
 def test_failing_feature_constructor_raises_at_build(monkeypatch: pytest.MonkeyPatch) -> None:
     with_feature_middleware(monkeypatch, Middleware(Unbuildable))
-    with pytest.raises(RuntimeError, match="cannot build"):
+    with pytest.raises(ConfigurationError, match="Unbuildable.*failed to build: cannot build") as raised:
         build()
+    assert isinstance(raised.value.__cause__, RuntimeError)
+
+
+def test_failing_scoped_constructor_names_the_entry() -> None:
+    with pytest.raises(ConfigurationError, match="Unbuildable.*failed to build: cannot build"):
+        build(middleware=[Middleware(Unbuildable, doors=("rest",))])
+
+
+def test_option_values_are_not_shown() -> None:
+    entry = Middleware(Tag, doors=("mcp",), secret_key="S3CR3T")  # mcp is not served: the build fails
+    assert repr(entry) == "Middleware(Tag, doors=('mcp',), secret_key=...)"
+    with pytest.raises(ConfigurationError) as raised:
+        build(middleware=[entry])
+    assert "S3CR3T" not in str(raised.value)
+    assert "secret_key=..." in str(raised.value)
+
+
+@pytest.mark.parametrize("entries", [Plain, Middleware(Plain), lambda app: app, 42])
+def test_single_entry_not_in_a_list_is_refused(entries: Any) -> None:
+    with pytest.raises(ConfigurationError, match="middleware must be a list"):
+        build(middleware=entries)
 
 
 async def test_error_in_middleware_is_a_json_500() -> None:

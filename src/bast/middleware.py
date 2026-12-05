@@ -36,14 +36,16 @@ exactly once and its value (opaque: the door's own) returned unchanged. To refus
 before calling it: the door answers it as it answers the pipeline's, and it is not audited. Pipeline
 errors pass through `call_next()` and must be re-raised. Misuse (`run_chain`): a second `call_next()`
 raises a `ConfigurationError` before the action runs again; never calling it, or swallowing the action's
-error, is a `ConfigurationError` (a 500); after a successful
-call, returning another value or raising an exception is logged and the action's own result answered. The
+error, is a `ConfigurationError` (a 500); after a successful call, returning another value is logged and
+the action's own result answered, and so is raising an exception, except a `BastError` on a read
+(`mutates = False`, nothing committed), which the door answers. Action middleware is process-wide: the
+last `Bast(...)` built in a process installs it. The
 chain itself lives in `bast._action_chain` (it imports no door) and is re-exported here. Jobs and actions run from
 code (`run_action`) are not wrapped. In REST and MCP the request holds its database connection while
 action middleware runs: keep it quick, and never open a `bast.context(...)` in it.
 """
 
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Final
@@ -85,7 +87,7 @@ class Middleware:
     """One request middleware: `cls(app, **options)` is the ASGI app wrapping the rest of the stack.
 
     `doors`: the door names (`DOORS`) it runs for, or None for every scope. The keyword is Bast's own
-    and is not passed to `cls`.
+    and is not passed to `cls`. Its `repr` shows option names only (`secret_key=...`), never values.
     """
 
     cls: Callable[..., ASGIApp]
@@ -108,17 +110,17 @@ class Middleware:
         parts = [_name(self.cls)]
         if self.doors is not None:
             parts.append(f"doors={tuple(sorted(self.doors))!r}")
-        parts.extend(f"{key}={value!r}" for key, value in self.options.items())
+        parts.extend(f"{key}=..." for key in self.options)  # names only: values may be secrets
         return f"Middleware({', '.join(parts)})"
 
 
-def request_middleware(entries: Sequence[object], served_doors: frozenset[str]) -> list[Middleware]:
+def request_middleware(entries: Iterable[object], served_doors: frozenset[str]) -> list[Middleware]:
     """`entries` as `Middleware`, a class becoming `Middleware(cls)`; a ConfigurationError naming the
     entry for one that is neither, a `cls` that is not callable, or a door unknown or not served."""
-    if isinstance(entries, str):
-        raise ConfigurationError(f"middleware must be a list of middleware classes, got {entries!r}")
+    if not _is_list(entries):
+        raise ConfigurationError(f"middleware must be a list of middleware classes, got {_shown(entries)}")
     checked: list[Middleware] = []
-    for entry in entries:
+    for entry in tuple(entries):
         if isinstance(entry, Middleware):
             middleware = entry
         elif isinstance(entry, type):
@@ -146,10 +148,14 @@ def request_middleware(entries: Sequence[object], served_doors: frozenset[str]) 
 
 
 def wrap(app: ASGIApp, middleware: Middleware) -> ASGIApp:
-    """`app` wrapped in `middleware` (built now, so a failing constructor raises at build)."""
-    if middleware.doors is None:
-        return middleware.cls(app, **middleware.options)
-    return _Scoped(app, middleware=middleware)
+    """`app` wrapped in `middleware` (built now, so a failing constructor raises at build, as a
+    ConfigurationError naming the entry)."""
+    try:
+        if middleware.doors is None:
+            return middleware.cls(app, **middleware.options)
+        return _Scoped(app, middleware=middleware)
+    except Exception as exc:
+        raise ConfigurationError(f"middleware entry {middleware!r} failed to build: {exc}") from exc
 
 
 class _Scoped:
@@ -182,6 +188,19 @@ def _route_path(scope: Scope) -> str:
     if path == root_path:
         return ""
     return path[len(root_path) :] if path[len(root_path)] == "/" else path
+
+
+def _is_list(entries: object) -> bool:
+    """True for a list, tuple or other iterable of entries; False for a single entry given bare (a string,
+    a `Middleware`, a class) or anything not iterable."""
+    if isinstance(entries, (str, bytes, Middleware, type)):
+        return False
+    return hasattr(entries, "__iter__")
+
+
+def _shown(entries: object) -> str:
+    """`entries` for an error message: a `Middleware`'s safe repr, else its name or repr."""
+    return repr(entries) if isinstance(entries, Middleware) else _name(entries)
 
 
 def _name(cls: object) -> str:

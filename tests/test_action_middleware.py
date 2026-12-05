@@ -154,6 +154,21 @@ async def test_sees_the_call(shop: Any) -> None:
         call.input["x"] = 1  # type: ignore[index]  # pyright: ignore[reportIndexIssue]
 
 
+def test_repr_hides_headers_and_input() -> None:
+    call = ActionCall(
+        action="create_customer",
+        via="rest",
+        actor=SYSTEM,
+        organization_id=None,
+        headers=MappingProxyType({"authorization": "Bearer tok-SECRET-123"}),
+        client=None,
+        input=MappingProxyType({"password": "hunter2-SECRET"}),
+    )
+    shown = repr(call)
+    assert "create_customer" in shown
+    assert "tok-SECRET-123" not in shown and "hunter2-SECRET" not in shown
+
+
 async def test_first_listed_is_outermost(shop: Any) -> None:
     _, client = await shop(tagged("a"), tagged("b"))
     _, _, auth = await make_member()
@@ -206,6 +221,18 @@ async def test_refusal_is_answered_and_not_audited(shop: Any) -> None:
     assert await customers(org) == []
 
 
+async def test_refusal_over_graphql_is_forbidden(shop: Any) -> None:
+    async def refuse(call: ActionCall, call_next: CallNext) -> Any:
+        raise PolicyDenied("no")
+
+    _, client = await shop(refuse)
+    _, _, auth = await make_member()
+    response = await client.post("/graphql", json={"query": "{ customers { items { id } } }"}, headers=auth)
+    assert response.status_code == 200, response.text
+    [found] = response.json()["errors"]
+    assert found["extensions"] == {"code": "forbidden"}
+
+
 async def test_pipeline_errors_pass_through(shop: Any) -> None:
     seen: list[str] = []
 
@@ -251,14 +278,45 @@ async def test_error_after_success_answers_the_result(shop: Any, caplog: pytest.
         raise PolicyDenied("too late")
 
     _, client = await shop(refuse_late)
-    _, org, auth = await make_member()
+    user_id, org, auth = await make_member()
     with caplog.at_level(logging.ERROR):
         response = await client.post("/api/customers", json=NEW_CUSTOMER, headers=auth)
     assert response.status_code == 201, response.text
     assert response.json()["name"] == "Ada"
     assert len(await customers(org)) == 1
-    errors = [r for r in caplog.records if r.levelno == logging.ERROR]
-    assert any("refuse_late" in r.getMessage() for r in errors), [r.getMessage() for r in errors]
+    errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert any(
+        "refuse_late" in m and "create_customer" in m and "user" in m and str(user_id) in m for m in errors
+    ), errors
+
+
+async def test_late_refusal_on_read_is_answered(shop: Any, caplog: pytest.LogCaptureFixture) -> None:
+    """On a read (`mutates = False`) nothing was committed, so a refusal raised after call_next() fails
+    closed: it is answered as the refusal."""
+
+    async def refuse_late(call: ActionCall, call_next: CallNext) -> Any:
+        await call_next()
+        raise PolicyDenied("too late")
+
+    _, client = await shop(refuse_late)
+    _, _, auth = await make_member()
+    response = await client.get("/api/customers", headers=auth)
+    assert response.status_code == 403, response.text
+    assert response.json() == {"error": {"code": "forbidden", "message": "too late", "details": None}}
+
+
+async def test_late_unexpected_error_on_read_answers_the_result(shop: Any, caplog: pytest.LogCaptureFixture) -> None:
+    async def break_late(call: ActionCall, call_next: CallNext) -> Any:
+        await call_next()
+        raise RuntimeError("log sink down")
+
+    _, client = await shop(break_late)
+    _, _, auth = await make_member()
+    with caplog.at_level(logging.ERROR):
+        response = await client.get("/api/customers", headers=auth)
+    assert response.status_code == 200, response.text
+    errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert any("break_late" in m and "list_customers" in m for m in errors), errors
 
 
 async def test_cancellation_after_success_propagates() -> None:
@@ -275,7 +333,7 @@ async def test_cancellation_after_success_propagates() -> None:
         action="a", via="rest", actor=SYSTEM, organization_id=None, headers={}, client=None, input=MappingProxyType({})
     )
     with pytest.raises(asyncio.CancelledError):
-        await run_chain((cancelled,), call, action)
+        await run_chain((cancelled,), call, action, mutates=True)
 
 
 async def test_never_calling_is_a_500_and_nothing_ran(shop: Any) -> None:
@@ -351,6 +409,30 @@ class _AsyncCallable:
 def test_non_async_entry_is_refused(build: Any, entry: object) -> None:
     with pytest.raises(ConfigurationError, match="action middleware"):
         build(entry)
+
+
+def test_generator_of_entries_is_installed(tmp_path: Path) -> None:
+    sys.modules.pop(APP_MODULE, None)
+    try:
+        Bast(
+            modules=[APP_MODULE],
+            features=ALL_FEATURES,
+            settings=_settings(tmp_path),
+            action_middleware=(entry for entry in (record,)),
+        )
+        assert get_hooks().action_middleware == (record,)
+    finally:
+        bast_db.reset()
+
+
+@pytest.mark.parametrize("entries", [record, _AsyncCallable(), _AsyncCallable, 42])
+def test_single_entry_not_in_a_list_is_refused(tmp_path: Path, entries: Any) -> None:
+    sys.modules.pop(APP_MODULE, None)
+    try:
+        with pytest.raises(ConfigurationError, match="action_middleware must be a list"):
+            Bast(modules=[APP_MODULE], features=ALL_FEATURES, settings=_settings(tmp_path), action_middleware=entries)
+    finally:
+        bast_db.reset()
 
 
 def test_async_callable_object_is_accepted(build: Any) -> None:

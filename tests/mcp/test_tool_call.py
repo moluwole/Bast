@@ -25,7 +25,7 @@ from bast import Action, ActionCall, Bast, Context, Settings
 from bast._context import context, system
 from bast.audit import AuditEntry
 from bast.database import engine as bast_db
-from bast.errors import Busy
+from bast.errors import Busy, PolicyDenied
 from bast.events import on
 from bast.hooks import get_hooks
 from bast.mcp import PATH
@@ -301,6 +301,18 @@ async def test_tool_call_runs_action_middleware(settings: Settings, fresh_proces
     [call] = seen
     assert (call.action, call.via, call.input) == ("echo", "tool", {"text": "hi"})
     assert call.client == "127.0.0.1"  # what httpx2's ASGITransport reports as the client
+
+
+async def test_action_middleware_refusal_is_a_forbidden_tool_error(settings: Settings, fresh_process: None) -> None:
+    async def refuse(call: ActionCall, call_next: Callable[[], Awaitable[Any]]) -> Any:
+        raise PolicyDenied("no")
+
+    app = build_toolbox(settings, action_middleware=[refuse])
+    assert error(await call_tool("echo", {"text": "hi"}, NO_HEADERS, app.settings)) == {
+        "code": "forbidden",
+        "message": "no",
+        "details": None,
+    }
 
 
 async def test_unknown_tool_is_a_tool_error(toolbox: Bast) -> None:

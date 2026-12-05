@@ -120,8 +120,8 @@ class Bast:
         features: Iterable[str] | None = None,
         settings: Settings | None = None,
         config_package: str | None = None,
-        middleware: Sequence[object] | None = None,
-        action_middleware: Sequence[object] | None = None,
+        middleware: Iterable[object] | None = None,
+        action_middleware: Iterable[object] | None = None,
     ) -> None:
         self.settings = settings if settings is not None else get_settings()
         if features is None:

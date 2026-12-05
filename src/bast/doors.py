@@ -194,4 +194,4 @@ async def run_served(
     def action() -> Any:
         return run_action(spec, raw, actor=caller.actor, organization_id=caller.organization_id, via=via, render=render)
 
-    return await run_chain(entries, call, action)
+    return await run_chain(entries, call, action, mutates=spec.mutates)

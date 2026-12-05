@@ -5,19 +5,21 @@ door: `bast.doors` runs the chain, and `bast.middleware` imports the doors' path
 
 The rules `_layer` enforces, per middleware: `call_next()` at most once (a second call raises before the
 action runs again); never calling it, or swallowing the action's error, is a ConfigurationError; after a
-successful `call_next()`, returning another value or raising an `Exception` is logged and the action's
-own result answered (it has committed and been audited as succeeded). A `BaseException` (a cancellation)
-always propagates.
+successful `call_next()`, returning another value is logged and the action's own result answered. An
+`Exception` raised after a successful `call_next()` is logged and the action's own result answered when
+the action mutates (it has committed and been audited as succeeded); on a read (`mutates = False`,
+nothing committed) a `BastError` propagates, answered as a refusal, and any other `Exception` is logged
+and the result answered. A `BaseException` (a cancellation) always propagates.
 """
 
 import inspect
 import logging
-from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
 from typing import Any
 
 from bast._context import Actor, Via
-from bast.errors import ConfigurationError
+from bast.errors import BastError, ConfigurationError
 
 logger = logging.getLogger("bast.middleware")
 
@@ -33,12 +35,14 @@ class ActionCall:
     actor: Actor
     organization_id: int | None
     """The resolved caller: who, and in which organization."""
-    headers: Mapping[str, str]
-    """The request's headers, read-only, lower-case names."""
+    headers: Mapping[str, str] = field(repr=False)
+    """The request's headers, read-only, lower-case names (left out of `repr`: they carry credentials)."""
     client: str | None
-    """The client's address as the server saw it (no proxy headers are read); None when unknown."""
-    input: Mapping[str, Any]
-    """The raw input as the door read it, read-only (nested values are not frozen: do not change them)."""
+    """The client's address as the ASGI server reported it (Bast reads no proxy header; the server may, as
+    configured); None when unknown."""
+    input: Mapping[str, Any] = field(repr=False)
+    """The raw input as the door read it, read-only (nested values are not frozen: do not change them); left
+    out of `repr`."""
 
 
 type CallNext = Callable[[], Awaitable[Any]]
@@ -48,14 +52,16 @@ type ActionMiddleware = Callable[[ActionCall, CallNext], Awaitable[Any]]
 """An async function (or object with an async `__call__`) taking the call and `call_next`."""
 
 
-def action_middleware(entries: Sequence[object]) -> tuple[ActionMiddleware, ...]:
-    """`entries`, each checked: an async function (or an object whose `__call__` is one) taking two
-    positional arguments; a ConfigurationError naming the first that is not."""
-    if isinstance(entries, str):
-        raise ConfigurationError(f"action_middleware must be a list of async functions, got {entries!r}")
-    for entry in entries:
+def action_middleware(entries: Iterable[object]) -> tuple[ActionMiddleware, ...]:
+    """`entries` (a list, tuple or other iterable, a generator included), each checked: an async function
+    (or an object whose `__call__` is one) taking two positional arguments; a ConfigurationError naming
+    the first that is not, or for a single entry given bare."""
+    if isinstance(entries, (str, bytes, type)) or not hasattr(entries, "__iter__"):
+        raise ConfigurationError(f"action_middleware must be a list of async functions, got {_name(entries)}")
+    checked = tuple(entries)  # once: a generator is consumed by reading it
+    for entry in checked:
         _check_action_entry(entry)
-    return tuple(entries)  # pyright: ignore[reportReturnType]  # each checked above
+    return checked  # pyright: ignore[reportReturnType]  # each checked above
 
 
 def _check_action_entry(entry: object) -> None:
@@ -75,18 +81,21 @@ def _check_action_entry(entry: object) -> None:
         ) from None
 
 
-async def run_chain(entries: Sequence[ActionMiddleware], call: ActionCall, action: CallNext) -> Any:
-    """`action()` run inside `entries`, the first the outermost; what it returned (see the rules above)."""
+async def run_chain(
+    entries: Sequence[ActionMiddleware], call: ActionCall, action: CallNext, *, mutates: bool
+) -> Any:
+    """`action()` run inside `entries`, the first the outermost; what it returned (see the rules above).
+    `mutates`: the action's `spec.mutates` (a late refusal on a read is answered, on a write logged)."""
 
     async def at(index: int) -> Any:
         if index == len(entries):
             return await action()
-        return await _layer(entries[index], call, lambda: at(index + 1))
+        return await _layer(entries[index], call, lambda: at(index + 1), mutates=mutates)
 
     return await at(0)
 
 
-async def _layer(middleware: ActionMiddleware, call: ActionCall, inner: CallNext) -> Any:
+async def _layer(middleware: ActionMiddleware, call: ActionCall, inner: CallNext, *, mutates: bool) -> Any:
     called = False
     outcome: list[Any] = []  # [value] once `inner` succeeded
 
@@ -101,12 +110,18 @@ async def _layer(middleware: ActionMiddleware, call: ActionCall, inner: CallNext
 
     try:
         returned = await middleware(call, call_next)
-    except Exception:
+    except Exception as exc:
         if not outcome:
             raise  # nothing succeeded yet: a refusal, the pipeline's own error, or misuse before the action ran
-        # The action committed and was audited as succeeded: its result is answered, never an error.
+        if not mutates and isinstance(exc, BastError):
+            raise  # a read committed nothing: a late refusal fails closed
+        # A write committed and was audited as succeeded: its result is answered, never an error.
         logger.exception(
-            "action middleware %s raised after the action succeeded; the action's result was used", _name(middleware)
+            "action middleware %s raised after action %s succeeded (actor %s %s); the action's result was used",
+            _name(middleware),
+            call.action,
+            call.actor.type,
+            call.actor.id,
         )
         return outcome[0]
     if not called:
@@ -115,7 +130,11 @@ async def _layer(middleware: ActionMiddleware, call: ActionCall, inner: CallNext
         raise ConfigurationError(f"action middleware {_name(middleware)} swallowed the action's error")
     if returned is not outcome[0]:
         logger.error(
-            "action middleware %s returned a different value; the action's result was used", _name(middleware)
+            "action middleware %s returned a different value for action %s (actor %s %s); the action's result was used",
+            _name(middleware),
+            call.action,
+            call.actor.type,
+            call.actor.id,
         )
     return outcome[0]
 

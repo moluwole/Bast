@@ -1,0 +1,386 @@
+"""Client ID Metadata Documents: the client's `client_id` is a URL, its document says who it is."""
+
+import json
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+from typing import Any
+
+import httpx
+import pytest
+
+from bast.oauth import clients
+from bast.oauth.clients import ClientDocument, ClientRefused, load_client, set_fetch
+
+URL = "https://c.example/doc"
+LIMIT = 64 * 1024
+
+
+def _document(**changes: Any) -> dict[str, Any]:
+    doc: dict[str, Any] = {
+        "client_id": URL,
+        "client_name": "Example client",
+        "redirect_uris": ["https://c.example/callback", "http://127.0.0.1:3000/cb"],
+    }
+    for key, value in changes.items():
+        if value is ...:
+            doc.pop(key)
+        else:
+            doc[key] = value
+    return doc
+
+
+class Stub:
+    """A fetch that answers with a fixed response and counts its calls."""
+
+    def __init__(self, status: int = 200, body: bytes | None = None, headers: Mapping[str, str] | None = None):
+        self.status = status
+        self.body = json.dumps(_document()).encode() if body is None else body
+        self.headers = dict(headers or {})
+        self.calls: list[str] = []
+
+    async def __call__(self, url: str) -> tuple[int, Mapping[str, str], bytes]:
+        self.calls.append(url)
+        return self.status, self.headers, self.body
+
+
+@pytest.fixture(autouse=True)
+def _clean() -> Iterator[None]:  # pyright: ignore[reportUnusedFunction]
+    clients.clear_cache()
+    yield
+    set_fetch(None)
+    clients.clear_cache()
+
+
+async def test_valid_document() -> None:
+    stub = Stub()
+    set_fetch(stub)
+    doc = await load_client(URL)
+    assert doc == ClientDocument(
+        client_id=URL,
+        client_name="Example client",
+        redirect_uris=("https://c.example/callback", "http://127.0.0.1:3000/cb"),
+    )
+    assert stub.calls == [URL]
+
+
+async def test_long_name_is_cut() -> None:
+    set_fetch(Stub(body=json.dumps(_document(client_name="n" * 500)).encode()))
+    assert (await load_client(URL)).client_name == "n" * 200
+
+
+@pytest.mark.parametrize(
+    "client_id",
+    [
+        "http://c.example/doc",
+        "https://c.example",
+        "https://c.example/",
+        "https://u@c.example/doc",
+        "https://u:p@c.example/doc",
+        "https://c.example/doc#x",
+        "https://c.example/doc#",
+        "https://203.0.113.5/doc",
+        "https://[2001:db8::1]/doc",
+        "https://c.example/" + "a" * 2048,
+        "https://c.example:99999/doc",
+        "https:///doc",
+        "https://c.example/d oc",
+        "https://c.example/doc\n",
+        "",
+    ],
+)
+async def test_client_id_shapes_refused(client_id: str) -> None:
+    stub = Stub()
+    set_fetch(stub)
+    with pytest.raises(ClientRefused) as refused:
+        await load_client(client_id)
+    assert refused.value.code == "invalid_client"
+    assert stub.calls == []
+
+
+async def test_long_client_id_at_the_limit_accepted() -> None:
+    url = URL + "a" * (2048 - len(URL))
+    assert len(url) == 2048
+    set_fetch(Stub(body=json.dumps(_document(client_id=url)).encode()))
+    assert (await load_client(url)).client_id == url
+
+
+@pytest.mark.parametrize(
+    "stub",
+    [
+        pytest.param(Stub(body=json.dumps(_document(client_id=URL + "/")).encode()), id="client_id trailing slash"),
+        pytest.param(Stub(body=json.dumps(_document(client_name=...)).encode()), id="no client_name"),
+        pytest.param(Stub(body=json.dumps(_document(client_name="")).encode()), id="empty client_name"),
+        pytest.param(Stub(body=json.dumps(_document(client_name=7)).encode()), id="client_name not a string"),
+        pytest.param(Stub(body=json.dumps(_document(redirect_uris=[])).encode()), id="empty redirect_uris"),
+        pytest.param(Stub(body=json.dumps(_document(redirect_uris=...)).encode()), id="no redirect_uris"),
+        pytest.param(Stub(body=json.dumps(_document(redirect_uris="https://c.example/cb")).encode()), id="uris str"),
+        pytest.param(Stub(body=json.dumps(_document(redirect_uris=["/cb"])).encode()), id="relative uri"),
+        pytest.param(Stub(body=json.dumps(_document(redirect_uris=[7])).encode()), id="uri not a string"),
+        pytest.param(
+            Stub(body=json.dumps(_document(token_endpoint_auth_method="client_secret_basic")).encode()),
+            id="client secret auth",
+        ),
+        pytest.param(Stub(body=b"not json"), id="not json"),
+        pytest.param(Stub(body=b"\xff\xfe"), id="not utf-8"),
+        pytest.param(Stub(body=json.dumps([_document()]).encode()), id="a list"),
+        pytest.param(Stub(status=302), id="302"),
+        pytest.param(Stub(status=404), id="404"),
+        pytest.param(Stub(body=json.dumps(_document()).encode().ljust(LIMIT + 1)), id="64 KiB + 1"),
+    ],
+)
+async def test_document_mismatch_refused(stub: Stub) -> None:
+    set_fetch(stub)
+    with pytest.raises(ClientRefused) as refused:
+        await load_client(URL)
+    assert refused.value.code == "invalid_client"
+
+
+async def test_explicit_none_auth_method_accepted() -> None:
+    set_fetch(Stub(body=json.dumps(_document(token_endpoint_auth_method="none")).encode()))
+    assert (await load_client(URL)).client_id == URL
+
+
+async def test_document_at_the_limit_accepted() -> None:
+    set_fetch(Stub(body=json.dumps(_document()).encode().ljust(LIMIT)))
+    assert (await load_client(URL)).client_id == URL
+
+
+async def test_cached() -> None:
+    stub = Stub()
+    set_fetch(stub)
+    first = await load_client(URL)
+    assert await load_client(URL) == first
+    assert len(stub.calls) == 1
+
+
+@pytest.mark.parametrize("cache_control", ["max-age=0", "no-store", "no-cache, max-age=600"])
+async def test_not_cached_when_told(cache_control: str) -> None:
+    stub = Stub(headers={"Cache-Control": cache_control})
+    set_fetch(stub)
+    await load_client(URL)
+    await load_client(URL)
+    assert len(stub.calls) == 2
+
+
+def test_cache_lifetime() -> None:
+    assert clients.cache_seconds({}) == 300
+    assert clients.cache_seconds({"cache-control": "public"}) == 300
+    assert clients.cache_seconds({"Cache-Control": "public, max-age=60"}) == 60
+    assert clients.cache_seconds({"cache-control": "max-age=99999"}) == 3600
+    assert clients.cache_seconds({"cache-control": "max-age=0"}) == 0
+    assert clients.cache_seconds({"cache-control": "no-store"}) == 0
+
+
+async def test_cache_expires(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = [1000.0]
+    monkeypatch.setattr(clients, "_now", lambda: now[0])
+    stub = Stub(headers={"cache-control": "max-age=60"})
+    set_fetch(stub)
+    await load_client(URL)
+    now[0] += 59
+    await load_client(URL)
+    assert len(stub.calls) == 1
+    now[0] += 2
+    await load_client(URL)
+    assert len(stub.calls) == 2
+
+
+async def test_cache_is_bounded() -> None:
+    async def fetch(url: str) -> tuple[int, Mapping[str, str], bytes]:
+        return 200, {}, json.dumps(_document(client_id=url)).encode()
+
+    set_fetch(fetch)
+    for n in range(clients.CACHE_SIZE + 1):
+        await load_client(f"https://c.example/doc/{n}")
+    assert len(clients._cache) == clients.CACHE_SIZE  # pyright: ignore[reportPrivateUsage]
+    assert "https://c.example/doc/0" not in clients._cache  # pyright: ignore[reportPrivateUsage]
+    assert f"https://c.example/doc/{clients.CACHE_SIZE}" in clients._cache  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_refusals_are_not_cached() -> None:
+    stub = Stub(status=500)
+    set_fetch(stub)
+    for _ in range(2):
+        with pytest.raises(ClientRefused):
+            await load_client(URL)
+    assert len(stub.calls) == 2
+
+
+# The real fetch: the address guard and the pinned connection. `_resolve` is stubbed and the transport is a
+# MockTransport, so nothing touches the network.
+
+
+class Transport:
+    """Records the requests the real fetch sends and answers each with `respond`."""
+
+    def __init__(self) -> None:
+        self.requests: list[httpx.Request] = []
+        self.respond: Callable[[httpx.Request], httpx.Response] = lambda request: httpx.Response(
+            200, json=_document()
+        )
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        return self.respond(request)
+
+
+def _resolver(*addresses: str) -> Any:
+    async def resolve(host: str) -> list[str]:
+        return list(addresses)
+
+    return resolve
+
+
+@pytest.fixture
+def transport(monkeypatch: pytest.MonkeyPatch) -> Transport:
+    recorder = Transport()
+    monkeypatch.setattr(clients, "_transport", httpx.MockTransport(recorder))
+    return recorder
+
+
+@pytest.mark.parametrize(
+    "addresses",
+    [
+        ["127.0.0.1"],
+        ["10.0.0.1"],
+        ["172.16.0.1"],
+        ["192.168.1.1"],
+        ["100.64.0.1"],
+        ["169.254.169.254"],
+        ["0.0.0.0"],
+        ["224.0.0.1"],
+        ["240.0.0.1"],
+        ["255.255.255.255"],
+        ["::1"],
+        ["::"],
+        ["fc00::1"],
+        ["fe80::1"],
+        ["fe80::1%en0"],
+        ["ff02::1"],
+        ["::ffff:10.0.0.1"],
+        ["::ffff:127.0.0.1"],
+        ["::a00:1"],
+        ["64:ff9b::a00:1"],
+        ["2002:a00:1::1"],
+        ["2002:5db8:d822::1"],
+        ["2001:0:4136:e378:8000:63bf:3fff:fdd2"],
+        ["2001:db8::1"],
+        ["93.184.216.34", "10.0.0.1"],
+        ["2606:4700::1", "::1"],
+        ["not an address"],
+        [],
+    ],
+)
+async def test_private_addresses_refused(
+    monkeypatch: pytest.MonkeyPatch, transport: Transport, addresses: list[str]
+) -> None:
+    monkeypatch.setattr(clients, "_resolve", _resolver(*addresses))
+    with pytest.raises(ClientRefused) as refused:
+        await load_client(URL)
+    assert refused.value.code == "invalid_client"
+    assert transport.requests == []
+
+
+@pytest.mark.parametrize("address", ["93.184.216.34", "2606:4700::1", "::ffff:93.184.216.34"])
+def test_public_addresses_allowed(address: str) -> None:
+    assert clients.is_public_address(address)
+
+
+async def test_connects_to_the_vetted_address(monkeypatch: pytest.MonkeyPatch, transport: Transport) -> None:
+    url = URL + "?v=1"
+    transport.respond = lambda request: httpx.Response(200, json=_document(client_id=url))
+    monkeypatch.setattr(clients, "_resolve", _resolver("93.184.216.34", "93.184.216.35"))
+    assert (await load_client(url)).client_id == url
+    (request,) = transport.requests
+    assert request.url.host == "93.184.216.34"
+    assert request.url.scheme == "https"
+    assert request.url.raw_path == b"/doc?v=1"
+    assert request.headers["host"] == "c.example"
+    assert request.extensions["sni_hostname"] == "c.example"
+
+
+async def test_ipv6_address_and_port_kept(monkeypatch: pytest.MonkeyPatch, transport: Transport) -> None:
+    url = "https://c.example:8443/doc"
+    transport.respond = lambda request: httpx.Response(200, json=_document(client_id=url))
+    monkeypatch.setattr(clients, "_resolve", _resolver("2606:4700::1"))
+    assert (await load_client(url)).client_id == url
+    (request,) = transport.requests
+    assert request.url.host == "2606:4700::1"
+    assert request.url.port == 8443
+    assert request.headers["host"] == "c.example:8443"
+    assert request.extensions["sni_hostname"] == "c.example"
+
+
+async def test_real_fetch_reads_the_document(monkeypatch: pytest.MonkeyPatch, transport: Transport) -> None:
+    monkeypatch.setattr(clients, "_resolve", _resolver("93.184.216.34"))
+    assert (await load_client(URL)).client_name == "Example client"
+
+
+class _Stream(httpx.AsyncByteStream):
+    def __init__(self, body: bytes):
+        self.body = body
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield self.body
+
+
+@pytest.mark.parametrize(
+    ("status", "headers", "body"),
+    [
+        pytest.param(302, {"Location": "http://169.254.169.254/"}, b"", id="redirect"),
+        pytest.param(404, {}, b"", id="404"),
+        pytest.param(200, {}, json.dumps(_document()).encode().ljust(LIMIT + 1), id="too big"),
+        pytest.param(200, {"Content-Length": "10"}, b"x" * (LIMIT * 4), id="lying length"),
+        pytest.param(200, {"Content-Encoding": "gzip"}, json.dumps(_document()).encode(), id="encoded"),
+    ],
+)
+async def test_real_fetch_refusals(
+    monkeypatch: pytest.MonkeyPatch, transport: Transport, status: int, headers: dict[str, str], body: bytes
+) -> None:
+    transport.respond = lambda request: httpx.Response(status, headers=headers, stream=_Stream(body))
+    monkeypatch.setattr(clients, "_resolve", _resolver("93.184.216.34"))
+    with pytest.raises(ClientRefused):
+        await load_client(URL)
+    assert len(transport.requests) == 1
+
+
+async def test_streamed_body_stops_past_the_limit(monkeypatch: pytest.MonkeyPatch, transport: Transport) -> None:
+    pulled: list[int] = []
+
+    async def chunks() -> AsyncIterator[bytes]:
+        for n in range(1000):
+            pulled.append(n)
+            yield b"x" * 1024
+
+    transport.respond = lambda request: httpx.Response(200, content=chunks())
+    monkeypatch.setattr(clients, "_resolve", _resolver("93.184.216.34"))
+    with pytest.raises(ClientRefused):
+        await load_client(URL)
+    assert len(pulled) <= 66
+
+
+async def test_connection_errors_refused(monkeypatch: pytest.MonkeyPatch, transport: Transport) -> None:
+    def fail(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("refused", request=request)
+
+    transport.respond = fail
+    monkeypatch.setattr(clients, "_resolve", _resolver("93.184.216.34"))
+    with pytest.raises(ClientRefused):
+        await load_client(URL)
+
+
+async def test_resolution_failure_refused(monkeypatch: pytest.MonkeyPatch, transport: Transport) -> None:
+    async def resolve(host: str) -> list[str]:
+        raise OSError("no such host")
+
+    monkeypatch.setattr(clients, "_resolve", resolve)
+    with pytest.raises(ClientRefused):
+        await load_client(URL)
+    assert transport.requests == []
+
+
+async def test_real_resolver_refuses_localhost(transport: Transport) -> None:
+    # The unpatched resolver (localhost comes from the hosts file, not the network).
+    assert all(not clients.is_public_address(a) for a in await clients._resolve("localhost"))  # pyright: ignore[reportPrivateUsage]
+    with pytest.raises(ClientRefused):
+        await load_client("https://localhost/doc")
+    assert transport.requests == []

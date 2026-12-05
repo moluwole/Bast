@@ -6,6 +6,8 @@ The notes app's tests (the rest of what the pages show) run in `tests/e2e/test_n
 """
 
 import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -19,6 +21,27 @@ def test_the_memos_examples_pass(tmp_path: Path) -> None:
     project = tmp_path / "memos"
     shutil.copytree(REPO / "examples" / "memos", project, ignore=shutil.ignore_patterns("__pycache__", "*.db"))
     run_child_pytest(project)
+
+
+def test_the_notes_additions_on_the_jobs_mail_storage_page_pass(tmp_path: Path) -> None:
+    """The quote action, its test and the contract suites that page adds to the notes app run as written."""
+    project = tmp_path / "notes"
+    shutil.copytree(
+        REPO / "examples" / "notes",
+        project,
+        ignore=shutil.ignore_patterns("__pycache__", "outbox", "storage", "*.db", "extras"),
+    )
+    extras = REPO / "examples" / "notes" / "extras"
+    shutil.copy(extras / "quote_action.py", project / "actions" / "quote.py")
+    shutil.copy(extras / "quote_tests.py", project / "tests" / "test_quote.py")
+    shutil.copy(extras / "contract_tests.py", project / "tests" / "test_contracts.py")
+    panther = Path(sys.executable).parent / "panther"
+    made = subprocess.run(
+        [str(panther), "create:mailer", "Postmark"], capture_output=True, text=True, cwd=project, timeout=60
+    )
+    assert made.returncode == 0, made.stdout + made.stderr
+    result = run_child_pytest(project)
+    assert " passed" in result.stdout
 
 
 def test_the_child_environment_has_nothing_of_the_parents_database(monkeypatch: pytest.MonkeyPatch) -> None:

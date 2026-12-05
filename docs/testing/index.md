@@ -81,8 +81,8 @@ you, so a project that does not ask for it sees no change:
 Set the environment variables before anything is imported. `app.py` builds `app = create_app()` when it
 is imported, and on a machine with no `.env` that raises
 `ConfigurationError: DATABASE_URL is not set`. The variables are assigned, not defaulted, so one
-exported in your shell cannot point the import at a real database. The tests themselves never read
-`.env`.
+exported in your shell cannot point the import at a real database. The settings the plugin builds never read
+`.env`, and the plugin refuses a factory that would fall back to it (see below).
 
 **3. pytest settings.**
 
@@ -102,13 +102,7 @@ the way the app does; or run `python -m pytest`, which puts the current folder o
 ```
 
 ```python title="examples/notes/tests/test_notes.py (the first test)"
-async def test_create_a_note_over_rest(client: TestClient) -> None:
-    ada, _acme = await sign_up(client, "ada@example.com", "Acme")
-    note_id = await make_note(ada, "  Plan the week  ")
-
-    note = (await ada.call("get_note", {"note_id": note_id}, via="rest")).ok()
-    assert note["title"] == "Plan the week"  # the spaces around it were removed
-    assert note["author_id"] == "1" and note["pinned"] is False
+--8<-- "examples/notes/tests/test_notes.py:first"
 ```
 
 `client` is a running `TestClient`. `sign_up` seeds a user who owns a new organization, and
@@ -189,11 +183,22 @@ On a server database:
   created once per URL, so a session that builds two apps with different models on one database sees
   the first app's tables.
 
-A SQLite URL always passes the check.
+A SQLite database passes the check when it is in memory, when its file is under pytest's temporary
+directory (the plugin's default is), or when its file name has the word `test` in it. Any other SQLite
+file is refused, so a leaked `DATABASE_URL` at a real SQLite file is not emptied. A URL whose query
+holds `database`, `db`, `dbname` or `odbc_connect` is refused too, because the driver would connect to
+that database and not the one the path names.
 
-Under `pytest-xdist` each worker needs its own database on a server. `bast.testing.database.worker_database_url(url, worker)`
-makes one on PostgreSQL, MySQL and MariaDB; the plugin does not call it for you, so use it in your own
-`bast_settings` override. SQL Server is not supported under `-n` yet.
+The factory must build the app with the settings it is given. One that ignores them falls back to the
+environment and `.env`, so the plugin compares the database the app really uses with the one it chose,
+and stops with a `pytest.UsageError` before anything is created or emptied when they differ.
+
+Under `pytest-xdist` (`-n`) the plugin gives each worker its own database on a server: for
+`bast_test` the workers use `bast_test_gw0`, `bast_test_gw1`, and so on, created when missing
+(`bast.testing.database.worker_database_url(url, worker)` does it, on PostgreSQL, MySQL and MariaDB; the
+MySQL account needs the CREATE privilege). They are kept between runs. SQL Server is not supported under
+`-n` yet: the plugin stops with a `pytest.UsageError` that says to run without it. SQLite needs no
+splitting, since each test has its own file.
 
 ## What is shared between tests
 

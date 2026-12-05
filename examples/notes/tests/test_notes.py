@@ -3,6 +3,7 @@ from bast.testing import JobsFake, MailFake, TestClient
 from tests.helpers import PASSWORD, make_note, sign_up
 
 
+# --8<-- [start:first]
 async def test_create_a_note_over_rest(client: TestClient) -> None:
     ada, _acme = await sign_up(client, "ada@example.com", "Acme")
     note_id = await make_note(ada, "  Plan the week  ")
@@ -10,6 +11,7 @@ async def test_create_a_note_over_rest(client: TestClient) -> None:
     note = (await ada.call("get_note", {"note_id": note_id}, via="rest")).ok()
     assert note["title"] == "Plan the week"  # the spaces around it were removed
     assert note["author_id"] == "1" and note["pinned"] is False
+# --8<-- [end:first]
 
 
 async def test_the_same_note_over_graphql(client: TestClient) -> None:

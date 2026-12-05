@@ -177,62 +177,12 @@ Bast has nothing to mock for your own HTTP calls, so the way to test them is you
 simplest is one function that builds the client, which a test replaces. Add this action to the notes
 app (the app has no such action; the example needs a file of its own):
 
-```python
-# actions/quote.py
-import httpx
-
-from bast import Action, Context
-
-from models.notes import Note
-
-
-def quotes_client() -> httpx.AsyncClient:
-    return httpx.AsyncClient(base_url="https://quotes.example.com", timeout=5)
-
-
-class QuoteNote(Action):
-    """Look up a quote to go with a note."""
-
-    policy = "notes.get"
-    mutates = False
-
-    async def handle(self, ctx: Context, note: Note) -> dict[str, str]:
-        async with quotes_client() as client:
-            response = await client.get("/random", params={"topic": note.title})
-        response.raise_for_status()
-        return {"quote": response.json()["text"]}
+```python title="actions/quote.py"
+--8<-- "examples/notes/extras/quote_action.py"
 ```
 
-```python
-# tests/test_quote.py
-import httpx
-import pytest
-
-from actions import quote
-from bast.testing import TestClient
-
-from tests.helpers import make_note, sign_up
-
-
-async def test_an_external_call_is_replaced_by_a_mock(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
-    ada, _acme = await sign_up(client, "ada@example.com", "Acme")
-    note_id = await make_note(ada, "Plan")
-    seen: list[httpx.Request] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        seen.append(request)
-        return httpx.Response(200, json={"text": "A plan is a guess"})
-
-    monkeypatch.setattr(
-        quote,
-        "quotes_client",
-        lambda: httpx.AsyncClient(base_url="https://quotes.example.com", transport=httpx.MockTransport(handler)),
-    )
-
-    result = await ada.call("quote_note", {"note_id": note_id})
-
-    assert result.ok() == {"quote": "A plan is a guess"}
-    assert str(seen[0].url) == "https://quotes.example.com/random?topic=Plan"
+```python title="tests/test_quote.py"
+--8<-- "examples/notes/extras/quote_tests.py"
 ```
 
 `httpx.MockTransport` answers from a function and never opens a socket. Patch the name where the action
@@ -251,45 +201,8 @@ Two kinds of code can be tested against the same suite Bast's own implementation
 - **A disk** that implements the `bast.storage.Disk` protocol: subclass `bast.storage.testing.DiskContract`
   and implement `make_disk`, which must return a disk over empty, isolated storage.
 
-```python
-# tests/test_contracts.py
-from pathlib import Path
-from typing import Literal
-
-import pytest
-
-from bast.mail import Message, Transport
-from bast.mail.testing import TransportContract
-from bast.storage import Disk
-from bast.storage.local import LocalDisk
-from bast.storage.testing import DiskContract
-
-from mailers.postmark import PostmarkTransport
-
-
-class TestPostmark(TransportContract):
-    def make_transport(self) -> Transport:
-        return PostmarkTransport()
-
-    def make_failing_transport(self, kind: Literal["retryable", "permanent"]) -> Transport:
-        return PostmarkTransport(fail=kind)
-
-    def delivered(self, transport: Transport) -> list[Message]:
-        assert isinstance(transport, PostmarkTransport)
-        return [message for message, _ in transport.sent]
-
-    def delivered_senders(self, transport: Transport) -> list[str]:
-        assert isinstance(transport, PostmarkTransport)
-        return [sender for _, sender in transport.sent]
-
-
-class TestLocalDiskContract(DiskContract):
-    @pytest.fixture(autouse=True)
-    def _root(self, tmp_path: Path) -> None:
-        self.root = tmp_path / "disk"
-
-    def make_disk(self) -> Disk:
-        return LocalDisk("local", self.root, url="http://localhost:8000", signing_key=b"k" * 32)
+```python title="tests/test_contracts.py"
+--8<-- "examples/notes/extras/contract_tests.py"
 ```
 
 The transport half is what `panther create:mailer` writes, with the generated in-memory fake in

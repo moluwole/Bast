@@ -65,6 +65,7 @@ packages = ["src/bast"]
 typeCheckingMode = "strict"
 pythonVersion = "3.12"
 include = ["src", "examples", "tests/support", "tests/apps", "tests/e2e", "bench/ladder"]
+exclude = ["examples/notes/extras"]  # pieces of the notes app the docs add; they type-check once placed (tests/docs)
 venvPath = "."
 venv = ".venv"
 

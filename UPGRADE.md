@@ -15,6 +15,68 @@ the [quickstart](docs/quickstart.md) shows.
 
 ## Unreleased
 
+### SQLite no longer hands out a deleted row's id again
+
+**Likelihood of impact: low.** On SQLite, Bast tables are now created with `AUTOINCREMENT`, so in a table
+created this way the id of a deleted row is not given to a later row. Before, SQLite reused the highest
+id once its row was deleted. A revoked or rotated API key's id could then go to a newly created key, and a
+job queued by the old key would run as the new one. PostgreSQL, MySQL 8 and later, MariaDB 10.2.4 and later, and SQL Server never
+reused ids. **If you use one of those, there is nothing to do.**
+
+A SQLite database that already exists keeps its old tables, and they keep reusing ids. `migration:create`
+does not see the difference, so it writes no migration for it.
+
+- **Development database:** delete the database file and run `panther migration:run` again. The tables
+  are created new, with `AUTOINCREMENT`. Empty the job queue too: the new file hands out ids from 1 again,
+  and a job queued against the old file (it names its user or API key by id) would run as whoever has
+  that id now. Bast has no command for this: with `QUEUE_DRIVER=redis`, delete the keys that start with
+  `bast:jobs:` on the server your `REDIS_URL` names, or flush your development Redis:
+
+  ```sh
+  redis-cli -u "$REDIS_URL" --scan --pattern 'bast:jobs:*' | xargs -r redis-cli -u "$REDIS_URL" del
+  ```
+
+  `-r` skips the `del` when nothing matches (GNU and macOS `xargs` both accept it). `QUEUE_DRIVER=memory`
+  loses its queue when the process stops. Restoring an older backup has the same effect on any database,
+  since the backup's id counters are older too: empty the queue then as well.
+- **A database you must keep:** rebuild its tables with a migration. `migration:create` writes nothing
+  here, so add the file yourself in `migrations/versions/`. Give it a new `revision`, and set
+  `down_revision` to the revision of your latest migration (it is in that file's name). Put this in
+  `upgrade()` and run `panther migration:run`:
+
+  ```python
+  import sqlalchemy as sa
+  from alembic import op
+
+
+  def upgrade() -> None:
+      if op.get_bind().dialect.name != "sqlite":
+          return
+      for table in sa.inspect(op.get_bind()).get_table_names():
+          if table == "alembic_version":
+              continue
+          with op.batch_alter_table(table, recreate="always", table_kwargs={"sqlite_autoincrement": True}):
+              pass
+  ```
+
+  This copies each table and keeps its rows, columns, indexes, foreign keys and unique constraints. The
+  primary key's constraint name (`pk_<table>`) is not kept; nothing in Bast uses it on SQLite. A table
+  without a single integer primary key (a composite or text key) is rebuilt as it was, without
+  `AUTOINCREMENT`, which SQLite allows only on an integer primary key. An id freed *before* the rebuild can
+  still be handed out once; an id freed after it is not. Back up the file first.
+
+  A later migration that rebuilds one of these tables on SQLite (Alembic does this to drop or alter a
+  column, or to change a constraint) keeps both `AUTOINCREMENT` and the table's id counter. That is done by
+  `bast.models.migrate`, which the generated `env.py` imports: keep that import if you edit `env.py`. If a
+  rebuild cannot carry them over, it prints a warning on stderr naming the table: when it cannot tell which
+  table it copies (two tables whose names share their first 37 characters), or when the table spells
+  `AUTOINCREMENT` in a form Bast does not recognise (a comment between `PRIMARY KEY` and `AUTOINCREMENT`, or
+  `PRIMARY KEY (id AUTOINCREMENT)`). To repair that table, rebuild it on its own with the recipe's line,
+  `op.batch_alter_table("<table>", recreate="always", table_kwargs={"sqlite_autoincrement": True})`. That
+  restores `AUTOINCREMENT` but not the counter: an id freed before then can be handed out once.
+
+See [Database notes](docs/features/database.md#database-notes).
+
 ### Personal MCP tokens are capped per user
 
 **Likelihood of impact: low.** With the `mcp` and `auth` features, a user can now hold at most

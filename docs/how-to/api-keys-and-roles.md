@@ -139,7 +139,7 @@ curl -s -X POST localhost:8000/api/auth/api-keys/revoke -H "Authorization: Beare
 ```
 
 The key is deleted. The next request with it answers `401`, and a job it queued before is refused when it
-runs (on SQLite, only until a later key takes its id: see **Known limit** below):
+runs:
 
 ```json
 {"error":{"code":"unauthenticated","message":"Invalid API key","details":null}}
@@ -154,11 +154,14 @@ curl -s -X POST localhost:8000/api/auth/api-keys/rotate -H "Authorization: Beare
 ```
 
 ```json
-{"id":2,"name":"ci","prefix":"eADKC2i8","role":"clerk","api_key":"bast_eADKC2i8_..."}
+{"id":3,"name":"ci","prefix":"eADKC2i8","role":"clerk","api_key":"bast_eADKC2i8_..."}
 ```
 
-That answer is from SQLite, after creating keys 1 and 2 and revoking 2: the new key took the freed id 2
-(see **Known limit** below). PostgreSQL, MySQL, MariaDB and SQL Server would give it id 3.
+That answer is after creating keys 1 and 2 and revoking 2: the new key gets id 3, not the revoked key's 2.
+A deleted key's id is not given to a later key, on any supported database (MySQL 8.0 and later, MariaDB
+10.2.4 and later). A SQLite database made by an earlier Bast release is the exception: it keeps reusing
+ids until you rebuild its tables, as
+[`UPGRADE.md`](https://github.com/moluwole/Bast/blob/main/UPGRADE.md#unreleased) shows.
 
 - Both need the `api_keys.manage` policy: owner or admin. That includes an API key with the `admin`
   role, which can list, revoke and rotate the organization's keys other than owner keys: keep such keys
@@ -172,14 +175,6 @@ That answer is from SQLite, after creating keys 1 and 2 and revoking 2: the new 
 - With `audit` on, both are audited. The audit entry of a rotation does not hold the new key.
 - The caller is resolved once per request. A key that revokes or rotates itself inside one GraphQL
   request can finish the rest of that request; its next request is refused.
-- **Known limit (SQLite).** SQLite reuses the highest id once that row is deleted. After you revoke or
-  rotate the newest key(s), a key created or rotated later can take a freed id. A job queued by the
-  deleted key is looked up by id when it runs, so it then runs as that later key, with the later key's
-  role: in the same organization with `organizations` on, or any key without it. Revoking and rotating
-  are both affected (a rotation only stops the new key taking the old key's own id). PostgreSQL,
-  MySQL 8.0 and later, MariaDB 10.2.4 and later, and SQL Server do not reuse ids, so they are not
-  affected. SQLite is for development and tests only (see
-  [Connect PostgreSQL](connect-postgres.md)).
 
 If an app has no HTTP access (a script run on the server), delete the row instead; a deleted key is
 refused on its next use. In a script run from the project root (see

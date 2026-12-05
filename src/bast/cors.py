@@ -6,8 +6,12 @@ CORS is closed by default: with `CORS_ALLOWED_ORIGINS` empty no CORS header is e
 - `CORS_ALLOWED_METHODS` (default `GET, POST, PUT, PATCH, DELETE`): methods a preflight may ask for, upper-cased.
 - `CORS_ALLOWED_HEADERS` (default `Authorization, Content-Type`): request headers a preflight may ask for. The
   organization header (`ORGANIZATION_HEADER`) is always allowed, even when this setting is overridden.
-- `CORS_EXPOSED_HEADERS` (default `Retry-After`): response headers a page may read.
+- `CORS_EXPOSED_HEADERS` (default `Retry-After`): response headers a page may read; `*` alone exposes every one.
 - `CORS_MAX_AGE` (default `600`, at least 0): seconds a browser caches a preflight answer.
+
+Each method and header name must be an RFC 9110 token (ASCII letters, digits and ``!#$%&'*+-.^_`|~``); `*` is
+refused in `CORS_ALLOWED_METHODS` and `CORS_ALLOWED_HEADERS`. Start-up raises `ConfigurationError` naming the
+setting and the entry otherwise.
 
 An entry of `CORS_ALLOWED_ORIGINS` is one of:
 
@@ -15,13 +19,16 @@ An entry of `CORS_ALLOWED_ORIGINS` is one of:
   http, 443 for https) may be left out or given.
 - A pattern, `https://*.myapp.pages.dev`. `*` is only ever the whole leftmost host label and matches exactly one
   label: `pr-123.myapp.pages.dev` matches; `a.b.myapp.pages.dev` and `myapp.pages.dev` do not. Scheme and port must
-  match as for an exact origin. The part after `*.` needs at least two labels (`https://*.com` is refused).
+  match as for an exact origin. The part after `*.` needs at least two labels (`https://*.com` is refused) and may
+  not be a shared-hosting domain anyone can host under (`SHARED_HOSTING_BASES`: `github.io`, `pages.dev`,
+  `co.uk`, ...).
 - `*` alone: any http(s) origin. Start-up logs a warning that every origin is allowed. Other entries listed with it
   are redundant.
 
 Start-up refuses (`ConfigurationError` naming the entry) an entry with no scheme, a scheme other than http or https,
-a path (a trailing `/` included), a query, a fragment, user information, an empty port (a trailing `:`), or a `*`
-anywhere but the whole leftmost label.
+a path (a trailing `/` included), a query, a fragment, user information, an empty port (a trailing `:`), a `*`
+anywhere but the whole leftmost label, and an entry that could never match a browser's `Origin`: a non-ASCII host
+(give its punycode form, `xn--...`), a host with a trailing dot or a backslash, or port 0.
 
 A request `Origin` that is `null`, or is not an http(s) origin in this exact form, never matches, not even `*`.
 """
@@ -90,14 +97,48 @@ class OriginRule:
         return bool(label) and dot == "." and rest == self.host
 
 
+SHARED_HOSTING_BASES: Final = frozenset(
+    {
+        "github.io", "gitlab.io", "pages.dev", "workers.dev", "vercel.app", "netlify.app", "herokuapp.com",
+        "azurewebsites.net", "azurestaticapps.net", "cloudfront.net", "web.app", "firebaseapp.com", "appspot.com",
+        "onrender.com", "fly.dev", "railway.app", "glitch.me", "ngrok.io", "ngrok-free.app", "trycloudflare.com",
+        "blogspot.com", "co.uk", "org.uk", "ac.uk", "gov.uk", "com.au", "net.au", "org.au", "co.nz", "co.jp",
+        "com.br", "com.cn", "co.in", "co.za",
+    }
+)
+"""Domains anyone can host a site under: `https://*.<one of these>` is refused. A guard, not a public-suffix list."""
+
+
+def _never_matches(host: str, port: int) -> str | None:
+    """Why an entry that parses can never equal a browser's `Origin`, else `None`."""
+    if not host.isascii():
+        return "a browser sends a non-ASCII host in its punycode form: use that (e.g. https://xn--bcher-kva.example)"
+    if host.endswith("."):
+        return "a host with a trailing dot never matches: drop the trailing dot"
+    if "\\" in host:
+        return "a host may not contain a backslash"
+    if port == 0:
+        return "port 0 is not a port a browser sends"
+    return None
+
+
 def _rule(entry: str) -> OriginRule:
     parsed = _split(entry) if "://" in entry else None
     if parsed is not None:
         scheme, host, port = parsed
+        reason = _never_matches(host, port)
+        if reason is not None:
+            raise ConfigurationError(f"CORS_ALLOWED_ORIGINS entry {entry!r} is not valid: {reason}")
         if "*" not in host:
             return OriginRule(scheme, host, port, False)
-        if host.startswith("*.") and "*" not in host[2:] and len(host[2:].split(".")) >= 2 and all(host[2:].split(".")):
-            return OriginRule(scheme, host[2:], port, True)
+        base = host[2:]
+        if host.startswith("*.") and "*" not in base and len(base.split(".")) >= 2 and all(base.split(".")):
+            if base in SHARED_HOSTING_BASES:
+                raise ConfigurationError(
+                    f"CORS_ALLOWED_ORIGINS entry {entry!r} is not valid: {base} is a shared domain anyone can host "
+                    "under, so the pattern would let strangers' pages read responses; list your own origins instead"
+                )
+            return OriginRule(scheme, base, port, True)
     raise ConfigurationError(
         f"CORS_ALLOWED_ORIGINS entry {entry!r} is not valid: use '*', an origin such as https://app.example.com, "
         "or https://*.example.com (http or https only; no path, query or user information; '*' only as the whole leftmost host label "
@@ -107,6 +148,26 @@ def _rule(entry: str) -> OriginRule:
 
 def _join(items: list[str]) -> str:
     return ", ".join(items)
+
+
+_TOKEN_CHARS: Final = frozenset("!#$%&'*+-.^_`|~0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
+"""RFC 9110 `tchar`: what a method or header name may be made of."""
+
+
+def _tokens(setting: str, entries: list[str], *, star: bool) -> list[str]:
+    """`entries`, each checked to be an RFC 9110 token; `*` alone is refused unless `star`."""
+    for entry in entries:
+        if entry == "*":
+            if not star:
+                raise ConfigurationError(
+                    f"{setting} entry {entry!r} is not valid: '*' is not allowed here; list each name"
+                )
+        elif not entry or not set(entry) <= _TOKEN_CHARS:
+            raise ConfigurationError(
+                f"{setting} entry {entry!r} is not valid: a name may only hold ASCII letters, digits and "
+                "!#$%&'*+-.^_`|~"
+            )
+    return entries
 
 
 @dataclass(frozen=True)
@@ -145,8 +206,9 @@ def cors_config(settings: Settings) -> CorsConfig | None:
     rules = tuple(_rule(entry) for entry in entries if entry != "*")
     if any_origin:
         logger.warning("CORS_ALLOWED_ORIGINS contains '*': every origin may read this app's responses")
-    methods = [method.upper() for method in settings.cors_allowed_methods]
-    headers = list(settings.cors_allowed_headers)
+    methods = [method.upper() for method in _tokens("CORS_ALLOWED_METHODS", settings.cors_allowed_methods, star=False)]
+    headers = list(_tokens("CORS_ALLOWED_HEADERS", settings.cors_allowed_headers, star=False))
+    exposed = _tokens("CORS_EXPOSED_HEADERS", settings.cors_exposed_headers, star=True)
     if settings.organization_header.lower() not in {header.lower() for header in headers}:
         headers.append(settings.organization_header)
     return CorsConfig(
@@ -156,7 +218,7 @@ def cors_config(settings: Settings) -> CorsConfig | None:
         headers=frozenset(header.lower() for header in headers),
         allow_methods=_join(methods),
         allow_headers=_join(headers),
-        expose_headers=_join(settings.cors_exposed_headers),
+        expose_headers=_join(exposed),
         max_age=str(settings.cors_max_age),
     )
 
@@ -167,19 +229,26 @@ SKIPPED_PATHS: Final = ("/mcp",)
 _PREFLIGHT_VARY: Final = "Origin, Access-Control-Request-Method, Access-Control-Request-Headers"
 
 
-def _skipped(path: str) -> bool:
+def _skipped(scope: Scope) -> bool:
+    """Whether the request is for a skipped path, judged on the route path (the path below any `root_path`)."""
+    path: str = scope["path"]
+    root_path: str = scope.get("root_path", "")
+    if root_path and (path == root_path or path.startswith(f"{root_path}/")):
+        path = path[len(root_path) :]
     return any(path == skipped or path.startswith(f"{skipped}/") for skipped in SKIPPED_PATHS)
 
 
 class CorsLayer:
     """The ASGI layer in front of the whole app when CORS is on.
 
-    Passed through untouched: a non-HTTP scope, a skipped path (`SKIPPED_PATHS`), a request with no `Origin`.
-    A preflight (`OPTIONS` with `Origin` and `Access-Control-Request-Method`) is answered here and never reaches
-    the app: `204` with the `Access-Control-Allow-*` headers when the origin, the method and every requested
-    header are allowed, else `403` (`forbidden`). Any other request with an `Origin` is served by the app, and its
-    response, whatever the status, gets `Origin` merged into `Vary` and, for an allowed origin,
-    `Access-Control-Allow-Origin` (the origin as sent) and `Access-Control-Expose-Headers` (when there are any).
+    Passed through untouched: a non-HTTP scope and a skipped path (`SKIPPED_PATHS`, matched below any
+    `root_path`). Every other response, whatever the status and whether or not the request sent `Origin`, gets
+    `Origin` merged into `Vary` (left alone when `Vary` is `*`), so a shared cache never hands one origin's
+    answer to another. A preflight (`OPTIONS` with `Origin` and `Access-Control-Request-Method`) is answered
+    here and never reaches the app: `204` with the `Access-Control-Allow-*` headers when the origin, the method
+    and every requested header are allowed, else `403` (`forbidden`). Any other request is served by the app,
+    and a response to an allowed origin also gets `Access-Control-Allow-Origin` (the origin as sent) and
+    `Access-Control-Expose-Headers` (when there are any).
     Errors the app raises are not caught: they reach the server as before.
     """
 
@@ -188,28 +257,25 @@ class CorsLayer:
         self.config = config
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http" or _skipped(scope["path"]):
+        if scope["type"] != "http" or _skipped(scope):
             await self.app(scope, receive, send)
             return
         headers = Headers(scope=scope)
         origin = headers.get("origin")
-        if origin is None:
-            await self.app(scope, receive, send)
-            return
         requested_method = headers.get("access-control-request-method")
-        if scope["method"] == "OPTIONS" and requested_method is not None:
+        if origin is not None and scope["method"] == "OPTIONS" and requested_method is not None:
             await self._preflight(origin, requested_method, headers.get("access-control-request-headers", ""))(
                 scope, receive, send
             )
             return
-        allowed = self.config.allows(origin)
+        allowed = origin is not None and self.config.allows(origin)
 
         async def send_with_cors(message: Message) -> None:
             if message["type"] == "http.response.start":
                 message.setdefault("headers", [])  # optional in ASGI; MutableHeaders needs the key
                 response_headers = MutableHeaders(scope=message)
                 _vary_on_origin(response_headers)
-                if allowed:
+                if allowed and origin is not None:
                     response_headers["Access-Control-Allow-Origin"] = origin
                     if self.config.expose_headers:
                         response_headers["Access-Control-Expose-Headers"] = self.config.expose_headers
@@ -235,8 +301,9 @@ class CorsLayer:
 
 
 def _vary_on_origin(headers: MutableHeaders) -> None:
-    """Add `Origin` to the response's `Vary`, keeping what is there and never twice (in any case)."""
+    """Add `Origin` to the response's `Vary`, keeping what is there and never twice (in any case). A `Vary: *`
+    already covers every request header and is left as it is."""
     present = [item.strip() for value in headers.getlist("vary") for item in value.split(",") if item.strip()]
-    if any(item.lower() == "origin" for item in present):
+    if any(item.lower() in ("origin", "*") for item in present):
         return
     headers["Vary"] = ", ".join([*present, "Origin"])

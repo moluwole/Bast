@@ -263,12 +263,13 @@ async def test_disallowed_origin_gets_vary_only(fresh_process: None) -> None:
     assert "origin" in _vary(response)
 
 
-async def test_no_origin_response_untouched(fresh_process: None) -> None:
+async def test_no_origin_response_gets_vary_only(fresh_process: None) -> None:
+    """A response cached for a request without `Origin` must not be served to a page that sends one."""
     async with _client(_cors_app()) as client:
         response = await client.post("/api/quote", json={"symbol": "BAST", "quantity": 1})
     assert response.status_code == 200
     assert _cors_headers(response) == {}
-    assert "origin" not in _vary(response)
+    assert "origin" in _vary(response)
 
 
 async def test_closed_app_unchanged(fresh_process: None) -> None:
@@ -322,7 +323,7 @@ async def test_real_mcp_door_keeps_its_own_origin_check(settings: Settings, fres
         preflight = await client.options(MCP_PATH, headers={**PREFLIGHT, "Origin": "https://evil.example"})
         got = await client.get(MCP_PATH, headers={"Origin": "https://evil.example"})
     assert got.status_code == 403 and got.json()["error"]["message"] == "Origin not allowed"
-    assert preflight.status_code != 204
+    assert preflight.status_code == 403
     assert _cors_headers(preflight) == _cors_headers(got) == {}
 
 
@@ -411,3 +412,170 @@ async def test_storage_links_get_headers(store_settings: Settings, fresh_process
 def test_bad_entry_fails_build(fresh_process: None) -> None:
     with pytest.raises(ConfigurationError, match="CORS_ALLOWED_ORIGINS"):
         Bast(modules=[BARE], features=[], settings=Settings(cors_allowed_origins=["nope"]))
+
+
+# --- final fix wave -----------------------------------------------------------------------------------------
+
+
+async def test_mcp_skip_honours_root_path() -> None:
+    """Behind a proxy that mounts the app at `/v1`, `/v1/mcp` is still the MCP door and is left alone."""
+    inner = _Inner()
+    transport = httpx.ASGITransport(app=_layer(inner), root_path="/v1")
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        preflight = await client.options("/v1/mcp", headers=PREFLIGHT)
+        posted = await client.post("/v1/mcp", headers={"Origin": ORIGIN})
+        other = await client.get("/v1/api", headers={"Origin": ORIGIN})
+    assert inner.paths == ["/v1/mcp", "/v1/mcp", "/v1/api"]
+    assert preflight.status_code == 200 and posted.status_code == 200
+    assert _cors_headers(preflight) == _cors_headers(posted) == {}
+    assert "vary" not in preflight.headers and "vary" not in posted.headers
+    assert other.headers["access-control-allow-origin"] == ORIGIN
+
+
+async def test_no_origin_gets_vary_on_the_layer() -> None:
+    async with _client(_layer(_Inner([(b"vary", b"Accept-Encoding")]))) as client:
+        response = await client.get("/x")
+    assert _cors_headers(response) == {}
+    assert response.headers.get_list("vary") == ["Accept-Encoding, Origin"]
+
+
+@pytest.mark.parametrize("origin", [None, ORIGIN])
+async def test_vary_star_left_alone(origin: str | None) -> None:
+    headers = {"Origin": origin} if origin else {}
+    async with _client(_layer(_Inner([(b"vary", b"*")]))) as client:
+        response = await client.get("/x", headers=headers)
+    assert response.headers.get_list("vary") == ["*"]
+
+
+@pytest.mark.parametrize(
+    "setting,entry",
+    [
+        ("CORS_ALLOWED_HEADERS", "X-A\r\nX-B: 1"),
+        ("CORS_ALLOWED_HEADERS", "X-€"),
+        ("CORS_ALLOWED_HEADERS", "*"),
+        ("CORS_ALLOWED_HEADERS", "X A"),
+        ("CORS_ALLOWED_METHODS", "*"),
+        ("CORS_ALLOWED_METHODS", "GET\r\nX-B: 1"),
+        ("CORS_ALLOWED_METHODS", "PÜT"),
+        ("CORS_EXPOSED_HEADERS", "X-A\r\nX-B: 1"),
+        ("CORS_EXPOSED_HEADERS", "X-€"),
+        ("CORS_EXPOSED_HEADERS", "X-*-Y Z"),
+    ],
+)
+def test_bad_header_and_method_entries_refused(setting: str, entry: str) -> None:
+    with pytest.raises(ConfigurationError, match=setting) as caught:
+        cors_config(Settings(cors_allowed_origins=[ORIGIN], **{setting.lower(): [entry]}))
+    assert repr(entry) in str(caught.value)
+
+
+def test_token_entries_and_exposed_star_accepted() -> None:
+    config = cors_config(
+        Settings(
+            cors_allowed_origins=[ORIGIN],
+            cors_allowed_methods=["GET", "purge"],
+            cors_allowed_headers=["X-API-Key", "x_custom!#$%&'*+-.^_`|~1"],
+            cors_exposed_headers=["*"],
+        )
+    )
+    assert config is not None and config.expose_headers == "*" and config.methods == {"GET", "PURGE"}
+
+
+@pytest.mark.parametrize(
+    "entry", ["https://*.github.io", "https://*.co.uk", "https://*.GitHub.IO", "http://*.vercel.app:8080"]
+)
+def test_shared_hosting_pattern_refused(entry: str) -> None:
+    with pytest.raises(ConfigurationError, match="shared domain anyone can host under") as caught:
+        cors_config(Settings(cors_allowed_origins=[entry]))
+    assert entry in str(caught.value)
+
+
+def test_pattern_under_own_subdomain_of_shared_host_accepted() -> None:
+    config = cors_config(Settings(cors_allowed_origins=["https://*.myapp.pages.dev"]))
+    assert config is not None and config.allows("https://pr-1.myapp.pages.dev")
+    assert not config.allows("https://evil.pages.dev")
+
+
+@pytest.mark.parametrize(
+    "entry,message",
+    [
+        ("https://bücher.example", "punycode"),
+        ("https://*.bücher.example", "punycode"),
+        ("https://a.example.com.", "trailing dot"),
+        ("https://*.example.com.", "trailing dot"),
+        ("https://a\\b.example.com", "backslash"),
+        ("https://a.example.com:0", "port 0"),
+    ],
+)
+def test_entries_that_can_never_match_refused(entry: str, message: str) -> None:
+    with pytest.raises(ConfigurationError, match="CORS_ALLOWED_ORIGINS") as caught:
+        cors_config(Settings(cors_allowed_origins=[entry]))
+    assert repr(entry) in str(caught.value) and message in str(caught.value)
+
+
+def test_punycode_entry_accepted() -> None:
+    config = cors_config(Settings(cors_allowed_origins=["https://xn--bcher-kva.example"]))
+    assert config is not None and config.allows("https://xn--bcher-kva.example")
+
+
+# --- HTTP-level checks through a real app --------------------------------------------------------------------
+
+
+async def test_custom_methods_headers_and_max_age_in_preflight(fresh_process: None) -> None:
+    app = _cors_app(cors_allowed_methods=["GET", "POST"], cors_allowed_headers=["X-API-Key"], cors_max_age=60)
+    async with _client(app) as client:
+        response = await client.options(
+            "/api/quote", headers={**PREFLIGHT, "Access-Control-Request-Headers": "x-api-key"}
+        )
+        refused = await client.options(
+            "/api/quote", headers={**PREFLIGHT, "Access-Control-Request-Headers": "Authorization"}
+        )
+    assert response.status_code == 204
+    assert response.headers["access-control-allow-methods"] == "GET, POST"
+    assert response.headers["access-control-allow-headers"] == "X-API-Key, X-Organization"
+    assert response.headers["access-control-max-age"] == "60"
+    assert refused.status_code == 403
+
+
+async def test_empty_exposed_headers_sends_no_expose_header(fresh_process: None) -> None:
+    async with _client(_cors_app(cors_exposed_headers=[])) as client:
+        response = await client.post("/api/quote", json={"symbol": "BAST", "quantity": 1}, headers={"Origin": ORIGIN})
+    assert response.headers["access-control-allow-origin"] == ORIGIN
+    assert "access-control-expose-headers" not in response.headers
+
+
+async def test_lowercase_requested_method_accepted(fresh_process: None) -> None:
+    async with _client(_cors_app()) as client:
+        response = await client.options("/api/quote", headers={**PREFLIGHT, "Access-Control-Request-Method": "post"})
+    assert response.status_code == 204
+
+
+async def test_star_with_other_entries_behaves_as_star(fresh_process: None) -> None:
+    settings = Settings(cors_allowed_origins=["*", "https://a.example.com"])
+    app = Bast(modules=[BARE], features=[], settings=settings)
+    async with _client(app) as client:
+        response = await client.get("/health", headers={"Origin": "https://other.example"})
+        preflight = await client.options("/api/quote", headers={**PREFLIGHT, "Origin": "https://other.example"})
+    assert response.headers["access-control-allow-origin"] == "https://other.example"
+    assert preflight.status_code == 204
+
+
+async def test_organization_header_setting_allowed_in_preflight(fresh_process: None) -> None:
+    async with _client(_cors_app(organization_header="X-Tenant")) as client:
+        response = await client.options(
+            "/api/quote", headers={**PREFLIGHT, "Access-Control-Request-Headers": "x-tenant"}
+        )
+    assert response.status_code == 204
+    assert "X-Tenant" in response.headers["access-control-allow-headers"]
+
+
+async def test_storage_upload_put_and_bad_signature_get_headers(store_settings: Settings, fresh_process: None) -> None:
+    app = Bast(features=["storage"], settings=store_settings)
+    upload = await disk().upload_link("up/a.txt", content_type="text/plain", max_bytes=100)
+    bad = upload.url.replace("signature=", "signature=AAAA")
+    async with _client(app) as client:
+        put = await client.put(upload.url, content=b"hello", headers={**upload.headers, "Origin": ORIGIN})
+        refused = await client.put(bad, content=b"hello", headers={**upload.headers, "Origin": ORIGIN})
+    assert put.status_code < 300 and await disk().read("up/a.txt") == b"hello"
+    assert put.headers["access-control-allow-origin"] == ORIGIN
+    assert refused.status_code == 403
+    assert refused.headers["access-control-allow-origin"] == ORIGIN

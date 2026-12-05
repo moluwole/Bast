@@ -253,8 +253,8 @@ def error_body(code: str, message: str, details: Any = None) -> dict[str, Any]:
 
 def error_response(exc: BastError, *, action: str | None = None) -> Response:
     """The standard error body for `exc`. Server-side errors never show their message; Busy (a lock wait that
-    timed out, or a rate-limit store outage) is answered as it is, 503, and logged without a traceback. Any error with an int `retry_after`
-    (Busy, RateLimited) also carries a `Retry-After` header."""
+    timed out, or a rate-limit store outage) is answered as it is, 503, and logged without a traceback. Any
+    error with an int `retry_after` (Busy, RateLimited) also carries a `Retry-After` header."""
     wait = retry_after(exc)
     headers = {"Retry-After": str(wait)} if wait is not None else None
     if isinstance(exc, Busy):

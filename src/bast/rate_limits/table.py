@@ -8,6 +8,8 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Final
 
+from pydantic import AliasChoices, BaseModel
+
 from bast._client import Network
 from bast.actions import ActionSpec
 from bast.errors import ConfigurationError
@@ -77,14 +79,34 @@ def resolve_table(
 
 
 def _check_inputs(spec: ActionSpec, limits: tuple[RateLimit, ...], where: str) -> None:
-    """Refuse an `input:<name>` part of `limits` that names no input field of `spec`, by name or alias."""
-    fields = spec.input_model.model_fields
-    names = set(fields) | {info.alias for info in fields.values() if info.alias is not None}
+    """Refuse an `input:<name>` part of `limits` that is not a key `spec`'s input is accepted under."""
+    keys = _input_keys(spec.input_model)
     for limit in limits:
         for part in limit.parts:
             name = part.removeprefix(_INPUT_PREFIX)
-            if part.startswith(_INPUT_PREFIX) and name not in names:
+            if part.startswith(_INPUT_PREFIX) and name not in keys:
                 raise ConfigurationError(f"{where}: {spec.name} has no input field named {name!r}")
+
+
+def _input_keys(model: type[BaseModel]) -> set[str]:
+    """The keys `model` validates its fields under, as a client sends them: the limiter reads the raw input,
+    so only these ever have a value. Each field's validation alias (every string of an `AliasChoices`), when
+    the model validates by alias; its name, when it has no alias or the model also validates by name."""
+    config = model.model_config
+    by_alias = config.get("validate_by_alias", True) is not False
+    by_name = bool(config.get("validate_by_name") or config.get("populate_by_name")) or not by_alias
+    keys: set[str] = set()
+    for name, info in model.model_fields.items():
+        alias = info.validation_alias if info.validation_alias is not None else info.alias
+        if alias is None or by_name:
+            keys.add(name)
+        if not by_alias:
+            continue
+        if isinstance(alias, str):
+            keys.add(alias)
+        elif isinstance(alias, AliasChoices):
+            keys.update(choice for choice in alias.choices if isinstance(choice, str))
+    return keys
 
 
 @dataclass(frozen=True)

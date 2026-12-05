@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
 import bast.auth.actions  # noqa: F401  (registers the auth actions)
 from bast.actions import ActionSpec, registry
@@ -83,6 +84,49 @@ def test_default_input_field_checked_per_action() -> None:
     assert resolve_table([_spec("x"), no_email], [_spec("x")], default, {}) == {"x": default}
     with pytest.raises(ConfigurationError, match=r"config/rate_limits\.py \(default\): y has no input field named 'email'"):
         resolve_table([_spec("x"), no_email], [_spec("x"), no_email], default, {})
+
+
+class Aliased(BaseModel):
+    email: str = Field(alias="emailAddress")
+    code: str = Field(validation_alias="codeIn")
+    pick: str = Field(validation_alias=AliasChoices("pickIn", "pick2"))
+    plain: str = ""
+
+
+class AliasedByName(Aliased):
+    model_config = ConfigDict(populate_by_name=True)
+
+
+def _limited(model: type[BaseModel], part: str) -> dict[str, tuple[RateLimit, ...]]:
+    spec = replace(registry["login"], name="x", input_model=model, rate_limits=None)
+    return resolve_table([spec], [spec], (), {"x": (RateLimit("5/minute", by=part),)})
+
+
+@pytest.mark.parametrize("key", ["emailAddress", "codeIn", "pickIn", "pick2", "plain"])
+def test_input_keys_the_client_sends_accepted(key: str) -> None:
+    # The limiter reads the raw input, keyed as the client sent it: the alias, never the field name.
+    assert "x" in _limited(Aliased, f"input:{key}")
+
+
+@pytest.mark.parametrize("name", ["email", "code", "pick"])
+def test_aliased_field_name_refused(name: str) -> None:
+    with pytest.raises(ConfigurationError, match=rf"x has no input field named '{name}'"):
+        _limited(Aliased, f"input:{name}")
+
+
+@pytest.mark.parametrize("name", ["email", "code", "pick", "emailAddress"])
+def test_field_name_accepted_when_the_model_validates_by_name(name: str) -> None:
+    assert "x" in _limited(AliasedByName, f"input:{name}")
+
+
+def test_alias_refused_when_the_model_does_not_validate_by_alias() -> None:
+    class NamesOnly(BaseModel):
+        model_config = ConfigDict(validate_by_alias=False, validate_by_name=True)
+        email: str = Field(alias="emailAddress")
+
+    assert "x" in _limited(NamesOnly, "input:email")
+    with pytest.raises(ConfigurationError, match="no input field named 'emailAddress'"):
+        _limited(NamesOnly, "input:emailAddress")
 
 
 def test_config_package_named_in_errors() -> None:

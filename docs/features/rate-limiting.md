@@ -121,7 +121,8 @@ Use `credential` where each token or key is a separate client you want to cap, s
 ([Personal MCP tokens](mcp-tokens.md)) and API keys. For a short-lived access token it resets on every
 refresh, so do not rely on it there.
 
-An `"input:<name>"` must name one of the action's input fields: `by="input:emial"` stops the app at start-up
+An `"input:<name>"` must name one of the action's input fields as a client sends it (its alias, if it has
+one): `by="input:emial"` stops the app at start-up
 (`config/rate_limits.py: login has no input field named 'emial'`), because a limit on a field that never
 has a value would never count. If a call has no value for a part, that limit is skipped for it:
 `"input:email"` when the input was not sent, `"organization"` outside an organization. Combine parts with
@@ -153,6 +154,8 @@ password reset.
 
 `default` gives **each** action it reaches its own counters: `RateLimit("600/minute")` as the default is 600 a
 minute per caller for every action, not one budget of 600 shared across them.
+Set `input:` limits per action rather than in `default`: every action the default reaches must have that
+input field, or start-up stops.
 
 ```python title="config/rate_limits.py"
 from bast import RateLimit

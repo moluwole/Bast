@@ -92,10 +92,12 @@ def check_keys(settings: Settings) -> None:
             "signs, so set APP_KEY (run `panther generate:key`)"
         )
 
+    # APP_KEY is compared as written, the extras stripped: a stray space makes a different key, and a
+    # different derived key, so a near-duplicate is harmless.
     seen = {settings.app_key.get_secret_value(): "APP_KEY"}
     for name, secret in named:
         if len(secret.encode()) < minimum:
-            raise ConfigurationError(f"{name} must be at least {minimum} bytes (run `panther generate:key`)")
+            raise ConfigurationError(f"{name} must be at least {minimum} bytes")
         if secret in seen:
             raise ConfigurationError(f"{name} repeats {seen[secret]}: list each key once")
         seen[secret] = name

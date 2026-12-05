@@ -15,7 +15,6 @@ A = "a" * 32
 N = "n" * 32
 P1 = "p" * 32
 P2 = "q" * 33
-LEAKY = ("short", A, N, P1, P2)
 
 
 def h(key: str, label: bytes = b"x") -> bytes:
@@ -96,19 +95,42 @@ def test_check_keys_accepts_no_extras() -> None:
 
 def test_check_keys_never_prints_keys() -> None:
     cases = [
-        make(A, None, f"{P1},short"),
-        make(A, "short"),
-        make(A, A),
-        make(A, None, A),
-        make(A, None, f"{P1},{P1}"),
-        make(None, N, P1),
+        (make(A, None, f"{P1},short"), (A, P1, "short")),
+        (make(A, "short-next"), (A, "short-next")),
+        (make(A, A), (A,)),
+        (make(A, None, A), (A,)),
+        (make(A, None, f"{P1},{P1}"), (A, P1)),
+        (make(A, N, N), (A, N)),
+        (make(None, N, P2), (N, P2)),
     ]
-    for s in cases:
+    for s, secrets in cases:
         with pytest.raises(ConfigurationError) as raised:
             check_keys(s)
-        message = str(raised.value)
-        for key in (A, N, P1, P2, "short-next"):
-            assert key not in message
+        for secret in secrets:
+            assert secret not in str(raised.value)
+
+
+def test_short_extras_do_not_suggest_generating_a_key() -> None:
+    with pytest.raises(ConfigurationError) as raised:
+        check_keys(make(A, "short-next"))
+    assert "generate:key" not in str(raised.value)
+
+
+def test_derived_key_is_none_for_a_short_app_key() -> None:
+    make("short")
+    assert derived_key(b"x") is None
+    assert candidate_keys(b"x") == ()
+
+
+def test_candidate_keys_drops_short_extras_and_strips_next() -> None:
+    make(A, f"  {N}  ", f"short,{P1}")
+    assert candidate_keys(b"x") == (h(A), h(N), h(P1))
+
+
+def test_blank_next_is_treated_as_unset() -> None:
+    s = make(A, "   ")
+    check_keys(s)
+    assert candidate_keys(b"x") == (h(A),)
 
 
 def test_settings_repr_hides_the_extra_keys() -> None:

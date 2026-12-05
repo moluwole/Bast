@@ -60,9 +60,9 @@ def field(
     On a tenant model `unique` means unique within the organization.
 
     `read_only=True` (ruling R16) keeps the field out of every create and update input
-    (`Model.input_model()`, and so the generated CRUD actions and both doors): clients cannot send
-    it, and sending it is a validation error. It is still in the output. Its value comes from the
-    default or from an action's code (`order.status = "approved"`), e.g. a status only a guarded
+    (`Model.input_model()`, and so the generated CRUD actions and all three doors: REST, GraphQL and
+    the MCP tool door): clients cannot send it, and sending it is a validation error. It is still in
+    the output. Its value comes from the default or from an action's code (`order.status = "approved"`), e.g. a status only a guarded
     action may change. Plain fields only, not belongs-to relations or their id columns.
 
     `hidden=True` keeps the field out of every output (`Model.output_model()`, REST responses,

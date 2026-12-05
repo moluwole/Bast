@@ -20,7 +20,8 @@ the [quickstart](docs/quickstart.md) shows.
 **Likelihood of impact: low.** A hidden field is now read-only unless you declare it
 `read_only=False`. The generated create and update, and `Model.input_model()`, no longer take it: a
 client that sends one gets a `422` (`validation_error`) on REST, and GraphQL answers with an error
-because the argument does not exist. Your own code can still set it.
+because the argument does not exist; an MCP tool's input schema no longer lists it and a call that
+sends it fails validation. Your own code can still set it.
 
 - A model exposed for `create` that has a hidden field with no default, and that is not `| None`,
   now refuses to start with a `ConfigurationError`: a read-only field needs a default, since

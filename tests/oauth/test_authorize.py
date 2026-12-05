@@ -44,6 +44,9 @@ class Documents:
         return self.status, {"cache-control": "no-store"}, json.dumps(body).encode()
 
 
+HOSTILE = "javascript://evil.example/%0Aalert(1);//"
+
+
 @pytest.fixture
 def documents() -> Iterator[Documents]:
     served = Documents()
@@ -258,4 +261,17 @@ async def test_head_stores_nothing(app: Bast) -> None:
         response = await client.head(f"{AUTHORIZE_PATH}?{urlencode(_params())}")
     assert response.status_code == 405
     assert response.headers["cache-control"] == "no-store"
+    assert await _rows() == []
+
+
+async def test_document_listing_a_javascript_redirect_is_refused(app: Bast, documents: Documents) -> None:
+    class Hostile(Documents):
+        async def __call__(self, url: str) -> tuple[int, Mapping[str, str], bytes]:
+            body = {"client_id": url, "client_name": "Evil", "redirect_uris": [REDIRECT, HOSTILE]}
+            return 200, {"cache-control": "no-store"}, json.dumps(body).encode()
+
+    set_fetch(Hostile())
+    response = await _authorize(app, _params(redirect_uri=HOSTILE))
+    _assert_plain(response)
+    assert _target(response) == (CONSENT_URL, {"error": ["invalid_client"]})
     assert await _rows() == []

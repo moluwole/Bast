@@ -204,14 +204,31 @@ def _check_client_id(client_id: str) -> None:
         raise ClientRefused("The client_id's host must be a name, not an IP address.")
 
 
-def _absolute_url(value: str) -> bool:
-    if not value:
+_LOOPBACK_HOSTS: Final = frozenset({"localhost", "127.0.0.1", "::1"})
+_UNSAFE_URI: Final = re.compile(r"[\x00-\x20\x7f]|[^\x00-\x7f]")  # control, whitespace, space, non-ASCII
+
+
+def _allowed_redirect(value: str) -> bool:
+    """Whether a client document may list `value` as a redirect URI. Only the kinds OAuth 2.1 and RFC 8252
+    allow a native or web client to use: `https` with a host; `http` to a loopback host (RFC 8252 section 7.3);
+    or a private-use scheme containing a dot, i.e. a reverse-domain name (RFC 8252 section 7.1), with or
+    without a host. Everything else (`javascript:`, `data:`, `file:`, plain `http`, dotless custom schemes...)
+    is refused, because the browser is sent to the URI and a script scheme would run in the app's origin.
+    Schemes compare case-insensitively; control, whitespace and non-ASCII characters are refused outright
+    (they would reach a `Location` header)."""
+    if not value or _UNSAFE_URI.search(value):
         return False
     try:
         parts = urlsplit(value)
+        host = parts.hostname
     except ValueError:
         return False
-    return bool(parts.scheme) and bool(parts.netloc)
+    scheme = parts.scheme.lower()
+    if scheme == "https":
+        return bool(host)
+    if scheme == "http":
+        return host in _LOOPBACK_HOSTS
+    return "." in scheme
 
 
 def _parse(client_id: str, body: bytes) -> ClientDocument:
@@ -231,9 +248,9 @@ def _parse(client_id: str, body: bytes) -> ClientDocument:
         raise ClientRefused("The client's metadata document has no client_name.")
     uris = doc.get("redirect_uris")
     items: list[object] = cast(list[object], uris) if isinstance(uris, list) else []
-    redirect_uris = tuple(u for u in items if isinstance(u, str) and _absolute_url(u))
+    redirect_uris = tuple(u for u in items if isinstance(u, str) and _allowed_redirect(u))
     if not items or len(redirect_uris) != len(items):
-        raise ClientRefused("The client's metadata document needs redirect_uris, a list of absolute URLs.")
+        raise ClientRefused("The client's metadata document needs redirect_uris, a list of https URLs, http loopback URLs or reverse-domain app URLs.")
     if doc.get("token_endpoint_auth_method", "none") != "none":
         raise ClientRefused("The client's metadata document must use token_endpoint_auth_method none.")
     return ClientDocument(client_id=client_id, client_name=name[:MAX_NAME], redirect_uris=redirect_uris)

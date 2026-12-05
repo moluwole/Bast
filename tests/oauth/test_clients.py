@@ -413,3 +413,58 @@ async def test_real_resolver_refuses_localhost(transport: Transport) -> None:
     with pytest.raises(ClientRefused):
         await load_client("https://localhost/doc")
     assert transport.requests == []
+
+
+ACCEPTED_REDIRECTS = [
+    pytest.param("https://c.example/callback", id="https"),
+    pytest.param("HTTPS://c.example/callback", id="https upper case"),
+    pytest.param("http://localhost:3000/cb", id="http localhost"),
+    pytest.param("http://127.0.0.1:3000/cb", id="http 127.0.0.1"),
+    pytest.param("http://[::1]:3000/cb", id="http ipv6 loopback"),
+    pytest.param("com.example.app:/callback", id="reverse-domain, no host"),
+    pytest.param("cursor.example:/cb", id="dotted scheme"),
+    pytest.param("com.example.app://callback", id="reverse-domain with host"),
+]
+
+REFUSED_REDIRECTS = [
+    pytest.param("javascript://evil.example/%0Aalert(1);//", id="javascript"),
+    pytest.param("JavaScript://evil.example/%0Aalert(1);//", id="javascript mixed case"),
+    pytest.param("javascript:alert(1)", id="javascript no host"),
+    pytest.param("data://evil.example/x", id="data"),
+    pytest.param("data:text/html,<script>1</script>", id="data no host"),
+    pytest.param("vbscript://evil.example/x", id="vbscript"),
+    pytest.param("file://host/etc/passwd", id="file"),
+    pytest.param("blob://evil.example/x", id="blob"),
+    pytest.param("about://blank/x", id="about"),
+    pytest.param("ftp://c.example/cb", id="ftp"),
+    pytest.param("http://c.example/cb", id="http non-loopback"),
+    pytest.param("http://localhost.evil.example/cb", id="http lookalike host"),
+    pytest.param("https:///cb", id="https without host"),
+    pytest.param("http:///cb", id="http without host"),
+    pytest.param("myapp://callback", id="dotless custom scheme"),
+    pytest.param("myapp:/callback", id="dotless custom scheme no host"),
+    pytest.param("https://c.example/cb\r\nSet-Cookie: x=1", id="crlf"),
+    pytest.param("https://c.example/cb\nx", id="lf"),
+    pytest.param("https://c.example/cb\x00", id="nul"),
+    pytest.param("https://c.example/cb\x7f", id="del"),
+    pytest.param("https://c.example/c b", id="space"),
+    pytest.param("https://c.example/cb\t", id="tab"),
+    pytest.param("https://c.example/caf\u00e9", id="latin-1 non-ascii"),
+    pytest.param("https://c.example/\u2603", id="non-latin-1"),
+    pytest.param("https://\u0435xample.com/cb", id="non-ascii host"),
+]
+
+
+@pytest.mark.parametrize("uri", ACCEPTED_REDIRECTS)
+async def test_allowed_redirect_kinds_accepted(uri: str) -> None:
+    set_fetch(Stub(body=json.dumps(_document(redirect_uris=[uri])).encode()))
+    assert (await load_client(URL)).redirect_uris == (uri,)
+
+
+@pytest.mark.parametrize("uri", REFUSED_REDIRECTS)
+async def test_other_redirect_kinds_refused(uri: str) -> None:
+    set_fetch(Stub(body=json.dumps(_document(redirect_uris=["https://c.example/ok", uri])).encode()))
+    with pytest.raises(ClientRefused) as refused:
+        await load_client(URL)
+    assert refused.value.code == "invalid_client"
+    assert "https" in str(refused.value)

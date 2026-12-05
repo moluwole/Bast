@@ -14,6 +14,7 @@ when it is imported and that must not need your real .env.
 import os
 
 os.environ["DATABASE_URL"] = "sqlite+aiosqlite:///:memory:"
+os.environ["APP_URL"] = "http://test"
 os.environ["APP_KEY"] = "test-key-test-key-test-key-test-key-0000"
 os.environ["QUEUE_DRIVER"] = "memory"
 os.environ["MAIL_MAILER"] = "memory"

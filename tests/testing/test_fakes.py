@@ -2,8 +2,8 @@
 and local disk. The job shop (tests/apps/jobshop.py) is built with `jobs`, `mail` and `storage`."""
 
 import sys
-from itertools import count
 from collections.abc import AsyncIterator, Callable
+from itertools import count
 from pathlib import Path
 from typing import Any
 
@@ -237,6 +237,7 @@ async def test_mail_to_matches_case_insensitively(mail: MailFake, jobs: JobsFake
 def stepping_clock(jobs: JobsFake) -> None:
     """A clock that moves 10 seconds at every reading, so a retry backoff is over by the next look."""
     ticks = count()
+
     def clock() -> float:
         return next(ticks) * 10.0
 

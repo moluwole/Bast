@@ -102,7 +102,7 @@ def test_new_writes_test_setup(new_project: Path) -> None:
         assert (new_project / name).is_file(), name
     conftest = (new_project / "tests" / "conftest.py").read_text()
     assert 'pip install "bast[sqlite,testing]"' in conftest
-    for name in ("DATABASE_URL", "APP_KEY", "QUEUE_DRIVER", "MAIL_MAILER"):
+    for name in ("DATABASE_URL", "APP_URL", "APP_KEY", "QUEUE_DRIVER", "MAIL_MAILER"):
         assert name in conftest
     assert 'pytest_plugins = ["bast.testing.pytest"]' in conftest
     ini = (new_project / "pytest.ini").read_text()

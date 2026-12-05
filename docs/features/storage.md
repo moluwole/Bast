@@ -317,9 +317,9 @@ the same way.
 
    Or use `config/storage.py` as above, which lets you have several disks.
 5. Add a lifecycle rule on the Space that deletes incomplete multipart uploads after a few days.
-6. If browsers will upload straight to the Space with an upload link, add a CORS rule on the Space (it is the
-   provider's, not Bast's) that allows your
-   site's origin and the `POST` method (upload links are presigned POSTs).
+6. If browsers will upload straight to the Space with an upload link, add a CORS rule on the Space (it is
+   the provider's, not Bast's) that allows your site's origin and the `POST` method (upload links are
+   presigned POSTs).
 
 Keep the files private. The `spaces` disk signs `acl: private` into every upload link, so a client
 cannot store a public file (see [Keeping a bucket private](#keeping-a-bucket-private)). Do not make

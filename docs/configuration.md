@@ -174,10 +174,10 @@ Closed by default. The list settings take a comma-separated value or a JSON list
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `CORS_ALLOWED_ORIGINS` | empty | The origins whose pages may read responses. Empty means CORS is off |
-| `CORS_ALLOWED_METHODS` | `GET, POST, PUT, PATCH, DELETE` | The methods a preflight may ask for |
-| `CORS_ALLOWED_HEADERS` | `Authorization, Content-Type` | The request headers a preflight may ask for. `ORGANIZATION_HEADER` is always added |
-| `CORS_EXPOSED_HEADERS` | `Retry-After` | The response headers a page may read |
+| `CORS_ALLOWED_ORIGINS` | empty | The origins whose pages may read responses. Empty means CORS is off. A pattern under a shared-hosting domain (`https://*.github.io`) is refused |
+| `CORS_ALLOWED_METHODS` | `GET, POST, PUT, PATCH, DELETE` | The methods a preflight may ask for. `*` is refused |
+| `CORS_ALLOWED_HEADERS` | `Authorization, Content-Type` | The request headers a preflight may ask for. `ORGANIZATION_HEADER` is always added. Add `X-API-Key` for a page that sends an API key. `*` is refused |
+| `CORS_EXPOSED_HEADERS` | `Retry-After` | The response headers a page may read. `*` alone exposes every one |
 | `CORS_MAX_AGE` | `600` | Seconds a browser may cache a preflight answer |
 
 ### Jobs, mail, storage and GraphQL

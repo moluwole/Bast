@@ -40,7 +40,7 @@ environment variable or pass `--app`. See [The Panther CLI](../cli/index.md#how-
 | `DATABASE_LOCK_TIMEOUT` | Set it on PostgreSQL and SQL Server, for example `5`: a statement that waits longer for a lock fails and the request gets a 503, instead of hanging. |
 | `QUEUE_DRIVER`, `REDIS_URL` | With `jobs`: `redis`, with a password in the URL. `memory` is for tests and scripts. |
 | `APP_URL` | With the `storage` feature on a local disk: the public address, such as `https://api.example.com`. Bast warns at start-up while it is still the default. |
-| `CORS_ALLOWED_ORIGINS` | If a browser app on another origin calls the API: its exact origins. Empty means closed. Avoid `*` unless the API is public. See [Call Bast from a browser](../how-to/cors.md). |
+| `CORS_ALLOWED_ORIGINS` | If a browser app on another origin calls the API: its exact origins. Empty means closed. Avoid `*` unless the API is public: `*` makes it public over the internet even when only a private network can reach it. See [Call Bast from a browser](../how-to/cors.md). |
 | `MAIL_MAILER`, `MAIL_FROM_ADDRESS` | With `mail`: a real mailer. The default, `console`, only logs messages. |
 | `DEBUG`, `GRAPHQL_IDE` | Leave `DEBUG` unset and `GRAPHQL_IDE` unset or `false`. See [`DEBUG`](#debug) and [`GRAPHQL_IDE`](#graphql_ide). |
 

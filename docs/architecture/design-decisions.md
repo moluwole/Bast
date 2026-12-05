@@ -123,9 +123,9 @@ somewhere the guarantees do not reach. Until the cases people need are known, Ba
 around them.
 
 **What it costs.** Things many frameworks do with middleware are yours to add outside Bast: request
-ids, rate limiting, compression, body-size limits, security headers. (CORS is the exception: Bast does it itself, from settings, in front of the app. See
-[CORS](../how-to/cors.md).) The way that works is to wrap the ASGI
-app, which was checked under Granian ([extension
+ids, rate limiting, compression, body-size limits, security headers. (CORS is the exception: Bast does
+it itself, from settings, in front of the app. See [CORS](../how-to/cors.md).) The way that works is to
+wrap the ASGI app, which was checked under Granian ([extension
 points](extension-points.md#wrapping-the-asgi-app)). The catch is that `panther run` cannot start a
 wrapped app, so you start Granian yourself.
 

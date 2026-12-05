@@ -121,10 +121,10 @@ a JSON list. See [Call Bast from a browser (CORS)](../how-to/cors.md).
 
 | Variable | Type | Default | Used by | Description |
 |---|---|---|---|---|
-| `CORS_ALLOWED_ORIGINS` | list | empty | every app | The origins whose pages may read responses: an exact origin, a `https://*.example.com` pattern, or `*`. Empty means CORS is off. A malformed entry is refused at start-up |
-| `CORS_ALLOWED_METHODS` | list | `GET, POST, PUT, PATCH, DELETE` | every app | The methods a preflight may ask for |
-| `CORS_ALLOWED_HEADERS` | list | `Authorization, Content-Type` | every app | The request headers a preflight may ask for. `ORGANIZATION_HEADER` is always allowed too |
-| `CORS_EXPOSED_HEADERS` | list | `Retry-After` | every app | The response headers a page may read |
+| `CORS_ALLOWED_ORIGINS` | list | empty | every app | The origins whose pages may read responses: an exact origin, a `https://*.example.com` pattern, or `*`. Empty means CORS is off. A malformed entry, a pattern under a shared-hosting domain (`https://*.github.io`), a non-ASCII host (use punycode), a trailing dot, a backslash or port 0 is refused at start-up. With CORS on, every response carries `Vary: Origin` |
+| `CORS_ALLOWED_METHODS` | list | `GET, POST, PUT, PATCH, DELETE` | every app | The methods a preflight may ask for. Each must be a header token; `*` is refused |
+| `CORS_ALLOWED_HEADERS` | list | `Authorization, Content-Type` | every app | The request headers a preflight may ask for. `ORGANIZATION_HEADER` is always allowed too. Add `X-API-Key` for a page that sends an API key. Each must be a header token; `*` is refused |
+| `CORS_EXPOSED_HEADERS` | list | `Retry-After` | every app | The response headers a page may read. Each must be a header token; `*` alone exposes every response header |
 | `CORS_MAX_AGE` | integer, 0 or more | `600` | every app | Seconds a browser may cache a preflight answer |
 
 ## Which settings each feature needs

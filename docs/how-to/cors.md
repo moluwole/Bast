@@ -6,10 +6,10 @@ Bast does it for you, and it is closed until you name the origins.
 An origin is the scheme, host and port of a page: `https://app.example.com`. A page at
 `https://app.example.com` that calls `https://api.example.com` is a cross-origin call.
 
-CORS is enforced by the browser, not by Bast. Bast never blocks a request because of its `Origin`: it
-only decides whether to send the headers that let the browser hand the response to the page. A script
-outside a browser, such as `curl`, is not affected by any of this. Authentication and policies still
-decide who may do what.
+CORS is enforced by the browser, not by Bast. Bast does not refuse an ordinary request because of its
+`Origin`; it only withholds the CORS headers, and the browser then keeps the response from the page. A
+preflight that is not allowed gets a `403`. A script outside a browser, such as `curl`, is not affected
+by any of this. Authentication and policies still decide who may do what.
 
 ## Prerequisites
 
@@ -45,6 +45,11 @@ The rules for a pattern:
   `https://app.*.example.com` are refused.
 - It matches exactly one label.
 - At least two labels must follow it. `https://*.com` is refused.
+- What follows it may not be a shared-hosting domain anyone can host a site under, such as `github.io`,
+  `pages.dev`, `vercel.app`, `netlify.app` or `co.uk`: `https://*.github.io` would let every GitHub Pages
+  site read your responses. A pattern under your own part of one, `https://*.myapp.pages.dev`, is
+  accepted. Bast's list is a guard, not a full public-suffix list: never use a pattern under a domain you
+  do not control.
 - Scheme and port must match, as for an exact origin.
 
 A request whose `Origin` is `null` never matches, not even `*`. A page opened from a local file, or from a
@@ -52,6 +57,10 @@ sandboxed frame, sends `null`. An `Origin` that is not a plain `http` or `https`
 
 Use `*` only for an API that is public and holds nothing private to the caller. Name the origins
 otherwise. Other entries listed beside `*` change nothing.
+
+`*` means public over the internet, even for an app that only a private network can reach. Once it is
+set, any page a user on that network opens, from any site, can call the app's anonymous and public
+actions through that user's browser and read the result. The network no longer protects those actions.
 
 ### What start-up refuses
 
@@ -64,19 +73,36 @@ refuses an entry with:
 - a query or a fragment;
 - user information (`https://user@app.example.com`);
 - an empty port (`https://app.example.com:`);
-- a `*` anywhere but the whole leftmost label.
+- a `*` anywhere but the whole leftmost label;
+- a pattern under a [shared-hosting domain](#the-three-forms-of-an-origin) (`https://*.github.io`).
+
+It also refuses an entry that no browser could ever send, so it would never match:
+
+- a host that is not ASCII (`https://bücher.example`): a browser sends the punycode form, so give that,
+  `https://xn--bcher-kva.example`;
+- a host with a trailing dot (`https://app.example.com.`);
+- a host with a backslash;
+- port `0`.
+
+`CORS_ALLOWED_METHODS`, `CORS_ALLOWED_HEADERS` and `CORS_EXPOSED_HEADERS` are checked too. Each entry must
+be a header token: ASCII letters, digits and ``!#$%&'*+-.^_`|~``, with no space, comma or line break. `*`
+is refused in `CORS_ALLOWED_METHODS` and `CORS_ALLOWED_HEADERS`; list each name. The error names the
+setting and the entry.
 
 ## What an allowed origin sees
 
-A call from an allowed origin gets these headers on every response, an error or a `500` included:
+With CORS on, every response carries `Vary: Origin`, added to any `Vary` it already has (a `Vary: *` is
+left as it is). That holds for a call from any origin and for a call with no `Origin` at all, so a shared
+cache never hands the answer meant for one caller to another.
+
+A call from an allowed origin also gets these headers on every response, an error or a `500` included:
 
 - `Access-Control-Allow-Origin` with that origin, as the page sent it. Bast never sends `*` here, even when
   the setting is `*`.
-- `Vary: Origin`, added to any `Vary` the response already has.
 - `Access-Control-Expose-Headers`, when `CORS_EXPOSED_HEADERS` is not empty.
 
-A call from an origin that is not allowed gets no CORS header, except `Vary: Origin`. The request still
-runs, and the browser hides the response from the page.
+A call from an origin that is not allowed gets no CORS header. The request still runs, and the browser
+hides the response from the page.
 
 ### Preflights
 
@@ -94,9 +120,9 @@ and does not pass it on to the app.
 | Setting | Default | Meaning |
 |---|---|---|
 | `CORS_ALLOWED_ORIGINS` | empty (CORS off) | The origins that may read responses. |
-| `CORS_ALLOWED_METHODS` | `GET, POST, PUT, PATCH, DELETE` | The methods a preflight may ask for. |
-| `CORS_ALLOWED_HEADERS` | `Authorization, Content-Type` | The request headers a preflight may ask for. The `ORGANIZATION_HEADER` (`X-Organization` by default) is always allowed too, even when you set this. |
-| `CORS_EXPOSED_HEADERS` | `Retry-After` | The response headers a page may read. |
+| `CORS_ALLOWED_METHODS` | `GET, POST, PUT, PATCH, DELETE` | The methods a preflight may ask for. `*` is refused. |
+| `CORS_ALLOWED_HEADERS` | `Authorization, Content-Type` | The request headers a preflight may ask for. The `ORGANIZATION_HEADER` (`X-Organization` by default) is always allowed too, even when you set this. Add `X-API-Key` if a page sends an API key. `*` is refused. |
+| `CORS_EXPOSED_HEADERS` | `Retry-After` | The response headers a page may read. `*` alone exposes every response header. |
 | `CORS_MAX_AGE` | `600` | Seconds a browser may cache a preflight answer. Zero or more. |
 
 All four list settings take a comma-separated value or a JSON list. They are in the
@@ -112,16 +138,26 @@ cannot tell how long to wait after a `503`:
 CORS_EXPOSED_HEADERS=Retry-After,Content-Disposition
 ```
 
-Setting it replaces the default, so list `Retry-After` again if you still want it.
+Setting it replaces the default, so list `Retry-After` again if you still want it. `CORS_EXPOSED_HEADERS=*`
+on its own exposes every response header.
 
 ## No credentials, no cookies
 
-Bast never sends `Access-Control-Allow-Credentials`. A browser does not send cookies, or hand back a
-response that depends on them, to a cross-origin call made that way.
+Bast never sends `Access-Control-Allow-Credentials`. So a call must not set `credentials: 'include'`:
+the browser would refuse the response. A call that does not set `credentials: 'include'` sends no
+cookies to another origin, and the page gets its response.
 
-That costs nothing for the way Bast signs callers in. A bearer token or an API key travels in the
-`Authorization` header, which needs no credentials mode: the page adds it to the request itself. Bast has
-no cookie sign-in; see [Not in Bast yet](../project/not-yet.md).
+That costs nothing for the way Bast signs callers in. The page adds the credential to the request itself,
+as a header, so no credentials mode is needed. Bast has no cookie sign-in; see
+[Not in Bast yet](../project/not-yet.md).
+
+- A bearer token travels in `Authorization`, which `CORS_ALLOWED_HEADERS` allows by default.
+- An API key travels in `X-API-Key`, not `Authorization`. A page that sends an API key needs `X-API-Key`
+  added to `CORS_ALLOWED_HEADERS`, or its preflight gets a `403`:
+
+    ```sh
+    CORS_ALLOWED_HEADERS=Authorization,Content-Type,X-API-Key
+    ```
 
 ```js
 const response = await fetch("https://api.example.com/api/notes", {
@@ -163,9 +199,9 @@ origin you did not list: expect `403`.
 |---|---|
 | The browser says the response has no `Access-Control-Allow-Origin` header | The page's origin is not in `CORS_ALLOWED_ORIGINS`, or CORS is off. Compare the scheme, the host and the port exactly. |
 | The preflight gets a `405` | `CORS_ALLOWED_ORIGINS` is empty. |
-| The preflight gets a `403` | The method is not in `CORS_ALLOWED_METHODS`, or a header the page sends is not in `CORS_ALLOWED_HEADERS`. |
+| The preflight gets a `403` | The method is not in `CORS_ALLOWED_METHODS`, or a header the page sends is not in `CORS_ALLOWED_HEADERS`. A page that sends an API key needs `X-API-Key` there. |
 | The browser refuses a response with two `Access-Control-Allow-Origin` values | The reverse proxy adds CORS headers as well. Remove them from the proxy: see [Reverse proxy and HTTPS](../deployment/reverse-proxy.md#cors). |
-| The app stops at start-up with `CORS_ALLOWED_ORIGINS entry ... is not valid` | An entry is in a form [start-up refuses](#what-start-up-refuses). |
+| The app stops at start-up with `CORS_... entry ... is not valid` | An entry is in a form [start-up refuses](#what-start-up-refuses). |
 | A page cannot read a response header | Add it to `CORS_EXPOSED_HEADERS`. |
 
 ## Related

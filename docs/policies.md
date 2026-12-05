@@ -64,7 +64,7 @@ caller. Read the `@policy("...")` line it writes, and tighten the rule before yo
 |---|---|
 | `public` | everyone, signed in or not. A `public` action also ignores the organization header |
 | `authenticated` | any caller who is not anonymous |
-| `verified` | a user whose email counts as verified, and a system actor. API keys and the anonymous actor are denied. A user whose `email_verified` is NULL counts as verified. See [email verification](features/auth.md#email-verification) |
+| `email.verified` | a user whose email counts as verified, and a system actor. API keys and the anonymous actor are denied. A user whose `email_verified` is NULL counts as verified. See [email verification](features/auth.md#email-verification) |
 
 Features register a few more for their own actions, such as `api_keys.create` and `roles.assign`
 from `auth`, and `jobs.view` from `jobs`. You do not write those.

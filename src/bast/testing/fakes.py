@@ -100,7 +100,8 @@ class MailFake:
     def assert_sent(self, *, to: str | None = None, subject: str | None = None, count: int | None = None) -> Message:
         """The last message sent to `to` (one of its recipients) with `subject`, when there is one
         (and exactly `count` of them, when `count` is given); AssertionError listing what was sent otherwise."""
-        wanted = ", ".join(f"{name}={value!r}" for name, value in (("to", to), ("subject", subject)) if value is not None)
+        given = (("to", to), ("subject", subject))
+        wanted = ", ".join(f"{name}={value!r}" for name, value in given if value is not None)
         found = self._matching(to, subject)
         if (count is None and not found) or (count is not None and len(found) != count):
             expected = f"exactly {count}" if count is not None else "at least one"
@@ -207,11 +208,14 @@ class JobsFake:
         """Run every due job, those they queue too, on every queue that has one (and `default` and `mail`);
         return how many ran. A job waiting for a delay or a retry backoff is not due and stays queued.
         AssertionError when `limit` jobs have run and another is still due: a job that queues itself
-        for ever would otherwise never end. A run that fails (raises, or is denied) is collected, and
-        AssertionError names each such job and its error class once the queue is drained, so a failure is
-        never silent; `raise_failures=False` leaves them to the test (read them from the job's status)."""
+        for ever would otherwise never end.
+
+        A job that fails is never silent: when the queue is drained (or `limit` is hit), AssertionError
+        names each job whose last run ended failed or denied, or that is still waiting to be retried,
+        with its error class. A job that failed and then succeeded on a retry is not reported.
+        `raise_failures=False` leaves them to the test (read them from the job's status)."""
         driver, ran = self._driver, 0
-        failures: list[str] = []
+        unsettled: dict[str, str] = {}  # job id -> what its last run ended in, until it succeeds
         while True:
             now = self._runtime.clock()
             queues = sorted({"default", "mail", *(envelope.queue for envelope in driver.queued())})
@@ -219,14 +223,15 @@ class JobsFake:
                 raise AssertionError(
                     f"run_all reached its limit of {limit} jobs and more are still due: does a job queue itself "
                     f"for ever? (pass a higher limit if not); {self._queue_listing()}"
+                    f"{self._failure_note(unsettled, raise_failures)}"
                 )
             envelope, unreachable = await reserve(driver, queues, wait=0, failures=0)
             if envelope is None:
                 if unreachable:
                     raise QueueUnavailable(f"the queue could not be reached ({ran} jobs ran first)") from None
-                if failures and raise_failures:
+                if unsettled and raise_failures:
                     raise AssertionError(
-                        f"{len(failures)} job run(s) failed ({ran} ran):\n{_listing(failures)}\n"
+                        f"{len(unsettled)} job(s) failed ({ran} ran):\n{_listing(list(unsettled.values()))}\n"
                         "(pass raise_failures=False to run_all to allow this)"
                     )
                 return ran
@@ -234,7 +239,17 @@ class JobsFake:
             ran += 1
             status = await driver.get_status(envelope.job_id)
             if status is not None and status.state in ("retrying", "failed", "denied"):
-                failures.append(f"{envelope.name} (attempt {envelope.attempt + 1}) {status.state}: {status.error}")
+                unsettled[envelope.job_id] = (
+                    f"{envelope.name} (attempt {envelope.attempt + 1}) {status.state}: {status.error}"
+                )
+            else:
+                unsettled.pop(envelope.job_id, None)
+
+    @staticmethod
+    def _failure_note(unsettled: dict[str, str], raise_failures: bool) -> str:
+        if not unsettled or not raise_failures:
+            return ""
+        return f"\nfailed so far:\n{_listing(list(unsettled.values()))}"
 
 
 # --- storage ---------------------------------------------------------------------------------------

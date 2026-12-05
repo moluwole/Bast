@@ -187,7 +187,8 @@ class CapturedEvents:
 
     def assert_emitted(self, name: str, *, where: Callable[[Any], bool] | None = None, count: int | None = None) -> Any:
         """The payload of the last event `name` that `where` accepts (any, when not given), when there
-        is one (exactly `count` of them, when `count` is given); AssertionError listing the events otherwise."""
+        is one (exactly `count` of them, when `count` is given; None for `count=0`); AssertionError listing
+        the events otherwise."""
         found = [payload for payload in self.payloads(name) if where is None or where(payload)]
         if (count is None and not found) or (count is not None and len(found) != count):
             expected = f"exactly {count}" if count is not None else "at least one"

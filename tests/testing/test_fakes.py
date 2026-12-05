@@ -2,6 +2,7 @@
 and local disk. The job shop (tests/apps/jobshop.py) is built with `jobs`, `mail` and `storage`."""
 
 import sys
+from itertools import count
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
@@ -219,7 +220,7 @@ async def test_run_all_reports_failed_jobs(jobs: JobsFake) -> None:
     assert "AlwaysFails" in text or "always_fails" in text
     assert "RuntimeError" in text
     assert "the secret detail" not in text
-    assert [run.job for run in shop().runs if run.job == "record_elsewhere"] == ["record_elsewhere"]  # the rest still ran
+    assert len([run for run in shop().runs if run.job == "record_elsewhere"]) == 1  # the other job still ran
 
 
 async def test_run_all_can_leave_failures_to_the_test(jobs: JobsFake) -> None:
@@ -231,3 +232,37 @@ async def test_mail_to_matches_case_insensitively(mail: MailFake, jobs: JobsFake
     await mail_two(jobs)
     assert mail.assert_sent(to="ADA@Example.com").subject == "Welcome"
     assert mail.last(to="Bob@EXAMPLE.com").subject == "Receipt"
+
+
+def stepping_clock(jobs: JobsFake) -> None:
+    """A clock that moves 10 seconds at every reading, so a retry backoff is over by the next look."""
+    ticks = count()
+    def clock() -> float:
+        return next(ticks) * 10.0
+
+    jobs._runtime.clock = clock  # pyright: ignore[reportPrivateUsage]
+    jobs._driver.clock = clock  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_run_all_does_not_report_a_job_that_recovers(jobs: JobsFake) -> None:
+    stepping_clock(jobs)
+    shop().controls.failures = 1
+    await shop().Flaky.dispatch()
+    assert await jobs.run_all() == 2  # failed once, then succeeded: no raise
+    assert len([run for run in shop().runs if run.job == "flaky"]) == 2
+
+
+async def test_run_all_reports_a_job_that_keeps_failing_and_the_limit_note(jobs: JobsFake) -> None:
+    stepping_clock(jobs)
+    shop().controls.failures = 10
+    await shop().Flaky.dispatch()
+    with pytest.raises(AssertionError, match="RuntimeError") as raised:
+        await jobs.run_all()
+    assert "flaky" in str(raised.value)
+    shop().controls.failures = 10
+    await shop().Flaky.dispatch()
+    await shop().ScheduledTick.dispatch(label="a")
+    await shop().ScheduledTick.dispatch(label="b")
+    with pytest.raises(AssertionError, match="limit") as limited:
+        await jobs.run_all(limit=1)
+    assert "failed so far" in str(limited.value) and "RuntimeError" in str(limited.value)

@@ -8,8 +8,7 @@ from typing import Any
 
 import pytest
 
-from bast._context import Actor
-from bast import Bast, Settings, context, on, system
+from bast import Actor, Bast, Settings, context, on, system
 from bast.testing import TestClient
 from bast.testing.asserts import CapturedEvents, assert_audited, assert_not_audited, captured_events
 from tests.testing.conftest import AUTH_APP_MODULE, built_app
@@ -117,7 +116,7 @@ async def test_assert_emitted_where_and_count(database: Any) -> None:
     events.assert_not_emitted("tock")
     with pytest.raises(AssertionError, match="tick") as raised:
         events.assert_emitted("tick", where=lambda p: p["n"] == 9)
-    assert "3" in str(raised.value)
+    assert "found 0" in str(raised.value) and "3 emitted" in str(raised.value)
     with pytest.raises(AssertionError, match="exactly 1"):
         events.assert_emitted("tick", count=1)
     with pytest.raises(AssertionError, match="tock"):

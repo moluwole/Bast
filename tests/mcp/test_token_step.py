@@ -25,6 +25,8 @@ from bast.auth.actions import Login, Refresh, ResetPassword
 from bast.auth.models import UserRole
 from bast.errors import ConfigurationError, Unauthenticated
 from bast.hooks import Caller, CallerStep
+from bast.mcp import actions as _token_actions  # noqa: F401  # pyright: ignore[reportUnusedImport]  # registers once, outside any snapshot
+from bast.mcp import tokens as mcp_tokens
 from bast.mcp.door import call_tool
 from bast.mcp.tokens import McpToken, new_mcp_token
 from bast.organizations import Membership
@@ -130,6 +132,27 @@ async def test_bad_tokens_are_unauthenticated(shop: Bast, world: World) -> None:
         assert (refused["code"], refused["message"]) == ("unauthenticated", "Invalid MCP token"), token
     later = await make_token(world.ada, world.org_a, name="later", expires_at=datetime.now(UTC) + timedelta(minutes=5))
     assert (await quick(shop, bearer(later)))["id"] == str(world.ada)
+
+
+async def test_token_past_its_default_expiry_is_refused(
+    shop: Bast, world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Shadow M1: a token created without `expires_in_days` stops working after `MCP_TOKEN_DEFAULT_TTL_DAYS` (90)."""
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=shop), base_url="http://test") as http:
+        response = await http.post(
+            "/api/auth/mcp-tokens",
+            json={"name": "default"},
+            headers={"Authorization": f"Bearer {issue_access_token(world.ada)}", "X-Organization": str(world.org_a)},
+        )
+    assert response.status_code == 200, response.text
+    token = response.json()["token"]
+    assert (await quick(shop, bearer(token)))["id"] == str(world.ada)
+    start = datetime.now(UTC)
+    monkeypatch.setattr(mcp_tokens, "utcnow", lambda: start + timedelta(days=89, hours=23))
+    assert (await quick(shop, bearer(token)))["id"] == str(world.ada)
+    monkeypatch.setattr(mcp_tokens, "utcnow", lambda: start + timedelta(days=90, seconds=1))
+    refused = await quick(shop, bearer(token))
+    assert (refused["code"], refused["message"]) == ("unauthenticated", "Invalid MCP token")
 
 
 async def test_bad_token_on_a_mutating_tool_is_audited_denied(shop: Bast, world: World) -> None:

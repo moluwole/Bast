@@ -16,6 +16,7 @@ from bast.errors import InvalidInput, NotFound
 from bast.hooks import get_hooks
 from bast.mcp.tokens import McpToken, new_mcp_token
 from bast.policies import register_builtin
+from bast.settings import get_settings
 
 
 def _is_user(actor: Actor, record: Any | None = None) -> bool:
@@ -37,7 +38,8 @@ def _own(ctx: Context) -> dict[str, Any]:
 class CreateMcpToken(Action):
     """Create a personal token for AI clients, bound to the current organization. The token is shown only in this response.
 
-    A name you already use for a token in this organization is refused (`validation_error` on `name`)."""
+    A name you already use for a token in this organization is refused (`validation_error` on `name`). Every token
+    expires: after `expires_in_days` (1-3650) days, or, when that is omitted or null, `MCP_TOKEN_DEFAULT_TTL_DAYS`."""
 
     policy = "mcp_tokens.manage"
     requires = ("auth", "mcp")
@@ -51,7 +53,8 @@ class CreateMcpToken(Action):
                 "You already have a token with this name", details={"name": "You already have a token with this name"}
             )
         plaintext, prefix, secret_hash = new_mcp_token()
-        expires_at = None if expires_in_days is None else utcnow() + timedelta(days=expires_in_days)
+        days = get_settings().mcp_token_default_ttl_days if expires_in_days is None else expires_in_days
+        expires_at = utcnow() + timedelta(days=days)
         token = McpToken(
             user_id=int(ctx.actor.id or 0), name=name, prefix=prefix, secret_hash=secret_hash, expires_at=expires_at
         )

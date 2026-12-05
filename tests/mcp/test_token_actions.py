@@ -14,6 +14,7 @@ import pytest
 from pydantic import SecretStr
 
 from bast import Bast, Settings
+from bast import settings as bast_settings
 from bast._context import context, system
 from bast.actions import registry as action_registry
 from bast.audit import AuditEntry
@@ -124,7 +125,7 @@ async def test_create_shows_the_token_once(shop: Bast, world: World) -> None:
     assert response.status_code == 200, response.text
     made = response.json()
     assert SHAPE.fullmatch(made["token"])
-    assert made["name"] == "laptop" and made["expires_at"] is None
+    assert made["name"] == "laptop" and about(made["expires_at"], 90)
     assert made["organization_id"] == world.org_a
     [row] = await rows(id=made["id"])
     assert row.secret_hash == hash_token(made["token"])
@@ -163,7 +164,37 @@ async def test_expiry(shop: Bast, world: World) -> None:
         assert abs(expires - (datetime.now(UTC) + timedelta(days=days))) < timedelta(seconds=1)
     for bad in (0, 3651):
         assert (await create(shop, headers, expires_in_days=bad)).json()["error"]["code"] == "validation_error"
-    assert (await create(shop, headers, name="forever")).json()["expires_at"] is None
+    for bad in ("never", 1.5):
+        refused = await create(shop, headers, name="odd", expires_in_days=bad)
+        assert refused.json()["error"]["code"] == "validation_error"
+
+
+def about(when: str | datetime | None, days: int) -> bool:
+    """`when` is about `days` days from now (within a second)."""
+    assert when is not None, "every new token expires"
+    moment = datetime.fromisoformat(when) if isinstance(when, str) else when
+    return abs(moment - (datetime.now(UTC) + timedelta(days=days))) < timedelta(seconds=1)
+
+
+async def test_omitted_expiry_is_the_default(shop: Bast, world: World) -> None:
+    """Shadow M1: there is no "never expires"; a token made without `expires_in_days`, or with null, lasts
+    `MCP_TOKEN_DEFAULT_TTL_DAYS` days (90)."""
+    headers = user(world.ada, world.org_a)
+    omitted = (await create(shop, headers, name="omitted")).json()
+    null = (await create(shop, headers, name="null", expires_in_days=None)).json()
+    for made in (omitted, null):
+        assert about(made["expires_at"], 90), made
+        [row] = await rows(id=made["id"])
+        assert about(row.expires_at, 90)
+    assert all(about(item["expires_at"], 90) for item in await listed(shop, headers))
+
+
+async def test_default_expiry_follows_the_setting(shop: Bast, world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A changed `MCP_TOKEN_DEFAULT_TTL_DAYS` changes the default; an explicit `expires_in_days` still wins."""
+    monkeypatch.setattr(bast_settings, "_settings", shop.settings.model_copy(update={"mcp_token_default_ttl_days": 7}))
+    headers = user(world.ada, world.org_a)
+    assert about((await create(shop, headers, name="default")).json()["expires_at"], 7)
+    assert about((await create(shop, headers, name="explicit", expires_in_days=30)).json()["expires_at"], 30)
 
 
 async def test_token_names_are_unique_per_user_in_an_organization(shop: Bast, world: World) -> None:

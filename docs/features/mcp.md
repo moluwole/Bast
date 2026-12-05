@@ -6,7 +6,8 @@ The `mcp` feature serves **the actions you mark as tools to AI clients** over
 policy, transaction, audit entry and events. An agent that connects acts as exactly the person (or
 API key) whose credentials it holds, with no more rights; with `auth` on, a person can give it a
 [personal MCP token](mcp-tokens.md). It works with any MCP client that speaks Streamable HTTP; none is
-special-cased.
+special-cased. A client that can only sign in with OAuth, such as ChatGPT or a Claude workspace, signs in
+through [OAuth](mcp-oauth.md) with the `oauth` feature.
 
 Read [AI safety](../ai-safety.md) before you mark anything.
 
@@ -100,7 +101,8 @@ Point any Streamable HTTP MCP client at `https://<host>/mcp`. The URL is exactly
 slash: `/mcp/` is a `404`. Send the credentials as on REST, in HTTP headers on every request:
 
 - `Authorization: Bearer <access token>`, or `Authorization: Bearer <personal MCP token>` (see
-  [Personal MCP tokens](mcp-tokens.md)), or `X-API-Key: <key>` (never an `Authorization` and an
+  [Personal MCP tokens](mcp-tokens.md)), or `Authorization: Bearer <OAuth access token>` (see
+  [OAuth sign-in](mcp-oauth.md)), or `X-API-Key: <key>` (never an `Authorization` and an
   `X-API-Key` header together), and
 - with `organizations` on, the organization header (`X-Organization` unless `ORGANIZATION_HEADER` changes it).
   A personal token already names its organization, so the header is optional with one.
@@ -117,6 +119,23 @@ How the door answers:
   not stop the action: it runs to the end and commits. Treat a timeout as an unknown outcome, not a failure.
   Retrying a call that mutates can repeat its effect (a second order, a second charge), so check the result
   first, or leave retry-unsafe actions off the door.
+
+## Signing in with OAuth (ChatGPT, Claude workspaces)
+
+Some clients cannot be given a header to send; they sign a person in with OAuth. Turn on the `oauth` feature
+(`features = [..., "mcp", "oauth"]`, `pip install "Bast[oauth]"`, and the settings `APP_URL`, the public https
+URL of the app, and `OAUTH_CONSENT_URL`, the page of your own front end where a person approves a client) and
+the app becomes its own authorization server for `/mcp`. Bast serves no HTML and sets no cookie: your front
+end renders the consent page, which shows the client's name, the host it redirects to and the organization
+(with a warning for `localhost`), and calls Bast's consent actions to approve or deny. The client then acts as
+the person who approved it, with their rights, until they disconnect it. A person should approve only a
+sign-in they started themselves.
+
+Two effects on this page's rules: with `oauth` on, a request to `/mcp` with no `Authorization` and no
+`X-API-Key` header is answered `401` with a `WWW-Authenticate` challenge, so anonymous MCP use is not possible
+and a custom header scheme no longer works on its own; and a refresh token used twice ends the connection.
+Everything else, from the consent page's contract and a worked example to listing and disconnecting, is on
+[OAuth sign-in for MCP clients](mcp-oauth.md).
 
 ## Errors
 
@@ -143,8 +162,9 @@ An audited tool call is an audit entry like any other, with `via = "tool"`, so a
 apart from a person's REST calls. A refused caller (bad credentials) is audited too. The actor is the
 caller's own: the user or API key, never a separate "agent" actor (for an expired token or an inactive user
 the actor is anonymous). For a call made with a personal MCP token, the entry's `credential` column holds the
-token's name ("Claude on my laptop"), so you can tell which client acted; for any other call `credential` is
-empty. [Personal MCP tokens](mcp-tokens.md#audit) says which refusals record the name. See [Audit](audit.md).
+token's name ("Claude on my laptop"), and for a call made through an [OAuth connection](mcp-oauth.md#audit)
+the client's name and the host of its `client_id` (`ChatGPT (chatgpt.com)`), so you can tell which client
+acted; for any other call `credential` is empty. [Personal MCP tokens](mcp-tokens.md#audit) says which refusals record the name. See [Audit](audit.md).
 
 ## Security considerations
 
@@ -167,9 +187,9 @@ empty. [Personal MCP tokens](mcp-tokens.md#audit) says which refusals record the
 
 A mutating tool runs straight away: there is **no approval step** and no pending requests, and no
 read-only or per-tool permission on a credential. MCP resources and prompts are not served, only tools.
-OAuth sign-in for MCP clients is the next unit; until then a client needs a
-[personal MCP token](mcp-tokens.md), an access token or an API key. See [AI safety](../ai-safety.md) for
-what to mark and what to keep off the door.
+A client that cannot send a header signs in with [OAuth](mcp-oauth.md), which has no rate limiting of its own
+and no dynamic client registration. See [AI safety](../ai-safety.md) for what to mark and what to keep off
+the door.
 
 ## Common errors
 
@@ -189,6 +209,8 @@ what to mark and what to keep off the door.
 | Setting | Default | Meaning |
 |---|---|---|
 | `MCP_TOKEN_DEFAULT_TTL_DAYS` | `90` | days a [personal MCP token](mcp-tokens.md) lasts when created without `expires_in_days` (`mcp` with `auth`); must be 1 to 3650 |
+
+`OAUTH_CONSENT_URL` is the one setting of the [`oauth` feature](mcp-oauth.md#settings).
 
 The path is fixed at `/mcp`. The door also reads `APP_URL` (for the `Origin` check) and, with
 `organizations` on, `ORGANIZATION_HEADER`.

@@ -111,6 +111,27 @@ unknown address.
 
 ## Advanced use
 
+### MCP clients that sign in with OAuth
+
+With the `oauth` feature on, an AI client such as ChatGPT can be connected to a person's account through
+[OAuth](mcp-oauth.md). A connection **acts as that person**, in the organization they approved it for (with
+`organizations`), with their role as it is on every call. It is a different kind of credential from the ones
+above, and the doors treat the kinds differently:
+
+| Credential | REST and GraphQL | `/mcp` |
+|---|---|---|
+| Access token (JWT) | accepted | accepted |
+| API key | accepted | accepted |
+| Personal MCP token (`bast_mcp_...`) | refused | accepted |
+| OAuth access token (`bast_oat_...`) | refused (`401 unauthenticated`) | accepted |
+| OAuth refresh token (`bast_ort_...`) | refused; it only works at `POST /oauth/token` | refused |
+
+Signing out everywhere and resetting the password **do not disconnect OAuth clients**, as with personal MCP
+tokens: a person disconnects them with the connection actions (`POST /api/oauth/connections/list` and
+`.../disconnect`), and should do so after a suspected compromise. Deactivating a person (`users.is_active =
+false`) makes their connections refuse every call and refresh until they are reactivated. See
+[OAuth sign-in for MCP clients](mcp-oauth.md#what-a-connection-can-do).
+
 ### API keys
 
 An owner or admin creates a key with a role. The key is shown **once**, in the response:
@@ -203,14 +224,14 @@ tells a caller the account exists. Bast has no rate limiting; put one in front o
 - **No rate limiting, no lockout, no CAPTCHA.** Brute-force protection belongs in front of the app.
 - **No email verification.** Registration does not check the address belongs to the registrant.
 - **Sessions are tokens, not cookies.** There is no session cookie and so no CSRF surface; the client
-  holds the tokens. Bast does not do OAuth or single sign-on.
+  holds the tokens. Bast does not sign people in through Google, GitHub or SAML (single sign-on).
 - **Registering reveals whether an address exists** (the duplicate-address refusal above).
 - **Access tokens cannot be revoked one by one**; they die when they expire or when the user's
   session generation moves on.
 
 ## Limitations
 
-- No OAuth, SSO, magic links, two-factor authentication or email verification.
+- No federated login (sign in with Google, GitHub or SAML), magic links, two-factor authentication or email verification.
 - No API-key revocation action yet; delete the row (above).
 - Roles are plain names. Bast knows `owner` and `admin` (the managing roles); anything else (like the
   shop's `manager` and `clerk`) means whatever your policies say.
@@ -249,4 +270,5 @@ tells a caller the account exists. Bast has no rate limiting; put one in front o
   [send an email](../how-to/send-email.md), [test auth and tenancy](../testing/auth-and-tenancy.md).
 - Concepts: [policies](../policies.md),
   [authentication and policies](../architecture/auth-and-policies.md),
-  [organizations](organizations.md), [personal MCP tokens](mcp-tokens.md) (with `mcp`).
+  [organizations](organizations.md), [personal MCP tokens](mcp-tokens.md) (with `mcp`),
+  [OAuth sign-in for MCP clients](mcp-oauth.md) (with `oauth`).

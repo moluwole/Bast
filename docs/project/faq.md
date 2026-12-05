@@ -78,10 +78,9 @@ links. All of it goes through the one pipeline. See [Architecture](../architectu
 
 ### What does it not do?
 
-Bast has no middleware API, no CORS handling, no rate limiting, no sessions or cookies, no OAuth or
-SSO, no email verification, no WebSockets or GraphQL subscriptions, no templating, no caching, no
+Bast has no middleware API, no CORS handling, no rate limiting, no sessions or cookies, no federated login (Google, GitHub, SAML), no email verification, no WebSockets or GraphQL subscriptions, no templating, no caching, no
 translation (i18n) support and no test client. Planned but unbuilt: notifications, reports, and an
-approval step and OAuth sign-in for the AI tool door. Each has a line in [Not in Bast yet](not-yet.md), with what to use instead.
+approval step for the AI tool door. Each has a line in [Not in Bast yet](not-yet.md), with what to use instead.
 
 ### Can I add a middleware, or my own route?
 

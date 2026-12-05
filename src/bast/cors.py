@@ -28,9 +28,15 @@ A request `Origin` that is `null`, or is not an http(s) origin in this exact for
 
 import logging
 from dataclasses import dataclass
+from typing import Final
 from urllib.parse import urlsplit
 
+from starlette.datastructures import Headers, MutableHeaders
+from starlette.responses import Response
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
 from bast.errors import ConfigurationError
+from bast.rest import error_body, json_response
 from bast.settings import Settings
 
 
@@ -153,3 +159,83 @@ def cors_config(settings: Settings) -> CorsConfig | None:
         expose_headers=_join(settings.cors_exposed_headers),
         max_age=str(settings.cors_max_age),
     )
+
+
+SKIPPED_PATHS: Final = ("/mcp",)
+"""Paths the layer never touches (each, and everything under it): the MCP door checks `Origin` itself."""
+
+_PREFLIGHT_VARY: Final = "Origin, Access-Control-Request-Method, Access-Control-Request-Headers"
+
+
+def _skipped(path: str) -> bool:
+    return any(path == skipped or path.startswith(f"{skipped}/") for skipped in SKIPPED_PATHS)
+
+
+class CorsLayer:
+    """The ASGI layer in front of the whole app when CORS is on.
+
+    Passed through untouched: a non-HTTP scope, a skipped path (`SKIPPED_PATHS`), a request with no `Origin`.
+    A preflight (`OPTIONS` with `Origin` and `Access-Control-Request-Method`) is answered here and never reaches
+    the app: `204` with the `Access-Control-Allow-*` headers when the origin, the method and every requested
+    header are allowed, else `403` (`forbidden`). Any other request with an `Origin` is served by the app, and its
+    response, whatever the status, gets `Origin` merged into `Vary` and, for an allowed origin,
+    `Access-Control-Allow-Origin` (the origin as sent) and `Access-Control-Expose-Headers` (when there are any).
+    Errors the app raises are not caught: they reach the server as before.
+    """
+
+    def __init__(self, app: ASGIApp, config: CorsConfig) -> None:
+        self.app = app
+        self.config = config
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or _skipped(scope["path"]):
+            await self.app(scope, receive, send)
+            return
+        headers = Headers(scope=scope)
+        origin = headers.get("origin")
+        if origin is None:
+            await self.app(scope, receive, send)
+            return
+        requested_method = headers.get("access-control-request-method")
+        if scope["method"] == "OPTIONS" and requested_method is not None:
+            await self._preflight(origin, requested_method, headers.get("access-control-request-headers", ""))(
+                scope, receive, send
+            )
+            return
+        allowed = self.config.allows(origin)
+
+        async def send_with_cors(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                response_headers = MutableHeaders(scope=message)
+                _vary_on_origin(response_headers)
+                if allowed:
+                    response_headers["Access-Control-Allow-Origin"] = origin
+                    if self.config.expose_headers:
+                        response_headers["Access-Control-Expose-Headers"] = self.config.expose_headers
+            await send(message)
+
+        await self.app(scope, receive, send_with_cors)
+
+    def _preflight(self, origin: str, method: str, requested_headers: str) -> ASGIApp:
+        config = self.config
+        wanted = {header.strip().lower() for header in requested_headers.split(",")} - {""}
+        if config.allows(origin) and method.upper() in config.methods and wanted <= config.headers:
+            return Response(
+                status_code=204,
+                headers={
+                    "Access-Control-Allow-Origin": origin,
+                    "Access-Control-Allow-Methods": config.allow_methods,
+                    "Access-Control-Allow-Headers": config.allow_headers,
+                    "Access-Control-Max-Age": config.max_age,
+                    "Vary": _PREFLIGHT_VARY,
+                },
+            )
+        return json_response(error_body("forbidden", "CORS preflight not allowed"), 403, {"Vary": _PREFLIGHT_VARY})
+
+
+def _vary_on_origin(headers: MutableHeaders) -> None:
+    """Add `Origin` to the response's `Vary`, keeping what is there and never twice (in any case)."""
+    present = [item.strip() for value in headers.getlist("vary") for item in value.split(",") if item.strip()]
+    if any(item.lower() == "origin" for item in present):
+        return
+    headers["Vary"] = ", ".join([*present, "Origin"])

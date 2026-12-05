@@ -11,7 +11,8 @@ the app for migrations):
    where the `jobs` feature reads `config/schedule.py` from. Features given in code without a
    `config_package` read no schedule (no file is imported from the working directory). `bast.modules.resolve` checks them (known names, dependencies, installed
    packages, the settings each module needs); any problem is a `ConfigurationError`. The settings
-   then become the process-wide settings.
+   then become the process-wide settings, and the CORS settings are checked (`bast.cors`): a bad
+   `CORS_ALLOWED_ORIGINS` entry is a `ConfigurationError` before anything is imported.
 3. The enabled modules' packages are imported (`bast.auth` registers the built-in account models,
    actions and policies), then every module in `modules`; a package is imported with all its
    submodules. Importing registers models, actions, policies and event handlers.
@@ -28,6 +29,9 @@ the app for migrations):
    handler), and the routes are mounted: REST under `/api` (see `bast.rest`), GraphQL at
    `POST /graphql` (see `bast.graphql`), `GET /health`, and the routes modules add outside the
    action pipeline (`Hooks.routes`: the storage feature's signed links, the MCP door at `/mcp`).
+7. With CORS on (`CORS_ALLOWED_ORIGINS` set), `bast.cors.CorsLayer` wraps the whole app, outside
+   Starlette's error handling: it answers preflights and adds the CORS headers to every response,
+   errors included, on every door but `/mcp`. With it off the app is served as it is.
 
 On startup the modules' lifespans (`Hooks.lifespans`) are entered; on shutdown they are exited (last
 first), then the modules' shutdown callbacks run (last registered first), then the database
@@ -49,11 +53,12 @@ from starlette.exceptions import HTTPException
 from starlette.requests import Request
 from starlette.responses import Response
 from starlette.routing import BaseRoute, Route
-from starlette.types import Receive, Scope, Send
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from bast import actions, policies
 from bast.actions import ActionSpec, runs_with
 from bast.config import find_features
+from bast.cors import CorsLayer, cors_config
 from bast.doors import served
 from bast.errors import ConfigurationError
 from bast.graphql import PATH as GRAPHQL_PATH
@@ -115,6 +120,7 @@ class Bast:
             self.config_package = config_package
         self.features = resolve(features, self.settings)
         configure_settings(self.settings)
+        cors = cors_config(self.settings)  # a bad CORS_ALLOWED_ORIGINS entry fails here, before any import
         self._database: Database | None = None
 
         import_packages(self.features)
@@ -143,6 +149,7 @@ class Bast:
             lifespan=self._lifespan,
         )
         self._starlette.router.redirect_slashes = False
+        self._asgi: ASGIApp = self._starlette if cors is None else CorsLayer(self._starlette, cors)
 
     @property
     def database(self) -> "Database":
@@ -195,7 +202,7 @@ class Bast:
                 await self._database.engine.dispose()
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        await self._starlette(scope, receive, send)
+        await self._asgi(scope, receive, send)
 
 
 async def _health(request: Request) -> Response:

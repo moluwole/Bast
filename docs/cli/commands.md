@@ -14,7 +14,7 @@ run against Bast 2.0.0.dev0 in a scratch project on SQLite, except where a secti
 
 | Group | Commands |
 |---|---|
-| Project | [`new`](#new), [`generate:key`](#generatekey) |
+| Project | [`new`](#new), [`generate:key`](#generatekey), [`key:rotate`](#keyrotate) |
 | Starter files | [`create:model`](#createmodel), [`create:action`](#createaction), [`create:policy`](#createpolicy), [`create:mailer`](#createmailer) |
 | Database | [`migration:create`](#migrationcreate), [`migration:run`](#migrationrun), [`migration:rollback`](#migrationrollback), [`migration:reset`](#migrationreset), [`organizations:backfill`](#organizationsbackfill) |
 | Server | [`run`](#run) |
@@ -101,6 +101,31 @@ Application key set in .env
 
 Replacing a key in a running system has consequences: see
 [Configuration and secrets](../deployment/configuration.md#rotating-app_key).
+
+## `key:rotate`
+
+Rotate `APP_KEY` in `./.env`: stage a new key, promote it, or replace a leaked one.
+
+```text
+panther key:rotate [--stage | --leaked]
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--stage` | off | Write a new key to `APP_KEY_NEXT`. `APP_KEY` stays as it is. Refused when a key is already staged. |
+| `--leaked` | off | Replace `APP_KEY` at once and do not keep the old key: it is removed from `APP_KEY_PREVIOUS` and any staged key is cleared. Cannot be combined with `--stage`. |
+
+**Needs no feature**, and does not load your app. It edits `.env` in the current directory only, keeps
+the file's mode, and refuses (leaving the file untouched) when `.env` is missing or has no `APP_KEY`.
+When `APP_KEY` is set in the environment rather than in `.env`, it says the keys live in the
+environment and writes nothing: set them there yourself. Panther never prints a key.
+
+With no option it promotes: the staged `APP_KEY_NEXT` becomes `APP_KEY`, the old `APP_KEY` goes to the
+front of `APP_KEY_PREVIOUS`, and `APP_KEY_NEXT` is cleared. It is refused when nothing is staged.
+Each form prints the steps that follow: after `--stage`, restart every process (staggered is fine),
+then run `panther key:rotate`; after a promotion, restart every process (staggered is fine), then run
+`panther key:reseal` and `panther key:status`; after `--leaked`, stop every process and restart them
+together, then review parked jobs with `panther jobs:failed` and `panther jobs:reseal JOB_ID`.
 
 ## `create:model`
 

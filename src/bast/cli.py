@@ -475,22 +475,38 @@ def _ddl_warning(database_url: str | None) -> str | None:
     return ddl_warning(make_url(database_url).get_backend_name())
 
 
-_KEY_LINE = re.compile(r"^APP_KEY=(.*)$", re.MULTILINE)
+def _env_line(name: str) -> re.Pattern[str]:
+    return re.compile(rf"^{re.escape(name)}=(.*)$", re.MULTILINE)
+
+
+def _env_value(text: str, name: str) -> str | None:
+    """The value of `name` in env-file `text` (stripped, quotes removed); None when the line is absent."""
+    found = _env_line(name).search(text)
+    return None if found is None else found.group(1).strip().strip("'\"")
+
+
+def _set_env_value(text: str, name: str, value: str | None) -> str:
+    """`text` with `name` set to `value` (appended when absent); None removes the line."""
+    found = _env_line(name).search(text)
+    if value is None:
+        if found is None:
+            return text
+        end = found.end() + 1 if text[found.end() : found.end() + 1] == "\n" else found.end()
+        return text[: found.start()] + text[end:]
+    line = f"{name}={value}"
+    if found is not None:
+        return text[: found.start()] + line + text[found.end() :]
+    return text + ("" if not text or text.endswith("\n") else "\n") + line + "\n"
 
 
 def _write_app_key(path: Path, *, force: bool) -> None:
     """Set `APP_KEY` in the env file `path` (created with mode 0600 when missing); never prints the key."""
     text = path.read_text(encoding="utf-8") if path.exists() else ""
-    existing = _KEY_LINE.search(text)
-    if existing is not None and existing.group(1).strip().strip("'\"") and not force:
+    if _env_value(text, "APP_KEY") and not force:
         raise click.ClickException(
             "APP_KEY is already set in .env; pass --force to replace it (this invalidates tokens)."
         )
-    line = f"APP_KEY={secrets.token_urlsafe(48)}"
-    if existing is not None:
-        text = text[: existing.start()] + line + text[existing.end() :]
-    else:
-        text = text + ("" if not text or text.endswith("\n") else "\n") + line + "\n"
+    text = _set_env_value(text, "APP_KEY", secrets.token_urlsafe(48))
     created = not path.exists()
     path.write_text(text, encoding="utf-8")
     if created:
@@ -503,6 +519,71 @@ def generate_key(force: bool) -> None:
     """Write a new random APP_KEY into ./.env."""
     _write_app_key(Path.cwd() / ".env", force=force)
     click.echo("Application key set in .env")
+
+
+@main.command("key:rotate")
+@click.option(
+    "--stage",
+    is_flag=True,
+    help="Write a new key to APP_KEY_NEXT (step one of a rotation).",
+)
+@click.option(
+    "--leaked",
+    is_flag=True,
+    help="Replace a leaked APP_KEY now; the old key is not kept.",
+)
+def key_rotate(stage: bool, leaked: bool) -> None:
+    """Rotate APP_KEY in ./.env: stage a new key, promote it, or replace a leaked one."""
+    from bast.keys import split_keys
+
+    if stage and leaked:
+        raise click.UsageError("--stage and --leaked cannot be used together.")
+    path = Path.cwd() / ".env"
+    text = path.read_text(encoding="utf-8") if path.exists() else ""
+    current = _env_value(text, "APP_KEY")
+    if not current:
+        if os.environ.get("APP_KEY"):
+            raise click.ClickException(
+                "APP_KEY is set in the environment, not in .env: this deployment's keys live in the environment, "
+                "so key:rotate cannot edit them. Set APP_KEY, APP_KEY_NEXT and APP_KEY_PREVIOUS there yourself."
+            )
+        raise click.ClickException("No APP_KEY in ./.env to rotate; run `panther generate:key` first.")
+    staged = _env_value(text, "APP_KEY_NEXT")
+    previous = split_keys(_env_value(text, "APP_KEY_PREVIOUS") or "")
+    if stage:
+        if staged:
+            raise click.ClickException(
+                "A key is already staged in APP_KEY_NEXT; run `panther key:rotate` to promote it."
+            )
+        text = _set_env_value(text, "APP_KEY_NEXT", secrets.token_urlsafe(48))
+        message = (
+            "New key staged in .env as APP_KEY_NEXT.\n"
+            "Next: restart every process (staggered is fine), then run `panther key:rotate`."
+        )
+    elif leaked:
+        kept = ",".join(key for key in previous if key != current)
+        text = _set_env_value(text, "APP_KEY", secrets.token_urlsafe(48))
+        text = _set_env_value(text, "APP_KEY_PREVIOUS", kept or None)
+        text = _set_env_value(text, "APP_KEY_NEXT", None)
+        message = (
+            "APP_KEY replaced in .env; the old key was not kept.\n"
+            "Next: stop every process and restart them together, then run `panther jobs:failed` and "
+            "`panther jobs:reseal JOB_ID` to review parked jobs."
+        )
+    else:
+        if not staged:
+            raise click.ClickException("No key is staged; run `panther key:rotate --stage` first.")
+        kept = ",".join((current, *(key for key in previous if key not in (current, staged))))
+        text = _set_env_value(text, "APP_KEY", staged)
+        text = _set_env_value(text, "APP_KEY_PREVIOUS", kept)
+        text = _set_env_value(text, "APP_KEY_NEXT", None)
+        message = (
+            "Staged key promoted to APP_KEY in .env; the old key moved to APP_KEY_PREVIOUS.\n"
+            "Next: restart every process (staggered is fine), then run `panther key:reseal`, "
+            "then `panther key:status`."
+        )
+    path.write_text(text, encoding="utf-8")
+    click.echo(message)
 
 
 # (template under templates/project, path in the new project)

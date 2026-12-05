@@ -39,9 +39,12 @@ def _usable(secret: str) -> bool:
 def previous_keys(settings: Settings) -> tuple[str, ...]:
     """The raw APP_KEY_PREVIOUS secrets, in the order listed, each stripped and empty entries dropped."""
     raw = settings.app_key_previous
-    if raw is None:
-        return ()
-    return tuple(part for part in (item.strip() for item in raw.get_secret_value().split(",")) if part)
+    return () if raw is None else split_keys(raw.get_secret_value())
+
+
+def split_keys(raw: str) -> tuple[str, ...]:
+    """A comma-separated key list as `APP_KEY_PREVIOUS` holds it: each entry stripped, empty ones dropped."""
+    return tuple(part for part in (item.strip() for item in raw.split(",")) if part)
 
 
 def _current(settings: Settings) -> str | None:

@@ -5,6 +5,8 @@ What becomes of a run:
 
 - a signature missing or wrong (APP_KEY set): parked "failed", error "EnvelopeRejected", never run
   and nothing looked up (see `bast.jobs.envelope`); no status is built from its unchecked content;
+- signed with a configured key that is not APP_KEY (staged or previous, during a rotation): run as
+  usual, and re-signed with APP_KEY first, so a retry or a park stores it on the current key;
 - it has already been delivered more than `retries` + 1 times (every earlier delivery's worker
   died or hung without settling it, so no failure was ever counted): parked "failed", error
   "AttemptsExhausted", and audited "failed", never run;
@@ -55,7 +57,7 @@ from bast.actors import resolve_actor
 from bast.errors import ConfigurationError, InvalidInput, NotFound, NotRetryable, PolicyDenied, Unauthenticated
 from bast.hooks import get_hooks
 from bast.jobs.drivers import QueueDriver
-from bast.jobs.envelope import REJECTED, Envelope, verify
+from bast.jobs.envelope import REJECTED, Envelope, sign, signed_with_current, verify
 from bast.jobs.job import Job
 from bast.jobs.runtime import running_job, status_of
 from bast.pipeline import record_audit, run_action
@@ -74,6 +76,11 @@ async def run_one(driver: QueueDriver, envelope: Envelope, *, clock: Callable[[]
     if not verify(envelope):
         await _park(driver, envelope, "failed", REJECTED, trusted=False)
         return
+    if not signed_with_current(envelope):
+        # Signed with a staged or previous key: whatever writes it again from here on (a retry, a
+        # park) stores it signed with the current one. Only the signature changes, and the driver
+        # fences on the delivery, which the signature does not cover.
+        envelope = sign(envelope)
     spec = _job_spec(envelope.name)
     if spec is None:
         await _park(driver, envelope, "failed", ConfigurationError.__name__)

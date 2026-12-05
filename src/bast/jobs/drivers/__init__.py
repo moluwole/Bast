@@ -1,7 +1,8 @@
 """Where queued jobs wait: the `QueueDriver` protocol every queue backend implements.
 
 Drivers store envelopes in their signed form (see `bast.jobs.envelope`) and never sign or check
-them: the dispatcher signs, the worker checks.
+them: the dispatcher signs, the worker checks (and re-signs, with the current key, an envelope it
+retries or parks that a staged or previous key signed).
 
 Settling a job (`ack`, `retry`, `park`) and writing its status while it runs (`update_status`) are
 fenced on the delivery: they apply only while the caller still holds the job's current delivery
@@ -48,8 +49,9 @@ class QueueDriver(Protocol):
 
     async def retry(self, envelope: Envelope, *, delay: float, status: JobStatus | None = None) -> bool:
         """Deliver the job again in `delay` seconds, its `attempt` one higher, storing `status` in
-        the same step. False (and nothing changed) if `envelope` is no longer the job's current
-        delivery."""
+        the same step. `envelope` (its signed fields and signature) becomes the stored one: the
+        worker verified it, and re-signed it if it was not signed with the current key. False (and
+        nothing changed) if `envelope` is no longer the job's current delivery."""
         ...
 
     async def park(
@@ -59,9 +61,10 @@ class QueueDriver(Protocol):
         `error` (a class name). False (and nothing changed) if `envelope` is no longer the job's
         current delivery.
 
-        `trusted=False` is for an envelope that failed its signature check: its content is not
-        believed, so only a status that already exists is updated, and none is built from the
-        envelope (whose `queued_by` and `organization_id` could be forged)."""
+        A trusted `envelope` becomes the stored one, as with `retry`. `trusted=False` is for an
+        envelope that failed its signature check: its content is not believed, so only a status that
+        already exists is updated, and none is built from the envelope (whose `queued_by` and
+        `organization_id` could be forged); the stored envelope need not be rewritten."""
         ...
 
     async def set_status(self, status: JobStatus) -> None:

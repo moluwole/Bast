@@ -8,8 +8,9 @@ Keys (under `prefix`, "bast:jobs:" by default):
 - `inflight`: a sorted set of the ids of reserved jobs, scored by the deadline after which a job
   that was not acknowledged, retried or parked is delivered again (its `timeout` plus
   `job_visibility_margin`): at-least-once delivery, whatever happens to the worker;
-- `job:{id}`: a hash of one job: its envelope as it was pushed (`envelope`, the signed JSON,
-  rewritten only by `replace_envelope`, to re-sign it), its delivery state beside it (`attempt`,
+- `job:{id}`: a hash of one job: its envelope (`envelope`, the signed JSON as it was pushed,
+  rewritten only to re-sign it: by `replace_envelope`, or by a worker's `retry` or trusted `park`
+  of an envelope it re-signed with the current key), its delivery state beside it (`attempt`,
   `not_before`, which the signature does not cover, and `delivery`, counted up on every take and
   never reset), what routing needs (`queue`, `timeout`), its status (`status`, `status_expires`),
   and, while it is parked, its parked status (`parked`);
@@ -148,12 +149,25 @@ local function write_status(job, status, expires, pexpire)
     if redis.call('HEXISTS', job, 'parked') == 0 then redis.call('PEXPIRE', job, pexpire) end
   end
 end
+-- Store the envelope a worker settles (it verified it) only if its signature differs from the
+-- stored one's, as when it re-signed it with the current key: otherwise the stored JSON stays
+-- exactly as it was pushed (its delivery state is kept beside it, in the hash).
+local function store_settled(job, envelope)
+  local stored = redis.call('HGET', job, 'envelope')
+  if stored then
+    local readable, old = pcall(cjson.decode, stored)
+    if readable and type(old) == 'table' and old['signature'] == cjson.decode(envelope)['signature'] then
+      return
+    end
+  end
+  redis.call('HSET', job, 'envelope', envelope)
+end
 """
 
 # KEYS: job, inflight, delayed, queue list. ARGV: id, envelope, queue, timeout, attempt,
 # not_before, now, then "push" (store this envelope, unless the job exists: waiting, in flight,
 # parked, or finished with its status kept) or "retry" (fenced on ARGV[9], the delivery being
-# retried; keeps the stored envelope), then status, its expiry time, its expiry in ms.
+# retried; stores this envelope only if the worker re-signed it, see `store_settled`), then status, its expiry time, its expiry in ms.
 # Returns 1, or 0 if a push found the job existing or a retry no longer holds the delivery
 # (nothing changed).
 _ENQUEUE: Final = _HELPERS + """
@@ -165,7 +179,7 @@ if ARGV[8] == 'push' then
 else
   if not current(KEYS[1], KEYS[2], ARGV[1], ARGV[9]) then return 0 end
   redis.call('ZREM', KEYS[2], ARGV[1])
-  redis.call('HSETNX', KEYS[1], 'envelope', ARGV[2])
+  store_settled(KEYS[1], ARGV[2])
 end
 redis.call('HSET', KEYS[1], 'queue', ARGV[3], 'timeout', ARGV[4], 'attempt', ARGV[5], 'not_before', ARGV[6])
 redis.call('PERSIST', KEYS[1])
@@ -191,14 +205,19 @@ return 1
 
 # KEYS: job, inflight, parked. ARGV: id, the delivery held, parked status, status ('' for none),
 # its expiry time, parked at, then envelope, queue, timeout and not_before ('' for an entry that
-# is not an envelope: what is stored is kept). Returns 1, or 0 if the caller no longer holds the
-# delivery (nothing changed).
+# is not an envelope: what is stored is kept), then '1' if the envelope is trusted (stored if the
+# worker re-signed it, see `store_settled`) or '0' (the stored one is kept as it was pushed). Returns 1, or 0 if the caller no longer holds the delivery
+# (nothing changed).
 _PARK: Final = _HELPERS + """
 if not current(KEYS[1], KEYS[2], ARGV[1], ARGV[2]) then return 0 end
 redis.call('ZREM', KEYS[2], ARGV[1])
 if ARGV[7] ~= '' then
-  -- The envelope as it was pushed is kept; this one is stored only if none is.
-  redis.call('HSETNX', KEYS[1], 'envelope', ARGV[7])
+  if ARGV[11] == '1' then
+    store_settled(KEYS[1], ARGV[7])
+  else
+    -- Untrusted: the envelope as it was pushed is kept; this one is stored only if none is.
+    redis.call('HSETNX', KEYS[1], 'envelope', ARGV[7])
+  end
   redis.call('HSETNX', KEYS[1], 'queue', ARGV[8])
   redis.call('HSETNX', KEYS[1], 'timeout', ARGV[9])
   redis.call('HSET', KEYS[1], 'not_before', ARGV[10])
@@ -482,10 +501,19 @@ class RedisDriver:
                 JobStatus.queued(envelope),
                 state=state, error=error, queued_by=_ANONYMOUS, organization_id=None, finished_at=now,
             )  # fmt: skip
-        return await self._park_status(envelope.job_id, str(envelope.delivery), listed, status, envelope=envelope)
+        return await self._park_status(
+            envelope.job_id, str(envelope.delivery), listed, status, envelope=envelope, trusted=trusted
+        )
 
     async def _park_status(
-        self, job_id: str, delivery: str, listed: JobStatus, status: JobStatus | None, *, envelope: Envelope | None
+        self,
+        job_id: str,
+        delivery: str,
+        listed: JobStatus,
+        status: JobStatus | None,
+        *,
+        envelope: Envelope | None,
+        trusted: bool = False,
     ) -> bool:
         now = self.clock()
         done = await self._park(
@@ -501,6 +529,7 @@ class RedisDriver:
                 "" if envelope is None else envelope.queue,
                 "" if envelope is None else _number(envelope.timeout),
                 "" if envelope is None else _number(envelope.not_before),
+                "1" if trusted and envelope is not None else "0",
             ],
         )
         return bool(done)

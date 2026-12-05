@@ -24,7 +24,9 @@ zero-argument factory returning one. The current directory is importable, as wit
   `QUEUE_DRIVER=redis`) until SIGTERM or SIGINT; prints each entry (name, cron, time zone, next fire in UTC) on
   start and one line per job queued. Several schedulers may run: each fire is queued at most once
   (see docs/features/scheduling.md, "Once per fire").
-- `panther jobs:failed [--limit N]`: lists the parked jobs; `panther jobs:retry JOB_ID` queues one again.
+- `panther jobs:failed [--limit N]`: lists the parked jobs; `panther jobs:retry JOB_ID` queues one again,
+  re-signed with `APP_KEY` if a staged or previous key signed it; it refuses a job parked as
+  `EnvelopeRejected`, or one no configured key verifies (those are for `jobs:reseal`).
 - `panther new NAME`: creates a project directory (kernel-only: no features on, a fresh `APP_KEY`,
   `DEBUG=true` in its `.env` but not in `.env.example`).
 - `panther create:model|action|policy NAME`: (`create:action` also writes the policy stub) writes `models/`, `actions/` or `policies/<name>.py`
@@ -1065,7 +1067,10 @@ class _JobIdCommand(click.Command):
 @click.argument("job_id")
 @click.pass_context
 def jobs_retry(ctx: click.Context, job_id: str) -> None:
-    """Queue the parked job JOB_ID again, its attempts reset."""
+    """Queue the parked job JOB_ID again, its attempts reset.
+
+    Only a job whose envelope a configured key verifies, re-signed with APP_KEY if another key
+    signed it; a refused one (EnvelopeRejected) is for `jobs:reseal`, which shows it for review first."""
     spec, app = _queue_app(ctx, what=_MEMORY_COMMAND)
     if not _run_queue_command(app, spec, _requeue(job_id), "Could not queue the job again"):
         raise click.ClickException("No parked job with that id")
@@ -1073,9 +1078,31 @@ def jobs_retry(ctx: click.Context, job_id: str) -> None:
 
 
 async def _requeue(job_id: str) -> bool:
+    """Queue the parked job again, re-signed with the current key first if a staged or previous key
+    signed it; False if no job with that id is parked (or its entry is not a job envelope).
+
+    Refuses (ClickException) a job refused for its envelope, or one no configured key verifies now:
+    re-signing it unseen could vouch for a forgery, so it is left parked for `jobs:reseal`. Also
+    stops if the job changed between reading and re-signing it (another command got there first)."""
+    from bast.jobs.envelope import REJECTED, sign, signed_with_current, verify
     from bast.jobs.runtime import runtime
 
-    return await runtime().driver.requeue(job_id)
+    driver = runtime().driver
+    found = await driver.parked_envelope(job_id)
+    if found is None:
+        return False
+    envelope, status = found
+    if status.error == REJECTED or not verify(envelope):
+        raise click.ClickException(
+            f"Job {_clean_field(job_id)} was refused for its signature, or no configured key verifies it: "
+            f"it was not queued again. Review it with `panther jobs:reseal {_clean_field(job_id)}`"
+        )
+    if not signed_with_current(envelope) and not await driver.replace_envelope(envelope, sign(envelope)):
+        raise click.ClickException(
+            f"Job {_clean_field(job_id)} changed while it was being re-signed: it was not queued again. "
+            "Check `panther jobs:failed` and try again"
+        )
+    return await driver.requeue(job_id)
 
 
 def _playground_url(host: str, port: int) -> str:

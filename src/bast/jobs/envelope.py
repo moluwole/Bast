@@ -12,9 +12,13 @@ The signature covers everything but the delivery state the driver keeps up to da
 the job (`attempt`, `not_before`, `delivery`): changing those only changes when, and how many
 more times, the same job runs.
 
-Rotating APP_KEY makes every envelope signed with the old key fail the check: jobs still queued
-when the key changes are refused (parked as "EnvelopeRejected"), not run. Drain the queue first,
-or queue them again after the change.
+Rotation (see `bast.keys`): only APP_KEY signs, but `verify` accepts a signature made with any
+configured key: APP_KEY, APP_KEY_NEXT (staged), or an APP_KEY_PREVIOUS entry. So jobs queued before a
+planned rotation still run. A job written again moves to the current key: the runner re-signs an
+envelope it retries or parks when it is not `signed_with_current`, and `jobs:retry` (and the
+reseal commands) re-sign what they queue again. A key dropped from every list, as after a leak,
+verifies nothing: what it signed is refused (parked as "EnvelopeRejected"), and comes back only
+through `jobs:reseal`, reviewed per job; `jobs:retry` refuses it.
 
 Without APP_KEY (an app without `auth`), or with one shorter than 32 bytes (treated as unset; `auth`
 refuses such a key at startup), envelopes are unsigned and not checked: only system and
@@ -29,7 +33,7 @@ from dataclasses import asdict, dataclass, replace
 from typing import Any, Final, Literal
 
 from bast.actors import ActorRef
-from bast.keys import derived_key
+from bast.keys import candidate_keys, derived_key
 
 type JobState = Literal["queued", "running", "retrying", "succeeded", "failed", "denied"]
 
@@ -195,9 +199,21 @@ def sign(envelope: Envelope) -> Envelope:
 
 
 def verify(envelope: Envelope) -> bool:
-    """Whether `envelope` carries a valid signature for the current APP_KEY (always true without
-    one: envelopes are not signed then)."""
-    key = _key()
-    if key is None:
+    """Whether `envelope` carries a valid signature for any configured key: APP_KEY, APP_KEY_NEXT
+    (staged), or an APP_KEY_PREVIOUS entry (always true without APP_KEY: envelopes are not signed
+    then). Each candidate is compared in constant time."""
+    candidates = candidate_keys(_KEY_LABEL)
+    if not candidates:
         return True
+    return envelope.signature is not None and any(_signed_with(envelope, key) for key in candidates)
+
+
+def signed_with_current(envelope: Envelope) -> bool:
+    """Whether `envelope` carries a valid signature for APP_KEY itself (always true without one): an
+    envelope that `verify`s but is not signed with the current key is re-signed when written again."""
+    key = _key()
+    return key is None or _signed_with(envelope, key)
+
+
+def _signed_with(envelope: Envelope, key: bytes) -> bool:
     return envelope.signature is not None and hmac.compare_digest(envelope.signature, _signature(envelope, key))

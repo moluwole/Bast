@@ -20,6 +20,7 @@ if TYPE_CHECKING:
         MissingContextError,
         NotFound,
         PolicyDenied,
+        RateLimited,
         RelationNotLoaded,
         Unauthenticated,
     )
@@ -60,6 +61,7 @@ _EXPORTS: Final[dict[str, str]] = {
     "PolicyDenied": "bast.errors",
     "Query": "bast.models.query",
     "RateLimit": "bast.rate_limits",
+    "RateLimited": "bast.errors",
     "RelationNotLoaded": "bast.errors",
     "Schedule": "bast.jobs",
     "Settings": "bast.settings",
@@ -129,6 +131,7 @@ __all__ = [
     "PolicyDenied",
     "Query",
     "RateLimit",
+    "RateLimited",
     "RelationNotLoaded",
     "Schedule",
     "Settings",

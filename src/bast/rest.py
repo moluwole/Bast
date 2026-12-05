@@ -39,7 +39,7 @@ from starlette.responses import Response
 from starlette.routing import Route
 
 from bast.actions import ActionSpec
-from bast.doors import audit_refused_caller, error_details, resolve_caller, run_served, served
+from bast.doors import audit_refused_caller, error_details, resolve_caller, retry_after, run_served, served
 from bast.errors import BastError, Busy, ConfigurationError, InvalidInput, NotFound
 from bast.hooks import get_hooks
 from bast.serialization import dumps
@@ -253,14 +253,17 @@ def error_body(code: str, message: str, details: Any = None) -> dict[str, Any]:
 
 def error_response(exc: BastError, *, action: str | None = None) -> Response:
     """The standard error body for `exc`. Server-side errors never show their message; Busy (a lock wait that
-    timed out) is answered as it is, 503 with `Retry-After`, and logged without a traceback."""
+    timed out) is answered as it is, 503, and logged without a traceback. Any error with an int `retry_after`
+    (Busy, RateLimited) also carries a `Retry-After` header."""
+    wait = retry_after(exc)
+    headers = {"Retry-After": str(wait)} if wait is not None else None
     if isinstance(exc, Busy):
         logger.warning("Action %s: the database was busy (lock wait timed out); answered 503", action)
-        return json_response(error_body(exc.code, exc.message), exc.status, {"Retry-After": str(exc.retry_after)})
+        return json_response(error_body(exc.code, exc.message), exc.status, headers)
     if exc.status >= 500:
         logger.error("Server error in action %s", action, exc_info=exc)
         return internal_error_response()
-    return json_response(error_body(exc.code, exc.message, error_details(exc)), exc.status)
+    return json_response(error_body(exc.code, exc.message, error_details(exc)), exc.status, headers)
 
 
 def internal_error_response() -> Response:

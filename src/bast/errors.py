@@ -121,6 +121,22 @@ class Busy(BastError):
     """Seconds a client should wait before it retries (the `Retry-After` header)."""
 
 
+class RateLimited(BastError):
+    """The caller is over a rate limit (429, `rate_limited`): nothing ran, and the same request will succeed
+    once `retry_after` seconds have passed. The doors answer it like `Busy`: a `Retry-After` header (REST), and
+    the same figure in `details` (REST, tools) or `extensions.retryAfter` (GraphQL)."""
+
+    code = "rate_limited"
+    status = 429
+    default_message = "Too many requests"
+
+    def __init__(self, retry_after: int) -> None:
+        super().__init__()
+        self.retry_after: int = max(1, retry_after)
+        """Whole seconds before a retry can succeed; never below 1 (the `Retry-After` header)."""
+        self.details: dict[str, int] = {"retry_after": self.retry_after}
+
+
 class MissingContextError(BastError):
     """Database code ran outside a Bast context; wrap it in `async with bast.context(...)` (500)."""
 

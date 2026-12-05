@@ -15,8 +15,8 @@ from bast.jobs.reseal import KeyReport, ResealResult, Review, key_report, reseal
 from bast.keys import derived_key
 from bast.mail.sealed import KEY_LABEL, mail_key_from, seal, unseal
 from tests.conftest import REDIS_PREFIX
-from tests.jobs.conftest import Clock
-from tests.jobs.test_envelope_rotation import NEW, OLD, use_keys
+from tests.jobs.conftest import Clock, use_keys
+from tests.jobs.test_envelope_rotation import NEW, OLD
 
 UNKNOWN = "an-unknown-key-nobody-configured-at-least-32-bytes"
 MAIL = {"to": ["someone@example.com"], "subject": "Reset", "text": "token 123"}

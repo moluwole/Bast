@@ -3,7 +3,6 @@ written again (retried, parked, or queued again with `jobs:retry`) moves to the 
 
 import click
 import pytest
-from pydantic import SecretStr
 
 from bast import cli
 from bast.actors import ActorRef
@@ -11,23 +10,11 @@ from bast.jobs import run_pending
 from bast.jobs.envelope import Envelope, sign, signed_with_current, verify
 from bast.jobs.runtime import runtime
 from bast.settings import configure_settings, get_settings
-from tests.jobs.conftest import SECRET, Build, Clock, both_drivers, queued, shop, tamper
+from tests.jobs.conftest import SECRET, Build, Clock, both_drivers, queued, shop, tamper, use_keys
 
 OLD = SECRET.get_secret_value()
 NEW = "the-new-jobs-key-also-at-least-32-bytes-long"
 STAGED = "a-staged-jobs-key-also-at-least-32-bytes-long"
-
-
-def use_keys(app_key: str, *, next_key: str | None = None, previous: str | None = None) -> None:
-    configure_settings(
-        get_settings().model_copy(
-            update={
-                "app_key": SecretStr(app_key),
-                "app_key_next": None if next_key is None else SecretStr(next_key),
-                "app_key_previous": None if previous is None else SecretStr(previous),
-            }
-        )
-    )
 
 
 def envelope() -> Envelope:

@@ -6,6 +6,8 @@ from datetime import timedelta
 from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 
+import pytest
+
 import bast.mail.job  # noqa: F401  # pyright: ignore[reportUnusedImport]  (registers mail.send before an app is built)
 from bast import hooks
 from bast.auth.tokens import decode_access_claims, issue_access_token
@@ -21,8 +23,7 @@ from bast.mail.transports.memory import MemoryTransport
 from bast.storage.links import storage_key, storage_keys
 from bast.storage.local import LocalDisk
 from tests.jobs import conftest as jobs
-from tests.jobs.conftest import Build, Clock, queued, shop
-from tests.jobs.test_envelope_rotation import use_keys
+from tests.jobs.conftest import Build, Clock, queued, shop, use_keys
 
 # The job shop, its clock and its queue, as tests/jobs builds them.
 build = jobs.build
@@ -53,9 +54,7 @@ def disk_of_this_process(root: Path) -> LocalDisk:
 
 
 async def signed_link(root: Path, path: str) -> str:
-    return await disk_of_this_process(root).download_link(
-        path, expires_in=timedelta(hours=1)
-    )
+    return await disk_of_this_process(root).download_link(path, expires_in=timedelta(hours=1))
 
 
 def link_opens(root: Path, url: str) -> str | None:
@@ -116,11 +115,7 @@ async def test_planned_rollover(build: Build, clock: Clock, tmp_path: Path) -> N
 
     # 2. Stage N on every process (old and new alike): nothing changes for anyone, N is only known.
     use_keys(A, next_key=N)
-    assert (
-        token_is_accepted(token_a)
-        and link_opens(root, link_a) == "a.txt"
-        and await all_verify()
-    )
+    assert token_is_accepted(token_a) and link_opens(root, link_a) == "a.txt" and await all_verify()
     assert (await key_report(runtime().driver)).staged is True
 
     # 3. Promote, one process at a time. The new process signs with N, and keeps A to read what exists.
@@ -129,30 +124,28 @@ async def test_planned_rollover(build: Build, clock: Clock, tmp_path: Path) -> N
     await shop().RecordRun.dispatch(label="job-n")
     await send("a@example.com", "mail-n", "Body")
     link_n = await signed_link(root, "a.txt")
-    assert (
-        await key_report(runtime().driver)
-    ).old_key_only == 3  # job-a, delayed, mail-a
+    assert (await key_report(runtime().driver)).old_key_only == 3  # job-a, delayed, mail-a
 
     # ... while an old process (still on A, with N staged) reads everything the new one wrote.
     use_keys(A, next_key=N)
     assert token_is_accepted(token_a) and token_is_accepted(token_n)
     assert link_opens(root, link_a) == "a.txt" and link_opens(root, link_n) == "a.txt"
     assert await all_verify()
+    # The old process also opens the mail the new one sealed with N (its staged key), and its own.
+    assert await run_pending(queues=("mail",)) == 2
+    assert sent_subjects() == ["mail-a", "mail-n"]
 
     # 4. The whole fleet is on N with A as the previous key: both phases' artifacts still work.
     use_keys(N, previous=A)
     assert token_is_accepted(token_a) and token_is_accepted(token_n)
     assert link_opens(root, link_a) == "a.txt" and link_opens(root, link_n) == "a.txt"
-    assert await work() == 4  # both jobs, both mails (the delayed job is not due)
+    assert await work() == 2  # both jobs (the mails went out above; the delayed job is not due)
     assert labels_run() == ["job-a", "job-n"]
-    assert sent_subjects() == ["mail-a", "mail-n"]
 
     # 5. Reseal what is left on A (the delayed job); the report then says nothing needs A.
     driver = runtime().driver
     assert (await key_report(driver)).old_key_only == 1
-    assert await reseal_all(driver) == ResealResult(
-        resealed=1, skipped=0, unverifiable=0
-    )
+    assert await reseal_all(driver) == ResealResult(resealed=1, skipped=0, unverifiable=0)
     report = await key_report(driver)
     assert (report.old_key_only, report.in_flight_old, report.unverifiable) == (0, 0, 0)
     [delayed] = await queued()
@@ -190,9 +183,7 @@ async def test_leaked_key(build: Build, tmp_path: Path) -> None:
     assert labels_run() == [] and sent_subjects() == []
     driver = runtime().driver
     parked = {status.id: status for status in await driver.parked()}
-    assert len(parked) == 2 and {status.error for status in parked.values()} == {
-        REJECTED
-    }
+    assert len(parked) == 2 and {status.error for status in parked.values()} == {REJECTED}
 
     # The operator reviews each parked job and re-signs it. The mail needs the old key to open it.
     found = await driver.parked_envelope(job_id)
@@ -201,6 +192,9 @@ async def test_leaked_key(build: Build, tmp_path: Path) -> None:
     [mail_id] = [job for job in parked if job != job_id]
     found_mail = await driver.parked_envelope(mail_id)
     assert found_mail is not None
+    with pytest.raises(ValueError, match="does not open"):  # without A's mail key it cannot be opened
+        await reseal_one(driver, found_mail[0])
+    assert mail_id in {status.id for status in await driver.parked()}
     assert await reseal_one(driver, found_mail[0], mail_keys=[mail_key_from(A)]) is True
 
     assert await work() == 2

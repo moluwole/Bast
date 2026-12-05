@@ -1,4 +1,4 @@
-"""docs/modules.md names every database URL scheme Bast can load a driver for."""
+"""docs/features/database.md names every database URL scheme Bast can load a driver for."""
 
 from pathlib import Path
 
@@ -6,12 +6,13 @@ import pytest
 
 from bast.modules.database import DRIVERS
 
-DOCS = Path(__file__).parent.parent / "docs" / "modules.md"
+DOCS = Path(__file__).parent.parent / "docs" / "features" / "database.md"
+AUTH_DOCS = DOCS.with_name("auth.md")
 
 
 def _database_table_rows() -> list[str]:
-    """The rows of the table of databases in the `database` section (the one with the `DATABASE_URL` column)."""
-    section = DOCS.read_text(encoding="utf-8").split("## `database`", 1)[1].split("\n## ", 1)[0]
+    """The rows of the table of databases in the "Supported databases" section (the one with the `DATABASE_URL` column)."""
+    section = DOCS.read_text(encoding="utf-8").split("\n## Supported databases", 1)[1].split("\n## ", 1)[0]
     lines = section.splitlines()
     start = next(i for i, line in enumerate(lines) if line.startswith("| Database | `DATABASE_URL`"))
     rows: list[str] = []
@@ -31,7 +32,7 @@ def test_modules_doc_names_every_driver_scheme_in_the_database_table(scheme: str
 
 @pytest.mark.parametrize("extra", sorted({extra for _, extra in DRIVERS.values() if extra is not None}))
 def test_modules_doc_names_every_driver_extra(extra: str) -> None:
-    assert f'Bast[{extra}]' in DOCS.read_text(encoding="utf-8"), f"docs/modules.md does not show Bast[{extra}]"
+    assert f'Bast[{extra}]' in DOCS.read_text(encoding="utf-8"), f"docs/features/database.md does not show Bast[{extra}]"
 
 
 def test_modules_doc_lists_every_database_setting() -> None:
@@ -40,7 +41,7 @@ def test_modules_doc_lists_every_database_setting() -> None:
     text = DOCS.read_text(encoding="utf-8")
     for name in Settings.model_fields:
         if name.startswith("database_"):
-            assert f"| `{name.upper()}` |" in text, f"docs/modules.md has no row for {name.upper()}"
+            assert f"| `{name.upper()}` |" in text, f"docs/features/database.md has no row for {name.upper()}"
 
 
 def test_modules_doc_says_bast_sets_and_checks_the_mysql_charset() -> None:
@@ -59,8 +60,8 @@ def test_modules_doc_counts_its_supported_databases_as_its_table_marks_them() ->
 
 
 def test_modules_doc_upgrade_note_names_every_new_column_and_what_null_means() -> None:
-    """Shadow N-2, Cody minor 2: the upgrade note for session generations."""
-    text = " ".join(DOCS.read_text(encoding="utf-8").split())
+    """Shadow N-2, Cody minor 2: the upgrade note for session generations (it lives on the auth page)."""
+    text = " ".join(AUTH_DOCS.read_text(encoding="utf-8").split())
     note = text.split("A project made before these columns existed", 1)[1].split("What a sign-out does", 1)[0]
     for column in ("`users.session_generation`", "`refresh_tokens.generation`", "`refresh_tokens.revoked_reason`"):
         assert column in note, column
@@ -68,7 +69,7 @@ def test_modules_doc_upgrade_note_names_every_new_column_and_what_null_means() -
     assert "counts as generation 0" in note and "counts as rotated" in note
 
 
-DEPLOYING = DOCS.parent / "deploying.md"
+DEPLOYING = DOCS.parent.parent / "deploying.md"
 
 
 def test_deploying_doc_covers_lock_timeout_rcsi_and_the_ddl_warning() -> None:

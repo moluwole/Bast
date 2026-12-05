@@ -40,7 +40,7 @@ imported. With no features, Bast is a plain action server, with no database and 
 | `storage` | files on named disks with expiring links | `APP_KEY` for the local disk; `Bast[s3]` for S3-compatible disks |
 
 Order in the list does not matter. Bast always loads features in dependency order. Each feature's
-full story is in [Features](modules.md).
+full story is in [Features](features/index.md).
 
 ### Turning on the database and sign-in
 
@@ -174,13 +174,13 @@ and `SPACES_PATH_STYLE` are not in it). The tables below explain them all.
 | `REDIS_URL` | none | The Redis server for `QUEUE_DRIVER=redis` |
 | `JOB_STATUS_RETENTION` | `604800` | Seconds a finished job's status can be read (7 days) |
 | `JOB_VISIBILITY_MARGIN` | `30` | Seconds after a job's time limit before it is handed out again (at least 10) |
-| `MAIL_MAILER` | `console` | The default mailer; see [Mail](modules.md#mail) for the `MAIL_*`, `MAILGUN_*`, `RESEND_KEY` and `SES_*` settings |
+| `MAIL_MAILER` | `console` | The default mailer; see [Mail](features/mail.md) for the `MAIL_*`, `MAILGUN_*`, `RESEND_KEY` and `SES_*` settings |
 | `MAIL_FROM_ADDRESS` | none | The default from address |
 | `APP_URL` | `http://127.0.0.1:8000` | Where the app is reached; local storage links point here |
-| `STORAGE_DISK` | `local` | The default disk; see [Storage](modules.md#storage) for `STORAGE_ROOT` and the `SPACES_*` settings |
+| `STORAGE_DISK` | `local` | The default disk; see [Storage](features/storage.md) for `STORAGE_ROOT` and the `SPACES_*` settings |
 | `UPLOAD_MAX_BYTES` | `10485760` | The largest file an upload link may allow (10 MB) |
 | `GRAPHQL_MAX_DEPTH` | `10` | Deepest selection nesting a GraphQL query may have |
-| `GRAPHQL_MAX_ROOT_FIELDS` | `20` | Most root fields in one GraphQL operation |
+| `GRAPHQL_MAX_ROOT_FIELDS` | `20` | Most root fields (aliases and root fragments included) in one GraphQL operation |
 | `GRAPHQL_MAX_RELATION_LOADS` | `2000` | Most relation fields one GraphQL request may load |
 | `GRAPHQL_IDE` | follows `DEBUG` | Serve the GraphiQL page at `GET /graphql`. Unset or empty, it follows `DEBUG`; `true` or `false` overrides it. Queries are never served over `GET` either way |
 
@@ -231,9 +231,9 @@ panther generate:key --force  # replace an existing key
 Replacing the key invalidates everything signed with the old one: access tokens are refused at
 their next use, and old links stop working. It does **not** sign anyone out. Refresh tokens are not
 signed with `APP_KEY`, so each client refreshes and carries on. Bast has no switch that ends every
-user's sessions at once; a password reset signs one user out everywhere (see [`auth`](modules.md#auth)).
+user's sessions at once; a password reset signs one user out everywhere (see [`auth`](features/auth.md)).
 Jobs signed with the old key need care; see [Signed jobs, and rotating
-`APP_KEY`](modules.md#signed-jobs-and-rotating-app_key).
+`APP_KEY`](features/jobs.md#signed-jobs-and-rotating-app_key).
 
 ## Databases
 
@@ -257,7 +257,7 @@ SQLite is fine for development and small single-server apps. PostgreSQL, MySQL 8
 `/`, `?`, `#` or other URL-special characters must be percent-encoded (`urllib.parse.quote_plus` does
 all of them), and so must an `@` in a query value: write it as `%40`. Per-database notes, such as SQL
 Server's snapshot-isolation requirement and MySQL's `utf8mb4`, are in
-[Database notes](modules.md#database-notes).
+[Database notes](features/database.md#database-notes).
 
 On PostgreSQL and SQL Server, set `DATABASE_LOCK_TIMEOUT`. Those two databases let a statement
 wait for a lock for ever, so one stuck transaction can hang every request behind it. Until you set
@@ -270,7 +270,7 @@ WARNING bast.database: DATABASE_LOCK_TIMEOUT is not set: on PostgreSQL a stateme
 The app still starts. A few seconds suits most apps: `DATABASE_LOCK_TIMEOUT=5`. A statement that
 waits longer than that fails, and the caller gets `503 busy` with `Retry-After: 1`. MySQL, MariaDB
 and SQLite have their own defaults, so they print no warning. See [Connection
-settings](modules.md#connection-settings) for what the setting does on each database.
+settings](features/database.md#connection-settings) for what the setting does on each database.
 
 ## Other configuration files
 
@@ -279,9 +279,9 @@ defines one name. Read settings in them with `get_settings()`, never `os.environ
 
 | File | Defines | Feature | Full reference |
 |---|---|---|---|
-| `config/mail.py` | `mailers`: named mailers (SMTP, Mailgun, Resend, SES, failover, your own) | `mail` | [Mailers](modules.md#mailers) |
-| `config/storage.py` | `disks`: named disks (local, S3-compatible) | `storage` | [Disks](modules.md#disks-and-configstoragepy) |
-| `config/schedule.py` | `schedule`: jobs that run on a timetable | `jobs` | [Recurring jobs](modules.md#recurring-jobs) |
+| `config/mail.py` | `mailers`: named mailers (SMTP, Mailgun, Resend, SES, failover, your own) | `mail` | [Mailers](features/mail.md#mailers) |
+| `config/storage.py` | `disks`: named disks (local, S3-compatible) | `storage` | [Disks](features/storage.md#disks-and-configstoragepy) |
+| `config/schedule.py` | `schedule`: jobs that run on a timetable | `jobs` | [Recurring jobs](features/scheduling.md#recurring-jobs) |
 
 For example, two disks:
 

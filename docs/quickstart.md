@@ -17,7 +17,7 @@ branch does not have it yet, check that branch out after cloning.)
 git clone https://github.com/moluwole/Bast.git
 cd Bast
 python3 -m venv .venv && . .venv/bin/activate
-pip install -e ".[sqlite,auth]"   # kernel + the SQLite driver + the auth packages (see docs/modules.md)
+pip install -e ".[sqlite,auth]"   # kernel + the SQLite driver + the auth packages
 panther --help
 ```
 
@@ -32,9 +32,12 @@ Options:
 
 Commands:
   create:action           Write actions/<name>.py with an action class...
+  create:mailer           Write mailers/<name>.py (a mail transport) and...
   create:model            Write models/<name>.py with a model class NAME.
   create:policy           Write policies/<name>.py with the policy for...
   generate:key            Write a new random APP_KEY into ./.env.
+  jobs:failed             List the parked jobs: id, name, state, error,...
+  jobs:retry              Queue the parked job JOB_ID again, its attempts...
   migration:create        Write a migration for the changes in your models.
   migration:reset         Undo every migration (drops the tables they...
   migration:rollback      Undo the latest migration.
@@ -42,7 +45,9 @@ Commands:
   new                     Create a project directory NAME with no...
   organizations:backfill  Write the migration that moves existing rows...
   run                     Serve the app with Granian.
+  scheduler               Queue the recurring jobs of config/schedule.py...
   users:grant             Give the user EMAIL the role ROLE (app-wide, or...
+  worker                  Run queued jobs until SIGTERM or SIGINT...
 ```
 
 (`bast` is a deprecated alias of `panther`.) Bast's base install is only the kernel; each feature
@@ -98,9 +103,9 @@ The shop needs `auth` as well as the database's extra. Per database, while you f
 - **MySQL, MariaDB (and Oracle):** `panther migration:run` first prints a warning that the database
   commits each DDL statement, so a migration that fails part-way cannot be rolled back. It is expected.
 - **SQL Server:** the database needs `READ_COMMITTED_SNAPSHOT ON`; `panther run` stops at start-up with
-  the command to run if it is off (see [`docs/modules.md`](modules.md#database-notes)).
+  the command to run if it is off (see [Database](features/database.md#database-notes)).
 
-The full table, and what each database needs, is in [`docs/modules.md`](modules.md#database). `panther new` already put `APP_KEY` in `.env` (it signs
+The full table, and what each database needs, is in [Database](features/database.md). `panther new` already put `APP_KEY` in `.env` (it signs
 access tokens and must be at least 32 bytes; Bast refuses to start without it, and `panther
 generate:key` writes a new one). Add the database to the same file; real environment variables
 override it.
@@ -118,7 +123,7 @@ complete, follow [the shop README](https://github.com/moluwole/Bast/blob/main/ex
 
 If a feature is missing something, Bast stops at start-up and says what to add: for example
 `'auth' needs 'database': add it to features in config/app.py`, or `APP_KEY must be at least 32
-bytes long`. [`docs/modules.md`](modules.md) lists each feature's requirements.
+bytes long`. [Features](features/index.md) lists each feature's requirements.
 
 ## 3. Create the database and run
 
@@ -236,7 +241,7 @@ curl -s localhost:8000/graphql "${AUTH[@]}" \
 
 ```sh
 curl -s localhost:8000/graphql "${AUTH[@]}" \
-  -d '{"query":"mutation { checkout(customerId: 1, items: [{sku: \"COFFEE\", quantity: 2, unit_price: \"3.00\"}]) { id total status } }"}'
+  -d '{"query":"mutation { checkout(customerId: 1, items: [{sku: \"COFFEE\", quantity: 2, unitPrice: \"3.00\"}]) { id total status } }"}'
 ```
 
 ```json
@@ -250,6 +255,6 @@ Listing is paginated: `GET /api/orders?first=25` returns `{"items": [...], "next
 
 - [Your project](project-structure.md): what `panther new` wrote, file by file, and the start of the
   Building an app guide (configuration, models, actions, policies).
-- [`docs/modules.md`](modules.md): the features you can switch on, what each needs and gives.
+- [Features](features/index.md): the features you can switch on, what each needs and gives.
 - [`examples/shop/README.md`](https://github.com/moluwole/Bast/blob/main/examples/shop/README.md): the model, roles, policies, actions and audit.
 - [`bench/RESULTS.md`](https://github.com/moluwole/Bast/blob/main/bench/RESULTS.md): a first performance baseline.

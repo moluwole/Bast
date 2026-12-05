@@ -1,0 +1,8 @@
+{% extends "base.html" %}
+
+{#- The banner on every page: these docs describe an unreleased version. -#}
+{% block announce %}
+  These docs describe <strong>Bast 2.0.0.dev0</strong>, which is still in development and not yet on PyPI.
+  Anything may change before 2.0.0. Bast 1.x is a different framework:
+  <a href="{{ 'project/upgrading/' | url }}">how they differ</a>.
+{% endblock %}

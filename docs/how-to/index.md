@@ -1,0 +1,54 @@
+# How-to guides
+
+Each guide does one task from start to finish: what you need first, the steps, how to check it worked,
+and what to do when it does not. They assume you have an app running. If you do not, start with the
+[Quickstart](../quickstart.md) or the [tutorial](../tutorial/index.md). To learn why something works the
+way it does, read the [feature pages](../features/index.md) and the
+[architecture](../architecture/index.md) instead. Testing has its own section:
+[Testing a Bast app](../testing/index.md).
+
+Bast is a pre-release (2.0.0.dev0) and is not on PyPI, so every `pip install` here is from a git
+checkout or URL, as in [Installation](../get-started/installation.md).
+
+## Databases
+
+- [Connect PostgreSQL](connect-postgres.md): the URL, the pool and lock settings, and where databases differ.
+- [Connect MySQL or MariaDB](connect-mysql.md): the `utf8mb4` rule, and migrations that cannot roll back.
+- [Connect SQL Server](connect-sql-server.md): ODBC Driver 18 and the required `READ_COMMITTED_SNAPSHOT`.
+
+Oracle, CockroachDB and other SQLAlchemy databases are best-effort and have no guide: nothing tests them.
+See [the database feature](../features/database.md).
+
+## Access control
+
+- [Protect an action](protect-an-action.md): a policy by role or ownership, a scope, and 401 versus 403 versus 404.
+- [Manage API keys and roles](api-keys-and-roles.md): the first owner, creating and using a key, and revoking one by hand.
+- [One action, REST and GraphQL](rest-and-graphql.md): how one action becomes a route and a field.
+
+## Organizations
+
+- [Add organizations to an existing app](add-organizations.md): the backfill migration for data you already have.
+
+## Mail and jobs
+
+- [Send an email](send-email.md): `send`, a mailer, and what happens when delivery fails.
+- [Write a mail transport](mail-transport.md): add a provider Bast does not support, and test it.
+- [Run a background job](background-job.md): a job, a worker, its status, and retrying a failure.
+- [Schedule a recurring job](recurring-job.md): `config/schedule.py` and the scheduler.
+
+## Files
+
+- [Upload and download files](files.md): signed links on the local disk.
+- [Use S3, Spaces or MinIO](s3.md): the same links on an S3-compatible service, and testing with MinIO.
+
+## Operations
+
+- [Write scripts and seeds](scripts-and-seeds.md): use your models outside a request, safely.
+- [Deploy with Docker](docker.md): a Dockerfile and a Compose file for the app, a worker, the scheduler, PostgreSQL and Redis.
+
+## Not here yet
+
+Bast has no guide for CORS or rate limiting, because it has no such feature yet: see
+[Not in Bast yet](../project/not-yet.md). Revoking an API key has no endpoint either; do it by hand, as
+[Manage API keys and roles](api-keys-and-roles.md#revoke-an-api-key) shows. Missing a guide you need? Open an issue
+on the [repository](https://github.com/moluwole/Bast/issues).

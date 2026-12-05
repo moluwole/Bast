@@ -339,8 +339,9 @@ def test_an_api_key_is_not_the_user_with_its_id() -> None:
 Run it from the project directory with `python -m pytest`, which puts the project on the import
 path (plain `pytest` would fail with `No module named 'models'`):
 
+Install pytest in the project's virtual environment (`python -m pip install pytest`, or `uv pip install pytest` in a uv one), then run it:
+
 ```sh
-pip install pytest
 python -m pytest -q tests/test_policies.py
 ```
 
@@ -364,7 +365,7 @@ With the `organizations` feature on, every request acts inside one organization,
 
 Registering then creates an organization too, with the new user as its `owner`. The
 [Quickstart](quickstart.md) runs a multi-organization app end to end, and
-[Features](modules.md#organizations) covers invitations, membership and turning organizations on
+[Features](features/organizations.md) covers invitations, membership and turning organizations on
 in an existing app.
 
 ## Common errors
@@ -380,7 +381,7 @@ in an existing app.
 
 ## The notes app so far
 
-The notes app is complete:
+The notes app now has its data, its actions and its rules:
 
 ```text
 notes/
@@ -398,7 +399,7 @@ notes/
 
 Each of `models/`, `actions/` and `policies/` also keeps the `__init__.py` that `panther new` wrote.
 
-From here, [Features](modules.md) shows what else you can turn on: `organizations` for teams,
-`audit` for a record of every change, `jobs` for background work, `mail` and `storage`. The
-[reference shop](https://github.com/moluwole/Bast/tree/main/examples/shop) is a larger app built
-the same way.
+Next, [Validation and errors](tutorial/validation-and-errors.md) tightens what a note may
+contain and shows what each kind of refusal looks like. The later chapters add teams, background
+work, attachments, tests and a production set-up. The finished app is
+[`examples/notes`](https://github.com/moluwole/Bast/tree/main/examples/notes) on GitHub.

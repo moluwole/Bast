@@ -1,0 +1,193 @@
+# Authentication and policies
+
+Two questions are answered at different times. **Who is calling?** is answered by the caller step,
+before the pipeline starts. **May they do this?** is answered by a policy, inside the pipeline. This
+page covers both, what each one can see, and where Bast's guarantees end.
+
+Source: [`auth/`](https://github.com/moluwole/Bast/tree/main/src/bast/auth),
+[`organizations/request.py`](https://github.com/moluwole/Bast/blob/main/src/bast/organizations/request.py),
+[`policies.py`](https://github.com/moluwole/Bast/blob/main/src/bast/policies.py),
+[`actors.py`](https://github.com/moluwole/Bast/blob/main/src/bast/actors.py).
+
+```mermaid
+flowchart LR
+    h[Request headers] --> a["auth step<br/>token or API key"]
+    a --> o["organization step<br/>membership, role"]
+    o --> actor["Actor<br/>type, id, roles"]
+    actor --> pipe["run_action"]
+    pipe --> scopes["scopes narrow<br/>record loading"]
+    pipe --> pol["policy: actor and<br/>first record"]
+```
+
+## The actor
+
+An `Actor` has a `type`, an `id` and a set of `roles`
+([`_context.py`](https://github.com/moluwole/Bast/blob/main/src/bast/_context.py)).
+
+| Type | Who | Roles |
+|---|---|---|
+| `user` | A signed-in account | With `organizations`: the one role of its membership in the organization it acts in. Without: its app-wide roles |
+| `api_key` | A request with an API key | The key's single role |
+| `system` | Scripts, seeds, schedules, `bast.system(name)` | `*`: every role |
+| `anonymous` | No credentials | None |
+| `agent` | Declared in the type | Bast has no door that creates one, and a stored `agent` reference cannot be resolved (`ConfigurationError`) |
+
+`has_role(role)` is true for a held role. The `*` wildcard counts **only for system actors**. A user
+or API key that somehow holds `*` (a legacy row) gains nothing from it.
+
+The actor is immutable and carries no permissions beyond its roles. What a role may do is up to your
+policies: Bast ships the names `owner` and `admin` for its own built-in policies, and nothing else.
+
+## Who is calling: the auth boundary
+
+Bast's `auth` feature authenticates two kinds of credential and nothing else. There is no session
+cookie, no OAuth or single sign-on, and no email verification. See
+[limitations](../limitations.md#auth).
+
+### Access tokens
+
+An access token is an HS256 JWT signed with `APP_KEY`, which must be at least 32 bytes
+([`auth/tokens.py`](https://github.com/moluwole/Bast/blob/main/src/bast/auth/tokens.py)). Its claims
+are `sub` (the user id), `iat`, `exp`, `typ` (`access`) and `gen` (the user's session generation). The
+lifetime is `ACCESS_TOKEN_TTL` (900 seconds by default).
+
+A token's signature proves it was issued, not that the account is still good. For every request the
+auth step also checks, in one query, that the user exists, is active and that the token's `gen` equals
+the user's current generation. That is why a deactivated user is cut off at once, not when the token
+expires.
+
+### Refresh tokens
+
+Refresh tokens are random opaque strings. Only a hash is stored. They rotate: each use revokes the
+presented token and issues a new one. The lifetime is `REFRESH_TOKEN_TTL` (30 days by default).
+
+**Reuse detection.** Presenting a token that was already rotated in the current session generation,
+and has not expired, is treated as theft. The user is signed out everywhere: the session generation is
+incremented under a lock on the user row, and every live refresh token is revoked. Any other revoked
+token (logged out, signed out, older generation) is a plain `401`. The revocation has to survive
+the failing request, which is what [follow-ups](action-pipeline.md#follow-ups) are for.
+
+The generation also bumps on a password reset. Every access token and refresh token issued before it
+is refused. No clock is involved, so there is no window in which an old token still works.
+
+### API keys
+
+An API key looks like `bast_<prefix>_<secret>`: a fixed head, an 8-character prefix and a 32-character
+secret, all letters and digits. Bast stores the prefix (to find the key) and the SHA-256 of the whole
+key. A presented key is looked up by prefix and compared with a constant-time comparison. A key has one
+role and, with `organizations`, one organization.
+
+### Passwords
+
+Passwords are hashed with argon2 through `argon2-cffi` with its default parameters
+([`auth/passwords.py`](https://github.com/moluwole/Bast/blob/main/src/bast/auth/passwords.py)). A
+verification that cannot be completed (a malformed hash, say) is a plain mismatch, never an exception.
+
+### What auth does not do
+
+- **No rate limiting and no lockout.** Login can be tried as often as the client likes. Register
+  reveals whether an email is already registered. Put a rate limiter in front.
+- **No cookies or server sessions.** A client holds the tokens.
+- **No email verification.** An address is not confirmed before use.
+- **No OAuth, SSO or multi-factor authentication.**
+
+### Organizations
+
+With `organizations` on, the organization step follows the auth step. Its rules and error order are
+in the [request lifecycle](request-lifecycle.md#the-organization-step). In one sentence: a user's
+roles in a request are their role in the organization named by the header, and a non-member is
+refused with `403`.
+
+## May they do this: policies
+
+A **policy** is a named function `(actor, record) -> bool`, sync or async, registered with
+`@policy("name")`. Every action names exactly one policy. A **scope** is a function
+`(actor, query) -> query` registered with `@scope(Model)`, which narrows what the actor can load.
+
+### Registration and checks
+
+- The policy registry is process-wide. Registering a name twice is a `ConfigurationError`.
+- The build refuses an app in which an action names an unregistered policy
+  ([build step 6](build.md#6-policy-check)).
+- `policies.check` calls the function, awaits it if needed, and requires a real `bool`. Anything else
+  (`None`, a truthy string) is a `ConfigurationError`, not a silent allow.
+- A false result raises `PolicyDenied`, which is `403 forbidden`.
+
+### Built-in policies
+
+| Name | Allows |
+|---|---|
+| `public` | Everyone, anonymous included |
+| `authenticated` | Any actor that is not anonymous |
+| `members.invite` | Owners and admins of the current organization |
+| `api_keys.create` | Owners and admins of the current organization (without `organizations`: global owners and admins) |
+| `roles.assign` | Global owners and admins (apps without `organizations`) |
+
+"Owner or admin" is a role check on the actor, so it means the role in the organization the request
+acts in.
+
+There is no built-in policy for generated CRUD actions. Each has the name `<plural>.<operation>`
+(`notes.get`) and you register it.
+
+### What a policy can see
+
+A policy gets the **actor** and the **first record parameter's record**, or `None` when the action
+has none (or the optional one was not given). It does not get the input values, the request or the
+context. So a policy can answer "may this actor touch this record?" but not "may this actor send this
+value?". Check input-dependent rules in `handle` and raise `PolicyDenied`, or validate in the input
+model.
+
+### Scopes
+
+A scope runs when the pipeline loads records, and when your code queries a model with a context. It
+receives the actor and a query and returns a narrower query.
+
+- Scopes compose in registration order.
+- A scope must return a query that **keeps the conditions it was given**. A scope that drops one is a
+  `ConfigurationError`, checked at the time it runs.
+- **System actors bypass scopes.** They do not bypass the organization filter (see [tenant
+  isolation](tenant-isolation.md)).
+- The organization filter is added after the scopes, so no scope can remove or widen it.
+
+### Where each check runs
+
+| Mechanism | Runs for | Does not run for |
+|---|---|---|
+| Caller step (auth, organization) | Every REST and GraphQL request | Jobs (they resolve the stored actor again), internal contexts |
+| Policy | Every `run_action`, first record parameter only | Further record parameters; queries you make inside `handle` |
+| Scope | Record loading, `Model.where`, `Model.query()` with a context | Raw SQL, hand-built statements, system actors |
+| Organization filter | All model queries and saves with a context | Raw SQL, hand-built statements, global models |
+| Relation policy | GraphQL relation fields (the target's `get` or `list` policy) | REST, which has no relation fields |
+
+## Threat-model notes
+
+Read these as a map of where to be careful, not as a security review.
+
+- **Denial is `403`; absence is `404`.** A record outside the actor's scope or organization is
+  `not_found`. A policy that denies is `forbidden`. A client cannot use the difference to probe for
+  records in other organizations. An action with no record parameter has no resource to hide, so a
+  denial there is `403`.
+- **A policy that reads too little is a hole.** Policies see one record. An action that takes two
+  record parameters and a policy that checks one is a way to pass an unauthorised record as the
+  second. Bast loads the second one under the organization filter and scopes, but runs no policy on it.
+- **`public` is public.** For a `public` action, the organization header is dropped, credentials are
+  still resolved, and the action runs in no organization. It still runs `handle`: do not return
+  records from a public action unless you mean to.
+- **APP_KEY is the root secret.** It signs access tokens, and it signs and seals queued jobs and sealed
+  mail ([jobs](jobs.md)). Rotating it invalidates every outstanding access token and every queued job.
+- **Audit entries redact by name.** A secret in an input field that is not marked `hidden` and has an
+  unlisted name is stored as sent ([pipeline](action-pipeline.md#what-an-entry-holds)).
+- **Error messages of 5xx are hidden,** so an exception cannot leak a value to a client
+  ([request lifecycle](request-lifecycle.md#9-the-response)). Messages of `4xx` are written by Bast
+  or by your code: do not put secrets in a `PolicyDenied("...")` message.
+- **Jobs look the actor up again.** A job stores who queued it as `type`, `id` and `organization`,
+  never the roles. When it runs, the actor is resolved again, so a user deactivated in between is
+  refused. A `system` reference is trusted as stored and holds every role, which is why the job store
+  authenticates what it reads.
+
+## Related
+
+- [The action pipeline](action-pipeline.md): where the policy sits.
+- [Tenant isolation](tenant-isolation.md): the organization filter.
+- [Request lifecycle](request-lifecycle.md): the caller step in order.
+- [Errors reference](../reference/errors.md): `Unauthenticated`, `PolicyDenied` and friends.

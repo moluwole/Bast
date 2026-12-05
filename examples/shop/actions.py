@@ -21,7 +21,7 @@ action hands back a short-lived link to download it:
 
     OrderInvoiceLink      REST  POST /api/orders/{id}/invoice-link  GraphQL  orderInvoiceLink(orderId)
 
-`CountPendingOrders` is the shop's recurring job: `config/schedule.py` queues it every minute in
+`CountPendingOrders` is the shop's recurring job: `config/schedule.py` queues it at the top of every hour in
 each organization (`panther scheduler`), and a worker runs it as the system actor of that entry.
 """
 
@@ -38,6 +38,7 @@ from bast.storage import disk
 from .models import Customer, Order, OrderItem
 
 
+# --8<-- [start:events-approve-order]
 class ApproveOrder(Action):
     """Approve a pending order."""
 
@@ -48,6 +49,7 @@ class ApproveOrder(Action):
         await order.save()
         ctx.emit("order.approved", order)
         return order
+# --8<-- [end:events-approve-order]
 
 
 class CheckoutItem(BaseModel):
@@ -60,6 +62,7 @@ class CheckoutItem(BaseModel):
     unit_price: Annotated[Decimal, Field(ge=0, max_digits=12, decimal_places=2)]
 
 
+# --8<-- [start:events-checkout]
 class Checkout(Action):
     """Place an order for a customer: the order and its lines are created together, and the
     order's total is computed from the lines."""
@@ -78,6 +81,7 @@ class Checkout(Action):
             await line.save()
         ctx.emit("order.created", order)
         return order
+# --8<-- [end:events-checkout]
 
 
 class NewCustomer(BaseModel):
@@ -89,6 +93,7 @@ class NewCustomer(BaseModel):
     email: Annotated[str, Field(min_length=3, max_length=320)]
 
 
+# --8<-- [start:jobs-import-customers]
 class ImportCustomers(Job):
     """Create customers from a list, reporting progress as it goes."""
 
@@ -103,6 +108,7 @@ class ImportCustomers(Job):
         for done, new in enumerate(customers, start=1):
             await Customer(name=new.name, email=new.email).save()
             await ctx.progress(done, len(customers), f"imported {new.name}")
+# --8<-- [end:jobs-import-customers]
 
 
 class JobQueued(BaseModel):
@@ -111,6 +117,7 @@ class JobQueued(BaseModel):
     job_id: str
 
 
+# --8<-- [start:jobs-queue-import]
 class QueueCustomerImport(Action):
     """Queue an import of customers; the import itself runs in a worker."""
 
@@ -122,6 +129,7 @@ class QueueCustomerImport(Action):
     ) -> JobQueued:
         job_id = await ImportCustomers.dispatch(customers=customers)
         return JobQueued(job_id=job_id)
+# --8<-- [end:jobs-queue-import]
 
 
 INVOICE_LINK_LIFETIME = timedelta(minutes=5)
@@ -134,6 +142,7 @@ class InvoiceLink(BaseModel):
     expires_in: int
 
 
+# --8<-- [start:storage-invoice-link]
 class OrderInvoiceLink(Action):
     """A five-minute download link for an order's invoice, stored on the default disk at
     `invoices/order-<id>.pdf`. The order is loaded in the caller's organization, and `disk()` is that
@@ -149,8 +158,10 @@ class OrderInvoiceLink(Action):
             raise NotFound("This order has no invoice")
         url = await disk().download_link(path, expires_in=INVOICE_LINK_LIFETIME)
         return InvoiceLink(url=url, expires_in=int(INVOICE_LINK_LIFETIME.total_seconds()))
+# --8<-- [end:storage-invoice-link]
 
 
+# --8<-- [start:schedule-count-pending]
 class CountPendingOrders(Job):
     """Count the orders still waiting for approval, in the organization the job runs for."""
 
@@ -161,3 +172,4 @@ class CountPendingOrders(Job):
     async def handle(self, ctx: Context) -> None:
         waiting = await Order.where(status="pending").count()
         await ctx.progress(waiting, waiting, f"{waiting} orders waiting for approval")
+# --8<-- [end:schedule-count-pending]

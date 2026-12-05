@@ -1,0 +1,194 @@
+# Organizations
+
+The `organizations` feature gives you **tenancy**: many customers (organizations; elsewhere called
+tenants) share one app and one database, and none can see another's data. Every tenant model gets an
+`organization_id` column, every query and save is confined to the caller's organization, and another
+organization's record is `not_found`, never `forbidden`, so its existence is not revealed.
+Registering creates an organization and makes the registrant its owner; roles are per organization,
+and invitations bring in others.
+
+Turn it on when one app serves several separate groups (companies, teams, shops). Leave it off for an
+app with one owner of all the data.
+
+## Turning it on
+
+```python
+# config/app.py
+features = ["database", "auth", "organizations"]
+```
+
+Needs: `auth` (and so `database`). There is nothing to install beyond `auth`, and no setting except
+the header's name: `ORGANIZATION_HEADER` (default `X-Organization`). The invitation action
+also needs `mail`.
+
+If the project already has rows, switching `organizations` on is a data migration: see
+[Turning organizations on later](#turning-organizations-on-later).
+
+With `organizations` **off**, models are plain tables with no `organization_id`, and a request
+that carries the organization header is refused (422 `validation_error`, "organizations are not
+enabled in this app; remove the X-Organization header"), so a client that expects tenancy never silently gets
+unscoped data.
+
+## A basic example
+
+Every model is a tenant model unless it says otherwise. The shop's models need nothing extra to be
+scoped:
+
+```python title="examples/shop/models.py"
+--8<-- "examples/shop/models.py:13:18"
+```
+
+Register an account (this creates organization 1 and makes Ada its owner), then name the organization
+on each request:
+
+=== "REST"
+
+    ```sh
+    curl -s localhost:8000/api/auth/register -H 'content-type: application/json' \
+      -d '{"email": "ada@example.com", "password": "correct-horse-battery", "name": "Ada", "organization_name": "Acme"}'
+    # {"access_token": "...", "refresh_token": "...", "token_type": "bearer", "organization_id": 1}
+
+    curl -s localhost:8000/api/customers -H "Authorization: Bearer $TOKEN" -H "X-Organization: 1" \
+      -H 'content-type: application/json' -d '{"name": "Ada", "email": "ada@example.com"}'
+    # {"id": 1, "name": "Ada", ..., "organization_id": 1, ...}
+    ```
+
+=== "GraphQL"
+
+    ```graphql
+    # POST /graphql with the same Authorization and X-Organization headers
+    { customers { items { id name } } }
+    # {"data": {"customers": {"items": [{"id": 1, "name": "Ada"}]}}}
+    ```
+
+The header is the only way to say which organization a request is for. These were run against the
+shop. A second user (Bob, who registered his own organization 2) gets:
+
+```text
+GET /api/customers/1   with  X-Organization: 2   ->  404 not_found   "Customer not found"
+GET /api/customers     with  X-Organization: 1   ->  403 forbidden   "You are not a member of this organization"
+GET /api/customers     with  X-Organization: abc ->  422 validation_error   "X-Organization must be an organization id"
+```
+
+## How it works
+
+- **A tenant model** is any model that is not `global_model = True`. It gets an `organization_id`
+  column, and every query (`where`, `find`, relations, a record parameter's load) and every save is
+  confined to the caller's organization. Another organization's id finds nothing: `not_found`.
+- **The caller step.** After `auth` resolves who the caller is, the `organizations` step reads the
+  header. A user must be a member of that organization and gets *that membership's role*; an API key
+  must name its own organization. The role is what policies see (`actor.has_role("manager")`).
+- **No header.** A user with no header acts in no organization, and every query on a tenant model finds
+  nothing: a list is `200` with no items, and a record by id is `404`, so an action on an existing
+  record (a record parameter) is `404` too. A role-guarded action is `403`, since the user holds no
+  role outside an organization, and so is saving a new tenant row (`PolicyDenied`: the row belongs to
+  an organization and the context has none). Public actions still work.
+- **Built-in models are global.** Users, organizations, memberships, invitations, the audit log and
+  API keys carry no automatic `organization_id` (they are read before an organization is known).
+- **Registering** creates the user, a new organization with a slug made from its name, and an `owner`
+  membership, and returns tokens plus `organization_id`.
+- **Jobs** run in the organization they were queued in; scheduled jobs in the organization of their
+  entry ([scheduling](scheduling.md)). **Storage** is scoped per organization ([storage](storage.md#organization-scoping)).
+
+## Invitations
+
+An owner or admin invites someone to the current organization. The invitation is mailed (so this needs
+`mail`) and lasts seven days:
+
+```sh
+curl -s localhost:8000/api/auth/invitations -H "Authorization: Bearer $TOKEN" -H "X-Organization: 1" \
+  -H 'content-type: application/json' -d '{"email": "clara@example.com", "role": "clerk"}'
+# {"id": 1, "email": "clara@example.com", "role": "clerk", "expires_at": "2026-12-11T23:44:30.535856+00:00"}
+```
+
+The invitee sends the token from the mail to `POST /api/auth/invitations/accept` with `{"token": "..."}`.
+An existing account joins; a new one must also send `password` and `name`, and gets an account.
+The token is stored only as a hash and appears only in the mail. An unknown, used or expired token is
+refused with `Invalid or expired invitation`. The invitation role is checked like any grant: only an
+owner can invite an `owner`.
+
+## Turning organizations on later
+
+If the project already has rows, switching `organizations` on is a data migration, not just a new
+column. `panther migration:create` **refuses** (exit code 2) and points to the command that does
+it (`Turning on organizations for existing tables needs a backfill: run 'panther organizations:backfill --name <organization name>'`):
+
+```sh
+panther organizations:backfill --name "Acme"
+panther migration:run
+```
+
+`organizations:backfill --name NAME [--slug SLUG]` writes a migration that creates one
+organization, puts every existing row and every user into it and makes the new column
+`NOT NULL`. Each user becomes a member: a user with no app-wide roles becomes `member`, and a
+user with several app-wide roles collapses to one (`owner` if held, else `admin`, else the first by name), which the migration
+prints as it runs. The `user_roles` table is dropped. Review the generated migration before running it.
+
+On MySQL, MariaDB and Oracle a migration cannot be rolled back part-way (DDL is not transactional),
+and `organizations:backfill` prints a warning when it writes the migration: back up first. Undoing
+the backfill refuses if other organizations already hold rows. The step-by-step version is
+[Add organizations to an existing app](../how-to/add-organizations.md).
+
+## Advanced use
+
+- **Global models.** `class Meta: global_model = True` makes a model shared by everyone (a list of
+  countries, say). It has no `organization_id` and no scoping.
+- **Unique fields.** A unique field on a tenant model is unique *per organization*. Its `max_length`
+  is capped at 766 (see [A unique or indexed string needs `max_length`](database.md#a-unique-or-indexed-string-needs-max_length)).
+- **Scripts and seeds** pass the organization to `bast.context(actor=..., org=ID)`; without
+  `organizations` `org` must be `None` or Bast refuses with `organizations are not enabled in this app:
+  a context cannot act in organization ... (add 'organizations' to features in config/app.py, or pass org=None)`.
+  See [scripts and seeds](../how-to/scripts-and-seeds.md).
+- **A different header name:** set `ORGANIZATION_HEADER`.
+
+## Security considerations
+
+- **Never take an organization id from client input** to open a `bast.context(org=...)`, or to
+  call `disk(unscoped=True).for_organization(id)`. The header on a request is checked against the
+  caller's memberships; an id you read from a body is not.
+- **`not_found`, not `forbidden`,** for another organization's record: nothing reveals that the id
+  exists. A `403` appears only for naming an organization the caller is not a member of, which the
+  caller already knows.
+- **A system actor holds every role.** Code that opens a context with a system actor in an
+  organization bypasses role checks (not the organization scope). Keep those contexts small.
+- **Roles are per organization.** A user can be an owner of one and a clerk of another; the header
+  decides which role a request has.
+- A header sent twice is refused (`InvalidInput`), as is one that is not an integer.
+
+## Limitations
+
+- One organization per request: a request cannot span organizations.
+- A user has one role per organization.
+- Bast does not move records between organizations, and has no API to list, rename or delete an
+  organization or to remove a member (the models exist; write an action).
+- Turning the feature on for an existing app needs the backfill; turning it off again is a manual
+  migration.
+- No per-organization database or schema: all organizations share tables, separated by the column.
+
+## Common errors
+
+| Message | Status | Cause and fix |
+|---|---|---|
+| `You are not a member of this organization` | 403 | the header names an organization the user is not in |
+| `This API key belongs to another organization` | 403 | an API key sent with another organization's id |
+| `Authentication is required to act in an organization` | 401 | the header without credentials |
+| `X-Organization must be an organization id` | 422 | the header is not an integer |
+| `organizations are not enabled in this app; remove the X-Organization header` | 422 | the header sent to an app with `organizations` off |
+| `Customer not found` | 404 | the id does not exist in this organization, or exists in another |
+| `Turning on organizations for existing tables needs a backfill: run 'panther organizations:backfill ...'` | exit 2 | `migration:create` on a project with rows; run the backfill |
+| `'organizations' needs 'auth': add it to features in config/app.py` | start-up | add `auth` |
+| `Invalid or expired invitation` | 422 | the token is unknown, used or older than seven days |
+
+## Settings
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `ORGANIZATION_HEADER` | `X-Organization` | the request header that names the organization |
+
+## Related
+
+- Reference: [`bast.organizations`](../reference/organizations.md), [settings](../reference/settings.md).
+- Guides: [add organizations to an existing app](../how-to/add-organizations.md),
+  [manage API keys and roles](../how-to/api-keys-and-roles.md),
+  [test auth and tenancy](../testing/auth-and-tenancy.md), [the organizations tutorial](../tutorial/organizations.md).
+- Concepts: [tenant isolation](../architecture/tenant-isolation.md), [auth](auth.md), [storage](storage.md).

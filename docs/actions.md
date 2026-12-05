@@ -163,6 +163,12 @@ path `POST /api/notes` for itself.
 
 Restart the server and use them:
 
+!!! tip "Stop the old server first"
+    Press ++ctrl+c++ in the terminal where `panther run` is running before you start it again. If the port
+    is busy, `panther run` does not refuse to start: a second server can listen on the same port, and
+    your calls may reach the old one. See [troubleshooting](project/troubleshooting.md#a-stale-server-still-answers).
+
+
 ```sh
 curl -s localhost:8000/api/notes "${AUTH[@]}" -d '{"notebook_id":1,"title":"Plan the week","body":"Mon: write docs"}'
 ```
@@ -339,7 +345,7 @@ class NoteAction(Action, abstract=True):
 | `ctx.features` | The features that are on |
 | `ctx.emit(name, payload)` | Queue an event, delivered after the commit |
 | `ctx.session` | The SQLAlchemy `AsyncSession`, for queries the model API cannot express |
-| `await ctx.progress(done, total, note)` | Report progress, inside a [job](modules.md#progress-and-status) only |
+| `await ctx.progress(done, total, note)` | Report progress, inside a [job](features/jobs.md#progress-and-status) only |
 
 Models use the current context automatically, so you never pass `ctx` to `Note.where(...)`.
 
@@ -396,7 +402,7 @@ async def log_pin(note: Note) -> None:
   registered.
 
 For slow work, such as sending email, resizing images or calling another service, do not do it in
-the request. Queue a [job](modules.md#jobs) instead. A job is an action that runs later, in a
+the request. Queue a [job](features/jobs.md) instead. A job is an action that runs later, in a
 worker, with retries.
 
 ## The notes app so far

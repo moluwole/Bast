@@ -6,7 +6,7 @@ import math
 from typing import Annotated, Final, Literal
 
 from pydantic import AfterValidator, BeforeValidator, Field, SecretStr
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
 DEFAULT_APP_URL: Final = "http://127.0.0.1:8000"
@@ -25,6 +25,17 @@ def _lock_timeout(value: float | None) -> float | None:
 def _empty_is_unset(value: object) -> object:
     """`GRAPHQL_IDE=` (an empty value) reads as unset rather than as an invalid boolean."""
     return None if isinstance(value, str) and not value.strip() else value
+
+
+def _comma_list(value: object) -> object:
+    """`A, B,` (a comma-separated string, as an environment variable gives it) reads as `["A", "B"]`: items trimmed, empties dropped."""
+    if isinstance(value, str):
+        return [item.strip() for item in value.split(",") if item.strip()]
+    return value
+
+
+CommaList = Annotated[list[str], NoDecode, BeforeValidator(_comma_list)]
+"""A list setting that takes a comma-separated string from the environment or a list."""
 
 
 class Settings(BaseSettings):
@@ -110,6 +121,16 @@ class Settings(BaseSettings):
     """Put the bucket in the URL path (`SPACES_ENDPOINT` pointing at MinIO without MINIO_DOMAIN) rather than the host name."""
     upload_max_bytes: int = 10 * 1024 * 1024
     """The largest file an upload may be (10 MB)."""
+    cors_allowed_origins: CommaList = []
+    """Origins whose pages may read responses (`CORS_ALLOWED_ORIGINS`); empty: CORS is off. Rules: `bast.cors`."""
+    cors_allowed_methods: CommaList = ["GET", "POST", "PUT", "PATCH", "DELETE"]
+    """Methods a preflight may ask for."""
+    cors_allowed_headers: CommaList = ["Authorization", "Content-Type"]
+    """Request headers a preflight may ask for; the organization header is always allowed too."""
+    cors_exposed_headers: CommaList = ["Retry-After"]
+    """Response headers a page may read."""
+    cors_max_age: int = Field(default=600, ge=0)
+    """Seconds a browser may cache a preflight answer."""
 
     @property
     def graphql_ide_enabled(self) -> bool:

@@ -11,9 +11,9 @@ import sys
 from typing import Any, Literal, cast
 
 from alembic.operations import ops as alembic_ops
-from sqlalchemy import Boolean, DateTime, DefaultClause, Text, types
+from sqlalchemy import Boolean, DateTime, DefaultClause, Table, Text, event, text, types
 from sqlalchemy.dialects import mssql, mysql, oracle, postgresql, sqlite
-from sqlalchemy.engine import Dialect
+from sqlalchemy.engine import Connection, Dialect
 
 from bast.database.dialect import _ddl_warning as ddl_warning  # pyright: ignore[reportPrivateUsage]
 from bast.models.fields import UTCDateTime, server_utc_now
@@ -178,3 +178,41 @@ def _without_index_drops_of_dropped_tables(operations: list[Any]) -> list[Any]:
                 continue
         kept.append(op)
     return kept
+
+
+_BATCH_TEMP_PREFIX = "_alembic_tmp_"
+_BATCH_TEMP_NAME_LENGTH = 50  # Alembic's `_calc_temp_name`: ("_alembic_tmp_%s" % name)[0:50]
+
+
+def _batch_original_sql(connection: Connection, temp_name: str) -> str | None:
+    """The `CREATE TABLE` SQL of the table Alembic's batch mode is rebuilding as `temp_name`, if found."""
+    suffix = temp_name[len(_BATCH_TEMP_PREFIX) :]
+    rows = connection.execute(text("SELECT name, sql FROM sqlite_master WHERE type = 'table'")).all()
+    exact = [sql for name, sql in rows if _BATCH_TEMP_PREFIX + name == temp_name]
+    if exact:
+        return exact[0]
+    if len(temp_name) < _BATCH_TEMP_NAME_LENGTH:
+        return None
+    # The temp name was cut: accept only a single table whose name starts with what is left of it.
+    cut = [sql for name, sql in rows if name.startswith(suffix) and not name.startswith(_BATCH_TEMP_PREFIX)]
+    return cut[0] if len(cut) == 1 else None
+
+
+@event.listens_for(Table, "before_create")
+def keep_sqlite_autoincrement(target: Table, connection: Connection, **_: Any) -> None:
+    """Make Alembic's SQLite batch rebuild keep `AUTOINCREMENT` on the table it rebuilds.
+
+    Batch mode builds `_alembic_tmp_<name>` from reflection, and SQLAlchemy does not reflect
+    `AUTOINCREMENT`, so the rebuilt table would lose it and SQLite would start handing out a deleted
+    row's id again (a revoked API key's id must never go to a later key). Before that temp table is
+    created, look the original up in `sqlite_master` and, if it was `AUTOINCREMENT`, say so on the temp
+    table. A table without the keyword is left without it.
+
+    It lives in this module because `env.py` (the template and every existing project's) imports it, so
+    registering it at import is what makes it active in every project's migrations.
+    """
+    if connection.dialect.name != "sqlite" or not target.name.startswith(_BATCH_TEMP_PREFIX):
+        return
+    original = _batch_original_sql(connection, target.name)
+    if original and "AUTOINCREMENT" in original.upper():
+        target.dialect_options["sqlite"]["autoincrement"] = True

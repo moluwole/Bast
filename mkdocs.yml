@@ -66,6 +66,7 @@ nav:
       - Upload and download files: how-to/files.md
       - Use S3, Spaces or MinIO: how-to/s3.md
       - Manage API keys and roles: how-to/api-keys-and-roles.md
+      - Call Bast from a browser (CORS): how-to/cors.md
       - Deploy with Docker: how-to/docker.md
   - Testing:
       - testing/index.md

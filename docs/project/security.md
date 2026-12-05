@@ -69,8 +69,10 @@ These behaviours are built in. They are facts about this version, not settings.
 
 - **`APP_KEY`.** Generate it, keep it secret, keep it stable, and know what rotating it breaks.
   [Configuration and secrets](../deployment/configuration.md).
-- **TLS, rate limiting and CORS.** Bast has none of them; do them at your proxy.
+- **TLS and rate limiting.** Bast has neither; do them at your proxy.
   [Reverse proxy and HTTPS](../deployment/reverse-proxy.md).
+- **Which origins may call the API from a browser.** CORS is closed until you set `CORS_ALLOWED_ORIGINS`.
+  Name exact origins; `*` allows every origin. [Call Bast from a browser](../how-to/cors.md).
 - **Redis.** Keep it private and password-protected. Jobs are signed, not encrypted (mail jobs
   excepted): their inputs sit in it as plain JSON. Without an `APP_KEY`, nothing is signed, and anyone who
   can write to Redis can run any job as a system actor with every role.

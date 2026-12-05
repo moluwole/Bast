@@ -178,5 +178,5 @@ Both calls above answer `imported: 2` and the notes appear in `GET /api/notes`.
 
 - [Actions](../actions.md) and [Policies](../policies.md)
 - [REST and GraphQL doors](../architecture/doors.md): how the two are built
-- [Testing over HTTP](../testing/http.md): the same two calls as tests
+- [Calling actions through every door](../testing/http.md): the same two calls as tests
 - [Protect an action](protect-an-action.md)

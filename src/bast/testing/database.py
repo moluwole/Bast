@@ -1,0 +1,327 @@
+"""A clean database for each test: which database, a guard against emptying a real one, and the tables.
+
+    url = test_database_url(tmp_path)        # BAST_TEST_DATABASE_URL, TEST_DATABASE_URL, else SQLite in tmp_path
+    check_safe_to_empty(url)                 # a server database or SQLite file must have `test` in its name
+    await create_tables(engine)              # once
+    await empty_tables(engine)               # after each test: no rows, ids start again at 1
+    await drop_tables(engine)                # at the end
+
+The tables are those of `bast.models.registry.metadata` as it is configured: building the app
+(`Bast(...)`) configures it for the app's features, so build the app first.
+
+Under pytest-xdist, `worker_database_url(url, worker)` gives each worker its own database on
+Postgres, MySQL and MariaDB (the pytest plugin does it itself). SQL Server is not supported under xdist yet: run its tests serially.
+
+SQLAlchemy and pytest are imported when a function needs them, so importing this module costs nothing.
+"""
+
+import contextlib
+import os
+import re
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Final
+
+from bast._dialects import MYSQL_FAMILY
+
+if TYPE_CHECKING:
+    from sqlalchemy import Table
+    from sqlalchemy.engine import URL, Connection
+    from sqlalchemy.ext.asyncio import AsyncEngine
+
+__all__ = [
+    "check_safe_to_empty",
+    "create_tables",
+    "drop_tables",
+    "empty_tables",
+    "test_database_url",
+    "worker_database_url",
+]
+
+URL_VARIABLES: Final = ("BAST_TEST_DATABASE_URL", "TEST_DATABASE_URL")
+"""Where the test database URL is read from, first match wins; SQLite under `tmp_path` without either."""
+
+ALLOW_ANY_DATABASE: Final = "BAST_TEST_ALLOW_ANY_DATABASE"
+"""Set to "1" to let the tests empty a server database whose name has no `test` in it."""
+
+_TEST_WORD: Final = re.compile(r"(?:^|(?<=[_.\-0-9]))(?:testing|tests|test)(?=$|[_.\-0-9])", re.IGNORECASE)
+"""`test`, `tests` or `testing` as a word of a database name."""
+
+_UNREADABLE_URL: Final = "The test database URL could not be read as a SQLAlchemy URL (not shown: it may hold a password)"
+
+
+def test_database_url(tmp_path: Path) -> str:
+    """The database the tests run on: `BAST_TEST_DATABASE_URL`, then `TEST_DATABASE_URL`, then a
+    SQLite file under `tmp_path`. An empty variable counts as unset."""
+    for name in URL_VARIABLES:
+        if url := os.environ.get(name):
+            return url
+    return f"sqlite+aiosqlite:///{tmp_path}/test.db"
+
+
+test_database_url.__test__ = False  # pyright: ignore[reportFunctionMemberAccess]  # not a test, whatever its name
+
+
+def check_safe_to_empty(url: str, *, allowed_root: Path | None = None) -> None:
+    """Raise RuntimeError unless the tests may empty the database `url` names.
+
+    A server database may be emptied only when its name has the word `test`, `tests` or `testing` in
+    it (any case): the whole name, or bounded by its start or end, `_`, `-`, `.` or a digit, so
+    `bast_test`, `test_app` and `app-tests-2` pass and `latest` or `contest` do not. Or when
+    `BAST_TEST_ALLOW_ANY_DATABASE=1`. This is what stops a leaked `DATABASE_URL` from wiping a real
+    database.
+
+    A URL whose query carries `database`, `db`, `dbname` or `odbc_connect` is refused too: drivers let
+    those override the database the URL names (SQL Server's `odbc_connect` ignores the host and path
+    altogether), so the name checked would not be the one connected to.
+
+    A SQLite database passes when it is in memory, when its file lies under `allowed_root` (the plugin
+    passes pytest's base temporary directory), or when the file's name has the word `test` in it by the
+    same rule as above (`test.db`, `app_test.sqlite`); any other file is refused. The error names the
+    database, never the URL or its password. `empty_tables` and `drop_tables` check it themselves (they
+    take the same `allowed_root`)."""
+    _check_safe(_parse(url), allowed_root)
+
+
+_URL_DATABASE_KEYS: Final = ("database", "db", "dbname", "odbc_connect")
+"""URL query keys that some drivers read as the database to connect to, whatever the URL's path says."""
+
+
+def _check_safe(parsed: "URL", allowed_root: Path | None = None) -> None:
+    if os.environ.get(ALLOW_ANY_DATABASE) == "1":
+        return
+    backend = parsed.get_backend_name()
+    if backend == "sqlite":
+        _check_safe_sqlite(parsed, allowed_root)
+        return
+    for key in parsed.query:
+        if key.lower() in _URL_DATABASE_KEYS:
+            raise RuntimeError(
+                f"Refusing to empty the {backend} database: the test database URL has the query option {key!r}, "
+                "which the driver reads as the database to connect to, so the database the URL names is not "
+                f"the one the tests would empty. Put the database in the URL's path, or set {ALLOW_ANY_DATABASE}=1."
+            )
+    name = parsed.database or ""
+    if _TEST_WORD.search(name):
+        return
+    shown = repr(name) if name else "with no name"
+    raise RuntimeError(
+        f"Refusing to empty the {parsed.get_backend_name()} database {shown}: its name does not have test, tests or "
+        "testing in it as a word (the whole name, or next to _, -, . or a digit), so it may be a real database. "
+        f"Point BAST_TEST_DATABASE_URL at a test database, or set {ALLOW_ANY_DATABASE}=1."
+    )
+
+
+def _check_safe_sqlite(parsed: "URL", allowed_root: Path | None) -> None:
+    name = parsed.database or ""
+    if name in ("", ":memory:", "file::memory:"):
+        return
+    path = Path(name).resolve()
+    if allowed_root is not None and path.is_relative_to(allowed_root.resolve()):
+        return
+    if _TEST_WORD.search(path.name):
+        return
+    raise RuntimeError(
+        f"Refusing to empty the SQLite file {path.name!r}: it is not in memory, not under pytest's temporary "
+        "directory and its name does not have test, tests or testing in it as a word, so it may be a real "
+        f"database. Use a file named like test.db, or set {ALLOW_ANY_DATABASE}=1."
+    )
+
+
+async def create_tables(engine: "AsyncEngine") -> None:
+    """Create every table of the configured model registry (those that exist already are kept)."""
+    from bast.models import registry
+
+    async with engine.begin() as conn:
+        await conn.run_sync(registry.metadata.create_all)
+
+
+async def drop_tables(engine: "AsyncEngine", *, allowed_root: Path | None = None) -> None:
+    """Drop every table of the configured model registry, once the guard (`check_safe_to_empty`, with
+    `allowed_root`) allows it."""
+    from bast.models import registry
+
+    _check_safe(engine.url, allowed_root)
+
+    async with engine.begin() as conn:
+        await conn.run_sync(registry.metadata.drop_all)
+
+
+async def empty_tables(engine: "AsyncEngine", *, allowed_root: Path | None = None) -> None:
+    """Delete every row of every table of the configured model registry, and start ids again at 1, once
+    the guard (`check_safe_to_empty`, with `allowed_root`) allows it.
+
+    - Postgres: one `TRUNCATE ... RESTART IDENTITY CASCADE`.
+    - MySQL and MariaDB: `DELETE` and `AUTO_INCREMENT = 1` per table, foreign key checks off meanwhile.
+    - SQL Server: `DELETE`, children first, then `DBCC CHECKIDENT (..., RESEED, 0)` for each identity
+      that has been used (reseeding an unused one would make the next id 0).
+    - SQLite: `DELETE`, children first, and `sqlite_sequence` when it exists."""
+    from bast.models import registry
+
+    _check_safe(engine.url, allowed_root)
+    tables = list(reversed(registry.metadata.sorted_tables))  # children before parents
+    if not tables:
+        return
+    backend = engine.dialect.name
+    if backend in MYSQL_FAMILY:
+        async with engine.connect() as conn:
+            await conn.run_sync(_empty_mysql, tables)
+        return
+    async with engine.begin() as conn:
+        await conn.run_sync(_empty, tables)
+
+
+def _empty(conn: "Connection", tables: "list[Table]") -> None:
+    from sqlalchemy import text
+
+    backend = conn.dialect.name
+    preparer = conn.dialect.identifier_preparer
+    names = [preparer.format_table(table) for table in tables]
+    if backend == "postgresql":
+        conn.execute(text(f"TRUNCATE {', '.join(names)} RESTART IDENTITY CASCADE"))
+        return
+    for name in names:
+        conn.execute(text(f"DELETE FROM {name}"))
+    if backend == "mssql":
+        for table, name in zip(tables, names, strict=True):
+            if table.autoincrement_column is None:
+                continue
+            literal = name.replace("'", "''")
+            conn.execute(
+                text(
+                    "IF EXISTS (SELECT 1 FROM sys.identity_columns "
+                    f"WHERE object_id = OBJECT_ID(N'{literal}') AND last_value IS NOT NULL) "
+                    f"DBCC CHECKIDENT (N'{literal}', RESEED, 0) WITH NO_INFOMSGS"
+                )
+            )
+    elif backend == "sqlite":
+        if conn.execute(text("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence'")).first():
+            conn.execute(text("DELETE FROM sqlite_sequence"))
+
+
+def _empty_mysql(conn: "Connection", tables: "list[Table]") -> None:
+    """MySQL and MariaDB: `ALTER TABLE` commits as it goes, so the session's foreign key checks are
+    turned off around the whole run, and on again before the connection goes back to the pool.
+
+    On a failure nothing more is sent: the connection (which may still have the checks off, or be
+    dead) is invalidated so the pool never hands it out again, and the original error is raised."""
+    from sqlalchemy import text
+
+    preparer = conn.dialect.identifier_preparer
+    try:
+        conn.execute(text("SET FOREIGN_KEY_CHECKS = 0"))
+        for table in tables:
+            name = preparer.format_table(table)
+            conn.execute(text(f"DELETE FROM {name}"))
+            conn.execute(text(f"ALTER TABLE {name} AUTO_INCREMENT = 1"))
+        conn.execute(text("SET FOREIGN_KEY_CHECKS = 1"))
+        conn.commit()
+    except BaseException:
+        with contextlib.suppress(Exception):
+            conn.invalidate()
+        raise
+
+
+def worker_database_url(url: str, worker: str) -> str:
+    """`url` with its own database for pytest-xdist worker `worker` (`gw0`, `gw1`, ...; empty when not
+    under xdist, and then `url` itself).
+
+    - Postgres: the database `<name>_<worker>` on the same server, created when missing.
+    - MySQL and MariaDB: the same, with `CREATE DATABASE IF NOT EXISTS`; the account needs the
+      CREATE privilege, or a pytest.UsageError says so.
+    - SQL Server: not supported yet, a pytest.UsageError (run its tests without `-n`).
+    - SQLite and anything else: `url` (a SQLite file is per test already).
+
+    The worker databases are kept between runs (a local server collects `<name>_gw0`, `_gw1`, ...)."""
+    if not worker:
+        return url
+    import pytest
+
+    base = _parse(url)
+    backend = base.get_backend_name()
+    if backend == "mssql":
+        raise pytest.UsageError(
+            "SQL Server test databases are not per xdist worker yet: run the tests without pytest -n (pytest-xdist)"
+        )
+    if backend != "postgresql" and backend not in MYSQL_FAMILY:
+        return url
+    if not base.database:
+        raise pytest.UsageError("The test database URL must name a database to run under pytest -n")
+    name = f"{base.database}_{worker}"
+    if backend == "postgresql":
+        _create_postgres_database(base, name)
+    else:
+        _create_mysql_database(base, name)
+    return base.set(database=name).render_as_string(hide_password=False)
+
+
+def _create_postgres_database(base: "URL", name: str) -> None:
+    """Create `name` from the `postgres` maintenance database, so the URL's own database need not exist.
+
+    The URL's query holds SQLAlchemy dialect options (prepared_statement_cache_size, ...) that asyncpg
+    would send to the server as settings: connect with the server address and credentials only."""
+    import asyncio
+
+    admin = base.set(drivername="postgresql", database="postgres", query={}).render_as_string(hide_password=False)
+    ssl = base.query.get("ssl")
+
+    async def create() -> None:
+        import asyncpg  # pyright: ignore[reportMissingTypeStubs]
+
+        driver: Any = asyncpg  # untyped
+        conn: Any = await driver.connect(admin, ssl=ssl)
+        try:
+            if not await conn.fetchval("SELECT 1 FROM pg_database WHERE datname = $1", name):
+                quoted = name.replace('"', '""')
+                try:
+                    await conn.execute(f'CREATE DATABASE "{quoted}"')
+                except driver.DuplicateDatabaseError:
+                    pass  # created by another process since the check
+        finally:
+            await conn.close()
+
+    asyncio.run(create())
+
+
+def _create_mysql_database(base: "URL", name: str) -> None:
+    """Create `name` on the MySQL or MariaDB server `base` names, connecting without a database."""
+    import asyncio
+
+    import pytest
+    from sqlalchemy import text
+    from sqlalchemy.exc import DBAPIError
+
+    from bast.database.engine import create_engine
+
+    async def create() -> str | None:
+        engine = create_engine(base.set(database=None))
+        try:
+            quoted = engine.dialect.identifier_preparer.quote_identifier(name)
+            async with engine.connect() as conn:
+                await conn.execute(text(f"CREATE DATABASE IF NOT EXISTS {quoted}"))
+        except DBAPIError as exc:
+            return str(exc.orig)
+        finally:
+            await engine.dispose()
+        return None
+
+    failure = asyncio.run(create())
+    if failure is not None:
+        raise pytest.UsageError(
+            f"Could not create the test database {name!r} for this xdist worker ({failure}). Give the account "
+            "the CREATE privilege, create the database yourself, or run the tests without pytest -n."
+        )
+
+
+def _parse(url: str) -> "URL":
+    """`url` parsed; RuntimeError (without the URL, which may hold a password) when it cannot be."""
+    from sqlalchemy.engine import make_url
+    from sqlalchemy.exc import ArgumentError
+
+    parsed: URL | None = None
+    try:
+        parsed = make_url(url)
+    except (ArgumentError, ValueError):
+        pass
+    if parsed is None:  # raised outside the `except`, so the exception has no __context__ (the URL text)
+        raise RuntimeError(_UNREADABLE_URL)
+    return parsed

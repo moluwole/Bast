@@ -142,5 +142,5 @@ See [the database feature page](../features/database.md) for the whole list.
 
 - [Connect MySQL or MariaDB](connect-mysql.md) and [Connect SQL Server](connect-sql-server.md)
 - [Deploy with Docker](docker.md): an app, a worker and PostgreSQL together
-- [Testing a Bast app](../testing/index.md#one-database-per-test): run your suite on PostgreSQL too
+- [Testing a Bast app](../testing/index.md#the-test-database): run your suite on PostgreSQL too
 - [Settings reference](../reference/settings.md)

@@ -247,7 +247,7 @@ def bearer_token(authorization: str) -> str:
     return token
 
 
-def decode_token(token: str, key: str) -> int:
+def decode_token(token: str, key: bytes) -> int:
     """The user id of a valid access token (HS256, `exp`, `iat`, `sub` and `typ: access` required)."""
     try:
         claims: dict[str, Any] = jwt.decode(  # pyright: ignore[reportUnknownMemberType]
@@ -262,7 +262,7 @@ def decode_token(token: str, key: str) -> int:
 
 
 
-async def active_user_id(session: AsyncSession, authorization: str, key: str) -> int:
+async def active_user_id(session: AsyncSession, authorization: str, key: bytes) -> int:
     user_id = decode_token(bearer_token(authorization), key)
     user = await session.get(User, user_id)
     if user is None or not user.is_active:
@@ -270,7 +270,7 @@ async def active_user_id(session: AsyncSession, authorization: str, key: str) ->
     return user_id
 
 
-def add_orders_rung_3(app: FastAPI, sessions: Sessions, key: str) -> None:
+def add_orders_rung_3(app: FastAPI, sessions: Sessions, key: bytes) -> None:
     async def get_session() -> AsyncIterator[AsyncSession]:
         async for session in get_session_from(sessions):
             yield session
@@ -332,7 +332,7 @@ def organization_id_of(header: str | None) -> int | None:
 
 
 async def resolve_membership(
-    session: AsyncSession, key: str, authorization: str | None, organization: str | None
+    session: AsyncSession, key: bytes, authorization: str | None, organization: str | None
 ) -> Caller:
     """The caller and, with `X-Organization`, the organization they act in and their role there."""
     org_id = organization_id_of(organization)
@@ -405,7 +405,7 @@ async def write_audit(
         await session.commit()
 
 
-def add_orders_rung_4(app: FastAPI, sessions: Sessions, key: str, *, audit: bool) -> None:
+def add_orders_rung_4(app: FastAPI, sessions: Sessions, key: bytes, *, audit: bool) -> None:
     """Rungs 4 and 5 (`audit`): the same routes, every query in the caller's organization."""
 
     async def get_session() -> AsyncIterator[AsyncSession]:
@@ -536,7 +536,7 @@ def create_app(rung: int, *, database_url: str | None = None, app_key: str | Non
     if rung == 2:
         add_orders_rung_2(app, sessions)
         return app
-    key = app_key or os.environ["APP_KEY"]
+    key = common.auth_key(app_key or os.environ["APP_KEY"])
     if rung == 3:
         add_orders_rung_3(app, sessions, key)
     else:

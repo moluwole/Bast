@@ -81,6 +81,10 @@ class Settings(BaseSettings):
 
     app_name: str = "Bast"
     app_key: SecretStr | None = None
+    app_key_next: SecretStr | None = None
+    """A staged APP_KEY (`APP_KEY_NEXT`): it only verifies and decrypts, so servers can learn it before it is promoted."""
+    app_key_previous: SecretStr | None = None
+    """Retired keys (`APP_KEY_PREVIOUS`, comma-separated) that still verify and decrypt; `bast.keys` parses them."""
     debug: bool = False
     database_url: str | None = None
     database_pool_size: int = Field(default=5, ge=1)

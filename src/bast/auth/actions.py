@@ -210,7 +210,7 @@ async def locked_user(ctx: Context, user_id: int) -> User | None:
 
     Every path that signs a user out or checks their marker locks the user row last, after any token row it
     locks: Refresh (presented token, then user), reuse detection (the tokens it revokes, then user),
-    ResetPassword (its reset row, the user's other reset rows, the refresh tokens, then user), ConfirmEmail
+    ResetPassword (its reset row, the user's other reset rows by id, the refresh tokens, then user), ConfirmEmail
     (its verification row, for a change the user's reset rows, the refresh tokens, then user); Login: the user
     alone. The user row is never locked before a token row, so no two of them wait on each other through it.
     Two deadlocks remain possible, and are accepted (the database detects them, one request fails, and the data
@@ -525,6 +525,27 @@ class RequestPasswordReset(Action):
         return {"ok": True}
 
 
+async def _spend_unused_resets(ctx: Context, user_id: int, now: datetime) -> None:
+    """Mark the user's unused password reset rows used at `now`.
+
+    The ids are read first and the update goes by primary key, as `_revoke_refresh_tokens` does: an UPDATE
+    through the `user_id` index makes InnoDB (MySQL, MariaDB, REPEATABLE READ) lock every row it scans and the
+    gap after them, where a new reset row of the same user goes. A concurrent `RequestPasswordReset` holds a
+    shared lock on the user row (its foreign key check) while it waits on that gap, and `ResetPassword` then
+    waits on it for the user row: a deadlock (1213). Locked by primary key, no gap is held: the insert goes
+    through, and the reset waits for it to commit. A reset row inserted after the ids were read stays unused
+    (it was requested after this reset). The ids are read in order, at most REVOKE_BATCH a statement (SQL Server
+    takes at most 2100 parameters)."""
+    table = PasswordReset.__table__
+    unused = select(table.c.id).where(table.c.user_id == user_id, table.c.used_at.is_(None)).order_by(table.c.id)
+    ids = (await ctx.session.execute(unused)).scalars().all()
+    for start in range(0, len(ids), REVOKE_BATCH):
+        batch = ids[start : start + REVOKE_BATCH]
+        await ctx.session.execute(
+            update(table).where(table.c.id.in_(batch), table.c.used_at.is_(None)).values(used_at=now)
+        )
+
+
 class ResetPassword(Action):
     """Set a new password with a reset token; signs the account out of every session."""
 
@@ -539,10 +560,7 @@ class ResetPassword(Action):
         if reset is None or reset.used_at is not None or reset.expires_at <= now or user is None:
             raise InvalidInput("Invalid or expired reset token", details={"token": "Invalid or expired"})
         password_hash = await hash_new_password(password)
-        resets = PasswordReset.__table__
-        await ctx.session.execute(
-            update(resets).where(resets.c.user_id == user.id, resets.c.used_at.is_(None)).values(used_at=now)
-        )
+        await _spend_unused_resets(ctx, user.id, now)
         # The new password and the session marker in one UPDATE, once the user row is locked: a token
         # rotated while the password was hashed is refused, even where the revocation misses it.
         if not await _sign_out_everywhere(ctx, user.id, password_hash=password_hash):

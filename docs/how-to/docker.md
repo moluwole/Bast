@@ -11,7 +11,7 @@ HTTPS in front of it, and read [Deploying](../deploying.md) and the
 - A Bast project with committed migrations (`migrations/versions/`), and `jobs` in its features if you
   want the worker and scheduler.
 - Docker with the Compose plugin.
-- An `APP_KEY`: at least 32 bytes, kept secret and stable. `panther generate:key` writes one into `.env`.
+- An `APP_KEY`: at least 32 bytes, kept secret (rotate it with `panther key:rotate`). `panther generate:key` writes one into `.env`.
 - A commit of Bast to install. Bast is not on PyPI, so the image installs it from its GitHub
   repository. Pin a commit, not a branch.
 

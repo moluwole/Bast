@@ -64,7 +64,7 @@ environment variable beats `.env`. Never commit the production values.
 
 | Setting | Development | Production |
 |---|---|---|
-| `APP_KEY` | the key `panther generate:key` wrote | a new key, from your secret store. Changing it signs everyone out and invalidates queued jobs and links |
+| `APP_KEY` | the key `panther generate:key` wrote | a new key, from your secret store. Rotate it with `APP_KEY_NEXT` and `APP_KEY_PREVIOUS` and nothing breaks; a key that is replaced or leaked refuses what it signed. See [Rotating `APP_KEY`](../deployment/configuration.md#rotating-app_key) |
 | `DATABASE_URL` | `sqlite+aiosqlite:///notes.db` | `postgresql+asyncpg://user:password@host/notes` (needs the `postgres` extra) |
 | `REDIS_URL` | `redis://localhost:6379/0` | your managed Redis or Valkey |
 | `APP_URL` | `http://127.0.0.1:8000` | `https://notes.example.com`, the public address: links point at it |

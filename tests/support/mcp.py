@@ -1,6 +1,5 @@
 """Helpers for tests that drive the MCP door: run an app's lifespan, talk to it with the SDK's client, read tool results."""
 
-import asyncio
 import sys
 from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import asynccontextmanager
@@ -14,36 +13,10 @@ from mcp.types import CallToolResult, TextContent
 
 from bast import Bast, Settings, policies
 from bast.mcp import PATH
+from bast.testing.lifespan import running as running  # re-exported: the MCP tests import it from here
 
 TOOLBOX = "tests.apps.toolbox"
 URL = f"http://test{PATH}"
-
-
-@asynccontextmanager
-async def running(app: Bast) -> AsyncGenerator[None]:
-    """`app`'s lifespan, as an ASGI server runs it: started in a task of its own, shut down on exit."""
-    inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
-    sent: list[dict[str, Any]] = []
-    started = asyncio.Event()
-
-    async def receive() -> dict[str, Any]:
-        return await inbox.get()
-
-    async def send(message: Mapping[str, Any]) -> None:
-        sent.append(dict(message))
-        if message["type"].startswith("lifespan.startup."):
-            started.set()
-
-    task = asyncio.create_task(app({"type": "lifespan", "asgi": {"version": "3.0"}, "state": {}}, receive, send))
-    await inbox.put({"type": "lifespan.startup"})
-    await asyncio.wait_for(started.wait(), timeout=10)
-    assert sent[-1]["type"] == "lifespan.startup.complete", sent
-    try:
-        yield
-    finally:
-        await inbox.put({"type": "lifespan.shutdown"})
-        await asyncio.wait_for(task, timeout=10)
-        assert sent[-1]["type"] == "lifespan.shutdown.complete", sent
 
 
 @asynccontextmanager

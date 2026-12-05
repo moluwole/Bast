@@ -21,6 +21,7 @@ PUBLIC_PACKAGES: tuple[str, ...] = (
     "bast.mail",
     "bast.storage",
     "bast.mcp",
+    "bast.testing",
 )
 
 

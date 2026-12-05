@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING, Final
 from bast import hooks as _hooks
 from bast.errors import ConfigurationError
 from bast.hooks import Hooks
+from bast.keys import check_keys
 from bast.settings import Settings
 
 if TYPE_CHECKING:
@@ -112,6 +113,7 @@ def resolve(features: Iterable[str], settings: Settings) -> frozenset[str]:
                     f"'{mod.name}' needs: pip install 'Bast[{extra}]' ({mod.driven_by} uses {package})"
                 )
 
+    check_keys(settings)
     for mod in modules:
         mod.check(settings)
 

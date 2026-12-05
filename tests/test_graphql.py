@@ -711,6 +711,51 @@ async def test_crud_create_and_update_enforce_max_length(client: httpx.AsyncClie
     assert fetched["data"]["customer"]["name"] == at_limit
 
 
+# --- root_field: the field naming rules as one public function -------------------------------------
+
+
+def _spec(app: Bast, name: str) -> Any:
+    return next(s for s in app.specs if s.name == name)
+
+
+def test_root_field_for_crud_list_is_plural(app: Bast) -> None:
+    field = graphql_door.root_field(_spec(app, "list_orders"))
+    assert isinstance(field, graphql_door.RootField)
+    assert (field.root, field.name) == ("query", "orders")
+    assert field.arguments["first"] == "first" and field.arguments["customer_id"] == "customerId"
+
+
+def test_root_field_for_crud_get_is_singular_with_id(app: Bast) -> None:
+    field = graphql_door.root_field(_spec(app, "get_order"))
+    assert (field.root, field.name) == ("query", "order")
+    assert field.arguments["order_id"] == "id"
+
+
+def test_root_field_honours_graphql_name(app: Bast) -> None:
+    class Renamed(Action):
+        """Served under another name."""
+
+        policy = "public"
+        mutates = True
+        graphql_name = "renamedThing"
+
+        async def handle(self, ctx: Context) -> int:
+            return 0
+
+    field = graphql_door.root_field(action_registry["renamed"])
+    assert (field.root, field.name, field.arguments) == ("mutation", "renamedThing", {})
+
+
+def test_root_field_matches_the_built_schema(app: Bast) -> None:
+    schema = app.graphql_schema._schema  # pyright: ignore[reportPrivateUsage]
+    assert app.specs
+    for spec in app.specs:
+        field = graphql_door.root_field(spec)
+        root = schema.query_type if field.root == "query" else schema.mutation_type
+        assert root is not None and field.name in root.fields, spec.name
+        assert set(field.arguments.values()) == set(root.fields[field.name].args), spec.name
+
+
 async def test_rate_limited_fields_answer_with_the_largest_retry_after(app: Bast) -> None:
     """Each refused field carries `extensions.retryAfter`; the response's `Retry-After` is the largest of them,
     and a sibling field that was not refused still has its data."""

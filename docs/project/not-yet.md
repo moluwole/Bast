@@ -29,7 +29,6 @@ For each, the way to get the result today.
 | **Templating, views or static files.** Bast serves APIs. | Serve a frontend from your own server, in front of Bast. |
 | **Caching.** | Cache in your own code, or at the proxy. |
 | **Internationalisation.** Messages are in English. | Translate in your client. |
-| **A test client.** | Test the app over HTTP with `httpx` and an ASGI transport. See [Testing](../testing/index.md). |
 
 ## Smaller limits
 
@@ -39,8 +38,6 @@ that people ask about:
 - Jobs have no priorities. Delivery is at least once. The Redis queue needs one Redis or Valkey 7+
   server, not a cluster.
 - GraphQL has depth, root-field and relation-load limits, and no finer cost analysis.
-- A key cannot be rotated without invalidating tokens, queued jobs and storage links: see
-  [Configuration and secrets](../deployment/configuration.md#rotating-app_key).
 - Bast 2 is `2.0.0.dev0`, not on PyPI, and may change before 2.0.0.
 
 ## Asking for something

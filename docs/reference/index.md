@@ -14,6 +14,7 @@ Anything else is internal and may change without notice.
 - [Mail](mail.md): `bast.mail`
 - [Storage](storage.md): `bast.storage`
 - [MCP](mcp.md): `bast.mcp`
+- [Testing](testing.md): `bast.testing` and the pytest plugin `bast.testing.pytest`
 
 For how the pieces fit together, start with the [quickstart](../quickstart.md) and the
 [architecture overview](../architecture/index.md).

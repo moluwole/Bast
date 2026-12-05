@@ -14,12 +14,20 @@ twin does the same extra work, written the way a typical team writes FastAPI:
 Nothing here imports Bast or FastAPI: the seed script, both apps and the parity test all read it.
 """
 
+import hashlib
+import hmac
 from collections import deque
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Final
 
 RUNGS: Final = (1, 2, 3, 4, 5)
+
+
+def auth_key(app_key: str) -> bytes:
+    """The key access tokens are signed with: HMAC-SHA256 of APP_KEY over "bast.auth", as `bast.keys` derives it."""
+    return hmac.new(app_key.encode(), b"bast.auth", hashlib.sha256).digest()
+
 
 FEATURES: Final[dict[int, tuple[str, ...]]] = {
     1: (),

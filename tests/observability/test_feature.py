@@ -14,6 +14,7 @@ from bast import Bast
 from bast.errors import ConfigurationError
 from bast.modules import FEATURES
 from bast.settings import Settings
+from tests.observability.conftest import Telemetry
 
 REPO = Path(__file__).resolve().parent.parent.parent
 
@@ -76,16 +77,16 @@ def test_no_sdk_is_a_noop() -> None:
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_tracer_and_meter_come_from_the_current_global_providers(otel: object) -> None:
+def test_tracer_and_meter_come_from_the_current_global_providers(otel: Telemetry) -> None:
     from bast import __version__
     from bast.observability.telemetry import meter, tracer
 
     with tracer().start_as_current_span("x"):
         pass
     meter().create_counter("bast.test.c").add(1)
-    spans = getattr(otel, "spans")()
+    spans = otel.spans()
     assert [s.name for s in spans] == ["x"]
     assert spans[0].instrumentation_scope is not None
     assert spans[0].instrumentation_scope.name == "bast"
     assert spans[0].instrumentation_scope.version == __version__
-    assert "bast.test.c" in getattr(otel, "metrics")()
+    assert "bast.test.c" in otel.metrics()

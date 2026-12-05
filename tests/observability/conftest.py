@@ -55,6 +55,8 @@ def _install() -> Telemetry:
 
 @pytest.fixture
 def otel() -> Iterator[Telemetry]:
+    """The in-memory SDK, with the finished spans cleared. Metrics are cumulative across the tests of a process
+    (the providers are global and set once): use unique instrument names, or compare deltas."""
     telemetry = _install()
     telemetry.exporter.clear()
     yield telemetry

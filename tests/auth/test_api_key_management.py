@@ -176,6 +176,25 @@ async def test_rotate_replaces_the_key(database: Database, settings: Settings) -
         await resolve_stored_api_key(old["id"])
 
 
+async def test_rotate_is_atomic(database: Database, settings: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
+    owner_id, org_id = await _owner_org()
+    old = await _create_key(owner_id, org_id, "ci", "clerk")
+
+    async def failing_delete(self: ApiKey) -> None:
+        raise RuntimeError("delete failed")
+
+    monkeypatch.setattr(ApiKey, "delete", failing_delete)
+    with pytest.raises(RuntimeError, match="delete failed"):
+        await run(RotateApiKey, {"id": old["id"]}, actor=user_actor(owner_id, "admin"), org=org_id)
+    monkeypatch.undo()
+
+    async with context(actor=system("test"), org=None):
+        rows = await ApiKey.where(organization_id=org_id).get()
+    assert [row.id for row in rows] == [old["id"]]
+    actor, _ = await resolve_request({"X-API-Key": old["api_key"]}, settings)
+    assert actor.id == str(old["id"])
+
+
 async def test_rotate_twice_with_the_same_id(database: Database) -> None:
     owner_id, org_id = await _owner_org()
     old = await _create_key(owner_id, org_id, "ci")

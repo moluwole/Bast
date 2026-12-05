@@ -103,6 +103,9 @@ unknown address.
   | logout | `POST /api/auth/logout` (revokes the refresh token; always answers `{"ok": true}`) | public |
   | request password reset | `POST /api/auth/password-reset/request` (needs `mail`) | public |
   | reset password | `POST /api/auth/password-reset/confirm` (needs `mail`) | public |
+  | resend verification | `POST /api/auth/email-verification/resend` (needs `mail`) | public |
+  | confirm email | `POST /api/auth/email-verification/confirm` (needs `mail`) | public |
+  | change email | `POST /api/auth/email/change` (needs `mail`) | `authenticated`, and only a signed-in user |
   | create API key | `POST /api/auth/api-keys` | `api_keys.create`: owner or admin |
   | list API keys | `POST /api/auth/api-keys/list` | `api_keys.manage`: owner or admin |
   | revoke API key | `POST /api/auth/api-keys/revoke` (`{"id": 2}`, answers `{"ok": true}`) | `api_keys.manage`: owner or admin |
@@ -183,6 +186,144 @@ password and signs the account out of every session. A used, expired or unknown 
 `validation_error`, "Invalid or expired reset token". Every address Bast accepts can be mailed: the
 `Email` input type that registration and invitations use applies the same rule as [mail](mail.md).
 
+### Email verification
+
+Email verification proves that a user owns the address on their account. It needs `auth` and `mail`,
+and it is off until you set `EMAIL_VERIFICATION`:
+
+| `EMAIL_VERIFICATION` | What it does |
+|---|---|
+| `off` (the default) | Nothing changes. Registration works as before. |
+| `optional` | Registration stores the account as unverified and mails a link. The user still gets tokens and can sign in. |
+| `required` | The same, but registration returns no tokens, and an unverified user cannot sign in. |
+
+Setting it to anything but `off` without the `mail` feature is refused at start-up.
+
+```sh
+EMAIL_VERIFICATION=required
+EMAIL_VERIFICATION_URL=https://app.example.com/verify#token={token}
+```
+
+`EMAIL_VERIFICATION_URL` is the link the mail carries. It must contain `{token}` exactly once; Bast puts
+the token there. It must be an absolute `https` URL; plain `http` is allowed only to `localhost`,
+`127.0.0.1` or `[::1]`, for local development. Anything else (a relative path, another scheme) is refused
+at start-up. An empty value counts as unset. When it is unset, the mail carries the bare token and your
+client takes it from there. A token is single-use and valid for `EMAIL_VERIFICATION_TTL` seconds
+(default `86400`, a day; at least `60`).
+
+Put the token in the fragment (`#token=...`), as above, and have the page POST it only after the user
+clicks a button. Mail scanners open links to check them; a page that confirms on load would confirm on the
+user's behalf. A fragment is also never sent to a server, so the token stays out of access logs.
+
+The token is 256 random bits. Only its sha256 hash is stored, and confirming finds the row by a
+unique-index lookup on that hash, so no secret is compared byte by byte and timing reveals nothing about
+it. Password reset tokens work the same way.
+
+**Registering.** Under `optional` the answer is the usual token pair. Under `required` it is
+`{"ok": true, "verification": "sent"}` (with `organizations`, also the `organization_id`), and no tokens:
+
+```sh
+curl -s localhost:8000/api/auth/register -H 'content-type: application/json' \
+  -d '{"email": "ada@example.com", "password": "correct-horse-battery", "name": "Ada", "organization_name": "Acme"}'
+# {"ok": true, "verification": "sent", "organization_id": 1}
+```
+
+**Confirming.** The client sends the token from the link to `POST /api/auth/email-verification/confirm`.
+It answers `{"ok": true}`. It never signs the caller in: a forwarded mail must not turn into a session.
+The user then signs in.
+
+```sh
+curl -s localhost:8000/api/auth/email-verification/confirm -H 'content-type: application/json' \
+  -d '{"token": "..."}'
+# {"ok": true}
+```
+
+An unknown, used or expired token, or one whose account is gone or disabled, is `validation_error`,
+"Invalid or expired verification token". A link mailed before you switched verification off still
+confirms.
+
+Confirming a registration also **signs the user out everywhere** and mails a confirmation. The mail says
+that if they did not create the account, someone else registered their address, and they should reset
+the password. See [Security considerations](#security-considerations).
+
+**Resending.** `POST /api/auth/email-verification/resend` takes `{"email": "..."}` and always answers
+`{"ok": true}` for any string up to 320 characters: for an unknown address, an inactive account, an
+already verified one, a malformed address, or a mail that could not be sent. A longer value, or one that
+is not a string, is a `422 validation_error`, the same whatever the address. Only an active, unverified account is mailed, at its stored
+address, and its earlier links stop working. With `EMAIL_VERIFICATION=off` it sends nothing. As with
+[password reset](#password-reset), the body is the same either way but the timing is not: a mailed
+answer takes longer.
+
+**Signing in under `required`.** Login refuses an unverified user with `403 forbidden`, "Email address
+not verified", and only after the password was correct, so a wrong password never reveals that the
+account is unverified. Refresh refuses an unverified user as an invalid refresh token. Access tokens are
+not checked again on each request. When you switch from `optional` to `required`, tokens already issued
+keep working for at most `ACCESS_TOKEN_TTL` seconds. API keys are not tied to a user's verification: a
+key an unverified owner created under `optional` keeps working after the switch, and so does a
+[personal MCP token](mcp-tokens.md) an unverified user created. Revoke such keys and
+tokens, if that matters to you.
+
+**Switching back to `off`.** Accounts registered unverified stay unverified (`false`). With
+`EMAIL_VERIFICATION=off` they can sign in, but resend sends nothing, so they cannot get a new link. A
+link mailed earlier still confirms. They still fail the `"email.verified"` policy; set
+`users.email_verified` yourself if you want them to pass.
+
+**Changing the address.** A signed-in user sends their current password and the new address:
+
+```sh
+curl -s localhost:8000/api/auth/email/change -H "Authorization: Bearer $ACCESS_TOKEN" \
+  -H 'content-type: application/json' -d '{"password": "correct-horse-battery", "new_email": "ada@new.example.com"}'
+# {"ok": true}
+```
+
+The link goes to the **new** address, and the account keeps its old address until it is confirmed. The
+**current** address gets a notice, "Someone asked to change your email address", which says to reset the
+password now if it was not them. It never names the new address. A password reset cancels the request;
+so does any sign-out everywhere (refresh-token theft detected, a confirmed link), after which the change
+link is refused as "Invalid or expired verification token". Only
+a signed-in user can do this: an API key or system actor is refused. A wrong password is `422`,
+"Incorrect password"; the account's own address is refused as "This is already the account's email". An
+address another account holds answers `{"ok": true}` and sends no mail. Only the newest change link
+works. Confirming it (with the same confirm endpoint):
+
+- sets the new address, marked verified;
+- signs the user out everywhere;
+- voids every unused password reset link, since they went to the old address;
+- mails a notice to the **old** address that says the address was changed and to contact the app's
+  support if that was not them. It does not say to reset the password, because a reset would now go to
+  the new address.
+
+If another account took the address in the meantime, confirming is refused ("An account with this email
+already exists") and nothing changes.
+
+**Who counts as verified.** Under `optional` or `required`, only Register stores an unverified account.
+A NULL `users.email_verified` means "not subject to verification" and counts as verified. That covers
+accounts from before you turned this on, accounts registered while `EMAIL_VERIFICATION` was `off`, and
+users made by seeds or scripts. Only an explicit `false` is unverified.
+
+**Invitations.** Accepting an [invitation](organizations.md#invitations) proves the address, because
+the token was mailed there. A new account made that way is stored verified. An existing account is left
+as it is: the invitation proves who reads the mailbox, not who set the account's password. Someone else
+may have registered the address first; the mailbox owner takes such an account over with a password reset
+(under `required`, they also resend the verification link and confirm it before they can sign in).
+
+**The `email.verified` policy.** Use the built-in policy `"email.verified"` to guard an action behind a
+verified address, for example under `optional`:
+
+```python
+class ExportData(Action):
+    policy = "email.verified"
+```
+
+It calls `bast.auth.is_verified(actor)`. A user whose email counts as verified passes. A system actor
+passes. An API key and the anonymous actor are denied.
+
+**Upgrading.** The feature adds a nullable column, `users.email_verified`, and a table,
+`email_verifications` (each link's address, purpose, token hash, the session generation it was made in,
+expiry and use). Run `panther migration:create` and `panther migration:run` **before** deploying
+the new code. Nothing changes for anyone until you set `EMAIL_VERIFICATION`. See the
+[upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
+
 ### Email addresses
 
 An email is trimmed and lower-cased, then checked by the same rule `mail` uses for every recipient. It
@@ -203,7 +344,23 @@ tells a caller the account exists. Bast has no rate limiting; put one in front o
   an unknown address, so timing does not tell whether an account exists.
 - **Refresh-token theft is detected**: presenting a rotated token again signs the user out everywhere.
 - **No rate limiting, no lockout, no CAPTCHA.** Brute-force protection belongs in front of the app.
-- **No email verification.** Registration does not check the address belongs to the registrant.
+- **Registering an address does not prove you own it.** With `EMAIL_VERIFICATION` off (the default)
+  nothing checks it. Even with it on, someone can register **your** address first, with a password of
+  their own, and wait. If you later confirm the mailed link, the account is yours in name only: they
+  still know the password. That is why confirming a registration signs the account out everywhere and
+  mails a notice that says to reset the password if you did not create the account. Resetting takes the
+  account over, except for any [personal MCP token](mcp-tokens.md) the squatter created: a reset does
+  not revoke those, so list and revoke them too. Under `optional`, an unverified account can sign in meanwhile; use `required`, or guard
+  sensitive actions with the `"email.verified"` policy.
+- **Resend answers `ok` for every address, but not in the same time.** A mailed answer takes longer than
+  an unmailed one, as with password reset. A database failure that kills the transaction (a deadlock,
+  say) fails the request, which also tells a caller something; the exposure is the same as password
+  reset.
+- **Switching to `required` is not instant for access tokens.** They are not re-checked per request, so
+  tokens already issued keep working for at most `ACCESS_TOKEN_TTL` seconds. Refresh tokens are checked.
+  API keys and personal MCP tokens are not: one an unverified user created under `optional` keeps working.
+- **A stolen session can ask to change the address, but not quietly.** The request needs the password,
+  the current address is told at once, and a password reset cancels the pending change.
 - **Sessions are tokens, not cookies.** There is no session cookie and so no CSRF surface; the client
   holds the tokens. Bast does not do OAuth or single sign-on.
 - **Registering reveals whether an address exists** (the duplicate-address refusal above).
@@ -212,7 +369,10 @@ tells a caller the account exists. Bast has no rate limiting; put one in front o
 
 ## Limitations
 
-- No OAuth, SSO, magic links, two-factor authentication or email verification.
+- No OAuth, SSO, magic links or two-factor authentication.
+- Two links of one user confirmed at the same moment can deadlock, and so can a confirmed email change
+  racing a password reset when the user has several unused reset links. The database detects it, one
+  request fails, and the data stays consistent. Retry.
 - API keys do not expire and do not record when they were last used (`last_used_at` stays null);
   revoke or rotate them by hand (above).
 - Roles are plain names. Bast knows `owner` and `admin` (the managing roles); anything else (like the
@@ -234,6 +394,12 @@ tells a caller the account exists. Bast has no rate limiting; put one in front o
 | `An account with this email already exists` | register | the address is registered |
 | `Only an owner can grant the owner role` | assign role, invite, API key | an admin tried to grant `owner` |
 | `Invalid or expired reset token` | reset password | a token that is used, expired (one hour) or unknown |
+| `Invalid or expired verification token` | confirm email | the token is used, expired (`EMAIL_VERIFICATION_TTL`), unknown, or its account is gone or disabled: resend |
+| `403 forbidden`: `Email address not verified` | login | `EMAIL_VERIFICATION=required` and the address is unconfirmed: resend the link |
+| `Incorrect password` | change email | the current password was wrong |
+| `This is already the account's email` | change email | `new_email` is the account's address |
+| `EMAIL_VERIFICATION is 'required' but the 'mail' feature is off: ...` | start-up | add `mail` to features, or set `EMAIL_VERIFICATION=off` |
+| `invalid settings for email_verification_url (values withheld)` | start-up (`panther`) | `EMAIL_VERIFICATION_URL` does not contain `{token}` exactly once, or is not an absolute `https` URL (plain `http` only to `localhost`, `127.0.0.1` or `[::1]`): fix it |
 
 ## Settings
 
@@ -242,6 +408,9 @@ tells a caller the account exists. Bast has no rate limiting; put one in front o
 | `APP_KEY` | none | signing key, at least 32 bytes. Required by `auth` |
 | `ACCESS_TOKEN_TTL` | `900` | seconds an access token lives |
 | `REFRESH_TOKEN_TTL` | `2592000` | seconds a refresh token lives (thirty days) |
+| `EMAIL_VERIFICATION` | `off` | `off`, `optional` or `required`. Anything but `off` needs `mail` |
+| `EMAIL_VERIFICATION_URL` | unset | the link in the mail: an absolute `https` URL (plain `http` only to localhost) containing `{token}` once. Unset: the mail carries the bare token |
+| `EMAIL_VERIFICATION_TTL` | `86400` | seconds a verification link lives (a day; at least `60`) |
 
 ## Related
 

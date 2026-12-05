@@ -615,6 +615,7 @@ _BUILT_IN_POLICIES = frozenset(
         "api_keys.create",
         "api_keys.manage",
         "roles.assign",
+        "email.verified",
         "jobs.view",
         "jobs.status",
         "mail.send",

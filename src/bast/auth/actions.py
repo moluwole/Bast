@@ -546,6 +546,7 @@ class ListApiKeys(Action):
 
     async def handle(self, ctx: Context) -> list[dict[str, Any]]:
         keys = await ApiKey.where(**_api_key_scope(ctx)).order_by("id").get()
+        in_organizations = "organizations" in get_hooks().features
         rows: list[dict[str, Any]] = []
         for key in keys:
             row: dict[str, Any] = {
@@ -556,7 +557,7 @@ class ListApiKeys(Action):
                 "last_used_at": key.last_used_at,
                 "created_at": key.created_at,
             }
-            if "organizations" in get_hooks().features:
+            if in_organizations:
                 row["organization_id"] = key.organization_id  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
             rows.append(row)
         return rows

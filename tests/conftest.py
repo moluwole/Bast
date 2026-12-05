@@ -80,8 +80,9 @@ def pytest_configure(config: pytest.Config) -> None:
     if not worker:
         return
     number = int(worker.removeprefix("gw"))
-    if database_url := os.environ.get("TEST_DATABASE_URL"):
-        os.environ["TEST_DATABASE_URL"] = worker_database_url(database_url, worker)
+    for variable in ("BAST_TEST_DATABASE_URL", "TEST_DATABASE_URL"):
+        if database_url := os.environ.get(variable):
+            os.environ[variable] = worker_database_url(database_url, worker)
     if redis_url := os.environ.get("TEST_REDIS_URL"):
         os.environ["TEST_REDIS_URL"] = _worker_redis(redis_url, number)
 

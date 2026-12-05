@@ -17,7 +17,9 @@ overridable `bast_app_factory` (a string). Needs pytest-asyncio (the `testing` e
 
 Which database: `BAST_TEST_DATABASE_URL`, then `TEST_DATABASE_URL`, else SQLite under `tmp_path`.
 SQLite gets its tables for each test. A server database gets them once per session and is emptied after
-each test; it must have `test` in its name (see `bast.testing.database.check_safe_to_empty`).
+each test; it must have `test` in its name (see `bast.testing.database.check_safe_to_empty`). On a
+server database use one app shape per session: the tables are created once per URL, and dropped at
+the session's end from the model registry as last configured.
 The tests never read `.env`, queue to memory, send mail to memory and store files under `tmp_path`.
 """
 
@@ -162,8 +164,8 @@ async def bast_app(
         if not on_server:
             await create_tables(engine)
         elif url not in _bast_server_tables:
+            _bast_server_tables.add(url)  # before creating: a partial create is dropped too
             await create_tables(engine)
-            _bast_server_tables.add(url)
         yield app
     finally:
         try:

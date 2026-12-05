@@ -91,6 +91,20 @@ async def test_ids_start_at_one(client, n):
     pytester.runpytest_subprocess("-p", "no:cacheprovider").assert_outcomes(passed=2)
 
 
+def test_plugin_storage_fixture_sees_files_under_tmp_path(pytester: pytest.Pytester) -> None:
+    app = APP.replace('features=("database", "mcp")', 'features=("database", "storage", "mcp")')
+    tests = '''
+async def test_stored(bast_app, storage, tmp_path):
+    from bast.storage import disk
+    await disk("local", unscoped=True).put("notes/a.txt", b"hi")
+    await storage.assert_stored("notes/a.txt", content=b"hi")
+    assert [p for p in tmp_path.rglob("a.txt")], "file not under tmp_path"
+'''
+    project(pytester, tests=tests)
+    pytester.makepyfile(app=app)
+    pytester.runpytest_subprocess("-p", "no:cacheprovider").assert_outcomes(passed=1)
+
+
 def test_plugin_reads_bast_app_factory_ini(pytester: pytest.Pytester) -> None:
     pytester.makepyfile(**{"shop_main": APP.replace("def create_app", "def build").replace('modules=["app"]', 'modules=["shop_main"]')})
     pytester.makepyfile(app="raise RuntimeError('the default factory must not be imported')")

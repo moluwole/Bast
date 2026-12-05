@@ -1774,7 +1774,9 @@ revoked one by one. After a suspected compromise, revoke the person's tokens as 
 
 **Remaining risk.** Creating a token needs only a valid access token, not the password. Someone holding a stolen
 short-lived access token can therefore create a personal MCP token without knowing the password. That token stays
-valid until its expiry (90 days by default), survives a password reset, and nobody is notified. To cut it off,
+valid until its expiry (90 days by default), survives a password reset, and nobody is notified. The person
+creating the token picks its lifetime, up to 3650 days, so someone holding a stolen access token can choose the
+maximum. To cut it off,
 revoke the token. This is a deliberate decision: there is no password re-check when a token is created, and a
 password reset does not revoke personal tokens.
 

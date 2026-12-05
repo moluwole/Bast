@@ -40,13 +40,15 @@ What this does not do:
 - A credential has no read-only mode and no per-tool permissions: the agent has all of its user's rights.
   Give an agent a user or API key whose role is as narrow as the job.
 - **A personal MCP token narrows nothing.** It is the person's own rights in one organization, only reachable
-  through `/mcp`. Every personal token expires (90 days unless you pass `expires_in_days`, or the operator
-  changes `MCP_TOKEN_DEFAULT_TTL_DAYS`). Name it after the client, pick a shorter expiry when the client is
+  through `/mcp`. Every new personal token expires (90 days unless you pass `expires_in_days`, or the operator
+  changes `MCP_TOKEN_DEFAULT_TTL_DAYS`). Tokens created before that rule may have no expiry: list your tokens
+  and revoke and re-create any that show `expires_at: null`. Name it after the client, pick a shorter expiry when the client is
   short-lived, and revoke it when that client is no longer used. Signing out everywhere does not cut it off:
   revoke it yourself.
 - **Remaining risk: a stolen sign-in token can mint a personal token.** Someone holding a stolen short-lived
   access token can create a personal MCP token without the password. That token stays valid until its expiry
-  (90 days by default), survives a password reset, and nobody is notified. To cut it off, revoke the token.
+  (90 days by default), survives a password reset, and nobody is notified. The person creating the token picks
+  its lifetime, up to 3650 days, so someone holding a stolen sign-in token can choose the maximum. To cut it off, revoke the token.
   This is a deliberate decision: creating a token does not ask for the password again, and a password reset
   does not revoke personal tokens. After a suspected compromise, list and revoke the person's personal tokens.
 

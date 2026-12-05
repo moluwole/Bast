@@ -539,6 +539,14 @@ mysql = [
     { name = "cryptography" },
     { name = "sqlalchemy", extra = ["asyncio"] },
 ]
+oauth = [
+    { name = "alembic" },
+    { name = "argon2-cffi" },
+    { name = "httpx" },
+    { name = "mcp" },
+    { name = "pyjwt" },
+    { name = "sqlalchemy", extra = ["asyncio"] },
+]
 oracle = [
     { name = "alembic" },
     { name = "oracledb" },
@@ -576,13 +584,14 @@ requires-dist = [
     { name = "asyncmy", marker = "extra == 'mysql'", specifier = ">=0.2.10" },
     { name = "asyncpg", marker = "extra == 'postgres'", specifier = ">=0.32" },
     { name = "bast", extras = ["all", "bench", "docs"], marker = "extra == 'dev'" },
+    { name = "bast", extras = ["auth", "mcp"], marker = "extra == 'oauth'" },
     { name = "bast", extras = ["database"], marker = "extra == 'auth'" },
     { name = "bast", extras = ["database"], marker = "extra == 'mssql'" },
     { name = "bast", extras = ["database"], marker = "extra == 'mysql'" },
     { name = "bast", extras = ["database"], marker = "extra == 'oracle'" },
     { name = "bast", extras = ["database"], marker = "extra == 'postgres'" },
     { name = "bast", extras = ["database"], marker = "extra == 'sqlite'" },
-    { name = "bast", extras = ["postgres", "sqlite", "mysql", "auth", "jobs", "mailgun", "resend", "ses", "s3", "mcp"], marker = "extra == 'all'" },
+    { name = "bast", extras = ["postgres", "sqlite", "mysql", "auth", "jobs", "mailgun", "resend", "ses", "s3", "mcp", "oauth"], marker = "extra == 'all'" },
     { name = "click", specifier = ">=8.5" },
     { name = "cross-web", specifier = ">=0.9" },
     { name = "cryptography", marker = "extra == 'jobs'", specifier = ">=44" },
@@ -591,6 +600,7 @@ requires-dist = [
     { name = "granian", specifier = ">=2.8" },
     { name = "httpx", marker = "extra == 'dev'", specifier = ">=0.29" },
     { name = "httpx", marker = "extra == 'mailgun'", specifier = ">=0.28" },
+    { name = "httpx", marker = "extra == 'oauth'", specifier = ">=0.28" },
     { name = "httpx", marker = "extra == 'resend'", specifier = ">=0.28" },
     { name = "httpx", marker = "extra == 'ses'", specifier = ">=0.28" },
     { name = "mcp", marker = "extra == 'mcp'", specifier = ">=2.3,<3" },
@@ -612,7 +622,7 @@ requires-dist = [
     { name = "sybil", marker = "extra == 'docs'", specifier = ">=10.2" },
     { name = "zensical", marker = "extra == 'docs'", specifier = ">=0.1.5" },
 ]
-provides-extras = ["database", "auth", "postgres", "sqlite", "mysql", "mssql", "oracle", "jobs", "mailgun", "resend", "ses", "s3", "mcp", "all", "bench", "docs", "dev"]
+provides-extras = ["database", "auth", "postgres", "sqlite", "mysql", "mssql", "oracle", "jobs", "mailgun", "resend", "ses", "s3", "mcp", "oauth", "all", "bench", "docs", "dev"]
 
 [[package]]
 name = "botocore"

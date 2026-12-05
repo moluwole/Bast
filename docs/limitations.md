@@ -1,14 +1,16 @@
 # Known limitations
 
 Bast 2 is a first release. Know these before you depend on it. The list is grouped by where you will meet
-each limit. What Bast does not have at all (CORS, rate limiting, sessions, OAuth, WebSockets and the
+each limit. What Bast does not have at all (CORS, rate limiting, sessions, federated login, WebSockets and the
 rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that exist but have an edge.
 
-- Eight features exist (`database`, `auth`, `organizations`, `audit`, `jobs`, `mail`, `storage`, `mcp`).
+- Nine features exist (`database`, `auth`, `organizations`, `audit`, `jobs`, `mail`, `storage`, `mcp`, `oauth`).
   Notifications and reports are planned, not built.
 - The `mcp` tool door has no approval step (a mutating tool runs straight away), serves tools only (no resources
-  or prompts), and has no OAuth sign-in for MCP clients yet: see [MCP](features/mcp.md#not-built-yet) and
-  [AI safety](ai-safety.md).
+  or prompts): see [MCP](features/mcp.md#not-built-yet) and [AI safety](ai-safety.md). The `oauth` feature
+  has no rate limiting on `/oauth/*` (limit at your proxy), no dynamic client registration, and cannot fetch
+  client documents through a proxy or with a private certificate authority:
+  see [OAuth sign-in](features/mcp-oauth.md#client-documents-and-testing-locally).
 - Bast runs one app per process. Settings, hooks, registries and the database configuration are
   process-wide, so a second `Bast(...)` in the same process replaces the first one's state
   ([build](architecture/build.md#consequences)).
@@ -72,7 +74,7 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
 
 - There is no rate limiting and no lockout on login, registration or password reset. Registration
   reveals whether an email is already registered.
-- No cookies or sessions, no email verification, no OAuth or single sign-on, no multi-factor
+- No cookies or sessions, no email verification, no federated login (Google, GitHub, SAML), no multi-factor
   authentication. See [Not in Bast yet](project/not-yet.md).
 - Rotating `APP_KEY` invalidates every outstanding access token.
 - Policies can answer "may this actor touch this record?" only. They get neither the input values nor the

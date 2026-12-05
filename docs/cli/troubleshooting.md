@@ -338,8 +338,8 @@ Error: 'smtp' is a built-in transport name; pick another.
 ```
 
 **Fix.** Choose a different name. Built-in policies are `public`, `authenticated`,
-`members.invite`, `api_keys.create`, `api_keys.manage`, `roles.assign`, `jobs.view`, `jobs.status`, `mail.send` and
-`mcp_tokens.manage`;
+`members.invite`, `api_keys.create`, `api_keys.manage`, `roles.assign`, `jobs.view`, `jobs.status`, `mail.send`,
+`mcp_tokens.manage` and `oauth.consent`;
 built-in mail transports are `console`, `memory`, `smtp`, `mailgun`, `resend`, `ses` and
 `failover`.
 

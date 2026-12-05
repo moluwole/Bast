@@ -328,6 +328,7 @@ def test_the_cli_knows_every_built_in_policy() -> None:
     import bast.jobs.actions  # noqa: F401
     import bast.mail.job  # noqa: F401
     import bast.mcp.actions  # noqa: F401
+    import bast.oauth.consent  # noqa: F401
     from bast.cli import _BUILT_IN_POLICIES  # pyright: ignore[reportPrivateUsage]
     from bast.policies import _BUILTINS  # pyright: ignore[reportPrivateUsage]
 

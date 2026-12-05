@@ -39,7 +39,7 @@ settings in your own code, call `bast.settings.get_settings()`.
 | `APP_NAME` | text | `Bast` | Nothing | Not used |
 | `APP_KEY` | secret text | none | `auth`, `jobs`, `mail`, `storage` | The root secret. At least 32 bytes. Signs access tokens, signs queued jobs, encrypts queued mail, signs local storage links. `panther generate:key` writes a new one into `./.env`. Rotating it invalidates tokens, queued jobs and links |
 | `DEBUG` | true or false | `false` | GraphQL | Local development. Turns on the GraphiQL playground at `GET /graphql` unless `GRAPHQL_IDE` says otherwise. `panther new` sets it to `true` in the project's `.env` (not in `.env.example`). Keep it off in production |
-| `APP_URL` | text | `http://127.0.0.1:8000` | `storage` | Where the app is reached. Local disks' download and upload links point here. An absolute `http` or `https` URL with a host and no query or fragment |
+| `APP_URL` | text | `http://127.0.0.1:8000` | `storage`, `mcp` (`Origin` check), `oauth` | Where the app is reached. Local disks' download and upload links point here; with `oauth` it is the OAuth issuer and must be the public https URL with no path. An absolute `http` or `https` URL with a host and no query or fragment |
 
 ## Database
 
@@ -60,6 +60,7 @@ settings in your own code, call `bast.settings.get_settings()`.
 | `ACCESS_TOKEN_TTL` | integer (seconds) | `900` | `auth` | Lifetime of an access token |
 | `REFRESH_TOKEN_TTL` | integer (seconds) | `2592000` | `auth` | Lifetime of a refresh token (30 days) |
 | `MCP_TOKEN_DEFAULT_TTL_DAYS` | integer (days), 1 to 3650 | `90` | `mcp` with `auth` | Lifetime of a [personal MCP token](../features/mcp-tokens.md) created without `expires_in_days`. Every token expires |
+| `OAUTH_CONSENT_URL` | URL | none | `oauth` | The consent page of your front end, where a person approves an MCP client. Required with `oauth`; https, or http to this machine. See [OAuth sign-in](../features/mcp-oauth.md) |
 | `ORGANIZATION_HEADER` | text | `X-Organization` | `organizations` (and every app) | The request header that names the organization. On an app without `organizations`, sending it is a `422` |
 
 ## API

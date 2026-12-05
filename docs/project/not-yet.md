@@ -10,10 +10,10 @@ promise or a date. If a page elsewhere in these docs describes something as work
 |---|---|
 | **Notifications** (a feature for telling users about events, on top of mail and jobs) | Nothing. Send [mail](../features/mail.md) from an action, or queue a [job](../features/jobs.md). |
 | **Reports** (a feature for building and delivering reports) | Nothing. Write an action that returns the data, or a [scheduled job](../features/scheduling.md) that produces it. |
-| **Approval and OAuth for the tool door** (a pending-approval step for mutating tools, OAuth sign-in for MCP clients) | The [`mcp` feature](../features/mcp.md) serves marked actions as tools now; a mutating tool runs straight away, and a client uses a [personal MCP token](../features/mcp-tokens.md), an access token or an API key. See [AI safety](../ai-safety.md). |
+| **Approval for the tool door** (a pending-approval step for mutating tools) | The [`mcp` feature](../features/mcp.md) serves marked actions as tools now; a mutating tool runs straight away. MCP clients sign in with [OAuth](../features/mcp-oauth.md), a [personal MCP token](../features/mcp-tokens.md), an access token or an API key. See [AI safety](../ai-safety.md). |
 
-Only eight features exist: `database`, `auth`, `organizations`, `audit`, `jobs`, `mail`,
-`storage` and `mcp`.
+Only nine features exist: `database`, `auth`, `organizations`, `audit`, `jobs`, `mail`,
+`storage`, `mcp` and `oauth`.
 
 ## Not part of Bast
 
@@ -24,7 +24,7 @@ For each, the way to get the result today.
 | **CORS handling.** No CORS headers; a preflight request gets a 405. | Add Starlette's `CORSMiddleware` as request middleware, `Middleware(CORSMiddleware, ...)` (see [Middleware](../features/middleware.md#what-builds-on-this)), or answer preflight requests and add the headers at the proxy. |
 | **Rate limiting**, including on login, registration and password reset. | Limit at the proxy or load balancer, or write your own [middleware](../features/middleware.md). |
 | **Sessions and cookies.** | Bearer tokens: a short-lived access token and a rotating refresh token, or an API key. See [Auth](../features/auth.md). |
-| **OAuth or single sign-on.** | The `auth` feature has its own accounts (email and password) and API keys. Federated login is not provided. |
+| **Federated login for people** (sign in with Google, GitHub, SAML). | The `auth` feature has its own accounts (email and password) and API keys. MCP clients such as ChatGPT sign in to the app with [OAuth](../features/mcp-oauth.md), with the app as the authorization server; people do not sign in through an outside provider. |
 | **Email verification.** Registering does not send a confirmation mail. | Password reset by mail exists (with `mail` on). Anything beyond that is yours to build in an action. |
 | **WebSockets or GraphQL subscriptions.** GraphQL has queries and mutations only. | Poll, or run a separate real-time service. |
 | **Templating, views or static files.** Bast serves APIs. | Serve a frontend from your own server, in front of Bast. |

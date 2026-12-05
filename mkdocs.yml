@@ -45,6 +45,7 @@ nav:
       - Middleware: features/middleware.md
       - MCP (AI tools): features/mcp.md
       - Personal MCP tokens: features/mcp-tokens.md
+      - OAuth sign-in for MCP clients: features/mcp-oauth.md
       - AI safety: ai-safety.md
   - Panther CLI:
       - cli/index.md

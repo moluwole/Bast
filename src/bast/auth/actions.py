@@ -551,7 +551,8 @@ def _api_key_scope(ctx: Context) -> dict[str, Any]:
 
 class ListApiKeys(Action):
     """List the API keys of the current organization (every key without the `organizations` feature),
-    oldest first. A key's secret is never returned: only its prefix, which names it."""
+    oldest first. A key's secret is never returned: only its prefix, which names it. Bast does not record
+    key use yet, so `last_used_at` is always None."""
 
     policy = "api_keys.manage"
     requires = ("auth",)
@@ -622,7 +623,8 @@ def _check_owner_key(ctx: Context, key: ApiKey, verb: str) -> None:
 
 class RevokeApiKey(Action):
     """Revoke an API key of the current organization: it is deleted, so the next request with it, and a
-    job it queued before, are refused. An owner's key can be revoked only by an owner."""
+    job it queued before, are refused (on SQLite, a job only until a later key takes the freed id). An
+    owner's key can be revoked only by an owner."""
 
     policy = "api_keys.manage"
     requires = ("auth",)
@@ -639,8 +641,9 @@ class RevokeApiKey(Action):
 
 class RotateApiKey(Action):
     """Replace an API key of the current organization with a new one of the same name and role: the old
-    key is deleted, so it, and a job it queued, are refused from now on. The new key is shown only in
-    this response. An owner's key can be rotated only by an owner."""
+    key is deleted, so it, and a job it queued, are refused from now on (on SQLite, a job only until a
+    later key takes the freed id). The new key is shown only in this response. An owner's key can be
+    rotated only by an owner."""
 
     policy = "api_keys.manage"
     requires = ("auth",)

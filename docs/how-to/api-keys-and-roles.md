@@ -81,9 +81,9 @@ assigns roles, lists keys, and revokes or rotates a key.
     [{"id":1,"name":"ci","prefix":"FrAKKDFy","role":"clerk","last_used_at":null,"created_at":"2026-12-05T10:11:48.845298Z","organization_id":1},{"id":2,"name":"deploy","prefix":"R96FTbP7","role":"clerk","last_used_at":null,"created_at":"2026-12-05T10:11:48.855459Z","organization_id":1}]
     ```
 
-    The secret is never returned, only the `prefix`. `last_used_at` is `null` for a key that was never
-    used. `organization_id` is there only with `organizations` on. The policy is `api_keys.manage`: owner
-    or admin.
+    The secret is never returned, only the `prefix`. Bast does not record when a key is used yet, so
+    `last_used_at` is always `null`. `organization_id` is there only with `organizations` on. The policy
+    is `api_keys.manage`: owner or admin.
 
 5. **Assign a role to a user** (without `organizations`). An owner, or an admin for any role but
    `owner`, calls:
@@ -138,7 +138,7 @@ curl -s -X POST localhost:8000/api/auth/api-keys/revoke -H "Authorization: Beare
 ```
 
 The key is deleted. The next request with it answers `401`, and a job it queued before is refused when it
-runs:
+runs (on SQLite, only until a later key takes its id: see **Known limit** below):
 
 ```json
 {"error":{"code":"unauthenticated","message":"Invalid API key","details":null}}
@@ -153,17 +153,32 @@ curl -s -X POST localhost:8000/api/auth/api-keys/rotate -H "Authorization: Beare
 ```
 
 ```json
-{"id":4,"name":"ci","prefix":"dOOCgpGZ","role":"clerk","api_key":"bast_dOOCgpGZ_..."}
+{"id":2,"name":"ci","prefix":"eADKC2i8","role":"clerk","api_key":"bast_eADKC2i8_..."}
 ```
 
-- Both need the `api_keys.manage` policy: owner or admin.
-- An unknown id, or the id of a key in another organization, is `404` `API key not found`.
+That answer is from SQLite, after creating keys 1 and 2 and revoking 2: the new key took the freed id 2
+(see **Known limit** below). PostgreSQL, MySQL, MariaDB and SQL Server would give it id 3.
+
+- Both need the `api_keys.manage` policy: owner or admin. That includes an API key with the `admin`
+  role, which can list, revoke and rotate the organization's keys other than owner keys: keep such keys
+  as safe as an admin's password.
+- An unknown id, or the id of a key in another organization, is `404` `API key not found`. An id that is
+  not a whole number from 1 to 9223372036854775807 is `422`. When two requests revoke or rotate the same
+  key at once, one succeeds and the other gets the `404`.
 - An owner's key can be revoked or rotated only by an owner: an admin gets `403` `Only an owner can revoke
   an owner key` (`rotate` for a rotation).
 - A rotation is one transaction: the new key is saved and the old one deleted together, or neither.
 - With `audit` on, both are audited. The audit entry of a rotation does not hold the new key.
-- **Known limit.** On SQLite, ids are reused when the newest row is deleted, so a key created after
-  revoking the newest key can take its id. A rotation is not affected: the new key is saved first.
+- The caller is resolved once per request. A key that revokes or rotates itself inside one GraphQL
+  request can finish the rest of that request; its next request is refused.
+- **Known limit (SQLite).** SQLite reuses the highest id once that row is deleted. After you revoke or
+  rotate the newest key(s), a key created or rotated later can take a freed id. A job queued by the
+  deleted key is looked up by id when it runs, so it then runs as that later key, with the later key's
+  role: in the same organization with `organizations` on, or any key without it. Revoking and rotating
+  are both affected (a rotation only stops the new key taking the old key's own id). PostgreSQL,
+  MySQL 8.0 and later, MariaDB 10.2.4 and later, and SQL Server do not reuse ids, so they are not
+  affected. SQLite is for development and tests only (see
+  [Connect PostgreSQL](connect-postgres.md)).
 
 If an app has no HTTP access (a script run on the server), delete the row instead; a deleted key is
 refused on its next use. In a script run from the project root (see

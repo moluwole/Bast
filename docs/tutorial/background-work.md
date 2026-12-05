@@ -215,7 +215,7 @@ The `jobs` feature adds a built-in action, `job_status`, that takes the id:
     ```
 
     ```json
-    {"id":"cFmPVki1qHq7YJm-BbL-9A","name":"mail_digest","state":"succeeded","attempts":1,"done":3,"total":3,"note":"digest sent","error":null,"created_at":"2026-12-04T23:50:18.798788Z","finished_at":"2026-12-04T23:50:19.297274Z"}
+    {"id":"cFmPVki1qHq7YJm-BbL-9A","name":"mail_digest","state":"succeeded","attempts":1,"done":4,"total":4,"note":"digest sent","error":null,"created_at":"2026-12-04T23:50:18.798788Z","finished_at":"2026-12-04T23:50:19.297274Z"}
     ```
 
 === "GraphQL"

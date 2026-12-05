@@ -64,6 +64,22 @@ and recovers a job that failed.
     A job has no REST or GraphQL route of its own: the only way in is `dispatch`. It needs a registered
     policy like any action, and every attempt is audited.
 
+    The policy name has to be registered, or the app refuses to build (`panther migration:create` fails
+    with `Unregistered policies: notebooks.summarise`). Register it next to the notes policies:
+
+    ```python
+    # policies/summarise.py
+    from typing import Any
+
+    from bast import Actor, policy
+
+
+    @policy("notebooks.summarise")
+    def can_summarise(actor: Actor, record: Any | None = None) -> bool:
+        """Anyone who is signed in."""
+        return actor.type != "anonymous"
+    ```
+
 2. **Queue it from an action.** `dispatch` returns the job's id:
 
     ```python

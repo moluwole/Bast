@@ -22,9 +22,9 @@ settings in your own code, call `bast.settings.get_settings()`.
   config file that reads `os.environ` sees only real environment variables, not `.env`.
 - Pass your own `Settings(...)` to `Bast(settings=...)` to set values in code, such as in tests.
 
-!!! note "Two settings do nothing"
-    `APP_NAME` and `DEBUG` are read into `Settings` but no code in Bast uses them. Setting them changes
-    nothing. They are listed so that you do not look for an effect.
+!!! note "One setting does nothing"
+    `APP_NAME` is read into `Settings` but no code in Bast uses it. Setting it changes nothing. It is
+    listed so that you do not look for an effect.
 
 ## `APP_MODULE`
 
@@ -38,7 +38,7 @@ settings in your own code, call `bast.settings.get_settings()`.
 |---|---|---|---|---|
 | `APP_NAME` | text | `Bast` | Nothing | Not used |
 | `APP_KEY` | secret text | none | `auth`, `jobs`, `mail`, `storage` | The root secret. At least 32 bytes. Signs access tokens, signs queued jobs, encrypts queued mail, signs local storage links. `panther generate:key` writes a new one into `./.env`. Rotating it invalidates tokens, queued jobs and links |
-| `DEBUG` | true or false | `false` | Nothing | Not used |
+| `DEBUG` | true or false | `false` | GraphQL | Local development. Turns on the GraphiQL playground at `GET /graphql` unless `GRAPHQL_IDE` says otherwise. `panther new` sets it to `true` in the project's `.env` (not in `.env.example`). Keep it off in production |
 | `APP_URL` | text | `http://127.0.0.1:8000` | `storage` | Where the app is reached. Local disks' download and upload links point here. An absolute `http` or `https` URL with a host and no query or fragment |
 
 ## Database
@@ -68,9 +68,9 @@ settings in your own code, call `bast.settings.get_settings()`.
 | `DEFAULT_PAGE_SIZE` | integer | `25` | Kernel (lists) | Page size when `first` is not given |
 | `MAX_PAGE_SIZE` | integer | `100` | Kernel (lists, GraphQL relations) | The largest page. A larger `first` is capped. A GraphQL has-many relation returns at most this many records |
 | `GRAPHQL_MAX_DEPTH` | integer | `10` | GraphQL | Deepest selection nesting. Deeper queries are refused before they run |
-| `GRAPHQL_MAX_ROOT_FIELDS` | integer | `20` | GraphQL | Most root fields (aliases and fragments counted). **Not enforced in this version**: the app does not pass the setting to the schema. See [limitations](../limitations.md#graphql) |
+| `GRAPHQL_MAX_ROOT_FIELDS` | integer | `20` | GraphQL | Most root fields (aliases and fragments counted). **The setting changes nothing**: the app does not pass it to the schema, so the limit is always 20. See [limitations](../limitations.md#graphql) |
 | `GRAPHQL_MAX_RELATION_LOADS` | integer | `2000` | GraphQL | Most relation fields one request may load. Past it, further ones are `null` with a `bad_request` error |
-| `GRAPHQL_IDE` | true or false | `false` | GraphQL | Serve GraphiQL at `GET /graphql`. Introspection is always on |
+| `GRAPHQL_IDE` | true or false | none | GraphQL | Serve GraphiQL at `GET /graphql`. No fixed default: unset or empty, it follows `DEBUG`; `true` or `false` overrides it. Introspection is always on |
 
 ## Jobs
 

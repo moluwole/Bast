@@ -162,7 +162,7 @@ Examples:
     ```
 
 A batched request (a JSON array) is answered `400` with the REST error body and code `bad_request`
-(`Batching is not enabled`). A `GET` that is not the GraphiQL page is `405`.
+(`Batching is not enabled`). A `GET` is `405` unless GraphiQL is on (`DEBUG`, or `GRAPHQL_IDE`), and then it serves the GraphiQL page.
 
 ## The classes
 

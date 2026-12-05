@@ -3,7 +3,7 @@
 Access rules are the part of an app that is most worth testing and easiest to get wrong. Bast makes
 them testable at three levels: a policy as a plain function, an action with a chosen actor, and a
 request with real credentials. This page assumes the fixtures from
-[Testing a Bast app](index.md) and the `sign_up` helper from [Testing over HTTP](http.md#get-a-token).
+[Testing a Bast app](index.md) and the `register` helper from [Testing over HTTP](http.md#get-a-token).
 
 ## What to expect: 401, 403 or 404
 
@@ -71,7 +71,7 @@ import bast
 from bast import Actor, Bast, NotFound, PolicyDenied
 
 from models.notes import Note, Notebook
-from tests.helpers import sign_up
+from tests.helpers import register
 
 
 async def test_a_scope_hides_the_note_a_policy_would_refuse(app: Bast) -> None:
@@ -117,7 +117,7 @@ async def test_no_credentials_is_401_for_a_bad_token_and_403_from_the_policy(cli
 
 
 async def test_a_pinned_note_is_403_not_404(client: httpx.AsyncClient) -> None:
-    headers = await sign_up(client, "ada@example.com", "Acme")
+    headers = await register(client, "ada@example.com", "Acme")
     await client.post("/api/notebooks", json={"name": "Work"}, headers=headers)
     await client.post("/api/notes", json={"notebook_id": 1, "title": "Plan"}, headers=headers)
     await client.post("/api/notes/1/pin", headers=headers)
@@ -140,8 +140,8 @@ policy runs. Test that, with two organizations:
 
 ```python
 async def test_another_organization_cannot_see_the_notebook(client: httpx.AsyncClient) -> None:
-    ada = await sign_up(client, "ada@example.com", "Acme")
-    bob = await sign_up(client, "bob@example.com", "Beta")
+    ada = await register(client, "ada@example.com", "Acme")
+    bob = await register(client, "bob@example.com", "Beta")
     await client.post("/api/notebooks", json={"name": "Work"}, headers=ada)
 
     # Bob acts in his own organization: Ada's notebook does not exist for him.
@@ -156,7 +156,7 @@ async def test_another_organization_cannot_see_the_notebook(client: httpx.AsyncC
     assert borrowed.json()["error"]["message"] == "You are not a member of this organization"
 ```
 
-Each `sign_up` registers a new user, which creates a new organization, so Ada and Bob start in
+Each call to `register` makes a new user and a new organization, so Ada and Bob start in
 separate ones. The example uses notebooks because they have no scope: a `404` there is the organization
 alone. For notes, Bob would also be hidden by the author scope.
 
@@ -170,7 +170,7 @@ async def test_the_organization_header_needs_credentials(client: httpx.AsyncClie
 
 
 async def test_a_malformed_organization_header_is_422(client: httpx.AsyncClient) -> None:
-    ada = await sign_up(client, "ada@example.com", "Acme")
+    ada = await register(client, "ada@example.com", "Acme")
     response = await client.get("/api/notes", headers={**ada, "X-Organization": "abc"})
     assert response.status_code == 422
     assert response.json()["error"]["details"] == {"X-Organization": "Must be an integer"}
@@ -188,8 +188,8 @@ async def test_a_malformed_organization_header_is_422(client: httpx.AsyncClient)
 
 ```python
 async def test_queries_are_confined_to_one_organization(client: httpx.AsyncClient) -> None:
-    await sign_up(client, "ada@example.com", "Acme")  # organization 1
-    await sign_up(client, "bob@example.com", "Beta")  # organization 2
+    await register(client, "ada@example.com", "Acme")  # organization 1
+    await register(client, "bob@example.com", "Beta")  # organization 2
 
     async with bast.context(actor=bast.system("test"), org=1):
         await Notebook(name="Work").save()
@@ -211,8 +211,8 @@ An API key is an actor of type `api_key` with one role, bound to one organizatio
 
 ```python
 async def test_an_api_key_acts_in_its_own_organization(client: httpx.AsyncClient) -> None:
-    ada = await sign_up(client, "ada@example.com", "Acme")
-    bob = await sign_up(client, "bob@example.com", "Beta")
+    ada = await register(client, "ada@example.com", "Acme")
+    bob = await register(client, "bob@example.com", "Beta")
     await client.post("/api/notebooks", json={"name": "Work"}, headers=ada)
     created = await client.post("/api/auth/api-keys", json={"name": "ci", "role": "admin"}, headers=ada)
     assert created.status_code == 200
@@ -245,7 +245,7 @@ the flow is part of what you ship, and through a built `Actor` when only the pol
   or, over HTTP, grant one with `POST /api/auth/roles` from an owner (the first owner comes from
   `panther users:grant`).
 - **With `organizations`:** a role belongs to a membership. The user who registered is the `owner`
-  of the organization they created, so `sign_up` already gives you an owner; invite others with
+  of the organization they created, so `register` already gives you an owner; invite others with
   `POST /api/auth/invitations` (a message to the `outbox` carries the token).
 
 ## Related

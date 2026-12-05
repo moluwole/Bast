@@ -163,6 +163,12 @@ path `POST /api/notes` for itself.
 
 Restart the server and use them:
 
+!!! tip "Stop the old server first"
+    Press ++ctrl+c++ in the terminal where `panther run` is running before you start it again. If the port
+    is busy, `panther run` does not refuse to start: a second server can listen on the same port, and
+    your calls may reach the old one. See [troubleshooting](project/troubleshooting.md#a-stale-server-still-answers).
+
+
 ```sh
 curl -s localhost:8000/api/notes "${AUTH[@]}" -d '{"notebook_id":1,"title":"Plan the week","body":"Mon: write docs"}'
 ```

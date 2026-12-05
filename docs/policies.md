@@ -339,8 +339,9 @@ def test_an_api_key_is_not_the_user_with_its_id() -> None:
 Run it from the project directory with `python -m pytest`, which puts the project on the import
 path (plain `pytest` would fail with `No module named 'models'`):
 
+Install pytest in the project's virtual environment (`python -m pip install pytest`, or `uv pip install pytest` in a uv one), then run it:
+
 ```sh
-pip install pytest
 python -m pytest -q tests/test_policies.py
 ```
 

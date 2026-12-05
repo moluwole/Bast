@@ -159,7 +159,7 @@ Bast wraps one Starlette application. Its routes are:
 - `GET /health`, answering `{"status": "ok"}`. It checks nothing: no database, no queue. See
   [limitations](../limitations.md#operations).
 - The REST routes under `/api`.
-- `POST /graphql` (and `GET /graphql` for GraphiQL when `GRAPHQL_IDE` is on).
+- `POST /graphql` (and `GET /graphql` for GraphiQL when `Settings.graphql_ide_enabled` is true: `GRAPHQL_IDE`, or `DEBUG` when it is unset).
 - Routes features add outside the pipeline: `storage` mounts its signed upload and download links.
 
 Starlette's own 404, 405 and unexpected errors are turned into Bast's standard error body

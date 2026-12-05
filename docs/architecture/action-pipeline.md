@@ -197,6 +197,12 @@ between the commit and the dispatch, they are lost. Use a [job](jobs.md) for wor
 In every failure after validation, the request session is released after the audit step, whatever
 the audit write did. The "Audited" column applies when the action mutates or sets `audit_reads`.
 
+A refusal (a `BastError`, such as `PolicyDenied`) raised by a `TaskGroup` child reaches the pipeline inside
+an exception group. When it is the only error in the group, the pipeline treats it as itself: the door
+answers its status and code, the audit records its class, and a job gets its park or retry decision. The
+group stays visible as its `__context__`. A group of several errors, or of one that is not a refusal,
+stays the group.
+
 ### Follow-ups
 
 An error can carry follow-up work that must run even though the action rolled back. The pipeline

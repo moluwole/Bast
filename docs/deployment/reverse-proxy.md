@@ -119,23 +119,45 @@ Only add this if a browser app on another origin calls the API. Without it, brow
 calls. Bast never adds these headers, so there is nothing to duplicate. The origin below is a
 placeholder: name your own, and do not use `*` with credentials.
 
+Put the CORS directives in a file of their own and `include` it in **every** location that proxies API
+calls. nginx picks one location per request, and a regular-expression location (the account-route
+limiter above) wins over a plain prefix one, so a login call never reaches `location /api/`; without
+the `include` in the limiter too, login would be the one route with no CORS headers.
+
 ```nginx
-# Inside the server block, before the other locations (example)
+# /etc/nginx/bast_cors.conf (example)
+if ($request_method = OPTIONS) {
+    add_header Access-Control-Allow-Origin  "https://app.example.com" always;
+    add_header Access-Control-Allow-Methods "GET, POST, PATCH, PUT, DELETE, OPTIONS" always;
+    add_header Access-Control-Allow-Headers "Authorization, Content-Type, X-Organization" always;
+    add_header Access-Control-Max-Age 600 always;
+    return 204;
+}
+add_header Access-Control-Allow-Origin "https://app.example.com" always;
+```
+
+```nginx
+# Inside the server block (example): the limiter location gains one line ...
+location ~ ^/api/auth/(login|register|password-reset) {
+    limit_req zone=bast_auth burst=10 nodelay;
+    include /etc/nginx/bast_cors.conf;
+    proxy_pass http://bast_app;
+    include /etc/nginx/bast_proxy_headers.conf;
+}
+
+# ... and so do these two (add the second only if the browser app calls GraphQL)
 location /api/ {
-    if ($request_method = OPTIONS) {
-        add_header Access-Control-Allow-Origin  "https://app.example.com" always;
-        add_header Access-Control-Allow-Methods "GET, POST, PATCH, PUT, DELETE, OPTIONS" always;
-        add_header Access-Control-Allow-Headers "Authorization, Content-Type, X-Organization" always;
-        add_header Access-Control-Max-Age 600 always;
-        return 204;
-    }
-    add_header Access-Control-Allow-Origin "https://app.example.com" always;
+    include /etc/nginx/bast_cors.conf;
+    proxy_pass http://bast_app;
+    include /etc/nginx/bast_proxy_headers.conf;
+}
+
+location = /graphql {
+    include /etc/nginx/bast_cors.conf;
     proxy_pass http://bast_app;
     include /etc/nginx/bast_proxy_headers.conf;
 }
 ```
-
-The same applies to `/graphql` if the browser app calls it. Add a similar `location` for it.
 
 ## Example: Caddy
 

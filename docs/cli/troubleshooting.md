@@ -351,6 +351,21 @@ Error: APP_KEY is already set in .env; pass --force to replace it (this invalida
 **Fix.** Pass `--force` only if you mean to replace the key. Read
 [rotating `APP_KEY`](../deployment/configuration.md#rotating-app_key) first.
 
+## The server
+
+### A second `panther run` starts on a port that is in use
+
+There is no error. `panther run` prints its usual lines (`Listening at: http://127.0.0.1:8000`) even
+when another server already listens there, and both servers then answer on the same port. This was
+checked by starting two on one port and listing the listeners with
+`lsof -nP -iTCP:<port> -sTCP:LISTEN`.
+
+**Cause.** The listeners share the port (Granian lets a second process bind it), and Panther does not
+check first.
+
+**Fix.** Stop the old server (++ctrl+c++) before you start a new one. To run two apps, give each its
+own `--port`, and set `APP_URL` to match when the app uses the `storage` feature.
+
 ## Jobs
 
 ### The memory driver

@@ -41,7 +41,7 @@ environment variable or pass `--app`. See [The Panther CLI](../cli/index.md#how-
 | `QUEUE_DRIVER`, `REDIS_URL` | With `jobs`: `redis`, with a password in the URL. `memory` is for tests and scripts. |
 | `APP_URL` | With the `storage` feature on a local disk: the public address, such as `https://api.example.com`. Bast warns at start-up while it is still the default. |
 | `MAIL_MAILER`, `MAIL_FROM_ADDRESS` | With `mail`: a real mailer. The default, `console`, only logs messages. |
-| `GRAPHQL_IDE` | Leave it `false`. See [below](#graphql_ide). |
+| `DEBUG`, `GRAPHQL_IDE` | Leave `DEBUG` unset and `GRAPHQL_IDE` unset or `false`. See [`DEBUG`](#debug) and [`GRAPHQL_IDE`](#graphql_ide). |
 
 Everything else (pool sizes, token lifetimes, page sizes, GraphQL limits, upload size) has a default
 you can change when you have a reason. They are in the [settings reference](../reference/settings.md).
@@ -110,9 +110,10 @@ leaked key lets someone forge access tokens.
 
 ## `DEBUG`
 
-`DEBUG` is a setting (default `false`) and you can set it, but in this version of Bast nothing reads
-it: it changes no behaviour. Leave it unset in production so that, if a later release gives it a
-meaning, you have not turned it on by accident.
+`DEBUG` is for local development (default `false`). It turns on the GraphiQL playground at
+`GET /graphql` (see [below](#graphql_ide)); it changes nothing else. `panther new` writes `DEBUG=true`
+into the project's `.env`, which is the developer's own file and is not meant to be deployed. In
+production leave `DEBUG` unset, so that a copied `.env` cannot turn the playground on.
 
 What does change what a client can see is built in, not a setting: a server error (5xx) is always
 answered with `Internal server error` and no detail, and the full error goes to the log. See
@@ -120,9 +121,10 @@ answered with `Internal server error` and no detail, and the full error goes to 
 
 ## `GRAPHQL_IDE`
 
-With `GRAPHQL_IDE=true`, `GET /graphql` serves the GraphiQL page, an interactive query editor. It
-is off by default, and then only `POST /graphql` exists (a `GET` gets a 405). Turn it on in
-development if you like it; keep it off in production.
+With GraphiQL on, `GET /graphql` serves the GraphiQL page, an interactive query editor, and `POST
+/graphql` still serves queries. With it off, only `POST /graphql` exists (a `GET` gets a 405).
+`GRAPHQL_IDE` has no fixed default: unset or empty, it follows `DEBUG`; `true` or `false` overrides
+`DEBUG`. In production, leave both unset, or set `GRAPHQL_IDE=false` to make it certain.
 
 Turning it off does not hide your schema. GraphQL introspection is always on, because Bast does not
 let you switch it off. Treat the schema as public.

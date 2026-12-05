@@ -92,7 +92,7 @@ reverse proxy: see [Reverse proxy and HTTPS](../deployment/reverse-proxy.md).
 ### Does it have an admin interface or a frontend?
 
 No. Bast serves APIs. GraphiQL, a query editor for the GraphQL door, is served at `GET /graphql` only
-when you set `GRAPHQL_IDE=true`.
+when `DEBUG` is on (`panther new` sets it in your local `.env`) or you set `GRAPHQL_IDE=true`.
 
 ### Can a browser app on another domain call it?
 

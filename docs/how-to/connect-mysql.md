@@ -2,7 +2,7 @@
 
 MySQL and MariaDB share one driver (`asyncmy`) and one set of rules in Bast. This page points an app at
 either, creates its tables and lists what to know before you rely on it. MySQL 8.4 and MariaDB 11.4 are
-tested on every change; the oldest supported are MySQL 8.0.13 and MariaDB 10.6.
+tested on every change; the oldest supported are MySQL 8.0.24 and MariaDB 10.6. A weekly workflow runs the suite on the oldest ones.
 
 ## Before you start
 

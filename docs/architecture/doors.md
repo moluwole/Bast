@@ -122,15 +122,14 @@ query would refuse.
 | Limit | Setting | Default | What happens past it |
 |---|---|---|---|
 | Selection depth | `GRAPHQL_MAX_DEPTH` | 10 | Refused before anything runs, `bad_request` |
-| Root fields (aliases and root fragments included) | `GRAPHQL_MAX_ROOT_FIELDS` | 20 | See the warning below |
+| Root fields (aliases and root fragments included) | none (see the note below) | 20 | Refused before anything runs, `bad_request` |
 | Relation loads per request | `GRAPHQL_MAX_RELATION_LOADS` | 2000 | Further relation fields resolve to `null`, with a `bad_request` error |
 
-!!! warning "`GRAPHQL_MAX_ROOT_FIELDS` is not applied in this version"
-    `Bast.__init__` builds the schema without passing the root-field limit, so the setting is read but
-    not enforced. A request with more root fields than the setting allows still runs. This is a known
-    gap (see [limitations](../limitations.md#graphql)). The depth and relation-load limits are
-    enforced. Until the gap is closed, do not rely on the root-field limit to bound the work of one
-    request.
+!!! warning "`GRAPHQL_MAX_ROOT_FIELDS` changes nothing in this version"
+    The root-field limit is always enforced, at the default of 20 (`DEFAULT_MAX_ROOT_FIELDS` in
+    `graphql.py`). But `Bast.__init__` builds the schema without passing the setting on, so the setting
+    is read and ignored: you cannot raise or lower the limit. This is a known gap (see
+    [limitations](../limitations.md#graphql)).
 
 The limits bound the shape of a query. They are not a cost model: a query within them can still ask
 for 2000 relation loads. Pagination caps (`MAX_PAGE_SIZE`) apply per list.
@@ -143,7 +142,8 @@ for 2000 relation loads. Pagination caps (`MAX_PAGE_SIZE`) apply per list.
 - **No subscriptions, and no WebSockets.** Only HTTP requests are served. Other ASGI scopes are
   ignored.
 - **Introspection is always on.** It cannot be turned off from settings. GraphiQL (the browser IDE) is
-  off by default and served at `GET /graphql` only with `GRAPHQL_IDE`.
+  served at `GET /graphql` only when `GRAPHQL_IDE` is on; unset, that follows `DEBUG`, so it is off by
+  default and on in a project made by `panther new`.
 
 ### Status codes and errors
 

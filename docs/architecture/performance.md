@@ -148,7 +148,8 @@ These bound the shape of a query, not its cost.
 
 - `GRAPHQL_MAX_DEPTH` (10): deeper queries are refused before anything runs.
 - `GRAPHQL_MAX_RELATION_LOADS` (2000): past it, further relation fields resolve to `null` with an error.
-- `GRAPHQL_MAX_ROOT_FIELDS` (20): **not enforced in this version** ([doors](doors.md#limits)).
+- Root fields (20): always enforced, but fixed; `GRAPHQL_MAX_ROOT_FIELDS` is not passed on, so it changes
+  nothing ([doors](doors.md#limits)).
 
 Each relation field is loaded through `Model.related()` in a context of its own, parent by parent. The
 GraphQL door contains no dataloader, so a query that selects a relation on every item of a list loads it

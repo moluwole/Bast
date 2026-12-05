@@ -161,7 +161,7 @@ it. [Panther CLI](../cli/index.md) lists every command.
 ## Common install errors
 
 `ERROR: Package 'bast' requires a different Python: 3.9.6 not in '>=3.12'`
-:   Your Python is too old. This is the real message from Python 3.9; the version in it is yours.
+:   Your Python is too old. Check `python --version` first: with an old Python and an old pip (3.9 with pip 21) the error can be the `setup.py` one below instead. This is the real message from Python 3.9; the version in it is yours.
     Install Python 3.12 or newer and make the virtual environment again with it. (Only the 3.9 message was
     captured. Python 3.10 and 3.11 are refused the same way, with their own version in the text.)
 

@@ -67,6 +67,9 @@ uv run pytest -q
 scripts/test-db stop mysql              # removes the container and its data
 ```
 
+Add `-oldest` to the database name (`mysql-oldest`) to run the oldest version Bast supports: PostgreSQL 12,
+MySQL 8.0.24, MariaDB 10.6 or SQL Server 2017. A weekly workflow runs the suite on those.
+
 The jobs tests also run on Redis when `TEST_REDIS_URL` is set. The full guide covers `scripts/test-db test`, a
 second set of containers with `BAST_TEST_PREFIX`, SQL Server's ODBC driver and Redis.
 

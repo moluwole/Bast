@@ -16,25 +16,8 @@ ASGI app, in the same process, with no port and no server. REST (`/api/...`) and
 
 Most routes need a signed-in caller. Sign up through the real endpoints, in a helper:
 
-```python
-# tests/helpers.py
-import httpx
-
-PASSWORD = "a long passphrase here"
-
-
-async def sign_up(client: httpx.AsyncClient, email: str, organization: str) -> dict[str, str]:
-    """Register `email` (this creates the organization too) and return the headers for its calls."""
-    response = await client.post(
-        "/api/auth/register",
-        json={"email": email, "password": PASSWORD, "name": email, "organization_name": organization},
-    )
-    assert response.status_code == 200, response.text
-    body = response.json()
-    return {
-        "Authorization": f"Bearer {body['access_token']}",
-        "X-Organization": str(body["organization_id"]),
-    }
+```python title="tests/helpers.py"
+--8<-- "examples/notes/tests/helpers.py"
 ```
 
 - `POST /api/auth/register` answers `200` with `access_token`, `refresh_token`, `token_type` and,
@@ -50,7 +33,7 @@ async def sign_up(client: httpx.AsyncClient, email: str, organization: str) -> d
 - An API key goes in `X-API-Key` instead, never together with `Authorization`.
 
 Returning the headers, not just the token, lets every call read `headers=headers`. Create a second
-user with a second `sign_up` to test what someone else sees.
+user with a second `register` to test what someone else sees.
 
 ## REST
 
@@ -58,18 +41,18 @@ user with a second `sign_up` to test what someone else sees.
 # tests/test_http.py
 import httpx
 
-from tests.helpers import PASSWORD, sign_up
+from tests.helpers import PASSWORD, register
 
 
 async def test_register_then_login(client: httpx.AsyncClient) -> None:
-    await sign_up(client, "ada@example.com", "Acme")
+    await register(client, "ada@example.com", "Acme")
     response = await client.post("/api/auth/login", json={"email": "ada@example.com", "password": PASSWORD})
     assert response.status_code == 200
     assert set(response.json()) == {"access_token", "refresh_token", "token_type"}
 
 
 async def test_create_and_read_a_note_over_rest(client: httpx.AsyncClient) -> None:
-    headers = await sign_up(client, "ada@example.com", "Acme")
+    headers = await register(client, "ada@example.com", "Acme")
     notebook = (await client.post("/api/notebooks", json={"name": "Work"}, headers=headers)).json()
 
     created = await client.post(
@@ -95,7 +78,7 @@ empty body (`response.json()` would fail on it).
 
 ```python
 async def test_the_same_action_over_graphql(client: httpx.AsyncClient) -> None:
-    headers = await sign_up(client, "ada@example.com", "Acme")
+    headers = await register(client, "ada@example.com", "Acme")
     await client.post("/api/notebooks", json={"name": "Work"}, headers=headers)
 
     response = await client.post(
@@ -132,7 +115,7 @@ Over GraphQL the same `code` is `errors[0].extensions.code`, the `message` is `e
 
 ```python
 async def test_validation_error_over_rest(client: httpx.AsyncClient) -> None:
-    headers = await sign_up(client, "ada@example.com", "Acme")
+    headers = await register(client, "ada@example.com", "Acme")
     await client.post("/api/notebooks", json={"name": "Work"}, headers=headers)
 
     response = await client.post("/api/notes", json={"notebook_id": 1}, headers=headers)
@@ -145,7 +128,7 @@ async def test_validation_error_over_rest(client: httpx.AsyncClient) -> None:
 
 
 async def test_validation_error_over_graphql(client: httpx.AsyncClient) -> None:
-    headers = await sign_up(client, "ada@example.com", "Acme")
+    headers = await register(client, "ada@example.com", "Acme")
     await client.post("/api/notebooks", json={"name": "Work"}, headers=headers)
 
     response = await client.post(
@@ -168,7 +151,7 @@ async def test_an_unknown_route_has_the_same_error_body(client: httpx.AsyncClien
 
 
 async def test_not_found_has_the_same_code_over_both_doors(client: httpx.AsyncClient) -> None:
-    headers = await sign_up(client, "ada@example.com", "Acme")
+    headers = await register(client, "ada@example.com", "Acme")
 
     rest = await client.get("/api/notes/99", headers=headers)
     graphql = await client.post("/graphql", json={"query": "{ note(id: 99) { id } }"}, headers=headers)

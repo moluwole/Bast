@@ -15,9 +15,17 @@ call through the whole pipeline (validation, policy, handler, database, events),
 
 ## Install the test tools
 
-```sh
-pip install pytest pytest-asyncio httpx
-```
+=== "venv"
+
+    ```sh
+    python -m pip install pytest pytest-asyncio httpx
+    ```
+
+=== "uv"
+
+    ```sh
+    uv pip install pytest pytest-asyncio httpx
+    ```
 
 Tests that call `async` code need `pytest-asyncio`. Tell it to run every `async def test_...`
 without a marker:
@@ -62,8 +70,10 @@ Four details are worth knowing:
   well.
 - **`database.reset()` closes the book on the app.** The fixture disposes the engine and resets
   the database handle so that the next test can build its own app.
-- **`outbox` reads the memory mailer.** It gives a test the list of messages the app tried to send,
-  as `(message, sender)` pairs.
+- **`outbox` is the memory mailer's transport.** The fixture registers its own `MemoryTransport`
+  under the name `memory` with `register_transport` before the app is built, so the app sends
+  through it. A test that asks for `outbox` reads what the app tried to send in `outbox.sent`, as
+  `(message, sender)` pairs.
 
 A shared helper registers a user with a new organization and returns the headers that act as them,
 so each test says only what it is about:

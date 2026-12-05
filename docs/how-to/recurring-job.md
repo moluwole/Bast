@@ -22,7 +22,7 @@ one entry to `config/schedule.py` and runs the scheduler beside a worker.
     from actions.summarise import SummariseNotebook
 
     schedule = [
-        Schedule("summarise-work", SummariseNotebook, every_minutes(1), inputs={"notebook_id": 1}),
+        Schedule("summarise-work", SummariseNotebook, every_minutes(1), inputs={"notebook_id": 1}, organization=1),
     ]
     ```
 
@@ -36,6 +36,12 @@ one entry to `config/schedule.py` and runs the scheduler beside a worker.
     | `organization` | queue the job in this organization (needs `organizations`) |
     | `per_organization` | queue one job in every organization (needs `organizations`) |
 
+    **Set `organization=` when `organizations` is on.** A scheduled job runs in no organization unless
+    the entry names one, and with `organizations` on every query on a tenant model then finds nothing: the
+    job's `notebook` record parameter would be `NotFound`. `organization=1` queues the job in organization
+    1; `per_organization=True` queues one in every organization instead. See
+    [Scheduling](../features/scheduling.md#who-runs-it).
+
     The helpers return a cron string: `every_minutes(n)`, `hourly(minute=0)`, `daily(at="00:00")`,
     `weekly(day, at="00:00")` with `"mon"` to `"sun"`, and `monthly(day=1, at="00:00")`. For example,
     `weekly("mon", "07:00")` is `0 7 * * 1`.
@@ -47,7 +53,9 @@ one entry to `config/schedule.py` and runs the scheduler beside a worker.
     Error: Importing app module 'app' failed: ConfigurationError: config/schedule.py: schedule entry 'summarise-work': cron '61 * * * *' is not valid: invalid minute field '61': '61' is outside 0-59
     ```
 
-3. **Run the scheduler** next to a worker, with the same environment:
+3. **Run the scheduler** next to a worker, with the same environment. A worker imports the job file when
+   it starts, so restart it after you add or change a job (and restart the scheduler after you change
+   `config/schedule.py`):
 
     ```sh
     panther worker

@@ -47,6 +47,8 @@ from bast import Bast
 app = Bast(modules=["actions"])
 ```
 
+When you run this, Bast logs a warning that it found no `config/app.py` and that every feature is off. That is expected for an app with no features, like this one.
+
 === "REST"
 
     ```sh

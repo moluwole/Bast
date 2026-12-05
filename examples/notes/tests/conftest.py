@@ -16,14 +16,22 @@ from pydantic import SecretStr  # noqa: E402
 
 from bast import Bast, Settings  # noqa: E402
 from bast.database import engine as database  # noqa: E402
+from bast.mail import register_transport  # noqa: E402
 from bast.mail.transports.memory import MemoryTransport  # noqa: E402
-from bast.hooks import get_hooks  # noqa: E402
 from bast.models import registry  # noqa: E402
 
 from app import create_app  # noqa: E402
 
 @pytest.fixture
-async def app(tmp_path: Path) -> AsyncIterator[Bast]:
+def outbox() -> MemoryTransport:
+    """The mail the app sends, kept in memory: registered as the `memory` transport before the app is built."""
+    transport = MemoryTransport()
+    register_transport("memory", lambda config: transport)
+    return transport
+
+
+@pytest.fixture
+async def app(tmp_path: Path, outbox: MemoryTransport) -> AsyncIterator[Bast]:
     """A new app on a new SQLite file, with its tables made from the models."""
     built = create_app(
         Settings(
@@ -46,13 +54,3 @@ async def app(tmp_path: Path) -> AsyncIterator[Bast]:
 async def client(app: Bast) -> AsyncIterator[httpx.AsyncClient]:
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://notes.test") as c:
         yield c
-
-
-@pytest.fixture
-def outbox(app: Bast) -> MemoryTransport:
-    """The mail the app has sent, kept in memory by the `memory` mailer."""
-    mailers = get_hooks().mail
-    assert mailers is not None
-    transport = mailers.get().transport
-    assert isinstance(transport, MemoryTransport)
-    return transport

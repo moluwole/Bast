@@ -49,7 +49,8 @@ and a `.env` with a fresh `APP_KEY`. Every setting, with its default, is in the
 
 The kernel's own settings (`APP_NAME`, `DEBUG`, `DEFAULT_PAGE_SIZE`, `MAX_PAGE_SIZE`,
 `GRAPHQL_MAX_DEPTH`, `GRAPHQL_MAX_ROOT_FIELDS`, `GRAPHQL_MAX_RELATION_LOADS`, `GRAPHQL_IDE`) apply
-whatever is on; `.env.example` lists them with their defaults.
+whatever is on; `.env.example` lists them with their defaults. `GRAPHQL_IDE` has no fixed default: unset,
+it follows `DEBUG`.
 
 ## How the features depend on each other
 

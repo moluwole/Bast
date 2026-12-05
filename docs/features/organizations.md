@@ -78,8 +78,11 @@ GET /api/customers     with  X-Organization: abc ->  422 validation_error   "X-O
 - **The caller step.** After `auth` resolves who the caller is, the `organizations` step reads the
   header. A user must be a member of that organization and gets *that membership's role*; an API key
   must name its own organization. The role is what policies see (`actor.has_role("manager")`).
-- **No header.** A user with no header acts in no organization: tenant-model actions are refused
-  (`403 forbidden`: "You are not allowed to do this" in the shop), and public actions still work.
+- **No header.** A user with no header acts in no organization, and every query on a tenant model finds
+  nothing: a list is `200` with no items, and a record by id is `404`, so an action on an existing
+  record (a record parameter) is `404` too. A role-guarded action is `403`, since the user holds no
+  role outside an organization, and so is saving a new tenant row (`PolicyDenied`: the row belongs to
+  an organization and the context has none). Public actions still work.
 - **Built-in models are global.** Users, organizations, memberships, invitations, the audit log and
   API keys carry no automatic `organization_id` (they are read before an organization is known).
 - **Registering** creates the user, a new organization with a slug made from its name, and an `owner`

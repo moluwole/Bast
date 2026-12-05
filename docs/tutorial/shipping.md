@@ -50,8 +50,8 @@ Scheduler serving 1 entry
 ```
 
 It lists each entry with its schedule, its time zone and its next run, and then waits. The scheduler
-only queues jobs. A worker has to be running to run them. Run one scheduler: two would queue every
-job twice.
+only queues jobs. A worker has to be running to run them. One is enough. You may run more than one for availability: each
+fire is claimed in Redis and queued once, so a second scheduler does not run a job twice.
 
 !!! note "Not shown here"
     The nightly job itself waits for 03:00. The chapter's example was checked by the project's own
@@ -144,7 +144,7 @@ panther scheduler
 |---|---|---|
 | `panther run` | serves REST, GraphQL and the local disk's links | as many as you need |
 | `panther worker` | runs jobs: digests, mail, anything you queue | one or more; restart it on every deploy |
-| `panther scheduler` | queues the recurring jobs | exactly one |
+| `panther scheduler` | queues the recurring jobs | one or more |
 
 Put a reverse proxy (nginx, Caddy or your host's) in front of `panther run` for TLS: Bast does not
 terminate TLS, set CORS headers, or rate-limit ([Reverse proxy](../deployment/reverse-proxy.md)).
@@ -159,7 +159,7 @@ that matter most:
 
 - No deep health check, metrics or tracing: watch the process and the logs.
 - No rate limiting and no CORS: do both in the proxy.
-- No password reset or email verification flow, and no sign-in with another provider.
+- No email verification flow, and no sign-in with another provider. (Password reset exists, with `auth` and `mail`.)
 - A Redis outage can lose a job that a committed action tried to queue ([Background work](background-work.md#what-bast-does-not-do-here)).
 
 ## The notes app so far

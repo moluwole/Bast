@@ -38,6 +38,19 @@ Things to check when none of those match:
 - **SQL Server.** The server settings are checked at start; a database without
   `READ_COMMITTED_SNAPSHOT ON` is refused. See [Connect SQL Server](../how-to/connect-sql-server.md).
 
+## A stale server still answers
+
+You changed the code and restarted, but the API behaves as before, or a new route is a 404. Bast does
+not check that the port is free: a second `panther run` on a port that is already in use starts
+without an error and prints its normal start-up lines (checked with two servers on one port: `lsof`
+showed both listening on it). Requests then go to either server.
+
+- Stop every old server (++ctrl+c++ in its terminal, or find it with `lsof -nP -iTCP:8000 -sTCP:LISTEN`)
+  and start one.
+- To run a second app beside the first, give it its own port: `panther run --port 8100`. With the
+  `storage` feature, set `APP_URL` to match (`APP_URL=http://127.0.0.1:8100`), because file links are
+  built from it.
+
 ## 401, 403 or 404
 
 The three mean different things in Bast. Read the `code` in the response body, not only the status.
@@ -123,7 +136,7 @@ over a normal HTTP 200:
 
 Write `dueDate`. The same goes for input fields in a mutation. REST keeps the Python names
 (`due_date`). `bad_request` is also what you get for a query past the limits: depth 10, 20 root
-fields (`GRAPHQL_MAX_ROOT_FIELDS`) and 2000 relation loads (`GRAPHQL_MAX_RELATION_LOADS`).
+fields (fixed) and 2000 relation loads (`GRAPHQL_MAX_RELATION_LOADS`).
 
 GraphQL answers HTTP 200 even when a field failed: look at the `errors` array and its
 `extensions.code`. A policy refusal is there too:
@@ -132,7 +145,7 @@ GraphQL answers HTTP 200 even when a field failed: look at the `errors` array an
 {"data":{"notes":null},"errors":[{"message":"You are not allowed to do this","locations":[{"line":1,"column":3}],"path":["notes"],"extensions":{"code":"forbidden"}}]}
 ```
 
-`GET /graphql` is a 405 unless `GRAPHQL_IDE=true`; queries are `POST`.
+`GET /graphql` is a 405 unless GraphiQL is on (`DEBUG=true`, or `GRAPHQL_IDE=true`); queries are `POST`.
 
 ## Migrations refuse to run or to be written
 

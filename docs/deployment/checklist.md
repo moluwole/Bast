@@ -12,9 +12,9 @@ a feature apply only when that feature is on in `config/app.py`.
       you have a plan for it. [Rotation](configuration.md#rotating-app_key)
 - [ ] No `.env` with secrets is deployed or committed; settings arrive as real environment
       variables. [Where settings come from](configuration.md#where-settings-come-from)
-- [ ] `GRAPHQL_IDE` is `false`, and you treat the GraphQL schema as public.
+- [ ] `DEBUG` is unset (it turns on the GraphiQL playground), and `GRAPHQL_IDE` is unset or `false`.
+      You treat the GraphQL schema as public. [`DEBUG`](configuration.md#debug),
       [`GRAPHQL_IDE`](configuration.md#graphql_ide)
-- [ ] `DEBUG` is unset. It has no effect in this version. [`DEBUG`](configuration.md#debug)
 
 ## Database
 

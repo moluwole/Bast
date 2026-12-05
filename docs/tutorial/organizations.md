@@ -182,7 +182,8 @@ organization, because Bast has already removed everyone else's rows from every q
 
 Organizations give you roles, so use one. Until now every signed-in user could create a notebook.
 Let only owners and admins do that. In `policies/notes.py`, take `"notebooks.create"` out of the
-list of names that use `signed_in`, and add this:
+list of names that use `signed_in`, and add this to the same file (it needs no new imports: `Actor`
+and `Any` are already imported there):
 
 ```python
 --8<-- "examples/notes/policies/notes.py:managers"

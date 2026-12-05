@@ -49,7 +49,9 @@ covers outgoing mail only: Bast cannot receive mail.
 
 2. **See it without a provider.** The default mailer is `console`. It delivers nothing: it records the
    message and logs the recipient and subject, never the body. Bast installs no log handler, so turn on
-   INFO logging to see it:
+   INFO logging to see it: put `import logging` and `logging.basicConfig(level=logging.INFO)` at the top
+   of `app.py`, before `Bast(...)` is built (a full setup is in
+   [Logging and health checks](../deployment/observability.md#configure-logging)). Then:
 
     ```text
     WARNING:bast.mail:Mail is not being delivered: the console mail transport only records messages (configure a real transport, e.g. MAIL_MAILER=smtp, to send them)

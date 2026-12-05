@@ -5,6 +5,10 @@ app, worker and scheduler commands and the migrations below were run, in order, 
 16 and Redis 7, with the reference shop and every feature on, and a job queued through the API ran
 to completion; the output shown is what they printed.
 
+In this section: this page, then [Configuration and secrets](deployment/configuration.md),
+[Reverse proxy and HTTPS](deployment/reverse-proxy.md), [Logging and health checks](deployment/observability.md)
+and the [Production checklist](deployment/checklist.md).
+
 A deployed Bast app is up to three kinds of process, all started from the same code and the same
 settings:
 

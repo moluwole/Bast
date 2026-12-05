@@ -54,10 +54,12 @@ also needs to know where it is reached, because a link is a full URL. Until you 
 APP_URL is still the default (http://127.0.0.1:8000): the links of local disk 'local' point there. Set APP_URL to where the app is reached
 ```
 
-On your machine the default is right, and you can ignore the warning while you develop: it fires
-whenever `APP_URL` equals the default, even if you set it yourself. In production it must be the
-public address ([Shipping](shipping.md)). Files go in `storage/`, relative to where each process
-starts, unless you set `STORAGE_ROOT`. Write the address down in `.env` so you remember it:
+On your machine the default is right as long as the app listens on port 8000, and you can ignore the
+warning while you develop: it fires whenever `APP_URL` equals the default, even if you set it yourself.
+If you run with another port (`panther run --port 8100`), set `APP_URL` to match, or the links point
+at the wrong server. In production it must be the
+public address ([Shipping](shipping.md)). Files go under `storage/files/`, with each file's content type in `storage/meta/`, relative to where
+each process starts, unless you set `STORAGE_ROOT`. Write the address down in `.env` so you remember it:
 
 ```sh
 echo 'APP_URL=http://127.0.0.1:8000' >> .env
@@ -108,8 +110,9 @@ Read them in this order:
    cannot make a path with `..` in it, or overwrite another note's file.
 3. **The content type is a closed list.** A `Literal` of four types. Anything else is a `422` before
    your code runs, so the app never has to decide whether an executable is acceptable.
-4. **`upload_link` takes a lifetime and a size limit.** Both are required. `max_bytes` has to be at most
-   `UPLOAD_MAX_BYTES`, which is 10 MB unless you change it; here it is 2 MB.
+4. **`upload_link` needs a content type and a size limit.** `content_type` and `max_bytes` are required.
+   `max_bytes` has to be at most `UPLOAD_MAX_BYTES`, which is 10 MB unless you change it; here it is 2 MB.
+   `expires_in` is optional and defaults to 15 minutes; the action sets ten.
 5. **`DownloadFile` checks that the file arrived.** An upload link can be made and never used, so the
    action checks `disk().exists(...)` and answers `404` if there is nothing yet.
 6. **`disk()` is the organization's view of the disk.** With `organizations` on, every path is stored
@@ -235,7 +238,7 @@ file cannot run script on your site. Change one character of the signature, or w
 and the same URL is refused:
 
 ```text
-{"error":{"code":"forbidden","message":"This link is invalid or has expired","details":null} [403]
+{"error":{"code":"forbidden","message":"This link is invalid or has expired","details":null}} [403]
 ```
 
 Every problem with a link answers this one `403`, whether or not the file exists.

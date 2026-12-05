@@ -34,7 +34,7 @@ do instead.
 
     ```sh
     curl -s -X POST localhost:8000/api/auth/api-keys -H "Authorization: Bearer $TOKEN" \
-      -d '{"name":"ci","role":"clerk"}'
+      -H "X-Organization: 1" -d '{"name":"ci","role":"clerk"}'
     ```
 
     ```json
@@ -43,7 +43,8 @@ do instead.
 
     - **The key is shown once**, in `api_key`. Bast stores only a hash, so a lost key cannot be shown
       again: create another.
-    - With `organizations` on, send `X-Organization` too. The key is bound to that organization, and
+    - With `organizations` on, send `X-Organization` too (the example does; leave the header out when the
+      feature is off). Without it the owner acts in no organization and gets `403`. The key is bound to that organization, and
       naming another one with it is refused.
     - An owner may grant any role, an admin any role except `owner` (`Only an owner can grant the owner
       role`). A role name is a lower-case letter, then letters, digits, `_` or `-`, at most 64.
@@ -189,7 +190,7 @@ is active. To stop a user's jobs, deactivate the account or remove the membershi
 
 | What you see | Cause and fix |
 |---|---|
-| `403 forbidden` creating a key | The caller is not an owner or admin. Grant a role first (step 1) |
+| `403 forbidden` creating a key | With `organizations` on: no `X-Organization` header, so the caller acts in no organization and holds no role. Otherwise the caller is not an owner or admin: grant a role first (step 1) |
 | `Only an owner can grant the owner role` | An admin tried to grant `owner` |
 | `422` with a role-name message | A role name is a lower-case letter, then letters, digits, `_` or `-` |
 | `422` `Send either an Authorization header or an X-API-Key header, not both` | Send one credential |

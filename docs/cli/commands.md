@@ -37,7 +37,9 @@ It takes no options. **Needs no feature.**
 
 The directory is made in the current directory. An existing empty directory is used; a directory
 that has files in it, a file, or a symbolic link is refused. The project has no features on, a
-`.env` that holds a fresh `APP_KEY` (mode `0600`), a `.env.example`, a `.gitignore`, `app.py`,
+`.env` that holds a fresh `APP_KEY` (mode `0600`) and `DEBUG=true` (the local `.env` is for development;
+`DEBUG=true` turns on the GraphiQL playground, see [`run`](#run)), a `.env.example` (with `DEBUG`
+off), a `.gitignore`, `app.py`,
 `config/app.py` and empty `models/`, `actions/` and `policies/` packages.
 
 ```text
@@ -455,11 +457,16 @@ error line. An unreachable database does not stop the server from starting.
 
 ```text
 $ panther run --port 8123
+GraphiQL playground: http://127.0.0.1:8123/graphql
 [INFO] Starting granian (main PID: 81528)
 [INFO] Listening at: http://127.0.0.1:8123
 [INFO] Spawning worker-1 with PID: 81538
 [INFO] Started worker-1
 ```
+
+The `GraphiQL playground:` line is printed only when GraphiQL is on: `GRAPHQL_IDE` when set,
+otherwise `DEBUG` (which `panther new` sets in `.env`). Its host is the `--host` value, and `localhost`
+when you pass `0.0.0.0`.
 
 `panther run` speaks plain HTTP, with no TLS. `--host` and `--port` are the only server options it
 passes on. Bast serves `GET /health`, REST under `/api` and GraphQL at `/graphql`:

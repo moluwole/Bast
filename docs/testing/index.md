@@ -8,15 +8,24 @@ This page sets that up. The pages after it show what to assert:
 - [Auth, policies and tenancy](auth-and-tenancy.md): who is allowed, and what another organization sees.
 - [Jobs, mail and storage](jobs-mail-storage.md): the in-process queue, the memory mailer and a temporary disk.
 
-Every example in this section was run, as written, against the notes app from the
-[tutorial](../tutorial/index.md) with a few more actions (sharing a note by email, exporting it to
-a file). The suite is 60 tests and finishes in a few seconds.
+Every example in this section was run, as written, against the finished notes app from the
+[tutorial](../tutorial/index.md) (`examples/notes`): copy the files into its `tests/` folder (the
+tutorial's own [tests](../tutorial/testing.md) are already there) and run `pytest`. Where an example
+needs a file the app does not have, the page says so and gives it.
 
 ## Install the test tools
 
-```sh
-pip install pytest pytest-asyncio httpx
-```
+=== "venv"
+
+    ```sh
+    python -m pip install pytest pytest-asyncio httpx
+    ```
+
+=== "uv"
+
+    ```sh
+    uv pip install pytest pytest-asyncio httpx
+    ```
 
 `httpx` is not a dependency of Bast itself (only the optional Mailgun, Resend and SES mail
 transports use it), so install it for your tests. Use the same Bast extras your app uses, with
@@ -41,31 +50,29 @@ testpaths = tests
 
 ## Build the app with a factory
 
-Tests need to build the app with settings of their own. Give `app.py` a factory next to the
-module-level `app` that `panther run` serves:
+Tests need to build the app with settings of their own. The notes app's `app.py` already has a
+factory next to the module-level `app` that `panther run` serves (the tutorial wrote it for its
+[tests](../tutorial/testing.md)):
 
-```python
-# app.py
-from bast import Bast, Settings
-
-
-def create_app(settings: Settings | None = None, features: list[str] | None = None) -> Bast:
-    return Bast(modules=["models", "actions", "policies"], features=features, settings=settings)
-
-
-app = create_app()
+```python title="app.py"
+--8<-- "examples/notes/app.py"
 ```
 
 `Bast(settings=...)` takes explicit settings, and `Bast(features=[...])` takes the feature list in
-code instead of reading `config/app.py`, so a test chooses exactly what is on. An app given
-`features=` in code reads no `config/schedule.py`; pass `config_package="myapp.config"` as well if a
-test needs the schedule. `panther run` can serve the factory too:
-`panther --app app:create_app run`.
+code instead of reading `config/app.py`, so a test can choose exactly what is on (add a `features`
+parameter to the factory if you want that). An app given `features=` in code reads no
+`config/schedule.py`; pass `config_package="myapp.config"` as well if a test needs the schedule.
+`panther run` can serve the factory too: `panther --app app:create_app run`.
 
-!!! note "`app = create_app()` runs when `app.py` is imported"
-    That builds an app from the environment and `.env`. Tests should import `create_app` and call it
-    in a fixture, as below, and never depend on the module-level `app`. Settings that need a database
-    (`DATABASE_URL`) would otherwise have to be set when pytest collects the tests.
+Keep the `register_transport("outbox", ...)` line above the factory when you edit `app.py`: the notes
+app's `outbox` mailer needs it, and the mailers are built with the app.
+
+!!! warning "`app = create_app()` runs when `app.py` is imported"
+    That builds an app from the environment and `.env`, and on a checkout with neither it fails with
+    `ConfigurationError: DATABASE_URL is not set`. A test file that does `from app import create_app`
+    imports `app.py`, so the variables must be set **before** that import. The `conftest.py` below sets
+    them at the top, before any other import of the project. A real environment variable wins over
+    `.env`, so the import also never reads a developer's own database.
 
 ## One database per test
 
@@ -73,21 +80,27 @@ This `tests/conftest.py` builds a fresh app on a fresh SQLite file for every tes
 
 ```python
 # tests/conftest.py
-from collections.abc import AsyncIterator
-from pathlib import Path
+import os
 
-import httpx
-import pytest
-from pydantic import SecretStr
+# Before `app` is imported: importing it builds the app from the environment (see the warning above).
+os.environ["DATABASE_URL"] = "sqlite+aiosqlite:///:memory:"
+os.environ["APP_KEY"] = "test-key-at-least-32-bytes-long-xxxx"
+os.environ["QUEUE_DRIVER"] = "memory"
+os.environ["MAIL_MAILER"] = "memory"
 
-from bast import Bast, Settings
-from bast.mail import register_transport
-from bast.mail.transports.memory import MemoryTransport
-from bast.models import registry
+from collections.abc import AsyncIterator  # noqa: E402
+from pathlib import Path  # noqa: E402
 
-from app import create_app
+import httpx  # noqa: E402
+import pytest  # noqa: E402
+from pydantic import SecretStr  # noqa: E402
 
-FEATURES = ["database", "auth", "organizations", "audit", "jobs", "mail", "storage"]
+from bast import Bast, Settings  # noqa: E402
+from bast.mail import register_transport  # noqa: E402
+from bast.mail.transports.memory import MemoryTransport  # noqa: E402
+from bast.models import registry  # noqa: E402
+
+from app import create_app  # noqa: E402
 
 
 @pytest.fixture
@@ -107,8 +120,9 @@ async def app(tmp_path: Path, outbox: MemoryTransport) -> AsyncIterator[Bast]:
         queue_driver="memory",
         mail_mailer="memory",
         storage_root=str(tmp_path / "storage"),
+        app_url="http://notes.test",
     )
-    built = create_app(settings, features=FEATURES)
+    built = create_app(settings)
     async with built.database.engine.begin() as conn:
         await conn.run_sync(registry.metadata.create_all)
     try:
@@ -141,8 +155,9 @@ What each choice does:
 - **`mail_mailer="memory"`** and the `outbox` fixture keep every message in a list you can read.
 - **`engine.dispose()`** closes the connections, so no test holds the next test's file open.
 
-The `FEATURES` list is the notes app plus every feature its tests touch. A test that needs a
-different set builds its own app with another list. Building `Bast(...)` once per test is fine.
+The features are the ones in the app's `config/app.py` (database, auth, organizations, jobs, mail and
+storage). A test that needs a different set builds its own app with `Bast(features=[...])`, as
+[the mail tests](jobs-mail-storage.md#mail) do. Building `Bast(...)` once per test is fine.
 
 !!! tip "Also run the suite on the database you deploy to"
     SQLite is the quickest test database. It has one writer, and it compares strings differently from
@@ -191,18 +206,20 @@ definitions across tests.
 ```text
 notes/
 ├── app.py
-├── config/app.py
-├── models/  actions/  policies/
+├── config/
+├── models/  actions/  policies/  mailers/
 ├── pytest.ini
 └── tests/
     ├── __init__.py
     ├── conftest.py                 the app, client and outbox fixtures above
-    ├── helpers.py                  sign_up(): register a user, return the request headers
+    ├── helpers.py                  register(): register a user, return the request headers
+    ├── test_notes.py               the tutorial's end-to-end tests of the notes app
     ├── test_policies.py            plain functions: no app, no database
     ├── test_actions.py             actions through bast.run_action
     ├── test_http.py                REST and GraphQL through the client
     ├── test_auth_tenancy.py        401, 403, 404 and organization isolation
     ├── test_jobs_mail_storage.py   the queue, the outbox and a temporary disk
+    ├── test_quote.py               an external HTTP call replaced by a mock
     └── test_contracts.py           transport and disk contract suites
 ```
 
@@ -334,13 +351,14 @@ pytest -q
 ```
 
 ```text
-......................................................                   [100%]
-60 passed in 2.07s
+.......................................................................  [100%]
+71 passed in 2.09s
 ```
 
-That is the whole example suite: the files above and the three pages that follow. If pytest cannot
-import `app` or `models`, check that `pythonpath = .` is in the configuration and that you run
-`pytest` from the project directory.
+That is the notes app's own tests (the tutorial's `test_notes.py`) plus every file on these pages: the
+pages' `test_policies.py` replaces the tutorial's, and `test_contracts.py` counts for 34 of the 71. The
+time is from one run and will differ on your machine. If pytest cannot import `app` or `models`, check
+that `pythonpath = .` is in the configuration and that you run `pytest` from the project directory.
 
 ## Related
 

@@ -12,7 +12,7 @@ promise or a date. If a page elsewhere in these docs describes something as work
 | **Reports** (a feature for building and delivering reports) | Nothing. Write an action that returns the data, or a [scheduled job](../features/scheduling.md) that produces it. |
 | **Approval and OAuth for the tool door** (a pending-approval step for mutating tools, OAuth sign-in for MCP clients) | The [`mcp` feature](../features/mcp.md) serves marked actions as tools now; a mutating tool runs straight away, and a client uses a [personal MCP token](../features/mcp-tokens.md), an access token or an API key. See [AI safety](../ai-safety.md). |
 
-Only eight features exist: `database`, `auth`, `organizations`, `audit`, `jobs`, `mail`,
+Only nine features exist: `observability`, `database`, `auth`, `organizations`, `audit`, `jobs`, `mail`,
 `storage` and `mcp`.
 
 ## Not part of Bast
@@ -21,7 +21,6 @@ For each, the way to get the result today.
 
 | Bast does not have | Use instead |
 |---|---|
-| **CORS handling.** No CORS headers; a preflight request gets a 405. | Add Starlette's `CORSMiddleware` as request middleware, `Middleware(CORSMiddleware, ...)` (see [Middleware](../features/middleware.md#what-builds-on-this)), or answer preflight requests and add the headers at the proxy. |
 | **Rate limiting**, including on login, registration and password reset. | Limit at the proxy or load balancer, or write your own [middleware](../features/middleware.md). |
 | **Sessions and cookies.** | Bearer tokens: a short-lived access token and a rotating refresh token, or an API key. See [Auth](../features/auth.md). |
 | **OAuth or single sign-on.** | The `auth` feature has its own accounts (email and password) and API keys. Federated login is not provided. |
@@ -29,8 +28,6 @@ For each, the way to get the result today.
 | **Templating, views or static files.** Bast serves APIs. | Serve a frontend from your own server, in front of Bast. |
 | **Caching.** | Cache in your own code, or at the proxy. |
 | **Internationalisation.** Messages are in English. | Translate in your client. |
-| **Structured logging, metrics or tracing.** Bast uses Python's `logging`. | Configure handlers and formatters yourself. See [Logging and health checks](../deployment/observability.md). |
-| **A deep health check.** `GET /health` is liveness only. | Your own check; see [the health endpoint](../deployment/observability.md#the-health-endpoint). |
 
 ## Smaller limits
 

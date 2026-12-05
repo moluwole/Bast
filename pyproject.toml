@@ -40,9 +40,10 @@ mailgun = ["httpx>=0.28"]  # the mailgun mail transport
 resend = ["httpx>=0.28"]  # the resend mail transport
 ses = ["httpx>=0.28", "aiobotocore>=3.0"]  # the ses mail transport; aiobotocore resolves AWS credentials
 s3 = ["aiobotocore>=3.0"]  # the s3 storage disk (S3, DigitalOcean Spaces, Cloudflare R2, MinIO); aiobotocore pins an exact botocore
+otel = ["opentelemetry-api>=1.46,<2"]  # the observability feature: traces and metrics through the OpenTelemetry API (an SDK is the app's choice)
 mcp = ["mcp>=2.3,<3"]  # the mcp feature: the MCP tool door (the official MCP SDK)
 testing = ["httpx>=0.28", "pytest>=8", "pytest-asyncio>=1.0"]  # bast.testing: the TestClient (an in-process httpx client) and the pytest plugin
-all = ["Bast[postgres,sqlite,mysql,auth,jobs,mailgun,resend,ses,s3,mcp]"]
+all = ["Bast[postgres,sqlite,mysql,auth,jobs,mailgun,resend,ses,s3,otel,mcp]"]
 bench = ["fastapi>=0.115"]  # the benchmark apps (bench/run.sh, bench/ladder)
 docs = ["zensical>=0.1.5", "mkdocstrings[python]>=1.0", "sybil>=10.2"]  # the docs site (mkdocs.yml); the API reference is read from source
 dev = [
@@ -52,6 +53,7 @@ dev = [
     "pytest-xdist>=3.8",  # `pytest -n auto`: CI runs the suite across every CPU
     "httpx>=0.29",
     "pyright>=1.1.414",
+    "opentelemetry-sdk>=1.46,<2",  # the observability tests read spans and metrics from the SDK's in-memory exporters
 ]
 
 [project.scripts]
@@ -73,6 +75,10 @@ venv = ".venv"
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+filterwarnings = [
+    # FastAPI's own telemetry module imports `opentelemetry._logs`, which SDK 1.46 deprecates; not ours to fix
+    "ignore:The opentelemetry._logs module is deprecated:DeprecationWarning:fastapi.telemetry._api",
+]
 markers = [
     "live_mail: sends one real message through a provider sandbox; skipped unless its TEST_* variables are set",
     "s3: needs an S3-compatible service (MinIO); skipped unless TEST_S3_URL is set",

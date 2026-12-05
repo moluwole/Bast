@@ -11,10 +11,12 @@ the app for migrations):
    where the `jobs` feature reads `config/schedule.py` from. Features given in code without a
    `config_package` read no schedule (no file is imported from the working directory). `bast.modules.resolve` checks them (known names, dependencies, installed
    packages, the settings each module needs); any problem is a `ConfigurationError`, as is
-   `mcp_caller_steps` (the MCP door's own caller steps) without `mcp`. The settings then become the
-   process-wide settings. `middleware` and `action_middleware` are read the same
-   way, each independently: the given list (`[]` is none), else the same name in the config
-   package's `app.py` (nothing when features were given in code without a `config_package`).
+   `mcp_caller_steps` (the MCP door's own caller steps) without `mcp`. `middleware` and
+   `action_middleware` are read the same way, each independently: the given list (`[]` is none),
+   else the same name in the config package's `app.py` (nothing when features were given in code
+   without a `config_package`). The settings then become the process-wide settings, and the CORS
+   settings are checked (`bast.cors`): a bad `CORS_ALLOWED_ORIGINS` entry is a `ConfigurationError`
+   before anything is imported.
 3. The enabled modules' packages are imported (`bast.auth` registers the built-in account models,
    actions and policies), then every module in `modules`; a package is imported with all its
    submodules. Importing registers models, actions, policies and event handlers.
@@ -37,7 +39,10 @@ the app for migrations):
    is the outermost, and the features' are outside the app's (`Bast.middleware`). With none, the
    app is served exactly as without the middleware API. The action middleware is checked before
    anything is imported; the installed hooks' `action_middleware` becomes the features' then the
-   app's, run by every door around each action it runs.
+   app's, run by every door around each action it runs. With CORS on (`CORS_ALLOWED_ORIGINS` set),
+   `bast.cors.CorsLayer` is the first feature middleware, so the outermost of all: it answers
+   preflights (which reach no other middleware) and adds the CORS headers to every response, errors
+   included, on every door but `/mcp`. With it off there is no CORS entry.
 
 On startup the modules' lifespans (`Hooks.lifespans`) are entered; on shutdown they are exited (last
 first), then the modules' shutdown callbacks run (last registered first), then the database
@@ -65,6 +70,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from bast import actions, policies
 from bast.actions import ActionSpec, runs_with
 from bast.config import find_features, find_middleware
+from bast.cors import CorsLayer, cors_config
 from bast.doors import served
 from bast.errors import ConfigurationError
 from bast.graphql import PATH as GRAPHQL_PATH
@@ -118,7 +124,8 @@ class Bast:
     came from, or the one given; None when the features were given in code without one, and then
     no schedule is read."""
     middleware: tuple[Middleware, ...]
-    """The request middleware, outermost first: the features' (`Hooks.middleware`), then the app's."""
+    """The request middleware, outermost first: the features' (`Hooks.middleware`, CORS first when on), then
+    the app's."""
 
     def __init__(
         self,
@@ -149,6 +156,7 @@ class Bast:
         app_middleware = request_middleware(middleware or (), served_doors)
         self._action_entries = _action_middleware(action_middleware or ())
         configure_settings(self.settings)
+        cors = cors_config(self.settings)  # a bad CORS_ALLOWED_ORIGINS entry fails here, before any import
         self._database: Database | None = None
 
         import_packages(self.features)
@@ -171,6 +179,13 @@ class Bast:
         routes = self._routes()
 
         self._hooks = install_modules(self.features, self)
+        if cors is not None:
+            # CORS goes first, outermost, so a preflight is answered before any other middleware sees it
+            # and every response gets its headers. Observability's request middleware sits inside it, so a
+            # preflight gets no request id or span; to count preflights too, this line would have to put
+            # CORS after it. No `doors=`: CorsLayer skips /mcp itself, below any root_path, and passes
+            # the lifespan through.
+            self._hooks.middleware = (Middleware(CorsLayer, config=cors), *self._hooks.middleware)
         feature_middleware = request_middleware(self._hooks.middleware, served_doors)
         self._hooks.action_middleware = (*_action_middleware(self._hooks.action_middleware), *self._action_entries)
         self.middleware = (*feature_middleware, *app_middleware)
@@ -186,7 +201,7 @@ class Bast:
         asgi: ASGIApp = self._starlette
         for entry in reversed(feature_middleware):  # the last innermost, so the first is the outermost
             asgi = wrap(asgi, entry)
-        self._asgi = asgi
+        self._asgi: ASGIApp = asgi
 
     @property
     def database(self) -> "Database":

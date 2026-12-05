@@ -20,7 +20,7 @@ it is the exception itself.
 | `APP_KEY must be at least 32 bytes long` | Run `panther generate:key`, or set a longer `APP_KEY`. A shorter key is not accepted. |
 | `'jobs' needs REDIS_URL (or QUEUE_DRIVER=memory): set it in the environment or .env` | Set `REDIS_URL`, or use `QUEUE_DRIVER=memory` for tests and scripts. |
 | `invalid settings for database_lock_timeout (values withheld)` | A setting has an invalid value. The message names the setting and never the value. |
-| `Unknown feature 'databse': the features are database, auth, organizations, audit, jobs, mail, storage` | A misspelled feature name. (From the source; not run.) |
+| `Unknown feature 'databse': the features are observability, database, auth, organizations, audit, jobs, mail, storage, mcp` | A misspelled feature name. (From the source; not run.) |
 | `'auth' needs: pip install 'Bast[auth]'` | The feature's packages are not installed. Install the extra it names. (From the source; not run.) |
 
 Things to check when none of those match:
@@ -33,8 +33,9 @@ Things to check when none of those match:
   `DATABASE_URL is set but the 'database' feature is off: nothing will use it`.
 - **A database that is down does not stop the app.** `panther run` starts with an unreachable
   database. The failure appears per request, as a 500 and a log line from `bast.rest`. Check the logs
-  rather than `/health`, which does not test the database. See
-  [Logging and health checks](../deployment/observability.md).
+  rather than `/health`, which does not test the database (or, with the `observability` feature on,
+  `/ready`, which does). See
+  [Observability](../deployment/observability.md).
 - **SQL Server.** The server settings are checked at start; a database without
   `READ_COMMITTED_SNAPSHOT ON` is refused. See [Connect SQL Server](../how-to/connect-sql-server.md).
 
@@ -182,7 +183,7 @@ Work down this list:
 7. **Recurring jobs?** They are only queued while `panther scheduler` runs, and a worker still has to
    run them. `config/schedule.py has no entries: nothing to schedule` means the file is missing or empty.
 
-See [Jobs](../features/jobs.md) and [Logging and health checks](../deployment/observability.md#failed-jobs).
+See [Jobs](../features/jobs.md) and [Observability](../deployment/observability.md#failed-jobs).
 
 ## Mail is not sent
 
@@ -197,7 +198,7 @@ See [Jobs](../features/jobs.md) and [Logging and health checks](../deployment/ob
 - A password-reset mail that could not be queued is logged on `bast.auth`:
   `Could not queue the password reset mail: <class>`.
 
-Configure logging to see these lines: [Logging and health checks](../deployment/observability.md#configure-logging).
+Configure logging to see these lines: [Observability](../deployment/observability.md#configure-logging).
 
 ## Storage fails closed without an organization
 
@@ -243,4 +244,4 @@ anyone else, so set `APP_URL` to the public address.
 
 - [FAQ](faq.md)
 - [Troubleshooting the CLI](../cli/troubleshooting.md)
-- [Logging and health checks](../deployment/observability.md)
+- [Observability](../deployment/observability.md)

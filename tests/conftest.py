@@ -1,6 +1,7 @@
 import os
 import sys
 from collections.abc import AsyncIterator, Iterator
+from importlib import import_module
 from pathlib import Path
 from types import ModuleType
 from typing import Any, Final, cast
@@ -10,13 +11,13 @@ from pydantic import SecretStr
 from sqlalchemy import event
 from sqlalchemy.pool import Pool
 
-from bast.database import engine as bast_db
 from bast import settings as bast_settings
 from bast import actions, events, hooks, policies
 from bast import audit as _audit  # noqa: F401  # registers the built-in models and actions before any snapshot
 from bast import auth as _auth  # noqa: F401
 from bast import organizations as _organizations  # noqa: F401
 from bast.app import Bast
+from bast.database import engine as bast_db
 from bast.models import registry
 from bast.models.base import Model
 from bast.modules import install_modules
@@ -28,6 +29,8 @@ APP_PACKAGES: Final = ("tests.apps.", "bench.ladder.bast_rungs.")
 PROJECT_PACKAGES: Final = ("tests.", "bench.", "examples.")
 """The repository's own non-framework modules: the only ones besides Bast's that declare models, actions,
 policies or event handlers at import. `fresh_process` evicts every one of them first imported inside it."""
+
+jobs_runtime: Any = import_module("bast.jobs.runtime")  # `bast.jobs.runtime` the attribute is the function
 
 LOCK_TIMEOUT_MS: Final = 10_000
 """How long a statement may wait on a lock in the test suite on Postgres and SQL Server, which wait forever by default."""
@@ -146,13 +149,17 @@ def settings(monkeypatch: pytest.MonkeyPatch) -> bast_settings.Settings:
 @pytest.fixture(autouse=True)
 def installed_hooks() -> Iterator[None]:
     """Every test starts with no hooks installed (a kernel-only process), and hooks a test installs
-    (directly or by building a `Bast`) never leak into the next one."""
+    (directly or by building a `Bast`) never leak into the next one. The same for the job instruments the
+    `observability` feature sets on the jobs runtime."""
     saved = hooks.get_hooks()
+    saved_instruments = jobs_runtime.instruments
     hooks.install(hooks.Hooks())
+    jobs_runtime.set_instruments(None)
     try:
         yield
     finally:
         hooks.install(saved)
+        jobs_runtime.set_instruments(saved_instruments)
 
 
 class _FixtureApp:

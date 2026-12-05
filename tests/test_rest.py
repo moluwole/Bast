@@ -438,3 +438,27 @@ async def test_returned_user_never_includes_its_password_hash(client: httpx.Asyn
     body = response.json()
     assert body["email"] == "me@x.io"
     assert "password_hash" not in body and "argon2" not in response.text
+
+
+async def test_crud_create_and_update_enforce_max_length(client: httpx.AsyncClient) -> None:
+    """`field(max_length=...)` bounds the generated create and update input, not only the column:
+    one character over is a 422 validation_error on both, and exactly the limit is accepted."""
+    _, auth = await make_member("owner@shop.io")
+    too_long, at_limit = "x" * 201, "x" * 200
+
+    refused = await client.post("/api/customers", json={"name": too_long, "email": "a@x.io"}, headers=auth)
+    assert refused.status_code == 422, refused.text
+    assert refused.json()["error"]["code"] == "validation_error"
+    assert [d["loc"] for d in refused.json()["error"]["details"]] == [["name"]]
+
+    created = await client.post("/api/customers", json={"name": at_limit, "email": "a@x.io"}, headers=auth)
+    assert created.status_code == 201, created.text
+    customer_id = created.json()["id"]
+
+    patched = await client.patch(f"/api/customers/{customer_id}", json={"name": too_long}, headers=auth)
+    assert patched.status_code == 422, patched.text
+    assert patched.json()["error"]["code"] == "validation_error"
+    assert [d["loc"] for d in patched.json()["error"]["details"]] == [["name"]]
+
+    unchanged = await client.get(f"/api/customers/{customer_id}", headers=auth)
+    assert unchanged.json()["name"] == at_limit

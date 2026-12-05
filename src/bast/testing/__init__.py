@@ -12,8 +12,23 @@ if TYPE_CHECKING:
     from bast.testing.acting import TestApiKey
     from bast.testing.client import TestClient
     from bast.testing.doors import doors_for
+    from bast.testing.factories import Factory, Sequence, SubFactory, reset_all_sequences
 
-__all__ = ["ALL_DOORS", "Result", "TestApiKey", "TestClient", "Via", "doors_for", "status_for"]
+__all__ = [
+    "ALL_DOORS",
+    "Factory",
+    "Result",
+    "Sequence",
+    "SubFactory",
+    "TestApiKey",
+    "TestClient",
+    "Via",
+    "doors_for",
+    "reset_all_sequences",
+    "status_for",
+]
+
+_FACTORY_NAMES = ("Factory", "Sequence", "SubFactory", "reset_all_sequences")
 
 
 def __getattr__(name: str) -> Any:
@@ -29,4 +44,8 @@ def __getattr__(name: str) -> Any:
         from bast.testing.doors import doors_for
 
         return doors_for
+    if name in _FACTORY_NAMES:
+        from bast.testing import factories
+
+        return getattr(factories, name)
     raise AttributeError(f"module 'bast.testing' has no attribute {name!r}")

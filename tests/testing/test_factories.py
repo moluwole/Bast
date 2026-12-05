@@ -1,0 +1,173 @@
+"""Model factories: build and create records with sequences, sub-factories and callable defaults."""
+
+from decimal import Decimal
+
+import pytest
+
+import bast
+from bast.database.engine import Database
+from bast.organizations.models import Organization
+from bast.testing.factories import Factory, Sequence, SubFactory, reset_all_sequences
+from tests.support.shop_models import Country, Customer, Order
+
+
+class CustomerFactory(Factory[Customer]):
+    name = Sequence(lambda n: f"Customer {n}")
+    email = lambda f: f"{f['name'].lower().replace(' ', '.')}@example.test"  # noqa: E731
+    nickname = None
+
+
+class OrderFactory(Factory[Order]):
+    customer = SubFactory(CustomerFactory)
+    total = Decimal("10.00")
+
+
+class CountryFactory(Factory[Country]):
+    name = Sequence(lambda n: f"Country {n}")
+    code = Sequence(lambda n: f"C{n}")
+
+
+@pytest.fixture(autouse=True)
+def fresh_sequences() -> None:
+    reset_all_sequences()
+
+
+async def make_org(name: str = "acme") -> int:
+    async with bast.context(actor=bast.system("test"), org=None):
+        org = Organization(name=name, slug=name)
+        await org.save()
+        return org.id
+
+
+def test_build_is_unsaved_with_defaults() -> None:
+    customer = CustomerFactory.build()
+    assert isinstance(customer, Customer)
+    assert customer.id is None
+    assert customer.name == "Customer 1"
+    assert customer.email == "customer.1@example.test"
+    assert CustomerFactory.build(name="Ada").name == "Ada"
+
+
+def test_sequence_increments_and_resets() -> None:
+    assert [CustomerFactory.build().name for _ in range(3)] == ["Customer 1", "Customer 2", "Customer 3"]
+    CustomerFactory.reset_sequences()
+    assert CustomerFactory.build().name == "Customer 1"
+    CustomerFactory.build()
+    reset_all_sequences()
+    assert CustomerFactory.build().name == "Customer 1"
+    assert CountryFactory.build().name == "Country 1"  # counts per factory class
+
+
+async def test_create_saves_in_org(database: Database) -> None:
+    org = await make_org()
+    customer = await CustomerFactory.create(org=org, nickname="ace")
+    assert customer.id is not None
+    assert customer.organization_id == org  # type: ignore[attr-defined]
+    async with bast.context(actor=bast.system("test"), org=org):
+        found = await Customer.find_or_fail(customer.id)
+    assert (found.name, found.nickname) == ("Customer 1", "ace")
+
+
+async def test_create_accepts_an_organization_instance(database: Database) -> None:
+    async with bast.context(actor=bast.system("test"), org=None):
+        organization = Organization(name="Inst", slug="inst")
+        await organization.save()
+    customer = await CustomerFactory.create(org=organization)
+    assert customer.organization_id == organization.id  # type: ignore[attr-defined]
+
+
+async def test_global_model_needs_no_org(database: Database) -> None:
+    country = await CountryFactory.create()
+    assert country.id is not None
+
+
+async def test_subfactory_creates_parent_and_sets_id(database: Database) -> None:
+    org = await make_org()
+    order = await OrderFactory.create(org=org)
+    assert order.customer_id is not None
+    async with bast.context(actor=bast.system("test"), org=org):
+        parent = await Customer.find_or_fail(order.customer_id)
+    assert parent.name == "Customer 1"
+
+    other = await CustomerFactory.create(org=org)
+    again = await OrderFactory.create(org=org, customer_id=other.id)
+    assert again.customer_id == other.id
+    assert CustomerFactory.build().name == "Customer 3"  # the override created no parent
+
+    overridden = await OrderFactory.create(org=org, customer=other)
+    assert overridden.customer_id == other.id
+
+
+def test_subfactory_build_sets_the_relation_unsaved() -> None:
+    order = OrderFactory.build()
+    assert order.id is None
+    assert order.customer.id is None
+    assert order.customer.name == "Customer 1"
+    custom = OrderFactory.build(customer=CustomerFactory.build(name="Zed"))
+    assert custom.customer.name == "Zed"
+
+
+def test_subfactory_overrides_reach_the_parent() -> None:
+    class VipOrderFactory(Factory[Order]):
+        customer = SubFactory(CustomerFactory, name="Vip")
+        total = Decimal("1")
+
+    assert VipOrderFactory.build().customer.name == "Vip"
+
+
+def test_callable_default_sees_earlier_fields() -> None:
+    seen: list[dict[str, object]] = []
+
+    class SpyFactory(Factory[Customer]):
+        name = "Grace"
+        email = lambda f: f"{f['name']}@x.test"  # noqa: E731
+        nickname = lambda f: seen.append(dict(f)) or f["email"]  # noqa: E731
+
+    customer = SpyFactory.build()
+    assert customer.email == "Grace@x.test"
+    assert customer.nickname == "Grace@x.test"
+    assert seen == [{"name": "Grace", "email": "Grace@x.test"}]
+    assert SpyFactory.build(name="Lin").email == "Lin@x.test"  # an override feeds later callables
+
+    class Probe(Factory[Customer]):
+        name = lambda f: type(f).__name__  # noqa: E731
+        email = "e"
+
+    assert Probe.build().name == "mappingproxy"  # read-only
+
+
+def test_unknown_attribute_fails_at_class_definition() -> None:
+    with pytest.raises(TypeError, match="colour"):
+
+        class BadFactory(Factory[Customer]):
+            colour = "red"
+
+    with pytest.raises(TypeError, match="colour"):
+        CustomerFactory.build(colour="red")
+
+    with pytest.raises(TypeError, match="not a relation"):
+
+        class NotRelation(Factory[Customer]):
+            name = SubFactory(CustomerFactory)
+
+
+async def test_org_scoped_model_without_org_raises(database: Database) -> None:
+    with pytest.raises(ValueError, match=r"Customer belongs to an organization: pass org="):
+        await CustomerFactory.create()
+
+
+async def test_create_batch(database: Database) -> None:
+    org = await make_org()
+    customers = await CustomerFactory.create_batch(3, org=org, nickname="b")
+    assert [c.name for c in customers] == ["Customer 1", "Customer 2", "Customer 3"]
+    assert len({c.id for c in customers}) == 3
+    assert all(c.nickname == "b" for c in customers)
+
+
+def test_names_are_exported_lazily() -> None:
+    import bast.testing
+
+    assert bast.testing.Factory is Factory
+    assert bast.testing.Sequence is Sequence
+    assert bast.testing.SubFactory is SubFactory
+    assert bast.testing.reset_all_sequences is reset_all_sequences

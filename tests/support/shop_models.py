@@ -3,12 +3,12 @@
 from decimal import Decimal
 from typing import Literal, assert_type
 
-from bast import HasMany, Model
+from bast import HasMany, Model, field
 from bast.models.query import Page, Query
 
 
 class Customer(Model):
-    name: str
+    name: str = field(max_length=200)  # bounded: generated create/update must enforce it
     email: str
     nickname: str | None = None
     organization_id: int  # optional typing-only declaration of the generated tenant column

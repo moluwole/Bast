@@ -23,7 +23,13 @@ _InputDecimal = Annotated[Decimal, Field(max_digits=DECIMAL_PRECISION, decimal_p
 _OutputDecimal = Annotated[Decimal, PlainSerializer(_decimal_to_str, return_type=str, when_used="json")]
 
 
-def _input_type(spec: FieldSpec) -> Any:
+def input_type(spec: FieldSpec) -> Any:
+    """The annotation a client-sent value of this field is validated against, in every generated input.
+
+    Shared by `Model.input_model()` and the generated CRUD actions (`bast.crud`), so the two never
+    disagree: a bounded `str` carries its `max_length`, a `Decimal` the column's precision and
+    scale, a `datetime` must be timezone-aware.
+    """
     tp: Any = spec.python_type
     if tp is Decimal:
         tp = _InputDecimal
@@ -54,7 +60,7 @@ def build_input_model(model: type["Model"], *, partial: bool) -> type[BaseModel]
             default = None
         else:
             default = ...
-        fields[spec.name] = (_input_type(spec), default)
+        fields[spec.name] = (input_type(spec), default)
     suffix = "Patch" if partial else "Input"
     built = create_model(f"{model.__name__}{suffix}", __config__=ConfigDict(extra="forbid"), **fields)
     setattr(built, MODEL_TAG, model)  # the way back to `model`, for audit redaction of its hidden fields

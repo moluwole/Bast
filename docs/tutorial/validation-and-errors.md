@@ -243,12 +243,11 @@ An exception that is not one of Bast's errors is a bug as far as the caller is c
 `500 internal_error` with the message `Internal server error`, and the details go to your server log
 (see [Errors](../actions.md#errors)).
 
-!!! warning "The generated `PATCH` checks types only"
-    `PATCH /api/notes/{id}` takes any string as a title, including an empty one: it checks that
-    `title` is a string and nothing more. A model field's `max_length` sets the column's length;
-    when this page was written, the generated create and update did not refuse text longer than
-    it, so do not rely on it to reject input over REST or GraphQL. A rule that matters belongs in
-    an action, as in `CreateNote`. To apply the same rules to edits, take `update` out of `Note`'s
+!!! warning "The generated `PATCH` checks types and lengths only"
+    `PATCH /api/notes/{id}` takes any string as a title, including an empty one. The generated
+    create and update check each field's type and refuse text longer than its `max_length`, with
+    `422 validation_error`, but `Note.title` has no `max_length`, and no model field can say "not
+    blank". A rule like that belongs in an action, as in `CreateNote`. To apply the same rules to edits, take `update` out of `Note`'s
     `expose` and write an action of your own.
 
 ## The notes app so far

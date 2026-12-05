@@ -9,7 +9,6 @@ table's AUTOINCREMENT and its id counter, finds the table it copies only when it
 is, and warns when it cannot.
 """
 
-import logging
 from typing import Any
 
 import pytest
@@ -148,25 +147,62 @@ LONG = SHORT + "b"
 
 @pytest.mark.parametrize(("short_flag", "long_flag"), [("AUTOINCREMENT", ""), ("", "AUTOINCREMENT")])
 def test_a_cut_temp_name_matching_two_tables_carries_nothing_and_warns(
-    short_flag: str, long_flag: str, caplog: pytest.LogCaptureFixture
+    short_flag: str, long_flag: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Two tables share the 37 characters left of the cut name: neither's setting is taken for the other."""
+    """Two tables share the 37 characters left of the cut name: neither's setting is taken for the other.
+
+    The warning goes to stderr (as `warn_before_ddl`'s does, so no logging setup can hide it) and names
+    both tables it could be, not only the cut temp name."""
     with create_engine("sqlite://").begin() as conn:
         conn.execute(text(f"CREATE TABLE {SHORT} (id INTEGER NOT NULL PRIMARY KEY {short_flag}, a VARCHAR)"))
         conn.execute(text(f"CREATE TABLE {LONG} (id INTEGER NOT NULL PRIMARY KEY {long_flag}, a VARCHAR)"))
-        with caplog.at_level(logging.WARNING, logger="bast.models.migrate"):
-            sql = _rebuilt_sql(conn, LONG)
+        sql = _rebuilt_sql(conn, LONG)
     assert "AUTOINCREMENT" not in sql.upper()
-    assert any(
-        "_alembic_tmp_" + SHORT in record.getMessage() and "AUTOINCREMENT" in record.getMessage()
-        for record in caplog.records
-    )
+    warning = capsys.readouterr().err
+    assert repr(SHORT) in warning
+    assert repr(LONG) in warning
+    assert "AUTOINCREMENT" in warning
 
 
-def test_a_temp_table_without_an_original_warns(caplog: pytest.LogCaptureFixture) -> None:
-    with create_engine("sqlite://").begin() as conn, caplog.at_level(logging.WARNING, logger="bast.models.migrate"):
+def test_a_temp_table_without_an_original_warns(capsys: pytest.CaptureFixture[str]) -> None:
+    with create_engine("sqlite://").begin() as conn:
         Table("_alembic_tmp_gone", MetaData(), Column("id", Integer, primary_key=True)).create(conn)
-    assert any("_alembic_tmp_gone" in record.getMessage() for record in caplog.records)
+    warning = capsys.readouterr().err
+    assert "'gone'" in warning
+    assert "AUTOINCREMENT" in warning
+
+
+@pytest.mark.parametrize(
+    "ddl",
+    [
+        "CREATE TABLE x (id INTEGER PRIMARY KEY /* the key */ AUTOINCREMENT, a VARCHAR)",
+        "CREATE TABLE x (id INTEGER, a VARCHAR, PRIMARY KEY (id AUTOINCREMENT))",
+    ],
+)
+def test_an_autoincrement_spelling_not_recognised_warns(ddl: str, capsys: pytest.CaptureFixture[str]) -> None:
+    """SQLite accepts these forms; Bast does not carry them over, but it says so instead of staying silent."""
+    with create_engine("sqlite://").begin() as conn:
+        conn.execute(text(ddl))
+        _rebuilt_sql(conn, "x")
+    warning = capsys.readouterr().err
+    assert "'x'" in warning
+    assert "AUTOINCREMENT" in warning
+
+
+def test_a_plain_table_warns_about_nothing(capsys: pytest.CaptureFixture[str]) -> None:
+    with create_engine("sqlite://").begin() as conn:
+        conn.execute(text("CREATE TABLE x (id INTEGER NOT NULL PRIMARY KEY, autoincrement_note VARCHAR)"))
+        _rebuilt_sql(conn, "x")
+    assert capsys.readouterr().err == ""
+
+
+def test_a_text_key_that_mentions_autoincrement_still_rebuilds() -> None:
+    """The keyword pattern inside a string default on a table that cannot be AUTOINCREMENT: no counter to copy."""
+    with create_engine("sqlite://").begin() as conn:
+        conn.execute(text("CREATE TABLE t (code TEXT PRIMARY KEY, note TEXT DEFAULT 'primary key autoincrement')"))
+        conn.execute(text("INSERT INTO t (code) VALUES ('a')"))
+        _rebuilt_sql(conn, "t")
+        assert conn.execute(text("SELECT count(*) FROM t")).scalar_one() == 1
 
 
 def test_a_column_named_autoincrement_does_not_add_it() -> None:

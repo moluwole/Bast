@@ -99,12 +99,13 @@ $ panther generate:key --force
 Application key set in .env
 ```
 
-Replacing a key in a running system has consequences: see
-[Configuration and secrets](../deployment/configuration.md#rotating-app_key).
+`--force` keeps no copy of the old key, so everything it signed is refused. To change the key of a
+running system, use [`key:rotate`](#keyrotate), which can keep the old key until you are done with it:
+see [Rotating `APP_KEY`](../deployment/configuration.md#rotating-app_key).
 
 ## `key:rotate`
 
-Rotate `APP_KEY` in `./.env`: stage a new key, promote it, or replace a leaked one.
+Change `APP_KEY` in `./.env`: stage a new key, promote it, or replace a leaked one.
 
 ```text
 panther key:rotate [--stage | --leaked]
@@ -113,19 +114,65 @@ panther key:rotate [--stage | --leaked]
 | Option | Default | Meaning |
 |---|---|---|
 | `--stage` | off | Write a new key to `APP_KEY_NEXT`. `APP_KEY` stays as it is. Refused when a key is already staged. |
-| `--leaked` | off | Replace `APP_KEY` at once and do not keep the old key: it is removed from `APP_KEY_PREVIOUS` and any staged key is cleared. Cannot be combined with `--stage`. |
+| `--leaked` | off | Replace `APP_KEY` at once and do not keep the old key. It is removed from `APP_KEY_PREVIOUS` if it was listed there, and any staged key is cleared. Cannot be combined with `--stage`. |
 
-**Needs no feature**, and does not load your app. It edits `.env` in the current directory only, keeps
-the file's mode, and refuses (leaving the file untouched) when `.env` is missing or has no `APP_KEY`.
-When `APP_KEY` is set in the environment rather than in `.env`, it says the keys live in the
-environment and writes nothing: set them there yourself. Panther never prints a key.
+**Needs no feature**, and does not load your app. It edits `.env` in the current directory only,
+and Panther never prints a key. It refuses, and leaves the file untouched, when `.env` is missing or
+has no `APP_KEY`. The new key is 48 random bytes in URL-safe base64, the same as
+[`generate:key`](#generatekey) writes.
 
-With no option it promotes: the staged `APP_KEY_NEXT` becomes `APP_KEY`, the old `APP_KEY` goes to the
-front of `APP_KEY_PREVIOUS`, and `APP_KEY_NEXT` is cleared. It is refused when nothing is staged.
-Each form prints the steps that follow: after `--stage`, restart every process (staggered is fine),
-then run `panther key:rotate`; after a promotion, restart every process (staggered is fine), then run
-`panther key:reseal` and `panther key:status`; after `--leaked`, stop every process and restart them
-together, then review parked jobs with `panther jobs:failed` and `panther jobs:reseal JOB_ID`.
+The three forms are the steps of the two flows in [Rotating
+`APP_KEY`](../deployment/configuration.md#rotating-app_key). Each prints what to do next.
+
+**`--stage`** is step one of a planned rotation:
+
+```text
+$ panther key:rotate --stage
+New key staged in .env as APP_KEY_NEXT.
+Next: restart every process (staggered is fine), then run `panther key:rotate`.
+```
+
+**With no option** it promotes the staged key. `APP_KEY_NEXT` becomes `APP_KEY`, the old `APP_KEY` goes
+to the front of `APP_KEY_PREVIOUS`, and `APP_KEY_NEXT` is cleared:
+
+```text
+$ panther key:rotate
+Staged key promoted to APP_KEY in .env; the old key moved to APP_KEY_PREVIOUS.
+Next: restart every process (staggered is fine), then run `panther key:reseal`, then `panther key:status`.
+```
+
+**`--leaked`** replaces the key in one step, for a key that has been exposed. Only the current
+`APP_KEY` is dropped: other keys in `APP_KEY_PREVIOUS` stay listed.
+
+```text
+$ panther key:rotate --leaked
+APP_KEY replaced in .env; the old key was not kept.
+Next: stop every process and restart them together, then run `panther jobs:failed` and `panther jobs:reseal JOB_ID` to review parked jobs.
+```
+
+The refusals:
+
+```text
+$ panther key:rotate --stage          # no .env, or no APP_KEY in it
+Error: No APP_KEY in ./.env to rotate; run `panther generate:key` first.
+$ panther key:rotate                  # nothing staged
+Error: No key is staged; run `panther key:rotate --stage` first.
+$ panther key:rotate --stage          # a key is already staged
+Error: A key is already staged in APP_KEY_NEXT; run `panther key:rotate` to promote it.
+$ panther key:rotate --stage --leaked
+Error: --stage and --leaked cannot be used together.
+```
+
+When `APP_KEY` is set in the real environment and not in `.env`, it writes nothing and says so. Make
+the same changes in your process manager or secret store: see [When the keys are real environment
+variables](../deployment/configuration.md#when-the-keys-are-real-environment-variables).
+
+```text
+$ panther key:rotate --stage          # APP_KEY set in the environment
+Error: APP_KEY is set in the environment, not in .env: this deployment's keys live in the environment, so key:rotate cannot edit them. Set APP_KEY, APP_KEY_NEXT and APP_KEY_PREVIOUS there yourself.
+```
+
+Every output above was run for this page.
 
 ## `create:model`
 
@@ -678,16 +725,26 @@ panther jobs:retry JOB_ID
 | `JOB_ID` | The id from [`jobs:failed`](#jobsfailed). An id that starts with `-` works as it is; you do not need `--`. |
 
 It takes no options. **Needs the `jobs` feature, with `QUEUE_DRIVER=redis`.** Fix the cause of the
-failure first, or the job will park again. A job parked as `EnvelopeRejected`, or one no configured
-key verifies, is refused: review it with [`jobs:reseal`](#jobsreseal). On success it prints
-`Queued JOB_ID again with its attempts reset`. An id that is not parked is an error:
+failure first, or the job will park again. If a staged or previous key signed the job, it is
+re-signed with `APP_KEY` first. On success it prints `Queued JOB_ID again with its attempts reset`.
+
+It will not queue a job parked as `EnvelopeRejected`, or any job that no configured key verifies.
+Anyone who held a leaked key could have written such a job, so queueing it unseen could run a
+forgery. It says so, and leaves the job parked. Review it with [`jobs:reseal`](#jobsreseal):
+
+```text
+Error: Job JOB_ID was refused for its signature, or no configured key verifies it: it was not queued again. Review it with `panther jobs:reseal JOB_ID`
+```
+
+If the job changed while it was being re-signed, it is not queued, and the error says to check
+`panther jobs:failed` and try again. An id that is not parked is an error:
 
 ```text
 Error: No parked job with that id
 ```
 
 !!! note "Not run for this page"
-    Both messages above come from the source. The refusals for the memory driver and an
+    The messages above come from the source. The refusals for the memory driver and an
     unreachable Redis are the same as for `jobs:failed`, and the unreachable case was run:
 
 ```text
@@ -713,34 +770,53 @@ panther jobs:reseal JOB_ID [--yes] [--old-key-stdin]
 | `--old-key-stdin` | off | For a `mail.send` job, read the old `APP_KEY` from the first line of standard input instead of a hidden prompt. |
 
 **Needs the `jobs` feature, with `QUEUE_DRIVER=redis`.** This is the way back for jobs refused after
-a leaked key was replaced ([`key:rotate --leaked`](#keyrotate)): the old key is configured nowhere,
+a leaked key was replaced ([`key:rotate --leaked`](#keyrotate)). The old key is configured nowhere,
 so whatever it signed is parked as `EnvelopeRejected`, and [`jobs:retry`](#jobsretry) refuses it.
 Anyone who held the leaked key could have written such a job, so this command shows it first and
 re-signs it only once you confirm.
 
-It prints the job's id, name, queue, when it was queued, its attempts and why it was parked, then
-the actor and organization the job claims, marked `(unverified)`, and the names of its inputs, never
-their values. Control characters in what it shows are printed as `?`. It then asks
-`Re-sign with the current key and queue it again?` (default no). Only a yes re-signs the job and
-queues it again, with its attempts reset. A no, or no answer, leaves it parked as it was.
+It prints what the job is, then asks before it changes anything:
+
+```text
+Job: 7f3c...
+Name: reports.build
+Queue: default
+Enqueued at: 2026-12-05T09:14:02Z
+Attempts: 1
+Parked as: failed EnvelopeRejected
+Actor (unverified): user:12
+Organization (unverified): 3
+Inputs (names only): month, report_id
+No configured key verifies this job: what it claims may be forged (anyone who held the old key could have written it). Queue it again only if you expected exactly this job
+Re-sign with the current key and queue it again? [y/N]:
+```
+
+The actor and organization come from the stored envelope, which nobody has verified, so they are
+marked `(unverified)`. Only the names of the job's inputs are shown, never their values. Control
+characters in what it prints become `?`. Only a yes re-signs the job and queues it again, with its
+attempts reset, and then it prints `Re-signed JOB_ID with APP_KEY and queued it again`. A no, or no
+answer, leaves it parked, unchanged.
 
 A `mail.send` job's message was encrypted with the leaked key too. The command asks for the old
 `APP_KEY` with a hidden prompt, uses it for this run only, and never prints or stores it
-(surrounding spaces and the final newline are dropped). It then shows the message's recipients
-(to, cc and bcc) and subject, marked `(unverified)`, never its body, and encrypts the message again
-with `APP_KEY`. A key that does not open the message stops the command, and nothing is changed.
-Without the old key the mail job cannot be resealed. With no terminal, pass the key on standard
-input with `--old-key-stdin`, so it is never in the command line or your shell history, for example
+(surrounding spaces and the final newline are dropped). It then adds two lines, marked
+`(unverified)`: `Recipients` (to, cc and bcc) and `Subject`. It never shows the body. After you
+confirm, it encrypts the message again with `APP_KEY`. A key that does not open the message stops
+the command, and nothing is changed. Without the old key the mail job cannot be resealed.
+
+With no terminal, pass the key on standard input with `--old-key-stdin`, so it is never in the
+command line or your shell history, for example
 `panther jobs:reseal JOB_ID --old-key-stdin < old-key.txt`. Without either, the command stops
 rather than wait for a key.
 
-What is re-signed is exactly what was shown: if the job changed while you reviewed it, nothing is
-queued and the command says so. Run it again to review the job as it is now. An id that is not
+What is re-signed is exactly what was shown. If the job changed while you reviewed it, nothing is
+queued and the command says so; run it again to review the job as it is now. An id that is not
 parked is an error. A parked job that a configured key already verifies can be resealed too, after
-the same confirmation. The command says that [`jobs:retry`](#jobsretry) would also queue it.
+the same confirmation: the command then says that [`jobs:retry`](#jobsretry) would also queue it.
 
 !!! note "Not run for this page"
-    The messages above come from the source and the tests, not from a run against a real queue.
+    The example and messages above come from the source and the tests, not from a run against a
+    real queue. The id, name, times and names are made up.
 
 ## `key:status`
 
@@ -750,16 +826,35 @@ Report what in the queue still needs a staged or previous `APP_KEY`, after a rot
 panther key:status
 ```
 
-It takes no options. **Needs the `jobs` feature, with `QUEUE_DRIVER=redis`.** It prints counts,
-never a key: whether a key is staged, how many previous keys are configured, how many stored jobs
-(ready, delayed, in flight or parked) are signed with `APP_KEY`, how many still need a previous key
-(waiting or parked, and in flight, counted apart), and how many no configured key verifies (they
-are refused when they run; review them with `jobs:failed`). A `mail.send` job whose message is still
-sealed with an old key counts as needing it. When no job needs a previous key it prints
-`Safe to remove APP_KEY_PREVIOUS from the queue's side`; otherwise it says to run
-[`key:reseal`](#keyreseal) and check again. Either way it ends with a reminder: access tokens
-(`ACCESS_TOKEN_TTL`) and storage links (up to 7 days) signed with the old key also need it until
-they expire.
+It takes no options. **Needs the `jobs` feature, with `QUEUE_DRIVER=redis`.** It prints counts and
+never a key. Run it after [`key:reseal`](#keyreseal), to see whether the old key can go:
+
+```text
+Staged key: no
+Previous keys: 1
+Jobs signed with APP_KEY: 42
+Jobs that need a previous key (ready, delayed or parked): 0
+Jobs that need a previous key (in flight): 0
+Jobs no configured key verifies: 0
+Safe to remove APP_KEY_PREVIOUS from the queue's side
+Also wait until access tokens signed with an old key have expired (900 seconds, ACCESS_TOKEN_TTL) and no storage link it signed is still needed (they last up to 7 days) before removing it
+```
+
+- `Jobs that need a previous key` counts jobs a staged or previous key signed. A `mail.send` job
+  counts too when its message is still sealed with an old key. Jobs a worker holds right now are
+  counted on their own line.
+- `Jobs no configured key verifies` are refused when they run, whichever keys you keep. After a leak,
+  these are the jobs to review with [`jobs:failed`](#jobsfailed) and [`jobs:reseal`](#jobsreseal).
+- While any job still needs a previous key, the safe line is replaced by `Not yet: run `panther
+  key:reseal` (a job in flight moves to APP_KEY when it is retried or finishes), then `panther
+  key:status` again`.
+
+"Safe" speaks for the queue only. The last line is there because access tokens and storage links
+signed with the old key also need it until they expire. The seconds are your `ACCESS_TOKEN_TTL`
+(the number above is an example).
+
+!!! note "Not run for this page"
+    The example comes from the source, not from a run against a real queue. The counts are made up.
 
 ## `key:reseal`
 
@@ -769,12 +864,27 @@ Re-sign with `APP_KEY` every waiting or parked job a previous key signed.
 panther key:reseal
 ```
 
-It takes no options. **Needs the `jobs` feature, with `QUEUE_DRIVER=redis`.** For a `mail.send` job
-it also re-encrypts the queued message with `APP_KEY` first. Each job is written back only if
-nobody took or changed it in the meantime; one that was is counted as skipped. Jobs in flight are
-left alone (the worker re-signs one it retries or parks), and so are jobs no configured key
-verifies: they are left for review. It prints three counts, `Resealed`, `Skipped` and
-`Left for review`. Running it again reseals nothing more.
+It takes no options. **Needs the `jobs` feature, with `QUEUE_DRIVER=redis`.** Run it after you
+promote a key. It moves every ready, delayed or parked job that a staged or previous key signed to
+`APP_KEY`. For a `mail.send` job it also encrypts the queued message again with `APP_KEY` first.
+
+```text
+Resealed: 42
+Skipped (taken or changed meanwhile, or a mail message no key opens): 0
+Left for review (no configured key verifies them): 0
+```
+
+- Each job is written back only if nobody took or changed it in the meantime. One that was is
+  counted as skipped, and so is a mail message no configured key opens. Run the command again.
+- Jobs in flight are left alone: the worker re-signs one when it retries or parks it.
+- Jobs no configured key verifies are left for review, never re-signed in bulk. After a leak, use
+  [`jobs:reseal`](#jobsreseal) for them.
+- It never prints a key, a signature or a message. Running it again reseals nothing more.
+
+Access tokens and storage links are not re-signed: they run out on their own.
+
+!!! note "Not run for this page"
+    The example comes from the source, not from a run against a real queue. The counts are made up.
 
 ## Related
 

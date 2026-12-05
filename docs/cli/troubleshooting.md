@@ -348,8 +348,9 @@ built-in mail transports are `console`, `memory`, `smtp`, `mailgun`, `resend`, `
 Error: APP_KEY is already set in .env; pass --force to replace it (this invalidates tokens).
 ```
 
-**Fix.** Pass `--force` only if you mean to replace the key. Read
-[rotating `APP_KEY`](../deployment/configuration.md#rotating-app_key) first.
+**Fix.** `--force` replaces the key and keeps no copy of the old one, so what it signed is refused. To
+change a key in a running system, use [`key:rotate`](commands.md#keyrotate) instead: see
+[rotating `APP_KEY`](../deployment/configuration.md#rotating-app_key).
 
 ## The server
 

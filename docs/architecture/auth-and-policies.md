@@ -174,7 +174,9 @@ Read these as a map of where to be careful, not as a security review.
   still resolved, and the action runs in no organization. It still runs `handle`: do not return
   records from a public action unless you mean to.
 - **APP_KEY is the root secret.** It signs access tokens, and it signs and seals queued jobs and sealed
-  mail ([jobs](jobs.md)). Rotating it invalidates every outstanding access token and every queued job.
+  mail ([jobs](jobs.md)). Access tokens are signed with a key derived from it (`bast.auth`). A planned rotation keeps tokens
+  and queued jobs valid; replacing a leaked key refuses what it signed
+  ([Rotating `APP_KEY`](../deployment/configuration.md#rotating-app_key)).
 - **Audit entries redact by name.** A secret in an input field that is not marked `hidden` and has an
   unlisted name is stored as sent ([pipeline](action-pipeline.md#what-an-entry-holds)).
 - **Error messages of 5xx are hidden,** so an exception cannot leak a value to a client

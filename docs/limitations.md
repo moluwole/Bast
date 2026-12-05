@@ -76,7 +76,7 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
   reveals whether an email is already registered.
 - No cookies or sessions, no email verification, no OAuth or single sign-on, no multi-factor
   authentication. See [Not in Bast yet](project/not-yet.md).
-- Rotating `APP_KEY` invalidates every outstanding access token.
+- Replacing a leaked `APP_KEY` refuses every access token it signed (clients refresh). A planned rotation does not: see [Rotating `APP_KEY`](deployment/configuration.md#rotating-app_key).
 - Policies can answer "may this actor touch this record?" only. They get neither the input values nor the
   request. Check input-dependent rules in `handle`.
 
@@ -88,8 +88,8 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
   serves by default) and retried; the queued message is encrypted with a key from `APP_KEY` (which
   `mail` with `jobs` therefore requires), and mail jobs are not audited. A queued message's attachments are capped at 10 MiB. See
   [Mail](features/mail.md).
-- Jobs: rotating `APP_KEY` invalidates every job still queued (each is refused and parked as
-  `EnvelopeRejected`); drain the queue first. Delivery is at least once: a job whose worker dies is
+- Jobs: a planned `APP_KEY` rotation keeps queued jobs valid; replacing a leaked key parks the jobs it
+  signed as `EnvelopeRejected` until you review each with `jobs:reseal`. Delivery is at least once: a job whose worker dies is
   run again, so write jobs that can safely run twice. A job queued from an action is queued after
   the commit; if Redis is down at that moment the job is lost and the failure is logged. A read-only
   action (`mutates = False`) cannot queue a job that writes (`ConfigurationError`, audited like a

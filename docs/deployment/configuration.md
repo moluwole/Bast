@@ -35,7 +35,7 @@ environment variable or pass `--app`. See [The Panther CLI](../cli/index.md#how-
 
 | Setting | In production |
 |---|---|
-| `APP_KEY` | At least 32 random bytes. Secret and stable. See [below](#app_key). |
+| `APP_KEY` | At least 32 random bytes. Secret. Rotate it with [`APP_KEY_NEXT` and `APP_KEY_PREVIOUS`](#app_key_next-and-app_key_previous), not by replacing it in place. See [below](#app_key). |
 | `DATABASE_URL` | A server database (PostgreSQL, MySQL, MariaDB or SQL Server). SQLite allows a single writer and is for development and tests. |
 | `DATABASE_LOCK_TIMEOUT` | Set it on PostgreSQL and SQL Server, for example `5`: a statement that waits longer for a lock fails and the request gets a 503, instead of hanging. |
 | `QUEUE_DRIVER`, `REDIS_URL` | With `jobs`: `redis`, with a password in the URL. `memory` is for tests and scripts. |
@@ -53,6 +53,8 @@ you can change when you have a reason. They are in the [settings reference](../r
 - sign access tokens (the `auth` feature);
 - sign queued jobs, and derive the key that encrypts queued mail (the `jobs` and `mail` features);
 - sign the links of a local storage disk (the `storage` feature).
+
+Each use gets its own key, derived from `APP_KEY`, so a key made for one is useless for another.
 
 It must be at least 32 bytes. A shorter key is treated as no key, and a feature that needs one
 stops at start-up with `APP_KEY must be at least 32 bytes long`.
@@ -78,29 +80,184 @@ python -c "import secrets; print(secrets.token_urlsafe(48))"
 
 Never put a real key in code, in the image, in a log or in the docs of your own project.
 
+### `APP_KEY_NEXT` and `APP_KEY_PREVIOUS`
+
+Two optional settings let you change `APP_KEY` without breaking what the old key already signed. Only
+`APP_KEY` ever signs or encrypts. The other two keys can only check a signature or open something
+that was already sealed.
+
+| Setting | What it holds | What it is for |
+|---|---|---|
+| `APP_KEY_NEXT` | One key: the one you are about to switch to. | Every process learns the new key before any process signs with it. |
+| `APP_KEY_PREVIOUS` | One or more retired keys, separated by commas, most recent first. | Whatever the old key signed keeps working until you remove it. |
+
+Both use the same format as `APP_KEY`, and the same four uses apply: access tokens, queued jobs,
+queued mail and local storage links. Bast tries `APP_KEY` first, then `APP_KEY_NEXT`, then each
+previous key in the order you list them.
+
+- **Format.** Each key is at least 32 bytes. Write the previous keys on one line with commas between
+  them. Spaces around a key and empty entries are ignored, so a key must not itself contain a comma.
+  The keys `panther generate:key` and `panther key:rotate` write never do.
+- **No repeats.** A key may appear once across `APP_KEY`, `APP_KEY_NEXT` and `APP_KEY_PREVIOUS`.
+- **Needs `APP_KEY`.** Setting either one without an `APP_KEY` is an error.
+- **Checked at start-up.** A bad value stops the process before it serves anything, like a bad
+  `APP_KEY`. The message names the key by its place and never prints its value:
+
+```text
+APP_KEY_PREVIOUS entry 2 must be at least 32 bytes
+APP_KEY_NEXT repeats APP_KEY: list each key once
+APP_KEY_NEXT or APP_KEY_PREVIOUS is set but APP_KEY is not: they only verify what APP_KEY signs, so set APP_KEY (run `panther generate:key`)
+```
+
+Like `APP_KEY`, treat both as secrets, and give every process the same values.
+
 ### Rotating `APP_KEY`
 
-Bast takes one key at a time: it cannot accept the old key and the new key together. Changing it
-has these consequences:
+Pick the flow that fits why you are rotating.
 
-| What | What happens after the key changes |
+| | Planned rotation | Leaked key |
+|---|---|---|
+| Why | Routine hygiene, or a person who knew the key has left. | The key was exposed, or might have been. |
+| Disruption | None, if you follow the steps. | Access tokens and storage links stop working. Waiting jobs park until you review them. |
+| The old key | Kept in `APP_KEY_PREVIOUS` until you remove it. | Not kept. Nothing accepts it. |
+| Restart | Staggered is fine. | Stop everything, then restart together. |
+
+#### A planned rotation
+
+A planned rotation takes two restarts, one after each phase. That is what makes a staggered restart
+safe: by the time any process signs with the new key, every process already knows it.
+
+1. **Stage a new key.** This writes a fresh key to `APP_KEY_NEXT` in `.env`. `APP_KEY` does not
+   change.
+
+    ```sh
+    panther key:rotate --stage
+    ```
+
+    ```text
+    New key staged in .env as APP_KEY_NEXT.
+    Next: restart every process (staggered is fine), then run `panther key:rotate`.
+    ```
+
+2. **Restart every process:** the app, each worker and the scheduler. One at a time is fine. Nothing
+   signs with the new key yet, so a process that has not restarted keeps working.
+3. **Promote it.** The staged key becomes `APP_KEY`, the old `APP_KEY` goes to the front of
+   `APP_KEY_PREVIOUS`, and `APP_KEY_NEXT` is cleared.
+
+    ```sh
+    panther key:rotate
+    ```
+
+    ```text
+    Staged key promoted to APP_KEY in .env; the old key moved to APP_KEY_PREVIOUS.
+    Next: restart every process (staggered is fine), then run `panther key:reseal`, then `panther key:status`.
+    ```
+
+4. **Restart every process again,** staggered if you like. A process still on the old key can read
+   what a restarted one signs (it knows that key as `APP_KEY_NEXT`), and a restarted process can
+   read what the old key signed (it is now in `APP_KEY_PREVIOUS`).
+5. **Re-sign what is waiting.** Jobs sit in the queue signed with the old key, and queued mail is
+   encrypted with it. `panther key:reseal` moves every waiting or parked job to the new key. It
+   needs the `jobs` feature and `QUEUE_DRIVER=redis`. See [`key:reseal`](../cli/commands.md#keyreseal).
+6. **Check that the old key is no longer needed.** Run `panther key:status`. When no job needs a
+   previous key, it says `Safe to remove APP_KEY_PREVIOUS from the queue's side`. A job a worker holds
+   at that moment is counted apart and is re-signed when it is retried or finishes, so run it
+   again once those jobs are done if it says `Not yet`. It also reminds you of two more things to wait for:
+   access tokens signed with the old key must expire (`ACCESS_TOKEN_TTL`, in seconds), and so must
+   any storage link it signed (links last up to 7 days). See
+   [`key:status`](../cli/commands.md#keystatus).
+7. **Remove the old key yourself.** Delete it from `APP_KEY_PREVIOUS` in your settings, and restart.
+   No command does this for you, and nothing removes it on a timer: the old key stays accepted until
+   you take it out. After the last previous key goes, nothing signed with it works.
+
+If you have more than one previous key (you rotated again before removing the first), drop the
+oldest first. Each rotation puts the key it replaces at the front of the list.
+
+If the app has no `jobs` feature, there is no queue to re-sign: skip steps 5 and 6, and wait for
+access tokens and storage links to expire before step 7. `panther key:rotate` itself does not need
+the `jobs` feature.
+
+!!! note "Scheduler ids during the promote restart"
+    The scheduler gives each scheduled run an id made from `APP_KEY`, so that a run it tries to queue
+    twice is only queued once. The id changes when `APP_KEY` does, and the scheduler never checks
+    one, so the old key cannot vouch for it. A run the scheduler was part-way through queueing when
+    it restarted on the promoted key can therefore be queued a second time, under a new id. Delivery
+    is already at least once, so write the jobs a schedule fires to be safe to run twice.
+
+#### A leaked key
+
+If the key leaked, anyone holding it can forge access tokens and jobs. So the old key must not be
+accepted for anything, and `key:rotate --leaked` does it in one step:
+
+1. **Replace the key.** This writes a new `APP_KEY` to `.env`, does not keep the old one, removes it
+   from `APP_KEY_PREVIOUS` if it was listed, and clears any staged `APP_KEY_NEXT`:
+
+    ```sh
+    panther key:rotate --leaked
+    ```
+
+    ```text
+    APP_KEY replaced in .env; the old key was not kept.
+    Next: stop every process and restart them together, then run `panther jobs:failed` and `panther jobs:reseal JOB_ID` to review parked jobs.
+    ```
+
+2. **Stop every process, then start them together** (the app, every worker and the scheduler).
+   Do not stagger: a process still on the leaked key would go on signing with it, and the
+   restarted ones would refuse what it signs.
+3. **Find the jobs that were refused.** Jobs that were waiting are signed with the leaked key, so a
+   worker refuses each one and parks it as `EnvelopeRejected`. List them:
+
+    ```sh
+    panther jobs:failed
+    ```
+
+4. **Review each one, and re-sign only the ones you expect.** `panther jobs:reseal JOB_ID` shows the
+   job, marked unverified, and asks you to confirm. Anyone who held the leaked key could have
+   written a job, so Bast does not re-sign them in bulk, and [`jobs:retry`](../cli/commands.md#jobsretry)
+   refuses them. A queued mail job also needs the old key once more: the command asks for it,
+   hidden, to read the message and seal it again, and never stores it. See
+   [`jobs:reseal`](../cli/commands.md#jobsreseal).
+
+`--leaked` removes only the current `APP_KEY` from the list. Any other key in `APP_KEY_PREVIOUS`
+stays accepted. If it was an earlier key that leaked, not the current one, you do not need `--leaked`:
+delete that key from `APP_KEY_PREVIOUS` and restart, and whatever it signed is refused.
+
+#### What stays invalid on purpose
+
+Rotation never revives something a key you no longer list signed.
+
+- **After a leak, access tokens and storage links signed with the leaked key.** Clients get a 401
+  and ask for a new access token with their refresh token, so nobody has to log in again. Re-issue
+  the storage links people were holding. There is no bulk way back for either.
+- **Jobs and mail the leaked key signed,** until you review each one with `jobs:reseal`.
+- **Anything signed with a key that is in neither `APP_KEY`, `APP_KEY_NEXT` nor `APP_KEY_PREVIOUS`.**
+  That includes everything signed before you removed a previous key.
+
+Some things are never affected by a rotation, because `APP_KEY` does not sign them: **refresh tokens,
+password-reset tokens, invitation tokens and API keys.** They are random strings that Bast stores
+as hashes. A rotation does not invalidate them, and it does not protect you from a stolen one. A
+password reset signs one user out everywhere: see [Auth](../features/auth.md).
+
+#### When the keys are real environment variables
+
+`panther key:rotate` edits `./.env`, and nothing else. If `APP_KEY` is set in the real environment
+and not in `.env`, as it should be in production, the command refuses and changes nothing:
+
+```text
+Error: APP_KEY is set in the environment, not in .env: this deployment's keys live in the environment, so key:rotate cannot edit them. Set APP_KEY, APP_KEY_NEXT and APP_KEY_PREVIOUS there yourself.
+```
+
+Do the same steps by hand in your secret store or process manager. Make a key with
+`python -c "import secrets; print(secrets.token_urlsafe(48))"`, then:
+
+| Step | Set |
 |---|---|
-| Access tokens | Every one already issued is refused. A client gets a 401 and has to ask for a new one with its refresh token (refresh tokens are not signed with the key). Users who still hold a valid refresh token do not have to log in again. |
-| Queued jobs | Every job still waiting is refused by the worker and parked as `EnvelopeRejected`. `panther jobs:retry` does not help: the stored signature is for the old key. |
-| Queued mail | Unreadable as well as unsigned: the same fate as queued jobs. |
-| Local storage links | Every download or upload link already handed out stops working. |
+| Stage | `APP_KEY_NEXT` to the new key. Restart every process. |
+| Promote | `APP_KEY` to the value that was in `APP_KEY_NEXT`. `APP_KEY_PREVIOUS` to the old `APP_KEY`, then a comma and any keys it already held. Remove `APP_KEY_NEXT`. Restart every process. |
+| Leaked | `APP_KEY` to the new key. Remove the leaked key from `APP_KEY_PREVIOUS` if it is there, and remove `APP_KEY_NEXT`. Stop everything and restart together. |
 
-So rotate in this order:
-
-1. Stop whatever queues new jobs, or accept that jobs queued during the change are lost, and let
-   the workers drain the queue (the `default` and `mail` queues, and any of your own).
-2. Set the new `APP_KEY` for every process.
-3. Restart the app, the workers and the scheduler together.
-4. Expect a burst of 401 responses from clients with old tokens, and re-issue any storage links
-   people were holding.
-
-Plan a rotation for a quiet period. If a key leaks, rotate at once and accept the disruption: a
-leaked key lets someone forge access tokens.
+The rest is the same: `panther key:reseal`, `panther key:status` and `panther jobs:reseal` read the
+keys from the environment, so run them with the same settings as your workers.
 
 !!! warning "Without an `APP_KEY`, jobs are not signed"
     If the `jobs` feature runs without an `APP_KEY` (an app without `auth`), nothing in the queue

@@ -258,9 +258,17 @@ but does not hold `APP_KEY` cannot change who a job runs as or what it is given.
 copy a job they have seen and queue it again (there is no nonce or expiry), and it runs again as
 the same actor, as long as that actor is still valid.
 
-**Rotating `APP_KEY` invalidates every job still waiting.** Each one is refused and parked as
-`EnvelopeRejected`. Let the queue drain before you change the key, or queue the jobs again after.
-`jobs:retry` does not help: the stored signature is for the old key.
+**Rotating `APP_KEY` does not have to touch the jobs in the queue.** Only `APP_KEY` signs a job. The
+worker also accepts a signature from `APP_KEY_NEXT` or from a key in `APP_KEY_PREVIOUS`, so a planned
+rotation leaves every waiting job running. A job that is retried or queued again is signed with the
+current key. `panther key:reseal` does the same for every waiting or parked job at once, so you can
+remove the old key without waiting for delayed jobs. `panther key:status` counts what still needs it.
+See [Rotating `APP_KEY`](../deployment/configuration.md#rotating-app_key).
+
+A job signed with a key that is not listed is refused and parked as `EnvelopeRejected`. That is what
+happens after a leak, where the leaked key is deliberately not kept. `jobs:retry` will not queue such
+a job, because anyone who held the leaked key could have written it. Review it with
+`panther jobs:reseal JOB_ID`, which shows what the job claims and re-signs it only when you confirm.
 
 Without `APP_KEY` (no `auth`), jobs are not signed and only system and anonymous actors exist.
 **Anyone who can write to your Redis can then queue any job by hand and have it run as a system
@@ -322,7 +330,7 @@ read), raise an error that is `NotRetryable`: `class Unreadable(Exception, NotRe
   it but `run_pending`.
 - A parked job is retried by hand (`jobs:retry`); nothing retries it after the automatic attempts.
 - The status is kept for `JOB_STATUS_RETENTION` seconds after a job finishes.
-- Rotating `APP_KEY` parks every waiting job.
+- After a leaked key is replaced, the jobs it signed park as `EnvelopeRejected` until you review each with `jobs:reseal`. A planned rotation parks nothing: see [Rotating `APP_KEY`](../deployment/configuration.md#rotating-app_key).
 - No job priorities, no unique jobs, no job chains or batches, no web dashboard.
 
 ## Common errors

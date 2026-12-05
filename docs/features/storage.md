@@ -221,8 +221,11 @@ Bast serves local links itself, on `GET` and `PUT` `/storage/<disk>/<path>`. The
 sign-in and no organization header: the signature in the link is the permission. Anything wrong with
 a link (bad signature, expired, another path, another method, unknown disk, a path Bast refuses) is
 one and the same `403`, whether or not the file exists. Every answer from these routes, errors
-included, sends `X-Content-Type-Options: nosniff` and `Cache-Control: private, no-store`. Rotating
-`APP_KEY` makes every outstanding link invalid.
+included, sends `X-Content-Type-Options: nosniff` and `Cache-Control: private, no-store`. A link
+is signed with `APP_KEY`, and Bast also accepts one signed with `APP_KEY_NEXT` or a key in
+`APP_KEY_PREVIOUS`, so a planned rotation keeps outstanding links working until you remove the old key
+(links last up to 7 days). After a leaked key is replaced, every link it signed is refused: issue
+new ones. See [Rotating `APP_KEY`](../deployment/configuration.md#rotating-app_key).
 
 ## S3 and compatible services
 
@@ -616,7 +619,8 @@ Bast's own S3 tests run against MinIO the same way: set
   type is on a short inline allowlist, with `nosniff` and, for local files, a sandboxing CSP.
 - **Keep buckets private** ([above](#keeping-a-bucket-private)) and give the disk's credentials only
   the IAM permissions listed.
-- **`APP_KEY` signs local links.** Keep it secret; rotating it invalidates every outstanding local link.
+- **`APP_KEY` signs local links.** Keep it secret. A planned rotation keeps outstanding links valid; replacing a leaked key does not
+  ([Rotating `APP_KEY`](../deployment/configuration.md#rotating-app_key)).
 - **Organization scoping fails closed**, and `disk(unscoped=True)` is the only way past it. Never feed
   it an organization id, or a path, from client input.
 - **Validate what clients upload.** Bast limits size and compares the content type exactly, but it does

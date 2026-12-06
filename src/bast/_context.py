@@ -4,6 +4,7 @@ The active context lives in a ContextVar, so each asyncio task (each request)
 sees only its own. This isolation is what keeps organizations apart.
 """
 
+import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 from contextvars import ContextVar
@@ -72,6 +73,9 @@ class Context:
     read_only: bool = field(default=False, repr=False)
     wrote: bool = field(default=False, repr=False)
     write_refused: bool = field(default=False, repr=False)
+    invalidates: set[tuple[str | None, str]] = field(default_factory=lambda: set[tuple[str | None, str]](), repr=False)
+    """Cache tags to invalidate once the context commits, as (organization segment, tag); segment None: across
+    organizations. Filled by the `cache` feature's write listeners and by an action's `invalidates`."""
     _session: "AsyncSession | None" = field(default=None, repr=False)
 
     @property
@@ -178,6 +182,10 @@ async def open_context(
                 yield ctx
     finally:
         _current.reset(token)
+    if ctx.invalidates and hooks.cache is not None:
+        # Committed: whoever wrote reads their own write once this returns. Shielded, so a cancelled caller
+        # still invalidates what it committed; an unreachable store is logged, never raised.
+        await asyncio.shield(hooks.cache.invalidate_written(ctx.invalidates))
     if not defer_events:
         await dispatch(ctx.pending_events)
 

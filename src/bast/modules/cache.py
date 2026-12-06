@@ -67,6 +67,10 @@ class CacheModule(Module):
             digest_key=digest_key,
         )
         hooks.cache = runtime
+        if "database" in hooks.features:
+            from bast.cache.invalidation import install_listeners
+
+            install_listeners()
         hooks.shutdown = (*hooks.shutdown, runtime.close)
 
 

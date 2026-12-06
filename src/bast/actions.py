@@ -95,6 +95,8 @@ class ActionSpec:
     """The action's declared limits (see `bast.rate_limits`); None: none declared, so the app default applies."""
     upload_params: dict[str, UploadParam] = field(default_factory=lambda: {})
     """The `Upload` parameters, by name: their input fields take an upload reference (see `bast.uploads`)."""
+    invalidates: tuple[str, ...] = ()
+    """Cache tags the action invalidates in its organization once it commits (see `bast.cache`)."""
 
 
 class Action:
@@ -131,6 +133,10 @@ class Action:
     rate_limits: ClassVar[tuple[RateLimit, ...] | None] = None
     """Limits on how often the action may run (needs the `rate_limits` feature to be enforced). None: none
     declared, so the app's `default` applies; `()`: explicitly unlimited."""
+    invalidates: ClassVar[tuple[Any, ...]] = ()
+    """Cache tags (strings, or Models for their plural) to invalidate in the action's organization once it commits
+    (needs the `cache` feature to do anything). Writes through the models invalidate their own tags anyway: this
+    is for what they cannot see (raw SQL, data kept elsewhere)."""
     graphql_name: ClassVar[str | None] = None
     """The GraphQL field name, when it must differ from the camel-cased action name: two actions that
     are never served together (by `requires` / `excluded_by`) may share one field name and REST `path`."""
@@ -263,7 +269,20 @@ def _build_spec(cls: type[Action]) -> ActionSpec:
         tool_description=tool_description,
         rate_limits=_rate_limits(cls, label),
         upload_params=upload_params,
+        invalidates=_invalidates(cls, label),
     )
+
+
+def _invalidates(cls: type[Action], label: str) -> tuple[str, ...]:
+    from bast.cache.runtime import tag_names
+
+    tags: object = getattr(cls, "invalidates", ())
+    if not isinstance(tags, tuple):
+        raise ConfigurationError(f"Action {label}: `invalidates` must be a tuple of cache tags, got {tags!r}")
+    try:
+        return tuple(tag_names(cast(tuple[Any, ...], tags)))
+    except (TypeError, ValueError) as exc:
+        raise ConfigurationError(f"Action {label}: `invalidates`: {exc}") from None
 
 
 def _tool_marking(cls: type[Action], label: str) -> tuple[bool, str | None]:

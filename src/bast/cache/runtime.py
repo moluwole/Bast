@@ -246,10 +246,10 @@ class CacheRuntime:
             return False
         return True
 
-    async def invalidate_written(self, written: Iterable[tuple[int | None, str]]) -> None:
-        """Invalidate model tags after a commit, on every store: `(org, tag)`, org None meaning across
-        organizations. An unreachable store is logged, never raised: the commit stands."""
-        pairs = sorted(set(written), key=lambda pair: (pair[0] is None, pair[0] or 0, pair[1]))
+    async def invalidate_written(self, written: Iterable[tuple[str | None, str]]) -> None:
+        """Invalidate tags after a commit, on every store: `(organization segment, tag)`, segment None meaning
+        across organizations. An unreachable store is logged, never raised: the commit stands."""
+        pairs = sorted(set(written), key=lambda pair: (pair[0] is None, pair[0] or "", pair[1]))
         for name, store in self.stores.items():
             try:
                 for org, tag in pairs:

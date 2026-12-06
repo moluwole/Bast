@@ -228,9 +228,8 @@ What removal does:
       trust, check the `invitations` table for unaccepted rows in the organization and delete the ones you
       did not expect. Bast has no action yet to list or revoke invitations.
     - **Invitations sent with an API key.** A key has no user, so an invitation the person sent with one
-      records no sender. API keys stay
-      when a member is removed: review the keys the removed person could have used and
-      [revoke](../how-to/api-keys-and-roles.md#revoke-or-rotate-an-api-key) them.
+      records no sender. API keys stay when a member is removed: review the keys the removed person could
+      have used and [revoke](../how-to/api-keys-and-roles.md#revoke-or-rotate-an-api-key) them.
     - **An invitation sent while the removal is running.** Like any request already running when the
       membership is deleted, it can finish after the cancelling, and is then missed.
 

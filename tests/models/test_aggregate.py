@@ -5,17 +5,20 @@ from decimal import Decimal
 from typing import Any
 
 import pytest
-from sqlalchemy import update
+from sqlalchemy import text, update
 
-from bast import policies
+from bast import Model
 from bast._context import Actor, context, current_context, system
 from bast.auth import User
 from bast.database import Database
+from bast.database.dialect import dialect_name
 from bast.errors import ConfigurationError, InvalidInput, MissingContextError
 from bast.models.aggregate import Avg, Count, Day, Max, Min, Month, Sum, Year
 from bast.models.query import Query
+from bast.models import registry
 from bast.organizations import Organization
 from bast.policies import scope
+from tests.conftest import ALL_FEATURES
 from tests.support.shop_models import Customer, Order
 
 SYSTEM = system("test")
@@ -118,7 +121,6 @@ async def test_policy_scope_narrows_the_aggregate(database: Database) -> None:
         assert await Order.query().aggregate(n=Count()).get() == [{"n": 1}]
     async with context(actor=SYSTEM, org=org):
         assert await Order.query().aggregate(n=Count()).get() == [{"n": 3}]
-    assert policies  # the scope registry is reset by the suite's autouse fixture
 
 
 JAN_END = datetime(2026, 1, 31, 23, 30, tzinfo=UTC)
@@ -207,3 +209,55 @@ async def test_query_order_by_or_limit_is_refused() -> None:
 async def test_needs_a_context(database: Database) -> None:
     with pytest.raises(MissingContextError):
         await Order.query().aggregate(n=Count()).get()
+
+
+async def test_null_group_key_sorts_last(database: Database) -> None:
+    org = await make_org("acme")
+    async with context(actor=SYSTEM, org=org):
+        for name, nickname in [("A", "zed"), ("B", None), ("C", "amy"), ("D", None)]:
+            await Customer(name=name, email=f"{name}@x.io", nickname=nickname).save()
+        rows = await Customer.query().aggregate(nick="nickname", n=Count()).get()
+        desc = await Customer.query().aggregate(nick="nickname", n=Count()).order_by("-nick").get()
+    assert rows == [{"nick": "amy", "n": 1}, {"nick": "zed", "n": 1}, {"nick": None, "n": 2}]
+    assert [r["nick"] for r in desc] == ["zed", "amy", None]
+
+
+async def test_empty_table(database: Database) -> None:
+    org = await make_org("acme")
+    async with context(actor=SYSTEM, org=org):
+        assert await Order.query().aggregate(status="status", n=Count()).get() == []
+        assert await Order.query().aggregate(n=Count()).get() == [{"n": 0}]
+
+
+async def test_buckets_ignore_the_session_time_zone(database: Database) -> None:
+    """A date field is a calendar day and a datetime is read in UTC, whatever zone the session is in."""
+    with registry._registry_snapshot():  # pyright: ignore[reportPrivateUsage]
+
+        class Booking(Model):
+            day: date
+            at: datetime
+
+            class Meta:
+                global_model = True
+
+        registry.configure(features=frozenset(ALL_FEATURES))
+        table = registry.metadata.tables[Booking.__bast__.table_name]
+        async with database.engine.begin() as conn:
+            await conn.run_sync(table.create)
+        try:
+            async with context(actor=SYSTEM, org=None):
+                await Booking(day=date(2026, 3, 1), at=datetime(2026, 3, 1, 1, 0, tzinfo=UTC)).save()
+                await Booking(day=date(2026, 3, 31), at=datetime(2026, 3, 31, 23, 0, tzinfo=UTC)).save()
+            for zone in ("Asia/Tokyo", "America/Los_Angeles"):
+                async with context(actor=SYSTEM, org=None) as ctx:
+                    if dialect_name(ctx.session) == "postgresql":
+                        await ctx.session.execute(text(f"SET LOCAL TIME ZONE '{zone}'"))
+                    by_day = await Booking.query().aggregate(d=Day("day"), n=Count()).get()
+                    by_at = await Booking.query().aggregate(m=Month("at"), n=Count()).get()
+                    by_month = await Booking.query().aggregate(m=Month("day"), n=Count()).get()
+                assert by_day == [{"d": date(2026, 3, 1), "n": 1}, {"d": date(2026, 3, 31), "n": 1}]
+                assert by_at == [{"m": date(2026, 3, 1), "n": 2}]
+                assert by_month == [{"m": date(2026, 3, 1), "n": 2}]
+        finally:
+            async with database.engine.begin() as conn:
+                await conn.run_sync(table.drop)

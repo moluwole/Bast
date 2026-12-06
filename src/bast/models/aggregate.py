@@ -25,7 +25,7 @@ month is `date(2026, 2, 1)` whatever the database or the session time zone.
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import ColumnElement, extract, func, select
@@ -261,10 +261,14 @@ def _output(query: "Query[Any]", name: str, spec: "str | Measure | Bucket") -> _
         if not _is_temporal(query, column.name):
             raise InvalidInput(f"Cannot bucket {spec.field!r}", details={spec.field: "Not a date or datetime field"})
         names = spec.parts
+        python_type = query._python_type(column.name)  # pyright: ignore[reportPrivateUsage]
+        # Only a datetime has a zone to normalise; a plain date is already a calendar day, and
+        # converting it would shift it by the session's offset.
+        zoned = isinstance(python_type, type) and issubclass(python_type, datetime)
 
         def parts(dialect: str) -> tuple[ColumnElement[Any], ...]:
             # timestamptz parts follow the session zone on PostgreSQL; the other databases store UTC.
-            source = func.timezone("UTC", column) if dialect == "postgresql" else column
+            source = func.timezone("UTC", column) if zoned and dialect == "postgresql" else column
             return tuple(extract(part, source) for part in names)
 
         return _Output(name, parts, True, _date_of)

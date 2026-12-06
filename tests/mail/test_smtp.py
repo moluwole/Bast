@@ -461,3 +461,35 @@ class TestBuildMime:
     def test_message_sender_field_is_not_the_from_header(self) -> None:
         message = Message(to=("a@example.com",), subject="Hi", text="x", sender="override@example.com")
         assert build_mime(message, sender="resolved@example.com")["From"] == "resolved@example.com"
+
+
+async def test_smtp_attachment_keeps_its_content_type_parameters(server: FakeServer) -> None:
+    message = Message(
+        to=("a@example.com",),
+        subject="Hi",
+        text="Body",
+        attachments=(Attachment("notes.txt", "héllo".encode("latin-1"), " text/plain;\tcharset=iso-8859-1; format=flowed;"),),
+    )
+    await SmtpTransport(host="mail").send(message, sender="shop@example.com")
+    [delivery] = server.deliveries
+    parsed = message_from_bytes(delivery.raw, policy=policy.default)
+    assert isinstance(parsed, EmailMessage)
+    [attachment] = list(parsed.iter_attachments())
+    assert attachment.get_content_type() == "text/plain"
+    assert attachment.get_param("charset") == "iso-8859-1"
+    assert attachment.get_param("format") == "flowed"
+    assert attachment.get_filename() == "notes.txt"
+    assert attachment.get_payload(decode=True) == "héllo".encode("latin-1")
+
+
+def test_build_mime_writes_quoted_parameters_back_quoted() -> None:
+    message = Message(
+        to=("a@example.com",),
+        subject="Hi",
+        text="Body",
+        attachments=(Attachment("a.csv", b"x", 'text/csv; charset="utf-8"; header=present'),),
+    )
+    [attachment] = list(build_mime(message, sender="shop@example.com").iter_attachments())
+    assert attachment.get_content_type() == "text/csv"
+    assert attachment.get_param("charset") == "utf-8"
+    assert attachment.get_param("header") == "present"

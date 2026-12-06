@@ -3,7 +3,7 @@
 import base64
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, cast
 
 from bast._address import FORBIDDEN as _FORBIDDEN
@@ -13,11 +13,45 @@ from bast._address import check_address as _check_address
 # `bast._address.FORBIDDEN` (every line end and control character) may reach no header or SMTP/API field.
 _HEADER_NAME = re.compile(r"[!-9;-~]+")  # printable ASCII without colon or space
 # A MIME media type (RFC 2045): type/subtype tokens, then `; name=value` parameters whose value is a
-# token or a quoted string of printable ASCII.
+# token or a quoted string of printable ASCII. Slightly irregular forms are accepted (and written back in
+# the canonical form, see `canonical_media_type`): spaces or tabs around the whole value and around each
+# `;`, and one trailing `;`.
 _TOKEN = r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+"
 _QUOTED = r'"(?:[ !#-\[\]-~]|\\[ -~])*"'
-_MEDIA_TYPE = re.compile(rf"{_TOKEN}/{_TOKEN}(?: *; *{_TOKEN}=(?:{_TOKEN}|{_QUOTED}))*")
+_PARAMETER = rf"[ \t]*;[ \t]*({_TOKEN})=({_TOKEN}|{_QUOTED})"
+_MEDIA_TYPE = re.compile(rf"[ \t]*({_TOKEN})/({_TOKEN})((?:{_PARAMETER})*)(?:[ \t]*;)?[ \t]*")
+_PARAMETERS = re.compile(_PARAMETER)
+_TOKEN_ONLY = re.compile(_TOKEN)
+_QUOTED_PAIR = re.compile(r"\\(.)")
 _PATH_SEPARATORS = frozenset("/\\")
+_CONTENT_TYPE_ERROR = "An attachment content type must be a media type such as 'application/pdf' or 'text/plain; charset=utf-8'"
+
+
+def parse_media_type(content_type: str) -> tuple[str, str, dict[str, str]]:
+    """`(maintype, subtype, parameters)` of an attachment's content type (quoted values unquoted), such as
+    `("text", "plain", {"charset": "utf-8"})`. Spaces or tabs around the value and around each `;`, and one
+    trailing `;`, are accepted. ValueError (never quoting the value) for anything that is not a media type."""
+    match = _MEDIA_TYPE.fullmatch(content_type)
+    if match is None:
+        raise ValueError(_CONTENT_TYPE_ERROR)
+    parameters: dict[str, str] = {}
+    for name, value in _PARAMETERS.findall(match.group(3)):
+        if name.lower() in (known.lower() for known in parameters):  # RFC 2045: a parameter appears once
+            raise ValueError(_CONTENT_TYPE_ERROR)
+        parameters[name] = _QUOTED_PAIR.sub(r"\1", value[1:-1]) if value.startswith('"') else value
+    return match.group(1), match.group(2), parameters
+
+
+def canonical_media_type(content_type: str) -> str:
+    """`content_type` written as `type/subtype; name=value; ...`: what `Message` keeps and every transport
+    sends. A value is quoted only when it is not a token. ValueError as `parse_media_type`."""
+    maintype, subtype, parameters = parse_media_type(content_type)
+    parts = [f"{maintype}/{subtype}"]
+    for name, value in parameters.items():
+        if not _TOKEN_ONLY.fullmatch(value):
+            value = '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+        parts.append(f"{name}={value}")
+    return "; ".join(parts)
 
 
 def check_attachment(filename: str, content_type: str) -> None:
@@ -28,8 +62,7 @@ def check_attachment(filename: str, content_type: str) -> None:
         raise ValueError(
             "An attachment filename must be a plain file name: not empty, with no path separator, line break or control character"
         )
-    if not _MEDIA_TYPE.fullmatch(content_type):
-        raise ValueError("An attachment content type must be a media type such as 'application/pdf' or 'text/plain; charset=utf-8'")
+    parse_media_type(content_type)
 
 
 @dataclass(frozen=True)
@@ -100,6 +133,15 @@ class Message:
             _clean("A tag value", value)
         for attachment in self.attachments:
             check_attachment(attachment.filename, attachment.content_type)
+        # Every transport sends the canonical form: no stray space, tab or trailing `;` reaches a provider.
+        object.__setattr__(
+            self,
+            "attachments",
+            tuple(
+                a if (canonical := canonical_media_type(a.content_type)) == a.content_type else replace(a, content_type=canonical)
+                for a in self.attachments
+            ),
+        )
 
     def to_json(self) -> dict[str, Any]:
         """Plain JSON data (attachment bytes as base64 text); `from_json` is the inverse."""

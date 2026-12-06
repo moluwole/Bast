@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 
 from bast.errors import NotRetryable
-from bast.mail.message import Attachment, Message
+from bast.mail.message import Attachment, Message, parse_media_type
 from bast.mail.transport import MailError, PermanentMailError, RetryableMailError, Sent
 
 
@@ -283,7 +283,47 @@ def test_message_refuses_an_attachment_content_type_that_is_not_a_media_type(con
 )
 def test_attachment_accepts_media_types_with_parameters(content_type: str) -> None:
     message = Message(to=("a@example.com",), subject="Hi", text="x", attachments=(Attachment("a.bin", b"x", content_type),))
-    assert message.attachments[0].content_type == content_type
+    assert parse_media_type(message.attachments[0].content_type) == parse_media_type(content_type)
+
+
+@pytest.mark.parametrize(
+    ("content_type", "canonical"),
+    [
+        ("application/pdf", "application/pdf"),
+        ("  application/pdf  ", "application/pdf"),
+        ("\tapplication/pdf\t", "application/pdf"),
+        ("application/pdf;", "application/pdf"),
+        ("application/pdf ; ", "application/pdf"),
+        ("text/plain;charset=utf-8", "text/plain; charset=utf-8"),
+        ("text/plain;\tcharset=utf-8", "text/plain; charset=utf-8"),
+        ("text/plain ;\t charset=utf-8;", "text/plain; charset=utf-8"),
+        ("text/plain;charset=utf-8; format=flowed", "text/plain; charset=utf-8; format=flowed"),
+        ('text/plain; name="report 2026.txt"', 'text/plain; name="report 2026.txt"'),
+        ('text/plain; charset="utf-8"', "text/plain; charset=utf-8"),
+        ('text/plain; name="a \\"b\\" c"', 'text/plain; name="a \\"b\\" c"'),
+    ],
+)
+def test_attachment_content_type_is_kept_in_its_canonical_form(content_type: str, canonical: str) -> None:
+    message = Message(to=("a@example.com",), subject="Hi", text="x", attachments=(Attachment("a.bin", b"x", content_type),))
+    assert message.attachments[0].content_type == canonical
+
+
+@pytest.mark.parametrize(
+    ("content_type", "parsed"),
+    [
+        ("application/pdf", ("application", "pdf", {})),
+        (" text/plain;\tcharset=utf-8 ;", ("text", "plain", {"charset": "utf-8"})),
+        ('text/plain; name="a \\"b\\""; charset=utf-8', ("text", "plain", {"name": 'a "b"', "charset": "utf-8"})),
+    ],
+)
+def test_parse_media_type_splits_type_subtype_and_parameters(content_type: str, parsed: tuple[str, str, dict[str, str]]) -> None:
+    assert parse_media_type(content_type) == parsed
+
+
+@pytest.mark.parametrize("content_type", ["text/plain;;", "text/plain; ;charset=x", "text/plain; charset=a; Charset=b", ";text/plain", "text/plain\r\n", "text/plain;\ncharset=x"])
+def test_parse_media_type_refuses_what_is_still_not_a_media_type(content_type: str) -> None:
+    with pytest.raises(ValueError, match="content type"):
+        parse_media_type(content_type)
 
 
 @pytest.mark.parametrize("filename", ["résumé.pdf", "report 2026 (final).xlsx", "a.tar.gz", ".hidden"])

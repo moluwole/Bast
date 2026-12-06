@@ -4,21 +4,13 @@
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid, parseaddr
 
-from bast.mail.message import Message, check_attachment
+from bast.mail.message import Message, check_attachment, parse_media_type
 from bast.mail.transport import PermanentMailError
 
-_DEFAULT_TYPE = ("application", "octet-stream")
 # What the `email` header parser raises, on some CPython patch releases, for a value it should refuse:
 # 3.12.3 (Ubuntu 24.04's system Python) IndexError on an empty domain ("shop@", "<x@"); every 3.12
 # AttributeError or UnboundLocalError on an unterminated domain literal ("a@[").
 _PARSER_CRASHES = (IndexError, AttributeError, UnboundLocalError)
-
-
-def _content_type(value: str) -> tuple[str, str]:
-    maintype, slash, subtype = value.split(";", 1)[0].strip().partition("/")
-    if not slash or not maintype or not subtype:
-        return _DEFAULT_TYPE
-    return maintype, subtype
 
 
 def check_attachments(message: Message) -> None:
@@ -83,6 +75,9 @@ def _build(message: Message, *, sender: str) -> EmailMessage:
     elif message.html is not None:
         mime.set_content(message.html, subtype="html")
     for attachment in message.attachments:
-        maintype, subtype = _content_type(attachment.content_type)
-        mime.add_attachment(attachment.content, maintype=maintype, subtype=subtype, filename=attachment.filename)
+        # Checked above (`check_attachments`), so it parses; its parameters (a charset) go on the part.
+        maintype, subtype, params = parse_media_type(attachment.content_type)
+        mime.add_attachment(
+            attachment.content, maintype=maintype, subtype=subtype, filename=attachment.filename, params=params or None
+        )
     return mime

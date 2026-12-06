@@ -449,7 +449,7 @@ async def test_invite_member_records_the_inviting_user(database: Database) -> No
 
 @pytest.mark.parametrize(
     "caller",
-    [_key_actor("owner"), Actor(type="agent", id="agent-7", roles=frozenset({"owner"})), system("seed")],
+    [_key_actor("owner"), Actor(type="agent", id="7", roles=frozenset({"owner"})), system("seed")],
     ids=["api_key", "agent", "system"],
 )
 async def test_invite_member_records_no_inviter_for_a_caller_with_no_user_id(database: Database, caller: Actor) -> None:

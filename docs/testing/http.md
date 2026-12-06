@@ -136,7 +136,9 @@ alias is found by that alias; the field's `bast.graphql.INPUT_KEY` metadata carr
 
 `client.call(..., via="websocket")` needs the `realtime` feature. It opens a connection, sends `auth` with the
 view's credential and organization, makes the call, and closes the connection, so each call counts against
-`REALTIME_MAX_CONNECTIONS_PER_USER` only while it runs. If the credential is refused at `auth` it does not
+`REALTIME_MAX_CONNECTIONS_PER_USER` only while it runs. Concurrent calls connect and authenticate one at a time
+(every test connection comes from one address, and the door caps those waiting for `auth` per address), then
+run side by side. If the credential is refused at `auth` it does not
 raise: it returns a failed `Result` carrying the error. To make several calls on one connection, or to test
 pushes, use `client.websocket()`: see [Realtime](../features/realtime.md#testing).
 

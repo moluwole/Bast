@@ -10,11 +10,12 @@ import pytest
 from pydantic import SecretStr
 
 from bast import hooks
-from bast._context import context, system
+from bast._context import Actor, context, system
 from bast.settings import Settings, configure_settings
 from bast.storage import disk
-from bast.storage.disks import Disks, build_disks
+from bast.storage.disks import Disks, DiskView, build_disks
 from bast.storage.links import storage_key
+from bast.storage.local import LocalDisk
 from bast.uploads.references import InvalidReference, UploadClaim, make_reference, read_reference
 
 KEY_A = "a" * 32
@@ -160,3 +161,34 @@ async def test_reference_lifetime_at_least_link_lifetime(disks: Disks) -> None:
     assert read_reference(short.reference).expires - int(short.expires_at.timestamp()) >= default - 300 - 2
     assert read_reference(long.reference).expires >= int(long.expires_at.timestamp())
     assert read_reference(long.reference).expires > read_reference(short.reference).expires
+
+
+async def test_no_reference_without_app_key_and_no_error(tmp_path: Path, disks: Disks) -> None:
+    # A disk that signs nothing itself (as an S3 disk): no APP_KEY must not break `upload_link`.
+    configure_settings(Settings(storage_root=str(tmp_path), app_url="http://testserver"))  # after `disks`: no APP_KEY
+    view = DiskView(LocalDisk("local", tmp_path, url="http://testserver", signing_key=b"k" * 32), 1)
+    async with context(actor=Actor(type="user", id="7"), org=1):
+        link = await view.upload_link("a.png", content_type="image/png", max_bytes=100)
+    assert link.reference is None
+
+
+async def test_no_reference_for_anonymous_actor(disks: Disks) -> None:
+    async with context(actor=Actor(type="anonymous", id=None), org=1):
+        link = await disk().upload_link("a.png", content_type="image/png", max_bytes=100)
+    assert link.reference is None
+
+
+async def test_user_actor_is_bound_by_type_and_id(disks: Disks) -> None:
+    async with context(actor=Actor(type="user", id="7"), org=1):
+        link = await disk().upload_link("a.png", content_type="image/png", max_bytes=100)
+    assert link.reference is not None
+    got = read_reference(link.reference)
+    assert (got.actor_type, got.actor_id) == ("user", "7")
+
+
+async def test_system_actor_is_bound_by_type_and_name(disks: Disks) -> None:
+    async with context(actor=system("nightly"), org=1):
+        link = await disk().upload_link("a.png", content_type="image/png", max_bytes=100)
+    assert link.reference is not None
+    got = read_reference(link.reference)
+    assert (got.actor_type, got.actor_id) == ("system", "nightly")

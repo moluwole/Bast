@@ -40,7 +40,7 @@ mailgun = ["httpx>=0.28"]  # the mailgun mail transport
 resend = ["httpx>=0.28"]  # the resend mail transport
 ses = ["httpx>=0.28", "aiobotocore>=3.0"]  # the ses mail transport; aiobotocore resolves AWS credentials
 storage = ["python-multipart>=0.0.20"]  # the storage feature's multipart uploads (an action taking an Upload from a multipart body)
-s3 = ["aiobotocore>=3.0"]  # the s3 storage disk (S3, DigitalOcean Spaces, Cloudflare R2, MinIO); aiobotocore pins an exact botocore
+s3 = ["Bast[storage]", "aiobotocore>=3.0"]  # the s3 storage disk (S3, DigitalOcean Spaces, Cloudflare R2, MinIO); aiobotocore pins an exact botocore
 otel = ["opentelemetry-api>=1.46,<2"]  # the observability feature: traces and metrics through the OpenTelemetry API (an SDK is the app's choice)
 mcp = ["mcp>=2.3,<3"]  # the mcp feature: the MCP tool door (the official MCP SDK)
 rate-limits = ["redis>=5.2"]  # RATE_LIMIT_STORE=redis (the default): the rate_limits feature's Redis store

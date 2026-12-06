@@ -71,13 +71,13 @@ from bast.storage.base import DEFAULT_LINK_LIFETIME, Disk, StoredFile, UploadLin
 from bast.storage.local import LocalDisk
 from bast.storage.paths import clean_path
 
-MIN_REFERENCE_LIFETIME: Final = 60
-MAX_REFERENCE_LIFETIME: Final = 7 * 24 * 60 * 60
-
 logger = logging.getLogger("bast.storage")
 
 DISK_NAME: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 """What a disk name may be: it is a URL path segment of every local link."""
+MIN_REFERENCE_LIFETIME: Final = 60
+MAX_REFERENCE_LIFETIME: Final = 7 * 24 * 60 * 60
+"""The range of UPLOAD_REFERENCE_LIFETIME, in seconds (a minute to 7 days)."""
 DRIVERS: Final = ("local", "s3")
 WHERE: Final = "config/storage.py"
 SETTINGS_DISKS: Final = ("local", "spaces")
@@ -196,16 +196,19 @@ class DiskView:
         self, link: UploadLink, path: str, expires_in: timedelta, content_type: str, max_bytes: int
     ) -> UploadLink:
         """`link` with a signed reference bound to the caller; unchanged when there is no caller in
-        view: no context, no actor, or a context for another organization than this view's."""
+        view: no context, no actor, a context for another organization than this view's, or no usable APP_KEY."""
         from bast._context import current_context
         from bast.settings import get_settings
-        from bast.uploads.references import UploadClaim, make_reference
+        from bast.keys import derived_key
+        from bast.uploads.references import KEY_LABEL, UploadClaim, make_reference
 
         try:
             ctx = current_context()
         except MissingContextError:
             return link
         if ctx.actor.type == "anonymous" or ctx.organization_id != self.organization_id:
+            return link
+        if derived_key(KEY_LABEL) is None:  # no usable APP_KEY (an S3 app need not set one): no reference
             return link
         lifetime = max(get_settings().upload_reference_lifetime, int(expires_in.total_seconds()))
         claim = UploadClaim(

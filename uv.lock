@@ -565,6 +565,7 @@ resend = [
 ]
 s3 = [
     { name = "aiobotocore" },
+    { name = "python-multipart" },
 ]
 ses = [
     { name = "aiobotocore" },
@@ -602,6 +603,7 @@ requires-dist = [
     { name = "bast", extras = ["database"], marker = "extra == 'postgres'" },
     { name = "bast", extras = ["database"], marker = "extra == 'sqlite'" },
     { name = "bast", extras = ["postgres", "sqlite", "mysql", "auth", "jobs", "rate-limits", "mailgun", "resend", "ses", "storage", "s3", "otel", "mcp"], marker = "extra == 'all'" },
+    { name = "bast", extras = ["storage"], marker = "extra == 's3'" },
     { name = "click", specifier = ">=8.5" },
     { name = "cross-web", specifier = ">=0.9" },
     { name = "cryptography", marker = "extra == 'jobs'", specifier = ">=44" },

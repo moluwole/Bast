@@ -3,12 +3,20 @@
     python -m bench.ladder.report write bench/ladder/results.json [--results bench/RESULTS.md]
     python -m bench.ladder.report check bench/ladder/results.json bench/ladder/baseline.json
 
-`write` replaces what is between `<!-- ladder:start -->` and `<!-- ladder:end -->` (and nothing else).
+`write` replaces what is between `<!-- ladder:start -->` and `<!-- ladder:end -->` (and nothing else);
+`--marker NAME` uses `<!-- NAME:start -->` / `<!-- NAME:end -->` instead.
 `check` exits 1 when a rung's Bast median requests/s is more than 10% below the baseline's, or its
 median p99 more than 15% above it. It never compares Bast with FastAPI: that is the release gate,
 read from the table. A baseline whose `meta` has `"provisional": true` (one not yet taken on the CI
 runner) turns those slower numbers into WARNING lines and exit 0; a broken run (a rung and endpoint
 missing from either side, nothing compared, a rising share of non-2xx responses) still fails.
+
+Rung 6's job throughput sits under a top-level `jobs` key (absent when rung 6 did not run), one entry per
+worker concurrency; the gate treats each as a key of its own and holds Bast's median jobs/s to the same
+10% tolerance as requests/s. When every job run carries `cpu_ms_per_job` (the worker's CPU per job), the
+job table adds the median of it for each app; older JSON renders without those columns.
+
+A run that failed writes `"partial": true` in its meta; `check` treats a partial run or baseline as broken.
 
 The medians are always recomputed from every run's raw numbers in the JSON.
 """
@@ -22,8 +30,7 @@ from typing import Any, Final
 
 from bench.ladder import common
 
-START: Final = "<!-- ladder:start -->"
-END: Final = "<!-- ladder:end -->"
+MARKER: Final = "ladder"
 RPS_DROP: Final = 0.10
 P99_RISE: Final = 0.15
 
@@ -46,6 +53,55 @@ def _non_2xx(app: Json) -> float:
             total += count
             bad += count if not code.startswith("2") else 0
     return bad / total if total else 0.0
+
+
+def _jobs_rate(app: Json) -> float:
+    """Median jobs/s of a list of runs."""
+    return statistics.median(float(r["jobs_per_s"]) for r in app["runs"])
+
+
+def _cpu(app: Json) -> float:
+    """Median worker CPU (ms) per job of a list of runs."""
+    return statistics.median(float(r["cpu_ms_per_job"]) for r in app["runs"])
+
+
+def _has_cpu(jobs: Json) -> bool:
+    """Whether every job run of every app carries `cpu_ms_per_job`."""
+    runs = [r for apps in jobs.values() for app in apps.values() for r in app["runs"]]
+    return bool(runs) and all("cpu_ms_per_job" in r for r in runs)
+
+
+def _workers(label: str) -> int:
+    """The worker count of a "concurrency N" key."""
+    return int(label.rsplit(" ", 1)[1])
+
+
+def _jobs_lines(jobs: Json, commands: Json | None = None) -> list[str]:
+    """The job-throughput table and the line naming the worker commands."""
+    cpu = _has_cpu(jobs)
+    lines = [
+        "| workers | Bast jobs/s | FastAPI + Celery jobs/s | ratio | Bast ahead |"
+        + (" Bast CPU ms/job | Celery CPU ms/job |" if cpu else ""),
+        "|---:|---:|---:|---:|:---:|" + ("---:|---:|" if cpu else ""),
+    ]
+    for label, apps in sorted(jobs.items(), key=lambda item: _workers(item[0])):
+        bast, rival = _jobs_rate(apps["bast"]), _jobs_rate(apps["fastapi"])
+        ratio = f"{bast / rival:.2f}" if rival else "n/a"
+        cells = [str(_workers(label)), f"{bast:,.0f}", f"{rival:,.0f}", ratio, "yes" if rival and bast > rival else "no"]
+        if cpu:
+            cells += [f"{_cpu(apps['bast']):.2f}", f"{_cpu(apps['fastapi']):.2f}"]
+        lines.append("| " + " | ".join(cells) + " |")
+    if commands:  # the exact commands the run used (meta["worker_commands"])
+        lines += ["", "Workers, one process each:"]
+        for label, apps in sorted(commands.items(), key=lambda item: _workers(item[0])):
+            lines.append(f"- {_workers(label)}: Bast `{apps['bast']}`; Celery `{apps['fastapi']}`")
+        return lines
+    lines += [
+        "",
+        "Workers: `panther worker --concurrency N` for Bast; `celery -A bench.ladder.celery_app:celery worker` "
+        "for Celery, with `--pool solo` for 1 and `--pool threads --concurrency 4` for 4.",
+    ]
+    return lines
 
 
 def _features(rung: int) -> str:
@@ -83,6 +139,26 @@ def _header(rival: str) -> list[str]:
     ]
 
 
+def _rungs_flag(rungs: list[int]) -> str:
+    ordered = sorted(rungs)
+    contiguous = ordered == list(range(ordered[0], ordered[-1] + 1))
+    return f"{ordered[0]}-{ordered[-1]}" if contiguous and len(ordered) > 1 else ",".join(map(str, ordered))
+
+
+def _command_flags(meta: Json) -> str:
+    """The `bench.ladder.run` flags beyond --runs/--duration/--connections that `meta` records and that the run was not left at the default for (all rungs; --jobs and --stretch when recorded)."""
+    flags = ""
+    rungs = meta.get("rungs")
+    if rungs and sorted(rungs) != list(common.RUNGS):
+        flags += f" --rungs {_rungs_flag(rungs)}"
+    jobs = meta.get("jobs")
+    if jobs is not None:
+        flags += f" --jobs {jobs}"
+    if meta.get("stretch"):
+        flags += " --stretch"
+    return flags
+
+
 def render(data: Json) -> str:
     """The markdown between the markers."""
     meta: Json = data["meta"]
@@ -96,7 +172,8 @@ def render(data: Json) -> str:
                     noisy.append(f"{name} at rung {rung} {endpoint} ({_non_2xx(app):.1%})")
     lines = [
         f"Run on {meta['date']} at commit `{meta['commit']}` with `python -m bench.ladder.run --runs {meta['runs']} "
-        f"--duration {meta['duration']} --connections {meta['connections']}`: the median of {meta['runs']} measured "
+        f"--duration {meta['duration']} --connections {meta['connections']}"
+        f"{_command_flags(meta)}`: the median of {meta['runs']} measured "
         f"runs of {meta['duration']} s per endpoint and app (after a 5 s warm-up), each app under Granian with 1 "
         "worker. Ratios are Bast divided by FastAPI: above 1 is better for req/s, below 1 for p99.",
         "",
@@ -117,6 +194,9 @@ def render(data: Json) -> str:
             *_header("stretch"),
             *(row for row, _, _ in _rows(stretch, 5, "stretch")),
         ]
+    jobs: Json | None = data.get("jobs")
+    if jobs:
+        lines += ["", "Rung 6: jobs/s is the median of the runs; ratios are Bast divided by Celery.", "", *_jobs_lines(jobs, meta.get("worker_commands"))]
     pool = f"{meta['approve_pool']:,}".replace(",", " ")
     lines += ["", f"Approve pool: {pool} pending orders, reset between runs."]
     versions = "; ".join(f"{name} {version}" for name, version in meta["versions"].items())
@@ -124,15 +204,16 @@ def render(data: Json) -> str:
     return "\n".join(lines)
 
 
-def update(path: Path, block: str) -> None:
-    """Put `block` between the markers of `path` (appending the markers when there are none)."""
+def update(path: Path, block: str, marker: str = MARKER) -> None:
+    """Put `block` between the `marker` markers of `path` (appending them when there are none)."""
+    start, end = f"<!-- {marker}:start -->", f"<!-- {marker}:end -->"
     text = path.read_text() if path.exists() else ""
-    head, found, rest = text.partition(START)
+    head, found, rest = text.partition(start)
     if found:
-        _, _, tail = rest.partition(END)
+        _, _, tail = rest.partition(end)
     else:
         head, tail = text.rstrip("\n") + ("\n\n" if text else ""), "\n"
-    path.write_text(f"{head}{START}\n{block}\n{END}{tail}")
+    path.write_text(f"{head}{start}\n{block}\n{end}{tail}")
 
 
 NON_2XX_RISE: Final = 0.01
@@ -142,8 +223,17 @@ def _keys(data: Json) -> set[tuple[str, str]]:
     return {(rung, endpoint) for rung, entries in data["results"].items() for endpoint in entries}
 
 
+def _job_keys(data: Json) -> set[tuple[str, str]]:
+    return {("jobs", label) for label in data.get("jobs", {})}
+
+
 def _label(key: tuple[str, str]) -> str:
-    return f"rung {key[0]} {key[1]}"
+    return f"jobs {key[1]}" if key[0] == "jobs" else f"rung {key[0]} {key[1]}"
+
+
+def _order(key: tuple[str, str]) -> tuple[int, int, str]:
+    """Rungs by number, then the job keys by worker count."""
+    return (1, _workers(key[1]), "") if key[0] == "jobs" else (0, int(key[0]), key[1])
 
 
 def regressions(current: Json, baseline: Json) -> list[str]:
@@ -156,20 +246,32 @@ def regressions(current: Json, baseline: Json) -> list[str]:
 def compare(current: Json, baseline: Json) -> tuple[list[str], list[str]]:
     """(broken, slower) against the baseline (Bast only), one message each.
 
-    Broken: a rung and endpoint in one file and not the other, no comparison at all, and a share of
+    Broken: a partial file (a failed run; nothing else is compared), a rung and endpoint in one file and not the other, no comparison at all, and a share of
     non-2xx responses more than one percentage point above the baseline's (an app that starts
     answering fast errors looks faster). Slower: requests/s or p99 beyond the tolerance."""
     broken: list[str] = []
     slower: list[str] = []
+    partial = [name for name, data in (("this run", current), ("the baseline", baseline)) if data.get("meta", {}).get("partial")]
+    if partial:  # a failed run's leftovers: some runs may be empty, nothing in it is a measurement to gate on
+        return [f"{name} is partial (the run failed before finishing)" for name in partial], []
     now_keys, then_keys = _keys(current), _keys(baseline)
-    for key in sorted(then_keys - now_keys, key=lambda k: (int(k[0]), k[1])):
+    now_jobs, then_jobs = _job_keys(current), _job_keys(baseline)
+    for key in sorted((then_keys | then_jobs) - (now_keys | now_jobs), key=_order):
         broken.append(f"{_label(key)}: in the baseline but missing from this run")
-    for key in sorted(now_keys - then_keys, key=lambda k: (int(k[0]), k[1])):
+    for key in sorted((now_keys | now_jobs) - (then_keys | then_jobs), key=_order):
         broken.append(f"{_label(key)}: in this run but missing from the baseline")
     shared = now_keys & then_keys
     if not shared:
         broken.append("nothing to compare: this run and the baseline have no rung and endpoint in common")
-    for rung, endpoint in sorted(shared, key=lambda k: (int(k[0]), k[1])):
+    for _, label in sorted(now_jobs & then_jobs, key=_order):
+        now_rate = _jobs_rate(current["jobs"][label]["bast"])
+        then_rate = _jobs_rate(baseline["jobs"][label]["bast"])
+        if now_rate < then_rate * (1 - RPS_DROP):
+            slower.append(
+                f"jobs {label}: {now_rate:,.0f} jobs/s against a baseline of {then_rate:,.0f} "
+                f"({now_rate / then_rate - 1:+.1%}, the limit is -{RPS_DROP:.0%})"
+            )
+    for rung, endpoint in sorted(shared, key=_order):
         apps, before = current["results"][rung][endpoint], baseline["results"][rung][endpoint]
         now, then = _summary(apps["bast"]), _summary(before["bast"])
         if now["rps"] < then["rps"] * (1 - RPS_DROP):
@@ -202,13 +304,14 @@ def main(argv: list[str] | None = None) -> int:
     write = commands.add_parser("write", help="write the results table into RESULTS.md")
     write.add_argument("results_json", type=Path)
     write.add_argument("--results", type=Path, default=Path("bench/RESULTS.md"))
+    write.add_argument("--marker", default=MARKER, help="the <!-- NAME:start --> block to replace (default: ladder)")
     check = commands.add_parser("check", help="fail when Bast regressed against a baseline")
     check.add_argument("results_json", type=Path)
     check.add_argument("baseline_json", type=Path)
     args = parser.parse_args(argv)
     current: Json = json.loads(args.results_json.read_text())
     if args.command == "write":
-        update(args.results, render(current))
+        update(args.results, render(current), args.marker)
         print(f"wrote {args.results}")
         return 0
     baseline: Json = json.loads(args.baseline_json.read_text())

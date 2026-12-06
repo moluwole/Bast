@@ -1,6 +1,6 @@
 """What the two apps of the ladder share: the rungs, the seed layout and the event log.
 
-The ladder is five rungs of one shop API. Each rung turns on one more Bast feature, and its FastAPI
+The ladder is six rungs of one shop API. Each rung turns on one more Bast feature, and its FastAPI
 twin does the same extra work, written the way a typical team writes FastAPI:
 
 | rung | Bast features                | endpoints                                                  |
@@ -10,18 +10,21 @@ twin does the same extra work, written the way a typical team writes FastAPI:
 | 3    | + auth                       | the same; bearer token, global role `manager` approves     |
 | 4    | + organizations              | the same; `X-Organization`, membership roles, clerk scope  |
 | 5    | + audit                      | the same; an audit row and the `order.approved` event      |
+| 6    | + jobs                       | approve only; it also queues a `notify_customer` job       |
 
 Nothing here imports Bast or FastAPI: the seed script, both apps and the parity test all read it.
 """
 
 import hashlib
 import hmac
+import re
 from collections import deque
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import Final
+from typing import Any, Final, cast
 
-RUNGS: Final = (1, 2, 3, 4, 5)
+RUNGS: Final = (1, 2, 3, 4, 5, 6)
 
 
 def auth_key(app_key: str) -> bytes:
@@ -35,6 +38,7 @@ FEATURES: Final[dict[int, tuple[str, ...]]] = {
     3: ("database", "auth"),
     4: ("database", "auth", "organizations"),
     5: ("database", "auth", "organizations", "audit"),
+    6: ("database", "auth", "organizations", "audit", "jobs"),
 }
 """The Bast features of each rung."""
 
@@ -86,7 +90,7 @@ def tables_of(rung: int) -> tuple[str, ...]:
         tables[:0] = ["organizations"]
         tables.append("memberships")
     if rung >= 5:
-        tables.append("bast_audit_entries")
+        tables.append("bast_audit_entries")  # rung 6's queue lives in Redis (or memory): no table
     return tuple(tables)
 
 
@@ -114,3 +118,48 @@ async def order_approved(order_id: int) -> None:
     """The handler of the `order.approved` event, shared by both apps."""
     EVENTS.count += 1
     EVENTS.recent.append(order_id)
+
+
+# --- the notify_customer job (rung 6) ----------------------------------------------------------------
+
+NOTIFY_ACTION: Final = "notify_customer"
+"""The audit `action` of the job: Bast names an action after its class (`NotifyCustomer`), so the
+Celery twin writes this same string."""
+
+NOTIFIED: Final = EventLog()
+"""What the job does in both apps (stands in for sending the email, no network)."""
+
+
+def notify_customer(order_id: int) -> None:
+    """The work of the `notify_customer` job, shared by both apps (the Celery task is sync)."""
+    NOTIFIED.count += 1
+    NOTIFIED.recent.append(order_id)
+
+
+async def customer_notified(order_id: int) -> None:
+    """`notify_customer`, for Bast's async job."""
+    notify_customer(order_id)
+
+
+# --- the audit rows' redaction (the FastAPI twin, rungs 5 and 6) ------------------------------------
+
+REDACTED: Final = "[redacted]"
+SENSITIVE: Final = re.compile(
+    r"password|passwd|secret|token|authorization|api[_-]?key|credential|cookie|private[_-]?key|session",
+    re.IGNORECASE,
+)
+"""The pattern of `bast.audit`'s redaction, copied (the test compares the two): a baseline must not
+depend on the framework it is measured against, and importing `bast.audit` would register Bast's
+models in this process. Both twins (the FastAPI app and its Celery worker) use it."""
+
+
+def redact(value: Any) -> Any:
+    """`value` with every value under a sensitive key replaced by "[redacted]" (dicts and lists, recursively)."""
+    if isinstance(value, Mapping):
+        return {
+            str(key): REDACTED if SENSITIVE.search(str(key)) else redact(item)
+            for key, item in cast(Mapping[object, object], value).items()
+        }
+    if isinstance(value, list | tuple):
+        return [redact(item) for item in cast(list[object] | tuple[object, ...], value)]
+    return value

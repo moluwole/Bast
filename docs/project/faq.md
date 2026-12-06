@@ -102,6 +102,13 @@ when `DEBUG` is on (`panther new` sets it in your local `.env`) or you set `GRAP
 Yes. CORS is closed by default; set `CORS_ALLOWED_ORIGINS` to the front end's origin and Bast answers the
 preflight and adds the headers. See [Call Bast from a browser](../how-to/cors.md).
 
+### Does Bast protect against CSRF?
+
+Bast sets no cookies, so on its own it gives a forged cross-site request nothing to spend. An app can add
+that trust (a cookie read by its own code, an auth proxy, an intranet), so a guard refuses state-changing
+requests a browser marks as sent from another origin, a sibling subdomain included. It is on by default. See
+[Refuse cross-site requests (CSRF)](../how-to/csrf.md).
+
 ### How is access controlled?
 
 Every action names a policy, a rule that takes the actor (who is calling) and, for a record, the

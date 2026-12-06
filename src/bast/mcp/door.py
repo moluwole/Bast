@@ -36,7 +36,6 @@ from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
 from functools import partial
 from typing import Any, Final, cast
-from urllib.parse import urlsplit
 
 import orjson
 from mcp.server.context import ServerRequestContext
@@ -51,6 +50,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from bast import actions
 from bast.actions import ActionSpec, runs_with
+from bast.cors import url_origin
 from bast.doors import audit_refused_caller, error_details, resolve_caller, run_served
 from bast.errors import BastError, Busy, RateLimitUnavailable
 from bast.hooks import get_hooks
@@ -80,7 +80,7 @@ class McpDoor:
     def __init__(self, specs: Sequence[ActionSpec], settings: Settings) -> None:
         self._tools: list[Tool] = tool_definitions(specs)  # computed once, at build
         self._settings = settings
-        self._origin = _origin(settings.app_url)  # the only Origin a browser request may carry
+        self._origin = url_origin(settings.app_url)  # the only Origin a browser request may carry
         self._endpoint: ASGIApp | None = None
 
     @asynccontextmanager
@@ -121,7 +121,7 @@ class McpDoor:
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         origin = Headers(scope=scope).get("origin")
-        if origin is not None and (self._origin is None or _origin(origin) != self._origin):
+        if origin is not None and (self._origin is None or url_origin(origin) != self._origin):
             # A browser page on another origin (DNS rebinding, a malicious page aimed at a local app): refused
             # before anything else, failing closed: with no origin of its own (APP_URL not an http(s) URL with a
             # host) the app matches no Origin at all. A request with no Origin (any non-browser client) is served.
@@ -179,22 +179,6 @@ def _envelope_rejection(body: bytes) -> dict[str, Any] | None:
     if message.get("params") is not None and not isinstance(message["params"], dict):
         return _INVALID_REQUEST
     return None
-
-
-_DEFAULT_PORTS: Final = {"http": 80, "https": 443}
-
-
-def _origin(url: str) -> tuple[str, str, int] | None:
-    """The origin of `url` (scheme, host, port; case and default port normalised), or None when it has none
-    (not an http(s) URL with a host, or the `null` origin)."""
-    try:
-        parts = urlsplit(url.strip())
-        scheme, host, port = parts.scheme.lower(), parts.hostname, parts.port
-    except ValueError:
-        return None
-    if scheme not in _DEFAULT_PORTS or not host:
-        return None
-    return scheme, host.lower(), port if port is not None else _DEFAULT_PORTS[scheme]
 
 
 def build_mcp_app(specs: Sequence[ActionSpec], settings: Settings) -> McpDoor:

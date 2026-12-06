@@ -89,7 +89,11 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
   [the built-in auth limits](features/rate-limiting.md#the-built-in-auth-limits)). Counting only failed
   attempts is planned.
 - No cookies or sessions, no OAuth or single sign-on, no multi-factor
-  authentication. See [Not in Bast yet](project/not-yet.md).
+  authentication. See [Not in Bast yet](project/not-yet.md). A cross-site guard, on by default, refuses
+  state-changing requests a browser marks as sent from another origin, a sibling subdomain included
+  ([CSRF](how-to/csrf.md)). It covers `/api`, every path under `/api/` (a feature module's route there
+  included), `/graphql` and, with `storage`, every path under `/storage/`. It does not cover any other path: not `/mcp`
+  (which has its own `Origin` check), not `/health`, and not a route a feature module adds elsewhere.
 - Replacing a leaked `APP_KEY` refuses every access token it signed (clients refresh). A planned rotation does not: see [Rotating `APP_KEY`](deployment/configuration.md#rotating-app_key).
 - Email verification has its own limits (access tokens and API keys are not re-checked, rare deadlocks
   under concurrent confirms): see [Email verification](features/auth.md#email-verification) and the
@@ -145,7 +149,8 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
 - With no peer address (a server on a unix socket behind a proxy), every client counts as one address and a
   per-address limit applies site-wide. Connect the proxy over TCP.
 - The Redis key prefix of the rate limiter is fixed (`bast:rl:`): give each app its own Redis database.
-- CORS is built in and closed by default ([how](how-to/cors.md)). Action middleware cannot use the
+- CORS is built in and closed by default ([how](how-to/cors.md)). The cross-site guard is built in and on
+  by default ([how](how-to/csrf.md)). Action middleware cannot use the
   database, does not run for jobs, and cannot change an action's input or result.
 - Bast sets no limit on the size of a request body, and none on how long a request action may run. The
   body of a `POST` or `PATCH` is read in full before the caller is resolved, so an unauthenticated

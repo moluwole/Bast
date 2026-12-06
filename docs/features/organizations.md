@@ -204,7 +204,10 @@ the backfill refuses if other organizations already hold rows. The step-by-step 
 - One organization per request: a request cannot span organizations.
 - A user has one role per organization.
 - Bast does not move records between organizations, and has no API to list, rename or delete an
-  organization or to remove a member (the models exist; write an action).
+  organization or to remove a member (the models exist; write an action). An action of yours that removes a
+  member should `ctx.emit("member.removed", {"organization_id": ..., "user_id": ..., "role": ...})`, so the
+  member's [realtime](realtime.md#how-a-connection-learns-it-must-end) connections close at once rather than at
+  the next periodic re-check.
 - A member's [personal MCP tokens](mcp-tokens.md#what-cuts-a-token-off) stop working only when their
   `Membership` row is deleted. An app that "removes" a member by changing their role or soft-deleting the row
   leaves those tokens working. After a deleted membership, the old tokens stay refused even if the user rejoins.

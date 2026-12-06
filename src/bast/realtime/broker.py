@@ -104,6 +104,9 @@ class RedisBroker:
             except (RedisError, OSError) as exc:
                 self._subscribed.clear()
                 logger.warning("Realtime: Redis subscription lost (%s); retrying in %.1f s", exc, backoff)
+            except Exception:  # anything else must not end the subscriber for good (CancelledError still does)
+                self._subscribed.clear()
+                logger.exception("Realtime: the Redis subscriber failed; retrying in %.1f s", backoff)
             finally:
                 try:
                     await pubsub.aclose()

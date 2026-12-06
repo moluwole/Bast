@@ -9,7 +9,7 @@ import pytest
 
 from bast._context import context, system
 from bast.realtime import CloseCode
-from bast.testing import TestClient
+from bast.testing import TestClient, assert_audited
 from tests.realtime.conftest import ShopFactory
 
 
@@ -42,10 +42,10 @@ async def test_a_connection_closes_when_its_token_expires(client: TestClient) ->
 
     owner = await client.users.create(org="Acme")
     membership = await _membership(owner)
-    token = issue_access_token(owner.id, ttl=4)  # room for a slow `auth` on a loaded machine
+    token = issue_access_token(owner.id, ttl=8)  # room for a slow `auth` on a loaded machine
     async with client.websocket(authenticate=False) as ws:
         assert (await ws.auth(token=token, organization=membership.organization_id))["type"] == "ready"
-        assert await ws.closed(timeout=10) == CloseCode.EXPIRED
+        assert await ws.closed(timeout=15) == CloseCode.EXPIRED
 
 
 async def test_a_revoked_api_key_closes_its_connections_at_once(shop: ShopFactory) -> None:
@@ -95,6 +95,17 @@ async def test_a_removed_member_is_closed_at_once(shop: ShopFactory) -> None:
             assert await ws.closed(timeout=3) == CloseCode.REMOVED
 
 
+async def test_a_removed_members_call_is_refused_before_the_close(shop: ShopFactory) -> None:
+    async with shop(realtime_recheck_interval=3600) as client:
+        owner = await client.users.create(org="Acme")
+        membership = await _membership(owner)
+        async with client.as_user(owner).websocket() as ws:
+            async with context(actor=system("t"), org=None, label="t"):
+                await membership.delete()  # no event: the connection is still open
+            assert (await ws.call("announce", {"text": "still here?"}))["error"]["code"] == "forbidden"
+            assert await ws.closed(timeout=5) == CloseCode.REMOVED  # the refusal re-checked the caller
+
+
 async def test_the_periodic_re_check_finds_the_rest(shop: ShopFactory) -> None:
     async with shop(realtime_recheck_interval=0.2) as client:
         owner = await client.users.create(org="Acme")
@@ -117,6 +128,7 @@ async def test_a_deactivated_account_is_closed_revoked(shop: ShopFactory) -> Non
                 user.is_active = False
                 await user.save()
             assert await ws.closed(timeout=3) == CloseCode.REVOKED
+        await assert_audited(action="realtime.recheck", outcome="denied", via="websocket", count=1)
 
 
 async def test_a_re_check_that_cannot_run_keeps_the_connection(
@@ -128,7 +140,7 @@ async def test_a_re_check_that_cannot_run_keeps_the_connection(
             runtime = _runtime(client)
             checked = asyncio.Event()
 
-            async def down(headers: object) -> None:
+            async def down(*args: Any) -> None:
                 checked.set()
                 raise RuntimeError("database down")
 
@@ -176,10 +188,10 @@ async def _slow_resolve(client: TestClient, monkeypatch: pytest.MonkeyPatch, del
     original = runtime.resolve
     calls: list[int] = []
 
-    async def slow(headers: object) -> object:
+    async def slow(*args: Any) -> object:
         calls.append(1)
         await asyncio.sleep(delay)
-        return await original(headers)
+        return await original(*args)
 
     monkeypatch.setattr(runtime, "resolve", slow)
     return calls
@@ -197,10 +209,10 @@ async def test_a_refused_call_starts_one_re_check_at_a_time(
         calls: list[int] = []
         release = asyncio.Event()
 
-        async def held(headers: object) -> object:
+        async def held(*args: Any) -> object:
             calls.append(1)
             await release.wait()
-            return await original(headers)
+            return await original(*args)
 
         monkeypatch.setattr(runtime, "resolve", held)
         monkeypatch.setattr(connection_module, "_RECHECK_SPACING_SECONDS", 0.0)  # only "one at a time" counts

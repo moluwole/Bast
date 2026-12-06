@@ -129,6 +129,8 @@ See [Rate limiting](../features/rate-limiting.md). `TRUSTED_PROXIES`, under Core
 | `REALTIME_IDLE_TIMEOUT` | seconds | `60` | `realtime` | How long a connection may send nothing (a `ping` counts); then closed `4408` |
 | `REALTIME_MAX_MESSAGE_BYTES` | integer | `65536` | `realtime` | The largest message a client may send; larger closes the connection `1009` |
 | `REALTIME_MAX_CONNECTIONS_PER_USER` | integer | `10` | `realtime` | Open connections one caller may hold, per process; anonymous ones count per client address. More closes `4429` |
+| `REALTIME_MAX_PENDING_PER_ADDRESS` | integer | `10` | `realtime` | Connections one client address (an IPv6 one by its /64) may hold before sending `auth`; more are refused at the handshake (429) |
+| `REALTIME_MAX_PENDING` | integer | `1000` | `realtime` | Connections one process holds before they send `auth`, from every address together; more are refused at the handshake (429) |
 | `REALTIME_MAX_SUBSCRIPTIONS` | integer | `100` | `realtime` | Channels one connection may hold at once |
 | `REALTIME_SEND_QUEUE` | integer | `256` | `realtime` | Messages waiting to be written to one connection; a client too slow to keep below it is closed `1013` |
 | `REALTIME_RECHECK_INTERVAL` | seconds | `30` | `realtime` | How often a connection's credential and membership are checked again |

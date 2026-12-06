@@ -42,6 +42,7 @@ from bast._naming import slugify
 from bast._address import check_address
 from bast.hooks import get_hooks
 from bast.errors import InvalidInput, NotFound, PolicyDenied, Unauthenticated
+from bast.events import CREDENTIALS_CHANGED
 from bast.models.base import Model
 from bast.models.query import BIGINT_MAX
 from bast.settings import get_settings
@@ -50,9 +51,6 @@ logger = logging.getLogger("bast.auth")
 
 MIN_PASSWORD_LENGTH: Final = 12
 PASSWORD_RESET_TTL: Final = timedelta(hours=1)
-CREDENTIALS_CHANGED: Final = "bast.auth.credentials_changed"
-"""Emitted when an actor's credential stops working (an API key revoked or rotated, a user signed out
-everywhere), `{"actor_type": ..., "actor_id": ...}`: the realtime door re-checks their open connections."""
 
 _AUTH_ACTOR: Final = system("auth")
 _BAD_CREDENTIALS: Final = "Invalid email or password"

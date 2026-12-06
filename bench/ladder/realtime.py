@@ -1,13 +1,28 @@
 """The realtime rung: how many WebSocket connections one Bast process holds, how many calls a second it
 answers over them, and how fast a publication fans out to every subscriber.
 
-    python -m bench.ladder.realtime --connections 1000 --duration 15 [--url ws://host:port/realtime]
+    python -m bench.ladder.realtime --connections 1000 --duration 15 --runs 3 [--url ws://host:port/realtime]
                                     [--out bench/ladder/results-realtime.json]
 
 Without `--url` it starts the rung's app (`bench.ladder.realtime_app`) under Granian with one worker on a
 free local port, as the ladder runs each app, and stops it after. Needs `pip install -e ".[dev]"` (Granian,
 the `websockets` client). The load client runs in this process, so on one machine it competes with the
 server for CPU: the numbers are a floor for the server, comparable from run to run on the same machine.
+
+Each run starts a fresh server and does all three phases; the report gives every run and the median of
+each measure. Read the numbers as:
+
+- **Closed loop.** Each connection has one call in flight, and the publisher waits for each `tick` to be
+  answered before the next: the rates are what the server answered at that concurrency, not an offered
+  load it kept up with.
+- **The cheapest path.** `echo` and `tick` touch no database; the server runs the memory broker, one worker,
+  and `REALTIME_SEND_QUEUE=4096` (not the default 256) so a burst of ticks never closes a slow reader 1013;
+  the per-caller and waiting-for-`auth` limits are lifted, because every socket is one anonymous client.
+- **One clock.** Fan-out latency is the receiver's clock minus the sender's; both are this machine's.
+- **The server's footprint.** With a local server, its resident memory (peak, sampled every 0.5 s) and CPU
+  seconds are recorded per run; with `--url` they are not.
+- **Unexpected closes** (a socket the server closed during the run) are counted, not raised: the run should
+  show 0.
 
 Phases, on the same connections:
 
@@ -53,8 +68,21 @@ def _ms(values: list[float]) -> dict[str, float]:
     }
 
 
+def _usage(pid: int) -> tuple[int, float] | None:
+    """The process's resident memory (KiB) and CPU seconds so far, from `ps`; None once it is gone."""
+    out = subprocess.run(["ps", "-o", "rss=,time=", "-p", str(pid)], capture_output=True, text=True).stdout.split()
+    if len(out) != 2:
+        return None
+    seconds = 0.0
+    clock = out[1]
+    days, _, clock = clock.rpartition("-")
+    for part in clock.split(":"):
+        seconds = seconds * 60 + float(part)
+    return int(out[0]), seconds + (int(days) * 86400 if days else 0)
+
+
 @asynccontextmanager
-async def _server() -> AsyncGenerator[str]:
+async def _server() -> AsyncGenerator[tuple[str, int]]:
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
@@ -64,6 +92,8 @@ async def _server() -> AsyncGenerator[str]:
         "APP_KEY": "bench-realtime-key-at-least-32-bytes-long",
         "REALTIME_BROKER": "memory",
         "REALTIME_MAX_CONNECTIONS_PER_USER": "1000000",  # anonymous sockets all count against 127.0.0.1
+        "REALTIME_MAX_PENDING_PER_ADDRESS": "1000000",  # every handshake comes from 127.0.0.1 at once
+        "REALTIME_MAX_PENDING": "1000000",
         "REALTIME_SEND_QUEUE": "4096",
     }
     process = subprocess.Popen(
@@ -84,7 +114,7 @@ async def _server() -> AsyncGenerator[str]:
                 if time.monotonic() > deadline:
                     raise TimeoutError("Granian did not serve within 60 s") from None
                 await asyncio.sleep(0.2)
-        yield url
+        yield url, process.pid
     finally:
         process.send_signal(signal.SIGTERM)
         try:
@@ -111,7 +141,15 @@ async def _connect_phase(url: str, count: int, concurrency: int) -> tuple[list[A
     async def one() -> Any:
         async with gate:
             started = time.perf_counter()
-            ws = await _open(url)
+            try:
+                ws = await _open(url)
+            except OSError as exc:
+                if exc.errno == 24:  # EMFILE
+                    raise SystemExit(
+                        f"Out of file descriptors opening {count} sockets: raise the limit (ulimit -n {count * 2 + 256}) "
+                        "and run again"
+                    ) from None
+                raise
             times.append(time.perf_counter() - started)
             return ws
 
@@ -175,22 +213,69 @@ async def _fanout_phase(url: str, sockets: list[Any], publishes: int) -> dict[st
             "seconds": round(elapsed, 3), "delivered_per_s": round(delivered / elapsed, 1), **_ms(delays)}
 
 
-async def measure(url: str, connections: int, duration: float, publishes: int, open_concurrency: int) -> dict[str, Any]:
+async def measure(
+    url: str, connections: int, duration: float, publishes: int, open_concurrency: int, pid: int | None = None
+) -> dict[str, Any]:
+    peak = 0
+    sampling = True
+
+    async def sample() -> None:
+        nonlocal peak
+        while sampling and pid is not None:
+            usage = _usage(pid)
+            if usage is not None:
+                peak = max(peak, usage[0])
+            await asyncio.sleep(0.5)
+
+    before = _usage(pid) if pid is not None else None
+    sampler = asyncio.create_task(sample())
     sockets, connect = await _connect_phase(url, connections, open_concurrency)
     try:
         calls = await _call_phase(sockets, duration)
         fanout = await _fanout_phase(url, sockets, publishes)
+        unexpected = sum(1 for ws in sockets if ws.close_code is not None)  # closed by the server meanwhile
     finally:
         await asyncio.gather(*(ws.close() for ws in sockets), return_exceptions=True)
-    return {"connect": connect, "calls": calls, "fanout": fanout}
+        sampling = False
+        await sampler
+    after = _usage(pid) if pid is not None else None
+    server = None
+    if before is not None and after is not None:
+        server = {"peak_rss_mib": round(peak / 1024, 1), "cpu_seconds": round(after[1] - before[1], 1)}
+    return {"connect": connect, "calls": calls, "fanout": fanout, "unexpected_closes": unexpected, "server": server}
+
+
+_HEADLINES: Final = (("connect", "connections_per_s"), ("connect", "p99_ms"), ("calls", "calls_per_s"),
+                     ("calls", "p99_ms"), ("fanout", "delivered_per_s"), ("fanout", "p99_ms"))
+
+
+def _median(runs: list[dict[str, Any]]) -> dict[str, Any]:
+    """The median of each headline measure across `runs`."""
+    import statistics
+
+    medians: dict[str, Any] = {}
+    for phase, key in _HEADLINES:
+        medians.setdefault(phase, {})[key] = round(statistics.median(run[phase][key] for run in runs), 1)
+    medians["unexpected_closes"] = sum(run["unexpected_closes"] for run in runs)
+    servers = [run["server"] for run in runs if run["server"] is not None]
+    if servers:
+        medians["server"] = {
+            "peak_rss_mib": round(statistics.median(s["peak_rss_mib"] for s in servers), 1),
+            "cpu_seconds": round(statistics.median(s["cpu_seconds"] for s in servers), 1),
+        }
+    return medians
 
 
 async def _main(args: argparse.Namespace) -> dict[str, Any]:
-    if args.url:
-        results = await measure(args.url, args.connections, args.duration, args.publishes, args.open_concurrency)
-    else:
-        async with _server() as url:
-            results = await measure(url, args.connections, args.duration, args.publishes, args.open_concurrency)
+    runs: list[dict[str, Any]] = []
+    for _ in range(args.runs):
+        if args.url:
+            runs.append(await measure(args.url, args.connections, args.duration, args.publishes, args.open_concurrency))
+        else:
+            async with _server() as (url, pid):
+                runs.append(
+                    await measure(url, args.connections, args.duration, args.publishes, args.open_concurrency, pid)
+                )
     commit = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
     return {
         "meta": {
@@ -200,9 +285,11 @@ async def _main(args: argparse.Namespace) -> dict[str, Any]:
             "load_average": os.getloadavg() if hasattr(os, "getloadavg") else None,
             "server": args.url or "local Granian, 1 worker, memory broker",
             "args": {"connections": args.connections, "duration": args.duration, "publishes": args.publishes,
-                     "open_concurrency": args.open_concurrency},
+                     "open_concurrency": args.open_concurrency, "runs": args.runs},
+            "send_queue": None if args.url else 4096,
         },
-        **results,
+        "median": _median(runs),
+        "runs": runs,
     }
 
 
@@ -212,6 +299,7 @@ def main() -> None:
     parser.add_argument("--duration", type=float, default=15.0)
     parser.add_argument("--publishes", type=int, default=50)
     parser.add_argument("--open-concurrency", type=int, default=200)
+    parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--url", default=None)
     parser.add_argument("--out", type=Path, default=None)
     args = parser.parse_args()
@@ -220,10 +308,11 @@ def main() -> None:
     print(text)
     if args.out is not None:
         args.out.write_text(text + "\n")
-    summary = report
-    print(f"\nconnect: {summary['connect']['connections_per_s']} conn/s (p99 {summary['connect']['p99_ms']} ms); "
-          f"calls: {summary['calls']['calls_per_s']}/s (p99 {summary['calls']['p99_ms']} ms); "
-          f"fan-out: {summary['fanout']['delivered_per_s']} msg/s (p99 {summary['fanout']['p99_ms']} ms)",
+    summary = report["median"]
+    print(f"\nmedian of {args.runs}: connect: {summary['connect']['connections_per_s']} conn/s "
+          f"(p99 {summary['connect']['p99_ms']} ms); calls: {summary['calls']['calls_per_s']}/s "
+          f"(p99 {summary['calls']['p99_ms']} ms); fan-out: {summary['fanout']['delivered_per_s']} msg/s "
+          f"(p99 {summary['fanout']['p99_ms']} ms); unexpected closes: {summary['unexpected_closes']}",
           file=sys.stderr)
 
 

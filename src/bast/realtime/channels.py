@@ -22,16 +22,14 @@ import orjson
 
 from bast._context import current_context
 from bast.errors import ConfigurationError
-from bast.events import register_builtin
+from bast.events import CREDENTIALS_CHANGED, register_builtin
 from bast.serialization import dumps
 
-CREDENTIALS_CHANGED: Final = "bast.auth.credentials_changed"
-"""Emitted (by `bast.auth`) when an actor's credential stops working: an API key revoked or rotated, a user
-signed out everywhere. Payload: `{"actor_type": ..., "actor_id": ...}`."""
 
 MEMBER_REMOVED: Final = "member.removed"
-"""Emitted (by `bast.organizations`) when a member leaves an organization: `{"organization_id", "user_id",
-"role"}`."""
+"""Emitted when a member leaves an organization: `{"organization_id", "user_id", "role"}`. Bast has no
+remove-member action yet: an app that removes members itself emits it (`ctx.emit`) for an immediate close;
+otherwise the periodic re-check closes the connection within `REALTIME_RECHECK_INTERVAL`."""
 
 PUBLISH_EVENT: Final = "bast.realtime.publish"
 """The internal event a publication travels as until its transaction commits."""
@@ -39,12 +37,12 @@ PUBLISH_EVENT: Final = "bast.realtime.publish"
 DEFAULT_EVENT: Final = "published"
 """A topic publication's `event` when none is given."""
 
-RECORD_CHANNEL: Final = re.compile(r"^([a-z][a-z0-9_]*)\.([1-9][0-9]{0,17})$")
+RECORD_CHANNEL: Final = re.compile(r"^([a-z][a-z0-9_]*)\.([1-9][0-9]{0,17})\Z")
 """A record channel: `<model plural>.<id>`, the id written as `str(id)` (no leading zero), so one record has one
 channel name."""
 
-_TOPIC_NAME: Final = re.compile(r"^[a-z][a-z0-9_.:-]{0,199}$")
-_EVENT_NAME: Final = re.compile(r"^[a-z][a-z0-9_.:-]{0,63}$")
+_TOPIC_NAME: Final = re.compile(r"^[a-z][a-z0-9_.:-]{0,199}\Z")
+_EVENT_NAME: Final = re.compile(r"^[a-z][a-z0-9_.:-]{0,63}\Z")
 
 _topics: dict[str, str] = {}
 """Every declared topic's policy, by name."""

@@ -43,6 +43,16 @@ Redis here is plain pub/sub on one channel (`REALTIME_REDIS_CHANNEL`, default `b
 same Redis or Valkey server as [jobs](jobs.md) and [rate limiting](rate-limiting.md), and it keeps nothing.
 Apps that share one Redis need different channel names.
 
+**The Redis channel is trusted.** Each process delivers whatever arrives on `REALTIME_REDIS_CHANNEL` as it is:
+anyone who can `PUBLISH` there can push topic data to any organization's subscribers, and can make
+connections re-check their caller. (A record push cannot leak a record: each receiver's copy is read from the
+database.) Give Redis a password or an ACL, keep it on a private network, and never share it with code you do
+not trust.
+
+**With Redis, every process sees every publication.** A process drops one with no local subscriber before it
+queues, but the publish still reaches every process: the work grows with the number of processes times the
+rate of publications. Keep busy channels specific (a record channel, not one topic for everything).
+
 ## Connecting
 
 Connect a WebSocket to `/realtime`. The first message must be `auth`:
@@ -76,7 +86,8 @@ The server answers `ready`:
 **Origin.** A browser always sends an `Origin` header. It must be the app's own origin (`APP_URL`), or one of
 `CORS_ALLOWED_ORIGINS`; otherwise the handshake is refused with HTTP `403`. A wildcard
 (`CORS_ALLOWED_ORIGINS=*`) does **not** admit sockets: it lets any page read open responses, but it would let
-any page open a connection as a signed-in user's browser, so list the origins by name. A client that sends no
+any page open a connection as a signed-in user's browser, so list the origins by name (origins named beside a
+`*` are still let in). A client that sends no
 `Origin` (a script, a server) is accepted: the credential is what protects the connection.
 
 **One organization per connection.** The `auth` message fixes the organization for the life of the
@@ -211,7 +222,9 @@ with **no leading zeros** (`orders.042` is not a channel), so one record has one
 
 Subscribing to a channel you already hold answers `subscribed` again. `unsubscribe` answers `unsubscribed`
 (also when you were not subscribed). A connection may hold at most `REALTIME_MAX_SUBSCRIPTIONS` channels
-(100); one more is `bad_request`.
+(100); one more is `bad_request`. Each `subscribe` to a channel not yet held costs a policy check (and, for a
+record channel, a database read), so they are paced per connection: a burst of 20, then 5 a second. Past
+that a `subscribe` is answered `rate_limited` and nothing changes; wait and send it again.
 
 Every channel is **per organization**. A name carries no organization id: a connection receives only what is
 published in the organization it authenticated in, so there is nothing to guess.
@@ -283,6 +296,10 @@ buffered for ([Limits](#limits)). Bast keeps no history and has no replay. When 
 read the current state (with a `call`, or over REST) and then subscribe. Treat a push as "something changed,
 look again", not as the only record of it.
 
+A pushed record is read once per group of receivers (the same caller in the same organization), up to eight
+groups at a time. A group whose read takes over five seconds misses that push; the others do not wait for it,
+and the miss is logged with the channel and how many groups got it.
+
 ## Ending connections
 
 The server ends a connection with a close code. A client should read it to decide whether to reconnect.
@@ -299,9 +316,10 @@ The server ends a connection with a close code. A client should read it to decid
 | `4403` | forbidden | the caller may not act in the organization `auth` named | no |
 | `4408` | timeout | no `auth` within `REALTIME_AUTH_TIMEOUT`, or nothing sent for `REALTIME_IDLE_TIMEOUT` | yes |
 | `4429` | too many connections | the caller holds `REALTIME_MAX_CONNECTIONS_PER_USER` already | close one first |
+| HTTP `429` | too many waiting | the handshake is refused: the client address holds `REALTIME_MAX_PENDING_PER_ADDRESS` connections that have not sent `auth` yet, or the process holds `REALTIME_MAX_PENDING` | yes, with backoff |
 | `4440` | expired | the access token expired | refresh the token, then reconnect |
 | `4441` | revoked | the credential no longer authenticates: a key revoked or rotated, signed out everywhere, an account deactivated or deleted | sign in again |
-| `4442` | removed | the caller may no longer act in the organization (a member removed) | no |
+| `4442` | removed | the caller may no longer act in the organization (a member removed; see below) | no |
 
 **Treat `1001` and `1006` alike: reconnect with backoff.** Under Granian (`panther run`), stopping the server
 drops open WebSocket connections without a close frame, before the app's lifespan can close them, so clients
@@ -315,12 +333,19 @@ The names are the members of `bast.realtime.CloseCode`. When the server refuses 
 
 - **Expiry is exact.** A connection authenticated with an access token closes `4440` at the token's `exp`,
   not at the next check.
-- **Known revocations are immediate.** Revoking or rotating an API key, signing out everywhere (and a
-  password reset), and removing a member trigger a re-check of the affected connections **in every process**
-  as soon as the change commits.
-- **Everything else is caught by the periodic re-check**, every `REALTIME_RECHECK_INTERVAL` (30 seconds): an
-  account your code deactivates, a membership row deleted by hand. The longest such a change can go unnoticed
-  is about that interval.
+- **Known revocations are immediate.** Revoking or rotating an API key and signing out everywhere (and a
+  password reset) trigger a re-check of the affected connections **in every process** as soon as the change
+  commits.
+- **Removing a member is immediate only if the removal says so.** Bast has no remove-member action yet. Code
+  of yours that removes a member should emit the event the door listens for, in the same action:
+  `ctx.emit("member.removed", {"organization_id": org_id, "user_id": user_id, "role": role})`. Then the
+  member's connections in that organization close `4442` as soon as it commits. Without the event, the
+  periodic re-check closes them.
+- **Everything else is caught by the periodic re-check**, every `REALTIME_RECHECK_INTERVAL` (30 seconds, each
+  connection starting at a random point in the first interval, so connections opened together do not
+  re-check together): an account your code deactivates, a membership row deleted by hand, **a role change**.
+  The longest such a change can go unnoticed is about that interval. A refused re-check is audited as action
+  `realtime.recheck`.
 - **Calls re-check too.** Each `call` resolves the caller again, so a revoked caller cannot act in the
   meantime. A call refused because of the caller also schedules a re-check at once.
 - **When roles change**, the connection's subscriptions are checked again. A subscription the caller may no
@@ -342,12 +367,24 @@ is kept: the door fails open on its own infrastructure, never on a refusal.
 | Subscriptions per connection | `REALTIME_MAX_SUBSCRIPTIONS` (100) | the `subscribe` is answered `bad_request` |
 | Silence | `REALTIME_IDLE_TIMEOUT` (60 s) | closed `4408`. Any message counts, a `ping` included |
 | Time to `auth` | `REALTIME_AUTH_TIMEOUT` (5 s) | closed `4408` |
+| Waiting for `auth`, per client address | `REALTIME_MAX_PENDING_PER_ADDRESS` (10) | the handshake is refused `429` |
+| Waiting for `auth`, per process | `REALTIME_MAX_PENDING` (1000) | the handshake is refused `429` |
+| Subscribes | a burst of 20, then 5 a second | the `subscribe` is answered `rate_limited` |
 | Unsent messages | `REALTIME_SEND_QUEUE` (256) | a slow client is closed `1013`; Bast never buffers without limit |
 
 - **Connections are counted per caller, per process.** Run four processes and one caller may hold up to four
   times the limit. **Anonymous** connections are counted per client address, which behind a proxy is the real
   client only if the proxy is listed in `TRUSTED_PROXIES` ([Rate limiting](rate-limiting.md#client-addresses-and-trusted-proxies));
-  otherwise every anonymous client shares the proxy's address.
+  otherwise every anonymous client shares the proxy's address. An IPv6 client counts by its `/64`, as the rate
+  limiter counts it.
+- **There is no cap on all connections together.** Each holds a socket, so the process's open-file limit
+  (`ulimit -n`) is the real ceiling: raise it on a server meant for many connections, and cap connections
+  at the proxy.
+- **Cap the frame size at the server or the proxy.** `REALTIME_MAX_MESSAGE_BYTES` is checked once a message
+  has arrived; Granian accepts a single frame of up to 16 MiB before that. Connections waiting for `auth` are
+  capped (above), so this bounds what a client can make the server hold, but a proxy limit (`client_max_body_size`
+  does not apply to WebSocket frames in nginx; use the proxy's WebSocket message limit where it has one) keeps
+  it smaller.
 - Send a `ping` now and then (every 20 to 30 seconds) to keep an idle connection open through proxies and
   past the idle timeout.
 - On **shutdown** driven by the app's lifespan, every connection is closed `1001` and a new one is accepted
@@ -367,6 +404,8 @@ is kept: the door fails open on its own infrastructure, never on a refusal.
 | `REALTIME_IDLE_TIMEOUT` | `60` | seconds without any message from the client; then closed `4408` |
 | `REALTIME_MAX_MESSAGE_BYTES` | `65536` | the largest message a client may send; larger closes `1009` |
 | `REALTIME_MAX_CONNECTIONS_PER_USER` | `10` | open connections one caller may hold **in one process**; more closes `4429` |
+| `REALTIME_MAX_PENDING_PER_ADDRESS` | `10` | connections one client address (an IPv6 one by its `/64`) may hold before sending `auth`; more are refused `429` |
+| `REALTIME_MAX_PENDING` | `1000` | connections one process holds before they send `auth`, from every address; more are refused `429` |
 | `REALTIME_MAX_SUBSCRIPTIONS` | `100` | channels one connection may hold |
 | `REALTIME_SEND_QUEUE` | `256` | messages waiting to be written to one connection; full closes `1013` |
 | `REALTIME_RECHECK_INTERVAL` | `30` | seconds between two checks of a connection's credential and membership |
@@ -454,6 +493,7 @@ Granian must run the ASGI lifespan, because the broker starts and stops with it.
 |---|---|---|
 | `'realtime' needs REDIS_URL (or REALTIME_BROKER=memory, one process only)` | the default broker is Redis | set `REDIS_URL`, or `REALTIME_BROKER=memory` for one process |
 | `'realtime' needs: pip install 'Bast[realtime]' (REALTIME_BROKER=redis uses redis)` | the Redis client is not installed | install the extra |
+| the handshake is refused `429` | the client address has `REALTIME_MAX_PENDING_PER_ADDRESS` connections that have not sent `auth` | send `auth` straight after connecting; behind a proxy, list it in `TRUSTED_PROXIES` |
 | the handshake is refused `403` | the `Origin` is not `APP_URL` or in `CORS_ALLOWED_ORIGINS` (a wildcard does not count) | list the origin |
 | closed `4408` right away | no `auth` message within `REALTIME_AUTH_TIMEOUT` | send `auth` first |
 | closed `4400` | the first message was not `auth`, or `auth` was sent twice | send `auth` once, first |

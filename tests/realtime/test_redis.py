@@ -108,3 +108,37 @@ async def test_a_broker_that_cannot_reach_redis_logs_and_carries_on(caplog: pyte
     finally:
         await broker.close()
     assert "Redis" in caplog.text
+
+
+async def test_an_unexpected_error_in_the_subscriber_is_retried(
+    redis_url: str, channel: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from bast.realtime import broker as broker_module
+    from bast.realtime.broker import RedisBroker
+
+    monkeypatch.setattr(broker_module, "_BACKOFF_FIRST", 0.05)
+    received: list[dict[str, Any]] = []
+
+    async def deliver(message: dict[str, Any]) -> None:
+        received.append(message)
+
+    broker = RedisBroker(redis_url, channel, deliver)
+    handle, failed = broker._handle, []  # pyright: ignore[reportPrivateUsage]
+
+    async def once_broken(message: dict[str, Any]) -> None:
+        if not failed:
+            failed.append(1)
+            raise RuntimeError("a bug in the subscriber")  # out of the listening loop, as redis-py's own might
+        await handle(message)
+
+    monkeypatch.setattr(broker, "_handle", once_broken)
+    await broker.start()
+    try:
+        async with asyncio.timeout(5):
+            while not received:
+                await broker.publish({"n": 2})
+                await asyncio.sleep(0.1)
+    finally:
+        await broker.close()
+    assert received[0] == {"n": 2}
+    assert "a bug in the subscriber" in caplog.text

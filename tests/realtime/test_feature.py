@@ -40,6 +40,8 @@ def test_realtime_settings_have_safe_defaults() -> None:
     assert settings.realtime_max_message_bytes == 65536
     assert settings.realtime_max_connections_per_user == 10
     assert settings.realtime_max_subscriptions == 100
+    assert settings.realtime_max_pending_per_address == 10
+    assert settings.realtime_max_pending == 1000
     assert settings.realtime_send_queue == 256
     assert settings.realtime_recheck_interval == 30
     assert settings.realtime_redis_channel == "bast:realtime"
@@ -53,6 +55,8 @@ def test_realtime_settings_have_safe_defaults() -> None:
         "realtime_max_message_bytes",
         "realtime_max_connections_per_user",
         "realtime_max_subscriptions",
+        "realtime_max_pending_per_address",
+        "realtime_max_pending",
         "realtime_send_queue",
         "realtime_recheck_interval",
     ],

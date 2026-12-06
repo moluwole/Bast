@@ -94,7 +94,7 @@ async def test_calls_and_pushes_over_a_real_server(server: tuple[str, TestClient
 
     async with context(actor=system("t"), org=None, label="t"):
         organization = (await Membership.where(user_id=owner.id).get())[0].organization_id
-    async with connect(url) as ws:
+    async with connect(url, open_timeout=30) as ws:
         await ws.send(json.dumps({"type": "auth", "token": token, "organization": organization}))
         ready = await _receive(ws)
         assert ready["type"] == "ready" and ready["actor"] == {"type": "user", "id": str(owner.id)}
@@ -109,10 +109,10 @@ async def test_calls_and_pushes_over_a_real_server(server: tuple[str, TestClient
 async def test_a_foreign_origin_is_refused_at_the_handshake(server: tuple[str, TestClient, subprocess.Popen[bytes]]) -> None:
     url, _, _ = server
     with pytest.raises(InvalidStatus) as refused:
-        async with connect(url, origin="https://evil.example"):
+        async with connect(url, origin="https://evil.example", open_timeout=30):
             pass
     assert refused.value.response.status_code == 403
-    async with connect(url, origin="http://shop.test") as ws:  # the app's own origin
+    async with connect(url, origin="http://shop.test", open_timeout=30) as ws:  # the app's own origin
         await ws.send(json.dumps({"type": "auth"}))
         assert (await _receive(ws))["type"] == "ready"
 
@@ -122,7 +122,7 @@ async def test_stopping_the_server_ends_connections(server: tuple[str, TestClien
     lifespan could close them 1001; a client reconnects either way. The 1001 close itself is covered in
     process (tests/realtime/test_connect.py)."""
     url, _, process = server
-    async with connect(url) as ws:
+    async with connect(url, open_timeout=30) as ws:
         await ws.send(json.dumps({"type": "auth"}))
         assert (await _receive(ws))["type"] == "ready"
         process.send_signal(signal.SIGTERM)

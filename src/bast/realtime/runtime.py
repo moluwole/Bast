@@ -11,10 +11,10 @@ from starlette.datastructures import Headers
 from starlette.websockets import WebSocket
 
 from bast import policies
-from bast._client import client_address, parse_trusted
+from bast._client import address_bucket, client_address, parse_trusted
 from bast._context import Actor, open_context
 from bast.actions import ActionSpec
-from bast.cors import CorsConfig, url_origin
+from bast.cors import CorsConfig, parse_origin, url_origin
 from bast.doors import audit_refused_caller, has_organization, organizations_disabled, run_caller_steps
 from bast.hooks import Caller, get_hooks
 from bast.errors import BastError, NotFound, PolicyDenied
@@ -30,9 +30,15 @@ from bast.settings import Settings
 
 logger = logging.getLogger("bast.realtime")
 
-_DELIVERY_TIMEOUT: Final = 10.0
-"""Seconds one publication's delivery may take before it is abandoned (a stuck re-read must not stop every
-push in the process)."""
+_GROUP_TIMEOUT: Final = 5.0
+"""Seconds one receiver group's re-read of a pushed record may take; past it that group misses the push
+(logged), and the other groups do not wait for it."""
+
+_READ_CONCURRENCY: Final = 8
+"""Receiver groups of one publication re-read at the same time, at most (each holds a database session)."""
+
+_RECHECK_CONCURRENCY: Final = 8
+"""Connections of this process re-checking their caller at the same time, at most."""
 
 _INBOX_SIZE: Final = 10_000
 """Publications waiting for delivery in this process, at most; one more is dropped (and logged)."""
@@ -45,8 +51,12 @@ class Realtime:
         self.settings = settings
         self.specs: dict[str, ActionSpec] = {spec.name: spec for spec in specs}
         self.hub = Hub(settings.realtime_max_connections_per_user)
+        self.recheck_slots = asyncio.Semaphore(_RECHECK_CONCURRENCY)
+        """Bounds the re-checks running at once (`Connection.recheck`)."""
         self.live: set[Connection] = set()
         """Every connection being served, authenticated or not."""
+        self._pending: dict[str, int] = {}
+        """Connections not yet authenticated, per client address bucket (`address_bucket`)."""
         self._cors = cors
         self._trusted = parse_trusted(settings.trusted_proxies)
         self._origin = url_origin(settings.app_url)
@@ -75,16 +85,19 @@ class Realtime:
         if self._origin is not None and url_origin(origin) == self._origin:
             return True
         # Only origins CORS names: `*` lets any page read responses that carry no credential, but it must not
-        # let any page open a socket (as the MCP door, which allows only its own origin).
-        return self._cors is not None and self._cors.allows(origin) and not self._cors.any_origin
+        # let any page open a socket (as the MCP door, which allows only its own origin). Named origins
+        # listed beside `*` are still let in.
+        parsed = parse_origin(origin)
+        return self._cors is not None and parsed is not None and any(rule.matches(parsed) for rule in self._cors.rules)
 
     def client_address(self, peer: str | None, headers: Headers) -> str | None:
         """The client's address behind `TRUSTED_PROXIES`, as the rate limiter reads it."""
         return client_address(peer, headers, self._trusted)
 
-    async def resolve(self, headers: Headers) -> Caller:
+    async def resolve(self, headers: Headers, spec: ActionSpec = CONNECT_SPEC) -> Caller:
         """The caller `headers` stand for, as the doors resolve one for an action that is not public, in a
-        request session of its own (with `database`)."""
+        request session of its own (with `database`). A refusal is audited under `spec`'s name:
+        `realtime.connect`, or `realtime.recheck` for an open connection's re-check."""
         if has_organization(headers, self.settings) and "organizations" not in get_hooks().features:
             raise organizations_disabled(self.settings)
         hooks = get_hooks()
@@ -94,9 +107,9 @@ class Realtime:
         session: AbstractAsyncContextManager[None] = nullcontext() if provider is None else provider.request()
         async with session:
             try:
-                return await run_caller_steps(CONNECT_SPEC, headers)
+                return await run_caller_steps(spec, headers)
             except BastError as exc:
-                await audit_refused_caller(CONNECT_SPEC, headers, self.settings, exc, "websocket")
+                await audit_refused_caller(spec, headers, self.settings, exc, "websocket")
                 raise
 
     # --- channels --------------------------------------------------------------------------------------
@@ -128,6 +141,8 @@ class Realtime:
         if published.get("kind") == "recheck":
             self._recheck(published)
             return
+        if not self.hub.has_subscribers(str(published.get("channel"))):
+            return  # with Redis every process sees every publication: most have no subscriber here
         try:
             self._inbox.put_nowait(published)
         except asyncio.QueueFull:
@@ -140,9 +155,7 @@ class Realtime:
         while True:
             published = await self._inbox.get()
             try:
-                await asyncio.wait_for(self.deliver(published), _DELIVERY_TIMEOUT)
-            except TimeoutError:
-                logger.warning("Delivering a realtime publication took over %.0f s: abandoned", _DELIVERY_TIMEOUT)
+                await self.deliver(published)  # bounded: each re-read has its own cut-off
             except Exception:
                 logger.exception("Delivering a realtime publication failed")
 
@@ -155,9 +168,8 @@ class Realtime:
         organization, channel, event = published.get("organization"), published["channel"], published["event"]
         receivers = [
             connection
-            for connection in self.hub.connections()
-            if channel in connection.subscriptions and connection.caller.organization_id == organization
-            and not connection.closing
+            for connection in self.hub.subscribers(channel)
+            if connection.caller.organization_id == organization and not connection.closing
         ]
         if not receivers:
             return
@@ -173,15 +185,27 @@ class Realtime:
         groups: dict[tuple[Actor, int | None], list[Connection]] = {}
         for connection in receivers:
             groups.setdefault((connection.caller.actor, organization), []).append(connection)
-        for (actor, org), members in groups.items():
-            try:
-                body = await self._read_as(spec, actor, org, published["id"])
-            except Exception:
-                logger.exception("Re-reading a published %s record for its subscribers failed", published["model"])
-                continue
-            if body is None:
-                continue
-            _send(members, channel, push(channel, event, body))  # still subscribed, after the re-read
+        slots = asyncio.Semaphore(_READ_CONCURRENCY)
+
+        async def one(actor: Actor, org: int | None, members: list[Connection]) -> bool:
+            async with slots:
+                try:
+                    body = await asyncio.wait_for(self._read_as(spec, actor, org, published["id"]), _GROUP_TIMEOUT)
+                except TimeoutError:
+                    return False
+                except Exception:
+                    logger.exception("Re-reading a published %s record for its subscribers failed", published["model"])
+                    return False
+            if body is not None:
+                _send(members, channel, push(channel, event, body))  # still subscribed, after the re-read
+            return True
+
+        done = await asyncio.gather(*(one(actor, org, members) for (actor, org), members in groups.items()))
+        if not all(done):
+            logger.warning(
+                "Realtime push on %s delivered to %d of %d receiver groups: the rest timed out or failed",
+                channel, sum(done), len(done),
+            )
 
     def _recheck(self, published: dict[str, Any]) -> None:
         """Re-check, now, this process's connections of the actor a credential change names (in the
@@ -221,7 +245,20 @@ class Realtime:
             else:
                 await websocket.close(code=CloseCode.FORBIDDEN)  # before accept: the server answers 403
             return
+        bucket = address_bucket(self.client_address(websocket.client.host if websocket.client else None, websocket.headers))
+        if (
+            self._pending.get(bucket, 0) >= self.settings.realtime_max_pending_per_address
+            or sum(self._pending.values()) >= self.settings.realtime_max_pending
+        ):  # before `auth` nothing else bounds a socket: refuse at the handshake, before reading a frame
+            if "websocket.http.response" in websocket.scope.get("extensions", {}):
+                body = error_body("too_many_connections", "Too many connections waiting to authenticate")
+                await websocket.send_denial_response(json_response(body, 429))
+            else:
+                await websocket.close(code=CloseCode.TOO_MANY_CONNECTIONS)
+            return
+        self._pending[bucket] = self._pending.get(bucket, 0) + 1
         connection = Connection(websocket, self)
+        connection.pending = bucket
         self.live.add(connection)
         if self.stopping:  # accepted, then closed 1001 at once: a code a client can tell from a refusal
             connection.close_soon(CloseCode.GOING_AWAY, "Server shutting down")
@@ -229,6 +266,18 @@ class Realtime:
             await connection.serve()
         finally:
             self.live.discard(connection)
+            self.authenticated(connection)
+
+    def authenticated(self, connection: Connection) -> None:
+        """`connection` no longer counts as waiting to authenticate (authenticated, refused or gone)."""
+        bucket, connection.pending = connection.pending, None
+        if bucket is None:
+            return
+        left = self._pending.get(bucket, 0) - 1
+        if left > 0:
+            self._pending[bucket] = left
+        else:
+            self._pending.pop(bucket, None)
 
     async def shut_down(self, timeout: float = 5.0) -> None:
         """Close every connection 1001 and wait (at most `timeout` seconds) for them to finish; refuse new ones."""

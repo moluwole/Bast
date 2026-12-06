@@ -310,6 +310,7 @@ async def test_publications_past_the_inbox_are_dropped_and_logged(
     assert runtime is not None
     monkeypatch.setattr(runtime, "_inbox", asyncio.Queue(maxsize=1))
     monkeypatch.setattr(runtime_module, "_INBOX_SIZE", 1)
+    monkeypatch.setattr(runtime.hub, "has_subscribers", lambda channel: True)  # as if someone here listened
     message = {"kind": "topic", "organization": None, "channel": "lobby", "event": "e", "data": 1}
     for _ in range(3):  # the worker has not run yet: the first waits, the rest overflow
         await runtime.receive(message)
@@ -326,3 +327,55 @@ async def test_publications_arrive_in_order(client: TestClient) -> None:
         await ws.call("announce", {"text": "after"})
         events = [(await ws.next_message())["event"] for _ in range(2)]
         assert events == ["touched", "published"]
+
+
+def test_a_record_channel_name_has_no_trailing_newline() -> None:
+    from bast.realtime.channels import RECORD_CHANNEL
+
+    assert RECORD_CHANNEL.match("orders.42") and not RECORD_CHANNEL.match("orders.42\n")
+
+
+async def test_a_subscribe_checked_as_a_caller_since_replaced_is_checked_again(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import dataclasses
+
+    owner = await client.users.create(org="Acme")
+    runtime = client.app._hooks.realtime  # pyright: ignore[reportPrivateUsage]
+    assert runtime is not None
+    original = runtime.check_subscribe
+    seen: list[Any] = []
+    checking, release = asyncio.Event(), asyncio.Event()
+
+    async def held(channel: str, actor: Any, organization_id: Any) -> None:
+        seen.append(actor)
+        if len(seen) == 1:
+            checking.set()
+            await release.wait()
+        await original(channel, actor, organization_id)
+
+    monkeypatch.setattr(runtime, "check_subscribe", held)
+    async with client.as_user(owner).websocket() as ws:
+        (connection,) = runtime.hub.connections()
+        answer = asyncio.ensure_future(ws.subscribe("alerts"))
+        await asyncio.wait_for(checking.wait(), 3)
+        demoted = dataclasses.replace(connection.caller.actor, roles=frozenset())
+        connection.caller = dataclasses.replace(connection.caller, actor=demoted)  # a re-check ran meanwhile
+        release.set()
+        assert _code(await answer) == "forbidden"
+        assert seen[-1] is demoted
+
+
+async def test_subscribing_is_rate_limited_per_connection(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    from bast.realtime import connection as connection_module
+
+    monkeypatch.setattr(connection_module, "_SUBSCRIBE_BURST", 2)
+    monkeypatch.setattr(connection_module, "_SUBSCRIBES_PER_SECOND", 0.01)
+    owner = await client.users.create(org="Acme")
+    async with client.as_user(owner).websocket() as ws:
+        assert (await ws.subscribe("alerts"))["type"] == "subscribed"
+        await ws.unsubscribe("alerts")
+        assert (await ws.subscribe("alerts"))["type"] == "subscribed"
+        await ws.unsubscribe("alerts")
+        assert _code(await ws.subscribe("alerts")) == "rate_limited"

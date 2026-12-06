@@ -16,8 +16,11 @@ messages already queued are written first, then the close frame.
 """
 
 import asyncio
+import dataclasses
 import logging
+import random
 import time
+from collections.abc import Iterator
 from contextlib import AbstractAsyncContextManager, nullcontext
 from typing import TYPE_CHECKING, Any, Final, NoReturn, cast
 
@@ -30,6 +33,7 @@ from bast.doors import API_KEY_HEADER, audit_refused_caller, error_details, reso
 from bast.errors import BastError, Busy, PolicyDenied, RateLimitUnavailable, Unauthenticated
 from bast.hooks import Caller, get_hooks
 from bast.realtime import CloseCode
+from bast._client import address_bucket
 from bast.realtime.hub import ActorKey
 from bast.realtime.protocol import Auth, Call, Ping, ProtocolError, Subscribe, error, message, parse, result
 from bast.serialization import dumps
@@ -68,6 +72,16 @@ read only the headers. Not public, so the organization header is honoured (rulin
 `audit_reads`: a credential refused at `auth` is audited as action "realtime.connect" (REST audits it
 against the mutation it was sent with; here no action is named yet)."""
 
+RECHECK_SPEC: Final = dataclasses.replace(
+    CONNECT_SPEC, name="realtime.recheck", description="Re-checking an open realtime connection's caller", verb="recheck"
+)
+"""As `CONNECT_SPEC`, for an open connection's re-check: a refusal then is audited as "realtime.recheck"."""
+
+_SUBSCRIBE_BURST: Final = 20
+"""Subscribe messages a connection may send at once before `_SUBSCRIBES_PER_SECOND` paces it."""
+_SUBSCRIBES_PER_SECOND: Final = 5.0
+"""Subscribe messages a connection may send per second, sustained; past it one is answered `rate_limited`."""
+
 
 class _Stop(Exception):
     """The reader stops: the client left, or the connection is closing."""
@@ -90,6 +104,10 @@ class Connection:
         self.key: ActorKey | None = None
         self.subscriptions: set[str] = set()
         """The channels this connection receives publications on."""
+        self.pending: str | None = None
+        """The client address bucket this connection counts against until it authenticates (`Realtime`)."""
+        self._subscribe_tokens = float(_SUBSCRIBE_BURST)
+        self._subscribe_refilled = time.monotonic()
         self.expires_at: int | None = None
         """When the access token the connection authenticated with expires (Unix seconds)."""
         self._watchers: list[asyncio.Task[None]] = []
@@ -219,6 +237,12 @@ class Connection:
     # --- authenticating ------------------------------------------------------------------------------
 
     async def _authenticate(self) -> None:
+        try:
+            await self._authenticate_once()
+        finally:
+            self._runtime.authenticated(self)
+
+    async def _authenticate_once(self) -> None:
         text = await self._next(self._settings.realtime_auth_timeout, "No auth message in time")
         try:
             first = parse(text)
@@ -285,8 +309,8 @@ class Connection:
         self.close_soon(CloseCode.EXPIRED, "Token expired")
 
     async def _recheck_every(self, interval: float) -> None:
-        while True:
-            await asyncio.sleep(interval)
+        for delay in recheck_delays(interval):
+            await asyncio.sleep(delay)
             self.recheck_soon(force=True)  # in the one re-check task, which a closing connection lets finish
 
     def recheck_soon(self, *, force: bool = False) -> None:
@@ -321,7 +345,8 @@ class Connection:
         if self.closing:
             return
         try:
-            caller = await self._runtime.resolve(self.headers)
+            async with self._runtime.recheck_slots:  # a process-wide bound: a burst of re-checks queues
+                caller = await self._runtime.resolve(self.headers, RECHECK_SPEC)
         except Unauthenticated:
             if self.expires_at is not None and time.time() >= self.expires_at:
                 self.close_soon(CloseCode.EXPIRED, "Token expired")
@@ -348,16 +373,22 @@ class Connection:
             try:
                 await self._check_channel(channel)
             except BastError:
-                self.subscriptions.discard(channel)
+                self._unsubscribe(channel)
                 self.send(message("unsubscribed", id=None, channel=channel))
             except Exception:
                 logger.exception("Re-checking a realtime subscription failed; it is kept")
 
     async def _check_channel(self, channel: str) -> None:
+        """Check `channel` for the connection's caller; again for the new one if a re-check replaced it
+        meanwhile (a re-check only sees the subscriptions held when it started)."""
         provider = get_hooks().session
-        session: AbstractAsyncContextManager[None] = nullcontext() if provider is None else provider.request()
-        async with session:
-            await self._runtime.check_subscribe(channel, self.caller.actor, self.caller.organization_id)
+        while True:
+            caller = self.caller
+            session: AbstractAsyncContextManager[None] = nullcontext() if provider is None else provider.request()
+            async with session:
+                await self._runtime.check_subscribe(channel, caller.actor, caller.organization_id)
+            if self.caller is caller:
+                return
 
     # --- messages ------------------------------------------------------------------------------------
 
@@ -379,7 +410,7 @@ class Connection:
         if isinstance(received, Subscribe):
             await self._subscribe(received)
             return
-        self.subscriptions.discard(received.channel)
+        self._unsubscribe(received.channel)
         self.send(message("unsubscribed", id=received.id, channel=received.channel))
 
     async def _subscribe(self, request: Subscribe) -> None:
@@ -387,6 +418,9 @@ class Connection:
         `REALTIME_MAX_SUBSCRIPTIONS`. Subscribing again to a channel already held is answered at once."""
         channel = request.channel
         if channel not in self.subscriptions:
+            if not self._take_subscribe_token():
+                self.send(error(request.id, "rate_limited", "Too many subscribe messages: slow down", None))
+                return
             limit = self._settings.realtime_max_subscriptions
             if len(self.subscriptions) >= limit:
                 self.send(error(request.id, "bad_request", f"At most {limit} subscriptions per connection", None))
@@ -403,7 +437,25 @@ class Connection:
             if self.closing:
                 return
             self.subscriptions.add(channel)
+            self._runtime.hub.subscribe(channel, self)
         self.send(message("subscribed", id=request.id, channel=channel))
+
+    def _take_subscribe_token(self) -> bool:
+        """A per-connection token bucket: each subscribe check costs a database read, so a client cannot
+        loop subscribe and unsubscribe as fast as it can send."""
+        now = time.monotonic()
+        self._subscribe_tokens = min(
+            float(_SUBSCRIBE_BURST), self._subscribe_tokens + (now - self._subscribe_refilled) * _SUBSCRIBES_PER_SECOND
+        )
+        self._subscribe_refilled = now
+        if self._subscribe_tokens < 1:
+            return False
+        self._subscribe_tokens -= 1
+        return True
+
+    def _unsubscribe(self, channel: str) -> None:
+        self.subscriptions.discard(channel)
+        self._runtime.hub.unsubscribe(channel, self)
 
     async def _call(self, call: Call) -> None:
         """Run `call` as the REST door runs a request (`bast.rest.handle`): one request session (with
@@ -461,8 +513,18 @@ class Connection:
         self.send(error(id, exc.code, exc.message, details))
 
 
+def recheck_delays(interval: float, rng: random.Random | None = None) -> Iterator[float]:
+    """The waits between one connection's periodic re-checks: a random start within the first `interval`,
+    then `interval` ±10 %. Connections opened together (a deploy, a reconnect storm) do not re-check
+    together."""
+    pick = rng or random.Random()
+    yield pick.uniform(0.0, interval)
+    while True:
+        yield interval * pick.uniform(0.9, 1.1)
+
+
 def _actor_key(caller: Caller, client: str | None) -> ActorKey:
     actor = caller.actor
     if actor.type == "anonymous" or actor.id is None:
-        return ("anonymous", client or "")
+        return ("anonymous", address_bucket(client))  # an IPv6 client by its /64, as the rate limiter counts
     return (actor.type, actor.id)

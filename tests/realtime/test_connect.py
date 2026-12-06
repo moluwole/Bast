@@ -111,11 +111,11 @@ async def test_an_oversized_auth_message_is_closed_1009(shop: ShopFactory) -> No
 
 
 async def test_an_idle_connection_is_closed_4408_and_pings_keep_it_open(shop: ShopFactory) -> None:
-    async with shop(realtime_idle_timeout=0.2) as client, client.websocket() as ws:
-        for _ in range(3):
-            await asyncio.sleep(0.1)
+    async with shop(realtime_idle_timeout=1.0) as client, client.websocket() as ws:
+        for _ in range(3):  # 1.5 s in all, past the timeout: only the pings kept it open
+            await asyncio.sleep(0.5)
             assert (await ws.ping())["type"] == "pong"
-        assert await ws.closed(timeout=2) == 4408
+        assert await ws.closed(timeout=5) == 4408
 
 
 async def test_connections_per_user_are_limited_4429(shop: ShopFactory) -> None:
@@ -276,7 +276,10 @@ def test_hub_counts_and_forgets() -> None:
     from bast.realtime.hub import Hub
 
     hub = Hub(1)
-    first, second = object(), object()
+    class Held:
+        subscriptions: set[str] = set()
+
+    first, second = Held(), Held()
     assert hub.admit(("user", "1"), first)  # pyright: ignore[reportArgumentType]
     assert not hub.admit(("user", "1"), second)  # pyright: ignore[reportArgumentType]
     hub.remove(("user", "2"), first)  # pyright: ignore[reportArgumentType]  # an unknown key: nothing happens
@@ -292,3 +295,44 @@ async def test_a_connection_opened_during_shutdown_is_closed_1001(shop: ShopFact
         await runtime.shut_down()
         async with client.websocket(authenticate=False) as ws:  # accepted, then closed: a code the client sees
             assert await ws.closed() == CloseCode.GOING_AWAY
+
+
+async def test_sockets_not_yet_authenticated_are_capped_per_address(shop: ShopFactory) -> None:
+    async with shop(realtime_max_pending_per_address=2) as client:
+        async with client.websocket(authenticate=False), client.websocket(authenticate=False) as second:
+            with pytest.raises(WebSocketRejected) as rejected:
+                async with client.websocket(authenticate=False):
+                    pass
+            assert rejected.value.status == 429
+            async with client.websocket(client_address=("10.0.0.9", 1)) as elsewhere:  # another address
+                assert elsewhere.ready["type"] == "ready"
+            assert (await second.auth())["type"] == "ready"  # authenticated: no longer pending
+            async with client.websocket() as third:
+                assert third.ready["type"] == "ready"
+
+
+async def test_sockets_not_yet_authenticated_are_capped_per_process(shop: ShopFactory) -> None:
+    async with shop(realtime_max_pending=1) as client:
+        async with client.websocket(authenticate=False):
+            with pytest.raises(WebSocketRejected) as rejected:
+                async with client.websocket(authenticate=False, client_address=("10.0.0.9", 1)):
+                    pass
+            assert rejected.value.status == 429
+
+
+async def test_anonymous_connections_count_per_ipv6_64(shop: ShopFactory) -> None:
+    async with shop(realtime_max_connections_per_user=1) as client:
+        async with client.websocket(client_address=("2001:db8::1", 1)):
+            async with client.websocket(authenticate=False, client_address=("2001:db8::2", 1)) as same_64:
+                await same_64.send_json({"type": "auth"})
+                await same_64.receive_json()
+                assert await same_64.closed() == CloseCode.TOO_MANY_CONNECTIONS
+
+
+async def test_named_origins_are_accepted_beside_a_wildcard(shop: ShopFactory) -> None:
+    async with shop(cors_allowed_origins=["*", "https://app.example"]) as client:
+        async with client.websocket(headers={"Origin": "https://app.example"}) as ws:
+            assert ws.ready["type"] == "ready"
+        with pytest.raises(WebSocketRejected):
+            async with client.websocket(headers={"Origin": "https://evil.example"}):
+                pass

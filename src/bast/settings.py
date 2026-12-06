@@ -228,6 +228,12 @@ class Settings(BaseSettings):
     realtime_max_connections_per_user: int = Field(default=10, ge=1)
     """Open connections one actor may hold in one process (`REALTIME_MAX_CONNECTIONS_PER_USER`); anonymous
     connections count per client address. One more is closed 4429."""
+    realtime_max_pending_per_address: int = Field(default=10, ge=1)
+    """Connections one client address (an IPv6 one by its /64) may hold open before they authenticate
+    (`REALTIME_MAX_PENDING_PER_ADDRESS`); one more is refused at the handshake (429)."""
+    realtime_max_pending: int = Field(default=1000, ge=1)
+    """Connections one process holds open before they authenticate, from every address together
+    (`REALTIME_MAX_PENDING`); one more is refused at the handshake (429)."""
     realtime_max_subscriptions: int = Field(default=100, ge=1)
     """Channels one connection may subscribe to at once (`REALTIME_MAX_SUBSCRIPTIONS`)."""
     realtime_send_queue: int = Field(default=256, ge=1)

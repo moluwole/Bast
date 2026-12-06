@@ -26,7 +26,7 @@ import ipaddress
 import math
 import secrets
 from collections import deque
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, fields, is_dataclass
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
@@ -230,10 +230,14 @@ def split_inputs(spec: ActionSpec, validated: BaseModel) -> tuple[dict[str, Any]
     public copy: the job would otherwise run with "**********", with something it was not given, or
     show its secret in clear."""
     plan = input_plan(spec)
-    try:  # a value that does not match its declared type (a model built unvalidated) refuses to dump
-        dumped, typed = validated.model_dump(mode="json", warnings="error"), True
-    except PydanticSerializationError:
-        dumped, typed = validated.model_dump(mode="json", warnings=False), False  # handled: no warning
+    try:
+        try:  # a value that does not match its declared type (a model built unvalidated) refuses to dump
+            dumped, typed = validated.model_dump(mode="json", warnings="error"), True
+        except PydanticSerializationError:
+            dumped, typed = validated.model_dump(mode="json", warnings=False), False  # handled: no warning
+    except (PydanticSerializationError, UnicodeDecodeError):  # a value JSON cannot hold (a bare pure path,
+        # bytes that are not UTF-8 text): refused, without the error, which may quote some of the value
+        raise InvalidInput(f"{spec.name}: an input in this shape cannot be queued") from None
     if plan.inert and typed:  # every value dumped by a plain declared type: no secret can be among them
         return dumped, dumped
     if plan.revealed_by is not None:
@@ -331,8 +335,8 @@ class _Split:
         elif (dumped.__class__ is dict or dumped.__class__ is list) and not _inert(python):
             self.unrevealable = True  # a container the walk does not know (a generator, an enum member that
             # holds one): nothing can pair what it holds with its dump, so it is refused, whatever it holds
-        elif isinstance(python, Enum) and not _inert(python):
-            self.unrevealable = True  # an enum member dumped as its value, a value that is not plain
+        elif isinstance(python, Enum) and _opaque(python):
+            self.unrevealable = True  # an enum member dumped as its value, a value that may hide what it holds
         else:
             self._check_dumped(value, python)
         return dumped, dumped
@@ -633,6 +637,19 @@ def _inert(python: Any) -> bool:
     if isinstance(python, Mapping):
         return all(_inert(key) and _inert(item) for key, item in cast(Mapping[Any, Any], python).items())
     return False
+
+
+def _opaque(value: Any) -> bool:
+    """Whether an enum member's value (dumped as a JSON leaf) is or holds a model, a dataclass, a secret or
+    a container, whose dump could have turned what it holds into plain text: anything else is a scalar,
+    plain or not, checked as it would be outside an enum."""
+    if isinstance(value, Enum):
+        return _opaque(value.value)
+    if isinstance(value, _SECRETS) or isinstance(
+        value, BaseModel | Mapping | list | tuple | set | frozenset | deque | Iterator
+    ):
+        return True
+    return is_dataclass(value) and not isinstance(value, type)
 
 
 def _plain(value: Any) -> Any:

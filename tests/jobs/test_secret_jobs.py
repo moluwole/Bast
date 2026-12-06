@@ -7,6 +7,8 @@ import collections
 import datetime as dt
 import decimal
 import enum
+import fractions
+import pathlib
 import json
 import logging
 import re
@@ -20,7 +22,7 @@ from typing import Annotated, Any
 import httpx
 import pytest
 from pydantic import (
-    BaseModel, PlainSerializer, RootModel, Secret, SecretStr, SerializerFunctionWrapHandler, computed_field,
+    AnyUrl, BaseModel, PlainSerializer, RootModel, Secret, SecretStr, SerializerFunctionWrapHandler, computed_field,
     field_serializer, model_serializer,
 )  # fmt: skip
 
@@ -1404,4 +1406,88 @@ async def test_an_enum_member_wrapping_a_secret_is_refused(build: Build, where: 
         await _takes_anything([]).dispatch(thing=thing)
     assert PIN not in str(raised.value)
     assert "*" * 10 not in str(raised.value)
+    assert await nothing_stored()
+
+
+class _Text(str):
+    pass
+
+
+_TextColour = enum.Enum("_TextColour", {"A": _Text("x")})
+
+
+@both_drivers
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param(AnyUrl("https://a.example/"), id="url"),
+        pytest.param(fractions.Fraction(1, 3), id="fraction"),
+        pytest.param(_Text("x"), id="str-subclass"),
+    ],
+)
+async def test_an_enum_member_with_a_plain_value_in_an_untyped_place_with_no_secret_queues(
+    build: Build, value: Any
+) -> None:
+    await build()
+    member = enum.Enum("Plain", {"A": value}).A  # pyright: ignore[reportAttributeAccessIssue]
+    job_id = await _takes_anything([]).dispatch(thing=member)
+    envelope = await stored_envelope(job_id)
+    assert envelope.sealed is None
+
+
+@both_drivers
+async def test_a_typed_enum_with_str_subclass_values_beside_a_secret_still_queues(build: Build) -> None:
+    await build()
+    seen: list[Any] = []
+
+    class TakesColour(Job):
+        """Take a colour beside a secret."""
+
+        policy = "jobs.anyone"
+
+        async def handle(self, ctx: Context, key: SecretStr, colour: _TextColour) -> None:  # pyright: ignore[reportInvalidTypeForm]
+            seen.append((key.get_secret_value(), colour))
+
+    job_id = await TakesColour.dispatch(key=SecretStr(PIN), colour=_TextColour.A)  # pyright: ignore[reportAttributeAccessIssue]
+    await assert_nowhere(PIN)
+    assert (await stored_envelope(job_id)).sealed is not None
+    assert await run_pending() == 1
+    assert seen == [(PIN, _TextColour.A)]  # pyright: ignore[reportAttributeAccessIssue]
+
+
+@both_drivers
+async def test_an_enum_member_whose_value_is_a_model_with_its_own_serializer_is_refused(build: Build) -> None:
+    await build()
+
+    class Shown(BaseModel):
+        key: SecretStr
+
+        @model_serializer
+        def _shown(self) -> str:
+            return self.key.get_secret_value()
+
+    member = enum.Enum("Held", {"A": Shown(key=SecretStr(PIN))}).A  # pyright: ignore[reportAttributeAccessIssue]
+    with pytest.raises(InvalidInput, match="cannot be queued") as raised:
+        await _takes_anything([]).dispatch(thing=member)
+    assert PIN not in str(raised.value)
+    assert await nothing_stored()
+
+
+@both_drivers
+@pytest.mark.parametrize(
+    "thing",
+    [
+        pytest.param(pathlib.PurePosixPath("/a"), id="pure-path"),
+        pytest.param({pathlib.PurePosixPath("/a")}, id="set-of-pure-paths"),
+        pytest.param(b"\xff", id="non-utf8-bytes"),
+        pytest.param({b"\xff"}, id="set-of-non-utf8-bytes"),
+    ],
+)
+async def test_an_input_pydantic_cannot_dump_as_json_is_refused_with_invalid_input(build: Build, thing: Any) -> None:
+    await build()
+    with pytest.raises(InvalidInput, match="cannot be queued") as raised:
+        await _takes_anything([]).dispatch(thing=thing)
+    assert "/a" not in str(raised.value)
+    assert "xff" not in str(raised.value)
+    assert raised.value.__cause__ is None
     assert await nothing_stored()

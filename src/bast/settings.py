@@ -144,6 +144,11 @@ class Settings(BaseSettings):
     job_visibility_margin: int = Field(default=30, ge=10)
     """Seconds added to a job's time limit before an unacknowledged job is delivered again. At least 10: a
     job past its limit may still run follow-ups for 5 s (`bast.pipeline.FOLLOW_UP_FLOOR`) and be audited."""
+    mail_job_max_age: int = Field(default=86_400, ge=3600)
+    """Seconds after it was queued that a mail job (`mail` with `jobs`) may still be sent: one that is older
+    when a worker takes it (a long outage, an operator's late retry, or a captured job queued again by
+    someone with write access to Redis) is parked as "MailExpired" instead. A day by default, which is
+    also how long Resend keeps an idempotency key. At least an hour: a mail's retries take about 15 minutes."""
     job_payload_max_bytes: int = Field(default=1_048_576, ge=1024)
     """Largest a job's inputs may be, encoded as compact UTF-8 JSON (one mebibyte). Larger is refused when
     the job is queued (ConfigurationError): the queue and every attempt's audit entry store them whole."""

@@ -591,3 +591,89 @@ async def test_a_refused_push_is_an_error_never_a_silently_lost_mail(build: Buil
         assert await run_action(spec_for(Notify), {}, actor=SYSTEM, organization_id=None, via="internal") == "done"
     assert "Could not send mail 'Hi there' to 1 recipient(s)" in caplog.text  # after commit: logged
     assert TOKEN not in caplog.text
+
+
+# --- idempotency key and max age (a replayed or very late mail) --------------------------------------
+
+
+def record_keys(monkeypatch: pytest.MonkeyPatch) -> list[str | None]:
+    """The idempotency key each delivery through the memory mailer saw."""
+    from bast.mail.transport import idempotency_key
+
+    transport = memory()
+    seen: list[str | None] = []
+    original = transport.send
+
+    async def send_recording(message: Message, *, sender: str) -> Any:
+        seen.append(idempotency_key())
+        return await original(message, sender=sender)
+
+    monkeypatch.setattr(transport, "send", send_recording)
+    return seen
+
+
+@both_drivers
+async def test_every_attempt_of_a_mail_job_carries_the_same_idempotency_key(
+    build: Build, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await build_mail(build)
+    keys = record_keys(monkeypatch)
+    memory().fail_with = RetryableMailError("timed out, but the provider took it")
+    await send("a@example.com", "Hi", "Body")
+    [envelope] = await queued()
+    assert await run_mail() == 1
+    clock.advance(30)
+    memory().fail_with = None
+    assert await run_mail() == 1
+    assert keys == [f"bast-mail-{envelope.job_id}"] * 2
+
+
+async def test_mail_sent_without_jobs_carries_no_idempotency_key(build: Build, monkeypatch: pytest.MonkeyPatch) -> None:
+    await build((*(f for f in JOBS if f != "jobs"), "mail"), mail_mailer="memory")
+    keys = record_keys(monkeypatch)
+    await send("a@example.com", "Hi", "Body")
+    assert keys == [None]
+
+
+@both_drivers
+async def test_a_mail_job_older_than_its_max_age_is_parked_and_never_sent(build: Build, clock: Clock) -> None:
+    await build_mail(build)
+    await send("a@example.com", "Hi", "Body")
+    [envelope] = await queued()
+    clock.advance(86_400.5)  # the default MAIL_JOB_MAX_AGE, a day
+    assert await run_mail() == 1
+    assert memory().sent == []
+    status = await status_of(envelope.job_id)
+    assert (status.state, status.error) == ("failed", "MailExpired")
+    assert [p.id for p in await runtime().driver.parked()] == [envelope.job_id]
+
+
+@both_drivers
+async def test_a_mail_job_within_its_max_age_is_sent(build: Build, clock: Clock) -> None:
+    await build_mail(build, mail_job_max_age=7200)
+    await send("a@example.com", "Hi", "Body")
+    clock.advance(7199)
+    assert await run_mail() == 1
+    assert [m.subject for m, _ in memory().sent] == ["Hi"]
+
+
+@both_drivers
+async def test_a_retry_past_the_max_age_is_parked(build: Build, clock: Clock) -> None:
+    await build_mail(build, mail_job_max_age=3600)
+    memory().fail_with = RetryableMailError("provider down")
+    await send("a@example.com", "Hi", "Body")
+    [envelope] = await queued()
+    assert await run_mail() == 1
+    clock.advance(3601)
+    memory().fail_with = None
+    assert await run_mail() == 1
+    assert memory().sent == []
+    assert (await status_of(envelope.job_id)).error == "MailExpired"
+
+
+def test_mail_job_max_age_is_at_least_an_hour() -> None:
+    from pydantic import ValidationError
+
+    assert Settings(mail_job_max_age=3600).mail_job_max_age == 3600
+    with pytest.raises(ValidationError):
+        Settings(mail_job_max_age=3599)

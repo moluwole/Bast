@@ -54,6 +54,7 @@ import dataclasses
 import importlib
 import logging
 import re
+import time
 from collections.abc import AsyncIterable, AsyncIterator, Mapping, Sequence
 from datetime import timedelta
 from os import PathLike
@@ -64,11 +65,14 @@ from urllib.parse import urlsplit
 from pydantic import SecretStr
 
 from bast._net import is_safe_endpoint
-from bast.errors import ConfigurationError, PolicyDenied
+from bast.errors import ConfigurationError, MissingContextError, PolicyDenied
 from bast.settings import DEFAULT_APP_URL, Settings
 from bast.storage.base import DEFAULT_LINK_LIFETIME, Disk, StoredFile, UploadLink, check_max_bytes
 from bast.storage.local import LocalDisk
 from bast.storage.paths import clean_path
+
+MIN_REFERENCE_LIFETIME: Final = 60
+MAX_REFERENCE_LIFETIME: Final = 7 * 24 * 60 * 60
 
 logger = logging.getLogger("bast.storage")
 
@@ -183,9 +187,38 @@ class DiskView:
         """An expiring one-file upload link for `path` in this view; see `Disk.upload_link`."""
         cleaned = self._path(path)
         check_max_bytes(max_bytes, size)
-        return await self._disk.upload_link(
+        link = await self._disk.upload_link(
             cleaned, expires_in=expires_in, content_type=content_type, max_bytes=max_bytes, size=size
         )
+        return self._with_reference(link, cleaned, expires_in, content_type, max_bytes)
+
+    def _with_reference(
+        self, link: UploadLink, path: str, expires_in: timedelta, content_type: str, max_bytes: int
+    ) -> UploadLink:
+        """`link` with a signed reference bound to the caller; unchanged when there is no caller in
+        view: no context, no actor, or a context for another organization than this view's."""
+        from bast._context import current_context
+        from bast.settings import get_settings
+        from bast.uploads.references import UploadClaim, make_reference
+
+        try:
+            ctx = current_context()
+        except MissingContextError:
+            return link
+        if ctx.actor.type == "anonymous" or ctx.organization_id != self.organization_id:
+            return link
+        lifetime = max(get_settings().upload_reference_lifetime, int(expires_in.total_seconds()))
+        claim = UploadClaim(
+            disk=self.name,
+            path=path,
+            organization_id=self.organization_id,
+            actor_type=ctx.actor.type,
+            actor_id=ctx.actor.id,
+            content_type=content_type,
+            max_bytes=max_bytes,
+            expires=int(time.time()) + lifetime,
+        )
+        return dataclasses.replace(link, reference=make_reference(claim))
 
     async def close(self) -> None:
         """Does nothing: views share their disk, which is closed at shutdown."""
@@ -306,6 +339,12 @@ def build_disks(
     default = settings.storage_disk
     if settings.upload_max_bytes <= 0:
         raise ConfigurationError("UPLOAD_MAX_BYTES must be a positive number of bytes (the largest upload a link allows)")
+    if settings.request_upload_max_bytes <= 0:
+        raise ConfigurationError("REQUEST_UPLOAD_MAX_BYTES must be a positive number of bytes (the largest multipart body an action accepts)")
+    if not MIN_REFERENCE_LIFETIME <= settings.upload_reference_lifetime <= MAX_REFERENCE_LIFETIME:
+        raise ConfigurationError(
+            f"UPLOAD_REFERENCE_LIFETIME must be from {MIN_REFERENCE_LIFETIME} to {MAX_REFERENCE_LIFETIME} seconds (how long an upload reference stays valid)"
+        )
     if config is None:
         if default not in SETTINGS_DISKS:
             raise ConfigurationError(

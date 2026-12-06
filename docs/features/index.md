@@ -1,6 +1,6 @@
 # Features
 
-Bast is a small kernel plus ten features. The **kernel** is always there: settings, actions,
+Bast is a small kernel plus eleven features. The **kernel** is always there: settings, actions,
 policies, the pipeline, the REST and GraphQL doors, validation, errors, in-process
 [events](events.md), [middleware](middleware.md) and the `panther` command. Everything else is **off until you list it** in your
 project's `config/app.py`:
@@ -18,7 +18,7 @@ start with a message naming the fix. It never waits for the first request:
 
 | Mistake | What Bast says (abridged) |
 |---|---|
-| A misspelled feature | `Unknown feature 'databse': the features are observability, database, auth, organizations, audit, jobs, mail, storage, mcp, rate_limits` |
+| A misspelled feature | `Unknown feature 'databse': the features are observability, database, auth, organizations, audit, jobs, mail, storage, mcp, oauth, rate_limits` |
 | A missing dependency | `'auth' needs 'database': add it to features in config/app.py` |
 | A missing setting | `DATABASE_URL is not set: the 'database' feature needs it` |
 | A weak or missing key | `APP_KEY is not set: it signs access tokens`, `APP_KEY must be at least 32 bytes long` |
@@ -48,6 +48,7 @@ and a `.env` with a fresh `APP_KEY`. Every setting, with its default, is in the
 | `mail` | nothing (a delivering mailer needs a from address) | none for console and SMTP; `Bast[mailgun]`, `Bast[resend]` or `Bast[ses]` for those | `MAIL_MAILER`, `MAIL_FROM_ADDRESS`, `APP_KEY` (with `jobs`), `MAIL_HOST`, `MAIL_PORT`, `MAIL_USERNAME`, `MAIL_PASSWORD`, `MAILGUN_*`, `RESEND_KEY`, `SES_*` |
 | `storage` | nothing (a local disk needs `APP_KEY`, at least 32 bytes) | none for local disks; `Bast[storage]` for actions that take a file in a multipart request; `Bast[s3]` (which includes it) for S3, Spaces, R2 and MinIO | `STORAGE_DISK`, `STORAGE_ROOT`, `APP_URL`, `APP_KEY`, `SPACES_*`, `UPLOAD_MAX_BYTES`, `REQUEST_UPLOAD_MAX_BYTES`, `UPLOAD_REFERENCE_LIFETIME` |
 | `mcp` | nothing (`database` and `auth` if tools need records and callers) | `Bast[mcp]` | `MCP_TOKEN_DEFAULT_TTL_DAYS`, `MCP_TOKEN_MAX_PER_USER` (personal MCP tokens, with `auth`) |
+| `oauth` | `auth` and `mcp` | `Bast[oauth]` | `APP_URL` (the public https URL, no path), `OAUTH_CONSENT_URL` |
 | `rate_limits` | nothing (`REDIS_URL` with the default Redis store: a single Redis or Valkey server, not Cluster) | `Bast[rate-limits]` with `RATE_LIMIT_STORE=redis` (the default); none with `memory` | `RATE_LIMIT_STORE`, `RATE_LIMIT_FAIL`, `REDIS_URL`, `TRUSTED_PROXIES` |
 
 The kernel's own settings (`APP_NAME`, `DEBUG`, `DEFAULT_PAGE_SIZE`, `MAX_PAGE_SIZE`,
@@ -71,6 +72,8 @@ flowchart LR
     storage -.->|scopes files by| organizations
     mcp -.-> database
     mcp -.-> auth
+    oauth --> auth
+    oauth --> mcp
 ```
 
 - `organizations` needs `auth`, and `auth` needs `database`. So `organizations` also needs `database`.
@@ -83,6 +86,7 @@ flowchart LR
   `organizations`, files are kept apart per organization.
 - `mcp` starts alone. Its tools need `database` when they touch records, and `auth` for callers
   other than anonymous ones, exactly as on REST.
+- `oauth` needs `auth` and `mcp`: it signs MCP clients in as people, at the MCP door.
 - `rate_limits` starts alone. It limits the actions every door serves; the built-in limits on login and
   registration apply when `auth` is on.
 - The invitation action (`InviteMember`) needs `mail` too, because it mails the token.
@@ -151,6 +155,13 @@ REST: an agent acts as exactly the caller whose credentials it holds. It needs `
 people can give their AI clients [personal MCP tokens](mcp-tokens.md). [Read the full page](mcp.md), and
 [AI safety](../ai-safety.md) before you mark anything.
 
+## `oauth`
+
+Sign-in for MCP clients that cannot send a header, such as ChatGPT and Claude workspaces: the app is its own
+OAuth authorization server for `/mcp`, and your own front end renders the consent page. Bast serves no HTML
+and sets no cookie. It needs `auth` and `mcp`, `Bast[oauth]`, a public https `APP_URL` and an
+`OAUTH_CONSENT_URL`. [Read the full page](mcp-oauth.md).
+
 ## `rate_limits`
 
 Limits on how often an action may be called, per caller, address, credential, organization or input value.
@@ -166,7 +177,7 @@ and the scheduler. Every command, its flags and what it needs are in the
 
 ## Not here yet
 
-Only the ten features above exist. What is planned but not built is listed on
+Only the eleven features above exist. What is planned but not built is listed on
 [Not in Bast yet](../project/not-yet.md).
 
 <script>

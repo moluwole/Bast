@@ -42,7 +42,7 @@ settings in your own code, call `bast.settings.get_settings()`.
 | `APP_KEY_PREVIOUS` | secret text | none | `auth`, `jobs`, `mail`, `storage` | Retired keys, comma-separated, most recent first, each at least 32 bytes and listed once. Only verify and decrypt. Needs `APP_KEY`. `panther key:rotate` fills it. Remove a key yourself once nothing it signed is still needed |
 | `DEBUG` | true or false | `false` | GraphQL | Local development. Turns on the GraphiQL playground at `GET /graphql` unless `GRAPHQL_IDE` says otherwise. `panther new` sets it to `true` in the project's `.env` (not in `.env.example`). Keep it off in production |
 | `TRUSTED_PROXIES` | comma-separated addresses or CIDR ranges | empty | `rate_limits` | Reverse proxies whose `X-Forwarded-For` header Bast believes when it works out the client address. Empty: the socket peer is the client |
-| `APP_URL` | text | `http://127.0.0.1:8000` | every app | Where the app is reached. Local disks' download and upload links point here (`storage`). Its origin is the only `Origin` the AI tool door accepts (`mcp`), and one the [cross-site guard](../how-to/csrf.md) trusts (every app, unless `CSRF_PROTECTION=false`). The test client sends requests to its scheme and host. An absolute `http` or `https` URL with a host and no query or fragment |
+| `APP_URL` | text | `http://127.0.0.1:8000` | every app | Where the app is reached. Local disks' download and upload links point here (`storage`). Its origin is the only `Origin` the AI tool door accepts (`mcp`), and one the [cross-site guard](../how-to/csrf.md) trusts (every app, unless `CSRF_PROTECTION=false`). With `oauth` it is the OAuth issuer and must be the public https URL with no path. The test client sends requests to its scheme and host. An absolute `http` or `https` URL with a host and no query or fragment |
 
 ## Database
 
@@ -67,6 +67,7 @@ settings in your own code, call `bast.settings.get_settings()`.
 | `EMAIL_VERIFICATION_TTL` | integer (seconds), at least 60 | `86400` | `auth` with `mail` | Lifetime of a verification link |
 | `MCP_TOKEN_DEFAULT_TTL_DAYS` | integer (days), 1 to 3650 | `90` | `mcp` with `auth` | Lifetime of a [personal MCP token](../features/mcp-tokens.md) created without `expires_in_days`. Every token expires |
 | `MCP_TOKEN_MAX_PER_USER` | integer, 1 to 1000 | `25` | `mcp` with `auth` | Live (unexpired) [personal MCP tokens](../features/mcp-tokens.md#the-cap-on-live-tokens) one user may hold, per organization when there are any. At the cap, creating another is a `422` until one is revoked |
+| `OAUTH_CONSENT_URL` | URL | none | `oauth` | The consent page of your front end, where a person approves an MCP client. Required with `oauth`; https, or http to this machine. See [OAuth sign-in](../features/mcp-oauth.md) |
 | `ORGANIZATION_HEADER` | text | `X-Organization` | `organizations` (and every app) | The request header that names the organization. On an app without `organizations`, sending it is a `422` |
 
 ## API

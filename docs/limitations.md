@@ -1,14 +1,18 @@
 # Known limitations
 
 Bast 2 is a first release. Know these before you depend on it. The list is grouped by where you will meet
-each limit. What Bast does not have at all (sessions, OAuth, WebSockets and the
+each limit. What Bast does not have at all (sessions, federated login, WebSockets and the
 rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that exist but have an edge.
 
-- Ten features exist (`observability`, `database`, `auth`, `organizations`, `audit`, `jobs`, `mail`, `storage`, `mcp`, `rate_limits`).
+- Eleven features exist (`observability`, `database`, `auth`, `organizations`, `audit`, `jobs`, `mail`, `storage`,
+  `mcp`, `oauth`, `rate_limits`).
   Notifications and reports are planned, not built.
 - The `mcp` tool door has no approval step (a mutating tool runs straight away), serves tools only (no resources
-  or prompts), and has no OAuth sign-in for MCP clients yet: see [MCP](features/mcp.md#not-built-yet) and
-  [AI safety](ai-safety.md).
+  or prompts): see [MCP](features/mcp.md#not-built-yet) and [AI safety](ai-safety.md). The `oauth` feature
+  has no rate limiting on `/oauth/authorize`, `/oauth/token` or its metadata documents (plain routes,
+  which the `rate_limits` feature does not reach: limit them at your proxy), no dynamic client registration, and cannot fetch
+  client documents through a proxy or with a private certificate authority:
+  see [OAuth sign-in](features/mcp-oauth.md#client-documents-and-testing-locally).
 - Bast runs one app per process. Settings, hooks, registries and the database configuration are
   process-wide, so a second `Bast(...)` in the same process replaces the first one's state
   ([build](architecture/build.md#consequences)).
@@ -89,12 +93,12 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
   availability, override `login` with `by=("input:email", "ip")` and keep `fail="closed"` (see
   [the built-in auth limits](features/rate-limiting.md#the-built-in-auth-limits)). Counting only failed
   attempts is planned.
-- No cookies or sessions, no OAuth or single sign-on, no multi-factor
+- No cookies or sessions, no federated login (Google, GitHub, SAML), no multi-factor
   authentication. See [Not in Bast yet](project/not-yet.md). A cross-site guard, on by default, refuses
   state-changing requests a browser marks as sent from another origin, a sibling subdomain included
   ([CSRF](how-to/csrf.md)). It covers `/api`, every path under `/api/` (a feature module's route there
   included), `/graphql` and, with `storage`, every path under `/storage/`. It does not cover any other path: not `/mcp`
-  (which has its own `Origin` check), not `/health`, and not a route a feature module adds elsewhere.
+  (which has its own `Origin` check), not `/health`, not `/oauth/` or `/.well-known/` (`oauth`), and not a route a feature module adds elsewhere.
 - Replacing a leaked `APP_KEY` refuses every access token it signed (clients refresh). A planned rotation does not: see [Rotating `APP_KEY`](deployment/configuration.md#rotating-app_key).
 - Email verification has its own limits (access tokens and API keys are not re-checked, rare deadlocks
   under concurrent confirms): see [Email verification](features/auth.md#email-verification) and the

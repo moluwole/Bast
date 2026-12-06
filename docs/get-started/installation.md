@@ -110,7 +110,9 @@ These are the extras `pyproject.toml` defines:
 | `ses` | httpx and aiobotocore | The Amazon SES mail transport |
 | `s3` | aiobotocore | The S3 storage disk (S3, Spaces, R2, MinIO) |
 | `otel` | opentelemetry-api | The `observability` feature. Your app picks the SDK and exporter |
-| `all` | `postgres`, `sqlite`, `mysql`, `auth`, `jobs`, `mailgun`, `resend`, `ses`, `s3`, `otel` | Everything a deployment might need (not `mssql` or `oracle`) |
+| `mcp` | the MCP SDK | The `mcp` feature: actions served as AI tools |
+| `oauth` | `auth`, `mcp` and httpx | The `oauth` feature: sign-in for MCP clients |
+| `all` | `postgres`, `sqlite`, `mysql`, `auth`, `jobs`, `rate-limits`, `mailgun`, `resend`, `ses`, `storage`, `s3`, `otel`, `mcp`, `oauth` | Everything a deployment might need (not `mssql` or `oracle`) |
 | `testing` | httpx, pytest and pytest-asyncio | `bast.testing`: the test client, fakes and pytest plugin. See [Testing](../testing/index.md) |
 | `bench` | FastAPI, Celery, psycopg2 | The benchmark apps, for contributors |
 | `docs` | Zensical, mkdocstrings, sybil | Building this documentation site |

@@ -211,6 +211,9 @@ that strips a prefix) is matched correctly.
   does. Pass anything that is not `"http"` straight through, as `RequestId` does.
 - An unknown door name, a door this app does not serve (`"mcp"` without the `mcp` feature), an empty
   `doors`, or a plain string such as `doors="rest"` is a `ConfigurationError` at build.
+- The [OAuth](mcp-oauth.md) endpoints, `/oauth/*` and `/.well-known/*`, belong to no door, so no `doors=`
+  middleware sees them. To cover them (to rate limit sign-ins, say), use a middleware without `doors`, or
+  your proxy.
 - The `"storage"` door covers the signed-link routes of **local** disks. An app whose disks are all S3
   serves no such routes, so a `doors=("storage",)` middleware is accepted there but never runs: S3 links
   go to the bucket, not to Bast.
@@ -275,7 +278,9 @@ It runs **after** the caller is resolved (so a request with a bad token is refus
 middleware runs) and **before** the pipeline.
 
 It does **not** run for [jobs](jobs.md) a worker runs, for actions your code runs with `run_action`, for
-storage links or for `/health`. Use request middleware for those requests.
+storage links or for `/health`. With [OAuth](mcp-oauth.md) on, it wraps the consent and connection actions
+(they are REST and GraphQL actions) but not `/oauth/authorize` or `/oauth/token`, whose actions run
+internally. Use request middleware for those requests.
 
 ### The rules
 

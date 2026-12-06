@@ -129,8 +129,8 @@ token is created, and a password reset does not revoke personal tokens.
 
 A personal token connects any MCP client that lets you set the `Authorization` header yourself, such as
 desktop and command-line clients and hosted MCP connectors that accept a custom header. A client that can
-only sign in with OAuth, such as one shared across a team or a workspace, cannot use a personal token. OAuth
-sign-in is the next unit and is not built yet. For a machine or partner agent that is not a person, use an
+only sign in with OAuth, such as one shared across a team or a workspace, cannot use a personal token: it signs in
+with [OAuth](mcp-oauth.md) instead (the `oauth` feature). For a machine or partner agent that is not a person, use an
 [API key](auth.md#api-keys) with a narrow role, as before.
 
 ## Organizations

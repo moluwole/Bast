@@ -24,6 +24,8 @@ you which when the app starts.
                      any S3-compatible service with `pip install 'Bast[s3]'`). Local disks need APP_KEY.
     "mcp"            actions marked `tool = True` served to AI agents over MCP at /mcp. Needs
                      `pip install 'Bast[mcp]'` and an ASGI server that runs the app's lifespan.
+    "oauth"          lets MCP clients sign in through a person's account. Needs "auth", "mcp",
+                     `pip install 'Bast[oauth]'` and OAUTH_CONSENT_URL.
     "rate_limits"    limits on how often an action may be called (login and password reset are limited
                      out of the box). With RATE_LIMIT_STORE=redis (the default) it needs REDIS_URL and
                      `pip install 'Bast[rate-limits]'`; RATE_LIMIT_STORE=memory needs neither.

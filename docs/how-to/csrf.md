@@ -106,10 +106,11 @@ The guard picks requests by path, not by what the router matches.
 | Every path under `/storage/` | Yes, when the app has the `storage` feature. A browser upload to a local disk is a `PUT` to a signed link there |
 | `/mcp`, the AI tool door | No. It has its own stricter check and accepts only the origin of `APP_URL`; see [AI tool door](../features/mcp.md#security-considerations) |
 | `/health` | No |
-| Any other path, such as an OAuth endpoint a feature module adds outside `/api/` | No |
+| `/oauth/` and `/.well-known/` ([OAuth sign-in](../features/mcp-oauth.md)), and any other path | No |
 
-An OAuth token endpoint outside `/api/` is left alone: browser-based OAuth clients call it from another
-origin with a form body, and it authenticates them without cookies.
+The OAuth token endpoint is left alone: browser-based OAuth clients call it from another origin with a
+form body, and it authenticates them without cookies. The consent page's calls go to actions under
+`/api/` and carry the person's bearer token, so they pass.
 
 ## Where it runs
 

@@ -17,6 +17,11 @@ Before the SDK, in order, the door itself answers:
 - any method but POST: 405 with `Allow: POST`. It is stateless and never pushes, so the SDK's standalone
   event stream (a GET, which its legacy path would hold open, carrying nothing) and session deletion (a
   DELETE) have nothing to serve.
+- with the `oauth` feature, a request with no credentials at all, or with an OAuth access token that is
+  unknown, has the wrong secret or is expired (`bast.oauth.step.needs_sign_in`): 401 `unauthenticated`
+  (REST's error body) with `WWW-Authenticate` pointing at the protected-resource metadata
+  (`bast.oauth.metadata.challenge`), so the client signs in. Every request, `initialize` and `tools/list`
+  too: with the feature on, an anonymous client cannot use the door, even for public actions.
 - a request while the SDK's session manager is not running (the app served without its lifespan): 503
   `unavailable`, logged.
 - a body over 4 MiB (`MAX_BODY_SIZE`): 413, as the SDK answers it. A body that is not JSON: a fixed
@@ -130,6 +135,12 @@ class McpDoor:
         if scope["method"] != "POST":
             await Response(status_code=405, headers={"Allow": "POST"})(scope, receive, send)
             return
+        if "oauth" in get_hooks().features and await _needs_sign_in(scope):
+            from bast.oauth.metadata import challenge
+
+            body = error_body("unauthenticated", "Sign in required")
+            await json_response(body, 401, headers={"WWW-Authenticate": challenge(self._settings)})(scope, receive, send)
+            return
         endpoint = self._endpoint
         if endpoint is None:
             logger.error("The MCP door is not running: serve the app with its lifespan (ASGI lifespan events)")
@@ -137,6 +148,13 @@ class McpDoor:
             return
         # The SDK's own body limit (413 past it), then the envelope check, then the SDK with the same bytes.
         await RequestBodyLimitMiddleware(partial(_checked, endpoint), MAX_BODY_SIZE)(scope, receive, send)
+
+
+async def _needs_sign_in(scope: Scope) -> bool:
+    """`bast.oauth.step.needs_sign_in` for the request's headers (imported here: only with `oauth`)."""
+    from bast.oauth.step import needs_sign_in
+
+    return await needs_sign_in(Headers(scope=scope))
 
 
 async def _checked(endpoint: ASGIApp, scope: Scope, receive: Receive, send: Send) -> None:

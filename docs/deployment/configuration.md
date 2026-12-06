@@ -275,8 +275,8 @@ Rotation never revives something a key you no longer list signed.
   That includes everything signed before you removed a previous key.
 
 Some things are never affected by a rotation, because `APP_KEY` does not sign them: **refresh tokens,
-password-reset tokens, invitation tokens and API keys.** They are random strings that Bast stores
-as hashes. A rotation does not invalidate them, and it does not protect you from a stolen one. A
+password-reset tokens, invitation tokens, API keys, and the codes and tokens of
+[OAuth sign-in](../features/mcp-oauth.md).** They are random strings that Bast stores as hashes. A rotation does not invalidate them, and it does not protect you from a stolen one. A
 password reset signs one user out everywhere: see [Auth](../features/auth.md).
 
 #### When the keys are real environment variables

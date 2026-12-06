@@ -427,3 +427,66 @@ class PlaceOrder(Action):
         f"Action PlaceOrder: Order refers to 'Customer', which cannot be resolved in module {models.__name__}: "
         "define or import it there"
     ) in message
+
+
+NEUTRAL_HINT = (
+    "which cannot be resolved: define or import it at module level where the annotation is written "
+    "(a class defined later inside a function cannot be found)"
+)
+
+ACTION_SOURCE = '''
+class Act(Action):
+    """Act."""
+
+    policy = "public"
+
+    async def handle(self, ctx: Context, {parameter}) -> None:
+        return None
+
+
+class Ghost(BaseModel):
+    """Defined in the action's module: not where any of these annotations looks it up."""
+
+    n: int = 0
+'''
+
+
+def test_a_name_inside_a_type_alias_names_no_module(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`Ghost` is looked up in the alias's module, not in that of `Order`, which holds the alias."""
+    aliases = run_module(monkeypatch, HEADER + 'type Items = list["Ghost"]\n')
+    run_module(
+        monkeypatch,
+        HEADER
+        + f"from {aliases.__name__} import Items\n\n\nclass Order(BaseModel):\n    items: Items\n"
+        + ACTION_SOURCE.format(parameter="order: Order"),
+    )
+    with pytest.raises(ConfigurationError) as raised:
+        build()
+    message = str(raised.value)
+    assert f"Action Act: Order refers to 'Ghost', {NEUTRAL_HINT}" in message and "in module" not in message
+
+
+def test_an_inherited_field_names_no_module(monkeypatch: pytest.MonkeyPatch) -> None:
+    bases = run_module(monkeypatch, HEADER + 'class Base(BaseModel):\n    x: "Ghost"\n')
+    run_module(
+        monkeypatch,
+        HEADER
+        + f"from {bases.__name__} import Base\n\n\nclass Order(Base):\n    y: int = 0\n"
+        + ACTION_SOURCE.format(parameter="order: Order").split("\n\nclass Ghost", 1)[0],  # no `Ghost` anywhere
+    )
+    with pytest.raises(ConfigurationError) as raised:
+        build()
+    message = str(raised.value)
+    assert "Action Act:" in message and "refers to 'Ghost'" in message and NEUTRAL_HINT in message
+    assert "in module" not in message
+
+
+def test_a_holder_the_search_does_not_cover_falls_back_to_the_input_model_naming_no_module(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A NamedTuple is not walked: the error falls back to the generated input model."""
+    pairs = run_module(monkeypatch, "from typing import NamedTuple\n\n\nclass Pair(NamedTuple):\n    a: \"Ghost\"\n")
+    run_module(monkeypatch, HEADER + f"from {pairs.__name__} import Pair\n" + ACTION_SOURCE.format(parameter="pair: Pair"))
+    with pytest.raises(ConfigurationError) as raised:
+        build()
+    assert str(raised.value) == f"Action Act: its input model ActInput refers to 'Ghost', {NEUTRAL_HINT}"

@@ -302,12 +302,15 @@ def ensure_input_complete(spec: ActionSpec) -> None:
             f"its input model {model.__qualname__}" if culprit is model else culprit.__qualname__
         )
         if isinstance(exc, PydanticUndefinedAnnotation):
-            # Pydantic looks the name up in the module of the class that holds it (the generated
-            # input model's is Bast's own: the action's module is the one to point at then).
-            module = spec.action_cls.__module__ if culprit is model else culprit.__module__
+            # A module is named only when it is certainly where the name is looked up: the culprit's
+            # own annotations name it. Through a type alias, an inherited field or a holder the search
+            # does not walk (a NamedTuple: the fallback to the input model), it is somewhere else.
+            if culprit is not model and exc.name is not None and _annotations_name(culprit, exc.name):
+                hint = f"which cannot be resolved in module {culprit.__module__}: define or import it there, at module level"
+            else:
+                hint = "which cannot be resolved: define or import it at module level where the annotation is written"
             raise ConfigurationError(
-                f"{where} refers to {exc.name!r}, which cannot be resolved in module {module}: define or import "
-                "it there, at module level (a class defined later inside a function cannot be found)"
+                f"{where} refers to {exc.name!r}, {hint} (a class defined later inside a function cannot be found)"
             ) from exc
         reason = (str(exc).splitlines() or [type(exc).__name__])[0]
         raise ConfigurationError(f"{where} cannot be validated: {reason}") from exc
@@ -349,6 +352,23 @@ def _incomplete_culprit(tp: Any, error: Exception, seen: set[type]) -> type | No
         if found is not None:
             return found
     return cls if fails else None
+
+
+def _annotations_name(cls: type, name: str) -> bool:
+    """Whether `cls`'s own annotations (not inherited ones, nor a type alias's) name `name` in a
+    string or `ForwardRef` resolved in `cls`'s module."""
+    own: dict[str, Any] = cls.__dict__.get("__annotations__", {})
+    return any(_names(annotation, name, cls.__module__) for annotation in own.values())
+
+
+def _names(annotation: Any, name: str, module: str) -> bool:
+    if isinstance(annotation, str):
+        return re.search(rf"\b{re.escape(name)}\b", annotation) is not None
+    if isinstance(annotation, typing.ForwardRef):
+        # A TypedDict lists inherited keys too, their references marked with the parent's module.
+        elsewhere = annotation.__forward_module__ not in (None, module)
+        return not elsewhere and _names(annotation.__forward_arg__, name, module)
+    return any(_names(arg, name, module) for arg in get_args(annotation))
 
 
 def _is_typeddict(cls: type) -> bool:

@@ -75,10 +75,9 @@ import re
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final
-from urllib.parse import urlsplit
 
 from bast.errors import ConfigurationError
-from bast._net import is_safe_endpoint
+from bast._net import endpoint_allowed, endpoint_refusal, is_safe_endpoint
 from bast.storage.base import (
     DEFAULT_LINK_LIFETIME,
     StoredFile,
@@ -235,15 +234,11 @@ class S3Disk:
             )
         plain_http = False
         for option, url in (("endpoint", endpoint), ("public_endpoint", public_endpoint)):
-            if url is None or is_safe_endpoint(url):
+            if url is None:
                 continue
-            if not allow_http or urlsplit(url.strip()).scheme.lower() != "http":
-                raise ConfigurationError(
-                    f"The option {option!r} of s3 disk {name!r} must be an https URL "
-                    "(plain http only to localhost, 127.0.0.1 or ::1): credentials would travel in the clear"
-                    + ("" if allow_http else " (in development, STORAGE_ALLOW_HTTP_ENDPOINT=true with DEBUG=true allows plain http)")
-                )
-            plain_http = True
+            if not endpoint_allowed(url, allow_http=allow_http):
+                raise ConfigurationError(endpoint_refusal(f"The option {option!r} of s3 disk {name!r}", allow_http=allow_http))
+            plain_http = plain_http or not is_safe_endpoint(url)
         if plain_http:
             logger.warning(
                 "The s3 disk %r uses a plain-http endpoint (STORAGE_ALLOW_HTTP_ENDPOINT, development only): "

@@ -70,7 +70,7 @@ from urllib.parse import urlsplit
 
 from pydantic import SecretStr
 
-from bast._net import is_safe_endpoint
+from bast._net import endpoint_allowed, endpoint_refusal
 from bast.errors import ConfigurationError, MissingContextError, PolicyDenied
 from bast.settings import DEFAULT_APP_URL, Settings
 from bast.storage.base import DEFAULT_LINK_LIFETIME, Disk, StoredFile, UploadLink, check_max_bytes
@@ -512,7 +512,13 @@ def _s3(name: str, options: Mapping[str, Any], settings: Settings) -> Disk:
                 f"{WHERE}: the {option!r} of disk {name!r} must be {' or '.join(kind.__name__ for kind in kinds)}"
             )
         arguments[option] = value.get_secret_value() if isinstance(value, SecretStr) else value
-    return S3Disk(name, allow_http=settings.storage_allow_http_endpoint, **arguments)
+    return S3Disk(name, allow_http=_allow_http(settings), **arguments)
+
+
+def _allow_http(settings: Settings) -> bool:
+    """Whether plain-http endpoints are allowed: the setting, and only in debug (Settings refuses it otherwise;
+    this holds for one built without validation, such as `model_copy(update=...)`)."""
+    return settings.storage_allow_http_endpoint and settings.debug
 
 
 def _spaces(settings: Settings) -> Disk:
@@ -531,14 +537,10 @@ def _spaces(settings: Settings) -> Disk:
     if not _SPACES_REGION.fullmatch(region):
         raise ConfigurationError("SPACES_REGION must be a Spaces region name, such as nyc3")
     endpoint = settings.spaces_endpoint or f"https://{region}.digitaloceanspaces.com"
-    allowed = settings.storage_allow_http_endpoint
+    allowed = _allow_http(settings)
     for setting, url in (("SPACES_ENDPOINT", endpoint), ("SPACES_PUBLIC_ENDPOINT", settings.spaces_public_endpoint)):
-        if url is not None and not is_safe_endpoint(url) and not (allowed and urlsplit(url.strip()).scheme.lower() == "http"):
-            raise ConfigurationError(
-                f"{setting} must be an https URL (plain http only to localhost, 127.0.0.1 or ::1): "
-                "credentials would travel in the clear. In development, STORAGE_ALLOW_HTTP_ENDPOINT=true "
-                "with DEBUG=true allows plain http"
-            )
+        if url is not None and not endpoint_allowed(url, allow_http=allowed):
+            raise ConfigurationError(endpoint_refusal(setting, allow_http=allowed))
     return _s3(
         "spaces",
         {

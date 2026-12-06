@@ -675,7 +675,7 @@ S3_HTTP = {"s3": {"driver": "s3", "bucket": "assets", "endpoint": "http://s3:833
 
 def test_http_endpoint_to_another_host_is_refused_by_default(tmp_path: Path) -> None:
     needs_s3()
-    with pytest.raises(ConfigurationError, match="endpoint"):
+    with pytest.raises(ConfigurationError, match="'endpoint' of s3 disk .* must be an https URL"):
         build(S3_HTTP, storage_disk="s3", storage_root=str(tmp_path))
     with pytest.raises(ConfigurationError, match="SPACES_ENDPOINT"):
         build(storage_disk="spaces", storage_root=str(tmp_path), spaces_endpoint="http://s3:8333", debug=True, **SPACES)
@@ -714,3 +714,12 @@ def test_public_endpoint_obeys_the_same_rule(tmp_path: Path) -> None:
     assert inner(built.get())._public_endpoint == "http://cdn.example"  # pyright: ignore[reportPrivateUsage]
     with pytest.raises(ConfigurationError, match="SPACES_PUBLIC_ENDPOINT"):
         build(storage_disk="spaces", storage_root=str(tmp_path), spaces_public_endpoint="http://cdn.example", **SPACES)
+
+
+def test_a_debug_setting_removed_after_validation_still_refuses(tmp_path: Path) -> None:
+    needs_s3()
+    unvalidated = Settings(debug=True, storage_allow_http_endpoint=True, storage_disk="s3", storage_root=str(tmp_path)).model_copy(
+        update={"debug": False}
+    )
+    with pytest.raises(ConfigurationError, match="https URL"):
+        build_disks(unvalidated, S3_HTTP, key=KEY)

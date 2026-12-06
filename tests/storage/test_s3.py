@@ -884,3 +884,11 @@ async def test_http_endpoints_to_another_host_need_allow_http() -> None:
         S3Disk("dev", bucket="b", endpoint="http://s3:8333")
     with pytest.raises(ConfigurationError, match="public_endpoint"):
         S3Disk("dev", bucket="b", endpoint="https://s3.example", public_endpoint="http://cdn.example")
+
+
+@pytest.mark.parametrize("url", ["http://", "http:///x", "http://[bad", "ftp://s3:8333", "s3:8333"])
+async def test_allow_http_still_needs_a_parseable_http_url_with_a_host(url: str) -> None:
+    with pytest.raises(ConfigurationError, match="https URL"):
+        S3Disk("dev", bucket="b", endpoint=url, allow_http=True)
+    with pytest.raises(ConfigurationError, match="public_endpoint"):
+        S3Disk("dev", bucket="b", endpoint="https://s3.example", public_endpoint=url, allow_http=True)

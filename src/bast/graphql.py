@@ -363,7 +363,8 @@ def _model_fields(model: "type[BaseModel]") -> "dict[str, FieldInfo]":
     forward reference Pydantic had not resolved yet a `ForwardRef` (it resolves them all at once);
     a name that resolves but cannot be validated (a plain class) is swapped in as that type; either
     way the field has no GraphQL shape, so it is `JSON`. Pydantic cannot validate such a model
-    either, so the action fails on it over REST too."""
+    either, so an app refuses to start on an action that takes one (`actions.ensure_input_complete`);
+    the `JSON` fallback remains for a schema built directly."""
     if _is_object_input(model) and not model.__pydantic_complete__:
         try:
             # `_types_namespace` is private, but the only way to rebuild without Pydantic adding

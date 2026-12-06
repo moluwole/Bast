@@ -98,3 +98,51 @@ def test_rung_6_app_environment_has_the_redis_queue() -> None:
     assert env["QUEUE_DRIVER"] == "redis" and env["REDIS_URL"] == run.REDIS_URL
     assert env["DATABASE_URL"] == run.DB_URL and env["LADDER_RUNG"] == "6"
     assert "REDIS_URL" not in bench.app_env(5)
+
+
+def fill(status: dict[str, int], errors: dict[str, int] | None = None) -> dict[str, object]:
+    return {"statusCodeDistribution": status, "errorDistribution": errors or {}}
+
+
+def test_fill_jobs_counts_the_2xx_approves() -> None:
+    assert run.fill_jobs(fill({"200": 1990, "403": 10})) == 1990
+
+
+def test_fill_jobs_refuses_transport_errors() -> None:
+    with pytest.raises(ValueError, match="connection closed"):
+        run.fill_jobs(fill({"200": 1990}, {"connection closed": 1}))
+
+
+def test_fill_jobs_needs_two_jobs() -> None:
+    with pytest.raises(ValueError):
+        run.fill_jobs(fill({"200": 1, "403": 1999}))
+
+
+def test_check_drain_accepts_every_job_succeeded_and_settled() -> None:
+    run.check_drain(2000, 2000, 2000, {"succeeded": 2000})
+
+
+def test_check_drain_refuses_a_denied_job() -> None:
+    with pytest.raises(ValueError, match="denied PolicyDenied"):
+        run.check_drain(2000, 2000, 2000, {"succeeded": 1999, "denied PolicyDenied": 1})
+
+
+def test_check_drain_refuses_an_overshoot() -> None:
+    with pytest.raises(ValueError, match="2001"):
+        run.check_drain(2000, 2001, 2001, {"succeeded": 2001})
+
+
+def test_check_drain_refuses_a_count_still_moving() -> None:
+    with pytest.raises(ValueError, match="still"):
+        run.check_drain(2000, 2000, 2003, {"succeeded": 2003})
+
+
+def test_parse_outcomes_reads_psql_rows() -> None:
+    assert run.parse_outcomes("succeeded||1999\ndenied|PolicyDenied|1") == {"succeeded": 1999, "denied PolicyDenied": 1}
+    assert run.parse_outcomes("") == {}
+
+
+def test_worker_commands_names_every_concurrency_and_app() -> None:
+    commands = run.worker_commands()
+    assert list(commands) == ["concurrency 1", "concurrency 4"]
+    assert commands["concurrency 4"] == {"bast": run.worker_command("bast", 4), "fastapi": run.worker_command("fastapi", 4)}

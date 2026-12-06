@@ -270,6 +270,18 @@ def test_render_jobs_table() -> None:
     assert "--pool solo" in text and "--pool threads --concurrency 4" in text
 
 
+def test_render_jobs_names_the_exact_worker_commands_from_meta() -> None:
+    data = with_jobs(fixture())
+    data["meta"]["worker_commands"] = {
+        "concurrency 1": {"bast": "panther worker --concurrency 1", "fastapi": "celery -A x worker --without-gossip --pool solo"},
+        "concurrency 4": {"bast": "panther worker --concurrency 4", "fastapi": "celery -A x worker --pool threads --concurrency 4"},
+    }
+    text = report.render(data)
+    assert "`celery -A x worker --without-gossip --pool solo`" in text
+    assert "`panther worker --concurrency 4`" in text
+    assert "`celery -A x worker --pool threads --concurrency 4`" in text
+
+
 def test_render_jobs_table_survives_a_zero_rival() -> None:
     data = with_jobs(fixture())
     data["jobs"]["concurrency 1"]["fastapi"] = job_runs(0.0)

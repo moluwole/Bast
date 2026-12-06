@@ -119,6 +119,39 @@ def expected_jobs(status: Mapping[str, int]) -> int:
     return sum(n for code, n in status.items() if code.startswith("2"))
 
 
+def fill_jobs(fill: Mapping[str, Any]) -> int:
+    """The jobs a queue fill (oha's JSON) queued: its 2xx approves. Raises ValueError when a request
+    ended in a transport error (the server may have queued a job the count would miss) or when fewer
+    than two jobs were queued (no rate to measure)."""
+    errors: Mapping[str, int] = fill.get("errorDistribution") or {}
+    if errors:
+        raise ValueError(f"the fill had transport errors: {dict(errors)}")
+    expected = expected_jobs(fill["statusCodeDistribution"])
+    if expected < 2:
+        raise ValueError(f"the fill queued {expected} jobs: {fill['statusCodeDistribution']}")
+    return expected
+
+
+def parse_outcomes(rows: str) -> dict[str, int]:
+    """psql's `outcome|error|count` rows of the job audit as {"outcome[ error]": count}."""
+    out: dict[str, int] = {}
+    for row in rows.splitlines():
+        outcome, error, count = row.split("|")
+        out[f"{outcome} {error}" if error else outcome] = int(count)
+    return out
+
+
+def check_drain(expected: int, count: int, settled: int, outcomes: Mapping[str, int]) -> None:
+    """Raise ValueError unless the drain is complete: exactly `expected` job audit rows, the same count
+    one poll later (`settled`: nothing still running or queued), and every row a success."""
+    if settled != count:
+        raise ValueError(f"the job audit was still growing: {count} rows, then {settled}")
+    if count != expected:
+        raise ValueError(f"expected {expected} jobs, the audit has {count}")
+    if dict(outcomes) != {"succeeded": expected}:
+        raise ValueError(f"expected {expected} succeeded jobs, the audit has {dict(outcomes)}")
+
+
 def job_window(row: str) -> tuple[int, datetime | None, datetime | None]:
     """(count, first, last) from psql's `count|epoch|epoch` row of the job audit rows (empty epochs: no rows)."""
     count, first, last = row.split("|")
@@ -143,6 +176,11 @@ def worker_command(app: str, concurrency: int) -> str:
         base = "celery -A bench.ladder.celery_app:celery worker --without-heartbeat --without-gossip --without-mingle"
         return f"{base} --pool solo" if concurrency == 1 else f"{base} --pool threads --concurrency {concurrency}"
     raise ValueError(f"no worker for {app!r}")
+
+
+def worker_commands() -> dict[str, dict[str, str]]:
+    """The exact worker command of each app at each JOB_CONCURRENCY (recorded in meta)."""
+    return {f"concurrency {c}": {app: worker_command(app, c) for app in ("bast", "fastapi")} for c in JOB_CONCURRENCY}
 
 
 def parse_rungs(spec: str) -> list[int]:
@@ -195,9 +233,10 @@ def endpoints(rung: int, seed: dict[str, Any], pool: int) -> list[Endpoint]:
 class Bench:
     def __init__(self, runs: int, duration: int, connections: int, jobs: int = JOBS) -> None:
         self.runs, self.duration, self.connections, self.job_count = runs, duration, connections, jobs
-        tag = uuid.uuid4().hex[:8]
+        self.tag = tag = uuid.uuid4().hex[:8]
         self.net, self.pg, self.py = f"bast-bench-{tag}", f"bast-bench-pg-{tag}", f"bast-bench-py-{tag}"
         self.redis = f"bast-bench-redis-{tag}"
+        self.oha_runs = 0
         self.app_key = secrets.token_urlsafe(48)
         self.pool = pool_size(duration)
         self.jobs: dict[str, dict[str, Any]] = {}
@@ -232,7 +271,8 @@ class Bench:
         self.exec_py('pip install -q --disable-pip-version-check -e ".[dev]"', timeout=900)
 
     def stop(self) -> None:
-        for name in (self.py, self.pg, self.redis):
+        oha = sh("docker", "ps", "-aq", "--filter", f"label=bast-bench={self.tag}", check=False).split()
+        for name in (*oha, self.py, self.pg, self.redis):
             subprocess.run(["docker", "rm", "-f", name], capture_output=True, check=False)
         subprocess.run(["docker", "network", "rm", self.net], capture_output=True, check=False)
 
@@ -322,8 +362,15 @@ class Bench:
         script = (
             f"echo $$ > /tmp/worker.pid; exec env {worker_command(app, concurrency)} > /tmp/worker.log 2>&1"
         )
+        self.exec_py("rm -f /tmp/worker.pid")  # so nothing reads the previous worker's pid
         sh("docker", "exec", "-d", *args, "-w", "/work", self.py, "sh", "-c", script)
         try:
+            for _ in range(40):
+                if self.exec_py("test -s /tmp/worker.pid && echo up; true") == "up":
+                    break
+                time.sleep(0.25)
+            else:
+                raise RuntimeError(f"the {app} worker did not start:\n{self.worker_log()}")
             yield
         finally:
             self.kill("/tmp/worker.pid", 30)  # both workers finish their running jobs on SIGTERM
@@ -339,8 +386,8 @@ class Bench:
         ))
 
     def wait_for_jobs(self, expected: int, timeout: float) -> None:
-        """Wait until the job's audit rows reach `expected`; raise (with the worker's log) on a timeout,
-        a worker that exits, or any row that is not a success."""
+        """Wait until the job's audit rows reach `expected`, then one more poll interval; raise (with the
+        worker's log) on a timeout, a worker that exits, or a drain `check_drain` refuses."""
         deadline = time.monotonic() + timeout
         count = 0
         while True:
@@ -353,20 +400,25 @@ class Bench:
             if time.monotonic() > deadline:
                 raise RuntimeError(f"{count} of {expected} jobs after {timeout:.0f} s:\n{self.worker_log()}")
             time.sleep(JOB_POLL_SECONDS)
-        outcomes = self.psql(
-            "SELECT outcome || ' ' || coalesce(error, '') || ': ' || count(*) FROM bast_audit_entries "
+        time.sleep(JOB_POLL_SECONDS)  # one more interval: a job still queued or running would show here
+        settled = self.job_rows()[0]
+        outcomes = parse_outcomes(self.psql(
+            "SELECT outcome, coalesce(error, ''), count(*) FROM bast_audit_entries "
             f"WHERE action = '{common.NOTIFY_ACTION}' GROUP BY outcome, error ORDER BY outcome, error"
-        )
-        if count != expected or outcomes.splitlines() != [f"succeeded : {expected}"]:
-            raise RuntimeError(f"expected {expected} succeeded jobs, the audit has:\n{outcomes}\n{self.worker_log()}")
+        ))
+        try:
+            check_drain(expected, count, settled, outcomes)
+        except ValueError as exc:
+            raise RuntimeError(f"{exc}\n{self.worker_log()}") from None
 
     def measure_jobs(self, rung: int, app: str, approve: Endpoint, concurrency: int) -> dict[str, Any]:
         """Fill the queue through the app (no worker), then time one worker draining it."""
         self.reset(rung)
         fill = self.oha(approve, requests=self.job_count)
-        expected = expected_jobs(fill["statusCodeDistribution"])
-        if expected < 2:
-            raise RuntimeError(f"the fill queued {expected} jobs: {fill['statusCodeDistribution']}")
+        try:
+            expected = fill_jobs(fill)
+        except ValueError as exc:
+            raise RuntimeError(str(exc)) from None
         with self.working(rung, app, concurrency):
             self.wait_for_jobs(expected, job_timeout(expected))
             count, first, last = self.job_rows()
@@ -381,14 +433,19 @@ class Bench:
         else:
             assert seconds is not None
             limit, timeout = ["-z", f"{seconds}s"], seconds + 120
-        cmd = ["docker", "run", "--rm", "--network", self.net, OHA_IMAGE, "--no-tui", "--output-format", "json",
-               *limit, "-c", str(self.connections), "-m", endpoint.method]
+        self.oha_runs += 1
+        name = f"bast-bench-oha-{self.tag}-{self.oha_runs}"
+        cmd = ["docker", "run", "--rm", "--name", name, "--label", f"bast-bench={self.tag}", "--network", self.net,
+               OHA_IMAGE, "--no-tui", "--output-format", "json", *limit, "-c", str(self.connections), "-m", endpoint.method]
         for header in endpoint.headers:
             cmd += ["-H", header]
         if endpoint.body is not None:
             cmd += ["-d", endpoint.body]
         cmd += ["--rand-regex-url", url] if endpoint.approve else [url]
-        return json.loads(sh(*cmd, timeout=timeout))
+        try:
+            return json.loads(sh(*cmd, timeout=timeout))
+        finally:  # a timeout kills the docker client, not the container: remove it (a no-op after --rm)
+            subprocess.run(["docker", "rm", "-f", name], capture_output=True, check=False)
 
     def measure(self, rung: int, endpoint: Endpoint) -> dict[str, Any]:
         self.oha(endpoint, WARMUP_SECONDS)
@@ -467,6 +524,7 @@ class Bench:
             "approve_pool": self.pool,
             "jobs": self.job_count,
             "job_concurrency": list(JOB_CONCURRENCY),
+            **({"worker_commands": worker_commands()} if JOB_RUNG in rungs else {}),
             "machine": machine,
             "versions": versions,
         }

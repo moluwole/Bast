@@ -62,7 +62,7 @@ def _workers(label: str) -> int:
     return int(label.rsplit(" ", 1)[1])
 
 
-def _jobs_lines(jobs: Json) -> list[str]:
+def _jobs_lines(jobs: Json, commands: Json | None = None) -> list[str]:
     """The job-throughput table and the line naming the worker commands."""
     lines = [
         "| workers | Bast jobs/s | FastAPI + Celery jobs/s | ratio | Bast ahead |",
@@ -73,6 +73,11 @@ def _jobs_lines(jobs: Json) -> list[str]:
         ratio = f"{bast / rival:.2f}" if rival else "n/a"
         cells = [str(_workers(label)), f"{bast:,.0f}", f"{rival:,.0f}", ratio, "yes" if rival and bast > rival else "no"]
         lines.append("| " + " | ".join(cells) + " |")
+    if commands:  # the exact commands the run used (meta["worker_commands"])
+        lines += ["", "Workers, one process each:"]
+        for label, apps in sorted(commands.items(), key=lambda item: _workers(item[0])):
+            lines.append(f"- {_workers(label)}: Bast `{apps['bast']}`; Celery `{apps['fastapi']}`")
+        return lines
     lines += [
         "",
         "Workers: `panther worker --concurrency N` for Bast; `celery -A bench.ladder.celery_app:celery worker` "
@@ -152,7 +157,7 @@ def render(data: Json) -> str:
         ]
     jobs: Json | None = data.get("jobs")
     if jobs:
-        lines += ["", "Rung 6: jobs/s is the median of the runs; ratios are Bast divided by Celery.", "", *_jobs_lines(jobs)]
+        lines += ["", "Rung 6: jobs/s is the median of the runs; ratios are Bast divided by Celery.", "", *_jobs_lines(jobs, meta.get("worker_commands"))]
     pool = f"{meta['approve_pool']:,}".replace(",", " ")
     lines += ["", f"Approve pool: {pool} pending orders, reset between runs."]
     versions = "; ".join(f"{name} {version}" for name, version in meta["versions"].items())

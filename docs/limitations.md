@@ -37,7 +37,7 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
   A string forward reference is resolved when the schema is built, as Pydantic resolves it at the
   model's first validation (rebuilding the model). A reference that cannot be resolved (or names a
   class Pydantic cannot validate) stops the app at startup with a `ConfigurationError` naming the
-  action, the class that holds the reference and the missing name. This covers a model, `TypedDict` or
+  action, the class that holds the reference and the missing name (or why Pydantic cannot validate the class it names). This covers a model, `TypedDict` or
   dataclass nested in the input, and a model defined in a function that names a local class defined
   after it, unless a class of that name exists at module level, which is then used. An action the app
   does not run (its feature is off) is not checked. A schema built directly (`build_schema`) still

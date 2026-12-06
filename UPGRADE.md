@@ -26,7 +26,7 @@ A forward reference that resolves later in the same module still works, and an a
 run (its feature is off) is not checked. **If your app starts today, there is nothing to do.**
 
 - If the app now refuses to start, define or import the named class at module level in the module that
-  holds the reference. A class defined inside a function cannot be found from a model's annotation.
+  holds the reference. A class defined inside a function after the model cannot be found from the model's annotation.
 
 ### SQLite no longer hands out a deleted row's id again
 

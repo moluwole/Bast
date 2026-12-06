@@ -15,6 +15,24 @@ the [quickstart](docs/quickstart.md) shows.
 
 ## Unreleased
 
+### Secret job inputs are sealed in the queue
+
+**Likelihood of impact: medium if a job takes a hidden field or a `SecretStr`, none otherwise.** A job's
+secret inputs (a hidden field of its models, or an input typed `SecretStr`, `SecretBytes` or
+`Secret[...]`) used to sit in clear in the queue, in Redis. They are now encrypted into a signed
+`sealed` field of the job, and `inputs` holds `"[redacted]"` in their place. A job with no secret is
+stored exactly as before. See [secret inputs](docs/features/jobs.md#secret-inputs).
+
+- **A `SecretStr` job input now reaches `handle` as its real value.** Before, it arrived as
+  `"**********"`. That was a bug: if a job worked around it, remove the workaround.
+- **Queuing such a job needs `APP_KEY`.** Without a usable one it raises `ConfigurationError` and
+  nothing is queued. A schedule entry with secret inputs is refused at start-up.
+- **A plain `str` is still stored in clear.** Type a secret parameter as `SecretStr`.
+- **Upgrade workers before, or together with, the processes that queue jobs.** An old worker does not
+  know the `sealed` field. It parks a job with sealed inputs as `EnvelopeRejected` and never runs it
+  with `"[redacted]"`. After the upgrade, `panther jobs:retry` queues it again.
+- **Audit entries** now show `"[redacted]"` for a `SecretStr` input too.
+
 ### SQLite no longer hands out a deleted row's id again
 
 **Likelihood of impact: low.** On SQLite, Bast tables are now created with `AUTOINCREMENT`, so in a table

@@ -49,8 +49,20 @@ The queue holds an **envelope**: job id, action name, queue, the validated input
 - **Signed, not encrypted.** With `APP_KEY` set, the envelope carries an HMAC-SHA256 signature over its
   canonical JSON, keyed from `APP_KEY`. The worker verifies it before it looks the actor up or runs
   anything. Someone who can write to Redis but does not hold `APP_KEY` cannot change who a job runs as
-  or what it is given. **They can still read the inputs.** Do not put secrets in job inputs, or pass an
-  id and load the secret in the job.
+  or what it is given. **They can still read the inputs**, except the secret ones (next point). A
+  plain `str` input is in clear: type a secret parameter `SecretStr`.
+- **Secret inputs are sealed.** When the inputs hold a secret (a hidden field of the job's models, or
+  a `SecretStr`, `SecretBytes` or `Secret[...]` input), `inputs` carries `"[redacted]"` in its place
+  and the full inputs sit encrypted in the envelope's `sealed` field: AES-256-GCM, a key derived from
+  `APP_KEY`, bound to the job's name and id. `sealed` is part of the signed JSON. An envelope with no
+  secret has no `sealed` key, so it serializes and signs exactly as before. The envelope is built in one
+  place (`bast.jobs.job._envelope`), for `dispatch`, `queue_as` and the scheduler. Without a usable
+  `APP_KEY` it is refused with `ConfigurationError`, and nothing is queued. The worker opens `sealed`
+  after it checks the signature and before it validates the inputs. If it cannot (no key opens it, or
+  it was sealed for another job), the job is parked `failed`, `InvalidInput`, and never runs. An older
+  worker does not know the `sealed` field: it parks the envelope as `EnvelopeRejected`, so a job never
+  runs with `"[redacted]"`. Rotation (`key:status`, `key:reseal`, `jobs:reseal`) handles `sealed` like a
+  mail message: see [Rotating `APP_KEY`](../deployment/configuration.md#rotating-app_key).
 - **The signature does not cover delivery state:** `attempt`, `not_before` and `delivery`. Changing them
   changes only when, and how many more times, the same job runs.
 - **Without `APP_KEY`** (an app without `auth`, or one shorter than 32 bytes), envelopes are unsigned and
@@ -107,7 +119,7 @@ What becomes of one run:
 | A feature it requires is off in this worker | `failed`, `ConfigurationError` | No |
 | The actor is gone, inactive, or left the organization | `denied` | No |
 | The job's policy refuses the actor | `denied` | No |
-| Inputs no longer validate, or a record they name is gone | `failed` | No: the same inputs would fail the same way |
+| Inputs no longer validate, a record they name is gone, or the sealed inputs do not open | `failed` (`InvalidInput` when sealed inputs do not open) | No: the same inputs would fail the same way |
 | A `ConfigurationError` in the run | `failed` | No: retrying cannot fix configuration |
 | A `NotRetryable` error (a mail the provider refused for good) | `failed` | No |
 | Any other error, including `TimeoutError` | `retrying`, then `failed` | Yes, while retries are left |

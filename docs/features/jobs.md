@@ -254,6 +254,63 @@ In a pytest suite, use `bast.testing`'s `JobsFake` instead: it runs every queue,
 queue too, and fails the test when a job ends failed or denied. See
 [Testing jobs, mail and storage](../testing/jobs-mail-storage.md#jobs).
 
+## Secret inputs
+
+A job can take a secret: a password to set, a token to pass on. Bast keeps it out of the queue in clear.
+
+A job input is a secret when it is:
+
+- a hidden field of the job's own models (`field(hidden=True)`, see [models](../models.md)), or
+- typed `SecretStr`, `SecretBytes` or `Secret[...]` from `pydantic`, by any of the field's aliases.
+
+A plain `str` is stored in clear, whatever it is called. Type a secret parameter as `SecretStr`.
+
+```python
+from pydantic import SecretStr
+
+
+class SetApiToken(Job):
+    """Store a customer's API token."""
+
+    policy = "customers.update"
+
+    async def handle(self, ctx: Context, customer_id: int, token: SecretStr) -> None:
+        value = token.get_secret_value()  # the real token, not "**********"
+        ...
+```
+
+`handle` receives the real value. (Before this was fixed, a `SecretStr` input reached the job as
+`"**********"`.)
+
+What is stored:
+
+- `inputs` holds `"[redacted]"` in place of each secret.
+- The full inputs are encrypted with AES-256-GCM into the envelope's `sealed` field, with a key
+  derived from `APP_KEY`. The ciphertext is tied to the job's name and id, so it does not open in
+  another job. `sealed` is signed with the rest of the envelope.
+- Only the worker opens it, when it runs the job.
+- A job with no secret is stored exactly as before, with no `sealed` field.
+
+Rules to know:
+
+- **`APP_KEY` is required.** Without a usable one, queuing a job with a secret input raises
+  `ConfigurationError` and nothing is queued. A schedule entry whose inputs carry a secret is
+  refused when the app starts.
+- **Some shapes cannot be queued.** `dispatch` refuses them with `InvalidInput`, for example a set
+  of secrets, or `SecretBytes` that are not UTF-8 text. A dict with integer keys works.
+- **If the worker cannot open the sealed inputs** (the key was dropped, or they were tampered with),
+  the job is parked `failed` with the error `InvalidInput`, and never runs. Fix the key, then run
+  `panther jobs:retry`.
+- **Audit entries** show `"[redacted]"` for a secret input, `SecretStr` included
+  ([audit](audit.md)).
+- **Status** (REST and GraphQL), `panther jobs:failed` and the logs never show inputs.
+- **Rotating `APP_KEY`.** `panther key:status` counts sealed inputs that need an old key, and
+  `panther key:reseal` encrypts them again with the current one. After a leak,
+  `panther jobs:reseal` asks once for the old key. See
+  [the commands](../cli/commands.md#jobsreseal).
+
+A secret that a job writes to its own logs, or that appears in a traceback, is not hidden by this.
+
 ## Signed jobs, and rotating `APP_KEY`
 
 With `APP_KEY` set, every queued job is signed (HMAC-SHA256, with a key derived from `APP_KEY`), and
@@ -321,7 +378,9 @@ read), raise an error that is `NotRetryable`: `class Unreadable(Exception, NotRe
   worker runs it, and the actor is looked up again, so a deleted or deactivated user's jobs stop.
 - **`panther jobs:failed` and the status never show inputs**, only class names and counters. The job's
   inputs do sit in Redis (signed, not encrypted) while the job waits and, parked, until it is retried
-  or expires. Queued mail is the exception: it is encrypted ([mail](mail.md)).
+  or expires. The exceptions are a secret input, which is encrypted ([secret inputs](#secret-inputs)),
+  and queued mail ([mail](mail.md)). Type a secret parameter as `SecretStr`: a plain `str` is stored
+  in clear.
 - **Status ids are secrets-ish.** Without `auth` anyone holding the id may read a status; with `auth`
   only the queuer and an organization's owners and admins may.
 - **A job queued from a request with no organization runs unscoped** for [storage](storage.md#organization-scoping).
@@ -351,6 +410,9 @@ read), raise an error that is `NotRetryable`: `class Unreadable(Exception, NotRe
 | `Could not queue job NAME (id ID) on queue 'default': ConnectionError` (log) | a committed action | Redis was down; the job is lost, queue it again |
 | `QueueUnavailable` | `run_pending` | the queue kept failing |
 | a parked job with `EnvelopeRejected` | `panther jobs:failed` | `APP_KEY` changed, or the job was written without the key; review it with `panther jobs:reseal` |
+| `ConfigurationError: NAME takes a secret input: set APP_KEY (panther generate:key) to queue it encrypted` | `dispatch`, start-up (schedule) | set `APP_KEY`; see [secret inputs](#secret-inputs) |
+| `InvalidInput`: "NAME: a secret input in this shape cannot be queued" | `dispatch` | a set of secrets, or `SecretBytes` that are not UTF-8 text; change the shape |
+| a parked job with `InvalidInput` and sealed inputs | `panther jobs:failed` | no configured key opens its sealed inputs; fix `APP_KEY`, then `panther jobs:retry` |
 | a parked job with `AttemptsExhausted` | `panther jobs:failed` | a worker died or hung on it too often; fix the cause, `jobs:retry` |
 | `No parked job with that id` | `panther jobs:retry` | the id is not parked |
 | `Job ID is parked, but its entry is not a job envelope: it cannot be retried ...` | `panther jobs:retry` | the stored entry is unreadable; there is no job to run |

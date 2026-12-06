@@ -18,7 +18,8 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
 - GraphQL requests are bounded by depth (10, `GRAPHQL_MAX_DEPTH`), by root fields per operation (20,
   aliases and root fragments included; `GRAPHQL_MAX_ROOT_FIELDS`), by relation loads per request (2000,
   past which relation fields fail with `bad_request`; `GRAPHQL_MAX_RELATION_LOADS`) and by the has-many
-  cap (100 records per parent). Relation fields are loaded in batches (one query per relation per
+  cap (100 records per parent). A request holds at most `GRAPHQL_MAX_CONNECTIONS` (1) connections at
+  once: at the default, a query's root fields read one after another, not in parallel. Relation fields are loaded in batches (one query per relation per
   level within a root field), but the relation-load limit still counts relation fields, not queries.
   There is no finer cost analysis, and a query's root fields still run concurrently, so a wide query
   can use many connections at once.

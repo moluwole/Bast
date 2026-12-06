@@ -140,10 +140,14 @@ a request, using one extra connection.
 | Selection depth | `GRAPHQL_MAX_DEPTH` | 10 | Refused before anything runs, `bad_request` |
 | Root fields (aliases and root fragments included) | `GRAPHQL_MAX_ROOT_FIELDS` | 20 | Refused before anything runs, `bad_request` |
 | Relation loads per request | `GRAPHQL_MAX_RELATION_LOADS` | 2000 | Further relation fields resolve to `null`, with a `bad_request` error |
+| Database connections held at once | `GRAPHQL_MAX_CONNECTIONS` | 1 | Nothing is refused: root fields and relation loads wait their turn inside the request |
 
 The limits bound the shape of a query. They are not a cost model: a query within them can still ask
 for 2000 relation loads. `GRAPHQL_MAX_RELATION_LOADS` counts relation fields resolved, not queries run,
 so batching does not change what it counts. Pagination caps (`MAX_PAGE_SIZE`) apply per list.
+Query root fields run concurrently, but each root field's database work (its caller lookup and its
+action) and each relation batch takes one of the request's `GRAPHQL_MAX_CONNECTIONS` turns, so however
+many root fields a query has, one request never holds more connections than that, and never the whole pool.
 
 ### What the GraphQL door does not do
 

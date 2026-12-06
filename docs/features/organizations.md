@@ -101,6 +101,10 @@ curl -s localhost:8000/api/auth/invitations -H "Authorization: Bearer $TOKEN" -H
 # {"id": 1, "email": "clara@example.com", "role": "clerk", "expires_at": "2026-12-11T23:44:30.535856+00:00"}
 ```
 
+Bast records which user sent each invitation, so [removing that user](#members) cancels it. The
+sender is stored in the `invited_by_id` column and is not shown in any response. An invitation sent with
+an API key, by an agent or by the system records no sender.
+
 The invitee sends the token from the mail to `POST /api/auth/invitations/accept`.
 
 - **No account has the address yet.** Send `{"token": "...", "password": "...", "name": "..."}`. Bast
@@ -196,8 +200,9 @@ What removal does:
   already running when the membership is deleted finishes with the old role.
 - Their account, their sessions and their memberships in other organizations are untouched.
 - Their personal MCP tokens in this organization are deleted ([MCP tokens](mcp-tokens.md#what-cuts-a-token-off)).
-- Invitations to their current email address in this organization that were never accepted are
-  cancelled, expired or not. Accepted invitations stay as history. No other invitation is cancelled.
+- Invitations in this organization that were never accepted are cancelled, expired or not, if they are
+  to the person's current email address or if the person sent them, to any address. Accepted invitations
+  stay as history. Invitations other members sent to other addresses are not touched.
 - API keys stay. They belong to the organization, not to a person, and record no creator. Revoke any a
   removed member knew ([manage API keys](../how-to/api-keys-and-roles.md#revoke-or-rotate-an-api-key)).
 - The event `member.removed` is raised after the removal commits, with the payload
@@ -212,13 +217,22 @@ What removal does:
       handler that fails is logged and not retried, and if the process stops between the commit and the
       handlers the event is lost. The audit entry is the durable record.
 
-!!! warning "A removed owner or admin can come back through an invitation they issued"
-    Removal cancels only the unaccepted invitations to the member's current address in this organization.
-    Invitations do not record who sent them, so any the removed person issued while an owner or admin (to
-    another mailbox of theirs, say), or that went to another address of theirs, stay valid until they
-    expire, up to seven days later. Bast has no action yet to list or revoke invitations. If you remove
-    someone you do not trust, check the `invitations` table for recent unaccepted rows in the organization
-    and delete the ones you did not expect.
+!!! warning "Some invitations a removed owner or admin sent are not cancelled"
+    Removal cancels the invitations the person sent only when Bast recorded them as the sender. Three
+    kinds slip through, and any of them could let the person back in (through another mailbox of
+    theirs, say) until it is accepted or expires:
+
+    - **Invitations sent before you upgraded.** They have no recorded sender, so only those to the
+      person's own address are cancelled. Invitations last seven days, so this applies only during the
+      first seven days after the upgrade. In that window, when you remove an owner or admin you do not
+      trust, check the `invitations` table for unaccepted rows in the organization and delete the ones you
+      did not expect. Bast has no action yet to list or revoke invitations.
+    - **Invitations sent with an API key.** A key has no user, so an invitation the person sent with one
+      records no sender. API keys stay
+      when a member is removed: review the keys the removed person could have used and
+      [revoke](../how-to/api-keys-and-roles.md#revoke-or-rotate-an-api-key) them.
+    - **An invitation sent while the removal is running.** Like any request already running when the
+      membership is deleted, it can finish after the cancelling, and is then missed.
 
 | Message | Status | Cause |
 |---|---|---|

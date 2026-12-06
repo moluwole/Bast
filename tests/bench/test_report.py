@@ -242,3 +242,82 @@ def test_provisional_baseline_still_fails_on_a_rise_in_non_2xx(
     assert _check(tmp_path, current, _provisional(fixture())) == 1
     assert "not 2xx" in capsys.readouterr().out
 
+
+
+def job_runs(*rates: float) -> dict[str, Any]:
+    return {"runs": [{"jobs_per_s": rate, "jobs": 10_000, "seconds": 10_000 / rate} for rate in rates]}
+
+
+def with_jobs(data: dict[str, Any]) -> dict[str, Any]:
+    """The fixture plus a rung 6 `jobs` block: two worker concurrencies, two runs each."""
+    data["jobs"] = {
+        "concurrency 1": {"bast": job_runs(100, 200), "fastapi": job_runs(50, 100)},
+        "concurrency 4": {"bast": job_runs(300, 500), "fastapi": job_runs(800, 1000)},
+    }
+    return data
+
+
+def test_render_jobs_table() -> None:
+    lines = report.render(with_jobs(fixture())).splitlines()
+    header = next(line for line in lines if "jobs/s" in line and line.startswith("| workers"))
+    assert header == (
+        "| workers | Bast jobs/s | FastAPI + Celery jobs/s | ratio | Bast ahead |"
+    )
+    one = next(line for line in lines if line.startswith("| 1 |"))
+    four = next(line for line in lines if line.startswith("| 4 |"))
+    assert [c.strip() for c in one.strip("|").split("|")] == ["1", "150", "75", "2.00", "yes"]
+    assert [c.strip() for c in four.strip("|").split("|")] == ["4", "400", "900", "0.44", "no"]
+    text = "\n".join(lines)
+    assert "panther worker --concurrency N" in text
+    assert "celery -A bench.ladder.celery_app:celery worker" in text
+    assert "--pool solo" in text and "--pool threads --concurrency 4" in text
+
+
+def test_render_without_jobs_has_no_jobs_table() -> None:
+    block = report.render(fixture())
+    assert "jobs/s" not in block and "celery" not in block.lower()
+
+
+def test_check_jobs_slower_is_regression(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    baseline, current = with_jobs(fixture()), with_jobs(fixture())
+    current["jobs"]["concurrency 4"]["bast"] = job_runs(200, 300)  # median 250 against 400: -37%
+    found = report.regressions(current, baseline)
+    assert len(found) == 1 and "jobs concurrency 4" in found[0] and "jobs/s" in found[0]
+    assert _check(tmp_path, current, baseline) == 1
+    assert "REGRESSION jobs concurrency 4" in capsys.readouterr().out
+    # a provisional baseline only warns
+    assert _check(tmp_path, current, _provisional(with_jobs(fixture()))) == 0
+    assert "WARNING jobs concurrency 4" in capsys.readouterr().out
+
+
+def test_check_jobs_within_tolerance_and_celery_ignored() -> None:
+    baseline, current = with_jobs(fixture()), with_jobs(fixture())
+    current["jobs"]["concurrency 1"]["bast"] = job_runs(137, 137)  # 137 against 150: -8.7%
+    current["jobs"]["concurrency 1"]["fastapi"] = job_runs(1)
+    assert report.regressions(current, baseline) == []
+
+
+def test_check_jobs_missing_from_baseline_is_broken(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    current = with_jobs(fixture())
+    assert any("jobs concurrency 1" in m and "missing from the baseline" in m for m in report.regressions(current, fixture()))
+    # broken even when the baseline is provisional
+    assert _check(tmp_path, current, _provisional(fixture())) == 1
+    assert "REGRESSION jobs concurrency 4: in this run but missing from the baseline" in capsys.readouterr().out
+
+
+def test_check_jobs_missing_from_run_is_broken() -> None:
+    baseline, current = with_jobs(fixture()), with_jobs(fixture())
+    del current["jobs"]["concurrency 4"]
+    found = report.regressions(current, baseline)
+    assert len(found) == 1 and "jobs concurrency 4" in found[0] and "missing from this run" in found[0]
+
+
+def test_write_to_named_marker(tmp_path: Path) -> None:
+    results, md = tmp_path / "results.json", tmp_path / "RESULTS.md"
+    results.write_text(json.dumps(with_jobs(fixture())))
+    md.write_text(RESULTS_TEMPLATE + "\n<!-- rung6:start -->\nold rung 6\n<!-- rung6:end -->\n")
+    assert report.main(["write", str(results), "--results", str(md), "--marker", "rung6"]) == 0
+    text = md.read_text()
+    assert "<!-- ladder:start -->\nold table\n<!-- ladder:end -->" in text
+    assert "old rung 6" not in text and "FastAPI + Celery jobs/s" in text
+    assert text.count("<!-- rung6:start -->") == 1

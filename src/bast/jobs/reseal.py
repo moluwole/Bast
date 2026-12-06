@@ -35,7 +35,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Final, Literal
 
-from bast._redaction import REDACTED, redact_secrets
+from bast._redaction import REDACTED
 from bast.jobs import sealed as sealed_inputs
 from bast.jobs.drivers import QueueDriver
 from bast.jobs.envelope import Envelope, JobStatus, sign, signed_with_current, verify
@@ -273,12 +273,18 @@ def _opened_inputs(envelope: Envelope, input_keys: Sequence[bytes]) -> dict[str,
 
 def _checked_inputs(envelope: Envelope, input_keys: Sequence[bytes]) -> dict[str, Any]:
     """`_opened_inputs`, refused (`InputsDoNotMatch`, naming no value) unless they are what the
-    envelope's public inputs show: the opened inputs with the job's secrets redacted, as queueing it
-    wrote them (`bast._redaction.redact_secrets` with its spec), compared as canonical JSON so `true`
-    is not `1`. A name this app registers no job for is refused before anything is opened: without
-    its spec nobody can say which values were secret, and nothing could run it now anyway."""
+    envelope's public inputs show: validated with the job's input model, as the worker will, and split
+    again by `bast.jobs.job.split_inputs`, the function queueing it used, so the public copy is
+    redacted where each secret really sits, never where a plain value merely shares a secret's name.
+    Compared as canonical JSON so `true` is not `1`. Inputs the job would not accept, or could not have
+    been queued with, are refused the same way. A name this app registers no job for is refused before
+    anything is opened: without its spec nobody can say which values were secret, and nothing could
+    run it now anyway."""
+    from pydantic import ValidationError
+
     from bast.actions import registry
-    from bast.jobs.job import Job
+    from bast.errors import InvalidInput
+    from bast.jobs.job import Job, split_inputs
 
     spec = registry.get(envelope.name)
     if spec is None or not issubclass(spec.action_cls, Job):
@@ -287,7 +293,11 @@ def _checked_inputs(envelope: Envelope, input_keys: Sequence[bytes]) -> dict[str
             "inputs shown, and it was not resealed"
         )
     opened = _opened_inputs(envelope, input_keys)
-    if _canonical(redact_secrets(spec, opened)) != _canonical(envelope.inputs):
+    try:
+        _, public = split_inputs(spec, spec.input_model.model_validate(opened))
+    except (ValidationError, InvalidInput):
+        public = None
+    if public is None or _canonical(public) != _canonical(envelope.inputs):
         raise InputsDoNotMatch(
             "The job's sealed inputs do not match the inputs shown for it: it may be forged, and was not resealed"
         )

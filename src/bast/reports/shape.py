@@ -54,9 +54,9 @@ class Series:
     value columns (every column but `x` and `split_by` when not given); `split_by` a column whose
     values each become one series (then exactly one figure).
 
-    A split series is keyed by its value as JSON spells it, so no two values share a key: a string
-    stays as it is ("" stays ""), a boolean is `true` or `false`, a number its digits, and None is
-    `null` (labelled "(none)")."""
+    A split series is keyed by its value as JSON spells it: a string stays as it is ("" stays ""), a
+    boolean is `true` or `false`, a number its digits, and None is `null` (labelled "(none)"). Two
+    values spelling the same key (None and the string "null") are refused: ConfigurationError."""
 
     x: str
     figures: tuple[str, ...] | None = None
@@ -140,10 +140,10 @@ def shape(
     }
     if series is None:
         return ReportData(kind="rows", rows=values, **common)
-    return ReportData(kind="series", **common, **_pivot(columns, series, values))
+    return ReportData(kind="series", **common, **_pivot(report_name, columns, series, values))
 
 
-def _pivot(columns: Sequence[Column], series: Series, values: list[dict[str, Any]]) -> dict[str, Any]:
+def _pivot(report: str, columns: Sequence[Column], series: Series, values: list[dict[str, Any]]) -> dict[str, Any]:
     by_key = {c.key: c for c in columns}
     labels: list[Any] = []
     position: dict[str, int] = {}
@@ -169,8 +169,14 @@ def _pivot(columns: Sequence[Column], series: Series, values: list[dict[str, Any
             value = row[series.split_by]
             entry = splits.setdefault(json.dumps(value), (value, [None] * len(labels)))
             entry[1][position[json.dumps(row[series.x])]] = row[figure.key]
+        keys: set[str] = set()
         for value, data in splits.values():
             key = _split_key(value)
+            if key in keys:  # distinct values, one key: a client could not tell the series apart
+                raise ConfigurationError(
+                    f"{report}: split column {series.split_by!r} has two values that spell the same series key"
+                )
+            keys.add(key)
             out.append(SeriesOut(key=key, label="(none)" if value is None else key, type=figure.type, data=data))
     return {"x": series.x, "labels": labels, "series": out}
 
@@ -234,7 +240,9 @@ def _coerce(report: str, column: Column, value: Any) -> Any:
         elif isinstance(value, float) and value.is_integer():
             result = int(value)
     elif kind == "number":
-        if isinstance(value, int | float | Decimal) and not isinstance(value, bool):
+        if isinstance(value, Decimal) and not value.is_finite():
+            pass  # NaN (sNaN cannot even be converted) and infinity have no JSON spelling
+        elif isinstance(value, int | float | Decimal) and not isinstance(value, bool):
             try:
                 number = float(value)
             except OverflowError:  # an int too large for a float

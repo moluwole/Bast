@@ -143,6 +143,7 @@ def test_values_are_coerced_to_the_column_type(kind: ColumnType, value: object, 
         ("number", float("-inf")),
         ("number", Decimal("NaN")),
         ("number", Decimal("Infinity")),
+        ("number", Decimal("sNaN")),
         ("number", 10**400),
         ("decimal", True),
         ("decimal", "not a number"),
@@ -248,6 +249,13 @@ def test_split_keys_are_the_json_spelling_of_the_value() -> None:
     rows = [{"day": 1, "paid": True, "n": 1}, {"day": 1, "paid": False, "n": 2}]
     data = wire(shape("r", flags, Series(x="day", split_by="paid"), rows, False))
     assert [(s["key"], s["label"]) for s in data["series"]] == [("true", "true"), ("false", "false")]
+
+    clash = [{"day": 1, "tag": None, "n": 1}, {"day": 1, "tag": "null", "n": 2}]
+    with pytest.raises(
+        ConfigurationError, match=r"^r: split column 'tag' has two values that spell the same series key$"
+    ) as caught:
+        shape("r", columns, Series(x="day", split_by="tag"), clash, False)
+    assert "null" not in str(caught.value)
 
     numbers = (Column("day", type="integer"), Column("tier", type="integer"), Column("n", type="integer"))
     data = wire(shape("r", numbers, Series(x="day", split_by="tier"), [{"day": 1, "tier": 3, "n": 1}], False))

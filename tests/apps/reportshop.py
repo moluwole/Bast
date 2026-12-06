@@ -39,11 +39,14 @@ def _manager(actor: Actor, record: Any | None) -> bool:
 
 # The shared shop models expose CRUD actions, and the shared shop actions (`tests.support.shop_actions`,
 # registered once another test module imports them) are served too: every served action needs its policy.
-for _op in ("list", "get", "create", "update", "delete"):
+# The report tests never call them, so reads go to any member and every write to a manager only.
+for _op in ("list", "get"):
     policy(f"customers.{_op}")(_member)
+for _op in ("create", "update", "delete"):
+    policy(f"customers.{_op}")(_manager)
 policy("orders.list")(_member)
 policy("orders.get")(_member)
-policy("orders.create")(_member)
+policy("orders.create")(_manager)
 policy("orders.approve")(_manager)
 policy("reports.orders")(_member)
 policy("reports.revenue")(_manager)

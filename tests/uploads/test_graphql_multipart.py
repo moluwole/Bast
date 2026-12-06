@@ -444,3 +444,32 @@ async def test_graphql_file_mapped_outside_variables_bad_request(client: httpx.A
         assert response.status_code == 400, response.text
         assert response.json()["error"]["code"] == "bad_request"
         assert "secret-name" not in response.text
+
+
+@pytest.mark.parametrize("paths", ['["variables.file"]', '"variables.file"', "5", "null"])
+async def test_graphql_map_not_an_object_bad_request(client: httpx.AsyncClient, paths: str) -> None:
+    fields = {"operations": orjson.dumps({"query": STORE_FILE, "variables": {"file": None}}).decode(), "map": paths}
+    response = await client.post("/graphql", data=fields, files={"0": ("a.txt", b"a", "text/plain")})
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["code"] == "bad_request"
+
+
+async def test_graphql_map_path_of_bare_variables_bad_request(client: httpx.AsyncClient) -> None:
+    response = await client.post(
+        "/graphql",
+        data=form(STORE_FILE, {"file": None}, {"0": ["variables"]}),
+        files={"0": ("a.txt", b"a", "text/plain")},
+    )
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["code"] == "bad_request"
+
+
+async def test_graphql_map_sent_as_a_file_part_bad_request(client: httpx.AsyncClient) -> None:
+    operations = orjson.dumps({"query": STORE_FILE, "variables": {"file": None}}).decode()
+    response = await client.post(
+        "/graphql",
+        data={"operations": operations},
+        files={"map": ("map.json", b'{"0": ["variables.file"]}', "application/json"), "0": ("a.txt", b"a", "text/plain")},
+    )
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["code"] == "bad_request"

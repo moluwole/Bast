@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     from bast.testing.doors import doors_for
     from bast.testing.factories import Factory, Sequence, SubFactory, reset_all_sequences
     from bast.testing.fakes import JobsFake, MailFake, StorageFake, test_storage_config
+    from bast.testing.uploads import TestFile, upload_reference
 
 __all__ = [
     "ALL_DOORS",
@@ -28,6 +29,7 @@ __all__ = [
     "SubFactory",
     "TestApiKey",
     "TestClient",
+    "TestFile",
     "Via",
     "assert_audited",
     "assert_not_audited",
@@ -36,11 +38,13 @@ __all__ = [
     "reset_all_sequences",
     "status_for",
     "test_storage_config",
+    "upload_reference",
 ]
 
 _FACTORY_NAMES = ("Factory", "Sequence", "SubFactory", "reset_all_sequences")
 _ASSERT_NAMES = ("CapturedEvents", "assert_audited", "assert_not_audited", "captured_events")
 _FAKE_NAMES = ("JobsFake", "MailFake", "StorageFake", "test_storage_config")
+_UPLOAD_NAMES = ("TestFile", "upload_reference")
 
 
 def __getattr__(name: str) -> Any:
@@ -64,6 +68,10 @@ def __getattr__(name: str) -> Any:
         from bast.testing import fakes
 
         return getattr(fakes, name)
+    if name in _UPLOAD_NAMES:
+        from bast.testing import uploads
+
+        return getattr(uploads, name)
     if name in _ASSERT_NAMES:
         from bast.testing import asserts
 

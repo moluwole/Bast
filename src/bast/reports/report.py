@@ -33,6 +33,7 @@ from bast.errors import ConfigurationError
 from bast.models.aggregate import Aggregate
 from bast.models.query import Query
 from bast.pipeline import run_action
+from bast.reports import cache
 from bast.reports.shape import COLUMN_TYPES, Column, ReportData, Series, shape
 
 MAX_CACHE_TTL: Final = 3600
@@ -199,7 +200,15 @@ def _make_handle(cls: type[Report], query: Callable[..., Any]) -> Callable[..., 
     ]
 
     async def handle(self: Report, ctx: Context, **kwargs: Any) -> ReportData:
-        return await self._compute(ctx, kwargs)  # pyright: ignore[reportPrivateUsage]
+        # The pipeline calls handle after loading the records and checking the policy: a cached
+        # result is reused only once the caller has been let in, as for a computed one.
+        compute = self._compute  # pyright: ignore[reportPrivateUsage]
+        ttl = cls.cache_ttl
+        if ttl is None:
+            return await compute(ctx, kwargs)
+        spec = spec_for(cls)
+        key = cache.cache_key(spec.name, ctx, _cache_inputs(spec.record_params, kwargs))
+        return await cache.remember(key, ttl, lambda: compute(ctx, kwargs))
 
     base = [
         inspect.Parameter("self", inspect.Parameter.POSITIONAL_OR_KEYWORD),
@@ -212,6 +221,18 @@ def _make_handle(cls: type[Report], query: Callable[..., Any]) -> Callable[..., 
     setattr(handle, _SYNTHESIZED, True)
     handle.__qualname__ = f"{cls.__qualname__}.handle"
     return handle
+
+
+def _cache_inputs(record_params: Mapping[str, object], kwargs: Mapping[str, Any]) -> dict[str, Any]:
+    """The parameters `handle` received, as they go into a cache key: a record by its id
+    (`<name>_id`, as the doors take it), every other value as it is."""
+    inputs: dict[str, Any] = {}
+    for name, value in kwargs.items():
+        if name in record_params:
+            inputs[f"{name}_id"] = getattr(value, "id")
+        else:
+            inputs[name] = value
+    return inputs
 
 
 async def _collect(cls: type[Report], result: object, max_rows: int) -> tuple[list[Any], bool]:

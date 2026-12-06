@@ -1,11 +1,25 @@
 """The `reports` feature: report classes (`bast.reports.Report`), served by the doors like any action.
 
-It installs nothing of its own: a report is an action, and an app without the feature does not serve
-one (its `requires` names `reports`). Off, `bast.reports` is never imported by Bast.
+A report is an action, and an app without the feature does not serve one (its `requires` names
+`reports`). Installing only empties the report cache (`bast.reports.cache`), so a new app never
+reuses a result an earlier one stored. Off, `bast.reports` is never imported by Bast.
 """
 
-from typing import Final
+from typing import TYPE_CHECKING, Final, override
 
+from bast.hooks import Hooks
 from bast.modules import Module
 
-MODULE: Final = Module(name="reports", requires=("database",), imports=("bast.reports",))
+if TYPE_CHECKING:
+    from bast.app import Bast
+
+
+class ReportsModule(Module):
+    @override
+    def install(self, app: "Bast", hooks: Hooks) -> None:
+        from bast.reports import cache
+
+        cache.clear()
+
+
+MODULE: Final = ReportsModule(name="reports", requires=("database",), imports=("bast.reports",))

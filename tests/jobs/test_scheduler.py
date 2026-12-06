@@ -7,6 +7,7 @@ import re
 import secrets
 from collections.abc import Callable
 from datetime import UTC, datetime
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -15,6 +16,7 @@ from pydantic import SecretStr
 from bast._context import context
 from bast.auth import issue_access_token
 from bast.jobs.envelope import ActorRef, Envelope, JobStatus
+from bast.jobs.job import Queued
 from bast.jobs.scheduler import CLAIM_TTL, MAX_CATCH_UP_MINUTES, run_due, serve
 from bast.jobs.schedule import Schedule
 from bast.jobs.runtime import runtime
@@ -141,7 +143,7 @@ async def test_queue_failure_releases_claim_and_continues(
 
     real = scheduler.queue_as
 
-    async def flaky(job: type, inputs: dict[str, object], ref: ActorRef, **kw: object) -> str:  # pyright: ignore[reportMissingTypeArgument,reportUnknownParameterType]
+    async def flaky(job: type, inputs: dict[str, object], ref: ActorRef, **kw: object) -> Queued:  # pyright: ignore[reportMissingTypeArgument,reportUnknownParameterType]
         if ref.id == "schedule:first":  # the entries run concurrently: fail by name, not by call order
             raise ConnectionError("redis://:hunter2@cache.internal:6379 refused")
         return await real(job, inputs, ref, **kw)  # pyright: ignore[reportUnknownArgumentType,reportArgumentType]
@@ -306,7 +308,7 @@ async def test_a_slow_entry_does_not_delay_the_others_and_jobs_are_reported_as_q
     real = scheduler.queue_as
     release = asyncio.Event()
 
-    async def slow_for_first(job: type, inputs: dict[str, object], ref: ActorRef, **kw: object) -> str:  # pyright: ignore[reportMissingTypeArgument,reportUnknownParameterType]
+    async def slow_for_first(job: type, inputs: dict[str, object], ref: ActorRef, **kw: object) -> Queued:  # pyright: ignore[reportMissingTypeArgument,reportUnknownParameterType]
         if ref.id == "schedule:slow":
             await release.wait()
         return await real(job, inputs, ref, **kw)  # pyright: ignore[reportUnknownArgumentType,reportArgumentType]
@@ -378,7 +380,7 @@ async def test_per_organization_fires_are_queued_concurrently_up_to_the_limit(
     running = 0
     most = 0
 
-    async def counting(job: type, inputs: dict[str, object], ref: ActorRef, **kw: object) -> str:  # pyright: ignore[reportMissingTypeArgument,reportUnknownParameterType]
+    async def counting(job: type, inputs: dict[str, object], ref: ActorRef, **kw: object) -> Queued:  # pyright: ignore[reportMissingTypeArgument,reportUnknownParameterType]
         nonlocal running, most
         running += 1
         most = max(most, running)
@@ -412,26 +414,33 @@ async def test_fires_dropped_by_the_catch_up_limit_are_logged(build: Build, capl
 async def test_many_organizations_on_a_slow_queue_stay_within_the_pass_budget(
     build: Build, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
+    """Each claim takes 0.1 s of the pass's clock, on a 5 s budget: the first two batches of 32 fit
+    (6.4 s is reached only once the second batch is done), so exactly 64 organizations are queued
+    beside the plain entry. The clock is the pass's own, not the wall's, so a slow machine cannot
+    make the organization read time out or the count vary; the read still has 5 real seconds."""
     await build(ORGS)
+    from bast.jobs import scheduler
+
     org_ids = await make_organizations(2_000)
     queue = driver()
     real = queue.claim
+    now = 0.0
 
     async def slow_claim(key: str, *, ttl: float) -> bool:
-        await asyncio.sleep(0.005)
+        nonlocal now
+        now += 0.1
         return await real(key, ttl=ttl)
 
     monkeypatch.setattr(queue, "claim", slow_claim)
+    monkeypatch.setattr(scheduler, "time", SimpleNamespace(monotonic=lambda: now))
     entries = [entry("each", per_organization=True), entry("plain")]
     window = {"since": epoch(2026, 12, 7, 2, 59), "until": epoch(2026, 12, 7, 3, 0)}
-    started = asyncio.get_running_loop().time()
     with caplog.at_level(logging.DEBUG, logger="bast.jobs"):
-        first = await run_due(entries, **window, budget=0.15)
-    assert asyncio.get_running_loop().time() - started < 1.0  # the budget, plus the batch in flight
+        first = await run_due(entries, **window, budget=5.0)
     plain = [e for e in await queued() if e.actor.id == "schedule:plain"]
     assert len(plain) == 1 and plain[0].job_id in first  # queued on time, beside the slow fan-out
-    assert 0 < len(first) - 1 < 2_000
-    assert "schedule entry 'each': out of time this pass" in caplog.text
+    assert len(first) == 1 + 64
+    assert "schedule entry 'each': out of time this pass after 64 runs; the next pass continues" in caplog.text
     second = await run_due(entries, **window)  # the next pass finishes it, without repeats
     each = sorted(e.organization_id or 0 for e in await queued() if e.actor.id == "schedule:each")
     assert each == org_ids and len(first) + len(second) == 2_001
@@ -454,7 +463,7 @@ async def test_serve_retries_a_fire_whose_queue_failed(
     failures = 1
     calls: list[str] = []
 
-    async def flaky_for_b(job: type, inputs: dict[str, object], ref: ActorRef, **kw: object) -> str:  # pyright: ignore[reportMissingTypeArgument,reportUnknownParameterType]
+    async def flaky_for_b(job: type, inputs: dict[str, object], ref: ActorRef, **kw: object) -> Queued:  # pyright: ignore[reportMissingTypeArgument,reportUnknownParameterType]
         nonlocal failures
         calls.append(str(ref.id))
         if ref.id == "schedule:b" and failures:
@@ -494,7 +503,7 @@ async def test_serve_keeps_each_entrys_window_apart(
 
     real = scheduler.queue_as
 
-    async def b_is_down(job: type, inputs: dict[str, object], ref: ActorRef, **kw: object) -> str:  # pyright: ignore[reportMissingTypeArgument,reportUnknownParameterType]
+    async def b_is_down(job: type, inputs: dict[str, object], ref: ActorRef, **kw: object) -> Queued:  # pyright: ignore[reportMissingTypeArgument,reportUnknownParameterType]
         if ref.id == "schedule:b":
             raise ConnectionError("down")
         return await real(job, inputs, ref, **kw)  # pyright: ignore[reportUnknownArgumentType,reportArgumentType]
@@ -541,7 +550,7 @@ async def test_the_dropped_count_counts_only_fires_never_queued(
         claimed.append(key)
         return await real_claim(key, ttl=ttl)
 
-    async def fails_at_three(job: type, inputs: dict[str, object], ref: ActorRef, **kw: object) -> str:  # pyright: ignore[reportMissingTypeArgument,reportUnknownParameterType]
+    async def fails_at_three(job: type, inputs: dict[str, object], ref: ActorRef, **kw: object) -> Queued:  # pyright: ignore[reportMissingTypeArgument,reportUnknownParameterType]
         if claimed[-1].endswith("T03:00Z"):  # one entry, fires in order: the last claim is this fire's
             raise ConnectionError("down")
         return await real_queue(job, inputs, ref, **kw)  # pyright: ignore[reportUnknownArgumentType,reportArgumentType]
@@ -845,7 +854,7 @@ async def test_a_hung_database_skips_only_the_per_organization_entry_within_the_
             await asyncio.wait_for(app.database.engine.dispose(), timeout=5)
             bast_db.reset()
     assert silent.connected >= 1  # the read did reach the (silent) database
-    assert elapsed < 1.5, elapsed  # the budget, plus a small margin for the abandoned read's cleanup
+    assert elapsed < 3.0, elapsed  # the budget and the read's cleanup grace (0.8 s), far below a hang
     [envelope] = await asyncio.sleep(0, result=jobs.driver.queued())  # pyright: ignore[reportAttributeAccessIssue]
     assert ids == [envelope.job_id] and envelope.actor.id == "schedule:plain"
     assert "schedule entry 'each': skipped this pass (TimeoutError)" in caplog.text
@@ -880,7 +889,7 @@ async def test_a_read_whose_cleanup_hangs_after_the_timeout_does_not_hold_the_pa
             ),
             timeout=10,
         )
-    assert asyncio.get_running_loop().time() - started < 1.5
+    assert asyncio.get_running_loop().time() - started < 3.0  # not the 5 s cleanup: 0.7 s, plus room for a busy CI
     assert not cleaned.is_set()  # still cleaning up, in the background
     [envelope] = await queued()
     assert ids == [envelope.job_id] and envelope.actor.id == "schedule:plain"
@@ -913,3 +922,37 @@ async def test_a_pass_cancelled_during_an_organization_read_cancels_the_read(
     with pytest.raises(asyncio.CancelledError):
         await task
     await asyncio.wait_for(cancelled.wait(), timeout=2)  # not left running behind the pass
+
+
+async def test_a_pass_cancelled_during_the_cleanup_grace_still_holds_the_read(
+    build: Build, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A pass cancelled (the scheduler shutting down) while a timed-out read is in its cleanup grace:
+    the read is still held until its cleanup ends, so it is not garbage-collected mid-cleanup."""
+    await build(ORGS)
+    from bast.jobs import scheduler
+
+    cleaning, release = asyncio.Event(), asyncio.Event()
+
+    async def hang_then_slow_cleanup(*args: object, **kwargs: object) -> list[int]:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleaning.set()
+            await asyncio.shield(release.wait())  # a rollback over a connection that never answers
+        return []
+
+    monkeypatch.setattr(scheduler, "_organization_page", hang_then_slow_cleanup)
+    task = asyncio.create_task(
+        run_due([entry(per_organization=True)], since=epoch(2026, 12, 7, 2, 59), until=epoch(2026, 12, 7, 3, 0), budget=0.1)
+    )
+    await asyncio.wait_for(cleaning.wait(), timeout=5)  # timed out, cancelled: now in its cleanup grace
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    [read] = scheduler._abandoned  # pyright: ignore[reportPrivateUsage]
+    assert not read.done()
+    release.set()
+    await asyncio.wait_for(asyncio.wait({read}), timeout=5)
+    await asyncio.sleep(0)  # its done-callback runs
+    assert not scheduler._abandoned  # pyright: ignore[reportPrivateUsage]

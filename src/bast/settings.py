@@ -176,7 +176,7 @@ class Settings(BaseSettings):
     refused on its `Content-Length` before a byte is read, or the moment a streamed body passes it.
     Checked at startup to be above zero (see `bast.body_limit`)."""
     request_upload_max_bytes: int = 10 * 1024 * 1024
-    """The largest request body on a REST route whose action takes an `Upload` (JSON or multipart),
+    """The largest multipart request body on a REST route whose action takes an `Upload` (a JSON body there keeps `REQUEST_MAX_BYTES`),
     and the largest multipart GraphQL request (10 MB); checked at startup to be above zero and at least
     `REQUEST_MAX_BYTES`."""
     upload_reference_lifetime: int = 24 * 60 * 60

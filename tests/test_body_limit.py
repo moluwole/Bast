@@ -104,22 +104,17 @@ async def test_a_malformed_content_length_is_ignored_and_the_body_counted(length
 
 
 @pytest.mark.parametrize("digits", [20, 5000])
-async def test_a_content_length_too_long_to_be_real_is_refused_before_the_app_runs(digits: int) -> None:
+async def test_a_content_length_too_long_to_be_real_is_refused_unread(digits: int) -> None:
     client = Client([b"x"], {"content-length": "9" * digits})
     await run(client)
-    assert (client.status, client.body["error"]["code"], client.taken) == (413, "too_large", 0)
+    assert (client.status, client.body, client.taken) == (413, {"refused": "too_large"}, 0)
 
 
-async def test_a_declared_length_over_the_ceiling_is_refused_before_the_app_runs() -> None:
-    reached: list[bool] = []
-
-    async def app(scope: Scope, receive: Receive, send: Send) -> None:
-        reached.append(True)
-
+async def test_a_declared_length_over_the_ceiling_is_refused_by_the_door_unread() -> None:
+    # Not before routing: the door answers in its own shape (the MCP door's JSON-RPC error, say).
     client = Client([b"x"], {"content-length": "1001"})
-    await run(client, app)
-    assert (client.status, client.body["error"]["code"], client.taken, reached) == (413, "too_large", 0, [])
-    assert client.body["error"]["message"] == "The request body is larger than allowed (1000 bytes)"
+    await run(client)
+    assert (client.status, client.body, client.taken) == (413, {"refused": "too_large"}, 0)
 
 
 async def test_a_route_may_raise_its_limit_before_it_reads() -> None:
@@ -281,3 +276,18 @@ async def test_a_body_read_by_app_middleware_is_capped_too(fresh_process: None) 
     async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
         response = await client.post("/api/quote", content=chunks(), headers={"content-type": "application/json"})
     assert (response.status_code, response.json()["error"]["code"]) == (413, "too_large")
+
+
+async def test_a_body_over_every_limit_still_gets_cors_headers(fresh_process: None) -> None:
+    # Refused by the door, not before routing: the app's own layers (CORS, request metrics) see it.
+    from bast import Bast
+
+    origin = "https://spa.example"
+    app = Bast(modules=[BARE], features=[], settings=Settings(request_max_bytes=100, cors_allowed_origins=[origin]))
+    client = Client([b"{}"], {"content-length": str(50 * 1024 * 1024), "origin": origin, "content-type": "application/json"})
+    scope = client.scope()
+    scope["path"] = "/api/quote"
+    await app(scope, client.receive, client.send)
+    start = next(m for m in client.sent if m["type"] == "http.response.start")
+    assert (client.status, client.taken) == (413, 0)
+    assert (b"access-control-allow-origin", origin.encode()) in start["headers"]

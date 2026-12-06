@@ -34,10 +34,13 @@ What to do:
 - **If a client sends JSON bodies over 1 MiB** (bulk imports, large GraphQL variables, long tool
   arguments), raise `REQUEST_MAX_BYTES`, or send the data as a file (an `Upload`).
 - **`REQUEST_UPLOAD_MAX_BYTES` must now be at least `REQUEST_MAX_BYTES`**, or the app refuses to start
-  with a `ConfigurationError`: an upload route takes JSON too, and is never stricter than a plain one.
+  with a `ConfigurationError`: an upload route is never stricter than any other.
   If you lowered `REQUEST_UPLOAD_MAX_BYTES` below 1 MiB, lower `REQUEST_MAX_BYTES` with it.
 - **Your own app middleware and routes are capped too.** A middleware that reads the body, or a route a
   module adds, gets `REQUEST_MAX_BYTES`; a body over it is answered `413 too_large`.
+- **A JSON body sent to a REST route whose action takes an `Upload` is capped at `REQUEST_MAX_BYTES`**,
+  no longer at `REQUEST_UPLOAD_MAX_BYTES`: it names its files by upload reference, so it is small. Only
+  a multipart body (the file bytes themselves) may be as large as `REQUEST_UPLOAD_MAX_BYTES`.
 - **A multipart body sent to a REST route whose action takes no `Upload`** is still `415`, but is no
   longer read before it is refused; neither is a body that is neither JSON nor multipart sent to one
   that does.

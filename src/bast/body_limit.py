@@ -12,8 +12,9 @@ enforces it:
 
 A route that takes more (a REST action taking an `Upload`, a multipart GraphQL request, a signed upload
 link) calls `allow_body(scope, n)` before it reads; every other route, and any door added later, gets
-the default without doing anything. A `Content-Length` over the ceiling no route may raise its limit to
-is refused before the app runs at all.
+the default without doing anything. Even a `Content-Length` over every limit is refused only at the
+first `receive()`, not before routing, so each door answers in its own shape (the MCP door's JSON-RPC
+error); a route that never reads the body never refuses it.
 
 The doors answer `TooLarge` themselves (413 `too_large`, REST's error body; the MCP door's JSON-RPC
 error). One that escapes the app is answered here, 413 in REST's error body, when no response has
@@ -116,9 +117,6 @@ class RequestBodyLimit:
             await self.app(scope, receive, send)
             return
         declared = _declared_length(scope)
-        if declared is not None and declared > self.ceiling:
-            await _refuse(too_large(self.ceiling), send)
-            return
         limit = _RequestLimit(self.default, self.ceiling)
         scope[SCOPE_KEY] = limit
 
@@ -161,7 +159,7 @@ async def _refuse(exc: TooLarge, send: Send) -> None:
 
 def body_limits(settings: Settings, features: frozenset[str]) -> tuple[int, int]:
     """`(default, ceiling)` for an app with `settings` and `features`, checked: `REQUEST_MAX_BYTES` above
-    zero and `REQUEST_UPLOAD_MAX_BYTES` not below it (an upload route also takes JSON). The ceiling is
+    zero and `REQUEST_UPLOAD_MAX_BYTES` not below it (an upload route is never stricter than any other). The ceiling is
     the most any route may allow: the upload limit, or with the `storage` feature a signed upload
     link's `UPLOAD_MAX_BYTES` when that is more."""
     default = settings.request_max_bytes
@@ -170,7 +168,7 @@ def body_limits(settings: Settings, features: frozenset[str]) -> tuple[int, int]
     if settings.request_upload_max_bytes < default:
         raise ConfigurationError(
             "REQUEST_UPLOAD_MAX_BYTES must be at least REQUEST_MAX_BYTES "
-            f"({settings.request_upload_max_bytes} < {default}): an upload route takes JSON too"
+            f"({settings.request_upload_max_bytes} < {default}): an upload route is never stricter than any other"
         )
     ceiling = settings.request_upload_max_bytes
     if "storage" in features:

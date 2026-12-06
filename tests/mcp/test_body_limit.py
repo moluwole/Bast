@@ -41,6 +41,13 @@ async def test_over_the_limit_by_content_length_is_413_and_nothing_is_read(toolb
     assert (sent.status, sent.json(), sent.taken) == (413, TOO_LARGE, 0)
 
 
+async def test_over_every_limit_by_content_length_is_still_the_json_rpc_413(toolbox: Bast) -> None:
+    # Over REQUEST_UPLOAD_MAX_BYTES too (the most any route may take): still the door's own answer.
+    async with running(toolbox):
+        sent = await drive(toolbox, PATH, [b"{}"], headers={**HEADERS, "content-length": str(20 * 1024 * 1024)})
+    assert (sent.status, sent.json(), sent.taken) == (413, TOO_LARGE, 0)
+
+
 async def test_over_the_limit_while_chunked_is_413_and_the_rest_is_never_read(toolbox: Bast) -> None:
     async with running(toolbox):
         sent = await drive(toolbox, PATH, split(call(LIMIT * 50), 256), headers=HEADERS)

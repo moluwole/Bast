@@ -1,11 +1,12 @@
-"""Reading a capped request body on a REST route whose action takes an `Upload`, and the refusals
-both doors share: the GraphQL door uses `too_large`, `check_length`, `not_sent`,
+"""Reading a multipart request body on a REST route whose action takes an `Upload`, and the refusals
+both doors share: the GraphQL door uses `not_sent`,
 `part_content_type`, `part_filename`, `not_upload_field`, `media_type`, `NOT_MULTIPART` and `INCOMPLETE_BODY` too.
 
 `parse_multipart` streams a `multipart/form-data` body into python-multipart's `MultipartParser`:
 
-- Over `max_bytes`: `TooLarge` on the `Content-Length` before a byte is read, and again the moment
-  the bytes read pass the cap (a chunked body has no `Content-Length`).
+- Over `max_bytes`: `TooLarge` the moment the bytes read pass the cap. The app's body cap
+  (`bast.body_limit`, raised to `max_bytes` by the door) has already refused a `Content-Length` over
+  it before a byte is read.
 - A file part (one whose `Content-Disposition` has a `filename`, of at most `MAX_FILENAME_BYTES`;
   one named only by `filename*`, which the parser ignores, is refused) is spooled to a temp file, in
   memory up to `SPOOL_MEMORY_BYTES` and on disk after, and becomes a `SpooledPart`. Its name must
@@ -24,7 +25,7 @@ both doors share: the GraphQL door uses `too_large`, `check_length`, `not_sent`,
 On any error the spools made so far are closed before it is raised; on success the caller closes
 them (`SpooledPart.file`) when the request ends. No message names a file or a path.
 
-`read_capped` reads any other body under the same cap. python-multipart is imported only when a
+python-multipart is imported only when a
 multipart body is parsed (the `storage` extra); the storage feature checks at startup that it is
 installed when a served action takes an `Upload`.
 """
@@ -72,27 +73,6 @@ def media_type(content_type: str) -> str:
 
 def _spool() -> SpooledTemporaryFile[bytes]:
     return SpooledTemporaryFile(max_size=SPOOL_MEMORY_BYTES)
-
-
-def check_length(request: Request, max_bytes: int) -> None:
-    """TooLarge when the request's `Content-Length` is over `max_bytes` (nothing is read)."""
-    length = request.headers.get("content-length")
-    if length is not None and length.strip().isdigit() and int(length) > max_bytes:
-        raise too_large(max_bytes)
-
-
-async def read_capped(request: Request, max_bytes: int) -> bytes:
-    """The whole body, refused (TooLarge) on its `Content-Length` or once more than `max_bytes`
-    have arrived."""
-    check_length(request, max_bytes)
-    chunks: list[bytes] = []
-    seen = 0
-    async for chunk in request.stream():
-        seen += len(chunk)
-        if seen > max_bytes:
-            raise too_large(max_bytes)
-        chunks.append(chunk)
-    return b"".join(chunks)
 
 
 class _Collector:
@@ -344,7 +324,6 @@ async def parse_multipart(
     boundary = params.get(b"boundary")
     if media_type != b"multipart/form-data" or not boundary:
         raise UnsupportedMediaType()
-    check_length(request, max_bytes)
     collector = _Collector(file_fields, many, text_fields)
     callbacks: "MultipartCallbacks" = {
         "on_part_begin": collector.on_part_begin,

@@ -60,7 +60,7 @@ caller is resolved, so a refused caller is refused before its input is looked at
 The cost is that an unauthenticated request's body is read before it is refused. So every body is
 capped first, below every door and every middleware
 ([`bast.body_limit`](https://github.com/moluwole/Bast/blob/main/src/bast/body_limit.py)): at
-`REQUEST_MAX_BYTES` (1 MiB), or `REQUEST_UPLOAD_MAX_BYTES` on a route whose action takes an `Upload`.
+`REQUEST_MAX_BYTES` (1 MiB), or `REQUEST_UPLOAD_MAX_BYTES` for a multipart body to a route whose action takes an `Upload`.
 A `Content-Length` over the cap is refused before a byte is read, and a streamed body the moment it
 passes it, with `413 too_large`. An oversized body is not audited: it is refused before the caller is
 known (see [limitations](../limitations.md#operations)).

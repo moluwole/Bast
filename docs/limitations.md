@@ -140,8 +140,8 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
     - An upload reference can be used again until it expires (`UPLOAD_REFERENCE_LIFETIME`, 24 hours by
       default). There is no record of spent references.
     - Files uploaded by link and never used are not cleaned up: leave them to a bucket lifecycle rule.
-    - `REQUEST_UPLOAD_MAX_BYTES` caps bodies on REST routes whose action takes an `Upload`, and
-      multipart GraphQL requests. Every other body is capped at `REQUEST_MAX_BYTES` (1 MiB).
+    - `REQUEST_UPLOAD_MAX_BYTES` caps multipart bodies on REST routes whose action takes an `Upload`,
+      and multipart GraphQL requests. Every other body is capped at `REQUEST_MAX_BYTES` (1 MiB).
 - Disks come from `config/storage.py` with two drivers, `local` and `s3`. There is no way to register a
   disk of your own ([extension points](architecture/extension-points.md#custom-disks)).
 - A disk you create yourself does not get the per-organization `org-<id>/` prefix. `disk(unscoped=True)`
@@ -163,7 +163,7 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
   by default ([how](how-to/csrf.md)). Action middleware cannot use the
   database, does not run for jobs, and cannot change an action's input or result.
 - Every request body is capped: at `REQUEST_MAX_BYTES` (1 MiB) on every door, at
-  `REQUEST_UPLOAD_MAX_BYTES` (10 MB) on upload routes and multipart GraphQL, and at the link's own
+  `REQUEST_UPLOAD_MAX_BYTES` (10 MB) for multipart bodies on upload routes and GraphQL, and at the link's own
   `max_bytes` on a signed upload link. One cap covers the whole body: there is no per-action or
   per-field limit. An oversized body is refused (`413 too_large`) before the caller is resolved and is
   **not audited**: no caller is known yet, and auditing it would let anyone without credentials fill

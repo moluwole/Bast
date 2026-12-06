@@ -665,8 +665,8 @@ curl -s -X POST localhost:8000/api/import-rows -H "Authorization: Bearer $TOKEN"
 That ran against an action with `files: Annotated[list[Upload], Accept("text/csv")], sheet: str,
 skip: int = 0, notes: Upload | None = None`, returning the filenames and the other inputs.
 
-On these routes **every body is capped** at `REQUEST_UPLOAD_MAX_BYTES`, JSON or multipart. A body over
-the cap is refused on its `Content-Length` before a byte is read, or while it arrives (a chunked body
+On these routes **a multipart body is capped** at `REQUEST_UPLOAD_MAX_BYTES`; a JSON body (which names
+its files by reference) keeps `REQUEST_MAX_BYTES` (1 MiB), as on any other route. A body over the cap is refused on its `Content-Length` before a byte is read, or while it arrives (a chunked body
 has none), with `413 too_large`: `The request body is larger than allowed (10485760 bytes)`. A file
 part is held in a temporary file, in memory up to 1 MB and on disk after, and closed when the request
 ends, whatever the outcome.
@@ -1015,7 +1015,7 @@ scripts/test-s3 stop
 | `SPACES_ENDPOINT` | `https://<region>.digitaloceanspaces.com` | the Spaces endpoint, if it is not the usual one |
 | `SPACES_PATH_STYLE` | `false` | put the bucket in the URL path instead of the host name (for MinIO standing in for Spaces, see [Testing against SeaweedFS](#testing-against-seaweedfs)) |
 | `UPLOAD_MAX_BYTES` | `10485760` | the ceiling of every upload link, on every disk: `upload_link(max_bytes=...)` above it is `ValueError`. Must be above zero (checked at startup) |
-| `REQUEST_UPLOAD_MAX_BYTES` | `10485760` | the largest request body on a REST route whose action takes an `Upload` (JSON or multipart), and the largest multipart GraphQL request (10 MB). Must be above zero (checked at startup) |
+| `REQUEST_UPLOAD_MAX_BYTES` | `10485760` | the largest multipart request body on a REST route whose action takes an `Upload`, and the largest multipart GraphQL request (10 MB); a JSON body keeps `REQUEST_MAX_BYTES`. Must be above zero and at least `REQUEST_MAX_BYTES` (checked at startup) |
 | `UPLOAD_REFERENCE_LIFETIME` | `86400` | seconds an upload reference stays valid (24 hours), from `60` to `604800` (7 days); never shorter than its link's own lifetime (checked at startup) |
 
 ## Related

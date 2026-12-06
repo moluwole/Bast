@@ -48,8 +48,8 @@ from starlette.responses import Response
 from starlette.routing import Route
 
 from bast.actions import ActionSpec
-from bast.doors import audit_refused_caller, error_details, resolve_caller, retry_after, run_served, served
 from bast.body_limit import allow_body
+from bast.doors import audit_refused_caller, error_details, resolve_caller, retry_after, run_served, served
 from bast.errors import (
     BastError,
     Busy,
@@ -63,7 +63,7 @@ from bast.errors import (
 from bast.hooks import get_hooks
 from bast.serialization import dumps
 from bast.settings import Settings
-from bast.uploads.multipart import INCOMPLETE_BODY, close_spools, media_type, parse_multipart, read_capped
+from bast.uploads.multipart import INCOMPLETE_BODY, close_spools, media_type, parse_multipart
 from bast.uploads.upload import SpooledPart
 
 logger = logging.getLogger("bast.rest")
@@ -223,7 +223,8 @@ _NO_BODY: Final = _Body()
 
 async def _read_body(route: RestRoute, request: Request, settings: Settings) -> _Body:
     """The body of `request`, capped (TooLarge) by the app's body cap (`bast.body_limit`): at
-    `REQUEST_MAX_BYTES`, or on a route whose action takes an `Upload` at `REQUEST_UPLOAD_MAX_BYTES`.
+    `REQUEST_MAX_BYTES`, or for a multipart body on a route whose action takes an `Upload` at
+    `REQUEST_UPLOAD_MAX_BYTES` (a JSON body there names its files by reference, so keeps the default).
     On an upload route it is JSON (or empty), or multipart with the `storage` feature on; elsewhere
     it is anything but multipart. A content type the route does not take is refused from the headers,
     the body never read (UnsupportedMediaType, raised after the caller is resolved)."""
@@ -233,9 +234,9 @@ async def _read_body(route: RestRoute, request: Request, settings: Settings) -> 
         if content_type.lstrip()[:10].lower() == "multipart/":
             return _Body(refused=UnsupportedMediaType())
         return _Body(data=await request.body())
-    allow_body(request.scope, settings.request_upload_max_bytes)
     media = media_type(content_type)
     if media.startswith("multipart/") and "storage" in get_hooks().features:
+        allow_body(request.scope, settings.request_upload_max_bytes)  # file bytes travel in this body
         try:
             raw, spools = await parse_multipart(
                 request,
@@ -249,7 +250,8 @@ async def _read_body(route: RestRoute, request: Request, settings: Settings) -> 
         return _Body(raw=raw, spools=spools)
     if media not in ("", "application/json"):
         return _Body(refused=UnsupportedMediaType())
-    return _Body(data=await read_capped(request, settings.request_upload_max_bytes))
+    # JSON names its files by reference: it keeps REQUEST_MAX_BYTES, the app's body cap.
+    return _Body(data=await request.body())
 
 
 def _text_fields(spec: ActionSpec) -> frozenset[str]:

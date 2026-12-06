@@ -158,8 +158,9 @@ you hand the record to the sink.
 - **The log holds personal data:** actor ids, record ids and the inputs of every write. Restrict who
   can read the table, and decide how long to keep it.
 - **Redaction is by key name, and happens before any sink.** A secret passed under an ordinary key
-  (`note`, `body`) or inside a free-text string is stored as written. Name secret fields `password`, `token` and so on, or mark
-  them `field(hidden=True)`: that is redacted whether or not the field is read-only.
+  (`note`, `body`) or inside a free-text string is stored as written. Name secret fields
+  `password`, `token` and so on, or mark them `field(hidden=True)`: that is redacted whether or not
+  the field is read-only.
 - **Errors are class names only.** The `error` column never holds an exception's text, since a message
   can carry anything the action saw.
 - **Entries are not signed or write-once.** Anyone with write access to the database can change them.

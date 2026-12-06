@@ -172,9 +172,9 @@ custom one installed through `bast.hooks`. Both steps run in one internal kernel
 
 An input field that holds a secret, is not marked `hidden` and has a name that matches none of those
 patterns reaches the audit sinks, and is stored in the audit log, as it was sent. Mark such fields
-`hidden=True`. A hidden field is redacted whether or not it is read-only; `read_only=False` is needed only for a generated create or update, or
-`Model.input_model()`, to accept the value, not for redaction. It also lets anyone allowed to update
-replace the value.
+`hidden=True`. A hidden field is redacted whether or not it is read-only; `read_only=False` is
+needed only for a generated create or update, or `Model.input_model()`, to accept the value, not for
+redaction. It also lets anyone allowed to update replace the value.
 
 ## 10. Release, then events
 

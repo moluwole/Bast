@@ -31,7 +31,7 @@ async def _query(self: Any, ctx: Context, start: date, end: date, status: str | 
     return []
 
 
-def declare(name: str = "SalesByMonth", base: type[Report] = Report, **body: Any) -> type[Report]:
+def declare(class_name: str = "SalesByMonth", base: type[Report] = Report, **body: Any) -> type[Report]:
     """A report class built from `body` (MISSING drops an entry), as a class statement would."""
     namespace: dict[str, Any] = {
         "__doc__": "Revenue and order count per month.",
@@ -40,7 +40,7 @@ def declare(name: str = "SalesByMonth", base: type[Report] = Report, **body: Any
         "columns": GOOD,
         "query": _query,
     } | body
-    return cast(type[Report], type(name, (base,), {k: v for k, v in namespace.items() if v is not MISSING}))
+    return cast(type[Report], type(class_name, (base,), {k: v for k, v in namespace.items() if v is not MISSING}))
 
 
 def test_aggregate_names_are_re_exported() -> None:
@@ -90,7 +90,11 @@ REFUSED: list[tuple[str, dict[str, Any], str]] = [
     ("series figure is x", {"series": Series(x="month", figures=("month",))}, "'month'"),
     ("split_by unknown", {"series": Series(x="month", split_by="branch")}, "'branch'"),
     ("split_by with two figures", {"series": Series(x="month", split_by="orders", figures=("revenue", "month"))}, "figure"),
-    ("split_by with default figures", {"series": Series(x="month", split_by="orders")}, "figure"),
+    (
+        "split_by with two default figures",
+        {"columns": (*GOOD, Column("status")), "series": Series(x="month", split_by="status")},
+        "figure",
+    ),
     ("x is split_by", {"series": Series(x="month", split_by="month", figures=("orders",))}, "split_by"),
     ("max_rows zero", {"max_rows": 0}, "max_rows"),
     ("max_rows bool", {"max_rows": True}, "max_rows"),

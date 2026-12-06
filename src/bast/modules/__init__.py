@@ -5,8 +5,8 @@ Every module is off by default. An app lists the ones it uses (`features` in `co
 importing anything, in this order:
 
 1. every name is a known feature (`FEATURES`);
-2. every module's dependencies are on (`organizations` needs `auth`, `auth` and `audit` need
-   `database`);
+2. every module's dependencies are on (`organizations` needs `auth`, `auth`, `audit` and `reports`
+   need `database`);
 3. the Python packages a module needs are installed (and the driver `DATABASE_URL` names), else the
    message names the install extra (`pip install 'Bast[database]'`);
 4. each module's settings (`DATABASE_URL`, `APP_KEY`, the SMTP mailer's host and sender).
@@ -39,11 +39,12 @@ if TYPE_CHECKING:
 logger = logging.getLogger("bast")
 
 FEATURES: tuple[str, ...] = (
-    "observability", "database", "auth", "organizations", "audit", "jobs", "mail", "storage", "mcp", "rate_limits"
+    "observability", "database", "auth", "organizations", "audit", "jobs", "mail", "storage", "mcp", "rate_limits",
+    "reports",
 )
 """Every feature module, in the order they are checked and installed (`observability` first, so its middleware
-is the outermost: the request id and the HTTP span cover the rest of the middleware; `rate_limits` last, so
-the limiter is the innermost feature action middleware)."""
+is the outermost: the request id and the HTTP span cover the rest of the middleware; `rate_limits` after every
+other module with middleware, so the limiter is the innermost feature action middleware; `reports` adds none)."""
 
 _WHERE: Final = "add it to features in config/app.py"
 

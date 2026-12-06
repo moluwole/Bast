@@ -1,0 +1,252 @@
+"""What a report declares about its output (`Column`, `Series`), what it returns (`ReportData`), and
+`shape`, which turns the rows a report's query produced into that.
+
+Only declared columns leave a report, each value coerced to its column's type and spelled as every
+Bast value is (`to_jsonable`: a Decimal as a string, a date in ISO-8601). A value that does not fit
+its column, or a row without one of the columns, is a bug in the report: ConfigurationError, never
+a guess, and the message names the report, the column and the value's type, never the value.
+"""
+
+import json
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, date, datetime
+from decimal import Decimal, InvalidOperation
+from typing import Any, Final, Literal, cast, get_args
+
+from pydantic import BaseModel, ConfigDict, SerializerFunctionWrapHandler, model_serializer
+
+from bast._lazy import is_model_instance
+from bast.errors import ConfigurationError
+from bast.serialization import to_jsonable
+
+type ColumnType = Literal["string", "integer", "number", "decimal", "boolean", "date", "datetime"]
+
+COLUMN_TYPES: Final[frozenset[str]] = frozenset(get_args(ColumnType.__value__))
+
+
+@dataclass(frozen=True)
+class Column:
+    """One column of a report: the key it is read by (a mapping's key or an object's attribute) and
+    sent as, the label a dashboard shows ("unit_price" -> "Unit price" unless given), and its type."""
+
+    key: str
+    label: str | None = None
+    """Never None once built: None gives the key in words."""
+    type: ColumnType = "string"
+
+    def __post_init__(self) -> None:
+        if self.label is None:
+            object.__setattr__(self, "label", self.key.replace("_", " ").capitalize())
+
+    @property
+    def title(self) -> str:
+        """The label, typed as the `str` it always is."""
+        return self.label if self.label is not None else self.key
+
+
+@dataclass(frozen=True)
+class Series:
+    """A report drawn as series rather than rows: `x` is the column along the axis; `figures` the
+    value columns (every column but `x` and `split_by` when not given); `split_by` a column whose
+    values each become one series (then exactly one figure)."""
+
+    x: str
+    figures: tuple[str, ...] | None = None
+    split_by: str | None = None
+
+    def figures_of(self, columns: Sequence[Column]) -> tuple[str, ...]:
+        """The value columns: `figures`, or every column but `x` and `split_by`."""
+        if self.figures is not None:
+            return self.figures
+        return tuple(c.key for c in columns if c.key not in (self.x, self.split_by))
+
+
+class ColumnOut(BaseModel):
+    """A column as the client sees it."""
+
+    model_config = ConfigDict(frozen=True)
+
+    key: str
+    label: str
+    type: ColumnType
+
+
+class SeriesOut(BaseModel):
+    """One series: a figure (or one `split_by` value), its values aligned with `ReportData.labels`."""
+
+    model_config = ConfigDict(frozen=True)
+
+    key: str
+    label: str
+    type: ColumnType
+    data: list[Any]
+
+
+_ONE_KIND_ONLY: Final = frozenset({"rows", "x", "labels", "series"})
+
+
+class ReportData(BaseModel):
+    """What a report returns. A rows report carries `rows` (one dict per row, keyed by column); a
+    series report carries `x`, `labels` (the x values, first seen first) and `series`. The fields
+    of the other kind are left out of the JSON, not sent as null. Values are already JSON values."""
+
+    model_config = ConfigDict(frozen=True)
+
+    report: str
+    kind: Literal["rows", "series"]
+    generated_at: datetime
+    truncated: bool
+    columns: list[ColumnOut]
+    rows: list[dict[str, Any]] | None = None
+    x: str | None = None
+    labels: list[Any] | None = None
+    series: list[SeriesOut] | None = None
+
+    @model_serializer(mode="wrap")
+    def _without_other_kind(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        # The doors write a result with `model_dump(mode="json")`: drop here, not with exclude_none,
+        # so every caller sees the same JSON (and a null inside a row stays).
+        data = cast(dict[str, Any], handler(self))
+        return {key: value for key, value in data.items() if not (key in _ONE_KIND_ONLY and value is None)}
+
+
+def shape(
+    report_name: str,
+    columns: Sequence[Column],
+    series: Series | None,
+    rows: list[Any],
+    truncated: bool,
+    *,
+    generated_at: datetime | None = None,
+) -> ReportData:
+    """`rows` (mappings, model instances or other objects) as the report's `ReportData`.
+
+    In a series without `split_by`, rows with the same x value: the last one wins."""
+    table = _Table(report_name, columns)
+    values = [table.read(row) for row in rows]
+    common: dict[str, Any] = {
+        "report": report_name,
+        "generated_at": generated_at if generated_at is not None else datetime.now(UTC),
+        "truncated": truncated,
+        "columns": [ColumnOut(key=c.key, label=c.title, type=c.type) for c in columns],
+    }
+    if series is None:
+        return ReportData(kind="rows", rows=values, **common)
+    return ReportData(kind="series", **common, **_pivot(columns, series, values))
+
+
+def _pivot(columns: Sequence[Column], series: Series, values: list[dict[str, Any]]) -> dict[str, Any]:
+    by_key = {c.key: c for c in columns}
+    labels: list[Any] = []
+    position: dict[str, int] = {}
+    for row in values:
+        spelling = json.dumps(row[series.x])
+        if spelling not in position:
+            position[spelling] = len(labels)
+            labels.append(row[series.x])
+    figures = series.figures_of(columns)
+
+    out: list[SeriesOut] = []
+    if series.split_by is None:
+        for key in figures:
+            data: list[Any] = [None] * len(labels)
+            for row in values:
+                data[position[json.dumps(row[series.x])]] = row[key]
+            column = by_key[key]
+            out.append(SeriesOut(key=key, label=column.title, type=column.type, data=data))
+    else:
+        figure = by_key[figures[0]]
+        splits: dict[str, tuple[Any, list[Any]]] = {}
+        for row in values:
+            value = row[series.split_by]
+            entry = splits.setdefault(json.dumps(value), (value, [None] * len(labels)))
+            entry[1][position[json.dumps(row[series.x])]] = row[figure.key]
+        for value, data in splits.values():
+            key = "" if value is None else str(value)
+            out.append(SeriesOut(key=key, label="(none)" if value is None else key, type=figure.type, data=data))
+    return {"x": series.x, "labels": labels, "series": out}
+
+
+_ABSENT: Final = object()
+
+
+class _Table:
+    """Reads rows by a report's columns (the hidden fields of each model met looked up once)."""
+
+    def __init__(self, report: str, columns: Sequence[Column]) -> None:
+        self.report = report
+        self.columns = columns
+        self.hidden: dict[type, set[str]] = {}
+
+    def read(self, row: Any) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for column in self.columns:
+            value = self._value(row, column.key)
+            out[column.key] = to_jsonable(_coerce(self.report, column, value))
+        return out
+
+    def _value(self, row: Any, key: str) -> Any:
+        if isinstance(row, Mapping):
+            value = cast(Mapping[str, Any], row).get(key, _ABSENT)
+        else:
+            if is_model_instance(row):
+                from bast._redaction import _hidden_names_of  # pyright: ignore[reportPrivateUsage]
+
+                model = type(row)
+                hidden = self.hidden.get(model)
+                if hidden is None:
+                    hidden = self.hidden[model] = _hidden_names_of(model)
+                if key in hidden:
+                    raise ConfigurationError(
+                        f"{self.report}: column {key!r} is a hidden field of {model.__name__}; a report never reads one"
+                    )
+            value = getattr(row, key, _ABSENT)
+        if value is _ABSENT:
+            raise ConfigurationError(f"{self.report}: a row has no value for column {key!r}")
+        return value
+
+
+def _coerce(report: str, column: Column, value: Any) -> Any:
+    if value is None:
+        return None
+    kind = column.type
+    result: Any = _ABSENT
+    if kind == "integer":
+        if isinstance(value, int) and not isinstance(value, bool):
+            result = value
+        elif isinstance(value, Decimal) and value.is_finite() and value == value.to_integral_value():
+            result = int(value)
+        elif isinstance(value, float) and value.is_integer():
+            result = int(value)
+    elif kind == "number":
+        if isinstance(value, int | float | Decimal) and not isinstance(value, bool):
+            result = float(value)
+    elif kind == "decimal":
+        if isinstance(value, Decimal):
+            result = value
+        elif isinstance(value, int) and not isinstance(value, bool):
+            result = Decimal(value)
+        elif isinstance(value, float):
+            result = Decimal(str(value))
+        elif isinstance(value, str):
+            try:
+                result = Decimal(value)
+            except InvalidOperation:
+                pass
+    elif kind == "boolean":
+        if isinstance(value, bool):
+            result = value
+        elif isinstance(value, int) and value in (0, 1):
+            result = bool(value)
+    elif kind == "date":
+        if isinstance(value, date) and not isinstance(value, datetime):
+            result = value
+    elif kind == "datetime":
+        if isinstance(value, datetime):
+            result = value
+    elif isinstance(value, str):  # string
+        result = value
+    if result is _ABSENT:
+        raise ConfigurationError(f"{report}: column {column.key!r} expects {kind}, got {type(value).__name__}")
+    return result

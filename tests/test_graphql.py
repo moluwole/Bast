@@ -421,6 +421,21 @@ async def test_has_many_relation_is_capped(app: Bast, client: httpx.AsyncClient,
 # --- batched relation loading (17tnw2bpq1c) -------------------------------------------------------
 
 
+async def test_has_many_cap_is_per_parent_in_a_batch(
+    app: Bast, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    org, auth = await make_member("owner@shop.io")
+    for name, skus in (("Ada", "ABCDE"), ("Bob", "FG"), ("Cy", "HIJK")):
+        await add_items(org, await make_order(org, name=name), skus)
+    monkeypatch.setattr(app.settings, "max_page_size", 3)
+    with count_request_queries(app.database.engine) as counts:
+        body = await gql(client, "{ orders { items { items { sku } } } }", auth)
+    assert "errors" not in body, body
+    got = [[i["sku"] for i in o["items"]] for o in body["data"]["orders"]["items"]]
+    assert got == [["A", "B", "C"], ["F", "G"], ["H", "I", "J"]]
+    assert relation_statements(counts) == {"items": 1}
+
+
 def relation_statements(counts: RequestCounts) -> dict[str, int]:
     """The statements each relation field's loads cost, by relation name."""
     return {label.removeprefix("relation "): n for label, n in counts.by_label.items() if label.startswith("relation ")}
@@ -603,26 +618,97 @@ async def test_aliased_root_fields_load_their_own_relations(app: Bast, client: h
     assert relation_statements(counts) == {"customer": 2}  # one loader per root field
 
 
+@pytest.fixture
+async def relation_app(tmp_path: Path, fresh_process: None) -> AsyncIterator[Bast]:
+    """The relation-policy app (tests.apps.relationshop), its models registered only for this test."""
+    built = Bast(modules=["tests.apps.relationshop"], features=ALL_FEATURES, settings=_settings(tmp_path))
+    engine = built.database.engine
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(registry.metadata.create_all)
+        yield built
+    finally:
+        async with engine.begin() as conn:
+            await conn.run_sync(registry.metadata.drop_all)
+        await engine.dispose()
+        bast_db.reset()
+
+
+@pytest.fixture
+async def relation_client(relation_app: Bast) -> AsyncIterator[httpx.AsyncClient]:
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=relation_app), base_url="http://test") as c:
+        yield c
+
+
+async def test_has_many_to_a_get_only_target_checks_each_record(
+    relation_app: Bast, relation_client: httpx.AsyncClient
+) -> None:
+    from tests.support.relation_models import Crate, Widget
+
+    org, auth = await make_member("owner@shop.io")
+    async with context(actor=SYSTEM, org=org):
+        for label, titles in (("a", ["x", "y"]), ("b", ["secret", "z"]), ("c", [])):
+            crate = Crate(label=label)
+            await crate.save()
+            for title in titles:
+                await Widget(crate_id=crate.id, title=title).save()
+    with count_request_queries(relation_app.database.engine) as counts:
+        body = await gql(relation_client, "{ crates { items { label widgets { title } } } }", auth)
+    # One refused widget fails its crate's whole list; the sibling crates are untouched.
+    assert [item["widgets"] for item in body["data"]["crates"]["items"]] == [[{"title": "x"}, {"title": "y"}], None, []]
+    assert codes(body) == ["forbidden"]
+    assert body["errors"][0]["path"] == ["crates", "items", 1, "widgets"]
+    assert relation_statements(counts) == {"widgets": 1}
+
+
+async def test_belongs_to_a_list_only_target_checks_the_list_policy_per_batch(
+    relation_app: Bast, relation_client: httpx.AsyncClient
+) -> None:
+    from tests.support.relation_models import Bin, Gear
+
+    org, owner = await make_member("owner@shop.io")
+    viewer = await add_member(org, "viewer@shop.io", "viewer")
+    async with context(actor=SYSTEM, org=org):
+        for name in ("p", "q", "r"):
+            box = Bin(name=name)
+            await box.save()
+            await Gear(bin_id=box.id, code=name).save()
+    query = "{ gears { items { code bin { name } } } }"
+    with count_request_queries(relation_app.database.engine) as counts:
+        allowed = await gql(relation_client, query, owner)
+    assert "errors" not in allowed, allowed
+    assert [item["bin"]["name"] for item in allowed["data"]["gears"]["items"]] == ["p", "q", "r"]
+    assert relation_statements(counts) == {"bin": 1}
+    with count_request_queries(relation_app.database.engine) as counts:
+        refused = await gql(relation_client, query, viewer)
+    assert [item["bin"] for item in refused["data"]["gears"]["items"]] == [None] * 3
+    assert codes(refused) == ["forbidden"] * 3
+    assert relation_statements(counts) == {"bin": 1}  # one load, one list-policy check for the batch
+
+
 async def test_mutation_root_fields_do_not_share_cache(client: httpx.AsyncClient) -> None:
-    # Guards the outcome (no stale read across a mutation's root fields), which holds because the
-    # loaders keep no cache. That loaders are per root field is covered by
-    # test_aliased_root_fields_load_their_own_relations.
-    _, auth = await make_member("owner@shop.io")
-    created = await gql(client, 'mutation { createCustomer(name: "Old", email: "old@x.io") { id } }', auth)
-    customer_id = created["data"]["createCustomer"]["id"]
+    # The same order (so the same customer row) is read before and after a sibling root field
+    # renames the customer: a cache shared across root fields, or one keyed by row, would answer
+    # "Old" twice. Guards the outcome, which holds because the loaders keep no cache; that loaders are
+    # per root field is covered by test_aliased_root_fields_load_their_own_relations.
+    org, auth = await make_member("owner@shop.io")
+    order_id = await make_order(org, name="Old")
+    first = await gql(client, "query($id: Int!) { order(id: $id) { customerId } }", auth, id=order_id)
+    customer_id = first["data"]["order"]["customerId"]
     body = await gql(
         client,
-        """mutation($id: Int!) {
-            a: checkout(customerId: $id, total: "1.00") { customer { id name } }
-            b: updateCustomer(id: $id, name: "New") { id }
-            c: checkout(customerId: $id, total: "2.00") { customer { id name } }
+        """mutation($id: Int!, $cid: Int!) {
+            a: approveOrder(orderId: $id) { customer { name } }
+            b: updateCustomer(id: $cid, name: "New") { id }
+            c: approveOrder(orderId: $id) { customer { name } }
         }""",
         auth,
-        id=customer_id,
+        id=order_id,
+        cid=customer_id,
     )
     assert "errors" not in body, body
-    assert body["data"]["a"]["customer"] == {"id": customer_id, "name": "Old"}
-    assert body["data"]["c"]["customer"] == {"id": customer_id, "name": "New"}
+    assert body["data"]["a"]["customer"] == {"name": "Old"}
+    assert body["data"]["c"]["customer"] == {"name": "New"}
 
 
 async def test_root_field_cap_unchanged_with_relations(

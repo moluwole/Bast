@@ -128,7 +128,9 @@ def test_every_audit_record_builder_redacts() -> None:
         for node in builders:
             found += 1
             inputs = next((kw.value for kw in node.keywords if kw.arg == "inputs"), None)
-            if not (isinstance(inputs, ast.Call) and _call_name(inputs.func) == "audit_inputs"):
+            if not (
+                isinstance(inputs, ast.Call) and isinstance(inputs.func, ast.Name) and inputs.func.id == "audit_inputs"
+            ):
                 unredacted.append(f"{where}:{node.lineno}")
     assert found >= 5, f"only {found} AuditRecord builders found: the guard is not looking in the right place"
     assert not unredacted, f"AuditRecord inputs must be built with audit_inputs(): {unredacted}"

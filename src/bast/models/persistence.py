@@ -20,14 +20,14 @@ organization rule without I/O, so a foreign instance is refused even when it has
 back their own change to the session, so a caught error leaves nothing behind to be committed.
 """
 
-from collections.abc import Iterable
-from typing import Any
+from collections.abc import Iterable, Sequence
+from typing import Any, Final
 
-from sqlalchemy import event, select
+from sqlalchemy import event, func, select
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import InstanceState, Session, UOWTransaction
+from sqlalchemy.orm import InstanceState, Session, UOWTransaction, aliased
 
 from bast._context import Context, current_context
 from bast.database.engine import BastSession
@@ -35,7 +35,12 @@ from bast.database.session import SESSION_CONTEXT_KEY
 from bast.errors import BastError, ConfigurationError, InvalidInput, MissingContextError, PolicyDenied
 from bast.models import registry
 from bast.models.base import Model
+from bast.models.query import _execute  # pyright: ignore[reportPrivateUsage]
 from bast.settings import get_settings
+
+RELATION_BATCH_CHUNK: Final = 500
+"""Keys per statement in `load_related`, so an IN list stays under every supported database's
+bind-parameter limit."""
 
 
 async def save(obj: Model) -> None:
@@ -104,6 +109,61 @@ async def related(obj: Model, name: str) -> Any:
         return []
     cap = get_settings().max_page_size
     return await target.query().where(**{relation.remote_column: own_id}).order_by("id").limit(cap).get()
+
+
+async def load_related(records: Sequence[Model], name: str) -> list[Any]:
+    """Load relation `name` of every record in `records` (all of one model), one result per record
+    in order, with the answers of `related()` row by row: a belongs-to gives the instance or None, a
+    has-many a list of at most `max_page_size` records by id (the cap applies per parent).
+
+    Each chunk of distinct keys (`RELATION_BATCH_CHUNK`) costs one statement, scoped exactly like
+    `Target.query()` (organization filter, then the actor's policy scopes). Internal: the GraphQL
+    door batches nested relation fields with it.
+    """
+    if not records:
+        return []
+    model = type(records[0])
+    if any(type(record) is not model for record in records):
+        raise InvalidInput("load_related needs records of one model", details={name: "Mixed models"})
+    relation = model.__bast__.relations.get(name)
+    if relation is None:
+        raise InvalidInput(f"{model.__name__} has no relation {name!r}", details={name: "Unknown relation"})
+    ctx = current_context()
+    target = _target(relation.target)
+    if relation.kind == "belongs_to":
+        assert relation.column is not None
+        keys = [getattr(record, relation.column) for record in records]
+        found: dict[Any, Model] = {}
+        for chunk in _chunks(keys):
+            for row in await target.query().where(id__in=chunk).get():
+                found[row.id] = row
+        return [None if key is None else found.get(key) for key in keys]
+    assert relation.remote_column is not None
+    remote = relation.remote_column
+    parents = [getattr(record, "id", None) for record in records]
+    grouped: dict[Any, list[Model]] = {}
+    cap = get_settings().max_page_size
+    table = target.__table__
+    for chunk in _chunks(parents):
+        conditions = target.query().where(**{f"{remote}__in": chunk})._scoped_conditions(ctx)  # pyright: ignore[reportPrivateUsage]
+        rank = func.row_number().over(partition_by=table.c[remote], order_by=table.c.id).label("_bast_rank")
+        ranked = select(target, rank).where(*conditions).subquery()
+        statement = (
+            select(aliased(target, ranked))
+            .where(ranked.c["_bast_rank"] <= cap)
+            .order_by(ranked.c[remote], ranked.c.id)
+        )
+        for row in (await _execute(ctx.session, statement)).scalars().all():
+            grouped.setdefault(getattr(row, remote), []).append(row)
+    return [[] if parent is None else list(grouped.get(parent, ())) for parent in parents]
+
+
+def _chunks(keys: Iterable[Any]) -> Iterable[list[Any]]:
+    """The distinct non-null `keys`, in chunks of at most `RELATION_BATCH_CHUNK`."""
+    distinct = [key for key in dict.fromkeys(keys) if key is not None]
+    size = RELATION_BATCH_CHUNK
+    for start in range(0, len(distinct), size):
+        yield distinct[start : start + size]
 
 
 async def _undo_save(session: AsyncSession, obj: Model, was_attached: bool) -> None:

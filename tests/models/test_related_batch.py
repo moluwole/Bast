@@ -1,0 +1,218 @@
+"""`load_related`: one relation over many records in one scoped statement (per chunk of keys),
+with the same answers as `related()` row by row."""
+
+from decimal import Decimal
+
+import pytest
+from sqlalchemy import insert, update
+
+from bast._context import Actor, context, current_context, system
+from bast.database import Database
+from bast.errors import InvalidInput
+from bast.models import persistence
+from bast.models.persistence import load_related
+from bast.models.query import Query
+from bast.organizations import Organization
+from bast.policies import scope
+from bast.settings import Settings
+from tests.support.caller_counts import count_request_queries
+from tests.support.shop_models import Announcement, Customer, Order, OrderItem
+
+SYSTEM = system("test")
+
+
+async def make_org(slug: str) -> int:
+    async with context(actor=SYSTEM, org=None):
+        org = Organization(name=slug.title(), slug=slug)
+        await org.save()
+        return org.id
+
+
+async def make_customers(org_id: int, names: list[str], nicknames: dict[str, str] | None = None) -> list[int]:
+    nicknames = nicknames or {}
+    async with context(actor=SYSTEM, org=org_id):
+        ids: list[int] = []
+        for name in names:
+            customer = Customer(name=name, email=f"{name.lower()}@example.com", nickname=nicknames.get(name))
+            await customer.save()
+            ids.append(customer.id)
+        return ids
+
+
+async def make_orders(org_id: int, customer_ids: list[int]) -> list[int]:
+    async with context(actor=SYSTEM, org=org_id):
+        ids: list[int] = []
+        for customer_id in customer_ids:
+            order = Order(customer_id=customer_id, total=Decimal("1"))
+            await order.save()
+            ids.append(order.id)
+        return ids
+
+
+async def add_items(org_id: int, order_id: int, skus: str) -> None:
+    async with context(actor=SYSTEM, org=org_id):
+        for sku in skus:
+            await OrderItem(order_id=order_id, sku=sku, quantity=1, unit_price=Decimal("1")).save()
+
+
+async def load_orders(ids: list[int]) -> list[Order]:
+    by_id = {o.id: o for o in await Order.where(id__in=ids).get()}
+    return [by_id[i] for i in ids]
+
+
+def ids_of(value: object) -> object:
+    if value is None:
+        return None
+    if isinstance(value, list):
+        return [item.id for item in value]  # pyright: ignore[reportUnknownVariableType,reportUnknownMemberType]
+    return value.id  # pyright: ignore[reportAttributeAccessIssue,reportUnknownMemberType]
+
+
+async def test_belongs_to_batch_matches_related(database: Database) -> None:
+    org = await make_org("one")
+    c1, c2, c3 = await make_customers(org, ["Ada", "Bob", "Cy"])
+    order_ids = await make_orders(org, [c1, c2, c1, c3, c2])
+    async with context(actor=SYSTEM, org=org):
+        orders = await load_orders(order_ids)
+        expected = [ids_of(await o.related("customer")) for o in orders]
+        with count_request_queries(database.engine) as counts:
+            got = await load_related(orders, "customer")
+        assert [ids_of(g) for g in got] == expected == [c1, c2, c1, c3, c2]
+        assert all(isinstance(g, Customer) for g in got)
+    assert counts.statements == 1
+
+
+async def test_has_many_batch_matches_related(database: Database) -> None:
+    org = await make_org("one")
+    (c1,) = await make_customers(org, ["Ada"])
+    order_ids = await make_orders(org, [c1, c1, c1])
+    await add_items(org, order_ids[1], "AB")
+    await add_items(org, order_ids[2], "CDE")
+    async with context(actor=SYSTEM, org=org):
+        orders = await load_orders(order_ids)
+        expected = [ids_of(await o.related("items")) for o in orders]
+        with count_request_queries(database.engine) as counts:
+            got = await load_related(orders, "items")
+        assert [ids_of(g) for g in got] == expected
+        assert [len(g) for g in got] == [0, 2, 3]
+        assert all(isinstance(i, OrderItem) for g in got for i in g)
+    assert counts.statements == 1
+
+
+async def test_has_many_cap_is_per_parent(
+    database: Database, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "max_page_size", 2)
+    org = await make_org("one")
+    (c1,) = await make_customers(org, ["Ada"])
+    order_ids = await make_orders(org, [c1, c1])
+    await add_items(org, order_ids[0], "ABC")
+    await add_items(org, order_ids[1], "DE")
+    async with context(actor=SYSTEM, org=org):
+        orders = await load_orders(order_ids)
+        got = await load_related(orders, "items")
+    assert [[i.sku for i in g] for g in got] == [["A", "B"], ["D", "E"]]
+
+
+async def test_batch_respects_org_scope(database: Database) -> None:
+    org, other_org = await make_org("one"), await make_org("two")
+    own, foreign_customer = (await make_customers(org, ["Ada"]))[0], (await make_customers(other_org, ["Mallory"]))[0]
+    smuggled, plain = await make_orders(org, [own, own])
+    await add_items(org, plain, "A")
+    async with context(actor=SYSTEM, org=org):
+        ctx = current_context()
+        # Smuggle the other organization's customer onto one order behind the framework's back.
+        await ctx.session.execute(
+            update(Order.__table__).where(Order.__table__.c.id == smuggled).values(customer_id=foreign_customer)
+        )
+    async with context(actor=SYSTEM, org=None) as ctx:
+        # A foreign item pointing at an org-1 order (Core insert: the flush checks would refuse it).
+        await ctx.session.execute(
+            insert(OrderItem.__table__).values(
+                order_id=plain, sku="X", quantity=1, unit_price=Decimal("1"), organization_id=other_org
+            )
+        )
+    async with context(actor=SYSTEM, org=org):
+        orders = await load_orders([smuggled, plain])
+        customers = await load_related(orders, "customer")
+        items = await load_related(orders, "items")
+    assert customers[0] is None
+    assert customers[1] is not None and customers[1].id == own
+    assert [[i.sku for i in g] for g in items] == [[], ["A"]]
+
+
+async def test_batch_respects_policy_scope(database: Database) -> None:
+    org = await make_org("one")
+    vip, plain = await make_customers(org, ["Vip", "Ada"], nicknames={"Vip": "secret"})
+    order_ids = await make_orders(org, [vip, plain])
+
+    @scope(Customer)
+    def _hide_vips(actor: Actor, query: Query[Customer]) -> Query[Customer]:  # pyright: ignore[reportUnusedFunction]
+        return query if "owner" in actor.roles else query.where(nickname__isnull=True)
+
+    viewer = Actor(type="user", id="2", roles=frozenset({"viewer"}))
+    async with context(actor=viewer, org=org):
+        orders = await load_orders(order_ids)
+        got = await load_related(orders, "customer")
+    assert got[0] is None
+    assert got[1] is not None and got[1].id == plain
+
+
+async def test_batch_chunks_keys(database: Database, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(persistence, "RELATION_BATCH_CHUNK", 2)
+    org = await make_org("one")
+    customer_ids = await make_customers(org, ["A", "B", "C", "D", "E"])
+    order_ids = await make_orders(org, customer_ids)
+    async with context(actor=SYSTEM, org=org):
+        orders = await load_orders(order_ids)
+        with count_request_queries(database.engine) as counts:
+            got = await load_related(orders, "customer")
+        assert [ids_of(g) for g in got] == customer_ids
+    assert counts.statements == 3
+
+
+async def test_has_many_chunks_keys(database: Database, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(persistence, "RELATION_BATCH_CHUNK", 2)
+    org = await make_org("one")
+    (c1,) = await make_customers(org, ["Ada"])
+    order_ids = await make_orders(org, [c1, c1, c1])
+    for order_id, sku in zip(order_ids, "ABC", strict=True):
+        await add_items(org, order_id, sku)
+    async with context(actor=SYSTEM, org=org):
+        orders = await load_orders(order_ids)
+        with count_request_queries(database.engine) as counts:
+            got = await load_related(orders, "items")
+        assert [[i.sku for i in g] for g in got] == [["A"], ["B"], ["C"]]
+    assert counts.statements == 2
+
+
+async def test_empty_and_null_keys(database: Database) -> None:
+    async with context(actor=SYSTEM, org=None):
+        announcement = Announcement(title="Hi", author=None)
+        await announcement.save()
+        with count_request_queries(database.engine) as counts:
+            assert await load_related([], "customer") == []
+            assert await load_related([announcement], "author") == [None]
+    assert counts.statements == 0
+
+
+async def test_unknown_relation_refused(database: Database) -> None:
+    org = await make_org("one")
+    (c1,) = await make_customers(org, ["Ada"])
+    order_ids = await make_orders(org, [c1])
+    async with context(actor=SYSTEM, org=org):
+        orders = await load_orders(order_ids)
+        with pytest.raises(InvalidInput, match="Order has no relation 'nope'"):
+            await load_related(orders, "nope")
+
+
+async def test_mixed_models_refused(database: Database) -> None:
+    org = await make_org("one")
+    (c1,) = await make_customers(org, ["Ada"])
+    (order_id,) = await make_orders(org, [c1])
+    await add_items(org, order_id, "A")
+    async with context(actor=SYSTEM, org=org):
+        (order,) = await load_orders([order_id])
+        (item,) = await OrderItem.query().get()
+        with pytest.raises(InvalidInput):
+            await load_related([order, item], "order")

@@ -69,12 +69,36 @@ class Delivery:
         return ref_of(self.actor, self.organization_id)
 
 
-def _refuse_value(value: object) -> Any:
+def _refuse(where: str, what: str) -> ConfigurationError:
+    return ConfigurationError(
+        f"{where} cannot be queued: it holds {what}. A queued handler's payload is a saved model or plain JSON"
+    )
+
+
+def _check_json(value: Any, where: str, seen: set[int]) -> None:
+    """ConfigurationError unless `value` is JSON that survives a round trip unchanged: str keys only,
+    lists but no tuples, no models. Names the kind of thing refused, never its value."""
     from bast.models.base import Model
 
+    if value is None or isinstance(value, (str, bool, int, float)):
+        return
     if isinstance(value, Model):
-        raise TypeError("a model nested inside another value")
-    raise TypeError(f"a {type(value).__name__}")
+        raise _refuse(where, "a model nested inside another value")
+    if not isinstance(value, (dict, list)):
+        raise _refuse(where, f"a {type(value).__name__}" + (" (use a list)" if isinstance(value, tuple) else ""))
+    container: dict[Any, Any] | list[Any] = value  # pyright: ignore[reportUnknownVariableType]
+    if id(container) in seen:
+        raise _refuse(where, "a circular reference")
+    seen.add(id(container))
+    if isinstance(container, dict):
+        for key, item in container.items():
+            if not isinstance(key, str):
+                raise _refuse(where, f"a dict key of type {type(key).__name__}; keys must be strings")
+            _check_json(item, where, seen)
+    else:
+        for item in container:
+            _check_json(item, where, seen)
+    seen.discard(id(container))
 
 
 def encode_payload(payload: Any, event: str | None = None) -> dict[str, Any]:
@@ -91,17 +115,11 @@ def encode_payload(payload: Any, event: str | None = None) -> dict[str, Any]:
         if getattr(payload, "id", None) is None:  # typed int, but None until the first save
             raise ConfigurationError(f"{where} is an unsaved {type(payload).__name__}: save it before emitting")
         return {"model": type(payload).__name__, "id": payload.id}
+    _check_json(payload, where, set())
     try:
-        text = json.dumps(payload, allow_nan=False, default=_refuse_value)
-    except TypeError as exc:
-        raise ConfigurationError(
-            f"{where} cannot be queued: it holds {exc}. A queued handler's payload is a saved model or plain JSON"
-        ) from None
+        text = json.dumps(payload, allow_nan=False)
     except ValueError:
-        raise ConfigurationError(
-            f"{where} cannot be queued: a {type(payload).__name__} holding NaN, infinity or a circular reference "
-            "is not valid JSON"
-        ) from None
+        raise _refuse(where, "NaN or infinity") from None
     return {"json": json.loads(text)}
 
 
@@ -113,6 +131,8 @@ async def decode_payload(encoded: dict[str, Any]) -> Any:
     """
     from bast.models.registry import models
 
+    if not isinstance(encoded, dict):  # pyright: ignore[reportUnnecessaryIsInstance]
+        raise InvalidInput("The queued event's payload is malformed")
     if set(encoded) == {"json"}:
         return encoded["json"]
     if set(encoded) == {"model", "id"}:

@@ -390,11 +390,13 @@ async def test_queued_handler_not_run_on_rollback(database: Database) -> None:
 
 async def test_model_payload_is_reloaded_fresh(database: Database) -> None:
     seen: list[tuple[str, str]] = []
+    same_object: list[bool] = []
 
     @on("customer.renamed", queued=True)
     async def record_it(ctx: Context, payload: Customer) -> None:
         orders = await Order.query().where(customer_id=payload.id).get()
         seen.append((payload.name, str(len(orders))))
+        same_object.append(payload is customer)
 
     async with context(actor=system("t"), org=1) as ctx:
         customer = Customer(name="Ada", email="ada@example.com")
@@ -403,7 +405,10 @@ async def test_model_payload_is_reloaded_fresh(database: Database) -> None:
         ctx.emit("customer.renamed", customer)
         customer.name = "Ada Lovelace"
         await customer.save()
+        ctx.session.expunge(customer)  # detached, so the commit does not flush the change below
+        customer.name = "Unsaved"  # in memory only: the handler must see the committed value
     assert seen == [("Ada Lovelace", "1")]
+    assert same_object == [False]
 
 
 class _Thing:
@@ -418,6 +423,9 @@ class _Thing:
         pytest.param(lambda: float("nan"), id="nan"),
         pytest.param(lambda: {"m": Customer(id=1, name="A", email="a@b.c")}, id="nested model"),
         pytest.param(lambda: Customer(name="A", email="a@b.c"), id="unsaved model"),
+        pytest.param(lambda: {1: "a"}, id="int dict key"),
+        pytest.param(lambda: {"a": [(1, 2)]}, id="nested tuple"),
+        pytest.param(lambda: (1, 2), id="tuple"),
     ],
 )
 async def test_unencodable_payload_fails_the_action(database: Database, payload: Callable[[], Any]) -> None:
@@ -475,23 +483,45 @@ async def test_queued_handler_writes_are_audited(database: Database) -> None:
 
 async def test_hidden_field_model_payload_is_reloaded_with_the_model(database: Database) -> None:
     seen: list[Any] = []
+    same_object: list[bool] = []
 
     @on("user.signed_up", queued=True)
     async def record_it(ctx: Context, payload: User) -> None:
         seen.append((payload.id, payload.email))
+        same_object.append(payload is user)
 
     async with context(actor=system("t"), org=None) as ctx:
         user = User(email="u@example.com", password_hash="hash-value", name="U")
         await user.save()
         ctx.emit("user.signed_up", user)
     assert seen == [(user.id, "u@example.com")]
+    assert same_object == [False]
     assert encode_payload(user) == {"model": "User", "id": user.id}
 
 
-async def test_emit_without_queued_handlers_appends_only_the_event() -> None:
+@pytest.mark.parametrize(
+    "payload",
+    [
+        pytest.param(lambda: datetime.now(), id="datetime"),
+        pytest.param(lambda: Customer(name="A", email="a@b.c"), id="unsaved model"),
+    ],
+)
+async def test_emit_without_queued_handlers_appends_only_the_event(payload: Callable[[], Any]) -> None:
     ctx = Context(actor=system("t"), organization_id=None)
-    ctx.emit("nobody.listens", {"a": 1})
-    assert ctx.pending_events == [("nobody.listens", {"a": 1})]
+    value = payload()  # not encodable, but nobody queued: nothing is encoded
+    ctx.emit("nobody.listens", value)
+    assert len(ctx.pending_events) == 1
+    name, emitted = ctx.pending_events[0]
+    assert name == "nobody.listens" and emitted is value
+
+
+def test_refusal_messages_name_the_type_never_the_value() -> None:
+    with pytest.raises(ConfigurationError) as keyed:
+        encode_payload({("secret-key",): 1}, "e")
+    assert "dict key of type tuple" in str(keyed.value) and "secret-key" not in str(keyed.value)
+    with pytest.raises(ConfigurationError) as tupled:
+        encode_payload({"a": ("secret-item",)}, "e")
+    assert "tuple" in str(tupled.value) and "secret-item" not in str(tupled.value)
 
 
 def test_encode_and_decode_shapes() -> None:
@@ -500,6 +530,9 @@ def test_encode_and_decode_shapes() -> None:
 
 
 async def test_decode_rejects_anything_else(database: Database) -> None:
+    for not_a_dict in (None, "json"):
+        with pytest.raises(InvalidInput):
+            await decode_payload(not_a_dict)  # pyright: ignore[reportArgumentType]
     with pytest.raises(InvalidInput):
         await decode_payload({"nope": 1})
     with pytest.raises(InvalidInput):

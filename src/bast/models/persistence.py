@@ -161,8 +161,11 @@ async def load_related(records: Sequence[Model], name: str) -> list[Any]:
     grouped: dict[Any, list[Model]] = {}
     cap = get_settings().max_page_size
     table = target.__table__
-    names: list[ColumnClause[Any]] = [column(col.name) for col in table.c]
-    order: list[ColumnClause[Any]] = [column(table.c[remote].name), column(table.c.id.name)]
+    # Typed like the table's columns: `from_statement` takes each value's result processing (Decimal,
+    # datetime, booleans, type decorators) from these, so an untyped column would skip it.
+    typed: dict[str, ColumnClause[Any]] = {key: column(col.name, col.type) for key, col in table.c.items()}
+    names = list(typed.values())
+    order = [typed[remote], typed["id"]]
     for chunk in _chunks(parents, RELATION_BATCH_HAS_MANY_CHUNK):
         scoped = target.query()._scoped_conditions(ctx)  # pyright: ignore[reportPrivateUsage]
         # Each bounded select is wrapped as a subquery: SQLite refuses ORDER BY/LIMIT on a bare member

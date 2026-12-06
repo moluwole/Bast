@@ -4,6 +4,7 @@ with the same answers as `related()` row by row."""
 import re
 from collections.abc import Generator
 from contextlib import contextmanager
+from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
@@ -251,6 +252,32 @@ async def test_has_many_single_parent_is_one_bounded_select(database: Database) 
     (sql,) = statements
     assert bounds_in(sql) == 1
     assert "UNION" not in sql.upper() and "ROW_NUMBER" not in sql.upper()
+
+
+@pytest.mark.parametrize("parents", [1, 3])
+async def test_has_many_rows_keep_their_column_types(database: Database, parents: int) -> None:
+    # A single parent (one bounded select) and a chunk (UNION ALL) both load through the same result
+    # processing as `related()`: Decimal stays Decimal, a timestamp stays a datetime.
+    org = await make_org("one")
+    (c1,) = await make_customers(org, ["Ada"])
+    order_ids = await make_orders(org, [c1] * parents)
+    for order_id in order_ids:
+        async with context(actor=SYSTEM, org=org):
+            await OrderItem(order_id=order_id, sku="A", quantity=2, unit_price=Decimal("1.50")).save()
+    # Separate contexts (sessions): the identity map would otherwise hand back rows `related()` loaded.
+    async with context(actor=SYSTEM, org=org):
+        got = await load_related(await load_orders(order_ids), "items")
+    async with context(actor=SYSTEM, org=org):
+        expected = [await o.related("items") for o in await load_orders(order_ids)]
+    items = [item for group in got for item in group]
+    assert len(items) == parents
+    for item in items:
+        assert isinstance(item.unit_price, Decimal) and item.unit_price == Decimal("1.50")
+        assert isinstance(item.created_at, datetime)
+        assert isinstance(item.quantity, int)
+    assert [[(i.unit_price, i.created_at) for i in g] for g in got] == [
+        [(i.unit_price, i.created_at) for i in g] for g in expected
+    ]
 
 
 async def test_has_many_chunk_is_fifty_parents(database: Database) -> None:

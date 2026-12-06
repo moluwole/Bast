@@ -288,8 +288,9 @@ class InputPlan:
     inert: bool
     """No value of these inputs can be a secret (`inert_inputs`): their JSON dump is the public copy."""
     revealed_by: str | None
-    """The name of a field holding a pydantic secret under a serializer of the developer's own, which
-    may dump it as plain text, where nothing would know to redact it: such inputs are refused."""
+    """The name of a field holding a pydantic secret, or a model with a hidden field, under a serializer
+    of the developer's own, which may dump it as plain text or reshape it, where nothing would know
+    to redact it: such inputs are refused."""
     hidden: frozenset[str]
     """Every hidden name of the action's models: redacted by name wherever the walk cannot tell which
     model a mapping stands for (over-redacting is safe)."""
@@ -300,8 +301,9 @@ class InputPlan:
     """The hidden fields of every class in the input schema (none for a class that is no Model's)."""
     serialized: frozenset[str]
     """The top-level inputs with a serializer of the developer's own anywhere in their schema: it may
-    reorder or reshape what it dumps, so the walk cannot pair it with the validated value by position,
-    and redacts hidden names by name below it (over-redacting is safe)."""
+    reorder or reshape what it dumps, so the walk does not pair it with the validated value by position.
+    No secret type or hidden-field model sits below one (`revealed_by`); one passed in an untyped place
+    is refused when the inputs are split."""
     plain_classes: frozenset[type]
     """The pydantic models in the input schema whose own schema is inert (as `inert_inputs` judges a
     spec's): an instance of one, dumped by its schema, holds no secret, so the walk skips it."""
@@ -483,10 +485,32 @@ _SECRET_SERIALIZERS: Final = frozenset({"_serialize_secret", "_serialize_secret_
 secret as itself in Python mode (pydantic internals, pinned by the serializer tests)."""
 
 
+def _holds_hidden_model(schema: Any, definitions: Mapping[str, Any], seen: set[int]) -> bool:
+    """Whether a core schema names, at any depth (through `definition-ref`s), a class standing for a
+    Model with a hidden field."""
+    if id(schema) in seen:
+        return False
+    seen.add(id(schema))
+    if isinstance(schema, Mapping):
+        node = cast("Mapping[str, Any]", schema)
+        cls = node.get("cls")
+        if isinstance(cls, type) and hidden_names_of_class(cls):
+            return True
+        if node.get("type") == "definition-ref":
+            target = definitions.get(cast(str, node.get("schema_ref")))
+            if target is not None and _holds_hidden_model(target, definitions, seen):
+                return True
+        return any(_holds_hidden_model(value, definitions, seen) for key, value in node.items() if key != "metadata")
+    if isinstance(schema, list | tuple):
+        return any(_holds_hidden_model(item, definitions, seen) for item in cast("list[Any] | tuple[Any, ...]", schema))
+    return False
+
+
 def _revealing_field(schema: Any, definitions: Mapping[str, Any], field: str | None, seen: set[int]) -> str | None:
     """The first field (the innermost field name above it) where a node with a serializer other than
-    pydantic's own holds a pydantic secret: a `field_serializer`, a `PlainSerializer` or a
-    `model_serializer` may dump it as plain text, where the walk sees no secret to redact."""
+    pydantic's own holds a pydantic secret or a model with a hidden field: a `field_serializer`, a
+    `PlainSerializer`, a `WrapSerializer` or a `model_serializer` may dump it as plain text, reorder it
+    or rename its keys, where the walk could neither see nor place what to redact."""
     if id(schema) in seen:
         return None
     seen.add(id(schema))
@@ -498,7 +522,10 @@ def _revealing_field(schema: Any, definitions: Mapping[str, Any], field: str | N
             isinstance(serialization, Mapping)
             and getattr(cast("Mapping[str, Any]", serialization).get("function"), "__name__", None)
             not in _SECRET_SERIALIZERS
-            and _is_secret_type(node, set(), definitions, through_fields=True)
+            and (
+                _is_secret_type(node, set(), definitions, through_fields=True)
+                or _holds_hidden_model(node, definitions, set())
+            )
         ):
             cls = node.get("cls")
             return field or (cls.__name__ if isinstance(cls, type) else "inputs")

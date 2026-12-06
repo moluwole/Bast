@@ -245,6 +245,9 @@ def split_inputs(spec: ActionSpec, validated: BaseModel) -> tuple[dict[str, Any]
 _SECRETS: Final = (Secret, SecretStr, SecretBytes)
 _MISSING: Final = object()
 """In place of the validated value at a place of the dump the walk could not pair with one."""
+_SERIALIZED: Final = object()
+"""In place of the validated value below a serializer of the developer's own, which the walk does not
+pair by position; what it holds was checked when the walk reached it (`_Split._mapping`)."""
 _LEAVES: Final = frozenset({str, int, float, bool, type(None)})
 _NOTHING: Final[frozenset[str]] = frozenset()
 
@@ -300,7 +303,7 @@ class _Split:
     def _check_dumped(self, value: Any, python: Any) -> None:
         """Refuse a validated value holding more secrets than its dump: a serializer of the developer's
         own turned one into plain text, so nothing here would know to redact it."""
-        if value is not _MISSING and _held_secrets(value, set()) > _count_secrets(python):
+        if value is not _MISSING and value is not _SERIALIZED and _held_secrets(value, set()) > _count_secrets(python):
             self.unrevealable = True
 
     def _remember(self, text: Any) -> None:
@@ -316,9 +319,12 @@ class _Split:
         children, hidden, by_name = self._children(value, source)
         if value is self.root and self.plan.serialized and not by_name:
             for index, name in enumerate(source):
-                if name in self.plan.serialized:  # below a serializer of the developer's own: by name
-                    self._check_dumped(children[index], source[name])
-                    children[index] = _MISSING
+                if name in self.plan.serialized:  # below a serializer of the developer's own
+                    child = children[index]
+                    self._check_dumped(child, source[name])
+                    if _holds_hidden(child, self.plan.by_class, set()):  # it may reshape what it dumps
+                        self.unrevealable = True
+                    children[index] = _SERIALIZED
         if len(source) != len(target) or (not isinstance(value, BaseModel) and not _paired(source, target)):
             # pairing is impossible (keys that collide as JSON text, a serializer's own shape): a secret,
             # or a hidden-named value, below it is refused rather than left unredacted (a model's keys are
@@ -369,10 +375,12 @@ class _Split:
         if type(value) is dict or isinstance(value, Mapping):
             if len(value) == len(source):  # pyright: ignore[reportUnknownArgumentType]
                 return list(value.values()), _NOTHING, False  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]
-        elif value is not _MISSING and is_dataclass(value):
+        elif value is not _MISSING and value is not _SERIALIZED and is_dataclass(value):
             children = [getattr(value, name, _MISSING) if isinstance(name, str) else _MISSING for name in source]
             return children, _NOTHING, False
         self._check_dumped(value, source)
+        if value is _SERIALIZED:  # checked to hold no hidden-field model: nothing to redact by name
+            return [_SERIALIZED] * len(source), _NOTHING, False
         return [_MISSING] * len(source), self.plan.hidden, True
 
     def _model_children(
@@ -407,7 +415,7 @@ class _Split:
             children: Any = cast(Any, value)
         else:
             self._check_dumped(value, items)
-            children = [_MISSING] * len(items)
+            children = [_SERIALIZED if value is _SERIALIZED else _MISSING] * len(items)
         full = public = values
         for index, (item, child, dumped) in enumerate(zip(items, children, values, strict=True)):
             if type(item) in _LEAVES and type(child) in _LEAVES:
@@ -450,6 +458,31 @@ def _named(value: Any, names: frozenset[str]) -> bool:
         )
     if isinstance(value, list | tuple):
         return any(_named(item, names) for item in cast(Iterable[Any], value))
+    return False
+
+
+def _holds_hidden(value: Any, by_class: Mapping[type, frozenset[str]], seen: set[int]) -> bool:
+    """Whether a validated value holds, anywhere, a model with a hidden field whose value is not None."""
+    if type(value) in _LEAVES or value is _MISSING:
+        return False
+    if id(value) in seen:
+        return False
+    seen.add(id(value))
+    if isinstance(value, BaseModel):
+        hidden = by_class.get(type(value))
+        if hidden is None:
+            hidden = hidden_names_of_class(type(value))
+        attributes = value.__dict__
+        if any(attributes.get(name) is not None for name in hidden):
+            return True
+        return _holds_hidden(attributes, by_class, seen) or _holds_hidden(value.__pydantic_extra__ or {}, by_class, seen)
+    if isinstance(value, Mapping):
+        mapping = cast(Mapping[Any, Any], value)
+        return any(_holds_hidden(item, by_class, seen) for item in mapping.values())
+    if isinstance(value, list | tuple | set | frozenset):
+        return any(_holds_hidden(item, by_class, seen) for item in cast(Iterable[Any], value))
+    if is_dataclass(value) and not isinstance(value, type):
+        return any(_holds_hidden(getattr(value, f.name, None), by_class, seen) for f in fields(value))
     return False
 
 

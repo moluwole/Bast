@@ -943,7 +943,7 @@ async def test_a_top_level_input_named_like_a_hidden_field_of_the_jobs_record_mo
     assert PIN not in await stored_text()
 
 
-# --- a serializer of the developer's own: hidden fields below it are redacted by name -------------
+# --- a hidden field or a secret below a serializer of the developer's own is refused --------------
 
 
 class PlainLock(BaseModel):
@@ -953,31 +953,104 @@ class PlainLock(BaseModel):
     pin: str
 
 
+def _below_serializer(shape: str, pad: Any) -> tuple[Any, Any]:
+    """An input type with a serializer of the developer's own over a hidden-field model, and a value."""
+    either: Any = pad | PlainLock
+    shapes: dict[str, tuple[Any, Any]] = {
+        "sorted-dict": (
+            Annotated[dict[str, either], PlainSerializer(lambda d: dict(sorted(d.items())))],
+            {"z": {"label": "a", "pin": PIN}, "a": PlainLock(label="b", pin="1111")},
+        ),
+        "reversed-list": (
+            Annotated[list[either], PlainSerializer(lambda items: list(reversed(items)))],
+            [{"label": "a", "pin": PIN}, PlainLock(label="b", pin="1111")],
+        ),
+        "reversed-tuple": (
+            Annotated[tuple[pad, PlainLock], PlainSerializer(lambda t: list(reversed(t)))],
+            ({"label": "a", "pin": PIN}, PlainLock(label="b", pin="1111")),
+        ),
+        "nested-reversed-list": (
+            dict[str, Annotated[list[pad], PlainSerializer(lambda items: list(reversed(items)))]],
+            {"k": [{"label": "1", "pin": PIN}, {"label": "2", "pin": "other"}]},
+        ),
+        "renamed-keys": (
+            Annotated[dict[str, pad], PlainSerializer(lambda d: {k + "_x": {"p": v.pin} for k, v in d.items()})],
+            {"a": {"label": "l", "pin": PIN}},
+        ),
+        "bare-values": (
+            Annotated[list[pad], PlainSerializer(lambda items: [v.pin for v in items])],
+            [{"label": "l", "pin": PIN}],
+        ),
+        "as-text": (Annotated[pad, PlainSerializer(lambda v: f"pin={v.pin}")], {"label": "l", "pin": PIN}),
+    }  # fmt: skip
+    return shapes[shape]
+
+
+BELOW_SERIALIZER = [
+    "sorted-dict", "reversed-list", "reversed-tuple", "nested-reversed-list", "renamed-keys", "bare-values", "as-text",
+]  # fmt: skip
+
+
 @both_drivers
-@pytest.mark.parametrize("container", ["sorted-dict", "reversed-list"])
-async def test_a_hidden_field_below_a_reordering_serializer_is_never_stored_in_clear(build: Build, container: str) -> None:
+@pytest.mark.parametrize("shape", BELOW_SERIALIZER)
+async def test_a_hidden_field_below_a_serializer_of_your_own_is_refused(build: Build, shape: str) -> None:
     await build()
-    pad_input = shop().PinPadInput
-    either: Any = pad_input | PlainLock
-    seen: list[Any] = []
-    if container == "sorted-dict":
-        shape: Any = Annotated[dict[str, either], PlainSerializer(lambda d: dict(sorted(d.items())))]
-        doors: Any = {"z": {"label": "a", "pin": PIN}, "a": PlainLock(label="b", pin="1111")}
-    else:
-        shape = Annotated[list[either], PlainSerializer(lambda items: list(reversed(items)))]
-        doors = [{"label": "a", "pin": PIN}, PlainLock(label="b", pin="1111")]
+    kind, value = _below_serializer(shape, shop().PinPadInput)
 
     class SetsDoors(Job):
-        """Record the doors."""
+        """Take doors under a serializer of the developer's own."""
 
         policy = "jobs.anyone"
 
-        async def handle(self, ctx: Context, doors: shape) -> None:  # type: ignore[valid-type]
-            seen.append(doors)
+        async def handle(self, ctx: Context, doors: kind) -> None:  # type: ignore[valid-type]
+            return None
 
-    job_id = await SetsDoors.dispatch(doors=doors)
-    await assert_nowhere(PIN)
-    assert (await stored_envelope(job_id)).sealed is not None
+    with pytest.raises(InvalidInput, match="cannot be queued") as raised:
+        await SetsDoors.dispatch(doors=value)
+    assert PIN not in str(raised.value)
+    assert await nothing_stored()
+
+
+@both_drivers
+async def test_a_hidden_model_an_untyped_field_holds_below_a_serializer_of_your_own_is_refused(build: Build) -> None:
+    await build()
+    pad_input = shop().PinPadInput
+
+    class SetsAnything(Job):
+        """Take anything, dumped as text."""
+
+        policy = "jobs.anyone"
+
+        async def handle(self, ctx: Context, thing: Annotated[Any, PlainSerializer(lambda v: repr(v))]) -> None:
+            return None
+
+    with pytest.raises(InvalidInput, match="cannot be queued") as raised:
+        await SetsAnything.dispatch(thing=[pad_input(label="l", pin=PIN)])
+    assert PIN not in str(raised.value)
+    assert await nothing_stored()
+
+
+@both_drivers
+async def test_a_plain_input_below_a_serializer_of_your_own_still_queues(build: Build) -> None:
+    await build()
+    seen: list[Any] = []
+
+    class SetsLocks(Job):
+        """Take plain locks, sorted when dumped."""
+
+        policy = "jobs.anyone"
+
+        async def handle(
+            self, ctx: Context, locks: Annotated[dict[str, PlainLock], PlainSerializer(lambda d: dict(sorted(d.items())))],
+            api: SecretStr,
+        ) -> None:  # fmt: skip
+            seen.append(sorted(locks))
+
+    job_id = await SetsLocks.dispatch(locks={"z": {"label": "a", "pin": "1111"}}, api="LEAK-API")
+    envelope = await stored_envelope(job_id)
+    assert envelope.sealed is not None and envelope.inputs == {"locks": {"z": {"label": "a", "pin": "1111"}}, "api": "[redacted]"}
+    assert await run_pending() == 1
+    assert seen == [["z"]]
 
 
 async def test_a_secret_an_untyped_field_holds_under_a_renaming_model_serializer_is_refused(build: Build) -> None:

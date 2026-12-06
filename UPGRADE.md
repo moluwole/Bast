@@ -17,7 +17,7 @@ the [quickstart](docs/quickstart.md) shows.
 
 ### Cross-site requests without credentials are refused
 
-**Likelihood of impact: low.** A cross-site guard is now on by default. It refuses a state-changing
+**Likelihood of impact: medium.** A cross-site guard is now on by default. It refuses a state-changing
 request (any method but `GET`, `HEAD` and `OPTIONS`) to the REST, GraphQL and storage doors that a browser
 marks as sent from another site and that carries no `Authorization` or `X-API-Key` header. Before, such a
 request reached the action: a plain HTML form on another site that posts to a public action, or a `fetch`
@@ -30,9 +30,11 @@ are unaffected, and so are `/mcp`, `/health` and routes outside the doors. A pag
 
 - **A partner site's pages call your public actions without credentials:** list its origin in
   `CSRF_TRUSTED_ORIGINS`, such as `CSRF_TRUSTED_ORIGINS=https://partner.example.com`.
-- **You use `CORS_ALLOWED_ORIGINS=*`:** a lone `*` trusts no origin. A page on another site that signs in,
-  registers or uploads to a storage link without credentials is now refused; list its origin in
-  `CSRF_TRUSTED_ORIGINS`.
+- **You use `CORS_ALLOWED_ORIGINS=*` with a browser front end:** a lone `*` trusts no origin. A front end
+  on another origin that calls a public action without a token (sign-in, registration, password reset, an
+  upload to a storage link) now gets a `403`. Fix it by listing the front end's origin in
+  `CORS_ALLOWED_ORIGINS` or in `CSRF_TRUSTED_ORIGINS`, such as
+  `CSRF_TRUSTED_ORIGINS=https://app.example.com`.
 - **To keep the old behaviour:** set `CSRF_PROTECTION=false`.
 
 See [Refuse cross-site requests (CSRF)](docs/how-to/csrf.md).

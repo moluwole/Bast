@@ -42,7 +42,7 @@ settings in your own code, call `bast.settings.get_settings()`.
 | `APP_KEY_PREVIOUS` | secret text | none | `auth`, `jobs`, `mail`, `storage` | Retired keys, comma-separated, most recent first, each at least 32 bytes and listed once. Only verify and decrypt. Needs `APP_KEY`. `panther key:rotate` fills it. Remove a key yourself once nothing it signed is still needed |
 | `DEBUG` | true or false | `false` | GraphQL | Local development. Turns on the GraphiQL playground at `GET /graphql` unless `GRAPHQL_IDE` says otherwise. `panther new` sets it to `true` in the project's `.env` (not in `.env.example`). Keep it off in production |
 | `TRUSTED_PROXIES` | comma-separated addresses or CIDR ranges | empty | `rate_limits` | Reverse proxies whose `X-Forwarded-For` header Bast believes when it works out the client address. Empty: the socket peer is the client |
-| `APP_URL` | text | `http://127.0.0.1:8000` | `storage` | Where the app is reached. Local disks' download and upload links point here. Its origin is the only one the AI tool door accepts, and one the [cross-site guard](../how-to/csrf.md) trusts. An absolute `http` or `https` URL with a host and no query or fragment |
+| `APP_URL` | text | `http://127.0.0.1:8000` | `storage`, `mcp`, the cross-site guard (every app), `bast.testing`'s client | Where the app is reached. Local disks' download and upload links point here. Its origin is the only `Origin` the AI tool door accepts, and one the [cross-site guard](../how-to/csrf.md) trusts. The test client sends requests to its scheme and host. An absolute `http` or `https` URL with a host and no query or fragment |
 
 ## Database
 

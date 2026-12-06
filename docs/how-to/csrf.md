@@ -120,9 +120,20 @@ A lone `*` is refused too. Trusting every origin is the same as turning the guar
 (below).
 
 You do not need to list an origin that is already in `CORS_ALLOWED_ORIGINS` as an exact origin or a
-pattern: the guard trusts those. It does not trust `CORS_ALLOWED_ORIGINS=*`. With `*`, a page on another
-site that calls a public action without credentials, such as sign-in or registration, or that uploads to
-a storage link, is refused. List that page's origin in `CSRF_TRUSTED_ORIGINS`.
+pattern: the guard trusts those. It does not trust `CORS_ALLOWED_ORIGINS=*`.
+
+### A front end with `CORS_ALLOWED_ORIGINS=*`
+
+With `*`, a front end on another origin that calls a public action without a token is refused with a
+`403`. Sign-in, registration and password reset are public actions, and so is an upload to a storage
+link. To fix it, list the front end's origin in `CORS_ALLOWED_ORIGINS` or in `CSRF_TRUSTED_ORIGINS`:
+
+```sh
+CORS_ALLOWED_ORIGINS=https://app.example.com
+# or keep * for reading, and trust the front end for state-changing requests
+CORS_ALLOWED_ORIGINS=*
+CSRF_TRUSTED_ORIGINS=https://app.example.com
+```
 
 Restart the app after you change either setting.
 
@@ -144,22 +155,41 @@ a public action, and the action ran. A plain HTML form that posts to your app, o
 
 Servers, CLIs, AI clients, pages on the app's own origin and callers that send a bearer token or an API
 key are unaffected. To let a partner site's pages call your public actions, list its origin in
-`CSRF_TRUSTED_ORIGINS`. See the [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
+`CSRF_TRUSTED_ORIGINS`. An app with `CORS_ALLOWED_ORIGINS=*` whose front end calls sign-in, registration
+or password reset without a token is affected: list the front end's origin in `CORS_ALLOWED_ORIGINS` or
+`CSRF_TRUSTED_ORIGINS` ([how](#a-front-end-with-cors_allowed_origins)). See the [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
 
 ## Verify it
 
+This app has one public action, `Subscribe` (`policy = "public"`), served at `POST /api/subscribe`.
 Send a request the way a page on another site would:
 
 ```sh
-curl -si -X POST https://api.example.com/api/notes \
+curl -si -X POST http://127.0.0.1:8000/api/subscribe \
   -H "Origin: https://evil.example" \
   -H "Sec-Fetch-Site: cross-site" \
   -H "Content-Type: application/json" \
-  -d '{"title": "x"}'
+  -d '{"email": "ada@example.com"}'
 ```
 
-Expect `403` with the message `Cross-site request refused`. Send it again without the `Origin` and
-`Sec-Fetch-Site` headers, as a server would: the guard lets it through, and the action decides as usual.
+The guard refuses it, and the action does not run:
+
+```text
+HTTP/1.1 403 Forbidden
+content-type: application/json
+
+{"error":{"code":"forbidden","message":"Cross-site request refused","details":null}}
+```
+
+Send it again without the `Origin` and `Sec-Fetch-Site` headers, as a server would. The guard lets it
+through, and the action runs:
+
+```text
+HTTP/1.1 200 OK
+content-type: application/json
+
+{"subscribed":"ada@example.com"}
+```
 
 ## Troubleshooting
 
@@ -167,7 +197,7 @@ Expect `403` with the message `Cross-site request refused`. Send it again withou
 |---|---|
 | `403` `Cross-site request refused` from a page on another origin | The page sends no credential header and its origin is not trusted. Add it to `CORS_ALLOWED_ORIGINS` (if it also needs to read responses) or to `CSRF_TRUSTED_ORIGINS`. |
 | `403` `Cross-site request refused` from your own page, in an older browser | The browser sends `Origin` but not `Sec-Fetch-Site`, and `APP_URL` is not your page's origin. Set `APP_URL` to the address the app is served at. |
-| `403` `Cross-site request refused` with `CORS_ALLOWED_ORIGINS=*` | A lone `*` trusts no origin. List the page's origin in `CSRF_TRUSTED_ORIGINS`. |
+| `403` `Cross-site request refused` with `CORS_ALLOWED_ORIGINS=*` | A lone `*` trusts no origin. List the front end's origin in `CORS_ALLOWED_ORIGINS` or `CSRF_TRUSTED_ORIGINS` ([how](#a-front-end-with-cors_allowed_origins)). |
 | The app stops at start-up with `CSRF_TRUSTED_ORIGINS entry ... is not valid` | An entry is in a form start-up refuses, or is `*`. |
 | `403` `Origin not allowed` from `/mcp` | That is the AI tool door's own check, not this guard. It accepts only the origin of `APP_URL`. |
 

@@ -160,11 +160,12 @@ List the members, oldest membership first:
 
 ```sh
 curl -s -X POST localhost:8000/api/auth/members/list -H "Authorization: Bearer $TOKEN" -H "X-Organization: 1"
-# [{"user_id": 1, "name": "Ada", "email": "ada@example.com", "role": "owner", "joined_at": "2026-12-04T23:44:30.535856+00:00"}, ...]
+# [{"user_id": 1, "name": "Ada", "email": "ada@example.com", "role": "owner", "joined_at": "2026-12-04T23:44:30.535856Z"}, ...]
 ```
 
 Each entry has the user's `user_id`, `name`, `email`, the `role` they hold in this organization and when
-they joined (`joined_at`). Nothing else of the account is returned.
+they joined (`joined_at`). Nothing else of the account is returned. Listing is
+[audited](audit.md) although it only reads, because it returns every member's email address.
 
 Remove a member by their `user_id`:
 
@@ -178,20 +179,39 @@ Who can remove whom:
 
 - An **owner** can remove anyone except the last owner. An organization always keeps at least one owner,
   even when two owners remove each other at the same moment.
-- An **admin** can remove anyone except an owner.
-- **Nobody can remove themselves.** Leaving an organization voluntarily is not supported yet.
+- An **admin** can remove anyone except an owner. As with granting a role, that includes
+  any role your app defines and ranks above `admin`: guard such a role with your own policy.
+- **No user can remove themselves.** Leaving an organization voluntarily is not supported yet.
+- An **API key** with the `owner` or `admin` role passes `members.manage` too, and follows the same
+  rules: an admin key can remove anyone but an owner, and an owner key can remove an owner, though not
+  the last one. A key has no user id, so the rule about removing yourself does not apply to it. A leaked
+  admin key can therefore remove people and read every member's email address: give keys the lowest
+  role that works, and [revoke](../how-to/api-keys-and-roles.md#revoke-or-rotate-an-api-key) a leaked one.
 
 What removal does:
 
 - The membership row is deleted. That is the whole cut-off. The person loses access to this organization on
-  their next request, on REST, GraphQL and MCP, in queued jobs they started, and with their personal MCP
-  tokens. They are not signed out.
+  their next request, on REST, GraphQL and MCP, on the next attempt of a queued job they started, and on
+  the next call with a personal MCP token. They are not signed out. A request or job attempt that is
+  already running when the membership is deleted finishes with the old role.
 - Their account, their sessions and their memberships in other organizations are untouched.
 - Their personal MCP tokens in this organization are deleted ([MCP tokens](mcp-tokens.md#what-cuts-a-token-off)).
-- Invitations to their email address in this organization that were never accepted are cancelled, expired
-  or not, so an old invitation cannot bring them back. Accepted invitations stay as history.
+- Invitations to their current email address in this organization that were never accepted are
+  cancelled, expired or not. Accepted invitations stay as history. No other invitation is cancelled.
 - API keys stay. They belong to the organization, not to a person, and record no creator. Revoke any a
   removed member knew ([manage API keys](../how-to/api-keys-and-roles.md#revoke-or-rotate-an-api-key)).
+- The event `member.removed` is raised after the removal commits, with the payload
+  `{"organization_id": 1, "user_id": 2, "role": "admin"}`. The [audit](audit.md) entry records only the
+  `user_id` sent and the membership is gone, so the event is where the role that was removed survives:
+  [handle it](events.md) to keep a record of it.
+
+!!! warning "A removed owner or admin can come back through an invitation they issued"
+    Removal cancels only the unaccepted invitations to the member's current address in this organization.
+    Invitations do not record who sent them, so any the removed person issued while an owner or admin (to
+    another mailbox of theirs, say), or that went to another address of theirs, stay valid until they
+    expire, up to seven days later. Bast has no action yet to list or revoke invitations. If you remove
+    someone you do not trust, check the `invitations` table for recent unaccepted rows in the organization
+    and delete the ones you did not expect.
 
 | Message | Status | Cause |
 |---|---|---|

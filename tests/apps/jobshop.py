@@ -1,14 +1,18 @@
 """Jobs and the actions that queue them (tests/jobs/): what each run saw, kept in `runs`.
 
-It declares no models of its own (`TouchUser` takes the framework's `User`), so a test can evict it from `sys.modules` and build a fresh app:
-importing it again registers its policies, actions and jobs, with empty `runs` and `controls`.
+Its one model, `PinPad`, is there for a job that takes a hidden field (`SetsPin`). The app is built
+with the `fresh_process` fixture, so a test can evict this module from `sys.modules` and build a fresh
+app: importing it again registers its model, policies, actions and jobs, with empty `runs` and `controls`.
 """
 
 import asyncio
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from bast import Action, Context, Job, policy
+from pydantic import BaseModel, SecretBytes, SecretStr
+
+from bast import Action, Context, Job, Model, policy
+from bast import field as model_field
 from bast._context import Actor, Via
 from bast.auth import User
 from bast.errors import InvalidInput, NotFound, NotRetryable, PolicyDenied
@@ -26,7 +30,7 @@ class Run:
 @dataclass
 class Controls:
     failures: int = 0
-    """How many more runs of `Flaky` fail."""
+    """How many more runs of `Flaky` (or `FlakySecret`) fail."""
     reached: asyncio.Event = field(default_factory=asyncio.Event)
     release: asyncio.Event = field(default_factory=asyncio.Event)
 
@@ -250,3 +254,74 @@ class StoreNote(Job):
         from bast.storage import disk
 
         await disk().put(f"notes/{label}.txt", label.encode())
+
+
+class PinPad(Model):
+    """A model with a write-only hidden field, for `SetsPin`."""
+
+    label: str
+    pin: str = model_field(hidden=True, read_only=False)
+
+    class Meta:
+        global_model = True
+
+
+if TYPE_CHECKING:  # generated at runtime: the type checker sees a plain pydantic model
+    PinPadInput = BaseModel
+else:
+    PinPadInput = PinPad.input_model()
+
+
+class UsesApiKey(Job):
+    """Record the API key it was given (a SecretStr input)."""
+
+    policy = "jobs.anyone"
+
+    async def handle(self, ctx: Context, api_key: SecretStr, label: str) -> None:
+        runs.append(
+            Run("uses_api_key", ctx.actor, ctx.organization_id, ctx.via, {"api_key": api_key.get_secret_value(), "label": label})
+        )
+
+
+class UsesToken(Job):
+    """Record the token it was given (a SecretBytes input)."""
+
+    policy = "jobs.anyone"
+
+    async def handle(self, ctx: Context, token: SecretBytes) -> None:
+        runs.append(Run("uses_token", ctx.actor, ctx.organization_id, ctx.via, {"token": token.get_secret_value()}))
+
+
+class SetsPin(Job):
+    """Record the pin it was given (a hidden field of a model input)."""
+
+    policy = "jobs.anyone"
+
+    async def handle(self, ctx: Context, pad: PinPadInput) -> None:
+        pin: str = getattr(pad, "pin")
+        runs.append(Run("sets_pin", ctx.actor, ctx.organization_id, ctx.via, {"pin": pin}))
+
+
+class FlakySecret(Job):
+    """Fail while `controls.failures` is above zero, then record the SecretStr it was given."""
+
+    policy = "jobs.anyone"
+    retries = 3
+    backoff = 5.0
+
+    async def handle(self, ctx: Context, api_key: SecretStr) -> None:
+        if controls.failures > 0:
+            controls.failures -= 1
+            raise RuntimeError("a failure before the key is used")
+        runs.append(Run("flaky_secret", ctx.actor, ctx.organization_id, ctx.via, {"api_key": api_key.get_secret_value()}))
+
+
+class AlwaysFailsWithSecret(Job):
+    """Always fail, holding a SecretStr input."""
+
+    policy = "jobs.anyone"
+    retries = 0
+    backoff = 0
+
+    async def handle(self, ctx: Context, api_key: SecretStr) -> None:
+        raise RuntimeError("failed")

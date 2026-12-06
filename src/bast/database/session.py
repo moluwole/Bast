@@ -451,13 +451,24 @@ _DIALECT_CONTROL: Final = frozenset({"IF @@TRANCOUNT = 0 BEGIN TRANSACTION"})
 """Statements a dialect itself sends around a savepoint (SQL Server's, before `SAVE TRANSACTION`)."""
 
 
+_LONG_STATEMENT: Final = 1024
+"""Statements longer than this, compiled by SQLAlchemy, are read in their compiled form. It differs
+from the text sent only by expanded parameters, unless an app's own `before_cursor_execute`
+listener (`retval=True`) rewrites the text: app code, trusted as the app's own SQL is."""
+
+
 def _statement_writes(statement: str, context: DefaultExecutionContext | None, dialect: str) -> bool:
     if context is not None:
         if context.isinsert or context.isupdate or context.isdelete or context.isddl:
             return True
         compiled = context.compiled
-        if compiled is not None and isinstance(compiled.statement, _TRANSACTION_CONTROL):
-            return False
+        if compiled is not None:
+            if isinstance(compiled.statement, _TRANSACTION_CONTROL):
+                return False
+            if len(statement) > _LONG_STATEMENT and compiled.string:
+                # An `IN` expanded at execution: a new long text per list size, never cached. Its
+                # compiled form (`POSTCOMPILE` placeholders) is one per shape and says the same.
+                statement = compiled.string
     return statement not in _DIALECT_CONTROL and is_write_sql(statement, dialect)
 
 

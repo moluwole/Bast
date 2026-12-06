@@ -492,3 +492,24 @@ async def test_a_read_only_context_cannot_end_its_own_transaction(countries: str
             conn = await ctx.session.connection()
             await conn.exec_driver_sql(escape)
 
+
+
+async def test_a_long_expanded_in_list_is_read_by_its_compiled_shape(
+    countries: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`IN` expanded at execution makes a new, long text per list size: the statement's compiled
+    form (one per shape, short, cached) is what is read."""
+    from bast.database import session as session_module
+
+    seen: list[int] = []
+    real = session_module.is_write_sql
+
+    def spy(sql: str, dialect: str) -> bool:
+        seen.append(len(sql))
+        return real(sql, dialect)
+
+    monkeypatch.setattr(session_module, "is_write_sql", spy)
+    async with _read_only() as ctx:
+        rows = (await ctx.session.execute(select(Country).where(Country.id.in_(range(1, 2001))))).scalars().all()
+    assert [row.name for row in rows] == ["Ghana"]
+    assert seen and max(seen) < 1000

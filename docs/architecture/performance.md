@@ -26,7 +26,7 @@ checks that both apps return the same status and body and leave the same rows be
 | 6 | + jobs | the same, and the approve also queues a `notify_customer` job |
 
 The code is in [`bench/ladder`](https://github.com/moluwole/Bast/tree/main/bench/ladder). The run command
-is `python -m bench.ladder.run --runs 3 --duration 15 --connections 64` (it needs Docker). `--rungs 6` runs rung 6 alone and `--jobs N` sets how many jobs fill the queue (10 000 by default).
+is `python -m bench.ladder.run --runs 3 --duration 15 --connections 64` (it needs Docker). `--rungs 6` runs rung 6 alone and `--jobs N` sets how many approve requests fill the queue for each job measurement (10 000 by default); the jobs queued are the 2xx subset, about 0.3% fewer.
 
 ### Conditions
 
@@ -36,7 +36,7 @@ is `python -m bench.ladder.run --runs 3 --duration 15 --connections 64` (it need
   app share the VM's CPUs. Absolute numbers are that VM's. The comparison between the two apps, run on
   the same data in the same VM, is the point.
 - Each app runs under Granian with **one worker**. 64 connections, 15 seconds per endpoint, after a
-  5-second warm-up. Each figure is the median of three runs, and the order of the apps rotates between
+  5-second warm-up. Each figure is the median of three runs (five at rung 6), and the order of the apps rotates between
   runs.
 - Runs in the VM vary by about 20% (its vCPUs land on faster or slower cores). Differences of a few
   percent are noise.
@@ -118,21 +118,26 @@ four at once in one process (`--concurrency 4`, Celery `--pool threads --concurr
 does the same work as Bast's job pipeline, apart from five Bast guarantees it does not mirror (listed in
 `RESULTS.md`).
 
-Result, one run, medians of three, ratios Bast divided by Celery or FastAPI:
+Result, one run, medians of five, ratios Bast divided by FastAPI or Celery. The order of the two worker rows
+rotates per run, so a slow spell does not land on the same row each time.
 
 | Row | Bast | FastAPI + Celery | Ratio |
 |---|---:|---:|---:|
-| Approve, requests per second | 349 | 354 | 0.99 |
-| Approve, p99 (ms) | 1,130.2 | 1,101.1 | 1.03 |
-| Jobs per second, one at a time | 280 | 304 | 0.92 |
-| Jobs per second, four at once | 228 | 465 | 0.49 |
+| Approve, requests per second | 517 | 475 | 1.09 |
+| Approve, p99 (ms) | 323.4 | 422.1 | 0.77 |
+| Jobs per second, one at a time | 401 | 514 | 0.78 |
+| Jobs per second, four at once | 653 | 583 | 1.12 |
+| Worker CPU per job, one at a time (ms) | 1.88 | 1.29 | 1.45 |
+| Worker CPU per job, four at once (ms) | 1.58 | 2.19 | 0.72 |
 
-**Bast is not ahead on any rung 6 row.** The approve request is about level. The job worker is behind, and
-at four at once it is about half of Celery's rate. Bast's worker is slower at four at once than at one
-(228 against 280 jobs per second) while Celery's is faster (465 against 304); this run does not say why. The
-runs spread widely (the four-at-once runs of Bast were 445, 191 and 228 jobs per second, and p99 moved
-between 387 and 2,501 ms), so treat the ratios as indicative. The numbers, the noise, and what the Celery
-twin does and does not do per job are in
+Bast is ahead on the approve request (both measures) and on four jobs at once, and **behind on one job at a
+time**. Its worker spends more CPU per job than Celery's at one at a time; that is the lead for work on the
+job engine. CPU per job includes the worker's start-up and rises when the machine is contended. The runs spread
+widely (Bast one at a time made between 277 and 476 jobs per second), on one laptop VM shared with other
+sessions, so treat the ratios as indicative. The approve numbers are far from rung 5's recorded run, which was a
+different run under different load; they do not measure the cost of queueing, and a same-session `--rungs 5-6`
+run to do that has not been made. Celery keeps its default prefetch, which slightly favours its throughput.
+The numbers, the noise, and what the Celery twin does and does not do per job are in
 [`bench/RESULTS.md`](https://github.com/moluwole/Bast/blob/main/bench/RESULTS.md) under "Rung 6: a queued
 job". The headline table and the "numbers after those changes" above do not include rung 6: it was run
 separately.

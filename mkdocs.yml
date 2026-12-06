@@ -42,6 +42,7 @@ nav:
       - Scheduling: features/scheduling.md
       - Mail: features/mail.md
       - Rate limiting: features/rate-limiting.md
+      - Cache: features/cache.md
       - Storage: features/storage.md
       - Middleware: features/middleware.md
       - MCP (AI tools): features/mcp.md

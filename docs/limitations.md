@@ -4,7 +4,7 @@ Bast 2 is a first release. Know these before you depend on it. The list is group
 each limit. What Bast does not have at all (sessions, OAuth, WebSockets and the
 rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that exist but have an edge.
 
-- Ten features exist (`observability`, `database`, `auth`, `organizations`, `audit`, `jobs`, `mail`, `storage`, `mcp`, `rate_limits`).
+- Eleven features exist (`observability`, `database`, `auth`, `organizations`, `audit`, `jobs`, `mail`, `storage`, `mcp`, `rate_limits`, `cache`).
   Notifications and reports are planned, not built.
 - The `mcp` tool door has no approval step (a mutating tool runs straight away), serves tools only (no resources
   or prompts), and has no OAuth sign-in for MCP clients yet: see [MCP](features/mcp.md#not-built-yet) and
@@ -159,6 +159,11 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
 - With no peer address (a server on a unix socket behind a proxy), every client counts as one address and a
   per-address limit applies site-wide. Connect the proxy over TCP.
 - The Redis key prefix of the rate limiter is fixed (`bast:rl:`): give each app its own Redis database.
+- The cache ([Cache](features/cache.md)) is opt-in. The memory store is one process: entries and invalidations are
+  not shared between workers, so use Redis in production. Automatic invalidation sees ORM writes, not raw SQL. A
+  store that cannot be reached is a miss, and an invalidation it did not take leaves entries until their TTL.
+  Only reads can be cached, and GraphQL runs an action whose result holds records uncached. It has not been
+  tested on Redis Cluster.
 - CORS is built in and closed by default ([how](how-to/cors.md)). The cross-site guard is built in and on
   by default ([how](how-to/csrf.md)). Action middleware cannot use the
   database, does not run for jobs, and cannot change an action's input or result.

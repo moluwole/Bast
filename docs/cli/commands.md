@@ -15,7 +15,7 @@ run against Bast 2.0.0.dev0 in a scratch project on SQLite, except where a secti
 | Group | Commands |
 |---|---|
 | Project | [`new`](#new), [`generate:key`](#generatekey), [`key:rotate`](#keyrotate) |
-| Starter files | [`create:model`](#createmodel), [`create:action`](#createaction), [`create:policy`](#createpolicy), [`create:mailer`](#createmailer) |
+| Starter files | [`create:model`](#createmodel), [`create:action`](#createaction), [`create:policy`](#createpolicy), [`create:mailer`](#createmailer), [`create:notification`](#createnotification) |
 | Database | [`migration:create`](#migrationcreate), [`migration:run`](#migrationrun), [`migration:rollback`](#migrationrollback), [`migration:reset`](#migrationreset), [`organizations:backfill`](#organizationsbackfill) |
 | Server | [`run`](#run) |
 | Users | [`users:grant`](#usersgrant) |
@@ -40,7 +40,7 @@ that has files in it, a file, or a symbolic link is refused. The project has no 
 `.env` that holds a fresh `APP_KEY` (mode `0600`) and `DEBUG=true` (the local `.env` is for development;
 `DEBUG=true` turns on the GraphiQL playground, see [`run`](#run)), a `.env.example` (with `DEBUG`
 off), a `.gitignore`, `app.py` (with a `create_app(settings)` factory),
-`config/app.py`, empty `models/`, `actions/` and `policies/` packages, and a test setup: `pytest.ini`
+`config/app.py`, empty `models/`, `actions/`, `policies/` and `notifications/` packages (`app.py` lists all four in `modules`), and a test setup: `pytest.ini`
 and a `tests/` package with a `conftest.py` that loads the `bast.testing.pytest` plugin and a passing
 `test_health.py`. Install the test tools with `pip install "bast[sqlite,testing]"` and run
 `python -m pytest`. See [Testing a Bast app](../testing/index.md).
@@ -408,6 +408,39 @@ test passes at once. You replace the body of `send` with real provider calls. It
 registered: call `register_transport` in your app code, or publish a `bast.mail.transports` entry
 point. The comments at the top of the generated file show both. See
 [Write a mail transport](../how-to/mail-transport.md).
+
+## `create:notification`
+
+Write a notification class.
+
+```text
+panther create:notification NAME
+```
+
+| Argument | Meaning |
+|---|---|
+| `NAME` | The class name, such as `InvoicePaid` (`invoice-paid` and `invoice_paid` give the same class). Not `Notification`, `MailContent`, `InAppContent` or `User`: the file imports those names. |
+
+It takes no options. **Needs no feature** to run; the notification is used by the `notifications` feature.
+
+It writes `notifications/<name>.py`, and an empty `notifications/__init__.py` if there is none. If the
+file exists, it writes nothing. The class lists both channels (`mail` and `in_app`) and writes both `to_*`
+methods; delete `"mail"` from `channels` and `to_mail` for an in-app-only notification.
+
+```text
+$ panther create:notification InvoicePaid
+Created notifications/invoice_paid.py
+```
+
+It prints a `WARNING` (and still writes the file) in three cases:
+
+- the `notifications` feature is off in `config/app.py`;
+- the `mail` feature is off, because the generated class sends mail and the app will not start with it;
+- `app.py` does not list `"notifications"` in `modules`, which a project made before the feature existed
+  does not. Add it to `Bast(modules=[...])`, or the file is not imported and the startup check for a mail
+  notification cannot see the class.
+
+See [Notifications](../features/notifications.md).
 
 ## `migration:create`
 

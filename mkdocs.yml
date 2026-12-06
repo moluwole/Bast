@@ -41,6 +41,7 @@ nav:
       - Jobs: features/jobs.md
       - Scheduling: features/scheduling.md
       - Mail: features/mail.md
+      - Notifications: features/notifications.md
       - Rate limiting: features/rate-limiting.md
       - Storage: features/storage.md
       - Middleware: features/middleware.md
@@ -107,6 +108,7 @@ nav:
       - Database: reference/database.md
       - Jobs: reference/jobs.md
       - Mail: reference/mail.md
+      - Notifications: reference/notifications.md
       - Storage: reference/storage.md
       - MCP: reference/mcp.md
       - Testing: reference/testing.md

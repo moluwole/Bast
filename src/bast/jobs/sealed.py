@@ -42,6 +42,9 @@ def _aesgcm() -> Any:
 
 
 def _associated_data(name: str, job_id: str) -> bytes:
+    # The parts are joined with NUL, so a NUL inside one could move the boundary: refuse it.
+    if "\0" in name or "\0" in job_id:
+        raise ValueError("A job's name and id hold no NUL character")
     return _AD_PREFIX + name.encode() + b"\0" + job_id.encode()
 
 
@@ -68,7 +71,8 @@ def unseal(text: str, *, name: str, job_id: str, keys: Sequence[bytes] | None = 
     """The inputs `seal` encrypted for this `name` and `job_id`, opened with the first of `keys` that
     works (default: APP_KEY, then APP_KEY_NEXT, then APP_KEY_PREVIOUS; explicit `keys` replace those).
     ValueError (never quoting `text`) when none opens it: changed, sealed with another APP_KEY, sealed
-    for another job or action, or not sealed inputs at all."""
+    for another job or action, or not sealed inputs at all. ConfigurationError when there is no key to
+    try: no usable APP_KEY, or an empty `keys`."""
     from cryptography.exceptions import InvalidTag
 
     aesgcm = _aesgcm()

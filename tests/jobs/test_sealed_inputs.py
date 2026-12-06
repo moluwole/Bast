@@ -1,6 +1,7 @@
 """Sealed job inputs: secrets encrypted with a key from APP_KEY (rotation as for sealed mail), and the
 envelope's `sealed` field, which is signed with the rest and absent when a job has no secret."""
 
+import base64
 import json
 from dataclasses import replace
 from typing import Any
@@ -123,3 +124,85 @@ def test_from_dict_rejects_unknown_field_and_non_str_sealed() -> None:
         Envelope.from_dict({**data, "sealed": 5})
     with pytest.raises(ValueError):
         Envelope.from_dict({**data, "sealed": None})
+
+
+# --- review fixes -----------------------------------------------------------------------------------
+
+
+def test_ciphertext_is_not_in_the_envelope_repr() -> None:
+    use_keys(OLD)
+    text = seal(SECRETS, name="shop.ship", job_id="job-1")
+    assert text not in repr(envelope(sealed=text))
+
+
+def test_persisted_key_label_and_associated_data_are_pinned() -> None:
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    from bast.keys import key_from
+
+    use_keys(OLD)
+    raw = base64.b64decode(seal(SECRETS, name="a", job_id="1"))
+    key = key_from(OLD, b"bast.jobs.sealed")
+    plaintext = AESGCM(key).decrypt(raw[:12], raw[12:], b"bast.jobs.inputs\0" + b"a" + b"\0" + b"1")
+    assert json.loads(plaintext) == SECRETS
+
+
+@pytest.mark.parametrize("bad", [{"name": "a\0b", "job_id": "1"}, {"name": "a", "job_id": "1\0"}])
+def test_seal_and_unseal_reject_nul_in_name_or_job_id(bad: dict[str, str]) -> None:
+    use_keys(OLD)
+    text = seal(SECRETS, name="a", job_id="1")
+    with pytest.raises(ValueError):
+        seal(SECRETS, **bad)
+    with pytest.raises(ValueError):
+        unseal(text, **bad)
+
+
+def test_unseal_refuses_a_tampered_byte() -> None:
+    use_keys(OLD)
+    raw = bytearray(base64.b64decode(seal(SECRETS, name="a", job_id="1")))
+    raw[-1] ^= 1
+    with pytest.raises(ValueError):
+        unseal(base64.b64encode(bytes(raw)).decode(), name="a", job_id="1")
+
+
+@pytest.mark.parametrize("text", ["not base64!", "AAAA"])
+def test_unseal_refuses_invalid_base64_and_too_short(text: str) -> None:
+    use_keys(OLD)
+    with pytest.raises(ValueError) as caught:
+        unseal(text, name="a", job_id="1")
+    assert text not in str(caught.value)
+
+
+def test_unseal_refuses_plaintext_that_is_not_a_mapping() -> None:
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    from bast.keys import key_from
+
+    use_keys(OLD)
+    nonce = b"\0" * 12
+    ad = b"bast.jobs.inputs\0a\0" + b"1"
+    text = base64.b64encode(nonce + AESGCM(key_from(OLD, b"bast.jobs.sealed")).encrypt(nonce, b"[1,2]", ad)).decode()
+    with pytest.raises(ValueError):
+        unseal(text, name="a", job_id="1")
+
+
+def test_two_seals_of_the_same_inputs_differ() -> None:
+    use_keys(OLD)
+    assert seal(SECRETS, name="a", job_id="1") != seal(SECRETS, name="a", job_id="1")
+
+
+def test_too_short_app_key_is_configuration_error() -> None:
+    use_keys(OLD)
+    text = seal(SECRETS, name="a", job_id="1")
+    use_keys("too-short")
+    with pytest.raises(ConfigurationError):
+        seal(SECRETS, name="a", job_id="1")
+    with pytest.raises(ConfigurationError):
+        unseal(text, name="a", job_id="1")
+
+
+def test_unseal_with_empty_explicit_keys_is_configuration_error() -> None:
+    use_keys(OLD)
+    text = seal(SECRETS, name="a", job_id="1")
+    with pytest.raises(ConfigurationError):
+        unseal(text, name="a", job_id="1", keys=[])

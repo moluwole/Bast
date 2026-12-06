@@ -34,7 +34,7 @@ import hashlib
 import hmac
 import json
 import math
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any, Final, Literal
 
 from bast.actors import ActorRef
@@ -85,7 +85,7 @@ class Envelope:
     attempt: int = 0
     delivery: int = 0
     signature: str | None = None
-    sealed: str | None = None
+    sealed: str | None = field(default=None, repr=False)  # ciphertext: never in a repr or a log line
 
     def __post_init__(self) -> None:
         # Times are floats whatever they were given as (`timeout = 600`), so an envelope reads back

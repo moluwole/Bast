@@ -92,3 +92,28 @@ async def test_commit_on_the_joined_request_session(database: Database) -> None:
                 raise RuntimeError("boom")
     async with context(actor=SYSTEM, org=org):
         assert sorted(c.name for c in await Customer.query().get()) == ["Ada"]
+
+
+async def test_a_commit_that_fails_on_a_clean_exit_fails_the_context(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The commit on a clean exit is the last thing that can fail: its error is the context's, nothing
+    it wrote is stored, and its audit entry (`audit_writes`) says "failed" with that error's class."""
+
+    class CommitRefused(Exception):
+        pass
+
+    async def refuse() -> None:
+        raise CommitRefused("the database went away")
+
+    org = await make_org()
+    with pytest.raises(CommitRefused):
+        async with context(actor=SYSTEM, org=org, label="import") as ctx:
+            await Customer(name="Ada", email="ada@example.com").save()
+            monkeypatch.setattr(ctx.session, "commit", refuse)
+    monkeypatch.undo()
+    async with context(actor=SYSTEM, org=org):
+        assert await Customer.query().get() == []
+    async with context(actor=SYSTEM, org=None):
+        [entry] = await AuditEntry.where(action="import").get()
+    assert (entry.outcome, entry.error) == ("failed", "CommitRefused")

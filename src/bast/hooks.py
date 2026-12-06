@@ -34,7 +34,7 @@ The installed hooks are process-wide, like the settings: `install(hooks)` replac
 `get_hooks()` reads them (an empty `Hooks()` until something is installed).
 """
 
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol
@@ -203,10 +203,16 @@ class AuditSink(Protocol):
 
 
 class JobRuntime(Protocol):
-    """What a running job's context reaches (`Context.progress`); the `jobs` feature provides it."""
+    """What a running job's context reaches (`Context.progress`, `Context.chunks`); the `jobs`
+    feature provides it."""
 
     async def progress(self, done: int, total: int | None, note: str | None) -> None:
         """Record how far the running job has got."""
+        ...
+
+    def chunks[T](self, ctx: "Context", rows: Iterable[T] | AsyncIterable[T], size: int) -> AsyncIterator[list[T]]:
+        """`ctx`'s chunked loop over `rows`, `size` rows a batch, each batch committed when the next is
+        asked for (see `bast.jobs.chunks`). ConfigurationError outside the running job's own context."""
         ...
 
 

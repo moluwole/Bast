@@ -84,9 +84,9 @@ daily()           -> 0 0 * * *         monthly()              -> 0 0 1 * *
 
 ### Mistakes stop the app at start-up
 
-A bad entry (an unknown job, a cron that does not parse, an unknown time zone, inputs the job refuses, secret inputs in an app without a usable `APP_KEY`,
-a name used twice, a field of the wrong type such as a helper passed uncalled (`daily` for `daily()`),
-`inputs` that are not a mapping, an `organization` that is not a positive id, or a
+A bad entry (an unknown job, a cron that does not parse, an unknown time zone, inputs the job refuses,
+secret inputs in an app without a usable `APP_KEY`, a name used twice, a field of the wrong type such
+as a helper passed uncalled (`daily` for `daily()`), `inputs` that are not a mapping, an `organization` that is not a positive id, or a
 `per_organization` that is not `True` or `False`) stops the app at start-up with a message naming
 the entry, not at the first fire:
 

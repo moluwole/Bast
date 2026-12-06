@@ -101,7 +101,7 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
   the commit; if Redis is down at that moment the job is lost and the failure is logged. A read-only
   action (`mutates = False`) cannot queue a job that writes (`ConfigurationError`, audited like a
   refused write); it may queue a job that is itself `mutates = False`. Jobs are
-  signed, not encrypted (mail jobs excepted): their inputs sit in Redis as plain JSON, and the status records are not
+  signed, not encrypted (mail jobs and secret inputs excepted, see [secret inputs](features/jobs.md#secret-inputs)): their inputs sit in Redis as plain JSON, and the status records are not
   signed (only the jobs themselves are). Without `APP_KEY` nothing is signed: anyone who can write to Redis can run any job as a system actor with every role, so keep Redis private. A job queued from an event handler runs as the system actor `dispatch` (every role, no organization), not as the user whose action raised the event. `QUEUE_DRIVER=memory` keeps jobs in the process that queued
   them and runs nothing by itself: only `run_pending()` (tests and scripts) runs them. It is not for production, and `panther worker` refuses it. The Redis
   queue needs one Redis or Valkey 7+ server, not a cluster, and the clocks of worker hosts must

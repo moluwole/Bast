@@ -26,11 +26,16 @@ stored exactly as before. See [secret inputs](docs/features/jobs.md#secret-input
 - **A `SecretStr` job input now reaches `handle` as its real value.** Before, it arrived as
   `"**********"`. That was a bug: if a job worked around it, remove the workaround.
 - **Queuing such a job needs `APP_KEY`.** Without a usable one it raises `ConfigurationError` and
-  nothing is queued. A schedule entry with secret inputs is refused at start-up.
+  nothing is queued. Without one, a schedule entry with secret inputs is refused at start-up.
 - **A plain `str` is still stored in clear.** Type a secret parameter as `SecretStr`.
 - **Upgrade workers before, or together with, the processes that queue jobs.** An old worker does not
   know the `sealed` field. It parks a job with sealed inputs as `EnvelopeRejected` and never runs it
-  with `"[redacted]"`. After the upgrade, `panther jobs:retry` queues it again.
+  with `"[redacted]"`. `panther jobs:retry` refuses a job parked as `EnvelopeRejected`. After the
+  upgrade, review it with `panther jobs:reseal JOB_ID`: the Redis driver keeps the envelope as it was
+  queued, so the command can read it, and it queues the job again once you confirm.
+- **Jobs already queued keep their inputs in clear.** A job queued before the upgrade is not sealed
+  afterwards: its inputs stay as they were until it runs. Let the queue drain, or delete and queue
+  those jobs again.
 - **Audit entries** now show `"[redacted]"` for a `SecretStr` input too.
 
 ### SQLite no longer hands out a deleted row's id again

@@ -166,13 +166,13 @@ Next: restart every process (staggered is fine), then run `panther key:reseal`, 
 
 **`--leaked`** replaces the key in one step, for a key that has been exposed. The old key is dropped,
 and so is every key in `APP_KEY_PREVIOUS`: whoever saw `.env` may have seen them too. It prints how many
-it removed, never which. Queued mail was sealed with the leaked key, and resealing it later needs that
-key, so it says so and asks before changing anything. If mail is queued, copy the current `APP_KEY`
+it removed, never which. Queued mail, and the secret inputs of queued jobs, were sealed with the leaked key, and resealing them later needs that
+key, so it says so and asks before changing anything. If mail or such jobs are queued, copy the current `APP_KEY`
 somewhere safe before you answer:
 
 ```text
 $ panther key:rotate --leaked
-Queued mail was sealed with the current APP_KEY: resealing it later (`panther jobs:reseal`) needs that old key, and this replaces it. If mail is queued, copy the current APP_KEY from .env somewhere safe first.
+Queued mail and the secret inputs of queued jobs were sealed with the current APP_KEY: resealing them later (`panther jobs:reseal`) needs that old key, and this replaces it. If mail or jobs with secret inputs are queued, copy the current APP_KEY from .env somewhere safe first.
 Replace APP_KEY now? [y/N]: y
 APP_KEY replaced in .env; the old key was not kept.
 Removed 2 previous keys from APP_KEY_PREVIOUS.
@@ -184,7 +184,7 @@ older keys stay listed:
 
 ```text
 $ panther key:rotate --leaked --keep-previous --yes
-Queued mail was sealed with the current APP_KEY: resealing it later (`panther jobs:reseal`) needs that old key, and this replaces it. If mail is queued, copy the current APP_KEY from .env somewhere safe first.
+Queued mail and the secret inputs of queued jobs were sealed with the current APP_KEY: resealing them later (`panther jobs:reseal`) needs that old key, and this replaces it. If mail or jobs with secret inputs are queued, copy the current APP_KEY from .env somewhere safe first.
 APP_KEY replaced in .env; the old key was not kept.
 Removed 1 previous key from APP_KEY_PREVIOUS.
 Kept 1 previous key in APP_KEY_PREVIOUS: they stay fully trusted (they still verify and decrypt). Keep them only if you are sure they were not exposed; otherwise run `panther key:rotate --leaked` again without --keep-previous.

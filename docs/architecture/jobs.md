@@ -61,7 +61,8 @@ The queue holds an **envelope**: job id, action name, queue, the validated input
   after it checks the signature and before it validates the inputs. If it cannot (no key opens it, or
   it was sealed for another job), the job is parked `failed`, `InvalidInput`, and never runs. An older
   worker does not know the `sealed` field: it parks the envelope as `EnvelopeRejected`, so a job never
-  runs with `"[redacted]"`. Rotation (`key:status`, `key:reseal`, `jobs:reseal`) handles `sealed` like a
+  runs with `"[redacted]"`. After the upgrade, review it with `panther jobs:reseal JOB_ID`
+  (`jobs:retry` refuses an `EnvelopeRejected` job). Rotation (`key:status`, `key:reseal`, `jobs:reseal`) handles `sealed` like a
   mail message: see [Rotating `APP_KEY`](../deployment/configuration.md#rotating-app_key).
 - **The signature does not cover delivery state:** `attempt`, `not_before` and `delivery`. Changing them
   changes only when, and how many more times, the same job runs.
@@ -119,7 +120,7 @@ What becomes of one run:
 | A feature it requires is off in this worker | `failed`, `ConfigurationError` | No |
 | The actor is gone, inactive, or left the organization | `denied` | No |
 | The job's policy refuses the actor | `denied` | No |
-| Inputs no longer validate, a record they name is gone, or the sealed inputs do not open | `failed` (`InvalidInput` when sealed inputs do not open) | No: the same inputs would fail the same way |
+| Inputs no longer validate, a record they name is gone, or the sealed inputs do not open | `failed` (`InvalidInput`, whether the sealed inputs do not open or the inputs no longer validate) | No: the same inputs would fail the same way |
 | A `ConfigurationError` in the run | `failed` | No: retrying cannot fix configuration |
 | A `NotRetryable` error (a mail the provider refused for good) | `failed` | No |
 | Any other error, including `TimeoutError` | `retrying`, then `failed` | Yes, while retries are left |

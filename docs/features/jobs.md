@@ -266,13 +266,14 @@ A job input is a secret when it is:
 A plain `str` is stored in clear, whatever it is called. Type a secret parameter as `SecretStr`.
 
 ```python
+from bast import Context, Job
 from pydantic import SecretStr
 
 
 class SetApiToken(Job):
     """Store a customer's API token."""
 
-    policy = "customers.update"
+    policy = "customers.update"  # your own policy: register one that fits your app
 
     async def handle(self, ctx: Context, customer_id: int, token: SecretStr) -> None:
         value = token.get_secret_value()  # the real token, not "**********"
@@ -288,7 +289,8 @@ What is stored:
 - The full inputs are encrypted with AES-256-GCM into the envelope's `sealed` field, with a key
   derived from `APP_KEY`. The ciphertext is tied to the job's name and id, so it does not open in
   another job. `sealed` is signed with the rest of the envelope.
-- Only the worker opens it, when it runs the job.
+- Only the worker runs a job with it. `panther jobs:reseal`, `key:reseal` and `key:status` open it too, to
+  check or re-encrypt it, and never print it.
 - A job with no secret is stored exactly as before, with no `sealed` field.
 
 Rules to know:
@@ -298,9 +300,11 @@ Rules to know:
   refused when the app starts.
 - **Some shapes cannot be queued.** `dispatch` refuses them with `InvalidInput`, for example a set
   of secrets, or `SecretBytes` that are not UTF-8 text. A dict with integer keys works.
-- **If the worker cannot open the sealed inputs** (the key was dropped, or they were tampered with),
-  the job is parked `failed` with the error `InvalidInput`, and never runs. Fix the key, then run
-  `panther jobs:retry`.
+- **If the worker cannot open the sealed inputs**, the job is parked `failed` with the error
+  `InvalidInput`, and never runs. This happens when the signature is valid but no configured key
+  opens the text, for example after the key that sealed it was dropped. Fix the key, then run
+  `panther jobs:retry`. Changing `sealed` in the queue breaks the signature instead: the job is
+  parked as `EnvelopeRejected`.
 - **Audit entries** show `"[redacted]"` for a secret input, `SecretStr` included
   ([audit](audit.md)).
 - **Status** (REST and GraphQL), `panther jobs:failed` and the logs never show inputs.

@@ -121,9 +121,10 @@ The value becomes `"[redacted]"`; the key stays:
   Any key with that name is redacted at any depth. A hidden field is redacted whether or not it is
   read-only. `read_only=False` is needed only for a generated create or update, or `Model.input_model()`,
   to accept the value, not for redaction.
-  A job input typed `SecretStr`, `SecretBytes` or `Secret[...]` is redacted too.
   Hidden fields are found from the declared parameter types, so a model validated only inside a
   custom validator is not covered.
+- every action input typed `SecretStr`, `SecretBytes` or `Secret[...]`, found the same way and
+  redacted by name at any depth.
 
 The real `register` entry above stored
 `{"email": "ada@example.com", "password": "[redacted]", "name": "Ada", "organization_name": "Acme"}`.

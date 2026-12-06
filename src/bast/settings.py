@@ -144,6 +144,9 @@ class Settings(BaseSettings):
     job_visibility_margin: int = Field(default=30, ge=10)
     """Seconds added to a job's time limit before an unacknowledged job is delivered again. At least 10: a
     job past its limit may still run follow-ups for 5 s (`bast.pipeline.FOLLOW_UP_FLOOR`) and be audited."""
+    job_payload_max_bytes: int = Field(default=1_048_576, ge=1024)
+    """Largest a job's inputs may be, encoded as compact UTF-8 JSON (one mebibyte). Larger is refused when
+    the job is queued (ConfigurationError): the queue and every attempt's audit entry store them whole."""
     graphql_max_depth: int = 10
     """Deepest GraphQL selection nesting accepted; deeper queries are refused before execution."""
     graphql_max_root_fields: int = 20

@@ -36,6 +36,10 @@ class SendMail(Job):
     backoff = 30.0
     timeout = 120.0
     requires = ("mail",)
+    payload_max_bytes = 32 * 1024 * 1024
+    """Its own cap, not `JOB_PAYLOAD_MAX_BYTES`: `send` already refuses more than 10 MiB of attachments
+    (`MAX_QUEUED_ATTACHMENT_BYTES`), which travel base64-encoded twice (in the message, then sealed),
+    about 18.7 MiB, and a refusal here would come after the commit, where it can only be logged."""
     mutates = False
     """It changes no data of the app, and a mutating action's inputs are written to the audit log: the
     message (a body that may hold a reset token, attachments) must not be, so its attempts are not audited."""

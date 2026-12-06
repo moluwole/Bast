@@ -213,6 +213,10 @@ Logging a user out, or a password reset, ends their sessions but **not their API
 tied to sessions. Queued jobs also keep running as the user who queued them while the account exists and
 is active. To stop a user's jobs, deactivate the account or remove the membership.
 
+Removing a member ([Members](../features/organizations.md#members)) ends their access to that organization,
+including their personal MCP tokens there. It leaves the organization's API keys alone: revoke or rotate
+any the person knew.
+
 ## Verify
 
 - `panther users:grant` prints `Granted <role> to <email>`.

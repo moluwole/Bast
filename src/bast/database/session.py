@@ -63,6 +63,7 @@ from sqlalchemy.pool import ConnectionPoolEntry, Pool
 from sqlalchemy.sql.elements import ReleaseSavepointClause, RollbackToSavepointClause, SavepointClause
 
 from bast._context import Context, RequestJoin
+from bast._redaction import audit_inputs
 from bast.database._writes import is_write_sql
 from bast.database.engine import BastSession, get_database
 from bast.errors import BastError, Busy, InvalidInput
@@ -348,7 +349,7 @@ async def _audit_exit(ctx: Context, error: str | None) -> None:
         action=ctx.label,
         via=ctx.via,
         record_id=None,
-        inputs={},
+        inputs=audit_inputs({}),
         outcome="succeeded" if error is None else "failed",
         error=error,
     )

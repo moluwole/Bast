@@ -21,6 +21,7 @@ import orjson
 from bast._action_chain import ActionCall, ActionMiddleware, CallNext
 from bast._client import address_bucket, client_address
 from bast._context import Actor
+from bast._redaction import audit_inputs
 from bast.actions import ActionSpec
 from bast.errors import RateLimited, RateLimitUnavailable
 from bast.hooks import AuditRecord, get_hooks
@@ -236,7 +237,7 @@ class Limiter:
                 action=call.action,
                 via=call.via,
                 record_id=None,
-                inputs={},
+                inputs=audit_inputs({}),
                 outcome="denied",
                 error="RateLimited",
             )

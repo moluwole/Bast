@@ -19,7 +19,9 @@ Before the SDK, in order, the door itself answers:
   DELETE) have nothing to serve.
 - a request while the SDK's session manager is not running (the app served without its lifespan): 503
   `unavailable`, logged.
-- a body over 4 MiB (`MAX_BODY_SIZE`): 413, as the SDK answers it. A body that is not JSON: a fixed
+- a body over `REQUEST_MAX_BYTES` (the app's body cap, `bast.body_limit`; 1 MiB by default): 413 with a
+  fixed JSON-RPC error, -32600 "Request body too large" with `{"code": "too_large", "max_bytes": N}` as its
+  data, refused on its `Content-Length` before a byte is read or the moment it passes the cap. A body that is not JSON: a fixed
   -32700 "Parse error"; one that is not a single, well-formed JSON-RPC request or notification object: a
   fixed -32600 "Invalid Request" (both 400, echoing nothing: the SDK's legacy path quotes the input).
 
@@ -34,14 +36,12 @@ import logging
 from collections import deque
 from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
-from functools import partial
 from typing import Any, Final, cast
 
 import orjson
 from mcp.server.context import ServerRequestContext
 from mcp.server.lowlevel import Server
 from mcp.server.streamable_http_manager import StreamableHTTPASGIApp, StreamableHTTPSessionManager
-from mcp.server.transport_security import DEFAULT_MAX_REQUEST_BODY_SIZE, RequestBodyLimitMiddleware
 from mcp.types import CallToolRequestParams, CallToolResult, ListToolsResult, PaginatedRequestParams, TextContent, Tool
 from starlette.datastructures import Headers
 from starlette.requests import Request
@@ -52,7 +52,7 @@ from bast import actions
 from bast.actions import ActionSpec, runs_with
 from bast.cors import url_origin
 from bast.doors import audit_refused_caller, error_details, resolve_caller, run_served
-from bast.errors import BastError, Busy, RateLimitUnavailable
+from bast.errors import BastError, Busy, RateLimitUnavailable, TooLarge
 from bast.hooks import get_hooks
 from bast.mcp.tools import tool_definitions
 from bast.rest import error_body, json_response
@@ -65,9 +65,6 @@ _INTERNAL_MESSAGE: Final = "Internal server error"
 _UNAVAILABLE_MESSAGE: Final = "Service unavailable"
 _PARSE_ERROR: Final = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}
 _INVALID_REQUEST: Final = {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}
-
-MAX_BODY_SIZE: Final = DEFAULT_MAX_REQUEST_BODY_SIZE
-"""The largest request body the door reads (4 MiB, the SDK's default); a larger one is answered 413."""
 
 type _Ctx = ServerRequestContext[dict[str, Any]]
 
@@ -86,8 +83,9 @@ class McpDoor:
     @asynccontextmanager
     async def lifespan(self) -> AsyncGenerator[None]:
         """Run a fresh SDK session manager while entered (one runs once only, and an app may start again)."""
+        # The SDK's own limit never binds: the app's body cap (REQUEST_MAX_BYTES) refuses first.
         manager = StreamableHTTPSessionManager(
-            app=self._server(), json_response=True, stateless=True, max_request_body_size=MAX_BODY_SIZE
+            app=self._server(), json_response=True, stateless=True, max_request_body_size=self._settings.request_max_bytes
         )
         async with manager.run():
             self._endpoint = StreamableHTTPASGIApp(manager)
@@ -135,8 +133,12 @@ class McpDoor:
             logger.error("The MCP door is not running: serve the app with its lifespan (ASGI lifespan events)")
             await json_response(error_body("unavailable", _UNAVAILABLE_MESSAGE), 503)(scope, receive, send)
             return
-        # The SDK's own body limit (413 past it), then the envelope check, then the SDK with the same bytes.
-        await RequestBodyLimitMiddleware(partial(_checked, endpoint), MAX_BODY_SIZE)(scope, receive, send)
+        # The envelope check, then the SDK with the same bytes. The body is read under the app's body cap
+        # (`bast.body_limit`, REQUEST_MAX_BYTES): past it, a 413 JSON-RPC error before the SDK sees anything.
+        try:
+            await _checked(endpoint, scope, receive, send)
+        except TooLarge as exc:
+            await json_response(_too_large(exc), 413)(scope, receive, send)
 
 
 async def _checked(endpoint: ASGIApp, scope: Scope, receive: Receive, send: Send) -> None:
@@ -159,6 +161,15 @@ async def _checked(endpoint: ASGIApp, scope: Scope, receive: Receive, send: Send
         return replay.popleft() if replay else await receive()
 
     await endpoint(scope, replayed, send)
+
+
+def _too_large(exc: TooLarge) -> dict[str, Any]:
+    """The JSON-RPC error for a body over the cap: Invalid Request, its data naming `too_large` and the cap."""
+    return {
+        "jsonrpc": "2.0",
+        "id": None,
+        "error": {"code": -32600, "message": "Request body too large", "data": {"code": exc.code, "max_bytes": exc.max_bytes}},
+    }
 
 
 def _envelope_rejection(body: bytes) -> dict[str, Any] | None:

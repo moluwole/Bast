@@ -11,7 +11,10 @@ if TYPE_CHECKING:
 
 
 class NotificationsModule(Module):
-    """Refuses, at startup, a notification class that sends mail while the `mail` feature is off."""
+    """Refuses, at startup, a notification class of the app that sends mail while the `mail` feature is off.
+
+    "Of the app" means defined in one of the app's `modules` or a submodule of one: a class defined anywhere
+    else in the process (another app's, a test's) is not this app's to answer for."""
 
     @override
     def install(self, app: "Bast", hooks: Hooks) -> None:
@@ -19,8 +22,9 @@ class NotificationsModule(Module):
 
         if "mail" in hooks.features:
             return
+        owned = app.modules
         for cls in sorted(notification_classes(), key=lambda cls: (cls.__module__, cls.__qualname__)):
-            if "mail" in cls.channels:
+            if "mail" in cls.channels and any(cls.__module__ == name or cls.__module__.startswith(f"{name}.") for name in owned):
                 raise ConfigurationError(
                     f"{cls.__name__} sends mail but the 'mail' feature is off: add 'mail' to features in config/app.py"
                 )

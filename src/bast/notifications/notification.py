@@ -156,7 +156,8 @@ def _choices() -> str:
 
 
 def notification_classes() -> list[type[Notification]]:
-    """Every `Notification` subclass that is still alive (a class nothing refers to any more is not listed)."""
+    """Every `Notification` subclass that is still alive, in any module (a class nothing refers to any more is not
+    listed). The startup mail check looks only at the app's own modules."""
     found: list[type[Notification]] = []
     pending = list(Notification.__subclasses__())
     while pending:

@@ -35,7 +35,7 @@ async def users() -> list[User]:
 
 
 def hello() -> Notification:
-    """A mail notification, its class defined here so that no other test's app sees it at startup."""
+    """A mail notification."""
 
     class Hello(Notification):
         channels = ("mail",)

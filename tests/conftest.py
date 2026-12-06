@@ -1,4 +1,3 @@
-import gc
 import os
 import sys
 from collections.abc import AsyncIterator, Iterator
@@ -107,17 +106,6 @@ def _worker_redis(url: str, number: int) -> str:
         query = [(key, value) for key, value in parse_qsl(parts.query) if key != "db"] + [("db", str(db))]
         return parts._replace(query=urlencode(query)).geturl()
     return parts._replace(path=f"/{db}").geturl()
-
-
-@pytest.fixture(autouse=True)
-def _forget_test_notification_classes() -> None:
-    """`Notification` subclasses are tracked weakly, so a class a test defined is gone once collected. Collect
-    before a test that finds a function-local one still alive (an earlier test's, in a reference cycle), so it
-    never reaches this test's startup check; a class defined at a module's top level is meant to stay, and the
-    rest of the suite pays nothing."""
-    module = sys.modules.get("bast.notifications.notification")
-    if module is not None and any("<locals>" in cls.__qualname__ for cls in module.notification_classes()):
-        gc.collect()
 
 
 @pytest.fixture(autouse=True)

@@ -147,6 +147,7 @@ class Bast:
         mcp_caller_steps: Sequence[CallerStep] | None = None,
     ) -> None:
         self.settings = settings if settings is not None else get_settings()
+        self.modules = tuple(modules)
         if features is None:
             self.config_package = config_package or "config"
             features = _configured_features(modules, self.config_package)

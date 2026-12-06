@@ -24,7 +24,8 @@ and that it writes what each channel needs. The in-app copy is stored as an `InA
 action that calls it (written and sent only if it commits), each new row emits `NOTIFICATION_CREATED` once
 committed, and outside an action it opens and commits a context of its own.
 
-With the feature on, a notification that lists `mail` while the `mail` feature is off stops startup.
+With the feature on, a notification defined in one of the app's modules that lists `mail` while the `mail`
+feature is off stops startup.
 """
 
 from bast.notifications import models as models

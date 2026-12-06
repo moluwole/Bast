@@ -38,7 +38,7 @@ class AsyncInApp(Notification):
 
 @dataclass
 class Kinds:
-    """Notification classes that list `mail`: defined per test, so no other test's app sees them at startup."""
+    """Notification classes that list `mail`, defined per test."""
 
     Both: type[Notification]
     MailOnly: type[Notification]

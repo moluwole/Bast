@@ -34,34 +34,38 @@ def test_notifications_resolves_with_database_and_auth(settings: Settings) -> No
     assert "notifications" in resolve([*PAIRS, "notifications"], settings)
 
 
-def test_a_mail_notification_with_mail_off_stops_startup(settings: Settings, fresh_process: None) -> None:
-    class InvoicePaid(Notification):
-        channels = ("mail", "in_app")
+MESSAGE = "InvoicePaid sends mail but the 'mail' feature is off: add 'mail' to features in config/app.py"
 
-        def to_mail(self, user: object) -> MailContent:  # pyright: ignore[reportIncompatibleMethodOverride]
-            return MailContent(subject="s", text="t")
 
-        def to_in_app(self, user: object) -> InAppContent:  # pyright: ignore[reportIncompatibleMethodOverride]
-            return InAppContent(title="t")
+def test_a_mail_notification_in_an_app_module_with_mail_off_stops_startup(settings: Settings, fresh_process: None) -> None:
+    with pytest.raises(ConfigurationError, match=MESSAGE):
+        Bast(modules=["tests.apps.notifmail"], features=[*PAIRS, "notifications"], settings=settings)
 
-    with pytest.raises(
-        ConfigurationError,
-        match="InvoicePaid sends mail but the 'mail' feature is off: add 'mail' to features in config/app.py",
-    ):
-        Bast(features=[*PAIRS, "notifications"], settings=settings)
-    del InvoicePaid
+
+def test_a_mail_notification_in_a_submodule_of_an_app_module_stops_startup(settings: Settings, fresh_process: None) -> None:
+    with pytest.raises(ConfigurationError, match=MESSAGE):
+        Bast(modules=["tests.apps.notifpkg"], features=[*PAIRS, "notifications"], settings=settings)
 
 
 def test_a_mail_notification_with_mail_on_starts(settings: Settings, fresh_process: None) -> None:
-    class InvoicePaid(Notification):
+    app = Bast(modules=["tests.apps.notifmail"], features=[*PAIRS, "mail", "notifications"], settings=settings)
+    assert "notifications" in app.features
+
+
+def test_a_mail_notification_outside_the_apps_modules_is_not_the_apps_concern(
+    settings: Settings, fresh_process: None
+) -> None:
+    class Elsewhere(Notification):
         channels = ("mail",)
 
         def to_mail(self, user: object) -> MailContent:  # pyright: ignore[reportIncompatibleMethodOverride]
             return MailContent(subject="s", text="t")
 
-    app = Bast(features=[*PAIRS, "mail", "notifications"], settings=settings)
+    app = Bast(features=[*PAIRS, "notifications"], settings=settings)
     assert "notifications" in app.features
-    del InvoicePaid
+    other = Bast(modules=["tests.apps.pricing"], features=[*PAIRS, "notifications"], settings=settings)
+    assert "notifications" in other.features
+    assert Elsewhere.channels == ("mail",)
 
 
 def test_an_in_app_only_notification_needs_no_mail(settings: Settings, fresh_process: None) -> None:

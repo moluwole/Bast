@@ -2,7 +2,8 @@
 
 CI (the ``docs`` job, pull requests only) pipes the changed file names in::
 
-    git diff --name-only "origin/${BASE_REF}...HEAD" | uv run python scripts/docs_reminder.py
+    git -c core.quotePath=false diff --name-only --no-renames "origin/${BASE_REF}...HEAD" \
+        | uv run python scripts/docs_reminder.py
 
 For every feature whose code changed while its documentation page did not, one GitHub
 ``::warning`` annotation is printed. The script never fails the build: it always exits 0.

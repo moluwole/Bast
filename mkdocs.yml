@@ -125,6 +125,7 @@ nav:
 exclude_docs: |
   conftest.py
   examples_runner.py
+  __pycache__/
 
 theme:
   custom_dir: overrides

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import io
+import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -93,3 +94,35 @@ def test_main_empty_input() -> None:
 
 def test_main_never_echoes_input() -> None:
     assert _run("::error::x\n%0A\n") == (0, "")
+
+
+def _git(repo: Path, *args: str) -> str:
+    command = ["git", "-c", "user.name=docs", "-c", "user.email=docs@example.com", "-c", "commit.gpgsign=false"]
+    return subprocess.run([*command, *args], cwd=repo, check=True, capture_output=True, text=True).stdout
+
+
+def test_main_reads_real_git_diff_output_with_renames_deletes_and_non_ascii(tmp_path: Path) -> None:
+    # what CI pipes in: a rename is a delete plus an add (--no-renames), and with
+    # core.quotePath=false a non-ASCII path comes through as itself, not as "src/bast/mail/caf\303\251.py"
+    _git(tmp_path, "init", "-q", "-b", "main")
+    for path in ("src/bast/jobs/worker.py", "src/bast/storage/disk.py", "src/bast/rest.py"):
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / path).write_text("x = 1\n")
+    _git(tmp_path, "add", "-A")
+    _git(tmp_path, "commit", "-q", "-m", "base")
+    _git(tmp_path, "tag", "base")
+    _git(tmp_path, "mv", "src/bast/jobs/worker.py", "src/bast/worker.py")
+    _git(tmp_path, "rm", "-q", "src/bast/storage/disk.py")
+    (tmp_path / "src/bast/mail").mkdir()
+    (tmp_path / "src/bast/mail/café.py").write_text("x = 1\n")
+    _git(tmp_path, "add", "-A")
+    _git(tmp_path, "commit", "-q", "-m", "change")
+    changed = _git(tmp_path, "-c", "core.quotePath=false", "diff", "--name-only", "--no-renames", "base...HEAD")
+    assert "src/bast/mail/café.py" in changed.splitlines()
+    code, out = _run(changed)
+    assert code == 0
+    assert [line.split("::")[2].split(" ")[0] for line in out.splitlines()] == [
+        "docs/features/jobs.md",
+        "docs/features/mail.md",
+        "docs/features/storage.md",
+    ]

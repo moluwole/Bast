@@ -57,6 +57,27 @@ def test_a_missing_name_from_an_installed_module_is_left_to_fail() -> None:
     assert classify("from bast import Nope", set()) == []
 
 
+def test_a_missing_name_that_is_an_installed_module_is_a_forgotten_import() -> None:
+    # not partial: the block runs and fails with NameError, so a lost `import` line is caught
+    assert classify("x = bast.Model", set()) == []
+    assert classify("print(datetime.date.today())", set()) == []
+
+
+def test_a_walrus_in_a_comprehension_binds_at_module_scope() -> None:
+    assert classify("[y := i for i in range(3)]\nprint(y)", set()) == []
+
+
+@pytest.mark.parametrize("handler", ["ImportError", "ModuleNotFoundError", "(OSError, ImportError)", "Exception", ""])
+def test_an_import_guarded_by_try_except_import_error_is_complete(handler: str) -> None:
+    source = f"try:\n    import not_installed_xyz\nexcept {handler}:\n    not_installed_xyz = None\n"
+    assert classify(source.replace("except :", "except:"), set()) == []
+
+
+def test_an_import_guarded_by_an_unrelated_handler_is_partial() -> None:
+    source = "try:\n    import not_installed_xyz\nexcept ValueError:\n    not_installed_xyz = None\n"
+    assert classify(source, set()) == ["imports not_installed_xyz"]
+
+
 def test_a_relative_import_makes_a_block_partial() -> None:
     assert classify("from . import x", set()) == ["relative import"]
 
@@ -219,15 +240,20 @@ def test_a_failed_block_that_rebound_a_name_says_its_names_remain(runner: Module
     assert "names it bound before failing" in outcome.detail
 
 
-def test_the_developers_settings_are_not_inherited(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("DATABASE_URL", "sqlite:///leak.db")
-    monkeypatch.setenv("BAST_ANYTHING", "1")
-    monkeypatch.setenv("QUEUE_DRIVER", "memory")  # a Bast setting with no stripped prefix
+def test_only_an_allowlisted_environment_reaches_the_child(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("GITHUB_TOKEN", "OPENAI_API_KEY", "DATABASE_URL", "QUEUE_DRIVER", "SOMETHING_ELSE"):
+        monkeypatch.setenv(name, "leak")
+    monkeypatch.setenv("TZ", "UTC")
+    monkeypatch.setenv("LC_DOCS_TEST", "kept")
     page = PageRunner(timeout=120)
     try:
         source = (
-            "import os\nassert os.environ.get('DATABASE_URL') is None\nassert 'BAST_ANYTHING' not in os.environ\n"
-            "assert 'QUEUE_DRIVER' not in os.environ"
+            "import os\n"
+            "for name in ('GITHUB_TOKEN', 'OPENAI_API_KEY', 'DATABASE_URL', 'QUEUE_DRIVER', 'SOMETHING_ELSE'):\n"
+            "    assert name not in os.environ, name\n"
+            "assert os.environ['TZ'] == 'UTC'\n"
+            "assert os.environ['LC_DOCS_TEST'] == 'kept'\n"
+            "assert 'PATH' in os.environ\n"
         )
         outcome = page.run(source, "page.md:1")
         assert outcome.status == "passed", outcome.detail
@@ -263,6 +289,7 @@ def test_a_hung_block_times_out_and_the_next_runs_in_a_new_child() -> None:
         assert outcome.status == "failed"
         assert "timed out after 2s" in outcome.detail
         assert "lost" in outcome.detail
+        assert 'File "page.md:1", line 2' in outcome.detail  # where it hung (faulthandler)
         assert page.run("print(1)", "page.md:5").status == "passed"
     finally:
         page.close()
@@ -277,6 +304,40 @@ def test_a_child_that_dies_fails_the_block_and_the_next_runs(runner: ModuleType)
     assert runner.run("print(1)", "page.md:9").status == "passed"
     # the namespace went with the child
     assert runner.run("print(x)", "page.md:13").status == "skipped"
+
+
+def test_a_forged_reply_does_not_pass_the_block(runner: ModuleType) -> None:
+    source = (
+        "import os\n"
+        "for fd in range(3, 64):\n"
+        "    try:\n"
+        "        os.write(fd, b'{\"status\": \"passed\", \"detail\": \"\"}\\n')\n"
+        "    except OSError:\n"
+        "        pass\n"
+        "raise ValueError('boom')\n"
+    )
+    outcome = runner.run(source, "page.md:1")
+    assert outcome.status == "failed", outcome.detail
+    assert "out of step" in outcome.detail
+    assert runner.run("print(1)", "page.md:9").status == "passed"
+    assert runner.run("assert 1 + 1 == 2", "page.md:13").status == "passed"
+
+
+def test_input_fails_at_once_instead_of_reading_the_protocol() -> None:
+    page = PageRunner(timeout=10)
+    try:
+        outcome = page.run("input()", "page.md:1")
+        assert outcome.status == "failed"
+        assert "EOFError" in outcome.detail
+        assert page.run("import sys\nassert sys.stdin.read() == ''", "page.md:5").status == "passed"
+    finally:
+        page.close()
+
+
+def test_a_missing_name_that_is_a_module_fails_with_name_error(runner: ModuleType) -> None:
+    outcome = runner.run("x = bast.Model", "page.md:1")
+    assert outcome.status == "failed"
+    assert "NameError" in outcome.detail
 
 
 def test_close_removes_the_temp_dir_and_is_idempotent() -> None:

@@ -2,12 +2,14 @@
 
 `pytest docs` (docs/conftest.py) hands every untitled ```python block of a page to one `PageRunner`.
 The runner starts a child Python (this file, run as a script) in an empty temporary directory, with
-the developer's settings removed from the environment, so a page sees what a reader's fresh shell
-sees and Bast's process-wide registries never leak from one page into another.
+only an allowlisted environment (no settings, tokens or keys), so a page sees what a reader's fresh
+shell sees and Bast's process-wide registries never leak from one page into another.
 
 A block runs only when it is *complete*: every name it uses is defined by itself, by an earlier
-block of the page that ran, or by a builtin, and every module it imports is installed. Otherwise it
-is *partial* (a snippet of a larger project) and is skipped with the reason. `classify` decides.
+block of the page that ran, or by a builtin, and every module it imports is installed (or its import
+is guarded by `try`/`except ImportError`). Otherwise it is *partial* (a snippet of a larger project)
+and is skipped with the reason. A missing name that is the name of an installed module (`bast`,
+`datetime`) is a forgotten import, not a snippet: the block runs and fails. `classify` decides.
 
 This module must not import pytest: the child imports it on every page.
 """
@@ -18,6 +20,7 @@ import ast
 import asyncio
 import builtins
 import contextlib
+import faulthandler
 import importlib
 import importlib.util
 import inspect
@@ -33,27 +36,27 @@ import tempfile
 import threading
 import traceback
 import types
+import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Any, Literal
 
-CLEAN_ENV_PREFIXES: tuple[str, ...] = (
-    "DATABASE_",
-    "APP_KEY",
-    "REDIS_",
-    "TEST_",
-    "BAST_",
-    "MAIL_",
-    "STORAGE_",
-    "S3_",
-    "AWS_",
-)
+# The only environment the child gets: what Python, the OS and uv need, never a setting or a secret.
+ENV_ALLOWLIST: frozenset[str] = frozenset({
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TZ", "TMPDIR", "TEMP", "TMP",
+    "SYSTEMROOT", "SYSTEMDRIVE", "COMSPEC", "PATHEXT", "WINDIR", "VIRTUAL_ENV",
+    "PYTHONPATH", "PYTHONHASHSEED", "PYTHONIOENCODING", "PYTHONUTF8",
+})  # fmt: skip
+ENV_ALLOWED_PREFIXES: tuple[str, ...] = ("LC_", "UV_")
 
 INCLUDE_MARKER = "--8<--"
 NAMES_LOST = "names earlier blocks of this page defined are lost"
 BOUND_BEFORE_FAILING = "\n(later blocks of this page still see the names it bound before failing)"
 STARTUP_TIMEOUT = 120.0  # starting a child is not the block's time; a loaded machine can be slow
 STDERR_TAIL = 3000
+OUT_OF_STEP = "the runner's replies are out of step; the page is restarted"
+_IMPORT_HANDLERS = frozenset({"ImportError", "ModuleNotFoundError", "Exception", "BaseException"})
 _WRAPPER = "__block__"
 _MODULE_NAMES = frozenset({"__name__", "__doc__", "__builtins__", "__annotations__"})
 _BUILTINS = frozenset(dir(builtins))
@@ -74,7 +77,9 @@ def classify(source: str, defined: set[str]) -> list[str]:
         source, "<block>", "exec", flags=ast.PyCF_ONLY_AST | ast.PyCF_ALLOW_TOP_LEVEL_AWAIT, dont_inherit=True
     )
     assert isinstance(tree, ast.Module)
-    reasons = {f"uses {name}" for name in _free_names(source, tree) - defined - _BUILTINS - _MODULE_NAMES}
+    missing = _free_names(source, tree) - defined - _BUILTINS - _MODULE_NAMES
+    # a missing name that names an installed module is a forgotten `import`: run it, let it fail
+    reasons = {f"uses {name}" for name in missing if not _installed(name)}
     reasons |= _import_reasons(tree)
     return sorted(reasons)
 
@@ -121,13 +126,33 @@ def _free_names(source: str, tree: ast.Module) -> set[str]:
             visit(child)
 
     visit(module)
-    return used - bound
+    return used - bound - _comprehension_walrus_targets(tree)
+
+
+def _comprehension_walrus_targets(tree: ast.Module) -> set[str]:
+    """`[y := f(x) for x in xs]` binds `y` in the enclosing scope: the module, unless in a function."""
+    targets: set[str] = set()
+
+    def visit(node: ast.AST, in_comprehension: bool) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda | ast.ClassDef):
+                continue
+            if isinstance(child, ast.NamedExpr) and in_comprehension and isinstance(child.target, ast.Name):
+                targets.add(child.target.id)
+            comprehension = isinstance(child, ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp)
+            visit(child, in_comprehension or comprehension)
+
+    visit(tree, False)
+    return targets
 
 
 def _import_reasons(tree: ast.Module) -> set[str]:
     reasons: set[str] = set()
     modules: set[str] = set()
+    guarded = _guarded_imports(tree)
     for node in ast.walk(tree):
+        if node in guarded:
+            continue
         if isinstance(node, ast.Import):
             modules.update(alias.name.split(".")[0] for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
@@ -143,6 +168,23 @@ def _import_reasons(tree: ast.Module) -> set[str]:
     return reasons
 
 
+def _guarded_imports(tree: ast.Module) -> set[ast.AST]:
+    """Imports in the body of a `try` whose handlers catch ImportError: the block copes without them."""
+    guarded: set[ast.AST] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Try | ast.TryStar) and any(_catches_import_error(h) for h in node.handlers):
+            for statement in node.body:
+                guarded.update(n for n in ast.walk(statement) if isinstance(n, ast.Import | ast.ImportFrom))
+    return guarded
+
+
+def _catches_import_error(handler: ast.ExceptHandler) -> bool:
+    if handler.type is None:
+        return True
+    types_ = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
+    return any(isinstance(t, ast.Name) and t.id in _IMPORT_HANDLERS for t in types_)
+
+
 def _installed(module: str) -> bool:
     if module in sys.modules:
         return True
@@ -156,12 +198,18 @@ def _installed(module: str) -> bool:
 
 
 def child_main() -> None:
-    """Serve one page: a JSON line in (`source`, `where`), a JSON line out (`status`, `detail`)."""
-    # the protocol keeps the real stdout; everything the examples print (or a subprocess they start
-    # writes to fd 1) goes to stderr instead
+    """Serve one page: a JSON line in (`id`, `source`, `where`, `timeout`), a JSON line out (`id`,
+    `status`, `detail`)."""
+    # the protocol keeps the real stdin and stdout on private fds; everything the examples print (or
+    # a subprocess they start writes to fd 1) goes to stderr, and they read stdin from os.devnull
     protocol = os.fdopen(os.dup(1), "w", encoding="utf-8", buffering=1)
+    requests = os.fdopen(os.dup(0), "r", encoding="utf-8")
     os.dup2(2, 1)
     sys.stdout = sys.stderr
+    devnull = os.open(os.devnull, os.O_RDONLY)
+    os.dup2(devnull, 0)
+    os.close(devnull)
+    sys.stdin = open(os.devnull, encoding="utf-8")  # noqa: SIM115 - the child's stdin for its life
     sys.path[0] = ""  # like `python -c`: the working directory, not docs/
     # the page's namespace is a real `__main__` module, so dataclasses, typing.get_type_hints and
     # pickle find the page's names where they look for them
@@ -169,21 +217,28 @@ def child_main() -> None:
     sys.modules["__main__"] = main
     namespace: dict[str, Any] = main.__dict__
 
-    def reply(status: str, detail: str) -> None:
-        protocol.write(json.dumps({"status": status, "detail": detail}) + "\n")
+    def reply(request_id: str, status: str, detail: str) -> None:
+        protocol.write(json.dumps({"id": request_id, "status": status, "detail": detail}) + "\n")
         protocol.flush()
 
     protocol.write(json.dumps({"ready": True}) + "\n")
     protocol.flush()
     with asyncio.Runner() as runner:
-        for line in sys.stdin:
+        for line in requests:
             if not line.strip():
                 continue
             request = json.loads(line)
-            status, detail = _run_block(request["source"], request["where"], namespace, runner)
+            # shortly before the parent gives up, print where the block is stuck to stderr, which
+            # the parent shows in the timeout's detail
+            timeout = float(request["timeout"])
+            faulthandler.dump_traceback_later(max(timeout - min(5.0, timeout / 4), 0.1), file=sys.stderr)
+            try:
+                status, detail = _run_block(request["source"], request["where"], namespace, runner)
+            finally:
+                faulthandler.cancel_dump_traceback_later()
             sys.stdout.flush()
             sys.stderr.flush()
-            reply(status, detail)
+            reply(request["id"], status, detail)
 
 
 def _run_block(source: str, where: str, namespace: dict[str, Any], runner: asyncio.Runner) -> tuple[str, str]:
@@ -259,24 +314,37 @@ class PageRunner:
                 return started
         proc = self._proc
         assert proc is not None and proc.stdin is not None
+        request_id = uuid.uuid4().hex
+        request = {"id": request_id, "source": source, "where": where, "timeout": self.timeout}
         try:
-            proc.stdin.write(json.dumps({"source": source, "where": where}) + "\n")
+            proc.stdin.write(json.dumps(request) + "\n")
             proc.stdin.flush()
         except (BrokenPipeError, OSError):
             return self._died()
         try:
             line = self._lines.get(timeout=self.timeout)
         except queue.Empty:
+            tail = self._stderr_tail()
             self._stop()
-            return Outcome(
-                "failed",
+            detail = (
                 f"{where}: timed out after {self.timeout:g}s; the example process was killed and the next "
-                f"block starts a new one, so {NAMES_LOST}",
+                f"block starts a new one, so {NAMES_LOST}"
             )
+            if tail:
+                detail += "\n--- its stderr (last lines; where it hung) ---\n" + tail
+            return Outcome("failed", detail)
         if line is None:
             return self._died()
-        answer = json.loads(line)
-        return Outcome(answer["status"], answer["detail"])
+        try:
+            answer = json.loads(line)
+            matches = isinstance(answer, dict) and answer.get("id") == request_id
+        except ValueError:
+            matches = False
+        if not matches or answer["status"] not in ("passed", "skipped", "failed"):
+            # a block wrote to the protocol's fd: nothing the child says next can be trusted
+            self._stop()
+            return Outcome("failed", f"{where}: {OUT_OF_STEP}, so {NAMES_LOST}")
+        return Outcome(answer["status"], str(answer["detail"]))
 
     def close(self) -> None:
         if self._closed:
@@ -298,13 +366,7 @@ class PageRunner:
         self._starts += 1
         self._stderr_path = self._root / f"stderr-{self._starts}.log"
         self._stderr = open(self._stderr_path, "wb")  # noqa: SIM115 - lives as long as the child
-        settings = _settings_names()
-        env = {
-            key: value
-            for key, value in os.environ.items()
-            if not key.startswith(CLEAN_ENV_PREFIXES) and key.upper() not in settings
-        }
-        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env = _child_env(os.environ)
         self._lines = queue.Queue()
         self._proc = subprocess.Popen(
             [sys.executable, "-u", str(Path(__file__).resolve())],
@@ -369,13 +431,15 @@ class PageRunner:
             self._stderr = None
 
 
-def _settings_names() -> frozenset[str]:
-    """Every environment variable Bast's settings read (`QUEUE_DRIVER`, `APP_URL`, ...)."""
-    try:
-        from bast.settings import Settings
-    except ImportError:  # pragma: no cover - the runner is only used where Bast is installed
-        return frozenset()
-    return frozenset(name.upper() for name in Settings.model_fields)
+def _child_env(environ: Mapping[str, str]) -> dict[str, str]:
+    """The allowlisted part of `environ`: no Bast setting, token or key reaches an example."""
+    env = {
+        key: value
+        for key, value in environ.items()
+        if key.upper() in ENV_ALLOWLIST or key.upper().startswith(ENV_ALLOWED_PREFIXES)
+    }
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    return env
 
 
 def _pump(stream: IO[str] | None, lines: queue.Queue[str | None]) -> None:

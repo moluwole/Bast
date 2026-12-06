@@ -9,7 +9,7 @@ Source: [`bench/`](https://github.com/moluwole/Bast/tree/main/bench). The full r
 
 ## What is measured
 
-The benchmark is a **ladder**: five rungs of one shop API, each switching on one more Bast feature. At each
+The benchmark is a **ladder**: six rungs of one shop API, each switching on one more Bast feature. At each
 rung a parity FastAPI app, written the way a typical team writes it (Pydantic models, an async SQLAlchemy
 session per request, `Depends` for auth, its own tenancy filters and audit insert), answers the same
 requests. A test
@@ -23,9 +23,10 @@ checks that both apps return the same status and body and leave the same rows be
 | 3 | + auth | the same, bearer token, a global role approves |
 | 4 | + organizations | the same, with `X-Organization` and membership roles |
 | 5 | + audit | the same, with an audit row and an event |
+| 6 | + jobs | the same, and the approve also queues a `notify_customer` job |
 
 The code is in [`bench/ladder`](https://github.com/moluwole/Bast/tree/main/bench/ladder). The run command
-is `python -m bench.ladder.run --runs 3 --duration 15 --connections 64` (it needs Docker).
+is `python -m bench.ladder.run --runs 3 --duration 15 --connections 64` (it needs Docker). `--rungs 6` runs rung 6 alone and `--jobs N` sets how many approve requests fill the queue for each job measurement (10 000 by default); the jobs queued are the 2xx subset, about 0.3% fewer.
 
 ### Conditions
 
@@ -35,7 +36,7 @@ is `python -m bench.ladder.run --runs 3 --duration 15 --connections 64` (it need
   app share the VM's CPUs. Absolute numbers are that VM's. The comparison between the two apps, run on
   the same data in the same VM, is the point.
 - Each app runs under Granian with **one worker**. 64 connections, 15 seconds per endpoint, after a
-  5-second warm-up. Each figure is the median of three runs, and the order of the apps rotates between
+  5-second warm-up. Each figure is the median of three runs (five at rung 6), and the order of the apps rotates between
   runs.
 - Runs in the VM vary by about 20% (its vCPUs land on faster or slower cores). Differences of a few
   percent are noise.
@@ -102,9 +103,47 @@ How to read it:
 - **Single laptop VM, indicative.** The numbers were not measured on a CI runner or on production hardware.
 
 The CI job `bench.yml` compares each pull request that touches `src/bast/**` or `bench/**` with
-`bench/ladder/baseline.json` and fails on a drop of more than 10% in requests per second or a rise of more
-than 15% in p99. The baseline is marked provisional: it came from the laptop VM, so slower numbers
-produce warnings, not failures, until it is replaced by a CI run.
+`bench/ladder/baseline.json`, a run of the same job on a GitHub runner. It gates on Bast relative to
+FastAPI in the same run: it fails when Bast's requests per second divided by FastAPI's (or, at rung 6,
+Bast's jobs per second divided by Celery's) falls more than 12% below the baseline's ratio. Absolute
+numbers are not gated, because hosted runners land on different CPU models that move them by up to 2.3x;
+a p99 rise is reported but does not fail. A slowdown that hits both apps alike does not trip the gate.
+The reasoning and the numbers are in "The CI gate" in `bench/RESULTS.md`.
+
+### Rung 6: a queued job
+
+Rung 6 compares Bast's `jobs` feature with Celery on Redis, which is how the FastAPI twin queues. Two things
+are measured: the approve request with the queueing in it (requests per second and p99, no worker running),
+and **job throughput**: the queue is filled through each app's own approve endpoint, then one worker process
+drains it, and jobs per second is read from the job's audit-row timestamps, so worker start-up is not in the
+number. It is run for one job at a time (Bast `panther worker --concurrency 1`, Celery `--pool solo`) and
+four at once in one process (`--concurrency 4`, Celery `--pool threads --concurrency 4`). The Celery task
+does the same work as Bast's job pipeline, apart from five Bast guarantees it does not mirror (listed in
+`RESULTS.md`).
+
+Result, one run, medians of five, ratios Bast divided by FastAPI or Celery. The order of the two worker rows
+rotates per run, so a slow spell does not land on the same row each time.
+
+| Row | Bast | FastAPI + Celery | Ratio |
+|---|---:|---:|---:|
+| Approve, requests per second | 517 | 475 | 1.09 |
+| Approve, p99 (ms) | 323.4 | 422.1 | 0.77 |
+| Jobs per second, one at a time | 401 | 514 | 0.78 |
+| Jobs per second, four at once | 653 | 583 | 1.12 |
+| Worker CPU per job, one at a time (ms) | 1.88 | 1.29 | 1.45 |
+| Worker CPU per job, four at once (ms) | 1.58 | 2.19 | 0.72 |
+
+On the approve request, requests per second is level (1.09 is within noise) and p99 is ahead. Bast is also ahead on four jobs at once, and **behind on one job at a
+time**. Its worker spends more CPU per job than Celery's at one at a time; that is the lead for work on the
+job engine. CPU per job includes the worker's start-up and rises when the machine is contended. The runs spread
+widely (Bast one at a time made between 277 and 476 jobs per second), on one laptop VM shared with other
+sessions, so treat the ratios as indicative. The approve numbers are far from rung 5's recorded run, which was a
+different run under different load; they do not measure the cost of queueing, and a same-session `--rungs 5-6`
+run to do that has not been made. Celery keeps its default prefetch, which slightly favours its throughput.
+The numbers, the noise, and what the Celery twin does and does not do per job are in
+[`bench/RESULTS.md`](https://github.com/moluwole/Bast/blob/main/bench/RESULTS.md) under "Rung 6: a queued
+job". The headline table and the "numbers after those changes" above do not include rung 6: it was run
+separately.
 
 ## Where the costs are
 
@@ -151,9 +190,18 @@ These bound the shape of a query, not its cost.
 - `GRAPHQL_MAX_ROOT_FIELDS` (20): an operation with more root fields is refused before anything runs
   ([doors](doors.md#limits)).
 
-Each relation field is loaded through `Model.related()` in a context of its own, parent by parent. The
-GraphQL door contains no dataloader, so a query that selects a relation on every item of a list loads it
-once per item. The relation-load limit is the cap on that. This was not measured.
+Relation fields are loaded in batches. Within one root field, a relation selected on every item of a
+list is read with one query per level, not one per item. A query splits only when the keys do not fit in
+one chunk: at most 500 keys for a belongs-to and 50 parents for a has-many. A chunk is smaller when a
+policy scope adds many values of its own, so each query stays under the database's bind-parameter limit
+(2100 on SQL Server). A has-many query returns at most
+`MAX_PAGE_SIZE` records per parent, cut inside the query as for a single parent. How many rows the
+database reads to find them depends on its plan and indexes. The
+relation-load limit still counts relation fields resolved, not queries. Loaders are per root field and
+keep no cache. Relation loads run one at a time within a request. The batching was not benchmarked.
+
+A batch holds the request's one extra connection for the whole batch. So the longest single hold grows,
+while the total time held and the number of checkouts drop. Allow for that hold when you size the pool.
 
 ## Granian
 
@@ -166,7 +214,7 @@ has its own pool, its own hooks and its own copy of the app.
 
 - Any database other than PostgreSQL.
 - GraphQL throughput, and any query with relations.
-- Jobs, mail and storage throughput.
+- Mail and storage throughput. Job throughput is measured only for the one `notify_customer` job above, on Redis, with one worker process.
 - A multi-worker or multi-host setup.
 - Memory use.
 - Latency on production hardware, or under an unreliable network.

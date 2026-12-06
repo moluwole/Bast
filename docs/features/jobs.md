@@ -114,6 +114,8 @@ job_id = await ImportCustomers.dispatch(customers=rows, delay=60)  # not before 
   is audited `failed` like any refused write. It may queue a job that is itself `mutates = False`.
 - **Outside any context** (a script): the job is queued at once and runs as a system actor named
   `dispatch`, in no organization, or as the `actor=` you pass. Its policy is checked when it runs.
+- **From an event**: a handler registered with `@on(name, queued=True)` is queued as its own job,
+  as the user who raised the event. See [durable handlers](events.md#durable-handlers).
 - **In an event handler**: handlers run with no context, so a job dispatched there is "outside any
   context": it runs as the system actor `dispatch`, which holds every role, in no organization,
   not as the user whose action raised the event. If the job should act for that user, wrap the
@@ -146,7 +148,8 @@ class ImportCustomers(Job):
 ```
 
 Queued [mail](mail.md) has its own cap (32 MiB), not this setting: its attachments are already capped
-at 10 MiB when you call `send`.
+at 10 MiB when you call `send`. The jobs of [queued event handlers](events.md) are not capped: they are
+queued after the emitting action committed, where a refusal could only be logged and the event lost.
 
 If Redis cannot be reached at the moment a committed action tries to queue its job, the failure is
 logged (`Could not queue job NAME (id ID) on queue 'default': ConnectionError`) and the job is

@@ -43,11 +43,16 @@ type, is a `ConfigurationError`.
 
 Every action field: the request's caller (resolved at most once per request for public fields
 and once for the others, see `_RequestContext`) -> `run_served(..., via="graphql")` (`run_action` inside the
-action middleware, see `bast.middleware`, once per root field). Relation fields load through
-`Model.related()` inside a new context (an ordinary one; resolvers only read) for the same actor and organization as the field that
-produced the parent, so organization scoping and policy scopes apply exactly as they do to a
-top-level query; the target's own `get` (or `list`) policy is checked too. A record hidden by
-either scope resolves to `null`.
+action middleware, see `bast.middleware`, once per root field). Relation fields load in batches: the rows of one
+relation under one root field (its response key, so aliases count apart) join one DataLoader
+(`_RequestContext.relation_loader`), whose batch is read by `load_related` (one statement per level
+and relation, chunked) inside a new read-only context for the same actor and organization as the
+root field, so organization scoping and policy scopes apply exactly as they do to a top-level
+query. The target's own `get` policy is then checked per record (or its `list` policy once per
+batch); a refused row is `null` with its own error, its siblings unaffected. A record hidden
+by either scope resolves to `null`.
+Loaders are never shared between root fields, so a mutation's later root field reads what the
+earlier ones wrote.
 
 Errors: a `BastError` becomes a GraphQL error with its message and `extensions.code` (and
 `extensions.details` for `validation_error`); errors in the request itself (syntax, unknown
@@ -55,7 +60,21 @@ fields, bad variables, and so a value the schema refuses: a wrong scalar, an unk
 non-null input field) get code `bad_request`; anything else is logged on the `bast.graphql`
 logger and shown only as "Internal server error" with code `internal_error`.
 
-Transport: POST with a JSON body only (no GET queries, no batching, no multipart); GraphiQL at
+Uploads: an action's `Upload` parameter (see `bast.uploads`) is an argument of the `Upload` scalar
+(`Upload!`, `Upload` for `Upload | None`, `[Upload!]!` for `list[Upload]`). The scalar is in the
+schema whenever a served action takes an `Upload`, whether or not the `storage` feature is on; the
+multipart transport (below) needs `storage`, so without it only a reference reaches it. It takes an
+upload reference string, or a file sent with a multipart request: converted to a `SpooledPart`, its
+content type checked and an empty file input counting as not sent, as over REST multipart (a
+`[Upload!]!` whose every file input was empty is `[]`). A file mapped to any other argument is
+refused: `bad_request` for a typed argument (its scalar refuses the file), `validation_error` for a
+`JSON` one.
+
+Transport: POST with a JSON body (no GET queries, no batching). With the `storage` feature on and
+an action taking an `Upload` served, also `multipart/form-data` (the GraphQL multipart request
+spec: `operations`, `map` and the files; each file mapped to at most one path, under `variables.`), capped at `REQUEST_UPLOAD_MAX_BYTES` on its
+`Content-Length` and while it is received (413 `too_large`, before Strawberry reads the body); its
+files are closed when the request ends, whatever the outcome. JSON bodies are not capped. GraphiQL at
 GET only when `Settings.graphql_ide_enabled` (`GRAPHQL_IDE`, or `DEBUG` when that is unset);
 introspection is on; queries nested deeper than `Settings.graphql_max_depth`, or selecting more than `Settings.graphql_max_root_fields` root fields
 (aliases and root fragments included), are refused before anything runs (`bad_request`); past
@@ -70,10 +89,11 @@ import inspect
 import logging
 import re
 import types
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
+from tempfile import SpooledTemporaryFile
 from typing import (
     TYPE_CHECKING,
     Annotated,
@@ -81,6 +101,7 @@ from typing import (
     Final,
     Literal,
     NewType,
+    NoReturn,
     Optional,
     Union,
     TypeAliasType,
@@ -89,6 +110,7 @@ from typing import (
     get_origin,
     get_type_hints,
 )
+from weakref import WeakKeyDictionary
 
 import strawberry
 from cross_web import HTTPException as StrawberryHTTPException
@@ -101,10 +123,14 @@ from graphql import (
     SelectionSetNode,
     ValidationRule,
 )
-from starlette.requests import Request
+from cross_web import AsyncHTTPRequestAdapter
+from starlette.datastructures import UploadFile
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.requests import ClientDisconnect, Request
 from starlette.responses import Response
-from starlette.types import Receive, Scope, Send
+from starlette.types import Message, Receive, Scope, Send
 from strawberry.asgi import GraphQL
+from strawberry.dataloader import DataLoader
 from strawberry.extensions import AddValidationRules, QueryDepthLimiter
 from strawberry.http import GraphQLHTTPResponse
 from strawberry.scalars import JSON
@@ -127,10 +153,22 @@ from bast.doors import (
     run_served,
     served,
 )
-from bast.errors import BastError, Busy, ConfigurationError, InvalidInput
+from bast.errors import BastError, Busy, ConfigurationError, InvalidInput, TooLarge
 from bast.hooks import Caller
 from bast.serialization import to_jsonable
 from bast.settings import Settings
+from bast.uploads.multipart import (
+    INCOMPLETE_BODY,
+    NOT_MULTIPART,
+    check_length,
+    media_type,
+    not_sent,
+    not_upload_field,
+    part_content_type,
+    part_filename,
+    too_large,
+)
+from bast.uploads.upload import SpooledPart
 
 if TYPE_CHECKING:
     from pydantic import BaseModel
@@ -178,8 +216,44 @@ def _parse_text(value: object) -> str:
     return value
 
 
+_SPOOL_LOCKS: Final[WeakKeyDictionary[UploadFile, asyncio.Lock]] = WeakKeyDictionary()
+"""The lock of each multipart file's spool, while the file lives: one GraphQL variable can be the
+argument of several fields, each converted to its own `SpooledPart` over the one spool."""
+
+
+def _parse_upload(value: object) -> str | SpooledPart:
+    """An `Upload` argument: a reference string as sent (the action's input model checks it), or a
+    file the multipart request mapped to it (a Starlette `UploadFile`, spooled by Starlette's form
+    parser) as a `SpooledPart` sharing its spool, with its size counted. The content type sent is
+    checked, and an empty file input dropped, by the resolver (`_upload_input`), which knows the
+    argument; the spool is closed when the request ends (`GraphQLApp.__call__`)."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, UploadFile):
+        lock = _SPOOL_LOCKS.get(value)
+        if lock is None:  # one lock per spool: a variable used by several fields shares its file
+            lock = _SPOOL_LOCKS[value] = asyncio.Lock()
+        spool = value.file
+        spool.seek(0, 2)
+        size = spool.tell()
+        spool.seek(0)
+        return SpooledPart(
+            filename=value.filename or None,
+            content_type=value.headers.get("content-type", ""),
+            size=size,
+            file=cast(SpooledTemporaryFile[bytes], spool),
+            lock=lock,
+        )
+    raise ValueError("An upload must be an upload reference (a string) or a file sent with the request")
+
+
+def _serialize_upload(value: object) -> NoReturn:
+    raise TypeError("An upload is an input only")
+
+
 DateTimeScalar = NewType("DateTimeScalar", str)
 DateScalar = NewType("DateScalar", str)
+UploadScalar = NewType("UploadScalar", object)
 
 _SCALARS: Final[dict[object, ScalarDefinition]] = {
     DateTimeScalar: strawberry.scalar(
@@ -191,7 +265,17 @@ _SCALARS: Final[dict[object, ScalarDefinition]] = {
     DateScalar: strawberry.scalar(
         name="Date", description="An ISO-8601 date.", serialize=_passthrough_text, parse_value=_parse_text
     ),
+    UploadScalar: strawberry.scalar(
+        name="Upload",
+        description=(
+            "A file: an upload reference (the `reference` of an upload link), or a file sent with a "
+            "multipart request (the GraphQL multipart request spec)."
+        ),
+        serialize=_serialize_upload,
+        parse_value=_parse_upload,
+    ),
 }
+UPLOAD_TYPE_NAME: Final = "Upload"
 
 
 def _strip_annotated(tp: Any) -> Any:
@@ -279,7 +363,8 @@ def _model_fields(model: "type[BaseModel]") -> "dict[str, FieldInfo]":
     forward reference Pydantic had not resolved yet a `ForwardRef` (it resolves them all at once);
     a name that resolves but cannot be validated (a plain class) is swapped in as that type; either
     way the field has no GraphQL shape, so it is `JSON`. Pydantic cannot validate such a model
-    either, so the action fails on it over REST too."""
+    either, so an app refuses to start on an action that takes one (`actions.ensure_input_complete`);
+    the `JSON` fallback remains for a schema built directly."""
     if _is_object_input(model) and not model.__pydantic_complete__:
         try:
             # `_types_namespace` is private, but the only way to rebuild without Pydantic adding
@@ -555,6 +640,11 @@ def _as_graphql_error(exc: Exception, where: str) -> GraphQLError:
     return _internal_error()
 
 
+def _copy_error(error: GraphQLError) -> GraphQLError:
+    """A fresh error with `error`'s message and extensions: one per key of a batch sharing a cause."""
+    return GraphQLError(error.message, extensions=dict(error.extensions or {}))
+
+
 def _format_error(error: GraphQLError) -> dict[str, Any]:
     formatted = dict(error.formatted)
     code = (error.extensions or {}).get("code")
@@ -622,6 +712,13 @@ class _Schema(strawberry.Schema):
                 logger.error("Unhandled error at %s", ".".join(str(key) for key in error.path), exc_info=original)
 
 
+def _root_key(path: Any) -> str:
+    """The response key (alias or name) of the root field a resolver's `info.path` is under."""
+    while path.prev is not None:
+        path = path.prev
+    return str(path.key)
+
+
 # --- the request ----------------------------------------------------------------------------------
 
 
@@ -636,12 +733,27 @@ class _RequestContext:
 
     def __init__(self, request: Request, settings: Settings) -> None:
         self.request = request
+        self.multipart = _is_multipart(request)
+        """A multipart request (uploads on): its arguments may hold files (`_upload_input`)."""
         self._settings = settings
         self._resolved: dict[bool, Caller | BastError] = {}
         self._resolve_lock = asyncio.Lock()
         self.nested_lock = asyncio.Lock()
         """Relation fields load one at a time, so a request holds at most one extra connection."""
         self.relation_loads = 0
+        self._relation_loaders: dict[tuple[str, type[Model], str], DataLoader[_Row, Any]] = {}
+
+    def relation_loader(
+        self, key: "tuple[str, type[Model], str]", factory: Callable[[], DataLoader[_Row, Any]]
+    ) -> DataLoader[_Row, Any]:
+        """The loader for `key` (root field response key, owning model, relation name), made by
+        `factory` on first use. Keying by root field decides what batches together (and so under
+        which caller); what prevents stale reads is that loaders keep no cache (`cache=False`), so
+        every load reads the database at the time it runs."""
+        loader = self._relation_loaders.get(key)
+        if loader is None:
+            loader = self._relation_loaders[key] = factory()
+        return loader
 
     def count_relation_load(self) -> None:
         """Count one relation load; past `Settings.graphql_max_relation_loads` the load is refused."""
@@ -667,15 +779,52 @@ class _RequestContext:
         return _Caller(outcome.actor, outcome.organization_id)
 
 
-class GraphQLApp(GraphQL[_RequestContext, None]):
-    """Strawberry's ASGI view with Bast's transport rules and error format."""
+_BAD_MAP: Final = "The multipart request's map must give each file at most one path, under `variables.`"
+_NOT_A_FILE: Final = "The multipart request's map names a part that is not a file"
 
-    def __init__(self, schema: strawberry.Schema, settings: Settings) -> None:
+
+def _is_multipart(request: Request) -> bool:
+    return media_type(request.headers.get("content-type", "")).startswith("multipart/")
+
+
+def _capped(receive: Receive, max_bytes: int) -> Receive:
+    """`receive`, raising TooLarge the moment the body it has delivered passes `max_bytes`: the
+    chunk that passes it never reaches the form parser."""
+    seen = 0
+
+    async def capped() -> Message:
+        nonlocal seen
+        message = await receive()
+        if message["type"] == "http.request":
+            seen += len(message.get("body", b""))
+            if seen > max_bytes:
+                raise too_large(max_bytes)
+        return message
+
+    return capped
+
+
+def uploads_served(specs: Iterable[ActionSpec], features: Iterable[str]) -> bool:
+    """Whether GraphQL takes multipart requests (the GraphQL multipart request spec): with the
+    `storage` feature on and at least one served action taking an `Upload`."""
+    return "storage" in features and any(spec.upload_params for spec in served(specs))
+
+
+class GraphQLApp(GraphQL[_RequestContext, None]):
+    """Strawberry's ASGI view with Bast's transport rules and error format.
+
+    `uploads` (see `uploads_served`: the `storage` feature and an action taking an `Upload`) turns
+    on multipart requests; the `Upload` scalar itself is in the schema whenever an action takes an
+    `Upload`, storage or not. Multipart requests: each is capped at
+    `REQUEST_UPLOAD_MAX_BYTES` (on its `Content-Length`, then counted as it is received) before
+    Strawberry reads it, and its files are closed when the request ends, whatever the outcome."""
+
+    def __init__(self, schema: strawberry.Schema, settings: Settings, *, uploads: bool = False) -> None:
         super().__init__(
             schema,
             graphql_ide="graphiql" if settings.graphql_ide_enabled else None,
             allow_queries_via_get=False,
-            multipart_uploads_enabled=False,
+            multipart_uploads_enabled=uploads,
         )
         self._settings = settings
 
@@ -693,21 +842,76 @@ class GraphQLApp(GraphQL[_RequestContext, None]):
                 request.state.retry_after = max(waits)  # `__call__` turns it into the `Retry-After` header
         return response
 
+    async def parse_multipart(self, request: AsyncHTTPRequestAdapter) -> dict[str, str]:
+        """Strawberry's parse, refusing (400) a `map` that is not an object of files to one path
+        each under `variables.` (so a file never lands in `query` or `operationName`, whose errors
+        would echo it), and a `map` that does not fit the `operations`, rather than failing the
+        request (500). One variable can still be the argument of several fields: each gets its own
+        `Upload` over the one spool, and they share the spool's lock (`_parse_upload`)."""
+        try:
+            form = await request.get_form_data()  # parsed once: Starlette keeps the form for the parse below
+        except ValueError:
+            raise StrawberryHTTPException(400, "Unable to parse the multipart body") from None
+        raw_map = form.form.get("map", "{}")
+        try:
+            files_map: object = self.parse_json(raw_map) if isinstance(raw_map, str | bytes) else raw_map
+        except StrawberryHTTPException:
+            raise StrawberryHTTPException(400, _BAD_MAP) from None
+        if not isinstance(files_map, dict) or not all(
+            isinstance(paths, list)
+            and len(cast(list[object], paths)) <= 1
+            and all(isinstance(path, str) and path.startswith("variables.") for path in cast(list[object], paths))
+            for paths in cast(dict[object, object], files_map).values()
+        ):
+            raise StrawberryHTTPException(400, _BAD_MAP)
+        if any(isinstance(form.form.get(key), str) for key in cast(dict[str, object], files_map)):
+            # A text part (one named only by `filename*`, which the parser ignores, say): its
+            # bytes would be taken as a reference.
+            raise StrawberryHTTPException(400, _NOT_A_FILE)
+        try:
+            data = await super().parse_multipart(request)
+        except (LookupError, TypeError, AttributeError, ValueError):
+            raise StrawberryHTTPException(400, "The multipart request's map does not fit its operations") from None
+        if not isinstance(cast(object, data), dict | list):
+            raise StrawberryHTTPException(400, "The multipart request's operations are not a JSON object")
+        return data
+
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":  # no subscriptions: nothing is served over websockets
             return
+        from bast.rest import error_body, error_response, json_response
+
         response: Response
+        request = Request(scope, receive)
+        multipart = self.multipart_uploads_enabled and _is_multipart(request)
+        max_bytes = self._settings.request_upload_max_bytes
+        if multipart:
+            request = Request(scope, _capped(receive, max_bytes))
         try:
-            request = Request(scope, receive)
+            if multipart:
+                check_length(request, max_bytes)  # refused before a byte is read
             response = await self.run(request)
             wait = getattr(request.state, "retry_after", None)
             if wait is not None:
                 response.headers["Retry-After"] = str(wait)
         except StrawberryHTTPException as exc:
-            from bast.rest import error_body, json_response
-
             code = {404: "not_found", 405: "method_not_allowed"}.get(exc.status_code, "bad_request")
             response = json_response(error_body(code, exc.reason), exc.status_code)
+        except TooLarge as exc:
+            response = error_response(exc)
+        except StarletteHTTPException:  # Starlette's form parser refused the multipart body
+            if not multipart:
+                raise
+            response = json_response(error_body("bad_request", NOT_MULTIPART), 400)
+        except ClientDisconnect:
+            if not multipart:
+                raise
+            # The client left while sending its body: nobody reads the answer, and it is no error.
+            logger.debug("GraphQL: the client disconnected before its multipart body was complete")
+            response = json_response(error_body("bad_request", INCOMPLETE_BODY), 400)
+        finally:
+            if multipart:
+                await request.close()  # every file of the form: nothing spooled outlives the request
         await response(scope, receive, send)
 
 
@@ -827,6 +1031,10 @@ class _Builder:
         self.input_children: dict[type, set[type]] = {}
         """Generated input type -> the generated input types its fields use."""
         self.type_names: dict[str, str] = {}
+        if any(spec.upload_params for spec in specs):
+            # The Upload scalar is in the schema whenever a served action takes an Upload, with the
+            # storage feature on or not; only the multipart transport needs storage (`uploads_served`).
+            self.type_names[UPLOAD_TYPE_NAME] = "the Upload scalar"
 
     # types
 
@@ -1063,46 +1271,99 @@ class _Builder:
         list_spec = self.list_specs.get(target)
         many = relation.kind == "has_many"
 
-        async def authorize(actor: Actor, loaded: Any) -> None:
-            if many and list_spec is not None:
-                await policies.check(list_spec.policy, actor, None)
-            elif many:
-                assert get_spec is not None
-                for record in cast("list[Model]", loaded):
-                    await policies.check(get_spec.policy, actor, record)
-            elif get_spec is not None:
-                await policies.check(get_spec.policy, actor, loaded)
-            else:
-                assert list_spec is not None
-                await policies.check(list_spec.policy, actor, None)
+        where = f"relation {relation.name}"
 
-        async def resolve(root: Any, info: strawberry.Info) -> Any:
-            row = cast(_Row, root)
-            caller = row.caller
-            request = cast(_RequestContext, info.context)
+        async def authorize(actor: Actor, loaded: list[Any]) -> list[Exception | None]:
+            """Each loaded value's refusal, if any, as `authorize` checked one row before batching:
+            a policy that takes no record is checked once for the batch and applies to every key."""
+            outcomes: list[Exception | None] = [None] * len(loaded)
+            present = [index for index, value in enumerate(loaded) if value is not None]
+            if (many and list_spec is not None) or (not many and get_spec is None):
+                assert list_spec is not None
+                if present:
+                    try:
+                        await policies.check(list_spec.policy, actor, None)
+                    except Exception as exc:
+                        for index in present:
+                            outcomes[index] = exc
+                return outcomes
+            assert get_spec is not None
+            for index in present:
+                try:
+                    for record in cast("list[Model]", loaded[index]) if many else [loaded[index]]:
+                        await policies.check(get_spec.policy, actor, record)
+                except Exception as exc:
+                    outcomes[index] = exc
+            return outcomes
+
+        def present(caller: _Caller, value: Any) -> Any:
+            if value is None:
+                return None
+            if many:
+                return [_Row(record, caller) for record in cast("list[Model]", value)]
+            return _Row(cast("Model", value), caller)
+
+        async def load_batch(request: _RequestContext, rows: list[_Row], caller: _Caller) -> list[Any]:
+            from bast.models.persistence import load_related  # a model exists, so the model layer is loaded
+
             try:
-                request.count_relation_load()
                 async with request.nested_lock:
-                    # The parent's context is closed: read in a new one for the same actor and
+                    # The parents' context is closed: read in a new one for the same actor and
                     # organization, so org scoping and policy scopes apply as at the top level.
                     async with open_context(
                         actor=caller.actor,
                         org=caller.organization_id,
                         via="graphql",
-                        label=f"relation {relation.name}",
+                        label=where,
                         defer_events=False,
                         read_only=True,
                         audit_writes=True,
                     ):
-                        loaded = await row.record.related(relation.name)
-                        if loaded is None:
-                            return None
-                        await authorize(caller.actor, loaded)
-                        if many:
-                            return [_Row(record, caller) for record in cast("list[Model]", loaded)]
-                        return _Row(cast("Model", loaded), caller)
+                        loaded = await load_related([row.record for row in rows], relation.name)
+                        refusals = await authorize(caller.actor, loaded)
+                        # A list policy's refusal is one exception shared by every key: convert
+                        # (and log) it once, then give each key its own copy.
+                        converted: dict[int, GraphQLError] = {}
+                        results: list[Any] = []
+                        for value, refusal in zip(loaded, refusals, strict=True):
+                            if refusal is None:
+                                results.append(present(caller, value))
+                                continue
+                            if id(refusal) not in converted:
+                                converted[id(refusal)] = _as_graphql_error(refusal, where)
+                            results.append(_copy_error(converted[id(refusal)]))
+                        return results
             except Exception as exc:
-                raise _as_graphql_error(exc, f"relation {relation.name}") from None
+                error = _as_graphql_error(exc, where)  # logged once for the whole batch
+                return [_copy_error(error) for _ in rows]
+
+        def make_loader(request: _RequestContext) -> DataLoader[_Row, Any]:
+            async def load(rows: list[_Row]) -> list[Any]:
+                # One root field has one caller; grouping by it anyway keeps a batch from ever
+                # reading with another row's actor or organization.
+                groups: dict[int, list[int]] = {}
+                for index, row in enumerate(rows):
+                    groups.setdefault(id(row.caller), []).append(index)
+                results: list[Any] = [None] * len(rows)
+                for indexes in groups.values():
+                    group = [rows[index] for index in indexes]
+                    for index, value in zip(indexes, await load_batch(request, group, group[0].caller), strict=True):
+                        results[index] = value
+                return results
+
+            # No cache: each row loads each relation once, and rows are not hashable by value.
+            return DataLoader(load_fn=load, cache=False)
+
+        async def resolve(root: Any, info: strawberry.Info) -> Any:
+            row = cast(_Row, root)
+            request = cast(_RequestContext, info.context)
+            try:
+                request.count_relation_load()  # refused fields never join a batch
+            except Exception as exc:
+                raise _as_graphql_error(exc, where) from None
+            key = (_root_key(info.path), type(row.record), relation.name)
+            # No await before `load`: sibling rows must all join the batch before it dispatches.
+            return await request.relation_loader(key, lambda: make_loader(request)).load(row)
 
         returns: Any = Optional[list[target_cls] if many else target_cls]  # noqa: UP045
         resolve.__annotations__ = {"root": Any, "info": strawberry.Info, "return": returns}
@@ -1119,7 +1380,12 @@ class _Builder:
             graphql_name = names[name]
             tp, nullable = _unwrap_optional(info.annotation)
             optional = nullable or not info.is_required()
-            args.append(_Arg(f"arg{index}", name, graphql_name, _nullable(self.input_type(tp, inheriting), optional), optional))
+            upload = spec.upload_params.get(name)
+            if upload is not None:  # `Upload!`, `Upload` (optional) or `[Upload!]!`
+                annotation = list[UploadScalar] if upload.many else _nullable(UploadScalar, optional)
+            else:
+                annotation = _nullable(self.input_type(tp, inheriting), optional)
+            args.append(_Arg(f"arg{index}", name, graphql_name, annotation, optional))
         return args
 
     def action_field(self, spec: ActionSpec) -> StrawberryField:
@@ -1134,6 +1400,8 @@ class _Builder:
             request = cast(_RequestContext, info.context)
             try:
                 caller = await request.caller(spec)
+                if request.multipart:
+                    raw = _upload_input(spec, raw)
                 http = request.request
                 result = await run_served(
                     spec, raw, Caller(caller.actor, caller.organization_id), via="graphql", headers=http.headers,
@@ -1156,6 +1424,52 @@ class _Builder:
         resolve.__signature__ = inspect.Signature(params, return_annotation=returns)  # pyright: ignore[reportFunctionMemberAccess]
         resolve.__annotations__ = {p.name: p.annotation for p in params} | {"return": returns}
         return strawberry.field(resolver=resolve, name=root_field(spec).name, description=spec.description)
+
+
+def _holds_file(value: object) -> bool:
+    """Whether a multipart file was mapped anywhere inside an argument value."""
+    if isinstance(value, SpooledPart | UploadFile):
+        return True
+    if isinstance(value, dict):
+        return any(_holds_file(item) for item in cast(dict[Any, Any], value).values())
+    if isinstance(value, list):
+        return any(_holds_file(item) for item in cast(list[Any], value))
+    return False
+
+
+_NOT_SENT: Final = object()
+
+
+def _upload_file(name: str, value: Any) -> Any:
+    """An `Upload` argument's value with REST's multipart rules: a file whose content type is not
+    valid, or whose filename is too long, is refused, an empty file input is `_NOT_SENT`; anything
+    else is left to the input model."""
+    if not isinstance(value, SpooledPart):
+        return value
+    if not_sent(value):
+        return _NOT_SENT
+    if value.filename is not None:
+        part_filename(name, value.filename)
+    return dataclasses.replace(value, content_type=part_content_type(name, value.content_type))
+
+
+def _upload_input(spec: ActionSpec, raw: dict[str, Any]) -> dict[str, Any]:
+    """`raw` from a multipart request, its files checked as REST checks multipart file parts
+    (`bast.uploads.multipart`): a file only in an `Upload` argument, a valid content type, and an
+    empty file input counting as not sent (the argument left out; dropped from a list)."""
+    checked: dict[str, Any] = {}
+    for name, value in raw.items():
+        param = spec.upload_params.get(name)
+        if param is None:
+            if _holds_file(value):
+                raise not_upload_field(name)
+            checked[name] = value
+        elif param.many and isinstance(value, list):
+            items = [_upload_file(name, item) for item in cast(list[Any], value)]
+            checked[name] = [item for item in items if item is not _NOT_SENT]
+        elif (file := _upload_file(name, value)) is not _NOT_SENT:
+            checked[name] = file
+    return checked
 
 
 def _root_type(name: str, fields: Mapping[str, StrawberryField]) -> type:
@@ -1208,12 +1522,16 @@ def build_schema(
     )
 
 
-def build_app(specs: Iterable[ActionSpec], settings: Settings) -> GraphQLApp:
-    """The ASGI app serving `build_schema(specs)` (mount it at `PATH`)."""
+def build_app(specs: Iterable[ActionSpec], settings: Settings, features: Iterable[str] = ()) -> GraphQLApp:
+    """The ASGI app serving `build_schema(specs)` (mount it at `PATH`), taking multipart requests
+    when `uploads_served(specs, features)`."""
+    specs = tuple(specs)
     schema = build_schema(
         specs, max_depth=settings.graphql_max_depth, max_root_fields=settings.graphql_max_root_fields
     )
-    return GraphQLApp(schema, settings)
+    return GraphQLApp(schema, settings, uploads=uploads_served(specs, frozenset(features)))
 
 
-__all__: list[str] = ["INPUT_KEY", "PATH", "GraphQLApp", "RootField", "build_app", "build_schema", "camel", "root_field"]
+__all__: list[str] = [
+    "INPUT_KEY", "PATH", "GraphQLApp", "RootField", "build_app", "build_schema", "camel", "root_field", "uploads_served",
+]

@@ -179,9 +179,11 @@ replace the value.
 On success, `_release_request` returns the request session's connection to the pool. Only then are
 the events dispatched, so a slow event handler does not hold a database connection.
 
-Events are in-process and run in registration order. A handler that raises is logged and swallowed:
-it never changes the result of the committed action. Events are not durable. If the process dies
-between the commit and the dispatch, they are lost. Use a [job](jobs.md) for work that must happen.
+Plain events are in-process and run in registration order (a handler registered with `queued=True` is
+queued as a job instead, see [durable handlers](../features/events.md#durable-handlers)). A handler that
+raises is logged and swallowed: it never changes the result of the committed action. Events are not
+durable. If the process dies between the commit and the dispatch, they are lost. Use a [job](jobs.md) for
+work that must happen.
 
 ## Failures
 

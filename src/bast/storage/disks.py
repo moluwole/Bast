@@ -64,7 +64,7 @@ from urllib.parse import urlsplit
 from pydantic import SecretStr
 
 from bast._net import is_safe_endpoint
-from bast.errors import ConfigurationError, PolicyDenied
+from bast.errors import ConfigurationError, MissingContextError, PolicyDenied
 from bast.settings import DEFAULT_APP_URL, Settings
 from bast.storage.base import DEFAULT_LINK_LIFETIME, Disk, StoredFile, UploadLink, check_max_bytes
 from bast.storage.local import LocalDisk
@@ -74,6 +74,9 @@ logger = logging.getLogger("bast.storage")
 
 DISK_NAME: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 """What a disk name may be: it is a URL path segment of every local link."""
+MIN_REFERENCE_LIFETIME: Final = 60
+MAX_REFERENCE_LIFETIME: Final = 7 * 24 * 60 * 60
+"""The range of UPLOAD_REFERENCE_LIFETIME, in seconds (a minute to 7 days)."""
 DRIVERS: Final = ("local", "s3")
 WHERE: Final = "config/storage.py"
 SETTINGS_DISKS: Final = ("local", "spaces")
@@ -130,6 +133,10 @@ class DiskView:
     def _path(self, path: str) -> str:
         return self._prefix + clean_path(path)
 
+    def disk_path(self, path: str) -> str:
+        """Where `path` in this view is on the disk itself: under `org-<id>/` for an organization's view."""
+        return self._path(path)
+
     def _seen(self, stored: StoredFile) -> StoredFile:
         return dataclasses.replace(stored, path=stored.path.removeprefix(self._prefix))
 
@@ -183,9 +190,39 @@ class DiskView:
         """An expiring one-file upload link for `path` in this view; see `Disk.upload_link`."""
         cleaned = self._path(path)
         check_max_bytes(max_bytes, size)
-        return await self._disk.upload_link(
+        link = await self._disk.upload_link(
             cleaned, expires_in=expires_in, content_type=content_type, max_bytes=max_bytes, size=size
         )
+        return self._with_reference(link, cleaned, expires_in, content_type, max_bytes)
+
+    def _with_reference(
+        self, link: UploadLink, path: str, expires_in: timedelta, content_type: str, max_bytes: int
+    ) -> UploadLink:
+        """`link` with a signed reference bound to the caller; unchanged when there is no caller in
+        view: no context, no actor, a context for another organization than this view's, or no usable APP_KEY."""
+        from bast._context import current_context
+        from bast.uploads.references import claim_for, make_reference
+
+        try:
+            ctx = current_context()
+        except MissingContextError:
+            return link
+        if ctx.actor.type == "anonymous" or ctx.organization_id != self.organization_id:
+            return link
+        claim = claim_for(
+            disk=self.name,
+            path=path,
+            organization_id=self.organization_id,
+            actor=ctx.actor,
+            content_type=content_type,
+            max_bytes=max_bytes,
+            link_lifetime=int(expires_in.total_seconds()),
+        )
+        try:
+            reference = make_reference(claim)  # the one place the key is derived
+        except ConfigurationError:  # no usable APP_KEY (an S3 app need not set one): no reference
+            return link
+        return dataclasses.replace(link, reference=reference)
 
     async def close(self) -> None:
         """Does nothing: views share their disk, which is closed at shutdown."""
@@ -306,6 +343,15 @@ def build_disks(
     default = settings.storage_disk
     if settings.upload_max_bytes <= 0:
         raise ConfigurationError("UPLOAD_MAX_BYTES must be a positive number of bytes (the largest upload a link allows)")
+    if settings.request_upload_max_bytes <= 0:
+        raise ConfigurationError(
+            "REQUEST_UPLOAD_MAX_BYTES must be a positive number of bytes (the largest request body on a REST "
+            "route whose action takes an Upload, JSON or multipart, and the largest multipart GraphQL request)"
+        )
+    if not MIN_REFERENCE_LIFETIME <= settings.upload_reference_lifetime <= MAX_REFERENCE_LIFETIME:
+        raise ConfigurationError(
+            f"UPLOAD_REFERENCE_LIFETIME must be from {MIN_REFERENCE_LIFETIME} to {MAX_REFERENCE_LIFETIME} seconds (how long an upload reference stays valid)"
+        )
     if config is None:
         if default not in SETTINGS_DISKS:
             raise ConfigurationError(

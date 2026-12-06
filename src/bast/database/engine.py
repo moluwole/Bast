@@ -5,6 +5,7 @@ import re
 import threading
 from collections.abc import Callable
 from concurrent.futures import Executor, Future, ThreadPoolExecutor
+from functools import partial
 from typing import Any, Final, TypeVar
 
 from sqlalchemy import event
@@ -99,12 +100,68 @@ DIALECT_PACKAGES: Final[dict[str, str]] = {"cockroachdb": "sqlalchemy-cockroachd
 """Third-party SQLAlchemy dialects: the package that provides each."""
 
 
+_HIDDEN_ROW: Final = "Row [values hidden]"
+
+
+def _describe(value: object) -> str:
+    """What a driver log line may say about one of its arguments: a call's name, an exception's class;
+    never a statement, its parameters, or an exception's text (which can quote them)."""
+    if isinstance(value, BaseException):
+        return type(value).__name__
+    kind = type(value).__name__
+    target: object = value.func if isinstance(value, partial) else value  # pyright: ignore[reportUnknownMemberType]
+    name = getattr(target, "__qualname__", None) or getattr(target, "__name__", None)
+    return name if isinstance(name, str) else kind
+
+
+class DriverLogFilter(logging.Filter):
+    """Keeps statement parameters, and the rows they come back in, out of the driver loggers at DEBUG.
+
+    - aiosqlite logs each call it hands its thread (`executing %s`, `operation %s completed`) as the
+      `functools.partial` it runs, whose repr is the SQL and every parameter: an action's inputs, a hidden
+      field's value, a password hash. Each argument is reduced to the call's name (`execute`) or the
+      exception's class.
+    - SQLAlchemy logs each fetched row (`Row %r`) once `sqlalchemy.engine` is at DEBUG: the line stays,
+      its values do not. Statement parameters are hidden by the engine itself (`hide_parameters`).
+
+    Never drops a record: the line, its level and its timing stay, so the driver can still be debugged."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            if record.name == "aiosqlite" and record.args:
+                args = record.args if isinstance(record.args, tuple) else (record.args,)
+                record.args = tuple(_describe(arg) for arg in args)
+            elif record.msg == "Row %r":
+                record.msg, record.args = _HIDDEN_ROW, ()
+        except Exception:  # noqa: BLE001  # never fail a log line; drop what it would have shown instead
+            record.msg, record.args = "[driver log line hidden]", ()
+        return True
+
+
+DRIVER_LOGGERS: Final[tuple[str, ...]] = ("aiosqlite", "sqlalchemy.engine.Engine")
+"""The loggers `DriverLogFilter` is on: a logger's filters see only the records logged to it by name."""
+
+
+def _install_driver_log_filter() -> None:
+    for name in DRIVER_LOGGERS:
+        target = logging.getLogger(name)
+        if not any(isinstance(existing, DriverLogFilter) for existing in target.filters):
+            target.addFilter(DriverLogFilter())
+
+
+_install_driver_log_filter()
+
+
 def create_engine(url: "str | URL", **options: Any) -> AsyncEngine:
     """`create_async_engine(connection_url(url), **options)` (the engine and the migration environment), with a
-    URL it cannot use refused as a ConfigurationError that names the scheme and what to change, never the URL."""
+    URL it cannot use refused as a ConfigurationError that names the scheme and what to change, never the URL.
+
+    `hide_parameters` is on unless `options` says otherwise: SQLAlchemy then leaves statement parameters
+    (action inputs, hidden fields, hashes) out of its SQL log and out of the text of the errors it raises."""
     target = connection_url(url)
     scheme = target.drivername
     backend = target.get_backend_name()
+    options.setdefault("hide_parameters", True)
     try:
         return create_async_engine(target, **options)
     except NoSuchModuleError:

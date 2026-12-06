@@ -36,7 +36,7 @@ UNSUPPORTED = {"error": {"code": "bad_request", "message": "Unsupported content 
 
 def _settings(tmp_path: Path, **overrides: Any) -> Settings:
     return Settings(
-        storage_root=str(tmp_path / "store"), app_key=SecretStr(APP_KEY), **{"request_upload_max_bytes": CAP, **overrides}
+        storage_root=str(tmp_path / "store"), app_key=SecretStr(APP_KEY), **{"request_upload_max_bytes": CAP, "request_max_bytes": CAP // 4, **overrides}
     )
 
 
@@ -222,13 +222,13 @@ async def test_graphql_chunked_multipart_over_cap_413(
     assert stored(tmp_path) == []
 
 
-async def test_graphql_json_not_capped(client: httpx.AsyncClient) -> None:
-    # Settled item 5: only multipart GraphQL requests are capped.
-    response = await client.post(
-        "/graphql", json={"query": "mutation($t: String!) { echo(text: $t) }", "variables": {"t": "n" * (CAP * 2)}}
-    )
-    assert response.status_code == 200, response.text
-    assert response.json() == {"data": {"echo": "n" * (CAP * 2)}}
+async def test_graphql_json_capped_by_request_max_bytes(client: httpx.AsyncClient) -> None:
+    # A JSON operation is capped at REQUEST_MAX_BYTES (a quarter of the multipart cap here), not the upload cap.
+    query = "mutation($t: String!) { echo(text: $t) }"
+    under = await client.post("/graphql", json={"query": query, "variables": {"t": "n" * (CAP // 8)}})
+    over = await client.post("/graphql", json={"query": query, "variables": {"t": "n" * (CAP // 4)}})
+    assert under.json() == {"data": {"echo": "n" * (CAP // 8)}}
+    assert (over.status_code, over.json()["error"]["message"]) == (413, f"The request body is larger than allowed ({CAP // 4} bytes)")
 
 
 async def _multipart_to(app: Bast) -> httpx.Response:

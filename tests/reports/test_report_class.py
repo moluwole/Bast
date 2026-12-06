@@ -1,0 +1,226 @@
+"""`Report`: declaring a report class, what it refuses, the action it becomes, and the `reports` feature."""
+
+import inspect
+from collections.abc import AsyncIterator, Iterator
+from datetime import date
+from decimal import Decimal
+from typing import Any, cast
+
+import pytest
+from pydantic import SecretStr
+
+from bast import Context, Settings, actions
+from bast.actions import spec_for
+from bast.errors import ConfigurationError
+from bast.modules import FEATURES, resolve
+from bast.reports import Column, Count, Day, Max, Min, Month, Report, ReportData, Series, Sum, Year
+from bast.uploads import Upload
+from tests.support.shop_models import Customer
+
+GOOD = (Column("month", type="date"), Column("orders", type="integer"), Column("revenue", type="decimal"))
+MISSING: Any = object()
+
+
+@pytest.fixture(autouse=True)
+def _forget_reports() -> Iterator[None]:
+    with actions._registry_snapshot():  # pyright: ignore[reportPrivateUsage]
+        yield
+
+
+async def _query(self: Any, ctx: Context, start: date, end: date, status: str | None = None) -> list[dict[str, Any]]:
+    return []
+
+
+def declare(name: str = "SalesByMonth", base: type[Report] = Report, **body: Any) -> type[Report]:
+    """A report class built from `body` (MISSING drops an entry), as a class statement would."""
+    namespace: dict[str, Any] = {
+        "__doc__": "Revenue and order count per month.",
+        "__module__": __name__,
+        "policy": "reports.sales",
+        "columns": GOOD,
+        "query": _query,
+    } | body
+    return cast(type[Report], type(name, (base,), {k: v for k, v in namespace.items() if v is not MISSING}))
+
+
+def test_aggregate_names_are_re_exported() -> None:
+    from bast.models import aggregate
+
+    assert (Count, Sum, Day, Month, Year, Min, Max) == (
+        aggregate.Count, aggregate.Sum, aggregate.Day, aggregate.Month, aggregate.Year, aggregate.Min, aggregate.Max,
+    )
+
+
+# --- refusals --------------------------------------------------------------------------------------
+
+
+async def _handle(self: Any, ctx: Context) -> ReportData:
+    raise AssertionError
+
+
+def _sync_query(self: Any, ctx: Context) -> list[Any]:
+    return []
+
+
+async def _upload_query(self: Any, ctx: Context, file: Upload) -> list[Any]:
+    return []
+
+
+async def _ctx_only(self: Any) -> list[Any]:
+    return []
+
+
+REFUSED: list[tuple[str, dict[str, Any], str]] = [
+    ("handle", {"handle": _handle}, "handle"),
+    ("no query", {"query": MISSING}, "query"),
+    ("sync query", {"query": _sync_query}, "query"),
+    ("query without ctx", {"query": _ctx_only}, "query"),
+    ("mutates", {"mutates": True}, "mutates"),
+    ("columns missing", {"columns": MISSING}, "columns"),
+    ("columns empty", {"columns": ()}, "columns"),
+    ("columns a list", {"columns": list(GOOD)}, "columns"),
+    ("column not a Column", {"columns": (Column("a"), "b")}, "columns"),
+    ("duplicate keys", {"columns": (Column("a"), Column("a", "A again"))}, "'a'"),
+    ("key not an identifier", {"columns": (Column("unit price"),)}, "'unit price'"),
+    ("unknown column type", {"columns": (Column("a", type=cast(Any, "money")),)}, "'money'"),
+    ("series not a Series", {"series": "month"}, "series"),
+    ("series x unknown", {"series": Series(x="week")}, "'week'"),
+    ("series figure unknown", {"series": Series(x="month", figures=("profit",))}, "'profit'"),
+    ("series figures empty", {"series": Series(x="month", figures=())}, "figure"),
+    ("series figure is x", {"series": Series(x="month", figures=("month",))}, "'month'"),
+    ("split_by unknown", {"series": Series(x="month", split_by="branch")}, "'branch'"),
+    ("split_by with two figures", {"series": Series(x="month", split_by="orders", figures=("revenue", "month"))}, "figure"),
+    ("split_by with default figures", {"series": Series(x="month", split_by="orders")}, "figure"),
+    ("x is split_by", {"series": Series(x="month", split_by="month", figures=("orders",))}, "split_by"),
+    ("max_rows zero", {"max_rows": 0}, "max_rows"),
+    ("max_rows bool", {"max_rows": True}, "max_rows"),
+    ("max_rows str", {"max_rows": "10"}, "max_rows"),
+    ("cache_ttl zero", {"cache_ttl": 0}, "cache_ttl"),
+    ("cache_ttl too long", {"cache_ttl": 3601}, "cache_ttl"),
+    ("cache_ttl bool", {"cache_ttl": True}, "cache_ttl"),
+    ("cache_ttl float", {"cache_ttl": 1.5}, "cache_ttl"),
+    ("upload parameter", {"query": _upload_query}, "Upload"),
+]
+
+
+@pytest.mark.parametrize(("body", "match"), [(body, match) for _, body, match in REFUSED], ids=[c[0] for c in REFUSED])
+def test_a_bad_declaration_is_refused_naming_the_class(body: dict[str, Any], match: str) -> None:
+    with pytest.raises(ConfigurationError) as caught:
+        declare(**body)
+    assert "SalesByMonth" in str(caught.value)
+    assert match in str(caught.value)
+    assert "sales_by_month" not in actions.registry
+
+
+def test_an_abstract_report_base_is_not_checked_or_registered() -> None:
+    class Base(Report, abstract=True):
+        max_rows = 10
+
+    assert all(spec.action_cls is not Base for spec in actions.registry.values())
+    declare(base=Base)
+
+
+# --- the action it becomes -------------------------------------------------------------------------
+
+
+def test_the_spec_of_a_valid_report() -> None:
+    report = declare(series=Series(x="month"), cache_ttl=60)
+    spec = spec_for(report)
+    assert spec.name == "sales_by_month"
+    assert spec.mutates is False
+    assert "reports" in spec.requires
+    assert spec.path == "/reports/sales-by-month"
+    assert set(spec.input_model.model_fields) == {"start", "end", "status"}
+    assert spec.input_model.model_fields["status"].default is None
+    assert spec.output_type is ReportData
+    assert spec.record_params == {}
+
+
+def test_handle_has_self_ctx_then_the_query_parameters() -> None:
+    report = declare()
+    signature = inspect.signature(report.handle)  # pyright: ignore[reportAttributeAccessIssue]
+    assert list(signature.parameters) == ["self", "ctx", "start", "end", "status"]
+    assert signature.return_annotation is ReportData
+
+
+async def _customer_query(self: Any, ctx: Context, customer: Customer, since: date | None = None) -> list[Any]:
+    return []
+
+
+def test_a_record_parameter_is_a_record_parameter() -> None:
+    spec = spec_for(declare("CustomerSales", query=_customer_query))
+    assert spec.record_params == {"customer": Customer}
+    assert set(spec.input_model.model_fields) == {"customer_id", "since"}
+
+
+def test_a_class_that_sets_path_or_name_keeps_it() -> None:
+    assert spec_for(declare(path="/custom")).path == "/custom"
+    spec = spec_for(declare("Other", name="monthly_sales"))
+    assert spec.path == "/reports/monthly-sales"
+
+
+def test_a_subclass_of_a_report_inherits_query_and_gets_its_own_path() -> None:
+    parent = declare()
+    child = declare("SalesByMonthApproved", base=parent)
+    spec = spec_for(child)
+    assert spec.path == "/reports/sales-by-month-approved"
+    assert set(spec.input_model.model_fields) == {"start", "end", "status"}
+
+
+def test_requires_keeps_the_report_s_own_features() -> None:
+    assert spec_for(declare(requires=("jobs",))).requires == ("reports", "jobs")
+
+
+# --- running handle (no database: rows already in hand) --------------------------------------------
+
+
+def rows(n: int) -> list[dict[str, Any]]:
+    return [{"month": date(2026, 1, i + 1), "orders": i, "revenue": Decimal(i)} for i in range(n)]
+
+
+async def run(report: type[Report]) -> ReportData:
+    handle = report().handle  # pyright: ignore[reportAttributeAccessIssue]
+    return await handle(cast(Context, None), start=date(2026, 1, 1), end=date(2026, 2, 1))
+
+
+@pytest.mark.parametrize("returned", ["list", "generator", "async generator"])
+async def test_handle_reads_at_most_max_rows_and_marks_truncation(returned: str) -> None:
+    async def query(self: Any, ctx: Context, start: date, end: date) -> Any:
+        if returned == "list":
+            return rows(5)
+        if returned == "generator":
+            return (row for row in rows(5))
+
+        async def agen() -> AsyncIterator[dict[str, Any]]:
+            for row in rows(5):
+                yield row
+
+        return agen()
+
+    data = await run(declare(query=query, max_rows=3))
+    assert data.truncated is True
+    assert data.rows is not None and [r["orders"] for r in data.rows] == [0, 1, 2]
+    assert data.report == "sales_by_month"
+
+    exact = await run(declare("Exact", query=query, max_rows=5))
+    assert exact.truncated is False and exact.rows is not None and len(exact.rows) == 5
+
+
+async def test_handle_refuses_a_query_result_that_is_not_rows() -> None:
+    async def query(self: Any, ctx: Context, start: date, end: date) -> Any:
+        return 42
+
+    with pytest.raises(ConfigurationError, match=r"SalesByMonth.query.*int"):
+        await run(declare(query=query))
+
+
+# --- the feature -----------------------------------------------------------------------------------
+
+
+def test_reports_is_the_last_feature() -> None:
+    assert FEATURES[-1] == "reports"
+
+
+def test_reports_needs_the_database_feature() -> None:
+    with pytest.raises(ConfigurationError, match="'reports' needs 'database'"):
+        resolve(["reports"], Settings(app_key=SecretStr("reports-tests-secret-key-at-least-32-bytes")))

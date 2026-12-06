@@ -1,5 +1,6 @@
-"""Hidden-field redaction of audited inputs: the values of every `field(hidden=True)` of an
-action's models are replaced by `"[redacted]"`, whatever the field is called.
+"""Secret redaction of audited inputs: the values of every `field(hidden=True)` of an action's
+models, and of every input typed as a pydantic secret (`SecretStr`, `SecretBytes`, `Secret[...]`),
+are replaced by `"[redacted]"`, whatever the field is called.
 
 Key-pattern redaction (`bast.audit.redact`) only knows names such as `password` or `token`; a
 hidden field named anything else (`pin_code`) would otherwise reach the audit hook. "The action's
@@ -13,8 +14,12 @@ too (over-redacting is safe; leaking is not).
 The kernel imports this module, so it never imports `bast.models` (see `bast._lazy`).
 """
 
+import weakref
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, Final
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Final, cast
+
+from pydantic import Secret, SecretBytes, SecretStr
 
 from bast._lazy import is_model_class
 
@@ -27,8 +32,39 @@ REDACTED: Final = "[redacted]"
 MODEL_TAG: Final = "__bast_model__"
 """The attribute a generated input model (`Model.input_model()`) carries: the Model it was built from."""
 
-_cache: dict[int, tuple["ActionSpec", frozenset[str]]] = {}
-"""Hidden names by `id(spec)`, holding the spec so its id is never reused while cached."""
+type _Cache[T] = dict[int, tuple["weakref.ref[ActionSpec]", T]]
+type _NameCache = _Cache[frozenset[str]]
+
+_cache: _NameCache = {}
+"""Hidden names by `id(spec)`, with a weak reference to the spec: an entry is used only while it
+still names that spec, and is dropped when the spec goes (a registry restored in tests, a reload), so
+the cache keeps neither old specs nor their models alive."""
+
+_secret_cache: _NameCache = {}
+"""Secret names by `id(spec)`, held the same way."""
+
+_plan_cache: "_Cache[InputPlan]" = {}
+"""Each spec's `InputPlan`, held the same way."""
+
+
+def _cached[T](cache: _Cache[T], spec: "ActionSpec") -> T | None:
+    entry = cache.get(id(spec))
+    return entry[1] if entry is not None and entry[0]() is spec else None
+
+
+def _remember[T](cache: _Cache[T], spec: "ActionSpec", value: T) -> T:
+    key = id(spec)
+
+    def forget(ref: "weakref.ref[ActionSpec]") -> None:
+        if cache.get(key, (None,))[0] is ref:  # not an entry made since for a new spec at that id
+            del cache[key]
+
+    cache[key] = (weakref.ref(spec, forget), value)
+    return value
+
+_FIELD_CONTAINERS: Final = frozenset({"model-fields", "typed-dict", "dataclass-args"})
+"""Core schema kinds that hold named fields; a field's own check stops at these, so a model nested
+in a field is not itself called secret because one of its fields is."""
 
 
 def _hidden_names_of(model: Any) -> set[str]:
@@ -75,9 +111,9 @@ def _models_in(schema: Any, found: set[Any], seen: set[int]) -> None:
 
 def hidden_field_names(spec: "ActionSpec") -> frozenset[str]:
     """The names of every hidden field of the action's models (computed once per spec)."""
-    cached = _cache.get(id(spec))
-    if cached is not None and cached[0] is spec:
-        return cached[1]
+    cached = _cached(_cache, spec)
+    if cached is not None:
+        return cached
     models: set[Any] = set(spec.record_params.values())
     if spec.resource is not None:
         models.add(spec.resource)
@@ -85,30 +121,490 @@ def hidden_field_names(spec: "ActionSpec") -> frozenset[str]:
     names: set[str] = set()
     for model in models:
         names |= _hidden_names_of(model)
-    result = frozenset(names)
-    _cache[id(spec)] = (spec, result)
-    return result
+    return _remember(_cache, spec, frozenset(names))
 
 
-def _strip(value: Any, names: frozenset[str], seen: frozenset[int]) -> Any:
-    """`value` with every key in `names` redacted, through mappings, lists and tuples."""
+def _definitions(schema: Any, found: dict[str, Any], seen: set[int]) -> dict[str, Any]:
+    """Every node of a core schema that carries a `ref`, by that ref: what a `definition-ref` node
+    points at. Pydantic moves a type used more than once (a `type ApiKey = SecretStr` alias given
+    to two fields, a recursive model) into the schema's `definitions` and leaves a reference in its
+    place, so a field's own schema does not hold its type."""
+    if id(schema) in seen:
+        return found
+    seen.add(id(schema))
+    if isinstance(schema, Mapping):
+        node = cast("Mapping[str, Any]", schema)
+        ref = node.get("ref")
+        if isinstance(ref, str):
+            found.setdefault(ref, node)
+        for value in node.values():
+            _definitions(value, found, seen)
+    elif isinstance(schema, list | tuple):
+        for item in schema:  # pyright: ignore[reportUnknownVariableType]
+            _definitions(item, found, seen)
+    return found
+
+
+def _is_secret_type(
+    schema: Any, seen: set[int], definitions: Mapping[str, Any], *, through_fields: bool = False
+) -> bool:
+    """Whether a field's core schema is, or wraps (list, dict, optional, ...), a pydantic secret,
+    following each `definition-ref` to the type it names (`definitions`, from `_definitions`). With
+    `through_fields`, a secret in the fields of a model, TypedDict or dataclass inside it counts too.
+
+    `SecretStr`, `SecretBytes` and `Secret` carry their class in an `is-instance` node. A bare
+    `Secret[T]` carries none: its only marker is pydantic's own serialiser function, matched by
+    name (a pydantic internal, pinned by `test_secret_inputs.py`: the bare `Secret[...]` parameter
+    and the `dict[str, Secret[int]]` tests fail loudly if a pydantic upgrade renames it)."""
+    if id(schema) in seen:
+        return False
+    seen.add(id(schema))
+    if isinstance(schema, Mapping):
+        node = cast("Mapping[str, Any]", schema)
+        kind = node.get("type")
+        if kind in _FIELD_CONTAINERS and not through_fields:
+            return False
+        if kind == "definition-ref":
+            target = definitions.get(cast(str, node.get("schema_ref")))
+            if target is not None and _is_secret_type(target, seen, definitions, through_fields=through_fields):
+                return True
+        cls = node.get("cls")
+        if isinstance(cls, type) and issubclass(cls, (Secret, SecretStr, SecretBytes)):
+            return True
+        if getattr(node.get("function"), "__name__", None) == "_serialize_secret":
+            return True
+        return any(_is_secret_type(value, seen, definitions, through_fields=through_fields) for value in node.values())
+    if isinstance(schema, list | tuple):
+        items = cast("list[Any] | tuple[Any, ...]", schema)
+        return any(_is_secret_type(item, seen, definitions, through_fields=through_fields) for item in items)
+    return False
+
+
+def _alias_names(value: Any) -> set[str]:
+    """Every string in an alias: a plain name, an `AliasPath` or the choices of an `AliasChoices`
+    (pydantic stores them as a string, a list or a list of lists; path indexes are not strings)."""
+    if isinstance(value, str):
+        return {value}
+    if isinstance(value, list):
+        names: set[str] = set()
+        for item in cast("list[Any]", value):
+            names |= _alias_names(item)
+        return names
+    return set()
+
+
+def _add_secret_field(entry: Mapping[str, Any], name: str, found: set[str]) -> None:
+    """Add a secret field's name, and every alias it is sent or dumped under: the audited inputs
+    are keyed as the caller sent them, so an aliased secret would otherwise go out in clear."""
+    found.add(name)
+    found |= _alias_names(entry.get("validation_alias")) | _alias_names(entry.get("serialization_alias"))
+
+
+def _secret_fields_in(schema: Any, found: set[str], seen: set[int], definitions: Mapping[str, Any]) -> None:
+    """Add to `found` the name of every field in a core schema whose type is a pydantic secret,
+    at any depth (the same walk as `_models_in`, over the same resolved schema; the definitions
+    are walked where they sit, so each model is seen once)."""
+    if id(schema) in seen:
+        return
+    seen.add(id(schema))
+    if isinstance(schema, Mapping):
+        node = cast("Mapping[str, Any]", schema)
+        kind = node.get("type")
+        fields = node.get("fields")
+        if kind in ("model-fields", "typed-dict") and isinstance(fields, Mapping):
+            for name, entry in fields.items():  # pyright: ignore[reportUnknownVariableType]
+                if isinstance(name, str) and _is_secret_type(entry, set(), definitions):
+                    _add_secret_field(cast("Mapping[str, Any]", entry), name, found)
+        elif kind == "dataclass-args" and isinstance(fields, list):
+            for entry in fields:  # pyright: ignore[reportUnknownVariableType]
+                name = cast("Mapping[str, Any]", entry).get("name") if isinstance(entry, Mapping) else None
+                if isinstance(name, str) and _is_secret_type(entry, set(), definitions):
+                    _add_secret_field(cast("Mapping[str, Any]", entry), name, found)
+        for value in node.values():
+            _secret_fields_in(value, found, seen, definitions)
+    elif isinstance(schema, list | tuple):
+        for item in schema:  # pyright: ignore[reportUnknownVariableType]
+            _secret_fields_in(item, found, seen, definitions)
+
+
+def secret_field_names(spec: "ActionSpec") -> frozenset[str]:
+    """The names to redact from an action's inputs: every hidden field of its models plus every
+    field typed as a pydantic secret anywhere in its input model (computed once per spec)."""
+    cached = _cached(_secret_cache, spec)
+    if cached is not None:
+        return cached
+    names = set(hidden_field_names(spec))
+    schema = spec.input_model.__pydantic_core_schema__
+    _secret_fields_in(schema, names, set(), _definitions(schema, {}, set()))
+    return _remember(_secret_cache, spec, frozenset(names))
+
+
+def _strip(value: Any, names: frozenset[str], seen: set[int]) -> Any:
+    """`value` with every key in `names` redacted, through mappings, lists and tuples. `seen` holds
+    the containers on the path down (one set, added to and taken from, not a copy per level)."""
     if not isinstance(value, Mapping | list | tuple):
         return value
-    if id(value) in seen:  # pyright: ignore[reportUnknownArgumentType]
+    marker = id(value)  # pyright: ignore[reportUnknownArgumentType]
+    if marker in seen:
         return "[circular]"
-    seen = seen | {id(value)}  # pyright: ignore[reportUnknownArgumentType]
-    if isinstance(value, Mapping):
-        return {
-            key: REDACTED if key in names else _strip(item, names, seen)
-            for key, item in value.items()  # pyright: ignore[reportUnknownVariableType]
-        }
-    return [_strip(item, names, seen) for item in value]  # pyright: ignore[reportUnknownVariableType]
+    seen.add(marker)
+    try:
+        if isinstance(value, Mapping):
+            return {
+                key: REDACTED if key in names else _strip(item, names, seen)
+                for key, item in value.items()  # pyright: ignore[reportUnknownVariableType]
+            }
+        return [_strip(item, names, seen) for item in value]  # pyright: ignore[reportUnknownVariableType]
+    finally:
+        seen.discard(marker)
+
+
+def redact_secrets(spec: "ActionSpec", inputs: Mapping[str, Any]) -> dict[str, Any]:
+    """A copy of `inputs` with the value of every key named like a secret of the action (see
+    `secret_field_names`), at any depth, replaced by `"[redacted]"`; the caller's inputs are left
+    unchanged."""
+    names = secret_field_names(spec)
+    if not names:
+        return dict(inputs)
+    return _strip(inputs, names, set())
 
 
 def redact_hidden(spec: "ActionSpec", inputs: Mapping[str, Any]) -> dict[str, Any]:
-    """A copy of `inputs` with the value of every key named like a hidden field of the action's
-    models, at any depth, replaced by `"[redacted]"`; the caller's inputs are left unchanged."""
+    """The hidden-field redaction of `inputs` (hidden names only, secret types excluded)."""
     names = hidden_field_names(spec)
     if not names:
         return dict(inputs)
-    return _strip(inputs, names, frozenset())
+    return _strip(inputs, names, set())
+
+
+# --- what `split_inputs` needs to know about a job's input schema -----------------------------------
+
+
+@dataclass(frozen=True)
+class InputPlan:
+    """What `bast.jobs.job.split_inputs` needs to know about an action's input schema, worked out once
+    per spec (`input_plan`)."""
+
+    inert: bool
+    """No value of these inputs can be a secret (`inert_inputs`): their JSON dump is the public copy."""
+    revealed_by: str | None
+    """The name of a field holding a pydantic secret, or a model with a hidden field, under a serializer
+    of the developer's own, which may dump it as plain text or reshape it, where nothing would know
+    to redact it: such inputs are refused."""
+    hidden: frozenset[str]
+    """Every hidden name of the action's models: redacted by name wherever the walk cannot tell which
+    model a mapping stands for (over-redacting is safe)."""
+    top: frozenset[str]
+    """The hidden names of the action's resource and record parameters' models: a top-level input may
+    stand for one of their fields, so those names are redacted at the top level."""
+    by_class: Mapping[type, frozenset[str]]
+    """The hidden fields of every class in the input schema (none for a class that is no Model's)."""
+    serialized: Mapping[type, frozenset[str]]
+    """For each model in the input schema (the input model included), the fields whose type carries a
+    serializer of the developer's own (`serialized_fields`): it may reorder or reshape what it dumps, so
+    the walk does not pair such a field with its validated value by position. No secret type or
+    hidden-field model sits below one (`revealed_by`); one passed in an untyped place there is refused
+    when the inputs are split."""
+    serialized_models: frozenset[type]
+    """The models in the input schema that dump through a serializer of the developer's own as a whole
+    (`serialized_model`)."""
+    plain_classes: frozenset[type]
+    """The pydantic models in the input schema whose own schema is inert (as `inert_inputs` judges a
+    spec's): an instance of one, dumped by its schema, holds no secret, so the walk skips it."""
+
+
+def input_plan(spec: "ActionSpec") -> InputPlan:
+    """The action's `InputPlan` (computed once per spec, held like the name caches)."""
+    cached = _cached(_plan_cache, spec)
+    if cached is not None:
+        return cached
+    schema = spec.input_model.__pydantic_core_schema__
+    hidden = hidden_field_names(spec)
+    top: set[str] = set()
+    for model in {*spec.record_params.values(), *([spec.resource] if spec.resource is not None else [])}:
+        top |= _hidden_names_of(model)
+    classes: set[type] = set()
+    _classes_in(schema, classes, set())
+    definitions = _definitions(schema, {}, set())
+    plan = InputPlan(
+        inert=not hidden and _plain_schema(schema, set()),
+        revealed_by=_revealing_field(schema, definitions, None, set()),
+        hidden=hidden,
+        top=frozenset(top),
+        by_class={cls: hidden_names_of_class(cls) for cls in classes},
+        serialized={cls: serialized_fields(cls) for cls in {*classes, spec.input_model}},
+        serialized_models=frozenset(cls for cls in {*classes, spec.input_model} if serialized_model(cls)),
+        plain_classes=frozenset(cls for cls in classes if _plain_model(cls)),
+    )
+    return _remember(_plan_cache, spec, plan)
+
+
+def serialized_fields(cls: type) -> frozenset[str]:
+    """The fields of a pydantic model (by name and by alias) whose own type carries a serializer of the
+    developer's own: on the field, or anywhere down its type short of another model's fields (a nested
+    model's `model_serializer` counts; its fields are that model's own). Empty for anything else."""
+    schema: Any = getattr(cls, "__pydantic_core_schema__", None)
+    model_fields: Any = getattr(cls, "__pydantic_fields__", None)
+    if _node(schema) is None or _node(model_fields) is None:
+        return frozenset()
+    definitions = _definitions(schema, {}, set())
+    fields: Any = None
+    node: Any = schema
+    seen: set[int] = set()
+    while fields is None:  # down to the model's own fields
+        current = _node(node)
+        if current is None or id(current) in seen:
+            break
+        seen.add(id(current))
+        kind = current.get("type")
+        if kind == "model-fields":
+            fields = current.get("fields")
+        elif kind == "definition-ref":
+            node = definitions.get(cast(str, current.get("schema_ref")))
+        else:
+            node = current.get("schema")
+    if not isinstance(fields, Mapping):
+        return frozenset()
+    names: set[str] = set()
+    for name, entry in cast("Mapping[str, Any]", fields).items():
+        if _own_serializer(entry, definitions, set()):
+            names.add(name)
+            info = cast("Mapping[str, Any]", model_fields).get(name)
+            for alias in (getattr(info, "alias", None), getattr(info, "serialization_alias", None)):
+                if isinstance(alias, str):
+                    names.add(alias)
+    return frozenset(names)
+
+
+def serialized_model(cls: type) -> bool:
+    """Whether a pydantic model dumps through a serializer of the developer's own as a whole: a
+    `model_serializer` (plain or wrap) on the class, or a `RootModel` whose root type carries one. Its
+    dump may then reshape everything it holds."""
+    schema: Any = getattr(cls, "__pydantic_core_schema__", None)
+    if _node(schema) is None:
+        return False
+    definitions = _definitions(schema, {}, set())
+    node: Any = schema
+    seen: set[int] = set()
+    while True:  # down to the model's own node
+        current = _node(node)
+        if current is None or id(current) in seen:
+            break
+        seen.add(id(current))
+        kind = current.get("type")
+        if kind == "model":
+            serialization = _node(current.get("serialization"))
+            if serialization is not None and getattr(serialization.get("function"), "__name__", None) not in _SECRET_SERIALIZERS:
+                return True
+            # a RootModel's node holds its root type directly, not as a field
+            return bool(current.get("root_model")) and _own_serializer(current.get("schema"), definitions, set())
+        node = definitions.get(cast(str, current.get("schema_ref"))) if kind == "definition-ref" else current.get("schema")
+    return False
+
+
+def _node(value: Any) -> Mapping[str, Any] | None:
+    """`value` as a core schema node, or None if it is not a mapping."""
+    return cast("Mapping[str, Any]", value) if isinstance(value, Mapping) else None
+
+
+def _own_serializer(schema: Any, definitions: Mapping[str, Any], seen: set[int]) -> bool:
+    """Whether a core schema holds (through `definition-ref`s) a node with a serializer other than
+    pydantic's own secret serializers, short of a pydantic model's fields: a model's own serializer
+    counts, but its fields are judged as that model's (`serialized_fields`)."""
+    if id(schema) in seen:
+        return False
+    seen.add(id(schema))
+    if isinstance(schema, Mapping):
+        node = cast("Mapping[str, Any]", schema)
+        kind = node.get("type")
+        if isinstance(kind, str):
+            serialization = node.get("serialization")
+            if isinstance(serialization, Mapping) and getattr(
+                cast("Mapping[str, Any]", serialization).get("function"), "__name__", None
+            ) not in _SECRET_SERIALIZERS:
+                return True
+            if kind == "definition-ref":
+                target = definitions.get(cast(str, node.get("schema_ref")))
+                return target is not None and _own_serializer(target, definitions, seen)
+            if kind == "model":  # the instance is walked as a model, field by field
+                return False
+        return any(_own_serializer(value, definitions, seen) for key, value in node.items() if key != "metadata")
+    if isinstance(schema, list | tuple):
+        return any(_own_serializer(item, definitions, seen) for item in cast("list[Any] | tuple[Any, ...]", schema))
+    return False
+
+
+def _plain_model(cls: type) -> bool:
+    """Whether `cls` is a pydantic model whose core schema is inert: plain nodes only, and no model in it
+    with a hidden field."""
+    schema = getattr(cls, "__pydantic_core_schema__", None)
+    if not isinstance(schema, Mapping) or not _plain_schema(schema, set()):
+        return False
+    models: set[Any] = set()
+    _models_in(schema, models, set())
+    return not any(_hidden_names_of(model) for model in models)
+
+
+def inert_inputs(spec: "ActionSpec") -> bool:
+    """Whether no value of the action's inputs can be a secret, proven from its input model's core
+    schema: no hidden field anywhere, every node a plain value type (`_PLAIN_NODES`), and nothing that
+    lets a function choose a value (a validator, a serializer, a computed field, an extra field, a
+    default factory other than an empty container's). Pydantic dumps by the declared schema, not by
+    the runtime type, so a secret object cannot reach such a dump. Anything unknown is not inert, and
+    the inputs are walked (fail closed)."""
+    return input_plan(spec).inert
+
+
+def hidden_names_of_class(cls: type) -> frozenset[str]:
+    """The hidden fields of the Model `cls` stands for (`_linked_model`); none if it stands for none."""
+    model = _linked_model(cls)
+    return frozenset(_hidden_names_of(model)) if model is not None else frozenset()
+
+
+def _classes_in(schema: Any, found: set[type], seen: set[int]) -> None:
+    """Add to `found` every class a core schema names under `cls` (the same walk as `_models_in`)."""
+    if id(schema) in seen:
+        return
+    seen.add(id(schema))
+    if isinstance(schema, Mapping):
+        for key, value in schema.items():  # pyright: ignore[reportUnknownVariableType]
+            if key == "cls" and isinstance(value, type):
+                found.add(value)
+                continue
+            _classes_in(value, found, seen)
+    elif isinstance(schema, list | tuple):
+        for item in schema:  # pyright: ignore[reportUnknownVariableType]
+            _classes_in(item, found, seen)
+
+
+_PLAIN_NODES: Final = frozenset({
+    "model", "model-fields", "model-field", "typed-dict", "typed-dict-field", "str", "int", "float", "bool",
+    "none", "nullable", "list", "tuple", "dict", "set", "frozenset", "union", "tagged-union", "literal",
+    "enum", "date", "datetime", "time", "timedelta", "uuid", "url", "multi-host-url", "decimal", "bytes",
+    "default", "definitions", "definition-ref", "lax-or-strict", "chain",
+})  # fmt: skip
+"""Core schema node types that only ever hold a plain value, or plain values inside them. Not here,
+so never inert: `any` and `object`, `is-instance` (the secret classes), every `function-*` node, a
+dataclass, and any type a future pydantic adds."""
+
+_FUNCTION_KEYS: Final = ("serialization", "function", "extras_schema")
+"""Node keys through which a function, or an extra field of any type, could put a secret in a dump."""
+
+_NOT_SCHEMA: Final = frozenset({"metadata", "default", "expected", "members", "cls", "ref", "schema_ref", "config"})
+"""Keys of a node that hold values, classes or settings rather than schemas (a default is checked on
+its own; a literal's or an enum's values are never secrets)."""
+
+_LEAF_DEFAULTS: Final = (str, int, float, bool, type(None))
+_EMPTY_DEFAULTS: Final = (list, dict, set, frozenset, tuple)
+
+
+def _plain_schema(schema: Any, seen: set[int]) -> bool:
+    """Whether every node of a core schema is on `_PLAIN_NODES`, with no function, extra field,
+    computed field or default that could hold a secret (see `inert_inputs`)."""
+    if isinstance(schema, Mapping):
+        node = cast("Mapping[str, Any]", schema)
+        if id(node) in seen:
+            return True
+        seen.add(id(node))
+        kind = node.get("type")
+        if not isinstance(kind, str):  # not a node: a model's fields by name, a tagged union's choices
+            return all(_plain_schema(value, seen) for value in node.values())
+        if kind not in _PLAIN_NODES or any(key in node for key in _FUNCTION_KEYS) or node.get("computed_fields"):
+            return False
+        config = node.get("config")
+        if node.get("extra_behavior") == "allow" or (
+            isinstance(config, Mapping) and cast("Mapping[str, Any]", config).get("extra_fields_behavior") == "allow"
+        ):
+            return False
+        if kind == "default" and not _plain_default(node):
+            return False
+        return all(_plain_schema(value, seen) for key, value in node.items() if key not in _NOT_SCHEMA)
+    if isinstance(schema, list | tuple):
+        return all(_plain_schema(item, seen) for item in schema)  # pyright: ignore[reportUnknownVariableType]
+    return True
+
+
+def _plain_default(node: Mapping[str, Any]) -> bool:
+    """Whether a `default` node's default is plain: pydantic does not validate a default, so a secret
+    given as one would be dumped as it is."""
+    factory = node.get("default_factory")
+    if factory is not None and factory not in _EMPTY_DEFAULTS:
+        return False
+    if "default" not in node:
+        return True
+    value = node["default"]
+    return type(value) in _LEAF_DEFAULTS or (type(value) in _EMPTY_DEFAULTS and not value)
+
+
+_SECRET_SERIALIZERS: Final = frozenset({"_serialize_secret", "_serialize_secret_field"})
+"""The names of pydantic's own serializers of `Secret`, `SecretStr` and `SecretBytes`, which dump a
+secret as itself in Python mode (pydantic internals, pinned by the serializer tests)."""
+
+
+def _holds_hidden_model(schema: Any, definitions: Mapping[str, Any], seen: set[int]) -> bool:
+    """Whether a core schema names, at any depth (through `definition-ref`s), a class standing for a
+    Model with a hidden field."""
+    if id(schema) in seen:
+        return False
+    seen.add(id(schema))
+    if isinstance(schema, Mapping):
+        node = cast("Mapping[str, Any]", schema)
+        cls = node.get("cls")
+        if isinstance(cls, type) and hidden_names_of_class(cls):
+            return True
+        if node.get("type") == "definition-ref":
+            target = definitions.get(cast(str, node.get("schema_ref")))
+            if target is not None and _holds_hidden_model(target, definitions, seen):
+                return True
+        return any(_holds_hidden_model(value, definitions, seen) for key, value in node.items() if key != "metadata")
+    if isinstance(schema, list | tuple):
+        return any(_holds_hidden_model(item, definitions, seen) for item in cast("list[Any] | tuple[Any, ...]", schema))
+    return False
+
+
+def _revealing_field(schema: Any, definitions: Mapping[str, Any], field: str | None, seen: set[int]) -> str | None:
+    """The first field (the innermost field name above it) where a node with a serializer other than
+    pydantic's own holds a pydantic secret or a model with a hidden field: a `field_serializer`, a
+    `PlainSerializer`, a `WrapSerializer` or a `model_serializer` may dump it as plain text, reorder it
+    or rename its keys, where the walk could neither see nor place what to redact."""
+    if id(schema) in seen:
+        return None
+    seen.add(id(schema))
+    if isinstance(schema, Mapping):
+        node = cast("Mapping[str, Any]", schema)
+        kind = node.get("type")
+        serialization = node.get("serialization") if isinstance(kind, str) else None
+        if (
+            isinstance(serialization, Mapping)
+            and getattr(cast("Mapping[str, Any]", serialization).get("function"), "__name__", None)
+            not in _SECRET_SERIALIZERS
+            and (
+                _is_secret_type(node, set(), definitions, through_fields=True)
+                or _holds_hidden_model(node, definitions, set())
+            )
+        ):
+            cls = node.get("cls")
+            return field or (cls.__name__ if isinstance(cls, type) else "inputs")
+        fields = node.get("fields")
+        if kind in ("model-fields", "typed-dict") and isinstance(fields, Mapping):
+            for name, entry in cast("Mapping[str, Any]", fields).items():
+                found = _revealing_field(entry, definitions, name, seen)
+                if found is not None:
+                    return found
+        elif kind == "dataclass-args" and isinstance(fields, list):
+            for entry in cast("list[Any]", fields):
+                name = cast("Mapping[str, Any]", entry).get("name") if isinstance(entry, Mapping) else None
+                found = _revealing_field(entry, definitions, name if isinstance(name, str) else field, seen)
+                if found is not None:
+                    return found
+        for key, value in node.items():
+            if key != "metadata":
+                found = _revealing_field(value, definitions, field, seen)
+                if found is not None:
+                    return found
+    elif isinstance(schema, list | tuple):
+        for item in cast("list[Any] | tuple[Any, ...]", schema):
+            found = _revealing_field(item, definitions, field, seen)
+            if found is not None:
+                return found
+    return None

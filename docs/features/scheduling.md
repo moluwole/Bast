@@ -85,8 +85,8 @@ daily()           -> 0 0 * * *         monthly()              -> 0 0 1 * *
 ### Mistakes stop the app at start-up
 
 A bad entry (an unknown job, a cron that does not parse, an unknown time zone, inputs the job refuses,
-a name used twice, a field of the wrong type such as a helper passed uncalled (`daily` for `daily()`),
-`inputs` that are not a mapping, an `organization` that is not a positive id, or a
+secret inputs in an app without a usable `APP_KEY`, a name used twice, a field of the wrong type such
+as a helper passed uncalled (`daily` for `daily()`), `inputs` that are not a mapping, an `organization` that is not a positive id, or a
 `per_organization` that is not `True` or `False`) stops the app at start-up with a message naming
 the entry, not at the first fire:
 
@@ -201,6 +201,7 @@ therefore has no reader through `job_status`; have it write what you need to rea
 | `config/schedule.py: schedule entry 'NAME': cron '...' is not valid: ...` | the cron does not parse; fix the field it names |
 | `config/schedule.py: schedule entry 'NAME': unknown time zone '...'` | use an IANA name such as `Europe/London` |
 | `config/schedule.py: schedule entry 'NAME': the name is used more than once` | entry names must be unique |
+| `config/schedule.py: schedule entry 'NAME': JOB takes a secret input: set APP_KEY ...` | the entry's inputs carry a secret (a hidden field or a `SecretStr`), which is queued encrypted: set `APP_KEY` ([secret inputs](jobs.md#secret-inputs)) |
 | `config/schedule.py: schedule entry 'NAME': per_organization needs the 'organizations' feature: ...` | add `organizations`, or drop the option |
 | `JOB_STATUS_RETENTION must be at least 3600 seconds (the scheduler's catch-up hour) when config/schedule.py has entries; it is N` | raise `JOB_STATUS_RETENTION` |
 | `config/schedule.py has no entries: nothing to schedule` | add entries to `schedule` |

@@ -152,10 +152,14 @@ These bound the shape of a query, not its cost.
   ([doors](doors.md#limits)).
 
 Relation fields are loaded in batches. Within one root field, a relation selected on every item of a
-list is read with one query per level (more only when the keys exceed one chunk of 500), not one per
-item. The relation-load limit still counts relation fields resolved, not queries. Loaders are per root
-field and keep no cache. Relation loads run one at a time within a request. The batching was not
-benchmarked.
+list is read with one query per level, not one per item. A query splits only when the keys do not fit in
+one chunk: 500 keys for a belongs-to, 50 parents for a has-many. A has-many query reads at most
+`MAX_PAGE_SIZE` records per parent, so a parent with many children costs no more than the cap. The
+relation-load limit still counts relation fields resolved, not queries. Loaders are per root field and
+keep no cache. Relation loads run one at a time within a request. The batching was not benchmarked.
+
+A batch holds the request's one extra connection for the whole batch. So the longest single hold grows,
+while the total time held and the number of checkouts drop. Allow for that hold when you size the pool.
 
 ## Granian
 

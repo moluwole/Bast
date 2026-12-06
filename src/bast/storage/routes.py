@@ -49,6 +49,7 @@ from starlette.requests import ClientDisconnect, Request
 from starlette.responses import Response, StreamingResponse
 from starlette.routing import Route
 
+from bast.body_limit import allow_body
 from bast.rest import error_body, json_response
 from bast.storage.headers import attachment, response_content_type, served_inline
 from bast.storage.local import LocalDisk
@@ -179,7 +180,11 @@ class _TooSlow(Exception):
 async def _upload(
     disk: LocalDisk, cleaned: str, request: Request, *, content_type: str, max_bytes: str, deadline: int
 ) -> Response:
-    limit = int(max_bytes)  # signed by this app, so a positive integer
+    limit = int(max_bytes)  # signed by this app, so a positive integer, at most UPLOAD_MAX_BYTES
+    try:  # the app's body cap (`bast.body_limit`) lets this link take its own size
+        allow_body(request.scope, limit)
+    except ValueError:  # signed when UPLOAD_MAX_BYTES was larger than it is now
+        return _too_large(limit)
     if request.headers.get("content-type") != content_type:
         return _error(400, "bad_request", "The upload's Content-Type must be the one the link was made for")
     declared = request.headers.get("content-length", "")

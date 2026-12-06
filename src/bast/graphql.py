@@ -74,7 +74,8 @@ Transport: POST with a JSON body (no GET queries, no batching). With the `storag
 an action taking an `Upload` served, also `multipart/form-data` (the GraphQL multipart request
 spec: `operations`, `map` and the files; each file mapped to at most one path, under `variables.`), capped at `REQUEST_UPLOAD_MAX_BYTES` on its
 `Content-Length` and while it is received (413 `too_large`, before Strawberry reads the body); its
-files are closed when the request ends, whatever the outcome. JSON bodies are not capped. GraphiQL at
+files are closed when the request ends, whatever the outcome. A JSON body is capped at `REQUEST_MAX_BYTES`
+(413 `too_large`, the same way; `bast.body_limit`). GraphiQL at
 GET only when `Settings.graphql_ide_enabled` (`GRAPHQL_IDE`, or `DEBUG` when that is unset);
 introspection is on; queries nested deeper than `Settings.graphql_max_depth`, or selecting more than `Settings.graphql_max_root_fields` root fields
 (aliases and root fragments included), are refused before anything runs (`bad_request`); past
@@ -128,7 +129,7 @@ from starlette.datastructures import UploadFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import ClientDisconnect, Request
 from starlette.responses import Response
-from starlette.types import Message, Receive, Scope, Send
+from starlette.types import Receive, Scope, Send
 from strawberry.asgi import GraphQL
 from strawberry.dataloader import DataLoader
 from strawberry.extensions import AddValidationRules, QueryDepthLimiter
@@ -157,16 +158,15 @@ from bast.errors import BastError, Busy, ConfigurationError, InvalidInput, TooLa
 from bast.hooks import Caller
 from bast.serialization import to_jsonable
 from bast.settings import Settings
+from bast.body_limit import allow_body
 from bast.uploads.multipart import (
     INCOMPLETE_BODY,
     NOT_MULTIPART,
-    check_length,
     media_type,
     not_sent,
     not_upload_field,
     part_content_type,
     part_filename,
-    too_large,
 )
 from bast.uploads.upload import SpooledPart
 
@@ -787,23 +787,6 @@ def _is_multipart(request: Request) -> bool:
     return media_type(request.headers.get("content-type", "")).startswith("multipart/")
 
 
-def _capped(receive: Receive, max_bytes: int) -> Receive:
-    """`receive`, raising TooLarge the moment the body it has delivered passes `max_bytes`: the
-    chunk that passes it never reaches the form parser."""
-    seen = 0
-
-    async def capped() -> Message:
-        nonlocal seen
-        message = await receive()
-        if message["type"] == "http.request":
-            seen += len(message.get("body", b""))
-            if seen > max_bytes:
-                raise too_large(max_bytes)
-        return message
-
-    return capped
-
-
 def uploads_served(specs: Iterable[ActionSpec], features: Iterable[str]) -> bool:
     """Whether GraphQL takes multipart requests (the GraphQL multipart request spec): with the
     `storage` feature on and at least one served action taking an `Upload`."""
@@ -884,12 +867,12 @@ class GraphQLApp(GraphQL[_RequestContext, None]):
         response: Response
         request = Request(scope, receive)
         multipart = self.multipart_uploads_enabled and _is_multipart(request)
-        max_bytes = self._settings.request_upload_max_bytes
-        if multipart:
-            request = Request(scope, _capped(receive, max_bytes))
         try:
             if multipart:
-                check_length(request, max_bytes)  # refused before a byte is read
+                # The app's body cap (`bast.body_limit`): REQUEST_UPLOAD_MAX_BYTES for this request, on its
+                # Content-Length before a byte is read, then counted as it arrives. Anything else keeps
+                # REQUEST_MAX_BYTES.
+                allow_body(scope, self._settings.request_upload_max_bytes)
             response = await self.run(request)
             wait = getattr(request.state, "retry_after", None)
             if wait is not None:

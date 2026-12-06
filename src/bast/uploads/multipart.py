@@ -37,7 +37,8 @@ from typing import TYPE_CHECKING, Any, Final, cast
 import orjson
 from starlette.requests import Request
 
-from bast.errors import InvalidInput, TooLarge, UnsupportedMediaType
+from bast.body_limit import too_large
+from bast.errors import InvalidInput, UnsupportedMediaType
 from bast.uploads.upload import SpooledPart
 
 if TYPE_CHECKING:
@@ -67,10 +68,6 @@ def media_type(content_type: str) -> str:
     """`type/subtype` of a content type, lower-cased, without parameters (`Text/CSV; charset=utf-8`
     is `text/csv`): what the doors and `Accept` compare."""
     return content_type.split(";", 1)[0].strip().lower()
-
-
-def too_large(max_bytes: int) -> TooLarge:
-    return TooLarge(f"The request body is larger than allowed ({max_bytes} bytes)")
 
 
 def _spool() -> SpooledTemporaryFile[bytes]:

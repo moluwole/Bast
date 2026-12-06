@@ -171,9 +171,14 @@ class Settings(BaseSettings):
     """Put the bucket in the URL path (`SPACES_ENDPOINT` pointing at MinIO without MINIO_DOMAIN) rather than the host name."""
     upload_max_bytes: int = 10 * 1024 * 1024
     """The largest file an upload may be (10 MB)."""
+    request_max_bytes: int = 1024 * 1024
+    """The largest request body on any route but an upload route (1 MiB): over it is 413 `too_large`,
+    refused on its `Content-Length` before a byte is read, or the moment a streamed body passes it.
+    Checked at startup to be above zero (see `bast.body_limit`)."""
     request_upload_max_bytes: int = 10 * 1024 * 1024
     """The largest request body on a REST route whose action takes an `Upload` (JSON or multipart),
-    and the largest multipart GraphQL request (10 MB); checked at startup to be above zero."""
+    and the largest multipart GraphQL request (10 MB); checked at startup to be above zero and at least
+    `REQUEST_MAX_BYTES`."""
     upload_reference_lifetime: int = 24 * 60 * 60
     """Seconds an upload reference stays valid (24 h), from 60 to 604800 (7 days); never shorter than its link's own lifetime."""
     cors_allowed_origins: CommaList = []

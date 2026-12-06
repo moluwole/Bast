@@ -49,6 +49,7 @@ from starlette.routing import Route
 
 from bast.actions import ActionSpec
 from bast.doors import audit_refused_caller, error_details, resolve_caller, retry_after, run_served, served
+from bast.body_limit import allow_body
 from bast.errors import (
     BastError,
     Busy,
@@ -56,6 +57,7 @@ from bast.errors import (
     InvalidInput,
     NotFound,
     RateLimitUnavailable,
+    TooLarge,
     UnsupportedMediaType,
 )
 from bast.hooks import get_hooks
@@ -220,16 +222,18 @@ _NO_BODY: Final = _Body()
 
 
 async def _read_body(route: RestRoute, request: Request, settings: Settings) -> _Body:
-    """The body of `request`. On a route whose action takes an `Upload` it is capped at
-    `REQUEST_UPLOAD_MAX_BYTES` (TooLarge), and is JSON (or empty), or multipart with the `storage`
-    feature on; anything else is refused (UnsupportedMediaType, raised after the caller is
-    resolved). Elsewhere a multipart body is refused the same way, and any body is read as it is."""
+    """The body of `request`, capped (TooLarge) by the app's body cap (`bast.body_limit`): at
+    `REQUEST_MAX_BYTES`, or on a route whose action takes an `Upload` at `REQUEST_UPLOAD_MAX_BYTES`.
+    On an upload route it is JSON (or empty), or multipart with the `storage` feature on; elsewhere
+    it is anything but multipart. A content type the route does not take is refused from the headers,
+    the body never read (UnsupportedMediaType, raised after the caller is resolved)."""
     params = route.spec.upload_params
     content_type = request.headers.get("content-type", "")
     if not params:  # the common route: no media-type parse unless the body may be multipart
         if content_type.lstrip()[:10].lower() == "multipart/":
-            return _Body(data=await request.body(), refused=UnsupportedMediaType())
+            return _Body(refused=UnsupportedMediaType())
         return _Body(data=await request.body())
+    allow_body(request.scope, settings.request_upload_max_bytes)
     media = media_type(content_type)
     if media.startswith("multipart/") and "storage" in get_hooks().features:
         try:
@@ -243,10 +247,9 @@ async def _read_body(route: RestRoute, request: Request, settings: Settings) -> 
         except InvalidInput as exc:
             return _Body(refused=exc)
         return _Body(raw=raw, spools=spools)
-    data = await read_capped(request, settings.request_upload_max_bytes)
     if media not in ("", "application/json"):
-        return _Body(data=data, refused=UnsupportedMediaType())
-    return _Body(data=data)
+        return _Body(refused=UnsupportedMediaType())
+    return _Body(data=await read_capped(request, settings.request_upload_max_bytes))
 
 
 def _text_fields(spec: ActionSpec) -> frozenset[str]:
@@ -374,8 +377,17 @@ async def http_exception_handler(request: Request, exc: Exception) -> Response:
     return json_response(error_body("bad_request", "Bad request"), status)
 
 
+async def too_large_handler(request: Request, exc: Exception) -> Response:
+    """A body over its cap (`bast.body_limit`) that a route outside the doors let escape: 413 `too_large`."""
+    assert isinstance(exc, TooLarge)
+    return error_response(exc)
+
+
 async def unhandled_exception_handler(request: Request, exc: Exception) -> Response:
-    """Last resort for errors outside an action handler: logged, never shown."""
+    """Last resort for errors outside an action handler: logged, never shown. A body over its cap read
+    by app middleware (outside Starlette's exception handlers) is still 413 `too_large`, not logged."""
+    if isinstance(exc, TooLarge):
+        return error_response(exc)
     logger.error("Unhandled error", exc_info=exc)
     return internal_error_response()
 

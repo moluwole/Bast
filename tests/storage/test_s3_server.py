@@ -1,6 +1,9 @@
-"""The S3 disk against a real S3-compatible server (SeaweedFS in CI; `scripts/test-s3 start` runs the same one). Skipped unless `TEST_S3_URL` is set:
+"""The S3 disk against a real S3-compatible server (SeaweedFS in CI; `scripts/test-s3 start`
+runs the same one). Skipped unless `TEST_S3_URL` is set. Set it with:
 
-    TEST_S3_URL=http://ACCESS_KEY:SECRET_KEY@localhost:9000
+    eval "$(scripts/test-s3 start)"
+
+(or by hand, as `http://KEY:SECRET@127.0.0.1:PORT`).
 
 Each test gets its own new bucket, deleted afterwards.
 """
@@ -304,7 +307,7 @@ async def test_s3_unreachable_endpoint_is_an_oserror() -> None:
 
 
 async def test_the_settings_spaces_disk_against_the_server(bucket: str, tmp_path: Any) -> None:
-    """STORAGE_DISK=spaces pointed at the server with SPACES_PATH_STYLE, as docs/modules.md shows."""
+    """STORAGE_DISK=spaces pointed at the server with SPACES_PATH_STYLE, as docs/features/storage.md shows."""
     from bast.settings import Settings
     from bast.storage.disks import build_disks
 

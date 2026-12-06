@@ -22,9 +22,8 @@ from bast.auth.request import (
     stored_actor_lookup,
     stored_record_id,
 )
-from bast.hooks import user_confirmed
 from bast.errors import InvalidInput, Unauthenticated
-from bast.hooks import ActorResolver, Caller, CallerDenied
+from bast.hooks import ActorResolver, Caller, CallerDenied, user_confirmed
 from bast.organizations.models import Membership
 from bast.settings import Settings
 

@@ -123,7 +123,8 @@ reads the organization header:
 token's session generation, and once every step has run it checks the account of any whose check it
 did not see pass. A caller step installed between `auth` and `organizations` (or among the steps another
 step runs itself, as the MCP door's personal-token step does) that rebuilds the caller and drops the
-pending user therefore cannot let a deactivated or signed-out user through: the request is still `401`. With the built-in steps the organization step's check is seen, so this costs no query.
+pending user therefore cannot let a deactivated or signed-out user through: the request is still
+`401`. With the built-in steps the organization step's check is seen, so this costs no query.
 
 **Which error wins.** The order is fixed, and a test pins it: a bad or expired token, or a user who
 is gone or inactive, is `401` before the organization header is even looked at. Then a malformed

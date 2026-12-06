@@ -119,9 +119,8 @@ async def run_caller_steps(spec: ActionSpec, headers: Headers, steps: Sequence[C
 
     The fold remembers every pending user built while it runs (`bast.hooks.track_user_checks`: any
     `Caller` with `pending_user_id`, in a step or in steps a step runs itself, with its token's session
-    generation), and once
-    every step has run checks the account of any whose check it did not see pass (`bast.hooks.user_confirmed`):
-    a step that drops `pending_user_id` cannot skip the check (`Unauthenticated` if the account is gone,
+    generation), and once every step has run checks the account of any whose check it did not see pass
+    (`bast.hooks.user_confirmed`): a step that drops `pending_user_id` cannot skip the check (`Unauthenticated` if the account is gone,
     inactive or signed out of that generation). With the built-in steps that costs no query.
     """
     caller = Caller()

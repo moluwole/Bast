@@ -31,7 +31,8 @@ A hook left `None` (or no caller steps) means the feature is off: contexts have 
 take no record parameters, every request is anonymous in no organization, nothing is audited.
 
 The installed hooks are process-wide, like the settings: `install(hooks)` replaces them,
-`get_hooks()` reads them (an empty `Hooks()` until something is installed).
+`get_hooks()` reads them (an empty `Hooks()` until something is installed). The one request-scoped
+state here is the doors' fold's record of pending users (`track_user_checks`, `user_confirmed`).
 """
 
 from collections.abc import Awaitable, Callable, Generator, Mapping
@@ -165,8 +166,8 @@ class CallerStep(Protocol):
         pending caller carries the access token's session generation (`pending_generation`; a Caller
         refuses `pending_user_id` without it), and the step that checks the account refuses the token unless
         it is the user's current generation (`bast.auth.request.account_usable`). The doors' fold
-        remembers every pending user a step returned and, once every step has run, checks the account of
-        any it did not see confirmed (`bast.hooks.user_confirmed`), so a step that drops
+        remembers every pending caller built while it runs (`track_user_checks`) and, once every step has
+        run, checks the account of any it did not see confirmed (`bast.hooks.user_confirmed`), so a step that drops
         `pending_user_id` cannot skip the check; a step that checks the account itself without calling
         `user_confirmed` costs that one extra account query, and is never skipped.
         """

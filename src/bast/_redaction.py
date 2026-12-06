@@ -13,6 +13,7 @@ too (over-redacting is safe; leaking is not).
 The kernel imports this module, so it never imports `bast.models` (see `bast._lazy`).
 """
 
+import re
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Final
 
@@ -23,6 +24,12 @@ if TYPE_CHECKING:
 
 REDACTED: Final = "[redacted]"
 """The marker that replaces a redacted value (the same as `bast.audit.REDACTED`)."""
+
+SENSITIVE_NAME: Final = re.compile(
+    r"password|passwd|secret|token|authorization|api[_-]?key|credential|cookie|private[_-]?key|session",
+    re.IGNORECASE,
+)
+"""Key names whose value is never audited (matched against `str(key)`), at any depth."""
 
 MODEL_TAG: Final = "__bast_model__"
 """The attribute a generated input model (`Model.input_model()`) carries: the Model it was built from."""
@@ -112,3 +119,33 @@ def redact_hidden(spec: "ActionSpec", inputs: Mapping[str, Any]) -> dict[str, An
     if not names:
         return dict(inputs)
     return _strip(inputs, names, frozenset())
+
+
+def _strip_names(value: Any, seen: frozenset[int]) -> Any:
+    """`value` with the value of every key matching `SENSITIVE_NAME` redacted, through mappings,
+    lists and tuples (tuples become lists); other values are kept as they are."""
+    if not isinstance(value, Mapping | list | tuple):
+        return value
+    if id(value) in seen:  # pyright: ignore[reportUnknownArgumentType]
+        return "[circular]"
+    seen = seen | {id(value)}  # pyright: ignore[reportUnknownArgumentType]
+    if isinstance(value, Mapping):
+        return {  # pyright: ignore[reportUnknownVariableType]
+            key: REDACTED if SENSITIVE_NAME.search(str(key)) else _strip_names(item, seen)  # pyright: ignore[reportUnknownArgumentType]
+            for key, item in value.items()  # pyright: ignore[reportUnknownVariableType]
+        }
+    return [_strip_names(item, seen) for item in value]  # pyright: ignore[reportUnknownVariableType]
+
+
+def redact_names(inputs: Mapping[str, Any]) -> dict[str, Any]:
+    """A copy of `inputs` with the value of every key whose name matches `SENSITIVE_NAME`, at any
+    depth, replaced by `"[redacted]"`; the caller's inputs are left unchanged."""
+    return _strip_names(inputs, frozenset())
+
+
+def audit_inputs(inputs: Mapping[str, Any], spec: "ActionSpec | None" = None) -> dict[str, Any]:
+    """The inputs as every audit sink may see them: hidden fields of the action's models (when
+    `spec` is given) and sensitive key names redacted."""
+    if spec is None:
+        return redact_names(inputs)
+    return redact_names(redact_hidden(spec, inputs))

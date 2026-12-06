@@ -45,6 +45,63 @@ a chunk at a time with `ctx.chunks`, and a retry resumes after the last chunk th
   job's chunked loop fails when it commits its first chunk. **If you do not install your own session
   provider, there is nothing to do.**
 
+### Audit redaction runs before every audit sink
+
+**Likelihood of impact: low.** Bast now redacts the inputs of an audit entry before the entry
+reaches any audit sink. A custom sink installed through `bast.hooks` now receives entries with
+secret-named keys and hidden fields already redacted. Before, only the database sink redacted by
+key name. In turn, `DatabaseAuditSink` no longer redacts by key name itself: it only cleans the
+inputs to JSON.
+
+Only an app that builds its own `AuditRecord` and hands it to a sink is affected, including
+through a fan-out sink that forwards to the database sink. Its inputs are now stored as given.
+**If you do not do that, there is nothing to do.**
+
+- Redact the inputs yourself, by key name and by hidden field, before you hand the record to a sink.
+
+See [Custom audit sinks](docs/features/audit.md#custom-audit-sinks).
+
+### Every request body is capped at 1 MiB (`REQUEST_MAX_BYTES`)
+
+**Likelihood of impact: medium.** Before, only REST routes whose action takes an `Upload` and multipart
+GraphQL requests had a body cap; every other body was read whole, however large, before the caller was
+known. Now every request body on every door is capped by a new setting, `REQUEST_MAX_BYTES` (default
+`1048576`, 1 MiB). A body over it is refused on its `Content-Length` before a byte is read, or the
+moment a streamed body passes it:
+
+- **REST and GraphQL:** `413` with `{"error": {"code": "too_large", "message": "The request body is larger
+  than allowed (1048576 bytes)", "details": null}}`.
+- **`/mcp`:** `413` with `{"jsonrpc": "2.0", "id": null, "error": {"code": -32600, "message": "Request
+  body too large", "data": {"code": "too_large", "max_bytes": 1048576}}}`. It was `413` with the plain
+  text `Request body too large`, and only past 4 MiB.
+
+What to do:
+
+- **If a client sends JSON bodies over 1 MiB** (bulk imports, large GraphQL variables, long tool
+  arguments), raise `REQUEST_MAX_BYTES`, or send the data as a file (an `Upload`).
+- **`REQUEST_UPLOAD_MAX_BYTES` must now be at least `REQUEST_MAX_BYTES`**, or the app refuses to start
+  with a `ConfigurationError`: an upload route is never stricter than any other.
+  If you lowered `REQUEST_UPLOAD_MAX_BYTES` below 1 MiB, lower `REQUEST_MAX_BYTES` with it.
+- **Your own app middleware and routes are capped too.** A middleware that reads the body, or a route a
+  module adds, gets `REQUEST_MAX_BYTES`; a body over it is answered `413 too_large`.
+- **A JSON body sent to a REST route whose action takes an `Upload` is capped at `REQUEST_MAX_BYTES`**,
+  no longer at `REQUEST_UPLOAD_MAX_BYTES`: it names its files by upload reference, so it is small. Only
+  a multipart body (the file bytes themselves) may be as large as `REQUEST_UPLOAD_MAX_BYTES`.
+- **A multipart body sent to a REST route whose action takes no `Upload`** is still `415`, but is no
+  longer read before it is refused; neither is a body that is neither JSON nor multipart sent to one
+  that does.
+
+An oversized body is refused before the caller is resolved, so it is not audited.
+
+### A DATABASE_URL that names no driver is refused, whatever is installed
+
+**Likelihood of impact: low.** Bast has always refused a `DATABASE_URL` that names no driver, such as
+`postgresql://`, but it relied on SQLAlchemy choosing a synchronous default. With psycopg 3 installed,
+SQLAlchemy chose psycopg for a bare `postgresql://`, and Bast let it through. Bast now refuses a URL that
+names no driver itself, before SQLAlchemy chooses one. **If your URL names a driver
+(`postgresql+asyncpg://` and so on), there is nothing to do.** Otherwise, add the driver the error
+message names.
+
 ### File uploads for actions: a `storage` extra, a 415 and two settings
 
 **Likelihood of impact: low.** Actions can now take files: a parameter typed `Upload`, sent by upload
@@ -110,6 +167,18 @@ A page on an origin listed in `CORS_ALLOWED_ORIGINS` (as an exact origin or a pa
 - **To keep the old behaviour:** set `CSRF_PROTECTION=false`.
 
 See [Refuse cross-site requests (CSRF)](docs/how-to/csrf.md).
+
+### A schedule entry whose cron can never fire stops startup
+
+**Likelihood of impact: very low.** An entry in `config/schedule.py` whose cron names only days of the
+month that its months never have, such as `0 0 30 2 *` (February 30) or `0 0 31 4,6,9,11 *`, now stops
+the app with a `ConfigurationError` naming the entry. Before, the app started and the entry silently never
+queued anything (`panther scheduler` listed its next fire as `-`). A leap day (`0 0 29 2 *`) is still
+accepted, and so is a cron that restricts both the day of the month and the day of the week, since either
+one matching is enough. **If your app still starts after upgrading, there is nothing to do.**
+
+- If it now refuses to start, fix the entry's cron (for the last day of a month, use the 28th, or one
+  entry per month length), or remove the entry.
 
 ### An action input with an unresolvable forward reference stops startup
 
@@ -185,6 +254,24 @@ does not see the difference, so it writes no migration for it.
   restores `AUTOINCREMENT` but not the counter: an id freed before then can be handed out once.
 
 See [Database notes](docs/features/database.md#database-notes).
+
+### Invitations record who sent them
+
+**Likelihood of impact: medium.** Invitations now record the user who sent them, in a new nullable column,
+`invitations.invited_by_id`. Removing a member now also cancels the unaccepted invitations they sent in
+that organization, to any address, as well as those to their own address.
+
+- Run `panther migration:create` and `panther migration:run` **before** you deploy the new code. Every
+  read of the `invitations` table selects the new column, so inviting, accepting and removing members fail
+  until it exists.
+- Invitations sent before the upgrade have no recorded sender, so removing the person who sent them does
+  not cancel them (only those to that person's own address). They expire within seven days. During that
+  time, when you remove an owner or admin you do not trust, check the `invitations` table for unaccepted
+  rows in the organization and delete the ones you did not expect.
+- An invitation sent with an API key records no sender either, and API keys stay when a member is
+  removed. Revoke the keys a removed manager could have used.
+
+See [Members](docs/features/organizations.md#members).
 
 ### Personal MCP tokens are capped per user
 

@@ -64,7 +64,7 @@ a worker runs it like any other job. Each time an entry matches is a **fire**.
 |---|---|
 | `name` | unique; lowercase letters, digits, `_`, `.`, `-` (at most 64). Names the entry, its claims and its actor |
 | `job` | the `Job` class |
-| `cron` | five fields (minute hour day-of-month month day-of-week; `*`, lists, ranges and steps; `mon` and `jan` names; Vixie rules for day-of-month and day-of-week together), or a helper |
+| `cron` | five fields (minute hour day-of-month month day-of-week; `*`, lists, ranges and steps; `mon` and `jan` names; Vixie rules for day-of-month and day-of-week together), or a helper. A cron that can never fire, such as `0 0 30 2 *` (no February has a 30th), stops the app at startup; a leap day (`0 0 29 2 *`) is accepted |
 | `inputs` | the job's inputs, checked when the app starts (default none) |
 | `timezone` | an IANA name such as `Europe/London` (default `UTC`) |
 | `organization` | queue the job in this organization (needs `organizations`) |

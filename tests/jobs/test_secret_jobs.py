@@ -1103,6 +1103,7 @@ async def test_the_schedule_check_refuses_a_hidden_model_below_a_serializer_of_y
     with pytest.raises(ConfigurationError, match="'door'.*cannot be queued") as raised:
         check_schedule([entry], frozenset(NO_AUTH))
     assert PIN not in str(raised.value)
+    assert raised.value.__cause__ is None and raised.value.__context__ is None
 
 
 @both_drivers
@@ -1490,4 +1491,5 @@ async def test_an_input_pydantic_cannot_dump_as_json_is_refused_with_invalid_inp
     assert "/a" not in str(raised.value)
     assert "xff" not in str(raised.value)
     assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None  # the dump's error, which may quote the value, is not kept
     assert await nothing_stored()

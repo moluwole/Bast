@@ -115,10 +115,15 @@ def _check_entry(entry: Schedule, features: frozenset[str]) -> None:
             for error in exc.errors(include_url=False, include_context=False, include_input=False)
         )
         raise _error(entry, f"inputs are not accepted by {spec.name}: {fields}") from None
+    split: tuple[dict[str, Any], dict[str, Any]] | None = None
+    refused = ""
     try:
-        full, public = split_inputs(spec, validated)
+        split = split_inputs(spec, validated)
     except InvalidInput as exc:
-        raise _error(entry, str(exc)) from None
+        refused = str(exc)
+    if split is None:  # raised outside the `except`, so the exception has no __context__
+        raise _error(entry, refused)
+    full, public = split
     if public is not full and derived_key(KEY_LABEL) is None:
         raise _error(entry, no_key_for(spec.name))
 

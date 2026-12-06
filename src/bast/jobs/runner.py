@@ -204,7 +204,8 @@ def _inputs_of(envelope: Envelope) -> dict[str, Any]:
     try:
         return unseal(envelope.sealed, name=envelope.name, job_id=envelope.job_id)
     except ConfigurationError:
-        raise ValueError("The job's sealed inputs cannot be opened: no usable APP_KEY") from None
+        pass
+    raise ValueError("The job's sealed inputs cannot be opened: no usable APP_KEY")  # with no __context__
 
 
 def _stale(envelope: Envelope) -> None:

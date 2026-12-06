@@ -230,14 +230,17 @@ def split_inputs(spec: ActionSpec, validated: BaseModel) -> tuple[dict[str, Any]
     public copy: the job would otherwise run with "**********", with something it was not given, or
     show its secret in clear."""
     plan = input_plan(spec)
+    dumped: Any = _MISSING
+    typed = False
     try:
         try:  # a value that does not match its declared type (a model built unvalidated) refuses to dump
             dumped, typed = validated.model_dump(mode="json", warnings="error"), True
         except PydanticSerializationError:
             dumped, typed = validated.model_dump(mode="json", warnings=False), False  # handled: no warning
     except (PydanticSerializationError, UnicodeDecodeError):  # a value JSON cannot hold (a bare pure path,
-        # bytes that are not UTF-8 text): refused, without the error, which may quote some of the value
-        raise InvalidInput(f"{spec.name}: an input in this shape cannot be queued") from None
+        pass  # bytes that are not UTF-8 text)
+    if dumped is _MISSING:  # refused outside the `except`: no __context__ (the error may quote the value)
+        raise InvalidInput(f"{spec.name}: an input in this shape cannot be queued")
     if plan.inert and typed:  # every value dumped by a plain declared type: no secret can be among them
         return dumped, dumped
     if plan.revealed_by is not None:

@@ -1490,6 +1490,8 @@ async def _reseal_reviewed(job_id: str, *, yes: bool, old_key_stdin: bool, show_
     is_mail = envelope.name == MAIL_JOB
     mail_keys: tuple[bytes, ...] = ()
     input_keys: tuple[bytes, ...] = ()
+    mail = None
+    failed: str | None = None
     try:
         needs_old_key = False
         if is_mail:
@@ -1506,7 +1508,9 @@ async def _reseal_reviewed(job_id: str, *, yes: bool, old_key_stdin: bool, show_
         mail = mail_review(envelope, mail_keys=mail_keys) if is_mail else None
         check_inputs_open(envelope, input_keys=input_keys)
     except ValueError as exc:
-        raise click.ClickException(f"{exc}: nothing was changed") from None
+        failed = str(exc)
+    if failed is not None:  # raised outside the `except`, so the exception has no __context__
+        raise click.ClickException(f"{failed}: nothing was changed")
     if mail is not None:
         recipients = ", ".join(
             _clean_field(address) if kind == "to" else f"{_clean_field(address)} ({kind})"

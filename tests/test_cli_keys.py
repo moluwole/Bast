@@ -1345,6 +1345,12 @@ async def test_jobs_reseal_of_sealed_inputs_with_the_wrong_old_key_changes_nothi
     assert result.exit_code == 1, result.output
     assert "do not open" in result.output and "nothing was changed" in result.output
     assert wrong not in result.output
+    raised = await asyncio.to_thread(
+        CliRunner().invoke, cli.main, ["jobs:reseal", "job-1", "--yes", "--old-key-stdin"], input=f"{wrong}\n",
+        standalone_mode=False,
+    )
+    assert isinstance(raised.exception, click.ClickException)
+    assert raised.exception.__cause__ is None and raised.exception.__context__ is None
     found = await runtime().driver.parked_envelope("job-1")
     assert found is not None and found[0].sealed == envelope.sealed
 

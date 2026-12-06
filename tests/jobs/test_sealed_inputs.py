@@ -171,6 +171,7 @@ def test_unseal_refuses_invalid_base64_and_too_short(text: str) -> None:
     with pytest.raises(ValueError) as caught:
         unseal(text, name="a", job_id="1")
     assert text not in str(caught.value)
+    assert caught.value.__cause__ is None and caught.value.__context__ is None
 
 
 def test_unseal_refuses_plaintext_that_is_not_a_mapping() -> None:
@@ -206,3 +207,41 @@ def test_unseal_with_empty_explicit_keys_is_configuration_error() -> None:
     text = seal(SECRETS, name="a", job_id="1")
     with pytest.raises(ConfigurationError):
         unseal(text, name="a", job_id="1", keys=[])
+
+
+def test_unseal_refuses_plaintext_that_is_not_json_without_keeping_the_parse_error() -> None:
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    from bast.keys import key_from
+
+    use_keys(OLD)
+    nonce = b"\0" * 12
+    ad = b"bast.jobs.inputs\0a\0" + b"1"
+    plaintext = b'{"password": "hunter2-correct-horse"'  # cut short: a JSON error would hold this text
+    text = base64.b64encode(nonce + AESGCM(key_from(OLD, b"bast.jobs.sealed")).encrypt(nonce, plaintext, ad)).decode()
+    with pytest.raises(ValueError, match="not a mapping") as caught:
+        unseal(text, name="a", job_id="1")
+    assert caught.value.__cause__ is None and caught.value.__context__ is None
+
+
+def test_sealing_without_cryptography_is_configuration_error_without_the_import_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+
+    use_keys(OLD)
+    monkeypatch.setitem(sys.modules, "cryptography.hazmat.primitives.ciphers.aead", None)
+    with pytest.raises(ConfigurationError, match="pip install") as caught:
+        seal(SECRETS, name="a", job_id="1")
+    assert caught.value.__cause__ is None and caught.value.__context__ is None
+
+
+def test_the_runner_without_a_usable_app_key_refuses_without_the_configuration_error() -> None:
+    from bast.jobs.runner import _inputs_of  # pyright: ignore[reportPrivateUsage]
+
+    use_keys(OLD)
+    sealed = replace(envelope(), name="a", job_id="1", sealed=seal(SECRETS, name="a", job_id="1"))
+    configure_settings(get_settings().model_copy(update={"app_key": None}))
+    with pytest.raises(ValueError, match="no usable APP_KEY") as caught:
+        _inputs_of(sealed)
+    assert caught.value.__cause__ is None and caught.value.__context__ is None

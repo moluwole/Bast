@@ -268,7 +268,9 @@ def _opened_inputs(envelope: Envelope, input_keys: Sequence[bytes]) -> dict[str,
     try:
         return sealed_inputs.unseal(envelope.sealed, name=envelope.name, job_id=envelope.job_id, keys=keys)
     except ValueError:
-        raise InputsNotOpened("The job's sealed inputs do not open with the key given or any configured key") from None
+        pass
+    # raised outside the `except`, so the exception has no __context__
+    raise InputsNotOpened("The job's sealed inputs do not open with the key given or any configured key")
 
 
 def _checked_inputs(envelope: Envelope, input_keys: Sequence[bytes]) -> dict[str, Any]:

@@ -30,6 +30,7 @@ KEY_LABEL: Final = b"bast.jobs.sealed"
 _AD_PREFIX: Final = b"bast.jobs.inputs\0"
 _NONCE_BYTES: Final = 12
 _TAG_BYTES: Final = 16
+_NOT_JSON: Final = object()
 _NO_KEY: Final = "Secret job inputs are encrypted with a key from APP_KEY: set APP_KEY (panther generate:key)"
 
 
@@ -37,8 +38,11 @@ def _aesgcm() -> Any:
     try:
         from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     except ImportError:
-        raise ConfigurationError("Secret job inputs are encrypted with 'cryptography': pip install 'Bast[jobs]'") from None
-    return AESGCM
+        pass
+    else:
+        return AESGCM
+    # raised outside the `except`, so the exception has no __context__
+    raise ConfigurationError("Secret job inputs are encrypted with 'cryptography': pip install 'Bast[jobs]'")
 
 
 def _associated_data(name: str, job_id: str) -> bytes:
@@ -79,10 +83,13 @@ def unseal(text: str, *, name: str, job_id: str, keys: Sequence[bytes] | None = 
     candidates = candidate_keys(KEY_LABEL) if keys is None else tuple(keys)
     if not candidates:
         raise ConfigurationError(_NO_KEY)
+    raw: bytes | None = None
     try:
         raw = base64.b64decode(text, validate=True)
     except (binascii.Error, ValueError):
-        raise ValueError("The sealed job inputs are not valid base64") from None
+        pass
+    if raw is None:  # raised outside the `except`, so the exception has no __context__ (the sealed text)
+        raise ValueError("The sealed job inputs are not valid base64")
     if len(raw) < _NONCE_BYTES + _TAG_BYTES:
         raise ValueError("The sealed job inputs are too short to be sealed inputs")
     associated = _associated_data(name, job_id)
@@ -97,10 +104,13 @@ def unseal(text: str, *, name: str, job_id: str, keys: Sequence[bytes] | None = 
         raise ValueError(
             "The sealed job inputs do not decrypt: changed, sealed with another APP_KEY, or sealed for another job"
         )
+    data: Any = _NOT_JSON
     try:
-        data: Any = json.loads(plaintext)
+        data = json.loads(plaintext)
     except ValueError:
-        raise ValueError("The sealed job inputs are not a mapping of fields") from None
+        pass
+    if data is _NOT_JSON:  # raised outside the `except`: a JSON error holds the whole plaintext (`doc`)
+        raise ValueError("The sealed job inputs are not a mapping of fields")
     if not isinstance(data, dict):
         raise ValueError("The sealed job inputs are not a mapping of fields")
     return data  # pyright: ignore[reportUnknownVariableType]

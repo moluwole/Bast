@@ -568,6 +568,7 @@ async def test_reseal_one_with_old_key_typed_in(build: Build) -> None:
     with pytest.raises(InputsNotOpened, match="do not open") as raised:
         await reseal_one(runtime().driver, envelope)  # no key given: no configured key opens them
     assert OLD not in str(raised.value) and (envelope.sealed or "-") not in str(raised.value)
+    assert raised.value.__cause__ is None and raised.value.__context__ is None
     assert [s.id for s in await runtime().driver.parked()] == [job_id]  # nothing changed
 
     assert await reseal_one(runtime().driver, envelope, input_keys=[inputs_key_from(OLD)]) is True

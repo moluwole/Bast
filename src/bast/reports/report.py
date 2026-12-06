@@ -41,6 +41,9 @@ from bast.reports.shape import COLUMN_TYPES, Column, ReportData, Series, shape
 MAX_CACHE_TTL: Final = 3600
 """The longest a report may be cached, in seconds."""
 
+MAX_ROWS_CEILING: Final = 100_000
+"""The largest `max_rows` a report may set: every row it reads is held in memory (and, cached, kept)."""
+
 _SYNTHESIZED: Final = "__bast_report_handle__"
 
 
@@ -144,8 +147,10 @@ def _check(cls: type[Report]) -> Callable[..., Any]:
     keys = _check_columns(cls, label)
     _check_series(cls, label, keys)
     max_rows: object = getattr(cls, "max_rows")  # a class body can set anything
-    if isinstance(max_rows, bool) or not isinstance(max_rows, int) or max_rows < 1:
-        raise ConfigurationError(f"{label}: max_rows must be a whole number, 1 or more, got {max_rows!r}")
+    if isinstance(max_rows, bool) or not isinstance(max_rows, int) or not 1 <= max_rows <= MAX_ROWS_CEILING:
+        raise ConfigurationError(
+            f"{label}: max_rows must be a whole number from 1 to {MAX_ROWS_CEILING}, got {max_rows!r}"
+        )
     ttl: object = getattr(cls, "cache_ttl")
     if ttl is not None and (isinstance(ttl, bool) or not isinstance(ttl, int) or not 1 <= ttl <= MAX_CACHE_TTL):
         raise ConfigurationError(

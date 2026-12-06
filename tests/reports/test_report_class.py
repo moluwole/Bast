@@ -271,3 +271,15 @@ def test_cache_ttl_is_refused_on_an_input_the_key_cannot_hold(query: Any, param:
     assert "sales_by_month" not in actions.registry
     declare("Uncached", query=query)  # without cache_ttl the same parameter is fine
 
+
+# --- max_rows ceiling ------------------------------------------------------------------------------
+
+
+def test_max_rows_has_a_ceiling() -> None:
+    from bast.reports.report import MAX_ROWS_CEILING
+
+    assert MAX_ROWS_CEILING == 100_000
+    declare("AtTheCeiling", max_rows=100_000)
+    with pytest.raises(ConfigurationError, match=r"SalesByMonth.*max_rows.*100000"):
+        declare(max_rows=100_001)
+    assert "sales_by_month" not in actions.registry

@@ -26,6 +26,8 @@ from collections.abc import AsyncIterable, Callable, Coroutine, Iterable, Mappin
 from datetime import UTC, datetime
 from typing import Any, ClassVar, Final, cast
 
+from pydantic import Secret, SecretBytes, SecretStr
+
 from bast._context import Context, current_context
 from bast._naming import snake_case
 from bast.actions import Action, ActionSpec, registry, spec_for
@@ -85,6 +87,14 @@ class Report(Action, abstract=True):
                 f"Report {cls.__name__}: query takes an Upload ({', '.join(spec.upload_params)}); a report reads, "
                 "it takes no files"
             )
+        lossy = _lossy_input(spec) if cls.cache_ttl is not None else None
+        if lossy is not None:
+            del registry[spec.name]
+            raise ConfigurationError(
+                f"Report {cls.__name__} sets cache_ttl, but query parameter {lossy!r} is a secret or excluded field, "
+                "which the cache key cannot hold (callers giving different values would share one result); "
+                "drop cache_ttl or the parameter"
+            )
 
     @classmethod
     async def run(cls, **params: Any) -> ReportData:
@@ -96,12 +106,18 @@ class Report(Action, abstract=True):
         checked for the actor (PolicyDenied), and the report runs read-only in a context of its
         own and is audited like any read. So a report reached from a job sees exactly what the
         same caller would see over REST. Outside a context (`bast.context(...)`): MissingContextError.
+        It does not pass the doors' action middleware, so no rate limit applies: the code calling it
+        decides how often it runs. A record parameter is given by id, as the doors take it:
+        `await CustomerOrders.run(customer_id=7)`.
+
+        The result is the caller's to change: it is a deep copy, never the object a cached report keeps
+        (the doors only serialize theirs, so they take the stored one without copying).
         """
         ctx = current_context()
         result = await run_action(
             spec_for(cls), params, actor=ctx.actor, organization_id=ctx.organization_id, via="internal"
         )
-        return cast(ReportData, result)
+        return cast(ReportData, result).model_copy(deep=True)
 
     async def _compute(self, ctx: Context, kwargs: Mapping[str, Any]) -> ReportData:
         """Run `query` with `kwargs`, read at most `max_rows` rows, and shape them."""
@@ -221,6 +237,24 @@ def _make_handle(cls: type[Report], query: Callable[..., Any]) -> Callable[..., 
     setattr(handle, _SYNTHESIZED, True)
     handle.__qualname__ = f"{cls.__qualname__}.handle"
     return handle
+
+
+def _lossy_input(spec: ActionSpec) -> str | None:
+    """The first input whose JSON form loses its value, so a cache key built from it could not tell
+    two callers' values apart: a secret (dumped as asterisks) or a field excluded from dumps. None if none."""
+    for name, field in spec.input_model.model_fields.items():
+        if field.exclude or _is_secret(field.annotation):
+            return name
+    return None
+
+
+def _is_secret(annotation: object) -> bool:
+    """Whether `annotation` is a pydantic secret type, or one inside a union or `Annotated`."""
+    origin = typing.get_origin(annotation)
+    if origin is not None and origin is not Secret and not (isinstance(origin, type) and issubclass(origin, Secret)):
+        return any(_is_secret(arg) for arg in typing.get_args(annotation))
+    target = origin if origin is not None else annotation
+    return isinstance(target, type) and issubclass(target, SecretStr | SecretBytes | Secret)
 
 
 def _cache_inputs(spec: ActionSpec, kwargs: Mapping[str, Any]) -> dict[str, Any]:

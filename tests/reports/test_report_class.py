@@ -4,10 +4,10 @@ import inspect
 from collections.abc import AsyncIterator, Iterator
 from datetime import date
 from decimal import Decimal
-from typing import Any, cast
+from typing import Annotated, Any, cast
 
 import pytest
-from pydantic import SecretStr
+from pydantic import Field, Secret, SecretBytes, SecretStr
 
 from bast import Context, Settings, actions
 from bast.actions import spec_for
@@ -233,3 +233,41 @@ def test_reports_is_the_last_feature() -> None:
 def test_reports_needs_the_database_feature() -> None:
     with pytest.raises(ConfigurationError, match="'reports' needs 'database'"):
         resolve(["reports"], Settings(app_key=SecretStr("reports-tests-secret-key-at-least-32-bytes")))
+
+
+# --- cache_ttl and inputs the key cannot hold ------------------------------------------------------
+
+
+async def _secret_query(self: Any, ctx: Context, token: SecretStr) -> list[Any]:
+    return []
+
+
+async def _optional_secret_query(self: Any, ctx: Context, start: date, token: SecretBytes | None = None) -> list[Any]:
+    return []
+
+
+async def _generic_secret_query(self: Any, ctx: Context, pin: Secret[int]) -> list[Any]:
+    return []
+
+
+async def _excluded_query(self: Any, ctx: Context, note: Annotated[str, Field(exclude=True)] = "") -> list[Any]:
+    return []
+
+
+LOSSY = [
+    ("SecretStr", _secret_query, "token"),
+    ("optional SecretBytes", _optional_secret_query, "token"),
+    ("Secret[int]", _generic_secret_query, "pin"),
+    ("exclude=True", _excluded_query, "note"),
+]
+
+
+@pytest.mark.parametrize(("query", "param"), [(q, p) for _, q, p in LOSSY], ids=[c[0] for c in LOSSY])
+def test_cache_ttl_is_refused_on_an_input_the_key_cannot_hold(query: Any, param: str) -> None:
+    with pytest.raises(ConfigurationError) as caught:
+        declare(query=query, cache_ttl=60)
+    message = str(caught.value)
+    assert "SalesByMonth" in message and "cache_ttl" in message and repr(param) in message
+    assert "sales_by_month" not in actions.registry
+    declare("Uncached", query=query)  # without cache_ttl the same parameter is fine
+

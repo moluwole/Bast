@@ -1,6 +1,7 @@
 """Report caching (`cache_ttl`, `bast.reports.cache`): a result is reused for a short while, per
 organization, caller and inputs, and only once the pipeline has loaded records and checked the policy."""
 
+import asyncio
 import enum
 import uuid
 from collections.abc import AsyncIterator, Iterator
@@ -15,7 +16,7 @@ from bast import Bast
 from bast._context import Actor, Context, context
 from bast.organizations import Membership
 from bast.actions import spec_for
-from bast.reports import Column, Report, ReportData, cache
+from bast.reports import Column, Report, ReportData, SeriesOut, cache
 from bast.reports.report import _cache_inputs  # pyright: ignore[reportPrivateUsage]
 from tests.reports.test_doors import (
     SYSTEM,
@@ -209,7 +210,7 @@ async def test_any_parameter_type_makes_a_key(app: Bast) -> None:
     org = (await make_member("owner@shop.io"))[0]
     async with context(actor=SYSTEM, org=org):
         first = await Typed.run(tag=str(one), colour="red", at="09:30")
-        assert await Typed.run(tag=one, colour=Colour.RED, at=time(9, 30)) is first
+        assert await Typed.run(tag=one, colour=Colour.RED, at=time(9, 30)) == first  # a hit (same generated_at)
         assert (await Typed.run(tag=str(two), colour="red", at="09:30")).rows == [{"tag": f"{two} red 09:30:00"}]
 
 
@@ -286,3 +287,165 @@ async def test_expired_entries_are_dropped_when_one_is_stored(monkeypatch: pytes
     await cache.remember("new", 60, _counting([]))
     assert list(cache._store) == ["long", "new"]  # pyright: ignore[reportPrivateUsage]
 
+
+
+# --- the size budget ------------------------------------------------------------------------------
+
+
+def rows_of(n: int) -> ReportData:
+    now = datetime.now(UTC)
+    return ReportData(
+        report="r", kind="rows", generated_at=now, truncated=False, columns=[], rows=[{"n": i} for i in range(n)]
+    )
+
+
+def series_of(labels: int, series: int) -> ReportData:
+    now = datetime.now(UTC)
+    return ReportData(
+        report="r",
+        kind="series",
+        generated_at=now,
+        truncated=False,
+        columns=[],
+        x="x",
+        labels=list(range(labels)),
+        series=[SeriesOut(key=f"s{i}", label=f"S{i}", type="integer", data=[0] * labels) for i in range(series)],
+    )
+
+
+def _returning(value: ReportData, calls: list[int]) -> Any:
+    async def compute() -> ReportData:
+        calls.append(1)
+        return value
+
+    return compute
+
+
+def test_the_budget_constants() -> None:
+    assert cache.MAX_STORED_ROWS == 250_000
+    assert cache.MAX_ENTRY_ROWS == 20_000
+    assert cache.MAX_ENTRIES == 1024
+
+
+def test_rows_of_a_result() -> None:
+    assert cache.rows_in(rows_of(7)) == 7
+    assert cache.rows_in(series_of(5, 3)) == 15
+    assert cache.rows_in(rows_of(0)) == 0
+
+
+async def test_stored_rows_never_exceed_the_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cache, "MAX_STORED_ROWS", 100)
+    calls: list[int] = []
+    for i in range(10):
+        await cache.remember(f"k{i}", 60, _returning(rows_of(30), calls))
+        assert cache.stored_rows() <= 100
+        assert cache.stored_rows() == sum(cache.rows_in(d) for _, d, _ in cache._store.values())  # pyright: ignore[reportPrivateUsage]
+    assert list(cache._store) == ["k7", "k8", "k9"]  # pyright: ignore[reportPrivateUsage]  # least recently used went first
+    await cache.remember("series", 60, _returning(series_of(10, 5), calls))  # 50 rows: two of the three go
+    assert list(cache._store) == ["k9", "series"] and cache.stored_rows() == 80  # pyright: ignore[reportPrivateUsage]
+    cache.clear()
+    assert cache.stored_rows() == 0
+
+
+async def test_a_result_over_the_entry_threshold_is_returned_not_stored(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cache, "MAX_ENTRY_ROWS", 10)
+    calls: list[int] = []
+    big = rows_of(11)
+    assert await cache.remember("big", 60, _returning(big, calls)) is big
+    assert "big" not in cache._store and cache.stored_rows() == 0  # pyright: ignore[reportPrivateUsage]
+    await cache.remember("big", 60, _returning(big, calls))
+    assert len(calls) == 2  # computed again
+    await cache.remember("fits", 60, _returning(rows_of(10), calls))
+    await cache.remember("fits", 60, _returning(rows_of(10), calls))
+    assert len(calls) == 3 and cache.stored_rows() == 10
+
+
+async def test_expired_entries_leave_the_row_count(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = cache._now()  # pyright: ignore[reportPrivateUsage]
+    await cache.remember("short", 5, _returning(rows_of(4), []))
+    monkeypatch.setattr(cache, "_now", lambda: now + 10)
+    await cache.remember("short", 5, _returning(rows_of(6), []))  # the expired entry is replaced
+    assert cache.stored_rows() == 6
+
+
+# --- single flight --------------------------------------------------------------------------------
+
+
+async def test_concurrent_misses_compute_once() -> None:
+    calls: list[int] = []
+    release = asyncio.Event()
+
+    async def slow() -> ReportData:
+        calls.append(1)
+        await release.wait()
+        return data(len(calls))
+
+    tasks = [asyncio.create_task(cache.remember("k", 60, slow)) for _ in range(3)]
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    release.set()
+    results = await asyncio.gather(*tasks)
+    assert len(calls) == 1
+    assert all(result is results[0] for result in results)
+    assert not cache._inflight  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_a_leader_that_fails_leaves_the_waiters_to_compute() -> None:
+    calls: list[str] = []
+    release = asyncio.Event()
+
+    async def failing() -> ReportData:
+        calls.append("leader")
+        await release.wait()
+        raise RuntimeError("the database went away")
+
+    async def working() -> ReportData:
+        calls.append("waiter")
+        return data(7)
+
+    leader = asyncio.create_task(cache.remember("k", 60, failing))
+    await asyncio.sleep(0)
+    waiter = asyncio.create_task(cache.remember("k", 60, working))
+    await asyncio.sleep(0)
+    release.set()
+    with pytest.raises(RuntimeError):
+        await leader
+    assert (await waiter).rows == [{"n": 7}]
+    assert calls == ["leader", "waiter"]  # the error was neither shared nor stored
+    assert not cache._inflight  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_a_cancelled_waiter_leaves_the_leader_running() -> None:
+    release = asyncio.Event()
+
+    async def slow() -> ReportData:
+        await release.wait()
+        return data(1)
+
+    leader = asyncio.create_task(cache.remember("k", 60, slow))
+    await asyncio.sleep(0)
+    waiter = asyncio.create_task(cache.remember("k", 60, slow))
+    await asyncio.sleep(0)
+    waiter.cancel()
+    release.set()
+    assert (await leader).rows == [{"n": 1}]
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+
+
+# --- what run() hands back ------------------------------------------------------------------------
+
+
+async def test_a_run_result_is_the_caller_s_to_change(app: Bast) -> None:
+    from tests.apps.reportshop import CachedOrderCount
+
+    org, user_id, _ = await make_member("owner@shop.io")
+    await make_orders(org, ("10", "pending", None))
+    owner = Actor(type="user", id=str(user_id), roles=frozenset({"owner"}))
+    async with context(actor=owner, org=org):
+        first = await CachedOrderCount.run()
+        assert first.rows is not None
+        first.rows[0]["orders"] = 999
+        first.rows.append({"orders": -1})
+        again = await CachedOrderCount.run()
+    assert again.rows == [{"orders": 1}]

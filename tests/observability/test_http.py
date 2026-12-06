@@ -324,7 +324,7 @@ async def test_cors_is_outside_and_answers_preflights_before_the_request_middlew
     origin = "https://app.example.com"
     app = Bast(modules=[APP], features=["observability"], settings=Settings(cors_allowed_origins=[origin]))
     names = [entry.cls.__name__ for entry in app.middleware]
-    assert names.index("CorsLayer") == 0 and names.index("RequestTelemetry") == 1
+    assert names[:3] == ["CorsLayer", "CrossSiteGuard", "RequestTelemetry"]
     before = count(otel, **{"http.request.method": "OPTIONS"})
     async with client_for(app) as client:
         preflight = await client.options(

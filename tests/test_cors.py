@@ -18,6 +18,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from bast import Bast, Middleware
 from bast import app as bast_app
 from bast.cors import CorsLayer, cors_config, parse_origin
+from bast.csrf import CrossSiteGuard
 from bast.errors import ConfigurationError
 from bast.hooks import Hooks
 from bast.rest import unhandled_exception_handler
@@ -275,7 +276,8 @@ async def test_no_origin_response_gets_vary_only(fresh_process: None) -> None:
 
 
 async def test_closed_app_unchanged(fresh_process: None) -> None:
-    app = Bast(modules=[BARE], features=[], settings=Settings())
+    # The cross-site guard off too, so nothing at all wraps the app.
+    app = Bast(modules=[BARE], features=[], settings=Settings(csrf_protection=False))
     async with _client(app) as client:
         response = await client.options("/api/quote", headers=PREFLIGHT)
         served = await client.get("/health", headers={"Origin": ORIGIN})
@@ -338,7 +340,7 @@ async def test_cors_is_the_first_outermost_feature_middleware(
     app = Bast(
         modules=[BARE], features=[], settings=Settings(cors_allowed_origins=[ORIGIN]), middleware=[Middleware(_Stamp)]
     )
-    assert [entry.cls for entry in app.middleware] == [CorsLayer, _FeatStamp, _Stamp]
+    assert [entry.cls for entry in app.middleware] == [CorsLayer, CrossSiteGuard, _FeatStamp, _Stamp]
     assert app.middleware[0].doors is None
     assert type(app._asgi) is CorsLayer  # pyright: ignore[reportPrivateUsage]
     async with _client(app) as client:
@@ -352,7 +354,7 @@ async def test_cors_is_the_first_outermost_feature_middleware(
 
 async def test_closed_app_has_no_cors_middleware(fresh_process: None) -> None:
     app = Bast(modules=[BARE], features=[], settings=Settings(), middleware=[Middleware(_Stamp)])
-    assert [entry.cls for entry in app.middleware] == [_Stamp]
+    assert [entry.cls for entry in app.middleware] == [CrossSiteGuard, _Stamp]
 
 
 class _Inner:

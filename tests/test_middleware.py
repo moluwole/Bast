@@ -12,6 +12,7 @@ from pydantic import SecretStr
 
 from bast import Bast, ConfigurationError, Middleware, Settings
 from bast import app as bast_app
+from bast.csrf import CrossSiteGuard
 from bast.hooks import Hooks
 
 BARE = "tests.apps.bare"
@@ -101,7 +102,8 @@ async def test_class_entry_wraps_every_request() -> None:
         quote = await c.post("/api/quote", json=QUOTE)
     assert health.status_code == 200 and health.headers["x-tag-plain"] == "1"
     assert quote.status_code == 200 and quote.headers["x-tag-plain"] == "1"
-    assert app.middleware == (Middleware(Plain),)
+    assert app.middleware[0].cls is CrossSiteGuard  # the built-in feature middleware, on by default
+    assert app.middleware[1:] == (Middleware(Plain),)
 
 
 async def test_first_listed_is_outermost() -> None:
@@ -117,7 +119,8 @@ async def test_feature_middleware_is_outside_the_apps(monkeypatch: pytest.Monkey
     async with client_for(app) as c:
         await c.get("/health")
     assert entered == ["feature", "app"]
-    assert app.middleware == (Middleware(Tag, name="feature"), Middleware(Tag, name="app"))
+    assert app.middleware[0].cls is CrossSiteGuard  # the built-in feature middleware comes first
+    assert app.middleware[1:] == (Middleware(Tag, name="feature"), Middleware(Tag, name="app"))
 
 
 async def test_doors_match_paths_exactly() -> None:
@@ -345,7 +348,7 @@ async def test_given_empty_list_skips_config(config: None) -> None:
     app = Bast(modules=[BARE], settings=Settings(), middleware=[])
     async with client_for(app) as c:
         assert "x-config" not in (await c.get("/health")).headers
-    assert app.middleware == ()
+    assert [entry.cls for entry in app.middleware] == [CrossSiteGuard]  # only the built-in guard
     # Each list is independent: the action list is still read from config.
     assert _action_names(app) == ["from_config"]
 
@@ -354,7 +357,7 @@ async def test_features_in_code_without_config_package_read_no_config(config: No
     app = build()
     async with client_for(app) as c:
         assert "x-config" not in (await c.get("/health")).headers
-    assert app.middleware == () and _action_names(app) == []
+    assert [entry.cls for entry in app.middleware] == [CrossSiteGuard] and _action_names(app) == []
 
 
 async def test_config_package_given_with_features_is_read(config: None) -> None:
@@ -370,6 +373,7 @@ def test_config_middleware_must_be_a_list(tmp_path: Path, config: None) -> None:
 
 
 def test_no_middleware_means_no_change() -> None:
-    app = build()
+    """No middleware at all (the built-in cross-site guard off too): the app is served unwrapped."""
+    app = Bast(modules=[BARE], features=[], settings=Settings(csrf_protection=False))
     assert app.middleware == ()
     assert app._asgi is app._starlette  # pyright: ignore[reportPrivateUsage]

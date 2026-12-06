@@ -24,6 +24,7 @@ from tests.support.shop_models import Customer, Order
 __all__ = [
     "FEATURES",
     "CachedCustomerOrders",
+    "CachedMaybeCustomer",
     "CachedOrderCount",
     "CustomerOrders",
     "OrdersByStatus",
@@ -59,13 +60,13 @@ policy("orders.approve")(_manager)
 policy("reports.orders")(_member)
 policy("reports.revenue")(_manager)
 
-CACHED_OPEN = [True]
+CACHED_OPEN = {"open": True}
 """The cached report's policy also asks this switch, so a test can refuse a caller whose cache key is unchanged."""
 
 
 @policy("reports.cached")
 def _manager_while_open(actor: Actor, record: Any | None) -> bool:
-    return _manager(actor, record) and CACHED_OPEN[0]
+    return _manager(actor, record) and CACHED_OPEN["open"]
 
 
 class OrdersByStatus(Report):
@@ -129,6 +130,18 @@ class CachedCustomerOrders(CustomerOrders):
     """`CustomerOrders`, reused for a minute: keyed by the customer's id."""
 
     cache_ttl = 60
+
+
+class CachedMaybeCustomer(Report):
+    """Orders of one customer, or of all when none is given (an optional record parameter), reused for a minute."""
+
+    policy = "reports.orders"
+    columns = (Column("orders", type="integer"),)
+    cache_ttl = 60
+
+    async def query(self, ctx: Context, customer: Customer | None = None) -> Aggregate[Order]:
+        orders = Order.query() if customer is None else Order.where(customer_id=customer.id)
+        return orders.aggregate(orders=Count())
 
 
 def create_app(settings: Settings | None = None, features: Sequence[str] = FEATURES) -> Bast:

@@ -28,7 +28,7 @@ from typing import Any, ClassVar, Final, cast
 
 from bast._context import Context, current_context
 from bast._naming import snake_case
-from bast.actions import Action, registry, spec_for
+from bast.actions import Action, ActionSpec, registry, spec_for
 from bast.errors import ConfigurationError
 from bast.models.aggregate import Aggregate
 from bast.models.query import Query
@@ -207,7 +207,7 @@ def _make_handle(cls: type[Report], query: Callable[..., Any]) -> Callable[..., 
         if ttl is None:
             return await compute(ctx, kwargs)
         spec = spec_for(cls)
-        key = cache.cache_key(spec.name, ctx, _cache_inputs(spec.record_params, kwargs))
+        key = cache.cache_key(spec.name, ctx, _cache_inputs(spec, kwargs))
         return await cache.remember(key, ttl, lambda: compute(ctx, kwargs))
 
     base = [
@@ -223,16 +223,18 @@ def _make_handle(cls: type[Report], query: Callable[..., Any]) -> Callable[..., 
     return handle
 
 
-def _cache_inputs(record_params: Mapping[str, object], kwargs: Mapping[str, Any]) -> dict[str, Any]:
-    """The parameters `handle` received, as they go into a cache key: a record by its id
-    (`<name>_id`, as the doors take it), every other value as it is."""
-    inputs: dict[str, Any] = {}
+def _cache_inputs(spec: ActionSpec, kwargs: Mapping[str, Any]) -> dict[str, Any]:
+    """The parameters `handle` received, as they go into a cache key: in the JSON form of the
+    report's input model (so every type a parameter may take has one, as the audit's inputs do),
+    with a record by its id (`<name>_id`, as the doors take it; None for an optional one not given)."""
+    fields: dict[str, Any] = {}
     for name, value in kwargs.items():
-        if name in record_params:
-            inputs[f"{name}_id"] = getattr(value, "id")
+        if name in spec.record_params:
+            fields[f"{name}_id"] = None if value is None else getattr(value, "id")
         else:
-            inputs[name] = value
-    return inputs
+            fields[name] = value
+    # The values were validated by this model already: construct, do not validate them again.
+    return spec.input_model.model_construct(**fields).model_dump(mode="json")
 
 
 async def _collect(cls: type[Report], result: object, max_rows: int) -> tuple[list[Any], bool]:

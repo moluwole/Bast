@@ -5,8 +5,13 @@ parameters in the caller's organization and checked the policy: a cached result 
 either. The key holds the report, the organization, the caller (actor type, id and roles) and the
 validated inputs, so one organization or caller never receives another's rows.
 
-The store is per process: each worker keeps its own, and nothing is invalidated on writes, so a
-result may be up to `cache_ttl` seconds stale. That is the trade a report opts into; short TTLs keep it small.
+The store is per process: each worker keeps its own, and apps that coexist in one process (tests;
+production runs one app per process) share it, though an app installing the `reports` feature empties it.
+Nothing is invalidated on writes, so a result may be up to `cache_ttl` seconds stale. That is the trade a
+report opts into; short TTLs keep it small.
+
+Memory: at most `MAX_ENTRIES` results, each at most its report's `max_rows` rows (5000 by default), so the
+worst case is `MAX_ENTRIES x max_rows` rows held at once. Expired results are dropped whenever one is stored.
 """
 
 import hashlib
@@ -62,7 +67,12 @@ async def remember(key: str, ttl: int, compute: Callable[[], Awaitable[ReportDat
             return data
         del _store[key]
     data = await compute()
-    _store[key] = (_now() + ttl, data)
+    now = _now()
+    # TTLs differ per report, so the expired entries are anywhere in the order: scan them all
+    # (at most MAX_ENTRIES, and only when a result is stored).
+    for stale in [k for k, (expires, _) in _store.items() if expires <= now]:
+        del _store[stale]
+    _store[key] = (now + ttl, data)
     _store.move_to_end(key)
     while len(_store) > MAX_ENTRIES:
         _store.popitem(last=False)

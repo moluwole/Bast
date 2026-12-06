@@ -1,8 +1,10 @@
 """Report caching (`cache_ttl`, `bast.reports.cache`): a result is reused for a short while, per
 organization, caller and inputs, and only once the pipeline has loaded records and checked the policy."""
 
-from collections.abc import AsyncIterator
-from datetime import UTC, datetime
+import enum
+import uuid
+from collections.abc import AsyncIterator, Iterator
+from datetime import UTC, datetime, time
 from pathlib import Path
 from typing import Any
 
@@ -12,7 +14,9 @@ import pytest
 from bast import Bast
 from bast._context import Actor, Context, context
 from bast.organizations import Membership
-from bast.reports import ReportData, cache
+from bast.actions import spec_for
+from bast.reports import Column, Report, ReportData, cache
+from bast.reports.report import _cache_inputs  # pyright: ignore[reportPrivateUsage]
 from tests.reports.test_doors import (
     SYSTEM,
     _build,  # pyright: ignore[reportPrivateUsage]
@@ -23,6 +27,14 @@ from tests.reports.test_doors import (
 )
 
 COUNT = "/api/reports/cached-order-count"
+
+
+@pytest.fixture(autouse=True)
+def empty_cache() -> Iterator[None]:
+    """Each test starts and ends with nothing stored (the store is per process, shared by tests)."""
+    cache.clear()
+    yield
+    cache.clear()
 
 
 @pytest.fixture
@@ -110,7 +122,20 @@ async def test_record_parameter_is_keyed_by_its_id(client: httpx.AsyncClient) ->
     assert again == first
 
 
-async def test_policy_runs_on_a_hit(client: httpx.AsyncClient) -> None:
+async def test_optional_record_parameter_given_or_not(client: httpx.AsyncClient) -> None:
+    org, _, auth = await make_member("owner@shop.io")
+    ada = await make_orders(org, ("10", "pending", None))
+    await make_orders(org, ("20", "approved", None), ("30", "approved", None), name="Bob")
+    url = "/api/reports/cached-maybe-customer"
+
+    everyone = await client.post(url, json={}, headers=auth)
+    one = await client.post(url, json={"customer_id": ada}, headers=auth)
+    assert everyone.status_code == 200 and one.status_code == 200, (everyone.text, one.text)
+    assert everyone.json()["rows"] == [{"orders": 3}] and one.json()["rows"] == [{"orders": 1}]
+    assert (await client.post(url, json={}, headers=auth)).json() == everyone.json()
+
+
+async def test_policy_runs_on_a_hit(client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch) -> None:
     from tests.apps import reportshop
 
     org, user_id, auth = await make_member("owner@shop.io")
@@ -118,10 +143,10 @@ async def test_policy_runs_on_a_hit(client: httpx.AsyncClient) -> None:
     await count(client, auth)  # the cache now holds the owner's entry
 
     # Same caller, same key, an entry waiting: the policy still decides.
-    reportshop.CACHED_OPEN[0] = False
+    monkeypatch.setitem(reportshop.CACHED_OPEN, "open", False)
     refused = await client.post(COUNT, json={}, headers=auth)
     assert refused.status_code == 403, refused.text
-    reportshop.CACHED_OPEN[0] = True
+    monkeypatch.setitem(reportshop.CACHED_OPEN, "open", True)
     await count(client, auth)
 
     # The owner becomes a plain member, whom the policy refuses.
@@ -153,6 +178,39 @@ async def test_new_app_starts_with_an_empty_cache(app: Bast, tmp_path: Path) -> 
     assert cache._store  # pyright: ignore[reportPrivateUsage]
     Bast(modules=[], features=("database", "reports"), settings=_settings(tmp_path))
     assert not cache._store  # pyright: ignore[reportPrivateUsage]
+
+
+class Colour(enum.Enum):
+    RED = "red"
+    BLUE = "blue"
+
+
+async def test_any_parameter_type_makes_a_key(app: Bast) -> None:
+    class Typed(Report):
+        """Parameters of types plain JSON has no form for."""
+
+        policy = "public"
+        columns = (Column("tag"),)
+        cache_ttl = 60
+
+        async def query(self, ctx: Context, tag: uuid.UUID, colour: Colour, at: time) -> Any:
+            return [{"tag": f"{tag} {colour.value} {at}"}]
+
+    spec = spec_for(Typed)
+    one, two = uuid.uuid4(), uuid.uuid4()
+    base = {"tag": one, "colour": Colour.RED, "at": time(9, 30)}
+    keys = {
+        cache.cache_key(spec.name, ctx_of(1, OWNER), _cache_inputs(spec, inputs))
+        for inputs in (base, base | {"tag": two}, base | {"colour": Colour.BLUE}, base | {"at": time(10)})
+    }
+    assert len(keys) == 4
+    assert _cache_inputs(spec, base) == {"tag": str(one), "colour": "red", "at": "09:30:00"}
+
+    org = (await make_member("owner@shop.io"))[0]
+    async with context(actor=SYSTEM, org=org):
+        first = await Typed.run(tag=str(one), colour="red", at="09:30")
+        assert await Typed.run(tag=one, colour=Colour.RED, at=time(9, 30)) is first
+        assert (await Typed.run(tag=str(two), colour="red", at="09:30")).rows == [{"tag": f"{two} red 09:30:00"}]
 
 
 # --- the key --------------------------------------------------------------------------------------
@@ -191,7 +249,6 @@ def _counting(calls: list[int]) -> Any:
 
 
 async def test_lru_evicts_oldest_beyond_max_entries(monkeypatch: pytest.MonkeyPatch) -> None:
-    cache.clear()
     monkeypatch.setattr(cache, "MAX_ENTRIES", 2)
     a: list[int] = []
     b: list[int] = []
@@ -203,11 +260,9 @@ async def test_lru_evicts_oldest_beyond_max_entries(monkeypatch: pytest.MonkeyPa
     assert list(cache._store) == ["a", "c"]  # pyright: ignore[reportPrivateUsage]
     await cache.remember("b", 60, _counting(b))
     assert (len(a), len(b), len(c)) == (1, 2, 1)
-    cache.clear()
 
 
 async def test_errors_are_not_cached() -> None:
-    cache.clear()
     calls: list[int] = []
 
     async def flaky() -> ReportData:
@@ -221,5 +276,13 @@ async def test_errors_are_not_cached() -> None:
     assert "k" not in cache._store  # pyright: ignore[reportPrivateUsage]
     first = await cache.remember("k", 60, flaky)
     assert await cache.remember("k", 60, flaky) is first and len(calls) == 2
-    cache.clear()
+
+
+async def test_expired_entries_are_dropped_when_one_is_stored(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = cache._now()  # pyright: ignore[reportPrivateUsage]
+    await cache.remember("short", 5, _counting([]))
+    await cache.remember("long", 600, _counting([]))
+    monkeypatch.setattr(cache, "_now", lambda: now + 10)
+    await cache.remember("new", 60, _counting([]))
+    assert list(cache._store) == ["long", "new"]  # pyright: ignore[reportPrivateUsage]
 

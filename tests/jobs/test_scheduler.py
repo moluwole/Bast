@@ -854,7 +854,7 @@ async def test_a_hung_database_skips_only_the_per_organization_entry_within_the_
             await asyncio.wait_for(app.database.engine.dispose(), timeout=5)
             bast_db.reset()
     assert silent.connected >= 1  # the read did reach the (silent) database
-    assert elapsed < 3.0, elapsed  # the budget and the read's cleanup grace (0.8 s), far below a hang
+    assert elapsed < 3.0, elapsed  # the budget plus the read's cleanup grace (0.3 + 0.5 s), far below a hang
     [envelope] = await asyncio.sleep(0, result=jobs.driver.queued())  # pyright: ignore[reportAttributeAccessIssue]
     assert ids == [envelope.job_id] and envelope.actor.id == "schedule:plain"
     assert "schedule entry 'each': skipped this pass (TimeoutError)" in caplog.text

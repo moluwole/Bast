@@ -11,10 +11,16 @@ process is the supported setup, and the store follows the same rule: apps that c
 writes, so a result may be up to `cache_ttl` seconds stale. That is the trade a report opts into; short
 TTLs keep it small.
 
-Memory is bounded in rows, not only in entries: the store holds at most `MAX_STORED_ROWS` rows in all
-(a series counts labels x series) and `MAX_ENTRIES` results, and a result over `MAX_ENTRY_ROWS` rows is
-returned but never stored (one large export must not push out every small dashboard). Past either
-bound, the least recently used results go. Expired results are dropped whenever one is stored.
+Memory is bounded in cells, not only in entries: a result counts rows x columns (a series counts labels
+x series, plus the labels), the store holds at most `MAX_STORED_CELLS` cells in all and `MAX_ENTRIES`
+results, and a result over `MAX_ENTRY_CELLS` cells is returned but never stored (one large export must
+not push out every small dashboard). Past either bound, the least recently used results go. Expired
+results are dropped whenever one is stored.
+
+What a cell costs depends on its value: measured, a cell of a short text or a number takes about 110 to
+130 bytes in a rows result (the row's dict, the key slot and the value) and about 35 in a series. So a
+full store of short values is in the region of 130 MB; long text values cost more per cell, and nothing
+here measures bytes.
 """
 
 import asyncio
@@ -33,18 +39,19 @@ from bast.serialization import to_jsonable
 MAX_ENTRIES: Final = 1024
 """The most results kept; past it, the least recently used goes."""
 
-MAX_STORED_ROWS: Final = 250_000
-"""The most rows kept across every result (a 5000-row, 4-column result is about 1.5 MB, so the whole
-store stays in the region of 75 MB at worst); past it, the least recently used results go."""
+MAX_STORED_CELLS: Final = 1_000_000
+"""The most cells kept across every result (see `cells_in`; about 130 MB when full of short text and
+numbers); past it, the least recently used results go."""
 
-MAX_ENTRY_ROWS: Final = 20_000
-"""A result with more rows than this is returned to its caller but not stored."""
+MAX_ENTRY_CELLS: Final = 80_000
+"""A result with more cells than this (a 20,000-row, 4-column one, say) is returned to its caller but not
+stored; it is under a tenth of the store, so one result can never push out most of the others."""
 
 _store: OrderedDict[str, tuple[float, ReportData, int]] = OrderedDict()
-"""key -> (monotonic time it expires, the result, its rows), least recently used first."""
+"""key -> (monotonic time it expires, the result, its cells), least recently used first."""
 
-_rows = 0
-"""The rows held in `_store`, kept in step with it by `_put` and `_drop`."""
+_cells = 0
+"""The cells held in `_store`, kept in step with it by `_put` and `_drop`."""
 
 _inflight: dict[str, asyncio.Future[ReportData | None]] = {}
 """key -> the result being computed for it now; None in it means the computation failed."""
@@ -55,16 +62,18 @@ def _now() -> float:
     return time.monotonic()
 
 
-def rows_in(data: ReportData) -> int:
-    """How many rows `data` counts as against the budget: its rows, or labels x series for a series."""
+def cells_in(data: ReportData) -> int:
+    """How many cells `data` counts as against the budget: rows x columns (at least one column), or for a
+    series labels x series plus the labels themselves."""
     if data.rows is not None:
-        return len(data.rows)
-    return len(data.labels or ()) * len(data.series or ())
+        return len(data.rows) * max(1, len(data.columns))
+    labels = len(data.labels or ())
+    return labels * (len(data.series or ()) + 1)
 
 
-def stored_rows() -> int:
-    """The rows the store holds now."""
-    return _rows
+def stored_cells() -> int:
+    """The cells the store holds now."""
+    return _cells
 
 
 def cache_key(report: str, ctx: Context, inputs: Mapping[str, Any]) -> str:
@@ -77,7 +86,7 @@ def cache_key(report: str, ctx: Context, inputs: Mapping[str, Any]) -> str:
 
 async def remember(key: str, ttl: int, compute: Callable[[], Awaitable[ReportData]]) -> ReportData:
     """The result stored under `key` if it is under `ttl` seconds old; else `await compute()`, stored
-    for `ttl` seconds (unless it is over `MAX_ENTRY_ROWS` rows) and returned. An error from `compute`
+    for `ttl` seconds (unless it is over `MAX_ENTRY_CELLS` cells) and returned. An error from `compute`
     is raised and nothing is stored.
 
     This is the one seam between reports and their store. When the `cache` feature (ClickUp
@@ -143,32 +152,32 @@ def _store_result(key: str, ttl: int, data: ReportData) -> None:
     # (at most MAX_ENTRIES, and only when a result is stored).
     for stale in [k for k, (expires, _, _) in _store.items() if expires <= now]:
         _drop(stale)
-    rows = rows_in(data)
-    if rows > MAX_ENTRY_ROWS:
+    cells = cells_in(data)
+    if cells > MAX_ENTRY_CELLS:
         return
     _drop(key)  # a waiter storing after its leader failed may find an entry there already
-    _put(key, (now + ttl, data, rows))
-    while len(_store) > MAX_ENTRIES or _rows > MAX_STORED_ROWS:
+    _put(key, (now + ttl, data, cells))
+    while len(_store) > MAX_ENTRIES or _cells > MAX_STORED_CELLS:
         _drop(next(iter(_store)))
 
 
 def _put(key: str, entry: tuple[float, ReportData, int]) -> None:
-    global _rows
+    global _cells
     _store[key] = entry
-    _rows += entry[2]
+    _cells += entry[2]
 
 
 def _drop(key: str) -> None:
-    global _rows
+    global _cells
     entry = _store.pop(key, None)
     if entry is not None:
-        _rows -= entry[2]
+        _cells -= entry[2]
 
 
 def clear() -> None:
     """Forget every stored result and every computation in flight (an app installing its modules starts
     with none; a computation still running finishes for its own callers, but no new caller waits on it)."""
-    global _rows
+    global _cells
     _store.clear()
     _inflight.clear()
-    _rows = 0
+    _cells = 0

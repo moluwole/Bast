@@ -312,11 +312,14 @@ What you accept by turning it on:
 - **It lives in the process, in memory.** Each worker has its own, and a restart empties it. Bast's hooks
   are process-wide, so one app per process is the supported setup, and the report cache follows the same
   rule: two apps built in one process (as tests do) share it.
-- **Its size is bounded in rows.** The cache holds at most 250,000 rows in all (a series counts labels x
-  series) and at most 1024 answers. A 5000-row report of four columns is about 1.5 MB, so the whole cache
-  stays near 75 MB at worst. An answer of more than 20,000 rows is returned but never kept, so one large
-  export cannot push every dashboard out. Past either bound, the least recently used answers go, and
-  expired ones are dropped as new ones are stored.
+- **Its size is bounded in cells.** An answer counts rows x columns (a series counts labels x series,
+  plus the labels). The cache holds at most 1,000,000 cells in all and at most 1024 answers. An answer of
+  more than 80,000 cells (20,000 rows of four columns, say) is returned but never kept, so one large export
+  cannot push every dashboard out. Past either bound, the least recently used answers go, and expired ones
+  are dropped as new ones are stored.
+- **What that costs in memory depends on the values.** Measured, a cell of short text or a number takes
+  about 110 to 130 bytes in a table of rows and about 35 in a series, so a full cache of such values is in
+  the region of 130 MB per worker. Long text values cost more per cell: the bound is on cells, not bytes.
 
 This store will move onto the `cache` feature when that exists (a shared store, with the in-process one as
 the fallback). `cache_ttl` stays as it is, so report code does not change.

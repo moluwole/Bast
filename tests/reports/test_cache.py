@@ -17,6 +17,7 @@ from bast._context import Actor, Context, context
 from bast.organizations import Membership
 from bast.actions import spec_for
 from bast.reports import Column, Report, ReportData, SeriesOut, cache
+from bast.reports.shape import ColumnOut
 from bast.reports.report import _cache_inputs  # pyright: ignore[reportPrivateUsage]
 from tests.reports.test_doors import (
     SYSTEM,
@@ -292,10 +293,16 @@ async def test_expired_entries_are_dropped_when_one_is_stored(monkeypatch: pytes
 # --- the size budget ------------------------------------------------------------------------------
 
 
-def rows_of(n: int) -> ReportData:
+def rows_of(n: int, width: int = 1) -> ReportData:
     now = datetime.now(UTC)
+    columns = [ColumnOut(key=f"c{j}", label=f"C{j}", type="integer") for j in range(width)]
     return ReportData(
-        report="r", kind="rows", generated_at=now, truncated=False, columns=[], rows=[{"n": i} for i in range(n)]
+        report="r",
+        kind="rows",
+        generated_at=now,
+        truncated=False,
+        columns=columns,
+        rows=[{f"c{j}": i for j in range(width)} for i in range(n)],
     )
 
 
@@ -322,50 +329,67 @@ def _returning(value: ReportData, calls: list[int]) -> Any:
 
 
 def test_the_budget_constants() -> None:
-    assert cache.MAX_STORED_ROWS == 250_000
-    assert cache.MAX_ENTRY_ROWS == 20_000
+    assert cache.MAX_STORED_CELLS == 1_000_000
+    assert cache.MAX_ENTRY_CELLS == 80_000
+    assert cache.MAX_ENTRY_CELLS * 10 <= cache.MAX_STORED_CELLS  # one entry is a small share of the store
     assert cache.MAX_ENTRIES == 1024
 
 
-def test_rows_of_a_result() -> None:
-    assert cache.rows_in(rows_of(7)) == 7
-    assert cache.rows_in(series_of(5, 3)) == 15
-    assert cache.rows_in(rows_of(0)) == 0
+def test_cells_of_a_result() -> None:
+    assert cache.cells_in(rows_of(7)) == 7
+    assert cache.cells_in(rows_of(7, width=4)) == 28
+    assert cache.cells_in(series_of(5, 3)) == 20  # 5 labels x 3 series, plus the 5 labels
+    assert cache.cells_in(rows_of(0, width=4)) == 0
+    assert cache.cells_in(series_of(0, 3)) == 0
 
 
-async def test_stored_rows_never_exceed_the_budget(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(cache, "MAX_STORED_ROWS", 100)
+def test_a_wide_result_counts_more_than_a_narrow_one() -> None:
+    assert cache.cells_in(rows_of(100, width=12)) > cache.cells_in(rows_of(100, width=2))
+
+
+async def test_stored_cells_never_exceed_the_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cache, "MAX_STORED_CELLS", 100)
     calls: list[int] = []
     for i in range(10):
         await cache.remember(f"k{i}", 60, _returning(rows_of(30), calls))
-        assert cache.stored_rows() <= 100
-        assert cache.stored_rows() == sum(cache.rows_in(d) for _, d, _ in cache._store.values())  # pyright: ignore[reportPrivateUsage]
+        assert cache.stored_cells() <= 100
+        assert cache.stored_cells() == sum(cache.cells_in(d) for _, d, _ in cache._store.values())  # pyright: ignore[reportPrivateUsage]
     assert list(cache._store) == ["k7", "k8", "k9"]  # pyright: ignore[reportPrivateUsage]  # least recently used went first
-    await cache.remember("series", 60, _returning(series_of(10, 5), calls))  # 50 rows: two of the three go
-    assert list(cache._store) == ["k9", "series"] and cache.stored_rows() == 80  # pyright: ignore[reportPrivateUsage]
+    await cache.remember("series", 60, _returning(series_of(10, 4), calls))  # 50 cells: two of the three go
+    assert list(cache._store) == ["k9", "series"] and cache.stored_cells() == 80  # pyright: ignore[reportPrivateUsage]
+    await cache.remember("wide", 60, _returning(rows_of(10, width=3), calls))  # 30 cells, not 10: "k9" goes
+    assert list(cache._store) == ["series", "wide"] and cache.stored_cells() == 80  # pyright: ignore[reportPrivateUsage]
     cache.clear()
-    assert cache.stored_rows() == 0
+    assert cache.stored_cells() == 0
 
 
 async def test_a_result_over_the_entry_threshold_is_returned_not_stored(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(cache, "MAX_ENTRY_ROWS", 10)
+    monkeypatch.setattr(cache, "MAX_ENTRY_CELLS", 10)
     calls: list[int] = []
     big = rows_of(11)
     assert await cache.remember("big", 60, _returning(big, calls)) is big
-    assert "big" not in cache._store and cache.stored_rows() == 0  # pyright: ignore[reportPrivateUsage]
+    assert "big" not in cache._store and cache.stored_cells() == 0  # pyright: ignore[reportPrivateUsage]
     await cache.remember("big", 60, _returning(big, calls))
     assert len(calls) == 2  # computed again
     await cache.remember("fits", 60, _returning(rows_of(10), calls))
     await cache.remember("fits", 60, _returning(rows_of(10), calls))
-    assert len(calls) == 3 and cache.stored_rows() == 10
+    assert len(calls) == 3 and cache.stored_cells() == 10
 
 
-async def test_expired_entries_leave_the_row_count(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_a_wide_result_over_the_entry_threshold_in_cells_is_not_stored(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cache, "MAX_ENTRY_CELLS", 10)
+    calls: list[int] = []
+    wide = rows_of(4, width=3)  # 4 rows, but 12 cells
+    assert await cache.remember("wide", 60, _returning(wide, calls)) is wide
+    assert "wide" not in cache._store and cache.stored_cells() == 0  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_expired_entries_leave_the_cell_count(monkeypatch: pytest.MonkeyPatch) -> None:
     now = cache._now()  # pyright: ignore[reportPrivateUsage]
     await cache.remember("short", 5, _returning(rows_of(4), []))
     monkeypatch.setattr(cache, "_now", lambda: now + 10)
     await cache.remember("short", 5, _returning(rows_of(6), []))  # the expired entry is replaced
-    assert cache.stored_rows() == 6
+    assert cache.stored_cells() == 6
 
 
 # --- single flight --------------------------------------------------------------------------------

@@ -103,19 +103,28 @@ def test_every_audit_record_builder_redacts() -> None:
         builders = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and _call_name(n.func) == "AuditRecord"]
         if not builders:
             continue
-        # `audit_inputs` must be the kernel helper itself: imported unaliased from bast._redaction, not shadowed.
-        imported = any(
-            isinstance(n, ast.ImportFrom)
+        # `audit_inputs` must be the kernel helper itself: bound exactly once in the module, by an unaliased
+        # module-level `from bast._redaction import audit_inputs`; any other binding of the name shadows it.
+        kernel_import = [
+            n
+            for n in tree.body
+            if isinstance(n, ast.ImportFrom)
             and n.module == "bast._redaction"
+            and n.level == 0
             and any(a.name == "audit_inputs" and a.asname is None for a in n.names)
-            for n in ast.walk(tree)
-        )
-        shadowed = any(
-            isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) and n.name == "audit_inputs"
-            for n in ast.walk(tree)
-        )
-        if not imported or shadowed:
-            unredacted.append(f"{where}: audit_inputs is not imported from bast._redaction, or is shadowed")
+        ]
+        bindings = 0
+        for n in ast.walk(tree):
+            if isinstance(n, ast.Name) and n.id == "audit_inputs" and isinstance(n.ctx, ast.Store | ast.Del):
+                bindings += 1
+            elif isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) and n.name == "audit_inputs":
+                bindings += 1
+            elif isinstance(n, ast.arg) and n.arg == "audit_inputs":
+                bindings += 1
+            elif isinstance(n, ast.Import | ast.ImportFrom):
+                bindings += sum(1 for a in n.names if (a.asname or a.name.split(".")[0]) == "audit_inputs")
+        if len(kernel_import) != 1 or bindings != 1:
+            unredacted.append(f"{where}: audit_inputs is not bound once, by a module-level import from bast._redaction")
         for node in builders:
             found += 1
             inputs = next((kw.value for kw in node.keywords if kw.arg == "inputs"), None)

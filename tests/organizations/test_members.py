@@ -4,11 +4,13 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
+from sqlalchemy import event, insert
 
 from bast import events
 from bast._context import ANONYMOUS, Actor, context, current_context, system
 from bast.audit import AuditEntry
 from bast.auth import ApiKey, User, hash_password, new_api_key
+from bast.auth.actions import REVOKE_BATCH
 from bast.database import Database
 from bast.errors import InvalidInput, NotFound, PolicyDenied
 from bast.hooks import Caller, CallerDenied
@@ -436,17 +438,27 @@ async def test_removal_keeps_the_invitations_the_member_sent_in_another_organiza
     assert result == {"ok": True, "organization_id": org_b}
 
 
-async def test_invite_member_records_the_inviting_user_and_not_an_api_key(database: Database) -> None:
+async def test_invite_member_records_the_inviting_user(database: Database) -> None:
     owner_id, org_id = await _owner_org()
     await _invite(org_id, "by-user@example.com", user_actor(owner_id, "owner"))
-    await _invite(org_id, "by-key@example.com", _key_actor("owner"))
 
     async with context(actor=SYSTEM, org=None):
-        rows = await Invitation.where(organization_id=org_id).order_by("id").get()
-    assert [(i.email, i.invited_by_id) for i in rows] == [
-        ("by-user@example.com", owner_id),
-        ("by-key@example.com", None),
-    ]
+        invitation = await Invitation.where(organization_id=org_id).first_or_fail()
+    assert invitation.invited_by_id == owner_id
+
+
+@pytest.mark.parametrize(
+    "caller",
+    [_key_actor("owner"), Actor(type="agent", id="agent-7", roles=frozenset({"owner"})), system("seed")],
+    ids=["api_key", "agent", "system"],
+)
+async def test_invite_member_records_no_inviter_for_a_caller_with_no_user_id(database: Database, caller: Actor) -> None:
+    _, org_id = await _owner_org()
+    await _invite(org_id, "no-user@example.com", caller)
+
+    async with context(actor=SYSTEM, org=None):
+        invitation = await Invitation.where(organization_id=org_id).first_or_fail()
+    assert (invitation.email, invitation.invited_by_id) == ("no-user@example.com", None)
 
 
 async def test_removal_leaves_invitations_with_no_inviter_unless_to_their_address(database: Database) -> None:
@@ -463,3 +475,56 @@ async def test_removal_leaves_invitations_with_no_inviter_unless_to_their_addres
     await run(RemoveMember, {"user_id": admin_id}, actor=user_actor(owner_id, "owner"), org=org_id)
 
     assert await _invited(org_id) == ["legacy@example.com", "keyed@example.com"]
+
+
+class _Deletes:
+    """The parameter count of every DELETE on `invitations` while it is open."""
+
+    def __init__(self, database: Database) -> None:
+        self.engine = database.engine.sync_engine
+        self.parameters: list[int] = []
+
+    def _seen(self, conn: Any, cursor: Any, statement: str, parameters: Any, context_: Any, executemany: bool) -> None:
+        if " ".join(statement.split()).upper().startswith("DELETE FROM INVITATIONS"):
+            self.parameters.append(len(parameters) if isinstance(parameters, list | tuple | dict) else 0)
+
+    def __enter__(self) -> "_Deletes":
+        event.listen(self.engine, "before_cursor_execute", self._seen)
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        event.remove(self.engine, "before_cursor_execute", self._seen)
+
+
+async def test_removal_cancels_more_invitations_than_one_batch(database: Database) -> None:
+    """As tests/auth/test_many_tokens.py does for refresh tokens: more ids than one statement takes (SQL Server's
+    2100-parameter cap), both kinds (to their address, and sent by them), all deleted, REVOKE_BATCH at a time."""
+    owner_id, org_id = await _owner_org()
+    admin_id = await _member(org_id, "admin@example.com", "admin")
+    many = REVOKE_BATCH * 2 + 10
+    table = Invitation.__table__
+    now = datetime.now(UTC)
+    rows = [
+        {
+            "organization_id": org_id,
+            "email": "admin@example.com" if n % 2 else f"guest-{n}@example.com",
+            "role": "member",
+            "token_hash": f"bulk-{n}",
+            "expires_at": now + timedelta(days=1),
+            "invited_by_id": None if n % 2 else admin_id,
+            "created_at": now,
+            "updated_at": now,
+        }
+        for n in range(many)
+    ]
+    async with context(actor=SYSTEM, org=None) as ctx:
+        for start in range(0, many, 500):
+            await ctx.session.execute(insert(table), rows[start : start + 500])
+    assert len(await _invited(org_id)) == many
+
+    with _Deletes(database) as deletes:
+        await run(RemoveMember, {"user_id": admin_id}, actor=user_actor(owner_id, "owner"), org=org_id)
+
+    assert await _invited(org_id) == []
+    assert len(deletes.parameters) == 3, deletes.parameters
+    assert max(deletes.parameters) <= REVOKE_BATCH, deletes.parameters

@@ -156,7 +156,9 @@ async def test_rest_invite_refuses_a_client_sent_inviter(client: httpx.AsyncClie
     response = await _invite(client, world, world.admin, "friend@example.com", invited_by_id=world.owner)
 
     assert response.status_code == 422, response.text
-    assert "invited_by_id" in response.json()["error"]["details"]
+    assert [(d["type"], d["loc"]) for d in response.json()["error"]["details"]] == [
+        ("extra_forbidden", ["invited_by_id"])
+    ]
     assert await _invitations(world) == []
     assert outbox() == []
 

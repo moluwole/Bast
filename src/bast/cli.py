@@ -1125,6 +1125,9 @@ def sessions_purge(ctx: click.Context) -> None:
     app = load_app(spec)
     _require_feature(app, "views")
     _require_feature(app, "auth")
+    if app.settings.session_store == "redis":
+        click.echo("SESSION_STORE is redis: each session expires on its own, so there is nothing to purge.")
+        return
     try:
         count = asyncio.run(_purge_sessions(app))
     except _database_errors() as exc:

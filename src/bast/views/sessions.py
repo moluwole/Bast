@@ -237,10 +237,13 @@ class DatabaseSessions:
 _TOUCH_SCRIPT: Final = """
 local raw = redis.call('GET', KEYS[1])
 if not raw then return 0 end
-local data = cjson.decode(raw)
-if tonumber(data['last_seen_at']) > tonumber(ARGV[2]) then return 0 end
-data['last_seen_at'] = tonumber(ARGV[1])
-redis.call('SET', KEYS[1], cjson.encode(data), 'KEEPTTL', 'XX')
+local field = '"last_seen_at": '
+local at = string.find(raw, field, 1, true)
+if not at then return 0 end
+local first = at + #field
+local last = (string.find(raw, '[,}]', first)) - 1
+if tonumber(string.sub(raw, first, last)) > tonumber(ARGV[2]) then return 0 end
+redis.call('SET', KEYS[1], string.sub(raw, 1, first - 1) .. ARGV[1] .. string.sub(raw, last + 1), 'KEEPTTL', 'XX')
 return 1
 """
 
@@ -335,12 +338,13 @@ class RedisSessions:
                 await pipe.execute()
 
     async def purge(self, now: datetime, idle_timeout: int) -> int:
-        return 0  # every key expires at its session's absolute expiry; a user's set is pruned at their next sign-in
+        return 0  # (`sessions:purge` does not call it for Redis) every key expires at its session's absolute expiry; a user's set is pruned at their next sign-in
 
     async def touch(self, token_hash: str, when: datetime, seen: datetime) -> None:
-        # One round trip, atomic: rewrite last_seen_at only if no other request moved it past `seen`.
+        # One round trip, atomic: rewrite last_seen_at only if no other request moved it past `seen`. The script
+        # swaps that one number in the JSON `_encode` wrote and leaves every other byte as it is.
         await self._client.eval(  # pyright: ignore[reportGeneralTypeIssues, reportUnknownMemberType]
-            _TOUCH_SCRIPT, 1, self._key(token_hash), str(_aware(when).timestamp()), str(_aware(seen).timestamp())
+            _TOUCH_SCRIPT, 1, self._key(token_hash), repr(_aware(when).timestamp()), repr(_aware(seen).timestamp())
         )
 
     async def close(self) -> None:

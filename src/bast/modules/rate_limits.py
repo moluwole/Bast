@@ -54,8 +54,8 @@ class RateLimitsModule(Module):
         table = resolve_table(registry.values(), limited, default, overrides, where=where)
         if "views" in hooks.features and (open_to_pages := without_pages(table)):
             logger.warning(
-                "Rate limits with a `doors` list that leaves out \"page\" do not count what a page runs: %s. "
-                "Add \"page\" to their doors, or leave doors out (every door)",
+                "Rate limits with a `doors` list that leaves out \"page\" do not count these actions when a page runs "
+                "them: %s. If a page of yours runs one, add \"page\" to its doors (or leave doors out: every door)",
                 ", ".join(open_to_pages),
             )
 

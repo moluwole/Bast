@@ -685,7 +685,7 @@ It takes no options. **Needs `views` and `auth`.**
 It deletes every session past its absolute or idle timeout from `browser_sessions` and says how many. An ended
 session signs nobody in and is deleted when its browser comes back; this removes those of browsers that never
 do, so the table does not grow forever. Run it on a schedule: daily is plenty. With `SESSION_STORE=redis` there is
-nothing to delete (each session's key expires by itself), and it reports 0.
+nothing to delete (each session's key expires by itself), and it says so.
 
 ```text
 $ panther sessions:purge

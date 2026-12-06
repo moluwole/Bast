@@ -207,8 +207,24 @@ async def test_redis_session_store(tmp_path: Path, redis_url: str) -> None:
         await runtime.sessions.touch(member.decode(), later, seen)
         await runtime.sessions.touch(member.decode(), later + timedelta(seconds=60), seen)
         record = json.loads(await client.get(key))
-        # The second touch read a stale value, so it writes nothing (Lua's cjson keeps 14 digits: compare to the ms).
-        assert record["last_seen_at"] == pytest.approx(later.timestamp(), abs=0.001)
+        assert record["last_seen_at"] == later.timestamp()  # the second touch read a stale value: no write
+        # Every other field is left as it was, a number too long for a double's 15 digits included.
+        from bast.views.cookies import SessionRecord
+
+        big = SessionRecord(
+            token_hash="b" * 64,
+            user_id=12345678901234567,
+            generation=0,
+            organization_id=98765432109876543,
+            csrf_secret="s",
+            last_seen_at=seen,
+            expires_at=seen + timedelta(hours=1),
+        )
+        await runtime.sessions.create(big)
+        await runtime.sessions.touch(big.token_hash, later, seen)
+        stored = json.loads(await client.get(f"bast:session:{big.token_hash}"))
+        assert stored["user_id"] == 12345678901234567 and stored["organization_id"] == 98765432109876543
+        assert stored["last_seen_at"] == later.timestamp()
         assert await client.pttl(key) <= before and await client.pttl(key) > 0  # the expiry is kept
         await runtime.sessions.close()
 

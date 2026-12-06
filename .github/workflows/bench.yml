@@ -71,10 +71,11 @@ jobs:
             bench-results.json
             bench-results.partial.json
           if-no-files-found: ignore
+          overwrite: true  # a re-run of failed jobs uploads again under the same name
 
   ladder:
     needs: shard
-    if: always()  # also after a failed shard: its partial results still get joined and kept
+    if: ${{ !cancelled() }}  # also after a failed shard: its partial results still get joined and kept
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -100,6 +101,7 @@ jobs:
             bench-results.json
             bench-results.partial.json
           if-no-files-found: ignore
+          overwrite: true  # a re-run of failed jobs uploads again under the same name
       - name: Compare Bast with the baseline
         run: python -m bench.ladder.report check bench-results.json bench/ladder/baseline.json
       - name: Every shard finished

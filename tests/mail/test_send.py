@@ -550,8 +550,10 @@ async def test_a_delivery_left_on_a_closed_loop_never_holds_a_place_under_the_ca
     database: Database, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     other = asyncio.new_event_loop()
-    stranded = other.create_task(asyncio.Event().wait())  # never runs: its loop closes first
+    never_run = asyncio.Event().wait()
+    stranded = other.create_task(never_run)  # never runs: its loop closes first
     other.close()
+    never_run.close()  # nothing will await it
     sending._background.add(stranded)  # pyright: ignore[reportPrivateUsage]
     monkeypatch.setattr(sending, "MAX_BACKGROUND_DELIVERIES", 1)
     provider = GatedTransport()

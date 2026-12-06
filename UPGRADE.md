@@ -15,6 +15,22 @@ the [quickstart](docs/quickstart.md) shows.
 
 ## Unreleased
 
+### Audit redaction runs before every audit sink
+
+**Likelihood of impact: low.** Bast now redacts the inputs of an audit entry before the entry
+reaches any audit sink. A custom sink installed through `bast.hooks` now receives entries with
+secret-named keys and hidden fields already redacted. Before, only the database sink redacted by
+key name. In turn, `DatabaseAuditSink` no longer redacts by key name itself: it only cleans the
+inputs to JSON.
+
+Only an app that builds its own `AuditRecord` and hands it to a sink is affected, including
+through a fan-out sink that forwards to the database sink. Its inputs are now stored as given.
+**If you do not do that, there is nothing to do.**
+
+- Redact the inputs yourself, by key name and by hidden field, before you hand the record to a sink.
+
+See [Custom audit sinks](docs/features/audit.md#custom-audit-sinks).
+
 ### Every request body is capped at 1 MiB (`REQUEST_MAX_BYTES`)
 
 **Likelihood of impact: medium.** Before, only REST routes whose action takes an `Upload` and multipart

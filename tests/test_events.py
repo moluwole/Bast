@@ -15,8 +15,17 @@ from bast.auth import User
 from bast.database import Database
 from bast.errors import ConfigurationError, InvalidInput, NotFound
 from bast.events import QUEUED_EVENT, decode_payload, dispatch, encode_payload
+from bast.organizations import Organization
 from bast.testing import captured_events
 from tests.support.shop_models import Customer, Order
+
+
+async def _org(slug: str) -> int:
+    """A saved organization: SQLite skips foreign keys, the server databases in CI do not."""
+    async with context(actor=system("setup"), org=None, label="setup"):
+        org = Organization(name=slug, slug=slug)
+        await org.save()
+        return org.id
 
 
 async def test_events_dispatched_after_commit(database: Database) -> None:
@@ -391,6 +400,7 @@ async def test_queued_handler_not_run_on_rollback(database: Database) -> None:
 
 
 async def test_model_payload_is_reloaded_fresh(database: Database) -> None:
+    org = await _org("acme")
     seen: list[tuple[str, str]] = []
     same_object: list[bool] = []
 
@@ -400,7 +410,7 @@ async def test_model_payload_is_reloaded_fresh(database: Database) -> None:
         seen.append((payload.name, str(len(orders))))
         same_object.append(payload is customer)
 
-    async with context(actor=system("t"), org=1) as ctx:
+    async with context(actor=system("t"), org=org) as ctx:
         customer = Customer(name="Ada", email="ada@example.com")
         await customer.save()
         await Order(customer_id=customer.id, total=Decimal("5")).save()
@@ -414,13 +424,14 @@ async def test_model_payload_is_reloaded_fresh(database: Database) -> None:
 
 
 async def test_queued_handler_can_load_a_relationship_of_a_reloaded_payload(database: Database) -> None:
+    org = await _org("acme")
     related: list[Any] = []
 
     @on("order.placed", queued=True)
     async def record_it(ctx: Context, payload: Order) -> None:
         related.append(await payload.related("customer"))
 
-    async with context(actor=system("t"), org=1) as ctx:
+    async with context(actor=system("t"), org=org) as ctx:
         customer = Customer(name="Ada", email="ada@example.com")
         await customer.save()
         order = Order(customer_id=customer.id, total=Decimal("5"))
@@ -471,6 +482,7 @@ class _Name(enum.StrEnum):
     ],
 )
 async def test_unencodable_payload_fails_the_action(database: Database, payload: Callable[[], Any]) -> None:
+    org = await _org("acme")
     seen: list[Any] = []
 
     @on("order.shipped", queued=True)
@@ -478,11 +490,11 @@ async def test_unencodable_payload_fails_the_action(database: Database, payload:
         seen.append(payload)
 
     with pytest.raises(ConfigurationError, match="order.shipped"):
-        async with context(actor=system("t"), org=1) as ctx:
+        async with context(actor=system("t"), org=org) as ctx:
             await Customer(name="Kept?", email="k@example.com").save()
             ctx.emit("order.shipped", payload())
     assert seen == []
-    async with context(actor=system("t"), org=1):
+    async with context(actor=system("t"), org=org):
         assert await Customer.query().get() == []
 
 
@@ -508,14 +520,15 @@ async def test_failing_queued_handler_is_logged_and_others_run(
 
 
 async def test_queued_handler_writes_are_audited(database: Database) -> None:
+    org = await _org("acme")
     @on("customer.welcome", queued=True)
     async def welcome(ctx: Context, payload: Any) -> None:
         await Customer(name="Welcomed", email="w@example.com").save()
 
     emitter = system("emitter")
-    async with context(actor=emitter, org=1, label="emit-block") as ctx:
+    async with context(actor=emitter, org=org, label="emit-block") as ctx:
         ctx.emit("customer.welcome", {"n": 1})
-    async with context(actor=system("reader"), org=1):
+    async with context(actor=system("reader"), org=org):
         found = await AuditEntry.for_current_org().where(action="event.customer.welcome.welcome").get()
     [entry] = found
     assert entry.actor_type == "system"

@@ -191,6 +191,7 @@ async def test_worker_without_the_handler_module_parks_configuration_error(
     monkeypatch.delitem(registry, NOTED)
 
     assert await run_pending(queues=EVENTS) == 1
+    assert await audit_entries(via="job") == []
     status = await status_of(envelope.job_id)
     assert (status.state, status.attempts, status.error) == ("failed", 0, "ConfigurationError")  # parked unrun
     assert [s.id for s in await runtime().driver.parked()] == [envelope.job_id]

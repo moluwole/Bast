@@ -45,6 +45,11 @@ zero-argument factory returning one. The current directory is importable, as wit
   and an empty `tests/__init__.py` if there is none (so plain `pytest` can import `mailers`).
   A generated mailer must be registered: `register_transport` in app code, or a `bast.mail.transports` entry point.
 
+- `panther create:notification NAME`: writes `notifications/<name>.py` (a `Notification` with the `mail` and `in_app`
+  channels) and an empty `notifications/__init__.py` if there is none. It warns when the `notifications` or `mail`
+  feature is off, and when `app.py` does not list `"notifications"` in `modules` (an app made before `panther new`
+  did): the startup check that refuses a mail notification while `mail` is off only sees the app's own modules.
+
 Commands that need a feature the app has off (`migration:*` need `database`, `users:grant`
 needs `auth`, `organizations:backfill` needs `organizations`, `worker`, `scheduler`, `jobs:*`, `key:status` and `key:reseal` need `jobs`) exit with code 2 and say which
 feature to add to `config/app.py`.
@@ -755,6 +760,7 @@ _PROJECT_FILES = (
     ("models/__init__.py.tmpl", "models/__init__.py"),
     ("actions/__init__.py.tmpl", "actions/__init__.py"),
     ("policies/__init__.py.tmpl", "policies/__init__.py"),
+    ("notifications/__init__.py.tmpl", "notifications/__init__.py"),
     ("env.example.tmpl", ".env.example"),
     ("gitignore.tmpl", ".gitignore"),
     ("pytest.ini.tmpl", "pytest.ini"),
@@ -865,6 +871,7 @@ _BUILT_IN_POLICIES = frozenset(
         "mail.send",
         "events.handle",
         "mcp_tokens.manage",
+        "notifications.own",
     }
 )
 _CRUD_OPERATIONS = ("list", "get", "create", "update", "delete")
@@ -1000,6 +1007,45 @@ def create_mailer(name: str) -> None:
         text = Template(_template("create", template)).substitute(class_name=class_name, snake_name=snake)
         target.write_text(text, encoding="utf-8")
         click.echo(f"Created {relative}")
+
+
+_NOTIFICATION_NAMES = {"Notification", "InAppContent", "MailContent", "User", "TYPE_CHECKING"}
+_NOTIFICATIONS_MODULE = re.compile(r"""modules\s*=\s*\[[^\]]*["']notifications["']""")
+
+
+@main.command("create:notification")
+@click.argument("name")
+def create_notification(name: str) -> None:
+    """Write notifications/<name>.py with a notification class NAME (mail and in-app channels)."""
+    class_name = _pascal_case(name)
+    snake = snake_case(class_name)
+    if class_name in _NOTIFICATION_NAMES:
+        raise click.UsageError(f"{name!r} cannot be used as a class name.")
+    directory = Path.cwd() / "notifications"
+    target = directory / f"{snake}.py"
+    relative = target.relative_to(Path.cwd())
+    if target.exists():
+        raise click.ClickException(f"{relative} already exists; nothing was written.")
+    features = _project_features()
+    for feature, why in (
+        ("notifications", "the app will not serve notifications"),
+        ("mail", "the app will not start with this notification, which sends mail"),
+    ):
+        if feature not in features:
+            click.echo(f"WARNING: the '{feature}' feature is off, so {why}: add '{feature}' to features in config/app.py", err=True)
+    app_file = Path.cwd() / "app.py"
+    if app_file.is_file() and not _NOTIFICATIONS_MODULE.search(app_file.read_text(encoding="utf-8")):
+        click.echo(
+            'WARNING: app.py does not list "notifications" in modules, so the app will not import this file at '
+            'start-up: change the Bast(...) line to include it, for example modules=["models", "policies", '
+            '"actions", "notifications"]',
+            err=True,
+        )
+    directory.mkdir(exist_ok=True)
+    (directory / "__init__.py").touch()
+    text = Template(_template("create", "notification.py.tmpl")).substitute(class_name=class_name, snake_name=snake)
+    target.write_text(text, encoding="utf-8")
+    click.echo(f"Created {relative}")
 
 
 @main.command("users:grant")

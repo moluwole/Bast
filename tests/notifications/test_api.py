@@ -393,6 +393,8 @@ async def test_graphql_queries_and_mutations(plain: httpx.AsyncClient) -> None:
     )
     page = data["data"]["notifications"]
     assert len(page["items"]) == 1 and page["items"][0]["title"] == "b" and page["next_before"] is not None
+    data = await _gql(plain, "{ notifications(unreadOnly: true, limit: 20) }", headers)
+    assert [item["title"] for item in data["data"]["notifications"]["items"]] == ["b", "a"]
     data = await _gql(
         plain, "mutation($i: Int!) { markNotificationRead(notificationId: $i) }", headers, {"i": one}
     )
@@ -414,7 +416,8 @@ async def test_graphql_an_invisible_id_is_not_found(plain: httpx.AsyncClient) ->
     data = await _gql(
         plain, "mutation($i: Int!) { markNotificationRead(notificationId: $i) }", _bearer(me), {"i": theirs}
     )
-    assert data["errors"] and not any((data["data"] or {}).values())
+    payload: dict[str, Any] = data["data"] or {}
+    assert [e["extensions"]["code"] for e in data["errors"]] == ["not_found"] and not any(payload.values())
     assert (await _rows(other))["theirs"].read_at is None
 
 
@@ -422,7 +425,8 @@ async def test_graphql_an_invisible_id_is_not_found(plain: httpx.AsyncClient) ->
 async def test_graphql_limit_outside_1_to_100_is_an_error(plain: httpx.AsyncClient, limit: int) -> None:
     me = await _user("me@example.com")
     data = await _gql(plain, "query($l: Int) { notifications(limit: $l) }", _bearer(me), {"l": limit})
-    assert data["errors"] and not any((data["data"] or {}).values())
+    payload: dict[str, Any] = data["data"] or {}
+    assert [e["extensions"]["code"] for e in data["errors"]] == ["validation_error"] and not any(payload.values())
 
 
 async def test_a_user_who_left_the_organization_is_refused_with_its_header(tenant: httpx.AsyncClient, orgs: Orgs) -> None:

@@ -2,8 +2,11 @@ name: Bench
 
 # The regression gate for Bast's own speed: the ladder (bench/ladder) against the baseline committed in
 # bench/ladder/baseline.json. It fails when a rung's Bast median requests/s is more than 10% below the
-# baseline or its median p99 more than 15% above it. It never fails on Bast against FastAPI: that is the
-# release gate, recorded in bench/RESULTS.md.
+# baseline or its median p99 more than 15% above it, or (rung 6) Bast's median jobs/s at a worker
+# concurrency is more than 10% below it. It never fails on Bast against FastAPI: that is the release
+# gate, recorded in bench/RESULTS.md. The run covers every rung, 1-6. Rung 6 adds a Redis container and,
+# in each app's turn, two 10,000-job fills and drains (one worker at concurrency 1, then 4): an estimated
+# 25-30 minutes on top of the 20-odd that rungs 1-5 take, inside the 90-minute limit.
 #
 # To re-baseline (the baseline must come from this workflow's own runner, whose absolute numbers differ
 # from a laptop's): run this workflow on the integration branch, download the `bench-results` artifact

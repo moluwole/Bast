@@ -362,3 +362,53 @@ def test_write_to_named_marker(tmp_path: Path) -> None:
     assert "<!-- ladder:start -->\nold table\n<!-- ladder:end -->" in text
     assert "old rung 6" not in text and "FastAPI + Celery jobs/s" in text
     assert text.count("<!-- rung6:start -->") == 1
+
+
+def with_cpu(data: dict[str, Any]) -> dict[str, Any]:
+    """`with_jobs` plus each job run's worker CPU per job (ms)."""
+    cpu = {
+        ("concurrency 1", "bast"): (1.5, 2.5),
+        ("concurrency 1", "fastapi"): (1.0, 1.2),
+        ("concurrency 4", "bast"): (1.4, 1.6, 9.0),
+        ("concurrency 4", "fastapi"): (2.0, 2.2),
+    }
+    for (label, name), values in cpu.items():
+        runs = data["jobs"][label][name]["runs"]
+        while len(runs) < len(values):
+            runs.append(dict(runs[-1]))
+        for r, value in zip(runs, values, strict=True):
+            r["cpu_ms_per_job"] = value
+    return data
+
+
+def test_render_jobs_table_adds_the_median_worker_cpu_per_job() -> None:
+    lines = report.render(with_cpu(with_jobs(fixture()))).splitlines()
+    header = next(line for line in lines if line.startswith("| workers"))
+    assert header == (
+        "| workers | Bast jobs/s | FastAPI + Celery jobs/s | ratio | Bast ahead | Bast CPU ms/job | Celery CPU ms/job |"
+    )
+    assert next(line for line in lines if line.startswith("|---:")).count("|") == 8
+    one = next(line for line in lines if line.startswith("| 1 |"))
+    four = next(line for line in lines if line.startswith("| 4 |"))
+    assert [c.strip() for c in one.strip("|").split("|")][5:] == ["2.00", "1.10"]
+    assert [c.strip() for c in four.strip("|").split("|")][5:] == ["1.60", "2.10"]  # median of 1.4, 1.6, 9.0
+
+
+def test_render_jobs_table_has_no_cpu_columns_unless_every_run_carries_it() -> None:
+    data = with_cpu(with_jobs(fixture()))
+    del data["jobs"]["concurrency 4"]["fastapi"]["runs"][0]["cpu_ms_per_job"]
+    assert "CPU ms/job" not in report.render(data)
+
+
+def test_check_treats_a_partial_run_as_broken(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    current = with_jobs(fixture())
+    current["meta"]["partial"] = True
+    current["jobs"]["concurrency 4"]["bast"]["runs"] = []  # a run that failed before finishing
+    assert _check(tmp_path, current, _provisional(with_jobs(fixture()))) == 1
+    assert "REGRESSION this run is partial" in capsys.readouterr().out
+
+
+def test_check_treats_a_partial_baseline_as_broken() -> None:
+    baseline = fixture()
+    baseline["meta"]["partial"] = True
+    assert any("baseline is partial" in m for m in report.regressions(fixture(), baseline))

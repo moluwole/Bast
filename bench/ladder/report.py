@@ -13,7 +13,10 @@ missing from either side, nothing compared, a rising share of non-2xx responses)
 
 Rung 6's job throughput sits under a top-level `jobs` key (absent when rung 6 did not run), one entry per
 worker concurrency; the gate treats each as a key of its own and holds Bast's median jobs/s to the same
-10% tolerance as requests/s.
+10% tolerance as requests/s. When every job run carries `cpu_ms_per_job` (the worker's CPU per job), the
+job table adds the median of it for each app; older JSON renders without those columns.
+
+A run that failed writes `"partial": true` in its meta; `check` treats a partial run or baseline as broken.
 
 The medians are always recomputed from every run's raw numbers in the JSON.
 """
@@ -57,6 +60,17 @@ def _jobs_rate(app: Json) -> float:
     return statistics.median(float(r["jobs_per_s"]) for r in app["runs"])
 
 
+def _cpu(app: Json) -> float:
+    """Median worker CPU (ms) per job of a list of runs."""
+    return statistics.median(float(r["cpu_ms_per_job"]) for r in app["runs"])
+
+
+def _has_cpu(jobs: Json) -> bool:
+    """Whether every job run of every app carries `cpu_ms_per_job`."""
+    runs = [r for apps in jobs.values() for app in apps.values() for r in app["runs"]]
+    return bool(runs) and all("cpu_ms_per_job" in r for r in runs)
+
+
 def _workers(label: str) -> int:
     """The worker count of a "concurrency N" key."""
     return int(label.rsplit(" ", 1)[1])
@@ -64,14 +78,18 @@ def _workers(label: str) -> int:
 
 def _jobs_lines(jobs: Json, commands: Json | None = None) -> list[str]:
     """The job-throughput table and the line naming the worker commands."""
+    cpu = _has_cpu(jobs)
     lines = [
-        "| workers | Bast jobs/s | FastAPI + Celery jobs/s | ratio | Bast ahead |",
-        "|---:|---:|---:|---:|:---:|",
+        "| workers | Bast jobs/s | FastAPI + Celery jobs/s | ratio | Bast ahead |"
+        + (" Bast CPU ms/job | Celery CPU ms/job |" if cpu else ""),
+        "|---:|---:|---:|---:|:---:|" + ("---:|---:|" if cpu else ""),
     ]
     for label, apps in sorted(jobs.items(), key=lambda item: _workers(item[0])):
         bast, rival = _jobs_rate(apps["bast"]), _jobs_rate(apps["fastapi"])
         ratio = f"{bast / rival:.2f}" if rival else "n/a"
         cells = [str(_workers(label)), f"{bast:,.0f}", f"{rival:,.0f}", ratio, "yes" if rival and bast > rival else "no"]
+        if cpu:
+            cells += [f"{_cpu(apps['bast']):.2f}", f"{_cpu(apps['fastapi']):.2f}"]
         lines.append("| " + " | ".join(cells) + " |")
     if commands:  # the exact commands the run used (meta["worker_commands"])
         lines += ["", "Workers, one process each:"]
@@ -228,11 +246,14 @@ def regressions(current: Json, baseline: Json) -> list[str]:
 def compare(current: Json, baseline: Json) -> tuple[list[str], list[str]]:
     """(broken, slower) against the baseline (Bast only), one message each.
 
-    Broken: a rung and endpoint in one file and not the other, no comparison at all, and a share of
+    Broken: a partial file (a failed run; nothing else is compared), a rung and endpoint in one file and not the other, no comparison at all, and a share of
     non-2xx responses more than one percentage point above the baseline's (an app that starts
     answering fast errors looks faster). Slower: requests/s or p99 beyond the tolerance."""
     broken: list[str] = []
     slower: list[str] = []
+    partial = [name for name, data in (("this run", current), ("the baseline", baseline)) if data.get("meta", {}).get("partial")]
+    if partial:  # a failed run's leftovers: some runs may be empty, nothing in it is a measurement to gate on
+        return [f"{name} is partial (the run failed before finishing)" for name in partial], []
     now_keys, then_keys = _keys(current), _keys(baseline)
     now_jobs, then_jobs = _job_keys(current), _job_keys(baseline)
     for key in sorted((then_keys | then_jobs) - (now_keys | now_jobs), key=_order):

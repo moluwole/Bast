@@ -21,11 +21,17 @@ the raw numbers of every run; `bench.ladder.report` takes medians from them and 
 
 Rung 6 (approve queues a "notify customer" job) measures its requests the same way, with no worker
 running, then job throughput in the same app turn, for each worker concurrency in JOB_CONCURRENCY:
-reset (Redis flushed too), fill the queue through the app with `oha -n JOBS` on approve, start one
-worker process (Bast's `panther worker`, or Celery for the FastAPI twin), wait until every 2xx approve's
-job has written its audit row, stop the worker. Jobs/s = (rows - 1) / (last created_at - first
-created_at), so worker startup and the wait's polling are not in the number. Those runs go under a
-top-level `jobs` key: `{"concurrency N": {app: {"runs": [{"jobs_per_s", "jobs", "seconds"}]}}}`.
+reset (Redis flushed too, and a Postgres CHECKPOINT), fill the queue through the app with `oha -n JOBS`
+on approve (once more after a reset if the fill hit transport errors), start one worker process (Bast's
+`panther worker`, or Celery for the FastAPI twin), wait until every 2xx approve's job has written its
+audit row, stop the worker. Jobs/s = (rows - 1) / (last created_at - first created_at), so worker startup
+and the wait's polling are not in the number. The order of the concurrencies rotates from run to run, as
+the apps do. Worker CPU per job is the worker process's utime + stime (`/proc/<pid>/stat`) from when its
+pid file appears to the end of the drain, over the jobs. Those runs go under a top-level `jobs` key:
+`{"concurrency N": {app: {"runs": [{"jobs_per_s", "jobs", "seconds", "started", "cpu_ms_per_job"}]}}}`.
+
+A run that fails still writes what it gathered to `--out`, with `"partial": true` in its meta (and the
+error), so CI keeps the artifact; `bench.ladder.report check` treats a partial file as a broken run.
 
 `--stretch` adds the hand-tuned `bench/fastapi_shop.py` as a third app at rung 5.
 """
@@ -70,7 +76,9 @@ REDIS_URL: Final = "redis://redis:6379/0"
 JOB_RUNG: Final = 6
 """The rung whose approve queues a job (and so the one with a job-throughput phase)."""
 JOB_CONCURRENCY: Final = (1, 4)
-"""Jobs at once in the one worker process of each job measurement."""
+"""Jobs at once in the one worker process of each job measurement (the order rotates by run: `concurrency_order`)."""
+MIN_JOBS: Final = 2
+"""The smallest `--jobs`: a rate needs two jobs."""
 JOBS: Final = 10_000
 """Approves per queue fill (`--jobs`): the jobs a worker drains in one measurement."""
 JOB_POLL_SECONDS: Final = 1.0
@@ -119,13 +127,17 @@ def expected_jobs(status: Mapping[str, int]) -> int:
     return sum(n for code, n in status.items() if code.startswith("2"))
 
 
+class FillTransportError(ValueError):
+    """A queue fill in which some requests ended in a transport error (worth one retry)."""
+
+
 def fill_jobs(fill: Mapping[str, Any]) -> int:
     """The jobs a queue fill (oha's JSON) queued: its 2xx approves. Raises ValueError when a request
     ended in a transport error (the server may have queued a job the count would miss) or when fewer
     than two jobs were queued (no rate to measure)."""
     errors: Mapping[str, int] = fill.get("errorDistribution") or {}
     if errors:
-        raise ValueError(f"the fill had transport errors: {dict(errors)}")
+        raise FillTransportError(f"the fill had transport errors: {dict(errors)}")
     expected = expected_jobs(fill["statusCodeDistribution"])
     if expected < 2:
         raise ValueError(f"the fill queued {expected} jobs: {fill['statusCodeDistribution']}")
@@ -168,6 +180,28 @@ def job_timeout(expected: int) -> float:
     return 120 + expected / 20
 
 
+def concurrency_order(number: int) -> tuple[int, ...]:
+    """JOB_CONCURRENCY rotated by the run `number` (0-based), as the apps rotate: run 1 is 1 then 4, run 2
+    is 4 then 1, and so on, so no concurrency always goes first in an app's turn."""
+    turn = number % len(JOB_CONCURRENCY)
+    return JOB_CONCURRENCY[turn:] + JOB_CONCURRENCY[:turn]
+
+
+def cpu_ticks(stat: str) -> int:
+    """utime + stime (clock ticks) from a `/proc/<pid>/stat` line. The comm field, in parentheses, may hold
+    spaces and parentheses itself, so the fields are counted from the last ")": state is the first after it,
+    utime the 12th and stime the 13th (fields 14 and 15 of proc(5))."""
+    fields = stat.rpartition(")")[2].split()
+    return int(fields[11]) + int(fields[12])
+
+
+def cpu_ms_per_job(start: int, end: int, clock_ticks: int, jobs: int) -> float:
+    """Milliseconds of CPU per job from the worker's ticks at `start` and `end` (`clock_ticks` a second)."""
+    if jobs < 1:
+        raise ValueError(f"CPU per job needs jobs, got {jobs}")
+    return (end - start) / clock_ticks * 1000 / jobs
+
+
 def worker_command(app: str, concurrency: int) -> str:
     """The shell command that runs one worker process of `app` at `concurrency` jobs at once."""
     if app == "bast":
@@ -181,6 +215,17 @@ def worker_command(app: str, concurrency: int) -> str:
 def worker_commands() -> dict[str, dict[str, str]]:
     """The exact worker command of each app at each JOB_CONCURRENCY (recorded in meta)."""
     return {f"concurrency {c}": {app: worker_command(app, c) for app in ("bast", "fastapi")} for c in JOB_CONCURRENCY}
+
+
+def parse_jobs(text: str) -> int:
+    """`--jobs`: a whole number of approves per fill, at least MIN_JOBS."""
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"--jobs must be a whole number, got {text!r}") from None
+    if value < MIN_JOBS:
+        raise argparse.ArgumentTypeError(f"--jobs must be at least {MIN_JOBS}, got {value}")
+    return value
 
 
 def parse_rungs(spec: str) -> list[int]:
@@ -241,6 +286,9 @@ class Bench:
         self.pool = pool_size(duration)
         self.jobs: dict[str, dict[str, Any]] = {}
         """Rung 6's job throughput, the JSON's top-level `jobs` (empty when rung 6 did not run)."""
+        self.in_progress: dict[str, dict[str, Any]] = {}
+        """The rung `run_rung` is filling ({rung: result}), for the partial JSON of a failed run."""
+        self._clock_ticks: int | None = None
 
     # --- containers ----------------------------------------------------------------------------------
 
@@ -325,6 +373,8 @@ class Bench:
         if rung >= JOB_RUNG:  # queued jobs, their statuses and Celery's results
             sh("docker", "exec", self.redis, "redis-cli", "FLUSHALL")
         self.psql("VACUUM ANALYZE orders")
+        if rung >= JOB_RUNG:  # a checkpoint at the same point of every measurement, not in the middle of one
+            self.psql("CHECKPOINT")
 
     @contextmanager
     def serving(self, rung: int, spec: AppSpec) -> Generator[None]:
@@ -378,6 +428,16 @@ class Bench:
     def worker_log(self, lines: int = 40) -> str:
         return self.exec_py(f"tail -n {lines} /tmp/worker.log 2>/dev/null; true")
 
+    def clock_ticks(self) -> int:
+        """The kernel's clock ticks a second (`getconf CLK_TCK` in the python container)."""
+        if self._clock_ticks is None:
+            self._clock_ticks = int(self.exec_py("getconf CLK_TCK"))
+        return self._clock_ticks
+
+    def worker_cpu_ticks(self) -> int:
+        """utime + stime of the running worker process (its pid from /tmp/worker.pid)."""
+        return cpu_ticks(self.exec_py("cat /proc/$(cat /tmp/worker.pid)/stat"))
+
     def job_rows(self) -> tuple[int, datetime | None, datetime | None]:
         """(count, first, last created_at) of the job's audit rows."""
         return job_window(self.psql(
@@ -411,19 +471,38 @@ class Bench:
         except ValueError as exc:
             raise RuntimeError(f"{exc}\n{self.worker_log()}") from None
 
+    def fill(self, rung: int, approve: Endpoint) -> int:
+        """Reset, then fill the queue through the app (no worker); the jobs it queued. A fill with transport
+        errors is done once more after another reset; a second one, or a fill too small, raises."""
+        for attempt in (1, 2):
+            self.reset(rung)
+            try:
+                return fill_jobs(self.oha(approve, requests=self.job_count))
+            except FillTransportError as exc:
+                if attempt == 2:
+                    raise RuntimeError(f"{exc} (twice)") from None
+                log(f"{exc}: resetting and filling again")
+            except ValueError as exc:
+                raise RuntimeError(str(exc)) from None
+        raise AssertionError("unreachable")
+
     def measure_jobs(self, rung: int, app: str, approve: Endpoint, concurrency: int) -> dict[str, Any]:
-        """Fill the queue through the app (no worker), then time one worker draining it."""
-        self.reset(rung)
-        fill = self.oha(approve, requests=self.job_count)
-        try:
-            expected = fill_jobs(fill)
-        except ValueError as exc:
-            raise RuntimeError(str(exc)) from None
+        """Fill the queue, then time one worker draining it and take the worker's CPU per job."""
+        started = datetime.now(UTC).isoformat(timespec="seconds")
+        expected = self.fill(rung, approve)
         with self.working(rung, app, concurrency):
+            start_ticks = self.worker_cpu_ticks()  # as soon as the pid file appears
             self.wait_for_jobs(expected, job_timeout(expected))
             count, first, last = self.job_rows()
+            end_ticks = self.worker_cpu_ticks()
         assert first is not None and last is not None
-        return {"jobs_per_s": jobs_per_s(count, first, last), "jobs": count, "seconds": (last - first).total_seconds()}
+        return {
+            "jobs_per_s": jobs_per_s(count, first, last),
+            "jobs": count,
+            "seconds": (last - first).total_seconds(),
+            "started": started,
+            "cpu_ms_per_job": cpu_ms_per_job(start_ticks, end_ticks, self.clock_ticks(), count),
+        }
 
     def oha(self, endpoint: Endpoint, seconds: int | None = None, requests: int | None = None) -> dict[str, Any]:
         """One oha run: for `seconds` (`-z`) or for `requests` requests (`-n`)."""
@@ -463,6 +542,7 @@ class Bench:
         seed = self.prepare(rung)
         todo = endpoints(rung, seed, self.pool)
         result: dict[str, dict[str, Any]] = {e.name: {a.name: {"runs": []} for a in apps} for e in todo}
+        self.in_progress = {str(rung): result}
         if rung >= JOB_RUNG:
             self.jobs = {f"concurrency {c}": {a.name: {"runs": []} for a in apps} for c in JOB_CONCURRENCY}
         for number in range(self.runs):
@@ -476,14 +556,17 @@ class Bench:
                         print(f"   {endpoint.name}: {one['rps']:,.0f} req/s, p99 {one['p99']:.1f} ms, {one['status']}", flush=True)
                     if rung >= JOB_RUNG:
                         (approve,) = (e for e in todo if e.approve)
-                        for concurrency in JOB_CONCURRENCY:
+                        for concurrency in concurrency_order(number):
                             one = self.measure_jobs(rung, spec.name, approve, concurrency)
                             self.jobs[f"concurrency {concurrency}"][spec.name]["runs"].append(one)
                             print(f"   jobs, concurrency {concurrency}: {one['jobs_per_s']:,.0f} jobs/s "
-                                  f"({one['jobs']:,} in {one['seconds']:.1f} s)", flush=True)
+                                  f"({one['jobs']:,} in {one['seconds']:.1f} s"
+                                  f"{', ' + format(one['cpu_ms_per_job'], '.2f') + ' ms CPU/job' if 'cpu_ms_per_job' in one else ''})",
+                                  flush=True)
         for entries in result.values():
             for app in entries.values():
                 app["median"] = summarise(app["runs"])
+        self.in_progress = {}
         return result
 
     # --- what the run was done on --------------------------------------------------------------------
@@ -545,7 +628,9 @@ def parser() -> argparse.ArgumentParser:
         default=list(common.RUNGS),
         help=f"e.g. 1-5 or 3 (default {common.RUNGS[0]}-{common.RUNGS[-1]})",
     )
-    parser.add_argument("--jobs", type=int, default=JOBS, help=f"approves per queue fill at rung 6 (default {JOBS:,})")
+    parser.add_argument(
+        "--jobs", type=parse_jobs, default=JOBS, help=f"approves per queue fill at rung 6, at least {MIN_JOBS} (default {JOBS:,})"
+    )
     parser.add_argument("--stretch", action="store_true", help="also run bench/fastapi_shop.py at rung 5")
     parser.add_argument("--out", type=Path, default=ROOT / "bench/ladder/results.json")
     return parser
@@ -557,6 +642,7 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGTERM, _terminate)
     results: dict[str, Any] = {}
     stretch: dict[str, Any] = {}
+    finished = False
     try:
         bench.start()
         for rung in args.rungs:
@@ -575,10 +661,35 @@ def main(argv: list[str] | None = None) -> int:
         if stretch:
             data["stretch"] = stretch
         args.out.write_text(json.dumps(data, indent=2) + "\n")
+        finished = True
         log(f"wrote {args.out}")
     finally:
+        if not finished:
+            write_partial(bench, args, results, stretch, sys.exc_info()[1])
         bench.stop()
     return 0
+
+
+def write_partial(bench: Bench, args: argparse.Namespace, results: dict[str, Any], stretch: dict[str, Any],
+                  error: BaseException | None) -> None:
+    """Write what a failed run gathered to `--out`, marked `"partial": true`, so the artifact survives (and
+    `report check` fails on it). Never raises: the run's own error is the one to see."""
+    try:
+        try:
+            meta = bench.meta(args.rungs, args.stretch)
+        except Exception:  # the containers may be what failed
+            meta = {"date": date.today().isoformat(), "runs": args.runs, "duration": args.duration,
+                    "connections": args.connections, "rungs": args.rungs, "jobs": args.jobs}
+        meta |= {"partial": True, "error": repr(error)}
+        data: dict[str, Any] = {"meta": meta, "results": {**bench.in_progress, **results}}
+        if bench.jobs:
+            data["jobs"] = bench.jobs
+        if stretch:
+            data["stretch"] = stretch
+        args.out.write_text(json.dumps(data, indent=2) + "\n")
+        log(f"the run failed: wrote what it gathered to {args.out} (partial)")
+    except Exception as exc:
+        log(f"the run failed, and writing the partial results failed too: {exc!r}")
 
 
 if __name__ == "__main__":

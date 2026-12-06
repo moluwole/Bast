@@ -95,7 +95,7 @@ def test_keys_are_digested_with_a_key_derived_from_app_key(fresh_process: None) 
     Bast(features=["cache"], settings=Settings(cache_store="memory", app_key=KEY))
     runtime = get_hooks().cache
     assert runtime is not None
-    expected = hmac.new(hmac.new(b"k" * 40, b"bast.cache", hashlib.sha256).digest(), b"a\x00b", hashlib.sha256)
+    expected = hmac.new(hmac.new(b"k" * 40, b"bast.cache", hashlib.sha256).digest(), b"1:a1:b", hashlib.sha256)
     assert runtime.digest("a", "b") == expected.hexdigest()[:32]
 
 
@@ -108,7 +108,7 @@ def test_without_app_key_the_digests_are_unkeyed_and_it_says_so(
     assert "APP_KEY" in record.getMessage()
     runtime = get_hooks().cache
     assert runtime is not None
-    assert runtime.digest("a", "b") == hashlib.sha256(b"a\x00b").hexdigest()[:32]
+    assert runtime.digest("a", "b") == hashlib.sha256(b"1:a1:b").hexdigest()[:32]
 
 
 def test_named_stores_from_config(fresh_process: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

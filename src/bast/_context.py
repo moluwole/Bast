@@ -5,6 +5,7 @@ sees only its own. This isolation is what keeps organizations apart.
 """
 
 import asyncio
+import logging
 from collections.abc import AsyncGenerator
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 from contextvars import ContextVar
@@ -16,6 +17,8 @@ from bast.events import deliveries, dispatch
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
+
+_logger = logging.getLogger("bast.cache")
 
 ActorType = Literal["user", "api_key", "agent", "system", "anonymous"]
 Via = Literal["rest", "graphql", "tool", "internal", "job"]
@@ -184,8 +187,12 @@ async def open_context(
         _current.reset(token)
     if ctx.invalidates and hooks.cache is not None:
         # Committed: whoever wrote reads their own write once this returns. Shielded, so a cancelled caller
-        # still invalidates what it committed; an unreachable store is logged, never raised.
-        await asyncio.shield(hooks.cache.invalidate_written(ctx.invalidates))
+        # still invalidates what it committed. Nothing the cache does may fail what already committed, nor
+        # keep its events from going out: any error is logged.
+        try:
+            await asyncio.shield(hooks.cache.invalidate_written(ctx.invalidates))
+        except Exception:
+            _logger.exception("Invalidating the cache after a commit failed; the commit stands")
     if not defer_events:
         await dispatch(ctx.pending_events)
 

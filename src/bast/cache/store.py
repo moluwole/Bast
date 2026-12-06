@@ -27,6 +27,10 @@ class Store(Protocol):
         """Store `value` under `key` for `ttl` seconds, replacing what was there."""
         ...
 
+    async def set_many(self, items: Sequence[tuple[str, bytes]], *, ttl: float) -> None:
+        """Store each (key, value) for `ttl` seconds (one round trip on Redis)."""
+        ...
+
     async def add(self, key: str, value: bytes, *, ttl: float | None) -> bytes | None:
         """Store `value` only if `key` holds nothing: None when it was stored, else the value already there.
         `ttl` None keeps it until it is deleted (or evicted)."""
@@ -34,6 +38,10 @@ class Store(Protocol):
 
     async def delete(self, keys: Sequence[str]) -> int:
         """Remove the keys; how many were there."""
+        ...
+
+    async def delete_if(self, key: str, value: bytes) -> bool:
+        """Remove `key` only while it still holds `value`, atomically; whether it did."""
         ...
 
     async def incr(self, key: str, by: int, *, ttl: float) -> int:
@@ -88,6 +96,11 @@ class MemoryStore:
     async def set(self, key: str, value: bytes, *, ttl: float) -> None:
         self._put(key, value, self._clock() + ttl)
 
+    async def set_many(self, items: Sequence[tuple[str, bytes]], *, ttl: float) -> None:
+        expires = self._clock() + ttl
+        for key, value in items:
+            self._put(key, value, expires)
+
     async def add(self, key: str, value: bytes, *, ttl: float | None) -> bytes | None:
         now = self._clock()
         existing = self._live(key, now)
@@ -104,6 +117,12 @@ class MemoryStore:
                 del self._entries[key]
                 removed += 1
         return removed
+
+    async def delete_if(self, key: str, value: bytes) -> bool:
+        if self._live(key, self._clock()) != value:
+            return False
+        del self._entries[key]
+        return True
 
     async def incr(self, key: str, by: int, *, ttl: float) -> int:
         now = self._clock()

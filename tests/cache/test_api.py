@@ -280,6 +280,45 @@ async def test_invalidating_across_organizations_drops_every_organizations_entri
     assert await cache.across_organizations().get("a") is None
 
 
+async def test_an_organizations_invalidation_drops_entries_across_organizations_with_that_tag(runtime: CacheRuntime):
+    """An entry shared by every organization and tagged `orders` may hold any organization's orders: a write
+    (or invalidation) of `orders` in any one organization drops it. The other organizations' entries stay."""
+    across = cache.across_organizations()
+    await across.set("totals", 10, ttl=60, tags=("orders",))
+    await across.set("rates", 1, ttl=60, tags=("countries",))
+    for org in (1, 2):
+        async with in_org(org):
+            await cache.set("mine", org, ttl=60, tags=("orders",))
+    async with in_org(1):
+        await cache.invalidate("orders")
+        assert await cache.get("mine") is None
+    async with in_org(2):
+        assert await cache.get("mine") == 2
+    assert await across.get("totals") is None
+    assert await across.get("rates") == 1
+
+
+async def test_a_committed_tenant_write_drops_entries_across_organizations_with_that_tag(runtime: CacheRuntime):
+    across = cache.across_organizations()
+    await across.remember("totals", lambda: 10, ttl=60, tags=("orders",))
+    async with in_org(2):
+        await cache.set("mine", 2, ttl=60, tags=("orders",))
+    await runtime.invalidate_written([("1", "orders")])
+    assert await across.get("totals") is None
+    async with in_org(2):
+        assert await cache.get("mine") == 2
+
+
+async def test_set_stamps_its_tags_as_they_are_when_it_runs(runtime: CacheRuntime):
+    """`set` cannot know when its value was computed: an invalidation between computing and `set` is not
+    seen (the value is a hit until its TTL). `remember` reads the tags before computing, so it would miss."""
+    async with in_org(1):
+        computed = "stale"
+        await cache.invalidate("orders")  # a write commits after the value was computed
+        await cache.set("k", computed, ttl=60, tags=("orders",))
+        assert await cache.get("k") == "stale"
+
+
 async def test_a_lost_tag_token_never_revives_old_entries(runtime: CacheRuntime):
     """Tokens are random, so a tag key that is evicted (or flushed) and made again never matches an entry
     stamped before."""
@@ -291,7 +330,7 @@ async def test_a_lost_tag_token_never_revives_old_entries(runtime: CacheRuntime)
 
 
 async def _tag_keys(runtime: CacheRuntime) -> list[str]:
-    return [runtime.tag_key(1, "orders"), runtime.tag_key(None, "orders", across=True)]
+    return [runtime.tag_key("1", "orders"), runtime.tag_key(None, "orders")]
 
 
 async def test_tags_may_name_models_by_their_plural(runtime: CacheRuntime):
@@ -324,7 +363,7 @@ class DownStore:
         DownStore.calls += 1
         raise StoreUnavailable("ConnectionError")
 
-    get_many = set = add = delete = incr = clear = _fail
+    get_many = set = set_many = add = delete = delete_if = incr = clear = _fail
 
     async def close(self) -> None:
         return None
@@ -350,5 +389,7 @@ async def test_an_unreachable_store_is_a_logged_miss(install: MakeRuntime, caplo
             assert await cache.remember("k", compute, ttl=60) == 7
     assert computed == 2
     records = [r for r in caplog.records if r.name == "bast.cache"]
-    assert len(records) == 1  # once a minute, not once per call
-    assert "could not be reached" in records[0].getMessage()
+    # Once a minute, not once per call: one for the reads and writes, one (at error) for the invalidation.
+    assert [r.levelno for r in records] == [logging.WARNING, logging.ERROR]
+    assert "could not be used" in records[0].getMessage()
+    assert "did not take an invalidation" in records[1].getMessage()

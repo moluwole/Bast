@@ -7,7 +7,9 @@ Keys (after the store's own prefix), see `docs/features/cache.md`:
     o:{org}:c:{caller}:k:{key}           a key in one caller's scope (caller: a digest of type, id and roles)
     o:{org}:c:{caller}:r:{action}:...    an action's cached result
     g:k:{key}                            a key across organizations
-    o:{org}:t:{tag} / g:t:{tag}          a tag's current token, in one organization / across them all
+    o:{org}:t:{tag}                      a tag's token in one organization
+    g:t:{tag}                            a tag's token across organizations: bumped for every organization at once
+    a:t:{tag}                            a tag's "any organization" token: bumped with each organization's own
     l:{entry key}                        the stampede lock of an entry being computed
 
 The fixed segments come first and never come from the caller, so no key spells another scope's key.
@@ -15,6 +17,16 @@ The fixed segments come first and never come from the caller, so no key spells a
 An entry is `B1` + its header (JSON: the token of each of its tags when it was computed) + newline + the
 payload. It is a hit only while every one of those tokens is still the tag's current one: invalidating a
 tag gives it a new random token. A counter (`increment`) is stored as bare digits.
+
+Which tokens an entry records, and which an invalidation bumps:
+
+    entry in an organization's scope     o:{org}:t:{tag} and g:t:{tag}
+    entry across organizations           g:t:{tag} and a:t:{tag}
+    invalidation in an organization      o:{org}:t:{tag} and a:t:{tag}
+    invalidation across organizations    g:t:{tag}
+
+So a write in one organization drops that organization's entries and every entry shared across
+organizations with the tag (it may hold any organization's rows), and leaves the other organizations' alone.
 """
 
 import asyncio
@@ -85,8 +97,8 @@ class CacheRuntime:
         self.max_value_bytes = max_value_bytes
         self.lock_timeout = lock_timeout
         self._digest_key = digest_key
-        self._flights: dict[tuple[str, str], asyncio.Future[Any]] = {}
-        self._last_outage_log = -math.inf
+        self._flights: dict[tuple[str, str], asyncio.Future[tuple[bytes | None, Any]]] = {}
+        self._last_logged: dict[tuple[str, str], float] = {}
 
     def __repr__(self) -> str:
         return f"CacheRuntime(default={self.default!r}, stores={list(self.stores)!r})"
@@ -103,7 +115,7 @@ class CacheRuntime:
     def digest(self, *parts: str) -> str:
         """A digest of `parts` for a key: HMAC-SHA256 under the key derived from APP_KEY (plain SHA-256 without
         one), so what went in cannot be read from the key, nor confirmed by digesting a guess when keyed."""
-        data = "\x00".join(parts).encode()
+        data = "".join(f"{len(part)}:{part}" for part in parts).encode()  # length-prefixed: no two lists collide
         if self._digest_key is None:
             return hashlib.sha256(data).hexdigest()[:32]
         return hmac.new(self._digest_key, data, hashlib.sha256).hexdigest()[:32]
@@ -115,36 +127,62 @@ class CacheRuntime:
     def org_segment(org: int | None) -> str:
         return "-" if org is None else str(org)
 
-    def tag_key(self, org: int | str | None, tag: str, *, across: bool = False) -> str:
-        if across:
-            return f"g:t:{tag}"
-        segment = org if isinstance(org, str) else self.org_segment(org)
-        return f"o:{segment}:t:{tag}"
+    @staticmethod
+    def tag_key(org: str | None, tag: str) -> str:
+        """The token key of `tag` in the organization segment `org` (`1`, `-`); None across organizations."""
+        return f"g:t:{tag}" if org is None else f"o:{org}:t:{tag}"
+
+    @staticmethod
+    def any_org_tag_key(tag: str) -> str:
+        return f"a:t:{tag}"
 
     def tag_keys(self, where: Where, tags: Iterable[Any]) -> list[str]:
-        """The token keys an entry in `where` tagged `tags` records: each tag's organization token (none
-        across organizations) and its global one."""
+        """The token keys an entry in `where` tagged `tags` records (see the module docstring)."""
         keys: list[str] = []
         for tag in tag_names(tags):
-            if where.org is not None:
-                keys.append(self.tag_key(where.org, tag))
-            keys.append(self.tag_key(None, tag, across=True))
+            if where.org is None:
+                keys += [self.tag_key(None, tag), self.any_org_tag_key(tag)]
+            else:
+                keys += [self.tag_key(where.org, tag), self.tag_key(None, tag)]
         return keys
+
+    def bumped_keys(self, org: str | None, tag: str) -> list[str]:
+        """The token keys invalidating `tag` in the organization segment `org` (None: across them) bumps."""
+        if org is None:
+            return [self.tag_key(None, tag)]
+        return [self.tag_key(org, tag), self.any_org_tag_key(tag)]
 
     # --- outage ---------------------------------------------------------------------------------------
 
-    def unavailable(self, store_name: str, exc: StoreUnavailable) -> None:
-        """Log an unreachable store, at most once a minute (a request stream would log it on every call)."""
+    def _due(self, store_name: str, kind: str) -> bool:
+        """Whether a `kind` problem with `store_name` is due to be logged: at most once a minute for each."""
         now = time.monotonic()
-        if now - self._last_outage_log < OUTAGE_LOG_EVERY:
-            return
-        self._last_outage_log = now
-        logger.warning(
-            "The cache store %r could not be reached (%s): reads are misses, writes and invalidations are "
-            "skipped (entries live until their TTL) until it answers again",
-            store_name,
-            exc,
-        )
+        if now - self._last_logged.get((store_name, kind), -math.inf) < OUTAGE_LOG_EVERY:
+            return False
+        self._last_logged[(store_name, kind)] = now
+        return True
+
+    def unavailable(self, store_name: str, exc: BaseException) -> None:
+        """Log a store in trouble on a read or write, at most once a minute (a request stream would log it on
+        every call): a miss is always an acceptable answer."""
+        if self._due(store_name, "access"):
+            logger.warning(
+                "The cache store %r could not be used (%s): reads are misses and writes are skipped until it "
+                "answers again",
+                store_name,
+                exc,
+            )
+
+    def invalidation_skipped(self, store_name: str, exc: BaseException) -> None:
+        """Log an invalidation the store did not take, at error and apart from read misses (at most once a
+        minute per store): the entries it should have dropped are served until their TTL."""
+        if self._due(store_name, "invalidate"):
+            logger.error(
+                "The cache store %r did not take an invalidation (%s): entries it should have dropped are "
+                "served until their TTL",
+                store_name,
+                exc,
+            )
 
     # --- entries --------------------------------------------------------------------------------------
 
@@ -234,29 +272,32 @@ class CacheRuntime:
         await where.store.set(key, self.encode(tag_keys, tokens, payload), ttl=ttl)
         return True
 
-    async def invalidate(self, where: Where, tags: Iterable[Any]) -> bool:
-        """Give each tag a new token in `where`'s organization (or across organizations); False when the
-        store could not be reached (logged)."""
-        keys = [self.tag_key(where.org, tag, across=where.org is None) for tag in tag_names(tags)]
+    async def _bump(self, store_name: str, store: Store, pairs: Iterable[tuple[str | None, str]]) -> bool:
+        """Give each (organization segment, tag) new tokens in one round trip; False when the store did not
+        take it (logged at error)."""
+        keys = sorted({key for org, tag in pairs for key in self.bumped_keys(org, tag)})
         try:
-            for key in keys:
-                await where.store.set(key, secrets.token_hex(8).encode(), ttl=TAG_TTL)
+            await store.set_many([(key, secrets.token_hex(8).encode()) for key in keys], ttl=TAG_TTL)
         except StoreUnavailable as exc:
-            self.unavailable(where.store_name, exc)
+            self.invalidation_skipped(store_name, exc)
             return False
         return True
 
+    async def invalidate(self, where: Where, tags: Iterable[Any]) -> bool:
+        """Invalidate `tags` in `where`'s organization (or across organizations); False when the store did
+        not take it (logged)."""
+        return await self._bump(where.store_name, where.store, [(where.org, tag) for tag in tag_names(tags)])
+
     async def invalidate_written(self, written: Iterable[tuple[str | None, str]]) -> None:
         """Invalidate tags after a commit, on every store: `(organization segment, tag)`, segment None meaning
-        across organizations. An unreachable store is logged, never raised: the commit stands."""
-        pairs = sorted(set(written), key=lambda pair: (pair[0] is None, pair[0] or "", pair[1]))
+        across organizations. Never raises: the commit stands, and a store that fails is logged at error."""
+        pairs = set(written)
         for name, store in self.stores.items():
             try:
-                for org, tag in pairs:
-                    key = self.tag_key(org, tag, across=org is None)
-                    await store.set(key, secrets.token_hex(8).encode(), ttl=TAG_TTL)
-            except StoreUnavailable as exc:
-                self.unavailable(name, exc)
+                await self._bump(name, store, pairs)
+            except Exception as exc:  # a bug, not an outage: still never fail what already committed
+                logger.exception("Invalidating the cache store %r after a commit failed", name)
+                self.invalidation_skipped(name, exc)
 
     # --- remember -------------------------------------------------------------------------------------
 
@@ -270,8 +311,12 @@ class CacheRuntime:
         decode: Callable[[bytes], _T],
     ) -> _T:
         """The entry's value, or `produce()`'s (payload, value), stored. One coroutine per process computes a
-        missing entry while the others wait for it; across processes sharing a store, one holds a lock and
-        the others poll until the entry lands or the lock lapses (then compute it themselves)."""
+        missing entry while the others wait for it (if it fails or is cancelled, one of them takes over);
+        across processes sharing a store, one holds a lock and the others poll until the entry lands or the
+        lock lapses (then compute it themselves).
+
+        A waiter gets the value computed for the one it waited on, possibly started just before a write it
+        has itself seen committed; that value is returned, never stored over a newer one."""
         try:
             payload, known = await self.read(where, key, tag_keys)
         except StoreUnavailable as exc:
@@ -281,24 +326,23 @@ class CacheRuntime:
             return decode(payload)
 
         flight_key = (where.store_name, key)
-        flight = self._flights.get(flight_key)
-        if flight is not None:
+        while (flight := self._flights.get(flight_key)) is not None:
             try:
-                return await asyncio.shield(flight)
+                shared, value = await asyncio.shield(flight)
             except Exception:
-                pass  # the leader failed: compute it here, without waiting on anyone again
-            return await self._compute(where, key, tag_keys, known, ttl, produce, decode, lock=False)
+                continue  # the one computing failed or was cancelled: the first waiter to wake takes over
+            return value if shared is None else decode(shared)  # a copy of its own for each waiter
 
-        future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+        future: asyncio.Future[tuple[bytes | None, Any]] = asyncio.get_running_loop().create_future()
         self._flights[flight_key] = future
         try:
-            value = await self._compute(where, key, tag_keys, known, ttl, produce, decode, lock=True)
+            shared, value = await self._compute(where, key, tag_keys, known, ttl, produce, decode)
         except BaseException as exc:
             future.set_exception(exc if isinstance(exc, Exception) else _LeaderGone())
             future.exception()  # retrieved: nobody may be waiting
             raise
         else:
-            future.set_result(value)
+            future.set_result((shared, value))
             return value
         finally:
             if self._flights.get(flight_key) is future:
@@ -313,26 +357,27 @@ class CacheRuntime:
         ttl: float,
         produce: Callable[[], Awaitable[tuple[bytes, _T]]],
         decode: Callable[[bytes], _T],
-        *,
-        lock: bool,
-    ) -> _T:
+    ) -> tuple[bytes | None, _T]:
+        """(payload for the waiters to decode, value): computed here, or found once another process stored it."""
         try:
             # Read before computing: a write committed while this computes bumps a token, and the entry
             # stored below, stamped with the old one, is already a miss.
             tokens = await self.tokens(where, tag_keys, known)
         except StoreUnavailable as exc:
             self.unavailable(where.store_name, exc)
-            return (await produce())[1]
+            payload, value = await produce()
+            return payload, value
 
         lock_key = f"l:{key}"
+        owner = secrets.token_hex(8).encode()
         locked = False
-        if lock and not isinstance(where.store, MemoryStore):  # one process: the flight above is enough
+        if not isinstance(where.store, MemoryStore):  # one process: the flight above is enough
             try:
-                locked = await where.store.add(lock_key, b"1", ttl=self.lock_timeout) is None
+                locked = await where.store.add(lock_key, owner, ttl=self.lock_timeout) is None
                 if not locked:
                     found = await self._wait(where, key, tag_keys, lock_key)
                     if found is not None:
-                        return decode(found)
+                        return found, decode(found)
             except StoreUnavailable as exc:
                 self.unavailable(where.store_name, exc)
         try:
@@ -341,11 +386,11 @@ class CacheRuntime:
                 await self.write(where, key, payload, tag_keys, tokens, ttl)
             except StoreUnavailable as exc:
                 self.unavailable(where.store_name, exc)
-            return value
+            return payload, value
         finally:
             if locked:
                 try:
-                    await where.store.delete([lock_key])
+                    await where.store.delete_if(lock_key, owner)  # not a lock another process took since it lapsed
                 except StoreUnavailable:
                     pass  # it lapses on its own
 

@@ -31,7 +31,7 @@ async def test_concurrent_misses_compute_once(runtime: CacheRuntime):
     assert calls == 1
 
 
-async def test_waiters_compute_themselves_when_the_leader_fails(runtime: CacheRuntime):
+async def test_one_waiter_takes_over_when_the_leader_fails(runtime: CacheRuntime):
     calls = 0
 
     async def flaky() -> int:
@@ -52,6 +52,77 @@ async def test_waiters_compute_themselves_when_the_leader_fails(runtime: CacheRu
     results = await asyncio.gather(*(one() for _ in range(5)))
     assert results.count("failed") == 1
     assert results.count(7) == 4
+    assert calls == 2  # the leader, then one waiter: not one compute per waiter
+
+
+async def test_one_waiter_takes_over_when_the_leader_is_cancelled(runtime: CacheRuntime):
+    calls = 0
+    started = asyncio.Event()
+
+    async def slow() -> int:
+        nonlocal calls
+        calls += 1
+        started.set()
+        await asyncio.sleep(0.05 if calls > 1 else 10)
+        return 9
+
+    async def one() -> int:
+        async with context(actor=SEED, org=1):
+            return await cache.remember("k", slow, ttl=60)
+
+    lead = asyncio.create_task(one())
+    await started.wait()
+    waiters = [asyncio.create_task(one()) for _ in range(10)]
+    await asyncio.sleep(0.01)
+    lead.cancel()
+    assert await asyncio.gather(*waiters) == [9] * 10
+    assert calls == 2
+    with pytest.raises(asyncio.CancelledError):
+        await lead
+
+
+async def test_two_organizations_never_share_a_computation(runtime: CacheRuntime):
+    async def slow(org: int) -> int:
+        await asyncio.sleep(0.05)
+        return org
+
+    async def one(org: int) -> int:
+        async with context(actor=SEED, org=org):
+            return await cache.remember("same-key", lambda: slow(org), ttl=60)
+
+    assert await asyncio.gather(one(1), one(2), one(1), one(2)) == [1, 2, 1, 2]
+
+
+async def test_each_waiter_gets_its_own_copy_of_the_value(runtime: CacheRuntime):
+    async def slow() -> dict[str, list[int]]:
+        await asyncio.sleep(0.05)
+        return {"items": [1]}
+
+    async def one() -> dict[str, list[int]]:
+        async with context(actor=SEED, org=1):
+            return await cache.remember("k", slow, ttl=60)
+
+    first, second = await asyncio.gather(one(), one())
+    first["items"].append(2)
+    assert second == {"items": [1]}
+
+
+async def test_an_invalidation_while_computing_makes_the_stored_value_a_miss(runtime: CacheRuntime):
+    """The tags' tokens are read before computing: a write committed meanwhile leaves the entry stale-stamped."""
+    calls = 0
+
+    async def compute() -> int:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            async with context(actor=SEED, org=1):
+                await cache.invalidate("orders")  # a write lands while the value is computed
+        return calls
+
+    async with context(actor=SEED, org=1):
+        assert await cache.remember("k", compute, ttl=60, tags=("orders",)) == 1
+        assert await cache.remember("k", compute, ttl=60, tags=("orders",)) == 2  # the first was a miss
+        assert await cache.remember("k", compute, ttl=60, tags=("orders",)) == 2
 
 
 async def test_waiters_are_not_cancelled_with_the_leader(runtime: CacheRuntime):
@@ -116,6 +187,23 @@ async def test_a_lock_held_too_long_is_given_up(install: MakeRuntime, store_kind
     runtime = install(lock_timeout=0.2)
     async with context(actor=SEED, org=1):
         # Someone else's lock on the entry that never finishes: this caller computes after lock_timeout.
-        key = f"o:1:k:k"
+        key = "o:1:k:k"
         await runtime.stores["main"].add(f"l:{key}", b"1", ttl=5)
         assert await cache.remember("k", lambda: 3, ttl=60) == 3
+
+
+async def test_a_lapsed_lock_taken_by_another_process_is_not_released_by_this_one(install: MakeRuntime, store_kind: str):
+    if store_kind != "redis":
+        pytest.skip("the lock is only taken on a shared store")
+    runtime = install(lock_timeout=0.1)
+    store = runtime.stores["main"]
+    lock = "l:o:1:k:k"
+
+    async def slow() -> int:
+        await asyncio.sleep(0.25)  # outlives the lock: another process takes it meanwhile
+        await store.set(lock, b"theirs", ttl=5)
+        return 1
+
+    async with context(actor=SEED, org=1):
+        assert await cache.remember("k", slow, ttl=60) == 1
+    assert await store.get_many([lock]) == [b"theirs"]

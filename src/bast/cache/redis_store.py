@@ -1,8 +1,11 @@
 """The Redis (or Valkey) cache store, shared by every process. Needs the redis client (`Bast[cache]`).
 
-Every operation is one round trip. Keys are the store's prefix plus the key given. Any Redis error, timeout
-or connection failure surfaces as `StoreUnavailable`, and for `retry_after` seconds after one the store
-refuses at once without trying Redis: a Redis that hangs costs one timeout, not one per request.
+Every operation is one round trip. Keys are the store's prefix plus the key given. Any Redis error surfaces as
+`StoreUnavailable`: a timeout or connection failure, and an error reply too (a read-only replica after a
+failover, `maxmemory` reached, a command the ACL denies), since a cache in trouble is a miss. The one
+exception is `incr` on a value that is not a counter: TypeError, the caller's mistake. For `retry_after`
+seconds after a timeout or connection failure the store refuses at once without trying Redis: a Redis that
+hangs costs one timeout, not one per request.
 Uses only commands Redis 7 and Valkey 7/8 share (`SET ... NX GET` needs 7).
 """
 
@@ -11,7 +14,9 @@ from collections.abc import Awaitable, Callable, Sequence
 from typing import Final, TypeVar
 
 import redis.asyncio as aioredis
+from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import NoScriptError, RedisError, ResponseError
+from redis.exceptions import TimeoutError as RedisTimeoutError
 
 from bast.cache.store import StoreUnavailable
 
@@ -25,6 +30,16 @@ if redis.call('PTTL', KEYS[1]) == -1 then
 end
 return total
 """
+
+# KEYS[1]: the key. ARGV[1]: the value it must still hold to be deleted.
+_DELETE_IF: Final = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  return redis.call('DEL', KEYS[1])
+end
+return 0
+"""
+
+_NOT_A_COUNTER: Final = ("WRONGTYPE", "not an integer")
 
 _GLOB_SPECIAL: Final = str.maketrans({c: f"\\{c}" for c in "*?[]\\"})
 
@@ -58,10 +73,10 @@ class RedisStore:
             raise StoreUnavailable("the cache store failed moments ago; not retried yet")
         try:
             return await operation()
-        except ResponseError:
-            raise  # the server answered: the caller decides (a value that is not a counter)
-        except (RedisError, OSError, TimeoutError) as exc:
-            self._down_until = self._clock() + self._retry_after
+        except (RedisConnectionError, RedisTimeoutError, OSError, TimeoutError) as exc:
+            self._down_until = self._clock() + self._retry_after  # unreachable: do not try again at once
+            raise StoreUnavailable(type(exc).__name__) from exc
+        except RedisError as exc:  # an error reply (read only, out of memory, no permission) or a bad argument
             raise StoreUnavailable(type(exc).__name__) from exc
 
     def _key(self, key: str) -> str:
@@ -75,6 +90,19 @@ class RedisStore:
     async def set(self, key: str, value: bytes, *, ttl: float) -> None:
         await self._call(lambda: self._redis.set(self._key(key), value, px=_ms(ttl)))
 
+    async def set_many(self, items: Sequence[tuple[str, bytes]], *, ttl: float) -> None:
+        if not items:
+            return
+        px = _ms(ttl)
+
+        async def run() -> None:
+            pipe = self._redis.pipeline(transaction=False)
+            for key, value in items:
+                pipe.set(self._key(key), value, px=px)  # pyright: ignore[reportUnusedCallResult]
+            await pipe.execute()
+
+        await self._call(run)
+
     async def add(self, key: str, value: bytes, *, ttl: float | None) -> bytes | None:
         full = self._key(key)
         px = None if ttl is None else _ms(ttl)
@@ -87,12 +115,26 @@ class RedisStore:
         full = [self._key(key) for key in keys]
         return int(await self._call(lambda: self._redis.delete(*full)))
 
+    async def delete_if(self, key: str, value: bytes) -> bool:
+        full = self._key(key)
+        deleted = await self._call(lambda: self._redis.eval(_DELETE_IF, 1, full, value))  # pyright: ignore[reportUnknownMemberType, reportUnknownLambdaType, reportUnknownArgumentType]
+        return deleted == 1
+
     async def incr(self, key: str, by: int, *, ttl: float) -> int:
         full = self._key(key)
-        try:
-            total = await self._call(lambda: self._eval_incr(full, by, _ms(ttl)))
-        except ResponseError as exc:
-            raise TypeError("the cached value is not a counter") from exc
+        not_a_counter = object()
+
+        async def run() -> object:
+            try:
+                return await self._eval_incr(full, by, _ms(ttl))
+            except ResponseError as exc:
+                if any(marker in str(exc) for marker in _NOT_A_COUNTER):
+                    return not_a_counter
+                raise
+
+        total = await self._call(run)
+        if total is not_a_counter:
+            raise TypeError("the cached value is not a counter")
         if not isinstance(total, int):
             raise StoreUnavailable(f"malformed increment reply: {type(total).__name__}")
         return total

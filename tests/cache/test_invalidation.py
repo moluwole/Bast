@@ -140,7 +140,7 @@ async def test_an_unreachable_store_never_fails_the_write(app: Bast, caplog: pyt
             await customer.save()
     async with context(actor=SYSTEM, org=one):
         assert await Customer.find(customer.id) is not None
-    assert "could not be reached" in caplog.text
+    assert "did not take an invalidation" in caplog.text
 
 
 async def test_decimal_is_fine_in_a_tagged_value():

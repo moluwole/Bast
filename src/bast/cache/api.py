@@ -10,8 +10,9 @@ model (never a hidden field) and comes back as a dict, a Decimal as a string, a 
 (SecretStr, SecretBytes) is refused with TypeError, never stored. What `get` and `remember` return is that
 JSON form, on a miss as on a hit.
 
-An unreachable store is a miss: `get` answers None, `set`, `delete` and `invalidate` False, `increment`
-None, `remember` computes; it is logged at most once a minute.
+A store in trouble (unreachable, or answering with an error) is a miss: `get` answers None, `set`, `delete`
+and `invalidate` False, `increment` None, `remember` computes. It is logged at most once a minute; an
+invalidation the store did not take is logged at error, apart, since its entries are served until their TTL.
 """
 
 import inspect
@@ -97,7 +98,11 @@ class Cache:
 
     async def set(self, key: str, value: object, *, ttl: float, tags: Iterable[Any] = ()) -> bool:
         """Store `value` under `key` for `ttl` seconds; True when stored (False: over the size cap, or the store
-        unreachable). With `tags` (strings or Models), invalidating any of them drops it."""
+        unreachable). With `tags` (strings or Models), invalidating any of them drops it.
+
+        The tags are stamped as they are when `set` runs: a write committed while you computed `value` is not
+        seen, and the value is served until its TTL. For a value computed from tagged data, use `remember`,
+        which reads the tags before it computes."""
         runtime = _runtime()
         where = self._where(runtime)
         full = f"{where.scope}k:{check_key(key)}"

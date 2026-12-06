@@ -600,3 +600,85 @@ async def test_decode_rejects_anything_else(database: Database) -> None:
         with pytest.raises(NotFound):
             await decode_payload({"model": "Customer", "id": 99999})
         assert await decode_payload({"json": [1]}) == [1]
+
+
+def _nested(depth: int, shape: str = "list") -> Any:
+    """A payload of `depth` nested containers: `depth` lists (or dicts) around a 1."""
+    value: Any = 1
+    for _ in range(depth):
+        value = [value] if shape == "list" else {"k": value}
+    return value
+
+
+@pytest.mark.parametrize("shape", ["list", "dict"])
+def test_payload_at_the_depth_cap_is_accepted(shape: str) -> None:
+    assert events.MAX_PAYLOAD_DEPTH == 100
+    assert encode_payload(_nested(100, shape), "e") == {"json": _nested(100, shape)}
+
+
+@pytest.mark.parametrize("shape", ["list", "dict"])
+def test_payload_past_the_depth_cap_is_refused(shape: str) -> None:
+    with pytest.raises(ConfigurationError, match="nested too deeply"):
+        encode_payload(_nested(101, shape), "e")
+
+
+async def test_each_queued_handler_gets_its_own_copy_of_the_payload(database: Database) -> None:
+    seen: list[Any] = []
+
+    @on("order.shipped", queued=True)
+    async def mutate(ctx: Context, payload: Any) -> None:
+        payload["lines"].append("added by mutate")
+        payload["status"] = "changed"
+
+    @on("order.shipped", queued=True)
+    async def record_it(ctx: Context, payload: Any) -> None:
+        seen.append(payload)
+
+    async with context(actor=system("t"), org=1) as ctx:
+        ctx.emit("order.shipped", {"status": "new", "lines": ["a"]})
+    assert seen == [{"status": "new", "lines": ["a"]}]
+
+
+async def test_queued_handler_of_a_deactivated_emitter_is_skipped_without_jobs(
+    database: Database, caplog: pytest.LogCaptureFixture
+) -> None:
+    """As with jobs (parked "denied"), the emitter is looked up again before the handler runs."""
+    from bast._context import Actor
+
+    seen: list[Any] = []
+
+    @on("user.left", queued=True)
+    async def record_it(ctx: Context, payload: Any) -> None:
+        seen.append(payload)
+
+    async with context(actor=system("t"), org=None):
+        user = User(email="leaver@example.com", password_hash="hash-value", name="Leaver", is_active=True)
+        await user.save()
+    leaver = Actor(type="user", id=str(user.id), roles=frozenset())
+    with caplog.at_level(logging.DEBUG, logger="bast.events"):
+        async with context(actor=leaver, org=None) as ctx:
+            me = await User.find(int(user.id or 0))
+            me.is_active = False
+            await me.save()
+            ctx.emit("user.left", {"secret": "hunter2-payload"})
+    assert seen == []
+    [record] = [r for r in caplog.records if r.name == "bast.events"]
+    assert record.levelno == logging.WARNING
+    assert record.getMessage() == "Event handler event.user.left.record_it skipped for 'user.left': Unauthenticated"
+    assert "hunter2-payload" not in caplog.text
+
+
+async def test_queued_handler_of_a_system_emitter_still_runs_without_jobs(
+    database: Database, caplog: pytest.LogCaptureFixture
+) -> None:
+    seen: list[Any] = []
+
+    @on("order.shipped", queued=True)
+    async def record_it(ctx: Context, payload: Any) -> None:
+        seen.append((ctx.actor, payload))
+
+    with caplog.at_level(logging.WARNING, logger="bast.events"):
+        async with context(actor=system("emitter"), org=None) as ctx:
+            ctx.emit("order.shipped", {"n": 1})
+    assert seen == [(system("emitter"), {"n": 1})]
+    assert caplog.records == []

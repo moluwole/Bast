@@ -1,21 +1,23 @@
 """In-process domain events, delivered after the emitting transaction commits."""
 
+import copy
 import enum
 import inspect
 import json
 import logging
 import math
-from collections.abc import Awaitable, Callable, Generator
+from collections.abc import Awaitable, Callable, Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, Literal, overload
 
-from bast.errors import AUDITED_NAME_LENGTH, ConfigurationError, InvalidInput
+from bast.errors import AUDITED_NAME_LENGTH, ConfigurationError, InvalidInput, PolicyDenied, Unauthenticated
 
 if TYPE_CHECKING:
     from bast._context import Actor, Context
     from bast.actors import ActorRef
     from bast.jobs.job import Job
+    from bast.models.base import Model
 
 logger = logging.getLogger("bast.events")
 
@@ -76,31 +78,47 @@ def _refuse(where: str, what: str) -> ConfigurationError:
     )
 
 
-def _check_json(value: Any, where: str, seen: set[int]) -> None:
-    """ConfigurationError unless `value` is JSON that survives a round trip unchanged: str keys only,
-    lists but no tuples, no models. Names the kind of thing refused, never its value."""
-    from bast.models.base import Model
+MAX_PAYLOAD_DEPTH: Final = 100
+"""How many lists and dicts deep a queued handler's JSON payload may nest; deeper is refused at emit."""
 
+_PLAIN_SCALARS: Final = frozenset({str, int, float, bool, type(None)})
+
+
+def _too_deep(where: str) -> ConfigurationError:
+    return ConfigurationError(
+        f"{where} cannot be queued: it is nested too deeply (more than {MAX_PAYLOAD_DEPTH} lists or dicts)"
+    )
+
+
+def _check_json(value: Any, where: str, seen: set[int], model: "type[Model]", depth: int = 0) -> None:
+    """ConfigurationError unless `value` is JSON that survives a round trip unchanged: str keys only,
+    lists but no tuples, no models (`model` is `bast.models.base.Model`), at most `MAX_PAYLOAD_DEPTH`
+    lists and dicts deep (`depth` of them hold `value`). Names the kind of thing refused, never its value."""
+    if type(value) in _PLAIN_SCALARS:  # the common case; an enum member's type is its enum, never one of these
+        return
     if isinstance(value, enum.Enum):
         raise _refuse(where, f"an enum member of type {type(value).__name__}; emit its .value")
-    if value is None or isinstance(value, (str, bool, int, float)):
+    if isinstance(value, (str, bool, int, float)):  # a subclass of one, which JSON carries as its base
         return
-    if isinstance(value, Model):
+    if isinstance(value, model):
         raise _refuse(where, "a model nested inside another value")
     if not isinstance(value, (dict, list)):
         raise _refuse(where, f"a {type(value).__name__}" + (" (use a list)" if isinstance(value, tuple) else ""))
     container: dict[Any, Any] | list[Any] = value  # pyright: ignore[reportUnknownVariableType]
     if id(container) in seen:
         raise _refuse(where, "a circular reference")
+    depth += 1
+    if depth > MAX_PAYLOAD_DEPTH:
+        raise _too_deep(where)
     seen.add(id(container))
     if isinstance(container, dict):
         for key, item in container.items():
             if not isinstance(key, str):
                 raise _refuse(where, f"a dict key of type {type(key).__name__}; keys must be strings")
-            _check_json(item, where, seen)
+            _check_json(item, where, seen, model, depth)
     else:
         for item in container:
-            _check_json(item, where, seen)
+            _check_json(item, where, seen, model, depth)
     seen.discard(id(container))
 
 
@@ -109,7 +127,8 @@ def encode_payload(payload: Any, event: str | None = None) -> dict[str, Any]:
     (its fields are never copied), anything else must be strict JSON and becomes `{"json": value}`.
 
     ConfigurationError for an unsaved model, a model nested in a list or dict, or any value JSON cannot
-    carry (a datetime, a set, NaN). The message names the event and the kind of value, never the value.
+    carry (a datetime, a set, NaN), or nested more than `MAX_PAYLOAD_DEPTH` lists and dicts deep. The
+    message names the event and the kind of value, never the value.
     """
     from bast.models.base import Model
 
@@ -119,10 +138,10 @@ def encode_payload(payload: Any, event: str | None = None) -> dict[str, Any]:
             raise ConfigurationError(f"{where} is an unsaved {type(payload).__name__}: save it before emitting")
         return {"model": type(payload).__name__, "id": payload.id}
     try:
-        _check_json(payload, where, set())
+        _check_json(payload, where, set(), Model)
         return {"json": json.loads(json.dumps(payload, allow_nan=False))}
-    except RecursionError:
-        raise ConfigurationError(f"{where} cannot be queued: it is nested too deeply") from None
+    except RecursionError:  # a backstop: the depth cap refuses a payload long before Python's limit
+        raise _too_deep(where) from None
     except ValueError:
         raise _refuse(where, "NaN or infinity") from None
 
@@ -150,14 +169,19 @@ async def decode_payload(encoded: dict[str, Any]) -> Any:
     raise InvalidInput("The queued event's payload is malformed")
 
 
-def deliveries(name: str, payload: Any, actor: "Actor", organization_id: int | None) -> list[tuple[str, Delivery]]:
+_NO_DELIVERIES: Final[tuple[tuple[str, Delivery], ...]] = ()
+
+
+def deliveries(
+    name: str, payload: Any, actor: "Actor", organization_id: int | None
+) -> Sequence[tuple[str, Delivery]]:
     """The internal events to raise for `name`: one per queued handler, sharing one encoding of `payload`.
 
-    Empty (and nothing encoded) when the event has no queued handler.
+    Empty (one shared empty tuple, and nothing encoded) when the event has no queued handler.
     """
     handlers = _queued.get(name)
     if not handlers:
-        return []
+        return _NO_DELIVERIES
     encoded = encode_payload(payload, name)
     return [(QUEUED_EVENT, Delivery(handler, actor, organization_id, encoded)) for handler in handlers]
 
@@ -167,11 +191,15 @@ async def _deliver(delivery: Delivery) -> None:
 
     With jobs the handler's job is queued as the emitter (`bast.jobs.events.enqueue_delivery`).
 
-    Without jobs the handler runs in a context of its own as the emitter, in the emitter's organization,
-    after the emitting transaction committed; a failure is logged (never the payload) and swallowed, as
-    for a plain handler. Its writes are audited under the handler's job name.
+    Without jobs the emitter is looked up again first (`bast.actors.resolve_actor`), as a job's actor is:
+    one that is no longer allowed to act (deactivated, say: Unauthenticated or PolicyDenied) skips the
+    handler with a warning. Otherwise the handler runs in a context of its own as the emitter, in the
+    emitter's organization, after the emitting transaction committed, with its own copy of the payload
+    (no handler sees another's changes); a failure is logged (never the payload) and swallowed, as for
+    a plain handler. Its writes are audited under the handler's job name.
     """
     from bast._context import open_context
+    from bast.actors import resolve_actor
     from bast.hooks import get_hooks
 
     if get_hooks().jobs is not None:
@@ -183,8 +211,13 @@ async def _deliver(delivery: Delivery) -> None:
         return
     label = delivery.handler.job_name
     try:
+        try:
+            actor = await resolve_actor(delivery.ref)
+        except (Unauthenticated, PolicyDenied) as exc:
+            logger.warning("Event handler %s skipped for %r: %s", label, delivery.handler.event, type(exc).__name__)
+            return
         async with open_context(
-            actor=delivery.actor,
+            actor=actor,
             org=delivery.organization_id,
             via="internal",
             label=label,
@@ -192,7 +225,10 @@ async def _deliver(delivery: Delivery) -> None:
             read_only=False,
             audit_writes=True,
         ) as ctx:
-            await delivery.handler.handler(ctx, await decode_payload(delivery.payload))
+            payload = await decode_payload(delivery.payload)
+            if "json" in delivery.payload:  # one decoded value per handler, so none sees another's changes
+                payload = copy.deepcopy(payload)
+            await delivery.handler.handler(ctx, payload)
     except Exception:
         logger.exception("Event handler %s failed for %r", label, delivery.handler.event)
 

@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final, Literal
 
 from bast.errors import ConfigurationError, MissingContextError
-from bast.events import dispatch
+from bast.events import deliveries, dispatch
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -98,11 +98,10 @@ class Context:
         it cannot carry (see `bast.events.encode_payload`) is a ConfigurationError here, which fails and
         rolls back the action. Queued handlers run as this context's actor, in its organization.
         """
-        from bast.events import deliveries
-
         queued = deliveries(name, payload, self.actor, self.organization_id)
         self.pending_events.append((name, payload))
-        self.pending_events.extend(queued)
+        if queued:
+            self.pending_events.extend(queued)
 
     async def progress(self, done: int, total: int | None = None, note: str | None = None) -> None:
         """Report how far the running job has got (`done` of `total`, with an optional note).

@@ -39,12 +39,12 @@ from bast.models.base import Model
 from bast.models.query import _execute  # pyright: ignore[reportPrivateUsage]
 from bast.settings import get_settings
 
-# Bind-parameter budget: every statement `load_related` runs must stay under the smallest limit of a
-# supported database (SQLite builds before 3.32 allow 999). A statement's parameters are its keys plus
-# the organization filter's and the policy scopes' own parameters. A belongs-to statement carries the
-# scope parameters once beside its IN list; a has-many statement is one bounded select per parent, and
-# each of those repeats the scope parameters (and its own key and cap), which is why it takes far
-# fewer parents. Policy scopes with many parameters of their own eat into the same budget.
+# Bind-parameter budget: every statement `load_related` runs must stay under the smallest bind-parameter
+# limit of a supported database: SQL Server 2100, then SQLite 3.35+ 32766, PostgreSQL (asyncpg) 32767,
+# MySQL/MariaDB 65535. A belongs-to statement has its keys plus the organization filter's and the policy
+# scopes' parameters once. A has-many statement is one bounded select per parent, each repeating those
+# parameters plus its own parent key and limit: 50 x (scope and organization parameters + 2). Policy
+# scopes with many parameters of their own eat into the same budget.
 RELATION_BATCH_CHUNK: Final = 500
 """Belongs-to keys per statement in `load_related` (one IN list)."""
 
@@ -128,8 +128,9 @@ async def load_related(records: Sequence[Model], name: str) -> list[Any]:
 
     Each chunk of distinct keys (`RELATION_BATCH_CHUNK` belongs-to keys, `RELATION_BATCH_HAS_MANY_CHUNK`
     has-many parents) costs one statement, scoped exactly like `Target.query()` (organization filter,
-    then the actor's policy scopes). A has-many statement bounds each parent itself (`ORDER BY id
-    LIMIT max_page_size` per parent), so no parent's surplus children are read. Internal: the GraphQL
+    then the actor's policy scopes). A has-many statement cuts each parent to at most `max_page_size`
+    rows inside the statement (`ORDER BY id LIMIT max_page_size` per parent, as `related()` does); how
+    many rows the database reads to find them depends on its plan and indexes. Internal: the GraphQL
     door batches nested relation fields with it.
     """
     if not records:
@@ -152,8 +153,8 @@ async def load_related(records: Sequence[Model], name: str) -> list[Any]:
         return [None if key is None else found.get(key) for key in keys]
     # has-many: each parent's select must stay in step with `Query._select`, i.e. built on the target's
     # `_scoped_conditions` (organization filter plus the actor's policy scopes), never bypassing them.
-    # Each parent is cut to the cap inside the statement (`ORDER BY id LIMIT cap`), so a parent with a
-    # great many children costs no more than one with `cap`.
+    # Each parent returns at most `cap` rows, cut inside the statement (`ORDER BY id LIMIT cap`, as
+    # `related()` does); how many rows the database reads for that depends on its plan and indexes.
     assert relation.remote_column is not None
     remote = relation.remote_column
     parents = [getattr(record, "id", None) for record in records]

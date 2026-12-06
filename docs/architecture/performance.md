@@ -153,8 +153,9 @@ These bound the shape of a query, not its cost.
 
 Relation fields are loaded in batches. Within one root field, a relation selected on every item of a
 list is read with one query per level, not one per item. A query splits only when the keys do not fit in
-one chunk: 500 keys for a belongs-to, 50 parents for a has-many. A has-many query reads at most
-`MAX_PAGE_SIZE` records per parent, so a parent with many children costs no more than the cap. The
+one chunk: 500 keys for a belongs-to, 50 parents for a has-many. A has-many query returns at most
+`MAX_PAGE_SIZE` records per parent, cut inside the query as for a single parent. How many rows the
+database reads to find them depends on its plan and indexes. The
 relation-load limit still counts relation fields resolved, not queries. Loaders are per root field and
 keep no cache. Relation loads run one at a time within a request. The batching was not benchmarked.
 

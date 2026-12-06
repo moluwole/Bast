@@ -204,6 +204,13 @@ What removal does:
   `{"organization_id": 1, "user_id": 2, "role": "admin"}`. The [audit](audit.md) entry records only the
   `user_id` sent and the membership is gone, so the event is where the role that was removed survives:
   [handle it](events.md) to keep a record of it.
+    - `member.removed` is a built-in event name. Do not emit your own event with that name: your handlers
+      would run for both.
+    - It is raised whoever removed the member: a user, or an owner or admin API key. The payload has no
+      actor. The audit entry records who did it.
+    - Like every [event](events.md#limitations), it is at most once. Handlers run after the commit, a
+      handler that fails is logged and not retried, and if the process stops between the commit and the
+      handlers the event is lost. The audit entry is the durable record.
 
 !!! warning "A removed owner or admin can come back through an invitation they issued"
     Removal cancels only the unaccepted invitations to the member's current address in this organization.

@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# A throwaway S3-compatible server (SeaweedFS) for running the S3 storage tests locally.
+#
+#   scripts/test-s3 start   start it on a free port, print the line to eval
+#   scripts/test-s3 stop    remove it (and its data)
+#
+# Then:  eval "$(scripts/test-s3 start)"; uv run --extra dev pytest -q -m s3
+#
+# The container is named <prefix>-test-s3 (BAST_TEST_PREFIX, default bast) and started with --rm, so
+# stopping it deletes it. The image is pinned by digest, as CI runs it (CI starts it with this script).
+# Docker picks a free host port (bound to 127.0.0.1 only). The credentials are throwaway values.
+# -s3.autoCreateBucket=false: a request for a missing bucket must fail with NoSuchBucket, as on AWS
+# (the storage tests assert it).
+set -euo pipefail
+
+usage() {
+  echo "usage: $0 start|stop" >&2
+  exit 2
+}
+
+[[ $# -eq 1 ]] || usage
+action=$1
+[[ $action == start || $action == stop ]] || usage
+
+image=chrislusf/seaweedfs@sha256:01e431db4f26c46be5c9a038e52931e7a067066b4d1fa3cbf08f720481f8466d  # chrislusf/seaweedfs:4.56
+port=8333
+KEY=bastadmin
+SECRET=bastadmin-secret
+
+# BAST_TEST_PREFIX (default bast) names the container, as in scripts/test-db.
+prefix=${BAST_TEST_PREFIX:-bast}
+[[ $prefix =~ ^[a-z0-9][a-z0-9_.-]*$ ]] || { echo "BAST_TEST_PREFIX must be lower-case letters, digits, '.', '_' or '-'" >&2; exit 2; }
+name=$prefix-test-s3
+
+# /healthz answers before the admin identity from the environment is necessarily loaded, so ready also
+# means a signed request succeeds.
+# The last failure's stderr is kept in $ready_error, for the timeout message.
+ready_error=
+ready() {
+  ready_error=$(curl -sf -o /dev/null "http://127.0.0.1:$1/healthz" 2>&1) || { ready_error=${ready_error:-"/healthz did not answer"}; return 1; }
+  ready_error=$(uv run --quiet --extra dev python -c '
+import sys
+import botocore.session
+from botocore.config import Config
+
+client = botocore.session.get_session().create_client(
+    "s3", endpoint_url=sys.argv[1], aws_access_key_id=sys.argv[2], aws_secret_access_key=sys.argv[3],
+    region_name="us-east-1", config=Config(s3={"addressing_style": "path"}, retries={"max_attempts": 1},
+                                            connect_timeout=2, read_timeout=5))
+client.list_buckets()
+' "http://127.0.0.1:$1" "$KEY" "$SECRET" 2>&1 >/dev/null)
+}
+
+case $action in
+  start)
+    for tool in docker curl uv; do
+      if ! command -v "$tool" >/dev/null 2>&1; then
+        case $tool in
+          docker) echo "$0 needs docker" >&2 ;;
+          *) echo "$0 needs $tool (for the readiness check)" >&2 ;;
+        esac
+        exit 2
+      fi
+    done
+    if docker container inspect "$name" >/dev/null 2>&1; then
+      echo "$name is already running; stop it first: $0 stop" >&2
+      exit 1
+    fi
+    docker run -d --rm --name "$name" -p "127.0.0.1::$port" \
+      -e AWS_ACCESS_KEY_ID="$KEY" -e AWS_SECRET_ACCESS_KEY="$SECRET" \
+      "$image" server -s3 -s3.autoCreateBucket=false -dir=/data >/dev/null
+    host_port=
+    printf 'waiting for %s' "$name" >&2
+    for _ in $(seq 1 120); do
+      # With --rm a container that exited is gone: no point waiting out the rest of the 120 s.
+      if ! docker container inspect "$name" >/dev/null 2>&1; then
+        echo >&2
+        echo "$name exited during startup and was removed (--rm), so it has no logs. To see why, run it again in the foreground:" >&2
+        echo "  docker run --rm -p 127.0.0.1::$port -e AWS_ACCESS_KEY_ID=$KEY -e AWS_SECRET_ACCESS_KEY=$SECRET $image server -s3 -s3.autoCreateBucket=false -dir=/data" >&2
+        exit 1
+      fi
+      if [[ -z $host_port ]]; then
+        host_port=$(docker port "$name" "$port/tcp" 2>/dev/null | head -n1 | sed 's/.*://' || true)
+        if [[ -n $host_port && ! $host_port =~ ^[0-9]+$ ]]; then
+          echo >&2
+          echo "unexpected host port from docker: $host_port" >&2
+          exit 1
+        fi
+      fi
+      if [[ -n $host_port ]] && ready "$host_port"; then
+        echo >&2
+        echo "export TEST_S3_URL='http://$KEY:$SECRET@127.0.0.1:$host_port'"
+        exit 0
+      fi
+      printf '.' >&2
+      sleep 1
+    done
+    echo >&2
+    echo "$name did not become ready; see: docker logs $name" >&2
+    [[ -z $ready_error ]] || printf "last readiness check error:\n%s\n" "$(printf %s "$ready_error" | tail -n 3)" >&2
+    exit 1
+    ;;
+  stop)
+    docker rm -f "$name" >/dev/null
+    echo "removed $name" >&2
+    ;;
+esac

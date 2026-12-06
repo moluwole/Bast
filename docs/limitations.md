@@ -18,8 +18,10 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
 - GraphQL requests are bounded by depth (10, `GRAPHQL_MAX_DEPTH`), by root fields per operation (20,
   aliases and root fragments included; `GRAPHQL_MAX_ROOT_FIELDS`), by relation loads per request (2000,
   past which relation fields fail with `bad_request`; `GRAPHQL_MAX_RELATION_LOADS`) and by the has-many
-  cap (100 records). There is no finer cost analysis, and a query's root fields still run concurrently,
-  so a wide query can use many connections at once.
+  cap (100 records per parent). Relation fields are loaded in batches (one query per relation per
+  level within a root field), but the relation-load limit still counts relation fields, not queries.
+  There is no finer cost analysis, and a query's root fields still run concurrently, so a wide query
+  can use many connections at once.
 - The GraphQL door takes `POST` with a JSON body only: no `GET` queries, no batching, no multipart
   uploads, and no subscriptions or WebSockets. Introspection is always on and cannot be turned off from
   settings. GraphiQL is served at `GET /graphql` only when `GRAPHQL_IDE` is on, which by default means
@@ -44,8 +46,8 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
   imported after `Bast(...)` is built: the check runs once, over the actions registered by then, so import
   every module that defines actions before (or through) `Bast(...)`, as the `modules=` argument does. A schema built directly (`build_schema`) still
   types such a reference `JSON`.
-- Has-many relation fields load parent by parent (there is no dataloader). The relation-load limit
-  bounds the cost, and nothing finer does.
+- The relation-load limit counts relation fields resolved, not queries, and there is no finer cost
+  analysis.
 
 ## Data and databases
 

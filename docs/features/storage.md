@@ -196,7 +196,7 @@ starts.
 | `s3` | `endpoint` | for a service that is not AWS. It must be `https` (plain `http` only to `localhost`, `127.0.0.1` or `::1`), so credentials never travel in the clear |
 | `s3` | `key`, `secret`, `token` | credentials. Give `key` and `secret` together, or neither to use AWS's standard chain (environment, `~/.aws`, instance and container roles, IRSA, SSO). A `SecretStr` works too |
 | `s3` | `profile` | an `~/.aws` profile for the chain |
-| `s3` | `path_style` | `True` puts the bucket in the URL path (MinIO). Otherwise a custom `endpoint` gets the bucket as a host name prefix, as Spaces and R2 document |
+| `s3` | `path_style` | `True` puts the bucket in the URL path (MinIO, SeaweedFS). Otherwise a custom `endpoint` gets the bucket as a host name prefix, as Spaces and R2 document |
 | `s3` | `timeout` | seconds, for connecting and reading (default 30) |
 | `s3` | `acl` | a canned ACL every upload link signs, such as `"private"` (Spaces, MinIO, Ceph). Unset by default: leave it unset on AWS and R2 |
 | `s3` | `presigned_post` | `True` (default): upload links are presigned POSTs that cap the size. `False` for providers without POST Object (R2): upload links are PUTs of an exact `size` |
@@ -408,8 +408,9 @@ Every download, local or S3, is served so that a stored file cannot run script o
   (so even a file a browser does open runs no script and loads nothing; a PDF is left out because a
   browser's PDF viewer will not show a sandboxed document). A local download opens the file once,
   so a put that replaces it during the download does not change what is sent. S3 links also force
-  `Cache-Control: private, no-store` and `Content-Encoding: identity`. `identity` has been checked
-  on MinIO only, not yet on AWS, R2 or Spaces: if you use one of those, check that a stored
+  `Cache-Control: private, no-store` and `Content-Encoding: identity`. A stored
+  `Content-Encoding: gzip` not reaching the download has been checked on SeaweedFS (CI runs it) and
+  earlier on MinIO, not yet on AWS, R2 or Spaces: if you use one of those, check that a stored
   `Content-Encoding` does not leak into your downloads.
 - Local downloads do not support HTTP `Range` requests: a download is always the whole file.
 - A link does not prove the file exists. A local link to a missing file is a `404` when used.
@@ -426,7 +427,7 @@ An upload link is for one path, one content type and one size limit.
 - **Send exactly the type the link was made for.** The check compares the upload's `Content-Type`
   to the signed one as plain text. A browser or client that adds a charset
   (`text/plain; charset=utf-8` for a link made for `text/plain`) gets `400` from a local link. An S3
-  link has the type signed into it, so S3 itself refuses a different one (`403` on MinIO). Either
+  link has the type signed into it, so S3 itself refuses a different one (`403` on SeaweedFS and MinIO). Either
   way, send exactly the type the link was signed for: set the header from `link.headers` (or the
   `Content-Type` form field from `link.fields`), and do not let the client choose.
 - **No quoted parameters.** A content type may be `type/subtype` or `type/subtype; name=value`,
@@ -476,9 +477,10 @@ so that an upload link cannot make a file public:
   in `config/storage.py` should set `"acl": "private"` too. "Another ACL is refused" holds for POST
   links (the default), whose policy names every field allowed. In PUT mode (`presigned_post=False`)
   the `x-amz-acl` header is signed, but whether Spaces refuses *unsigned* ACL grant headers
-  (`x-amz-grant-read` and the like) added to a PUT is not verified: keep Spaces on POST links. All
-  of this has been checked against MinIO only; behaviour on Spaces itself is not yet verified.
-- **MinIO, Ceph and others that honour ACLs:** set `"acl": "private"`.
+  (`x-amz-grant-read` and the like) added to a PUT is not verified: keep Spaces on POST links. The
+  refusals above were checked on SeaweedFS (CI runs them) and earlier on MinIO; behaviour on Spaces
+  itself is not yet verified.
+- **MinIO, SeaweedFS, Ceph and others that honour ACLs:** set `"acl": "private"`.
 
 ## Organization scoping
 
@@ -565,57 +567,84 @@ anything else you would not want in a log.
 
 Your own logs and your proxy's are another matter: see [Links and lifetimes](#links-and-lifetimes).
 
-## Testing against MinIO
+<a id="testing-against-minio"></a>
 
-MinIO is S3 on your laptop. This is the image CI uses (MinIO's own images are archived, so it is
-pinned by digest):
+## Testing against SeaweedFS
+
+SeaweedFS is S3 on your laptop, and it is the server Bast's own CI runs the S3 tests on. MinIO works
+too (see [Use S3, Spaces or MinIO](../how-to/s3.md)), but its own images are archived, so these
+steps use SeaweedFS, pinned by digest (the image is `chrislusf/seaweedfs:4.56`). The credentials are
+throwaway values, never real ones:
 
 ```sh
-docker run -d --rm --name bast-minio -p 9000:9000 \
-  -e MINIO_ROOT_USER=minioadmin -e MINIO_ROOT_PASSWORD=minioadmin123 \
-  bitnamilegacy/minio@sha256:451fe6858cb770cc9d0e77ba811ce287420f781c7c1b806a386f6896471a349c
-docker exec bast-minio mc alias set local http://localhost:9000 minioadmin minioadmin123
-docker exec bast-minio mc mb local/bast-dev
+docker run -d --rm --name bast-seaweedfs -p 127.0.0.1:8333:8333 \
+  -e AWS_ACCESS_KEY_ID=bastadmin -e AWS_SECRET_ACCESS_KEY=bastadmin-secret \
+  chrislusf/seaweedfs@sha256:01e431db4f26c46be5c9a038e52931e7a067066b4d1fa3cbf08f720481f8466d \
+  server -s3 -dir=/data
 ```
+
+The server can answer before it has loaded the credentials, and a request signed in those first
+seconds fails with an access error. This command returns once they are loaded, or says so if the
+container is gone (then see why with `docker run` without `-d`, as the port may be taken):
+
+```sh
+until docker logs bast-seaweedfs 2>&1 | grep -q "Added admin identity"; do
+  docker container inspect bast-seaweedfs >/dev/null 2>&1 || { echo "bast-seaweedfs is not running"; break; }; sleep 1; done
+```
+
+The first upload after a start can take several seconds, while the server sets up its storage; later
+ones are fast. Bast's disk waits up to 30 s by default (`timeout`), but a client with a shorter timeout
+(httpx's default is 5 s) can give up on that first upload: retry it, or raise the timeout.
+
+There is no bucket to create. With these flags SeaweedFS makes a bucket the first time something is
+put in it, or posted to a link for it. (Bast's own tests turn that off with `-s3.autoCreateBucket=false`,
+so that a missing bucket is an error, as on AWS. Do the same if you want your app to see that error.)
 
 Point a disk at it in `config/storage.py`:
 
 ```python
 disks = {
     "local": {"driver": "local", "root": "storage"},
-    "minio": {
+    "local-s3": {
         "driver": "s3",
         "bucket": "bast-dev",
         "region": "us-east-1",
-        "endpoint": "http://localhost:9000",   # plain http is allowed to localhost only
-        "key": "minioadmin",
-        "secret": "minioadmin123",
+        "endpoint": "http://localhost:8333",   # plain http is allowed to localhost only
+        "key": "bastadmin",
+        "secret": "bastadmin-secret",
         "path_style": True,
     },
 }
 ```
 
-and set `STORAGE_DISK=minio`. Upload links are presigned POSTs, so `max_bytes` is enforced by MinIO
-just as by S3. When you are done, `docker stop bast-minio` removes it (`--rm`).
+and set `STORAGE_DISK=local-s3`. Upload links are presigned POSTs, so `max_bytes` is enforced by the
+server, as by S3. When you are done, `docker stop bast-seaweedfs` removes it (`--rm`), and the files
+with it.
 
-To try the settings-only `spaces` disk against MinIO instead (no `config/storage.py`), point the
-`SPACES_*` settings at it. MinIO answers bucket host names (`bast-dev.localhost:9000`, the virtual-host
-style Spaces uses) only when it is started with `MINIO_DOMAIN`, so the simplest is path style:
+To try the settings-only `spaces` disk against it instead (no `config/storage.py`), point the
+`SPACES_*` settings at it, in path style:
 
 ```sh
 STORAGE_DISK=spaces
-SPACES_KEY=minioadmin
-SPACES_SECRET=minioadmin123
+SPACES_KEY=bastadmin
+SPACES_SECRET=bastadmin-secret
 SPACES_REGION=us-east-1
 SPACES_BUCKET=bast-dev
-SPACES_ENDPOINT=http://localhost:9000     # plain http is allowed to localhost only
-SPACES_PATH_STYLE=true                    # or start MinIO with -e MINIO_DOMAIN=localhost and leave this unset
+SPACES_ENDPOINT=http://localhost:8333     # plain http is allowed to localhost only
+SPACES_PATH_STYLE=true
 ```
 
-The `spaces` disk signs `acl: private` into upload links; MinIO accepts it.
-Bast's own S3 tests run against MinIO the same way: set
-`TEST_S3_URL=http://minioadmin:minioadmin123@127.0.0.1:9000` and run `pytest -m s3`.
-(The credentials here are MinIO's throwaway development defaults, never real ones.)
+The `spaces` disk signs `acl: private` into upload links; SeaweedFS accepts it, and refuses a link
+with another ACL.
+
+To run Bast's own S3 tests (contributors), use the script CI uses; it starts the same image with the
+bucket auto-create off and prints the `TEST_S3_URL` for the tests:
+
+```sh
+eval "$(scripts/test-s3 start)"
+uv run --extra dev pytest -q -m s3
+scripts/test-s3 stop
+```
 
 ## Security considerations
 
@@ -645,8 +674,8 @@ Bast's own S3 tests run against MinIO the same way: set
 - No `Range` requests on local downloads.
 - Upload `Content-Type` is compared exactly; quoted parameters are refused.
 - Every upload link is held to `max_bytes`, at most `UPLOAD_MAX_BYTES`; S3 enforces it at the provider.
-- An ACL signed on Spaces has been checked on MinIO only.
-- `Content-Encoding: identity` on S3 links is verified on MinIO only.
+- An ACL signed on Spaces has been checked on SeaweedFS and earlier on MinIO, not on Spaces itself.
+- A stored `Content-Encoding` not reaching an S3 download has been checked on SeaweedFS and earlier on MinIO, not on AWS, R2 or Spaces.
 - With `organizations` on, `disk()` without an organization is refused in event handlers, scripts and
   door contexts; system contexts and jobs without one get the whole disk.
 - Bast does not resize, scan or transform files, and has no virus scanning or image processing.
@@ -684,7 +713,7 @@ Bast's own S3 tests run against MinIO the same way: set
 | `APP_KEY` | none | signs local links; at least 32 bytes |
 | `SPACES_KEY`, `SPACES_SECRET`, `SPACES_REGION`, `SPACES_BUCKET` | none | the `spaces` disk (`STORAGE_DISK=spaces`, no `config/storage.py`). All four are required |
 | `SPACES_ENDPOINT` | `https://<region>.digitaloceanspaces.com` | the Spaces endpoint, if it is not the usual one |
-| `SPACES_PATH_STYLE` | `false` | put the bucket in the URL path instead of the host name (for MinIO standing in for Spaces, see [Testing against MinIO](#testing-against-minio)) |
+| `SPACES_PATH_STYLE` | `false` | put the bucket in the URL path instead of the host name (for MinIO standing in for Spaces, see [Testing against SeaweedFS](#testing-against-seaweedfs)) |
 | `UPLOAD_MAX_BYTES` | `10485760` | the ceiling of every upload link, on every disk: `upload_link(max_bytes=...)` above it is `ValueError`. Must be above zero (checked at startup) |
 
 ## Related

@@ -177,12 +177,44 @@ def test_the_working_directory_is_a_fresh_empty_temp_dir(runner: ModuleType) -> 
     assert (Path(runner.workdir) / "x.db").exists()
 
 
+def test_a_block_does_not_inherit_the_runners_future_imports(runner: ModuleType) -> None:
+    outcome = runner.run('def f(x: int): pass\nassert f.__annotations__["x"] is int', "page.md:1")
+    assert outcome.status == "passed", outcome.detail
+
+
+def test_the_page_namespace_is_the_main_module(runner: ModuleType) -> None:
+    source = (
+        "from __future__ import annotations\n"
+        "import dataclasses, sys, typing\n"
+        "@dataclasses.dataclass\n"
+        "class Order:\n"
+        "    item: Item\n"
+        "class Item:\n"
+        "    pass\n"
+        "assert typing.get_type_hints(Order)['item'] is Item\n"
+        "assert sys.modules['__main__'].Item is Item\n"
+    )
+    outcome = runner.run(source, "page.md:1")
+    assert outcome.status == "passed", outcome.detail
+
+
+def test_a_failed_block_says_its_names_remain(runner: ModuleType) -> None:
+    outcome = runner.run("x = 1\nraise ValueError('boom')", "page.md:1")
+    assert outcome.status == "failed"
+    assert "ValueError: boom" in outcome.detail
+    assert "names it bound before failing" in outcome.detail
+
+
 def test_the_developers_settings_are_not_inherited(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DATABASE_URL", "sqlite:///leak.db")
     monkeypatch.setenv("BAST_ANYTHING", "1")
+    monkeypatch.setenv("QUEUE_DRIVER", "memory")  # a Bast setting with no stripped prefix
     page = PageRunner(timeout=120)
     try:
-        source = "import os\nassert os.environ.get('DATABASE_URL') is None\nassert 'BAST_ANYTHING' not in os.environ"
+        source = (
+            "import os\nassert os.environ.get('DATABASE_URL') is None\nassert 'BAST_ANYTHING' not in os.environ\n"
+            "assert 'QUEUE_DRIVER' not in os.environ"
+        )
         outcome = page.run(source, "page.md:1")
         assert outcome.status == "passed", outcome.detail
     finally:
@@ -216,6 +248,7 @@ def test_a_hung_block_times_out_and_the_next_runs_in_a_new_child() -> None:
         outcome = page.run("import time\ntime.sleep(30)", "page.md:1")
         assert outcome.status == "failed"
         assert "timed out after 2s" in outcome.detail
+        assert "lost" in outcome.detail
         assert page.run("print(1)", "page.md:5").status == "passed"
     finally:
         page.close()
@@ -243,6 +276,26 @@ def test_close_removes_the_temp_dir_and_is_idempotent() -> None:
 
 
 # --- collection ------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("dist", [[], ["--dist", "worksteal"], ["--dist", "loadgroup"]], ids=["load", "worksteal", "loadgroup"])
+def test_a_pages_blocks_stay_on_one_xdist_worker(tmp_path: Path, dist: list[str]) -> None:
+    for name in ("conftest.py", "examples_runner.py"):
+        (tmp_path / name).write_text((REPO / "docs" / name).read_text())
+    (tmp_path / "pytest.ini").write_text("[pytest]\n")
+    blocks = ["```python\nx0 = 0\n```\n"]
+    blocks += [f"```python\nx{i} = x{i - 1} + 1\n```\n" for i in range(1, 20)]
+    blocks.append("```python\nassert x19 == 19\n```\n")
+    (tmp_path / "page.md").write_text("# Page\n\n" + "\nSome text.\n\n".join(blocks))
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-rs", "-p", "no:cacheprovider", "-n", "2", *dist, "page.md"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    assert result.returncode == 0, result.stdout[-3000:] + result.stderr[-2000:]
+    assert "21 passed" in result.stdout, result.stdout[-3000:]
 
 
 def test_the_main_suite_never_collects_the_docs() -> None:

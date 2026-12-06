@@ -69,6 +69,15 @@ def test_every_mapped_page_exists() -> None:
         assert (ROOT / page).is_file(), page
 
 
+def test_every_mapped_code_path_exists() -> None:
+    for prefix in reminder.FEATURE_PAGES:
+        path = ROOT / prefix
+        if prefix.endswith("/"):
+            assert path.is_dir(), prefix
+        else:
+            assert path.is_file(), prefix
+
+
 def test_main_output_is_exact() -> None:
     code, out = _run("src/bast/jobs/worker.py\n")
     assert code == 0

@@ -62,7 +62,7 @@ jobs:
         continue-on-error: true
         env:
           BASE_REF: ${{ github.base_ref }}
-        run: git diff --name-only "origin/${BASE_REF}...HEAD" | uv run python scripts/docs_reminder.py
+        run: git diff --name-only --no-renames "origin/${BASE_REF}...HEAD" | uv run python scripts/docs_reminder.py
 
   test-sqlite:
     runs-on: ubuntu-latest

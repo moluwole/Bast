@@ -32,6 +32,7 @@ import symtable
 import tempfile
 import threading
 import traceback
+import types
 from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Any, Literal
@@ -49,6 +50,8 @@ CLEAN_ENV_PREFIXES: tuple[str, ...] = (
 )
 
 INCLUDE_MARKER = "--8<--"
+NAMES_LOST = "names earlier blocks of this page defined are lost"
+BOUND_BEFORE_FAILING = "\n(later blocks of this page still see the names it bound before failing)"
 STARTUP_TIMEOUT = 120.0  # starting a child is not the block's time; a loaded machine can be slow
 STDERR_TAIL = 3000
 _WRAPPER = "__block__"
@@ -67,7 +70,9 @@ def classify(source: str, defined: set[str]) -> list[str]:
     """
     if INCLUDE_MARKER in source:
         return ["includes a file (--8<--)"]
-    tree = compile(source, "<block>", "exec", flags=ast.PyCF_ONLY_AST | ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
+    tree = compile(
+        source, "<block>", "exec", flags=ast.PyCF_ONLY_AST | ast.PyCF_ALLOW_TOP_LEVEL_AWAIT, dont_inherit=True
+    )
     assert isinstance(tree, ast.Module)
     reasons = {f"uses {name}" for name in _free_names(source, tree) - defined - _BUILTINS - _MODULE_NAMES}
     reasons |= _import_reasons(tree)
@@ -158,7 +163,11 @@ def child_main() -> None:
     os.dup2(2, 1)
     sys.stdout = sys.stderr
     sys.path[0] = ""  # like `python -c`: the working directory, not docs/
-    namespace: dict[str, Any] = {"__name__": "__main__"}
+    # the page's namespace is a real `__main__` module, so dataclasses, typing.get_type_hints and
+    # pickle find the page's names where they look for them
+    main = types.ModuleType("__main__")
+    sys.modules["__main__"] = main
+    namespace: dict[str, Any] = main.__dict__
 
     def reply(status: str, detail: str) -> None:
         protocol.write(json.dumps({"status": status, "detail": detail}) + "\n")
@@ -186,14 +195,15 @@ def _run_block(source: str, where: str, namespace: dict[str, Any], runner: async
     if reasons:
         return "skipped", "partial example: " + ", ".join(reasons)
     try:
-        code = compile(source, where, "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
+        # dont_inherit: this file's `from __future__ import annotations` must not leak into the page
+        code = compile(source, where, "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT, dont_inherit=True)
         result = eval(code, namespace)  # noqa: S307 - running the docs' own examples is the point
         if code.co_flags & inspect.CO_COROUTINE:
             runner.run(result)
     except BaseException as error:  # noqa: BLE001 - SystemExit from an example is its failure too
         if isinstance(error, KeyboardInterrupt):
             raise
-        return "failed", _format(error)
+        return "failed", _format(error) + BOUND_BEFORE_FAILING
     return "passed", ""
 
 
@@ -248,7 +258,11 @@ class PageRunner:
             line = self._lines.get(timeout=self.timeout)
         except queue.Empty:
             self._stop()
-            return Outcome("failed", f"{where}: timed out after {self.timeout:g}s (the example process was killed)")
+            return Outcome(
+                "failed",
+                f"{where}: timed out after {self.timeout:g}s; the example process was killed and the next "
+                f"block starts a new one, so {NAMES_LOST}",
+            )
         if line is None:
             return self._died()
         answer = json.loads(line)
@@ -274,7 +288,12 @@ class PageRunner:
         self._starts += 1
         self._stderr_path = self._root / f"stderr-{self._starts}.log"
         self._stderr = open(self._stderr_path, "wb")  # noqa: SIM115 - lives as long as the child
-        env = {key: value for key, value in os.environ.items() if not key.startswith(CLEAN_ENV_PREFIXES)}
+        settings = _settings_names()
+        env = {
+            key: value
+            for key, value in os.environ.items()
+            if not key.startswith(CLEAN_ENV_PREFIXES) and key.upper() not in settings
+        }
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         self._lines = queue.Queue()
         self._proc = subprocess.Popen(
@@ -305,7 +324,7 @@ class PageRunner:
         self._stop()
         detail = (
             f"the example process exited (code {code}); the next block starts a new one, "
-            "so names earlier blocks of this page defined are lost"
+            f"so {NAMES_LOST}"
         )
         if tail:
             detail += "\n--- its stderr (last lines) ---\n" + tail
@@ -338,6 +357,15 @@ class PageRunner:
         if self._stderr is not None:
             self._stderr.close()
             self._stderr = None
+
+
+def _settings_names() -> frozenset[str]:
+    """Every environment variable Bast's settings read (`QUEUE_DRIVER`, `APP_URL`, ...)."""
+    try:
+        from bast.settings import Settings
+    except ImportError:  # pragma: no cover - the runner is only used where Bast is installed
+        return frozenset()
+    return frozenset(name.upper() for name in Settings.model_fields)
 
 
 def _pump(stream: IO[str] | None, lines: queue.Queue[str | None]) -> None:

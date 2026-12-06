@@ -18,6 +18,7 @@ from sybil import Example, Sybil
 from sybil.parsers.markdown import CodeBlockParser, SkipParser
 
 ROOT = Path(__file__).resolve().parent.parent
+SPLITS_PAGES = frozenset({"load", "worksteal", "loadgroup"})
 
 
 def _load_runner() -> ModuleType:
@@ -36,9 +37,10 @@ examples_runner = _load_runner()
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_configure(config: pytest.Config) -> None:
-    # A page's blocks share one namespace (one child), so they must stay on one xdist worker:
-    # `-n auto` alone means `--dist load`, which spreads a page's blocks across workers.
-    if getattr(config.option, "dist", None) == "load":
+    # A page's blocks share one namespace (one child), so they must stay on one xdist worker.
+    # `load` (what `-n auto` alone means), `worksteal` and `loadgroup` spread a page's blocks across
+    # workers; `loadfile` keeps each page whole. `loadscope`, `each` and `no` already do.
+    if getattr(config.option, "dist", None) in SPLITS_PAGES:
         config.option.dist = "loadfile"
 
 

@@ -340,7 +340,7 @@ async def test_cors_is_the_first_outermost_feature_middleware(
     app = Bast(
         modules=[BARE], features=[], settings=Settings(cors_allowed_origins=[ORIGIN]), middleware=[Middleware(_Stamp)]
     )
-    assert [entry.cls for entry in app.middleware] == [CorsLayer, CrossSiteGuard, _FeatStamp, _Stamp]
+    assert [entry.cls for entry in app.middleware] == [CorsLayer, _FeatStamp, CrossSiteGuard, _Stamp]
     assert app.middleware[0].doors is None
     assert type(app._asgi) is CorsLayer  # pyright: ignore[reportPrivateUsage]
     async with _client(app) as client:

@@ -43,8 +43,9 @@ the app for migrations):
    `bast.cors.CorsLayer` is the first feature middleware, so the outermost of all: it answers
    preflights (which reach no other middleware) and adds the CORS headers to every response, errors
    included, on every door but `/mcp`. With it off there is no CORS entry. The cross-site guard
-   (`bast.csrf.CrossSiteGuard`, on unless `CSRF_PROTECTION=false`) is the next feature middleware
-   (the first with CORS off), scoped with `doors=` to the REST, GraphQL and storage doors the app
+   (`bast.csrf.CrossSiteGuard`, on unless `CSRF_PROTECTION=false`) is the last, innermost, feature
+   middleware, after the modules' own (so observability measures a refusal and gives it a request
+   id) and outside the app's, scoped with `doors=` to the REST, GraphQL and storage doors the app
    serves: it refuses state-changing requests a browser marks as sent from another site, before
    any action runs. `/mcp` (its own Origin check), `/health` and routes outside the doors are not
    guarded. A refusal still gets CORS headers for an allowed origin.
@@ -131,7 +132,7 @@ class Bast:
     no schedule is read."""
     middleware: tuple[Middleware, ...]
     """The request middleware, outermost first: the features' (`Hooks.middleware`: CORS first when on, then the
-    cross-site guard unless `CSRF_PROTECTION=false`, then the modules' own), then the app's."""
+    modules' own, then the cross-site guard unless `CSRF_PROTECTION=false`), then the app's."""
 
     def __init__(
         self,
@@ -189,9 +190,11 @@ class Bast:
         if csrf is not None:
             # The cross-site guard covers the doors a browser page could spend ambient trust on (REST, GraphQL,
             # storage's signed links); /mcp has its own Origin check, and /health and routes outside the doors
-            # (an OAuth token endpoint, say) are left alone. It goes first, then CORS in front of it, below.
+            # (an OAuth token endpoint, say) are left alone. It is the innermost feature middleware, so the modules'
+            # own (observability's request id, span and duration) see a refusal; CORS, outermost, still puts its
+            # headers on it. The app's own middleware sits inside it and never sees a refused request.
             guarded = served_doors & _GUARDED_DOORS
-            self._hooks.middleware = (Middleware(CrossSiteGuard, doors=guarded, config=csrf), *self._hooks.middleware)
+            self._hooks.middleware = (*self._hooks.middleware, Middleware(CrossSiteGuard, doors=guarded, config=csrf))
         if cors is not None:
             # CORS goes first, outermost, so a preflight is answered before any other middleware sees it
             # and every response gets its headers. Observability's request middleware sits inside it, so a

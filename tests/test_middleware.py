@@ -119,8 +119,9 @@ async def test_feature_middleware_is_outside_the_apps(monkeypatch: pytest.Monkey
     async with client_for(app) as c:
         await c.get("/health")
     assert entered == ["feature", "app"]
-    assert app.middleware[0].cls is CrossSiteGuard  # the built-in feature middleware comes first
-    assert app.middleware[1:] == (Middleware(Tag, name="feature"), Middleware(Tag, name="app"))
+    # the built-in cross-site guard is the innermost feature middleware, outside the app's
+    assert app.middleware[0] == Middleware(Tag, name="feature") and app.middleware[1].cls is CrossSiteGuard
+    assert app.middleware[2:] == (Middleware(Tag, name="app"),)
 
 
 async def test_doors_match_paths_exactly() -> None:

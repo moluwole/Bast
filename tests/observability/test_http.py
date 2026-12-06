@@ -16,7 +16,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
-from bast import Bast, Settings
+from bast import Bast, Middleware, Settings
 from bast import app as bast_app
 from bast.hooks import Hooks
 from bast.logging import ContextFilter, JsonFormatter
@@ -324,7 +324,7 @@ async def test_cors_is_outside_and_answers_preflights_before_the_request_middlew
     origin = "https://app.example.com"
     app = Bast(modules=[APP], features=["observability"], settings=Settings(cors_allowed_origins=[origin]))
     names = [entry.cls.__name__ for entry in app.middleware]
-    assert names[:3] == ["CorsLayer", "CrossSiteGuard", "RequestTelemetry"]
+    assert names == ["CorsLayer", "RequestTelemetry", "CrossSiteGuard"]  # the guard inside, so refusals are measured
     before = count(otel, **{"http.request.method": "OPTIONS"})
     async with client_for(app) as client:
         preflight = await client.options(
@@ -335,3 +335,55 @@ async def test_cors_is_outside_and_answers_preflights_before_the_request_middlew
     assert count(otel, **{"http.request.method": "OPTIONS"}) == before  # the preflight was never measured
     assert plain.headers["x-request-id"] == "cors-1"  # the CORS layer passes the id through
     assert plain.headers["access-control-allow-origin"] == origin
+
+
+async def test_cross_site_refusal_is_observed_like_an_action_403(client: httpx.AsyncClient, otel: Telemetry) -> None:
+    """The cross-site guard sits inside the request middleware: a refusal gets a request id, a SERVER span and a
+    duration point, as an action's 403 does. It is refused before routing, so it has no `http.route`."""
+    forbidden = {"http.request.method": "POST", "http.response.status_code": 403}
+    before = count(otel, **forbidden)
+    denied = await client.post("/api/obs-deny")
+    refused = await client.post(
+        "/api/obs-say", headers={"Origin": "https://evil.example", "Sec-Fetch-Site": "cross-site", "x-request-id": "csrf-1"}
+    )
+    assert denied.status_code == refused.status_code == 403
+    assert refused.json()["error"]["message"] == "Cross-site request refused"
+    assert HEX32.fullmatch(denied.headers["x-request-id"]) and refused.headers["x-request-id"] == "csrf-1"
+    by_id = {(span.attributes or {})["bast.request_id"]: span for span in server_spans(otel)}
+    for request_id in (denied.headers["x-request-id"], "csrf-1"):
+        span = by_id[request_id]
+        assert (span.attributes or {})["http.response.status_code"] == 403
+        assert span.status.status_code != StatusCode.ERROR
+    assert "http.route" not in (by_id["csrf-1"].attributes or {})
+    assert count(otel, **forbidden) == before + 2
+
+
+async def test_cross_site_guard_is_the_innermost_feature_middleware(monkeypatch: pytest.MonkeyPatch) -> None:
+    """CORS outermost, then every module's own request middleware, then the guard, then the app's middleware."""
+
+    class Outer:
+        def __init__(self, app: Any) -> None:
+            self.app = app
+
+        async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+            await self.app(scope, receive, send)
+
+    class Own(Outer):
+        pass
+
+    install = bast_app.install_modules
+
+    def installing(features: frozenset[str], built: Bast) -> Hooks:
+        hooks = install(features, built)
+        hooks.middleware = (*hooks.middleware, Middleware(Outer))
+        return hooks
+
+    monkeypatch.setattr(bast_app, "install_modules", installing)
+    app = Bast(
+        modules=[APP],
+        features=["observability"],
+        settings=Settings(cors_allowed_origins=["https://app.example.com"]),
+        middleware=[Own],
+    )
+    names = [entry.cls.__name__ for entry in app.middleware]
+    assert names == ["CorsLayer", "RequestTelemetry", "Outer", "CrossSiteGuard", "Own"]

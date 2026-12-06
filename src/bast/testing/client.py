@@ -96,7 +96,9 @@ class TestClient:
         self._rest: httpx.AsyncClient | None = None
         self._routes: dict[str, RestRoute] | None = None
         self._rpc_ids = count(1)
-        self._websocket_auth = asyncio.Lock()
+        self._websocket_auth = asyncio.Semaphore(
+            max(1, min(app.settings.realtime_max_pending_per_address, app.settings.realtime_max_pending))
+        )
         """Held from a one-call connection's handshake to its `ready`: the door caps connections waiting for
         `auth` per address (`REALTIME_MAX_PENDING_PER_ADDRESS`), and every test connection is one address."""
 
@@ -228,7 +230,7 @@ class TestClient:
             return await call_tool(self.rest, spec.name, values, self._rpc_id)
         if via == "websocket":
             async with AsyncExitStack() as stack:
-                async with self._root._websocket_auth:  # one waiting for `auth` at a time; the calls still overlap
+                async with self._root._websocket_auth:  # within the door's waiting-for-`auth` cap; the calls overlap
                     socket = await stack.enter_async_context(self.websocket(authenticate=False))
                     answer = await socket.auth(**await self._credential())
                 if answer["type"] != "ready":  # refused at `auth`: the error REST would answer the call with

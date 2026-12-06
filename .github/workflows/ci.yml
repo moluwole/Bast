@@ -327,17 +327,9 @@ jobs:
   test-s3:
     runs-on: ubuntu-latest
     timeout-minutes: 30  # a hang fails the job, not six hours later
-    services:
-      minio:
-        # The last public MinIO build (the project and its official images are archived), pinned by digest.
-        image: bitnamilegacy/minio@sha256:451fe6858cb770cc9d0e77ba811ce287420f781c7c1b806a386f6896471a349c
-        env:
-          MINIO_ROOT_USER: minioadmin
-          MINIO_ROOT_PASSWORD: minioadmin123
-        ports:
-          - 9000:9000
-    env:
-      TEST_S3_URL: http://minioadmin:minioadmin123@127.0.0.1:9000
+    # SeaweedFS is started by a step, not a service container: it needs a command flag
+    # (-s3.autoCreateBucket=false), which service containers cannot take. The image digest and the
+    # throwaway credentials live in scripts/test-s3.
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
@@ -346,15 +338,14 @@ jobs:
           python-version: "3.12"
           enable-cache: true
           cache-dependency-glob: uv.lock
-      - name: Wait for MinIO
-        run: |
-          for _ in $(seq 1 60); do
-            curl -sf http://127.0.0.1:9000/minio/health/live && exit 0
-            sleep 1
-          done
-          echo "MinIO did not become healthy" >&2
-          exit 1
       - run: uv sync --locked --extra dev
+      - name: Start SeaweedFS
+        shell: bash
+        run: |
+          set -eo pipefail
+          line=$(scripts/test-s3 start)
+          line=${line#export }
+          echo "${line//\'/}" >> "$GITHUB_ENV"
       - name: Run the S3 tests (none may fail, error or be skipped)
         shell: bash
         run: |
@@ -371,3 +362,6 @@ jobs:
           print(f"s3 tests: {tests} run, {failures} failed, {errors} errors, {skipped} skipped")
           sys.exit(0 if tests > 0 and failures == 0 and errors == 0 and skipped == 0 else 1)
           PY
+      - name: SeaweedFS logs
+        if: failure()
+        run: docker logs "${BAST_TEST_PREFIX:-bast}-test-s3" || true

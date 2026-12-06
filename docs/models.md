@@ -299,8 +299,9 @@ notes = await notebook.related("notes")     # a list of Note, ordered by id: at 
 ```
 
 In GraphQL, relation fields (`notebook { name }`, `notes { title }`) are available when the target
-model is itself exposed with `get` or `list`. One request may load at most
-`GRAPHQL_MAX_RELATION_LOADS` related records (default 2000).
+model is itself exposed with `get` or `list`. Relations are loaded in batches, so selecting one on
+every item of a list does not cost a query per item. One request may resolve at most
+`GRAPHQL_MAX_RELATION_LOADS` relation fields (default 2000).
 
 `related()` on a has-many returns at most `MAX_PAGE_SIZE` rows (100 by default) and does not
 say when there are more. For a relation that can grow large, page through it with a query instead:

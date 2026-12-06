@@ -151,7 +151,7 @@ The cross-site guard is on by default. See [Refuse cross-site requests (CSRF)](.
 
 | Variable | Type | Default | Used by | Description |
 |---|---|---|---|---|
-| `CSRF_PROTECTION` | true or false | `true` | every app | Refuse state-changing requests to `/api`, `/api/…`, `/graphql` and (with `storage`) `/storage/…` that a browser marks as sent from another origin (a sibling subdomain included), unless they carry `Authorization` or `X-API-Key` or come from a trusted origin. `false` installs no guard |
+| `CSRF_PROTECTION` | true or false | `true` | every app | Refuse state-changing requests to `/api`, `/api/…`, `/graphql` and (with `storage`) `/storage/…` that a browser marks as sent from another origin (a sibling subdomain included), unless they carry a bearer token (`Authorization: Bearer`) or an API key (`X-API-Key`), and the app has a caller step to check it, or come from a trusted origin. `false` installs no guard |
 | `CSRF_TRUSTED_ORIGINS` | list | empty | every app | Extra origins whose pages may send state-changing requests without credentials, in the forms `CORS_ALLOWED_ORIGINS` takes (an exact origin or a `https://*.example.com` pattern). `APP_URL`'s origin and the exact and pattern entries of `CORS_ALLOWED_ORIGINS` are trusted already. The same entries are refused at start-up; a lone `*` is refused too (set `CSRF_PROTECTION=false` instead). Not checked while `CSRF_PROTECTION` is false |
 
 ## Observability

@@ -20,7 +20,10 @@ the [quickstart](docs/quickstart.md) shows.
 **Likelihood of impact: medium.** A cross-site guard is now on by default. It refuses a state-changing
 request (any method but `GET`, `HEAD` and `OPTIONS`) to `/api`, any path under `/api/`, `/graphql` or
 (with `storage`) any path under `/storage/` that a browser marks as sent from another origin, including
-a sibling subdomain of the same site, and that carries no `Authorization` or `X-API-Key` header.
+a sibling subdomain of the same site, and that carries neither a bearer token (`Authorization: Bearer`)
+nor an API key (`X-API-Key`). HTTP authentication a browser adds by itself (`Authorization: Basic`,
+`Digest`, `Negotiate` or `NTLM`) does not exempt a request, and in an app with no caller steps (no `auth`
+feature, no caller step of your own) nothing does.
 Before, such a request reached the action: a plain HTML form on another origin that posts to a public
 action, or a `fetch` with `mode: "no-cors"`. It now gets a `403` with the message
 `Cross-site request refused`, and no action runs.

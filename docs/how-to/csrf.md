@@ -14,8 +14,12 @@ no `Sec-Fetch-Site` relies on it).
 ## When CSRF applies to a Bast app
 
 Bast sets no cookies. It reads credentials only from headers: `Authorization: Bearer` for access tokens
-and personal MCP tokens, and `X-API-Key` for API keys. A browser never adds those headers by itself. So
-a Bast app on its own gives a forged request nothing to spend.
+and personal MCP tokens, and `X-API-Key` for API keys. A browser never adds a bearer token or an API key
+by itself. So a Bast app on its own gives a forged request nothing to spend.
+
+A browser does add one kind of `Authorization` header by itself: HTTP authentication (`Basic`, `Digest`,
+`Negotiate` or `NTLM`), for a site the user signed in to that way, such as an intranet behind a proxy that
+asks for a password. The guard does not count those as credentials.
 
 CORS does not stop a cookie. Bast never sends `Access-Control-Allow-Credentials`, so a page on another
 origin cannot send a cookie-carrying request that needs a preflight, nor read any answer sent with
@@ -27,11 +31,19 @@ An app can still add trust that the browser carries for its user. The guard is t
 1. **A caller step of your own that reads a cookie.** The browser can attach that cookie to a request
    another site's page started.
 2. **An auth proxy in front of the app**, such as oauth2-proxy, whose cookie session becomes an identity
-   header the app trusts.
+   header the app trusts. The guard covers this only if that header is not a credential the guard lets
+   through. If the proxy turns the user's cookie session into an `Authorization: Bearer` or `X-API-Key`
+   header (oauth2-proxy's `pass_authorization_header`, for example), the guard cannot tell that request
+   from an API caller's, and lets it through. Have the proxy pass the identity in a different header, such
+   as `X-Forwarded-User`, read by a caller step of your own, or have the proxy check `Origin` itself.
 3. **An app on `localhost` or an intranet** whose public actions rely on who can reach the network. A
    page on any site, opened by a user on that network, can send requests to it.
 
 If none of these applies, the guard costs you nothing: no request your clients send is refused.
+
+With `CORS_ALLOWED_ORIGINS=*`, every page may send `Authorization` after a preflight. If your own caller
+steps ignore `Authorization`, a page on any site can send a junk bearer token to get past the guard. So
+such an app must not rely on network position (case 3) to protect its actions.
 
 ## What the guard checks
 
@@ -42,10 +54,15 @@ It decides each request in this order, and the first rule that applies wins:
 1. **A safe method** (`GET`, `HEAD` or `OPTIONS`) passes.
 2. **`Origin` or `Sec-Fetch-Site` sent more than once** is refused. Bast does not guess which value is
    meant.
-3. **An `Authorization` or `X-API-Key` header**, with any value, passes. A browser sends one of these to
-   another origin only after CORS approved a preflight, and that request carries no cookies, because Bast
-   never sends `Access-Control-Allow-Credentials`. So bearer and API-key callers keep working, a page on
-   another origin included.
+3. **A bearer token or an API key** passes: an `Authorization` header whose scheme is `Bearer` (in any
+   case) followed by a token, or an `X-API-Key` header with any value. A browser never adds either by
+   itself. It sends one to another origin only after CORS approved a preflight, and that request carries
+   no cookies, because Bast never sends `Access-Control-Allow-Credentials`. So bearer and API-key callers
+   keep working, a page on another origin included. Two exceptions:
+    - HTTP authentication a browser adds by itself, `Authorization: Basic`, `Digest`, `Negotiate` or
+      `NTLM`, does not pass this step. Neither does an `Authorization` header with no token.
+    - In an app with no caller steps, which checks no credential (no `auth` feature and no caller step
+      of your own), nothing passes this step: a credential nobody checks proves nothing.
 4. **A trusted `Origin`** passes. Trusted origins are:
     - the origin of `APP_URL`;
     - an origin that an exact or pattern entry of `CORS_ALLOWED_ORIGINS` matches. A lone `*` there trusts
@@ -218,6 +235,7 @@ content-type: application/json
 | `403` `Cross-site request refused` from a page on another origin, a sibling subdomain included | The page sends no credential header and its origin is not trusted. Add it to `CORS_ALLOWED_ORIGINS` (if it also needs to read responses) or to `CSRF_TRUSTED_ORIGINS`. |
 | `403` `Cross-site request refused` from your own page, in an older browser | The browser sends `Origin` but not `Sec-Fetch-Site`, and `APP_URL` is not your page's origin. Set `APP_URL` to the address the app is served at. |
 | `403` `Cross-site request refused` with `CORS_ALLOWED_ORIGINS=*` | A lone `*` trusts no origin. List the front end's origin in `CORS_ALLOWED_ORIGINS` or `CSRF_TRUSTED_ORIGINS` ([how](#a-front-end-with-cors_allowed_origins)). |
+| `403` `Cross-site request refused` for a page on another origin that sends a bearer token or an API key | The app has no caller steps (no `auth` feature and none of your own), so the guard does not count the header as a credential. Trust the page's origin instead. The same goes for `Authorization: Basic`, `Digest`, `Negotiate` or `NTLM` in any app. |
 | The app stops at start-up with `CSRF_TRUSTED_ORIGINS entry ... is not valid` | An entry is in a form start-up refuses, or is `*`. |
 | `403` `Origin not allowed` from `/mcp` | That is the AI tool door's own check, not this guard. It accepts only the origin of `APP_URL`. |
 

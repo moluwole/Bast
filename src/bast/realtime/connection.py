@@ -30,7 +30,7 @@ from bast.errors import BastError, Busy, PolicyDenied, RateLimitUnavailable, Una
 from bast.hooks import Caller, get_hooks
 from bast.realtime import CloseCode
 from bast.realtime.hub import ActorKey
-from bast.realtime.protocol import Auth, Call, Ping, ProtocolError, Subscribe, Unsubscribe, error, message, parse, result
+from bast.realtime.protocol import Auth, Call, Ping, ProtocolError, Subscribe, error, message, parse, result
 from bast.serialization import dumps
 
 if TYPE_CHECKING:
@@ -80,6 +80,8 @@ class Connection:
         self.headers: Headers = Headers()
         self.caller: Caller = Caller()
         self.key: ActorKey | None = None
+        self.subscriptions: set[str] = set()
+        """The channels this connection receives publications on."""
 
     # --- lifetime ------------------------------------------------------------------------------------
 
@@ -248,8 +250,37 @@ class Connection:
         if isinstance(received, Call):
             await self._call(received)
             return
-        if isinstance(received, Subscribe | Unsubscribe):  # pyright: ignore[reportUnnecessaryIsInstance]
-            self.send(error(received.id, "not_found", "Unknown channel", None))
+        if isinstance(received, Subscribe):
+            await self._subscribe(received)
+            return
+        self.subscriptions.discard(received.channel)
+        self.send(message("unsubscribed", id=received.id, channel=received.channel))
+
+    async def _subscribe(self, request: Subscribe) -> None:
+        """Subscribe to `request.channel` once its check passes (`Realtime.check_subscribe`), within
+        `REALTIME_MAX_SUBSCRIPTIONS`. Subscribing again to a channel already held is answered at once."""
+        channel = request.channel
+        if channel not in self.subscriptions:
+            limit = self._settings.realtime_max_subscriptions
+            if len(self.subscriptions) >= limit:
+                self.send(error(request.id, "bad_request", f"At most {limit} subscriptions per connection", None))
+                return
+            provider = get_hooks().session
+            session: AbstractAsyncContextManager[None] = nullcontext() if provider is None else provider.request()
+            try:
+                async with session:
+                    await self._runtime.check_subscribe(channel, self.caller.actor, self.caller.organization_id)
+            except BastError as exc:
+                self._send_error(request.id, exc, f"subscribe {channel}")
+                return
+            except Exception:
+                logger.exception("Unhandled error subscribing to a realtime channel")
+                self.send(error(request.id, "internal_error", _INTERNAL_MESSAGE, None))
+                return
+            if self.closing:
+                return
+            self.subscriptions.add(channel)
+        self.send(message("subscribed", id=request.id, channel=channel))
 
     async def _call(self, call: Call) -> None:
         """Run `call` as the REST door runs a request (`bast.rest.handle`): one request session (with
@@ -260,6 +291,9 @@ class Connection:
         spec = self._runtime.specs.get(call.action)
         if spec is None:
             self.send(error(call.id, "not_found", "Unknown action", None))
+            return
+        if spec.upload_params:  # files arrive as multipart, which only REST takes
+            self.send(error(call.id, "unsupported_media_type", "This action takes file uploads: call it over REST", None))
             return
         provider = get_hooks().session
         session: AbstractAsyncContextManager[None] = nullcontext() if provider is None else provider.request()

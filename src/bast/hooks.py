@@ -52,6 +52,7 @@ if TYPE_CHECKING:
     from bast.mail.mailers import Mailers
     from bast.middleware import ActionMiddleware, Middleware
     from bast.rate_limits.limiter import Limiter
+    from bast.realtime.runtime import Realtime
     from bast.storage.disks import Disks
 
 
@@ -225,6 +226,7 @@ class Hooks:
     mail: "Mailers | None" = None
     storage: "Disks | None" = None
     rate_limiter: "Limiter | None" = None
+    realtime: "Realtime | None" = None
     routes: tuple["BaseRoute", ...] = ()
     lifespans: tuple[Callable[[], AbstractAsyncContextManager[None]], ...] = ()
     shutdown: tuple[Callable[[], Awaitable[None]], ...] = ()

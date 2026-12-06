@@ -1,0 +1,141 @@
+"""Channels: declared topics (`channel`), record channels (`"<plural>.<id>"`), and publishing to them.
+
+A topic is an exact name declared with a policy, checked with no record when a connection subscribes:
+
+    realtime.channel("alerts", policy="alerts.read")
+
+A record channel exists for every model the app serves a CRUD `get` for: `orders.42` is order 42, and
+subscribing to it needs what `get_order` needs (the record visible in the connection's organization through
+the list scopes, then the `get` policy for it).
+
+Publishing (`publish`, `publish_record`) happens inside a context (an action, a job, `bast.context`) and
+queues an event, so nothing leaves unless its transaction commits. Every channel is per organization: a
+publication reaches only connections in the organization it was published in.
+"""
+
+import re
+from typing import Any, Final
+
+import orjson
+
+from bast._context import current_context
+from bast.errors import ConfigurationError
+from bast.events import register_builtin
+
+PUBLISH_EVENT: Final = "bast.realtime.publish"
+"""The internal event a publication travels as until its transaction commits."""
+
+DEFAULT_EVENT: Final = "published"
+"""A topic publication's `event` when none is given."""
+
+RECORD_CHANNEL: Final = re.compile(r"^([a-z][a-z0-9_]*)\.([0-9]{1,18})$")
+"""A record channel: `<model plural>.<id>`."""
+
+_TOPIC_NAME: Final = re.compile(r"^[a-z][a-z0-9_.:-]{0,199}$")
+_EVENT_NAME: Final = re.compile(r"^[a-z][a-z0-9_.:-]{0,63}$")
+
+_topics: dict[str, str] = {}
+"""Every declared topic's policy, by name."""
+
+
+def channel(name: str, *, policy: str) -> None:
+    """Declare the topic `name`: a connection may subscribe to it when policy `policy` allows its actor (with
+    no record). Declaring it again with the same policy does nothing; with another, ConfigurationError."""
+    if not isinstance(name, str) or not _TOPIC_NAME.match(name):  # pyright: ignore[reportUnnecessaryIsInstance]
+        raise ConfigurationError(
+            f"Invalid channel name {name!r}: lowercase letters, digits and _ . : - , starting with a letter, "
+            "at most 200 characters"
+        )
+    if RECORD_CHANNEL.match(name):
+        raise ConfigurationError(
+            f"{name!r} is a record channel (<plural>.<id>), which every served model has already: declare a "
+            "topic with another name"
+        )
+    declared = _topics.get(name)
+    if declared is not None and declared != policy:
+        raise ConfigurationError(f"Channel {name!r} is already declared, with policy {declared!r}")
+    _topics[name] = policy
+
+
+def topic_policy(name: str) -> str | None:
+    """The policy of the declared topic `name`; None when there is none."""
+    return _topics.get(name)
+
+
+def topic_policies() -> set[str]:
+    """Every declared topic's policy."""
+    return set(_topics.values())
+
+
+def publish(
+    channel: str, data: Any, *, event: str = DEFAULT_EVENT, organization_id: int | None = None
+) -> None:
+    """Send `data` (JSON) to the subscribers of the declared topic `channel` once the current transaction
+    commits, as `event`. It reaches connections in the context's organization, or `organization_id` (for
+    system code acting in none). Needs a context (MissingContextError); without the `realtime` feature it is
+    sent nowhere."""
+    ctx = current_context()
+    if channel not in _topics:
+        raise ConfigurationError(
+            f"Channel {channel!r} is not declared: declare it with realtime.channel({channel!r}, policy=...), "
+            "or publish a record with realtime.publish_record"
+        )
+    _check_event(event)
+    try:
+        orjson.dumps(data)
+    except TypeError as exc:
+        raise ConfigurationError(f"Data published to {channel!r} must be JSON: {exc}") from None
+    organization = organization_id if organization_id is not None else ctx.organization_id
+    ctx.emit(
+        PUBLISH_EVENT,
+        {"kind": "topic", "organization": organization, "channel": channel, "event": event, "data": data},
+    )
+
+
+def publish_record(record: object, *, event: str = "updated", organization_id: int | None = None) -> None:
+    """Tell the subscribers of `record`'s channel (`"<plural>.<id>"`) about it once the current transaction
+    commits, as `event`. The record itself is not sent through the broker: each receiver reads it again, as
+    themselves, and gets it only when their `get` policy and list scopes allow. `event="deleted"` sends only
+    `{"id": ...}`, to whoever is subscribed. The organization is the record's (a tenant model's), else the
+    context's, or `organization_id`."""
+    ctx = current_context()
+    info: Any = getattr(type(record), "__bast__", None)
+    record_id = getattr(record, "id", None)
+    if info is None or not isinstance(record_id, int):
+        raise ConfigurationError("publish_record needs a saved record of a model (one with an id)")
+    _check_event(event)
+    organization = organization_id
+    if organization is None:
+        own = getattr(record, "organization_id", None) if info.tenant else None
+        organization = own if isinstance(own, int) else ctx.organization_id
+    ctx.emit(
+        PUBLISH_EVENT,
+        {
+            "kind": "record",
+            "organization": organization,
+            "channel": f"{info.plural}.{record_id}",
+            "event": event,
+            "model": info.plural,
+            "id": record_id,
+        },
+    )
+
+
+def _check_event(event: str) -> None:
+    if not isinstance(event, str) or not _EVENT_NAME.match(event):  # pyright: ignore[reportUnnecessaryIsInstance]
+        raise ConfigurationError(
+            f"Invalid event name {event!r}: lowercase letters, digits and _ . : - , starting with a letter, "
+            "at most 64 characters"
+        )
+
+
+async def _published(payload: dict[str, Any]) -> None:
+    """After the commit: hand the publication to the app's broker (nothing, without the `realtime` feature)."""
+    from bast.hooks import get_hooks
+
+    runtime = get_hooks().realtime
+    if runtime is not None:
+        await runtime.broker.publish(payload)
+
+
+register_builtin(PUBLISH_EVENT, _published)

@@ -36,4 +36,6 @@ class CloseCode(IntEnum):
     """The caller may no longer act in the organization: a member removed from it."""
 
 
-__all__ = ["PATH", "CloseCode"]
+from bast.realtime.channels import channel, publish, publish_record  # noqa: E402
+
+__all__ = ["PATH", "CloseCode", "channel", "publish", "publish_record"]

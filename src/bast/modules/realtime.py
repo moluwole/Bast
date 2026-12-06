@@ -33,7 +33,12 @@ class RealtimeModule(Module):
         from bast.realtime import PATH
         from bast.realtime.runtime import Realtime
 
+        from bast import policies
+        from bast.realtime.channels import topic_policies
+
+        policies.ensure_registered(topic_policies())
         runtime = Realtime(app.settings, app.specs, cors_config(app.settings))
+        hooks.realtime = runtime
         hooks.routes = (*hooks.routes, WebSocketRoute(PATH, runtime.endpoint))
         hooks.lifespans = (*hooks.lifespans, runtime.lifespan)
 

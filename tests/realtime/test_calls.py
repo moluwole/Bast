@@ -218,3 +218,15 @@ async def test_websocket_door_needs_the_feature(shop: ShopFactory) -> None:
         with pytest.raises((WebSocketRejected, Exception)):
             async with connect(client.app, "/realtime"):
                 pass
+
+
+async def test_an_action_taking_uploads_is_refused(client: TestClient) -> None:
+    import dataclasses
+
+    runtime = client.app._hooks.realtime  # pyright: ignore[reportPrivateUsage]
+    assert runtime is not None
+    spec = runtime.specs["who_am_i"]
+    runtime.specs["who_am_i"] = dataclasses.replace(spec, upload_params={"file": object()})  # pyright: ignore[reportArgumentType]
+    async with client.websocket() as ws:
+        answer = await ws.call("who_am_i")
+    assert answer["error"]["code"] == "unsupported_media_type"

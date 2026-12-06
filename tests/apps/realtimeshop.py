@@ -124,3 +124,73 @@ class Hidden(Action):
 
     async def handle(self, ctx: Context) -> None:
         return None
+
+
+# --- push ----------------------------------------------------------------------------------------
+
+from bast import realtime  # noqa: E402
+
+realtime.channel("alerts", policy="alerts.read")
+realtime.channel("lobby", policy="public")
+
+
+@policy("alerts.read")
+def _read_alerts(actor: Actor, record: Any | None) -> bool:
+    return _is_owner_role(actor)
+
+
+class Announce(Action):
+    """Publish `text` on the alerts channel of the caller's organization."""
+
+    policy = "authenticated"
+
+    async def handle(self, ctx: Context, text: str, fail: bool = False) -> dict[str, Any]:
+        realtime.publish("alerts", {"text": text})
+        if fail:
+            raise RuntimeError("rolled back")
+        return {"ok": True}
+
+
+class Shout(Action):
+    """Publish on the lobby, open to anyone in the organization (and to anonymous connections in none)."""
+
+    policy = "public"
+
+    async def handle(self, ctx: Context, text: str) -> dict[str, Any]:
+        realtime.publish("lobby", {"text": text})
+        return {"ok": True}
+
+
+class Reassign(Action):
+    """Give an order to another owner and tell its subscribers."""
+
+    policy = "shop.admin"
+
+    async def handle(self, ctx: Context, order: Order, owner_id: int) -> Order:
+        order.owner_id = owner_id
+        await order.save()
+        realtime.publish_record(order)
+        return order
+
+
+class Touch(Action):
+    """Tell an order's subscribers it changed (any signed-in caller)."""
+
+    policy = "authenticated"
+
+    async def handle(self, ctx: Context, order_id: int) -> dict[str, Any]:
+        order = await Order.find(order_id)
+        assert order is not None
+        realtime.publish_record(order, event="touched")
+        return {"ok": True}
+
+
+class Cancel(Action):
+    """Delete an order and tell its subscribers."""
+
+    policy = "shop.admin"
+
+    async def handle(self, ctx: Context, order: Order) -> dict[str, Any]:
+        await order.delete()
+        realtime.publish_record(order, event="deleted")
+        return {"ok": True}

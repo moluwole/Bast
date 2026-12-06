@@ -169,3 +169,11 @@ def result(id: str, data: bytes | None) -> bytes:
 def error(id: str | None, code: str, text: str, details: Any) -> bytes:
     """The error answering message `id` (None: one whose id could not be read), in REST's error body."""
     return orjson.dumps({"type": "error", "id": id, "error": {"code": code, "message": text, "details": details}})
+
+
+def push(channel: str, event: str, data: bytes) -> bytes:
+    """A publication on `channel`: `data` is already JSON."""
+    return (
+        b'{"type":"message","channel":' + orjson.dumps(channel) + b',"event":' + orjson.dumps(event)
+        + b',"data":' + data + b"}"
+    )

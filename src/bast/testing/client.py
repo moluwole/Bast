@@ -200,6 +200,9 @@ class TestClient:
         tool, not served): a mistake in the test, not an outcome. `select` is the GraphQL selection, for
         `via="graphql"` only: it replaces the default (the return type's scalar and enum fields, through
         a page's `items`, no relation fields, so `data` matches REST's).
+        `via="websocket"` opens a connection of its own for each call (and closes it), so it counts against
+        `REALTIME_MAX_CONNECTIONS_PER_USER` only while the call runs; hold one with `websocket()` to make
+        many calls on one connection.
         """
         if via not in ALL_DOORS:
             raise ValueError(f"via must be one of {', '.join(ALL_DOORS)}; got {via!r}")

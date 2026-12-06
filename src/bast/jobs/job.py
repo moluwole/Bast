@@ -280,11 +280,14 @@ class _Split:
         """`dumped` revealed and redacted where `python` holds a secret. `value` is the validated value
         `python` was dumped from (`_MISSING` where it is not known)."""
         kind = python.__class__  # its type (`type()` would narrow `python`, `dumped` below, for pyright)
-        if value.__class__ not in _LEAVES and isinstance(value, BaseModel) and self._wholly_serialized(value.__class__):
-            self._check_dumped(value, python)  # dumped through a serializer of the developer's own: it may
-            if _holds_hidden(value, self.plan.by_class, set()):  # reshape anything it holds
-                self.unrevealable = True
-            value = _SERIALIZED
+        while value.__class__ not in _LEAVES and isinstance(value, BaseModel):
+            if self._wholly_serialized(value.__class__):
+                self._check_dumped(value, python)  # dumped through a serializer of the developer's own: it
+                value = _SERIALIZED  # may reshape anything it holds, so nothing below is paired
+            elif isinstance(value, RootModel):  # dumped as its root, whatever the root is
+                value = cast(Any, value).root
+            else:
+                break
         if kind in _LEAVES:  # most of any input: checked first, by exact type, as cheaply as can be
             if type(value) not in _LEAVES:
                 self._check_dumped(value, python)
@@ -319,9 +322,13 @@ class _Split:
         return known
 
     def _check_dumped(self, value: Any, python: Any) -> None:
-        """Refuse a validated value holding more secrets than its dump: a serializer of the developer's
-        own turned one into plain text, so nothing here would know to redact it."""
-        if value is not _MISSING and value is not _SERIALIZED and _held_secrets(value, set()) > _count_secrets(python):
+        """Where the walk cannot pair a validated value with its dump item by item (it dumped as something
+        else, a serializer of the developer's own reshaped it, a key nothing explains), refuse it if it
+        holds more secrets than its dump (one was turned into plain text) or any model with a hidden
+        field set (nothing could say where its value went): fail closed, never left unredacted."""
+        if value is _MISSING or value is _SERIALIZED:
+            return
+        if _held_secrets(value, set()) > _count_secrets(python) or _holds_hidden(value, self.plan.by_class, set()):
             self.unrevealable = True
 
     def _remember(self, text: Any) -> None:
@@ -332,8 +339,8 @@ class _Split:
         """`walk` of a mapping (`source`, from the Python dump) and its JSON dump (`target`, a dict)."""
         if value.__class__ in self.plain and value is not self.root:
             return target, target
-        while isinstance(value, RootModel):  # dumped as its root
-            value = cast(Any, value).root
+        while isinstance(value, RootModel):  # dumped as its root (unwrapped in `walk` too; the root is
+            value = cast(Any, value).root  # passed here directly)
         children, hidden, by_name = self._children(value, source)
         if not by_name and isinstance(value, BaseModel):
             serialized = self.plan.serialized.get(type(value))
@@ -342,16 +349,18 @@ class _Split:
             if serialized:
                 for index, name in enumerate(source):
                     if name in serialized:  # a field with a serializer of the developer's own
-                        child = children[index]
-                        self._check_dumped(child, source[name])
-                        if _holds_hidden(child, self.plan.by_class, set()):  # it may reshape what it dumps
-                            self.unrevealable = True
+                        self._check_dumped(children[index], source[name])  # it may reshape what it dumps
                         children[index] = _SERIALIZED
         if len(source) != len(target) or (not isinstance(value, BaseModel) and not _paired(source, target)):
             # pairing is impossible (keys that collide as JSON text, a serializer's own shape): a secret,
             # or a hidden-named value, below it is refused rather than left unredacted (a model's keys are
             # its field names in both dumps, so only other mappings need the check)
-            if _count_secrets(source) or _held_secrets(value, set()) or _named(source, self.plan.hidden):
+            if (
+                _count_secrets(source)
+                or _held_secrets(value, set())
+                or _holds_hidden(value, self.plan.by_class, set())
+                or _named(source, self.plan.hidden)
+            ):
                 self.unrevealable = True
             return target, target
         full = public = target
@@ -423,8 +432,8 @@ class _Split:
                     aliases.add(name)
             elif name in extra:
                 children.append(extra[name])
-            elif name in cls.__pydantic_computed_fields__:
-                children.append(_MISSING)
+            elif name in cls.__pydantic_computed_fields__:  # its value, computed again, to walk beside its dump
+                children.append(getattr(value, name, _MISSING))
             else:
                 self._check_dumped(value, source)
                 return [_MISSING] * len(source), hidden | self.plan.hidden, True

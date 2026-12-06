@@ -15,8 +15,8 @@ from typing import Annotated, Any
 import httpx
 import pytest
 from pydantic import (
-    BaseModel, PlainSerializer, RootModel, Secret, SecretStr, SerializerFunctionWrapHandler, field_serializer,
-    model_serializer,
+    BaseModel, PlainSerializer, RootModel, Secret, SecretStr, SerializerFunctionWrapHandler, computed_field,
+    field_serializer, model_serializer,
 )  # fmt: skip
 
 from bast import Context, Job
@@ -1171,3 +1171,69 @@ async def test_a_hidden_model_below_a_class_level_serializer_in_an_untyped_place
         await TakesAnything.dispatch(thing=held)
     assert PIN not in str(raised.value)
     assert await nothing_stored()
+
+
+# --- a RootModel in an untyped place is walked through its root, whatever the root holds ------------
+
+
+def _root_holders(held: Any) -> dict[str, Any]:
+    return {
+        "list": RootModel[list[Any]]([held]),
+        "dict": RootModel[dict[str, Any]]({"k": held}),
+        "tuple": RootModel[tuple[Any, ...]]((held,)),
+    }
+
+
+@both_drivers
+@pytest.mark.parametrize("root", ["list", "dict", "tuple"])
+@pytest.mark.parametrize("what", ["hidden-field-model", "secret-str"])
+async def test_a_secret_in_a_root_model_in_an_untyped_place_is_sealed(build: Build, root: str, what: str) -> None:
+    await build()
+    pad_input = shop().PinPadInput
+    held: Any = pad_input(label="door", pin=PIN) if what == "hidden-field-model" else SecretStr(PIN)
+    seen: list[Any] = []
+
+    class TakesAnything(Job):
+        """Record anything."""
+
+        policy = "jobs.anyone"
+
+        async def handle(self, ctx: Context, thing: Any) -> None:
+            seen.append(thing)
+
+    job_id = await TakesAnything.dispatch(thing=_root_holders(held)[root])
+    await assert_nowhere(PIN)
+    envelope = await stored_envelope(job_id)
+    assert envelope.sealed is not None
+    shown = {"label": "door", "pin": "[redacted]"} if what == "hidden-field-model" else "[redacted]"
+    assert envelope.inputs["thing"] == ({"k": shown} if root == "dict" else [shown])
+    assert await run_pending() == 1
+    assert PIN in repr(seen)
+
+
+@both_drivers
+async def test_a_hidden_field_model_a_computed_field_returns_in_an_untyped_place_is_sealed(build: Build) -> None:
+    await build()
+    pad_input = shop().PinPadInput
+
+    class Door(BaseModel):
+        label: str
+
+        @computed_field
+        @property
+        def pad(self) -> Any:
+            return pad_input(label=self.label, pin=PIN)
+
+    class TakesAnything(Job):
+        """Take anything."""
+
+        policy = "jobs.anyone"
+
+        async def handle(self, ctx: Context, thing: Any) -> None:
+            return None
+
+    job_id = await TakesAnything.dispatch(thing=Door(label="door"))
+    await assert_nowhere(PIN)
+    envelope = await stored_envelope(job_id)
+    assert envelope.sealed is not None
+    assert envelope.inputs["thing"] == {"label": "door", "pad": {"label": "door", "pin": "[redacted]"}}

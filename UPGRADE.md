@@ -138,6 +138,18 @@ A page on an origin listed in `CORS_ALLOWED_ORIGINS` (as an exact origin or a pa
 
 See [Refuse cross-site requests (CSRF)](docs/how-to/csrf.md).
 
+### A schedule entry whose cron can never fire stops startup
+
+**Likelihood of impact: very low.** An entry in `config/schedule.py` whose cron names only days of the
+month that its months never have, such as `0 0 30 2 *` (February 30) or `0 0 31 4,6,9,11 *`, now stops
+the app with a `ConfigurationError` naming the entry. Before, the app started and the entry silently never
+queued anything (`panther scheduler` listed its next fire as `-`). A leap day (`0 0 29 2 *`) is still
+accepted, and so is a cron that restricts both the day of the month and the day of the week, since either
+one matching is enough. **If your app still starts after upgrading, there is nothing to do.**
+
+- If it now refuses to start, fix the entry's cron (for the last day of a month, use the 28th, or one
+  entry per month length), or remove the entry.
+
 ### An action input with an unresolvable forward reference stops startup
 
 **Likelihood of impact: low.** `Bast(...)` now refuses to start, with a `ConfigurationError`, when an

@@ -69,7 +69,7 @@ Bast is ahead on both requests/s and p99 in 1 of 9 rows. Every row from rung 3 u
 This is a separate run of rung 6 only; rungs 1 to 5 were not re-run.
 
 <!-- rung6:start -->
-Run on 2026-12-06 at commit `33b5a58` with `python -m bench.ladder.run --runs 3 --duration 15 --connections 64`: the median of 3 measured runs of 15 s per endpoint and app (after a 5 s warm-up), each app under Granian with 1 worker. Ratios are Bast divided by FastAPI: above 1 is better for req/s, below 1 for p99.
+Run on 2026-12-06 at commit `33b5a58` with `python -m bench.ladder.run --runs 3 --duration 15 --connections 64 --rungs 6 --jobs 10000`: the median of 3 measured runs of 15 s per endpoint and app (after a 5 s warm-up), each app under Granian with 1 worker. Ratios are Bast divided by FastAPI: above 1 is better for req/s, below 1 for p99.
 
 | rung | endpoint | Bast req/s | FastAPI req/s | req/s ratio | Bast p99 (ms) | FastAPI p99 (ms) | p99 ratio | Bast ahead (req/s) | Bast ahead (p99) |
 |---|---|---:|---:|---:|---:|---:|---:|:---:|:---:|

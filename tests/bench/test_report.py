@@ -289,6 +289,31 @@ def test_render_jobs_table_survives_a_zero_rival() -> None:
     assert [c.strip() for c in row.strip("|").split("|")] == ["1", "150", "0", "n/a", "no"]
 
 
+def _run_on_line(data: dict[str, Any]) -> str:
+    return next(line for line in report.render(data).splitlines() if line.startswith("Run on "))
+
+
+def test_run_on_line_names_rungs_jobs_and_stretch_from_meta() -> None:
+    data = with_jobs(fixture())
+    data["meta"].update({"rungs": [6], "jobs": 5000, "stretch": True})
+    line = _run_on_line(data)
+    assert "--runs 2 --duration 15 --connections 64 --rungs 6 --jobs 5000 --stretch`" in line
+
+
+def test_run_on_line_omits_absent_keys_all_rungs_and_no_stretch() -> None:
+    plain = _run_on_line(fixture())
+    assert "--runs 2 --duration 15 --connections 64`:" in plain
+    data = fixture()
+    data["meta"].update({"rungs": list(report.common.RUNGS), "stretch": False})
+    assert _run_on_line(data) == plain
+
+
+def test_run_on_line_writes_a_rung_range() -> None:
+    data = fixture()
+    data["meta"]["rungs"] = [2, 3, 4]
+    assert "--rungs 2-4`" in _run_on_line(data)
+
+
 def test_render_without_jobs_has_no_jobs_table() -> None:
     block = report.render(fixture())
     assert "jobs/s" not in block and "celery" not in block.lower()

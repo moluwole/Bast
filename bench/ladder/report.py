@@ -121,6 +121,26 @@ def _header(rival: str) -> list[str]:
     ]
 
 
+def _rungs_flag(rungs: list[int]) -> str:
+    ordered = sorted(rungs)
+    contiguous = ordered == list(range(ordered[0], ordered[-1] + 1))
+    return f"{ordered[0]}-{ordered[-1]}" if contiguous and len(ordered) > 1 else ",".join(map(str, ordered))
+
+
+def _command_flags(meta: Json) -> str:
+    """The `bench.ladder.run` flags beyond --runs/--duration/--connections that `meta` records and that the run was not left at the default for (all rungs; --jobs and --stretch when recorded)."""
+    flags = ""
+    rungs = meta.get("rungs")
+    if rungs and sorted(rungs) != list(common.RUNGS):
+        flags += f" --rungs {_rungs_flag(rungs)}"
+    jobs = meta.get("jobs")
+    if jobs is not None:
+        flags += f" --jobs {jobs}"
+    if meta.get("stretch"):
+        flags += " --stretch"
+    return flags
+
+
 def render(data: Json) -> str:
     """The markdown between the markers."""
     meta: Json = data["meta"]
@@ -134,7 +154,8 @@ def render(data: Json) -> str:
                     noisy.append(f"{name} at rung {rung} {endpoint} ({_non_2xx(app):.1%})")
     lines = [
         f"Run on {meta['date']} at commit `{meta['commit']}` with `python -m bench.ladder.run --runs {meta['runs']} "
-        f"--duration {meta['duration']} --connections {meta['connections']}`: the median of {meta['runs']} measured "
+        f"--duration {meta['duration']} --connections {meta['connections']}"
+        f"{_command_flags(meta)}`: the median of {meta['runs']} measured "
         f"runs of {meta['duration']} s per endpoint and app (after a 5 s warm-up), each app under Granian with 1 "
         "worker. Ratios are Bast divided by FastAPI: above 1 is better for req/s, below 1 for p99.",
         "",

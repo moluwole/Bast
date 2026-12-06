@@ -191,9 +191,18 @@ These bound the shape of a query, not its cost.
 - `GRAPHQL_MAX_ROOT_FIELDS` (20): an operation with more root fields is refused before anything runs
   ([doors](doors.md#limits)).
 
-Each relation field is loaded through `Model.related()` in a context of its own, parent by parent. The
-GraphQL door contains no dataloader, so a query that selects a relation on every item of a list loads it
-once per item. The relation-load limit is the cap on that. This was not measured.
+Relation fields are loaded in batches. Within one root field, a relation selected on every item of a
+list is read with one query per level, not one per item. A query splits only when the keys do not fit in
+one chunk: at most 500 keys for a belongs-to and 50 parents for a has-many. A chunk is smaller when a
+policy scope adds many values of its own, so each query stays under the database's bind-parameter limit
+(2100 on SQL Server). A has-many query returns at most
+`MAX_PAGE_SIZE` records per parent, cut inside the query as for a single parent. How many rows the
+database reads to find them depends on its plan and indexes. The
+relation-load limit still counts relation fields resolved, not queries. Loaders are per root field and
+keep no cache. Relation loads run one at a time within a request. The batching was not benchmarked.
+
+A batch holds the request's one extra connection for the whole batch. So the longest single hold grows,
+while the total time held and the number of checkouts drop. Allow for that hold when you size the pool.
 
 ## Granian
 

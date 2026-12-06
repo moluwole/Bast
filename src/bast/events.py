@@ -1,17 +1,19 @@
 """In-process domain events, delivered after the emitting transaction commits."""
 
 import inspect
+import json
 import logging
 import math
 from collections.abc import Awaitable, Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal, overload
+from typing import TYPE_CHECKING, Any, Final, Literal, overload
 
-from bast.errors import AUDITED_NAME_LENGTH, ConfigurationError
+from bast.errors import AUDITED_NAME_LENGTH, ConfigurationError, InvalidInput
 
 if TYPE_CHECKING:
-    from bast._context import Context
+    from bast._context import Actor, Context
+    from bast.actors import ActorRef
     from bast.jobs.job import Job
 
 logger = logging.getLogger("bast.events")
@@ -44,6 +46,124 @@ _queued: dict[str, list[QueuedHandler]] = {}
 def queued_handlers(name: str) -> list[QueuedHandler]:
     """The queued handlers of the event `name`, in registration order."""
     return list(_queued.get(name, []))
+
+
+QUEUED_EVENT: Final = "bast.events.queued"
+"""The internal event `Context.emit` raises, once per queued handler, to carry a `Delivery`."""
+
+
+@dataclass(frozen=True)
+class Delivery:
+    """One queued handler's share of one emitted event: who emitted it, where, and the encoded payload."""
+
+    handler: QueuedHandler
+    actor: "Actor"
+    organization_id: int | None
+    payload: dict[str, Any]
+    """The payload as `encode_payload` made it: never a model's field values."""
+
+    @property
+    def ref(self) -> "ActorRef":
+        from bast.actors import ref_of  # bast.actors imports bast._context, which imports this module
+
+        return ref_of(self.actor, self.organization_id)
+
+
+def _refuse_value(value: object) -> Any:
+    from bast.models.base import Model
+
+    if isinstance(value, Model):
+        raise TypeError("a model nested inside another value")
+    raise TypeError(f"a {type(value).__name__}")
+
+
+def encode_payload(payload: Any, event: str | None = None) -> dict[str, Any]:
+    """The storable form of an event payload: a saved model becomes `{"model": <class name>, "id": <id>}`
+    (its fields are never copied), anything else must be strict JSON and becomes `{"json": value}`.
+
+    ConfigurationError for an unsaved model, a model nested in a list or dict, or any value JSON cannot
+    carry (a datetime, a set, NaN). The message names the event and the kind of value, never the value.
+    """
+    from bast.models.base import Model
+
+    where = f"the payload of event {event!r}" if event is not None else "an event payload"
+    if isinstance(payload, Model):
+        if getattr(payload, "id", None) is None:  # typed int, but None until the first save
+            raise ConfigurationError(f"{where} is an unsaved {type(payload).__name__}: save it before emitting")
+        return {"model": type(payload).__name__, "id": payload.id}
+    try:
+        text = json.dumps(payload, allow_nan=False, default=_refuse_value)
+    except TypeError as exc:
+        raise ConfigurationError(
+            f"{where} cannot be queued: it holds {exc}. A queued handler's payload is a saved model or plain JSON"
+        ) from None
+    except ValueError:
+        raise ConfigurationError(
+            f"{where} cannot be queued: a {type(payload).__name__} holding NaN, infinity or a circular reference "
+            "is not valid JSON"
+        ) from None
+    return {"json": json.loads(text)}
+
+
+async def decode_payload(encoded: dict[str, Any]) -> Any:
+    """The payload `encode_payload` stored: JSON as it was, a model reloaded in the current context.
+
+    NotFound when the record has gone or is outside the context's organization; ConfigurationError for
+    a model that is no longer registered; InvalidInput for anything that is not an encoded payload.
+    """
+    from bast.models.registry import models
+
+    if set(encoded) == {"json"}:
+        return encoded["json"]
+    if set(encoded) == {"model", "id"}:
+        key, record_id = encoded["model"], encoded["id"]
+        if not isinstance(key, str) or isinstance(record_id, bool) or not isinstance(record_id, int):
+            raise InvalidInput("The queued event's payload is malformed")
+        model = models.get(key)
+        if model is None:
+            raise ConfigurationError(f"A queued event's payload names the unknown model {key!r}")
+        return await model.find_or_fail(record_id)
+    raise InvalidInput("The queued event's payload is malformed")
+
+
+def deliveries(name: str, payload: Any, actor: "Actor", organization_id: int | None) -> list[tuple[str, Delivery]]:
+    """The internal events to raise for `name`: one per queued handler, sharing one encoding of `payload`.
+
+    Empty (and nothing encoded) when the event has no queued handler.
+    """
+    handlers = _queued.get(name)
+    if not handlers:
+        return []
+    encoded = encode_payload(payload, name)
+    return [(QUEUED_EVENT, Delivery(handler, actor, organization_id, encoded)) for handler in handlers]
+
+
+async def _deliver(delivery: Delivery) -> None:
+    """Built-in handler of `QUEUED_EVENT`: hand the delivery to the job queue, or run it here.
+
+    Without jobs the handler runs in a context of its own as the emitter, in the emitter's organization,
+    after the emitting transaction committed; a failure is logged (never the payload) and swallowed, as
+    for a plain handler. Its writes are audited under the handler's job name.
+    """
+    from bast._context import open_context
+    from bast.hooks import get_hooks
+
+    if get_hooks().jobs is not None:
+        raise NotImplementedError("queued handlers with jobs on arrive with bast.jobs.events.enqueue_delivery")
+    label = delivery.handler.job_name
+    try:
+        async with open_context(
+            actor=delivery.actor,
+            org=delivery.organization_id,
+            via="internal",
+            label=label,
+            defer_events=False,
+            read_only=False,
+            audit_writes=True,
+        ) as ctx:
+            await delivery.handler.handler(ctx, await decode_payload(delivery.payload))
+    except Exception:
+        logger.exception("Event handler %s failed for %r", label, delivery.handler.event)
 
 
 @contextmanager
@@ -241,3 +361,6 @@ async def dispatch(events: list[tuple[str, Any]]) -> None:
                 # A functools.partial or callable object has no __qualname__.
                 label = getattr(handler, "__qualname__", None) or repr(handler)
                 logger.exception("Event handler %s failed for %r", label, name)
+
+
+register_builtin(QUEUED_EVENT, _deliver)

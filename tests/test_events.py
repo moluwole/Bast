@@ -1,14 +1,20 @@
 import logging
+from collections.abc import Callable
+from datetime import datetime
+from decimal import Decimal
 from typing import Any
 
 import pytest
 from sqlalchemy import text
 
 from bast import events, on
-from bast._context import context, system
+from bast._context import Context, context, system
+from bast.audit import AuditEntry
+from bast.auth import User
 from bast.database import Database
-from bast.errors import ConfigurationError
-from bast.events import dispatch
+from bast.errors import ConfigurationError, InvalidInput, NotFound
+from bast.events import decode_payload, dispatch, encode_payload
+from tests.support.shop_models import Customer, Order
 
 
 async def test_events_dispatched_after_commit(database: Database) -> None:
@@ -349,3 +355,158 @@ def test_custom_job_name_colliding_with_a_default_name_names_the_fix() -> None:
 
         @on("other", queued=True, job_name="event.e.first")
         async def second(ctx: Any, payload: Any) -> None: ...
+
+
+# --- queued handlers without jobs -----------------------------------------------------------------
+
+
+async def test_queued_handler_runs_after_commit_with_a_context_as_the_emitter(database: Database) -> None:
+    seen: list[tuple[Any, Any, Any]] = []
+
+    @on("order.shipped", queued=True)
+    async def record_it(ctx: Context, payload: Any) -> None:
+        seen.append((ctx.actor, ctx.organization_id, payload))
+
+    emitter = system("emitter")
+    async with context(actor=emitter, org=1) as ctx:
+        ctx.emit("order.shipped", {"n": 1})
+        assert seen == []
+    assert seen == [(emitter, 1, {"n": 1})]
+
+
+async def test_queued_handler_not_run_on_rollback(database: Database) -> None:
+    seen: list[Any] = []
+
+    @on("order.shipped", queued=True)
+    async def record_it(ctx: Context, payload: Any) -> None:
+        seen.append(payload)
+
+    with pytest.raises(RuntimeError):
+        async with context(actor=system("t"), org=1) as ctx:
+            ctx.emit("order.shipped", {"n": 1})
+            raise RuntimeError("boom")
+    assert seen == []
+
+
+async def test_model_payload_is_reloaded_fresh(database: Database) -> None:
+    seen: list[tuple[str, str]] = []
+
+    @on("customer.renamed", queued=True)
+    async def record_it(ctx: Context, payload: Customer) -> None:
+        orders = await Order.query().where(customer_id=payload.id).get()
+        seen.append((payload.name, str(len(orders))))
+
+    async with context(actor=system("t"), org=1) as ctx:
+        customer = Customer(name="Ada", email="ada@example.com")
+        await customer.save()
+        await Order(customer_id=customer.id, total=Decimal("5")).save()
+        ctx.emit("customer.renamed", customer)
+        customer.name = "Ada Lovelace"
+        await customer.save()
+    assert seen == [("Ada Lovelace", "1")]
+
+
+class _Thing:
+    pass
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        pytest.param(lambda: datetime.now(), id="datetime"),
+        pytest.param(lambda: {1}, id="set"),
+        pytest.param(lambda: float("nan"), id="nan"),
+        pytest.param(lambda: {"m": Customer(id=1, name="A", email="a@b.c")}, id="nested model"),
+        pytest.param(lambda: Customer(name="A", email="a@b.c"), id="unsaved model"),
+    ],
+)
+async def test_unencodable_payload_fails_the_action(database: Database, payload: Callable[[], Any]) -> None:
+    seen: list[Any] = []
+
+    @on("order.shipped", queued=True)
+    async def record_it(ctx: Context, payload: Any) -> None:
+        seen.append(payload)
+
+    with pytest.raises(ConfigurationError, match="order.shipped"):
+        async with context(actor=system("t"), org=1) as ctx:
+            await Customer(name="Kept?", email="k@example.com").save()
+            ctx.emit("order.shipped", payload())
+    assert seen == []
+    async with context(actor=system("t"), org=1):
+        assert await Customer.query().get() == []
+
+
+async def test_failing_queued_handler_is_logged_and_others_run(
+    database: Database, caplog: pytest.LogCaptureFixture
+) -> None:
+    ran: list[str] = []
+
+    @on("x", queued=True)
+    async def bad(ctx: Context, payload: Any) -> None:
+        raise ValueError("handler broke")
+
+    @on("x", queued=True)
+    async def good(ctx: Context, payload: Any) -> None:
+        ran.append("good")
+
+    with caplog.at_level(logging.ERROR, logger="bast.events"):
+        async with context(actor=system("t"), org=1) as ctx:
+            ctx.emit("x", {"secret": "hunter2-payload"})
+    assert ran == ["good"]
+    assert "Event handler" in caplog.text and "event.x.bad" in caplog.text
+    assert "hunter2-payload" not in caplog.text
+
+
+async def test_queued_handler_writes_are_audited(database: Database) -> None:
+    @on("customer.welcome", queued=True)
+    async def welcome(ctx: Context, payload: Any) -> None:
+        await Customer(name="Welcomed", email="w@example.com").save()
+
+    emitter = system("emitter")
+    async with context(actor=emitter, org=1, label="emit-block") as ctx:
+        ctx.emit("customer.welcome", {"n": 1})
+    async with context(actor=system("reader"), org=1):
+        found = await AuditEntry.for_current_org().where(action="event.customer.welcome.welcome").get()
+    [entry] = found
+    assert entry.actor_type == "system"
+    assert entry.actor_id == "emitter"
+    assert entry.outcome == "succeeded"
+
+
+async def test_hidden_field_model_payload_is_reloaded_with_the_model(database: Database) -> None:
+    seen: list[Any] = []
+
+    @on("user.signed_up", queued=True)
+    async def record_it(ctx: Context, payload: User) -> None:
+        seen.append((payload.id, payload.email))
+
+    async with context(actor=system("t"), org=None) as ctx:
+        user = User(email="u@example.com", password_hash="hash-value", name="U")
+        await user.save()
+        ctx.emit("user.signed_up", user)
+    assert seen == [(user.id, "u@example.com")]
+    assert encode_payload(user) == {"model": "User", "id": user.id}
+
+
+async def test_emit_without_queued_handlers_appends_only_the_event() -> None:
+    ctx = Context(actor=system("t"), organization_id=None)
+    ctx.emit("nobody.listens", {"a": 1})
+    assert ctx.pending_events == [("nobody.listens", {"a": 1})]
+
+
+def test_encode_and_decode_shapes() -> None:
+    assert encode_payload({"a": [1, None]}) == {"json": {"a": [1, None]}}
+    assert encode_payload(None) == {"json": None}
+
+
+async def test_decode_rejects_anything_else(database: Database) -> None:
+    with pytest.raises(InvalidInput):
+        await decode_payload({"nope": 1})
+    with pytest.raises(InvalidInput):
+        await decode_payload({"json": 1, "model": "x"})
+    async with context(actor=system("t"), org=1):
+        with pytest.raises(ConfigurationError):
+            await decode_payload({"model": "NoSuchModel", "id": 1})
+        with pytest.raises(NotFound):
+            await decode_payload({"model": "Customer", "id": 99999})
+        assert await decode_payload({"json": [1]}) == [1]

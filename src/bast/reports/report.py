@@ -26,7 +26,7 @@ from collections.abc import AsyncIterable, Callable, Coroutine, Iterable, Mappin
 from datetime import UTC, datetime
 from typing import Any, ClassVar, Final, cast
 
-from pydantic import Secret, SecretBytes, SecretStr
+from pydantic import BaseModel, Secret, SecretBytes, SecretStr
 
 from bast._context import Context, current_context
 from bast._naming import snake_case
@@ -56,7 +56,8 @@ class Report(Action, abstract=True):
     - `series`: None for a table of rows; a `Series` to send the values as series along an axis.
     - `max_rows`: the most rows read (1 to 100000); more, and the first `max_rows` are sent with `truncated` set.
     - `cache_ttl`: seconds a result may be reused (1 to 3600), or None not to cache it. Refused on a report
-      with a secret or excluded parameter, whose value the cache key cannot hold.
+      with a secret or excluded parameter, or a model parameter holding one at any depth, whose value the
+      cache key cannot hold.
 
     `query`'s parameters after `ctx` are the report's parameters, with every rule of an action's
     `handle` (a parameter typed as a Model is loaded, org-scoped, and the first one is the record
@@ -251,11 +252,28 @@ def _make_handle(cls: type[Report], query: Callable[..., Any]) -> Callable[..., 
 
 def _lossy_input(spec: ActionSpec) -> str | None:
     """The first input whose JSON form loses its value, so a cache key built from it could not tell
-    two callers' values apart: a secret (dumped as asterisks) or a field excluded from dumps. None if none."""
+    two callers' values apart: a secret (dumped as asterisks) or a field excluded from dumps, either the
+    parameter itself or anywhere inside a model it holds. None if none."""
     for name, field in spec.input_model.model_fields.items():
-        if field.exclude or _is_secret(field.annotation):
+        if field.exclude or _loses_value(field.annotation, set()):
             return name
     return None
+
+
+def _loses_value(annotation: object, seen: set[type[BaseModel]]) -> bool:
+    """Whether a value of type `annotation` dumps without all of itself: a secret, or a model with a
+    secret or excluded field at any depth, looking through unions, `Optional`, `Annotated` and containers.
+    `seen` holds the models already being looked at, so a model that refers to itself ends the search."""
+    if _is_secret(annotation):
+        return True
+    if typing.get_origin(annotation) is not None:
+        return any(_loses_value(arg, seen) for arg in typing.get_args(annotation))
+    if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+        if annotation in seen:
+            return False
+        seen.add(annotation)
+        return any(field.exclude or _loses_value(field.annotation, seen) for field in annotation.model_fields.values())
+    return False
 
 
 def _is_secret(annotation: object) -> bool:

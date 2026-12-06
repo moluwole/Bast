@@ -294,8 +294,10 @@ How it is kept safe:
   or caller never receives another's rows. An absent optional record is its own key.
 - **Only inputs the key can hold.** A parameter typed `SecretStr`, `SecretBytes` or `Secret[...]` (also
   inside `Optional`), or a field marked `exclude=True`, has no value in the key: two callers with different
-  values would share one answer. `cache_ttl` on such a report is refused when the class is defined, with a
-  `ConfigurationError` that names the report and the parameter.
+  values would share one answer. The same goes for a parameter typed as a pydantic model that holds such a
+  field at any depth (directly, in a nested model, in a list or `Optional` of models). `cache_ttl` on such
+  a report is refused when the class is defined, with a `ConfigurationError` that names the report and the
+  parameter.
 - **Only the answer is kept.** An error is raised and nothing is stored, and it is never handed to another
   caller.
 - **One computation per key at a time.** When several requests miss the same key at once, one computes and

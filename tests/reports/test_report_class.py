@@ -7,7 +7,7 @@ from decimal import Decimal
 from typing import Annotated, Any, cast
 
 import pytest
-from pydantic import Field, Secret, SecretBytes, SecretStr
+from pydantic import BaseModel, Field, Secret, SecretBytes, SecretStr
 
 from bast import Context, Settings, actions
 from bast.actions import spec_for
@@ -270,6 +270,98 @@ def test_cache_ttl_is_refused_on_an_input_the_key_cannot_hold(query: Any, param:
     assert "SalesByMonth" in message and "cache_ttl" in message and repr(param) in message
     assert "sales_by_month" not in actions.registry
     declare("Uncached", query=query)  # without cache_ttl the same parameter is fine
+
+
+class Credentials(BaseModel):
+    user: str
+    token: SecretStr
+
+
+class Hidden(BaseModel):
+    shown: str
+    note: str = Field(default="", exclude=True)
+
+
+class Wrapper(BaseModel):
+    label: str
+    credentials: Credentials
+
+
+class Outer(BaseModel):
+    wrapper: Wrapper
+
+
+class Node(BaseModel):
+    """A model that refers to itself, with nothing secret in it."""
+
+    name: str
+    children: list["Node"] = []
+
+
+class SecretNode(BaseModel):
+    """A model that refers to itself, with a secret two levels down."""
+
+    name: str
+    child: "SecretNode | None" = None
+    pins: dict[str, Secret[int]] = {}
+
+
+class Plain(BaseModel):
+    region: str
+    limit: int = 10
+
+
+async def _nested_secret_query(self: Any, ctx: Context, credentials: Credentials) -> list[Any]:
+    return []
+
+
+async def _nested_excluded_query(self: Any, ctx: Context, filters: Hidden) -> list[Any]:
+    return []
+
+
+async def _two_levels_query(self: Any, ctx: Context, outer: Outer) -> list[Any]:
+    return []
+
+
+async def _list_of_models_query(self: Any, ctx: Context, logins: list[Credentials]) -> list[Any]:
+    return []
+
+
+async def _optional_model_query(self: Any, ctx: Context, filters: Hidden | None = None) -> list[Any]:
+    return []
+
+
+async def _recursive_secret_query(self: Any, ctx: Context, tree: SecretNode) -> list[Any]:
+    return []
+
+
+async def _recursive_plain_query(self: Any, ctx: Context, tree: Node, where: Plain, also: Plain | None = None) -> list[Any]:
+    return []
+
+
+NESTED_LOSSY = [
+    ("model with a SecretStr", _nested_secret_query, "credentials"),
+    ("model with an excluded field", _nested_excluded_query, "filters"),
+    ("two levels down", _two_levels_query, "outer"),
+    ("list of models", _list_of_models_query, "logins"),
+    ("Optional model", _optional_model_query, "filters"),
+    ("self-referencing model with a secret", _recursive_secret_query, "tree"),
+]
+
+
+@pytest.mark.parametrize(("query", "param"), [(q, p) for _, q, p in NESTED_LOSSY], ids=[c[0] for c in NESTED_LOSSY])
+def test_cache_ttl_is_refused_on_a_secret_inside_a_model_parameter(query: Any, param: str) -> None:
+    with pytest.raises(ConfigurationError) as caught:
+        declare(query=query, cache_ttl=60)
+    message = str(caught.value)
+    assert "SalesByMonth" in message and "cache_ttl" in message and repr(param) in message
+    assert "sales_by_month" not in actions.registry
+    declare("Uncached", query=query)
+
+
+def test_cache_ttl_is_accepted_on_models_with_nothing_secret_even_self_referencing() -> None:
+    report = declare(query=_recursive_plain_query, cache_ttl=60)
+    assert report.cache_ttl == 60
 
 
 # --- max_rows ceiling ------------------------------------------------------------------------------

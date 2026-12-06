@@ -30,6 +30,47 @@ past it wait their turn inside the request, and none is refused. Two things chan
 - **`GRAPHQL_MAX_CONNECTIONS` above `DATABASE_POOL_SIZE` + `DATABASE_MAX_OVERFLOW` is refused when
   settings load.** Only a value you set yourself can be; the default always fits.
 
+### Every request body is capped at 1 MiB (`REQUEST_MAX_BYTES`)
+
+**Likelihood of impact: medium.** Before, only REST routes whose action takes an `Upload` and multipart
+GraphQL requests had a body cap; every other body was read whole, however large, before the caller was
+known. Now every request body on every door is capped by a new setting, `REQUEST_MAX_BYTES` (default
+`1048576`, 1 MiB). A body over it is refused on its `Content-Length` before a byte is read, or the
+moment a streamed body passes it:
+
+- **REST and GraphQL:** `413` with `{"error": {"code": "too_large", "message": "The request body is larger
+  than allowed (1048576 bytes)", "details": null}}`.
+- **`/mcp`:** `413` with `{"jsonrpc": "2.0", "id": null, "error": {"code": -32600, "message": "Request
+  body too large", "data": {"code": "too_large", "max_bytes": 1048576}}}`. It was `413` with the plain
+  text `Request body too large`, and only past 4 MiB.
+
+What to do:
+
+- **If a client sends JSON bodies over 1 MiB** (bulk imports, large GraphQL variables, long tool
+  arguments), raise `REQUEST_MAX_BYTES`, or send the data as a file (an `Upload`).
+- **`REQUEST_UPLOAD_MAX_BYTES` must now be at least `REQUEST_MAX_BYTES`**, or the app refuses to start
+  with a `ConfigurationError`: an upload route is never stricter than any other.
+  If you lowered `REQUEST_UPLOAD_MAX_BYTES` below 1 MiB, lower `REQUEST_MAX_BYTES` with it.
+- **Your own app middleware and routes are capped too.** A middleware that reads the body, or a route a
+  module adds, gets `REQUEST_MAX_BYTES`; a body over it is answered `413 too_large`.
+- **A JSON body sent to a REST route whose action takes an `Upload` is capped at `REQUEST_MAX_BYTES`**,
+  no longer at `REQUEST_UPLOAD_MAX_BYTES`: it names its files by upload reference, so it is small. Only
+  a multipart body (the file bytes themselves) may be as large as `REQUEST_UPLOAD_MAX_BYTES`.
+- **A multipart body sent to a REST route whose action takes no `Upload`** is still `415`, but is no
+  longer read before it is refused; neither is a body that is neither JSON nor multipart sent to one
+  that does.
+
+An oversized body is refused before the caller is resolved, so it is not audited.
+
+### A DATABASE_URL that names no driver is refused, whatever is installed
+
+**Likelihood of impact: low.** Bast has always refused a `DATABASE_URL` that names no driver, such as
+`postgresql://`, but it relied on SQLAlchemy choosing a synchronous default. With psycopg 3 installed,
+SQLAlchemy chose psycopg for a bare `postgresql://`, and Bast let it through. Bast now refuses a URL that
+names no driver itself, before SQLAlchemy chooses one. **If your URL names a driver
+(`postgresql+asyncpg://` and so on), there is nothing to do.** Otherwise, add the driver the error
+message names.
+
 ### File uploads for actions: a `storage` extra, a 415 and two settings
 
 **Likelihood of impact: low.** Actions can now take files: a parameter typed `Upload`, sent by upload
@@ -170,6 +211,24 @@ does not see the difference, so it writes no migration for it.
   restores `AUTOINCREMENT` but not the counter: an id freed before then can be handed out once.
 
 See [Database notes](docs/features/database.md#database-notes).
+
+### Invitations record who sent them
+
+**Likelihood of impact: medium.** Invitations now record the user who sent them, in a new nullable column,
+`invitations.invited_by_id`. Removing a member now also cancels the unaccepted invitations they sent in
+that organization, to any address, as well as those to their own address.
+
+- Run `panther migration:create` and `panther migration:run` **before** you deploy the new code. Every
+  read of the `invitations` table selects the new column, so inviting, accepting and removing members fail
+  until it exists.
+- Invitations sent before the upgrade have no recorded sender, so removing the person who sent them does
+  not cancel them (only those to that person's own address). They expire within seven days. During that
+  time, when you remove an owner or admin you do not trust, check the `invitations` table for unaccepted
+  rows in the organization and delete the ones you did not expect.
+- An invitation sent with an API key records no sender either, and API keys stay when a member is
+  removed. Revoke the keys a removed manager could have used.
+
+See [Members](docs/features/organizations.md#members).
 
 ### Personal MCP tokens are capped per user
 

@@ -262,6 +262,10 @@ queues a job after the commit. That is why mail is never sent for a rolled-back 
 a job dispatched in an action does not exist if the action fails. Built-in handlers are kept even
 when tests reset the handler registry.
 
+Bast raises some events of its own. Their names are taken: do not emit an event with the same name, or your
+handlers run for both. `member.removed` (raised when an owner or admin
+[removes a member](organizations.md#members)) is one.
+
 ## Security considerations
 
 - **Plain handlers hold no rights.** There is no actor in a plain handler, so nothing checks a policy

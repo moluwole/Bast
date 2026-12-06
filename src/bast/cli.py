@@ -1446,7 +1446,8 @@ async def _reseal_reviewed(job_id: str, *, yes: bool, old_key_stdin: bool, show_
     The job is shown first, then the old key is asked for, once (only if no configured key opens a
     mail job's message or a job's sealed inputs: the mail key and the inputs key are both derived from
     it), then a mail job's recipients and subject. Every refusal leaves the job as it was: not parked,
-    a message or sealed inputs the key given does not open, declined, or the job changed between the
+    a message or sealed inputs the key given does not open, sealed inputs that are not the inputs shown
+    (a forgery: the worker would run with them), declined, or the job changed between the
     read and the write (a compare-and-set on the envelope read, so what is re-signed is what was
     reviewed)."""
     from bast.jobs.envelope import REJECTED, verify

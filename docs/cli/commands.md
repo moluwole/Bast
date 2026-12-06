@@ -894,8 +894,11 @@ it, as [the leak steps](../deployment/configuration.md#a-leaked-key) show.
 A job with secret inputs keeps them encrypted with the leaked key too. Each of them is shown as
 `name=(sealed: not shown)`, with or without `--show-inputs`, and the command asks for the old
 `APP_KEY` the same way. A job that has both a mail message and sealed inputs is asked for the key
-once. After you confirm, the inputs are encrypted again with `APP_KEY`; a key that does not open
-them stops the command, and nothing is changed.
+once. A key that does not open them stops the command, and nothing is changed. The worker runs the
+job with the encrypted inputs, not the ones shown, so before it asks you to confirm the command
+checks that they are the inputs it showed, apart from the secrets. A job whose encrypted inputs say
+anything else was forged, by whoever held the leaked key, to show you one job and run another: it is
+refused, left parked and unchanged. After you confirm, the inputs are encrypted again with `APP_KEY`.
 
 With no terminal, pass the key on standard input with `--old-key-stdin`, so it is never in the
 command line or your shell history, for example

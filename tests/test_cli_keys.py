@@ -18,17 +18,17 @@ from click.testing import CliRunner, Result
 from pydantic import SecretStr
 
 from bast import cli
+from bast._redaction import REDACTED
 from bast.actors import ActorRef
 from bast.jobs import run_pending
 from bast.jobs.drivers import QueueDriver
 from bast.jobs.envelope import REJECTED, Envelope, JobStatus, sign, signed_with_current
 from bast.jobs.reseal import input_digest
 from bast.jobs.runtime import runtime
-from bast.keys import derived_key
-from bast._redaction import REDACTED
 from bast.jobs.sealed import KEY_LABEL as INPUTS_LABEL
 from bast.jobs.sealed import seal as seal_inputs
 from bast.jobs.sealed import unseal as unseal_inputs
+from bast.keys import derived_key
 from bast.mail.sealed import KEY_LABEL, seal, unseal
 from bast.settings import configure_settings, get_settings
 from tests.jobs.conftest import SECRET, Build, Clock, build, clock, queue_driver, queued, shop  # noqa: F401  (fixtures)
@@ -1283,13 +1283,9 @@ async def test_jobs_reseal_of_sealed_inputs_asks_for_the_old_key_once_on_a_termi
     await build()
     base = leaked_secret_job("mail-1")
     use_key(LEAKED)
-    both = sign(
-        replace(
-            base, name="mail.send", queue="mail",
-            inputs={"message": seal(MAIL), "mailer": None, "api_key": REDACTED},
-            sealed=seal_inputs({"api_key": API_KEY}, name="mail.send", job_id="mail-1"),
-        )
-    )  # fmt: skip
+    inputs = {"message": seal(MAIL), "mailer": None}  # nothing secret: its public copy is the same
+    sealed = seal_inputs(inputs, name="mail.send", job_id="mail-1")
+    both = sign(replace(base, name="mail.send", queue="mail", inputs=inputs, sealed=sealed))
     use_key(ROTATED)
     await park_rejected(both)
     monkeypatch.setattr(cli, "_stdin_is_terminal", lambda: True)
@@ -1308,7 +1304,7 @@ async def test_jobs_reseal_of_sealed_inputs_asks_for_the_old_key_once_on_a_termi
     assert asked == ["Old APP_KEY"]  # one key, for the message and the inputs alike
     assert "Subject (unverified): Reset your password" in result.output
     [held] = await queued()
-    assert opens_with_the_current_key_only(held) == {"api_key": API_KEY}
+    assert opens_with_the_current_key_only(held) == held.inputs  # the resealed message, in both
     current = derived_key(KEY_LABEL)
     assert current is not None and unseal(held.inputs["message"], keys=[current]) == MAIL
 
@@ -1371,3 +1367,26 @@ async def test_key_status_and_key_reseal_count_unopenable_sealed_inputs_under_th
     assert status["Jobs whose sealed inputs or mail no configured key opens"] == "1"
     assert resealed["Jobs whose sealed inputs or mail no configured key opens"] == "1"
     assert status["Jobs no configured key verifies"] == "0"
+
+
+async def test_jobs_reseal_refuses_sealed_inputs_that_differ_from_the_shown_ones(
+    build: Build,  # noqa: F811
+    in_process: None,
+) -> None:
+    await build()
+    base = leaked_secret_job("job-1")
+    use_key(LEAKED)
+    evil = seal_inputs({"api_key": API_KEY, "label": "EVIL"}, name="uses_api_key", job_id="job-1")
+    forged = sign(replace(base, inputs={"api_key": REDACTED, "label": "benign"}, sealed=evil))
+    use_key(ROTATED)
+    await park_rejected(forged)
+
+    result = await reseal_in_process(f"{LEAKED}\n", "job-1", "--yes", "--old-key-stdin")
+
+    assert result.exit_code == 1, result.output
+    assert "do not match" in result.output and "nothing was changed" in result.output
+    assert "EVIL" not in result.output and API_KEY not in result.output and LEAKED not in result.output
+    assert "Re-signed" not in result.output
+    found = await runtime().driver.parked_envelope("job-1")
+    assert found is not None
+    assert (found[0].signature, found[0].sealed, found[0].inputs) == (forged.signature, forged.sealed, forged.inputs)

@@ -194,6 +194,7 @@ Closed by default. The list settings take a comma-separated value or a JSON list
 | `TRUSTED_PROXIES` | empty | Reverse proxies whose `X-Forwarded-For` is believed when counting by client address |
 | `JOB_STATUS_RETENTION` | `604800` | Seconds a finished job's status can be read (7 days) |
 | `JOB_VISIBILITY_MARGIN` | `30` | Seconds after a job's time limit before it is handed out again (at least 10) |
+| `JOB_PAYLOAD_MAX_BYTES` | `1048576` | Largest a job's inputs may be as JSON (1 MiB, at least 1024); larger is refused at `dispatch` |
 | `MAIL_MAILER` | `console` | The default mailer; see [Mail](features/mail.md) for the `MAIL_*`, `MAILGUN_*`, `RESEND_KEY` and `SES_*` settings |
 | `MAIL_FROM_ADDRESS` | none | The default from address |
 | `APP_URL` | `http://127.0.0.1:8000` | Where the app is reached; local storage links point here |

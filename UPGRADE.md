@@ -25,7 +25,8 @@ past it wait their turn inside the request, and none is refused. Two things chan
 
 - **At the default, a query's root fields read one after another.** A query with many root fields takes
   longer than before when the server is otherwise idle; under load, other requests keep their
-  connections. To get the old parallelism back for such queries, set `GRAPHQL_MAX_CONNECTIONS` higher.
+  connections. To get the old parallelism back for such queries, set `GRAPHQL_MAX_CONNECTIONS` higher,
+  but below `DATABASE_POOL_SIZE` + `DATABASE_MAX_OVERFLOW`, so one request cannot hold every connection.
 - **`GRAPHQL_MAX_CONNECTIONS` above `DATABASE_POOL_SIZE` + `DATABASE_MAX_OVERFLOW` is refused when
   settings load.** Only a value you set yourself can be; the default always fits.
 

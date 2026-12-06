@@ -79,3 +79,36 @@ async def test_bast_rung6_queues_one_job_per_approve(rung6: tuple[str, dict[str,
             {"order_id": 1},
         ),
     ]
+
+
+async def test_a_denied_approve_queues_nothing(rung6: tuple[str, dict[str, str], httpx.AsyncClient]) -> None:
+    _, tokens, client = rung6
+    headers = {"Authorization": f"Bearer {tokens['clerk']}", "X-Organization": str(common.LIST_ORG)}
+    response = await client.post("/api/orders/1/approve", headers=headers)
+    assert response.status_code == 403
+    assert await run_pending() == 0
+    assert common.NOTIFIED.count == 0
+
+
+async def test_the_job_is_denied_when_the_manager_lost_the_role(
+    rung6: tuple[str, dict[str, str], httpx.AsyncClient],
+) -> None:
+    url, tokens, client = rung6
+    headers = {"Authorization": f"Bearer {tokens['manager']}", "X-Organization": str(common.LIST_ORG)}
+    assert (await client.post("/api/orders/1/approve", headers=headers)).status_code == 200
+    engine = create_async_engine(url)
+    try:
+        async with engine.begin() as conn:
+            await conn.execute(
+                text("DELETE FROM memberships WHERE user_id = :u AND organization_id = :o"),
+                {"u": common.MANAGER_ID, "o": common.LIST_ORG},
+            )
+    finally:
+        await engine.dispose()
+    assert await run_pending() == 1
+    assert common.NOTIFIED.count == 0
+    rows = await audit_rows(url)
+    assert rows[1:] == [DENIED_ROW]
+
+
+DENIED_ROW = ("notify_customer", "denied", "CallerDenied", "user", str(common.MANAGER_ID), "job", 1, common.LIST_ORG, {"order_id": 1})

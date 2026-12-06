@@ -1,5 +1,5 @@
-"""Rung 6: approve an order, emit `order.approved`, and queue `NotifyCustomer` for it (queued only
-once the approve commits: a rolled-back approve queues nothing)."""
+"""Rung 6: approve an order, emit `order.approved`, and queue `NotifyCustomer` for it (Bast queues a job
+dispatched in an action only once the action commits; that is Bast's own contract, tested in Bast's job tests)."""
 
 from bast import Action, Context
 

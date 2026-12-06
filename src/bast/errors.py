@@ -117,6 +117,11 @@ class TooLarge(BastError):
     status = 413
     default_message = "The request body is too large"
 
+    def __init__(self, message: str = "", *, max_bytes: int | None = None) -> None:
+        super().__init__(message)
+        self.max_bytes = max_bytes
+        """The cap the body passed, when known (the MCP door's error data carries it)."""
+
 
 class UnsupportedMediaType(BastError):
     """The action does not take a body of the request's content type (415, `unsupported_media_type`):

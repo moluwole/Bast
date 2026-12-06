@@ -386,7 +386,8 @@ def test_a_finished_run_removes_a_stale_partial_file(tmp_path: Path, monkeypatch
 
 
 def _git(root: Path, *args: str) -> None:
-    run.sh("git", "-C", str(root), *args)
+    # Isolated from the developer's git config: commit signing or hooks there must not break the test.
+    run.sh("git", "-C", str(root), "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", *args)
 
 
 def test_tree_dirty_ignores_the_run_outputs_but_not_other_changes(tmp_path: Path) -> None:

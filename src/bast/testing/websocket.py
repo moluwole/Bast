@@ -109,6 +109,7 @@ async def connect(
     headers: HeaderList | None = None,
     client: tuple[str, int] = ("127.0.0.1", 50000),
     timeout: float = DEFAULT_TIMEOUT,
+    socket: type[TestWebSocket] = TestWebSocket,
 ) -> AsyncGenerator[TestWebSocket]:
     """Open a WebSocket to `app` at `path` (a query string after `?` is split off) with `headers` (a mapping,
     or `(name, value)` pairs for a header sent more than once). An exception the app raises is raised here:
@@ -160,7 +161,7 @@ async def connect(
             raise WebSocketRejected(status=status, body=body)
         if first["type"] != "websocket.accept":
             raise RuntimeError(f"Unexpected ASGI message from the app: {first['type']}")
-        yield TestWebSocket(inbox, outbox, task)
+        yield socket(inbox, outbox, task)
     except BaseException:
         await _stop(task)  # the block's own error wins; the app's, if any, is dropped with it
         raise
@@ -189,6 +190,8 @@ async def _next(task: "asyncio.Task[None]", outbox: "asyncio.Queue[Message]", ti
         return getter.result()
     getter.cancel()
     if task in done:
+        if not outbox.empty():  # its last message, put in the same loop turn as it finished
+            return outbox.get_nowait()
         task.result()  # raises the app's exception
         raise RuntimeError("The app finished without sending another WebSocket message")
     raise TimeoutError(f"The app sent no WebSocket message within {timeout} s")
@@ -197,3 +200,103 @@ async def _next(task: "asyncio.Task[None]", outbox: "asyncio.Queue[Message]", ti
 async def _stop(task: "asyncio.Task[None]") -> None:
     task.cancel()
     await asyncio.gather(task, return_exceptions=True)
+
+
+class RealtimeSocket(TestWebSocket):
+    """A connection to the realtime door (`TestClient.websocket()`), with its messages as calls: `auth`,
+    `call`, `subscribe`, `unsubscribe` and `ping` answer the server's reply to them. Publications (`message`)
+    arriving meanwhile are kept, in order, for `next_message`. `ready` is the `ready` message once authenticated."""
+
+    __test__ = False
+
+    def __init__(
+        self, inbox: "asyncio.Queue[Message]", outbox: "asyncio.Queue[Message]", task: "asyncio.Task[None]"
+    ) -> None:
+        super().__init__(inbox, outbox, task)
+        self.ready: dict[str, Any] = {}
+        self.messages: list[dict[str, Any]] = []
+        """Publications received while waiting for another answer, oldest first."""
+        self._ids = 0
+
+    def _next_id(self, prefix: str) -> str:
+        self._ids += 1
+        return f"{prefix}{self._ids}"
+
+    async def auth(
+        self, *, token: str | None = None, api_key: str | None = None, organization: int | None = None
+    ) -> dict[str, Any]:
+        """Send `auth`; the answer (`ready`, kept as `.ready`, or an `error`)."""
+        sent: dict[str, Any] = {"type": "auth"}
+        for name, value in (("token", token), ("api_key", api_key), ("organization", organization)):
+            if value is not None:
+                sent[name] = value
+        await self.send_json(sent)
+        answer = await self._answer(None)
+        if answer["type"] == "ready":
+            self.ready = answer
+        return answer
+
+    async def call(self, action: str, input: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        """Run `action`; the `result` or `error` message answering it."""
+        id = self._next_id("c")
+        await self.send_json({"type": "call", "id": id, "action": action, "input": dict(input or {})})
+        return await self._answer(id)
+
+    async def subscribe(self, channel: str) -> dict[str, Any]:
+        id = self._next_id("s")
+        await self.send_json({"type": "subscribe", "id": id, "channel": channel})
+        return await self._answer(id)
+
+    async def unsubscribe(self, channel: str) -> dict[str, Any]:
+        id = self._next_id("u")
+        await self.send_json({"type": "unsubscribe", "id": id, "channel": channel})
+        return await self._answer(id)
+
+    async def ping(self, id: str | None = None) -> dict[str, Any]:
+        await self.send_json({"type": "ping"} if id is None else {"type": "ping", "id": id})
+        return await self._answer(id)
+
+    async def next_message(self, *, timeout: float = DEFAULT_TIMEOUT) -> dict[str, Any]:
+        """The next publication (`{"type": "message", ...}`), kept or new; TimeoutError when none comes."""
+        if self.messages:
+            return self.messages.pop(0)
+        while True:
+            received = await self.receive_json(timeout=timeout)
+            if received.get("type") == "message":
+                return received
+            raise AssertionError(f"Expected a publication, got {received!r}")
+
+    async def no_message(self, *, wait: float = 0.1) -> None:
+        """Assert no publication arrives within `wait` seconds."""
+        if self.messages:
+            raise AssertionError(f"Expected no publication, got {self.messages[0]!r}")
+        try:
+            received = await self.receive_json(timeout=wait)
+        except TimeoutError:
+            return
+        raise AssertionError(f"Expected no publication, got {received!r}")
+
+    async def _answer(self, id: str | None) -> dict[str, Any]:
+        while True:
+            received: dict[str, Any] = await self.receive_json()
+            if received.get("type") == "message":
+                self.messages.append(received)
+                continue
+            if received.get("id") == id or (id is None and received.get("type") in ("ready", "error", "pong")):
+                return received
+            raise AssertionError(f"Expected the answer to {id!r}, got {received!r}")
+
+
+@asynccontextmanager
+async def connect_realtime(
+    app: ASGIApp,
+    path: str,
+    *,
+    headers: HeaderList | None = None,
+    client: tuple[str, int] = ("127.0.0.1", 50000),
+    timeout: float = DEFAULT_TIMEOUT,
+) -> AsyncGenerator[RealtimeSocket]:
+    """`connect`, answering a `RealtimeSocket`."""
+    async with connect(app, path, headers=headers, client=client, timeout=timeout, socket=RealtimeSocket) as socket:
+        assert isinstance(socket, RealtimeSocket)
+        yield socket

@@ -1,7 +1,7 @@
 """`TestClient`: an app with its lifespan running, its actions called through any door, and raw HTTP onto it."""
 
-from collections.abc import Mapping
-from contextlib import AsyncExitStack
+from collections.abc import AsyncGenerator, Mapping
+from contextlib import AsyncExitStack, asynccontextmanager
 from itertools import count
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Self
@@ -47,6 +47,7 @@ if TYPE_CHECKING:
     from bast.auth.models import User
     from bast.organizations.models import Organization
     from bast.rest import RestRoute
+    from bast.testing.websocket import RealtimeSocket
 
 
 class _ViewHttp:
@@ -261,6 +262,55 @@ class TestClient:
         is left as given, so a test can send a deliberately bad credential."""
         for name, value in (await self._headers()).items():
             request.headers.setdefault(name, value)
+
+    @asynccontextmanager
+    async def websocket(
+        self,
+        *,
+        authenticate: bool = True,
+        headers: Mapping[str, str] | None = None,
+        client_address: tuple[str, int] = ("127.0.0.1", 50000),
+    ) -> AsyncGenerator["RealtimeSocket"]:
+        """A connection to the realtime door (the `realtime` feature) as this view's caller, through the whole
+        app (its middleware included). With `authenticate` the view's credential and organization are sent in
+        the `auth` message and the `ready` answer is waited for (AssertionError if it is refused); without, the
+        test sends `auth` itself. `headers` are the handshake's (an `Origin`, say): a credential there is
+        ignored by the door, as from any client."""
+        self._refuse_system()
+        self._root._require_running()
+        if "realtime" not in self.app.features:
+            raise LookupError("The websocket door is not served: this app does not have the 'realtime' feature")
+        from bast.realtime import PATH
+        from bast.testing.websocket import connect_realtime
+
+        async with connect_realtime(self.app, PATH, headers=headers, client=client_address) as socket:
+            if authenticate:
+                credential = await self._credential()
+                answer = await socket.auth(**credential)
+                if answer["type"] != "ready":
+                    raise AssertionError(f"The realtime door refused the connection: {answer!r}")
+            yield socket
+
+    async def websocket_token(self) -> str:
+        """The access token this (`as_user`) view sends: what a realtime `auth` message carries."""
+        authorization = (await self._headers()).get("Authorization", "")
+        if not authorization.startswith("Bearer "):
+            raise ValueError("Only an as_user view has an access token")
+        return authorization.removeprefix("Bearer ")
+
+    async def _credential(self) -> dict[str, Any]:
+        """The `auth` message's fields for this view: its token or API key, and its organization."""
+        headers = {name.lower(): value for name, value in (await self._headers()).items()}
+        credential: dict[str, Any] = {}
+        authorization = headers.get("authorization", "")
+        if authorization.startswith("Bearer "):
+            credential["token"] = authorization.removeprefix("Bearer ")
+        if "x-api-key" in headers:
+            credential["api_key"] = headers["x-api-key"]
+        organization = headers.get(self.app.settings.organization_header.lower())
+        if organization is not None and organization.isdigit():
+            credential["organization"] = int(organization)
+        return credential
 
     @property
     def rest(self) -> "httpx.AsyncClient":

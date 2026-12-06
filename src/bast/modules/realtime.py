@@ -27,7 +27,15 @@ class RealtimeModule(Module):
 
     @override
     def install(self, app: "Bast", hooks: Hooks) -> None:
-        pass
+        from starlette.routing import WebSocketRoute
+
+        from bast.cors import cors_config
+        from bast.realtime import PATH
+        from bast.realtime.runtime import Realtime
+
+        runtime = Realtime(app.settings, app.specs, cors_config(app.settings))
+        hooks.routes = (*hooks.routes, WebSocketRoute(PATH, runtime.endpoint))
+        hooks.lifespans = (*hooks.lifespans, runtime.lifespan)
 
 
 MODULE: Final = RealtimeModule(name="realtime", imports=("bast.realtime",), driven_by="REALTIME_BROKER=redis")

@@ -1,0 +1,272 @@
+"""One WebSocket connection to the realtime door, from accept to close.
+
+1. Accept, then wait `REALTIME_AUTH_TIMEOUT` for the first message, which must be `auth`. Its credential
+   becomes the headers REST would see (`Authorization: Bearer`, `X-API-Key`, the organization header), on top
+   of the handshake's own headers minus any credential or organization header the handshake carried: a token
+   only ever arrives in a message, never in the URL or the handshake. The installed caller steps resolve them
+   once now (one request session with `database`), and the connection belongs to that actor and organization
+   for its whole life. A refused credential is answered with REST's error body, then closed (`CloseCode`).
+2. Count the connection against its actor (`Hub.admit`); one too many is closed 4429.
+3. Then read messages one at a time, in order, each within `REALTIME_IDLE_TIMEOUT` of the last.
+
+What the connection sends goes through a queue of `REALTIME_SEND_QUEUE` messages, written by a task of its
+own: a client that reads too slowly to keep it below that is closed 1013 rather than buffered for. A close
+asked for by another task (a re-check, a full queue) stops the reader at once and nothing more is queued;
+messages already queued are written first, then the close frame.
+"""
+
+import asyncio
+import logging
+from typing import TYPE_CHECKING, Any, Final, NoReturn, cast
+
+from pydantic import BaseModel
+from starlette.datastructures import Headers
+from starlette.websockets import WebSocket
+
+from bast.actions import Action, ActionSpec
+from bast.doors import API_KEY_HEADER, error_details, retry_after
+from bast.errors import BastError, Busy, PolicyDenied, RateLimitUnavailable, Unauthenticated
+from bast.hooks import Caller
+from bast.realtime import CloseCode
+from bast.realtime.hub import ActorKey
+from bast.realtime.protocol import Auth, Call, Ping, ProtocolError, Subscribe, Unsubscribe, error, message, parse
+
+if TYPE_CHECKING:
+    from bast.realtime.runtime import Realtime
+
+logger = logging.getLogger("bast.realtime")
+
+_INTERNAL_MESSAGE: Final = "Internal server error"
+_DRAIN_SECONDS: Final = 1.0
+"""How long a closing connection waits for its queued messages to be written before the close frame."""
+
+CONNECT_SPEC: Final = ActionSpec(
+    name="realtime.connect",
+    description="Opening a realtime connection (never run: the caller steps take a spec and ignore it)",
+    action_cls=Action,
+    input_model=BaseModel,
+    output_type=None,
+    record_params={},
+    resource=None,
+    verb="connect",
+    policy="authenticated",
+    mutates=False,
+    audit_reads=False,
+    path=None,
+    internal=True,
+)
+"""The spec the caller steps are given when a connection authenticates: no action runs then, and the steps
+read only the headers. Not public, so the organization header is honoured (ruling R14 is per action)."""
+
+
+class _Stop(Exception):
+    """The reader stops: the client left, or the connection is closing."""
+
+
+class Connection:
+    """One connection (see the module docstring)."""
+
+    def __init__(self, websocket: WebSocket, runtime: "Realtime") -> None:
+        self._ws = websocket
+        self._runtime = runtime
+        self._settings = runtime.settings
+        self._outbox: asyncio.Queue[bytes] = asyncio.Queue(maxsize=self._settings.realtime_send_queue)
+        self._closing: tuple[int, str] | None = None
+        self._close_event = asyncio.Event()
+        self._client_left = False
+        self.client: str | None = websocket.client.host if websocket.client else None
+        self.headers: Headers = Headers()
+        self.caller: Caller = Caller()
+        self.key: ActorKey | None = None
+
+    # --- lifetime ------------------------------------------------------------------------------------
+
+    @property
+    def closing(self) -> bool:
+        return self._closing is not None
+
+    async def serve(self) -> None:
+        await self._ws.accept()
+        writer = asyncio.create_task(self._write())
+        try:
+            await self._authenticate()
+            while True:
+                await self._handle(await self._next(self._settings.realtime_idle_timeout, "Idle for too long"))
+        except _Stop:
+            pass
+        finally:
+            if self.key is not None:
+                self._runtime.hub.remove(self.key, self)
+            await self._finish(writer)
+
+    def close_soon(self, code: int, reason: str) -> None:
+        """Close the connection with `code`: the reader stops at once, and nothing more is queued."""
+        if self._closing is None:
+            self._closing = (code, reason)
+            self._close_event.set()
+
+    def send(self, data: bytes) -> None:
+        """Queue `data` for the client; a full queue closes the connection 1013 (never blocks)."""
+        if self._closing is not None:
+            return
+        try:
+            self._outbox.put_nowait(data)
+        except asyncio.QueueFull:
+            logger.info("A realtime client read too slowly: closed (%d messages waiting)", self._outbox.qsize())
+            self.close_soon(CloseCode.SLOW_CLIENT, "Too slow")
+
+    async def _write(self) -> None:
+        while True:
+            data = await self._outbox.get()
+            try:
+                await self._ws.send_text(data.decode())
+            except Exception:
+                self._client_left = True
+                self._close_event.set()
+                return
+            finally:
+                self._outbox.task_done()
+
+    async def _finish(self, writer: "asyncio.Task[None]") -> None:
+        code, reason = self._closing or (1000, "")
+        if not self._client_left and code != CloseCode.SLOW_CLIENT:
+            try:
+                await asyncio.wait_for(self._outbox.join(), _DRAIN_SECONDS)
+            except TimeoutError:
+                pass
+        writer.cancel()
+        await asyncio.gather(writer, return_exceptions=True)
+        if not self._client_left:
+            try:
+                await self._ws.close(code, reason)
+            except Exception:  # the client left in the meantime
+                pass
+
+    async def _next(self, timeout: float, idle_reason: str) -> str:
+        """The client's next text message, within `timeout`; `_Stop` when the connection ends instead."""
+        receiver = asyncio.ensure_future(self._ws.receive())
+        closer = asyncio.ensure_future(self._close_event.wait())
+        try:
+            done, _ = await asyncio.wait({receiver, closer}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in (receiver, closer):
+                if not task.done():
+                    task.cancel()
+        if receiver not in done:
+            if closer not in done:
+                self.close_soon(CloseCode.TIMEOUT, idle_reason)
+            raise _Stop
+        received = receiver.result()
+        if received["type"] == "websocket.disconnect":
+            self._client_left = True
+            raise _Stop
+        text = received.get("text")
+        if text is None:
+            self.close_soon(CloseCode.BAD_MESSAGE, "Send JSON text frames, not binary")
+            raise _Stop
+        limit = self._settings.realtime_max_message_bytes
+        if len(text) > limit or (len(text) * 4 > limit and len(text.encode()) > limit):
+            self.close_soon(CloseCode.TOO_BIG, "Message too big")
+            raise _Stop
+        return text
+
+    # --- authenticating ------------------------------------------------------------------------------
+
+    async def _authenticate(self) -> None:
+        text = await self._next(self._settings.realtime_auth_timeout, "No auth message in time")
+        try:
+            first = parse(text)
+        except ProtocolError as exc:
+            self._refuse(CloseCode.BAD_MESSAGE, "bad_request", exc.message)
+        if not isinstance(first, Auth):
+            self._refuse(CloseCode.BAD_MESSAGE, "bad_request", "The first message must be auth")
+        headers = self._headers_for(first)
+        try:
+            caller = await self._runtime.resolve(headers)
+        except Unauthenticated as exc:
+            self._refuse(CloseCode.UNAUTHENTICATED, exc.code, exc.message, error_details(exc))
+        except PolicyDenied as exc:
+            self._refuse(CloseCode.FORBIDDEN, exc.code, exc.message, error_details(exc))
+        except BastError as exc:
+            if exc.status >= 500 or isinstance(exc, Busy):
+                self._send_error(None, exc, "realtime.connect")
+                self.close_soon(1011, "Try again")
+                raise _Stop from None
+            self._refuse(CloseCode.BAD_MESSAGE, exc.code, exc.message, error_details(exc))
+        except Exception:
+            logger.exception("Unhandled error authenticating a realtime connection")
+            self.send(error(None, "internal_error", _INTERNAL_MESSAGE, None))
+            self.close_soon(1011, "Internal error")
+            raise _Stop from None
+        key = _actor_key(caller, self.client)
+        if not self._runtime.hub.admit(key, self):
+            self._refuse(CloseCode.TOO_MANY_CONNECTIONS, "too_many_connections", "Too many open connections")
+        self.key, self.caller, self.headers = key, caller, headers
+        actor = caller.actor
+        self.send(message("ready", actor={"type": actor.type, "id": actor.id}, organization=caller.organization_id))
+
+    def _refuse(self, code: int, error_code: str, text: str, details: object = None) -> NoReturn:
+        self.send(error(None, error_code, text, details))
+        self.close_soon(code, text[:100])
+        raise _Stop
+
+    def _headers_for(self, auth: Auth) -> Headers:
+        """The handshake's headers without any credential or organization header, plus the `auth` message's."""
+        stripped = {b"authorization", API_KEY_HEADER.encode(), self._settings.organization_header.lower().encode("latin-1")}
+        raw = [(name, value) for name, value in self._ws.headers.raw if name.lower() not in stripped]
+        if auth.token is not None:
+            raw.append((b"authorization", f"Bearer {auth.token}".encode("latin-1", "replace")))
+        if auth.api_key is not None:
+            raw.append((API_KEY_HEADER.encode(), auth.api_key.encode("latin-1", "replace")))
+        if auth.organization is not None:
+            raw.append((self._settings.organization_header.lower().encode("latin-1"), str(auth.organization).encode()))
+        return Headers(raw=raw)
+
+    # --- messages ------------------------------------------------------------------------------------
+
+    async def _handle(self, text: str) -> None:
+        try:
+            received = parse(text)
+        except ProtocolError as exc:
+            self.send(error(exc.id, "bad_request", exc.message, None))
+            return
+        if isinstance(received, Auth):
+            self.close_soon(CloseCode.BAD_MESSAGE, "Already authenticated")
+            raise _Stop
+        if isinstance(received, Ping):
+            self.send(message("pong", id=received.id))
+            return
+        if isinstance(received, Call):
+            await self._call(received)
+            return
+        if isinstance(received, Subscribe | Unsubscribe):  # pyright: ignore[reportUnnecessaryIsInstance]
+            self.send(error(received.id, "not_found", "Unknown channel", None))
+
+    async def _call(self, call: Call) -> None:
+        self.send(error(call.id, "not_found", "Unknown action", None))
+
+    def _send_error(self, id: str | None, exc: BastError, action: str) -> None:
+        """REST's error body for `exc` (`bast.rest.error_response`'s rules): a server error never shows its
+        message; Busy is answered as it is and logged without a traceback; `retry_after` is in the details."""
+        if isinstance(exc, Busy):
+            if not isinstance(exc, RateLimitUnavailable):
+                logger.warning("Action %s: the database was busy (lock wait timed out)", action)
+            self.send(error(id, exc.code, exc.message, {"retry_after": exc.retry_after}))
+            return
+        if exc.status >= 500:
+            logger.error("Server error in action %s", action, exc_info=exc)
+            self.send(error(id, "internal_error", _INTERNAL_MESSAGE, None))
+            return
+        details = error_details(exc)
+        wait = retry_after(exc)
+        if wait is not None:
+            base = cast(dict[str, Any], details) if isinstance(details, dict) else {}
+            details = {**base, "retry_after": wait}
+        self.send(error(id, exc.code, exc.message, details))
+
+
+def _actor_key(caller: Caller, client: str | None) -> ActorKey:
+    actor = caller.actor
+    if actor.type == "anonymous" or actor.id is None:
+        return ("anonymous", client or "")
+    return (actor.type, actor.id)

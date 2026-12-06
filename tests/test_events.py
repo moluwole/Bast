@@ -622,21 +622,47 @@ def test_payload_past_the_depth_cap_is_refused(shape: str) -> None:
         encode_payload(_nested(101, shape), "e")
 
 
-async def test_each_queued_handler_gets_its_own_copy_of_the_payload(database: Database) -> None:
+async def test_each_queued_handler_gets_its_own_copy_of_the_payload(
+    database: Database, caplog: pytest.LogCaptureFixture
+) -> None:
+    mutated: list[Any] = []
     seen: list[Any] = []
 
     @on("order.shipped", queued=True)
     async def mutate(ctx: Context, payload: Any) -> None:
         payload["lines"].append("added by mutate")
         payload["status"] = "changed"
+        mutated.append(payload)
 
     @on("order.shipped", queued=True)
     async def record_it(ctx: Context, payload: Any) -> None:
         seen.append(payload)
 
-    async with context(actor=system("t"), org=1) as ctx:
-        ctx.emit("order.shipped", {"status": "new", "lines": ["a"]})
+    with caplog.at_level(logging.ERROR, logger="bast.events"):
+        async with context(actor=system("t"), org=1) as ctx:
+            ctx.emit("order.shipped", {"status": "new", "lines": ["a"]})
+    assert mutated == [{"status": "changed", "lines": ["a", "added by mutate"]}]  # the mutation happened
     assert seen == [{"status": "new", "lines": ["a"]}]
+    assert [r for r in caplog.records if r.name == "bast.events" and r.levelno >= logging.ERROR] == []
+
+
+async def test_deferred_events_passed_to_dispatch_unchanged_reach_queued_handlers(database: Database) -> None:
+    """`defer_events=True` leaves `ctx.pending_events` to the caller: the event, then one internal entry per
+    queued handler. Passed to `dispatch` unchanged, they run the queued handler."""
+    seen: list[Any] = []
+
+    @on("order.shipped", queued=True)
+    async def record_it(ctx: Context, payload: Any) -> None:
+        seen.append(payload)
+
+    async with context(actor=system("t"), org=1, defer_events=True) as ctx:
+        ctx.emit("order.shipped", {"n": 1})
+    assert [name for name, _ in ctx.pending_events] == ["order.shipped", QUEUED_EVENT]
+    assert ctx.pending_events[0][1] == {"n": 1}
+    assert seen == []
+
+    await dispatch(ctx.pending_events)
+    assert seen == [{"n": 1}]
 
 
 async def test_queued_handler_of_a_deactivated_emitter_is_skipped_without_jobs(

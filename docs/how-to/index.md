@@ -24,6 +24,8 @@ See [the database feature](../features/database.md).
 - [Protect an action](protect-an-action.md): a policy by role or ownership, a scope, and 401 versus 403 versus 404.
 - [Manage API keys and roles](api-keys-and-roles.md): the first owner, creating, using, listing, revoking and rotating a key.
 - [One action, REST and GraphQL](rest-and-graphql.md): how one action becomes a route and a field.
+- [Call Bast from a browser (CORS)](cors.md): let a front end on another origin read responses.
+- [Refuse cross-site requests (CSRF)](csrf.md): the guard on by default, trusting another origin, and turning it off.
 
 ## Organizations
 

@@ -15,6 +15,28 @@ the [quickstart](docs/quickstart.md) shows.
 
 ## Unreleased
 
+### Cross-site requests without credentials are refused
+
+**Likelihood of impact: low.** A cross-site guard is now on by default. It refuses a state-changing
+request (any method but `GET`, `HEAD` and `OPTIONS`) to the REST, GraphQL and storage doors that a browser
+marks as sent from another site and that carries no `Authorization` or `X-API-Key` header. Before, such a
+request reached the action: a plain HTML form on another site that posts to a public action, or a `fetch`
+with `mode: "no-cors"`. It now gets a `403` with the message `Cross-site request refused`, and no action
+runs.
+
+Servers, CLIs, AI clients, pages on the app's own origin and callers that send a bearer token or an API key
+are unaffected, and so are `/mcp`, `/health` and routes outside the doors. A page on an origin listed in
+`CORS_ALLOWED_ORIGINS` (as an exact origin or a pattern, not `*`) or on `APP_URL`'s origin is trusted.
+
+- **A partner site's pages call your public actions without credentials:** list its origin in
+  `CSRF_TRUSTED_ORIGINS`, such as `CSRF_TRUSTED_ORIGINS=https://partner.example.com`.
+- **You use `CORS_ALLOWED_ORIGINS=*`:** a lone `*` trusts no origin. A page on another site that signs in,
+  registers or uploads to a storage link without credentials is now refused; list its origin in
+  `CSRF_TRUSTED_ORIGINS`.
+- **To keep the old behaviour:** set `CSRF_PROTECTION=false`.
+
+See [Refuse cross-site requests (CSRF)](docs/how-to/csrf.md).
+
 ### SQLite no longer hands out a deleted row's id again
 
 **Likelihood of impact: low.** On SQLite, Bast tables are now created with `AUTOINCREMENT`, so in a table

@@ -81,6 +81,8 @@ functions) around every action a door runs, seeing the caller. Given to `Bast(mi
 action_middleware=...)` or in `config/app.py`, checked when the app is built, served by `panther run`.
 See [Middleware](../features/middleware.md). Built-in CORS, when `CORS_ALLOWED_ORIGINS` is set, is the
 first and outermost feature middleware, outside every other ([CORS](../how-to/cors.md#where-it-runs)).
+The built-in cross-site guard, unless `CSRF_PROTECTION=false`, is the last and innermost feature
+middleware ([CSRF](../how-to/csrf.md#where-it-runs)).
 
 ### Database dialect helpers
 

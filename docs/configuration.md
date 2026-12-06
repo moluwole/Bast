@@ -183,6 +183,15 @@ Closed by default. The list settings take a comma-separated value or a JSON list
 | `CORS_EXPOSED_HEADERS` | `Retry-After` | The response headers a page may read. `*` alone exposes every one |
 | `CORS_MAX_AGE` | `600` | Seconds a browser may cache a preflight answer |
 
+### CSRF
+
+On by default. See [Refuse cross-site requests (CSRF)](how-to/csrf.md).
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `CSRF_PROTECTION` | `true` | Refuse state-changing requests a browser marks as sent from another site. `false` installs no guard |
+| `CSRF_TRUSTED_ORIGINS` | empty | Extra origins whose pages may send state-changing requests without credentials, in the forms `CORS_ALLOWED_ORIGINS` takes. A lone `*` is refused |
+
 ### Jobs, rate limits, mail, storage and GraphQL
 
 | Setting | Default | Meaning |

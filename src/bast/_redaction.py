@@ -1,5 +1,6 @@
-"""Hidden-field redaction of audited inputs: the values of every `field(hidden=True)` of an
-action's models are replaced by `"[redacted]"`, whatever the field is called.
+"""Secret redaction of audited inputs: the values of every `field(hidden=True)` of an action's
+models, and of every input typed as a pydantic secret (`SecretStr`, `SecretBytes`, `Secret[...]`),
+are replaced by `"[redacted]"`, whatever the field is called.
 
 Key-pattern redaction (`bast.audit.redact`) only knows names such as `password` or `token`; a
 hidden field named anything else (`pin_code`) would otherwise reach the audit hook. "The action's
@@ -14,7 +15,9 @@ The kernel imports this module, so it never imports `bast.models` (see `bast._la
 """
 
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, cast
+
+from pydantic.types import _SecretBase  # pyright: ignore[reportPrivateUsage]
 
 from bast._lazy import is_model_class
 
@@ -29,6 +32,13 @@ MODEL_TAG: Final = "__bast_model__"
 
 _cache: dict[int, tuple["ActionSpec", frozenset[str]]] = {}
 """Hidden names by `id(spec)`, holding the spec so its id is never reused while cached."""
+
+_secret_cache: dict[int, tuple["ActionSpec", frozenset[str]]] = {}
+"""Secret names by `id(spec)`, held the same way."""
+
+_FIELD_CONTAINERS: Final = frozenset({"model-fields", "typed-dict", "dataclass-args"})
+"""Core schema kinds that hold named fields; a field's own check stops at these, so a model nested
+in a field is not itself called secret because one of its fields is."""
 
 
 def _hidden_names_of(model: Any) -> set[str]:
@@ -90,6 +100,68 @@ def hidden_field_names(spec: "ActionSpec") -> frozenset[str]:
     return result
 
 
+def _is_secret_type(schema: Any, seen: set[int]) -> bool:
+    """Whether a field's core schema is, or wraps (list, dict, optional, ...), a pydantic secret.
+
+    `SecretStr` and `SecretBytes` carry their class in an `is-instance` node; a generic
+    `Secret[...]` carries none, but is serialised by pydantic's secret serialiser, which marks it."""
+    if id(schema) in seen:
+        return False
+    seen.add(id(schema))
+    if isinstance(schema, Mapping):
+        node = cast("Mapping[str, Any]", schema)
+        if node.get("type") in _FIELD_CONTAINERS:
+            return False
+        cls = node.get("cls")
+        if isinstance(cls, type) and issubclass(cls, _SecretBase):
+            return True
+        if getattr(node.get("function"), "__name__", None) == "_serialize_secret":
+            return True
+        return any(_is_secret_type(value, seen) for value in node.values())
+    if isinstance(schema, list | tuple):
+        return any(_is_secret_type(item, seen) for item in schema)  # pyright: ignore[reportUnknownVariableType]
+    return False
+
+
+def _secret_fields_in(schema: Any, found: set[str], seen: set[int]) -> None:
+    """Add to `found` the name of every field in a core schema whose type is a pydantic secret,
+    at any depth (the same walk as `_models_in`, over the same resolved schema)."""
+    if id(schema) in seen:
+        return
+    seen.add(id(schema))
+    if isinstance(schema, Mapping):
+        node = cast("Mapping[str, Any]", schema)
+        kind = node.get("type")
+        fields = node.get("fields")
+        if kind in ("model-fields", "typed-dict") and isinstance(fields, Mapping):
+            for name, entry in fields.items():  # pyright: ignore[reportUnknownVariableType]
+                if isinstance(name, str) and _is_secret_type(entry, set()):
+                    found.add(name)
+        elif kind == "dataclass-args" and isinstance(fields, list):
+            for entry in fields:  # pyright: ignore[reportUnknownVariableType]
+                name = cast("Mapping[str, Any]", entry).get("name") if isinstance(entry, Mapping) else None
+                if isinstance(name, str) and _is_secret_type(entry, set()):
+                    found.add(name)
+        for value in node.values():
+            _secret_fields_in(value, found, seen)
+    elif isinstance(schema, list | tuple):
+        for item in schema:  # pyright: ignore[reportUnknownVariableType]
+            _secret_fields_in(item, found, seen)
+
+
+def secret_field_names(spec: "ActionSpec") -> frozenset[str]:
+    """The names to redact from an action's inputs: every hidden field of its models plus every
+    field typed as a pydantic secret anywhere in its input model (computed once per spec)."""
+    cached = _secret_cache.get(id(spec))
+    if cached is not None and cached[0] is spec:
+        return cached[1]
+    names = set(hidden_field_names(spec))
+    _secret_fields_in(spec.input_model.__pydantic_core_schema__, names, set())
+    result = frozenset(names)
+    _secret_cache[id(spec)] = (spec, result)
+    return result
+
+
 def _strip(value: Any, names: frozenset[str], seen: frozenset[int]) -> Any:
     """`value` with every key in `names` redacted, through mappings, lists and tuples."""
     if not isinstance(value, Mapping | list | tuple):
@@ -105,9 +177,18 @@ def _strip(value: Any, names: frozenset[str], seen: frozenset[int]) -> Any:
     return [_strip(item, names, seen) for item in value]  # pyright: ignore[reportUnknownVariableType]
 
 
+def redact_secrets(spec: "ActionSpec", inputs: Mapping[str, Any]) -> dict[str, Any]:
+    """A copy of `inputs` with the value of every key named like a secret of the action (see
+    `secret_field_names`), at any depth, replaced by `"[redacted]"`; the caller's inputs are left
+    unchanged."""
+    names = secret_field_names(spec)
+    if not names:
+        return dict(inputs)
+    return _strip(inputs, names, frozenset())
+
+
 def redact_hidden(spec: "ActionSpec", inputs: Mapping[str, Any]) -> dict[str, Any]:
-    """A copy of `inputs` with the value of every key named like a hidden field of the action's
-    models, at any depth, replaced by `"[redacted]"`; the caller's inputs are left unchanged."""
+    """The hidden-field redaction of `inputs` (hidden names only, secret types excluded)."""
     names = hidden_field_names(spec)
     if not names:
         return dict(inputs)

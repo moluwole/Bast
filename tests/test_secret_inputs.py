@@ -1,0 +1,142 @@
+"""Secret names of an action: hidden fields plus every pydantic secret (`SecretStr`, `SecretBytes`,
+`Secret[...]`) in its input model, and the audit entry's redaction of them."""
+
+import dataclasses
+from typing import Any
+
+import pytest
+from pydantic import BaseModel, Secret, SecretBytes, SecretStr
+
+from bast import Action, Context, Model, field, policy, run_action
+from bast._context import Actor
+from bast._redaction import REDACTED, hidden_field_names, redact_secrets, secret_field_names
+from bast.actions import spec_for
+from bast.models import registry as models_registry
+
+
+@pytest.fixture
+def vault() -> Any:
+    class SecretVault(Model):
+        label: str
+        pin_code: str = field(hidden=True, read_only=False)
+
+        class Meta:
+            global_model = True
+            expose = ["create"]
+
+    try:
+        yield SecretVault
+    finally:
+        models_registry.unregister("SecretVault")
+
+
+def test_secret_str_parameter_is_a_secret_name() -> None:
+    class Connect(Action):
+        """Connect with a key."""
+
+        policy = "secrets.connect"
+
+        async def handle(self, ctx: Context, api_key: SecretStr, label: str) -> None:
+            return None
+
+    names = secret_field_names(spec_for(Connect))
+    assert "api_key" in names
+    assert "label" not in names
+
+
+def test_secret_nested_in_a_model_and_list_is_named() -> None:
+    class Credentials(BaseModel):
+        token: SecretBytes
+        owner: str
+
+    class Rotate(Action):
+        """Rotate credentials."""
+
+        policy = "secrets.rotate"
+
+        async def handle(
+            self, ctx: Context, creds: Credentials, keys: list[SecretStr], other: dict[str, Secret[int]]
+        ) -> None:
+            return None
+
+    names = secret_field_names(spec_for(Rotate))
+    assert {"token", "keys", "other"} <= names
+    assert not {"owner", "creds"} & names
+
+
+def test_hidden_names_still_included(vault: Any) -> None:
+    class Keep(Action):
+        """Keep a vault."""
+
+        policy = "secrets.keep"
+
+        async def handle(self, ctx: Context, item: vault, api_key: SecretStr) -> None:
+            return None
+
+    spec = spec_for(Keep)
+    assert "pin_code" in hidden_field_names(spec)
+    assert hidden_field_names(spec) <= secret_field_names(spec)
+    assert "api_key" in secret_field_names(spec)
+
+
+def test_secret_names_are_cached_per_spec() -> None:
+    class Cached(Action):
+        """Cached."""
+
+        policy = "secrets.cached"
+
+        async def handle(self, ctx: Context, api_key: SecretStr) -> None:
+            return None
+
+    spec = spec_for(Cached)
+    assert secret_field_names(spec) is secret_field_names(spec)
+
+
+def test_redact_secrets_replaces_by_name_and_leaves_the_caller_inputs() -> None:
+    class Redact(Action):
+        """Redact."""
+
+        policy = "secrets.redact"
+
+        async def handle(self, ctx: Context, api_key: SecretStr, label: str) -> None:
+            return None
+
+    inputs = {"api_key": "s3cret-value", "label": "x"}
+    assert redact_secrets(spec_for(Redact), inputs) == {"api_key": REDACTED, "label": "x"}
+    assert inputs["api_key"] == "s3cret-value"
+
+
+async def test_audit_entry_redacts_secret_str_input() -> None:
+    from bast.hooks import AuditRecord, get_hooks, install
+
+    class Connect(Action):
+        """Connect with a signing secret under a name no key pattern matches."""
+
+        policy = "secrets.connect_audit"
+
+        async def handle(self, ctx: Context, api_key: SecretStr, label: str, stamp: SecretStr) -> None:
+            return None
+
+    got: list[AuditRecord] = []
+
+    class Sink:
+        async def record(self, entry: AuditRecord) -> None:
+            got.append(entry)
+
+    policy("secrets.connect_audit")(lambda actor, record: True)
+    previous = get_hooks()
+    install(dataclasses.replace(previous, audit=Sink()))
+    try:
+        await run_action(
+            spec_for(Connect),
+            {"api_key": "s3cret-value", "label": "front", "stamp": "odd-name-secret"},
+            actor=Actor(type="user", id="1"),
+            organization_id=None,
+            via="internal",
+        )
+    finally:
+        install(previous)
+    [entry] = got
+    assert entry.outcome == "succeeded"
+    assert entry.inputs == {"api_key": REDACTED, "label": "front", "stamp": REDACTED}
+    assert "s3cret-value" not in repr(entry) and "odd-name-secret" not in repr(entry)

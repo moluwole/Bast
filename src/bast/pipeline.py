@@ -34,7 +34,7 @@ from pydantic import ValidationError
 
 from bast import policies
 from bast._lazy import is_model_instance
-from bast._redaction import redact_hidden
+from bast._redaction import redact_secrets
 from bast.actions import ActionSpec, runs_with
 from bast._context import Actor, Context, Via, open_context
 from bast.errors import BastError, ConfigurationError, FollowUp, InvalidInput, NotFound, PolicyDenied
@@ -435,7 +435,7 @@ async def _write_audit(
             action=spec.name,
             via=via,
             record_id=record_id,
-            inputs=redact_hidden(spec, inputs),
+            inputs=redact_secrets(spec, inputs),
             outcome=outcome,
             error=error,
             credential=credential,

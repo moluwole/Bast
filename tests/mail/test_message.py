@@ -311,7 +311,7 @@ def test_attachment_content_type_is_kept_in_its_canonical_form(content_type: str
 @pytest.mark.parametrize(
     ("content_type", "parsed"),
     [
-        ("application/pdf", ("application", "pdf", {})),
+        ("application/pdf", ("application", "pdf", dict[str, str]())),
         (" text/plain;\tcharset=utf-8 ;", ("text", "plain", {"charset": "utf-8"})),
         ('text/plain; name="a \\"b\\""; charset=utf-8', ("text", "plain", {"name": 'a "b"', "charset": "utf-8"})),
     ],

@@ -68,8 +68,8 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
 - Events are in process and at most once: a crash between the commit and the dispatch loses them, and a
   failing handler is logged and swallowed. A handler registered with `queued=True` runs as a job when
   `jobs` is on, but the event is still lost if the process crashes after the commit and before the queue
-  write (there is no outbox), queued handlers have no ordering, and only `ctx.emit` reaches them
-  ([durable handlers](features/events.md#durable-handlers)).
+  write (there is no outbox), queued handlers have no ordering, and a hand-built
+  `dispatch([(name, payload)])` does not reach them ([durable handlers](features/events.md#durable-handlers)).
 
 ## Auth
 

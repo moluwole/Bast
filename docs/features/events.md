@@ -132,12 +132,15 @@ Options, all of which need `queued=True`:
 |---|---|---|
 | `queue` | `"events"` | the queue the job goes to |
 | `retries` | `3` | how many times a failed attempt is retried |
-| `backoff` | `5.0` | seconds to wait between retries |
+| `backoff` | `5.0` | seconds before the first retry; retry *n* waits `backoff * 2**(n-1)`, up to an hour |
 | `timeout` | `300.0` | seconds before an attempt is cancelled |
 | `job_name` | `event.<event>.<function name>` | the job's name, in the audit log and the job status |
 
 Passing an option without `queued=True` is a `ConfigurationError`, and so is a bad value (see
 [Common errors](#common-errors)). A plain handler and a queued handler can listen to the same event.
+
+`queue`, `retries`, `backoff` and `timeout` apply only with `jobs` on. With `jobs` off the handler runs
+once, in-process, with no time limit and no retries.
 
 **With `jobs` on**, `ctx.emit` raises one internal event for each queued handler. After the commit,
 each is queued as its own job:
@@ -146,13 +149,22 @@ each is queued as its own job:
 - Each handler is its own job. It retries on its own, is parked when it keeps failing, has a status, and
   is audited for every attempt. One handler failing does not touch the others.
 - The job runs as the user who raised the event, in that user's organization. If that user has been
-  deactivated by the time it runs, the job is parked as `denied` and the handler is not called.
+  deactivated, or has lost the membership, by the time it runs, the job is parked as `denied` and the
+  handler is not called.
 - A job is delivered at least once, so write the handler to be safe to run twice.
 
-**With `jobs` off**, the handler runs in-process after the commit, once, in a context opened as the
-emitter, in the emitter's organization. A failure is logged on the `bast.events` logger and swallowed,
+**With `jobs` off**, the emitter is looked up again after the commit. If that user has been deactivated or
+removed, or has lost the membership, the handler is skipped and a WARNING is logged on `bast.events`:
+`Event handler event.order.approved.send_receipt skipped for 'order.approved': Unauthenticated` (or
+`PolicyDenied`). An actor that cannot be checked (an agent) is logged as an error and skipped. Otherwise
+the handler runs in-process after the commit, once, in a context opened as the emitter with the emitter's
+current roles, in the emitter's organization. A failure is logged on the `bast.events` logger and swallowed,
 as for a plain handler, and is not retried. If the handler writes, its context records one audit entry
 under the handler's job name.
+
+A read-only action (`mutates = False`) can still emit an event whose queued handler writes. The handler
+runs as its own job, unlike `Job.dispatch`, which refuses to queue a mutating job from a read-only
+context.
 
 #### The payload
 
@@ -162,9 +174,11 @@ A queued handler's payload is encoded when `ctx.emit` runs, inside the action:
   handler gets that record loaded fresh in its own context, under that organization's tenancy. It is
   never the instance you emitted, so changes you left unsaved are not seen, and its relationships can
   be loaded with `await payload.related(name)`.
+- **Each queued handler gets its own copy** of the payload: a model is reloaded for each, and a JSON
+  payload is copied for each, so one handler changing it does not change what another sees.
 - **Anything else must be plain JSON**: strings, numbers, booleans, `None`, lists, and dicts with
   string keys. No tuples (use a list), no enum members (emit `.value`), no `NaN` or infinity, and
-  nothing nested too deeply. A model inside a list or dict is refused too: emit its id.
+  nothing nested more than 100 lists or dicts deep. A model inside a list or dict is refused too: emit its id.
 - **A payload that is refused** raises `ConfigurationError` from `ctx.emit`. That fails the action and
   rolls it back, so a bad payload is found in the action, not later. The message names the event and the
   kind of value, never the value. An event with no queued handler is not encoded or checked.
@@ -216,7 +230,9 @@ for someone, open a `bast.context(actor=..., org=...)` in the handler and dispat
 ### `defer_events`
 
 `bast.context(defer_events=True)` opens a context whose events are **not** dispatched when the block
-ends. They stay in `ctx.pending_events` for the caller to dispatch (or drop):
+ends. They stay in `ctx.pending_events` for the caller to dispatch (or drop). The list also holds one internal
+`("bast.events.queued", ...)` entry for each queued handler of an event. Pass the list to `dispatch`
+unchanged, so those are delivered too:
 
 ```python
 import bast
@@ -243,13 +259,17 @@ when tests reset the handler registry.
 
 ## Security considerations
 
-- **Handlers hold no rights.** There is no actor in a handler, so nothing checks a policy for you.
-  A handler that opens `bast.context(actor=bast.system(...))` acts with a system actor, which holds
+- **Plain handlers hold no rights.** There is no actor in a plain handler, so nothing checks a policy
+  for you. A queued handler is different: it runs with the emitter's rights, in the emitter's
+  organization. A plain handler that opens `bast.context(actor=bast.system(...))` acts with a system actor, which holds
   every role. Choose the actor on purpose, and never build `org` from request input.
-- **A queued payload is stored in the queue.** It is a job input: signed when `APP_KEY` is set, not
-  encrypted. Keep secrets (tokens, passwords) out of JSON payloads. A model payload holds only its id.
+- **A queued JSON payload is stored in the queue and the audit log.** It is a job input: signed when
+  `APP_KEY` is set, not encrypted, and written to the audit log on every attempt. Keys such as `token`
+  and `password` are redacted by name, but a secret under any other key is not. Keep secrets out of JSON
+  payloads, or emit a model: a model payload holds only its id.
 - **A queued handler runs as the user who raised the event**, with that user's roles and organization,
-  and a user deactivated since gets the job parked as `denied`. Its policy check is allow-all because
+  and a user deactivated since is refused: with `jobs` on the job is parked as `denied`; with `jobs`
+  off the handler is skipped and a warning is logged. Its policy check is allow-all because
   only code queues it.
 - **Do not trust the payload's secrets to the log.** A failing handler is logged with its traceback,
   and a traceback can show values. Keep tokens and passwords out of event payloads.
@@ -271,8 +291,8 @@ when tests reset the handler registry.
   queue write, the event is lost. There is no outbox, the same as `Job.dispatch`.
 - **No ordering for queued handlers.** There is no order between queued handlers, or between them and
   plain handlers.
-- **Only `ctx.emit` reaches queued handlers.** A direct `bast.events.dispatch` call runs plain handlers
-  only.
+- **Queued handlers are reached through `ctx.emit`.** A hand-built `bast.events.dispatch([(name, payload)])`
+  runs plain handlers only. Pass `ctx.pending_events` unchanged to reach queued ones.
 - **Async only.** Registering a plain function fails when the module is imported with
   `ConfigurationError: Event handler for 'x' must be an async function`.
 - **No wildcard names, no unsubscribe.** A name matches exactly. There is no API to remove a handler.
@@ -292,7 +312,8 @@ when tests reset the handler registry.
 | `ConfigurationError: The job name '...' is 201 characters; at most 200: pass a shorter job_name=` | the generated name is too long | pass a shorter `job_name=` |
 | `ConfigurationError: the payload of event 'order.approved' cannot be queued: it holds a tuple (use a list). A queued handler's payload is a saved model or plain JSON` | `ctx.emit` was given a payload JSON cannot carry (tuple, set, datetime, enum member, non-string key, `NaN`, a nested model, a circular reference) | emit a saved model, or plain JSON |
 | `ConfigurationError: the payload of event 'order.approved' is an unsaved Order: save it before emitting` | an unsaved model was emitted | `await order.save()` first |
-| `ConfigurationError: the payload of event 'order.approved' cannot be queued: it is nested too deeply` | the payload is nested too deeply | flatten it |
+| `ConfigurationError: the payload of event 'order.approved' cannot be queued: it is nested too deeply (more than 100 lists or dicts)` | the payload is nested more than 100 levels | flatten it |
+| `Event handler event.order.approved.send_receipt skipped for 'order.approved': Unauthenticated` in the log (WARNING; or `PolicyDenied`) | `jobs` is off and the emitter was deactivated, removed or lost the membership | expected: the handler was not called |
 | a job parked `failed` with `NotFound` | the record was deleted (or is in another organization) before the job ran | emit an id for deletion events |
 | a job parked `failed` with `ConfigurationError`, no audit entry, no attempts | the worker did not import the handler's module | list the module in `Bast(modules=[...])` for the worker |
 | a job parked `denied` | the user who raised the event was deactivated before the job ran | expected: the handler was not called |

@@ -116,7 +116,8 @@ runs it, and shows what happens when it fails.
 ## What a context records
 
 - Events the code emits (`ctx.emit`) are dispatched after the commit. With `defer_events=True` they stay
-  in `ctx.pending_events` for you to dispatch.
+  in `ctx.pending_events` for you to dispatch. Pass the list to `dispatch` unchanged: it also holds one
+  internal `bast.events.queued` entry for each queued handler.
 - With `audit` on, a context that **wrote** anything records one audit entry when it ends: the label,
   the actor, the organization, and `succeeded` or `failed`. A context that only read records nothing.
   The second run of the seed above wrote nothing, so it left no entry.

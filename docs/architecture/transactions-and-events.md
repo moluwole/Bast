@@ -134,12 +134,14 @@ After the commit, the built-in handler of that internal event takes over:
   is audited per attempt, retried, and parked when it keeps failing. The worker decodes the payload and
   reloads a model by id in the job's context, so a record deleted in between parks the job as `failed`
   (`NotFound`) without calling the handler.
-- **With `jobs` off**, it runs the handler in-process, once, in a context opened as the emitter. A
-  failure is logged and swallowed.
+- **With `jobs` off**, it looks the emitter up again (a deactivated or removed user, or a lost
+  membership, skips the handler with a warning), then runs the handler in-process, once, in a context
+  opened as the emitter. A failure is logged and swallowed.
 
 The gap is the same as for any job: a crash after the commit and before the queue write loses the event.
 There is no outbox. Queued handlers have no ordering between them, or with plain handlers, and a direct
-`bast.events.dispatch` call does not reach them: only `ctx.emit` does. See
+`bast.events.dispatch([(name, payload)])` call does not reach them: they are reached through
+`ctx.emit`, or by passing `ctx.pending_events` to `dispatch` unchanged. See
 [durable handlers](../features/events.md#durable-handlers).
 
 ### Events and jobs

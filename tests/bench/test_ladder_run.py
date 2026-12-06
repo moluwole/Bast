@@ -383,3 +383,24 @@ def test_a_finished_run_removes_a_stale_partial_file(tmp_path: Path, monkeypatch
     monkeypatch.setattr(run, "Bench", lambda runs, duration, connections, jobs: FailingBench(1))
     assert run.main(["--rungs", "6", "--runs", "1", "--out", str(out)]) == 0
     assert out.exists() and not stale.exists()
+
+
+def _git(root: Path, *args: str) -> None:
+    run.sh("git", "-C", str(root), *args)
+
+
+def test_tree_dirty_ignores_the_run_outputs_but_not_other_changes(tmp_path: Path) -> None:
+    _git(tmp_path, "init", "-q")
+    (tmp_path / "bench" / "ladder").mkdir(parents=True)
+    tracked = tmp_path / "bench" / "ladder" / "run.py"
+    tracked.write_text("x = 1\n")
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "init")
+    assert run.tree_dirty(tmp_path) is False
+    (tmp_path / "bench" / "RESULTS.md").write_text("table\n")
+    (tmp_path / "bench" / "ladder" / "results.json").write_text("{}\n")
+    (tmp_path / "bench" / "ladder" / "results.partial.json").write_text("{}\n")  # a failed run's leftovers
+    (tmp_path / "bench" / "ladder" / "results-rung6.partial.json").write_text("{}\n")
+    assert run.tree_dirty(tmp_path) is False
+    tracked.write_text("x = 2\n")
+    assert run.tree_dirty(tmp_path) is True

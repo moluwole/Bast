@@ -591,8 +591,7 @@ class Bench:
         versions["Redis"] = next((w[2:] for w in redis.split() if w.startswith("v=")), redis)
         versions["oha"] = OHA_IMAGE.rsplit(":", 1)[1]
         versions["Docker"] = str(info.get("ServerVersion"))
-        dirty = bool(sh("git", "-C", str(ROOT), "status", "--porcelain", "--", ".", ":!bench/RESULTS.md", ":!bench/ladder/results.json"))
-        commit = sh("git", "-C", str(ROOT), "rev-parse", "--short", "HEAD") + (" (dirty)" if dirty else "")
+        commit = sh("git", "-C", str(ROOT), "rev-parse", "--short", "HEAD") + (" (dirty)" if tree_dirty(ROOT) else "")
         machine = (
             f"{cpu}, {info.get('NCPU')} CPUs and {int(info.get('MemTotal', 0)) / 2**30:.1f} GiB in the Docker VM "
             f"({info.get('OperatingSystem')}, kernel {info.get('KernelVersion')}); host {platform.system()} {platform.machine()}"
@@ -671,6 +670,13 @@ def main(argv: list[str] | None = None) -> int:
             write_partial(bench, args, results, stretch, sys.exc_info()[1])
         bench.stop()
     return 0
+
+
+def tree_dirty(root: Path) -> bool:
+    """Whether the checkout at `root` differs from its commit, leaving out what the ladder itself writes:
+    bench/RESULTS.md, bench/ladder/results.json and any failed run's `*.partial.json` under bench/."""
+    return bool(sh("git", "-C", str(root), "status", "--porcelain", "--", ".", ":!bench/RESULTS.md",
+                   ":!bench/ladder/results.json", ":(exclude,glob)bench/**/*.partial.json"))
 
 
 def partial_path(out: Path) -> Path:

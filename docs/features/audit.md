@@ -123,8 +123,10 @@ The value becomes `"[redacted]"`; the key stays:
   to accept the value, not for redaction.
   Hidden fields are found from the declared parameter types, so a model validated only inside a
   custom validator is not covered.
-- every action input typed `SecretStr`, `SecretBytes` or `Secret[...]`, found the same way and
-  redacted by name at any depth.
+- every action input typed `SecretStr`, `SecretBytes` or `Secret[...]` (a `type` alias of one
+  included), found the same way and redacted by name at any depth. A job's entries also redact a
+  secret object passed in an untyped place (a `SecretStr` in a `dict[str, Any]`): the worker records
+  the job's stored copy, redacted where each secret sat when it was queued.
 
 The real `register` entry above stored
 `{"email": "ada@example.com", "password": "[redacted]", "name": "Ada", "organization_name": "Acme"}`.

@@ -52,7 +52,9 @@ The queue holds an **envelope**: job id, action name, queue, the validated input
   or what it is given. **They can still read the inputs**, except the secret ones (next point). A
   plain `str` input is in clear: type a secret parameter `SecretStr`.
 - **Secret inputs are sealed.** When the inputs hold a secret (a hidden field of the job's models, or
-  a `SecretStr`, `SecretBytes` or `Secret[...]` input), `inputs` carries `"[redacted]"` in its place
+  a `SecretStr`, `SecretBytes` or `Secret[...]` wherever it sits, not `None`), `inputs` carries
+  `"[redacted]"` in its place (where each secret object sits, and in place of each hidden field's
+  value, by name; `bast.jobs.job.split_inputs`, which `jobs:reseal`'s match check uses too)
   and the full inputs sit encrypted in the envelope's `sealed` field: AES-256-GCM, a key derived from
   `APP_KEY`, bound to the job's name and id. `sealed` is part of the signed JSON. An envelope with no
   secret has no `sealed` key, so it serializes and signs exactly as before. The envelope is built in one

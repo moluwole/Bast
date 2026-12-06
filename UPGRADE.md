@@ -18,8 +18,8 @@ the [quickstart](docs/quickstart.md) shows.
 ### Secret job inputs are sealed in the queue
 
 **Likelihood of impact: medium if a job takes a hidden field or a `SecretStr`, none otherwise.** A job's
-secret inputs (a hidden field of its models, or an input typed `SecretStr`, `SecretBytes` or
-`Secret[...]`) used to sit in clear in the queue, in Redis. They are now encrypted into a signed
+secret inputs (a hidden field of its models, or a `SecretStr`, `SecretBytes` or `Secret[...]`, wherever
+it is passed) used to sit in clear in the queue, in Redis. They are now encrypted into a signed
 `sealed` field of the job, and `inputs` holds `"[redacted]"` in their place. A job with no secret is
 stored exactly as before. See [secret inputs](docs/features/jobs.md#secret-inputs).
 
@@ -28,6 +28,11 @@ stored exactly as before. See [secret inputs](docs/features/jobs.md#secret-input
 - **Queuing such a job needs `APP_KEY`.** Without a usable one it raises `ConfigurationError` and
   nothing is queued. Without one, a schedule entry with secret inputs is refused at start-up.
 - **A plain `str` is still stored in clear.** Type a secret parameter as `SecretStr`.
+- **An optional secret left out needs nothing.** A secret whose value is `None` is not encrypted, and
+  needs no `APP_KEY`.
+- **`JobsFake.queued()` shows `"[redacted]"` for a secret input.** A test that read a hidden field's
+  value from `queued()` now sees the placeholder. `JobsFake.assert_queued` still matches on the real
+  value: it opens the sealed inputs with the test app's `APP_KEY`.
 - **Upgrade workers before, or together with, the processes that queue jobs.** An old worker does not
   know the `sealed` field. It parks a job with sealed inputs as `EnvelopeRejected` and never runs it
   with `"[redacted]"`. `panther jobs:retry` refuses a job parked as `EnvelopeRejected`. After the

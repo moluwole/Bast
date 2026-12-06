@@ -261,9 +261,13 @@ A job can take a secret: a password to set, a token to pass on. Bast keeps it ou
 A job input is a secret when it is:
 
 - a hidden field of the job's own models (`field(hidden=True)`, see [models](../models.md)), or
-- typed `SecretStr`, `SecretBytes` or `Secret[...]` from `pydantic`, by any of the field's aliases.
+- a `SecretStr`, `SecretBytes` or `Secret[...]` from `pydantic`, wherever it sits: a parameter or
+  field typed that way (directly, in a list or dict, or through a `type` alias), or a secret object
+  passed in an untyped place such as a `dict[str, Any]`.
 
 A plain `str` is stored in clear, whatever it is called. Type a secret parameter as `SecretStr`.
+A secret whose value is `None` (an optional secret left out) is no secret: nothing is redacted or
+encrypted, and no `APP_KEY` is needed for it.
 
 ```python
 from bast import Context, Job
@@ -285,7 +289,10 @@ class SetApiToken(Job):
 
 What is stored:
 
-- `inputs` holds `"[redacted]"` in place of each secret.
+- `inputs` holds `"[redacted]"` in place of each secret, where it sits: a list of two `SecretStr`
+  shows as `["[redacted]", "[redacted]"]`, and a plain field never shows as `"[redacted]"` because a
+  secret elsewhere shares its name. A hidden field's value is a plain `str`, so it is redacted by
+  name, at any depth.
 - The full inputs are encrypted with AES-256-GCM into the envelope's `sealed` field, with a key
   derived from `APP_KEY`. The ciphertext is tied to the job's name and id, so it does not open in
   another job. `sealed` is signed with the rest of the envelope.
@@ -299,7 +306,9 @@ Rules to know:
   `ConfigurationError` and nothing is queued. A schedule entry whose inputs carry a secret is
   refused when the app starts.
 - **Some shapes cannot be queued.** `dispatch` refuses them with `InvalidInput`, for example a set
-  of secrets, or `SecretBytes` that are not UTF-8 text. A dict with integer keys works.
+  of secrets, a secret used as a dict key, or `SecretBytes` that are not UTF-8 text. A dict with
+  integer keys works. A secret whose text is also the value of a plain input is refused too: the
+  stored copy would show it in clear.
 - **If the worker cannot open the sealed inputs**, the job is parked `failed` with the error
   `InvalidInput`, and never runs. This happens when the signature is valid but no configured key
   opens the text, for example after the key that sealed it was dropped. Fix the key, then run
@@ -308,6 +317,13 @@ Rules to know:
 - **Audit entries** show `"[redacted]"` for a secret input, `SecretStr` included
   ([audit](audit.md)).
 - **Status** (REST and GraphQL), `panther jobs:failed` and the logs never show inputs.
+- **In tests**, `JobsFake.queued()` returns the stored envelopes, with `"[redacted]"` in place of
+  each secret. `JobsFake.assert_queued` matches on the inputs the job will run with, so you can
+  assert on a secret's real value, as JSON (a `SecretStr` as its text). See
+  [testing jobs](../testing/jobs-mail-storage.md).
+- **A secret passed in an untyped place** (a `SecretStr` in a `dict[str, Any]`) is protected at
+  rest, but once the worker opens it, it is plain text there. `panther jobs:reseal` cannot show that
+  such a job's inputs match its review, so it refuses it. Type secrets as `SecretStr` instead.
 - **Rotating `APP_KEY`.** `panther key:status` counts sealed inputs that need an old key, and
   `panther key:reseal` encrypts them again with the current one. After a leak,
   `panther jobs:reseal` asks once for the old key. See

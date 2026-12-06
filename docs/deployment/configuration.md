@@ -245,9 +245,10 @@ too, so `key:rotate --leaked` drops those as well. It does it all in one step:
    wrote, the bulk re-sign this flow exists to avoid. A queued mail job, or a job with secret inputs, also needs the old key you
    saved in step 1: the command asks for it, hidden, to read a mail job's recipients and subject and seal the
    message or inputs again, and never stores it. See [`jobs:reseal`](../cli/commands.md#jobsreseal).
-6. **Delete the parked mail you will not reseal.** A parked `mail.send` job still holds its message,
-   encrypted with the leaked key, so anyone with that key and access to Redis can read it. No command
-   deletes a parked job yet. With the default key prefix, remove it from Redis by hand:
+6. **Delete the parked mail or jobs with secret inputs you will not reseal.** A parked `mail.send`
+   job still holds its message, and a parked job with secret inputs still holds them, encrypted with
+   the leaked key, so anyone with that key and access to Redis can read them. No command deletes a
+   parked job yet. With the default key prefix, remove each one from Redis by hand:
 
     ```sh
     redis-cli ZREM bast:jobs:parked JOB_ID

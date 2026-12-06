@@ -836,7 +836,7 @@ panther jobs:reseal JOB_ID [--yes] [--old-key-stdin] [--show-inputs]
 |---|---|---|
 | `--yes` | off | Do not ask before re-signing, for scripts. The job is still shown. |
 | `--old-key-stdin` | off | For a `mail.send` job, or a job with sealed inputs, read the old `APP_KEY` from the first line of standard input instead of a hidden prompt. On a terminal the key is still asked for hidden, so it is never echoed. |
-| `--show-inputs` | off | Show the values of the job's inputs, cleaned and cut short, instead of a digest of each. A sealed input (a job's secret input, or a `mail.send` job's message) is never shown. |
+| `--show-inputs` | off | Show the values of the job's inputs, whole, with control characters cleaned, instead of a digest of each. A sealed input (a job's secret input, or a `mail.send` job's message) is never shown. |
 
 **Needs the `jobs` feature, with `QUEUE_DRIVER=redis`.** This is the way back for jobs refused after
 a leaked key was replaced ([`key:rotate --leaked`](#keyrotate)). The old key is configured nowhere,
@@ -864,7 +864,8 @@ Everything but the id comes from the stored envelope and its parked status, whic
 verified, so each line is marked `(unverified)`. Each input is shown by name with a digest of its
 value: the first 12 hex digits of a SHA-256 over the value as compact JSON with sorted keys. That
 tells two jobs apart, or matches a value you already know, without printing it. With
-`--show-inputs` the values themselves are shown instead, each cut to 60 characters:
+`--show-inputs` the values themselves are shown instead, each in full (nothing can hide past a
+cut, since the job is re-signed exactly as shown):
 
 ```text
 Inputs (unverified): month=2026-11, report_id=42
@@ -896,11 +897,13 @@ A job with secret inputs keeps them encrypted with the leaked key too. Each of t
 `APP_KEY` the same way. A job that has both a mail message and sealed inputs is asked for the key
 once. A key that does not open them stops the command, and nothing is changed. The worker runs the
 job with the encrypted inputs, not the ones shown, so before it asks you to confirm the command
-checks that they are the inputs it showed, apart from the secrets. A job whose encrypted inputs say
+checks that they are the inputs it showed, apart from the secrets: it builds the shown copy from them
+again, the way queuing the job did, with `"[redacted]"` only where a secret sits. A job whose encrypted inputs say
 anything else was forged, by whoever held the leaked key, to show you one job and run another: it is
 refused, left parked and unchanged. So is a job with encrypted inputs whose name is not a job this
-app runs: without it nothing can say which inputs were secret. After you confirm, the inputs are
-encrypted again with `APP_KEY`.
+app runs: without it nothing can say which inputs were secret, and so is a job whose secret was
+passed in an untyped field (a `SecretStr` in a `dict[str, Any]`), since nothing in its opened inputs
+says that value was secret. After you confirm, the inputs are encrypted again with `APP_KEY`.
 
 With no terminal, pass the key on standard input with `--old-key-stdin`, so it is never in the
 command line or your shell history, for example

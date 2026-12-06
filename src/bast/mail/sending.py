@@ -11,10 +11,18 @@ Handing over is the same either way:
 - without it the transport is called directly, and a failure after a commit is logged (the action
   has already succeeded) while one outside any context is raised.
 
+Without `jobs`, mail sent from an action is delivered in a background task once it commits, so the
+response never waits on the provider: a password reset for a known address answers as fast as one for
+an unknown address (it would otherwise wait on the provider, and its timing would tell). The memory and
+console transports, which wait on nothing, still deliver before the action returns. At most
+`MAX_BACKGROUND_DELIVERIES` run at once: past that, a delivery waits inside the request (nothing is
+dropped). `flush` waits for those still running; the app's shutdown does, for up to `SHUTDOWN_FLUSH_TIMEOUT`.
+
 Nothing here logs a body, an attachment or the job's inputs: a failure names the subject and how
 many recipients the message had.
 """
 
+import asyncio
 import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -32,6 +40,10 @@ from bast.mail.transport import Sent
 logger = logging.getLogger("bast.mail")
 
 MAIL_EVENT: Final = "bast.mail.send"
+MAX_BACKGROUND_DELIVERIES: Final = 256
+"""The most mail deliveries (without `jobs`) running in the background at once; past it, the request waits."""
+SHUTDOWN_FLUSH_TIMEOUT: Final = 30.0
+"""Seconds the app's shutdown waits for background deliveries before closing the transports."""
 MAX_QUEUED_ATTACHMENT_BYTES: Final = 10 * 1024 * 1024
 """The most attachment bytes in one message queued as a job: it travels base64-encoded in the job's
 envelope. A message sent without the `jobs` feature has no cap of Bast's (providers have their own)."""
@@ -143,8 +155,22 @@ async def _hand_over(outgoing: Outgoing) -> None:
         await deliver(outgoing.message, outgoing.mailer)
 
 
+_background: set["asyncio.Task[None]"] = set()
+"""Background deliveries still running (held here: the event loop keeps only weak references to tasks)."""
+
+
 async def _deliver(outgoing: Outgoing) -> None:
-    """The handler of `MAIL_EVENT`: runs after the commit, so a failure is logged and never raised."""
+    """The handler of `MAIL_EVENT`: runs after the commit, so a failure is logged and never raised.
+    Without `jobs`, delivery through a provider runs in the background (see the module docstring)."""
+    if not _jobs_on() and _waits_on_a_provider(outgoing.mailer) and len(_background) < MAX_BACKGROUND_DELIVERIES:
+        task = asyncio.create_task(_hand_over_logged(outgoing))
+        _background.add(task)
+        task.add_done_callback(_background.discard)
+        return
+    await _hand_over_logged(outgoing)
+
+
+async def _hand_over_logged(outgoing: Outgoing) -> None:
     try:
         await _hand_over(outgoing)
     except Exception:
@@ -152,6 +178,42 @@ async def _deliver(outgoing: Outgoing) -> None:
         logger.exception(
             "Could not send mail %r to %d recipient(s)", message.subject, len(message.to + message.cc + message.bcc)
         )
+
+
+def _waits_on_a_provider(mailer: str) -> bool:
+    """Whether the mailer's transport may wait on something outside this process: all but memory and console."""
+    from bast.mail.transports.console import ConsoleTransport
+    from bast.mail.transports.memory import MemoryTransport
+
+    try:
+        transport = _installed().get(mailer).transport
+    except ConfigurationError:
+        return False  # delivered inline, where the error is logged as before
+    return not isinstance(transport, ConsoleTransport | MemoryTransport)
+
+
+def pending_deliveries() -> int:
+    """How many mail deliveries are running in the background (always 0 with `jobs`)."""
+    return len(_background)
+
+
+async def flush(timeout: float | None = None) -> None:
+    """Wait for the mail deliveries running in the background (mail sent from an action without the `jobs`
+    feature), for at most `timeout` seconds (None: as long as they take). Those still running after it are
+    left to finish and logged as a count. Their failures are logged where they happen, never raised here.
+    A test that sends through a transport of its own (not memory or console) awaits this before it looks."""
+    loop = asyncio.get_running_loop()
+    running = {task for task in _background if task.get_loop() is loop}  # another loop's tasks cannot be awaited here
+    if not running:
+        return
+    _done, still_running = await asyncio.wait(running, timeout=timeout)
+    if still_running:
+        logger.warning("%d mail delivery still running after %s s", len(still_running), timeout)
+
+
+async def flush_on_shutdown() -> None:
+    """The `mail` module's shutdown callback: `flush` for up to `SHUTDOWN_FLUSH_TIMEOUT` seconds."""
+    await flush(SHUTDOWN_FLUSH_TIMEOUT)
 
 
 def register_handler() -> None:

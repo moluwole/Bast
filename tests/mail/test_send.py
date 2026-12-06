@@ -2,6 +2,7 @@
 for one that rolls back), at once outside any action, through the mailer asked for, from the resolved
 sender, and never leaves a body in a log."""
 
+import asyncio
 import logging
 from typing import Any
 
@@ -12,7 +13,9 @@ from bast._context import Context, system
 from bast.actions import Action, spec_for
 from bast.database import Database
 from bast.errors import ConfigurationError, InvalidInput
-from bast.mail import Attachment, send
+from bast.mail import Attachment, flush, send
+from bast.mail import sending
+from bast.mail.sending import pending_deliveries
 from bast.mail.mailers import Mailer, Mailers
 from bast.mail.message import Message
 from bast.mail.transport import MailError, PermanentMailError, RetryableMailError, Sent
@@ -402,3 +405,108 @@ def test_a_failover_whose_members_all_have_a_from_starts_without_mail_from_addre
     }
     mailers = build_mailers(Settings(mail_mailer="main", mail_from_address=None), config)
     assert mailers.get().sender is None  # it needs none: every member has its own
+
+
+# --- a provider is never waited on inside the request (password reset timing) ---------------------------
+
+
+class GatedTransport:
+    """A provider that answers only once `gate` is set: what a slow HTTP or SMTP provider looks like."""
+
+    def __init__(self, fail_with: MailError | None = None) -> None:
+        self.gate = asyncio.Event()
+        self.sent: list[Message] = []
+        self.fail_with = fail_with
+
+    async def send(self, message: Message, *, sender: str) -> Sent:
+        await self.gate.wait()
+        if self.fail_with is not None:
+            raise self.fail_with
+        self.sent.append(message)
+        return Sent("id")
+
+    async def close(self) -> None:
+        pass
+
+
+class MailAfterCommit(Action):
+    """Send one message after commit."""
+
+    policy = "public"
+
+    async def handle(self, ctx: Context) -> str:
+        await send("a@example.com", "Hi", f"token {TOKEN}")
+        return "done"
+
+
+async def test_after_commit_the_action_returns_before_the_provider_answers(database: Database) -> None:
+    provider = GatedTransport()
+    install(slow=Mailer("slow", provider, "n@example.com"))
+    assert await asyncio.wait_for(run(MailAfterCommit), timeout=5) == "done"  # never waits on the gate
+    assert provider.sent == [] and pending_deliveries() == 1
+    provider.gate.set()
+    await flush()
+    assert [m.subject for m in provider.sent] == ["Hi"]
+    assert pending_deliveries() == 0
+
+
+async def test_a_background_delivery_failure_is_logged_never_raised(database: Database, caplog: pytest.LogCaptureFixture) -> None:
+    provider = GatedTransport(fail_with=RetryableMailError("provider down"))
+    install(slow=Mailer("slow", provider, "n@example.com"))
+    with caplog.at_level(logging.DEBUG):
+        assert await run(MailAfterCommit) == "done"
+        provider.gate.set()
+        await flush()
+    assert "Could not send mail 'Hi' to 1 recipient(s)" in caplog.text
+    assert TOKEN not in caplog.text
+
+
+async def test_memory_and_console_mailers_still_deliver_before_the_action_returns(database: Database) -> None:
+    install(memory=Mailer("memory", MemoryTransport(), None), console=Mailer("console", ConsoleTransport(), None))
+    await run(MailAfterCommit)
+    assert len(memory().sent) == 1 and pending_deliveries() == 0
+
+
+async def test_past_the_cap_a_delivery_waits_inside_the_request(database: Database, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sending, "MAX_BACKGROUND_DELIVERIES", 1)
+    provider = GatedTransport()
+    install(slow=Mailer("slow", provider, "n@example.com"))
+    await run(MailAfterCommit)  # in the background
+    second = asyncio.ensure_future(run(MailAfterCommit))  # the cap is reached: this one waits on the provider
+    await asyncio.sleep(0.05)
+    assert not second.done()
+    provider.gate.set()
+    assert await asyncio.wait_for(second, timeout=5) == "done"
+    await flush()
+    assert len(provider.sent) == 2  # nothing is dropped
+
+
+async def test_send_outside_any_action_still_waits_and_raises(database: Database) -> None:
+    provider = GatedTransport(fail_with=PermanentMailError("refused"))
+    install(slow=Mailer("slow", provider, "n@example.com"))
+    provider.gate.set()
+    with pytest.raises(PermanentMailError):
+        await send("a@example.com", "Hi", "Body")
+    assert pending_deliveries() == 0
+
+
+async def test_flush_gives_up_after_its_timeout_and_says_how_many_are_left(
+    database: Database, caplog: pytest.LogCaptureFixture
+) -> None:
+    provider = GatedTransport()
+    install(slow=Mailer("slow", provider, "n@example.com"))
+    await run(MailAfterCommit)
+    with caplog.at_level(logging.WARNING):
+        await flush(timeout=0.05)
+    assert "1 mail delivery still running" in caplog.text
+    provider.gate.set()
+    await flush()
+
+
+async def test_shutdown_waits_for_mail_still_being_delivered(database: Database) -> None:
+    provider = GatedTransport()
+    install(slow=Mailer("slow", provider, "n@example.com"))
+    await run(MailAfterCommit)
+    asyncio.get_running_loop().call_later(0.05, provider.gate.set)
+    await sending.flush_on_shutdown()
+    assert [m.subject for m in provider.sent] == ["Hi"]

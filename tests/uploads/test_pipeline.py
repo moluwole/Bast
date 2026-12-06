@@ -315,3 +315,19 @@ async def refused_many(spec: ActionSpec, value: Any) -> InvalidInput:
     with pytest.raises(InvalidInput) as caught:
         await run_action(spec, {"files": value}, actor=USER, organization_id=1, via="rest")
     return caught.value
+
+
+@pytest.mark.parametrize("content_type", ["text/csv; charset=utf-8", "Text/CSV", "text/csv;charset=UTF-8"])
+async def test_accept_matches_media_type_only(
+    setup: tuple[Disks, Sink], spec: ActionSpec, seen: Seen, spools: list[SpooledTemporaryFile[bytes]], content_type: str
+) -> None:
+    await run_action(spec, {"file": part(spools, DATA, content_type)}, actor=USER, organization_id=1, via="rest")
+    [upload] = seen.uploads
+    assert upload.content_type == content_type  # kept as sent
+
+
+async def test_accept_other_media_type_refused(
+    setup: tuple[Disks, Sink], spec: ActionSpec, spools: list[SpooledTemporaryFile[bytes]]
+) -> None:
+    error = await refused(spec, part(spools, DATA, "text/plain"), via="rest")
+    assert "content type" in str(error)

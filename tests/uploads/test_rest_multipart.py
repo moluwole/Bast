@@ -2,6 +2,7 @@
 REQUEST_UPLOAD_MAX_BYTES and spooled; every spool is closed when the request ends, whatever the
 outcome (tests/apps/uploaddoor.py)."""
 
+import logging
 import sys
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
@@ -46,16 +47,34 @@ async def client(app: Bast) -> AsyncIterator[httpx.AsyncClient]:
         yield c
 
 
+class _Recording(SpooledTemporaryFile[bytes]):
+    """A spool that records how many bytes it held each time it was written to."""
+
+    def __init__(self, sizes: list[int]) -> None:
+        super().__init__(max_size=1024 * 1024)
+        self._sizes = sizes
+
+    def write(self, s: Any) -> int:
+        written = super().write(s)
+        self._sizes.append(self.tell())
+        return written
+
+
 @pytest.fixture
-def spools(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[SpooledTemporaryFile[bytes]]]:
+def sizes() -> list[int]:
+    """The sizes the recorded spools reached, write by write."""
+    return []
+
+
+@pytest.fixture
+def spools(monkeypatch: pytest.MonkeyPatch, sizes: list[int]) -> Iterator[list[SpooledTemporaryFile[bytes]]]:
     """Every spool the multipart parser makes, to check each is closed."""
     from bast.uploads import multipart
 
     made: list[SpooledTemporaryFile[bytes]] = []
-    real = multipart._spool  # pyright: ignore[reportPrivateUsage]
 
     def spool() -> SpooledTemporaryFile[bytes]:
-        made.append(real())
+        made.append(_Recording(sizes))
         return made[-1]
 
     monkeypatch.setattr(multipart, "_spool", spool)
@@ -155,7 +174,9 @@ async def test_content_length_over_cap_413_without_reading(app: Bast, tmp_path: 
     assert stored(tmp_path) == []
 
 
-async def test_chunked_over_cap_413(client: httpx.AsyncClient, spools: list[SpooledTemporaryFile[bytes]], tmp_path: Path) -> None:
+async def test_chunked_over_cap_413(
+    client: httpx.AsyncClient, spools: list[SpooledTemporaryFile[bytes]], sizes: list[int], tmp_path: Path
+) -> None:
     boundary = "b0undary"
     head = (
         f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="big.txt"\r\n'
@@ -175,6 +196,7 @@ async def test_chunked_over_cap_413(client: httpx.AsyncClient, spools: list[Spoo
     assert response.status_code == 413
     assert response.json() == TOO_LARGE
     assert len(spools) == 1 and spools[0].closed
+    assert sizes == [] or max(sizes) <= CAP  # nothing past the cap reached the spool
     assert stored(tmp_path) == []
 
 
@@ -293,3 +315,64 @@ async def test_bad_part_content_type_invalid(client: httpx.AsyncClient, spools: 
     assert response.status_code == 422, response.text
     assert response.json()["error"]["details"] == {"files": "Not a valid content type"}
     assert spools == [] or all(s.closed for s in spools)
+
+
+def _scope(path: str, content_type: bytes) -> dict[str, Any]:
+    return {
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST", "scheme": "http",
+        "path": path, "raw_path": path.encode(), "root_path": "", "query_string": b"",
+        "headers": [(b"host", b"test"), (b"content-type", content_type)],
+        "client": ("127.0.0.1", 1), "server": ("test", 80),
+    }  # fmt: skip
+
+
+async def test_disconnect_mid_part_closes_spools_quietly(
+    app: Bast, spools: list[SpooledTemporaryFile[bytes]], caplog: pytest.LogCaptureFixture
+) -> None:
+    messages = iter([
+        {"type": "http.request", "more_body": True, "body": (
+            b'--xx\r\nContent-Disposition: form-data; name="file"; filename="a.txt"\r\n'
+            b"Content-Type: text/plain\r\n\r\npartial data"
+        )},
+        {"type": "http.disconnect"},
+    ])  # fmt: skip
+
+    async def receive() -> dict[str, Any]:
+        return next(messages)
+
+    sent: list[dict[str, Any]] = []
+
+    async def send(message: dict[str, Any]) -> None:
+        sent.append(message)
+
+    with caplog.at_level(logging.DEBUG):
+        await app(_scope("/api/store-file", b"multipart/form-data; boundary=xx"), receive, send)
+    assert len(spools) == 1 and spools[0].closed
+    assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
+    assert sent[0]["status"] == 400
+    assert orjson.loads(sent[1]["body"])["error"]["code"] == "bad_request"
+
+
+async def test_empty_file_input_counts_as_not_sent(
+    client: httpx.AsyncClient, spools: list[SpooledTemporaryFile[bytes]]
+) -> None:
+    # What a browser sends for a file input left empty: filename="" and no bytes (httpx would leave
+    # the filename out, so the body is written by hand).
+    body = (
+        b'--xx\r\nContent-Disposition: form-data; name="file"; filename=""\r\n'
+        b"Content-Type: application/octet-stream\r\n\r\n\r\n--xx--\r\n"
+    )
+    response = await client.post(
+        "/api/store-optional", content=body, headers={"Content-Type": "multipart/form-data; boundary=xx"}
+    )
+    assert response.status_code == 200, response.text
+    assert response.json() == {"sent": False, "file": None, "note": None, "count": 0}
+    assert len(spools) == 1 and spools[0].closed
+
+
+async def test_str_parameter_keeps_raw_string(client: httpx.AsyncClient) -> None:
+    response = await client.post(
+        "/api/store-optional", data={"note": "123", "count": "3"}, files={"file": ("a.txt", b"a", "text/plain")}
+    )
+    assert response.status_code == 200, response.text
+    assert response.json() == {"sent": True, "file": "a.txt", "note": "123", "count": 3}

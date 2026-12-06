@@ -33,6 +33,15 @@ class StoreFile(Action):
         }
 
 
+class StoreOptional(Action):
+    """An optional file, a text field and a number."""
+
+    policy = "public"
+
+    async def handle(self, ctx: Context, file: Upload | None = None, note: str | None = None, count: int = 0) -> dict[str, Any]:
+        return {"sent": file is not None, "file": None if file is None else file.filename, "note": note, "count": count}
+
+
 class StoreMany(Action):
     """Say what files arrived."""
 

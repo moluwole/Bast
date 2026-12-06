@@ -8,7 +8,10 @@
   memory up to `SPOOL_MEMORY_BYTES` and on disk after, and becomes a `SpooledPart`. Its name must
   be an upload field; a field in `many` (a `list[Upload]`) collects every part of that name, any
   other may come once.
-- A non-file part is a form field: its value parsed as JSON when it parses, else kept as the
+- A file part with an empty filename and no bytes (a browser's empty file input) is not sent:
+  its spool is closed and the field left out, so an `Upload | None` gets None.
+- A non-file part is a form field: kept as the string sent for a `text_fields` name (a `str` or
+  `str | None` parameter), else its value parsed as JSON when it parses, else kept as the
   string. A part named `_json` holding a JSON object is the base input, and the other fields are
   merged over it. A field sent twice, or both in `_json` and as a part, is `InvalidInput`.
 
@@ -74,9 +77,10 @@ async def read_capped(request: Request, max_bytes: int) -> bytes:
 class _Collector:
     """The parser's callbacks: the parts as they arrive. Raises InvalidInput from inside the parser."""
 
-    def __init__(self, file_fields: frozenset[str], many: frozenset[str]) -> None:
+    def __init__(self, file_fields: frozenset[str], many: frozenset[str], text_fields: frozenset[str]) -> None:
         self.file_fields = file_fields
         self.many = many
+        self.text_fields = text_fields
         self.spools: list[SpooledPart] = []
         self.fields: dict[str, Any] = {}
         self.files: dict[str, SpooledPart | list[SpooledPart]] = {}
@@ -149,6 +153,10 @@ class _Collector:
     def on_part_end(self) -> None:
         name = self._name
         if self._part is not None:
+            if self._part.filename is None and self._part.size == 0:
+                # A browser's file input left empty (filename="", no bytes): not sent.
+                self._part.file.close()
+                return
             if name in self.many:
                 listed = self.files.setdefault(name, [])
                 assert isinstance(listed, list)
@@ -157,7 +165,8 @@ class _Collector:
             self._unique(name)
             self.files[name] = self._part
             return
-        value = _value(_text(bytes(self._data)))
+        text = _text(bytes(self._data))
+        value = text if name in self.text_fields else _value(text)
         if name == BASE_FIELD:
             if self.base is not None:
                 raise _duplicate(name)
@@ -215,12 +224,18 @@ async def _flush(collector: _Collector) -> None:
 
 
 async def parse_multipart(
-    request: Request, *, max_bytes: int, file_fields: frozenset[str], many: frozenset[str] = frozenset()
+    request: Request,
+    *,
+    max_bytes: int,
+    file_fields: frozenset[str],
+    many: frozenset[str] = frozenset(),
+    text_fields: frozenset[str] = frozenset(),
 ) -> tuple[dict[str, Any], list[SpooledPart]]:
     """The input of a `multipart/form-data` request (file parts as `SpooledPart`s) and every spool
     made, which the caller closes when the request ends (see the module docstring).
 
-    `file_fields`: the names a file part may have; `many`: those of them that take a list.
+    `file_fields`: the names a file part may have; `many`: those of them that take a list;
+    `text_fields`: the form fields kept as the string sent (a `str` parameter), never JSON-decoded.
     UnsupportedMediaType for a body that is not `multipart/form-data` with a boundary; TooLarge
     over `max_bytes`; InvalidInput for a malformed body or a refused part."""
     from python_multipart.exceptions import FormParserError
@@ -231,7 +246,7 @@ async def parse_multipart(
     if media_type != b"multipart/form-data" or not boundary:
         raise UnsupportedMediaType()
     check_length(request, max_bytes)
-    collector = _Collector(file_fields, many)
+    collector = _Collector(file_fields, many, text_fields)
     callbacks: "MultipartCallbacks" = {
         "on_part_begin": collector.on_part_begin,
         "on_part_data": collector.on_part_data,

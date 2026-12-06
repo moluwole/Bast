@@ -36,11 +36,12 @@ import re
 from collections.abc import Awaitable, Callable, Iterable
 from contextlib import AbstractAsyncContextManager, nullcontext
 from dataclasses import dataclass, field
-from typing import Any, Final, cast
+from types import NoneType, UnionType
+from typing import Any, Final, Union, cast, get_args, get_origin
 
 import orjson
 from starlette.exceptions import HTTPException
-from starlette.requests import Request
+from starlette.requests import ClientDisconnect, Request
 from starlette.responses import Response
 from starlette.routing import Route
 
@@ -186,6 +187,10 @@ async def handle(route: RestRoute, request: Request, settings: Settings) -> Resp
                 return await _handle(route, request, settings, body)
         except BastError as exc:
             return error_response(exc, action=route.spec.name)
+        except ClientDisconnect:
+            # The client left while sending its body: nobody reads the answer, and it is no error.
+            logger.debug("Action %s: the client disconnected before its body was complete", route.spec.name)
+            return json_response(error_body("bad_request", "The request body was not complete"), 400)
         except Exception:
             logger.exception("Unhandled error in action %s", route.spec.name)
             return internal_error_response()
@@ -223,6 +228,7 @@ async def _read_body(route: RestRoute, request: Request, settings: Settings) -> 
                 max_bytes=settings.request_upload_max_bytes,
                 file_fields=frozenset(params),
                 many=frozenset(name for name, param in params.items() if param.many),
+                text_fields=_text_fields(route.spec),
             )
         except InvalidInput as exc:
             return _Body(refused=exc)
@@ -232,6 +238,17 @@ async def _read_body(route: RestRoute, request: Request, settings: Settings) -> 
     if media_type not in ("", "application/json"):
         raise UnsupportedMediaType()
     return _Body(data=await read_capped(request, settings.request_upload_max_bytes))
+
+
+def _text_fields(spec: ActionSpec) -> frozenset[str]:
+    """The inputs of `spec` typed `str` or `str | None`: a multipart form value for one is kept as
+    the string sent, never JSON-decoded (`"123"` stays a string)."""
+    return frozenset(
+        name
+        for name, info in spec.input_model.model_fields.items()
+        if info.annotation is str
+        or (get_origin(info.annotation) in (Union, UnionType) and set(get_args(info.annotation)) == {str, NoneType})
+    )
 
 
 async def _handle(route: RestRoute, request: Request, settings: Settings, received: _Body) -> Response:

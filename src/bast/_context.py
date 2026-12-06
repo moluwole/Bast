@@ -17,7 +17,7 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
 ActorType = Literal["user", "api_key", "agent", "system", "anonymous"]
-Via = Literal["rest", "graphql", "tool", "internal", "job"]
+Via = Literal["rest", "graphql", "tool", "internal", "job", "page"]
 RequestJoin = Literal["continue", "finish", "follow_up"]
 """How a context joins the REST request's session (see `bast.hooks.SessionProvider.scope`)."""
 

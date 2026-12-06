@@ -758,9 +758,9 @@ the copy. On a local disk, clean the folder up yourself.
 
 ### Cross-site requests
 
-A multipart `POST` is a request a plain HTML form on another site can send. Bast's authentication is
-bearer tokens and API keys only, in headers, with no cookies, so such a form post carries no
-credentials. The cross-site guard, which is on by default, also refuses it with a `403` before the body
+A multipart `POST` is a request a plain HTML form on another site can send. Bast's API
+authentication is bearer tokens and API keys only, in headers (the pages' session cookie is never read
+here), so such a form post carries no credentials. The cross-site guard, which is on by default, also refuses it with a `403` before the body
 is read, as it does any other state-changing request from another site without credentials (see
 [Refuse cross-site requests (CSRF)](../how-to/csrf.md)). No preflight header (such as
 `Apollo-Require-Preflight`) is required.

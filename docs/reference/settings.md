@@ -85,7 +85,7 @@ settings in your own code, call `bast.settings.get_settings()`.
 | Variable | Type | Default | Used by | Description |
 |---|---|---|---|---|
 | `QUEUE_DRIVER` | `redis` or `memory` | `redis` | `jobs` | Where work is queued. `memory` is one process, for tests and scripts |
-| `REDIS_URL` | secret text | none | `jobs`, `rate_limits` | The Redis (or Valkey) server. Required with `QUEUE_DRIVER=redis`; also used by `rate_limits`. With `rate_limits`, a single Redis or Valkey server, not Cluster |
+| `REDIS_URL` | secret text | none | `jobs`, `rate_limits`, `views` | The Redis (or Valkey) server. Required with `QUEUE_DRIVER=redis`; also used by `rate_limits`. With `rate_limits`, a single Redis or Valkey server, not Cluster |
 | `JOB_STATUS_RETENTION` | integer (seconds) | `604800` | `jobs` | How long a finished job's status is kept (seven days) |
 | `JOB_VISIBILITY_MARGIN` | integer, at least 10 | `30` | `jobs` | Seconds added to a job's time limit before an unsettled job is delivered again |
 
@@ -154,6 +154,22 @@ The cross-site guard is on by default. See [Refuse cross-site requests (CSRF)](.
 | `CSRF_PROTECTION` | true or false | `true` | every app | Refuse state-changing requests to `/api`, `/api/…`, `/graphql` and (with `storage`) `/storage/…` that a browser marks as sent from another origin (a sibling subdomain included), unless they carry a bearer token (`Authorization: Bearer`) or an API key (`X-API-Key`), and the app has a caller step to check it, or come from a trusted origin. `false` installs no guard |
 | `CSRF_TRUSTED_ORIGINS` | list | empty | every app | Extra origins whose pages may send state-changing requests without credentials, in the forms `CORS_ALLOWED_ORIGINS` takes (an exact origin or a `https://*.example.com` pattern). `APP_URL`'s origin and the exact and pattern entries of `CORS_ALLOWED_ORIGINS` are trusted already. The same entries are refused at start-up; a lone `*` is refused too (set `CSRF_PROTECTION=false` instead). Not checked while `CSRF_PROTECTION` is false |
 
+## Views
+
+| Variable | Type | Default | Used by | Description |
+|---|---|---|---|---|
+| `VIEWS_TEMPLATES_DIR` | text | `templates` | `views` | The templates directory, relative to the working directory |
+| `VIEWS_STATIC_DIR` | text | `static` | `views` | The static files directory, relative to the working directory |
+| `STATIC_URL` | text | `/static` | `views` | Where static files are served: a path starting with `/`, not `/` itself |
+| `VIEWS_CSP` | text | `default-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; object-src 'none'` | `views` | Every page's `Content-Security-Policy`. One line, with a `frame-ancestors` directive |
+| `VIEWS_FORM_MAX_BYTES` | integer, at least 1 | `1000000` | `views` | The largest form body a page accepts; larger is a `413` page |
+| `SESSION_STORE` | `database` or `redis` | `database` | `views` with `auth` | Where cookie sessions are kept. `redis` needs `REDIS_URL` |
+| `SESSION_IDLE_TIMEOUT` | integer, at least 60 | `1800` | `views` with `auth` | Seconds of inactivity that end a session |
+| `SESSION_ABSOLUTE_TIMEOUT` | integer, at least 60 | `28800` | `views` with `auth` | Seconds after sign-in that end a session however active |
+| `SIGN_IN_PATH` | text | `/sign-in` | `views` with `auth` | The sign-in page's path |
+
+See [Pages and templates](../features/views.md) and [Cookie sign-in](../features/sign-in.md).
+
 ## Observability
 
 | Variable | Type | Default | Used by | Description |
@@ -173,6 +189,7 @@ The cross-site guard is on by default. See [Refuse cross-site requests (CSRF)](.
 | `mail` | `MAIL_MAILER` and what that mailer needs. With `jobs`, also `APP_KEY` and the `cryptography` package |
 | `rate_limits` | `REDIS_URL`, unless `RATE_LIMIT_STORE=memory`. `TRUSTED_PROXIES` when behind a proxy |
 | `storage` | For a local disk, `APP_KEY` of at least 32 bytes (its links are signed with a key derived from it) |
+| `views` | Nothing. With `SESSION_STORE=redis`, `REDIS_URL` |
 
 ## Related
 

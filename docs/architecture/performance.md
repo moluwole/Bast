@@ -9,7 +9,7 @@ Source: [`bench/`](https://github.com/moluwole/Bast/tree/main/bench). The full r
 
 ## What is measured
 
-The benchmark is a **ladder**: six rungs of one shop API, each switching on one more Bast feature. At each
+The benchmark is a **ladder**: seven rungs of one shop, each switching on one more Bast feature. At each
 rung a parity FastAPI app, written the way a typical team writes it (Pydantic models, an async SQLAlchemy
 session per request, `Depends` for auth, its own tenancy filters and audit insert), answers the same
 requests. A test
@@ -24,6 +24,7 @@ checks that both apps return the same status and body and leave the same rows be
 | 4 | + organizations | the same, with `X-Organization` and membership roles |
 | 5 | + audit | the same, with an audit row and an event |
 | 6 | + jobs | the same, and the approve also queues a `notify_customer` job |
+| 7 | rung 5's + views | `GET /orders`, a signed-in HTML page (session cookie, Jinja2 template); not yet measured |
 
 The code is in [`bench/ladder`](https://github.com/moluwole/Bast/tree/main/bench/ladder). The run command
 is `python -m bench.ladder.run --runs 3 --duration 15 --connections 64` (it needs Docker). `--rungs 6` runs rung 6 alone and `--jobs N` sets how many approve requests fill the queue for each job measurement (10 000 by default); the jobs queued are the 2xx subset, about 0.3% fewer.

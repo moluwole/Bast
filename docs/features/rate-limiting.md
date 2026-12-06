@@ -92,7 +92,7 @@ RateLimit("20/day", by="credential", doors=("rest", "tool"), fail="closed")
 | `rate` | none, required | `"<count>/<n?><unit>"`: the unit is `second`, `minute`, `hour` or `day` (a trailing `s` is fine), so `"10/minute"` and `"5/15minutes"` |
 | `by` | `"caller"` | what is counted separately: one kind, or a tuple of kinds, which counts each combination ([below](#what-a-limit-counts-by)) |
 | `burst` | the whole `count` | how many calls may arrive back to back before the steady rate applies |
-| `doors` | all three | which doors enforce it: `"rest"`, `"graphql"`, `"tool"` (MCP) |
+| `doors` | all four | which doors enforce it: `"rest"`, `"graphql"`, `"tool"` (MCP), `"page"` (the [`views` feature](views.md)'s pages) |
 | `fail` | the app's `RATE_LIMIT_FAIL` | `"open"` or `"closed"`: what this limit does when the store is down ([below](#when-the-store-is-down)) |
 
 Everything is checked when the `RateLimit` is built, so a typo such as `"10/minut"` or `by="user"` stops
@@ -142,7 +142,7 @@ Bast picks the limits for an action in this order and stops at the first that ap
 
 1. the action's entry in `limits` in `config/rate_limits.py`;
 2. the action's own `rate_limits`;
-3. the [built-in auth limits](#the-built-in-auth-limits), for those seven actions;
+3. the [built-in auth limits](#the-built-in-auth-limits), for those nine actions;
 4. `default` in `config/rate_limits.py`.
 
 `()` means no limit at all, and it wins like any other entry, so it is how you turn a built-in limit off.
@@ -192,6 +192,8 @@ store is down, an attacker does not get unlimited guesses.
 | `request_password_reset` | 5 an hour per address; 3 an hour per email |
 | `reset_password` | 10 an hour per address |
 | `accept_invitation` | 20 a minute per address; 10 an hour per invitation token |
+| `sign_in` (the [cookie sign-in](sign-in.md)) | `login`'s limits, **and `login`'s counters**: a guess through the sign-in form and one through `POST /api/auth/login` count against the same budget |
+| `change_password` | 10 an hour per caller |
 
 The per-token limit on `accept_invitation` counts every attempt, so after ten wrong passwords for one
 invitation, the next attempt is refused for about 6 minutes (one slot refills every 6 minutes), and sustained

@@ -27,6 +27,9 @@ you which when the app starts.
     "rate_limits"    limits on how often an action may be called (login and password reset are limited
                      out of the box). With RATE_LIMIT_STORE=redis (the default) it needs REDIS_URL and
                      `pip install 'Bast[rate-limits]'`; RATE_LIMIT_STORE=memory needs neither.
+    "views"          server-rendered pages: Jinja2 templates in templates/, static files in static/, and
+                     with "auth" a cookie sign-in at /sign-in. Needs `pip install 'Bast[views]'`.
+                     SESSION_STORE=redis keeps sessions in Redis (needs REDIS_URL).
 """
 
 features: list[str] = []

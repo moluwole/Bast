@@ -35,8 +35,11 @@ zero-argument factory returning one. The current directory is importable, as wit
 - `panther key:status`: after an APP_KEY rotation, counts the stored jobs that still need a staged or
   previous key (never prints a key); `panther key:reseal` re-signs the waiting and parked ones with
   `APP_KEY` (re-encrypting queued mail), each in a compare-and-set (`bast.jobs.reseal`).
-- `panther new NAME`: creates a project directory (kernel-only: no features on, a fresh `APP_KEY`,
-  `DEBUG=true` in its `.env` but not in `.env.example`).
+- `panther new NAME [--pages] [--sign-in]`: creates a project directory (kernel-only: no features on, a fresh
+  `APP_KEY`, `DEBUG=true` in its `.env` but not in `.env.example`); `--pages` turns on `views` with a home page,
+  `templates/` and `static/`; `--sign-in` also turns on `database` and `auth` for the cookie sign-in.
+- `panther views:check`: compiles every template (the `views` feature); exit 1 listing each that does not.
+- `panther create:view NAME`: writes `views/<name>.py` (a page) and `templates/<name>.html`; never overwrites.
 - `panther create:model|action|policy NAME`: (`create:action` also writes the policy stub) writes `models/`, `actions/` or `policies/<name>.py`
   in the current directory from a template; never overwrites. They need no registration: `Bast`
   imports every file of the listed packages.
@@ -46,7 +49,7 @@ zero-argument factory returning one. The current directory is importable, as wit
   A generated mailer must be registered: `register_transport` in app code, or a `bast.mail.transports` entry point.
 
 Commands that need a feature the app has off (`migration:*` need `database`, `users:grant`
-needs `auth`, `organizations:backfill` needs `organizations`, `worker`, `scheduler`, `jobs:*`, `key:status` and `key:reseal` need `jobs`) exit with code 2 and say which
+needs `auth`, `organizations:backfill` needs `organizations`, `worker`, `scheduler`, `jobs:*`, `key:status` and `key:reseal` need `jobs`, `views:check` needs `views`) exit with code 2 and say which
 feature to add to `config/app.py`.
 
 Alembic's configuration is built in memory; no `alembic.ini` is written.
@@ -68,7 +71,7 @@ from datetime import UTC, datetime
 from importlib import resources
 from string import Template
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 from urllib.parse import parse_qs, quote, quote_plus, unquote, urlsplit
 
 import click
@@ -807,14 +810,51 @@ def _development_env(example: str) -> str:
     return env
 
 
+# (template under templates/pages, path in the new project): `panther new --pages`
+_PAGES_FILES = (
+    ("views/__init__.py.tmpl", "views/__init__.py"),
+    ("views/home.py.tmpl", "views/home.py"),
+    ("templates/base.html.tmpl", "templates/base.html"),
+    ("static/app.css.tmpl", "static/app.css"),
+)
+_DEVELOPMENT_DATABASE: Final = "sqlite+aiosqlite:///app.db"
+
+
+def _with_pages(root: Path, *, sign_in: bool) -> None:
+    """Turn the new project at `root` into one that serves pages (and, with `sign_in`, a cookie sign-in)."""
+    for source, target in _PAGES_FILES:
+        destination = root / target
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_text(_template("pages", *source.split("/")), encoding="utf-8")
+    home = "home_sign_in.html.tmpl" if sign_in else "home.html.tmpl"
+    (root / "templates" / "home.html").write_text(_template("pages", "templates", home), encoding="utf-8")
+    features = '["database", "auth", "views"]' if sign_in else '["views"]'
+    _replace_once(root / "config" / "app.py", "features: list[str] = []", f"features: list[str] = {features}")
+    _replace_once(root / "app.py", 'modules=["models", "policies", "actions"]', 'modules=["models", "policies", "actions", "views"]')
+    if sign_in:
+        _replace_once(root / ".env", "# DATABASE_URL=", f"DATABASE_URL={_DEVELOPMENT_DATABASE}")
+
+
+def _replace_once(path: Path, old: str, new: str) -> None:
+    text = path.read_text(encoding="utf-8")
+    if text.count(old) != 1:  # the templates are ours: tests/test_scaffold.py keeps them in step
+        raise RuntimeError(f"the project template {path.name} has no single {old!r}")
+    path.write_text(text.replace(old, new), encoding="utf-8")
+
+
 @main.command("new")
 @click.argument("name")
-def new(name: str) -> None:
+@click.option("--pages", is_flag=True, help="Serve server-rendered pages: the 'views' feature, a home page, templates/ and static/.")
+@click.option("--sign-in", "sign_in", is_flag=True, help="Pages with a cookie sign-in (implies --pages; turns on 'database' and 'auth', SQLite in .env).")
+def new(name: str, pages: bool, sign_in: bool) -> None:
     """Create a project directory NAME with no features on and a fresh APP_KEY.
 
     NAME is a single directory name made of letters, digits, '.', '_' and '-', starting with a
     letter or digit, not ending with '.' and not a Windows device name (con, nul, com1, ...). It is
-    created in the current directory; an existing empty directory is used, a symbolic link is not."""
+    created in the current directory; an existing empty directory is used, a symbolic link is not.
+
+    --pages starts it with the 'views' feature on: a home page (views/home.py), templates/ and static/.
+    --sign-in also turns on 'database' and 'auth' (a SQLite database in .env) for the cookie sign-in at /sign-in."""
     _check_project_name(name)
     root = Path.cwd() / name
     if root.is_symlink():
@@ -830,8 +870,20 @@ def new(name: str) -> None:
     env.touch(mode=0o600)
     env.write_text(_development_env((root / ".env.example").read_text(encoding="utf-8")), encoding="utf-8")
     _write_app_key(env, force=False)
+    if pages or sign_in:
+        _with_pages(root, sign_in=sign_in)
     click.echo(f"Created {name}/ with a new APP_KEY in {name}/.env")
-    click.echo(f"Next: cd {name} && panther run   (features are chosen in config/app.py)")
+    if sign_in:
+        click.echo("It needs: pip install 'Bast[views,auth,sqlite]'")
+        click.echo(
+            f"Next: cd {name} && panther migration:create init && panther migration:run && panther run   "
+            "(register a user with POST /api/auth/register, then sign in at /sign-in)"
+        )
+    elif pages:
+        click.echo("It needs: pip install 'Bast[views]'")
+        click.echo(f"Next: cd {name} && panther run   (the home page is views/home.py)")
+    else:
+        click.echo(f"Next: cd {name} && panther run   (features are chosen in config/app.py)")
 
 
 _CREATE_DIRECTORIES = {"model": "models", "action": "actions", "policy": "policies"}
@@ -975,6 +1027,44 @@ def create_policy(name: str) -> None:
     _create("policy", name)
 
 
+@main.command("create:view")
+@click.argument("name")
+def create_view(name: str) -> None:
+    """Write views/<name>.py (a page at /<name>) and templates/<name>.html (the `views` feature).
+
+    The page's path is NAME in lower case with dashes (OrderHistory is /order-history). Change it in the
+    file. The `views` package must be in the app's `modules` (`panther new --pages` puts it there)."""
+    class_name = _pascal_case(name)
+    snake = snake_case(class_name)
+    files = (
+        ("view.py.tmpl", Path("views") / f"{snake}.py"),
+        ("view.html.tmpl", Path("templates") / f"{snake}.html"),
+    )
+    existing = [str(relative) for _, relative in files if (Path.cwd() / relative).exists()]
+    if existing:
+        raise click.ClickException(f"{', '.join(existing)} already exists; nothing was written.")
+    words = snake.split("_")
+    values = {
+        "snake_name": snake,
+        "path": "/" + "-".join(words),
+        "title": " ".join(words).capitalize(),
+    }
+    for template, relative in files:
+        target = Path.cwd() / relative
+        target.parent.mkdir(exist_ok=True)
+        if relative.parts[0] == "views":
+            (target.parent / "__init__.py").touch()
+        target.write_text(Template(_template("create", template)).substitute(values), encoding="utf-8")
+        click.echo(f"Created {relative}")
+    if not (Path.cwd() / "templates" / "base.html").exists():
+        click.echo("NOTE: the template extends templates/base.html, which does not exist yet: write one.", err=True)
+    if "views" not in _project_features():
+        click.echo("WARNING: the 'views' feature is off: add 'views' to features in config/app.py", err=True)
+    app_file = Path.cwd() / "app.py"
+    if app_file.exists() and '"views"' not in app_file.read_text(encoding="utf-8"):
+        click.echo('NOTE: add "views" to modules in app.py so the page is imported at start-up.', err=True)
+
+
 @main.command("create:mailer")
 @click.argument("name")
 def create_mailer(name: str) -> None:
@@ -1000,6 +1090,27 @@ def create_mailer(name: str) -> None:
         text = Template(_template("create", template)).substitute(class_name=class_name, snake_name=snake)
         target.write_text(text, encoding="utf-8")
         click.echo(f"Created {relative}")
+
+
+@main.command("views:check")
+@click.pass_context
+def views_check(ctx: click.Context) -> None:
+    """Compile every template (yours and Bast's) without rendering any; exit 1 listing each that does not compile.
+
+    It finds syntax errors, unknown filters and tests, and escaping turned off, so a broken template fails CI
+    instead of a request. It cannot find a variable a page forgets to pass: that fails when the page renders."""
+    app = load_app(_app_spec(ctx))
+    _require_feature(app, "views")
+    from bast.hooks import get_hooks
+
+    runtime = get_hooks().views
+    assert runtime is not None  # the feature is on
+    problems = runtime.templates.check()
+    for problem in problems:
+        click.echo(str(problem), err=True)
+    if problems:
+        raise click.exceptions.Exit(1)
+    click.echo("Every template compiles.")
 
 
 @main.command("users:grant")

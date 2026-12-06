@@ -3,7 +3,7 @@
 **The ladder is Postgres-only.** Every number below was measured on PostgreSQL 16 with asyncpg. The ladder's tests run on Postgres and SQLite only (they are skipped on MySQL, MariaDB and SQL Server). Bast supports those databases too, but nothing here says how fast it is on them.
 
 The owner's bar for Bast 2 is to be faster than a typical-team FastAPI app doing the same work **at every
-feature level**. The ladder measures that: six rungs of one shop API, each turning on one more Bast feature, and
+feature level**. The ladder measures that: seven rungs of one shop, each turning on one more Bast feature, and
 at each rung a parity FastAPI app written the way a typical team writes it (Pydantic models, an async SQLAlchemy ORM
 session per request, `Depends` for auth, its own tenancy filters and audit insert). A test
 (`tests/bench/test_ladder_parity.py`) checks that both apps answer the same requests with the same status and body and
@@ -17,6 +17,7 @@ leave the same rows behind.
 | 4 | + organizations | the same, `X-Organization`, membership roles, clerk scope |
 | 5 | + audit | the same, an audit row and the `order.approved` event |
 | 6 | + jobs | the same, and `POST /api/orders/{id}/approve` also queues `notify_customer` |
+| 7 | rung 5's + views | `GET /orders`: a signed-in HTML page (session cookie) of the first 25 orders; not yet measured |
 
 ## Results
 
@@ -185,6 +186,39 @@ Celery's default for a team that wants job status, kept on purpose rather than h
 lets the worker take several messages ahead and slightly favours Celery's throughput; Bast's worker has no such
 setting.
 
+## Rung 7: a signed-in page
+
+**Not yet measured.** No run of rung 7 has been made; there are no numbers for it here or in
+`bench/ladder/baseline.json`.
+
+Rung 7 is rung 5's features (database, auth, organizations, audit; no jobs) plus `views`. It measures one
+endpoint, `GET /orders`: a server-rendered HTML page of the first 25 orders of the manager's organization, signed in
+by the session cookie the seed stores for the manager (`Cookie: __Host-bast_session=<id>`, a plain header over http
+inside the Docker network). Per request both apps:
+
+1. read the session cookie, take its sha256 and load the session joined to its user and the user's membership in the
+   session's organization (one query), and check the absolute expiry, the idle timeout (30 minutes), `is_active` and
+   the session generation;
+2. write the session's last-seen time when it is more than a minute old (the reset before each measurement sets it to
+   now, so a 15 s or 30 s measurement writes it at most once);
+3. list the orders through the same rules as rung 5's list (the organization, the staff policy, the clerk scope, a
+   keyset page of 25 with a next-page cursor);
+4. render `bench/ladder/templates/orders.html` (extending `layout.html`; Jinja2, autoescaped) and send it with
+   `Content-Security-Policy`, `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy` and
+   `Cache-Control: no-store`.
+
+Bast does it with a `@page("/orders")` handler that runs the `list_orders` action through the pipeline
+(`page.run`, `via="page"`) and `page.render`. The FastAPI twin does it the typical-team way: a `Depends(current_viewer)`
+that runs the session query with the async SQLAlchemy ORM session, the same query and scope as rung 5's list, and
+`Jinja2Templates.TemplateResponse`. Both render the same template files. The parity test compares the two pages
+whole (but for Bast's kept trailing newline), the redirect to `/sign-in?next=...` without a cookie, the cleared cookie
+for an unknown or ended session, the last-seen write and the 403 of a user no longer in the organization.
+
+The CI gate runs every rung, rung 7 included, and its `bench-results` artifact has rung 7's numbers. Until a run
+with rung 7 is committed as `bench/ladder/baseline.json`, `report check` prints `NOTE rung 7: new since the
+baseline, so not gated`: a rung the baseline has never measured is reported, not gated (an endpoint missing from a
+rung the baseline does have still fails the run).
+
 ## How it is run
 
 `python -m bench.ladder.run --runs 3 --duration 15 --connections 64 --stretch` (`bench/run.sh` is a wrapper), then
@@ -220,12 +254,15 @@ runner printed `--rungs`, `--jobs` and `--stretch`; regenerating it from a JSON 
   here (`approve_pool` in the JSON). A random pick that lands on an order already approved in the same run is refused
   (403 from rung 3 up, a `denied` audit row at rung 5): under 1% of requests, the same for both apps, and visible in the
   per-run status codes in `results.json`. Rungs 1 and 2 have no such check.
+- **Sessions (rung 7).** The seed stores a browser session for the manager and one for the clerk (fixed ids in
+  `bench/ladder/common.py`, only their sha256 in `browser_sessions`), expiring ten years after the seed. The load sends
+  the manager's. Between measurements their last-seen time is set to now.
 - **Raw numbers.** `bench/ladder/results.json` is every run's requests/s, p50, p99 and status codes; the table's
   medians are recomputed from them.
 
 ## The CI gate
 
-`.github/workflows/bench.yml` runs `--runs 3 --duration 15` (all six rungs, with the Redis container and the job phase)
+`.github/workflows/bench.yml` runs `--runs 3 --duration 15` (every rung, with the Redis container and the job phase)
 on pull requests that touch `src/bast/**` or `bench/**`. **It gates on Bast relative to FastAPI in the same run, not on
 absolute numbers**: it fails when, at any rung and endpoint, Bast's median requests/s divided by FastAPI's is more than
 **12%** below the same ratio in `bench/ladder/baseline.json`, or when, at rung 6 and either worker concurrency, Bast's

@@ -7,7 +7,7 @@ name: Bench
 # baseline's ratio, or (rung 6) Bast's median jobs/s divided by Celery's at a worker concurrency is. A
 # p99 ratio rise is printed as a NOTE only. A broken run (a rung missing from either side, nothing
 # compared, a rising share of non-2xx responses) also fails. A slowdown that hits both apps alike does
-# not. Reasoning and numbers: "The CI gate" in bench/RESULTS.md. The run covers every rung, 1-6; with
+# not. Reasoning and numbers: "The CI gate" in bench/RESULTS.md. The run covers every rung, 1-7 (a rung new since the baseline is noted, not gated); with
 # rung 6's Redis container and two 10,000-job fills and drains per app it took 47 minutes on a runner.
 #
 # To re-baseline: run this workflow on the integration branch (workflow_dispatch), download the

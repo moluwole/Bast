@@ -1,6 +1,6 @@
 """What the two apps of the ladder share: the rungs, the seed layout and the event log.
 
-The ladder is six rungs of one shop API. Each rung turns on one more Bast feature, and its FastAPI
+The ladder is seven rungs of one shop. Each rung turns on one more Bast feature, and its FastAPI
 twin does the same extra work, written the way a typical team writes FastAPI:
 
 | rung | Bast features                | endpoints                                                  |
@@ -11,6 +11,11 @@ twin does the same extra work, written the way a typical team writes FastAPI:
 | 4    | + organizations              | the same; `X-Organization`, membership roles, clerk scope  |
 | 5    | + audit                      | the same; an audit row and the `order.approved` event      |
 | 6    | + jobs                       | approve only; it also queues a `notify_customer` job       |
+| 7    | rung 5's + views             | `GET /orders`: a signed-in HTML page of the first 25 orders |
+
+Rung 7 branches off rung 5 (no jobs): the session cookie of a manager in the first organization signs
+the page in, and the page lists that organization's orders through the same list action, policy and
+clerk scope, rendered by a Jinja2 template (`bench/ladder/templates`, shared by both apps).
 
 Nothing here imports Bast or FastAPI: the seed script, both apps and the parity test all read it.
 """
@@ -24,7 +29,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any, Final, cast
 
-RUNGS: Final = (1, 2, 3, 4, 5, 6)
+RUNGS: Final = (1, 2, 3, 4, 5, 6, 7)
 
 
 def auth_key(app_key: str) -> bytes:
@@ -39,6 +44,7 @@ FEATURES: Final[dict[int, tuple[str, ...]]] = {
     4: ("database", "auth", "organizations"),
     5: ("database", "auth", "organizations", "audit"),
     6: ("database", "auth", "organizations", "audit", "jobs"),
+    7: ("database", "auth", "organizations", "audit", "views"),
 }
 """The Bast features of each rung."""
 
@@ -91,7 +97,51 @@ def tables_of(rung: int) -> tuple[str, ...]:
         tables.append("memberships")
     if rung >= 5:
         tables.append("bast_audit_entries")  # rung 6's queue lives in Redis (or memory): no table
+    if rung >= 7:
+        tables.append("browser_sessions")
     return tuple(tables)
+
+
+# --- the signed-in page (rung 7) ---------------------------------------------------------------------
+
+PAGE_PATH: Final = "/orders"
+"""Rung 7's page: the first page of the session organization's orders, as HTML."""
+TEMPLATE: Final = "orders.html"
+"""The page's template, in `bench/ladder/templates` (it extends `layout.html`); both apps render it."""
+
+MANAGER_SESSION: Final = "ladder_manager_session_00000000000000000000"
+CLERK_SESSION: Final = "ladder_clerk_session_0000000000000000000000"
+"""The plain session ids (the cookie values) the seed stores the sha256 of: the manager's (what the load
+sends) and the clerk's (for the parity test's clerk scope), both in LIST_ORG."""
+SESSION_CSRF_SECRET: Final = "ladder_csrf_secret_000000000000000000000000"
+"""The seeded sessions' CSRF secret (the page has no form: any value of the right shape)."""
+SESSION_DAYS: Final = 3650
+"""The seeded sessions expire this many days after the seed (Bast checks the expiry against the clock)."""
+
+# Copied from Bast (the parity test compares them): the twin must not import the framework it is measured against.
+SESSION_COOKIE: Final = "__Host-bast_session"
+"""`bast.views.cookies.SESSION_COOKIE`: the session cookie's name (`Secure`, so a browser sends it over
+https only; the benchmark sends it as a plain header over http)."""
+SESSION_ID_SHAPE: Final = re.compile(r"[A-Za-z0-9_-]{43}")
+"""The shape of a session id (43 url-safe base64 characters), as `bast.views.cookies` checks it."""
+SESSION_IDLE_TIMEOUT: Final = 1800
+"""`SESSION_IDLE_TIMEOUT`'s default: seconds a session may go unused."""
+SESSION_TOUCH_EVERY: Final = 60
+"""`bast.views.cookies.TOUCH_EVERY`: seconds between two writes of a session's last-seen time, at most."""
+SIGN_IN_PATH: Final = "/sign-in"
+"""`SIGN_IN_PATH`'s default: where an anonymous visitor is sent (with `?next=`)."""
+PAGE_CSP: Final = "default-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; object-src 'none'"
+"""`VIEWS_CSP`'s default (`bast.settings.DEFAULT_CSP`)."""
+
+
+def session_hash(session_id: str) -> str:
+    """The sha256 hex of a session id: all either app stores of it (`bast.views.cookies.hash_id`)."""
+    return hashlib.sha256(session_id.encode()).hexdigest()
+
+
+def touch_every(idle_timeout: int) -> int:
+    """Seconds between two last-seen writes for `idle_timeout` (`SessionRecord.needs_touch`)."""
+    return min(SESSION_TOUCH_EVERY, max(1, idle_timeout // 4))
 
 
 # --- the order.approved event (rung 5) ---------------------------------------------------------------

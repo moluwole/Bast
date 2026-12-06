@@ -1,5 +1,6 @@
 """bench/ladder/run.py: the runner's pure parts (no Docker)."""
 
+import argparse
 import json
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -81,9 +82,25 @@ def test_rung_5_still_measures_list_and_approve() -> None:
     ]
 
 
-def test_parse_rungs_reaches_rung_6() -> None:
+def test_parse_rungs_reaches_rung_7() -> None:
     assert run.parse_rungs("1-6") == [1, 2, 3, 4, 5, 6]
-    assert run.parse_rungs("6") == [6]
+    assert run.parse_rungs("1-7") == [1, 2, 3, 4, 5, 6, 7]
+    assert run.parse_rungs("7") == [7]
+    with pytest.raises(argparse.ArgumentTypeError):
+        run.parse_rungs("1-8")
+
+
+def test_rung_7_measures_the_signed_in_page_only() -> None:
+    (page,) = run.endpoints(7, SEED, run.POOL_STEP)
+    assert page.name == "GET /orders" and page.method == "GET" and page.path == "/orders"
+    assert page.headers == (f"Cookie: __Host-bast_session={common.MANAGER_SESSION}",)
+    assert not page.approve and page.body is None
+
+
+def test_rung_7_app_environment_has_no_queue() -> None:
+    env = run.Bench(1, 5, 64).app_env(7)
+    assert env["DATABASE_URL"] == run.DB_URL and env["LADDER_RUNG"] == "7"
+    assert "REDIS_URL" not in env and "QUEUE_DRIVER" not in env
 
 
 def test_defaults_run_every_rung_with_ten_thousand_jobs() -> None:
@@ -326,6 +343,14 @@ def test_run_rung_rotates_the_concurrency_order_with_the_run() -> None:
         ("bast", 1), ("bast", 4), ("fastapi", 1), ("fastapi", 4),  # run 1: bast first, 1 then 4
         ("fastapi", 4), ("fastapi", 1), ("bast", 4), ("bast", 1),  # run 2: fastapi first, 4 then 1
     ]
+
+
+def test_run_rung_7_has_no_job_phase() -> None:
+    bench = RungBench(2)
+    result = bench.run_rung(7, APPS)
+    assert list(result) == ["GET /orders"]
+    assert [len(result["GET /orders"][app.name]["runs"]) for app in APPS] == [2, 2]
+    assert bench.order == [] and bench.jobs == {}
 
 
 class FailingBench(RungBench):

@@ -49,7 +49,9 @@ class RateLimitsModule(Module):
         default, overrides = config if config is not None else ((), {})
         where = f"{(package or 'config').replace('.', '/')}/rate_limits.py"
         # A bad override stops the app here, before a store connection is built.
-        table = resolve_table(registry.values(), app.specs, default, overrides, where=where)
+        # The page door's own actions (the cookie sign-in, with `views`) are limited like served ones.
+        limited = (*app.specs, *app.page_specs)
+        table = resolve_table(registry.values(), limited, default, overrides, where=where)
 
         store: Store
         if settings.rate_limit_store == "redis":
@@ -82,7 +84,7 @@ class RateLimitsModule(Module):
         )
         hooks.rate_limiter = limiter
         # After the modules installed before it (FEATURES order), outside the app's own action middleware.
-        hooks.action_middleware = (*hooks.action_middleware, rate_limit_middleware(limiter, app.specs))
+        hooks.action_middleware = (*hooks.action_middleware, rate_limit_middleware(limiter, limited))
         hooks.shutdown = (*hooks.shutdown, store.close)
 
 

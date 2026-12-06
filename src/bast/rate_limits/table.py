@@ -18,12 +18,15 @@ from bast.rate_limits.store import Store
 
 _INPUT_PREFIX: Final = "input:"
 _REGISTER: Final = (RateLimit("10/hour", by="ip", fail="closed"),)
+_LOGIN: Final = (
+    RateLimit("20/minute", by="ip", fail="closed"),
+    RateLimit("10/hour", by="input:email", burst=5, fail="closed"),
+)
 
 BUILT_IN: Final[Mapping[str, tuple[RateLimit, ...]]] = {
-    "login": (
-        RateLimit("20/minute", by="ip", fail="closed"),
-        RateLimit("10/hour", by="input:email", burst=5, fail="closed"),
-    ),
+    "login": _LOGIN,
+    "sign_in": _LOGIN,  # the cookie sign-in (`bast.views`): the same limits, and the same counters (`SHARED_COUNTERS`)
+    "change_password": (RateLimit("10/hour", by="caller", fail="closed"),),
     "accept_invitation": (
         RateLimit("20/minute", by="ip", fail="closed"),
         RateLimit("10/hour", by="input:token", fail="closed"),
@@ -39,6 +42,10 @@ BUILT_IN: Final[Mapping[str, tuple[RateLimit, ...]]] = {
 }
 """Credential-guessing and mail-sending entry points are limited out of the box, and fail closed:
 when the store is down an attacker must not get unlimited tries. Keyed by action name."""
+
+SHARED_COUNTERS: Final[Mapping[str, str]] = {"sign_in": "login"}
+"""Actions counted under another action's name: a guess through the sign-in form and one through the login API
+spend one budget (when their limits match, as the built-in ones do)."""
 
 
 def resolve_table(

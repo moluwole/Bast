@@ -34,7 +34,7 @@ with TestClient(app) as client:
 
 
 def _purge_project_modules() -> None:
-    for name in [n for n in sys.modules if n.split(".")[0] in {"config", "app", "models", "actions", "policies"}]:
+    for name in [n for n in sys.modules if n.split(".")[0] in {"config", "app", "models", "actions", "policies", "views"}]:
         del sys.modules[name]
 
 
@@ -495,3 +495,66 @@ def test_create_mailer_keeps_an_existing_tests_init(new_project: Path) -> None:
     (new_project / "tests" / "__init__.py").write_text("# mine\n")
     assert runner.invoke(main, ["create:mailer", "Postmark"]).exit_code == 0
     assert (new_project / "tests" / "__init__.py").read_text() == "# mine\n"
+
+
+# --- pages (`panther new --pages`, `--sign-in`, `create:view`) -------------------------------------------------
+
+
+def test_new_with_pages_serves_its_home_page(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    result = runner.invoke(main, ["new", "site", "--pages"])
+    assert result.exit_code == 0, result.output
+    root = tmp_path / "site"
+    for name in ("views/__init__.py", "views/home.py", "templates/base.html", "templates/home.html", "static/app.css"):
+        assert (root / name).is_file(), name
+    assert 'features: list[str] = ["views"]' in (root / "config" / "app.py").read_text()
+    assert '"views"]' in (root / "app.py").read_text()
+    checks = (
+        'r = client.get("/"); print(r.status_code, "It works" in r.text, "/static/app." in r.text);'
+        ' print(client.get("/static/app.css").status_code)'
+    )
+    served = _python(root, SERVE.format(checks=checks))
+    assert served.returncode == 0, served.stderr
+    assert served.stdout.split() == ["200", "True", "True", "200"]
+
+
+def test_new_with_sign_in_turns_on_auth_and_a_database(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    result = runner.invoke(main, ["new", "site", "--sign-in"])
+    assert result.exit_code == 0, result.output
+    root = tmp_path / "site"
+    assert 'features: list[str] = ["database", "auth", "views"]' in (root / "config" / "app.py").read_text()
+    assert re.search(r"^DATABASE_URL=sqlite\+aiosqlite:///app\.db$", (root / ".env").read_text(), re.M)
+    assert re.search(r"^# DATABASE_URL=$", (root / ".env.example").read_text(), re.M)
+    assert "csrf_field()" in (root / "templates" / "home.html").read_text()
+    checks = 'r = client.get("/sign-in"); print(r.status_code, "Sign in" in r.text)'
+    served = _python(root, SERVE.format(checks=checks))
+    assert served.returncode == 0, served.stderr
+    assert served.stdout.split() == ["200", "True"]
+
+
+def test_create_view_writes_a_page_and_its_template(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    assert runner.invoke(main, ["new", "site", "--pages"]).exit_code == 0
+    monkeypatch.chdir(tmp_path / "site")
+    result = runner.invoke(main, ["create:view", "OrderHistory"])
+    assert result.exit_code == 0, result.output
+    root = tmp_path / "site"
+    assert '@page("/order-history")' in (root / "views" / "order_history.py").read_text()
+    assert "Order history" in (root / "views" / "order_history.py").read_text()
+    assert (root / "templates" / "order_history.html").is_file()
+    assert "WARNING" not in result.output and "NOTE" not in result.output
+    served = _python(root, SERVE.format(checks='r = client.get("/order-history"); print(r.status_code, "Order history" in r.text)'))
+    assert served.returncode == 0, served.stderr
+    assert served.stdout.split() == ["200", "True"]
+    again = runner.invoke(main, ["create:view", "OrderHistory"])
+    assert again.exit_code != 0
+    assert "already exists" in again.output
+
+
+def test_create_view_points_out_what_is_missing(new_project: Path) -> None:
+    result = runner.invoke(main, ["create:view", "about"])
+    assert result.exit_code == 0, result.output
+    assert "'views' feature is off" in result.output
+    assert 'add "views" to modules in app.py' in result.output
+    assert "templates/base.html" in result.output

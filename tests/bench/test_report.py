@@ -447,3 +447,29 @@ def test_check_treats_a_partial_baseline_as_broken() -> None:
     baseline = fixture()
     baseline["meta"]["partial"] = True
     assert any("baseline is partial" in m for m in report.regressions(fixture(), baseline))
+
+
+def test_rung_7_row_and_note() -> None:
+    data = fixture()
+    data["results"]["7"] = {
+        "GET /orders": {
+            "bast": app(run(800, 10.0, 30.0), run(800, 10.0, 30.0)),
+            "fastapi": app(run(1000, 10.0, 20.0), run(1000, 10.0, 20.0)),
+        }
+    }
+    text = report.render(data)
+    row = next(line for line in text.splitlines() if line.startswith("| 7 "))
+    assert row.startswith("| 7 (database+auth+organizations+audit+views) | GET /orders | 800 | 1,000 | 0.80 |")
+    assert report.PAGE_NOTE in text
+    assert report.PAGE_NOTE not in report.render(fixture())
+
+
+def test_a_rung_new_since_the_baseline_is_noted_not_gated(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    baseline, current = fixture(), fixture()
+    current["results"]["7"] = {"GET /orders": current["results"]["2"]["GET /api/orders?first=25"]}
+    assert not any("rung 7" in m for m in report.regressions(current, baseline))
+    assert report.new_rungs(current, baseline) == [
+        "rung 7: new since the baseline, so not gated (re-baseline from this workflow's bench-results artifact to gate it)"
+    ]
+    assert _check(tmp_path, current, baseline) == 0
+    assert "NOTE rung 7: new since the baseline" in capsys.readouterr().out

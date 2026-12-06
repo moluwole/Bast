@@ -44,8 +44,9 @@ s3 = ["Bast[storage]", "aiobotocore>=3.0"]  # the s3 storage disk (S3, DigitalOc
 otel = ["opentelemetry-api>=1.46,<2"]  # the observability feature: traces and metrics through the OpenTelemetry API (an SDK is the app's choice)
 mcp = ["mcp>=2.3,<3"]  # the mcp feature: the MCP tool door (the official MCP SDK)
 rate-limits = ["redis>=5.2"]  # RATE_LIMIT_STORE=redis (the default): the rate_limits feature's Redis store
+views = ["jinja2>=3.1.6"]  # the views feature: server-rendered pages, templates, static files and cookie sign-in
 testing = ["httpx>=0.28", "pytest>=8", "pytest-asyncio>=1.0"]  # bast.testing: the TestClient (an in-process httpx client) and the pytest plugin
-all = ["Bast[postgres,sqlite,mysql,auth,jobs,rate-limits,mailgun,resend,ses,storage,s3,otel,mcp]"]
+all = ["Bast[postgres,sqlite,mysql,auth,jobs,rate-limits,mailgun,resend,ses,storage,s3,otel,mcp,views]"]
 bench = ["fastapi>=0.115", "celery[redis]>=5.5", "psycopg2-binary>=2.9"]  # the benchmark apps (bench/run.sh, bench/ladder); Celery on Redis and sync psycopg2 for the rung 6 twin
 docs = ["zensical>=0.1.5", "mkdocstrings[python]>=1.0", "sybil>=10.2"]  # the docs site (mkdocs.yml); the API reference is read from source
 dev = [

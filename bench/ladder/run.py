@@ -1,6 +1,6 @@
 """Run the benchmark ladder: every rung's Bast app and FastAPI twin under the same load.
 
-    python -m bench.ladder.run --runs 5 --duration 30 --connections 64 [--rungs 1-6] [--jobs 10000] [--stretch]
+    python -m bench.ladder.run --runs 5 --duration 30 --connections 64 [--rungs 1-7] [--jobs 10000] [--stretch]
                                [--out bench/ladder/results.json]
 
 Needs Docker and nothing else (this module uses only the standard library, so any Python 3.12 will do).
@@ -34,6 +34,11 @@ A run that fails still writes what it gathered, with `"partial": true` in its me
 to `--out` with `.partial` before the extension (`results.json` gives `results.partial.json`): a failed
 run never replaces a complete file, and CI keeps the artifact. A run that finishes removes a stale partial
 file. `bench.ladder.report check` treats a partial file as a broken run.
+
+Rung 7 (a signed-in HTML page) measures `GET /orders` alone, sending the manager's seeded session cookie
+(`Cookie: __Host-bast_session=...`, a plain header over http inside the network). Its reset also sets the
+sessions' last-seen time to now, so every measurement starts from the same point of the once-a-minute
+last-seen write.
 
 `--stretch` adds the hand-tuned `bench/fastapi_shop.py` as a third app at rung 5.
 """
@@ -77,6 +82,8 @@ DB_URL: Final = "postgresql+asyncpg://postgres:bench@pg:5432/bench"
 REDIS_URL: Final = "redis://redis:6379/0"
 JOB_RUNG: Final = 6
 """The rung whose approve queues a job (and so the one with a job-throughput phase)."""
+PAGE_RUNG: Final = 7
+"""The rung of the signed-in HTML page (rung 5's features plus `views`, no jobs)."""
 JOB_CONCURRENCY: Final = (1, 4)
 """Jobs at once in the one worker process of each job measurement (the order rotates by run: `concurrency_order`)."""
 MIN_JOBS: Final = 2
@@ -258,6 +265,9 @@ class AppSpec:
 def endpoints(rung: int, seed: dict[str, Any], pool: int) -> list[Endpoint]:
     if rung == 1:
         return [Endpoint("POST /api/quote", "POST", "/api/quote", ("Content-Type: application/json",), QUOTE_BODY)]
+    if rung == PAGE_RUNG:
+        cookie = f"Cookie: {common.SESSION_COOKIE}={common.MANAGER_SESSION}"
+        return [Endpoint(f"GET {common.PAGE_PATH}", "GET", common.PAGE_PATH, (cookie,))]
     headers: list[str] = []
     if rung >= 3:
         headers.append(f"Authorization: Bearer {seed['manager_token']}")
@@ -272,7 +282,7 @@ def endpoints(rung: int, seed: dict[str, Any], pool: int) -> list[Endpoint]:
         org(common.APPROVE_ORG),
         approve=True,
     )
-    if rung >= JOB_RUNG:  # the list queues nothing: it would repeat rung 5
+    if rung == JOB_RUNG:  # the list queues nothing: it would repeat rung 5
         return [approve]
     return [Endpoint("GET /api/orders?first=25", "GET", "/api/orders?first=25", org(common.LIST_ORG)), approve]
 
@@ -339,7 +349,7 @@ class Bench:
         env = {"APP_KEY": self.app_key, "LADDER_RUNG": str(rung)}
         if rung >= 2:
             env["DATABASE_URL"] = DB_URL
-        if rung >= JOB_RUNG:
+        if rung == JOB_RUNG:
             env |= {"QUEUE_DRIVER": "redis", "REDIS_URL": REDIS_URL}
         return env
 
@@ -372,10 +382,12 @@ class Bench:
         self.psql("UPDATE orders SET status = 'pending' WHERE status <> 'pending'")
         if rung >= 5:
             self.psql("TRUNCATE bast_audit_entries")
-        if rung >= JOB_RUNG:  # queued jobs, their statuses and Celery's results
+        if rung >= PAGE_RUNG:  # the seeded sessions just used: the last-seen write is a minute away again
+            self.psql("UPDATE browser_sessions SET last_seen_at = now()")
+        if rung == JOB_RUNG:  # queued jobs, their statuses and Celery's results
             sh("docker", "exec", self.redis, "redis-cli", "FLUSHALL")
         self.psql("VACUUM ANALYZE orders")
-        if rung >= JOB_RUNG:  # a checkpoint at the same point of every measurement, not in the middle of one
+        if rung == JOB_RUNG:  # a checkpoint at the same point of every measurement, not in the middle of one
             self.psql("CHECKPOINT")
 
     @contextmanager
@@ -545,7 +557,7 @@ class Bench:
         todo = endpoints(rung, seed, self.pool)
         result: dict[str, dict[str, Any]] = {e.name: {a.name: {"runs": []} for a in apps} for e in todo}
         self.in_progress = {str(rung): result}
-        if rung >= JOB_RUNG:
+        if rung == JOB_RUNG:
             self.jobs = {f"concurrency {c}": {a.name: {"runs": []} for a in apps} for c in JOB_CONCURRENCY}
         for number in range(self.runs):
             turn = number % len(apps)
@@ -556,7 +568,7 @@ class Bench:
                         one = self.measure(rung, endpoint)
                         result[endpoint.name][spec.name]["runs"].append(one)
                         print(f"   {endpoint.name}: {one['rps']:,.0f} req/s, p99 {one['p99']:.1f} ms, {one['status']}", flush=True)
-                    if rung >= JOB_RUNG:
+                    if rung == JOB_RUNG:
                         (approve,) = (e for e in todo if e.approve)
                         for concurrency in concurrency_order(number):
                             one = self.measure_jobs(rung, spec.name, approve, concurrency)

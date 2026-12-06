@@ -23,6 +23,13 @@ no more and no less:
           from the result backend's producer side (the discarded AsyncResult unsubscribes).
           Bast's enqueue is one Lua call. Kept as Celery's default on purpose (the typical-team
           target); the task is `bench.ladder.celery_app`'s.
+  rung 7  rung 5's app plus `GET /orders`, a server-rendered page (`Jinja2Templates`, autoescaped, the
+          templates in `bench/ladder/templates` that Bast renders too): `Depends(current_viewer)` reads
+          the session cookie, sha256s it, loads the session joined to its user and the membership in the
+          session's organization (one query), checks the expiry, idle time, `is_active` and the session
+          generation, and writes the last-seen time at most once a minute; then the list (organization,
+          clerk scope, keyset page of 25), the template, and the page's security headers. No cookie (or
+          an ended session) is a 303 to the sign-in page, as Bast answers.
 
 Bast's error envelope (`{"error": {"code", "message", "details"}}`) is what this app answers too:
 exception handlers turn `ApiError`, request validation errors and Starlette's 404/405 into it, as
@@ -39,21 +46,26 @@ import re
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from html import escape
+from pathlib import Path
 from typing import Annotated, Any, Final
+from urllib.parse import quote
 
 import jwt
 from fastapi import Depends, FastAPI, Header, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import select
+from sqlalchemy import and_, delete, select, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from bench.ladder import common
 from bench.ladder.common import redact
-from bench.ladder.models import AuditEntry, Membership, Order, TenantOrder, User, UserRole
+from bench.ladder.models import AuditEntry, BrowserSession, Membership, Order, TenantOrder, User, UserRole
 
 Sessions = async_sessionmaker[AsyncSession]
 Enqueue = Callable[[int, int, int], object]
@@ -511,6 +523,156 @@ def add_orders_rung_4(
         return order
 
 
+# --- the signed-in page (rung 7) ---------------------------------------------------------------------
+
+TEMPLATES_DIR: Final = Path(__file__).resolve().parent / "templates"
+PAGE_HEADERS: Final = {
+    "Content-Security-Policy": common.PAGE_CSP,
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "same-origin",
+}
+CLEAR_SESSION_COOKIE: Final = (
+    f"{common.SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class Viewer:
+    """The signed-in user of a page request, and the caller they act as (their role in the session's organization)."""
+
+    id: int
+    name: str
+    caller: Caller
+
+
+class SignInRequired(Exception):
+    """No live session: send the browser to the sign-in page (`clear`: and expire the cookie it presented)."""
+
+    def __init__(self, clear: bool) -> None:
+        super().__init__("sign in required")
+        self.clear = clear
+
+
+def secured[R: Response](response: R, *, signed_in: bool) -> R:
+    """`response` with the page headers (and `no-store` when someone is signed in or a cookie is cleared)."""
+    response.headers.update(PAGE_HEADERS)
+    if signed_in:
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+async def sign_in_required_handler(request: Request, exc: Exception) -> Response:
+    assert isinstance(exc, SignInRequired)
+    target = request.url.path + (f"?{request.url.query}" if request.url.query else "")
+    response = RedirectResponse(f"{common.SIGN_IN_PATH}?next={quote(target, safe='')}", status_code=303)
+    if exc.clear:
+        response.headers.append("set-cookie", CLEAR_SESSION_COOKIE)
+    return secured(response, signed_in=exc.clear)
+
+
+def page_error(status: int, message: str) -> HTMLResponse:
+    """A signed-in visitor's error page."""
+    return secured(HTMLResponse(f"<!doctype html><title>{status}</title><p>{escape(message)}</p>", status), signed_in=True)
+
+
+def add_orders_page(app: FastAPI, sessions: Sessions, idle_timeout: int) -> None:
+    """Rung 7: `GET /orders`, signed in by the session cookie."""
+    templates = Jinja2Templates(directory=TEMPLATES_DIR)
+    app.add_exception_handler(SignInRequired, sign_in_required_handler)
+
+    async def get_session() -> AsyncIterator[AsyncSession]:
+        async for session in get_session_from(sessions):
+            yield session
+
+    async def current_viewer(request: Request, session: AsyncSession = Depends(get_session)) -> Viewer:
+        cookie = request.cookies.get(common.SESSION_COOKIE)
+        if cookie is None:
+            raise SignInRequired(clear=False)
+        if not common.SESSION_ID_SHAPE.fullmatch(cookie):
+            raise SignInRequired(clear=True)
+        token_hash = common.session_hash(cookie)
+        row = (
+            await session.execute(
+                select(
+                    BrowserSession.user_id,
+                    BrowserSession.generation,
+                    BrowserSession.selected_organization_id,
+                    BrowserSession.last_seen_at,
+                    BrowserSession.expires_at,
+                    User.name,
+                    User.is_active,
+                    User.session_generation,
+                    Membership.role,
+                )
+                .join(User, User.id == BrowserSession.user_id)
+                .outerjoin(
+                    Membership,
+                    and_(
+                        Membership.user_id == BrowserSession.user_id,
+                        Membership.organization_id == BrowserSession.selected_organization_id,
+                    ),
+                )
+                .where(BrowserSession.token_hash == token_hash)
+                .limit(1)
+            )
+        ).first()
+        if row is None:
+            raise SignInRequired(clear=True)
+        now = datetime.now(UTC)
+        if (
+            row.expires_at <= now
+            or row.last_seen_at + timedelta(seconds=idle_timeout) <= now
+            or not row.is_active
+            or row.generation != (row.session_generation or 0)
+        ):
+            await session.execute(delete(BrowserSession).where(BrowserSession.token_hash == token_hash))
+            await session.commit()
+            raise SignInRequired(clear=True)
+        if row.last_seen_at + timedelta(seconds=common.touch_every(idle_timeout)) <= now:
+            await session.execute(
+                update(BrowserSession).where(BrowserSession.token_hash == token_hash).values(last_seen_at=now)
+            )
+            await session.commit()
+        if row.role is None:  # no longer a member: signed in, in no organization
+            return Viewer(row.user_id, row.name, Caller(user_id=row.user_id))
+        caller = Caller(user_id=row.user_id, organization_id=row.selected_organization_id, roles=frozenset({row.role}))
+        return Viewer(row.user_id, row.name, caller)
+
+    @app.get(common.PAGE_PATH, response_class=HTMLResponse)
+    async def orders_page(
+        request: Request,
+        after: str | None = None,
+        viewer: Viewer = Depends(current_viewer),
+        session: AsyncSession = Depends(get_session),
+    ) -> Response:
+        caller = viewer.caller
+        if not is_staff(caller):
+            return page_error(403, "You are not allowed to do this")
+        try:
+            last = after_id(after)
+        except ApiError as exc:
+            return page_error(exc.status, exc.message)
+        size = DEFAULT_PAGE_SIZE
+        query = select(TenantOrder).where(TenantOrder.organization_id == caller.organization_id)
+        if sees_only_small_orders(caller):
+            query = query.where(TenantOrder.total < common.CLERK_ORDER_LIMIT)
+        if last is not None:
+            query = query.where(TenantOrder.id > last)
+        rows = list((await session.scalars(query.order_by(TenantOrder.id).limit(size + 1))).all())
+        items = rows[:size]
+        response = templates.TemplateResponse(
+            request,
+            common.TEMPLATE,
+            {
+                "orders": items,
+                "next_cursor": next_cursor(items[-1].id) if len(rows) > size else None,
+                "current_user": viewer,
+            },
+        )
+        return secured(response, signed_in=True)
+
+
 # --- the app -----------------------------------------------------------------------------------------
 
 
@@ -522,9 +684,10 @@ def create_app(
     redis_url: str | None = None,
     enqueue: Enqueue | None = None,
 ) -> FastAPI:
-    """The FastAPI app of `rung` (1-6); the database URL, signing key and (rung 6) Redis URL default
+    """The FastAPI app of `rung` (1-7); the database URL, signing key and (rung 6) Redis URL default
     to DATABASE_URL, APP_KEY and REDIS_URL. At rung 6 `enqueue` defaults to the Celery task's
-    `delay` (the tests pass a recorder)."""
+    `delay` (the tests pass a recorder). At rung 7 the session idle timeout is SESSION_IDLE_TIMEOUT
+    (Bast's setting, with its default)."""
     if rung not in common.RUNGS:
         raise ValueError(f"The ladder has rungs {common.RUNGS[0]}-{common.RUNGS[-1]}, not {rung}")
     engine: AsyncEngine | None = None
@@ -558,6 +721,10 @@ def create_app(
         add_orders_rung_3(app, sessions, key)
     elif rung < 6:
         add_orders_rung_4(app, sessions, key, audit=rung == 5)
+    elif rung == 7:
+        add_orders_rung_4(app, sessions, key, audit=True)
+        idle_timeout = int(os.environ.get("SESSION_IDLE_TIMEOUT", common.SESSION_IDLE_TIMEOUT))
+        add_orders_page(app, sessions, idle_timeout)
     else:
         if enqueue is None:
             assert database_url is not None

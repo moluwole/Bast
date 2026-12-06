@@ -43,6 +43,8 @@ nav:
       - Mail: features/mail.md
       - Rate limiting: features/rate-limiting.md
       - Storage: features/storage.md
+      - Pages and templates: features/views.md
+      - Cookie sign-in: features/sign-in.md
       - Middleware: features/middleware.md
       - MCP (AI tools): features/mcp.md
       - Personal MCP tokens: features/mcp-tokens.md
@@ -77,6 +79,7 @@ nav:
       - Jobs, mail and storage: testing/jobs-mail-storage.md
       - Factories: testing/factories.md
       - Audit and events: testing/audit-and-events.md
+      - Pages: testing/pages.md
   - Deployment:
       - Deploying: deploying.md
       - Configuration and secrets: deployment/configuration.md
@@ -109,6 +112,7 @@ nav:
       - Mail: reference/mail.md
       - Storage: reference/storage.md
       - MCP: reference/mcp.md
+      - Views: reference/views.md
       - Testing: reference/testing.md
   - Project:
       - project/index.md

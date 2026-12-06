@@ -6,7 +6,7 @@ from typing import Final, Literal, get_args
 
 from bast.errors import ConfigurationError
 
-type Door = Literal["rest", "graphql", "tool"]
+type Door = Literal["rest", "graphql", "tool", "page"]
 type Fail = Literal["open", "closed"]
 
 _DOORS: Final[tuple[str, ...]] = get_args(Door.__value__)
@@ -32,7 +32,7 @@ class RateLimit:
     rate: str
     by: str | tuple[str, ...] = "caller"
     burst: int | None = None
-    doors: tuple[Door, ...] = ("rest", "graphql", "tool")
+    doors: tuple[Door, ...] = ("rest", "graphql", "tool", "page")
     fail: Fail | None = None
     _count: int = field(default=0, init=False, repr=False, compare=False)
     _period: float = field(default=0.0, init=False, repr=False, compare=False)

@@ -1,6 +1,7 @@
   # Applies the migrations, then exits; the services that use the database wait for it.
   migrate:
     <<: *app
+    pull_policy: never
     command: ["panther", "migration:run"]
     restart: "no"
     healthcheck:

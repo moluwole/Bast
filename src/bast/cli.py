@@ -797,10 +797,9 @@ def _is_bast_repository(url: object) -> bool:
     )
 
 
-def _bast_source() -> str:
-    """The uv source for Bast in a new project's pyproject.toml. Bast is not on PyPI (the name there
-    is the old 1.x), so it comes from git: the commit this install was made from when that was the Bast
-    repository itself (not a fork or a mirror), else `main`."""
+def _bast_commit() -> str | None:
+    """The commit this install of Bast was made from, when that was the Bast repository itself (not a fork
+    or a mirror); None otherwise (an editable or local install, or no commit recorded)."""
     commit: object = None
     try:
         raw = importlib.metadata.distribution("Bast").read_text("direct_url.json")
@@ -811,7 +810,13 @@ def _bast_source() -> str:
                 commit = cast("dict[str, Any]", vcs).get("commit_id")
     except (importlib.metadata.PackageNotFoundError, ValueError, OSError):
         pass
-    if isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{40}", commit):
+    return commit if isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{40}", commit) else None
+
+
+def _bast_source() -> str:
+    """The uv source for Bast in a new project's pyproject.toml. Bast is not on PyPI (the name there
+    is the old 1.x), so it comes from git: `_bast_commit()`, else `main`."""
+    if commit := _bast_commit():
         return f'{{ git = "{_BAST_REPOSITORY}", rev = "{commit}" }}'
     return f'{{ git = "{_BAST_REPOSITORY}", branch = "main" }}  # follows main: pin a commit with rev = "<sha>"'
 
@@ -915,9 +920,19 @@ def _compose_database(features: tuple[str, ...], database: str | None) -> "Datab
     return chosen
 
 
+def _project_name() -> str:
+    """pyproject.toml's `[project] name`, else the directory's name: names the Compose image."""
+    try:
+        name: object = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8")).get("project", {}).get("name")
+    except (OSError, ValueError, AttributeError):
+        name = None
+    return name if isinstance(name, str) and name else Path.cwd().name
+
+
 def _extras_advice(features: tuple[str, ...], database: "Database") -> None:
-    """Say which Bast extras pyproject.toml lacks for the features, as the `uv add` line that adds them."""
-    from bast.docker import bast_extras, missing_extras, required_extras
+    """Say which Bast extras pyproject.toml lacks for the features, as the `uv add` line that adds them; the
+    line also gives the git source when pyproject.toml has none (Bast on PyPI is the old 1.x)."""
+    from bast.docker import bast_extras, has_bast_source, missing_extras, required_extras
 
     path = Path("pyproject.toml")
     if not path.is_file():
@@ -934,9 +949,19 @@ def _extras_advice(features: tuple[str, ...], database: "Database") -> None:
         click.echo(f"WARNING: pyproject.toml could not be read ({exc}), so its Bast extras were not checked.", err=True)
         return
     missing = missing_extras(text, required_extras(features, database))
-    if missing:
-        extras = ",".join(sorted(missing | (asked or set())))
-        click.echo(f"pyproject.toml's Bast lacks extras these features need. Add them with:\n  uv add 'Bast[{extras}]'")
+    sourced = has_bast_source(text)
+    if not missing and sourced:
+        return
+    extras = ",".join(sorted(missing | (asked or set())))
+    line = f"uv add 'Bast[{extras}]'" if extras else "uv add Bast"
+    if not sourced:
+        commit = _bast_commit()
+        line += f" --git {_BAST_REPOSITORY} " + (f"--rev {commit}" if commit else "--branch main")
+    reasons = [
+        *(["its Bast lacks extras these features need"] if missing else []),
+        *([] if sourced else ["it has no [tool.uv.sources] entry for Bast, which would come from PyPI (the old 1.x)"]),
+    ]
+    click.echo(f"pyproject.toml: {'; '.join(reasons)}. Fix it with:\n  {line}")
 
 
 @main.command("docker")
@@ -973,6 +998,7 @@ def docker(database: str | None, force: bool) -> None:
         database=chosen,
         has_schedule=Path("config/schedule.py").is_file(),
         has_storage_config=has_storage_config,
+        project=_project_name(),
     )
     links = [name for name in files if Path(name).is_symlink()]
     if links:
@@ -988,9 +1014,13 @@ def docker(database: str | None, force: bool) -> None:
     click.echo(f"Wrote {', '.join(files)}")
     if "storage" in features and has_storage_config:
         click.echo(
-            "config/storage.py exists, so compose.yaml sets no STORAGE_DISK or SPACES_* settings. To use its s3 "
-            "service, add this disk to config/storage.py's disks and set STORAGE_DISK=compose-s3 in compose.yaml:\n"
+            "config/storage.py exists, so compose.yaml sets no STORAGE_DISK or SPACES_* settings; it gives the app "
+            "the s3 service as DEV_S3_* variables. To use it, add these lines at the end of config/storage.py (the "
+            "disk exists only inside Compose):\n\n"
             + storage_disk_snippet()
+            + "\n\nand make it the default in Compose with a compose.override.yaml (`--force` leaves that file alone):\n\n"
+            + "services:\n  app:\n    environment:\n      STORAGE_DISK: compose-s3\n"
+            + "(add worker and scheduler the same way when compose.yaml has them)"
         )
     _extras_advice(features, chosen)
     if not Path("uv.lock").is_file():

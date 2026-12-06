@@ -9,6 +9,10 @@ The Compose stack is for local development: the `app` service, a one-shot `migra
 `scheduler` when there is a `config/schedule.py`), and an `s3` server (SeaweedFS) with a one-shot
 `s3-bucket` with `storage`.
 
+With a `config/storage.py`, compose.yaml sets no STORAGE_DISK or SPACES_* settings: it gives the app the
+S3 server's address and development credentials as `DEV_S3_*` variables instead, which the disk from
+`storage_disk_snippet` reads (and without which it is not defined, so the app starts anywhere else).
+
 `required_extras` and `missing_extras` say which Bast extras the features need and which of them the
 project's `pyproject.toml` does not ask for yet.
 """
@@ -46,8 +50,13 @@ _FEATURE_EXTRAS = {
     "mcp": "mcp",
     "rate_limits": "rate-limits",
 }
-# What `Bast[all]` and the extras that include others bring (pyproject.toml's optional-dependencies).
+# What `Bast[all]` and the extras that include others bring, directly or not (pyproject.toml's
+# optional-dependencies; tests/test_docker_render.py checks the two agree).
 _INCLUDED_EXTRAS = {
+    "dev": {
+        "all", "bench", "docs", "testing", "postgres", "sqlite", "mysql", "auth", "jobs", "rate-limits", "mailgun",
+        "resend", "ses", "storage", "s3", "otel", "mcp", "database",
+    },
     "all": {
         "postgres", "sqlite", "mysql", "auth", "jobs", "rate-limits", "mailgun", "resend", "ses", "storage", "s3",
         "otel", "mcp", "database",
@@ -60,6 +69,15 @@ _INCLUDED_EXTRAS = {
     "mssql": {"database"},
     "oracle": {"database"},
 }  # fmt: skip
+
+# What compose.yaml gives the app for a `config/storage.py` disk (see `storage_disk_snippet`).
+_DEV_S3 = {
+    "DEV_S3_ENDPOINT": S3_ENDPOINT,
+    "DEV_S3_PUBLIC_ENDPOINT": S3_PUBLIC_ENDPOINT,
+    "DEV_S3_BUCKET": S3_BUCKET,
+    "DEV_S3_KEY": S3_KEY,
+    "DEV_S3_SECRET": S3_SECRET,
+}
 
 _PLACEHOLDER = re.compile(r"\{\{(\w+)\}\}\n")
 
@@ -103,7 +121,9 @@ def _environment(
         environment["APP_URL"] = "http://localhost:8000"
         # Plain http inside the Compose network; honoured only because DEBUG is on.
         environment["STORAGE_ALLOW_HTTP_ENDPOINT"] = "true"
-        if not has_storage_config:
+        if has_storage_config:
+            environment |= _DEV_S3
+        else:
             environment |= {
                 "STORAGE_DISK": "spaces",
                 "SPACES_KEY": S3_KEY,
@@ -117,7 +137,15 @@ def _environment(
     return environment
 
 
-def _compose(features: tuple[str, ...], database: Database, *, has_schedule: bool, has_storage_config: bool) -> str:
+def image_name(project: str) -> str:
+    """The Compose image name for a project name: lower-case, other characters as `-` (`app` if none is left)."""
+    words = re.findall(r"[a-z0-9]+", project.lower())
+    return "-".join(words) or "app"
+
+
+def _compose(
+    features: tuple[str, ...], database: Database, *, has_schedule: bool, has_storage_config: bool, project: str
+) -> str:
     has_database = "database" in features
     jobs = "jobs" in features
     redis = jobs or "rate_limits" in features
@@ -138,6 +166,7 @@ def _compose(features: tuple[str, ...], database: Database, *, has_schedule: boo
     parts = [
         _fill(
             _template("compose/header.tmpl"),
+            image=f"  image: {image_name(project)}:dev\n",
             environment="".join(f'    {name}: "{value}"\n' for name, value in environment.items()),
         ),
         _fill(_template("compose/app.tmpl"), depends_on=_depends_on(ready)),
@@ -161,17 +190,24 @@ def _compose(features: tuple[str, ...], database: Database, *, has_schedule: boo
 
 
 def render(
-    features: tuple[str, ...], *, database: Database, has_schedule: bool, has_storage_config: bool
+    features: tuple[str, ...],
+    *,
+    database: Database,
+    has_schedule: bool,
+    has_storage_config: bool,
+    project: str = "app",
 ) -> dict[str, str]:
     """Each file's text by its path in the project: `Dockerfile`, `.dockerignore` and `compose.yaml`.
 
     `database` picks the Compose database server (used only with the `database` feature);
     `has_schedule` adds a `scheduler` (with `jobs`); `has_storage_config` (a `config/storage.py`) leaves
-    the storage settings to that file's disks."""
+    the storage settings to that file's disks; `project` names the image Compose builds (`<project>:dev`)."""
     return {
         "Dockerfile": _template("Dockerfile.tmpl"),
         ".dockerignore": _template("dockerignore.tmpl"),
-        "compose.yaml": _compose(features, database, has_schedule=has_schedule, has_storage_config=has_storage_config),
+        "compose.yaml": _compose(
+            features, database, has_schedule=has_schedule, has_storage_config=has_storage_config, project=project
+        ),
     }
 
 
@@ -210,6 +246,14 @@ def bast_extras(pyproject_text: str) -> set[str] | None:
     return found
 
 
+def has_bast_source(pyproject_text: str) -> bool:
+    """Whether a pyproject.toml has a `[tool.uv.sources]` entry for Bast. Raises `tomllib.TOMLDecodeError`."""
+    tool: object = tomllib.loads(pyproject_text).get("tool")
+    uv: object = cast("dict[str, Any]", tool).get("uv") if isinstance(tool, dict) else None
+    sources: object = cast("dict[str, Any]", uv).get("sources") if isinstance(uv, dict) else None
+    return isinstance(sources, dict) and any(_normalised(str(name)) == "bast" for name in cast("dict[str, Any]", sources))
+
+
 def missing_extras(pyproject_text: str, needed: set[str]) -> set[str]:
     """The extras in `needed` that the pyproject.toml's Bast requirement does not bring (all of them when
     it does not depend on Bast)."""
@@ -221,18 +265,25 @@ def missing_extras(pyproject_text: str, needed: set[str]) -> set[str]:
 
 
 def storage_disk_snippet() -> str:
-    """A disk for `config/storage.py` that uses the Compose `s3` service."""
+    """Lines for the end of `config/storage.py`: a `compose-s3` disk on the Compose `s3` service, defined only
+    when compose.yaml's `DEV_S3_*` variables are set (so the app still starts outside Compose, where a plain-http
+    endpoint is refused). No credential is written in it."""
+    names = ", ".join(f'"{name}"' for name in _DEV_S3)
     return "\n".join(
         [
-            '    "compose-s3": {',
+            "import os  # (with the other imports)",
+            "",
+            "# The local S3 server of compose.yaml (`panther docker`), when running there.",
+            f"if all(os.environ.get(name) for name in ({names})):",
+            '    disks["compose-s3"] = {',
             '        "driver": "s3",',
-            f'        "bucket": "{S3_BUCKET}",',
+            '        "bucket": os.environ["DEV_S3_BUCKET"],',
             f'        "region": "{S3_REGION}",',
-            f'        "endpoint": "{S3_ENDPOINT}",',
-            f'        "public_endpoint": "{S3_PUBLIC_ENDPOINT}",',
+            '        "endpoint": os.environ["DEV_S3_ENDPOINT"],',
+            '        "public_endpoint": os.environ["DEV_S3_PUBLIC_ENDPOINT"],',
             '        "path_style": True,',
-            f'        "key": "{S3_KEY}",',
-            '        "secret": "change-me",  # S3_SECRET in compose.yaml: development only',
-            "    },",
+            '        "key": os.environ["DEV_S3_KEY"],',
+            '        "secret": os.environ["DEV_S3_SECRET"],',
+            "    }",
         ]
     )

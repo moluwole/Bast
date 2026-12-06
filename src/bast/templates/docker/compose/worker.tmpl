@@ -1,5 +1,6 @@
   worker:
     <<: *app
+    pull_policy: never
     command: ["panther", "worker", "--heartbeat", "/tmp/worker.heartbeat"]
     healthcheck:
       test: ["CMD", "panther", "health", "--heartbeat", "/tmp/worker.heartbeat", "--max-age", "60"]

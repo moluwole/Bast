@@ -1,5 +1,6 @@
   scheduler:
     <<: *app
+    pull_policy: never
     command: ["panther", "scheduler", "--heartbeat", "/tmp/scheduler.heartbeat"]
     healthcheck:
       test: ["CMD", "panther", "health", "--heartbeat", "/tmp/scheduler.heartbeat", "--max-age", "60"]

@@ -1,5 +1,5 @@
-# Written by `panther docker`. What the image build never sees: secrets, local state, tests and the
-# Docker files themselves. pyproject.toml, uv.lock and migrations/ go in.
+# Written by `panther docker`. What the image build never sees: secrets and credentials, local state,
+# tests and the Docker files themselves. pyproject.toml, uv.lock and migrations/ go in.
 .env
 .env.*
 **/.env
@@ -14,6 +14,14 @@
 storage
 tests
 .git
+.envrc
+.netrc
+.aws
+.ssh
+*.pem
+*.key
+**/*.pem
+**/*.key
 .gitignore
 .pytest_cache
 .mypy_cache

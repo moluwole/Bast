@@ -11,7 +11,10 @@ import yaml
 from click.testing import CliRunner
 
 from bast.cli import main
-from bast.docker import missing_extras, render, required_extras
+from bast.docker import _INCLUDED_EXTRAS, missing_extras, render, required_extras, storage_disk_snippet  # pyright: ignore[reportPrivateUsage]
+from bast.errors import ConfigurationError
+from bast.settings import Settings
+from bast.storage.disks import build_disks
 
 ROOT = Path(__file__).resolve().parents[1]
 PINNED = re.compile(r"^[\w./-]+:[\w.-]+@sha256:[0-9a-f]{64}$")
@@ -22,13 +25,18 @@ runner = CliRunner()
 
 
 def _files(
-    *features: str, database: str = "postgres", has_schedule: bool = False, has_storage_config: bool = False
+    *features: str,
+    database: str = "postgres",
+    has_schedule: bool = False,
+    has_storage_config: bool = False,
+    project: str = "app",
 ) -> dict[str, str]:
     return render(
         features,
         database=database,  # pyright: ignore[reportArgumentType]
         has_schedule=has_schedule,
         has_storage_config=has_storage_config,
+        project=project,
     )
 
 
@@ -109,6 +117,12 @@ def test_dockerignore_keeps_env_out() -> None:
     assert "uv.lock" not in lines
     assert "pyproject.toml" not in lines
     assert "migrations" not in lines  # `migrate` runs them from the image
+
+
+def test_dockerignore_keeps_credentials_out() -> None:
+    lines = _files()[".dockerignore"].splitlines()
+    for pattern in (".envrc", ".netrc", ".aws", ".ssh", "*.pem", "*.key", "**/*.pem", "**/*.key"):
+        assert pattern in lines, pattern
 
 
 # compose.yaml
@@ -221,6 +235,7 @@ def test_compose_storage_without_config() -> None:
     assert environment["SPACES_ENDPOINT"] == "http://s3:8333"
     assert environment["SPACES_PUBLIC_ENDPOINT"] == "http://localhost:8333"
     assert environment["SPACES_PATH_STYLE"] == "true"
+    assert environment["SPACES_REGION"] == "us-east-1"
     assert environment["STORAGE_ALLOW_HTTP_ENDPOINT"] == "true"
     assert environment["DEBUG"] == "true"
     assert environment["SPACES_KEY"] == s3["environment"]["AWS_ACCESS_KEY_ID"]
@@ -235,14 +250,23 @@ def test_compose_storage_with_config_sets_no_storage_env() -> None:
     assert set(services) == {"app", "s3", "s3-bucket"}
     environment = services["app"]["environment"]
     assert not [name for name in environment if name == "STORAGE_DISK" or name.startswith("SPACES_")]
+    assert environment["DEV_S3_ENDPOINT"] == "http://s3:8333"
+    assert environment["DEV_S3_PUBLIC_ENDPOINT"] == "http://localhost:8333"
+    assert environment["DEV_S3_KEY"] == services["s3"]["environment"]["AWS_ACCESS_KEY_ID"]
+    assert environment["DEV_S3_SECRET"] == services["s3"]["environment"]["AWS_SECRET_ACCESS_KEY"]
+    assert environment["DEV_S3_BUCKET"] in " ".join(services["s3-bucket"]["command"])
+    assert not [name for name in _services("storage")["app"]["environment"] if name.startswith("DEV_S3_")]
     assert environment["STORAGE_ALLOW_HTTP_ENDPOINT"] == "true"  # a disk pointed at http://s3:8333 needs it
     assert environment["DEBUG"] == "true"
 
 
 def test_compose_services_from_the_app_image_share_one_environment() -> None:
     services = _services("database", "jobs", "storage", "rate_limits", has_schedule=True)
-    own = [name for name, service in services.items() if service.get("build") == "."]
+    own = [name for name, service in services.items() if service.get("image") == "app:dev"]
     assert sorted(own) == ["app", "migrate", "scheduler", "worker"]
+    # One build: `app` builds the image, the others run it and never try to pull it.
+    assert [name for name, service in services.items() if "build" in service] == ["app"]
+    assert all(services[name]["pull_policy"] == "never" for name in own if name != "app")
     environments = [services[name]["environment"] for name in own]
     assert all(environment == environments[0] for environment in environments)
 
@@ -253,9 +277,15 @@ def test_compose_one_shot_services_have_no_web_healthcheck() -> None:
     assert services["migrate"]["restart"] == "no"
 
 
+@pytest.mark.parametrize(("project", "image"), [("shop", "shop:dev"), ("My Shop_2", "my-shop-2:dev"), ("--", "app:dev")])
+def test_compose_image_is_named_for_the_project(project: str, image: str) -> None:
+    services = _services("jobs", project=project)
+    assert services["app"]["image"] == services["worker"]["image"] == image
+
+
 def test_every_compose_image_is_pinned() -> None:
     services = _services("database", "jobs", "storage", "rate_limits", has_schedule=True)
-    images = [service["image"] for service in services.values() if "image" in service]
+    images = [service["image"] for service in services.values() if service["image"] != "app:dev"]
     assert images
     assert all(PINNED.match(image) for image in images), images
 
@@ -284,6 +314,42 @@ name = "shop"
 version = "0.1.0"
 dependencies = [{dependency}]
 """
+SOURCES = """
+[tool.uv.sources]
+bast = { git = "https://github.com/moluwole/Bast", branch = "main" }
+"""
+
+
+def _closures(optional: dict[str, list[str]]) -> dict[str, set[str]]:
+    """Each extra's Bast extras, directly or through another (`Bast[postgres]` inside `all`)."""
+    direct = {
+        extra: {
+            name.strip().lower()
+            for requirement in requirements
+            if (match := re.match(r"\s*bast\[([^\]]*)\]", requirement, re.IGNORECASE))
+            for name in match.group(1).split(",")
+        }
+        for extra, requirements in optional.items()
+    }
+    closures: dict[str, set[str]] = {}
+    for extra in direct:
+        seen: set[str] = set()
+        todo = list(direct[extra])
+        while todo:
+            name = todo.pop()
+            if name not in seen:
+                seen.add(name)
+                todo += direct.get(name, set())
+        closures[extra] = seen
+    return closures
+
+
+def test_included_extras_match_the_pyproject() -> None:
+    import tomllib
+
+    optional = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["optional-dependencies"]
+    expected = {extra: included for extra, included in _closures(optional).items() if included}
+    assert _INCLUDED_EXTRAS == expected
 
 
 @pytest.mark.parametrize(
@@ -326,11 +392,12 @@ def _project(
     *,
     dependency: str = "Bast[sqlite]",
     lock: bool = True,
+    sources: bool = True,
 ) -> Path:
     (tmp_path / "config").mkdir()
     (tmp_path / "config" / "__init__.py").write_text("")
     (tmp_path / "config" / "app.py").write_text(f"features = {features!r}\n")
-    (tmp_path / "pyproject.toml").write_text(PYPROJECT.format(dependency=f'"{dependency}"'))
+    (tmp_path / "pyproject.toml").write_text(PYPROJECT.format(dependency=f'"{dependency}"') + (SOURCES if sources else ""))
     if lock:
         (tmp_path / "uv.lock").write_text("version = 1\n")
     monkeypatch.chdir(tmp_path)
@@ -342,7 +409,7 @@ def test_docker_writes_three_files_and_refuses_overwrite(tmp_path: Path, monkeyp
     first = runner.invoke(main, ["docker"])
     assert first.exit_code == 0, first.output
     for name in FILES:
-        assert (root / name).read_text() == render((), database="postgres", has_schedule=False, has_storage_config=False)[name]
+        assert (root / name).read_text() == render((), database="postgres", has_schedule=False, has_storage_config=False, project="shop")[name]
     (root / "Dockerfile").write_text("# edited\n")
     second = runner.invoke(main, ["docker"])
     assert second.exit_code != 0
@@ -492,9 +559,64 @@ def test_docker_reads_the_schedule_and_storage_config(tmp_path: Path, monkeypatc
     services = yaml.safe_load((root / "compose.yaml").read_text())["services"]
     assert "scheduler" in services
     assert "STORAGE_DISK" not in services["app"]["environment"]
-    for line in ('"driver": "s3"', '"endpoint": "http://s3:8333"', '"public_endpoint": "http://localhost:8333"', '"path_style": True'):
-        assert line in result.output
-    assert "STORAGE_DISK" in result.output
+    assert storage_disk_snippet() in result.output
+    assert "compose.override.yaml" in result.output
+    assert "STORAGE_DISK: compose-s3" in result.output
+
+
+def _storage_settings(**values: Any) -> Settings:
+    return Settings(_env_file=None, app_key="k" * 32, **values)  # pyright: ignore[reportCallIssue]
+
+
+def _disks_with_the_snippet() -> dict[str, dict[str, Any]]:
+    namespace: dict[str, Any] = {"disks": {"local": {"driver": "local", "root": "storage"}}}
+    exec(storage_disk_snippet(), namespace)  # noqa: S102 - our own text, as a user would paste it
+    return namespace["disks"]
+
+
+def test_the_storage_snippet_adds_nothing_outside_compose(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("DEV_S3_ENDPOINT", "DEV_S3_PUBLIC_ENDPOINT", "DEV_S3_BUCKET", "DEV_S3_KEY", "DEV_S3_SECRET"):
+        monkeypatch.delenv(name, raising=False)
+    disks = _disks_with_the_snippet()
+    assert set(disks) == {"local"}
+    built = build_disks(_storage_settings(debug=False), disks, key=b"k" * 32)  # no ConfigurationError
+    assert built is not None
+
+
+def test_the_storage_snippet_builds_the_compose_disk(monkeypatch: pytest.MonkeyPatch) -> None:
+    environment = yaml.safe_load(_files("storage", has_storage_config=True)["compose.yaml"])["services"]["app"]["environment"]
+    for name, value in environment.items():
+        if name.startswith("DEV_S3_"):
+            monkeypatch.setenv(name, value.replace("${S3_SECRET:-change-me}", "change-me"))
+    disks = _disks_with_the_snippet()
+    assert disks["compose-s3"]["endpoint"] == "http://s3:8333"
+    settings = _storage_settings(debug=True, storage_allow_http_endpoint=True, storage_disk="compose-s3")
+    built = build_disks(settings, disks, key=b"k" * 32)
+    assert built is not None
+    with pytest.raises(ConfigurationError):  # the endpoint is plain http: only with the development setting
+        build_disks(_storage_settings(debug=True, storage_disk="compose-s3"), disks, key=b"k" * 32)
+
+
+def test_the_storage_snippet_has_no_credential() -> None:
+    snippet = storage_disk_snippet()
+    assert "bastadmin" not in snippet
+    assert "change-me" not in snippet
+
+
+def test_docker_gives_the_git_source_when_pyproject_has_none(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _project(tmp_path, monkeypatch, ["jobs"], dependency="Bast[jobs]", sources=False)
+    result = runner.invoke(main, ["docker"])
+    assert result.exit_code == 0, result.output
+    assert "PyPI" in result.output
+    assert "uv add 'Bast[jobs]' --git https://github.com/moluwole/Bast --" in result.output
+
+
+def test_docker_says_nothing_about_pyproject_when_it_is_complete(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _project(tmp_path, monkeypatch, ["jobs"], dependency="Bast[jobs]")
+    result = runner.invoke(main, ["docker"])
+    assert result.exit_code == 0, result.output
+    assert "uv add" not in result.output
+    assert "pyproject.toml" not in result.output
 
 
 def test_docker_storage_without_config_prints_no_disk_snippet(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

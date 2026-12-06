@@ -314,15 +314,15 @@ Rules to know:
   integer, `bool`, `datetime` or `bytes` keys works; one with tuple keys does not, because a tuple
   key does not read back from JSON. A secret (a hidden field's value included) whose text is also
   the value of a plain input is refused too: the stored copy would show it in clear.
-- **A secret with a serializer of your own is refused.** A `SecretStr`, `SecretBytes` or
-  `Secret[...]` under a `field_serializer`, a `PlainSerializer` or a `model_serializer` (on the
-  field, or on a model or container around it) may be dumped as plain text, where Bast cannot tell
-  it was a secret. `dispatch` refuses such a job with `InvalidInput` naming the field, even when the
-  serializer only applies to JSON. Take the secret in a field without one, and reveal it in
-  `handle`. A secret in an untyped place that such a serializer turns into text is refused too
-  (`InvalidInput`: "a secret input in this shape cannot be queued", without naming the field). Below a serializer of
-  your own, a hidden field is redacted by its name wherever it appears, since the serializer may
-  reorder what it dumps.
+- **A secret below a serializer of your own is refused.** A `SecretStr`, `SecretBytes` or
+  `Secret[...]`, or a model with a hidden field, under a `field_serializer`, a `PlainSerializer`, a
+  `WrapSerializer` or a `model_serializer` (on the field, or on a model or container around it) may
+  be dumped as plain text, reordered or renamed, where Bast can no longer tell where the secret
+  is. `dispatch` refuses such a job with `InvalidInput` naming the field, even when the serializer
+  only applies to JSON; so do the schedule check at start-up and `panther jobs:reseal`. Take the
+  secret in a field without one, and reveal it in `handle`. A secret or a hidden-field model passed
+  in an untyped place below such a serializer is refused too (`InvalidInput`: "a secret input in
+  this shape cannot be queued", without naming the field).
 - **If the worker cannot open the sealed inputs**, the job is parked `failed` with the error
   `InvalidInput`, and never runs. This happens when the signature is valid but no configured key
   opens the text, for example after the key that sealed it was dropped. Fix the key, then run
@@ -445,8 +445,8 @@ read), raise an error that is `NotRetryable`: `class Unreadable(Exception, NotRe
 | `QueueUnavailable` | `run_pending` | the queue kept failing |
 | a parked job with `EnvelopeRejected` | `panther jobs:failed` | `APP_KEY` changed, or the job was written without the key; review it with `panther jobs:reseal` |
 | `ConfigurationError: NAME takes a secret input: set APP_KEY (panther generate:key) to queue it encrypted` | `dispatch`, start-up (schedule) | set `APP_KEY`; see [secret inputs](#secret-inputs) |
-| `InvalidInput`: "NAME: a secret input in this shape cannot be queued" | `dispatch` | a set of secrets, a secret as a dict key, `SecretBytes` that are not UTF-8 text, or a secret in an untyped place that a serializer of your own turns into text; change the shape |
-| `InvalidInput`: "NAME: the secret input 'FIELD' has a serializer of its own, which could store it in clear, so it cannot be queued" | `dispatch`, start-up (schedule) | remove the serializer from the job's input type; reveal the secret in `handle` |
+| `InvalidInput`: "NAME: a secret input in this shape cannot be queued" | `dispatch` | a set of secrets, a secret as a dict key, `SecretBytes` that are not UTF-8 text, or a secret or hidden-field model in an untyped place below a serializer of your own; change the shape |
+| `InvalidInput`: "NAME: the secret input 'FIELD' has a serializer of its own, which could store it in clear, so it cannot be queued" | `dispatch`, start-up (schedule) | a secret or a model with a hidden field below a serializer of your own; remove the serializer from the job's input type, reveal the secret in `handle` |
 | `InvalidInput`: "NAME: a secret input has the same value as a plain input, so it cannot be queued" | `dispatch` | a secret (or a hidden field's value) is also passed as a plain value; do not repeat it |
 | a parked job with `InvalidInput` and sealed inputs | `panther jobs:failed` | no configured key opens its sealed inputs; fix `APP_KEY`, then `panther jobs:retry` |
 | a parked job with `AttemptsExhausted` | `panther jobs:failed` | a worker died or hung on it too often; fix the cause, `jobs:retry` |

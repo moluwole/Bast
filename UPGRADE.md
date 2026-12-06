@@ -28,10 +28,11 @@ stored exactly as before. See [secret inputs](docs/features/jobs.md#secret-input
 - **Queuing such a job needs `APP_KEY`.** Without a usable one it raises `ConfigurationError` and
   nothing is queued. Without one, a schedule entry with secret inputs is refused at start-up.
 - **A plain `str` is still stored in clear.** Type a secret parameter as `SecretStr`.
-- **A secret input with a serializer of your own is refused.** A `SecretStr`, `SecretBytes` or
-  `Secret[...]` job input under a `field_serializer`, `PlainSerializer` or `model_serializer` could be
-  stored in clear, so `dispatch` refuses the job with `InvalidInput` naming the field. Remove the
-  serializer from the job's input type and reveal the secret in `handle`.
+- **A secret input below a serializer of your own is refused.** A `SecretStr`, `SecretBytes` or
+  `Secret[...]` job input, or a model with a hidden field, under a `field_serializer`,
+  `PlainSerializer`, `WrapSerializer` or `model_serializer` could be stored in clear, so `dispatch`
+  refuses the job with `InvalidInput` naming the field. Remove the serializer from the job's input
+  type and reveal the secret in `handle`.
 - **An optional secret left out needs nothing.** A secret whose value is `None` is not encrypted, and
   needs no `APP_KEY`.
 - **`JobsFake.queued()` shows `"[redacted]"` for a secret input.** A test that read a hidden field's

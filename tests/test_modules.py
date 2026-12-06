@@ -141,7 +141,7 @@ def test_features_must_be_names_not_a_string(settings: Settings) -> None:
 
 
 def test_all_features_resolve(settings: Settings) -> None:
-    memory = settings.model_copy(update={"queue_driver": "memory", "rate_limit_store": "memory"})  # `jobs` and `rate_limits` need no Redis
+    memory = settings.model_copy(update={"queue_driver": "memory", "rate_limit_store": "memory", "realtime_broker": "memory"})  # `jobs` and `rate_limits` need no Redis
     assert resolve(FEATURES, memory) == frozenset(FEATURES)
 
 

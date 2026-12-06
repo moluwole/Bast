@@ -39,7 +39,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger("bast")
 
 FEATURES: tuple[str, ...] = (
-    "observability", "database", "auth", "organizations", "audit", "jobs", "mail", "storage", "mcp", "rate_limits"
+    "observability", "database", "auth", "organizations", "audit", "jobs", "mail", "storage", "mcp", "realtime",
+    "rate_limits",
 )
 """Every feature module, in the order they are checked and installed (`observability` first, so its middleware
 is the outermost: the request id and the HTTP span cover the rest of the middleware; `rate_limits` last, so

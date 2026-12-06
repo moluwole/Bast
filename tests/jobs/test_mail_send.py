@@ -677,3 +677,43 @@ def test_mail_job_max_age_is_at_least_an_hour() -> None:
     assert Settings(mail_job_max_age=3600).mail_job_max_age == 3600
     with pytest.raises(ValidationError):
         Settings(mail_job_max_age=3599)
+
+
+@both_drivers
+async def test_jobs_retry_of_an_expired_mail_expires_it_again_and_the_error_says_how_to_recover(
+    build: Build, clock: Clock, caplog: pytest.LogCaptureFixture
+) -> None:
+    from bast import cli
+
+    await build_mail(build)
+    await send("a@example.com", "Hi", "Body")
+    [envelope] = await queued()
+    clock.advance(86_401)
+    with caplog.at_level(logging.ERROR):
+        assert await run_mail() == 1
+    await cli._requeue(envelope.job_id)  # pyright: ignore[reportPrivateUsage]
+    assert await run_mail() == 1  # `enqueued_at` is signed and kept: it is still too old
+    assert memory().sent == []
+    assert (await status_of(envelope.job_id)).error == "MailExpired"
+    assert "MAIL_JOB_MAX_AGE" in caplog.text
+
+
+@both_drivers
+async def test_raising_mail_job_max_age_lets_an_expired_mail_be_retried(build: Build, clock: Clock) -> None:
+    from bast import cli
+    from bast.settings import get_settings
+
+    await build_mail(build)
+    await send("a@example.com", "Hi", "Body")
+    [envelope] = await queued()
+    clock.advance(86_401)
+    assert await run_mail() == 1
+    get_settings().mail_job_max_age = 2 * 86_400  # the operator raises it, as the error says
+    await cli._requeue(envelope.job_id)  # pyright: ignore[reportPrivateUsage]
+    assert await run_mail() == 1
+    assert [m.subject for m, _ in memory().sent] == ["Hi"]
+
+
+async def test_send_mail_outside_a_worker_refuses_rather_than_skip_the_age_check() -> None:
+    with pytest.raises(ConfigurationError, match="worker"):
+        await SendMail().handle(None, "x", None)  # type: ignore[arg-type]

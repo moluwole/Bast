@@ -15,7 +15,7 @@ import logging
 from typing import Any
 
 from bast._context import Actor, Context
-from bast.errors import InvalidInput
+from bast.errors import ConfigurationError, InvalidInput
 from bast.jobs.job import Job
 from bast.jobs.runtime import running_envelope, runtime
 from bast.mail.message import Message
@@ -56,15 +56,13 @@ class SendMail(Job):
 
     async def handle(self, ctx: Context, message: str, mailer: str | None) -> None:
         envelope = running_envelope()
-        if envelope is not None:  # always, run by a worker: `handle` is only ever called that way
-            _check_age(envelope.enqueued_at)
+        if envelope is None:  # fail closed: without its envelope neither the age nor the key can be applied
+            raise ConfigurationError("mail.send runs only as a queued job, run by a worker")
+        _check_age(envelope.enqueued_at)
         try:
             parsed = Message.from_json(unseal(message))
         except ValueError as error:  # names the problem, never the ciphertext or a field's value
             raise InvalidInput(f"The queued message is malformed: {error}") from None
-        if envelope is None:
-            await deliver(parsed, mailer)
-            return
         # One key per job, the same on every retry (and on a replay of the same envelope).
         with using_idempotency_key(f"bast-mail-{envelope.job_id}"):
             await deliver(parsed, mailer)
@@ -80,4 +78,8 @@ def _check_age(enqueued_at: float) -> None:
     limit = get_settings().mail_job_max_age
     if age > limit:
         logger.error("A queued mail was not sent: it was queued %d s ago, more than MAIL_JOB_MAX_AGE (%d s)", int(age), limit)
-        raise MailExpired(f"The mail was queued {int(age)} s ago, more than MAIL_JOB_MAX_AGE ({limit} s): not sent")
+        raise MailExpired(
+            f"The mail was queued {int(age)} s ago, more than MAIL_JOB_MAX_AGE ({limit} s): not sent. "
+            "`jobs:retry` keeps the time it was queued, so it expires again: send the mail again, or raise "
+            "MAIL_JOB_MAX_AGE above its age and retry it"
+        )

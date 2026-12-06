@@ -24,14 +24,16 @@ the [quickstart](docs/quickstart.md) shows.
   longer answers slower). The memory and console transports still deliver before the action returns,
   so tests on `MAIL_MAILER=memory` and `MailFake` are unchanged. **If a test sends through a transport
   of your own**, `await bast.mail.flush()` before you look at what it received. On shutdown the app
-  waits up to 30 seconds for deliveries still running; a process killed sooner loses them.
+  waits up to 10 seconds for deliveries still running; those it does not wait for are lost.
 - **A queued mail older than `MAIL_JOB_MAX_AGE` (a day by default) is not sent.** A worker parks it
-  as `failed`, error `MailExpired`. Raise the setting if your workers can be down for longer than
-  that and the mail is still wanted afterwards.
+  as `failed`, error `MailExpired`. `panther jobs:retry` alone expires it again (the time it was queued
+  is signed and kept): send the mail again, or raise the setting above its age and retry it.
 - **Resend gets an `Idempotency-Key`** (`bast-mail-<job id>`) for queued mail, the same on every retry.
 - **An attachment's content type is kept in one form.** `" text/plain;charset=utf-8;"` is accepted
   (it was refused) and becomes `text/plain; charset=utf-8`. Code that reads `message.attachments[i].content_type`
   back sees that form. SMTP and SES now keep its parameters (a charset) on the attachment's part.
+  A content type that names the same parameter twice (`charset=a; Charset=b`), or is longer than 1024
+  characters, is now refused as `InvalidInput`.
 
 ### File uploads for actions: a `storage` extra, a 415 and two settings
 

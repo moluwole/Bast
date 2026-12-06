@@ -12,6 +12,7 @@ import smtplib
 import ssl
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from email.errors import MessageError
 from email.message import EmailMessage
 from email.utils import getaddresses, parseaddr
 from typing import Any
@@ -70,6 +71,8 @@ class SmtpTransport:
             refused = await asyncio.to_thread(self._send, mime, envelope_from, recipients)
         except MailError:
             raise
+        except MessageError:  # a header the email package refuses to write: the same on every retry
+            raise PermanentMailError("The message could not be written as MIME (a header the email package refuses)") from None
         except (smtplib.SMTPException, OSError) as error:
             raise _classify(error) from (None if isinstance(error, smtplib.SMTPAuthenticationError) else error)
         if refused:

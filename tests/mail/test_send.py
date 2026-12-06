@@ -510,3 +510,54 @@ async def test_shutdown_waits_for_mail_still_being_delivered(database: Database)
     asyncio.get_running_loop().call_later(0.05, provider.gate.set)
     await sending.flush_on_shutdown()
     assert [m.subject for m in provider.sent] == ["Hi"]
+
+
+async def test_a_failover_with_a_provider_delivers_in_the_background(database: Database) -> None:
+    from bast.mail.transports.failover import FailoverTransport
+
+    provider = GatedTransport()
+    failover = FailoverTransport([("slow", provider), ("memory", MemoryTransport())])
+    install(main=Mailer("main", failover, "n@example.com"))
+    await run(MailAfterCommit)
+    assert pending_deliveries() == 1
+    provider.gate.set()
+    await flush()
+    assert len(provider.sent) == 1
+
+
+async def test_a_failover_of_memory_and_console_only_delivers_before_the_action_returns(database: Database) -> None:
+    from bast.mail.transports.failover import FailoverTransport
+
+    kept = MemoryTransport()
+    install(main=Mailer("main", FailoverTransport([("memory", kept), ("console", ConsoleTransport())]), None))
+    await run(MailAfterCommit)
+    assert len(kept.sent) == 1 and pending_deliveries() == 0
+
+
+async def test_past_the_cap_a_warning_says_the_request_waited(
+    database: Database, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(sending, "MAX_BACKGROUND_DELIVERIES", 0)
+    provider = GatedTransport()
+    provider.gate.set()
+    install(slow=Mailer("slow", provider, "n@example.com"))
+    with caplog.at_level(logging.WARNING):
+        await run(MailAfterCommit)
+    assert "delivered inside its request" in caplog.text and len(provider.sent) == 1
+
+
+async def test_a_delivery_left_on_a_closed_loop_never_holds_a_place_under_the_cap(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    other = asyncio.new_event_loop()
+    stranded = other.create_task(asyncio.Event().wait())  # never runs: its loop closes first
+    other.close()
+    sending._background.add(stranded)  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(sending, "MAX_BACKGROUND_DELIVERIES", 1)
+    provider = GatedTransport()
+    install(slow=Mailer("slow", provider, "n@example.com"))
+    await asyncio.wait_for(run(MailAfterCommit), timeout=5)  # backgrounded: the stranded task was dropped
+    assert stranded not in sending._background  # pyright: ignore[reportPrivateUsage]
+    assert pending_deliveries() == 1
+    provider.gate.set()
+    await flush()

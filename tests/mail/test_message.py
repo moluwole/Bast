@@ -283,7 +283,9 @@ def test_message_refuses_an_attachment_content_type_that_is_not_a_media_type(con
 )
 def test_attachment_accepts_media_types_with_parameters(content_type: str) -> None:
     message = Message(to=("a@example.com",), subject="Hi", text="x", attachments=(Attachment("a.bin", b"x", content_type),))
-    assert parse_media_type(message.attachments[0].content_type) == parse_media_type(content_type)
+    kept = parse_media_type(content_type)
+    kept[2].pop("name", None)  # the attachment's filename is the only name it carries
+    assert parse_media_type(message.attachments[0].content_type) == kept
 
 
 @pytest.mark.parametrize(
@@ -298,9 +300,10 @@ def test_attachment_accepts_media_types_with_parameters(content_type: str) -> No
         ("text/plain;\tcharset=utf-8", "text/plain; charset=utf-8"),
         ("text/plain ;\t charset=utf-8;", "text/plain; charset=utf-8"),
         ("text/plain;charset=utf-8; format=flowed", "text/plain; charset=utf-8; format=flowed"),
-        ('text/plain; name="report 2026.txt"', 'text/plain; name="report 2026.txt"'),
+        ('text/plain; name="report 2026.txt"', "text/plain"),
+        ('text/plain; charset=utf-8; NAME="../evil.exe"; filename*0=a', "text/plain; charset=utf-8"),
         ('text/plain; charset="utf-8"', "text/plain; charset=utf-8"),
-        ('text/plain; name="a \\"b\\" c"', 'text/plain; name="a \\"b\\" c"'),
+        ('text/plain; x-note="a \\"b\\" c"', 'text/plain; x-note="a \\"b\\" c"'),
     ],
 )
 def test_attachment_content_type_is_kept_in_its_canonical_form(content_type: str, canonical: str) -> None:
@@ -326,6 +329,20 @@ def test_parse_media_type_refuses_what_is_still_not_a_media_type(content_type: s
         parse_media_type(content_type)
 
 
+def test_a_content_type_longer_than_the_cap_is_refused_and_many_parameters_stay_cheap() -> None:
+    import time
+
+    from bast.mail.message import MAX_CONTENT_TYPE_LENGTH
+
+    with pytest.raises(ValueError, match="at most"):
+        parse_media_type("a/b; x=" + "y" * MAX_CONTENT_TYPE_LENGTH)
+    many = "a/b;" + ";".join(f"p{i}=v" for i in range(4000))
+    start = time.process_time()
+    parse_media_type(many[:MAX_CONTENT_TYPE_LENGTH].rpartition(";")[0])
+    spent = time.process_time() - start
+    assert spent < 0.05
+
+
 @pytest.mark.parametrize("filename", ["résumé.pdf", "report 2026 (final).xlsx", "a.tar.gz", ".hidden"])
 def test_attachment_accepts_ordinary_filenames(filename: str) -> None:
     message = Message(to=("a@example.com",), subject="Hi", text="x", attachments=(Attachment(filename, b"x"),))
@@ -346,6 +363,20 @@ def test_the_public_mail_api_is_what_an_app_uses() -> None:
     assert set(bast.mail.__all__) == {
         "MAX_QUEUED_ATTACHMENT_BYTES", "Attachment", "MailError", "Message", "PermanentMailError",
         "RetryableMailError", "Sent", "Transport", "register_transport", "send",
+        "MailExpired", "flush", "idempotency_key",
     }
     assert bast.mail.register_transport is register_transport
     assert not hasattr(bast.mail, "register_handler") and not hasattr(bast.mail, "MAIL_EVENT")  # plumbing
+
+
+@pytest.mark.parametrize(
+    "content_type",
+    [
+        'text/plain; charset="=?utf-8?b?eA0KQmNjOiB2aWN0aW1AZXZpbC5jb20=?="',  # x CRLF Bcc: victim@evil.com
+        'text/plain; x="a =?utf-8?q?x=0D=0AX-Inj:_1?= b"',
+    ],
+)
+def test_a_content_type_parameter_with_an_encoded_word_is_refused(content_type: str) -> None:
+    with pytest.raises(ValueError, match="encoded word") as info:
+        Message(to=("a@example.com",), subject="Hi", text="x", attachments=(Attachment("a.txt", b"x", content_type),))
+    assert "evil" not in str(info.value)

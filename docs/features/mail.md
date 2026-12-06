@@ -66,7 +66,8 @@ An attachment's content type is a media type such as `application/pdf` or `text/
 Spaces or tabs around it or around a `;`, and one trailing `;`, are accepted, and the message keeps it in
 one form (`" text/plain;\tcharset=utf-8;"` becomes `text/plain; charset=utf-8`), which every transport
 sends. Its parameters (a `charset`, say) reach the attachment's part in SMTP and SES mail. Anything else
-(a line break, no subtype, a parameter without a value, the same parameter twice) is `InvalidInput`.
+(a line break, no subtype, a parameter without a value, the same parameter twice, more than 1024
+characters) is `InvalidInput`.
 
 The errors, as raised: an unknown mailer is `ConfigurationError: Unknown mailer
 'nope' (defined: memory)`; no body is `InvalidInput: A message needs a text or an html body`; a bad
@@ -177,9 +178,11 @@ an unknown mailer or forms a cycle stops startup.
 Without the `jobs` feature, mail sent from an action is delivered after the commit in a background
 task of the same process: the response does not wait on the provider, and a failed send is logged
 (recipient count and subject, never the body), not raised. At most 256 deliveries run in the background
-at once (`MAX_BACKGROUND_DELIVERIES`); past that a delivery waits inside its request, so none is dropped.
-On shutdown the app waits up to 30 seconds for those still running; a process killed before then loses
-them. `await bast.mail.flush()` waits for them (a test that sends through a transport of its own needs
+at once (`MAX_BACKGROUND_DELIVERIES`); past that a delivery waits inside its request (logged as a
+warning), so none is dropped, but such a request is slow again, and its timing again tells a known reset
+address from an unknown one. Each pending delivery holds its message, attachments included, in memory.
+On shutdown the app waits up to 10 seconds for those still running; those it does not wait for, and those
+of a process that is killed, are lost. `await bast.mail.flush()` waits for them (a test that sends through a transport of its own needs
 it before it looks). `send` outside any action still delivers at once and raises a failure. With `jobs` on, every message is queued as a `mail.send` job on the `mail` queue and a
 worker sends it, so the request never waits on a provider, and a failure is retried with backoff
 (up to 5 retries, starting at 30 seconds). `panther worker` serves `default` and `mail` unless you
@@ -200,7 +203,9 @@ A failure is either:
 `bast-mail-<job id>` (`bast.mail.idempotency_key()`). Resend gets it as the `Idempotency-Key` header and keeps it
 for 24 hours, so a retry after a timeout that Resend had in fact accepted does not send the mail twice.
 A mail job that a worker takes more than `MAIL_JOB_MAX_AGE` seconds (a day by default) after it was
-queued is not sent: it is parked as `failed`, error `MailExpired`, and logged. That covers a long
+queued is not sent: it is parked as `failed`, error `MailExpired`, and logged. `panther jobs:retry`
+does not revive it, since the time it was queued is signed and kept: send the mail again, or raise
+`MAIL_JOB_MAX_AGE` above its age, then retry it. That covers a long
 outage, a late `panther jobs:retry`, and a captured job pushed into Redis again by someone who can
 write to it: the time it was queued is signed, so such a replay goes to the same recipients and only
 within that window, and Resend, with the default window, drops it as a repeat.
@@ -266,7 +271,9 @@ Names resolve in that order: registered, built-in, entry point. An entry point n
 built-in name (a package cannot take over `smtp`); `register_transport` can, since it is your own
 code. A transport must work from any event loop, one after another (the app's, a worker's). A
 provider that deduplicates requests can read `bast.mail.idempotency_key()` in `send`: the same key on
-every attempt of one queued mail, `None` for mail sent directly.
+every attempt of one queued mail, `None` for mail sent directly. A failover passes it to each member
+it tries: if a Resend member accepts a request that then times out and the next member (SMTP, say)
+delivers, the recipient gets the mail twice; the key deduplicates per provider only.
 The step-by-step version is [Write a mail transport](../how-to/mail-transport.md).
 
 ## Password reset and unmailable addresses
@@ -290,11 +297,17 @@ under [`auth`](auth.md#password-reset).
   client input without your own check.
 - **Reset and invitation tokens travel by mail**, in the body. Anyone with the mailbox can use
   them: they last one hour and seven days, and are single use.
-- **Password reset answers are identical** for a known and an unknown address, and the response
-  never waits on the provider (see [auth](auth.md#password-reset)).
+- **Password reset answers are identical** for a known and an unknown address, and the response does
+  not wait on the provider, except past 256 deliveries running at once (see [auth](auth.md#password-reset)).
 - **A captured mail job can be replayed** by someone who can write to Redis: to the same recipients,
-  with the same content, and only within `MAIL_JOB_MAX_AGE` of when it was queued (with Resend, not
-  at all within its 24-hour idempotency window). Keep Redis private.
+  with the same content, within `MAIL_JOB_MAX_AGE` of when it was queued. SMTP, SES, Mailgun and your
+  own transports deliver such a replay again. Resend drops it as a repeat for 24 hours after the first
+  send, so with the default window it is never delivered twice; raise `MAIL_JOB_MAX_AGE` above `86400`
+  and a replay after that day is delivered. The age is measured by the worker's clock against the web
+  host's: keep their clocks in step (as jobs already need). Keep Redis private.
+- **Attachment content types are checked**: a parameter holding an RFC 2047 encoded word (`=?`) is
+  refused, since it would decode into a part header, and a `name` or `filename*` parameter is dropped,
+  so the attachment's checked filename is the only name a recipient sees.
 
 ## Limitations
 
@@ -304,7 +317,7 @@ under [`auth`](auth.md#password-reset).
 - Queued mail holds at most 10 MiB of attachments (`MAX_QUEUED_ATTACHMENT_BYTES`); sent directly there is
   no Bast cap.
 - Without `jobs`, a failed send after the commit is only logged: nothing retries it, and a delivery
-  still running when the process is killed (or 30 seconds into shutdown) is lost.
+  still running when the process is killed (or 10 seconds into shutdown) is lost.
 - With `jobs`, a mail not sent within `MAIL_JOB_MAX_AGE` of being queued is parked, not sent.
 - A failover tries mailers in order and cannot spread load.
 - `tags` are passed to providers that support them and ignored by the rest.

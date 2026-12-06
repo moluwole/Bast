@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING, Any
 
 from bast.errors import ConfigurationError
 from bast.mail.message import Message
-from bast.mail.mime import build_mime, check_attachments
+from bast.mail.mime import build_mime, check_attachments, serialize
 from bast.mail.sigv4 import sign_request
 from bast.mail.transport import MailError, PermanentMailError, RetryableMailError, Sent
 from bast.mail.transports.aws_credentials import ChainCredentials, CredentialsFailed, NoCredentials, require_aiobotocore
@@ -194,7 +194,7 @@ class SesTransport:
         payload: dict[str, Any] = {"FromEmailAddress": _ascii_address(sender, keep_name=True), "Destination": destination}
         if message.reply_to:
             payload["ReplyToAddresses"] = [_address(a) for a in message.reply_to]
-        data = raw.as_bytes(policy=raw.policy.clone(linesep="\r\n"))  # the line ends SMTP sends
+        data = serialize(raw)  # the line ends SMTP sends
         payload["Content"] = {"Raw": {"Data": base64.b64encode(data).decode("ascii")}}
         tags: list[dict[str, str]] = []
         for name, value in message.tags.items():

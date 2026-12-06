@@ -493,3 +493,24 @@ def test_build_mime_writes_quoted_parameters_back_quoted() -> None:
     assert attachment.get_content_type() == "text/csv"
     assert attachment.get_param("charset") == "utf-8"
     assert attachment.get_param("header") == "present"
+
+
+async def test_smtp_a_header_the_email_package_refuses_to_write_is_permanent(
+    server: FakeServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from email.errors import HeaderWriteError
+
+    def refuse(*args: Any, **kwargs: Any) -> Any:
+        raise HeaderWriteError("folded header contains newline")
+
+    monkeypatch.setattr(SmtpTransport, "_send", refuse)
+    with pytest.raises(PermanentMailError, match="refuses"):
+        await SmtpTransport(host="mail").send(Message(to=("a@example.com",), subject="Hi", text="x"), sender="s@example.com")
+
+
+def test_build_mime_never_writes_a_name_parameter_of_its_own() -> None:
+    message = Message(to=("a@example.com",), subject="Hi", text="x", attachments=(Attachment("r.txt", b"x", "text/plain"),))
+    object.__setattr__(message.attachments[0], "content_type", 'text/plain; name="evil.exe"; charset=utf-8')
+    [attachment] = list(build_mime(message, sender="s@example.com").iter_attachments())
+    assert attachment.get_param("name") is None and attachment.get_param("charset") == "utf-8"
+    assert attachment.get_filename() == "r.txt"

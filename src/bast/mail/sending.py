@@ -42,8 +42,9 @@ logger = logging.getLogger("bast.mail")
 MAIL_EVENT: Final = "bast.mail.send"
 MAX_BACKGROUND_DELIVERIES: Final = 256
 """The most mail deliveries (without `jobs`) running in the background at once; past it, the request waits."""
-SHUTDOWN_FLUSH_TIMEOUT: Final = 30.0
-"""Seconds the app's shutdown waits for background deliveries before closing the transports."""
+SHUTDOWN_FLUSH_TIMEOUT: Final = 10.0
+"""Seconds the app's shutdown waits for background deliveries before closing the transports: well inside
+the usual 30-second grace period (Kubernetes, most ASGI servers), so the rest of the shutdown still runs."""
 MAX_QUEUED_ATTACHMENT_BYTES: Final = 10 * 1024 * 1024
 """The most attachment bytes in one message queued as a job: it travels base64-encoded in the job's
 envelope. A message sent without the `jobs` feature has no cap of Bast's (providers have their own)."""
@@ -162,12 +163,27 @@ _background: set["asyncio.Task[None]"] = set()
 async def _deliver(outgoing: Outgoing) -> None:
     """The handler of `MAIL_EVENT`: runs after the commit, so a failure is logged and never raised.
     Without `jobs`, delivery through a provider runs in the background (see the module docstring)."""
-    if not _jobs_on() and _waits_on_a_provider(outgoing.mailer) and len(_background) < MAX_BACKGROUND_DELIVERIES:
-        task = asyncio.create_task(_hand_over_logged(outgoing))
-        _background.add(task)
-        task.add_done_callback(_background.discard)
-        return
+    if not _jobs_on() and _waits_on_a_provider(outgoing.mailer):
+        if _running_here() < MAX_BACKGROUND_DELIVERIES:
+            task = asyncio.create_task(_hand_over_logged(outgoing))
+            _background.add(task)
+            task.add_done_callback(_background.discard)
+            return
+        # Back-pressure, never a dropped mail: this request waits on the provider (and its timing shows).
+        logger.warning(
+            "%d mail deliveries already running in the background (MAX_BACKGROUND_DELIVERIES): "
+            "this one is delivered inside its request", MAX_BACKGROUND_DELIVERIES,
+        )  # fmt: skip
     await _hand_over_logged(outgoing)
+
+
+def _running_here() -> int:
+    """Background deliveries of this event loop. Tasks of a loop that has since closed (a test's, a script's
+    `asyncio.run`) never finish: they are forgotten here, so they never hold a place under the cap."""
+    loop = asyncio.get_running_loop()
+    for task in [t for t in _background if t.get_loop() is not loop and t.get_loop().is_closed()]:
+        _background.discard(task)
+    return sum(1 for task in _background if task.get_loop() is loop)
 
 
 async def _hand_over_logged(outgoing: Outgoing) -> None:
@@ -181,14 +197,22 @@ async def _hand_over_logged(outgoing: Outgoing) -> None:
 
 
 def _waits_on_a_provider(mailer: str) -> bool:
-    """Whether the mailer's transport may wait on something outside this process: all but memory and console."""
-    from bast.mail.transports.console import ConsoleTransport
-    from bast.mail.transports.memory import MemoryTransport
-
+    """Whether the mailer's transport may wait on something outside this process: all but memory and
+    console, and a failover made only of those."""
     try:
         transport = _installed().get(mailer).transport
     except ConfigurationError:
         return False  # delivered inline, where the error is logged as before
+    return _is_remote(transport)
+
+
+def _is_remote(transport: object) -> bool:
+    from bast.mail.transports.console import ConsoleTransport
+    from bast.mail.transports.failover import FailoverTransport
+    from bast.mail.transports.memory import MemoryTransport
+
+    if isinstance(transport, FailoverTransport):
+        return any(_is_remote(member) for _, member in transport.transports)
     return not isinstance(transport, ConsoleTransport | MemoryTransport)
 
 

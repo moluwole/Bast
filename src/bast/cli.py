@@ -734,12 +734,13 @@ def key_rotate(stage: bool, leaked: bool, keep_previous: bool, yes: bool) -> Non
 
 
 def _confirm_leak(yes: bool) -> None:
-    """Before a leak rotation: say that queued mail needs the old key to be resealed, and ask. `--yes`
-    skips the question; without a terminal and without `--yes` it refuses rather than guess."""
+    """Before a leak rotation: say that queued mail and the secret inputs of queued jobs need the old key
+    to be resealed, and ask. `--yes` skips the question; without a terminal and without `--yes` it
+    refuses rather than guess."""
     click.echo(
-        "Queued mail was sealed with the current APP_KEY: resealing it later (`panther jobs:reseal`) needs "
-        "that old key, and this replaces it. If mail is queued, copy the current APP_KEY from .env somewhere "
-        "safe first."
+        "Queued mail and the secret inputs of queued jobs were sealed with the current APP_KEY: resealing them "
+        "later (`panther jobs:reseal`) needs that old key, and this replaces it. If mail or jobs with secret "
+        "inputs are queued, copy the current APP_KEY from .env somewhere safe first."
     )
     if yes:
         return
@@ -1404,7 +1405,7 @@ async def _requeue(job_id: str) -> None:
 @click.option(
     "--show-inputs",
     is_flag=True,
-    help="Show the job's input values (cleaned, cut short) instead of a digest of each. "
+    help="Show the job's input values (whole, control characters cleaned) instead of a digest of each. "
     "A sealed input (a job's secret input, or a mail.send job's message) is never shown.",
 )
 @click.pass_context
@@ -1428,16 +1429,12 @@ def _stdin_is_terminal() -> bool:
     return sys.stdin.isatty()
 
 
-_SHOWN_INPUT = 60
-"""The most characters of one input value `jobs:reseal --show-inputs` prints."""
-
-
 def _shown_value(value: str) -> str:
-    """An input's JSON for one line: control characters and whitespace but plain spaces as "?", cut short."""
+    """An input's value for one line, whole: control characters and whitespace but plain spaces as "?".
+    Never cut short: the operator re-signs exactly what is shown, so nothing may hide past a cut."""
     from bast.jobs.worker import clean
 
-    cleaned = " ".join(clean(word) for word in value[: _SHOWN_INPUT + 1].split(" "))
-    return cleaned if len(cleaned) <= _SHOWN_INPUT else cleaned[:_SHOWN_INPUT] + "..."
+    return " ".join(clean(word, whole=True) for word in value.split(" "))
 
 
 async def _reseal_reviewed(job_id: str, *, yes: bool, old_key_stdin: bool, show_inputs: bool = False) -> None:

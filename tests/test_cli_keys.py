@@ -199,7 +199,7 @@ def test_leaked_with_keep_previous_still_accepts_kept_tokens(tmp_path: Path) -> 
         decode_access_claims(leaked)
 
 
-def test_leaked_asks_first_and_says_to_save_the_old_key_for_queued_mail(
+def test_leaked_asks_first_and_says_to_save_the_old_key_for_queued_mail_and_secret_inputs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(cli, "_stdin_is_terminal", lambda: True)
@@ -210,7 +210,11 @@ def test_leaked_asks_first_and_says_to_save_the_old_key_for_queued_mail(
     assert declined.exit_code != 0
     assert env.read_text() == text
     out = " ".join(declined.output.split())
-    assert "mail" in out and "copy the current APP_KEY" in out
+    assert (
+        "Queued mail and the secret inputs of queued jobs were sealed with the current APP_KEY: resealing them "
+        "later (`panther jobs:reseal`) needs that old key, and this replaces it. If mail or jobs with secret "
+        "inputs are queued, copy the current APP_KEY from .env somewhere safe first."
+    ) in out
     assert OLD not in declined.output
 
     accepted = CliRunner().invoke(cli.main, ["key:rotate", "--leaked"], input="y\n")
@@ -875,20 +879,19 @@ async def test_jobs_reseal_labels_everything_the_envelope_or_status_claims(
     assert "secret-ish-value" not in result.output
 
 
-async def test_jobs_reseal_show_inputs_shows_cleaned_truncated_values(
+async def test_jobs_reseal_show_inputs_shows_each_value_whole_and_cleaned(
     build: Build,  # noqa: F811
     in_process: None,
 ) -> None:
     await build()
-    await park_rejected(leaked_envelope("job-1", label="evil\x1b[2J" + "x" * 500, count=3))
+    await park_rejected(leaked_envelope("job-1", label="evil\x1b[2J" + "x" * 500 + "PAYLOAD-AT-THE-END", count=3))
 
     result = await reseal_in_process("n\n", "job-1", "--show-inputs")
 
     assert result.exit_code == 1, result.output
     [line] = [line for line in result.output.splitlines() if line.startswith("Inputs (unverified): ")]
-    assert line.startswith("Inputs (unverified): count=3, label=evil??2Jxxx")
-    assert line.endswith("...")
-    assert "\x1b" not in result.output and "x" * 200 not in result.output
+    assert line == "Inputs (unverified): count=3, label=evil??2J" + "x" * 500 + "PAYLOAD-AT-THE-END"
+    assert "\x1b" not in result.output
 
 
 async def test_jobs_reseal_of_a_mail_shows_the_job_before_asking_for_the_old_key(

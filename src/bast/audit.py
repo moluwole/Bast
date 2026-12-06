@@ -58,6 +58,8 @@ class AuditEntry(Model):
     error: str | None = field(max_length=ERROR_LENGTH)
     credential: str | None = field(max_length=CREDENTIAL_LENGTH)
     """The credential a call came through when it is not the actor itself: a personal MCP token's name."""
+    chunks: int | None
+    """The chunks a job's `ctx.chunks` loop committed in the attempt; null for anything else."""
 
     class Meta:
         table = "bast_audit_entries"
@@ -113,6 +115,7 @@ async def record(
     outcome: str,
     error: str | None = None,
     credential: str | None = None,
+    chunks: int | None = None,
 ) -> None:
     """Write one audit entry in its own transaction and commit it immediately.
 
@@ -120,7 +123,8 @@ async def record(
     can carry secrets, so anything else raises ValueError. Redaction of `inputs` is key-based;
     secrets inside free-text values are not redacted. `credential` is the name of the credential the
     call came through (never the credential itself); it is a column of its own, so key-based
-    redaction does not touch it.
+    redaction does not touch it. `chunks` is the number of chunks a job's `ctx.chunks` loop committed in
+    the attempt, None for anything else.
     """
     if error is not None and not _ERROR_CLASS.fullmatch(error):
         raise ValueError("Audit error must be an exception class name, not exception text")
@@ -137,6 +141,7 @@ async def record(
         outcome=outcome,
         error=error if error is None else error[:ERROR_LENGTH],
         credential=credential if credential is None else credential[:CREDENTIAL_LENGTH],
+        chunks=chunks,
     )
     async with write_session() as session:
         session.add(entry)
@@ -157,4 +162,5 @@ class DatabaseAuditSink:
             outcome=entry.outcome,
             error=entry.error,
             credential=entry.credential,
+            chunks=entry.chunks,
         )

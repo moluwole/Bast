@@ -73,6 +73,8 @@ class Context:
     wrote: bool = field(default=False, repr=False)
     write_refused: bool = field(default=False, repr=False)
     _session: "AsyncSession | None" = field(default=None, repr=False)
+    chunks_committed: int | None = field(default=None, repr=False)
+    """Committed chunks of the running job's `chunks` loop; None if it never started one."""
 
     @property
     def session(self) -> "AsyncSession":

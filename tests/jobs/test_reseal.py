@@ -673,7 +673,10 @@ async def test_reseal_one_refuses_a_placeholder_where_the_job_has_no_secret(buil
             {"creds": {"token": "t", "user": "a"}, "items": [{"key": "k"}, 3]},
         ),  # even what looks consistent: without the job's spec nobody can say what is secret
     ],
-    ids=["nested-value", "extra-name", "missing-name", "longer-list", "list-item", "placeholder-over-a-tree", "consistent"],
+    ids=[
+        "nested-value", "extra-name", "missing-name", "longer-list", "list-item", "placeholder-over-a-tree",
+        "consistent",
+    ],  # fmt: skip
 )
 async def test_an_unregistered_job_with_sealed_inputs_is_refused_whatever_they_hold(
     queue: QueueDriver, clock: Clock, public: dict[str, Any], opened: dict[str, Any]

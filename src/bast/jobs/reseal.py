@@ -190,10 +190,11 @@ def mail_review(envelope: Envelope, *, mail_keys: Sequence[bytes] = ()) -> MailR
 
 def check_inputs_open(envelope: Envelope, *, input_keys: Sequence[bytes] = ()) -> None:
     """Whether the job's sealed inputs open with `input_keys` (`bast.jobs.sealed.inputs_key_from`) or a
-    configured key, and are the inputs its review shows: nothing when they are (or nothing is sealed),
-    `InputsNotOpened` when no key tried opens them, `InputsDoNotMatch` when they hold other inputs than
-    the ones shown (or the app registers no job of its name, before any key is tried), ConfigurationError when there is no key to try at all (no usable APP_KEY and no
-    `input_keys`). What they hold stays here: a review shows no sealed input."""
+    configured key, and are the inputs its review shows: nothing when they are (or nothing is sealed).
+    `InputsNotOpened` when no key tried opens them. `InputsDoNotMatch` when they hold other inputs than
+    the ones shown, or, before any key is tried, when the app registers no job of its name.
+    ConfigurationError when there is no key to try at all (no usable APP_KEY and no `input_keys`).
+    What they hold stays here: a review shows no sealed input."""
     if envelope.sealed is not None:
         _checked_inputs(envelope, input_keys)
 

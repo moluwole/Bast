@@ -1,0 +1,137 @@
+"""CSRF: refuse state-changing requests a browser marks as sent from another site.
+
+Bast sets no cookies and reads credentials only from headers, but an app can add ambient trust a browser carries
+for its user: a caller step that reads a cookie, an auth proxy whose cookie session becomes a header the app
+trusts, or public actions on localhost or an intranet that rely on network position. The guard keeps a page on
+another site from spending that trust. It is on by default. Settings:
+
+- `CSRF_PROTECTION` (default true): false installs no guard.
+- `CSRF_TRUSTED_ORIGINS` (default empty): extra origins whose pages may send state-changing requests without
+  credentials. Same syntax as `CORS_ALLOWED_ORIGINS` (exact origins and `https://*.example.com` patterns, with
+  the same refusals, shared-hosting domains included); a lone `*` is refused, pointing at `CSRF_PROTECTION=false`.
+  Start-up raises `ConfigurationError` naming `CSRF_TRUSTED_ORIGINS` and the entry otherwise.
+
+Each HTTP request is decided in this order:
+
+1. Method GET, HEAD or OPTIONS: pass.
+2. `Origin` or `Sec-Fetch-Site` sent more than once: refuse (fail closed on ambiguity).
+3. An `Authorization` or `X-API-Key` header, whatever its value: pass. A browser sends either cross-origin only
+   after CORS approved a preflight, and such a request never carries cookies, because Bast never sends
+   `Access-Control-Allow-Credentials`; so it carries no trust the caller lacks. This keeps bearer and API-key
+   callers (SPAs on other origins and `CORS_ALLOWED_ORIGINS=*` APIs included) working.
+4. `Origin` present and trusted: pass. Trusted is `APP_URL`'s origin (normalised as the MCP door normalises it),
+   an origin an explicit or pattern entry of `CORS_ALLOWED_ORIGINS` matches (a lone `*` there extends no
+   trust), or an origin an entry of `CSRF_TRUSTED_ORIGINS` matches. A request `Origin` is read as `bast.cors`
+   reads it: `null` or anything but a bare http(s) origin is never trusted.
+5. `Sec-Fetch-Site` present: pass if `same-origin` or `none` (the user typed the URL or used a bookmark), refuse
+   otherwise (`cross-site`, `same-site`, an unknown value).
+6. No `Sec-Fetch-Site` but `Origin` present (`null` and unparsable values included): refuse.
+7. Neither header (servers, CLIs, MCP clients, old browsers): pass.
+
+A refusal is `403` with REST's error body (`forbidden`, "Cross-site request refused") and one INFO line on the
+`bast` logger naming the method, the path and the `Origin`; no other header is logged. The guard never reads the
+body, and a refused request never reaches the app. A non-HTTP scope passes through untouched. Which paths the
+guard covers is the installer's choice (`bast.app`): the guard itself judges every HTTP request it is given.
+"""
+
+import logging
+from dataclasses import dataclass
+from typing import Final
+
+from starlette.types import ASGIApp, Receive, Scope, Send
+
+from bast.cors import OriginRule, cors_config, origin_rule, parse_origin, url_origin
+from bast.doors import API_KEY_HEADER
+from bast.errors import ConfigurationError
+from bast.rest import error_body, json_response
+from bast.settings import Settings
+
+logger = logging.getLogger("bast")
+
+REFUSED_MESSAGE: Final = "Cross-site request refused"
+
+SAFE_METHODS: Final = frozenset({"GET", "HEAD", "OPTIONS"})
+
+_CREDENTIAL_HEADERS: Final = frozenset({b"authorization", API_KEY_HEADER.encode("latin-1")})
+_PASSING_SITES: Final = frozenset({b"same-origin", b"none"})
+
+
+@dataclass(frozen=True)
+class CsrfConfig:
+    """The CSRF settings, checked and ready to serve."""
+
+    app_origin: tuple[str, str, int] | None
+    """`APP_URL`'s origin; `None` when it is not an http(s) URL with a host (then it trusts nothing)."""
+    rules: tuple[OriginRule, ...]
+    """`CORS_ALLOWED_ORIGINS`'s explicit and pattern rules, then `CSRF_TRUSTED_ORIGINS`'s."""
+
+    def trusts(self, origin: str) -> bool:
+        """Whether a request `Origin` header value may send state-changing requests."""
+        parsed = parse_origin(origin)
+        if parsed is None:
+            return False
+        return parsed == self.app_origin or any(rule.matches(parsed) for rule in self.rules)
+
+
+def csrf_config(settings: Settings) -> CsrfConfig | None:
+    """The CSRF config, or `None` (no guard) when `CSRF_PROTECTION` is false.
+
+    Raises `ConfigurationError` naming `CSRF_TRUSTED_ORIGINS` for an entry that is not a valid origin rule, or a
+    lone `*`; and whatever `cors_config` raises for the CORS settings.
+    """
+    if not settings.csrf_protection:
+        return None
+    trusted: list[OriginRule] = []
+    for entry in settings.csrf_trusted_origins:
+        if entry == "*":
+            raise ConfigurationError(
+                "CSRF_TRUSTED_ORIGINS entry '*' is not valid: trusting every origin turns the cross-site guard off; "
+                "set CSRF_PROTECTION=false instead, or list the origins"
+            )
+        trusted.append(origin_rule(entry, "CSRF_TRUSTED_ORIGINS", star=False))
+    cors = cors_config(settings)
+    cors_rules = () if cors is None else cors.rules  # a lone `*` (cors.any_origin) extends no trust
+    return CsrfConfig(app_origin=url_origin(settings.app_url), rules=(*cors_rules, *trusted))
+
+
+class CrossSiteGuard:
+    """The ASGI layer that refuses cross-site state-changing requests (the rules: `bast.csrf`)."""
+
+    def __init__(self, app: ASGIApp, *, config: CsrfConfig) -> None:
+        self.app = app
+        self.config = config
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or scope["method"] in SAFE_METHODS or self._allowed(scope):
+            await self.app(scope, receive, send)
+            return
+        origin = ", ".join(value.decode("latin-1") for value in _values(scope, b"origin")) or "-"
+        logger.info(
+            "Cross-site request refused: %s %s (Origin: %s)", scope["method"], _loggable(scope["path"]), _loggable(origin)
+        )
+        await json_response(error_body("forbidden", REFUSED_MESSAGE), 403)(scope, receive, send)
+
+    def _allowed(self, scope: Scope) -> bool:
+        """Steps 2 to 7 of the decision, for a request with an unsafe method."""
+        origins = _values(scope, b"origin")
+        sites = _values(scope, b"sec-fetch-site")
+        if len(origins) > 1 or len(sites) > 1:
+            return False
+        if any(name.lower() in _CREDENTIAL_HEADERS for name, _ in scope["headers"]):
+            return True
+        origin = origins[0].decode("latin-1") if origins else None
+        if origin is not None and self.config.trusts(origin):
+            return True
+        if sites:
+            return sites[0].strip().lower() in _PASSING_SITES
+        return origin is None
+
+
+def _values(scope: Scope, name: bytes) -> list[bytes]:
+    """Every value of the header `name` (lower-case) in the raw ASGI headers, duplicates kept."""
+    return [value for key, value in scope["headers"] if key.lower() == name]
+
+
+def _loggable(text: str) -> str:
+    """`text` with control and non-ASCII characters escaped, so a value cannot forge a log line."""
+    return text.encode("unicode_escape").decode("ascii")

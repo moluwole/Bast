@@ -207,3 +207,32 @@ async def test_a_lapsed_lock_taken_by_another_process_is_not_released_by_this_on
     async with context(actor=SEED, org=1):
         assert await cache.remember("k", slow, ttl=60) == 1
     assert await store.get_many([lock]) == [b"theirs"]
+
+
+async def test_a_value_too_big_to_cache_does_not_stall_another_process(redis_url: str):
+    """Nothing lands for the waiter to read, but the lock is released as the computation ends: the waiter computes
+    then, not after `lock_timeout`."""
+    first = CacheRuntime(stores={"main": make_store("redis", PREFIX)}, default="main", max_value_bytes=10, lock_timeout=5)
+    second = CacheRuntime(stores={"main": make_store("redis", PREFIX)}, default="main", max_value_bytes=10, lock_timeout=5)
+
+    async def slow() -> str:
+        await asyncio.sleep(0.2)
+        return "x" * 100
+
+    async def through(runtime: CacheRuntime) -> str:
+        hooks.install(hooks.Hooks(features=frozenset({"organizations", "cache"}), cache=runtime))
+        async with context(actor=SEED, org=1):
+            return await cache.remember("big", slow, ttl=60)
+
+    loop = asyncio.get_running_loop()
+    try:
+        started = loop.time()
+        a = asyncio.create_task(through(first))
+        await asyncio.sleep(0.05)
+        b = asyncio.create_task(through(second))
+        assert await asyncio.gather(a, b) == ["x" * 100] * 2
+        assert loop.time() - started < 3  # well under lock_timeout (5 s)
+    finally:
+        await first.clear_all()
+        await first.close()
+        await second.close()

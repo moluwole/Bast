@@ -28,7 +28,7 @@ async def store(request: pytest.FixtureRequest) -> AsyncIterator[Store]:
         from bast.cache.redis_store import RedisStore
 
         url: str = request.getfixturevalue("redis_url")
-        s = RedisStore(url, prefix=PREFIX)
+        s = RedisStore(url, prefix=PREFIX, timeout=5.0)
     yield s
     await s.close()
 
@@ -110,7 +110,7 @@ async def test_memory_store_evicts_the_least_recently_used_past_its_cap():
 async def test_redis_entries_expire(redis_url: str):
     from bast.cache.redis_store import RedisStore
 
-    store = RedisStore(redis_url, prefix=PREFIX)
+    store = RedisStore(redis_url, prefix=PREFIX, timeout=5.0)
     try:
         await store.set("a", b"1", ttl=0.05)
         await store.incr("n", 1, ttl=0.05)
@@ -123,8 +123,8 @@ async def test_redis_entries_expire(redis_url: str):
 async def test_redis_clear_touches_only_its_prefix(redis_url: str):
     from bast.cache.redis_store import RedisStore
 
-    mine = RedisStore(redis_url, prefix=f"{PREFIX}mine:")
-    other = RedisStore(redis_url, prefix=f"{PREFIX}other:")
+    mine = RedisStore(redis_url, prefix=f"{PREFIX}mine:", timeout=5.0)
+    other = RedisStore(redis_url, prefix=f"{PREFIX}other:", timeout=5.0)
     try:
         await mine.set("a", b"1", ttl=60)
         await other.set("a", b"2", ttl=60)

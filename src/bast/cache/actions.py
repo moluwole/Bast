@@ -11,29 +11,72 @@ What is cached is what the door gets, so a hit and a miss answer alike:
 
 - `json`, for a door that renders with `bast.serialization.dumps` (REST, MCP): the rendered bytes;
 - `value`, for a door that renders nothing (GraphQL, `run_action` from code) when the result holds no
-  records: its JSON form (`to_jsonable`). GraphQL builds a record's relation fields from the live record, so a
-  result typed with a Model or Page is not cached there: the action simply runs.
+  records: its JSON form (`to_jsonable`), validated back into the action's declared return type on a hit, so
+  the caller gets the same type cached or not (a `Decimal` stays a `Decimal`, a model stays that model; a
+  result typed `Any` or `dict` comes back as its JSON). GraphQL builds a record's relation fields from the
+  live record, so a result typed with a Model or Page is not cached there: the action simply runs.
+
+The input digest covers every input field as it was given, a secret's clear value and a field excluded from
+dumps included (only its keyed digest reaches the store), so two calls share an entry only when their input
+is the same.
 
 Any other `render` runs the action uncached. Only a result is cached, never an error.
 """
 
 import typing
 from collections.abc import Awaitable, Callable
+from decimal import Decimal
+from enum import Enum
 from typing import Any, Final
 
 import orjson
-from pydantic import BaseModel
+from pydantic import BaseModel, SecretBytes, SecretStr, TypeAdapter
 
 from bast._context import Context
 from bast._lazy import is_model_class
 from bast.actions import ActionSpec
 from bast.cache.api import encode_value
 from bast.cache.runtime import CacheRuntime, Where
-from bast.serialization import dumps
+from bast.serialization import dumps, to_jsonable
 
 type Produce = Callable[[], Awaitable[Any]]
 
 _holds_records: dict[int, tuple[ActionSpec, bool]] = {}
+_adapters: dict[int, tuple[ActionSpec, TypeAdapter[Any]]] = {}
+
+
+def _adapter(spec: ActionSpec) -> TypeAdapter[Any]:
+    """A validator for the action's return type (built once per spec)."""
+    known = _adapters.get(id(spec))
+    if known is not None and known[0] is spec:
+        return known[1]
+    adapter: TypeAdapter[Any] = TypeAdapter(spec.output_type if spec.output_type is not None else Any)
+    _adapters[id(spec)] = (spec, adapter)
+    return adapter
+
+
+def _input_part(value: Any) -> Any:
+    """`orjson` default for the input digest: nothing masked, nothing left out."""
+    if isinstance(value, SecretStr):
+        return {"secret": value.get_secret_value()}
+    if isinstance(value, SecretBytes):
+        return {"secret_bytes": value.get_secret_value().hex()}
+    if isinstance(value, BaseModel):
+        return {name: getattr(value, name) for name in type(value).model_fields}
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, Enum):
+        return value.value
+    if isinstance(value, set | frozenset):
+        return sorted((orjson.dumps(item, default=_input_part) for item in value))  # pyright: ignore[reportUnknownVariableType, reportUnknownArgumentType]
+    if isinstance(value, bytes):
+        return value.hex()
+    return to_jsonable(value)
+
+
+def input_digest_source(validated: BaseModel) -> str:
+    """The validated input as canonical JSON, every field included (see the module docstring)."""
+    return orjson.dumps(_input_part(validated), default=_input_part, option=orjson.OPT_SORT_KEYS).decode()
 
 
 def holds_records(spec: ActionSpec) -> bool:
@@ -88,7 +131,7 @@ async def run_cached(
     name, store = runtime.store(cached.store)
     org = runtime.org_segment(ctx.organization_id)
     where = Where(name, store, f"o:{org}:c:{runtime.caller_digest(ctx.actor)}:", org)
-    inputs = orjson.dumps(validated.model_dump(mode="json"), option=orjson.OPT_SORT_KEYS).decode()
+    inputs = input_digest_source(validated)
     key = f"{where.scope}r:{spec.name}:{runtime.digest('inputs', spec.name, inputs)}:{form}"
     tag_keys = runtime.tag_keys(where, cached.tags or ())
 
@@ -104,7 +147,11 @@ async def run_cached(
 
         return await runtime.remember(where, key, tag_keys, cached.ttl, produce_json, lambda payload: payload)
 
-    async def produce_value() -> tuple[bytes, Any]:
-        return encode_value(await call())
+    adapter = _adapter(spec)
 
-    return await runtime.remember(where, key, tag_keys, cached.ttl, produce_value, orjson.loads)
+    async def produce_value() -> tuple[bytes, Any]:
+        result = await call()
+        payload, _ = encode_value(result)
+        return payload, result  # this caller gets the result itself; the others, and hits, rebuild it
+
+    return await runtime.remember(where, key, tag_keys, cached.ttl, produce_value, adapter.validate_json)

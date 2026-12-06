@@ -6,6 +6,7 @@ import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
 from types import ModuleType
+from decimal import Decimal
 from typing import Any
 
 import httpx
@@ -234,6 +235,41 @@ async def test_an_unreachable_store_still_answers(client: httpx.AsyncClient, sho
         assert answer.status_code == 200
         assert (await client.get("/api/memos", headers=ada)).status_code == 200
     assert shop.CALLS["stats"] == 2
+
+
+async def test_a_secret_input_keys_its_own_entry_and_never_appears_in_a_key(
+    client: httpx.AsyncClient, shop: ModuleType
+):
+    _, ada = await make_member("ada@x.io")
+    for code in ("wrong-code-5678", "right-code-1234", "wrong-code-5678", "right-code-1234"):
+        await client.post("/api/check-code", json={"code": code}, headers=ada)
+    answers = [
+        (await client.post("/api/check-code", json={"code": code}, headers=ada)).json()
+        for code in ("wrong-code-5678", "right-code-1234")
+    ]
+    assert answers == [{"ok": False}, {"ok": True}]
+    assert shop.CALLS["check"] == 2  # once per code
+    runtime = get_hooks().cache
+    assert runtime is not None
+    stored = runtime.stores["memory"]._entries  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+    assert not any("code-" in key for key in stored)  # pyright: ignore[reportUnknownVariableType]
+    assert not any(b"code-" in value for value, _ in stored.values())  # pyright: ignore[reportUnknownVariableType]
+
+
+async def test_a_typed_result_is_the_same_type_on_a_hit(shop: ModuleType):
+    from bast._context import Actor
+    from bast.actions import registry as actions
+    from bast.pipeline import run_action
+
+    org, _ = await make_member("ada@x.io")
+    await add_memo(shop, org, "a")
+    owner = Actor(type="user", id="1", roles=frozenset({"owner"}))
+    first = await run_action(actions["memo_totals"], {}, actor=owner, organization_id=org, via="internal")
+    second = await run_action(actions["memo_totals"], {}, actor=owner, organization_id=org, via="internal")
+    assert shop.CALLS["totals"] == 1
+    for result in (first, second):
+        assert isinstance(result, shop.Totals)
+        assert result.amount == Decimal("10.50")
 
 
 # --- other doors -------------------------------------------------------------------------------------------

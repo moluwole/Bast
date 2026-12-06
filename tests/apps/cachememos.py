@@ -6,7 +6,10 @@ It declares its model itself, so it is built with the `fresh_process` fixture: i
 model, its policies and actions inside that test's registry snapshot.
 """
 
+from decimal import Decimal
 from typing import Any
+
+from pydantic import BaseModel, SecretStr
 
 from bast import Action, Context, Model, field, policy
 from bast._context import Actor
@@ -34,6 +37,25 @@ class Memo(Model):
         cached = Cached(ttl=60)
 
 
+class Note(Model):
+    """Not cached: its list and get still answer with an ETag (the cache feature is on)."""
+
+    body: str
+
+    class Meta:
+        expose = ["list", "get"]
+
+
+class Bulletin(Model):
+    """Cached, and browsers may keep its answers for 30 seconds without asking again."""
+
+    headline: str
+
+    class Meta:
+        expose = ["list", "get"]
+        cached = Cached(ttl=60, http_max_age=30)
+
+
 def _allowed(actor: Actor, record: Any | None) -> bool:
     if SWITCH["deny"] or not actor.roles:
         return False
@@ -43,6 +65,9 @@ def _allowed(actor: Actor, record: Any | None) -> bool:
 for _op in ("list", "get", "create", "update"):
     policy(f"memos.{_op}")(_allowed)
 policy("memos.stats")(_allowed)
+for _resource in ("notes", "bulletins"):
+    for _op in ("list", "get"):
+        policy(f"{_resource}.{_op}")(_allowed)
 
 
 def _count(name: str) -> None:
@@ -98,6 +123,35 @@ class Fragile(Action):
         if fail:
             raise RuntimeError("fragile failed")
         return {"ok": True}
+
+
+class CheckCode(Action):
+    """Say whether a code is the right one (a secret input: each code is its own entry)."""
+
+    policy = "memos.stats"
+    mutates = False
+    cached = Cached(ttl=60, tags=())
+
+    async def handle(self, ctx: Context, code: SecretStr) -> dict[str, bool]:
+        _count("check")
+        return {"ok": code.get_secret_value() == "right-code-1234"}
+
+
+class Totals(BaseModel):
+    count: int
+    amount: Decimal
+
+
+class MemoTotals(Action):
+    """A typed result: callers get a `Totals`, cached or not."""
+
+    policy = "memos.stats"
+    mutates = False
+    cached = Cached(ttl=60, tags=(Memo,))
+
+    async def handle(self, ctx: Context) -> Totals:
+        _count("totals")
+        return Totals(count=await Memo.query().count(), amount=Decimal("10.50"))
 
 
 def create_app(settings: Settings | None = None) -> Bast:

@@ -29,7 +29,8 @@ def make_store(kind: str, prefix: str = PREFIX) -> Store:
 
     from bast.cache.redis_store import RedisStore
 
-    return RedisStore(os.environ["TEST_REDIS_URL"], prefix=prefix)
+    # A generous timeout: these tests are about behaviour, and a loaded CI machine must not turn them into misses.
+    return RedisStore(os.environ["TEST_REDIS_URL"], prefix=prefix, timeout=5.0)
 
 
 @pytest.fixture

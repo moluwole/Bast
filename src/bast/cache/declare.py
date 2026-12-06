@@ -3,7 +3,7 @@ the kernel and the model layer read it when an action or model is declared."""
 
 import math
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 from bast.errors import ConfigurationError
@@ -27,7 +27,6 @@ class Cached:
     http_max_age: int
     public: bool
     store: str | None
-    declared_tags: tuple[Any, ...] | None = field(repr=False, compare=False)
 
     def __init__(
         self,
@@ -60,9 +59,7 @@ class Cached:
         object.__setattr__(self, "http_max_age", http_max_age)
         object.__setattr__(self, "public", public)
         object.__setattr__(self, "store", store)
-        object.__setattr__(self, "declared_tags", None if tags is None else tuple(tags))
 
     def with_tags(self, tags: tuple[str, ...]) -> "Cached":
         """A copy whose tags are `tags` (the default tags of the action it was declared on)."""
-        copy = Cached(ttl=self.ttl, tags=tags, http_max_age=self.http_max_age, public=self.public, store=self.store)
-        return copy
+        return Cached(ttl=self.ttl, tags=tags, http_max_age=self.http_max_age, public=self.public, store=self.store)

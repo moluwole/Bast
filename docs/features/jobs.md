@@ -294,14 +294,26 @@ or ends, the batch the job just handled is **committed as a chunk**, in this ord
    loop, or `null`.
 
 An error in the loop body rolls back only the chunk not yet committed, and the job is retried as
-usual. The retry **resumes**: the loop skips the rows already committed (it slices a list and
-advances any other iterable), so the job must give the **same rows in the same order** on every
-attempt. Read them in a fixed order, as `order_by("id")` does above, and do not read rows that the job
+usual. The retry **resumes**: the loop skips the rows already committed, so the job must give the
+**same rows in the same order** on every attempt. A list (any sequence) resumes at once, by index,
+without copying it; a generator or an async iterable reads the skipped rows again to get past them.
+For a very large source, pass a sequence (a list of ids, say) or read it in keyset pages, rather than a
+generator over every row. Read them in a fixed order, as `order_by("id")` does above, and do not read rows that the job
 itself changes (such as "customers not yet imported"), or the retry skips the wrong ones.
 `panther jobs:retry` of a parked job resumes too.
 
-The loop writes `done` itself, so you do not need `ctx.progress` inside it. If you call it, its
-`done` holds until the next chunk commits.
+The loop writes `done` itself, and its `done` counts committed rows only, so you do not need
+`ctx.progress` inside it. If you call it there, that is your own report: it holds until the next chunk
+commits, it stays in the status after a failed attempt until the retry's first chunk commits, and its
+`total` and the loop's overwrite each other.
+
+**Sizing chunks.** Each chunk costs one database commit and two round trips to the queue (reading and
+writing the status), plus dispatching its events. Make a chunk at least about 100 ms of work, or a few
+hundred cheap rows; the default of 500 suits most imports.
+
+The checkpoint is kept in the job's status beside the queue, sealed with a key derived from `APP_KEY`:
+a checkpoint someone wrote to the queue without the key is not used, and the loop starts from the first
+row (logged as a warning with the job's name and id). Without `APP_KEY` it is used as stored.
 
 Leaving the loop with `break` leaves the batch in hand to the job's own commit at the end: it is not
 counted as a chunk, and a retry does not skip it. The job's audit entry (one per attempt, as for any
@@ -316,8 +328,10 @@ What a chunk does not change:
 - **The time limit covers the whole attempt.** Set `timeout` long enough for every chunk: resuming is
   for failures, not a way to split a job across time limits.
 - **One loop per attempt, in the job itself.** `ctx.chunks` works only in the running job's own
-  context, and only once per attempt. Anywhere else, including in a `bast.context()` the job opens
-  itself (whatever its `via`), it raises `ConfigurationError`.
+  context, only while that context is the current one, and only once per attempt. Anywhere else it
+  raises `ConfigurationError`: called on a `bast.context()` the job opens itself (whatever its `via`),
+  and asked for a batch while such a context is open, around the loop or around one step of it, since
+  the rows saved there would not be the ones the loop commits.
 - **Another worker took the job.** If the job ran past its time limit plus `JOB_VISIBILITY_MARGIN`,
   another worker may already hold it. The loop finds that out when it records a chunk, and raises
   `bast.jobs.DeliveryLost` rather than race the other worker. The chunk it had committed stays
@@ -456,6 +470,7 @@ read), raise an error that is `NotRetryable`: `class Unreadable(Exception, NotRe
 | `ConfigurationError: lookup_customer is read-only: it cannot queue import_customers, which mutates` | `dispatch` | the calling action is `mutates = False`; make it mutating or the job read-only |
 | `ConfigurationError: progress is only available inside a running job` | `ctx.progress` | call it only from a job's `handle` |
 | `ConfigurationError: chunks is only available inside a running job` (or `..., in the job's own context`) | `ctx.chunks` | call it only from a job's `handle`, in the job's own context, not inside a `bast.context()` it opens |
+| `ConfigurationError: chunks runs only while the job's own context is current: ...` | `ctx.chunks`, `anext` | a `bast.context()` the job opened is open around the loop; save the rows in the job's own context, outside it |
 | `ConfigurationError: a job runs one chunks loop per attempt: ...` | `ctx.chunks` | use one loop per job; split the work into two jobs if it needs two |
 | `ConfigurationError: chunks needs a size that is a positive whole number, not 0` | `ctx.chunks` | pass an `int` of 1 or more (not `True`, not `1.5`) |
 | `DeliveryLost` in the audit log | a chunked job | the worker ran past its time limit plus margin (blocking synchronous work, a hang, clock skew) and another worker took the job: find what blocked, and keep `timeout` above the real run time (see [where the time limit is enforced](../architecture/jobs.md#where-the-time-limit-is-enforced)) |

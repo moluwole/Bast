@@ -11,8 +11,10 @@
 Declaring the class validates it and registers its `ActionSpec`. The spec comes from the class
 (docstring, ClassVars) and from `handle`'s signature: the first parameter after `self` receives
 the Context; a parameter typed as a Model (or `Model | None`) becomes the input field
-`<param>_id: int` and is loaded, org-scoped, before the policy runs; every other parameter
-becomes a validated input field with its default. Input models forbid unknown fields.
+`<param>_id: int` and is loaded, org-scoped, before the policy runs; a parameter typed `Upload`,
+`Upload | None` or `list[Upload]` (optionally `Annotated` with `Accept(...)`) becomes an upload field
+(see `bast.uploads`), recorded in `upload_params`; every other parameter becomes a validated input
+field with its default. Input models forbid unknown fields.
 """
 
 from __future__ import annotations
@@ -22,16 +24,28 @@ import re
 import sys
 import types
 import typing
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeGuard, Union, cast, get_args, get_origin
+from dataclasses import dataclass, field
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    Any,
+    ClassVar,
+    Literal,
+    TypeGuard,
+    Union,
+    cast,
+    get_args,
+    get_origin,
+)
 
 from pydantic import BaseModel, ConfigDict, create_model
 
 from bast._lazy import is_model_class
 from bast._naming import snake_case
 from bast.errors import AUDITED_NAME_LENGTH, ConfigurationError
+from bast.uploads.upload import Accept, Upload, UploadParam, UploadValue
 
 if TYPE_CHECKING:
     from bast.models.base import Model
@@ -75,6 +89,8 @@ class ActionSpec:
     """What the MCP door tells an AI client the tool does, when that should differ from the docstring."""
     rate_limits: tuple[RateLimit, ...] | None = None
     """The action's declared limits (see `bast.rate_limits`); None: none declared, so the app default applies."""
+    upload_params: dict[str, UploadParam] = field(default_factory=lambda: {})
+    """The `Upload` parameters, by name: their input fields take an upload reference (see `bast.uploads`)."""
 
 
 class Action:
@@ -180,6 +196,7 @@ def _build_spec(cls: type[Action]) -> ActionSpec:
         raise ConfigurationError(f"{label}.handle needs a return annotation (`-> None` if it returns nothing)")
 
     record_params: dict[str, type[Model]] = {}
+    upload_params: dict[str, UploadParam] = {}
     fields: dict[str, Any] = {}
     for param in params[2:]:
         where = f"{label}.handle parameter {param.name!r}"
@@ -188,6 +205,14 @@ def _build_spec(cls: type[Action]) -> ActionSpec:
         if param.name not in hints:
             raise ConfigurationError(f"{where} needs a type annotation")
         annotation = hints[param.name]
+        upload = _upload_param(param.name, annotation, where)
+        if upload is not None:
+            upload_param, field_type = upload
+            if param.default is not param.empty and not (upload_param.optional and param.default is None):
+                raise ConfigurationError(f"{where}: an Upload parameter may only default to None, as `Upload | None`")
+            upload_params[param.name] = upload_param
+            fields[param.name] = (field_type, None if upload_param.optional else ...)
+            continue
         model, optional = _record_type(annotation, where)
         if model is not None:
             if param.default is not param.empty and not (optional and param.default is None):
@@ -233,6 +258,7 @@ def _build_spec(cls: type[Action]) -> ActionSpec:
         tool=tool,
         tool_description=tool_description,
         rate_limits=_rate_limits(cls, label),
+        upload_params=upload_params,
     )
 
 
@@ -294,6 +320,47 @@ def _is_model(tp: Any) -> TypeGuard[type[Model]]:
 
 def _mentions_model(annotation: Any) -> bool:
     return _is_model(annotation) or any(_mentions_model(arg) for arg in get_args(annotation))
+
+
+def _mentions(annotation: Any, wanted: Callable[[Any], bool]) -> bool:
+    """Whether `annotation`, or any type argument or `Annotated` metadata inside it, is `wanted`."""
+    return wanted(annotation) or any(_mentions(arg, wanted) for arg in get_args(annotation))
+
+
+def _upload_param(name: str, annotation: Any, where: str) -> tuple[UploadParam, Any] | None:
+    """The UploadParam and the input-field type of an `Upload` parameter; None for any other
+    parameter. ConfigurationError for `Upload` in any other form, and for `Accept` on a non-upload."""
+    base, metadata = annotation, ()
+    if get_origin(annotation) is Annotated:
+        base, *rest = get_args(annotation)
+        metadata = tuple(rest)
+    accepts = [item for item in metadata if isinstance(item, Accept)]
+    others = [item for item in metadata if not isinstance(item, Accept)]
+    many = optional = False
+    if base is Upload:
+        pass
+    elif get_origin(base) is list and get_args(base) == (Upload,):
+        many = True
+    elif get_origin(base) in (Union, types.UnionType) and set(get_args(base)) == {Upload, type(None)}:
+        optional = True
+    elif _mentions(annotation, lambda tp: tp is Upload):
+        raise ConfigurationError(
+            f"{where}: an Upload parameter is `Upload`, `Upload | None` or `list[Upload]`, optionally "
+            "`Annotated` with Accept(...); Upload cannot sit inside other types"
+        )
+    elif _mentions(annotation, lambda tp: isinstance(tp, Accept)):
+        raise ConfigurationError(f"{where}: Accept(...) applies only to an Upload parameter")
+    else:
+        return None
+    if len(accepts) > 1:
+        raise ConfigurationError(f"{where}: give at most one Accept(...)")
+    if any(_mentions(item, lambda tp: tp is Upload or isinstance(tp, Accept)) for item in others):
+        raise ConfigurationError(f"{where}: Upload and Accept(...) cannot sit inside other types")
+    value: Any = UploadValue  # a runtime type expression, built from parts below
+    field_type: Any = list[value] if many else value | None if optional else value
+    if others:
+        field_type = Annotated[field_type, *others]
+    return UploadParam(name=name, many=many, optional=optional, accept=accepts[0] if accepts else None), field_type
 
 
 def _record_type(annotation: Any, where: str) -> tuple[type[Model] | None, bool]:

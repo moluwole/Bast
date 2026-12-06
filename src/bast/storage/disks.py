@@ -134,6 +134,10 @@ class DiskView:
     def _path(self, path: str) -> str:
         return self._prefix + clean_path(path)
 
+    def disk_path(self, path: str) -> str:
+        """Where `path` in this view is on the disk itself: under `org-<id>/` for an organization's view."""
+        return self._path(path)
+
     def _seen(self, stored: StoredFile) -> StoredFile:
         return dataclasses.replace(stored, path=stored.path.removeprefix(self._prefix))
 
@@ -199,16 +203,13 @@ class DiskView:
         view: no context, no actor, a context for another organization than this view's, or no usable APP_KEY."""
         from bast._context import current_context
         from bast.settings import get_settings
-        from bast.keys import derived_key
-        from bast.uploads.references import KEY_LABEL, UploadClaim, make_reference
+        from bast.uploads.references import UploadClaim, make_reference
 
         try:
             ctx = current_context()
         except MissingContextError:
             return link
         if ctx.actor.type == "anonymous" or ctx.organization_id != self.organization_id:
-            return link
-        if derived_key(KEY_LABEL) is None:  # no usable APP_KEY (an S3 app need not set one): no reference
             return link
         lifetime = max(get_settings().upload_reference_lifetime, int(expires_in.total_seconds()))
         claim = UploadClaim(
@@ -221,7 +222,11 @@ class DiskView:
             max_bytes=max_bytes,
             expires=int(time.time()) + lifetime,
         )
-        return dataclasses.replace(link, reference=make_reference(claim))
+        try:
+            reference = make_reference(claim)  # the one place the key is derived
+        except ConfigurationError:  # no usable APP_KEY (an S3 app need not set one): no reference
+            return link
+        return dataclasses.replace(link, reference=reference)
 
     async def close(self) -> None:
         """Does nothing: views share their disk, which is closed at shutdown."""

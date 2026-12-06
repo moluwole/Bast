@@ -171,6 +171,11 @@ def test_a_subclass_of_a_report_inherits_query_and_gets_its_own_path() -> None:
     assert set(spec.input_model.model_fields) == {"start", "end", "status"}
 
 
+def test_a_path_the_parent_sets_is_not_inherited() -> None:
+    parent = declare(path="/custom")
+    assert spec_for(declare("SalesByMonthApproved", base=parent)).path == "/reports/sales-by-month-approved"
+
+
 def test_requires_keeps_the_report_s_own_features() -> None:
     assert spec_for(declare(requires=("jobs",))).requires == ("reports", "jobs")
 

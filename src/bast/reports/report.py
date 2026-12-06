@@ -37,7 +37,6 @@ MAX_CACHE_TTL: Final = 3600
 """The longest a report may be cached, in seconds."""
 
 _SYNTHESIZED: Final = "__bast_report_handle__"
-_DEFAULT_PATH: Final = "__bast_report_default_path__"
 
 
 class Report(Action, abstract=True):
@@ -54,7 +53,7 @@ class Report(Action, abstract=True):
     `handle` (a parameter typed as a Model is loaded, org-scoped, and the first one is the record
     the policy is checked on); an `Upload` parameter is refused: a report reads, it takes no files.
     A report never mutates, needs the `reports` feature, and is served at `/reports/<name>` (with
-    `_` as `-`) unless it sets `path`. Its `handle` is built for it: defining one is refused.
+    `_` as `-`) unless the class itself sets `path`. Its `handle` is built for it: defining one is refused.
     """
 
     columns: ClassVar[tuple[Column, ...]]
@@ -70,11 +69,10 @@ class Report(Action, abstract=True):
         query = _check(cls)
         if "reports" not in cls.requires:
             cls.requires = ("reports", *cls.requires)
-        if _inherited_path(cls) is None:
+        if "path" not in cls.__dict__:  # never inherited: a subclass sharing its parent's path would clash
             name = cls.__dict__.get("name")
             name = name if isinstance(name, str) and name else snake_case(cls.__name__)
             cls.path = f"/reports/{name.replace('_', '-')}"
-            setattr(cls, _DEFAULT_PATH, True)
         cls.handle = _make_handle(cls, query)  # pyright: ignore[reportAttributeAccessIssue]
         super().__init_subclass__(**kwargs)
         spec = spec_for(cls)
@@ -92,17 +90,6 @@ class Report(Action, abstract=True):
         rows, truncated = await _collect(cls, await query(ctx, **kwargs), cls.max_rows)
         name = spec_for(cls).name
         return shape(name, cls.columns, cls.series, rows, truncated, generated_at=datetime.now(UTC))
-
-
-def _inherited_path(cls: type[Report]) -> str | None:
-    """The `path` the class sets or inherits from a class that set it itself (not a default given
-    to a parent report, which would make every subclass share its parent's path)."""
-    for klass in cls.__mro__:
-        if "path" in klass.__dict__:
-            if klass.__dict__.get(_DEFAULT_PATH, False):
-                return None
-            return klass.__dict__["path"]
-    return None
 
 
 def _check(cls: type[Report]) -> Callable[..., Any]:

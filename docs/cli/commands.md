@@ -435,7 +435,7 @@ Created notifications/invoice_paid.py
 It prints a `WARNING` (and still writes the file) in three cases:
 
 - the `notifications` feature is off in `config/app.py`;
-- the `mail` feature is off, because the generated class sends mail and the app will not start with it;
+- the `mail` feature is off, because the generated class sends mail, and with `notifications` on the app refuses to start while `mail` is off;
 - `app.py` does not list `"notifications"` in `modules`, which a project made before the feature existed
   does not. Add it to `Bast(modules=[...])`, or the file is not imported and the startup check for a mail
   notification cannot see the class.

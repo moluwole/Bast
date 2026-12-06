@@ -584,3 +584,23 @@ def test_a_mail_notification_stops_startup_while_mail_is_off_and_starts_with_it_
     started = _start_command(new_project)
     assert started.returncode == 0, started.stderr
     assert started.stdout.strip() == "started"
+
+
+def test_create_notification_accepts_names_only_other_templates_import(new_project: Path) -> None:
+    assert runner.invoke(main, ["create:notification", "Model"]).exit_code == 0
+    assert (new_project / "notifications" / "model.py").is_file()
+    assert runner.invoke(main, ["create:notification", "MailContent"]).exit_code != 0
+
+
+def test_create_notification_ignores_a_commented_out_modules_line(new_project: Path) -> None:
+    (new_project / "config" / "app.py").write_text('features: list[str] = ["database", "auth", "notifications", "mail"]\n')
+    app_file = new_project / "app.py"
+    app_file.write_text(
+        app_file.read_text().replace(
+            'modules=["models", "policies", "actions", "notifications"]', 'modules=["models", "policies", "actions"]'
+        )
+        + '\n# Bast(modules=["models", "notifications"])\n'
+    )
+    result = runner.invoke(main, ["create:notification", "InvoicePaid"])
+    assert result.exit_code == 0, result.output
+    assert 'does not list "notifications"' in result.output

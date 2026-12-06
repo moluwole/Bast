@@ -847,10 +847,10 @@ _RESERVED_MAILERS = frozenset({"console", "memory", "smtp", "mailgun", "resend",
 _TEMPLATE_IMPORTS = {"Model", "Action", "Context", "Actor", "policy", "Any"}
 
 
-def _pascal_case(name: str) -> str:
+def _pascal_case(name: str, reserved: frozenset[str] | set[str] = frozenset(_TEMPLATE_IMPORTS)) -> str:
     words = [word for word in re.split(r"[_\-\s]+", name) if word]
     pascal = "".join(word[0].upper() + word[1:] for word in words)
-    if not pascal.isidentifier() or not pascal.isascii() or keyword.iskeyword(pascal) or pascal in _TEMPLATE_IMPORTS:
+    if not pascal.isidentifier() or not pascal.isascii() or keyword.iskeyword(pascal) or pascal in reserved:
         raise click.UsageError(f"{name!r} cannot be used as a class name.")
     return pascal
 
@@ -1011,16 +1011,15 @@ def create_mailer(name: str) -> None:
 
 _NOTIFICATION_NAMES = {"Notification", "InAppContent", "MailContent", "User", "TYPE_CHECKING"}
 _NOTIFICATIONS_MODULE = re.compile(r"""modules\s*=\s*\[[^\]]*["']notifications["']""")
+_COMMENT = re.compile(r"#.*")
 
 
 @main.command("create:notification")
 @click.argument("name")
 def create_notification(name: str) -> None:
     """Write notifications/<name>.py with a notification class NAME (mail and in-app channels)."""
-    class_name = _pascal_case(name)
+    class_name = _pascal_case(name, _NOTIFICATION_NAMES)
     snake = snake_case(class_name)
-    if class_name in _NOTIFICATION_NAMES:
-        raise click.UsageError(f"{name!r} cannot be used as a class name.")
     directory = Path.cwd() / "notifications"
     target = directory / f"{snake}.py"
     relative = target.relative_to(Path.cwd())
@@ -1029,12 +1028,12 @@ def create_notification(name: str) -> None:
     features = _project_features()
     for feature, why in (
         ("notifications", "the app will not serve notifications"),
-        ("mail", "the app will not start with this notification, which sends mail"),
+        ("mail", "this notification, which sends mail, stops the app starting once 'notifications' is on"),
     ):
         if feature not in features:
             click.echo(f"WARNING: the '{feature}' feature is off, so {why}: add '{feature}' to features in config/app.py", err=True)
     app_file = Path.cwd() / "app.py"
-    if app_file.is_file() and not _NOTIFICATIONS_MODULE.search(app_file.read_text(encoding="utf-8")):
+    if app_file.is_file() and not _NOTIFICATIONS_MODULE.search(_COMMENT.sub("", app_file.read_text(encoding="utf-8"))):
         click.echo(
             'WARNING: app.py does not list "notifications" in modules, so the app will not import this file at '
             'start-up: change the Bast(...) line to include it, for example modules=["models", "policies", '

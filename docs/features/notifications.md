@@ -68,6 +68,8 @@ from notifications.invoice_paid import InvoicePaid
 
 
 class MarkInvoicePaid(Action):
+    """Mark an invoice paid and tell its owner."""
+
     policy = "invoices.mark_paid"
 
     async def handle(self, ctx: Context, invoice: Invoice) -> Invoice:
@@ -92,7 +94,7 @@ A notification is a subclass of `Notification` with these class attributes and m
 | `to_in_app(user)` | Returns an `InAppContent` (title of at most 255 characters, optional `body`, and `data`). Required when `channels` lists `"in_app"`. |
 
 `to_mail` and `to_in_app` may be `async`. They run once for each recipient, with that recipient's `User`.
-`data` is a JSON object of at most 16 KiB that the client can use, such as an id to link to; it is copied
+`data` is a JSON object of at most 16 KiB and at most 32 levels of nesting that the client can use, such as an id to link to; it is copied
 when the content is built.
 
 A class is checked where it is defined, so a mistake stops startup instead of the first send: no channel, an

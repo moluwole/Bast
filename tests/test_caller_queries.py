@@ -551,7 +551,7 @@ async def test_a_step_that_checks_the_account_itself_costs_one_more_query_and_ne
     with count_caller_queries(app_all.database.engine) as counts:
         caller = await resolve_caller(spec("list_orders"), Headers(bearer(world.member)), app_all.settings)
     assert caller.actor.id == str(world.member)
-    assert (counts.caller_checkouts, counts.caller_statements) == (1, 2)  # its own query and the fold's (no header: the org step runs none)
+    assert (counts.caller_checkouts, counts.caller_statements) == (1, 2)  # its own and the fold's; no header: org step runs none
 
 
 async def test_the_fold_s_record_of_pending_users_ends_with_it(app_all: Bast, world: World) -> None:
@@ -597,3 +597,25 @@ async def test_the_mcp_organization_rules_step_confirms_the_pending_user(app_all
     inactive = Headers(bearer(world.inactive_member))
     with pytest.raises(Unauthenticated):
         await run_caller_steps(spec("list_orders"), inactive, steps)
+
+
+async def test_rest_answers_401_for_a_deactivated_user_behind_a_dropping_step(
+    app_all: Bast, world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _with_step_after_auth(monkeypatch, DropsPending())
+    async with _client(app_all) as client:
+        for extra in ({}, {"X-Organization": str(world.org)}):
+            response = await client.post("/api/me", headers={**bearer(world.inactive_member), **extra})
+            assert response.status_code == 401
+        response = await client.post("/api/me", headers=bearer(10_000_000))  # a deleted (never existing) user
+        assert response.status_code == 401
+
+
+async def test_an_api_key_behind_a_dropping_step_is_unaffected(
+    app_all: Bast, world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _with_step_after_auth(monkeypatch, DropsPending())
+    with count_caller_queries(app_all.database.engine) as counts:
+        caller = await resolve_caller(spec("list_orders"), Headers({"X-API-Key": world.key}), app_all.settings)
+    assert (caller.actor.type, caller.organization_id) == ("api_key", world.org)
+    assert counts.caller_statements == 1

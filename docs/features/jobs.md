@@ -315,7 +315,11 @@ Rules to know:
   key does not read back from JSON. A secret (a hidden field's value included) whose text is also
   the value of a plain input is refused too: the stored copy would show it in clear.
   In an untyped place, a container Bast cannot walk item by item (a generator, an enum member whose
-  value is or holds a model) is refused whatever it holds; pass a list, dict or tuple, or type the field.
+  value is or holds a model or a secret) is refused whatever it holds; pass a list, dict or tuple, or
+  type the field. A set or enum member of plain values (text, numbers, bytes, dates and times,
+  `Decimal`, `UUID`, paths, IP addresses) is not refused for that. But in an untyped place beside a
+  secret, a set or an enum member is refused anyway, because it reads back from JSON as a list or its
+  value, not as itself; type the field (`set[str]`, `Colour`).
 - **A secret below a serializer of your own is refused.** A `SecretStr`, `SecretBytes` or
   `Secret[...]`, or a model with a hidden field, under a `field_serializer`, a `PlainSerializer`, a
   `WrapSerializer` or a `model_serializer` (on the field, or on a model or container around it) may
@@ -447,7 +451,7 @@ read), raise an error that is `NotRetryable`: `class Unreadable(Exception, NotRe
 | `QueueUnavailable` | `run_pending` | the queue kept failing |
 | a parked job with `EnvelopeRejected` | `panther jobs:failed` | `APP_KEY` changed, or the job was written without the key; review it with `panther jobs:reseal` |
 | `ConfigurationError: NAME takes a secret input: set APP_KEY (panther generate:key) to queue it encrypted` | `dispatch`, start-up (schedule) | set `APP_KEY`; see [secret inputs](#secret-inputs) |
-| `InvalidInput`: "NAME: a secret input in this shape cannot be queued" | `dispatch` | a set of secrets, a secret as a dict key, `SecretBytes` that are not UTF-8 text, a generator or an enum member whose value is or holds a model, in an untyped place, or a secret or hidden-field model in an untyped place below a serializer of your own; change the shape |
+| `InvalidInput`: "NAME: a secret input in this shape cannot be queued" | `dispatch` | a set of secrets, a secret as a dict key, `SecretBytes` that are not UTF-8 text, a generator or an enum member whose value is or holds a model or secret in an untyped place, or a set or enum member in an untyped place beside a secret, or a secret or hidden-field model in an untyped place below a serializer of your own; change the shape |
 | `InvalidInput`: "NAME: the secret input 'FIELD' has a serializer of its own, which could store it in clear, so it cannot be queued" | `dispatch`, start-up (schedule) | a secret or a model with a hidden field below a serializer of your own; remove the serializer from the job's input type, reveal the secret in `handle` |
 | `InvalidInput`: "NAME: a secret input has the same value as a plain input, so it cannot be queued" | `dispatch` | a secret (or a hidden field's value) is also passed as a plain value; do not repeat it |
 | a parked job with `InvalidInput` and sealed inputs | `panther jobs:failed` | no configured key opens its sealed inputs; fix `APP_KEY`, then `panther jobs:retry` |

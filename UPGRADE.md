@@ -33,6 +33,10 @@ stored exactly as before. See [secret inputs](docs/features/jobs.md#secret-input
   `PlainSerializer`, `WrapSerializer` or `model_serializer` could be stored in clear, so `dispatch`
   refuses the job with `InvalidInput` naming the field. Remove the serializer from the job's input
   type and reveal the secret in `handle`.
+- **Some untyped inputs are refused too.** In an `Any` or `dict[str, Any]` input, `dispatch` refuses
+  (`InvalidInput`: "a secret input in this shape cannot be queued") a secret or a hidden-field model
+  below a serializer of your own, a generator, and an enum member whose value is or holds a model or
+  a secret. Pass a list, dict or tuple, or type the field.
 - **An optional secret left out needs nothing.** A secret whose value is `None` is not encrypted, and
   needs no `APP_KEY`.
 - **`JobsFake.queued()` shows `"[redacted]"` for a secret input.** A test that read a hidden field's

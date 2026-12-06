@@ -611,3 +611,33 @@ def test_run_on_line_of_a_merged_run_on_one_cpu_model_names_it_once() -> None:
     whole = fixture()
     merged = report.merge([_shard(whole, EPYC_7763, rungs=("1",)), _shard(whole, EPYC_7763, rungs=("2",))])
     assert "on AMD EPYC 7763 64-Core Processor (4 CPUs) at commit" in _run_on_line(merged)
+
+
+def test_cli_merge_refuses_a_shard_with_no_meta(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    _, shards = _shards()
+    out = tmp_path / "bench-results.json"
+    assert report.main(["merge", str(out), *_write_all(tmp_path, [*shards, {"results": {}}])]) == 2
+    assert not out.exists() and "no meta" in capsys.readouterr().out
+
+
+def test_merge_refuses_a_partial_shard_from_another_commit() -> None:
+    _, shards = _shards()
+    shards[1]["meta"] |= {"commit": "0000000", "partial": True, "error": "RuntimeError('boom')"}
+    with pytest.raises(report.MergeError, match="commit"):
+        report.merge(shards)
+
+
+def test_merge_names_the_shard_of_each_error() -> None:
+    _, shards = _shards()
+    shards[1]["meta"] |= {"partial": True, "error": "RuntimeError('one')"}
+    shards[3]["meta"] |= {"partial": True, "error": "RuntimeError('two')"}
+    assert report.merge(shards)["meta"]["error"] == "shard 2: RuntimeError('one'); shard 4: RuntimeError('two')"
+
+
+def test_cli_merge_of_a_partial_shard_removes_a_stale_joined_file(tmp_path: Path) -> None:
+    _, shards = _shards()
+    shards[0]["meta"] |= {"partial": True, "error": "RuntimeError('boom')"}
+    out = tmp_path / "bench-results.json"
+    out.write_text("{}")  # an earlier merge's
+    assert report.main(["merge", str(out), *_write_all(tmp_path, shards)]) == 1
+    assert not out.exists()

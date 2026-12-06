@@ -26,11 +26,13 @@ A run that failed writes `"partial": true` in its meta; `check` treats a partial
 `merge` joins the JSON of shards of one ladder run (bench.yml runs rung groups, and rung 6 per worker
 concurrency, on separate runners at the same time) into one file that `write` and `check` read like a whole run.
 Every ratio stays within one shard, so within one runner: a rung and endpoint, a job concurrency or the stretch
-app comes from exactly one shard. It refuses (exit 2, nothing written) a key two shards measured and shards
-whose settings differ (commit, runs, duration, connections, warm-up, approve pool, jobs). The merged meta has
+app comes from exactly one shard. It refuses (exit 2, nothing written) a shard with no meta, a key two shards
+measured, and complete shards whose settings differ (commit, runs, duration, connections, warm-up, approve pool,
+jobs); a partial shard may lack those settings, but not name another commit. The merged meta has
 the union of the shards' rungs, job concurrencies and worker commands, each shard's rungs, concurrencies, machine
 and versions under `shards`, and `machine` naming every distinct runner. If any shard is partial the merged run
-is partial too: it goes to the partial path of the output (as a failed run's does) and `merge` exits 1. A shard
+is partial too (its error names each failed shard): it goes to the partial path of the output (as a failed
+run's does), a stale output from an earlier merge is removed, and `merge` exits 1. A shard
 that left no file at all is not merge's to know about: its keys are missing, and `check` fails on that.
 
 The medians are always recomputed from every run's raw numbers in the JSON.
@@ -183,7 +185,7 @@ def _cpu_model(machine: str) -> str:
 
 
 def _runners(meta: Json) -> str:
-    """" on <CPU model>" of the run's machine, or " on N runners (<model>; ...)" when its shards ran on different
+    """The " on <CPU model>" of the run's machine, or " on N runners (<model>; ...)" when its shards ran on different
     CPU models; "" when the meta names no machine."""
     machines = [shard["machine"] for shard in meta.get("shards", []) if shard.get("machine")] or (
         [meta["machine"]] if meta.get("machine") else []
@@ -367,9 +369,14 @@ def merge(shards: list[Json]) -> Json:
     """One run's JSON from the JSON of its shards (see the module docstring); raises MergeError."""
     if not shards:
         raise MergeError("no shard to merge")
-    complete = [shard for shard in shards if not shard.get("meta", {}).get("partial")]
+    for number, shard in enumerate(shards):
+        if not isinstance(shard.get("meta"), dict):
+            raise MergeError(f"shard {number + 1} has no meta")
+    complete = [shard for shard in shards if not shard["meta"].get("partial")]
     for setting in SHARED_SETTINGS:
         values = {json.dumps(shard["meta"].get(setting)) for shard in complete}
+        if setting == "commit":  # a partial shard may lack the settings (its containers may have failed), not its checkout
+            values |= {json.dumps(shard["meta"]["commit"]) for shard in shards if "commit" in shard["meta"]}
         if len(values) > 1:
             raise MergeError(f"the shards differ in {setting}: {', '.join(sorted(values))}")
     merged: Json = {"meta": {}, "results": {}}
@@ -404,7 +411,7 @@ def merge(shards: list[Json]) -> Json:
         {key: m[key] for key in ("rungs", "job_concurrency", "jobs_only", "machine", "versions", "partial", "error") if key in m}
         for m in metas
     ]
-    errors = [m.get("error", "partial") for m in metas if m.get("partial")]
+    errors = [f"shard {number + 1}: {m.get('error', 'partial')}" for number, m in enumerate(metas) if m.get("partial")]
     if errors:
         meta |= {"partial": True, "error": "; ".join(errors)}
     else:
@@ -427,6 +434,8 @@ def _merge_files(out: Path, inputs: list[Path]) -> int:
         print(f"MERGE REFUSED {exc}")
         return 2
     target = partial_path(out) if merged["meta"].get("partial") else out
+    if target != out:  # an earlier merge's joined file is not this run's
+        out.unlink(missing_ok=True)
     target.write_text(json.dumps(merged, indent=2) + "\n")
     if merged["meta"].get("partial"):
         print(f"wrote {target}: a shard is partial ({merged['meta']['error']}); {out} is not written")

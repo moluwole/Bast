@@ -3,7 +3,7 @@
 **The ladder is Postgres-only.** Every number below was measured on PostgreSQL 16 with asyncpg. The ladder's tests run on Postgres and SQLite only (they are skipped on MySQL, MariaDB and SQL Server). Bast supports those databases too, but nothing here says how fast it is on them.
 
 The owner's bar for Bast 2 is to be faster than a typical-team FastAPI app doing the same work **at every
-feature level**. The ladder measures that: five rungs of one shop API, each turning on one more Bast feature, and
+feature level**. The ladder measures that: six rungs of one shop API, each turning on one more Bast feature, and
 at each rung a parity FastAPI app written the way a typical team writes it (Pydantic models, an async SQLAlchemy ORM
 session per request, `Depends` for auth, its own tenancy filters and audit insert). A test
 (`tests/bench/test_ladder_parity.py`) checks that both apps answer the same requests with the same status and body and
@@ -66,7 +66,22 @@ Bast is ahead on both requests/s and p99 in 1 of 9 rows. Every row from rung 3 u
 
 ## Rung 6: a queued job
 
-This is a separate run of rung 6 only; rungs 1 to 5 were not re-run.
+Rung 6 is rung 5 plus the `jobs` feature. Approving an order also queues a "notify customer" job. The FastAPI twin
+queues it with Celery on Redis, because the owner's team uses Celery today. This is a separate run of rung 6 only,
+made on 2026-12-06; rungs 1 to 5 were not re-run, and their numbers and findings above are unchanged.
+
+**Bast is not ahead on any rung 6 row.** On the approve request, queueing included, it is about level: 0.99 of
+FastAPI's requests/s and a p99 ratio of 1.03. On job throughput it is behind: 0.92 of Celery's jobs/s with one job
+at a time, and **0.49 with four at once**. The four-at-once row is the largest gap of the rung and the lead to follow.
+
+Two things are measured:
+
+1. **The approve request**, with the queueing in it (requests/s and p99), with no worker running.
+2. **Job throughput.** The queue is filled through each app's own approve endpoint (10 000 requests, no worker
+   running), then **one worker process** drains it. jobs/s is `(count - 1) / (last - first)` over the
+   `created_at` of the job's audit rows, so the worker's start-up is not in the number. There are two worker rows,
+   chosen by the owner: one job at a time (Bast `--concurrency 1`, Celery `--pool solo`) and four at once in one
+   process (Bast `--concurrency 4`, Celery `--pool threads --concurrency 4`). The exact commands are in the block.
 
 <!-- rung6:start -->
 Run on 2026-12-06 at commit `33b5a58` with `python -m bench.ladder.run --runs 3 --duration 15 --connections 64 --rungs 6 --jobs 10000`: the median of 3 measured runs of 15 s per endpoint and app (after a 5 s warm-up), each app under Granian with 1 worker. Ratios are Bast divided by FastAPI: above 1 is better for req/s, below 1 for p99.
@@ -94,10 +109,75 @@ Approve pool: 1 600 000 pending orders, reset between runs.
 - Versions: Python 3.12.16; Bast 2.0.0.dev0; fastapi 0.165.2; starlette 1.10.0; granian 2.8.10; sqlalchemy 2.1.10; asyncpg 0.32.0; pyjwt 2.15.1; orjson 3.13.0; celery 5.7.0; psycopg2-binary 2.9.13; redis-py 8.2.0; Postgres 16.16 (Debian 16.16-1.pgdg13+1); Redis 7.4.12; oha 1.17.0; Docker 29.8.0
 <!-- rung6:end -->
 
+What it says, plainly (medians of 3 runs; raw runs in `bench/ladder/results-rung6.json`):
+
+- **The approve request is level.** Bast 349 requests/s against FastAPI's 354 (0.99), p99 1,130 ms against 1,101 ms
+  (1.03). Both differences are inside the run-to-run spread (below), so read it as a tie, not as a lead for either side.
+  Do not compare these numbers with rung 5's approve row: that is a different run, on a different day.
+- **One job at a time: Bast is 8% behind** (280 jobs/s against Celery's 304, ratio 0.92). In the two runs that were not
+  slow, Bast made 295 and 280 and Celery 306 and 304, so the gap is small and steady.
+- **Four at once: Bast is about half of Celery** (228 against 465 jobs/s, ratio 0.49). This is the largest gap of the
+  rung. **Bast's worker is slower at four than at one** (median 228 against 280 jobs/s), while Celery's gets faster
+  (304 to 465). Bast's four-at-once runs are 445, 191 and 228; its one-at-a-time runs are 119, 295 and 280, so the runs
+  overlap and the two medians are not far apart. But the direction is the opposite of Celery's, and it is the first
+  place to look: **a lead for profiling the job engine at concurrency 4**. This run shows that it happens, not why. The
+  causes were not investigated.
+- **Noise is large; this is indicative only.**
+  - Run 1 was slow for both apps at one job at a time (Bast 119, Celery 141 jobs/s, against 280 to 306 in runs 2 and 3).
+  - The four-at-once runs spread widely for both apps: Bast 445, 191, 228; Celery 515, 465, 175. The 0.49 ratio rests on
+    medians of those, so do not read it as precise.
+  - p99 swung widely between runs of the same app: Bast 387 to 2,501 ms, FastAPI 640 to 1,222 ms.
+  - One laptop Docker VM, shared with other sessions on the machine while it ran.
+- **Each fill queued about 9,960 to 9,975 jobs, not 10,000.** The approve endpoint picks random ids from a pool of
+  1.6 million pending orders. About 0.2% of the picks hit an order already approved earlier in the same fill. That
+  approve is refused with 403 and queues nothing (the same rule as in the rung 5 notes under "How it is run"). Both
+  apps meet it the same way (8 to 14 refusals per run in the request runs). So the expected job count is taken from the
+  2xx responses, not from the 10,000, and each run's measured count is in the JSON.
+
+### What the Celery twin does per job
+
+The task does the same work as Bast's job pipeline does for a job, so Celery is not flattered by doing less. On every
+attempt it:
+
+1. looks the actor up again (the account and its membership in the organization; gone, inactive or no longer a member
+   is a denial);
+2. loads the order in the organization with the clerk scope, checks the job's policy (the manager role), does the work
+   and commits;
+3. writes the attempt's one audit row in its own transaction.
+
+It is configured as Bast's queue behaves: `acks_late` (at least once), a result backend with started and succeeded
+status, results kept 7 days, and Bast's retry policy (3 retries, 5 s backoff doubling, at most an hour, no jitter). The
+task is a sync function on sync SQLAlchemy over psycopg2, as Celery tasks typically are.
+
+**What the twin does not mirror.** These five are Bast's own cost per job. They were left out of Celery, not added to
+it, so they may account for part of what Bast pays; this run does not measure how much:
+
+- the HMAC signature on the job's envelope, checked before it runs;
+- the fenced settle of a delivery (the stale-delivery checks on the status, retry, park and ack);
+- the cap on redeliveries (`AttemptsExhausted`; Celery's `max_retries` counts failures only);
+- the per-run time limit (`Job.timeout`, 300 s; Celery's solo and threads pools cannot enforce one);
+- revalidating the job's inputs against its input model in the worker.
+
+**The producer side.** The FastAPI twin queues with Celery's typical `.delay()` with the Redis result backend on, so
+each approve issues three blocking Redis commands from the async endpoint (LPUSH, plus a SUBSCRIBE and an UNSUBSCRIBE on
+the task's result channel from the result backend's producer side), where Bast's enqueue is one Lua call; this is
+Celery's default for a team that wants job status, kept on purpose rather than hand-tuned.
+
 ## How it is run
 
 `python -m bench.ladder.run --runs 3 --duration 15 --connections 64 --stretch` (`bench/run.sh` is a wrapper), then
-`python -m bench.ladder.report write bench/ladder/results.json` rewrites the table above.
+`python -m bench.ladder.report write bench/ladder/results.json` rewrites the table above. Rung 6 was run on its own:
+`--rungs 6 --jobs 10000` (`--jobs` is the number of approve requests that fill the queue for each job measurement), and
+`report write` with `--marker rung6` wrote its block. The `Run on` line of the ladder block above is from before the
+runner printed `--rungs`, `--jobs` and `--stretch`; regenerating it from a JSON that records those will add them.
+
+- **Redis (rung 6).** The runner also starts a Redis 7 container on the same Docker network, and the apps use it as the
+  queue (`QUEUE_DRIVER=redis` for Bast; Celery's broker and result backend). Redis is flushed between measurements.
+- **Job phase (rung 6).** After the request measurement, per app and for each worker row: reset, fill the queue through
+  the app's approve endpoint with no worker running, start one worker, wait until the job audit rows reach the expected
+  count, stop the worker. The run fails rather than record a partial number if the wait times out, the worker exits, the
+  count overshoots, or any job did not succeed. Only approve is measured at rung 6: the list does not queue, so it would
+  repeat rung 5.
 
 - **Where it runs.** The development machine is macOS, so the run happens inside Docker Desktop's Linux VM (10 CPUs,
   10.7 GiB). One user-defined Docker network holds Postgres 16, one `python:3.12` container with this checkout mounted
@@ -122,11 +202,12 @@ Approve pool: 1 600 000 pending orders, reset between runs.
 
 ## The CI gate
 
-`.github/workflows/bench.yml` runs `--runs 3 --duration 15` on pull requests that touch `src/bast/**` or `bench/**` and
+`.github/workflows/bench.yml` runs `--runs 3 --duration 15` (all six rungs, with the Redis container and the job phase) on pull requests that touch `src/bast/**` or `bench/**` and
 fails when, at any rung and endpoint, Bast's median requests/s is more than 10% below `bench/ladder/baseline.json` or its
-median p99 more than 15% above. It never fails on Bast against FastAPI (that is the release gate, read from the table
-above). **`baseline.json` was produced on the laptop VM above** (identical to the `results.json` of this run), not on a
-GitHub runner; absolute numbers differ between the two. It is therefore marked **provisional** (`"provisional": true` in
+median p99 more than 15% above. At rung 6 it also fails when a job throughput (jobs/s) is more than 10% below the baseline. It never fails on Bast against FastAPI (that is the release gate, read from the table
+above). **`baseline.json` was produced on the laptop VM above** (for rungs 1 to 5, identical to the `results.json` of that run), not on a
+GitHub runner. **Its rung 6 entries (the approve row and the jobs/s) come from the separate rung 6 run above**
+(`bench/ladder/results-rung6.json`, 2026-12-06), merged in; the note is in `meta.rung6`. Rungs 1 to 5 are from the earlier run. Absolute numbers differ between the laptop VM and a runner, so it is marked **provisional** (`"provisional": true` in
 its `meta`): `report check` prints each slower number as a `WARNING` line and exits 0, while a broken run (a rung and
 endpoint missing from either side, nothing compared, a rising share of non-2xx responses) still fails. To arm the gate,
 replace `baseline.json` with the `bench-results` artifact of the first workflow run on the integration branch (see the

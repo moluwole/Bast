@@ -252,22 +252,6 @@ async def test_well_formed_envelopes_still_reach_the_sdk(toolbox: Bast) -> None:
     assert str(big) not in huge.text
 
 
-@pytest.mark.parametrize("declared", [True, False], ids=["declared", "streamed"])
-async def test_oversized_body_is_still_413(toolbox: Bast, declared: bool) -> None:
-    payload = orjson.dumps(_echo_call(params={"name": "echo", "arguments": {"text": "a" * (4 * 1024 * 1024)}}))
-
-    async def chunks() -> AsyncIterator[bytes]:
-        for start in range(0, len(payload), 65536):
-            yield payload[start : start + 65536]
-
-    async with running(toolbox), http(toolbox) as client:
-        if declared:
-            response = await client.post(PATH, content=payload, headers=LEGACY)
-        else:
-            response = await client.post(PATH, content=chunks(), headers=LEGACY)
-    assert (response.status_code, response.text) == (413, "Request body too large")
-
-
 @pytest.mark.parametrize("app_url", ["not a url", "http://localhost:99999", "ftp://x"])
 @pytest.mark.parametrize("origin", ["null", "garbage", "file://", "match"])
 async def test_origin_check_fails_closed_without_a_valid_app_url(

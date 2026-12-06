@@ -14,7 +14,8 @@
 
 A report is an ordinary action: its `handle` is built from `query`'s signature (record parameters,
 validation, policy, organization scoping and the doors all work as for any action), and runs the
-query, reads at most `max_rows` rows and shapes them by `columns` and `series`.
+query, reads at most `max_rows` rows and shapes them by `columns` and `series`. From code (a job),
+`await SalesByMonth.run(start=..., end=...)` runs it through the same pipeline (see `Report.run`).
 """
 
 import inspect
@@ -25,12 +26,13 @@ from collections.abc import AsyncIterable, Callable, Coroutine, Iterable, Mappin
 from datetime import UTC, datetime
 from typing import Any, ClassVar, Final, cast
 
-from bast._context import Context
+from bast._context import Context, current_context
 from bast._naming import snake_case
 from bast.actions import Action, registry, spec_for
 from bast.errors import ConfigurationError
 from bast.models.aggregate import Aggregate
 from bast.models.query import Query
+from bast.pipeline import run_action
 from bast.reports.shape import COLUMN_TYPES, Column, ReportData, Series, shape
 
 MAX_CACHE_TTL: Final = 3600
@@ -82,6 +84,23 @@ class Report(Action, abstract=True):
                 f"Report {cls.__name__}: query takes an Upload ({', '.join(spec.upload_params)}); a report reads, "
                 "it takes no files"
             )
+
+    @classmethod
+    async def run(cls, **params: Any) -> ReportData:
+        """Run the report from code (a job, an export, a schedule), as the doors would for the
+        current context's actor in its organization.
+
+        It goes through the one pipeline, `via="internal"`: `params` are validated as a door's
+        input is (InvalidInput), record parameters are loaded in the organization, the policy is
+        checked for the actor (PolicyDenied), and the report runs read-only in a context of its
+        own and is audited like any read. So a report reached from a job sees exactly what the
+        same caller would see over REST. Outside a context (`bast.context(...)`): MissingContextError.
+        """
+        ctx = current_context()
+        result = await run_action(
+            spec_for(cls), params, actor=ctx.actor, organization_id=ctx.organization_id, via="internal"
+        )
+        return cast(ReportData, result)
 
     async def _compute(self, ctx: Context, kwargs: Mapping[str, Any]) -> ReportData:
         """Run `query` with `kwargs`, read at most `max_rows` rows, and shape them."""

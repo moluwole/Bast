@@ -197,6 +197,24 @@ does not see the difference, so it writes no migration for it.
 
 See [Database notes](docs/features/database.md#database-notes).
 
+### Invitations record who sent them
+
+**Likelihood of impact: medium.** Invitations now record the user who sent them, in a new nullable column,
+`invitations.invited_by_id`. Removing a member now also cancels the unaccepted invitations they sent in
+that organization, to any address, as well as those to their own address.
+
+- Run `panther migration:create` and `panther migration:run` **before** you deploy the new code. Every
+  read of the `invitations` table selects the new column, so inviting, accepting and removing members fail
+  until it exists.
+- Invitations sent before the upgrade have no recorded sender, so removing the person who sent them does
+  not cancel them (only those to that person's own address). They expire within seven days. During that
+  time, when you remove an owner or admin you do not trust, check the `invitations` table for unaccepted
+  rows in the organization and delete the ones you did not expect.
+- An invitation sent with an API key records no sender either, and API keys stay when a member is
+  removed. Revoke the keys a removed manager could have used.
+
+See [Members](docs/features/organizations.md#members).
+
 ### Personal MCP tokens are capped per user
 
 **Likelihood of impact: low.** With the `mcp` and `auth` features, a user can now hold at most

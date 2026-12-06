@@ -53,6 +53,7 @@ Alembic's configuration is built in memory; no `alembic.ini` is written.
 """
 
 import asyncio
+import contextlib
 import importlib
 import importlib.metadata
 import json
@@ -65,7 +66,7 @@ import secrets
 import signal
 import stat
 import sys
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from datetime import UTC, datetime
 from importlib import resources
 from string import Template
@@ -1181,17 +1182,54 @@ async def _check_queue() -> None:
         await driver.ping()
 
 
+_heartbeat_option = click.option(
+    "--heartbeat",
+    type=click.Path(dir_okay=False, path_type=Path),
+    envvar="BAST_HEARTBEAT_FILE",
+    default=None,
+    help="A file to touch every few seconds while running, for `panther health --heartbeat` (or set BAST_HEARTBEAT_FILE).",
+)
+
+
+def _check_heartbeat_path(heartbeat: Path | None) -> None:
+    """Refuse a heartbeat path that cannot be written, before anything else (Redis included) is touched."""
+    from bast.health import writable_directory
+
+    if heartbeat is not None and (problem := writable_directory(heartbeat)):
+        raise click.UsageError(problem)
+
+
+@contextlib.asynccontextmanager
+async def _heartbeat(path: Path | None, stop: asyncio.Event) -> AsyncGenerator[None]:
+    """Touch `path` on a timer beside the body (the first touch is made before the body starts), and end
+    the timer, awaited, when the body ends."""
+    if path is None:
+        yield
+        return
+    from bast.health import beat
+
+    task = asyncio.ensure_future(beat(path, stop))
+    await asyncio.sleep(0)  # let the first touch happen
+    try:
+        yield
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 @main.command()
 @click.option("--queue", "queues", multiple=True, metavar="NAME", help="A queue to serve (repeatable; default: default and mail).")
 @click.option("--concurrency", default=4, show_default=True, type=click.IntRange(1, 256), help="Jobs to run at once.")
+@_heartbeat_option
 @click.pass_context
-def worker(ctx: click.Context, queues: tuple[str, ...], concurrency: int) -> None:
+def worker(ctx: click.Context, queues: tuple[str, ...], concurrency: int, heartbeat: Path | None) -> None:
     """Run queued jobs until SIGTERM or SIGINT (running jobs finish first)."""
+    _check_heartbeat_path(heartbeat)
     spec, app = _queue_app(ctx, what=_MEMORY_WORKER)
     names = tuple(dict.fromkeys(name.strip() for name in queues)) or DEFAULT_QUEUES
     if not all(names):
         raise click.UsageError("--queue needs a name.")
-    _run_queue_command(app, spec, _serve(names, concurrency), "The worker stopped")
+    _run_queue_command(app, spec, _serve(names, concurrency, heartbeat), "The worker stopped")
 
 
 def _stop_on_signals(stop: asyncio.Event, message: str) -> None:
@@ -1238,7 +1276,7 @@ async def _reached_redis(stop: asyncio.Event) -> bool:
     return True
 
 
-async def _serve(queues: tuple[str, ...], concurrency: int) -> None:
+async def _serve(queues: tuple[str, ...], concurrency: int, heartbeat: Path | None) -> None:
     from bast.jobs.runtime import runtime
     from bast.jobs.worker import work
 
@@ -1247,18 +1285,21 @@ async def _serve(queues: tuple[str, ...], concurrency: int) -> None:
     if not await _reached_redis(stop):
         return
     click.echo(f"Worker serving {', '.join(queues)} (concurrency {concurrency})", err=True)
-    await work(runtime(), queues, concurrency=concurrency, stop=stop, report=click.echo)
+    async with _heartbeat(heartbeat, stop):
+        await work(runtime(), queues, concurrency=concurrency, stop=stop, report=click.echo)
 
 
 _MEMORY_SCHEDULER = "the memory driver keeps jobs in one process; use QUEUE_DRIVER=redis for the scheduler"
 
 
 @main.command()
+@_heartbeat_option
 @click.pass_context
-def scheduler(ctx: click.Context) -> None:
+def scheduler(ctx: click.Context, heartbeat: Path | None) -> None:
     """Queue the recurring jobs of config/schedule.py until SIGTERM or SIGINT."""
     from bast.jobs.runtime import runtime
 
+    _check_heartbeat_path(heartbeat)
     spec, app = _queue_app(ctx, what=_MEMORY_SCHEDULER)
     if not runtime().schedule:
         if app.config_package is None:
@@ -1267,15 +1308,16 @@ def scheduler(ctx: click.Context) -> None:
                 "config_package (pass config_package to Bast to read a schedule)"
             )
         raise click.ClickException("config/schedule.py has no entries: nothing to schedule")
-    _run_queue_command(app, spec, _run_scheduler(), "The scheduler stopped")
+    _run_queue_command(app, spec, _run_scheduler(heartbeat), "The scheduler stopped")
 
 
-async def _run_scheduler() -> None:
+async def _run_scheduler(heartbeat: Path | None) -> None:
     stop = asyncio.Event()
     _stop_on_signals(stop, "Stopping the scheduler (signal again to quit now)")
     if not await _reached_redis(stop):
         return
-    await _schedule(stop)
+    async with _heartbeat(heartbeat, stop):
+        await _schedule(stop)
 
 
 async def _schedule(stop: asyncio.Event) -> None:
@@ -1710,6 +1752,32 @@ def run(ctx: click.Context, host: str, port: int, reload: bool) -> None:
         reload=reload,
         working_dir=Path.cwd(),
     ).serve()
+
+
+@main.command()
+@click.option("--url", default=None, help="The app's health URL (default: http://127.0.0.1:$PORT/health, PORT 8000).")
+@click.option("--timeout", default=3.0, show_default=True, type=click.FloatRange(min=0, min_open=True), help="Seconds to wait for the app.")
+@click.option(
+    "--heartbeat",
+    type=click.Path(dir_okay=False, path_type=Path),
+    default=None,
+    help="Check a worker or scheduler heartbeat file instead of the web app.",
+)
+@click.option("--max-age", default=60.0, show_default=True, type=click.FloatRange(min=0), help="Seconds a heartbeat may be old.")
+def health(url: str | None, timeout: float, heartbeat: Path | None, max_age: float) -> None:
+    """Exit 0 when the app (or a heartbeat file) is healthy, 1 when not: a container HEALTHCHECK."""
+    from bast.health import heartbeat_fresh, web_healthy
+
+    if heartbeat is not None:
+        if not heartbeat_fresh(heartbeat, max_age):
+            state = "is missing" if not heartbeat.exists() else f"is stale (older than {max_age:g} seconds)"
+            click.echo(f"Unhealthy: the heartbeat {heartbeat} {state}.", err=True)
+            raise SystemExit(1)
+        return
+    target = url or f"http://127.0.0.1:{os.environ.get('PORT') or 8000}/health"
+    if not web_healthy(target, timeout):
+        click.echo(f"Unhealthy: {target} did not answer 200 within {timeout:g} seconds.", err=True)
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

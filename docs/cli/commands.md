@@ -17,7 +17,7 @@ run against Bast 2.0.0.dev0 in a scratch project on SQLite, except where a secti
 | Project | [`new`](#new), [`generate:key`](#generatekey), [`key:rotate`](#keyrotate) |
 | Starter files | [`create:model`](#createmodel), [`create:action`](#createaction), [`create:policy`](#createpolicy), [`create:mailer`](#createmailer) |
 | Database | [`migration:create`](#migrationcreate), [`migration:run`](#migrationrun), [`migration:rollback`](#migrationrollback), [`migration:reset`](#migrationreset), [`organizations:backfill`](#organizationsbackfill) |
-| Server | [`run`](#run) |
+| Server | [`run`](#run), [`health`](#health) |
 | Users | [`users:grant`](#usersgrant) |
 | Jobs | [`worker`](#worker), [`scheduler`](#scheduler), [`jobs:failed`](#jobsfailed), [`jobs:retry`](#jobsretry), [`jobs:reseal`](#jobsreseal) |
 
@@ -661,13 +661,14 @@ See [Manage API keys and roles](../how-to/api-keys-and-roles.md).
 Run queued jobs until you stop it.
 
 ```text
-panther worker [--queue NAME ...] [--concurrency N]
+panther worker [--queue NAME ...] [--concurrency N] [--heartbeat PATH]
 ```
 
 | Option | Default | Meaning |
 |---|---|---|
 | `--queue NAME` | `default` and `mail` | A queue to serve. Repeat it to serve several; earlier ones are served first. Giving any `--queue` replaces both defaults. |
 | `--concurrency INTEGER` | `4` | Jobs to run at once, from 1 to 256. |
+| `--heartbeat PATH` | `BAST_HEARTBEAT_FILE`, else none | A file to touch every 10 seconds while the worker runs, for [`panther health --heartbeat`](#health). The directory must exist and be writable, or the worker refuses to start. |
 
 **Needs the `jobs` feature, with `QUEUE_DRIVER=redis`** and a reachable Redis or Valkey 7+ server.
 `mail` is a built-in queue; the default serves it so queued mail is sent.
@@ -707,10 +708,11 @@ that can run twice. See [Jobs](../features/jobs.md) and [Run a background job](.
 Queue the recurring jobs of `config/schedule.py` until you stop it.
 
 ```text
-panther scheduler
+panther scheduler [--heartbeat PATH]
 ```
 
-It takes no options. **Needs the `jobs` feature, with `QUEUE_DRIVER=redis`.** The scheduler only
+`--heartbeat PATH` (or `BAST_HEARTBEAT_FILE`) is the same file the [worker](#worker) touches, for
+[`panther health --heartbeat`](#health). **Needs the `jobs` feature, with `QUEUE_DRIVER=redis`.** The scheduler only
 queues jobs; a [worker](#worker) runs them. On start it prints one line per entry (name, cron,
 time zone, next fire in UTC) and `Scheduler serving N entries` on standard error, then one line
 for each job it queues. Several schedulers may run for availability: each fire is queued once.
@@ -735,6 +737,30 @@ Error: Could not reach Redis: ConnectionError (details withheld: they may contai
 
 The second message was run; the first and third are the same checks as `worker`. See
 [Scheduling](../features/scheduling.md) and [Schedule a recurring job](../how-to/recurring-job.md).
+
+## `health`
+
+Check that the app, a worker or a scheduler is alive. It is what a container `HEALTHCHECK` runs.
+
+```text
+panther health [--url URL] [--timeout SECONDS]
+panther health --heartbeat PATH [--max-age SECONDS]
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--url URL` | `http://127.0.0.1:$PORT/health` (`PORT` is 8000 when unset) | The health URL of the web app. Healthy means an HTTP 200 answer. |
+| `--timeout SECONDS` | `3` | How long to wait for the app. |
+| `--heartbeat PATH` | none | Check a heartbeat file of a worker or scheduler instead of the web app. |
+| `--max-age SECONDS` | `60` | How old the heartbeat file may be. |
+
+It exits 0 when healthy and 1 when not, with one line on standard error saying why. It does not load
+your app or its settings, so it starts fast and works with no environment.
+
+```text
+$ panther health --heartbeat /tmp/worker.beat --max-age 60
+Unhealthy: the heartbeat /tmp/worker.beat is stale (older than 60 seconds).
+```
 
 ## `jobs:failed`
 

@@ -420,3 +420,25 @@ async def test_str_parameter_keeps_raw_string(client: httpx.AsyncClient) -> None
     )
     assert response.status_code == 200, response.text
     assert response.json() == {"sent": True, "file": "a.txt", "note": "123", "count": 3}
+
+
+@pytest.mark.parametrize("text_first", [True, False], ids=["text part first", "text part after"])
+async def test_text_part_and_file_parts_under_one_list_name_sent_more_than_once(
+    client: httpx.AsyncClient, text_first: bool
+) -> None:
+    # Only `_json` references combine with a list's file parts: a text part under the list's name
+    # alongside its file parts is a duplicate, in either order.
+    text = b'--xx\r\nContent-Disposition: form-data; name="files"\r\n\r\n["v1.a.b"]\r\n'
+    file = b'--xx\r\nContent-Disposition: form-data; name="files"; filename="a.txt"\r\nContent-Type: text/plain\r\n\r\na\r\n'
+    body = (text + file if text_first else file + text) + b"--xx--\r\n"
+    response = await client.post("/api/store-many", content=body, headers={"Content-Type": "multipart/form-data; boundary=xx"})
+    assert response.status_code == 422, response.text
+    assert response.json()["error"]["message"] == "'files' was sent more than once"
+
+
+async def test_text_part_alone_fills_a_list(client: httpx.AsyncClient) -> None:
+    # A text part with no file parts under that name is the list as JSON, as before.
+    body = b'--xx\r\nContent-Disposition: form-data; name="files"\r\n\r\n[]\r\n--xx--\r\n'
+    response = await client.post("/api/store-many", content=body, headers={"Content-Type": "multipart/form-data; boundary=xx"})
+    assert response.status_code == 200, response.text
+    assert response.json() == []

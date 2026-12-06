@@ -176,6 +176,8 @@ class _Collector:
         name = self._name
         if self._part is not None:
             if name in self.many:
+                if name in self.fields:  # a text part under the list's name came first
+                    raise _duplicate(name)
                 # A list was sent even when its every file input was empty: the field is [] then.
                 listed = self.files.setdefault(name, [])
                 assert isinstance(listed, list)
@@ -212,12 +214,19 @@ class _Collector:
     def merged(self) -> dict[str, Any]:
         """The input: `_json`, with the fields and files merged over it (each at most once). A
         `list[Upload]` given as a list in `_json` and as file parts is one list: the references,
-        then the files in part order (an empty file input added nothing)."""
+        then the files in part order (an empty file input added nothing). A text part under the
+        list's name with its file parts is a duplicate, in either order."""
         raw: dict[str, Any] = dict(self.base or {})
         for name, value in [*self.fields.items(), *self.files.items()]:
             if name in raw:
                 given = raw[name]
-                if name in self.many and value is self.files.get(name) and isinstance(given, list) and isinstance(value, list):
+                if (
+                    name in self.many
+                    and name not in self.fields  # only `_json` references join the file parts
+                    and value is self.files.get(name)
+                    and isinstance(given, list)
+                    and isinstance(value, list)
+                ):
                     raw[name] = [*cast(list[Any], given), *value]
                     continue
                 raise _duplicate(name)

@@ -50,9 +50,9 @@ These behaviours are built in. They are facts about this version, not settings.
   See [Models](../models.md).
 - **The audit log redacts secrets, before any audit sink sees them.** With `audit` on, the inputs
   of an action, as stored and as passed to a custom audit sink, replace the value of any key whose
-  name contains `password`, `passwd`, `secret`, `token`, `authorization`, `api key`
-  (`api_key`, `api-key`, `apikey`), `credential`, `cookie`, `private key` or `session`
-  (in any case) with `[redacted]`, and do the same for every hidden field of the action's
+  name contains `password`, `passwd`, `secret`, `token`, `authorization`, `api_key`
+  (`api-key`, `apikey`), `credential`, `cookie`, `private_key` (`private-key`, `privatekey`) or
+  `session` (in any case) with `[redacted]`, and do the same for every hidden field of the action's
   models.
 - **An app that builds its own audit record must redact its inputs** before handing the record to
   a sink. Secrets written inside free text are not redacted. See [Audit](../features/audit.md).

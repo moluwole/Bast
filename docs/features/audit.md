@@ -115,8 +115,9 @@ Bast redacts the inputs before the entry reaches any audit sink, not inside the 
 the rules below apply to every entry whichever sink receives it. The value becomes `"[redacted]"`;
 the key stays:
 
-- any key whose name contains password, passwd, secret, token, authorization, api key
-  (`api_key`, `api-key`, `apikey`), credential, cookie, private key or session, in any case;
+- any key whose name contains password, passwd, secret, token, authorization, `api_key`
+  (`api-key`, `apikey`), credential, cookie, `private_key` (`private-key`, `privatekey`) or
+  session, in any case;
 - every `field(hidden=True)` of the action's models (its resource, its record parameters, and any
   model whose `input_model()`, or a subclass of it, it takes), whatever the field is called: as an
   argument, inside a model input, or nested in a list, dict, type alias, TypedDict or dataclass.
@@ -137,7 +138,9 @@ The `audit` feature installs a sink that writes to `bast_audit_entries`. You can
 your own, through `bast.hooks`: an `AuditSink` is an object with `async record(entry: AuditRecord)`,
 set as `Hooks.audit`. Bast redacts the entry's `inputs` (both kinds above) before it calls the sink,
 so a custom sink never receives a hidden field or a secret-named key in clear. The database sink
-then only converts the inputs to JSON; it does not redact a second time.
+then only converts the inputs to JSON; it does not redact a second time. The sink gets a redacted
+copy built from plain dicts and lists: a tuple arrives as a list, a mapping subclass as a dict, and
+a structure that contains itself shows as `"[circular]"`.
 
 This holds for every entry Bast builds. If your own code builds an `AuditRecord` and hands it to a
 sink, Bast is not in that path: redact the inputs yourself, by key name and by hidden field, before

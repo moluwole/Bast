@@ -14,7 +14,8 @@ import pytest
 from bast import Bast, Settings
 from bast._context import context
 from bast.auth import User, hash_password, issue_access_token
-from bast.organizations import Membership, Organization
+from bast.organizations import Invitation, Membership, Organization
+from tests.auth.test_auth_actions import outbox, token_in
 from tests.support.mcp_tokens import SYSTEM, built, database_url, token_shop
 
 PASSWORD = "a member's own passphrase"
@@ -120,6 +121,46 @@ async def test_rest_removal_succeeds_and_the_removed_members_next_request_is_ref
     assert refused.json()["error"]["message"] == "You are not a member of this organization"
 
 
+async def _invite(client: httpx.AsyncClient, world: World, caller: int, email: str, **extra: Any) -> httpx.Response:
+    return await client.post(
+        "/api/auth/invitations", json={"email": email, "role": "member", **extra}, headers=world.headers(caller)
+    )
+
+
+async def _invitations(world: World) -> list[str]:
+    async with context(actor=SYSTEM, org=None):
+        return [i.email for i in await Invitation.where(organization_id=world.org).order_by("id").get()]
+
+
+async def test_rest_removing_an_admin_cancels_the_invitation_they_sent(client: httpx.AsyncClient, world: World) -> None:
+    sent = await _invite(client, world, world.admin, "friend@example.com")
+    assert sent.status_code == 200, sent.text
+    token = token_in(outbox()[-1].text or "")
+
+    removed = await _remove(client, world, world.owner, world.admin)
+
+    assert removed.status_code == 200, removed.text
+    assert await _invitations(world) == []
+    accepted = await client.post(
+        "/api/auth/invitations/accept", json={"token": token, "password": PASSWORD, "name": "Friend"}
+    )
+    assert accepted.status_code == 422, accepted.text
+    assert accepted.json()["error"] == {
+        "code": "validation_error",
+        "message": "Invalid or expired invitation",
+        "details": {"token": "Invalid or expired"},
+    }
+
+
+async def test_rest_invite_refuses_a_client_sent_inviter(client: httpx.AsyncClient, world: World) -> None:
+    response = await _invite(client, world, world.admin, "friend@example.com", invited_by_id=world.owner)
+
+    assert response.status_code == 422, response.text
+    assert "invited_by_id" in response.json()["error"]["details"]
+    assert await _invitations(world) == []
+    assert outbox() == []
+
+
 # --- GraphQL ---------------------------------------------------------------------------------------------
 
 
@@ -151,3 +192,24 @@ async def test_graphql_remove_member_mutation(client: httpx.AsyncClient, world: 
         "validation_error",
     )
     assert error["extensions"]["details"] == {"user_id": "You cannot remove yourself"}
+
+
+async def test_graphql_removing_an_admin_cancels_the_invitation_they_sent(
+    client: httpx.AsyncClient, world: World
+) -> None:
+    invite = "mutation ($email: String!) { inviteMember(email: $email, role: \"member\") }"
+    sent = await _graphql(client, world, world.admin, invite, email="friend@example.com")
+    assert "errors" not in sent, sent
+    token = token_in(outbox()[-1].text or "")
+    mutation = "mutation ($userId: Int!) { removeMember(userId: $userId) }"
+
+    await _graphql(client, world, world.owner, mutation, userId=world.admin)
+
+    assert await _invitations(world) == []
+    accept = "mutation ($token: String!) { acceptInvitation(token: $token, password: \"x\", name: \"Friend\") }"
+    refused = await _graphql(client, world, world.owner, accept, token=token)
+    [error] = refused["errors"]
+    assert (error["message"], error["extensions"]["details"]) == (
+        "Invalid or expired invitation",
+        {"token": "Invalid or expired"},
+    )

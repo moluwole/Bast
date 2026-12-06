@@ -203,6 +203,8 @@ What removal does:
 - Invitations in this organization that were never accepted are cancelled, expired or not, if they are
   to the person's current email address or if the person sent them, to any address. Accepted invitations
   stay as history. Invitations other members sent to other addresses are not touched.
+  An invitation the person sent that was already accepted is not undone: whoever accepted it stays a
+  member, so check the list of members (`POST /api/auth/members/list`) and remove them separately if needed.
 - API keys stay. They belong to the organization, not to a person, and record no creator. Revoke any a
   removed member knew ([manage API keys](../how-to/api-keys-and-roles.md#revoke-or-rotate-an-api-key)).
 - The event `member.removed` is raised after the removal commits, with the payload

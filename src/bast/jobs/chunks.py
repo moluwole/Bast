@@ -6,12 +6,14 @@ loop asks for the next batch (or ends) after the job handled one, that chunk is 
 1. the job's transaction is committed (`SessionProvider.commit`; nothing to commit without a
    session provider): everything the job wrote so far, work before the loop included, stays
    committed if the job later fails;
-2. the events emitted so far are dispatched and cleared, so a job queued inside the chunk is queued
-   now, and other after-commit handlers run as they would after the job's own commit;
+2. the events emitted so far are dispatched and cleared, outside the job's context, exactly as after
+   the job's own commit: a job queued inside the chunk is queued now, and a handler that dispatches
+   a job, sends mail or writes does so on its own, never inside the job's next chunk;
 3. the context's `chunks_committed` goes up by one (the attempt's audit entry carries it);
 4. the job's status is written, fenced on the delivery: `checkpoint` and `done` = the rows committed
-   in total, `total` = `len(rows)` when `rows` is sized, else None. If the write is refused, another
-   worker now holds the job: the loop raises `DeliveryLost` rather than race it.
+   in total, `total` = `len(rows)` when `rows` is sized, else the total the status already has (one
+   the job reported with `ctx.progress`, or None). If the write is refused, another worker now holds
+   the job: the loop raises `DeliveryLost` rather than race it.
 
 Events go before the checkpoint: a worker that dies between them runs the chunk again on the retry
 (its queued jobs twice) rather than losing them. A job left with `break` leaves that batch to the
@@ -23,7 +25,8 @@ committed, slicing a sequence and advancing any other iterable. So the job must 
 in the same order on every attempt.
 
 Refused (ConfigurationError): a `size` that is not a positive int (a bool included), a loop
-anywhere but a running job's own context, and a second loop in one attempt (a checkpoint is one
+anywhere but a running job's own context (the one the pipeline opened for it: not a `bast.context()`
+opened inside the job, whatever its `via`), and a second loop in one attempt (a checkpoint is one
 offset into one sequence of rows).
 """
 
@@ -31,7 +34,7 @@ from collections.abc import AsyncIterable, AsyncIterator, Iterable, Iterator, Se
 from dataclasses import replace
 from itertools import islice
 
-from bast._context import Context
+from bast._context import Context, outside_context
 from bast.errors import ConfigurationError
 from bast.events import dispatch
 from bast.hooks import get_hooks
@@ -55,7 +58,7 @@ def open_loop[T](
     int, `ctx` is not the job's own context, or a loop has already started in this attempt."""
     if isinstance(size, bool) or not isinstance(size, int) or size < 1:  # pyright: ignore[reportUnnecessaryIsInstance]
         raise ConfigurationError(f"chunks needs a size that is a positive whole number, not {size!r}")
-    if ctx.via != "job":
+    if not ctx.job_run:
         raise ConfigurationError("chunks is only available inside a running job, in the job's own context")
     if ctx.chunks_committed is not None:
         raise ConfigurationError(
@@ -112,7 +115,11 @@ class _Loop[T]:
         rows = self._rows
         if isinstance(rows, AsyncIterable):
             self._async = aiter(rows)
-            await self._take(skip)
+            for _ in range(skip):  # advanced, not kept
+                try:
+                    await anext(self._async)
+                except StopAsyncIteration:
+                    break
         elif isinstance(rows, Sequence):
             self._sync = iter(rows[skip:])
         else:
@@ -139,16 +146,16 @@ class _Loop[T]:
         if provider is not None and ctx.has_session:
             await provider.commit(ctx)
         events = list(ctx.pending_events)
-        await dispatch(events)
+        with outside_context():  # as after the job's own commit: a handler never runs in the job's context
+            await dispatch(events)
         # In place: the pipeline holds this list for the job's final dispatch.
         del ctx.pending_events[: len(events)]
         ctx.chunks_committed = (ctx.chunks_committed or 0) + 1
         self._committed_rows += self._handed
         self._handed = 0
         status = await status_of(self._driver, self._envelope)
-        written = replace(
-            status, state="running", done=self._committed_rows, total=self._total, checkpoint=self._committed_rows
-        )
+        total = status.total if self._total is None else self._total
+        written = replace(status, state="running", done=self._committed_rows, total=total, checkpoint=self._committed_rows)
         if not await self._driver.update_status(self._envelope, written):
             raise DeliveryLost(f"job {self._envelope.name} (id {self._envelope.job_id}) is now run by another worker")
 

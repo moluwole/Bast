@@ -128,6 +128,7 @@ async def run_action(
                 leaving,  # exits first: sees the error leaving the action, before the rollback
             ):
                 opened = ctx
+                ctx.job_run = via == "job"  # the job's own context: the one its chunked loop may run in
                 events = ctx.pending_events
                 records = await load_records(spec, validated)
                 if auditing and via == "job" and spec.upload_params:

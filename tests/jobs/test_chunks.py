@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 
-from bast._context import Context, context
+from bast._context import Context, context, system
 from bast.auth import User
 from bast.errors import ConfigurationError
 from bast.jobs import DeliveryLost, run_pending
@@ -112,6 +112,59 @@ async def test_rows_from_a_generator_have_no_total_and_resume(build: Build, cloc
     assert (status.state, status.done, status.total) == ("succeeded", 5, None)
 
 
+async def test_a_loop_ending_on_a_chunk_boundary_commits_no_empty_chunk(build: Build) -> None:
+    await build()
+    job_id = await shop().ChunkedImport.dispatch(count=4, size=2)
+
+    assert await run_pending() == 1
+
+    assert batches() == [[1, 2], [3, 4]]
+    status = await status_of(job_id)
+    assert (status.state, status.done, status.checkpoint, status.total) == ("succeeded", 4, 4, 4)
+    [entry] = await audit_entries(via="job")
+    assert (entry.outcome, entry.chunks) == ("succeeded", 2)
+
+
+async def test_a_failing_rows_source_keeps_the_committed_chunks_and_resumes(build: Build, clock: Clock) -> None:
+    await build()
+    shop().controls.source_fails_at = 4  # the generator raises while the loop gathers the second batch
+    job_id = await shop().ChunkedImport.dispatch(count=5, size=2, source="generator")
+    assert await run_pending() == 1
+    assert await stored_rows() == [1, 2]
+    status = await status_of(job_id)
+    assert (status.state, status.error, status.checkpoint) == ("retrying", "RuntimeError", 2)
+    clock.advance(5)
+
+    assert await run_pending() == 1
+
+    assert await stored_rows() == [1, 2, 3, 4, 5]
+    assert batches() == [[1, 2], [3, 4], [5]]
+
+
+async def test_a_handler_of_a_chunks_event_runs_outside_the_jobs_context(build: Build) -> None:
+    """As after the job's own commit: a job its handler dispatches is queued at once, as
+    `system("dispatch")`, not deferred into the job's next chunk (lost when that chunk fails)."""
+    await build()
+    shop().controls.fail_at_row = 4
+    await shop().ChunkedImport.dispatch(count=5, size=2, announce=True)
+
+    assert await run_pending() == 2  # the import's first attempt, then the handler's job
+
+    ran = [(run.inputs["label"], run.actor) for run in shop().runs if run.job == "record_run"]
+    assert ran == [("handler, chunk 1", system("dispatch"))]
+
+
+async def test_rows_without_a_size_keep_the_total_the_job_reported(build: Build) -> None:
+    await build()
+    shop().controls.fail_at_row = 4
+    job_id = await shop().ChunkedImport.dispatch(count=5, size=2, source="generator", total=True)
+
+    assert await run_pending() == 1
+
+    status = await status_of(job_id)
+    assert (status.done, status.checkpoint, status.total) == (2, 2, 5)
+
+
 async def test_a_loop_left_with_break_leaves_its_batch_to_the_jobs_own_commit(build: Build) -> None:
     await build()
     job_id = await shop().ChunkedImport.dispatch(count=5, size=2, stop_after=1)
@@ -132,7 +185,9 @@ async def test_refusals_are_configuration_errors(build: Build) -> None:
     assert await run_pending() == 1
 
     [run] = [run for run in shop().runs if run.job == "chunk_refusals"]
-    assert run.inputs["refused"] == ["0", "-1", "True", "1.5", "nested context", "second loop"]
+    assert run.inputs["refused"] == [
+        "0", "-1", "True", "1.5", "nested context", "nested job context", "second loop"
+    ]
     [entry] = await audit_entries(via="job")
     assert (entry.outcome, entry.chunks) == ("succeeded", 2)
 

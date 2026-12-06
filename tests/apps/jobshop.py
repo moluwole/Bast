@@ -35,6 +35,8 @@ class Controls:
     release: asyncio.Event = field(default_factory=asyncio.Event)
     fail_at_row: int | None = None
     """The row the next `ChunkedImport` run fails on (once: cleared as it fails)."""
+    source_fails_at: int | None = None
+    """The row a `ChunkedImport` generator of rows raises on instead of giving it (once: cleared as it raises)."""
 
 
 runs: list[Run] = []
@@ -194,7 +196,11 @@ class ImportRows(Job):
 
 
 def _numbers(count: int) -> Iterator[int]:
-    yield from range(1, count + 1)
+    for row in range(1, count + 1):
+        if row == controls.source_fails_at:
+            controls.source_fails_at = None
+            raise RuntimeError(f"row {row} could not be read")
+        yield row
 
 
 async def _numbers_async(count: int) -> AsyncIterator[int]:
@@ -207,9 +213,11 @@ class ChunkedImport(Job):
     given as a list (`source` "list"), a generator ("generator") or an async generator ("async").
 
     Each batch is recorded in `runs` with the labels of the `RecordRun` jobs waiting in the in-process
-    queue as it starts; with `queue_jobs`, each batch then queues a `RecordRun` labelled "chunk N".
-    It fails (RuntimeError) on row `controls.fail_at_row`, once; with `stop_after`, it leaves the
-    loop (`break`) after that many batches."""
+    queue as it starts; with `queue_jobs`, each batch then queues a `RecordRun` labelled "chunk N";
+    with `announce`, each batch emits "shop.chunk_started" (`chunk_started` dispatches a `RecordRun`
+    for it); with `total`, it reports progress 0 of `count` before the loop. It fails (RuntimeError) on
+    row `controls.fail_at_row`, once; with `stop_after`, it leaves the loop (`break`) after that many
+    batches."""
 
     policy = "jobs.anyone"
     retries = 2
@@ -223,7 +231,11 @@ class ChunkedImport(Job):
         source: str = "list",
         queue_jobs: bool = False,
         stop_after: int | None = None,
+        announce: bool = False,
+        total: bool = False,
     ) -> None:
+        if total:
+            await ctx.progress(0, count)
         rows: Iterable[int] | AsyncIterator[int]
         if source == "generator":
             rows = _numbers(count)
@@ -241,6 +253,8 @@ class ChunkedImport(Job):
             runs.append(Run("chunked_import", ctx.actor, ctx.organization_id, ctx.via, seen_by))
             if queue_jobs:
                 await RecordRun.dispatch(label=f"chunk {batches}")
+            if announce:
+                ctx.emit("shop.chunk_started", {"chunk": batches})
             for row in batch:
                 if row == controls.fail_at_row:
                     controls.fail_at_row = None
@@ -250,9 +264,16 @@ class ChunkedImport(Job):
                 break
 
 
+@on("shop.chunk_started")
+async def chunk_started(payload: Any) -> None:
+    """Queue a `RecordRun` labelled "handler, chunk N" (a plain after-commit handler)."""
+    await RecordRun.dispatch(label=f"handler, chunk {payload['chunk']}")
+
+
 class ChunkRefusals(Job):
     """Ask `ctx.chunks` for what it refuses: sizes 0, -1, True and 1.5, a loop in a context opened
-    inside the job, and a second loop after a first; record each refusal in `runs`."""
+    inside the job (as "internal", and as "job"), and a second loop after a first; record each refusal
+    in `runs`."""
 
     policy = "jobs.anyone"
     retries = 0
@@ -270,6 +291,11 @@ class ChunkRefusals(Job):
                 inner.chunks([1])
             except ConfigurationError:
                 refused.append("nested context")
+        async with context(actor=ctx.actor, org=None, via="job") as inner:
+            try:
+                inner.chunks([1])
+            except ConfigurationError:
+                refused.append("nested job context")
         async for _ in ctx.chunks([1, 2], size=1):
             pass
         try:

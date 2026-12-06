@@ -4,8 +4,8 @@ The active context lives in a ContextVar, so each asyncio task (each request)
 sees only its own. This isolation is what keeps organizations apart.
 """
 
-from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Iterable
-from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Generator, Iterable
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final, Literal
@@ -73,7 +73,10 @@ class Context:
     wrote: bool = field(default=False, repr=False)
     write_refused: bool = field(default=False, repr=False)
     _session: "AsyncSession | None" = field(default=None, repr=False)
-    # Framework-internal state, set by the jobs runtime's chunked loop (see `bast.jobs.chunks`).
+    # Framework-internal state for a job's chunked loop (see `bast.jobs.chunks`): `job_run` is set by
+    # the pipeline, `chunks_committed` by the loop.
+    job_run: bool = field(default=False, repr=False)
+    """This is a queued job's own context (the pipeline's run of it): the only one `chunks` runs in."""
     chunks_committed: int | None = field(default=None, repr=False)
     """Committed chunks of the running job's `chunks` loop; None if it never started one."""
 
@@ -147,6 +150,17 @@ class Context:
 
 
 _current: ContextVar[Context | None] = ContextVar("bast_context", default=None)
+
+
+@contextmanager
+def outside_context() -> Generator[None]:
+    """Framework-internal: inside, no context is current, as once a context has ended (a job's chunked
+    loop dispatches each chunk's events in it, as the pipeline does after the job's commit)."""
+    token = _current.set(None)
+    try:
+        yield
+    finally:
+        _current.reset(token)
 
 
 def current_context() -> Context:

@@ -115,8 +115,8 @@ and **job throughput**: the queue is filled through each app's own approve endpo
 drains it, and jobs per second is read from the job's audit-row timestamps, so worker start-up is not in the
 number. It is run for one job at a time (Bast `panther worker --concurrency 1`, Celery `--pool solo`) and
 four at once in one process (`--concurrency 4`, Celery `--pool threads --concurrency 4`). The Celery task
-does the same work as Bast's job pipeline, apart from six Bast costs it does not mirror (its guarantees and the database pool's pre-ping) (listed in
-`RESULTS.md`).
+does the same work as Bast's job pipeline, apart from six Bast costs it does not mirror: five guarantees and
+the database pool's pre-ping, listed in `RESULTS.md`.
 
 Result, one run, medians of five, ratios Bast divided by FastAPI or Celery. The order of the two worker rows
 rotates per run, so a slow spell does not land on the same row each time.
@@ -133,8 +133,10 @@ rotates per run, so a slow spell does not land on the same row each time.
 On the approve request, requests per second is level (1.06 is within noise) and p99 is ahead. Bast is also ahead on four jobs at once, and **behind on one job at a
 time**. Its worker spends more CPU per job than Celery's at one at a time. A profile of that path (in `RESULTS.md`,
 "Where Bast's worker CPU goes") found two Redis status reads per job that the worker did not need, and a second HMAC per
-envelope; removing them cut the worker's busy CPU per job by 17%, measured back to back. What is left is mostly the
-async database path, plus the pool's pre-ping, which the twins do not do. CPU per job includes the worker's start-up and
+envelope. Removing them cut the worker's busy CPU per job by about 8% to 17%, measured back to back (two runs each). The
+re-recorded ladder above does not show that: Celery moved as much as Bast between recordings, and the ratios barely changed
+(0.78 to 0.80 for jobs per second, 1.45 to 1.42 for CPU per job). The profile is the evidence. What is left is likely
+mostly the async database path, plus the pool's pre-ping, which the twins do not do. CPU per job includes the worker's start-up and
 rises when the machine is contended. The runs spread widely (Celery one at a time made between 403 and 652 jobs per
 second), on one laptop VM shared with other sessions, so treat the ratios as indicative. The approve numbers are far from rung 5's recorded run, which was a
 different run under different load; they do not measure the cost of queueing, and a same-session `--rungs 5-6`

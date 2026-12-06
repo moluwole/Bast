@@ -75,7 +75,7 @@ at a time.** The approve request, queueing included: 1.06 of FastAPI's requests/
 of 0.82 (ahead). Job throughput, one job at a time: 0.80 of Celery's jobs/s (behind). Four at once in one process: 1.11
 (ahead). Bast's worker spends more CPU per job than Celery's at one at a time (1.52 against 1.07 ms) and less at four
 at once (1.37 against 1.86 ms). "Where Bast's worker CPU goes" below profiles the one-at-a-time cost and the two changes
-that cut it (17% less busy CPU per job, measured back to back). All of it is one run on a shared laptop VM: indicative
+that cut it (about 8% to 17% less busy CPU per job, measured back to back; the ladder's ratios did not move). All of it is one run on a shared laptop VM: indicative
 only.
 
 Two things are measured:
@@ -144,8 +144,9 @@ What it says, plainly (medians of 5 runs; raw runs in `bench/ladder/results-rung
 - **How the measurement guards against noise.** Five runs, not three. The app order rotates per run, and so does the
   order of the two worker rows: run 1 measures one at a time first, run 2 four at once first, and so on. A slow spell
   then lands on different rows in different runs. Run 3's slow spell hit Celery, both rows, and decided no median.
-- **Indicative only.** One laptop Docker VM, shared with other sessions on the machine while it ran (load average 5
-  to 11 that afternoon). p99 and jobs/s moved by tens of percent between runs of the same app. Differences of 10% or
+- **Indicative only.** One laptop Docker VM, shared with other sessions on the machine while it ran. The host's load
+  average was about 5 to 7 when the run started, against 6 to 11 during the profiling earlier that afternoon; it was not
+  recorded during the run. p99 and jobs/s moved by tens of percent between runs of the same app. Differences of 10% or
   less between the apps are not evidence either way.
 - **Each fill queued 9,957 to 9,977 jobs, not 10,000.** The approve endpoint picks random ids from a pool of 1.6
   million pending orders. About 0.3% of the picks in a fill hit an order already approved earlier in the same fill;
@@ -158,8 +159,12 @@ What it says, plainly (medians of 5 runs; raw runs in `bench/ladder/results-rung
 
 Profiled with `py-spy record --pid` (250 samples a second, 20 to 30 s) on `panther worker --concurrency 1` while it
 drained a filled rung 6 queue, in the same containers as the ladder. The shares below are of the samples where the
-worker was busy, idle waits left out. Redis round trips were counted with `MONITOR`: client commands only, not the ones
-run inside Lua.
+worker was busy, with idle waits left out. A thread that host contention delays still counts as busy, so the shares
+locate costs but the ms per job rises on a loaded host. Redis round trips were counted with `MONITOR`: client commands
+only, not the ones run inside Lua. Only use `MONITOR` on a throwaway Redis like the bench's: it prints every command's
+arguments, job inputs and signatures included. The raw profiles were not committed. To reproduce: fill the queue
+through the approve endpoint with no worker running (as `Bench.fill` does), start the worker, wait 3 s, then
+`py-spy record -r 250 -d 20 -f raw --pid <worker pid>`.
 
 Before the changes (`a4e5053`):
 
@@ -183,12 +188,20 @@ Two changes, neither of which gives up a guarantee of the job pipeline:
   the current key again. `check_signature` does both at once, so an envelope APP_KEY signed costs one HMAC. Staged and
   previous keys are still accepted, and still re-signed when the job is written again.
 
-Measured back to back on the same filled queue and the same load, alternating, two rounds each: busy CPU per job (py-spy)
-went from **1.62 and 1.61 ms to 1.34 and 1.34 ms, 17% less**, and the jobs drained in 20 s went from 8,049 and 8,366 to
-9,307 and 10,000. In that profile the status reads fall from 9.3% to 4.8% of the busy CPU, and the HMAC from 0.5% to
-under 0.1%.
+Measured back to back on the same filled queue, alternating base and new, two rounds each (n = 2 per arm): busy CPU per
+job (py-spy) went from 1.62 and 1.61 ms to 1.34 and 1.34 ms, and the jobs drained in 20 s from 8,049 and 8,366 to 9,307
+and 10,000. **The direction is firm; the size is approximate: about 8% to 17% less busy CPU per job.**
 
-What is left of the one-at-a-time gap is mostly the database path. The Celery twin runs sync SQLAlchemy on psycopg2;
+- **8% is what the change removed directly.** Of the 0.28 ms drop, about 0.15 ms is in the frames the change took out:
+  the two status reads and the second HMAC.
+- **The other half is spread across categories.** The ack's frames fell and the take's rose, with no code change in
+  either. Part of it may be fewer event-loop wake-ups per job; part is noise between categories.
+- **The absolute ms per job reads a little low.** The job count includes the 3 s before py-spy attached, so it divides
+  by more jobs than were sampled. The bias is the same in both arms, so the comparison holds. Do not compare these
+  figures with the ladder's `/proc` CPU per job, which also counts start-up.
+
+What is left of the one-at-a-time gap is likely mostly the database path: about half of the profile is database work,
+though it was not profiled side by side with the Celery twin. The Celery twin runs sync SQLAlchemy on psycopg2;
 Bast runs async SQLAlchemy on asyncpg, through greenlets and the event loop. Beyond that, two Bast-only costs remain:
 the pool's pre-ping (below), and the one status read before the "running" write. That read could be folded into the take
 script, at the price of a change to the queue-driver protocol.

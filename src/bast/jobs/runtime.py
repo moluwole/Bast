@@ -1,12 +1,13 @@
 """The `jobs` feature's runtime (`hooks.jobs`): the queue driver, the clock, the running job's
 progress, and queuing a job once the transaction that dispatched it has committed."""
 
+import asyncio
 import logging
 import time
 from collections.abc import Callable, Generator
 from contextlib import AbstractAsyncContextManager, contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Final, Protocol
 
 from bast.errors import ConfigurationError
@@ -59,11 +60,14 @@ def current_instruments() -> JobInstrumentsLike | None:
 class _Running:
     """The job this task is running, and the status its worker last stored for this delivery. Only the
     worker holding the delivery writes a running job's status (fenced), so `status` is the stored one
-    for as long as the delivery is held: the worker settles from it instead of reading it back."""
+    for as long as the delivery is held: the worker settles from it instead of reading it back.
+    Progress writes take `lock`, so concurrent ones (tasks the job started) are stored and recorded
+    here in the same order."""
 
     driver: QueueDriver
     envelope: Envelope
     status: JobStatus
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 _running: ContextVar[_Running | None] = ContextVar("bast_running_job", default=None)
@@ -101,9 +105,10 @@ class JobsRuntime:
         if running is None:
             raise ConfigurationError("progress is only available inside a running job")
         # Fenced on the delivery: a worker whose job was delivered again elsewhere writes nothing.
-        status = replace(running.status, state="running", done=done, total=total, note=note)
-        if await running.driver.update_status(running.envelope, status):
-            running.status = status
+        async with running.lock:
+            status = replace(running.status, state="running", done=done, total=total, note=note)
+            if await running.driver.update_status(running.envelope, status):
+                running.status = status
 
     async def close(self) -> None:
         await self.driver.close()

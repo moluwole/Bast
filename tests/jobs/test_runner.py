@@ -702,3 +702,127 @@ async def test_progress_reads_no_status_and_the_success_keeps_it(build: Build) -
     assert counting.reads == 2  # the one above, by this test
     status = await status_of(job_id)
     assert (status.state, status.attempts, status.done, status.total, status.note) == ("succeeded", 1, 4000, 20000, "rows")
+
+
+@both_drivers
+async def test_progress_from_an_earlier_attempt_is_kept_when_a_retry_succeeds(build: Build, clock: Clock) -> None:
+    await build()
+    calls: list[int] = []
+
+    async def handle(self: object, ctx: Context) -> None:
+        calls.append(1)
+        if len(calls) == 1:
+            await ctx.progress(10, 100, "a")
+            raise RuntimeError("first attempt")
+
+    flaky = shop().Flaky
+    original = flaky.handle
+    flaky.handle = handle
+    try:
+        job_id = await flaky.dispatch()
+        assert await run_pending() == 1
+        status = await status_of(job_id)
+        assert (status.state, status.done, status.note) == ("retrying", 10, "a")
+        clock.advance(100)
+        assert await run_pending() == 1
+    finally:
+        flaky.handle = original
+    status = await status_of(job_id)
+    assert (status.state, status.attempts, status.done, status.total, status.note, status.error, status.finished_at) == (
+        "succeeded", 2, 10, 100, "a", None, clock.now,
+    )  # fmt: skip
+
+
+async def deliver_again(clock: Clock) -> Envelope:
+    """Let the running ImportRows job's delivery lapse and take it again, as a second worker would."""
+    clock.advance(registry["import_rows"].action_cls.timeout + get_settings().job_visibility_margin + 1)
+    again = await runtime().driver.reserve(["default"], wait=0)
+    assert again is not None
+    return again
+
+
+@both_drivers
+async def test_a_stale_worker_acks_nothing_over_the_new_holders_status(build: Build, clock: Clock) -> None:
+    await build()
+    job_id = await shop().ImportRows.dispatch()
+    worker = asyncio.create_task(run_pending())
+    await asyncio.wait_for(shop().controls.reached.wait(), 5)
+    again = await deliver_again(clock)
+    holder = replace(await status_of(job_id), state="running", attempts=2, done=1, note="other")
+    assert await runtime().driver.update_status(again, holder)
+    shop().controls.release.set()
+    await asyncio.wait_for(worker, 5)  # the stale worker's ack is fenced out
+    status = await status_of(job_id)
+    assert (status.state, status.attempts, status.done, status.note) == ("running", 2, 1, "other")
+
+
+@both_drivers
+async def test_a_stale_workers_progress_is_not_stored_nor_acked(build: Build, clock: Clock) -> None:
+    await build()
+    calls: list[int] = []
+
+    async def handle(self: object, ctx: Context) -> None:
+        calls.append(1)
+        await ctx.progress(1, 10, "one")
+        shop().controls.reached.set()
+        await shop().controls.release.wait()
+        await ctx.progress(9, 10, "late")  # the delivery has lapsed: fenced out
+
+    rows = shop().ImportRows
+    original = rows.handle
+    rows.handle = handle
+    try:
+        job_id = await rows.dispatch()
+        worker = asyncio.create_task(run_pending())
+        await asyncio.wait_for(shop().controls.reached.wait(), 5)
+        again = await deliver_again(clock)
+        shop().controls.release.set()
+        await asyncio.wait_for(worker, 5)
+    finally:
+        rows.handle = original
+    status = await status_of(job_id)
+    assert (status.state, status.done, status.note) == ("running", 1, "one")  # neither "late" nor "succeeded"
+    assert await runtime().driver.ack(again, status=replace(status, state="succeeded", finished_at=clock.now))
+    assert (await status_of(job_id)).state == "succeeded"
+
+
+class OutOfOrder:
+    """Wraps a driver: each progress write is stored at once, but the earlier ones resume their caller later."""
+
+    def __init__(self, inner: object) -> None:
+        self.inner = inner
+        self.stored: list[JobStatus] = []
+
+    async def update_status(self, envelope: Envelope, status: JobStatus) -> bool:
+        done = await self.inner.update_status(envelope, status)  # type: ignore[attr-defined]
+        if done:
+            self.stored.append(status)
+        if status.done is not None:
+            await asyncio.sleep(0.01 * (10 - status.done))
+        return done
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self.inner, name)
+
+
+@both_drivers
+async def test_concurrent_progress_leaves_the_ack_with_the_stored_progress(build: Build) -> None:
+    await build()
+
+    async def handle(self: object, ctx: Context) -> None:
+        await asyncio.gather(*(ctx.progress(n, 10, f"step {n}") for n in range(1, 6)))
+
+    jobs = runtime()
+    wrapped = OutOfOrder(jobs.driver)
+    jobs.driver = wrapped  # type: ignore[assignment]
+    rows = shop().ImportRows
+    original = rows.handle
+    rows.handle = handle
+    try:
+        job_id = await rows.dispatch()
+        assert await run_pending() == 1
+    finally:
+        rows.handle = original
+    status = await status_of(job_id)
+    last = wrapped.stored[-1]  # what was stored when the job finished
+    assert (status.state, status.done, status.note) == ("succeeded", last.done, last.note)

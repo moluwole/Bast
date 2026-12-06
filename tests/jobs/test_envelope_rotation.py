@@ -3,6 +3,7 @@ written again (retried, parked, or queued again with `jobs:retry`) moves to the 
 
 import click
 import pytest
+from pydantic import SecretStr
 
 from bast import cli
 from bast.actors import ActorRef
@@ -86,6 +87,22 @@ def test_check_signature_tells_current_other_and_rejected_apart() -> None:
     assert check_signature(old) == "rejected"  # its key dropped
     configure_settings(get_settings().model_copy(update={"app_key": None}))
     assert check_signature(envelope()) == "current"
+
+
+def test_check_signature_with_a_short_app_key_checks_nothing_whatever_else_is_set() -> None:
+    use_keys(NEW, previous=OLD, next_key=STAGED)
+    configure_settings(get_settings().model_copy(update={"app_key": SecretStr("too-short")}))
+    assert check_signature(envelope()) == "current"  # treated as unset, as `verify` does
+
+
+def test_check_signature_does_not_depend_on_the_order_of_the_candidate_keys(monkeypatch: pytest.MonkeyPatch) -> None:
+    use_keys(OLD)
+    old = sign(envelope())
+    use_keys(NEW, previous=OLD, next_key=STAGED)
+    reordered = tuple(reversed(envelope_module.candidate_keys(b"bast.jobs")))  # APP_KEY last
+    monkeypatch.setattr(envelope_module, "candidate_keys", lambda label: reordered)
+    assert check_signature(old) == "other"  # still re-signed when written again
+    assert check_signature(sign(old)) == "current"
 
 
 def test_an_envelope_signed_with_the_current_key_is_checked_with_one_hmac(monkeypatch: pytest.MonkeyPatch) -> None:

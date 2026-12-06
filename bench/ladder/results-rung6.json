@@ -1,0 +1,209 @@
+{
+  "meta": {
+    "date": "2026-12-06",
+    "commit": "33b5a58",
+    "runs": 3,
+    "duration": 15,
+    "connections": 64,
+    "warmup": 5,
+    "rungs": [
+      6
+    ],
+    "stretch": false,
+    "approve_pool": 1600000,
+    "jobs": 10000,
+    "job_concurrency": [
+      1,
+      4
+    ],
+    "worker_commands": {
+      "concurrency 1": {
+        "bast": "APP_MODULE=bench.ladder.bast_app:from_env panther worker --concurrency 1",
+        "fastapi": "celery -A bench.ladder.celery_app:celery worker --without-heartbeat --without-gossip --without-mingle --pool solo"
+      },
+      "concurrency 4": {
+        "bast": "APP_MODULE=bench.ladder.bast_app:from_env panther worker --concurrency 4",
+        "fastapi": "celery -A bench.ladder.celery_app:celery worker --without-heartbeat --without-gossip --without-mingle --pool threads --concurrency 4"
+      }
+    },
+    "machine": "aarch64, 10 CPUs and 10.7 GiB in the Docker VM (Docker Desktop, kernel 7.0.12-linuxkit); host Darwin arm64",
+    "versions": {
+      "Python": "3.12.16",
+      "Bast": "2.0.0.dev0",
+      "fastapi": "0.165.2",
+      "starlette": "1.10.0",
+      "granian": "2.8.10",
+      "sqlalchemy": "2.1.10",
+      "asyncpg": "0.32.0",
+      "pyjwt": "2.15.1",
+      "orjson": "3.13.0",
+      "celery": "5.7.0",
+      "psycopg2-binary": "2.9.13",
+      "redis-py": "8.2.0",
+      "Postgres": "16.16 (Debian 16.16-1.pgdg13+1)",
+      "Redis": "7.4.12",
+      "oha": "1.17.0",
+      "Docker": "29.8.0"
+    }
+  },
+  "results": {
+    "6": {
+      "POST /api/orders/{id}/approve": {
+        "bast": {
+          "runs": [
+            {
+              "rps": 338.07790999023445,
+              "p50": 158.610625,
+              "p99": 1130.156043,
+              "status": {
+                "200": 4997,
+                "403": 11
+              }
+            },
+            {
+              "rps": 348.9368277323088,
+              "p50": 134.90812499999998,
+              "p99": 2500.626502,
+              "status": {
+                "200": 5160,
+                "403": 11
+              }
+            },
+            {
+              "rps": 421.6645912946717,
+              "p50": 148.131083,
+              "p99": 387.03824999999995,
+              "status": {
+                "200": 6249,
+                "403": 13
+              }
+            }
+          ],
+          "median": {
+            "rps": 348.9368277323088,
+            "p50": 148.131083,
+            "p99": 1130.156043
+          }
+        },
+        "fastapi": {
+          "runs": [
+            {
+              "rps": 353.7161377003045,
+              "p50": 137.53525,
+              "p99": 1101.1053749999999,
+              "status": {
+                "200": 5233,
+                "403": 10
+              }
+            },
+            {
+              "rps": 329.69444941174567,
+              "p50": 133.390208,
+              "p99": 1221.84125,
+              "status": {
+                "200": 4874,
+                "403": 8
+              }
+            },
+            {
+              "rps": 412.96200697968857,
+              "p50": 117.420958,
+              "p99": 639.552667,
+              "status": {
+                "200": 6118,
+                "403": 14
+              }
+            }
+          ],
+          "median": {
+            "rps": 353.7161377003045,
+            "p50": 133.390208,
+            "p99": 1101.1053749999999
+          }
+        }
+      }
+    }
+  },
+  "jobs": {
+    "concurrency 1": {
+      "bast": {
+        "runs": [
+          {
+            "jobs_per_s": 118.80929602458397,
+            "jobs": 9968,
+            "seconds": 83.890742
+          },
+          {
+            "jobs_per_s": 295.0299533571975,
+            "jobs": 9965,
+            "seconds": 33.772842
+          },
+          {
+            "jobs_per_s": 279.83548201022916,
+            "jobs": 9966,
+            "seconds": 35.610209
+          }
+        ]
+      },
+      "fastapi": {
+        "runs": [
+          {
+            "jobs_per_s": 141.23138030301047,
+            "jobs": 9965,
+            "seconds": 70.550893
+          },
+          {
+            "jobs_per_s": 306.0718104975352,
+            "jobs": 9966,
+            "seconds": 32.557719
+          },
+          {
+            "jobs_per_s": 303.77645319327405,
+            "jobs": 9971,
+            "seconds": 32.820187
+          }
+        ]
+      }
+    },
+    "concurrency 4": {
+      "bast": {
+        "runs": [
+          {
+            "jobs_per_s": 445.2103066766977,
+            "jobs": 9963,
+            "seconds": 22.375942
+          },
+          {
+            "jobs_per_s": 190.61410121654677,
+            "jobs": 9967,
+            "seconds": 52.283645
+          },
+          {
+            "jobs_per_s": 227.5744851883913,
+            "jobs": 9964,
+            "seconds": 43.779073
+          }
+        ]
+      },
+      "fastapi": {
+        "runs": [
+          {
+            "jobs_per_s": 514.9274754107029,
+            "jobs": 9974,
+            "seconds": 19.367776
+          },
+          {
+            "jobs_per_s": 465.1093055910594,
+            "jobs": 9959,
+            "seconds": 21.410021
+          },
+          {
+            "jobs_per_s": 174.61912047652146,
+            "jobs": 9966,
+            "seconds": 57.067061
+          }
+        ]
+      }
+    }
+  }
+}

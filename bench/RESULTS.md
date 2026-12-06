@@ -16,6 +16,7 @@ leave the same rows behind.
 | 3 | + auth | the same, bearer token, global role `manager` approves |
 | 4 | + organizations | the same, `X-Organization`, membership roles, clerk scope |
 | 5 | + audit | the same, an audit row and the `order.approved` event |
+| 6 | + jobs | the same, and `POST /api/orders/{id}/approve` also queues `notify_customer` |
 
 ## Results
 
@@ -62,6 +63,36 @@ Per rung (Bast against typical-team FastAPI, medians):
 - Rung 5 (+audit): behind (list 34% fewer, p99 64% higher; approve 36% fewer, p99 25% higher). Against the hand-tuned stretch app it is further behind (46% fewer on the list, 31% on approve).
 
 Bast is ahead on both requests/s and p99 in 1 of 9 rows. Every row from rung 3 up is behind on both.
+
+## Rung 6: a queued job
+
+This is a separate run of rung 6 only; rungs 1 to 5 were not re-run.
+
+<!-- rung6:start -->
+Run on 2026-12-06 at commit `33b5a58` with `python -m bench.ladder.run --runs 3 --duration 15 --connections 64`: the median of 3 measured runs of 15 s per endpoint and app (after a 5 s warm-up), each app under Granian with 1 worker. Ratios are Bast divided by FastAPI: above 1 is better for req/s, below 1 for p99.
+
+| rung | endpoint | Bast req/s | FastAPI req/s | req/s ratio | Bast p99 (ms) | FastAPI p99 (ms) | p99 ratio | Bast ahead (req/s) | Bast ahead (p99) |
+|---|---|---:|---:|---:|---:|---:|---:|:---:|:---:|
+| 6 (database+auth+organizations+audit+jobs) | POST /api/orders/{id}/approve | 349 | 354 | 0.99 | 1130.2 | 1101.1 | 1.03 | no | no |
+
+Bast is ahead on both req/s and p99 in 0 of 1 rows.
+
+Rung 6: jobs/s is the median of the runs; ratios are Bast divided by Celery.
+
+| workers | Bast jobs/s | FastAPI + Celery jobs/s | ratio | Bast ahead |
+|---:|---:|---:|---:|:---:|
+| 1 | 280 | 304 | 0.92 | no |
+| 4 | 228 | 465 | 0.49 | no |
+
+Workers, one process each:
+- 1: Bast `APP_MODULE=bench.ladder.bast_app:from_env panther worker --concurrency 1`; Celery `celery -A bench.ladder.celery_app:celery worker --without-heartbeat --without-gossip --without-mingle --pool solo`
+- 4: Bast `APP_MODULE=bench.ladder.bast_app:from_env panther worker --concurrency 4`; Celery `celery -A bench.ladder.celery_app:celery worker --without-heartbeat --without-gossip --without-mingle --pool threads --concurrency 4`
+
+Approve pool: 1 600 000 pending orders, reset between runs.
+
+- Machine: aarch64, 10 CPUs and 10.7 GiB in the Docker VM (Docker Desktop, kernel 7.0.12-linuxkit); host Darwin arm64
+- Versions: Python 3.12.16; Bast 2.0.0.dev0; fastapi 0.165.2; starlette 1.10.0; granian 2.8.10; sqlalchemy 2.1.10; asyncpg 0.32.0; pyjwt 2.15.1; orjson 3.13.0; celery 5.7.0; psycopg2-binary 2.9.13; redis-py 8.2.0; Postgres 16.16 (Debian 16.16-1.pgdg13+1); Redis 7.4.12; oha 1.17.0; Docker 29.8.0
+<!-- rung6:end -->
 
 ## How it is run
 

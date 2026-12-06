@@ -22,13 +22,18 @@ their place (`split_inputs`), and the real inputs are sealed with a key from APP
 """
 
 import inspect
+import ipaddress
 import math
 import secrets
 from collections import deque
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, fields, is_dataclass
+from datetime import date, datetime, time, timedelta
+from decimal import Decimal
 from enum import Enum
+from pathlib import PurePath
 from typing import Any, ClassVar, Final, cast
+from uuid import UUID
 
 from pydantic import BaseModel, RootModel, Secret, SecretBytes, SecretStr, ValidationError
 from pydantic_core import PydanticSerializationError, to_jsonable_python
@@ -253,6 +258,18 @@ _SERIALIZED: Final = object()
 """In place of the validated value below a serializer of the developer's own, which the walk does not
 pair by position; what it holds was checked when the walk reached it (`_Split._mapping`)."""
 _LEAVES: Final = frozenset({str, int, float, bool, type(None)})
+# Python dump values that are plain scalars too, beyond `_LEAVES`: by exact type, a closed list (a type not
+# here is not plain, so a container of it the walk cannot pair is refused)
+_SCALARS: Final = _LEAVES | frozenset({bytes, Decimal, date, time, datetime, timedelta, UUID})
+_SCALAR_BASES: Final = (
+    PurePath,
+    ipaddress.IPv4Address,
+    ipaddress.IPv6Address,
+    ipaddress.IPv4Network,
+    ipaddress.IPv6Network,
+    ipaddress.IPv4Interface,
+    ipaddress.IPv6Interface,
+)
 _NOTHING: Final[frozenset[str]] = frozenset()
 
 
@@ -314,6 +331,8 @@ class _Split:
         elif (dumped.__class__ is dict or dumped.__class__ is list) and not _inert(python):
             self.unrevealable = True  # a container the walk does not know (a generator, an enum member that
             # holds one): nothing can pair what it holds with its dump, so it is refused, whatever it holds
+        elif isinstance(python, Enum) and not _inert(python):
+            self.unrevealable = True  # an enum member dumped as its value, a value that is not plain
         else:
             self._check_dumped(value, python)
         return dumped, dumped
@@ -372,8 +391,8 @@ class _Split:
             return target, target
         full = public = target
         for (name, original), (key, item), child in zip(source.items(), target.items(), children, strict=True):
-            if type(name) not in _LEAVES and isinstance(name, _SECRETS):
-                self.unrevealable = True  # a secret as a key is dumped masked, never revealed: refused
+            if type(name) not in _LEAVES and _count_secrets(name):
+                self.unrevealable = True  # a secret as a key (or in one) is dumped masked, never revealed
             if type(original) in _LEAVES and type(child) in _LEAVES:  # no call for a plain value
                 item_full = item_public = item
             else:
@@ -521,6 +540,8 @@ def _holds_hidden(value: Any, by_class: Mapping[type, frozenset[str]], seen: set
         return any(_holds_hidden(item, by_class, seen) for item in cast(Iterable[Any], value))
     if is_dataclass(value) and not isinstance(value, type):
         return any(_holds_hidden(getattr(value, f.name, None), by_class, seen) for f in fields(value))
+    if isinstance(value, Enum):
+        return _holds_hidden(value.value, by_class, seen)
     return False
 
 
@@ -543,6 +564,8 @@ def _held_secrets(value: Any, seen: set[int]) -> int:
         return sum(_held_secrets(item, seen) for item in cast(Iterable[Any], value))
     if is_dataclass(value) and not isinstance(value, type):
         return sum(_held_secrets(getattr(value, f.name, None), seen) for f in fields(value))
+    if isinstance(value, Enum):
+        return _held_secrets(value.value, seen)
     return 0
 
 
@@ -573,7 +596,10 @@ def _round_trips(spec: ActionSpec, full: dict[str, Any], python: dict[str, Any])
 
 
 def _count_secrets(value: Any) -> int:
-    """How many pydantic secrets a Python dump holds, wherever they are (sets and dict keys included)."""
+    """How many pydantic secrets a Python dump holds, wherever they are (sets, dict keys and enum
+    members' values included)."""
+    if value.__class__ in _LEAVES:
+        return 0
     if isinstance(value, _SECRETS):
         return 1
     if isinstance(value, Mapping):
@@ -581,6 +607,8 @@ def _count_secrets(value: Any) -> int:
         return sum(_count_secrets(key) + _count_secrets(item) for key, item in mapping.items())
     if isinstance(value, list | tuple | set | frozenset | deque):
         return sum(_count_secrets(item) for item in cast(Iterable[Any], value))
+    if isinstance(value, Enum):
+        return _count_secrets(value.value)
     return 0
 
 
@@ -594,9 +622,9 @@ def _json_value(value: Any) -> Any:
 
 
 def _inert(python: Any) -> bool:
-    """Whether a Python dump the walk cannot pair holds nothing but plain values (in sets, deques, lists,
-    tuples, dicts, enum members' values), so its JSON dump has nothing to redact."""
-    if python.__class__ in _LEAVES:
+    """Whether a Python dump the walk cannot pair holds nothing but plain scalars (`_SCALARS`, in sets,
+    deques, lists, tuples, dicts, enum members' values), so its JSON dump has nothing to redact."""
+    if python.__class__ in _SCALARS or isinstance(python, _SCALAR_BASES):
         return True
     if isinstance(python, Enum):
         return _inert(python.value)

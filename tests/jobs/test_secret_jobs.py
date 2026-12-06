@@ -4,11 +4,14 @@ key from APP_KEY; the worker opens them and the job gets the real values. Withou
 is refused, and sealed inputs that do not open park the job, never run it."""
 
 import collections
+import datetime as dt
+import decimal
 import enum
 import json
 import logging
 import re
 import time
+import uuid
 from datetime import UTC, datetime
 from dataclasses import replace
 from pathlib import Path
@@ -1337,3 +1340,68 @@ async def test_typed_sets_deques_and_enums_beside_a_secret_still_queue(build: Bu
     assert (envelope.inputs["queue"], envelope.inputs["colour"]) == (["b"], "red")
     assert await run_pending() == 1
     assert seen == [(PIN, {"a"}, frozenset({_Colour.RED}), collections.deque(["b"]), _Colour.RED)]
+
+
+class _Mark(enum.Enum):
+    BYTES = b"x"
+
+
+@both_drivers
+@pytest.mark.parametrize(
+    "kind",
+    [
+        pytest.param((set[uuid.UUID], {uuid.UUID(int=5)}, [str(uuid.UUID(int=5))]), id="set-of-uuid"),
+        pytest.param((frozenset[dt.datetime], frozenset({dt.datetime(2026, 1, 1)})), id="frozenset-of-datetime"),
+        pytest.param((set[decimal.Decimal], {decimal.Decimal("1.5")}, ["1.5"]), id="set-of-decimal"),
+        pytest.param((set[bytes], {b"ab"}, ["ab"]), id="set-of-bytes"),
+    ],
+)
+async def test_typed_sets_of_plain_scalars_beside_a_secret_still_queue(build: Build, kind: tuple[Any, ...]) -> None:
+    await build()
+    annotation, given = kind[0], kind[1]
+    seen: list[Any] = []
+
+    async def handle(self: Any, ctx: Context, key: SecretStr, things: Any) -> None:
+        seen.append((key.get_secret_value(), things))
+
+    handle.__annotations__["things"] = annotation
+    takes = type("TakesScalars", (Job,), {"__doc__": "Take plain scalars beside a secret.", "policy": "jobs.anyone", "handle": handle})
+    job_id = await takes.dispatch(key=SecretStr(PIN), things=given)
+    await assert_nowhere(PIN)
+    envelope = await stored_envelope(job_id)
+    assert envelope.sealed is not None
+    assert len(envelope.inputs["things"]) == 1
+    assert await run_pending() == 1
+    assert seen == [(PIN, given)]
+
+
+@both_drivers
+@pytest.mark.parametrize(
+    "thing",
+    [
+        pytest.param(({uuid.UUID(int=5)}, [str(uuid.UUID(int=5))]), id="set-of-uuid"),
+        pytest.param(({_Mark.BYTES}, ["x"]), id="set-of-a-bytes-enum"),
+        pytest.param((frozenset({dt.date(2026, 1, 1)}), ["2026-01-01"]), id="frozenset-of-date"),
+    ],
+)
+async def test_a_set_of_plain_scalars_in_an_untyped_place_with_no_secret_queues(
+    build: Build, thing: tuple[Any, Any]
+) -> None:
+    await build()
+    job_id = await _takes_anything([]).dispatch(thing=thing[0])
+    envelope = await stored_envelope(job_id)
+    assert envelope.sealed is None
+    assert envelope.inputs["thing"] == thing[1]
+
+
+@both_drivers
+@pytest.mark.parametrize("where", ["alone", "in-a-list", "in-a-dict", "as-a-dict-key"])
+async def test_an_enum_member_wrapping_a_secret_is_refused(build: Build, where: str) -> None:
+    await build()
+    member = enum.Enum("Wrapped", {"A": SecretStr(PIN)}).A  # pyright: ignore[reportAttributeAccessIssue]
+    thing = {"alone": member, "in-a-list": [member], "in-a-dict": {"k": member}, "as-a-dict-key": {member: 1}}[where]
+    with pytest.raises(InvalidInput, match="cannot be queued") as raised:
+        await _takes_anything([]).dispatch(thing=thing)
+    assert PIN not in str(raised.value)
+    assert "*" * 10 not in str(raised.value)
+    assert await nothing_stored()

@@ -374,6 +374,7 @@ def test_the_public_mail_api_is_what_an_app_uses() -> None:
     [
         'text/plain; charset="=?utf-8?b?eA0KQmNjOiB2aWN0aW1AZXZpbC5jb20=?="',  # x CRLF Bcc: victim@evil.com
         'text/plain; x="a =?utf-8?q?x=0D=0AX-Inj:_1?= b"',
+        'text/plain; charset="=\\?utf-8?b?eA0KWC1Jbmo6IDEy?="',  # escaped: the same encoded word once unescaped
     ],
 )
 def test_a_content_type_parameter_with_an_encoded_word_is_refused(content_type: str) -> None:

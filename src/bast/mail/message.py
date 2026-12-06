@@ -44,12 +44,14 @@ def parse_media_type(content_type: str) -> tuple[str, str, dict[str, str]]:
     for name, value in _PARAMETERS.findall(match.group(3)):
         # The `email` package decodes an RFC 2047 encoded word inside a quoted value when it writes the header,
         # so "=?utf-8?b?...?=" could carry a line break into the part's headers: refused, whatever it encodes.
-        if "=?" in value:
+        # Checked once unescaped: `"=\?...?="` holds the same encoded word.
+        unquoted = _QUOTED_PAIR.sub(r"\1", value[1:-1]) if value.startswith('"') else value
+        if "=?" in unquoted:
             raise ValueError("An attachment content type parameter must not hold an encoded word ('=?')")
         if name.lower() in seen:  # RFC 2045: a parameter appears once, whatever its case
             raise ValueError(_CONTENT_TYPE_ERROR)
         seen.add(name.lower())
-        parameters[name] = _QUOTED_PAIR.sub(r"\1", value[1:-1]) if value.startswith('"') else value
+        parameters[name] = unquoted
     return match.group(1), match.group(2), parameters
 
 

@@ -1,0 +1,81 @@
+"""Ladder rung 6, Bast side: approving an order queues one `NotifyCustomer` job, run by a worker as
+the manager who approved, with its own audit row."""
+
+import json
+from collections.abc import AsyncIterator
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from pydantic import SecretStr
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import create_async_engine
+
+from bast import Settings
+from bast.database import engine as bast_db
+from bast.jobs import run_pending
+from bast.models import registry
+from bench.ladder import bast_app, common
+from bench.ladder.seed import seed
+
+APP_KEY = "ladder-parity-secret-key-at-least-32-bytes"
+
+
+@pytest.fixture
+async def rung6(tmp_path: Path, fresh_process: None) -> AsyncIterator[tuple[str, dict[str, str], httpx.AsyncClient]]:
+    url = f"sqlite+aiosqlite:///{tmp_path}/rung6.db"
+    settings = Settings(database_url=url, app_key=SecretStr(APP_KEY), queue_driver="memory")
+    app = bast_app.create_app(6, settings)
+    engine = app.database.engine
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(registry.metadata.create_all)
+        info = await seed(url, 6, app_key=APP_KEY, list_orders=30, approve_orders=10)
+        tokens = {k.removesuffix("_token"): v for k, v in info.items() if k.endswith("_token")}
+        common.EVENTS.reset()
+        common.NOTIFIED.reset()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            yield url, tokens, client
+    finally:
+        async with engine.begin() as conn:
+            await conn.run_sync(registry.metadata.drop_all)
+        await engine.dispose()
+        bast_db.reset()
+
+
+async def audit_rows(url: str) -> list[tuple[Any, ...]]:
+    engine = create_async_engine(url)
+    try:
+        async with engine.connect() as conn:
+            rows = await conn.execute(
+                text(
+                    "SELECT action, outcome, error, actor_type, actor_id, via, record_id, organization_id, inputs "
+                    "FROM bast_audit_entries ORDER BY id"
+                )
+            )
+            return [(*row[:8], json.loads(row[8]) if isinstance(row[8], str) else row[8]) for row in rows]
+    finally:
+        await engine.dispose()
+
+
+def test_rung_six_is_the_jobs_rung() -> None:
+    assert common.RUNGS == (1, 2, 3, 4, 5, 6)
+    assert common.FEATURES[6] == ("database", "auth", "organizations", "audit", "jobs")
+
+
+async def test_bast_rung6_queues_one_job_per_approve(rung6: tuple[str, dict[str, str], httpx.AsyncClient]) -> None:
+    url, tokens, client = rung6
+    headers = {"Authorization": f"Bearer {tokens['manager']}", "X-Organization": str(common.LIST_ORG)}
+    response = await client.post("/api/orders/1/approve", headers=headers)
+    assert response.status_code == 200
+    assert common.NOTIFIED.count == 0
+    assert await run_pending() == 1
+    assert (common.NOTIFIED.count, list(common.NOTIFIED.recent)) == (1, [1])
+    assert await audit_rows(url) == [
+        ("approve_order", "succeeded", None, "user", str(common.MANAGER_ID), "rest", 1, common.LIST_ORG, {"order_id": 1}),
+        (
+            common.NOTIFY_ACTION, "succeeded", None, "user", str(common.MANAGER_ID), "job", 1, common.LIST_ORG,
+            {"order_id": 1},
+        ),
+    ]

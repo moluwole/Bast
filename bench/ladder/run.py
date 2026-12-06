@@ -321,7 +321,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--runs", type=int, default=5, help="measured runs per endpoint and app (default 5)")
     parser.add_argument("--duration", type=int, default=30, help="seconds per measured run (default 30)")
     parser.add_argument("--connections", type=int, default=64, help="oha connections (default 64)")
-    parser.add_argument("--rungs", type=parse_rungs, default=list(common.RUNGS), help="e.g. 1-5 or 3 (default 1-5)")
+    parser.add_argument("--rungs", type=parse_rungs, default=list(common.RUNGS[:5]), help="e.g. 1-5 or 3 (default 1-5; rung 6 has no FastAPI twin yet)")
     parser.add_argument("--stretch", action="store_true", help="also run bench/fastapi_shop.py at rung 5")
     parser.add_argument("--out", type=Path, default=ROOT / "bench/ladder/results.json")
     args = parser.parse_args(argv)

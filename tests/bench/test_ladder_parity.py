@@ -215,7 +215,7 @@ async def ladder(rung: int, tmp_path: Path, fresh_process: None) -> AsyncIterato
         bast_db.reset()
 
 
-@pytest.mark.parametrize("rung", common.RUNGS)
+@pytest.mark.parametrize("rung", common.RUNGS[:5])  # rung 6 has no FastAPI twin yet
 async def test_bast_and_fastapi_agree(rung: int, ladder: Ladder) -> None:
     bast = await ladder.run(ladder.bast)
     other = await ladder.run(ladder.fastapi)

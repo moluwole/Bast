@@ -511,6 +511,8 @@ def create_app(rung: int, *, database_url: str | None = None, app_key: str | Non
     """The FastAPI app of `rung` (1-5); the database URL and signing key default to DATABASE_URL and APP_KEY."""
     if rung not in common.RUNGS:
         raise ValueError(f"The ladder has rungs {common.RUNGS[0]}-{common.RUNGS[-1]}, not {rung}")
+    if rung > 5:
+        raise NotImplementedError("The FastAPI twin has no rung 6 yet")
     engine: AsyncEngine | None = None
     if rung >= 2:
         engine = create_async_engine(database_url or os.environ["DATABASE_URL"])

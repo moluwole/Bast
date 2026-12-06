@@ -84,20 +84,20 @@ Two things are measured:
    process (Bast `--concurrency 4`, Celery `--pool threads --concurrency 4`). The exact commands are in the block.
 
 <!-- rung6:start -->
-Run on 2026-12-06 at commit `33b5a58` with `python -m bench.ladder.run --runs 3 --duration 15 --connections 64 --rungs 6 --jobs 10000`: the median of 3 measured runs of 15 s per endpoint and app (after a 5 s warm-up), each app under Granian with 1 worker. Ratios are Bast divided by FastAPI: above 1 is better for req/s, below 1 for p99.
+Run on 2026-12-06 at commit `a4e5053` with `python -m bench.ladder.run --runs 5 --duration 15 --connections 64 --rungs 6 --jobs 10000`: the median of 5 measured runs of 15 s per endpoint and app (after a 5 s warm-up), each app under Granian with 1 worker. Ratios are Bast divided by FastAPI: above 1 is better for req/s, below 1 for p99.
 
 | rung | endpoint | Bast req/s | FastAPI req/s | req/s ratio | Bast p99 (ms) | FastAPI p99 (ms) | p99 ratio | Bast ahead (req/s) | Bast ahead (p99) |
 |---|---|---:|---:|---:|---:|---:|---:|:---:|:---:|
-| 6 (database+auth+organizations+audit+jobs) | POST /api/orders/{id}/approve | 349 | 354 | 0.99 | 1130.2 | 1101.1 | 1.03 | no | no |
+| 6 (database+auth+organizations+audit+jobs) | POST /api/orders/{id}/approve | 517 | 475 | 1.09 | 323.4 | 422.1 | 0.77 | yes | yes |
 
-Bast is ahead on both req/s and p99 in 0 of 1 rows.
+Bast is ahead on both req/s and p99 in 1 of 1 rows.
 
 Rung 6: jobs/s is the median of the runs; ratios are Bast divided by Celery.
 
-| workers | Bast jobs/s | FastAPI + Celery jobs/s | ratio | Bast ahead |
-|---:|---:|---:|---:|:---:|
-| 1 | 280 | 304 | 0.92 | no |
-| 4 | 228 | 465 | 0.49 | no |
+| workers | Bast jobs/s | FastAPI + Celery jobs/s | ratio | Bast ahead | Bast CPU ms/job | Celery CPU ms/job |
+|---:|---:|---:|---:|:---:|---:|---:|
+| 1 | 401 | 514 | 0.78 | no | 1.88 | 1.29 |
+| 4 | 653 | 583 | 1.12 | yes | 1.58 | 2.19 |
 
 Workers, one process each:
 - 1: Bast `APP_MODULE=bench.ladder.bast_app:from_env panther worker --concurrency 1`; Celery `celery -A bench.ladder.celery_app:celery worker --without-heartbeat --without-gossip --without-mingle --pool solo`

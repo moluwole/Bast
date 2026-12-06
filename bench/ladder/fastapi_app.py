@@ -16,8 +16,13 @@ no more and no less:
   rung 6  rung 5's approve (the list is rung 5's), and a `notify_customer` Celery task queued for the
           order once it is approved: the order is loaded again and the job's policy (manager role)
           checked before the commit, as Bast's `dispatch` does; `.delay()` is called after the
-          audit row and the event, straight from the async endpoint, as typical code does (one
-          Redis round trip that blocks the event loop). The task is `bench.ladder.celery_app`'s.
+          audit row and the event, straight from the async endpoint, as typical code does. With
+          the Redis result backend on (Celery's default once a team wants job status), each
+          `.delay()` is three blocking Redis commands on the event loop: the LPUSH of the
+          message, then a SUBSCRIBE and an UNSUBSCRIBE on the task's result channel, the two
+          from the result backend's producer side (the discarded AsyncResult unsubscribes).
+          Bast's enqueue is one Lua call. Kept as Celery's default on purpose (the typical-team
+          target); the task is `bench.ladder.celery_app`'s.
 
 Bast's error envelope (`{"error": {"code", "message", "details"}}`) is what this app answers too:
 exception handlers turn `ApiError`, request validation errors and Starlette's 404/405 into it, as
@@ -558,11 +563,15 @@ def create_app(
             assert database_url is not None
             enqueue = default_enqueue(redis_url or os.environ["REDIS_URL"], database_url)
         add_orders_rung_4(app, sessions, key, audit=True, enqueue=enqueue)
+        app.state.enqueue = enqueue
     return app
 
 
 def default_enqueue(redis_url: str, database_url: str) -> Enqueue:
-    """The Celery task's `delay` on a Celery app of its own (imported here: rungs 1-5 never load Celery)."""
+    """The Celery task's `delay` on a Celery app of its own (imported here: rungs 1-5 never load Celery).
+
+    Each call is three Redis commands with the result backend on: LPUSH, then SUBSCRIBE and
+    UNSUBSCRIBE on the result channel (the result backend's producer side)."""
     from bench.ladder import celery_app
 
     return celery_app.make_celery(redis_url, database_url).tasks[celery_app.NOTIFY_TASK].delay

@@ -28,7 +28,16 @@ Every attempt does the work Bast's job pipeline does for a job (see `bast.jobs.r
 A refusal or a missing order is not retried (Bast parks those; Celery has no park: the task returns).
 Any other error is audited "failed" with its class name and raised, so Celery retries it.
 
-Not mirrored, Bast's own cost: the envelope's HMAC signature, and the fenced settle of a delivery.
+Not mirrored (Bast's own cost per job, which the twin skips):
+- the envelope's HMAC signature, checked before the job runs;
+- the fenced settle of a delivery (stale-delivery checks on the status, retry, park and ack);
+- the `AttemptsExhausted` cap on redeliveries (Celery's `max_retries` counts failures only);
+- the per-run time limit (`Job.timeout`, 300 s; Celery's solo and threads pools cannot enforce one);
+- revalidating the job's inputs against its input model in the worker.
+
+On the producer side, `.delay()` with the Redis result backend is three Redis commands: the LPUSH
+of the message, and a SUBSCRIBE and an UNSUBSCRIBE on the task's result channel (the result
+backend's producer side). Bast's enqueue is one Lua call. Celery's default is kept on purpose.
 
 Nothing here imports Bast.
 """

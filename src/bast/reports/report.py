@@ -54,8 +54,9 @@ class Report(Action, abstract=True):
 
     - `columns`: the columns that leave the report, in order (see `Column`).
     - `series`: None for a table of rows; a `Series` to send the values as series along an axis.
-    - `max_rows`: the most rows read; more, and the first `max_rows` are sent with `truncated` set.
-    - `cache_ttl`: seconds a result may be reused (1 to 3600), or None not to cache it.
+    - `max_rows`: the most rows read (1 to 100000); more, and the first `max_rows` are sent with `truncated` set.
+    - `cache_ttl`: seconds a result may be reused (1 to 3600), or None not to cache it. Refused on a report
+      with a secret or excluded parameter, whose value the cache key cannot hold.
 
     `query`'s parameters after `ctx` are the report's parameters, with every rule of an action's
     `handle` (a parameter typed as a Model is loaded, org-scoped, and the first one is the record

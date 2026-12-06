@@ -164,6 +164,10 @@ series whose `data` lines up with `labels`:
 
 In a series without `split_by`, if two rows have the same `x`, the last one wins.
 
+`labels` hold only the `x` values that have rows. A month with no orders is not a label with a zero: it is
+not there at all, because Bast cannot know which values your axis should have (every day, every month,
+working days only). A chart that needs a continuous axis fills the gaps itself, on the frontend.
+
 `Series(x="month", split_by="status")` turns each value of a category column into its own series, and
 takes exactly one figure (the one value column). A split value with no row for an `x` is `null` in
 `data`:
@@ -200,8 +204,9 @@ spelling for them). The message names the report, the column and the type of the
 A column that names a hidden model field is refused as well, when the rows are model instances.
 
 Mistakes in the declaration (no columns, a duplicate column key, a column key that is not a valid identifier, a column
-type that is not one of the seven above, a `series` that names a column that is not there, a `cache_ttl`
-out of range) stop the app when the class is defined.
+type that is not one of the seven above, a `series` that names a column that is not there, a `max_rows` or
+`cache_ttl` out of range, a `cache_ttl` on a report with a secret parameter) stop the app when the class is
+defined.
 
 ## What `query` returns
 
@@ -266,7 +271,8 @@ Two things to know when you build the query part:
 `max_rows` (default `5000`) is the most rows a report reads, whatever the query would give. The query is
 run with a limit of one more than that, so Bast can tell: if there was more, the first `max_rows` rows
 are sent and `truncated` is `true`. Set `max_rows` on the class for a bigger or smaller cap; it must be a
-whole number, 1 or more. A dashboard that shows `truncated: true` should say that the figures are partial.
+whole number from 1 to 100000 (every row read is held in memory while the answer is built). A dashboard
+that shows `truncated: true` should say that the figures are partial.
 
 ## Caching
 
@@ -286,7 +292,14 @@ How it is kept safe:
 - **Keyed per organization, caller and inputs.** The key holds the report, the organization, the caller
   (actor type, id and roles) and the validated inputs (a record parameter by its id), so one organization
   or caller never receives another's rows. An absent optional record is its own key.
-- **Only the answer is kept.** An error is raised and nothing is stored.
+- **Only inputs the key can hold.** A parameter typed `SecretStr`, `SecretBytes` or `Secret[...]` (also
+  inside `Optional`), or a field marked `exclude=True`, has no value in the key: two callers with different
+  values would share one answer. `cache_ttl` on such a report is refused when the class is defined, with a
+  `ConfigurationError` that names the report and the parameter.
+- **Only the answer is kept.** An error is raised and nothing is stored, and it is never handed to another
+  caller.
+- **One computation per key at a time.** When several requests miss the same key at once, one computes and
+  the others wait for its answer. If that computation fails, each waiting request computes for itself.
 
 What you accept by turning it on:
 
@@ -296,11 +309,14 @@ What you accept by turning it on:
   (the caller's team, assigned branches) is evaluated when the answer is computed, not on every hit. For
   up to `cache_ttl` seconds a caller can still be served rows a scope would now hide from them. For a
   report whose scope depends on changing data, use a very short TTL, or none.
-- **It lives in the process, in memory.** Each worker has its own, and a restart empties it. At most 1024
-  answers are kept (the least recently used goes first), expired ones are dropped as new ones are stored,
-  and the worst case is 1024 answers of up to `max_rows` rows each. Lower `max_rows` on a cached report
-  that is asked with many different inputs.
-- **No single flight.** Two requests that miss the same key at the same moment both compute.
+- **It lives in the process, in memory.** Each worker has its own, and a restart empties it. Bast's hooks
+  are process-wide, so one app per process is the supported setup, and the report cache follows the same
+  rule: two apps built in one process (as tests do) share it.
+- **Its size is bounded in rows.** The cache holds at most 250,000 rows in all (a series counts labels x
+  series) and at most 1024 answers. A 5000-row report of four columns is about 1.5 MB, so the whole cache
+  stays near 75 MB at worst. An answer of more than 20,000 rows is returned but never kept, so one large
+  export cannot push every dashboard out. Past either bound, the least recently used answers go, and
+  expired ones are dropped as new ones are stored.
 
 This store will move onto the `cache` feature when that exists (a shared store, with the in-process one as
 the fallback). `cache_ttl` stays as it is, so report code does not change.
@@ -310,7 +326,8 @@ the fallback). `cache_ttl` stays as it is, so report code does not change.
 `await SalesByMonth.run(start=..., end=...)` runs a report from code, inside a context. It goes through the
 same pipeline as a door: the inputs are validated (`InvalidInput`), record parameters are loaded in the
 organization, the policy is checked for the context's actor (`PolicyDenied`), and the cache applies. The
-answer is a `ReportData`.
+answer is a `ReportData`, and it is yours to change: `run()` hands back a copy, never the answer the cache
+keeps, so editing its rows changes nothing for the next caller.
 
 ```python
 import bast
@@ -320,6 +337,16 @@ async def monthly_numbers(organization_id: int) -> ReportData:
     async with bast.context(actor=bast.system("monthly-numbers"), org=organization_id):
         return await SalesByMonth.run(start=date(2026, 10, 1), end=date(2027, 1, 1))
 ```
+
+A record parameter is given by its id, as the doors take it (`customer_id` for a parameter named
+`customer`), and is loaded in the context's organization; one from another organization is `NotFound`:
+
+```python
+data = await CustomerOrders.run(customer_id=7)   # async def query(self, ctx, customer: Customer)
+```
+
+`run()` goes through the pipeline but not the doors' action middleware, so no [rate limit](rate-limiting.md)
+applies: the code that calls it decides how often it runs.
 
 Outside a context it raises `MissingContextError`. The report sees exactly what the same caller would see
 over REST. A **system actor with no organization sees no tenant rows**: the tenancy rule applies to
@@ -331,8 +358,24 @@ organization, as above.
 - A report cannot read another organization's rows through `aggregate()` or a `Query`: the filter and the
   policy scopes are built into the statement. A report that runs its own SQL through `ctx.session` steps
   outside that filter, as any action does, and then the tenancy is yours to apply.
-- Only declared columns leave a report. A hidden model field cannot be aggregated (building the aggregate is refused), and a column that names one is refused when the rows are model instances.
-- Keep `max_rows` as low as the dashboard needs: it is the cap on what one call reads.
+- Only declared columns leave a report. A hidden model field cannot be aggregated (building the aggregate
+  is refused), and a column that names one is refused when the rows are model instances. That protection
+  covers what a report **outputs**: aggregate results and model-row columns. It does not cover what a
+  report **filters or sorts on**. A `where` or `order_by` on a hidden field reveals it by inference (which
+  rows come back, and in what order), all the more when the caller chooses the value. Do not filter or
+  sort on a hidden field in a report.
+- `mutates = False` guards Bast's ORM and session paths: a save or delete through them is refused while a
+  report runs. A raw database connection, or a nested `bast.context()`, is not guarded. A report must not
+  write, by any path.
+- When a caller chooses a field name (a column to group or sort by), allow-list it with a `Literal`
+  parameter (`group: Literal["status", "branch"]`), so input validation refuses anything else before the
+  query is built.
+- Set `audit_reads = True` on a report that reads sensitive data, so every run is in the
+  [audit log](audit.md).
+- Give a report a [rate limit](rate-limiting.md), as an expensive read: a report can be the heaviest query
+  in the app. On GraphQL each root field counts as its own call, so a dashboard asking for five reports in
+  one request spends five. `Report.run()` passes no rate limit (see [above](#running-a-report-from-a-job-or-a-script)).
+- Keep `max_rows` as low as the dashboard needs: it is the cap on what one call reads (at most 100000).
 - See the staleness rule for [caching](#caching) before you set a `cache_ttl` on a report whose scope
   reads changing data.
 
@@ -351,6 +394,8 @@ see [Not in Bast yet](../project/not-yet.md).
 | `Report X: cache_ttl must be None or a whole number of seconds from 1 to 3600` | class definition | use a whole number from 1 to 3600, or None |
 | `Report X: series <x, split_by or figures> names '...', which is not one of its columns` | class definition | name only declared columns in `Series` |
 | `Report X: query takes an Upload ...` | class definition | a report takes no files |
+| `Report X: max_rows must be a whole number from 1 to 100000` | class definition | lower `max_rows`, or split the report |
+| `Report X sets cache_ttl, but query parameter '...' is a secret or excluded field ...` | class definition | drop `cache_ttl`, or the secret parameter |
 | `Say order_by and limit on the aggregate, not on the query` | `aggregate()` | move `order_by` and `limit` after `aggregate(...)` |
 | `Order.salary is hidden: a report cannot aggregate it` | `aggregate()` | choose a field that is not hidden |
 | `aggregate() needs a measure: add a measure such as Count()` | `aggregate()` | add at least one measure |

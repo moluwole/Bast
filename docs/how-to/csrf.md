@@ -170,9 +170,10 @@ subdomain of the same site, such as a form at `https://www.example.com` that pos
 
 Servers, CLIs, AI clients and callers that send a bearer token or an API key are unaffected, and so are
 pages on the app's own origin with `APP_URL` set to that origin. To let another origin's pages call your
-public actions, list it in `CSRF_TRUSTED_ORIGINS`. An app with `CORS_ALLOWED_ORIGINS=*` whose front end calls sign-in, registration
-or password reset without a token is affected: list the front end's origin in `CORS_ALLOWED_ORIGINS` or
-`CSRF_TRUSTED_ORIGINS` ([how](#a-front-end-with-cors_allowed_origins)). See the [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
+public actions, list it in `CSRF_TRUSTED_ORIGINS`. An app with `CORS_ALLOWED_ORIGINS=*` whose front end
+calls sign-in, registration or password reset without a token is affected: list the front end's origin
+in `CORS_ALLOWED_ORIGINS` or `CSRF_TRUSTED_ORIGINS` ([how](#a-front-end-with-cors_allowed_origins)). See
+the [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
 
 ## Verify it
 

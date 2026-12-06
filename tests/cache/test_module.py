@@ -204,3 +204,35 @@ def test_redis_is_not_imported_with_the_memory_store() -> None:
         "assert 'redis' not in sys.modules, 'redis was imported'\n"
     )
     subprocess.run([sys.executable, "-c", script], check=True)
+
+
+UNKNOWN_STORE_APP = '''
+from bast import Action, Context, policy
+from bast.cache import Cached
+
+
+@policy("lookups.run")
+def _anyone(actor, record):
+    return True
+
+
+class Lookup(Action):
+    """Look something up."""
+
+    policy = "lookups.run"
+    mutates = False
+    cached = Cached(ttl=60, store="nope")
+
+    async def handle(self, ctx: Context) -> dict[str, int]:
+        return {"n": 1}
+'''
+
+
+def test_a_cached_action_naming_an_unknown_store_is_refused_at_startup(
+    fresh_process: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "unknown_store_app.py").write_text(UNKNOWN_STORE_APP)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    with pytest.raises(ConfigurationError, match=r"Action lookup: Cached\(store='nope'\) names no cache store"):
+        Bast(modules=["unknown_store_app"], features=["cache"], settings=Settings(cache_store="memory", app_key=KEY))
+    sys.modules.pop("unknown_store_app", None)

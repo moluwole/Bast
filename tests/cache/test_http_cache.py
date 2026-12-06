@@ -92,3 +92,35 @@ def test_cache_control_for_each_declaration():
     assert cache_control(Cached(ttl=60, http_max_age=30)) == "private, max-age=30"
     assert cache_control(Cached(ttl=60, public=True)) == "public, no-cache"
     assert cache_control(Cached(ttl=60, public=True, http_max_age=300)) == "public, max-age=300"
+
+
+async def test_head_answers_like_get_without_a_body(client: httpx.AsyncClient):  # noqa: F811
+    auth, answer = await first_read(client, "/api/memos")
+    head = await client.head("/api/memos", headers=auth)
+    assert head.status_code == 200
+    assert head.content == b""
+    assert head.headers["etag"] == answer.headers["etag"]
+    again = await client.head("/api/memos", headers={**auth, "If-None-Match": answer.headers["etag"]})
+    assert again.status_code == 304
+
+
+@pytest.mark.parametrize("value", ["", " ", '""', "W/", "garbage", '"a", "b"', ","])
+async def test_an_if_none_match_that_names_another_etag_gets_the_body(client: httpx.AsyncClient, value: str):  # noqa: F811
+    auth, _ = await first_read(client, "/api/memos")
+    again = await client.get("/api/memos", headers={**auth, "If-None-Match": value})
+    assert again.status_code == 200
+    assert again.content
+
+
+async def test_each_page_of_a_cached_list_is_its_own_entry(client: httpx.AsyncClient, shop):  # noqa: F811
+    auth, _ = await first_read(client, "/api/memos")
+    org = int(auth["X-Organization"])
+    await add_memo(shop, org, "b")
+    whole = await client.get("/api/memos", headers=auth)
+    first = await client.get("/api/memos?first=1", headers=auth)
+    assert [m["title"] for m in whole.json()["items"]] == ["a", "b"]
+    assert [m["title"] for m in first.json()["items"]] == ["a"]
+    assert first.headers["etag"] != whole.headers["etag"]
+    refused = await client.get("/api/memos?first=0", headers=auth)
+    assert refused.status_code == 422
+    assert "etag" not in refused.headers

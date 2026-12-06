@@ -66,6 +66,12 @@ class CacheModule(Module):
             lock_timeout=settings.cache_lock_timeout,
             digest_key=digest_key,
         )
+        for spec in app.specs:  # a misspelt store is a configuration error now, not a 500 on every call
+            if spec.cached is not None and spec.cached.store is not None and spec.cached.store not in stores:
+                raise ConfigurationError(
+                    f"Action {spec.name}: Cached(store={spec.cached.store!r}) names no cache store "
+                    f"(defined: {', '.join(stores)})"
+                )
         hooks.cache = runtime
         if "database" in hooks.features:
             from bast.cache.invalidation import install_listeners

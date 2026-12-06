@@ -15,7 +15,7 @@ from sqlalchemy import delete, update
 from bast._context import Context, context, current_context, system
 from bast.audit import AuditEntry
 from bast.database import Database
-from bast.errors import InvalidInput, NotFound
+from bast.errors import Busy, InvalidInput, NotFound
 from bast.organizations import Invitation, Membership, RemoveMember
 from bast.organizations import actions as organization_actions
 from bast.organizations.actions import _delete_membership  # pyright: ignore[reportPrivateUsage]
@@ -71,10 +71,9 @@ async def test_two_owners_removing_each_other_leave_one_owner(database: Database
         results = await _race(_attempt(second, first.user_id, org_id), _attempt(first.user_id, second, org_id))
 
         winners = [r for r in results if isinstance(r, dict)]
-        losers = [r for r in results if isinstance(r, InvalidInput | NotFound)]
-        assert (len(winners), len(losers)) == (1, 1), results
-        [loser] = losers
-        assert isinstance(loser, NotFound) or str(loser) == LAST_OWNER, loser
+        losers = [r for r in results if isinstance(r, InvalidInput)]
+        assert (len(winners), len(losers)) == (1, 1), results  # different targets: never NotFound
+        assert str(losers[0]) == LAST_OWNER, losers
         assert list((await _roles(org_id)).values()) == ["owner"]
 
 
@@ -106,7 +105,7 @@ async def test_concurrent_removals_of_a_member_succeed_once(database: Database) 
     async with context(actor=SYSTEM, org=None):
         assert await Invitation.where(organization_id=org_id).count() == 0
         entries = await AuditEntry.where(action="remove_member").get()
-    assert sorted(e.outcome for e in entries).count("succeeded") == 1
+    assert [e.outcome for e in entries].count("succeeded") == 1
 
 
 async def test_deleting_a_membership_already_gone_is_not_found(database: Database) -> None:
@@ -131,9 +130,12 @@ async def test_an_invitation_accepted_while_removal_cancels_it_is_kept(
     real_delete_by_id = organization_actions._delete_by_id  # pyright: ignore[reportPrivateUsage]
     table = Invitation.__table__
 
+    calls: list[list[int]] = []
+
     async def accepted_first(ctx: Context, target: Any, ids: list[int], *guards: Any) -> None:
         # The invitation is accepted after `_cancel_invitations` read its id and before its delete runs.
         if target is table:
+            calls.append(ids)
             await ctx.session.execute(update(table).where(table.c.id.in_(ids)).values(accepted_at=datetime.now(UTC)))
         await real_delete_by_id(ctx, target, ids, *guards)
 
@@ -141,5 +143,36 @@ async def test_an_invitation_accepted_while_removal_cancels_it_is_kept(
 
     await run(RemoveMember, {"user_id": member_id}, actor=user_actor(owner_id, "owner"), org=org_id)
 
+    assert calls == [[invitation_id]]
     async with context(actor=SYSTEM, org=None):
         assert await Invitation.where(id=invitation_id).count() == 1
+
+
+async def test_a_member_made_an_owner_during_removal_is_refused_as_busy(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owner_id, org_id = await _owner_org()
+    member_id = await _member(org_id, "member@example.com", "member")
+    real_scoped = organization_actions._scoped_membership  # pyright: ignore[reportPrivateUsage]
+    table = Membership.__table__
+
+    async def promoted_after_read(ctx: Context, organization_id: int, user_id: int) -> Any:
+        # Made an owner after the unlocked read chose not to lock the owners, before the target is locked.
+        found = await real_scoped(ctx, organization_id, user_id)
+        await ctx.session.execute(update(table).where(table.c.user_id == user_id).values(role="owner"))
+        return found
+
+    monkeypatch.setattr(organization_actions, "_scoped_membership", promoted_after_read)
+    with pytest.raises(Busy):
+        await run(RemoveMember, {"user_id": member_id}, actor=user_actor(owner_id, "owner"), org=org_id)
+
+    assert await _roles(org_id) == {owner_id: "owner", member_id: "member"}  # rolled back, promotion included
+    monkeypatch.undo()
+    async with context(actor=SYSTEM, org=None):
+        membership = await Membership.where(organization_id=org_id, user_id=member_id).first()
+        assert membership is not None
+        await current_context().session.execute(
+            update(table).where(table.c.id == membership.id).values(role="owner")
+        )
+    await run(RemoveMember, {"user_id": member_id}, actor=user_actor(owner_id, "owner"), org=org_id)  # a retry
+    assert await _roles(org_id) == {owner_id: "owner"}

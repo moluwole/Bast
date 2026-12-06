@@ -33,7 +33,7 @@ from bast.auth.actions import (
 from bast.auth.models import User
 from bast.auth.tokens import hash_token, new_opaque_token
 from bast.database.dialect import for_update
-from bast.errors import InvalidInput, NotFound, PolicyDenied
+from bast.errors import Busy, InvalidInput, NotFound, PolicyDenied
 from bast.hooks import get_hooks
 from bast.organizations.models import Invitation, Membership, Organization
 
@@ -227,6 +227,12 @@ async def _locked_membership(ctx: Context, organization_id: int, user_id: int, m
     return (await ctx.session.execute(statement)).scalars().first()
 
 
+def _owners_of(organization_id: int) -> tuple[ColumnElement[bool], ...]:
+    """The conditions that select this organization's owner memberships."""
+    table = Membership.__table__
+    return (table.c.organization_id == organization_id, table.c.role == "owner")
+
+
 async def _lock_owners(ctx: Context, organization_id: int) -> list[int]:
     """Lock every owner membership of this organization, in id order, until the action ends; their ids.
 
@@ -237,7 +243,7 @@ async def _lock_owners(ctx: Context, organization_id: int) -> list[int]:
     latest committed rows), and counts one owner fewer. `role` stays in the locking statement, so an owner
     demoted since the read is not counted."""
     table = Membership.__table__
-    scope = (table.c.organization_id == organization_id, table.c.role == "owner")
+    scope = _owners_of(organization_id)
     found = await ctx.session.execute(select(table.c.id).where(*scope).order_by(table.c.id))
     ids = list(found.scalars().all())
     locked: list[int] = []
@@ -256,9 +262,9 @@ async def _owners_left(ctx: Context, organization_id: int) -> int:
     two owners in `_lock_owners`. Its write lock serialises the deletes, though: the second waits for the
     first to commit, and its count, read after its own delete, sees both and is zero. On the databases with
     row locks the count in `_lock_owners` has already refused the second removal."""
-    table = Membership.__table__
-    scope = (table.c.organization_id == organization_id, table.c.role == "owner")
-    found = await ctx.session.execute(select(func.count()).select_from(table).where(*scope))
+    found = await ctx.session.execute(
+        select(func.count()).select_from(Membership.__table__).where(*_owners_of(organization_id))
+    )
     return found.scalar_one()
 
 
@@ -355,9 +361,9 @@ class RemoveMember(Action):
     Lock order: the owner rows are locked in id order and the target is one of them, so the owners are
     locked before the target's own row is (its role is decided from the unlocked read, then re-checked on
     the locked row). Locking the target first would let owner A lock x and wait for y while owner B locks
-    y and waits for x. A member made an owner between the two reads (no action does this today) is the
-    exception: their owners are locked after their row, and a deadlock the database detects there rolls
-    one of the two actions back."""
+    y and waits for x. A member made an owner between the two reads (no action does this today) would
+    need the owners locked after their own row, out of that order, so the removal is refused with `Busy`
+    instead: nothing is changed, and a retry reads them as an owner and takes the ordered path."""
 
     policy = "members.manage"
     requires = ("auth", "organizations")
@@ -383,8 +389,8 @@ class RemoveMember(Action):
             raise NotFound("Member not found")
         if membership.role == "owner":
             _check_may_remove_owner(ctx)
-            if owners is None:  # made an owner since the first read: lock the owners now, out of order
-                owners = await _lock_owners(ctx, organization_id)
+            if owners is None:  # made an owner since the first read; see "Lock order" above
+                raise Busy("The member changed while being removed; try again")
             if len(owners) <= 1:
                 raise _refuse_last_owner()
         await _delete_membership(ctx, membership)

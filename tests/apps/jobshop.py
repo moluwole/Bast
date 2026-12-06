@@ -36,6 +36,8 @@ class Controls:
     fail_at_row: int | None = None
     """The row the next `ChunkedImport` run fails on (once: cleared as it fails)."""
     source_fails_at: int | None = None
+    sleep_at_row: int | None = None
+    """The row a `ChunkedImport` run stops at for a minute (once: cleared as it sleeps), past its time limit."""
     """The row a `ChunkedImport` generator of rows raises on instead of giving it (once: cleared as it raises)."""
 
 
@@ -216,12 +218,14 @@ class ChunkedImport(Job):
     queue as it starts; with `queue_jobs`, each batch then queues a `RecordRun` labelled "chunk N";
     with `announce`, each batch emits "shop.chunk_started" (`chunk_started` dispatches a `RecordRun`
     for it); with `total`, it reports progress 0 of `count` before the loop. It fails (RuntimeError) on
-    row `controls.fail_at_row`, once; with `stop_after`, it leaves the loop (`break`) after that many
-    batches."""
+    row `controls.fail_at_row`, once, and stops for a minute at `controls.sleep_at_row`, once (its
+    time limit is 2 s); with `stop_after`, it leaves the loop (`break`) after that many batches; with
+    `save` False, it saves nothing (for an app without a database)."""
 
     policy = "jobs.anyone"
     retries = 2
     backoff = 5.0
+    timeout = 2.0
 
     async def handle(
         self,
@@ -233,6 +237,7 @@ class ChunkedImport(Job):
         stop_after: int | None = None,
         announce: bool = False,
         total: bool = False,
+        save: bool = True,
     ) -> None:
         if total:
             await ctx.progress(0, count)
@@ -259,6 +264,11 @@ class ChunkedImport(Job):
                 if row == controls.fail_at_row:
                     controls.fail_at_row = None
                     raise RuntimeError(f"row {row} could not be imported")
+                if row == controls.sleep_at_row:
+                    controls.sleep_at_row = None
+                    await asyncio.sleep(60)
+                if not save:
+                    continue
                 await User(email=f"row{row}@example.com", password_hash="x", name=f"Row {row}", is_active=True).save()
             if batches == stop_after:
                 break
@@ -268,6 +278,41 @@ class ChunkedImport(Job):
 async def chunk_started(payload: Any) -> None:
     """Queue a `RecordRun` labelled "handler, chunk N" (a plain after-commit handler)."""
     await RecordRun.dispatch(label=f"handler, chunk {payload['chunk']}")
+
+
+class ChunkedReader(Job):
+    """Read the users once per batch of rows 1..`count`, in a job declared read-only."""
+
+    policy = "jobs.anyone"
+    mutates = False
+
+    async def handle(self, ctx: Context, count: int = 5) -> None:
+        async for batch in ctx.chunks(list(range(1, count + 1)), size=2):
+            users = await User.query().get()
+            runs.append(Run("chunked_reader", ctx.actor, ctx.organization_id, ctx.via, {"batch": batch, "users": len(users)}))
+
+
+class ChunksInAnotherContext(Job):
+    """Save rows 1..5 while a context the job opened is current: around the whole loop (`where`
+    "around"), or only while asking for the second batch ("between")."""
+
+    policy = "jobs.anyone"
+    retries = 0
+
+    async def handle(self, ctx: Context, where: str) -> None:
+        async def save(batch: list[int]) -> None:
+            for row in batch:
+                await User(email=f"row{row}@example.com", password_hash="x", name=f"Row {row}", is_active=True).save()
+
+        if where == "around":
+            async with context(actor=ctx.actor, org=None):
+                async for batch in ctx.chunks([1, 2, 3, 4, 5], size=2):
+                    await save(batch)
+            return
+        loop = aiter(ctx.chunks([1, 2, 3, 4, 5], size=2))
+        await save(await anext(loop))
+        async with context(actor=ctx.actor, org=None):
+            await save(await anext(loop))
 
 
 class ChunkRefusals(Job):

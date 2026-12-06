@@ -2,18 +2,26 @@
 a retry resuming from the last committed chunk, one audit entry per attempt with its chunk count,
 and jobs queued in a chunk queued when that chunk commits (ClickUp 17tnw2bpq7d)."""
 
+import logging
+import sys
+from dataclasses import replace
 from typing import Any
 
 import pytest
 
-from bast._context import Context, context, system
+from bast._context import Actor, Context, context, system
 from bast.auth import User
 from bast.errors import ConfigurationError
 from bast.jobs import DeliveryLost, run_pending
 from bast.jobs.drivers.memory import MemoryDriver
+from bast.jobs.chunks import seal_checkpoint
 from bast.jobs.envelope import Envelope, JobStatus
 from bast.jobs.runtime import runtime
+from bast.organizations import Membership, Organization
+from bast.settings import configure_settings, get_settings
 from tests.jobs.conftest import SYSTEM, Build, Clock, audit_entries, both_drivers, shop
+
+TENANTS = "tests.apps.jobtenants"
 
 
 async def status_of(job_id: str) -> JobStatus:
@@ -272,3 +280,188 @@ def test_a_status_stored_before_checkpoints_existed_still_reads() -> None:
     del stored["checkpoint"]
 
     assert _load_status(json.dumps(stored)) == JobStatus.queued(envelope)
+
+
+
+# --- review round 2 -----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("where", ["around", "between"])
+async def test_a_loop_asked_for_a_batch_while_another_context_is_current_is_refused(build: Build, where: str) -> None:
+    """The rows saved would go to that context, not the job's: recording them as committed would
+    let the retry skip rows that were never committed."""
+    await build()
+    job_id = await shop().ChunksInAnotherContext.dispatch(where=where)
+
+    assert await run_pending() == 1
+
+    status = await status_of(job_id)
+    assert (status.state, status.error, status.checkpoint) == ("failed", "ConfigurationError", None)
+    [entry] = await audit_entries(via="job")
+    assert (entry.outcome, entry.error) == ("failed", "ConfigurationError")
+
+
+async def forge(job_id: str, checkpoint: Any, *, seal: str | None) -> None:
+    """Store `checkpoint` (and `seal`) in the job's status, as someone who can write to the queue could."""
+    driver = runtime().driver
+    status = await driver.get_status(job_id)
+    assert status is not None
+    await driver.set_status(replace(status, checkpoint=checkpoint, checkpoint_seal=seal))
+
+
+@both_drivers
+@pytest.mark.parametrize("seal", [None, "0" * 64])
+async def test_a_forged_checkpoint_restarts_from_the_first_row(
+    build: Build, caplog: pytest.LogCaptureFixture, seal: str | None
+) -> None:
+    await build()
+    job_id = await shop().ChunkedImport.dispatch(count=5, size=2)
+    await forge(job_id, 4, seal=seal)
+
+    with caplog.at_level(logging.WARNING, logger="bast.jobs"):
+        assert await run_pending() == 1
+
+    assert batches() == [[1, 2], [3, 4], [5]]  # no row skipped
+    assert await stored_rows() == [1, 2, 3, 4, 5]
+    assert f"chunked_import (id {job_id})" in caplog.text and "checkpoint" in caplog.text
+    status = await status_of(job_id)
+    assert (status.state, status.checkpoint) == ("succeeded", 5)
+    assert status.checkpoint_seal == seal_checkpoint(job_id, 5)
+
+
+async def test_a_checkpoint_sealed_with_a_previous_key_is_trusted(build: Build) -> None:
+    await build()
+    job_id = await shop().ChunkedImport.dispatch(count=5, size=2)
+    await forge(job_id, 2, seal=seal_checkpoint(job_id, 2))
+    old = get_settings().app_key
+    assert old is not None
+    configure_settings(
+        get_settings().model_copy(
+            update={"app_key": type(old)("a-new-app-key-for-the-rotation-at-least-32-bytes"), "app_key_previous": old}
+        )
+    )
+
+    assert await run_pending() == 1
+
+    assert batches() == [[3, 4], [5]]
+
+
+async def test_without_an_app_key_a_checkpoint_is_taken_as_stored(build: Build) -> None:
+    await build()
+    job_id = await shop().ChunkedImport.dispatch(count=5, size=2)
+    configure_settings(get_settings().model_copy(update={"app_key": None}))
+    await forge(job_id, 2, seal=None)
+
+    assert await run_pending() == 1
+
+    assert batches() == [[3, 4], [5]]
+
+
+def test_the_checkpoint_seal_is_not_in_the_public_status() -> None:
+    from bast.jobs.actions import JobStatusOut
+
+    assert {"checkpoint", "checkpoint_seal"}.isdisjoint(JobStatusOut.model_fields)
+
+
+@pytest.mark.parametrize(
+    ("checkpoint", "expected"),
+    [
+        (-2, [[1, 2], [3, 4], [5]]),
+        (True, [[1, 2], [3, 4], [5]]),
+        ("3", [[1, 2], [3, 4], [5]]),
+        (2.0, [[1, 2], [3, 4], [5]]),
+        (10**9, []),  # capped at the 5 rows: nothing left to do
+        (2, [[3, 4], [5]]),
+    ],
+)
+async def test_only_a_whole_number_checkpoint_is_used_capped_at_the_rows(
+    build: Build, checkpoint: Any, expected: list[list[int]]
+) -> None:
+    await build()
+    job_id = await shop().ChunkedImport.dispatch(count=5, size=2)
+    await forge(job_id, checkpoint, seal=seal_checkpoint(job_id, checkpoint))
+
+    assert await run_pending() == 1
+
+    assert batches() == expected
+    assert (await status_of(job_id)).state == "succeeded"
+
+
+async def test_a_write_into_another_organization_in_chunk_2_is_refused_and_chunk_1_stays(build: Build) -> None:
+    await build(["database", "auth", "organizations", "audit", "jobs"], modules=[TENANTS])
+    tenants = sys.modules[TENANTS]
+    async with context(actor=SYSTEM, org=None):
+        acme, globex = Organization(name="Acme", slug="acme"), Organization(name="Globex", slug="globex")
+        await acme.save()
+        await globex.save()
+        user = User(email="ada@x.io", password_hash="x", name="Ada", is_active=True)
+        await user.save()
+        await Membership(user_id=user.id, organization_id=acme.id, role="editor").save()
+    ada = Actor(type="user", id=str(user.id), roles=frozenset({"editor"}))
+    async with context(actor=ada, org=acme.id):
+        job_id = await tenants.ChunkedParcels.dispatch(other=globex.id)
+
+    assert await run_pending() == 1
+
+    status = await status_of(job_id)
+    assert (status.state, status.error, status.checkpoint) == ("denied", "PolicyDenied", 2)
+    async with context(actor=SYSTEM, org=acme.id):
+        assert sorted(p.label for p in await tenants.Parcel.query().get()) == ["row 1", "row 2"]
+    async with context(actor=SYSTEM, org=globex.id):
+        assert await tenants.Parcel.query().get() == []
+
+
+async def test_a_read_only_job_can_loop_in_chunks(build: Build) -> None:
+    await build()
+    job_id = await shop().ChunkedReader.dispatch(count=5)
+
+    assert await run_pending() == 1
+
+    assert [run.inputs["batch"] for run in shop().runs if run.job == "chunked_reader"] == [[1, 2], [3, 4], [5]]
+    status = await status_of(job_id)
+    assert (status.state, status.checkpoint) == ("succeeded", 5)
+    assert await audit_entries(via="job") == []  # a read-only action's success is not audited, chunked or not
+
+
+async def test_a_time_limit_hit_mid_chunk_resumes_from_the_checkpoint(build: Build, clock: Clock) -> None:
+    await build()
+    shop().controls.sleep_at_row = 3
+    job_id = await shop().ChunkedImport.dispatch(count=5, size=2)
+    assert await run_pending() == 1
+    status = await status_of(job_id)
+    assert (status.state, status.error, status.checkpoint) == ("retrying", "TimeoutError", 2)
+    assert await stored_rows() == [1, 2]
+    clock.advance(5)
+
+    assert await run_pending() == 1
+
+    assert await stored_rows() == [1, 2, 3, 4, 5]
+    assert batches() == [[1, 2], [3, 4], [3, 4], [5]]
+
+
+async def test_a_chunked_job_in_an_app_without_a_database(build: Build, clock: Clock) -> None:
+    await build(["jobs"])
+    shop().controls.fail_at_row = 4
+    job_id = await shop().ChunkedImport.dispatch(count=5, size=2, save=False)
+    assert await run_pending() == 1
+    assert (await status_of(job_id)).checkpoint == 2  # nothing to commit, the checkpoint still works
+    clock.advance(5)
+
+    assert await run_pending() == 1
+
+    assert batches() == [[1, 2], [3, 4], [3, 4], [5]]
+    assert (await status_of(job_id)).state == "succeeded"
+
+
+@pytest.mark.parametrize(("count", "expected", "chunks"), [(0, [], 0), (3, [[1, 2, 3]], 1)])
+async def test_no_rows_and_a_size_beyond_the_rows(build: Build, count: int, expected: list[list[int]], chunks: int) -> None:
+    await build()
+    job_id = await shop().ChunkedImport.dispatch(count=count, size=10)
+
+    assert await run_pending() == 1
+
+    assert batches() == expected
+    status = await status_of(job_id)
+    assert (status.state, status.checkpoint) == ("succeeded", count or None)
+    [entry] = await audit_entries(via="job")
+    assert (entry.outcome, entry.chunks) == ("succeeded", chunks)

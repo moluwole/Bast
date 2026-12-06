@@ -119,8 +119,9 @@ async def build(tmp_path: Path, fresh_process: None, clock: Clock, queue_driver:
                 assert isinstance(memory, MemoryDriver)
                 memory.clock = clock
             runtimes.append(jobs)
-        async with app.database.engine.begin() as conn:
-            await conn.run_sync(registry.metadata.create_all)
+        if "database" in app.features:
+            async with app.database.engine.begin() as conn:
+                await conn.run_sync(registry.metadata.create_all)
         return app
 
     runtimes: list[JobsRuntime] = []
@@ -130,6 +131,8 @@ async def build(tmp_path: Path, fresh_process: None, clock: Clock, queue_driver:
         for jobs in runtimes:
             await jobs.close()
         for app in apps:
+            if "database" not in app.features:
+                continue
             async with app.database.engine.begin() as conn:
                 await conn.run_sync(registry.metadata.drop_all)
             await app.database.engine.dispose()

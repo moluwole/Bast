@@ -75,7 +75,7 @@ class Context:
     _session: "AsyncSession | None" = field(default=None, repr=False)
     # Framework-internal state for a job's chunked loop (see `bast.jobs.chunks`): `job_run` is set by
     # the pipeline, `chunks_committed` by the loop.
-    job_run: bool = field(default=False, repr=False)
+    job_run: bool = field(default=False, init=False, repr=False)
     """This is a queued job's own context (the pipeline's run of it): the only one `chunks` runs in."""
     chunks_committed: int | None = field(default=None, repr=False)
     """Committed chunks of the running job's `chunks` loop; None if it never started one."""
@@ -132,8 +132,9 @@ class Context:
         own commit. If another worker has meanwhile taken the job, the loop raises
         `bast.jobs.DeliveryLost`.
 
-        Only a running job's own context can, and only once per attempt; a `size` that is not a
-        positive int (a bool included) is refused too: ConfigurationError, for each."""
+        Only a running job's own context can, only while it is the current context (not inside a
+        `bast.context()` the job opened), and only once per attempt; a `size` that is not a positive
+        int (a bool included) is refused too: ConfigurationError, for each."""
         from bast.hooks import get_hooks  # bast.hooks imports this module
 
         runtime = get_hooks().jobs

@@ -6,14 +6,16 @@ loop asks for the next batch (or ends) after the job handled one, that chunk is 
 1. the job's transaction is committed (`SessionProvider.commit`; nothing to commit without a
    session provider): everything the job wrote so far, work before the loop included, stays
    committed if the job later fails;
-2. the events emitted so far are dispatched and cleared, outside the job's context, exactly as after
+2. the context's `chunks_committed` goes up by one (the attempt's audit entry carries it), at once,
+   so a time limit while the events are dispatched still counts the committed chunk;
+3. the events emitted so far are dispatched and cleared, outside the job's context, exactly as after
    the job's own commit: a job queued inside the chunk is queued now, and a handler that dispatches
    a job, sends mail or writes does so on its own, never inside the job's next chunk;
-3. the context's `chunks_committed` goes up by one (the attempt's audit entry carries it);
 4. the job's status is written, fenced on the delivery: `checkpoint` and `done` = the rows committed
-   in total, `total` = `len(rows)` when `rows` is sized, else the total the status already has (one
-   the job reported with `ctx.progress`, or None). If the write is refused, another worker now holds
-   the job: the loop raises `DeliveryLost` rather than race it.
+   in total, with the checkpoint's seal (`seal_checkpoint`), `total` = `len(rows)` when `rows` is
+   sized, else the total the status already has (one the job reported with `ctx.progress`, or None).
+   If the write is refused, another worker now holds the job: the loop raises `DeliveryLost` rather
+   than race it.
 
 Events go before the checkpoint: a worker that dies between them runs the chunk again on the retry
 (its queued jobs twice) rather than losing them. A job left with `break` leaves that batch to the
@@ -21,26 +23,91 @@ job's own final commit, and does not count it as a chunk; an error in the body r
 chunk not yet committed.
 
 A retry (and `jobs:retry` of a parked job) resumes: the loop skips the `checkpoint` rows already
-committed, slicing a sequence and advancing any other iterable. So the job must give the same rows
-in the same order on every attempt.
+committed, by index for a sequence (no copy, no walk over the skipped rows) and by advancing any other
+iterable (which reads the skipped rows again). So the job must give the same rows in the same order
+on every attempt.
 
-Refused (ConfigurationError): a `size` that is not a positive int (a bool included), a loop
+The checkpoint lives in the job's status, beside the queue, unsigned like the rest of it; so it is
+sealed (`seal_checkpoint`: HMAC with a key derived from APP_KEY for it alone, over the job id and the
+checkpoint). With APP_KEY set, a checkpoint whose seal is missing or made with no configured key
+(APP_KEY, APP_KEY_NEXT, APP_KEY_PREVIOUS) is not used: the loop starts from the first row, and logs a
+warning naming the job only. Without APP_KEY nothing is sealed, and the checkpoint is used as stored,
+the same trust as unsigned envelopes. Either way only a whole number (not a bool) of 0 or more is used,
+capped at `len(rows)` when the rows are sized; anything else starts from the first row.
+
+Refused (ConfigurationError): a `size` that is not a positive int (a bool included); a loop
 anywhere but a running job's own context (the one the pipeline opened for it: not a `bast.context()`
-opened inside the job, whatever its `via`), and a second loop in one attempt (a checkpoint is one
-offset into one sequence of rows).
+opened inside the job, whatever its `via`); asking for a batch while another context is current (a
+`bast.context()` the job opened around the loop, or around one `anext`: the rows saved would go to
+that context, not the one the loop commits, and a retry would skip them); and a second loop in one
+attempt (a checkpoint is one offset into one sequence of rows).
 """
 
+import hashlib
+import hmac
+import json
+import logging
 from collections.abc import AsyncIterable, AsyncIterator, Iterable, Iterator, Sequence, Sized
 from dataclasses import replace
 from itertools import islice
+from typing import Final
 
-from bast._context import Context, outside_context
-from bast.errors import ConfigurationError
+from bast._context import Context, current_context, outside_context
+from bast.errors import ConfigurationError, MissingContextError
 from bast.events import dispatch
 from bast.hooks import get_hooks
 from bast.jobs.drivers import QueueDriver
-from bast.jobs.envelope import Envelope
+from bast.jobs.envelope import Envelope, JobStatus
 from bast.jobs.runtime import status_of
+from bast.keys import candidate_keys, derived_key
+
+logger = logging.getLogger("bast.jobs")
+
+_SEAL_LABEL: Final = b"bast.jobs.checkpoint"
+
+
+def seal_checkpoint(job_id: str, checkpoint: object) -> str | None:
+    """The seal stored beside a job's `checkpoint`: HMAC-SHA256 over `[job_id, checkpoint]` (canonical
+    JSON) with a key derived from APP_KEY for this purpose alone; None without APP_KEY."""
+    key = derived_key(_SEAL_LABEL)
+    return None if key is None else _seal(job_id, checkpoint, key)
+
+
+def _seal(job_id: str, checkpoint: object, key: bytes) -> str:
+    message = json.dumps([job_id, checkpoint], separators=(",", ":")).encode()
+    return hmac.new(key, message, hashlib.sha256).hexdigest()
+
+
+def _sealed(status: JobStatus) -> bool:
+    """Whether the status's checkpoint carries a seal made with any configured key (APP_KEY,
+    APP_KEY_NEXT, an APP_KEY_PREVIOUS entry); always true without APP_KEY (nothing is sealed then)."""
+    candidates = candidate_keys(_SEAL_LABEL)
+    if not candidates:
+        return True
+    seal = status.checkpoint_seal
+    if not isinstance(seal, str):
+        return False
+    try:
+        return any(hmac.compare_digest(seal, _seal(status.id, status.checkpoint, key)) for key in candidates)
+    except (TypeError, ValueError):  # a value JSON cannot encode, or a seal that is not ASCII
+        return False
+
+
+def resume_at(status: JobStatus, total: int | None) -> int:
+    """Where a loop resumes: the stored `checkpoint` when it is sealed (see `seal_checkpoint`) and a
+    whole number, not a bool, of 0 or more, at most `total` when the rows are sized; else 0 (a
+    checkpoint that is not sealed, or not such a number, is logged as a warning naming the job only)."""
+    checkpoint = status.checkpoint
+    if checkpoint is None:
+        return 0
+    usable = isinstance(checkpoint, int) and not isinstance(checkpoint, bool) and checkpoint >= 0  # pyright: ignore[reportUnnecessaryIsInstance]
+    if not usable or not _sealed(status):
+        logger.warning(
+            "Job %s (id %s): its stored checkpoint is not one this app wrote; the loop starts from the first row",
+            status.name, status.id,
+        )  # fmt: skip
+        return 0
+    return checkpoint if total is None else min(checkpoint, total)
 
 
 class DeliveryLost(Exception):
@@ -60,12 +127,26 @@ def open_loop[T](
         raise ConfigurationError(f"chunks needs a size that is a positive whole number, not {size!r}")
     if not ctx.job_run:
         raise ConfigurationError("chunks is only available inside a running job, in the job's own context")
+    _check_current(ctx)
     if ctx.chunks_committed is not None:
         raise ConfigurationError(
             "a job runs one chunks loop per attempt: its checkpoint is one offset into one set of rows"
         )
     ctx.chunks_committed = 0
     return _Loop(ctx, driver, envelope, rows, size)
+
+
+def _check_current(ctx: Context) -> None:
+    """ConfigurationError unless `ctx` is the current context: with a context the job opened current,
+    the rows it saves would not be the ones the loop commits, and a retry would skip them."""
+    try:
+        current = current_context()
+    except MissingContextError:
+        current = None
+    if current is not ctx:
+        raise ConfigurationError(
+            "chunks runs only while the job's own context is current: a context the job opened is current here"
+        )
 
 
 class _Loop[T]:
@@ -96,6 +177,7 @@ class _Loop[T]:
         return self
 
     async def __anext__(self) -> list[T]:
+        _check_current(self._ctx)
         if self._handed:
             await self._commit()
         if not self._started:
@@ -110,7 +192,7 @@ class _Loop[T]:
         """Skip the rows an earlier attempt committed (the stored status's `checkpoint`)."""
         self._started = True
         status = await status_of(self._driver, self._envelope)
-        skip = status.checkpoint or 0
+        skip = resume_at(status, self._total)
         self._committed_rows = skip
         rows = self._rows
         if isinstance(rows, AsyncIterable):
@@ -121,7 +203,8 @@ class _Loop[T]:
                 except StopAsyncIteration:
                     break
         elif isinstance(rows, Sequence):
-            self._sync = iter(rows[skip:])
+            # An index walk: no copy of the rows, and no walk over the ones skipped.
+            self._sync = iter(rows) if skip == 0 else (rows[i] for i in range(skip, len(rows)))
         else:
             self._sync = iter(rows)
             for _ in islice(self._sync, skip):
@@ -145,17 +228,25 @@ class _Loop[T]:
         provider = get_hooks().session
         if provider is not None and ctx.has_session:
             await provider.commit(ctx)
+        # Counted as soon as it is committed: a time limit while its events are dispatched still counts it.
+        ctx.chunks_committed = (ctx.chunks_committed or 0) + 1
         events = list(ctx.pending_events)
         with outside_context():  # as after the job's own commit: a handler never runs in the job's context
             await dispatch(events)
         # In place: the pipeline holds this list for the job's final dispatch.
         del ctx.pending_events[: len(events)]
-        ctx.chunks_committed = (ctx.chunks_committed or 0) + 1
         self._committed_rows += self._handed
         self._handed = 0
         status = await status_of(self._driver, self._envelope)
         total = status.total if self._total is None else self._total
-        written = replace(status, state="running", done=self._committed_rows, total=total, checkpoint=self._committed_rows)
+        written = replace(
+            status,
+            state="running",
+            done=self._committed_rows,
+            total=total,
+            checkpoint=self._committed_rows,
+            checkpoint_seal=seal_checkpoint(self._envelope.job_id, self._committed_rows),
+        )
         if not await self._driver.update_status(self._envelope, written):
             raise DeliveryLost(f"job {self._envelope.name} (id {self._envelope.job_id}) is now run by another worker")
 

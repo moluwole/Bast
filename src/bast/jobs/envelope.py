@@ -165,6 +165,9 @@ class JobStatus:
     checkpoint: int | None = None
     """The rows a chunked loop (`Context.chunks`) has committed in total, where a retry resumes; None
     if none has. Kept for the job, not shown in the public status (`done` shows the same count)."""
+    checkpoint_seal: str | None = None
+    """HMAC of `checkpoint` with a key derived from APP_KEY (`bast.jobs.chunks.seal_checkpoint`): a
+    checkpoint someone wrote to the queue without the key is not trusted. Never shown either."""
 
     @classmethod
     def queued(cls, envelope: Envelope) -> "JobStatus":

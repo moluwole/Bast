@@ -943,6 +943,8 @@ async def test_a_pass_cancelled_during_the_cleanup_grace_still_holds_the_read(
         return []
 
     monkeypatch.setattr(scheduler, "_organization_page", hang_then_slow_cleanup)
+    # Another test's read may still be cleaning up: only this test's read is looked at.
+    held_before = set(scheduler._abandoned)  # pyright: ignore[reportPrivateUsage]
     task = asyncio.create_task(
         run_due([entry(per_organization=True)], since=epoch(2026, 12, 7, 2, 59), until=epoch(2026, 12, 7, 3, 0), budget=0.1)
     )
@@ -950,9 +952,9 @@ async def test_a_pass_cancelled_during_the_cleanup_grace_still_holds_the_read(
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    [read] = scheduler._abandoned  # pyright: ignore[reportPrivateUsage]
+    [read] = scheduler._abandoned - held_before  # pyright: ignore[reportPrivateUsage]
     assert not read.done()
     release.set()
     await asyncio.wait_for(asyncio.wait({read}), timeout=5)
     await asyncio.sleep(0)  # its done-callback runs
-    assert not scheduler._abandoned  # pyright: ignore[reportPrivateUsage]
+    assert read not in scheduler._abandoned  # pyright: ignore[reportPrivateUsage]

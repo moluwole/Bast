@@ -66,7 +66,10 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
 - A policy sees the first record parameter only. Further record parameters are scoped and
   organization-filtered, but not policy-checked.
 - Events are in process and at most once: a crash between the commit and the dispatch loses them, and a
-  failing handler is logged and swallowed.
+  failing handler is logged and swallowed. A handler registered with `queued=True` runs as a job when
+  `jobs` is on, but the event is still lost if the process crashes after the commit and before the queue
+  write (there is no outbox), queued handlers have no ordering, and only `ctx.emit` reaches them
+  ([durable handlers](features/events.md#durable-handlers)).
 
 ## Auth
 

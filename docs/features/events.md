@@ -6,8 +6,10 @@ change without putting the reaction inside the action: send a notification mail,
 a cache.
 
 Events are part of the kernel, not a [feature](index.md): there is nothing to turn on, they need no
-database and no broker, and an event nobody listens to costs nothing. They are in-process only:
-handlers run in the same process that ran the action.
+database and no broker, and an event nobody listens to costs nothing. A plain handler runs in the same
+process that ran the action, and is lost if that process stops first. For a reaction that must not be
+lost, register a [durable handler](#durable-handlers): with the `jobs` feature on, it runs as its
+own job, with retries and a status.
 
 ## A basic example
 
@@ -74,12 +76,17 @@ What follows from that:
 - **Failures are logged and swallowed.** A handler that raises is logged on the `bast.events` logger
   at ERROR with its traceback (`Event handler NAME failed for 'order.approved'`). The action's
   result is not changed, the committed data stays, and the other handlers still run.
-- **No context in a handler.** Handlers run after the action's context has closed. There is no
+- **No context in a plain handler.** Handlers run after the action's context has closed. There is no
   actor, no organization and no database session: the database `ctx` of the action is gone, and
-  `bast.context()` is not open. A handler that needs the database opens its own (below).
+  `bast.context()` is not open. A handler that needs the database opens its own (below), or is
+  registered as a [durable handler](#durable-handlers), which is given a context.
 - **The payload is whatever you passed.** If it is a model instance, it comes from a closed session:
   its fields are loaded, its relationships are not (reading one raises `RelationNotLoaded`). Emit
   plain values or ids when a handler needs more.
+
+Handlers registered with `queued=True` take a different path after the commit: each one is queued as
+a job, or run in its own context when `jobs` is off. See [Durable handlers](#durable-handlers). Plain
+handlers are not affected.
 
 ## Advanced use
 
@@ -103,6 +110,93 @@ async def stamp_approval(order) -> None:
 `bast.context` commits on a clean exit, rolls back on an error, and records one audit entry if
 anything was written. See [scripts and seeds](../how-to/scripts-and-seeds.md) for the same call used
 outside handlers. Take `org` from the payload your own code built, never from client input.
+
+### Durable handlers
+
+Register a handler with `queued=True` when the reaction must not be lost. The handler takes a context
+and the payload:
+
+```python
+# handlers.py
+from bast import Context, on
+
+
+@on("order.approved", queued=True)
+async def send_receipt(ctx: Context, payload: dict) -> None:
+    ...  # runs with a context: read and write records, dispatch jobs
+```
+
+Options, all of which need `queued=True`:
+
+| Option | Default | Meaning |
+|---|---|---|
+| `queue` | `"events"` | the queue the job goes to |
+| `retries` | `3` | how many times a failed attempt is retried |
+| `backoff` | `5.0` | seconds to wait between retries |
+| `timeout` | `300.0` | seconds before an attempt is cancelled |
+| `job_name` | `event.<event>.<function name>` | the job's name, in the audit log and the job status |
+
+Passing an option without `queued=True` is a `ConfigurationError`, and so is a bad value (see
+[Common errors](#common-errors)). A plain handler and a queued handler can listen to the same event.
+
+**With `jobs` on**, `ctx.emit` raises one internal event for each queued handler. After the commit,
+each is queued as its own job:
+
+- Nothing is queued before the commit, and nothing on a rollback.
+- Each handler is its own job. It retries on its own, is parked when it keeps failing, has a status, and
+  is audited for every attempt. One handler failing does not touch the others.
+- The job runs as the user who raised the event, in that user's organization. If that user has been
+  deactivated by the time it runs, the job is parked as `denied` and the handler is not called.
+- A job is delivered at least once, so write the handler to be safe to run twice.
+
+**With `jobs` off**, the handler runs in-process after the commit, once, in a context opened as the
+emitter, in the emitter's organization. A failure is logged on the `bast.events` logger and swallowed,
+as for a plain handler, and is not retried. If the handler writes, its context records one audit entry
+under the handler's job name.
+
+#### The payload
+
+A queued handler's payload is encoded when `ctx.emit` runs, inside the action:
+
+- **A saved model** is stored as `{"model": "Order", "id": 7}`. Its field values are never copied. The
+  handler gets that record loaded fresh in its own context, under that organization's tenancy. It is
+  never the instance you emitted, so changes you left unsaved are not seen, and its relationships can
+  be loaded with `await payload.related(name)`.
+- **Anything else must be plain JSON**: strings, numbers, booleans, `None`, lists, and dicts with
+  string keys. No tuples (use a list), no enum members (emit `.value`), no `NaN` or infinity, and
+  nothing nested too deeply. A model inside a list or dict is refused too: emit its id.
+- **A payload that is refused** raises `ConfigurationError` from `ctx.emit`. That fails the action and
+  rolls it back, so a bad payload is found in the action, not later. The message names the event and the
+  kind of value, never the value. An event with no queued handler is not encoded or checked.
+- **Hidden fields** (a user's password hash, say) never reach the queue, the job status or the audit
+  log: a model payload carries only its name and id.
+
+```python
+@on("order.approved", queued=True)
+async def send_receipt(ctx: Context, order: Order) -> None:
+    customer = await order.related("customer")
+    ...
+```
+
+Emit with `ctx.emit("order.approved", order)` for a saved `order`. The handler's `order` is a fresh copy.
+
+#### When the record has gone
+
+If the record was deleted before the job ran, or belongs to another organization, the job is parked as
+`failed` with `NotFound`. It is not retried, and the handler is not called. So for a deletion event,
+emit the id (`{"id": order.id}`), not the model.
+
+#### The worker must import the handler
+
+The job exists in a process only if the handler's module was imported there. List it in
+`Bast(modules=[...])` for the worker as well as the web process. If a worker did not import it, the job
+is parked as `failed` with `ConfigurationError` before any attempt, and no audit entry is written.
+
+#### Testing
+
+`bast.testing.captured_events()` also records the internal `bast.events.queued` entries when an event
+has queued handlers: one per handler, after the event itself. Their payloads are internal, so assert on
+your own event name. See [testing audit and events](../testing/audit-and-events.md#events).
 
 ### A job from a handler
 
@@ -144,6 +238,11 @@ when tests reset the handler registry.
 - **Handlers hold no rights.** There is no actor in a handler, so nothing checks a policy for you.
   A handler that opens `bast.context(actor=bast.system(...))` acts with a system actor, which holds
   every role. Choose the actor on purpose, and never build `org` from request input.
+- **A queued payload is stored in the queue.** It is a job input: signed when `APP_KEY` is set, not
+  encrypted. Keep secrets (tokens, passwords) out of JSON payloads. A model payload holds only its id.
+- **A queued handler runs as the user who raised the event**, with that user's roles and organization,
+  and a user deactivated since gets the job parked as `denied`. Its policy check is allow-all because
+  only code queues it.
 - **Do not trust the payload's secrets to the log.** A failing handler is logged with its traceback,
   and a traceback can show values. Keep tokens and passwords out of event payloads.
 - **The audit entry does not record events.** The audit log records the action, not what its
@@ -154,11 +253,18 @@ when tests reset the handler registry.
 - **In-process, no broker.** Events do not cross processes. A handler runs in the process that
   handled the request (or the worker, for an event raised in a job). Another worker or host never
   sees it.
-- **At most once, no retry.** A handler that fails is not retried. If the process stops after the
+- **At most once, no retry, for plain handlers.** A handler that fails is not retried. If the process stops after the
   commit and before the handlers have run, the events are lost. For work that must happen, queue a
-  [job](jobs.md): jobs are stored, retried and delivered at least once.
+  [job](jobs.md): jobs are stored, retried and delivered at least once. A [durable handler](#durable-handlers) gives
+  you that without writing the job yourself.
 - **Handlers run one at a time**, before the action returns. There is no concurrency, and the
   action's `timeout` does not cover them: it ends when the action commits.
+- **Durable handlers can still lose an event.** If the process stops after the commit and before the
+  queue write, the event is lost. There is no outbox, the same as `Job.dispatch`.
+- **No ordering for queued handlers.** There is no order between queued handlers, or between them and
+  plain handlers.
+- **Only `ctx.emit` reaches queued handlers.** A direct `bast.events.dispatch` call runs plain handlers
+  only.
 - **Async only.** Registering a plain function fails when the module is imported with
   `ConfigurationError: Event handler for 'x' must be an async function`.
 - **No wildcard names, no unsubscribe.** A name matches exactly. There is no API to remove a handler.
@@ -171,6 +277,17 @@ when tests reset the handler registry.
 |---|---|---|
 | `ConfigurationError: Event handler for 'order.approved' must be an async function` | the handler is a plain `def` | make it `async def` |
 | `Event handler NAME failed for 'order.approved'` in the log (with a traceback) | the handler raised | fix the handler; the action had already committed |
+| `ConfigurationError: on('order.approved'): queue, retries need queued=True` | options passed to a plain `@on` | add `queued=True`, or drop the options |
+| `ConfigurationError: on('order.approved', queued=True): retries must be an integer, 0 or more, not -1` | a bad option; the same form for `queue` and `job_name` (must not be empty), `backoff` (finite, 0 or more) and `timeout` (finite, above 0) | pass a valid value |
+| `ConfigurationError: A queued handler for 'order.approved' must take (ctx, payload)` | the handler does not take exactly two positional arguments | `async def handler(ctx, payload)` |
+| `ConfigurationError: A job named 'event.order.approved.send_receipt' is already registered: pass a distinct job_name= to on('order.approved', queued=True)` | two handlers with the same function name for one event, or a clashing job name | pass `job_name=` |
+| `ConfigurationError: The job name '...' is 201 characters; at most 200: pass a shorter job_name=` | the generated name is too long | pass a shorter `job_name=` |
+| `ConfigurationError: the payload of event 'order.approved' cannot be queued: it holds a tuple (use a list). A queued handler's payload is a saved model or plain JSON` | `ctx.emit` was given a payload JSON cannot carry (tuple, set, datetime, enum member, non-string key, `NaN`, a nested model, a circular reference) | emit a saved model, or plain JSON |
+| `ConfigurationError: the payload of event 'order.approved' is an unsaved Order: save it before emitting` | an unsaved model was emitted | `await order.save()` first |
+| `ConfigurationError: the payload of event 'order.approved' cannot be queued: it is nested too deeply` | the payload is nested too deeply | flatten it |
+| a job parked `failed` with `NotFound` | the record was deleted (or is in another organization) before the job ran | emit an id for deletion events |
+| a job parked `failed` with `ConfigurationError`, no audit entry, no attempts | the worker did not import the handler's module | list the module in `Bast(modules=[...])` for the worker |
+| a job parked `denied` | the user who raised the event was deactivated before the job ran | expected: the handler was not called |
 | `MissingContextError`: "No active Bast context; wrap the call in `async with context(...)`" | the handler queried or saved a record with no context open | open `bast.context(...)` in the handler |
 | `RelationNotLoaded`: "Relations are not loaded implicitly; use `await obj.related(name)`" | the handler read a relationship on a model payload | emit the values or ids the handler needs, or open a context and call `await obj.related(name)` |
 

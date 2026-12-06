@@ -90,6 +90,12 @@ make them durable, because durable delivery is what a job is. The two guarantees
 an event is cheap and may be lost, a job is recorded and may repeat. Pick the one whose failure you can
 live with ([transactions and events](transactions-and-events.md#events-and-jobs)).
 
+**The opt-in.** A handler registered with `@on(name, queued=True)` is durable: with `jobs` on, it runs
+as its own job (retried, parked, audited), so a reaction that must happen does not need a hand-written
+job. Plain handlers stay at most once, and nothing changes for them. A durable handler is still lost if the
+process crashes between the commit and the queue write, because Bast has no outbox
+([transactions and events](transactions-and-events.md#durable-handlers)).
+
 ## Why the audit entry is a second write
 
 The entry is written after the action's transaction ends. It does not compete with the action for locks,

@@ -121,6 +121,27 @@ What that means:
 - **Events are at most once.** If the process dies between the commit and the dispatch, or a handler
   is cancelled, the event is never delivered. Nothing records that it was pending.
 
+### Durable handlers
+
+`@on(name, queued=True)` registers a handler that is meant to survive the process. `ctx.emit` encodes the
+payload at once (a saved model as its name and id, anything else as plain JSON) and appends one internal
+event, `bast.events.queued`, for each queued handler, after the event itself. A payload that cannot be
+encoded raises `ConfigurationError` in the action, so the action rolls back.
+
+After the commit, the built-in handler of that internal event takes over:
+
+- **With `jobs` on**, it queues the handler's job as the emitter, in the emitter's organization. The job
+  is audited per attempt, retried, and parked when it keeps failing. The worker decodes the payload and
+  reloads a model by id in the job's context, so a record deleted in between parks the job as `failed`
+  (`NotFound`) without calling the handler.
+- **With `jobs` off**, it runs the handler in-process, once, in a context opened as the emitter. A
+  failure is logged and swallowed.
+
+The gap is the same as for any job: a crash after the commit and before the queue write loses the event.
+There is no outbox. Queued handlers have no ordering between them, or with plain handlers, and a direct
+`bast.events.dispatch` call does not reach them: only `ctx.emit` does. See
+[durable handlers](../features/events.md#durable-handlers).
+
 ### Events and jobs
 
 Jobs are queued the same way: a handler registered by the `jobs` feature, run in the after-commit
@@ -135,6 +156,9 @@ job. The delivery of the job once queued is at least once.
 | Survives a crash after commit | No | No, if the crash is before the queue write |
 | Retries | None | Per the job's `retries` and backoff |
 | Visible state | None | Status, kept for `JOB_STATUS_RETENTION` seconds |
+
+A [durable handler](#durable-handlers) is an event whose handler runs as a job, so it follows the job
+column.
 
 Choose an event for a light, loss-tolerant reaction (cache warm-up, a log line). Choose a job for work
 that must happen, and write it to be safe to run twice.

@@ -278,6 +278,11 @@ def on(
     With `queued=True` the handler is `async def handler(ctx, payload)` and runs as its own
     job (named `event.<name>.<function name>`, or `job_name`) on `queue`, with `retries`,
     `backoff` and `timeout` (see `bast.jobs.job.Job`). Those options need `queued=True`.
+
+    With `jobs` on the job is queued after the commit, as the user who raised the event; with `jobs`
+    off the handler runs in-process after the commit, once, in a context opened as that user, and a
+    failure is logged and swallowed. Its payload is a saved model (reloaded fresh by id; NotFound if it
+    is gone) or plain JSON. The worker must import the handler's module.
     """
     given = {
         key: value

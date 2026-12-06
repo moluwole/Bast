@@ -95,7 +95,8 @@ class Context:
         and not at all if it rolls back.
 
         A handler registered with `on(name, queued=True)` gets the payload encoded now, so a payload
-        it cannot carry (see `bast.events.encode_payload`) is a ConfigurationError here, inside the action.
+        it cannot carry (see `bast.events.encode_payload`) is a ConfigurationError here, which fails and
+        rolls back the action. Queued handlers run as this context's actor, in its organization.
         """
         from bast.events import deliveries
 

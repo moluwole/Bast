@@ -14,6 +14,8 @@ publication reaches only connections in the organization it was published in.
 """
 
 import re
+from collections.abc import Generator
+from contextlib import contextmanager
 from typing import Any, Final
 
 import orjson
@@ -65,6 +67,17 @@ def channel(name: str, *, policy: str) -> None:
     if declared is not None and declared != policy:
         raise ConfigurationError(f"Channel {name!r} is already declared, with policy {declared!r}")
     _topics[name] = policy
+
+
+@contextmanager
+def _registry_snapshot() -> Generator[None]:
+    """Restore the declared topics on exit (test isolation, as `bast.policies._registry_snapshot`)."""
+    saved = dict(_topics)
+    try:
+        yield
+    finally:
+        _topics.clear()
+        _topics.update(saved)
 
 
 def topic_policy(name: str) -> str | None:

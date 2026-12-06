@@ -119,7 +119,7 @@ Every feature or how-to page ends with "Related" or "Next" links.
 - Plain, short, active English. Explain a term the first time you use it. Say why, not only how.
 - Direct and concrete. No marketing, no filler, no "simply", "just" or "easily", no emoji.
 - Sentence-case headings, short. One H1 per page.
-- Use the site's words: **action**, **door** (REST, GraphQL, internal, jobs), **pipeline**,
+- Use the site's words: **action**, **door** (REST, GraphQL, MCP, WebSocket, internal, jobs), **pipeline**,
   **policy**, **scope**, **actor**, **context**, **feature** (not "module" or "plugin"),
   **organization**, **disk**, **mailer** and **transport**, **job**, **worker** and **scheduler**.
 - Name GraphQL fields in camelCase.

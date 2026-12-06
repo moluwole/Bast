@@ -18,6 +18,7 @@ import pytest
 from pydantic import SecretStr
 
 from bast import Settings, actions, events, policies
+from bast.realtime import channels
 from bast.database import engine as bast_db
 from bast import settings as settings_module
 from bast.models import registry as models_registry
@@ -66,7 +67,9 @@ def shop() -> Iterator[ModuleType]:
         actions._registry_snapshot(),  # pyright: ignore[reportPrivateUsage]
         policies._registry_snapshot(),  # pyright: ignore[reportPrivateUsage]
         events._registry_snapshot(),  # pyright: ignore[reportPrivateUsage]
+        channels._registry_snapshot(),  # pyright: ignore[reportPrivateUsage]
     ):
+        channels._topics.clear()  # pyright: ignore[reportPrivateUsage]
         for name, spec in list(actions.registry.items()):
             if not _framework_action(spec):
                 del actions.registry[name]
@@ -80,7 +83,7 @@ def shop() -> Iterator[ModuleType]:
 
         # Importing the app module builds its module-level `app` from the settings: give it some.
         saved_settings = settings_module._settings  # pyright: ignore[reportPrivateUsage]
-        settings_module.configure_settings(Settings(database_url="sqlite+aiosqlite://", app_key=SECRET, queue_driver="memory", mail_mailer="memory"))
+        settings_module.configure_settings(Settings(database_url="sqlite+aiosqlite://", app_key=SECRET, queue_driver="memory", realtime_broker="memory", mail_mailer="memory"))
         _forget_shop_modules()
         try:
             import examples.shop.app as shop_app

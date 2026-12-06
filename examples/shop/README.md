@@ -26,6 +26,7 @@ pip install -e ".[sqlite,auth,jobs,mcp]"     # from the repository root
 export DATABASE_URL=sqlite+aiosqlite:///shop.db
 export APP_KEY=change-me-to-at-least-32-random-bytes
 export QUEUE_DRIVER=memory                # or redis with REDIS_URL: see Background jobs below
+export REALTIME_BROKER=memory             # the WebSocket door, one process; redis with REDIS_URL for more
 export APP_MODULE=examples.shop.app:app
 panther migration:create -m initial
 panther migration:run

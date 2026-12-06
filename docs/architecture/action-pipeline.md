@@ -1,7 +1,7 @@
 # The action pipeline
 
 Every action runs through one function, `run_action`, in
-[`pipeline.py`](https://github.com/moluwole/Bast/blob/main/src/bast/pipeline.py). REST, GraphQL and
+[`pipeline.py`](https://github.com/moluwole/Bast/blob/main/src/bast/pipeline.py). REST, GraphQL, MCP, the WebSocket door and
 jobs all call it. The order of the steps is fixed, and so is what each failure does. This page lists
 both.
 
@@ -238,6 +238,7 @@ points](extension-points.md#internal-may-change)). Facts that matter when you re
 | `job` | The job runner, for each attempt |
 | `internal` | Code that opens `bast.context(...)` itself, and Bast's own caller lookups for auth and organizations |
 | `tool` | The MCP tool door ([`mcp` feature](../features/mcp.md)) |
+| `websocket` | The WebSocket door ([`realtime` feature](../features/realtime.md)), for each `call` message |
 
 ## Consequences
 

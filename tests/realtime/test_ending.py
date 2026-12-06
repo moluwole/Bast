@@ -42,10 +42,10 @@ async def test_a_connection_closes_when_its_token_expires(client: TestClient) ->
 
     owner = await client.users.create(org="Acme")
     membership = await _membership(owner)
-    token = issue_access_token(owner.id, ttl=1)
+    token = issue_access_token(owner.id, ttl=4)  # room for a slow `auth` on a loaded machine
     async with client.websocket(authenticate=False) as ws:
         assert (await ws.auth(token=token, organization=membership.organization_id))["type"] == "ready"
-        assert await ws.closed(timeout=4) == CloseCode.EXPIRED
+        assert await ws.closed(timeout=10) == CloseCode.EXPIRED
 
 
 async def test_a_revoked_api_key_closes_its_connections_at_once(shop: ShopFactory) -> None:
@@ -146,27 +146,6 @@ async def test_an_ordinary_refusal_does_not_close_a_valid_connection(client: Tes
         assert (await ws.ping("p"))["type"] == "pong"
 
 
-async def test_a_refused_call_re_checks_at_most_once_at_a_time(
-    client: TestClient, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    member = await _member(client)
-    async with client.as_user(member).websocket() as ws:
-        runtime = _runtime(client)
-        calls = 0
-        original = runtime.resolve
-
-        async def counted(headers: object) -> object:
-            nonlocal calls
-            calls += 1
-            return await original(headers)
-
-        monkeypatch.setattr(runtime, "resolve", counted)
-        for _ in range(10):
-            await ws.call("admin_only")
-        await asyncio.sleep(0.1)
-        assert calls <= 1
-
-
 async def test_closing_does_not_wait_for_a_long_call(client: TestClient) -> None:
     async with client.websocket() as ws:
         await ws.send_json({"type": "call", "id": "c1", "action": "nap", "input": {"seconds": 30}})
@@ -190,3 +169,97 @@ async def test_a_subscription_the_caller_may_no_longer_hold_is_dropped(shop: Sho
                 await membership.save()
             assert await ws.receive_json(timeout=3) == {"type": "unsubscribed", "id": None, "channel": "alerts"}
             await ws.no_message(wait=0.5)
+
+
+async def _slow_resolve(client: TestClient, monkeypatch: pytest.MonkeyPatch, delay: float) -> list[int]:
+    runtime = _runtime(client)
+    original = runtime.resolve
+    calls: list[int] = []
+
+    async def slow(headers: object) -> object:
+        calls.append(1)
+        await asyncio.sleep(delay)
+        return await original(headers)
+
+    monkeypatch.setattr(runtime, "resolve", slow)
+    return calls
+
+
+async def test_a_refused_call_starts_one_re_check_at_a_time(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bast.realtime import connection as connection_module
+
+    member = await _member(client)
+    async with client.as_user(member).websocket() as ws:
+        runtime = _runtime(client)
+        original = runtime.resolve
+        calls: list[int] = []
+        release = asyncio.Event()
+
+        async def held(headers: object) -> object:
+            calls.append(1)
+            await release.wait()
+            return await original(headers)
+
+        monkeypatch.setattr(runtime, "resolve", held)
+        monkeypatch.setattr(connection_module, "_RECHECK_SPACING_SECONDS", 0.0)  # only "one at a time" counts
+        for _ in range(10):  # all while the first re-check is held
+            assert (await ws.call("admin_only"))["error"]["code"] == "forbidden"
+        assert len(calls) == 1
+        release.set()
+        async with asyncio.timeout(3):
+            while runtime.hub.connections()[0]._rechecking is not None and not runtime.hub.connections()[0]._rechecking.done():  # pyright: ignore[reportPrivateUsage]
+                await asyncio.sleep(0.01)
+        await ws.call("admin_only")  # the first has ended: another
+        assert len(calls) == 2
+
+
+async def test_refused_calls_re_check_at_most_once_a_second(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    member = await _member(client)
+    async with client.as_user(member).websocket() as ws:
+        calls = await _slow_resolve(client, monkeypatch, 0.0)
+        for _ in range(5):
+            await ws.call("admin_only")
+        await asyncio.sleep(0.05)
+        assert 1 <= len(calls) <= 2  # 2 only if the five calls took over a second (a loaded machine)
+
+
+async def test_a_revocation_during_a_re_check_is_not_missed(
+    shop: ShopFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with shop(realtime_recheck_interval=3600) as client:
+        owner = await client.users.create(org="Acme")
+        membership = await _membership(owner)
+        key = await client.api_keys.create(org=membership.organization_id, role="member")
+        async with client.as_api_key(key).websocket() as ws:
+            calls = await _slow_resolve(client, monkeypatch, 0.5)
+            assert (await ws.call("admin_only"))["error"]["code"] == "forbidden"  # starts a re-check: still valid
+            await asyncio.sleep(0.05)
+            assert calls
+            (await client.as_user(owner).call("revoke_api_key", {"id": key.model.id})).ok()
+            assert await ws.closed(timeout=3) == CloseCode.REVOKED
+
+
+async def test_a_re_check_past_the_tokens_expiry_closes_expired(client: TestClient) -> None:
+    import time
+
+    owner = await client.users.create(org="Acme")
+    async with client.as_user(owner).websocket() as ws:
+        runtime = _runtime(client)
+        (connection,) = runtime.hub.connections()
+        connection.expires_at = int(time.time()) - 1
+        connection.headers = connection.headers.mutablecopy()
+        connection.headers["authorization"] = "Bearer not-a-token"
+        await connection.recheck()
+        assert await ws.closed() == CloseCode.EXPIRED
+
+
+def test_access_token_expiry_reads_only_a_whole_number() -> None:
+    import jwt
+
+    from bast.auth.tokens import access_token_expiry
+
+    assert access_token_expiry("garbage") is None
+    assert access_token_expiry(jwt.encode({"exp": True}, "k", algorithm="HS256")) is None  # pyright: ignore[reportUnknownMemberType]
+    assert access_token_expiry(jwt.encode({"exp": 1700000000}, "k", algorithm="HS256")) == 1700000000  # pyright: ignore[reportUnknownMemberType]

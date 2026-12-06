@@ -230,3 +230,12 @@ async def test_an_action_taking_uploads_is_refused(client: TestClient) -> None:
     async with client.websocket() as ws:
         answer = await ws.call("who_am_i")
     assert answer["error"]["code"] == "unsupported_media_type"
+
+
+async def test_a_credential_refused_at_auth_is_audited_as_the_connection(client: TestClient) -> None:
+    async with client.websocket(authenticate=False) as ws:
+        assert (await ws.auth(token="not-a-token"))["error"]["code"] == "unauthenticated"
+    await assert_audited(action="realtime.connect", outcome="denied", via="websocket", count=1)
+    async with client.websocket(authenticate=False) as ws:  # no credential: no attempt, nothing written
+        assert (await ws.auth())["type"] == "ready"
+    await assert_audited(action="realtime.connect", outcome="denied", via="websocket", count=1)

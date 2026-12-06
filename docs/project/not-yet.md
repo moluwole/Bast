@@ -14,8 +14,8 @@ promise or a date. If a page elsewhere in these docs describes something as work
 | **A per-address flood guard** on the middleware API, and **limiting of failed credentials** (a bad bearer token or API key is refused with `401` before the limiter runs and is not counted) | The [`rate_limits` feature](../features/rate-limiting.md) limits actions. Limit floods and repeated bad credentials at the proxy. |
 | **Counting only failed sign-ins** for the per-email limits on `login` and `request_password_reset`, so a stranger who knows an email cannot lock its owner out | The built-in limits count every attempt. Override them to count the email per address ([the built-in auth limits](../features/rate-limiting.md#the-built-in-auth-limits)). |
 
-Only ten features exist: `observability`, `database`, `auth`, `organizations`, `audit`, `jobs`, `mail`,
-`storage`, `mcp` and `rate_limits`.
+Only eleven features exist: `observability`, `database`, `auth`, `organizations`, `audit`, `jobs`, `mail`,
+`storage`, `mcp`, `realtime` and `rate_limits`.
 
 ## Not part of Bast
 
@@ -25,7 +25,8 @@ For each, the way to get the result today.
 |---|---|
 | **Sessions and cookies.** | Bearer tokens: a short-lived access token and a rotating refresh token, or an API key. See [Auth](../features/auth.md). |
 | **OAuth or single sign-on.** | The `auth` feature has its own accounts (email and password) and API keys. Federated login is not provided. |
-| **WebSockets or GraphQL subscriptions.** GraphQL has queries and mutations only. | Poll, or run a separate real-time service. |
+| **GraphQL subscriptions.** GraphQL has queries and mutations only. | Use the [WebSocket door](../features/realtime.md) (`realtime`) for live updates. Subscriptions are planned on top of it. |
+| **Replay and delivery guarantees for pushes.** A push goes to whoever is connected and subscribed at that moment, and is not kept. | Read the current state when a client connects (a `call`, or REST), then subscribe. See [what delivery promises](../features/realtime.md#what-delivery-promises). |
 | **Templating, views or static files.** Bast serves APIs. | Serve a frontend from your own server, in front of Bast. |
 | **Caching.** | Cache in your own code, or at the proxy. |
 | **Internationalisation.** Messages are in English. | Translate in your client. |

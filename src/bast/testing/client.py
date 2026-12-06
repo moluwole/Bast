@@ -223,7 +223,10 @@ class TestClient:
         if via == "tool":
             return await call_tool(self.rest, spec.name, values, self._rpc_id)
         if via == "websocket":
-            async with self.websocket() as socket:
+            async with self.websocket(authenticate=False) as socket:
+                answer = await socket.auth(**await self._credential())
+                if answer["type"] != "ready":  # refused at `auth`: the error REST would answer the call with
+                    return websocket_result(answer)
                 return websocket_result(await socket.call(spec.name, values))
         self._root._require_running()
         if self._acting.kind in ("client", "system"):

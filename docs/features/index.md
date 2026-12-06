@@ -1,6 +1,6 @@
 # Features
 
-Bast is a small kernel plus ten features. The **kernel** is always there: settings, actions,
+Bast is a small kernel plus eleven features. The **kernel** is always there: settings, actions,
 policies, the pipeline, the REST and GraphQL doors, validation, errors, in-process
 [events](events.md), [middleware](middleware.md) and the `panther` command. Everything else is **off until you list it** in your
 project's `config/app.py`:
@@ -18,7 +18,7 @@ start with a message naming the fix. It never waits for the first request:
 
 | Mistake | What Bast says (abridged) |
 |---|---|
-| A misspelled feature | `Unknown feature 'databse': the features are observability, database, auth, organizations, audit, jobs, mail, storage, mcp, rate_limits` |
+| A misspelled feature | `Unknown feature 'databse': the features are observability, database, auth, organizations, audit, jobs, mail, storage, mcp, realtime, rate_limits` |
 | A missing dependency | `'auth' needs 'database': add it to features in config/app.py` |
 | A missing setting | `DATABASE_URL is not set: the 'database' feature needs it` |
 | A weak or missing key | `APP_KEY is not set: it signs access tokens`, `APP_KEY must be at least 32 bytes long` |
@@ -151,11 +151,19 @@ REST: an agent acts as exactly the caller whose credentials it holds. It needs `
 people can give their AI clients [personal MCP tokens](mcp-tokens.md). [Read the full page](mcp.md), and
 [AI safety](../ai-safety.md) before you mark anything.
 
+## `realtime`
+
+A WebSocket door at `/realtime`: a client signs in with its first message, calls actions through the same
+pipeline as REST, and receives pushes your code publishes to record channels (`orders.42`) and declared
+topics, each receiver seeing only what they could read themselves. Redis fans pushes out across processes;
+`REALTIME_BROKER=memory` reaches one process only. It needs `Bast[realtime]` with Redis. [Read the full
+page](realtime.md).
+
 ## `rate_limits`
 
 Limits on how often an action may be called, per caller, address, credential, organization or input value.
-A call over a limit is refused with a `429` before the action runs, on REST, GraphQL and the MCP tool
-door. Login, registration and password reset are limited out of the box. The counters live in Redis, or
+A call over a limit is refused with a `429` before the action runs, on REST, GraphQL, the MCP tool
+door and the WebSocket door. Login, registration and password reset are limited out of the box. The counters live in Redis, or
 in the process for tests. [Read the full page](rate-limiting.md).
 
 ## The `panther` command
@@ -166,7 +174,7 @@ and the scheduler. Every command, its flags and what it needs are in the
 
 ## Not here yet
 
-Only the ten features above exist. What is planned but not built is listed on
+Only the eleven features above exist. What is planned but not built is listed on
 [Not in Bast yet](../project/not-yet.md).
 
 <script>

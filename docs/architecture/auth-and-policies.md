@@ -155,7 +155,7 @@ receives the actor and a query and returns a narrower query.
 
 | Mechanism | Runs for | Does not run for |
 |---|---|---|
-| Caller step (auth, organization) | Every REST and GraphQL request | Jobs (they resolve the stored actor again), internal contexts |
+| Caller step (auth, organization) | Every REST and GraphQL request, MCP call, and WebSocket `auth` and `call` | Jobs (they resolve the stored actor again), internal contexts |
 | Policy | Every `run_action`, first record parameter only | Further record parameters; queries you make inside `handle` |
 | Scope | Record loading, `Model.where`, `Model.query()` with a context | Raw SQL, hand-built statements, system actors |
 | Organization filter | All model queries and saves with a context | Raw SQL, hand-built statements, global models |

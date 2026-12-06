@@ -100,8 +100,8 @@ root.
 ## Test the doors
 
 Every other test calls an action with `view.call(name, inputs, via=...)`. The inputs are what REST takes:
-snake_case, and a record as `<param>_id`. `via` is `"rest"` (the default), `"graphql"`, `"tool"` or
-`"internal"`; the notes app has no tool door, because it does not turn `mcp` on. `.ok()` gives the data of
+snake_case, and a record as `<param>_id`. `via` is `"rest"` (the default), `"graphql"`, `"tool"`,
+`"websocket"` or `"internal"`; the notes app has no tool door, because it does not turn `mcp` on. `.ok()` gives the data of
 a call that worked, and fails the test, with the error code and message, if it did not. Read the file
 once, then the notes below it:
 

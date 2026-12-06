@@ -15,9 +15,9 @@ from bast._client import client_address, parse_trusted
 from bast._context import Actor, open_context
 from bast.actions import ActionSpec
 from bast.cors import CorsConfig, url_origin
-from bast.doors import has_organization, organizations_disabled, run_caller_steps
+from bast.doors import audit_refused_caller, has_organization, organizations_disabled, run_caller_steps
 from bast.hooks import Caller, get_hooks
-from bast.errors import NotFound, PolicyDenied
+from bast.errors import BastError, NotFound, PolicyDenied
 from bast.realtime import CloseCode
 from bast.realtime.broker import Broker, MemoryBroker, RedisBroker
 from bast.realtime.channels import RECORD_CHANNEL, topic_policy
@@ -29,6 +29,10 @@ from bast.rest import error_body, json_response
 from bast.settings import Settings
 
 logger = logging.getLogger("bast.realtime")
+
+_DELIVERY_TIMEOUT: Final = 10.0
+"""Seconds one publication's delivery may take before it is abandoned (a stuck re-read must not stop every
+push in the process)."""
 
 _INBOX_SIZE: Final = 10_000
 """Publications waiting for delivery in this process, at most; one more is dropped (and logged)."""
@@ -89,7 +93,11 @@ class Realtime:
         provider = hooks.session
         session: AbstractAsyncContextManager[None] = nullcontext() if provider is None else provider.request()
         async with session:
-            return await run_caller_steps(CONNECT_SPEC, headers)
+            try:
+                return await run_caller_steps(CONNECT_SPEC, headers)
+            except BastError as exc:
+                await audit_refused_caller(CONNECT_SPEC, headers, self.settings, exc, "websocket")
+                raise
 
     # --- channels --------------------------------------------------------------------------------------
 
@@ -132,7 +140,9 @@ class Realtime:
         while True:
             published = await self._inbox.get()
             try:
-                await self.deliver(published)
+                await asyncio.wait_for(self.deliver(published), _DELIVERY_TIMEOUT)
+            except TimeoutError:
+                logger.warning("Delivering a realtime publication took over %.0f s: abandoned", _DELIVERY_TIMEOUT)
             except Exception:
                 logger.exception("Delivering a realtime publication failed")
 

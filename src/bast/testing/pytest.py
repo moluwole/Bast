@@ -142,14 +142,15 @@ def _bast_worker_url() -> str | None:  # pyright: ignore[reportUnusedFunction]
 
 @pytest.fixture
 def bast_settings(tmp_path: Path, _bast_worker_url: str | None) -> Settings:
-    """The settings the app is built with: the test database, memory queue and mail, files under
-    `tmp_path`. `.env` is not read."""
+    """The settings the app is built with: the test database, memory queue, mail and realtime broker, files
+    under `tmp_path`. `.env` is not read."""
     return Settings(
         _env_file=None,  # pyright: ignore[reportCallIssue]
         database_url=_bast_worker_url or test_database_url(tmp_path),
         app_key=SecretStr(TESTING_APP_KEY),
         queue_driver="memory",
         mail_mailer="memory",
+        realtime_broker="memory",
         storage_root=str(tmp_path / "storage"),
         app_url="http://test",
     )

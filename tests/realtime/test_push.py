@@ -297,3 +297,32 @@ async def test_deliver_filters_by_exact_organization(client: TestClient) -> None
         await ws.no_message()
         await runtime.deliver({"kind": "topic", "organization": mine, "channel": "alerts", "event": "x", "data": 1})
         assert (await ws.next_message())["data"] == 1
+
+
+async def test_publications_past_the_inbox_are_dropped_and_logged(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import asyncio
+
+    from bast.realtime import runtime as runtime_module
+
+    runtime = client.app._hooks.realtime  # pyright: ignore[reportPrivateUsage]
+    assert runtime is not None
+    monkeypatch.setattr(runtime, "_inbox", asyncio.Queue(maxsize=1))
+    monkeypatch.setattr(runtime_module, "_INBOX_SIZE", 1)
+    message = {"kind": "topic", "organization": None, "channel": "lobby", "event": "e", "data": 1}
+    for _ in range(3):  # the worker has not run yet: the first waits, the rest overflow
+        await runtime.receive(message)
+    assert "publications behind" in caplog.text
+
+
+async def test_publications_arrive_in_order(client: TestClient) -> None:
+    owner = await client.users.create(org="Acme")
+    order = await _order(client, owner)
+    async with client.as_user(owner).websocket() as ws:
+        await ws.subscribe(f"orders.{order}")
+        await ws.subscribe("alerts")
+        await ws.call("touch", {"order_id": order})
+        await ws.call("announce", {"text": "after"})
+        events = [(await ws.next_message())["event"] for _ in range(2)]
+        assert events == ["touched", "published"]

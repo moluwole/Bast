@@ -33,8 +33,8 @@ maintained by volunteers, so there is no fixed response time.
 
 These behaviours are built in. They are facts about this version, not settings.
 
-- **Policies guard every action, through every door.** An action names a policy, and REST and GraphQL
-  both apply it before the action runs. See [Policies](../policies.md).
+- **Policies guard every action, through every door.** An action names a policy, and every door (REST, GraphQL, MCP, WebSocket)
+  applies it before the action runs. See [Policies](../policies.md).
 - **Organizations are isolated.** With `organizations` on, every record and role belongs to one
   organization, and data does not cross between them. See
   [Tenant isolation](../architecture/tenant-isolation.md).

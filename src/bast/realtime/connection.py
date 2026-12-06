@@ -59,12 +59,14 @@ CONNECT_SPEC: Final = ActionSpec(
     verb="connect",
     policy="authenticated",
     mutates=False,
-    audit_reads=False,
+    audit_reads=True,
     path=None,
     internal=True,
 )
 """The spec the caller steps are given when a connection authenticates: no action runs then, and the steps
-read only the headers. Not public, so the organization header is honoured (ruling R14 is per action)."""
+read only the headers. Not public, so the organization header is honoured (ruling R14 is per action).
+`audit_reads`: a credential refused at `auth` is audited as action "realtime.connect" (REST audits it
+against the mutation it was sent with; here no action is named yet)."""
 
 
 class _Stop(Exception):
@@ -92,7 +94,9 @@ class Connection:
         """When the access token the connection authenticated with expires (Unix seconds)."""
         self._watchers: list[asyncio.Task[None]] = []
         self._rechecking: asyncio.Task[None] | None = None
-        self._last_recheck = 0.0
+        self._recheck_again = False
+        self._last_recheck = float("-inf")
+        self._stopped = False
 
     # --- lifetime ------------------------------------------------------------------------------------
 
@@ -117,11 +121,16 @@ class Connection:
             logger.exception("Unhandled error on a realtime connection")
             self.close_soon(1011, "Internal error")
         finally:
+            self._stopped = True  # no re-check starts from here on
             closer.cancel()
-            tasks = [reader, *self._watchers, *([self._rechecking] if self._rechecking else [])]
+            tasks = [reader, *self._watchers]
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            if self._rechecking is not None:  # a caller lookup: let it end (bounded) rather than cut it mid-query
+                await asyncio.wait({self._rechecking}, timeout=_DRAIN_SECONDS)
+                self._rechecking.cancel()
+                await asyncio.gather(self._rechecking, return_exceptions=True)
             if self.key is not None:
                 self._runtime.hub.remove(self.key, self)
             await self._finish(writer)
@@ -278,20 +287,30 @@ class Connection:
     async def _recheck_every(self, interval: float) -> None:
         while True:
             await asyncio.sleep(interval)
-            await self.recheck()
+            self.recheck_soon(force=True)  # in the one re-check task, which a closing connection lets finish
 
     def recheck_soon(self, *, force: bool = False) -> None:
-        """Re-check the caller in a task of its own: at once when `force` (a credential is known to have
-        changed), else (a refused call) unless one is running or ran within `_RECHECK_SPACING_SECONDS`."""
-        if self.key is None or self.closing:
+        """Re-check the caller in a task of its own. `force` (a credential is known to have changed): at once,
+        or straight after the re-check running now (which may have read the credential before the change).
+        Else (a refused call): unless one is running, or one ran within `_RECHECK_SPACING_SECONDS`."""
+        if self.key is None or self.closing or self._stopped:
             return
         if self._rechecking is not None and not self._rechecking.done():
+            if force:
+                self._recheck_again = True
             return
         now = time.monotonic()
         if not force and now - self._last_recheck < _RECHECK_SPACING_SECONDS:
             return
         self._last_recheck = now
-        self._rechecking = asyncio.create_task(self.recheck())
+        self._rechecking = asyncio.create_task(self._rechecks())
+
+    async def _rechecks(self) -> None:
+        while True:
+            self._recheck_again = False
+            await self.recheck()
+            if not self._recheck_again or self.closing:
+                return
 
     async def recheck(self) -> None:
         """Resolve the caller again from the connection's headers: refused, the connection closes (4440 past

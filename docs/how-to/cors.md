@@ -149,7 +149,10 @@ cookies to another origin, and the page gets its response.
 
 That costs nothing for the way Bast signs callers in. The page adds the credential to the request itself,
 as a header, so no credentials mode is needed. Bast has no cookie sign-in; see
-[Not in Bast yet](../project/not-yet.md).
+[Not in Bast yet](../project/not-yet.md). Bast also refuses a state-changing request without
+credentials that a browser marks as sent from another origin, unless its origin is trusted: see
+[Refuse cross-site requests (CSRF)](csrf.md). The origins you list here, as exact origins or patterns,
+are trusted; `*` is not.
 
 - A bearer token travels in `Authorization`, which `CORS_ALLOWED_HEADERS` allows by default.
 - An API key travels in `X-API-Key`, not `Authorization`. A page that sends an API key needs `X-API-Key`
@@ -215,6 +218,7 @@ origin you did not list: expect `403`.
 
 ## Related
 
+- [Refuse cross-site requests (CSRF)](csrf.md)
 - [Middleware](../features/middleware.md)
 - [Reverse proxy and HTTPS](../deployment/reverse-proxy.md)
 - [Settings reference](../reference/settings.md#cors)

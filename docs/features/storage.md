@@ -18,7 +18,9 @@ features = ["database", "auth", "organizations", "storage"]
 
 Needs: nothing in `features` beyond `"storage"` (add `organizations` and `auth` if you want
 files kept apart per organization). A local disk needs `APP_KEY` (at least 32 bytes): its links are
-signed with a key derived from it. An `s3` disk needs `pip install "Bast[s3]"`.
+signed with a key derived from it. An `s3` disk needs `pip install "Bast[s3]"`. An action that takes
+a file in a multipart request needs `pip install "Bast[storage]"` (`Bast[s3]` includes it): see
+[Uploads in actions](#uploads-in-actions).
 
 ```sh
 export APP_KEY=change-me-to-at-least-32-random-bytes
@@ -336,7 +338,8 @@ A link is a URL that works without signing in, until it expires.
 - A **download link** fetches one file. `disk().download_link(path, expires_in=..., filename=...)`.
 - An **upload link** sends one file. `disk().upload_link(path, expires_in=..., content_type=...,
   max_bytes=...)` returns an `UploadLink`: the `url`, the `method` (`PUT` or `POST`), the `headers`
-  the client must send, the form `fields` (for `POST`; empty for `PUT`), and `expires_at`. A local
+  the client must send, the form `fields` (for `POST`; empty for `PUT`), `expires_at`, and a
+  `reference` an action can take the uploaded file by ([Uploads in actions](#uploads-in-actions)). A local
   disk gives a `PUT` link; an S3 disk gives a `POST` link (a presigned POST) unless it is set up
   with `presigned_post=False` (see [Uploads](#uploads)).
 
@@ -479,6 +482,252 @@ so that an upload link cannot make a file public:
   (`x-amz-grant-read` and the like) added to a PUT is not verified: keep Spaces on POST links. All
   of this has been checked against MinIO only; behaviour on Spaces itself is not yet verified.
 - **MinIO, Ceph and others that honour ACLs:** set `"acl": "private"`.
+
+## Uploads in actions
+
+An action can take a file as input. Give `handle` a parameter typed `Upload`, and `handle` gets the
+same object whichever way the file arrived:
+
+- **By reference, the main path.** The client uploads the file straight to the disk through an upload
+  link, then calls the action with the link's `reference`. The bytes never pass through the app, so
+  this suits large files.
+- **In the request itself.** REST takes `multipart/form-data`, and GraphQL takes the GraphQL multipart
+  request spec. The whole request is capped at `REQUEST_UPLOAD_MAX_BYTES` (10 MB by default), so this
+  suits small files.
+
+Both go through the same pipeline as any other input: auth, organization, validation, policy,
+transaction, audit and events.
+
+```python
+# actions/pdf.py
+from typing import Annotated
+
+from pydantic import BaseModel
+
+from bast import Action, Context
+from bast.storage import Accept, Upload
+
+from models.notes import Note
+
+
+class Attached(BaseModel):
+    path: str
+    size: int
+
+
+class AttachPdf(Action):
+    """Attach an uploaded PDF to a note."""
+
+    policy = "notes.update"
+
+    async def handle(
+        self, ctx: Context, note: Note, file: Annotated[Upload, Accept("application/pdf", max_bytes=2_000_000)]
+    ) -> Attached:
+        stored = await file.save(f"attachments/note-{note.id}.pdf")
+        return Attached(path=stored.path, size=stored.size)
+```
+
+[Upload and download files](../how-to/files.md#take-the-file-in-an-action) runs this action both ways.
+
+### The `Upload` parameter
+
+`Upload` and `Accept` are imported from `bast.storage` (or `bast.uploads`). An `Upload` has:
+
+| Member | What it is |
+|---|---|
+| `filename` | The client's name for a multipart file, kept as sent; `None` for a file sent by reference. Never use it as a path |
+| `content_type` | The file's content type, as sent or as stored |
+| `size` | Its size in bytes, as checked |
+| `await read()` | The whole file, as bytes |
+| `stream(chunk_size=65536)` | The file in chunks: `async for chunk in file.stream()` |
+| `await save(path, disk=None)` | Store it at `path` in the current organization's view of the disk, and return the `StoredFile` |
+
+A parameter may be:
+
+- `Upload`: one file, required.
+- `Upload | None = None`: one file, or none.
+- `list[Upload]`: any number of files, in one parameter.
+
+Each may sit in `Annotated[..., Accept(...)]`, as `Annotated[list[Upload], Accept("text/csv")]`.
+`Upload` cannot sit inside any other type (a model, a dict, `list[Annotated[Upload, ...]]`): that is a
+`ConfigurationError` when the app starts.
+
+`Accept("text/csv", "application/pdf", max_bytes=5_000_000)` sets the rules for the parameter:
+
+- **Content types.** Only the media type is compared, lower-cased and without parameters, so
+  `text/csv; charset=utf-8` passes `Accept("text/csv")`. The content type is kept as sent. With no
+  types given, any type is accepted.
+- **`max_bytes`.** The most bytes the file may have. Without it, the limit is the request cap
+  (multipart) or the reference's own `max_bytes`.
+
+The checks run with the input's validation, before the policy. A file that fails one is `422
+validation_error`, with the message `The upload's content type is not accepted` or `The upload is
+too large` on that field, and nothing is audited, as with any invalid input.
+
+**`save(path)` copies; it does not move.** For a multipart file it is the only thing that puts the
+file on a disk. If the action is refused, fails, or never calls `save`, nothing is stored. For a file
+sent by reference, `save` streams a copy to `path` in the same organization's files, and the uploaded
+file stays where it is. Deleting it is your choice.
+
+### References
+
+`upload_link(...)` returns an `UploadLink` whose `reference` is a signed string. The client passes it
+to an action as the value of the `Upload` input. It is signed with a key derived from `APP_KEY` (label
+`bast.uploads`), with the same rotation as storage links, and it is bound to:
+
+- the disk and the full path the link was made for (the client never names a path);
+- the organization of the view the link was made in, or none;
+- the actor who asked for the link (a user, an API key or a system actor);
+- the content type and the `max_bytes` of the link;
+- an expiry: `UPLOAD_REFERENCE_LIFETIME`, 24 hours by default, and never sooner than the link itself
+  expires.
+
+When the action runs, Bast checks the signature and the expiry, that the caller's organization and
+actor are the ones in the reference, that the file has arrived, and that its stored content type and
+size are within what the link allowed. Then the parameter's `Accept` rules apply.
+
+- **A file that is not there yet** is `422`: `The upload has not arrived`. The client can call again
+  once the upload is done.
+- **Every other failure** is the same `422`: `The upload reference is not valid`. A forged reference,
+  an expired one, one made for another organization and one made for another actor all get this
+  message, so it tells the caller nothing.
+- **A reference can be used again** until it expires. There is no record of spent references. If the
+  file is overwritten through the link between the check and the read, `read()` and `stream()` raise
+  `The upload changed after it was checked` (`422`) once more bytes arrive than were checked.
+
+`reference` is `None` when there is no caller to bind it to:
+
+- outside any context (a script, an event handler), or in a context for another organization than the
+  view's;
+- for the anonymous actor, so a public action cannot hand one out;
+- without a usable `APP_KEY` (an app on an S3 disk need not set one; `upload_link` still works).
+
+**A reference made in a system context binds the system actor**, so a user cannot use it. A link meant
+for a user must come from an action that user calls.
+
+The reference is signed, not encrypted: whoever holds it can read the path in it. Bast never writes a
+reference into a log line, an error, an audit entry or a job envelope.
+
+### Sending a file over REST
+
+A REST route whose action takes an `Upload` accepts `multipart/form-data` on `POST` and `PATCH` as
+well as JSON. A JSON body passes references as plain strings, like any other input.
+
+In a multipart body:
+
+- **A file part** (a part with a `filename`) fills the `Upload` input of its name. A `list[Upload]`
+  input takes every part of its name; any other input may come once. A file part named after
+  anything but an `Upload` input is `422`.
+- **An empty file input counts as not sent.** A browser sends a file field left empty as a part with
+  an empty filename and no bytes; Bast leaves the input out, so `Upload | None` gets `None`.
+- **Other parts are form fields.** Each value is decoded as JSON when it parses, else kept as the
+  string sent (`-F skip=2` is the integer `2`). A value for a `str` or `str | None` input is always
+  kept as the string sent, so `-F sheet=123` stays `"123"`.
+- **A part named `_json`** holding a JSON object is the base input, and the other parts are merged
+  over it. An input sent twice, or both in `_json` and as a part, is `422`: `'skip' was sent more than
+  once`.
+
+```sh
+curl -s -X POST localhost:8000/api/import-rows -H "Authorization: Bearer $TOKEN" -H "X-Organization: 1" \
+  -F '_json={"skip": 1}' -F 'sheet=123' \
+  -F 'files=@rows.csv;type=text/csv' -F 'files=@rows.csv;type=text/csv;filename=more.csv'
+```
+
+```json
+{"files":["rows.csv","more.csv"],"sheet":"123","skip":1,"notes":null}
+```
+
+That ran against an action with `files: Annotated[list[Upload], Accept("text/csv")], sheet: str,
+skip: int = 0, notes: Upload | None = None`, returning the filenames and the other inputs.
+
+On these routes **every body is capped** at `REQUEST_UPLOAD_MAX_BYTES`, JSON or multipart. A body over
+the cap is refused on its `Content-Length` before a byte is read, or while it arrives (a chunked body
+has none), with `413 too_large`: `The request body is larger than allowed (10485760 bytes)`. A file
+part is held in a temporary file, in memory up to 1 MB and on disk after, and closed when the request
+ends, whatever the outcome.
+
+`415 unsupported_media_type` (`This action does not accept a body of this content type`) answers:
+
+- a body that is neither JSON nor multipart, on a route whose action takes an `Upload`;
+- a multipart body sent to any other route;
+- a multipart body when the `storage` feature is off.
+
+Multipart needs the `python-multipart` package, which comes with `Bast[storage]`. An app with
+`storage` on that serves an action taking an `Upload`, without it, fails at start-up with a
+`ConfigurationError` that names `Bast[storage]`.
+
+### Sending a file over GraphQL
+
+An `Upload` input is an argument of the `Upload` scalar: `Upload!`, `Upload` for `Upload | None`, and
+`[Upload!]!` for `list[Upload]`. The scalar takes a reference string in a plain JSON request:
+
+```graphql
+mutation { attachPdf(noteId: 1, file: "v1.WyJsb2NhbCIs...") }
+```
+
+With the `storage` feature on and at least one served action taking an `Upload`, `/graphql` also takes
+`multipart/form-data` in the
+[GraphQL multipart request spec](https://github.com/jaydenseric/graphql-multipart-request-spec):
+an `operations` part (the JSON request, with `null` where each file goes), a `map` part, and the
+files.
+
+```sh
+curl -s localhost:8000/graphql -H "Authorization: Bearer $TOKEN" -H "X-Organization: 1" \
+  -F operations='{"query":"mutation ($file: Upload!) { attachPdf(noteId: 1, file: $file) }","variables":{"file":null}}' \
+  -F map='{"0":["variables.file"]}' \
+  -F '0=@note.pdf;type=application/pdf'
+```
+
+```json
+{"data":{"attachPdf":{"path":"attachments/note-1.pdf","size":13}}}
+```
+
+- **Each file maps to at most one path, under `variables.`** Any other `map` is `400 bad_request`,
+  and nothing runs. A file mapped to an argument that is not an `Upload` is a `validation_error`.
+- **Multipart requests are capped** at `REQUEST_UPLOAD_MAX_BYTES`, before the body is parsed: `413
+  too_large`, as over REST. JSON requests to `/graphql` are not capped by it.
+- Content types and empty file inputs are handled as over REST.
+
+### MCP takes references only
+
+An `Upload` input of a tool is a string in the tool's input schema, described as an upload reference.
+MCP clients cannot send file bytes (no base64 in tool arguments): give them an action that returns an
+upload link, have them upload, then pass the reference.
+
+### Audit entries and job envelopes
+
+Audit entries and job envelopes hold the file's metadata, never its bytes, and never a reference:
+
+- An audited input for a file sent by reference (and a job's file) is
+  `{"upload": {"disk", "path", "filename", "size", "content_type"}}`.
+- For a multipart file it is `{"upload": {"filename", "size", "content_type"}}`. There is no path:
+  the entry is filled in before `handle` runs, when nothing has been stored.
+
+A job can take an `Upload` input too. `await ProcessCsv.dispatch(file=file)`, with the `Upload` the
+action received, puts `{disk, path, organization_id}` in the signed envelope, and the worker rebuilds
+the `Upload` from the disk in the job's organization.
+
+- **Save a multipart file before you queue a job with it.** Its temporary file is gone when the
+  request ends, so dispatching an unsaved one raises `ConfigurationError`: `save the upload before
+  queueing a job with it`.
+- A job's upload input must be an `Upload`, never a reference string: no door serves a job.
+- The file must be in the organization the job runs in. Queuing it in another is a
+  `ConfigurationError`, and a worker refuses a path outside the job's organization's files
+  (`The upload is not available to this job`).
+
+### Unused uploads
+
+Bast does not list or delete files that were uploaded through a link and never passed to an action,
+or passed and copied elsewhere with `save`. Upload to a prefix of their own (`incoming/`, say) and
+let a **bucket lifecycle rule** expire it, or delete the original in your action once you have saved
+the copy. On a local disk, clean the folder up yourself.
+
+### Cross-site requests
+
+A multipart `POST` is a request a plain HTML form on another site can send. Bast's authentication is
+bearer tokens and API keys only, in the `Authorization` header, with no cookies, so such a form post
+carries no credentials and acts as the anonymous caller. No preflight header (such as
+`Apollo-Require-Preflight`) is required for that reason.
 
 ## Organization scoping
 
@@ -631,6 +880,9 @@ Bast's own S3 tests run against MinIO the same way: set
   it an organization id, or a path, from client input.
 - **Validate what clients upload.** Bast limits size and compares the content type exactly, but it does
   not scan or inspect file contents.
+- **Upload references are bound to the caller.** A reference works only for the actor and organization
+  it was made for, and can be used again until it expires (24 hours by default). It is signed, not
+  encrypted. Cross-site form posts carry no credentials ([Cross-site requests](#cross-site-requests)).
 - **Paths appear in logs and URLs.** Name files by ids, not by personal data.
 
 ## Limits, in one place
@@ -650,6 +902,12 @@ Bast's own S3 tests run against MinIO the same way: set
 - With `organizations` on, `disk()` without an organization is refused in event handlers, scripts and
   door contexts; system contexts and jobs without one get the whole disk.
 - Bast does not resize, scan or transform files, and has no virus scanning or image processing.
+- No resumable or chunked uploads. A file sent through the app is capped at `REQUEST_UPLOAD_MAX_BYTES`
+  for the whole request; larger files go by upload link.
+- MCP tools take upload references only, never file bytes.
+- Upload references can be used again until they expire (`UPLOAD_REFERENCE_LIFETIME`, 24 hours by
+  default); there is no record of spent ones.
+- Files uploaded by link and never used are not cleaned up: use a bucket lifecycle rule.
 - No listing of a disk's files: Bast has `exists`, `info` and `size` for a path you know, not a directory listing.
 
 ## Common errors
@@ -673,6 +931,14 @@ Bast's own S3 tests run against MinIO the same way: set
 | `400` on a local upload | a local upload link | the `Content-Type` is not exactly the signed one |
 | `413`, `409`, `408` on a local upload | a local upload link | too big; a path in the way or an upload in progress; the body arrived too late |
 | `RuntimeError`: "the s3 disk 'media' has been closed" | an S3 disk | it was used after `close()`; build the app again |
+| `422`: "The upload reference is not valid" | an action taking an `Upload` | forged, expired, or made for another actor or organization; or the stored file is not what the link allowed. Get a new link |
+| `422`: "The upload has not arrived" | an action taking an `Upload` | nothing at the reference's path yet: upload first, then call |
+| `422`: "The upload changed after it was checked" | `Upload.read()`, `stream()` | the file was overwritten with a larger one after the check |
+| `422`: "The upload is too large", "The upload's content type is not accepted" | an action taking an `Upload` | the file fails the parameter's `Accept` |
+| `413`: "The request body is larger than allowed (N bytes)" | REST upload routes, multipart GraphQL | over `REQUEST_UPLOAD_MAX_BYTES`; send the file by link instead |
+| `415 unsupported_media_type` | REST | multipart to a route whose action takes no `Upload` (or `storage` off), or neither JSON nor multipart to one that does |
+| `ConfigurationError` naming `Bast[storage]` | start-up | an action takes an `Upload` and `python-multipart` is missing: `pip install "Bast[storage]"` |
+| `ConfigurationError`: "save the upload before queueing a job with it" | `Job.dispatch` | call `await file.save(path)` first |
 
 ## Settings
 
@@ -686,6 +952,8 @@ Bast's own S3 tests run against MinIO the same way: set
 | `SPACES_ENDPOINT` | `https://<region>.digitaloceanspaces.com` | the Spaces endpoint, if it is not the usual one |
 | `SPACES_PATH_STYLE` | `false` | put the bucket in the URL path instead of the host name (for MinIO standing in for Spaces, see [Testing against MinIO](#testing-against-minio)) |
 | `UPLOAD_MAX_BYTES` | `10485760` | the ceiling of every upload link, on every disk: `upload_link(max_bytes=...)` above it is `ValueError`. Must be above zero (checked at startup) |
+| `REQUEST_UPLOAD_MAX_BYTES` | `10485760` | the largest request body on a REST route whose action takes an `Upload` (JSON or multipart), and the largest multipart GraphQL request (10 MB). Must be above zero (checked at startup) |
+| `UPLOAD_REFERENCE_LIFETIME` | `86400` | seconds an upload reference stays valid (24 hours), from `60` to `604800` (7 days); never shorter than its link's own lifetime (checked at startup) |
 
 ## Related
 

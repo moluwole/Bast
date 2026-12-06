@@ -15,6 +15,35 @@ the [quickstart](docs/quickstart.md) shows.
 
 ## Unreleased
 
+### File uploads for actions: a `storage` extra, a 415 and two settings
+
+**Likelihood of impact: low.** Actions can now take files: a parameter typed `Upload`, sent by upload
+link reference or inside a multipart request. See
+[Uploads in actions](docs/features/storage.md#uploads-in-actions). Three things change for existing
+apps:
+
+- **A new `storage` extra.** Multipart uploads need `python-multipart`, which comes with
+  `pip install "Bast[storage]"`. `Bast[s3]` now includes it, and so does `Bast[all]`. An app with the
+  `storage` feature on that serves an action taking an `Upload` refuses to start without it, with a
+  `ConfigurationError` naming `Bast[storage]`. **If none of your actions takes an `Upload`, there is
+  nothing to do.**
+- **A multipart body sent to a REST route whose action takes no `Upload` is now `415`**
+  (`unsupported_media_type`: `This action does not accept a body of this content type`). It was `422`
+  (`validation_error`: `The request body is not valid JSON`). A client that checks for `422` there
+  should check for `415`. Other bodies that are not JSON are still `422` on those routes.
+- **Two new settings**, both checked at start-up when `storage` is on:
+    - `REQUEST_UPLOAD_MAX_BYTES` (default `10485760`, 10 MB): the largest request body on a REST route
+      whose action takes an `Upload`, JSON or multipart, and the largest multipart GraphQL request.
+      Must be above zero.
+    - `UPLOAD_REFERENCE_LIFETIME` (default `86400`, 24 hours): seconds an upload reference stays valid,
+      from `60` to `604800`.
+
+  `UPLOAD_MAX_BYTES` keeps its meaning: the ceiling of `upload_link(max_bytes=...)`.
+
+`UploadLink` has a new field, `reference` (`None` unless the link was made by a caller in its
+organization, with a usable `APP_KEY`). Code that builds an `UploadLink` itself, or compares one
+field by field, sees it.
+
 ### SQLite no longer hands out a deleted row's id again
 
 **Likelihood of impact: low.** On SQLite, Bast tables are now created with `AUTOINCREMENT`, so in a table

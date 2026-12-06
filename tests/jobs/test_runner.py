@@ -648,3 +648,57 @@ async def test_a_queued_status_does_not_expire(build: Build, clock: Clock) -> No
     job_id = await shop().RecordRun.dispatch(label="x", delay=10 * 86_400)
     clock.advance(get_settings().job_status_retention + 1)
     assert (await status_of(job_id)).state == "queued"
+
+
+# --- what a run reads back (rung 6: the worker's CPU per job) -----------------------------------
+
+
+class CountingReads:
+    """Wraps a driver and counts its status reads: a running job's status is written only by the worker
+    holding its delivery (fenced), so that worker never needs to read back what it wrote."""
+
+    def __init__(self, inner: object) -> None:
+        self.inner = inner
+        self.reads = 0
+
+    async def get_status(self, job_id: str) -> JobStatus | None:
+        self.reads += 1
+        return await self.inner.get_status(job_id)  # type: ignore[attr-defined]
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self.inner, name)
+
+
+def count_reads() -> CountingReads:
+    jobs = runtime()
+    counting = CountingReads(jobs.driver)
+    jobs.driver = counting  # type: ignore[assignment]
+    return counting
+
+
+@both_drivers
+async def test_a_job_that_succeeds_reads_its_status_once_before_it_runs(build: Build, clock: Clock) -> None:
+    await build()
+    job_id = await shop().RecordRun.dispatch(label="x")
+    counting = count_reads()
+    assert await run_pending() == 1
+    assert counting.reads == 1  # the read that builds the "running" status; the ack reuses it
+    status = await status_of(job_id)
+    assert (status.state, status.attempts, status.error, status.finished_at) == ("succeeded", 1, None, clock.now)
+
+
+@both_drivers
+async def test_progress_reads_no_status_and_the_success_keeps_it(build: Build) -> None:
+    await build()
+    job_id = await shop().ImportRows.dispatch()
+    counting = count_reads()
+    worker = asyncio.create_task(run_pending())
+    await asyncio.wait_for(shop().controls.reached.wait(), 5)
+    assert counting.reads == 1
+    status = await runtime().driver.get_status(job_id)
+    assert status is not None and (status.state, status.done, status.note) == ("running", 4000, "rows")
+    shop().controls.release.set()
+    assert await asyncio.wait_for(worker, 5) == 1
+    assert counting.reads == 2  # the one above, by this test
+    status = await status_of(job_id)
+    assert (status.state, status.attempts, status.done, status.total, status.note) == ("succeeded", 1, 4000, 20000, "rows")

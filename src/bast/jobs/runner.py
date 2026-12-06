@@ -57,7 +57,7 @@ from bast.actors import resolve_actor
 from bast.errors import ConfigurationError, InvalidInput, NotFound, NotRetryable, PolicyDenied, Unauthenticated
 from bast.hooks import get_hooks
 from bast.jobs.drivers import QueueDriver
-from bast.jobs.envelope import REJECTED, Envelope, sign, signed_with_current, verify
+from bast.jobs.envelope import REJECTED, Envelope, JobStatus, sign, signed_with_current, verify
 from bast.jobs.job import Job
 from bast.jobs.runtime import running_job, status_of
 from bast.pipeline import record_audit, run_action
@@ -71,11 +71,16 @@ WORKER_ACTOR: Final = system("jobs")
 """Who the audit entry names for a job stopped before its actor is looked up (a feature it needs is off)."""
 
 
-async def run_one(driver: QueueDriver, envelope: Envelope, *, clock: Callable[[], float] = time.time) -> None:
-    """Run `envelope`, reserved from `driver`, and settle it; `clock` gives the finishing time."""
+async def run_one(
+    driver: QueueDriver, envelope: Envelope, *, clock: Callable[[], float] = time.time
+) -> JobStatus | None:
+    """Run `envelope`, reserved from `driver`, and settle it; `clock` gives the finishing time.
+
+    Returns the status the job was acknowledged with when it succeeded (what the driver now stores),
+    else None: a retry, a park or a stale delivery, whose stored status the driver built."""
     if not verify(envelope):
         await _park(driver, envelope, "failed", REJECTED, trusted=False)
-        return
+        return None
     if not signed_with_current(envelope):
         # Signed with a staged or previous key: whatever writes it again from here on (a retry, a
         # park) stores it signed with the current one. Only the signature changes, and the driver
@@ -84,41 +89,41 @@ async def run_one(driver: QueueDriver, envelope: Envelope, *, clock: Callable[[]
     spec = _job_spec(envelope.name)
     if spec is None:
         await _park(driver, envelope, "failed", ConfigurationError.__name__)
-        return
+        return None
 
     if envelope.attempt > envelope.max_retries:  # attempt 0 is the first run: retries + 1 runs at most
         await _park_audited(driver, spec, envelope, "failed", EXHAUSTED)
-        return
+        return None
     if not runs_with(spec, get_hooks().features):  # queued by an app with a feature this one lacks
         await _park_audited(driver, spec, envelope, "failed", ConfigurationError.__name__, actor=WORKER_ACTOR)
-        return
+        return None
 
     status = await status_of(driver, envelope)
     running = replace(status, state="running", attempts=envelope.attempt + 1, error=None)
     if not await driver.update_status(envelope, running):
         _stale(envelope)  # delivered again elsewhere before this worker started: not run here
-        return
+        return None
 
     try:
         actor = await resolve_actor(envelope.actor)
     except (Unauthenticated, PolicyDenied) as exc:
         await _park_audited(driver, spec, envelope, "denied", type(exc).__name__)
-        return
+        return None
     except ConfigurationError as exc:
         await _park_audited(driver, spec, envelope, "failed", type(exc).__name__)
-        return
+        return None
     except Exception as exc:
         if await _failed(driver, spec, envelope, exc):
             await _audit(spec, envelope, "failed", type(exc).__name__)
-        return
+        return None
     try:
         spec.input_model.model_validate(envelope.inputs)
     except ValidationError:
         await _park_audited(driver, spec, envelope, "failed", InvalidInput.__name__)
-        return
+        return None
 
     try:
-        with running_job(driver, envelope):
+        with running_job(driver, envelope, running) as job:
             await run_action(
                 spec,
                 envelope.inputs,
@@ -129,22 +134,26 @@ async def run_one(driver: QueueDriver, envelope: Envelope, *, clock: Callable[[]
             )
     except PolicyDenied as exc:
         await _park(driver, envelope, "denied", type(exc).__name__)
-        return
+        return None
     except (NotFound, InvalidInput, ConfigurationError) as exc:  # trying again would fail the same way
         await _park(driver, envelope, "failed", type(exc).__name__)
-        return
+        return None
     except Exception as exc:
         if isinstance(exc, NotRetryable):  # the job's own error says retrying cannot help
             logger.error(
                 "Job %s (id %s) failed and will not be retried: %s", spec.name, envelope.job_id, type(exc).__name__
             )
             await _park(driver, envelope, "failed", type(exc).__name__)
-            return
+            return None
         await _failed(driver, spec, envelope, exc)
-        return
-    status = await status_of(driver, envelope)
-    if not await driver.ack(envelope, status=replace(status, state="succeeded", finished_at=clock())):
+        return None
+    # The status this worker last stored (the running one, with any progress since): only the holder
+    # of the delivery writes it, so it is not read back.
+    succeeded = replace(job.status, state="succeeded", finished_at=clock())
+    if not await driver.ack(envelope, status=succeeded):
         _stale(envelope)
+        return None
+    return succeeded
 
 
 async def _failed(driver: QueueDriver, spec: ActionSpec, envelope: Envelope, exc: Exception) -> bool:

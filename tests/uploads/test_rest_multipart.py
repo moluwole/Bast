@@ -233,6 +233,16 @@ async def test_multipart_on_non_upload_route_refuses_the_caller_first(client: ht
     assert response.json()["error"]["code"] == "validation_error"
 
 
+async def test_single_upload_in_json_and_as_a_part_still_sent_more_than_once(client: httpx.AsyncClient) -> None:
+    response = await client.post(
+        "/api/store-file",
+        data={"_json": orjson.dumps({"file": reference()}).decode()},
+        files={"file": ("a.txt", b"a", "text/plain")},
+    )
+    assert response.status_code == 422, response.text
+    assert response.json()["error"]["message"] == "'file' was sent more than once"
+
+
 async def test_other_content_type_on_upload_route_415(client: httpx.AsyncClient) -> None:
     response = await client.post("/api/store-file", content=b"file=x", headers={"Content-Type": "application/x-www-form-urlencoded"})
     assert response.status_code == 415

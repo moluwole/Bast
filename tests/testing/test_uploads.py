@@ -221,6 +221,63 @@ async def test_no_reference_reaches_a_log_line(client: TestClient, caplog: pytes
             assert piece not in shown
 
 
+async def _mixed_rest(view: TestClient, references: list[str], files: list[TestFile]) -> Any:
+    """POST read_uploads over REST: `references` in `_json`, then `files` as parts named `files`."""
+    import json
+
+    from bast.testing.doors import multipart_body
+
+    body, content_type = multipart_body([("_json", json.dumps({"files": references}))], [("files", f) for f in files])
+    return await view.rest.post("/api/read-uploads", content=body, headers={"Content-Type": content_type})
+
+
+async def _mixed_graphql(view: TestClient, references: list[str], files: list[TestFile]) -> Any:
+    """read_uploads over GraphQL multipart: the references, then a mapped file per `files` item."""
+    import json
+
+    from bast.testing.doors import multipart_body
+
+    query = "mutation($files: [Upload!]!) { readUploads(files: $files) }"
+    variables = {"files": [*references, *([None] * len(files))]}
+    paths = {str(i): [f"variables.files.{len(references) + i}"] for i in range(len(files))}
+    body, content_type = multipart_body(
+        [("operations", json.dumps({"query": query, "variables": variables})), ("map", json.dumps(paths))],
+        [(str(i), f) for i, f in enumerate(files)],
+    )
+    return await view.rest.post("/graphql", content=body, headers={"Content-Type": content_type})
+
+
+async def test_list_mixing_references_and_files_same_on_rest_and_graphql(client: TestClient) -> None:
+    # References in `_json` and file parts under the same list name are one list: references first,
+    # then the files in part order; GraphQL takes the same list.
+    view, actor, org = await _member(client)
+    token = await upload_reference("in/people.csv", CSV, content_type="text/csv", actor=actor, organization_id=org)
+    files = [TestFile(b"a", "text/plain", "a.txt"), TestFile(b"b", "text/plain", "b.txt")]
+    expected = [{"filename": None, "text": CSV.decode()}, {"filename": "a.txt", "text": "a"}, {"filename": "b.txt", "text": "b"}]
+    rest = await _mixed_rest(view, [token], files)
+    assert rest.status_code == 200, rest.text
+    assert rest.json() == expected
+    graphql = await _mixed_graphql(view, [token], files)
+    assert graphql.status_code == 200, graphql.text
+    assert graphql.json() == {"data": {"readUploads": expected}}
+
+
+async def test_json_list_and_an_empty_file_input_gives_the_references(client: TestClient) -> None:
+    view, actor, org = await _member(client)
+    token = await upload_reference("in/people.csv", CSV, content_type="text/csv", actor=actor, organization_id=org)
+    rest = await _mixed_rest(view, [token], [TestFile(b"", "application/octet-stream")])
+    assert rest.status_code == 200, rest.text
+    assert rest.json() == [{"filename": None, "text": CSV.decode()}]
+
+
+async def test_combined_list_over_max_files_is_invalid(client: TestClient) -> None:
+    view, actor, org = await _member(client)
+    token = await upload_reference("in/people.csv", CSV, content_type="text/csv", actor=actor, organization_id=org)
+    rest = await _mixed_rest(view, [token] * 19, [TestFile(b"a", "text/plain", "a.txt")] * 2)  # 21 > 20
+    assert rest.status_code == 422, rest.text
+    assert [(d["loc"], d["type"]) for d in rest.json()["error"]["details"]] == [(["files"], "too_long")]
+
+
 async def test_testfile_refused_by_the_action_same_way(client: TestClient) -> None:
     view, _, _ = await _member(client)
     wrong = TestFile(b"x", "image/png", "x.png")

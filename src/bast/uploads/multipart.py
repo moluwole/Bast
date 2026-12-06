@@ -17,7 +17,8 @@ both doors share: the GraphQL door uses `too_large`, `check_length`, `not_sent`,
 - A non-file part is a form field: kept as the string sent for a `text_fields` name (a `str` or
   `str | None` parameter), else its value parsed as JSON when it parses, else kept as the
   string. A part named `_json` holding a JSON object is the base input, and the other fields are
-  merged over it. A field sent twice, or both in `_json` and as a part, is `InvalidInput`; so is
+  merged over it; a `list[Upload]` listed in `_json` and sent as file parts is one list, the
+  references first. Any other field sent twice, or both in `_json` and as a part, is `InvalidInput`; so is
   one over `MAX_FIELD_BYTES` (it is decoded as JSON, which takes many times its size).
 
 On any error the spools made so far are closed before it is raised; on success the caller closes
@@ -31,7 +32,7 @@ installed when a served action takes an `Upload`.
 import asyncio
 import re
 from tempfile import SpooledTemporaryFile
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, cast
 
 import orjson
 from starlette.requests import Request
@@ -209,10 +210,16 @@ class _Collector:
             raise _duplicate(name)
 
     def merged(self) -> dict[str, Any]:
-        """The input: `_json`, with the fields and files merged over it (each at most once)."""
+        """The input: `_json`, with the fields and files merged over it (each at most once). A
+        `list[Upload]` given as a list in `_json` and as file parts is one list: the references,
+        then the files in part order (an empty file input added nothing)."""
         raw: dict[str, Any] = dict(self.base or {})
         for name, value in [*self.fields.items(), *self.files.items()]:
             if name in raw:
+                given = raw[name]
+                if name in self.many and value is self.files.get(name) and isinstance(given, list) and isinstance(value, list):
+                    raw[name] = [*cast(list[Any], given), *value]
+                    continue
                 raise _duplicate(name)
             raw[name] = value
         return raw

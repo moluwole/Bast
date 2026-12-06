@@ -644,8 +644,10 @@ In a multipart body:
   string; `Literal` and unions such as `str | int` are decoded as JSON first, so `-F mode=1` is the
   integer `1`.
 - **A part named `_json`** holding a JSON object is the base input, and the other parts are merged
-  over it. An input sent twice, or both in `_json` and as a part, is `422`: `'skip' was sent more than
-  once`.
+  over it. A `list[Upload]` input may be in both: its references in `_json` and its file parts are one
+  list, the references first, then the files in the order sent (an empty file input adds nothing), and
+  `max_files` counts them all. Any other input sent twice, or both in `_json` and as a part (a single
+  `Upload` included), is `422`: `'skip' was sent more than once`.
 
 ```sh
 curl -s -X POST localhost:8000/api/import-rows -H "Authorization: Bearer $TOKEN" -H "X-Organization: 1" \

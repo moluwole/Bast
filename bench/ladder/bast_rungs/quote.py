@@ -1,5 +1,6 @@
 """Rung 1: a public action with no database."""
 
+import time
 from decimal import Decimal
 from typing import Annotated
 
@@ -24,4 +25,5 @@ class Quote(Action):
     path = "/quote"
 
     async def handle(self, ctx: Context, symbol: str, quantity: Annotated[int, Field(gt=0)]) -> QuoteOut:
+        time.sleep(0.0001)  # THROWAWAY: a deliberate slowdown of Bast at rung 1, to prove the sharded gate fails
         return QuoteOut(symbol=symbol, quantity=quantity, unit_price=UNIT_PRICE, total=UNIT_PRICE * quantity)

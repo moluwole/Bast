@@ -24,6 +24,10 @@ BUILT_IN: Final[Mapping[str, tuple[RateLimit, ...]]] = {
         RateLimit("20/minute", by="ip", fail="closed"),
         RateLimit("10/hour", by="input:email", burst=5, fail="closed"),
     ),
+    "accept_invitation": (
+        RateLimit("20/minute", by="ip", fail="closed"),
+        RateLimit("10/hour", by="input:token", fail="closed"),
+    ),
     "refresh": (RateLimit("30/minute", by="ip", fail="closed"),),
     "register": _REGISTER,
     "register_without_organizations": _REGISTER,

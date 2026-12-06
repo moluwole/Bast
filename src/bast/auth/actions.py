@@ -116,6 +116,9 @@ async def _verify(password: str, password_hash: str) -> bool:
     return await asyncio.to_thread(verify_password, password, password_hash)
 
 
+verify_password_async = _verify  # for other features' actions (an invitation checks an existing account's password)
+
+
 def user_id_of(actor: Actor) -> int | None:
     """The id of the user `actor` is; None for any other actor (anonymous, an API key, an agent, the system)
     or a user id that is not a number."""
@@ -211,13 +214,14 @@ async def locked_user(ctx: Context, user_id: int) -> User | None:
     Every path that signs a user out or checks their marker locks the user row last, after any token row it
     locks: Refresh (presented token, then user), reuse detection (the tokens it revokes, then user),
     ResetPassword (its reset row, the user's other reset rows by id, the refresh tokens, then user), ConfirmEmail
-    (its verification row, for a change the user's reset rows, the refresh tokens, then user); Login: the user
-    alone. The user row is never locked before a token row, so no two of them wait on each other through it.
-    Two deadlocks remain possible, and are accepted (the database detects them, one request fails, and the data
-    stays consistent): two links of one account confirmed at once, and a confirmed address change racing a
-    password reset while the account has several unused reset links (see `bast.auth.verification`). Every
-    token is issued under this lock, and every sign-out increments the generation under it, so a token always
-    carries the generation that was current when it was issued.
+    (its verification row, for a change the user's reset rows, the refresh tokens, then user), AcceptInvitation
+    proving control (its invitation row, then user); Login: the user alone. The user row is never
+    locked before a token row, so no two of them wait on each other through it. Two deadlocks remain possible,
+    and are accepted (the database detects them, one request fails, and the data stays consistent): two links
+    of one account confirmed at once, and a confirmed address change racing a password reset while the account
+    has several unused reset links (see `bast.auth.verification`). Every token is issued under this lock, and
+    every sign-out increments the generation under it, so a token always carries the generation that was
+    current when it was issued.
 
     On PostgreSQL the lock is FOR NO KEY UPDATE: it does not block a concurrent insert of a row that
     references the user (a foreign key takes FOR KEY SHARE), as FOR UPDATE would."""

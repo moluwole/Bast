@@ -310,10 +310,10 @@ async def test_accept_invitation_for_existing_user_and_existing_member(database:
     await run(InviteMember, {"email": "owner@example.com", "role": "member"}, actor=owner, org=org_id)
     to_other, to_owner = (token_in(m.text or "") for m in outbox())
 
-    # An existing user: the password is ignored, the membership is added.
-    await run(AcceptInvitation, {"token": to_other, "password": "ignored ignored", "name": "Ignored"})
-    # Already a member: accepted, no duplicate membership, role unchanged.
-    await run(AcceptInvitation, {"token": to_owner})
+    # An existing user proves control with the account's password; the name is ignored, the membership added.
+    await run(AcceptInvitation, {"token": to_other, "password": PASSWORD, "name": "Ignored"})
+    # Already a member, signed in as that account: accepted, no duplicate membership, role unchanged.
+    await run(AcceptInvitation, {"token": to_owner}, actor=owner)
     async with context(actor=SYSTEM, org=None):
         assert (await Membership.where(user_id=other_id, organization_id=org_id).first_or_fail()).role == "admin"
         owner_memberships = await Membership.where(user_id=owner_id, organization_id=org_id).get()

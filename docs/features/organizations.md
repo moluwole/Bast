@@ -101,10 +101,51 @@ curl -s localhost:8000/api/auth/invitations -H "Authorization: Bearer $TOKEN" -H
 # {"id": 1, "email": "clara@example.com", "role": "clerk", "expires_at": "2026-12-11T23:44:30.535856+00:00"}
 ```
 
-The invitee sends the token from the mail to `POST /api/auth/invitations/accept` with `{"token": "..."}`.
-An existing account joins; a new one must also send `password` and `name`, and gets an account.
+The invitee sends the token from the mail to `POST /api/auth/invitations/accept`.
+
+- **No account has the address yet.** Send `{"token": "...", "password": "...", "name": "..."}`. Bast
+  creates the account, stores it as verified, and adds it to the organization. The password needs at
+  least 12 characters.
+- **An account already has the address.** The token alone is not enough, because it proves only who
+  reads the mailbox. Someone else may have registered the address first. The caller must prove control
+  of that account in one of two ways:
+    - Be signed in as the invited account: send its access token as a bearer (REST and GraphQL), or
+      use its personal MCP token on the MCP door. Then no password is needed, and one you send is not checked.
+    - Send `{"token": "...", "password": "..."}` with that account's current password.
+
+  An API key or an agent is not proof. An AI client that uses the user's own personal MCP token does
+  count as the user, because it is signed in as them. Being signed in as a different account is not proof
+  either, but the invited account's password still works. A client that proves control by password should
+  not send a stale or expired bearer token with it: the request layer refuses that with `401` `Invalid or
+  expired access token` before the password is checked. An account that is already a member needs proof too.
+  The account's email verification is left as it is.
+
+If the proof is missing, the request is refused with `422` and nothing is written. The invitation stays
+usable, so the invitee can try again. Without proof the message is `This invitation is for an existing
+account: sign in as that account, or send its password` (details: `password`). A wrong password gives
+`Incorrect password`. A password reset that commits while the request runs makes the old password fail.
+
+**If someone else registered the address first,** a password reset alone does not give the account
+back. Follow these steps in order:
+
+1. Reset the password. The reset mail goes to the address, so only the real owner can finish it. The reset
+   signs out every session.
+2. Revoke the account's personal MCP tokens. A reset does not revoke them. In each organization the account
+   belongs to, list them with `POST /api/auth/mcp-tokens/list` and revoke each with
+   `POST /api/auth/mcp-tokens/revoke` (see [List and revoke](mcp-tokens.md#list-and-revoke)).
+3. Review the API keys in each organization the account administers, with `POST /api/auth/api-keys/list`,
+   and revoke or rotate any created while someone else held the address, with
+   `POST /api/auth/api-keys/revoke` (see
+   [Manage API keys and roles](../how-to/api-keys-and-roles.md#revoke-or-rotate-an-api-key)). API keys
+   belong to the organization and record no creator, so check them by creation date. In an organization
+   you share with others, the keys are not yours alone: ask its administrators.
+4. Leave or delete any organization the real owner did not create. The squatter may have made
+   organizations where the account is the owner, with keys and tokens bound to them.
+5. Accept the invitation.
+
 The token is stored only as a hash and appears only in the mail. An unknown, used or expired token is
-refused with `Invalid or expired invitation`. The invitation role is checked like any grant: only an
+refused with `Invalid or expired invitation`. An invitation works once: if two accepts of the same
+invitation run at the same time, one succeeds and the other gets this error. The invitation role is checked like any grant: only an
 owner can invite an `owner`.
 
 ## Turning organizations on later
@@ -184,6 +225,11 @@ the backfill refuses if other organizations already hold rows. The step-by-step 
 | `Turning on organizations for existing tables needs a backfill: run 'panther organizations:backfill ...'` | exit 2 | `migration:create` on a project with rows; run the backfill |
 | `'organizations' needs 'auth': add it to features in config/app.py` | start-up | add `auth` |
 | `Invalid or expired invitation` | 422 | the token is unknown, used or older than seven days |
+| `This invitation is for an existing account: sign in as that account, or send its password` | 422 | an account has the address and the caller sent no proof |
+| `Incorrect password` | 422 | the password is not the existing account's current password |
+| `The password must be at least 12 characters` | 422 | a new account's password is too short |
+| `A password and a name are needed to create the account` | 422 | no account has the address and `password` or `name` is missing |
+| `This account is disabled` | 422 | the account with the invited address is deactivated |
 
 ## Settings
 

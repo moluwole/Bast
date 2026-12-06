@@ -148,6 +148,9 @@ class Settings(BaseSettings):
     job_visibility_margin: int = Field(default=30, ge=10)
     """Seconds added to a job's time limit before an unacknowledged job is delivered again. At least 10: a
     job past its limit may still run follow-ups for 5 s (`bast.pipeline.FOLLOW_UP_FLOOR`) and be audited."""
+    job_payload_max_bytes: int = Field(default=1_048_576, ge=1024)
+    """Largest a job's inputs may be, encoded as compact UTF-8 JSON (one mebibyte). Larger is refused when
+    the job is queued (ConfigurationError): the queue and every attempt's audit entry store them whole."""
     graphql_max_depth: int = 10
     """Deepest GraphQL selection nesting accepted; deeper queries are refused before execution."""
     graphql_max_root_fields: int = 20
@@ -175,9 +178,14 @@ class Settings(BaseSettings):
     """Put the bucket in the URL path (`SPACES_ENDPOINT` pointing at MinIO without MINIO_DOMAIN) rather than the host name."""
     upload_max_bytes: int = 10 * 1024 * 1024
     """The largest file an upload may be (10 MB)."""
+    request_max_bytes: int = 1024 * 1024
+    """The largest request body on any route but an upload route (1 MiB): over it is 413 `too_large`,
+    refused on its `Content-Length` before a byte is read, or the moment a streamed body passes it.
+    Checked at startup to be above zero (see `bast.body_limit`)."""
     request_upload_max_bytes: int = 10 * 1024 * 1024
-    """The largest request body on a REST route whose action takes an `Upload` (JSON or multipart),
-    and the largest multipart GraphQL request (10 MB); checked at startup to be above zero."""
+    """The largest multipart request body on a REST route whose action takes an `Upload` (a JSON body there keeps `REQUEST_MAX_BYTES`),
+    and the largest multipart GraphQL request (10 MB); checked at startup to be above zero and at least
+    `REQUEST_MAX_BYTES`."""
     upload_reference_lifetime: int = 24 * 60 * 60
     """Seconds an upload reference stays valid (24 h), from 60 to 604800 (7 days); never shorter than its link's own lifetime."""
     cors_allowed_origins: CommaList = []

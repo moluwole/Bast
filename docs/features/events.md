@@ -179,9 +179,14 @@ A queued handler's payload is encoded when `ctx.emit` runs, inside the action:
 - **Anything else must be plain JSON**: strings, numbers, booleans, `None`, lists, and dicts with
   string keys. No tuples (use a list), no enum members (emit `.value`), no `NaN` or infinity, and
   nothing nested more than 100 lists or dicts deep. A model inside a list or dict is refused too: emit its id.
+- **With `jobs` on, a JSON payload is capped** at `JOB_PAYLOAD_MAX_BYTES` (1 MiB by default), measured
+  as the handler job's inputs in compact UTF-8 JSON (the [job size cap](jobs.md#the-size-cap-on-inputs)).
+  The queue and the audit log store it whole, on every attempt. A model payload is a name and an id, so
+  it is always small. Without `jobs` nothing is stored, and nothing is capped.
 - **A payload that is refused** raises `ConfigurationError` from `ctx.emit`. That fails the action and
   rolls it back, so a bad payload is found in the action, not later. The message names the event and the
-  kind of value, never the value. An event with no queued handler is not encoded or checked.
+  kind of value, never the value (for a payload too large, its size and the limit). An event with no
+  queued handler is not encoded or checked.
 - **Hidden fields** (a user's password hash, say) never reach the queue, the job status or the audit
   log: a model payload carries only its name and id.
 
@@ -257,6 +262,10 @@ queues a job after the commit. That is why mail is never sent for a rolled-back 
 a job dispatched in an action does not exist if the action fails. Built-in handlers are kept even
 when tests reset the handler registry.
 
+Bast raises some events of its own. Their names are taken: do not emit an event with the same name, or your
+handlers run for both. `member.removed` (raised when an owner or admin
+[removes a member](organizations.md#members)) is one.
+
 ## Security considerations
 
 - **Plain handlers hold no rights.** There is no actor in a plain handler, so nothing checks a policy
@@ -266,7 +275,8 @@ when tests reset the handler registry.
 - **A queued JSON payload is stored in the queue and the audit log.** It is a job input: signed when
   `APP_KEY` is set, not encrypted, and written to the audit log on every attempt. Keys such as `token`
   and `password` are redacted by name, but a secret under any other key is not. Keep secrets out of JSON
-  payloads, or emit a model: a model payload holds only its id.
+  payloads, or emit a model: a model payload holds only its id. Its size is capped (see
+  [the payload](#the-payload)); still, emit a model or a bounded value, never unbounded request input.
 - **A queued handler runs as the user who raised the event**, with that user's roles and organization,
   and a user deactivated since is refused: with `jobs` on the job is parked as `denied`; with `jobs`
   off the handler is skipped and a warning is logged. Its policy check is allow-all because
@@ -313,6 +323,7 @@ when tests reset the handler registry.
 | `ConfigurationError: the payload of event 'order.approved' cannot be queued: it holds a tuple (use a list). A queued handler's payload is a saved model or plain JSON` | `ctx.emit` was given a payload JSON cannot carry (tuple, set, datetime, enum member, non-string key, `NaN`, a nested model, a circular reference) | emit a saved model, or plain JSON |
 | `ConfigurationError: the payload of event 'order.approved' is an unsaved Order: save it before emitting` | an unsaved model was emitted | `await order.save()` first |
 | `ConfigurationError: the payload of event 'order.approved' cannot be queued: it is nested too deeply (more than 100 lists or dicts)` | the payload is nested more than 100 levels | flatten it |
+| `ConfigurationError: the payload of event 'order.approved' cannot be queued: it is 2097185 bytes as JSON, over JOB_PAYLOAD_MAX_BYTES (1048576) ...` | with `jobs` on, the JSON payload is larger than the cap | emit a saved model or a smaller value, or raise `JOB_PAYLOAD_MAX_BYTES` |
 | `Event handler event.order.approved.send_receipt skipped for 'order.approved': Unauthenticated` in the log (WARNING; or `PolicyDenied`) | `jobs` is off and the emitter was deactivated, removed or lost the membership | expected: the handler was not called |
 | a job parked `failed` with `NotFound` | the record was deleted (or is in another organization) before the job ran | emit an id for deletion events |
 | a job parked `failed` with `ConfigurationError`, no audit entry, no attempts | the worker did not import the handler's module | list the module in `Bast(modules=[...])` for the worker |

@@ -140,8 +140,8 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
     - An upload reference can be used again until it expires (`UPLOAD_REFERENCE_LIFETIME`, 24 hours by
       default). There is no record of spent references.
     - Files uploaded by link and never used are not cleaned up: leave them to a bucket lifecycle rule.
-    - `REQUEST_UPLOAD_MAX_BYTES` caps bodies only on REST routes whose action takes an `Upload`, and
-      multipart GraphQL requests. Other JSON bodies have no cap of Bast's own.
+    - `REQUEST_UPLOAD_MAX_BYTES` caps multipart bodies on REST routes whose action takes an `Upload`,
+      and multipart GraphQL requests. Every other body is capped at `REQUEST_MAX_BYTES` (1 MiB).
 - Disks come from `config/storage.py` with two drivers, `local` and `s3`. There is no way to register a
   disk of your own ([extension points](architecture/extension-points.md#custom-disks)).
 - A disk you create yourself does not get the per-organization `org-<id>/` prefix. `disk(unscoped=True)`
@@ -162,9 +162,14 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
 - CORS is built in and closed by default ([how](how-to/cors.md)). The cross-site guard is built in and on
   by default ([how](how-to/csrf.md)). Action middleware cannot use the
   database, does not run for jobs, and cannot change an action's input or result.
-- Bast sets no limit on the size of a request body, and none on how long a request action may run. The
-  body of a `POST` or `PATCH` is read in full before the caller is resolved, so an unauthenticated
-  request's body is read before it is refused. Set both limits in the proxy in front.
+- Every request body is capped: at `REQUEST_MAX_BYTES` (1 MiB) on every door, at
+  `REQUEST_UPLOAD_MAX_BYTES` (10 MB) for multipart bodies on upload routes and GraphQL, and at the link's own
+  `max_bytes` on a signed upload link. One cap covers the whole body: there is no per-action or
+  per-field limit. An oversized body is refused (`413 too_large`) before the caller is resolved and is
+  **not audited**: no caller is known yet, and auditing it would let anyone without credentials fill
+  the audit log. It shows only as a `413` in the access log and the request metrics.
+- Bast sets no limit on how long a request or action may run, or on how slowly a body may arrive: set
+  them in the proxy in front.
 - `GET /health` answers `{"status": "ok"}` and checks nothing: not the database, not the queue. It tells
   you the process is up and nothing more. With the `observability` feature on, `GET /ready` checks the
   database and Redis (when `jobs` uses Redis) and nothing else: not workers, the scheduler, mail or storage.

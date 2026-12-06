@@ -3,7 +3,7 @@
 Importing `bast.auth` registers the built-in account actions (`Register`, `Login`, `Refresh`,
 `Logout`, `RequestPasswordReset`, `ResetPassword`, `ChangePassword`, `SignOutEverywhere`, `CreateApiKey`; see `bast.auth.actions`), the email
 verification actions (`ConfirmEmail`, `RequestEmailVerification`, `ChangeEmail`; see `bast.auth.verification`) and the
-built-in policies "members.invite", "api_keys.create", "api_keys.manage", "roles.assign" (owners and admins) and
+built-in policies "members.invite", "members.manage", "api_keys.create", "api_keys.manage", "roles.assign" (owners and admins) and
 "email.verified" (`is_verified`).
 Organizations, memberships and invitations are the `organizations` feature's (`bast.organizations`).
 

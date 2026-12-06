@@ -345,8 +345,8 @@ def build_disks(
         raise ConfigurationError("UPLOAD_MAX_BYTES must be a positive number of bytes (the largest upload a link allows)")
     if settings.request_upload_max_bytes <= 0:
         raise ConfigurationError(
-            "REQUEST_UPLOAD_MAX_BYTES must be a positive number of bytes (the largest request body on a REST "
-            "route whose action takes an Upload, JSON or multipart, and the largest multipart GraphQL request)"
+            "REQUEST_UPLOAD_MAX_BYTES must be a positive number of bytes (the largest multipart body on a REST "
+            "route whose action takes an Upload, and the largest multipart GraphQL request)"
         )
     if not MIN_REFERENCE_LIFETIME <= settings.upload_reference_lifetime <= MAX_REFERENCE_LIFETIME:
         raise ConfigurationError(

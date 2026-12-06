@@ -935,7 +935,7 @@ def _extras_advice(features: tuple[str, ...], database: "Database") -> None:
         return
     missing = missing_extras(text, required_extras(features, database))
     if missing:
-        extras = ",".join([*sorted(missing), *sorted(asked or set())])
+        extras = ",".join(sorted(missing | (asked or set())))
         click.echo(f"pyproject.toml's Bast lacks extras these features need. Add them with:\n  uv add 'Bast[{extras}]'")
 
 

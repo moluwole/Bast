@@ -56,14 +56,16 @@ non-null input field) get code `bad_request`; anything else is logged on the `ba
 logger and shown only as "Internal server error" with code `internal_error`.
 
 Uploads: an action's `Upload` parameter (see `bast.uploads`) is an argument of the `Upload` scalar
-(`Upload!`, `Upload` for `Upload | None`, `[Upload!]!` for `list[Upload]`), taking an upload
-reference string, or a file sent with a multipart request: converted to a `SpooledPart`, its
+(`Upload!`, `Upload` for `Upload | None`, `[Upload!]!` for `list[Upload]`). The scalar is in the
+schema whenever a served action takes an `Upload`, whether or not the `storage` feature is on; the
+multipart transport (below) needs `storage`, so without it only a reference reaches it. It takes an
+upload reference string, or a file sent with a multipart request: converted to a `SpooledPart`, its
 content type checked and an empty file input counting as not sent, as over REST multipart; a file
 mapped to any other argument is `validation_error`.
 
 Transport: POST with a JSON body (no GET queries, no batching). With the `storage` feature on and
 an action taking an `Upload` served, also `multipart/form-data` (the GraphQL multipart request
-spec: `operations`, `map` and the files), capped at `REQUEST_UPLOAD_MAX_BYTES` on its
+spec: `operations`, `map` and the files; each file mapped to at most one path, under `variables.`), capped at `REQUEST_UPLOAD_MAX_BYTES` on its
 `Content-Length` and while it is received (413 `too_large`, before Strawberry reads the body); its
 files are closed when the request ends, whatever the outcome. JSON bodies are not capped. GraphiQL at
 GET only when `Settings.graphql_ide_enabled` (`GRAPHQL_IDE`, or `DEBUG` when that is unset);
@@ -723,6 +725,9 @@ class _RequestContext:
         return _Caller(outcome.actor, outcome.organization_id)
 
 
+_BAD_MAP: Final = "The multipart request's map must give each file at most one path, under `variables.`"
+
+
 def _is_multipart(request: Request) -> bool:
     return request.headers.get("content-type", "").split(";", 1)[0].strip().lower().startswith("multipart/")
 
@@ -753,7 +758,9 @@ def uploads_served(specs: Iterable[ActionSpec], features: Iterable[str]) -> bool
 class GraphQLApp(GraphQL[_RequestContext, None]):
     """Strawberry's ASGI view with Bast's transport rules and error format.
 
-    `uploads` (see `uploads_served`) turns on multipart requests: each is capped at
+    `uploads` (see `uploads_served`: the `storage` feature and an action taking an `Upload`) turns
+    on multipart requests; the `Upload` scalar itself is in the schema whenever an action takes an
+    `Upload`, storage or not. Multipart requests: each is capped at
     `REQUEST_UPLOAD_MAX_BYTES` (on its `Content-Length`, then counted as it is received) before
     Strawberry reads it, and its files are closed when the request ends, whatever the outcome."""
 
@@ -781,8 +788,26 @@ class GraphQLApp(GraphQL[_RequestContext, None]):
         return response
 
     async def parse_multipart(self, request: AsyncHTTPRequestAdapter) -> dict[str, str]:
-        """Strawberry's parse, with a `map` that does not fit the `operations` refused (400)
-        rather than failing the request (500)."""
+        """Strawberry's parse, refusing (400) a `map` that is not an object of files to one path
+        each under `variables.` (so a file never lands in `query` or `operationName`, whose errors
+        would echo it, nor in two arguments sharing one spool), and a `map` that does not fit the
+        `operations`, rather than failing the request (500)."""
+        try:
+            form = await request.get_form_data()  # parsed once: Starlette keeps the form for the parse below
+        except ValueError:
+            raise StrawberryHTTPException(400, "Unable to parse the multipart body") from None
+        raw_map = form.form.get("map", "{}")
+        try:
+            files_map: object = self.parse_json(raw_map) if isinstance(raw_map, str | bytes) else raw_map
+        except StrawberryHTTPException:
+            raise StrawberryHTTPException(400, _BAD_MAP) from None
+        if not isinstance(files_map, dict) or not all(
+            isinstance(paths, list)
+            and len(cast(list[object], paths)) <= 1
+            and all(isinstance(path, str) and path.startswith("variables.") for path in cast(list[object], paths))
+            for paths in cast(dict[object, object], files_map).values()
+        ):
+            raise StrawberryHTTPException(400, _BAD_MAP)
         try:
             data = await super().parse_multipart(request)
         except (LookupError, TypeError, AttributeError, ValueError):
@@ -947,6 +972,8 @@ class _Builder:
         """Generated input type -> the generated input types its fields use."""
         self.type_names: dict[str, str] = {}
         if any(spec.upload_params for spec in specs):
+            # The Upload scalar is in the schema whenever a served action takes an Upload, with the
+            # storage feature on or not; only the multipart transport needs storage (`uploads_served`).
             self.type_names[UPLOAD_TYPE_NAME] = "the Upload scalar"
 
     # types

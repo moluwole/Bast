@@ -27,7 +27,7 @@ STORE_FILE = "mutation($file: Upload!) { storeFile(file: $file, note: \"n\") }"
 TOO_LARGE = {
     "error": {
         "code": "too_large",
-        "message": f"The request body is larger than this action accepts ({CAP} bytes)",
+        "message": f"The request body is larger than allowed ({CAP} bytes)",
         "details": None,
     }
 }
@@ -418,3 +418,29 @@ async def test_graphql_upload_takes_only_a_string_or_a_file(client: httpx.AsyncC
         response = await client.post("/graphql", json={"query": STORE_FILE, "variables": {"file": value}})
         body = response.json()
         assert body["data"] is None and codes(body) == ["bad_request"], response.text
+
+
+async def test_graphql_file_mapped_to_two_paths_bad_request(client: httpx.AsyncClient) -> None:
+    response = await client.post(
+        "/graphql",
+        data=form(
+            "mutation($a: Upload!, $b: Upload!) { storeFile(file: $a) other: storeFile(file: $b) }",
+            {"a": None, "b": None},
+            {"0": ["variables.a", "variables.b"]},
+        ),
+        files={"0": ("a.txt", b"a", "text/plain")},
+    )
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["code"] == "bad_request"
+
+
+async def test_graphql_file_mapped_outside_variables_bad_request(client: httpx.AsyncClient) -> None:
+    for path in ("operationName", "query"):
+        response = await client.post(
+            "/graphql",
+            data=form(STORE_FILE, {"file": None}, {"0": [path]}),
+            files={"0": ("secret-name.txt", b"a", "text/plain")},
+        )
+        assert response.status_code == 400, response.text
+        assert response.json()["error"]["code"] == "bad_request"
+        assert "secret-name" not in response.text

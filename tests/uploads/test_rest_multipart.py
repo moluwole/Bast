@@ -29,7 +29,7 @@ def error(code: str, message: str, details: Any = None) -> dict[str, Any]:
     return {"error": {"code": code, "message": message, "details": details}}
 
 
-TOO_LARGE = error("too_large", f"The request body is larger than this action accepts ({CAP} bytes)")
+TOO_LARGE = error("too_large", f"The request body is larger than allowed ({CAP} bytes)")
 UNSUPPORTED = error("unsupported_media_type", "This action does not accept a body of this content type")
 
 

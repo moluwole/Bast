@@ -46,7 +46,7 @@ NOT_MULTIPART: Final = "The request body is not valid multipart/form-data"
 
 
 def too_large(max_bytes: int) -> TooLarge:
-    return TooLarge(f"The request body is larger than this action accepts ({max_bytes} bytes)")
+    return TooLarge(f"The request body is larger than allowed ({max_bytes} bytes)")
 
 
 def _spool() -> SpooledTemporaryFile[bytes]:

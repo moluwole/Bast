@@ -289,6 +289,7 @@ async def test_database_sink_gets_redacted_inputs_end_to_end(database: bast_db.D
             return None
 
     policy("sinks.store")(lambda actor, record: True)
+    assert spec_for(StoreToken).name == "store_token"
     previous = get_hooks()
     install(dataclasses.replace(previous, audit=DatabaseAuditSink()))
     try:
@@ -301,7 +302,7 @@ async def test_database_sink_gets_redacted_inputs_end_to_end(database: bast_db.D
         )
     finally:
         install(previous)
-    [stored] = await _stored("store_token")
+    [stored] = await _stored(spec_for(StoreToken).name)
     assert stored.inputs == {"api_token": "[redacted]", "note": "n"}
 
 

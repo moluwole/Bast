@@ -1542,8 +1542,10 @@ def _old_mail_key(from_stdin: bool) -> bytes:
         )
     try:
         return mail_key_from(raw.strip())
-    except ValueError as exc:  # names the minimum length, never the value
-        raise click.ClickException(f"{exc}: nothing was changed") from None
+    except ValueError as exc:  # names the problem; an encoding error also holds the key itself
+        problem = "The old APP_KEY is not valid text" if isinstance(exc, UnicodeError) else str(exc)
+    # raised outside the `except`, so the exception has no __context__ (the key)
+    raise click.ClickException(f"{problem}: nothing was changed")
 
 
 def _clean_words(text: str | None) -> str:

@@ -41,8 +41,12 @@ class SendMail(Job):
     message (a body that may hold a reset token, attachments) must not be, so its attempts are not audited."""
 
     async def handle(self, ctx: Context, message: str, mailer: str | None) -> None:
+        parsed: Message | None = None
+        problem = ""
         try:
             parsed = Message.from_json(unseal(message))
         except ValueError as error:  # names the problem, never the ciphertext or a field's value
-            raise InvalidInput(f"The queued message is malformed: {error}") from None
+            problem = str(error)
+        if parsed is None:  # raised outside the `except`, so the exception has no __context__ (the message)
+            raise InvalidInput(f"The queued message is malformed: {problem}")
         await deliver(parsed, mailer)

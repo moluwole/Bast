@@ -157,7 +157,8 @@ def _prepare(job: type[Job], inputs: Mapping[str, Any]) -> tuple[ActionSpec, Bas
         return spec, spec.input_model.model_validate(inputs, context={JOB_CONTEXT: True} if spec.upload_params else None)
     except ValidationError as exc:
         details = exc.errors(include_url=False, include_context=False, include_input=False)
-        raise InvalidInput(details=details) from None
+    # raised outside the `except`, so the exception has no __context__ (the input values)
+    raise InvalidInput(details=details)
 
 
 def _stored_uploads(spec: ActionSpec, inputs: Mapping[str, Any]) -> dict[str, Any]:

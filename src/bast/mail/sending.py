@@ -73,6 +73,8 @@ async def send(
     `MAX_QUEUED_ATTACHMENT_BYTES`), without it it is delivered and a failure raises the `MailError`.
     """
     mailers = _installed()
+    message: Message | None = None
+    problem = ""
     try:
         message = Message(
             to=(to,) if isinstance(to, str) else tuple(to),
@@ -88,7 +90,9 @@ async def send(
             tags=tags or {},
         )
     except ValueError as error:
-        raise InvalidInput(str(error)) from None
+        problem = str(error)
+    if message is None:  # raised outside the `except`, so the exception has no __context__ (the message)
+        raise InvalidInput(problem)
     name = mailers.default if mailer is None else mailer
     mailers.get(name)  # ConfigurationError for an unknown mailer, now rather than after the commit
     if _jobs_on():

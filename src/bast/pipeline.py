@@ -30,7 +30,7 @@ import logging
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, Final, Literal, cast
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from bast import policies
 from bast._lazy import is_model_instance
@@ -81,6 +81,8 @@ async def run_action(
     itself (a personal MCP token's name); it goes into the action's audit entries as it is."""
     _ensure_available(spec, get_hooks().features)
     deadline = None if timeout is None else asyncio.get_running_loop().time() + timeout
+    validated: BaseModel | None = None
+    details: list[Any] = []
     try:
         # Only a job's inputs may hold an upload's stored form (`bast.uploads.upload.JOB_CONTEXT`).
         validated = spec.input_model.model_validate(
@@ -89,7 +91,8 @@ async def run_action(
     except ValidationError as exc:
         # Neither the submitted values nor exception objects are echoed back: only where and why.
         details = exc.errors(include_url=False, include_context=False, include_input=False)
-        raise InvalidInput(details=details) from None
+    if validated is None:  # raised outside the `except`, so the exception has no __context__ (the input values)
+        raise InvalidInput(details=details)
     # The audited inputs, as received (dumped before `handle` can touch them); with no audit
     # sink nothing is ever recorded, so nothing is dumped. An upload field dumps as "[upload]"
     # until it is resolved, then as its metadata (`Upload.audit_form`): never a token or bytes.

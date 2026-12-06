@@ -104,6 +104,7 @@ def _check_entry(entry: Schedule, features: frozenset[str]) -> None:
         raise _error(entry, f"{job.__name__} is not a registered job") from None
     if not runs_with(spec, features):
         raise _error(entry, f"{spec.name} is not available in this app's features")
+    fields: str | None = None
     try:
         spec.input_model.model_validate(dict(entry.inputs))
     except ValidationError as exc:
@@ -111,7 +112,8 @@ def _check_entry(entry: Schedule, features: frozenset[str]) -> None:
             f"{'.'.join(str(part) for part in error['loc']) or 'inputs'} ({error['msg']})"
             for error in exc.errors(include_url=False, include_context=False, include_input=False)
         )
-        raise _error(entry, f"inputs are not accepted by {spec.name}: {fields}") from None
+    if fields is not None:  # raised outside the `except`, so the exception has no __context__ (the input values)
+        raise _error(entry, f"inputs are not accepted by {spec.name}: {fields}")
 
 
 def _check_types(entry: Schedule) -> None:

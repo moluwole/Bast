@@ -1,7 +1,7 @@
 """Built-in auth policies. Registered when `bast.auth` is imported; like "public", they are always present.
 
 - "members.invite": owners and admins of the current organization may invite members.
-- "members.manage": owners and admins of the current organization may list its members.
+- "members.manage": owners and admins of the current organization may list and remove its members.
 - "api_keys.create": owners and admins of the current organization may create API keys (without
   `organizations`: global owners and admins create global keys).
 - "api_keys.manage": owners and admins of the current organization may list, revoke and rotate its

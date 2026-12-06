@@ -8,7 +8,7 @@ sha256 hashes.
 from datetime import datetime, timedelta
 from typing import Any, Final, cast
 
-from sqlalchemy import CursorResult, delete, select, update
+from sqlalchemy import ColumnElement, CursorResult, delete, select, update
 
 from bast._context import Context
 from bast.actions import Action
@@ -225,9 +225,9 @@ async def _delete_membership(ctx: Context, membership: Membership) -> None:
 
     The row lock of `_locked_membership` makes a concurrent removal wait and then find the membership gone
     on databases with row locks; this guard covers those without (SQLite), where every racer read the row
-    and only the first delete removes it. The role is matched too, so a membership that has been deleted
-    and re-created with another role (an owner who left and was re-invited as a member) is never deleted
-    on the strength of the role that was checked."""
+    and only the first delete removes it. The role is matched too: ids are never reused, so this covers a
+    role changed in place on the same row (a role-change action, or an owner demoted concurrently), which
+    is never deleted on the strength of the role that was checked."""
     table = Membership.__table__
     removed = await ctx.session.execute(
         delete(table).where(
@@ -241,11 +241,12 @@ async def _delete_membership(ctx: Context, membership: Membership) -> None:
         raise NotFound("Member not found")
 
 
-async def _delete_by_id(ctx: Context, table: Any, ids: list[int]) -> None:
+async def _delete_by_id(ctx: Context, table: Any, ids: list[int], *guards: ColumnElement[bool]) -> None:
     """Delete these rows of `table` by primary key, REVOKE_BATCH to a statement (SQL Server takes at most
-    2100 parameters)."""
+    2100 parameters), and only those that still meet every guard: the ids were read without a lock, so a
+    guard re-asserts what the read selected on (as `_revoke_refresh_tokens` re-asserts `revoked_at`)."""
     for start in range(0, len(ids), REVOKE_BATCH):
-        await ctx.session.execute(delete(table).where(table.c.id.in_(ids[start : start + REVOKE_BATCH])))
+        await ctx.session.execute(delete(table).where(table.c.id.in_(ids[start : start + REVOKE_BATCH]), *guards))
 
 
 async def _cancel_invitations(ctx: Context, organization_id: int, email: str) -> None:
@@ -261,7 +262,8 @@ async def _cancel_invitations(ctx: Context, organization_id: int, email: str) ->
         .where(table.c.organization_id == organization_id, table.c.email == email, table.c.accepted_at.is_(None))
         .order_by(table.c.id)
     )
-    await _delete_by_id(ctx, table, list(found.scalars().all()))
+    # Still unaccepted at the delete: one accepted since the ids were read is history, and stays.
+    await _delete_by_id(ctx, table, list(found.scalars().all()), table.c.accepted_at.is_(None))
 
 
 async def _delete_mcp_tokens(ctx: Context, organization_id: int, user_id: int) -> None:

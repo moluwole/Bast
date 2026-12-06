@@ -4,13 +4,14 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from bast._context import ANONYMOUS, Actor, context, system
+from bast._context import ANONYMOUS, Actor, context, current_context, system
 from bast.audit import AuditEntry
 from bast.auth import ApiKey, User, hash_password, new_api_key
 from bast.database import Database
 from bast.errors import InvalidInput, NotFound, PolicyDenied
 from bast.hooks import Caller, CallerDenied
 from bast.organizations import Invitation, ListMembers, Membership, OrganizationStep, RemoveMember
+from bast.organizations.actions import _delete_by_id  # pyright: ignore[reportPrivateUsage]
 from bast.organizations.request import resolve_stored_member
 from bast.settings import get_settings
 from tests.auth.test_auth_actions import PASSWORD, _owner_org, register, run, user_actor
@@ -263,3 +264,21 @@ async def test_api_keys_survive_removal(database: Database) -> None:
 
     async with context(actor=SYSTEM, org=None):
         assert await ApiKey.where(organization_id=org_id).count() == 1
+
+
+async def test_an_invitation_accepted_after_its_id_was_read_is_not_deleted(database: Database) -> None:
+    _, org_id = await _owner_org()
+    async with context(actor=SYSTEM, org=None):
+        invitation = Invitation(
+            organization_id=org_id,
+            email="late@example.com",
+            role="member",
+            token_hash="late",
+            expires_at=datetime.now(UTC) + timedelta(days=1),
+            accepted_at=datetime.now(UTC),  # accepted between the read of the ids and the delete
+        )
+        await invitation.save()
+        table = Invitation.__table__
+        await _delete_by_id(current_context(), table, [invitation.id], table.c.accepted_at.is_(None))
+    async with context(actor=SYSTEM, org=None):
+        assert await Invitation.where(id=invitation.id).count() == 1

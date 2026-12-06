@@ -41,7 +41,13 @@ On PostgreSQL the database enforces it too: a read-only context's transaction is
 transaction. That catches what no reading of the SQL can, such as a function that writes
 (`SELECT nextval('s')`, a procedure called from a `SELECT`). PostgreSQL's refusal becomes the same
 `ConfigurationError`. With asyncpg it costs nothing: the transaction begins as `BEGIN READ ONLY`, and a
-REST request's caller lookup begins it that way when its action is read-only.
+REST request's or MCP tool call's caller lookup begins it that way when its action is read-only. (A
+read-only context that joins a transaction already running read-write sends one
+`SET TRANSACTION READ ONLY`. An engine set to `AUTOCOMMIT` has no transaction to make read-only: only
+the statement check applies there.)
+
+A write is noted before it runs, so a context whose write fails (a constraint violation, say) still
+records its audit entry, as `failed`.
 
 ## The request session and the connection
 

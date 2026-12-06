@@ -352,3 +352,82 @@ async def test_a_read_only_context_inside_a_writing_transaction_is_made_read_onl
         ) as ctx:
             assert ctx.session is lookup.session  # the lookup's transaction, still open
             assert await _transaction_read_only(ctx.session) == "on"
+
+
+async def test_no_execution_option_turns_the_check_off(countries: str) -> None:
+    with pytest.raises(ConfigurationError, match=READ_ONLY_MESSAGE):
+        async with _read_only() as ctx:
+            conn = await ctx.session.connection()
+            await conn.exec_driver_sql(f"DELETE FROM {countries}", execution_options={"bast_internal": True})
+
+
+async def test_a_request_session_is_not_kept_once_it_is_closed(database: Database) -> None:
+    """The connection -> session map holds neither: a pinned request session (bound to the very
+    connection it is keyed by) is released with the request."""
+    import gc
+
+    from bast.database import DatabaseSessions
+    from bast.database import session as session_module
+
+    # The pool's connection is opened first, outside any context: a driver connection opened inside one
+    # keeps a copy of the task's context variables (and so that context) for as long as it is pooled.
+    async with database.engine.connect() as conn:
+        await conn.exec_driver_sql("SELECT 1")
+    sessions = DatabaseSessions()
+    async with sessions.request():
+        async with open_context(
+            actor=system("reader"), org=None, via="internal", label="reader", defer_events=False,
+            read_only=True, audit_writes=False, join_request="finish",
+        ) as ctx:
+            await ctx.session.execute(text("SELECT 1"))
+    del ctx
+    gc.collect()
+    assert len(session_module._sessions) == 0  # pyright: ignore[reportPrivateUsage]
+
+
+def _record_statements(database: Database) -> tuple[list[str], Callable[[], None]]:
+    from sqlalchemy import event
+
+    sent: list[str] = []
+
+    def record(conn: Any, cursor: Any, statement: str, *_: Any) -> None:
+        sent.append(statement)
+
+    engine = database.engine.sync_engine
+    event.listen(engine, "before_cursor_execute", record)
+    return sent, lambda: event.remove(engine, "before_cursor_execute", record)
+
+
+@postgres_only
+async def test_a_savepoint_in_a_read_only_context_sends_no_extra_statement(database: Database, countries: str) -> None:
+    sent, stop = _record_statements(database)
+    try:
+        async with _read_only() as ctx:
+            async with ctx.session.begin_nested():
+                assert await _transaction_read_only(ctx.session) == "on"
+    finally:
+        stop()
+    assert not [statement for statement in sent if "SET TRANSACTION" in statement.upper()]
+
+
+@postgres_only
+async def test_a_read_only_refusal_outside_a_read_only_context_is_left_alone(countries: str) -> None:
+    """PostgreSQL's 25006 becomes Bast's refusal only for a read-only context's own transaction."""
+    from sqlalchemy.exc import DBAPIError
+
+    with pytest.raises(DBAPIError):
+        async with context(actor=system("plain"), org=None) as ctx:
+            await ctx.session.execute(text("SET TRANSACTION READ ONLY"))
+            await ctx.session.execute(text(f"DELETE FROM {countries}"))
+
+
+@postgres_only
+async def test_an_apps_own_read_only_option_is_kept(database: Database, countries: str) -> None:
+    """A connection Bast made read-only for one transaction, then used with the app's own
+    `postgresql_readonly`, stays read-only for the app."""
+    for _ in range(3):
+        async with _read_only() as ctx:
+            assert await _transaction_read_only(ctx.session) == "on"
+        async with database.engine.connect() as conn:
+            conn = await conn.execution_options(postgresql_readonly=True)
+            assert (await conn.exec_driver_sql("SHOW transaction_read_only")).scalar_one() == "on"

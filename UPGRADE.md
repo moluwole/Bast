@@ -32,6 +32,7 @@ On PostgreSQL a read-only action's transaction is also `READ ONLY`. What changes
   (drop `mutates = False`).
 - **A raw write in a plain context is now audited.** A write sent through the session's connection, or
   hidden in a `WITH`, in `bast.context()` now records the context's audit entry, as a model save does.
+  So does a row lock (`SELECT ... FOR UPDATE`), and a raw write that fails (recorded as `failed`).
 - **`SessionProvider.request()` takes `read_only`.** A custom session provider (`bast.hooks`) must
   accept `request(*, read_only: bool = False)`. The REST door passes it. Bast's own provider is
   unaffected.

@@ -196,7 +196,7 @@ async def call_tool(
     if spec is None:
         return _error(error_body("not_found", "Unknown tool"))
     provider = get_hooks().session
-    session: AbstractAsyncContextManager[None] = nullcontext() if provider is None else provider.request()
+    session: AbstractAsyncContextManager[None] = nullcontext() if provider is None else provider.request(read_only=not spec.mutates)
     try:
         async with session:
             return await _call(spec, arguments, headers, settings, client)

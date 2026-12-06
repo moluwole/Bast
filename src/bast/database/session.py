@@ -14,6 +14,9 @@ Listeners on `BastSession` watch what the session runs:
   round trip; reset when the connection next begins a transaction or goes back to the pool); else, or
   when the context joins a transaction already running, by `SET TRANSACTION READ ONLY`. The database's
   refusal (SQLSTATE 25006) is turned into the same ConfigurationError.
+  These listeners are on SQLAlchemy's `Engine` and `Pool` classes: every engine in the process pays a
+  dictionary lookup per statement, but only a connection a Bast session began a transaction on is
+  checked, and only a flag Bast set is ever reset.
 - with `audit_writes`, a context that wrote records one audit entry once its transaction has ended
   (ruling R11), committed ("succeeded") or rolled back ("failed" with the error's class name).
 
@@ -42,6 +45,7 @@ directly (`bast.context()`) let the original error escape.
 
 import asyncio
 import logging
+import weakref
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
@@ -77,9 +81,6 @@ _TRANSACTION_READ_ONLY: Final = "bast_transaction_read_only"
 
 _FLAGGED_READ_ONLY: Final = "bast_asyncpg_read_only"
 """Pool record `info` key: Bast set asyncpg's read-only flag on this connection (to be reset)."""
-
-INTERNAL_STATEMENT: Final = "bast_internal"
-"""Execution option on a statement Bast sends itself (`SET TRANSACTION READ ONLY`): never checked as a write."""
 
 _SET_READ_ONLY: Final = "SET TRANSACTION READ ONLY"
 
@@ -283,7 +284,12 @@ async def _joined(state: _RequestSession, ctx: Context, join: RequestJoin) -> As
         # No explicit BEGIN: the session begins on its first statement (one bridge into
         # SQLAlchemy fewer), and a context that runs none costs no transaction at all.
         try:
-            if session.info[READ_ONLY_KEY] and session.in_transaction() and not session.info.get(_TRANSACTION_READ_ONLY):
+            if (
+                session.info[READ_ONLY_KEY]
+                and session.in_transaction()
+                and not session.info.get(_TRANSACTION_READ_ONLY)
+                and session.get_bind().dialect.name == "postgresql"
+            ):
                 # Joining a transaction a writer could still have used (an MCP caller lookup's): from
                 # here on it is read-only (PostgreSQL allows read-write to read-only at any point).
                 await _make_read_only(session)
@@ -363,41 +369,59 @@ def _after_flush(session: Session, flush_context: UOWTransaction) -> None:
         ctx.wrote = True
 
 
-_sessions: "WeakKeyDictionary[Connection, Session]" = WeakKeyDictionary()
+_sessions: "WeakKeyDictionary[Connection, weakref.ref[Session]]" = WeakKeyDictionary()
 """The session each connection is running a transaction for (`after_begin`): the owning context is read
-from it when a statement runs, since a request's session changes owner between contexts."""
+from it when a statement runs, since a request's session changes owner between contexts. Both are held
+weakly: a pinned request session is bound to the very connection it is keyed by."""
+
+
+def _connection_context(conn: Connection) -> Context | None:
+    """The context owning the session whose transaction `conn` runs, if any."""
+    ref = _sessions.get(conn)
+    session = None if ref is None else ref()
+    return None if session is None else owning_context(session)
 
 
 def _after_begin(session: Session, transaction: SessionTransaction, connection: Connection) -> None:
     """A session began a transaction on `connection`: statements on it now belong to the session, and
     on PostgreSQL the transaction is read-only when the session's context is (`READ_ONLY_KEY`)."""
-    _sessions[connection] = session
+    if transaction.nested:
+        return  # a savepoint, inside a transaction already set up
+    _sessions[connection] = weakref.ref(session)
     read_only = bool(session.info.get(READ_ONLY_KEY)) and connection.dialect.name == "postgresql"
     session.info[_TRANSACTION_READ_ONLY] = read_only
     if not read_only:
         return
-    dbapi = connection.connection.dbapi_connection
-    if connection.dialect.driver == "asyncpg" and dbapi is not None and getattr(dbapi, "_transaction", _UNKNOWN) is None:
-        # asyncpg's BEGIN is sent with the first statement: it becomes `BEGIN READ ONLY`, at no
-        # extra round trip. Reset when the connection next begins or goes back to the pool.
-        connection.dialect.set_readonly(dbapi, True)
-        connection.connection.info[_FLAGGED_READ_ONLY] = True
+    dialect: Any = connection.dialect
+    dbapi: Any = connection.connection.dbapi_connection
+    if dialect.driver == "asyncpg" and dbapi is not None and getattr(dbapi, "_transaction", _UNKNOWN) is None:
+        if getattr(dbapi, "isolation_level", None) == "autocommit":
+            session.info[_TRANSACTION_READ_ONLY] = False  # no transaction at all: only the statement check
+            return
+        if not dialect.get_readonly(dbapi):  # else the app's own `postgresql_readonly` already does it
+            # asyncpg's BEGIN is sent with the first statement: it becomes `BEGIN READ ONLY`, at no
+            # extra round trip. Reset when the connection next begins or goes back to the pool.
+            dialect.set_readonly(dbapi, True)
+            connection.connection.info[_FLAGGED_READ_ONLY] = True
     else:
-        connection.exec_driver_sql(_SET_READ_ONLY, execution_options={INTERNAL_STATEMENT: True})
+        connection.exec_driver_sql(_SET_READ_ONLY)
 
 
 async def _make_read_only(session: AsyncSession) -> None:
+    """Make the session's open transaction read-only from here on (PostgreSQL only)."""
     connection = await session.connection()
-    if connection.dialect.name == "postgresql":
-        await connection.exec_driver_sql(_SET_READ_ONLY, execution_options={INTERNAL_STATEMENT: True})
+    if not session.info.get(_TRANSACTION_READ_ONLY):  # `connection()` may have just begun it read-only
+        await connection.exec_driver_sql(_SET_READ_ONLY)
         session.info[_TRANSACTION_READ_ONLY] = True
 
 
 def _on_begin(conn: Connection) -> None:
-    """Every transaction on any engine starts read-write, whatever the last one on its connection was."""
+    """Every transaction starts read-write, as far as Bast is concerned, whatever the last one on its
+    connection was: only a flag Bast set itself is taken off."""
     record = conn.connection
     if record.info.pop(_FLAGGED_READ_ONLY, False) and record.dbapi_connection is not None:
-        conn.dialect.set_readonly(record.dbapi_connection, False)
+        dialect: Any = conn.dialect
+        dialect.set_readonly(record.dbapi_connection, False)
 
 
 def _on_checkin(dbapi_connection: Any, connection_record: ConnectionPoolEntry) -> None:
@@ -414,8 +438,7 @@ def _handle_error(exception_context: ExceptionContext) -> None:
     if READ_ONLY_TRANSACTION not in (getattr(orig, "pgcode", None), getattr(orig, "sqlstate", None)):
         return
     conn = exception_context.connection
-    session = None if conn is None else _sessions.get(conn)
-    ctx = None if session is None else owning_context(session)
+    ctx = None if conn is None else _connection_context(conn)
     if ctx is not None and ctx.read_only:
         raise ctx.refuse_write() from orig
 
@@ -447,11 +470,8 @@ def _before_cursor_execute(
 ) -> None:
     """Every statement sent on a context's connection, whatever sent it (the ORM, `session.execute`,
     the session's connection): a write is refused in a read-only context, else noted (`ctx.wrote`)."""
-    session = _sessions.get(conn)
-    if session is None:
-        return
-    ctx = owning_context(session)
-    if ctx is None or (context is not None and context.execution_options.get(INTERNAL_STATEMENT)):
+    ctx = _connection_context(conn)
+    if ctx is None or statement == _SET_READ_ONLY:  # Bast's own: it only makes the transaction safer
         return
     if not _statement_writes(statement, context, conn.dialect.name):
         return

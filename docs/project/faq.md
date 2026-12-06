@@ -79,7 +79,7 @@ links. All of it goes through the one pipeline. See [Architecture](../architectu
 ### What does it not do?
 
 Bast has no sessions or cookies, no OAuth or
-SSO, no WebSockets or GraphQL subscriptions, no templating, no caching, no
+SSO, no WebSockets or GraphQL subscriptions, no templating, no general response caching (a [report](../features/reports.md) can keep its answer briefly), no
 translation (i18n) support. Planned but unbuilt: notifications, report exports and schedules, and an
 approval step and OAuth sign-in for the AI tool door. Each has a line in [Not in Bast yet](not-yet.md), with what to use instead.
 

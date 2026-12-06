@@ -138,7 +138,7 @@ not sent as `null`.
 
 ### Series
 
-With `series = Series(x="month")`, `kind` is `"series"`. `labels` are the values of the `x` column in the
+The same report with `series = Series(x="month")` set (one class is either rows or series, not both) answers with `kind` `"series"`. `labels` are the values of the `x` column in the
 order they first appear, and each figure (every column but `x`, or the ones you name in `figures`) is one
 series whose `data` lines up with `labels`:
 
@@ -199,8 +199,9 @@ without one of the columns, and a `NaN` or infinity in a `number` or `decimal` c
 spelling for them). The message names the report, the column and the type of the value, never the value.
 A column that names a hidden model field is refused as well, when the rows are model instances.
 
-Mistakes in the declaration (no columns, a duplicate column key, a `series` that names a column that is
-not there, a `cache_ttl` out of range) stop the app when the class is defined.
+Mistakes in the declaration (no columns, a duplicate column key, a column key that is not a valid identifier, a column
+type that is not one of the seven above, a `series` that names a column that is not there, a `cache_ttl`
+out of range) stop the app when the class is defined.
 
 ## What `query` returns
 
@@ -330,7 +331,7 @@ organization, as above.
 - A report cannot read another organization's rows through `aggregate()` or a `Query`: the filter and the
   policy scopes are built into the statement. A report that runs its own SQL through `ctx.session` steps
   outside that filter, as any action does, and then the tenancy is yours to apply.
-- Only declared columns leave a report, and a hidden model field cannot be a column or be aggregated.
+- Only declared columns leave a report. A hidden model field cannot be aggregated (building the aggregate is refused), and a column that names one is refused when the rows are model instances.
 - Keep `max_rows` as low as the dashboard needs: it is the cap on what one call reads.
 - See the staleness rule for [caching](#caching) before you set a `cache_ttl` on a report whose scope
   reads changing data.
@@ -348,7 +349,7 @@ see [Not in Bast yet](../project/not-yet.md).
 | `Report X defines handle: a report defines async def query(self, ctx, ...) instead` | class definition | rename `handle` to `query` |
 | `Report X sets mutates: a report only reads` | class definition | remove `mutates = True` |
 | `Report X: cache_ttl must be None or a whole number of seconds from 1 to 3600` | class definition | use a whole number from 1 to 3600, or None |
-| `Report X: series figure ... names ..., which is not one of its columns` | class definition | name only declared columns in `Series` |
+| `Report X: series <x, split_by or figures> names '...', which is not one of its columns` | class definition | name only declared columns in `Series` |
 | `Report X: query takes an Upload ...` | class definition | a report takes no files |
 | `Say order_by and limit on the aggregate, not on the query` | `aggregate()` | move `order_by` and `limit` after `aggregate(...)` |
 | `Order.salary is hidden: a report cannot aggregate it` | `aggregate()` | choose a field that is not hidden |

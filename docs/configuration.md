@@ -37,7 +37,7 @@ imported. With no features, Bast is a plain action server, with no database and 
 | `audit` | one audit entry per mutating action | `database` |
 | `jobs` | background jobs, progress, schedules | `REDIS_URL` and `Bast[jobs]`, or `QUEUE_DRIVER=memory` |
 | `mail` | outgoing mail through named mailers | nothing for the console mailer; a from address and credentials to deliver. With `jobs` on too (mail is then sent from the queue): `APP_KEY` (32+ bytes) and `Bast[jobs]`, because queued mail is signed and encrypted with the key |
-| `storage` | files on named disks with expiring links | `APP_KEY` for the local disk; `Bast[s3]` for S3-compatible disks |
+| `storage` | files on named disks with expiring links, and files as action input | `APP_KEY` for the local disk; `Bast[storage]` for multipart uploads; `Bast[s3]` (which includes it) for S3-compatible disks |
 | `rate_limits` | limits on how often an action may be called, with built-in limits on login, registration and password reset ([details](features/rate-limiting.md)) | `REDIS_URL` and `Bast[rate-limits]`, or `RATE_LIMIT_STORE=memory` |
 | `mcp` | actions marked `tool = True` served to AI agents as tools at `/mcp` ([details](features/mcp.md)); with `auth`, people can create personal tokens for their AI clients ([details](features/mcp-tokens.md)) | `Bast[mcp]`, and an ASGI server that runs the app's lifespan |
 
@@ -183,6 +183,15 @@ Closed by default. The list settings take a comma-separated value or a JSON list
 | `CORS_EXPOSED_HEADERS` | `Retry-After` | The response headers a page may read. `*` alone exposes every one |
 | `CORS_MAX_AGE` | `600` | Seconds a browser may cache a preflight answer |
 
+### CSRF
+
+On by default. See [Refuse cross-site requests (CSRF)](how-to/csrf.md).
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `CSRF_PROTECTION` | `true` | Refuse state-changing requests a browser marks as sent from another origin, a sibling subdomain included. `false` installs no guard |
+| `CSRF_TRUSTED_ORIGINS` | empty | Extra origins whose pages may send state-changing requests without credentials, in the forms `CORS_ALLOWED_ORIGINS` takes. A lone `*` is refused |
+
 ### Jobs, rate limits, mail, storage and GraphQL
 
 | Setting | Default | Meaning |
@@ -194,14 +203,17 @@ Closed by default. The list settings take a comma-separated value or a JSON list
 | `TRUSTED_PROXIES` | empty | Reverse proxies whose `X-Forwarded-For` is believed when counting by client address |
 | `JOB_STATUS_RETENTION` | `604800` | Seconds a finished job's status can be read (7 days) |
 | `JOB_VISIBILITY_MARGIN` | `30` | Seconds after a job's time limit before it is handed out again (at least 10) |
+| `JOB_PAYLOAD_MAX_BYTES` | `1048576` | Largest a job's inputs may be as JSON (1 MiB, at least 1024); larger is refused at `dispatch` |
 | `MAIL_MAILER` | `console` | The default mailer; see [Mail](features/mail.md) for the `MAIL_*`, `MAILGUN_*`, `RESEND_KEY` and `SES_*` settings |
 | `MAIL_FROM_ADDRESS` | none | The default from address |
-| `APP_URL` | `http://127.0.0.1:8000` | Where the app is reached; local storage links point here |
+| `APP_URL` | `http://127.0.0.1:8000` | Where the app is reached; local storage links point here. Its origin is the only one `/mcp` accepts, and one the cross-site guard trusts |
 | `STORAGE_DISK` | `local` | The default disk; see [Storage](features/storage.md) for `STORAGE_ROOT` and the `SPACES_*` settings |
-| `UPLOAD_MAX_BYTES` | `10485760` | The largest file an upload link may allow (10 MB) |
+| `UPLOAD_MAX_BYTES` | `10485760` | The largest file an upload link may allow (10 MB): the ceiling of `upload_link(max_bytes=...)` |
+| `REQUEST_UPLOAD_MAX_BYTES` | `10485760` | The largest request body on a REST route whose action takes an `Upload`, JSON or multipart, and the largest multipart GraphQL request (10 MB). Over it is `413 too_large`; see [Uploads in actions](features/storage.md#uploads-in-actions) |
+| `UPLOAD_REFERENCE_LIFETIME` | `86400` | Seconds an upload reference stays valid (24 hours), from `60` to `604800` (7 days); never shorter than its link's own lifetime |
 | `GRAPHQL_MAX_DEPTH` | `10` | Deepest selection nesting a GraphQL query may have |
 | `GRAPHQL_MAX_ROOT_FIELDS` | `20` | Most root fields (aliases and root fragments included) in one GraphQL operation |
-| `GRAPHQL_MAX_RELATION_LOADS` | `2000` | Most relation fields one GraphQL request may load |
+| `GRAPHQL_MAX_RELATION_LOADS` | `2000` | Most relation fields one GraphQL request may resolve (batching does not change the count) |
 | `GRAPHQL_IDE` | follows `DEBUG` | Serve the GraphiQL page at `GET /graphql`. Unset or empty, it follows `DEBUG`; `true` or `false` overrides it. Queries are never served over `GET` either way |
 
 ### Reading settings in your code

@@ -144,6 +144,9 @@ class Settings(BaseSettings):
     job_visibility_margin: int = Field(default=30, ge=10)
     """Seconds added to a job's time limit before an unacknowledged job is delivered again. At least 10: a
     job past its limit may still run follow-ups for 5 s (`bast.pipeline.FOLLOW_UP_FLOOR`) and be audited."""
+    job_payload_max_bytes: int = Field(default=1_048_576, ge=1024)
+    """Largest a job's inputs may be, encoded as compact UTF-8 JSON (one mebibyte). Larger is refused when
+    the job is queued (ConfigurationError): the queue and every attempt's audit entry store them whole."""
     graphql_max_depth: int = 10
     """Deepest GraphQL selection nesting accepted; deeper queries are refused before execution."""
     graphql_max_root_fields: int = 20
@@ -171,6 +174,11 @@ class Settings(BaseSettings):
     """Put the bucket in the URL path (`SPACES_ENDPOINT` pointing at MinIO without MINIO_DOMAIN) rather than the host name."""
     upload_max_bytes: int = 10 * 1024 * 1024
     """The largest file an upload may be (10 MB)."""
+    request_upload_max_bytes: int = 10 * 1024 * 1024
+    """The largest request body on a REST route whose action takes an `Upload` (JSON or multipart),
+    and the largest multipart GraphQL request (10 MB); checked at startup to be above zero."""
+    upload_reference_lifetime: int = 24 * 60 * 60
+    """Seconds an upload reference stays valid (24 h), from 60 to 604800 (7 days); never shorter than its link's own lifetime."""
     cors_allowed_origins: CommaList = []
     """Origins whose pages may read responses (`CORS_ALLOWED_ORIGINS`); empty: CORS is off. Rules: `bast.cors`."""
     cors_allowed_methods: CommaList = ["GET", "POST", "PUT", "PATCH", "DELETE"]
@@ -181,6 +189,12 @@ class Settings(BaseSettings):
     """Response headers a page may read."""
     cors_max_age: int = Field(default=600, ge=0)
     """Seconds a browser may cache a preflight answer."""
+    csrf_protection: bool = True
+    """Refuse state-changing requests a browser marks cross-site (`CSRF_PROTECTION`); false: no guard. Rules:
+    `bast.csrf`."""
+    csrf_trusted_origins: CommaList = []
+    """Extra origins whose pages may send state-changing requests without credentials (`CSRF_TRUSTED_ORIGINS`),
+    in `CORS_ALLOWED_ORIGINS`'s syntax; a lone `*` is refused (set `CSRF_PROTECTION=false` instead)."""
 
     trusted_proxies: Annotated[str, AfterValidator(_trusted_proxies)] = ""
     """Reverse proxies whose `X-Forwarded-For` is believed (`TRUSTED_PROXIES`): comma-separated addresses or CIDR

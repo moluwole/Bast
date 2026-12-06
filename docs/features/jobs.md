@@ -90,6 +90,7 @@ typed inputs (see the example above). Its policy applies and every attempt write
 | `retries` | `3` | how many times a failed run is tried again |
 | `backoff` | `5.0` | seconds before the first retry; retry *n* waits `backoff * 2**(n-1)`, at most an hour |
 | `timeout` | `300.0` | seconds a run may take; then it is cancelled and counts as failed (`TimeoutError`) |
+| `payload_max_bytes` | `None` | the largest its inputs may be, for this job only; `None` uses `JOB_PAYLOAD_MAX_BYTES` (see [the size cap](#the-size-cap-on-inputs)) |
 
 `delay` and `actor` are `dispatch`'s own arguments, so a job cannot take inputs with those names
 (Bast refuses the class with `ImportCustomers.handle cannot take delay: dispatch() uses those
@@ -113,6 +114,8 @@ job_id = await ImportCustomers.dispatch(customers=rows, delay=60)  # not before 
   is audited `failed` like any refused write. It may queue a job that is itself `mutates = False`.
 - **Outside any context** (a script): the job is queued at once and runs as a system actor named
   `dispatch`, in no organization, or as the `actor=` you pass. Its policy is checked when it runs.
+- **From an event**: a handler registered with `@on(name, queued=True)` is queued as its own job,
+  as the user who raised the event. See [durable handlers](events.md#durable-handlers).
 - **In an event handler**: handlers run with no context, so a job dispatched there is "outside any
   context": it runs as the system actor `dispatch`, which holds every role, in no organization,
   not as the user whose action raised the event. If the job should act for that user, wrap the
@@ -121,6 +124,33 @@ job_id = await ImportCustomers.dispatch(customers=rows, delay=60)  # not before 
 `delay` must be a finite number of seconds, 0 or more (anything else is `InvalidInput`).
 `dispatch(actor=...)` inside a context is a `ConfigurationError` (`dispatch(actor=...) is only for
 dispatching outside a context`).
+
+### The size cap on inputs
+
+A job's inputs are stored whole: in the queue while it waits, and in the audit log on every attempt.
+So `dispatch` and `queue_as` refuse inputs larger than `JOB_PAYLOAD_MAX_BYTES`, **1 MiB (1,048,576
+bytes) by default**. Inputs are measured once, after validation, as compact JSON in UTF-8 bytes (so
+`"é"` counts as two). Past the cap, `dispatch` raises
+`ConfigurationError: import_customers cannot be queued: its inputs are 2097164 bytes as JSON, over JOB_PAYLOAD_MAX_BYTES (1048576). Store large data elsewhere (a record, a file) and pass its id`.
+The message gives the sizes, never the inputs. Nothing is queued, and inside an action the action
+fails and rolls back like on any other error. Exactly at the cap is fine.
+
+Pass an id instead of the data: save the rows (a record, or a file on a [storage](storage.md) disk)
+and give the job its id. To let one job take more (or less) without changing the setting for every
+job, set `payload_max_bytes` on that job:
+
+```python
+class ImportCustomers(Job):
+    """Import customers from a pasted list."""
+
+    policy = "customers.import"
+    payload_max_bytes = 8 * 1024 * 1024  # this job only
+```
+
+Queued [mail](mail.md) has its own cap (32 MiB), not this setting: its attachments are already capped
+at 10 MiB when you call `send`. A [queued event handler](events.md#the-payload)'s payload is held to
+this setting when `ctx.emit` runs, so an event too large fails the emitting action, which rolls back;
+its job, queued after the commit, is not checked again.
 
 If Redis cannot be reached at the moment a committed action tries to queue its job, the failure is
 logged (`Could not queue job NAME (id ID) on queue 'default': ConnectionError`) and the job is
@@ -315,6 +345,10 @@ read), raise an error that is `NotRetryable`: `class Unreadable(Exception, NotRe
 
 ## Security considerations
 
+- **Inputs are capped** at `JOB_PAYLOAD_MAX_BYTES` (1 MiB by default), and so are queued event
+  payloads (when they are emitted), so one call cannot make the queue and the audit log store an
+  unbounded value on every attempt ([the size cap](#the-size-cap-on-inputs)). Queued mail has its own
+  32 MiB cap.
 - **Keep Redis private**, and set `APP_KEY` so jobs are signed (see above). Anyone who can write to
   an unsigned queue can run any job as a system actor.
 - **A job runs with its caller's rights.** The policy is checked when you dispatch and again when the
@@ -357,6 +391,9 @@ read), raise an error that is `NotRetryable`: `class Unreadable(Exception, NotRe
 | `Job ID is no longer parked: someone else already queued it again ...` | `panther jobs:retry` | another command queued it first; check `panther jobs:failed` |
 | `JOB_STATUS_RETENTION must be at least 3600 seconds ...` | start-up | only with a schedule; raise it ([scheduling](scheduling.md)) |
 | `JOB_VISIBILITY_MARGIN` below 10 | start-up | it must be at least 10 |
+| `NAME cannot be queued: its inputs are N bytes as JSON, over JOB_PAYLOAD_MAX_BYTES (LIMIT) ...` | `dispatch`, `queue_as` | pass an id instead of the data, or raise the cap ([the size cap](#the-size-cap-on-inputs)) |
+| `JOB_PAYLOAD_MAX_BYTES` below 1024 | start-up | it must be at least 1024 |
+| `NAME.payload_max_bytes must be a positive whole number of bytes or None` | import | fix the attribute |
 
 ## Settings
 
@@ -366,6 +403,7 @@ read), raise an error that is `NotRetryable`: `class Unreadable(Exception, NotRe
 | `REDIS_URL` | none | for example `redis://localhost:6379/0`; kept secret in logs and errors |
 | `JOB_STATUS_RETENTION` | `604800` | seconds a finished job's status can be read (seven days); at least `3600` when `config/schedule.py` has entries (startup refuses less) |
 | `JOB_VISIBILITY_MARGIN` | `30` | seconds added to a job's time limit before a job nobody settled is handed out again. At least 10 |
+| `JOB_PAYLOAD_MAX_BYTES` | `1048576` | the largest a job's inputs may be, as compact UTF-8 JSON (1 MiB); larger is refused at `dispatch`. At least 1024. A job's own `payload_max_bytes` replaces it |
 
 ## Related
 

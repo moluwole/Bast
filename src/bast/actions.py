@@ -11,27 +11,45 @@
 Declaring the class validates it and registers its `ActionSpec`. The spec comes from the class
 (docstring, ClassVars) and from `handle`'s signature: the first parameter after `self` receives
 the Context; a parameter typed as a Model (or `Model | None`) becomes the input field
-`<param>_id: int` and is loaded, org-scoped, before the policy runs; every other parameter
-becomes a validated input field with its default. Input models forbid unknown fields.
+`<param>_id: int` and is loaded, org-scoped, before the policy runs; a parameter typed `Upload`,
+`Upload | None` or `list[Upload]` (optionally `Annotated` with `Accept(...)`) becomes an upload field
+(see `bast.uploads`), recorded in `upload_params`; every other parameter becomes a validated input
+field with its default. Input models forbid unknown fields.
 """
 
 from __future__ import annotations
 
+import ast
 import inspect
 import re
 import sys
 import types
 import typing
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeGuard, Union, cast, get_args, get_origin
+from dataclasses import dataclass, field, is_dataclass
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    Any,
+    ClassVar,
+    Final,
+    Literal,
+    TypeGuard,
+    Union,
+    cast,
+    get_args,
+    get_origin,
+)
 
-from pydantic import BaseModel, ConfigDict, create_model
+from pydantic import BaseModel, ConfigDict, Field, create_model
+from pydantic.errors import PydanticUndefinedAnnotation
+from pydantic.fields import FieldInfo
 
 from bast._lazy import is_model_class
 from bast._naming import snake_case
 from bast.errors import AUDITED_NAME_LENGTH, ConfigurationError
+from bast.uploads.upload import DEFAULT_MAX_FILES, Accept, Upload, UploadParam, UploadValue
 
 if TYPE_CHECKING:
     from bast.models.base import Model
@@ -75,6 +93,8 @@ class ActionSpec:
     """What the MCP door tells an AI client the tool does, when that should differ from the docstring."""
     rate_limits: tuple[RateLimit, ...] | None = None
     """The action's declared limits (see `bast.rate_limits`); None: none declared, so the app default applies."""
+    upload_params: dict[str, UploadParam] = field(default_factory=lambda: {})
+    """The `Upload` parameters, by name: their input fields take an upload reference (see `bast.uploads`)."""
 
 
 class Action:
@@ -180,6 +200,7 @@ def _build_spec(cls: type[Action]) -> ActionSpec:
         raise ConfigurationError(f"{label}.handle needs a return annotation (`-> None` if it returns nothing)")
 
     record_params: dict[str, type[Model]] = {}
+    upload_params: dict[str, UploadParam] = {}
     fields: dict[str, Any] = {}
     for param in params[2:]:
         where = f"{label}.handle parameter {param.name!r}"
@@ -188,6 +209,14 @@ def _build_spec(cls: type[Action]) -> ActionSpec:
         if param.name not in hints:
             raise ConfigurationError(f"{where} needs a type annotation")
         annotation = hints[param.name]
+        upload = _upload_param(param.name, annotation, where)
+        if upload is not None:
+            upload_param, field_type = upload
+            if param.default is not param.empty and not (upload_param.optional and param.default is None):
+                raise ConfigurationError(f"{where}: an Upload parameter may only default to None, as `Upload | None`")
+            upload_params[param.name] = upload_param
+            fields[param.name] = (field_type, None if upload_param.optional else ...)
+            continue
         model, optional = _record_type(annotation, where)
         if model is not None:
             if param.default is not param.empty and not (optional and param.default is None):
@@ -233,6 +262,7 @@ def _build_spec(cls: type[Action]) -> ActionSpec:
         tool=tool,
         tool_description=tool_description,
         rate_limits=_rate_limits(cls, label),
+        upload_params=upload_params,
     )
 
 
@@ -279,6 +309,180 @@ def runs_with(spec: ActionSpec, features: frozenset[str]) -> bool:
     return set(spec.requires) <= features and not set(spec.excluded_by) & features
 
 
+def ensure_input_complete(spec: ActionSpec) -> None:
+    """ConfigurationError unless Pydantic can validate `spec`'s input model.
+
+    Pydantic defers a model whose string forward reference names a class that does not exist yet
+    and fails only when it first validates one, so the action would fail on every call. The model
+    is rebuilt here as the GraphQL door resolves it (`graphql._model_fields`): against its module
+    and the namespace it was defined in, never this one's. The error names the class that holds
+    the reference: the deepest incomplete model, TypedDict or dataclass that fails the same way on
+    its own."""
+    model = spec.input_model
+    if model.__pydantic_complete__:
+        return
+    try:
+        # Private, as in `graphql._model_fields`: should a release drop `_types_namespace`, this
+        # raises and the app refuses to start; never retried without it (Bast's frame would leak in).
+        model.model_rebuild(raise_errors=True, _types_namespace={})
+    except Exception as exc:
+        culprit = _incomplete_culprit(model, exc, set()) or model
+        where = f"Action {spec.action_cls.__name__}: " + (
+            f"its input model {model.__qualname__}" if culprit is model else culprit.__qualname__
+        )
+        if isinstance(exc, PydanticUndefinedAnnotation):
+            # A module is named only when it is certainly where the name is looked up: the culprit's
+            # annotations (a model's inherited ones too) name it. Through a type alias or a holder the
+            # search does not walk (a NamedTuple: the fallback to the input model), it is elsewhere.
+            try:
+                exact = culprit is not model and exc.name is not None and _annotations_name(culprit, exc.name)
+            except Exception:  # noqa: BLE001  (reading annotations runs code on 3.14: never hide the error)
+                exact = False
+            if exact:
+                hint = f"which cannot be resolved in module {culprit.__module__}: define or import it there, at module level"
+            else:
+                hint = "which cannot be resolved: define or import it at module level where the annotation is written"
+            raise ConfigurationError(
+                f"{where} refers to {exc.name!r}, {hint} (a class defined later inside a function cannot be found)"
+            ) from exc
+        reason = (str(exc).splitlines() or [type(exc).__name__])[0]
+        raise ConfigurationError(f"{where} cannot be validated: {reason}") from exc
+
+
+def _incomplete_culprit(tp: Any, error: Exception, seen: set[type]) -> type | None:
+    """The deepest model, TypedDict or dataclass reachable from `tp` (through its fields and type
+    arguments) whose own resolution fails like `error` (for a missing name: on the same name); None
+    if none. A TypedDict's or dataclass's names are resolved with `typing.get_type_hints`, against
+    its own module (never this one's); only a missing name is pinned on one of them."""
+    for arg in get_args(tp):
+        found = _incomplete_culprit(arg, error, seen)
+        if found is not None:
+            return found
+    if not isinstance(tp, type):
+        return None
+    cls = cast(type[object], tp)
+    if cls in seen:
+        return None
+    seen.add(cls)
+    if issubclass(cls, BaseModel):
+        # Tried first: a rebuild that fails still swaps the names it did resolve into the fields,
+        # so the classes they name can be walked.
+        fails = _model_fails_like(cls, error)
+        children: list[Any] = [info.annotation for info in cls.model_fields.values()]
+    elif _is_typeddict(cls) or is_dataclass(cls):  # standard and Pydantic dataclasses too
+        try:
+            children = list(typing.get_type_hints(cls, include_extras=True).values())
+            fails = False
+        except NameError as exc:  # what Pydantic reports as an undefined annotation
+            children = []
+            fails = isinstance(error, PydanticUndefinedAnnotation) and exc.name == error.name
+        except Exception:  # noqa: BLE001
+            children, fails = [], False
+    else:
+        return None
+    for child in children:
+        found = _incomplete_culprit(child, error, seen)
+        if found is not None:
+            return found
+    return cls if fails else None
+
+
+def _annotations_name(cls: type, name: str) -> bool:
+    """Whether `cls`'s annotations name `name` in a string or `ForwardRef` resolved in `cls`'s
+    module (not inside a type alias). A model's inherited fields count: Pydantic resolves them all
+    in the subclass's module. A TypedDict's or dataclass's own annotations only."""
+    owners: list[type] = [cls]
+    if issubclass(cls, BaseModel):
+        owners = [base for base in cls.__mro__ if issubclass(base, BaseModel) and base is not BaseModel]
+    return any(
+        _names(annotation, name, cls.__module__) for owner in owners for annotation in _own_annotations(owner).values()
+    )
+
+
+def _own_annotations(cls: type) -> dict[str, Any]:
+    """`cls`'s own annotations, unevaluated: strings and `ForwardRef`s left as written (Python 3.14
+    no longer stores them in the class `__dict__`, PEP 649).
+
+    On 3.14 this calls the class's `__annotate__`, running its annotation expressions again: keep it
+    on the startup-error path (the hint) only, never on a path every app or request takes."""
+    if sys.version_info >= (3, 14):
+        import annotationlib
+
+        return annotationlib.get_annotations(cls, format=annotationlib.Format.FORWARDREF)
+    return cls.__dict__.get("__annotations__", {})
+
+
+def _names(annotation: Any, name: str, module: str) -> bool:
+    """Whether `annotation` refers to `name` as a class (not inside a type alias, a `Literal`'s
+    values or `Annotated` metadata)."""
+    if isinstance(annotation, str):
+        return name in _referenced_names(annotation)
+    if isinstance(annotation, typing.ForwardRef):
+        # A TypedDict lists inherited keys too, their references marked with the parent's module.
+        elsewhere = annotation.__forward_module__ not in (None, module)
+        return not elsewhere and _names(annotation.__forward_arg__, name, module)
+    origin = get_origin(annotation)
+    if origin is Literal:
+        return False
+    args = get_args(annotation)
+    if origin is typing.Annotated:
+        args = args[:1]
+    return any(_names(arg, name, module) for arg in args)
+
+
+def _referenced_names(text: str) -> set[str]:
+    """The names a string annotation refers to: its `Name`s (an attribute chain's leading one), and
+    those of the string annotations nested in it; not a `Literal`'s values, call arguments (such as
+    `Field(description=...)`) or any other string. Nothing when it does not parse."""
+    try:
+        tree = ast.parse(text, mode="eval")
+    except Exception:  # noqa: BLE001  (SyntaxError, ValueError for a NUL, RecursionError)
+        return set()
+    found: set[str] = set()
+
+    def visit(node: ast.AST) -> None:
+        if isinstance(node, ast.Name):
+            found.add(node.id)
+        elif isinstance(node, ast.Attribute):
+            visit(node.value)
+        elif isinstance(node, ast.Subscript):
+            visit(node.value)
+            literal = (isinstance(node.value, ast.Name) and node.value.id == "Literal") or (
+                isinstance(node.value, ast.Attribute) and node.value.attr == "Literal"
+            )
+            if not literal:
+                visit(node.slice)
+        elif isinstance(node, ast.Call):
+            visit(node.func)
+        elif isinstance(node, ast.Constant):
+            if isinstance(node.value, str):
+                found.update(_referenced_names(node.value))
+        else:
+            for child in ast.iter_child_nodes(node):
+                visit(child)
+
+    visit(tree)
+    return found
+
+
+def _is_typeddict(cls: type) -> bool:
+    """`typing.is_typeddict`, also for `typing_extensions.TypedDict` classes (as the GraphQL door tells them)."""
+    return issubclass(cls, dict) and hasattr(cast(object, cls), "__required_keys__")
+
+
+def _model_fails_like(model: type[BaseModel], error: Exception) -> bool:
+    """Whether rebuilding `model` on its own raises an error like `error` (a missing name: the same name)."""
+    if model.__pydantic_complete__:
+        return False
+    try:
+        model.model_rebuild(raise_errors=True, _types_namespace={})
+    except PydanticUndefinedAnnotation as exc:
+        return isinstance(error, PydanticUndefinedAnnotation) and exc.name == error.name
+    except Exception as exc:  # noqa: BLE001
+        return type(exc) is type(error)
+    return False
+
+
 def _type_hints(cls: type, handle: Any) -> dict[str, Any]:
     module = sys.modules.get(cls.__module__)
     module_globals: dict[str, Any] = dict(vars(module)) if module is not None else {}
@@ -294,6 +498,97 @@ def _is_model(tp: Any) -> TypeGuard[type[Model]]:
 
 def _mentions_model(annotation: Any) -> bool:
     return _is_model(annotation) or any(_mentions_model(arg) for arg in get_args(annotation))
+
+
+def _mentions(annotation: Any, wanted: Callable[[Any], bool]) -> bool:
+    """Whether `annotation`, or any type argument or `Annotated` metadata inside it, is `wanted`."""
+    return wanted(annotation) or any(_mentions(arg, wanted) for arg in get_args(annotation))
+
+
+def _upload_param(name: str, annotation: Any, where: str) -> tuple[UploadParam, Any] | None:
+    """The UploadParam and the input-field type of an `Upload` parameter; None for any other
+    parameter. ConfigurationError for `Upload` in any other form, and for `Accept` on a non-upload."""
+    base, metadata = annotation, ()
+    if get_origin(annotation) is Annotated:
+        base, *rest = get_args(annotation)
+        metadata = tuple(rest)
+    accepts = [item for item in metadata if isinstance(item, Accept)]
+    others = [item for item in metadata if not isinstance(item, Accept)]
+    many = optional = False
+    if base is Upload:
+        pass
+    elif get_origin(base) is list and get_args(base) == (Upload,):
+        many = True
+    elif get_origin(base) in (Union, types.UnionType) and set(get_args(base)) == {Upload, type(None)}:
+        optional = True
+    elif _mentions(annotation, lambda tp: tp is Upload):
+        raise ConfigurationError(
+            f"{where}: an Upload parameter is `Upload`, `Upload | None` or `list[Upload]`, optionally "
+            "`Annotated` with Accept(...); Upload cannot sit inside other types"
+        )
+    elif _mentions(annotation, lambda tp: isinstance(tp, Accept)):
+        raise ConfigurationError(f"{where}: Accept(...) applies only to an Upload parameter")
+    else:
+        return None
+    if len(accepts) > 1:
+        raise ConfigurationError(f"{where}: give at most one Accept(...)")
+    for item in others:
+        _check_upload_metadata(item, where)
+    accept = accepts[0] if accepts else None
+    if accept is not None and accept.max_files is not None and not many:
+        raise ConfigurationError(f"{where}: Accept(max_files=...) applies only to list[Upload]")
+    value: Any = UploadValue  # a runtime type expression, built from parts below
+    field_type: Any = list[value] if many else value | None if optional else value
+    max_files = None
+    if many:
+        # Refused as invalid input before any file is looked at: each one may cost a disk round trip.
+        max_files = DEFAULT_MAX_FILES if accept is None or accept.max_files is None else accept.max_files
+        field_type = Annotated[field_type, Field(max_length=max_files)]
+    if others:
+        field_type = Annotated[field_type, *others]
+    return UploadParam(name=name, many=many, optional=optional, accept=accept, max_files=max_files), field_type
+
+
+_ALIASES: Final = ("alias", "validation_alias", "serialization_alias")
+_UPLOAD_FIELD_ARGS: Final = ("description", "title", "examples")
+"""The `Field(...)` arguments an Upload parameter may set: they only document it."""
+_UPLOAD_FIELD_DOCS: Final = frozenset({*_UPLOAD_FIELD_ARGS, "annotation"})
+"""The public `FieldInfo` slots not compared with a blank `Field()`: the documenting ones, and
+`annotation` (pydantic's own, not an argument a `Field` in `Annotated` sets). Every other public slot
+must keep the value a blank `Field()` has (refused by default)."""
+
+
+def _check_upload_metadata(item: Any, where: str) -> None:
+    """Refuse `Annotated` metadata on an Upload parameter other than Accept and a `Field` that only
+    documents it (description, title, examples): anything else (a validator, a default, a constraint,
+    an alias, or any public `FieldInfo` slot, present or future) could replace the upload validator,
+    rename the input key, or change how it is dumped or shown."""
+    if isinstance(item, FieldInfo):
+        if any(getattr(item, name) is not None for name in _ALIASES):
+            raise ConfigurationError(f"{where}: an Upload parameter cannot have an alias: its input key is its name")
+        blank = Field()
+        slots: tuple[str, ...] = FieldInfo.__slots__
+        if all(
+            _same(getattr(item, name, None), getattr(blank, name, None))
+            for name in slots
+            if not name.startswith("_") and name not in _UPLOAD_FIELD_DOCS
+        ):
+            return
+    raise ConfigurationError(
+        f"{where}: an Upload parameter takes only Accept(...) and a Field(...) that sets nothing but "
+        f"{', '.join(_UPLOAD_FIELD_ARGS[:-1])} or {_UPLOAD_FIELD_ARGS[-1]} as Annotated metadata: anything else "
+        "could change how the upload is validated"
+    )
+
+
+def _same(value: Any, blank: Any) -> bool:
+    """Whether a `FieldInfo` slot holds its blank value (an odd `__eq__` counts as different)."""
+    if value is blank:
+        return True
+    try:
+        return bool(value == blank)
+    except Exception:
+        return False
 
 
 def _record_type(annotation: Any, where: str) -> tuple[type[Model] | None, bool]:

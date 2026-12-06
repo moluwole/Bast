@@ -159,7 +159,7 @@ async def test_record_of_another_organization_parks_not_found_without_calling_ha
     assert [s.id for s in await runtime().driver.parked()] == [in_globex.job_id]
 
 
-async def test_handler_module_that_cannot_be_imported_leaves_other_handlers_running(
+async def test_jobs_side_import_failure_is_logged_and_other_handlers_still_run(
     build: Build, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """If `_deliver` cannot even import the jobs side, dispatch logs and swallows it, like any handler error."""
@@ -178,6 +178,23 @@ async def test_handler_module_that_cannot_be_imported_leaves_other_handlers_runn
     assert await queued() == []
     assert "Event handler _deliver failed for 'bast.events.queued'" in caplog.text
     assert "the-secret-label" not in caplog.text
+
+
+async def test_worker_without_the_handler_module_parks_configuration_error(
+    build: Build, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A worker that never imported the handler's module has no such job: parked "failed", not run."""
+    await build()
+    ada = await make_user("ada@x.io")
+    await announce(ada)
+    [envelope] = await queued()
+    monkeypatch.delitem(registry, NOTED)
+
+    assert await run_pending(queues=EVENTS) == 1
+    status = await status_of(envelope.job_id)
+    assert (status.state, status.attempts, status.error) == ("failed", 0, "ConfigurationError")  # parked unrun
+    assert [s.id for s in await runtime().driver.parked()] == [envelope.job_id]
+    assert shop().runs == []
 
 
 async def test_failing_handler_retries_alone(build: Build, clock: Clock) -> None:

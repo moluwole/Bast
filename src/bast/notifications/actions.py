@@ -26,7 +26,10 @@ from bast.policies import register_builtin
 NOTIFICATIONS_READ: Final = "bast.notifications.read"
 """The event emitted, after commit, when marking read changed something. Its payload is
 `{"user_id": int, "organization_id": int | None, "ids": [int]}` for one notification and
-`{"user_id": int, "organization_id": int | None, "all": True}` for all of them: ids only, never content."""
+`{"user_id": int, "organization_id": int | None, "all": True}` for all of them: ids only, never content.
+`organization_id` is the request's organization, the scope the marking was done in. The notifications marked
+include the personal ones (no organization), which are visible in every organization, so a live-push consumer
+should refresh all of the user's badges, not only that organization's."""
 
 
 def _own(actor: Actor, record: Any | None = None) -> bool:

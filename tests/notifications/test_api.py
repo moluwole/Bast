@@ -242,7 +242,7 @@ async def test_mark_all_reads_only_the_callers_unread_rows(plain: httpx.AsyncCli
 
 async def test_anonymous_is_refused(plain: httpx.AsyncClient) -> None:
     r = await plain.post("/api/notifications", json={})
-    assert r.status_code in (401, 403), r.text
+    assert r.status_code == 403, r.text
 
 
 async def _api_key() -> str:
@@ -256,8 +256,13 @@ async def _api_key() -> str:
 
 async def test_an_api_key_is_403(tenant: httpx.AsyncClient) -> None:
     key = await _api_key()
-    for path in ("/notifications", "/notifications/unread-count", "/notifications/read-all"):
-        r = await tenant.post(f"/api{path}", json={}, headers={"X-API-Key": key})
+    for path, body in (
+        ("/notifications", {}),
+        ("/notifications/unread-count", {}),
+        ("/notifications/read-all", {}),
+        ("/notifications/read", {"notification_id": 1}),
+    ):
+        r = await tenant.post(f"/api{path}", json=body, headers={"X-API-Key": key})
         assert r.status_code == 403, (path, r.text)
 
 
@@ -400,3 +405,30 @@ async def test_graphql_refuses_an_api_key(tenant: httpx.AsyncClient) -> None:
     key = await _api_key()
     data = await _gql(tenant, "{ notificationsUnreadCount }", {"X-API-Key": key})
     assert data.get("errors")
+
+
+async def test_graphql_an_invisible_id_is_not_found(plain: httpx.AsyncClient) -> None:
+    me = await _user("me@example.com")
+    other = await _user("other@example.com")
+    theirs = await _add(other, "theirs")
+    data = await _gql(
+        plain, "mutation($i: Int!) { markNotificationRead(notificationId: $i) }", _bearer(me), {"i": theirs}
+    )
+    assert data["errors"] and not any((data["data"] or {}).values())
+    assert (await _rows(other))["theirs"].read_at is None
+
+
+@pytest.mark.parametrize("limit", [0, 101])
+async def test_graphql_limit_outside_1_to_100_is_an_error(plain: httpx.AsyncClient, limit: int) -> None:
+    me = await _user("me@example.com")
+    data = await _gql(plain, "query($l: Int) { notifications(limit: $l) }", _bearer(me), {"l": limit})
+    assert data["errors"] and not any((data["data"] or {}).values())
+
+
+async def test_a_user_who_left_the_organization_is_refused_with_its_header(tenant: httpx.AsyncClient, orgs: Orgs) -> None:
+    await _add(orgs.user, "in-a", org=orgs.a)
+    async with bast_context(actor=SYSTEM, org=None):
+        membership = await Membership.where(user_id=orgs.user, organization_id=orgs.a).first_or_fail()
+        await membership.delete()
+    r = await _post(tenant, "/notifications", _bearer(orgs.user, orgs.a))
+    assert r.status_code == 403, r.text

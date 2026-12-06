@@ -376,6 +376,18 @@ async def test_refusal_log_never_ends_in_half_an_escape(caplog: pytest.LogCaptur
     assert "\\" + TRUNCATED not in message
 
 
+async def test_refusal_log_cuts_long_plain_values_to_their_head(caplog: pytest.LogCaptureFixture) -> None:
+    inner = _Inner()
+    origin = "https://" + "o" * 5_000 + ".example"
+    path = "/api/" + "p" * 5_000
+    with caplog.at_level(logging.INFO, logger="bast"):
+        await _call(_guard(inner), "PUT", [("Origin", origin)], path=path)
+    (record,) = [record for record in caplog.records if record.name == "bast"]
+    assert record.getMessage() == (
+        f"Cross-site request refused: PUT {path[:LOGGED_CHARS]}{TRUNCATED} (Origin: {origin[:LOGGED_CHARS]}{TRUNCATED})"
+    )
+
+
 async def test_refusal_log_joins_every_origin(caplog: pytest.LogCaptureFixture) -> None:
     inner = _Inner()
     with caplog.at_level(logging.INFO, logger="bast"):

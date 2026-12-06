@@ -189,14 +189,16 @@ def _loggable(text: str) -> str:
     """`text` with backslashes, control and non-ASCII characters escaped, so a value cannot forge a log line, and
     at most `LOGGED_CHARS` characters long once escaped (then marked `TRUNCATED`), so a huge value cannot flood the
     log. It is cut between whole escapes, never inside one."""
-    if len(text) <= LOGGED_CHARS and text.isascii() and text.isprintable() and "\\" not in text:
-        return text  # nothing to escape or cut: the common case
+    head = text[:LOGGED_CHARS]
+    marker = TRUNCATED if len(text) > LOGGED_CHARS else ""
+    if head.isascii() and head.isprintable() and "\\" not in head:
+        return head + marker  # nothing to escape: the common case, long or not
     kept: list[str] = []
     size = 0
-    for char in text[:LOGGED_CHARS]:
+    for char in head:
         escaped = char.encode("unicode_escape").decode("ascii")
         size += len(escaped)
         if size > LOGGED_CHARS:
             return "".join(kept) + TRUNCATED
         kept.append(escaped)
-    return "".join(kept) + (TRUNCATED if len(text) > LOGGED_CHARS else "")
+    return "".join(kept) + marker

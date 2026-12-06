@@ -561,6 +561,11 @@ def _as_graphql_error(exc: Exception, where: str) -> GraphQLError:
     return _internal_error()
 
 
+def _copy_error(error: GraphQLError) -> GraphQLError:
+    """A fresh error with `error`'s message and extensions: one per key of a batch sharing a cause."""
+    return GraphQLError(error.message, extensions=error.extensions)
+
+
 def _format_error(error: GraphQLError) -> dict[str, Any]:
     formatted = dict(error.formatted)
     code = (error.extensions or {}).get("code")
@@ -661,8 +666,9 @@ class _RequestContext:
         self, key: "tuple[str, type[Model], str]", factory: Callable[[], DataLoader[_Row, Any]]
     ) -> DataLoader[_Row, Any]:
         """The loader for `key` (root field response key, owning model, relation name), made by
-        `factory` on first use. One per root field: a loader never serves two root fields, so a
-        mutation's later root field never reads what an earlier one loaded."""
+        `factory` on first use. Keying by root field decides what batches together (and so under
+        which caller); what prevents stale reads is that loaders keep no cache (`cache=False`), so
+        every load reads the database at the time it runs."""
         loader = self._relation_loaders.get(key)
         if loader is None:
             loader = self._relation_loaders[key] = factory()
@@ -1138,13 +1144,21 @@ class _Builder:
                     ):
                         loaded = await load_related([row.record for row in rows], relation.name)
                         refusals = await authorize(caller.actor, loaded)
-                        return [
-                            present(caller, value) if refusal is None else _as_graphql_error(refusal, where)
-                            for value, refusal in zip(loaded, refusals, strict=True)
-                        ]
+                        # A list policy's refusal is one exception shared by every key: convert
+                        # (and log) it once, then give each key its own copy.
+                        converted: dict[int, GraphQLError] = {}
+                        results: list[Any] = []
+                        for value, refusal in zip(loaded, refusals, strict=True):
+                            if refusal is None:
+                                results.append(present(caller, value))
+                                continue
+                            if id(refusal) not in converted:
+                                converted[id(refusal)] = _as_graphql_error(refusal, where)
+                            results.append(_copy_error(converted[id(refusal)]))
+                        return results
             except Exception as exc:
                 error = _as_graphql_error(exc, where)  # logged once for the whole batch
-                return [GraphQLError(error.message, extensions=error.extensions) for _ in rows]
+                return [_copy_error(error) for _ in rows]
 
         def make_loader(request: _RequestContext) -> DataLoader[_Row, Any]:
             async def load(rows: list[_Row]) -> list[Any]:

@@ -526,6 +526,25 @@ async def test_failed_batch_fails_each_row_and_logs_once(
     assert [r.getMessage() for r in caplog.records] == ["Unhandled error in relation customer"]
 
 
+async def test_failing_list_policy_logs_once_per_batch(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    org, auth = await make_member("owner@shop.io")
+    for name in ("Ada", "Bob", "Cy"):
+        await make_order(org, name=name)
+
+    def broken(actor: Actor, record: Any | None) -> bool:
+        raise RuntimeError("policy fell over")
+
+    monkeypatch.setitem(policies._policies, "order_items.list", broken)  # pyright: ignore[reportPrivateUsage]
+    with caplog.at_level(logging.ERROR, logger="bast.graphql"):
+        body = await gql(client, "{ orders { items { id items { sku } } } }", auth)
+    assert [item["items"] for item in body["data"]["orders"]["items"]] == [None, None, None]
+    assert codes(body) == ["internal_error"] * 3
+    assert "policy fell over" not in str(body)
+    assert [r.getMessage() for r in caplog.records] == ["Unhandled error in relation items"]
+
+
 async def test_relation_budget_still_counts_fields(
     app: Bast, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -555,6 +574,9 @@ async def test_aliased_root_fields_load_their_own_relations(app: Bast, client: h
 
 
 async def test_mutation_root_fields_do_not_share_cache(client: httpx.AsyncClient) -> None:
+    # Guards the outcome (no stale read across a mutation's root fields), which holds because the
+    # loaders keep no cache. That loaders are per root field is covered by
+    # test_aliased_root_fields_load_their_own_relations.
     _, auth = await make_member("owner@shop.io")
     created = await gql(client, 'mutation { createCustomer(name: "Old", email: "old@x.io") { id } }', auth)
     customer_id = created["data"]["createCustomer"]["id"]

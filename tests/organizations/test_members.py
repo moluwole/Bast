@@ -12,11 +12,19 @@ from bast.auth import ApiKey, User, hash_password, new_api_key
 from bast.database import Database
 from bast.errors import InvalidInput, NotFound, PolicyDenied
 from bast.hooks import Caller, CallerDenied
-from bast.organizations import Invitation, ListMembers, Membership, OrganizationStep, RemoveMember
+from bast.organizations import (
+    AcceptInvitation,
+    Invitation,
+    InviteMember,
+    ListMembers,
+    Membership,
+    OrganizationStep,
+    RemoveMember,
+)
 from bast.organizations.actions import _delete_by_id  # pyright: ignore[reportPrivateUsage]
 from bast.organizations.request import resolve_stored_member
 from bast.settings import get_settings
-from tests.auth.test_auth_actions import PASSWORD, _owner_org, register, run, user_actor
+from tests.auth.test_auth_actions import PASSWORD, _owner_org, outbox, register, run, token_in, user_actor
 
 SYSTEM = system("test")
 
@@ -356,3 +364,102 @@ async def test_an_invitation_accepted_after_its_id_was_read_is_not_deleted(datab
         await _delete_by_id(current_context(), table, [invitation.id], table.c.accepted_at.is_(None))
     async with context(actor=SYSTEM, org=None):
         assert await Invitation.where(id=invitation.id).count() == 1
+
+
+async def _invite(org_id: int, email: str, actor: Actor) -> str:
+    """Invite `email` into the organization as `actor` through InviteMember; returns the mailed token."""
+    await run(InviteMember, {"email": email, "role": "member"}, actor=actor, org=org_id)
+    return token_in(outbox()[-1].text or "")
+
+
+async def _invited(org_id: int) -> list[str]:
+    async with context(actor=SYSTEM, org=None):
+        return [i.email for i in await Invitation.where(organization_id=org_id).order_by("id").get()]
+
+
+async def test_removal_cancels_the_invitations_the_member_sent(database: Database) -> None:
+    owner_id, org_id = await _owner_org()
+    admin_id = await _member(org_id, "admin@example.com", "admin")
+    admin = user_actor(admin_id, "admin")
+    token = await _invite(org_id, "friend@example.com", admin)
+    await _invite(org_id, "stale@example.com", admin)
+    async with context(actor=SYSTEM, org=None):  # expired, never accepted: cancelled too
+        stale = await Invitation.where(email="stale@example.com").first_or_fail()
+        stale.expires_at = datetime.now(UTC) - timedelta(days=1)
+        await stale.save()
+
+    await run(RemoveMember, {"user_id": admin_id}, actor=user_actor(owner_id, "owner"), org=org_id)
+
+    assert await _invited(org_id) == []
+    with pytest.raises(InvalidInput, match="Invalid or expired invitation"):
+        await run(AcceptInvitation, {"token": token, "password": PASSWORD, "name": "Friend"})
+    async with context(actor=SYSTEM, org=None):
+        assert await Membership.where(user_id=admin_id, organization_id=org_id).count() == 0
+
+
+async def test_removal_keeps_invitations_others_sent_and_accepted_ones(database: Database) -> None:
+    owner_id, org_id = await _owner_org()
+    owner = user_actor(owner_id, "owner")
+    admin_id = await _member(org_id, "admin@example.com", "admin")
+    other_admin_id = await _member(org_id, "other-admin@example.com", "admin")
+    admin = user_actor(admin_id, "admin")
+    await _invite(org_id, "from-owner@example.com", owner)
+    await _invite(org_id, "from-other-admin@example.com", user_actor(other_admin_id, "admin"))
+    joined = await _invite(org_id, "joined@example.com", admin)
+    await run(AcceptInvitation, {"token": joined, "password": PASSWORD, "name": "Joined"})
+    await _invite(org_id, "pending@example.com", admin)
+
+    await run(RemoveMember, {"user_id": admin_id}, actor=owner, org=org_id)
+
+    assert await _invited(org_id) == ["from-owner@example.com", "from-other-admin@example.com", "joined@example.com"]
+    async with context(actor=SYSTEM, org=None):
+        accepted = await Invitation.where(email="joined@example.com").first_or_fail()
+    assert accepted.accepted_at is not None
+    assert accepted.invited_by_id == admin_id
+
+
+async def test_removal_keeps_the_invitations_the_member_sent_in_another_organization(database: Database) -> None:
+    owner_id, org_a = await _owner_org()
+    other = await register("other@example.com", "Other Org")
+    org_b = other["organization_id"]
+    admin_id = await _member(org_a, "admin@example.com", "admin")
+    async with context(actor=SYSTEM, org=None):
+        await Membership(user_id=admin_id, organization_id=org_b, role="admin").save()
+    await _invite(org_a, "friend@example.com", user_actor(admin_id, "admin"))
+    token = await _invite(org_b, "friend@example.com", user_actor(admin_id, "admin"))
+
+    await run(RemoveMember, {"user_id": admin_id}, actor=user_actor(owner_id, "owner"), org=org_a)
+
+    assert await _invited(org_a) == []
+    assert await _invited(org_b) == ["friend@example.com"]
+    result = await run(AcceptInvitation, {"token": token, "password": PASSWORD, "name": "Friend"})
+    assert result == {"ok": True, "organization_id": org_b}
+
+
+async def test_invite_member_records_the_inviting_user_and_not_an_api_key(database: Database) -> None:
+    owner_id, org_id = await _owner_org()
+    await _invite(org_id, "by-user@example.com", user_actor(owner_id, "owner"))
+    await _invite(org_id, "by-key@example.com", _key_actor("owner"))
+
+    async with context(actor=SYSTEM, org=None):
+        rows = await Invitation.where(organization_id=org_id).order_by("id").get()
+    assert [(i.email, i.invited_by_id) for i in rows] == [
+        ("by-user@example.com", owner_id),
+        ("by-key@example.com", None),
+    ]
+
+
+async def test_removal_leaves_invitations_with_no_inviter_unless_to_their_address(database: Database) -> None:
+    owner_id, org_id = await _owner_org()
+    admin_id = await _member(org_id, "admin@example.com", "admin")
+    later = datetime.now(UTC) + timedelta(days=3)
+    async with context(actor=SYSTEM, org=None):  # from before the inviter was recorded: no `invited_by_id`
+        for email in ("legacy@example.com", "admin@example.com"):
+            await Invitation(
+                organization_id=org_id, email=email, role="member", token_hash=f"legacy-{email}", expires_at=later
+            ).save()
+    await _invite(org_id, "keyed@example.com", _key_actor("owner"))  # an API key's: no inviter either
+
+    await run(RemoveMember, {"user_id": admin_id}, actor=user_actor(owner_id, "owner"), org=org_id)
+
+    assert await _invited(org_id) == ["legacy@example.com", "keyed@example.com"]

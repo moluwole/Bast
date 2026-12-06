@@ -8,7 +8,7 @@ sha256 hashes.
 from datetime import datetime, timedelta
 from typing import Any, Final, cast
 
-from sqlalchemy import ColumnElement, CursorResult, delete, func, select, update
+from sqlalchemy import ColumnElement, CursorResult, delete, func, or_, select, update
 
 from bast._context import Context
 from bast.actions import Action
@@ -58,6 +58,7 @@ class InviteMember(Action):
             role=role,
             token_hash=token_hash,
             expires_at=utcnow() + INVITATION_TTL,
+            invited_by_id=user_id_of(ctx.actor),  # None for an API key: no one's removal cancels it
         )
         await invitation.save()
         body = (
@@ -312,18 +313,25 @@ async def _delete_by_id(ctx: Context, table: Any, ids: list[int], *guards: Colum
         await ctx.session.execute(delete(table).where(table.c.id.in_(ids[start : start + REVOKE_BATCH]), *guards))
 
 
-async def _cancel_invitations(ctx: Context, organization_id: int, email: str) -> None:
-    """Delete the unaccepted invitations to `email` in this organization (expired or not); accepted ones
-    are history and stay. Only these: an invitation to another address of the removed person (one they
-    issued themselves, say) stays valid until it expires (see `RemoveMember`).
+async def _cancel_invitations(ctx: Context, organization_id: int, email: str, user_id: int) -> None:
+    """Delete the unaccepted invitations in this organization (expired or not) that are to `email` or that
+    `user_id` sent, to any address; accepted ones are history and stay. Removing someone so cancels both
+    the ways back in they hold (an invitation to their mailbox) and the ones they handed out (to another
+    mailbox of theirs, say). An invitation with no recorded inviter (an API key's, or one from before
+    `invited_by_id`) is cancelled only if it is to `email`.
 
     The ids are read first and the delete goes by id, as `_revoke_refresh_tokens` does: a DELETE filtered
     by email makes InnoDB lock every row it scans. An invitation issued concurrently can be missed: this
-    is cleanup, and whoever invites the address again meant to."""
+    is cleanup, and whoever invites the address again meant to (one the removed person sends while being
+    removed is the in-flight request `RemoveMember` describes)."""
     table = Invitation.__table__
     found = await ctx.session.execute(
         select(table.c.id)
-        .where(table.c.organization_id == organization_id, table.c.email == email, table.c.accepted_at.is_(None))
+        .where(
+            table.c.organization_id == organization_id,
+            or_(table.c.email == email, table.c.invited_by_id == user_id),
+            table.c.accepted_at.is_(None),
+        )
         .order_by(table.c.id)
     )
     # Still unaccepted at the delete: one accepted since the ids were read is history, and stays.
@@ -355,10 +363,11 @@ class RemoveMember(Action):
     MCP token call re-reads it, so the person loses access to this organization from their next one, with
     no sign-out; one already running finishes with the old role. Their account, sessions and other
     memberships are untouched, and so are the organization's API keys. Their personal MCP tokens here are
-    deleted, and so are the unaccepted invitations to their current email address here. Nothing else is:
-    an invitation they issued themselves (to another mailbox, say) stays valid until it expires, as
-    invitations record no inviter and cannot yet be revoked. Someone who is not a member of this
-    organization (or does not exist) is "Member not found", whichever of the two it is. The event
+    deleted, and so are the unaccepted invitations here to their current email address and those they sent
+    themselves, to any address (`_cancel_invitations`); accepted ones stay, as history. An invitation with
+    no recorded inviter (an API key's, or one sent before invitations recorded it) is cancelled only if it
+    is to their address; one from before stays valid until it expires (INVITATION_TTL). Someone who is not
+    a member of this organization (or does not exist) is "Member not found", whichever of the two it is. The event
     "member.removed" (`organization_id`, `user_id`, `role`) records the role removed, which the audit
     entry, holding only the input, does not.
 
@@ -409,7 +418,7 @@ class RemoveMember(Action):
             raise _refuse_last_owner()
         users = User.__table__
         email = (await ctx.session.execute(select(users.c.email).where(users.c.id == user_id))).scalar_one()
-        await _cancel_invitations(ctx, organization_id, email)
+        await _cancel_invitations(ctx, organization_id, email, user_id)
         if "mcp" in get_hooks().features:
             await _delete_mcp_tokens(ctx, organization_id, user_id)
         # The membership is gone and the audit entry records only `user_id`: the event keeps the role removed.

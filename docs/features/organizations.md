@@ -101,6 +101,10 @@ curl -s localhost:8000/api/auth/invitations -H "Authorization: Bearer $TOKEN" -H
 # {"id": 1, "email": "clara@example.com", "role": "clerk", "expires_at": "2026-12-11T23:44:30.535856+00:00"}
 ```
 
+Bast records which user sent each invitation, so [removing that user](#members) cancels it. The
+sender is stored in the `invited_by_id` column and is not shown in any response. An invitation sent with
+an API key, by an agent or by the system records no sender.
+
 The invitee sends the token from the mail to `POST /api/auth/invitations/accept`.
 
 - **No account has the address yet.** Send `{"token": "...", "password": "...", "name": "..."}`. Bast
@@ -139,14 +143,108 @@ back. Follow these steps in order:
    [Manage API keys and roles](../how-to/api-keys-and-roles.md#revoke-or-rotate-an-api-key)). API keys
    belong to the organization and record no creator, so check them by creation date. In an organization
    you share with others, the keys are not yours alone: ask its administrators.
-4. Leave or delete any organization the real owner did not create. The squatter may have made
-   organizations where the account is the owner, with keys and tokens bound to them.
+4. Deal with any organization the real owner did not create. The squatter may have made
+   organizations where the account is the owner, with keys and tokens bound to them. Bast has no action
+   to leave or delete an organization, and [removing a member](#members) refuses your own user id, so
+   this needs a script or another owner.
 5. Accept the invitation.
 
 The token is stored only as a hash and appears only in the mail. An unknown, used or expired token is
 refused with `Invalid or expired invitation`. An invitation works once: if two accepts of the same
 invitation run at the same time, one succeeds and the other gets this error. The invitation role is checked like any grant: only an
 owner can invite an `owner`.
+
+## Members
+
+An owner or admin can list the members of the current organization and remove one. Both actions use the
+`members.manage` policy and act in the organization named by the header. A plain member gets `403`, and so
+does a call with no organization.
+
+List the members, oldest membership first:
+
+```sh
+curl -s -X POST localhost:8000/api/auth/members/list -H "Authorization: Bearer $TOKEN" -H "X-Organization: 1"
+# [{"user_id": 1, "name": "Ada", "email": "ada@example.com", "role": "owner", "joined_at": "2026-12-04T23:44:30.535856Z"}, ...]
+```
+
+Each entry has the user's `user_id`, `name`, `email`, the `role` they hold in this organization and when
+they joined (`joined_at`). Nothing else of the account is returned. Listing is
+[audited](audit.md) although it only reads, because it returns every member's email address.
+
+Remove a member by their `user_id`:
+
+```sh
+curl -s -X POST localhost:8000/api/auth/members/remove -H "Authorization: Bearer $TOKEN" -H "X-Organization: 1" \
+  -H 'content-type: application/json' -d '{"user_id": 2}'
+# {"ok": true, "user_id": 2}
+```
+
+Who can remove whom:
+
+- An **owner** can remove anyone except the last owner. An organization always keeps at least one owner,
+  even when two owners remove each other at the same moment.
+- An **admin** can remove anyone except an owner. As with granting a role, that includes
+  any role your app defines and ranks above `admin`: guard such a role with your own policy.
+- **No user can remove themselves.** Leaving an organization voluntarily is not supported yet.
+- An **API key** with the `owner` or `admin` role passes `members.manage` too, and follows the same
+  rules: an admin key can remove anyone but an owner, and an owner key can remove an owner, though not
+  the last one. A key has no user id, so the rule about removing yourself does not apply to it. A leaked
+  admin key can therefore remove people and read every member's email address: give keys the lowest
+  role that works, and [revoke](../how-to/api-keys-and-roles.md#revoke-or-rotate-an-api-key) a leaked one.
+
+What removal does:
+
+- The membership row is deleted. That is the whole cut-off. The person loses access to this organization on
+  their next request, on REST, GraphQL and MCP, on the next attempt of a queued job they started, and on
+  the next call with a personal MCP token. They are not signed out. A request or job attempt that is
+  already running when the membership is deleted finishes with the old role.
+- Their account, their sessions and their memberships in other organizations are untouched.
+- Their personal MCP tokens in this organization are deleted ([MCP tokens](mcp-tokens.md#what-cuts-a-token-off)).
+- Invitations in this organization that were never accepted are cancelled, expired or not, if they are
+  to the person's current email address or if the person sent them, to any address. Accepted invitations
+  stay as history. Invitations other members sent to other addresses are not touched.
+  An invitation the person sent that was already accepted is not undone: whoever accepted it stays a
+  member, so check the list of members (`POST /api/auth/members/list`) and remove them separately if needed.
+- API keys stay. They belong to the organization, not to a person, and record no creator. Revoke any a
+  removed member knew ([manage API keys](../how-to/api-keys-and-roles.md#revoke-or-rotate-an-api-key)).
+- The event `member.removed` is raised after the removal commits, with the payload
+  `{"organization_id": 1, "user_id": 2, "role": "admin"}`. The [audit](audit.md) entry records only the
+  `user_id` sent and the membership is gone, so the event is where the role that was removed survives:
+  [handle it](events.md) to keep a record of it.
+    - `member.removed` is a built-in event name. Do not emit your own event with that name: your handlers
+      would run for both.
+    - It is raised whoever removed the member: a user, or an owner or admin API key. The payload has no
+      actor. The audit entry records who did it.
+    - Like every [event](events.md#limitations), it is at most once. Handlers run after the commit, a
+      handler that fails is logged and not retried, and if the process stops between the commit and the
+      handlers the event is lost. The audit entry is the durable record.
+
+!!! warning "Some invitations a removed owner or admin sent are not cancelled"
+    Removal cancels the invitations the person sent only when Bast recorded them as the sender. Three
+    kinds slip through, and any of them could let the person back in (through another mailbox of
+    theirs, say) until it is accepted or expires:
+
+    - **Invitations sent before you upgraded.** They have no recorded sender, so only those to the
+      person's own address are cancelled. Invitations last seven days, so this applies only during the
+      first seven days after the upgrade. In that window, when you remove an owner or admin you do not
+      trust, check the `invitations` table for unaccepted rows in the organization and delete the ones you
+      did not expect. Bast has no action yet to list or revoke invitations.
+    - **Invitations sent with an API key.** A key has no user, so an invitation the person sent with one
+      records no sender. API keys stay when a member is removed: review the keys the removed person could
+      have used and [revoke](../how-to/api-keys-and-roles.md#revoke-or-rotate-an-api-key) them.
+    - **An invitation sent while the removal is running.** Like any request already running when the
+      membership is deleted, it can finish after the cancelling, and is then missed.
+
+| Message | Status | Cause |
+|---|---|---|
+| `You cannot remove yourself from the organization` | 422 | `user_id` is the caller's own (details: `user_id`) |
+| `An organization must keep at least one owner` | 422 | the target is the last owner (details: `user_id`) |
+| `Only an owner can remove an owner` | 403 | an admin tried to remove an owner |
+| `Member not found` | 404 | the user is not a member of this organization, or does not exist; the two look the same |
+| `The member changed while being removed; try again` | 503 `busy` | the member's role changed to owner while the request ran; nothing was changed, with a `Retry-After` header |
+
+The `503` is rare. Send the same request again and it succeeds. Two requests that remove the same person at
+the same time give one success and one `Member not found`.
 
 ## Turning organizations on later
 
@@ -203,14 +301,17 @@ the backfill refuses if other organizations already hold rows. The step-by-step 
 
 - One organization per request: a request cannot span organizations.
 - A user has one role per organization.
-- Bast does not move records between organizations, and has no API to list, rename or delete an
-  organization or to remove a member (the models exist; write an action). An action of yours that removes a
-  member should `ctx.emit("member.removed", {"organization_id": ..., "user_id": ..., "role": ...})`, so the
-  member's [realtime](realtime.md#how-a-connection-learns-it-must-end) connections close at once rather than at
-  the next periodic re-check.
+- Bast does not move records between organizations, and has no API to rename or delete an
+  organization or to change a member's role (the models exist; write an action).
+- A member cannot leave an organization on their own: removing yourself is refused, so an owner or admin
+  removes you.
+- Removing a member (`remove_member`) also closes their [realtime](realtime.md#how-a-connection-learns-it-must-end)
+  connections in that organization at once (`4442`), in every process. Code of yours that deletes a
+  `Membership` another way should emit the same `member.removed` event, or the connections close only at the
+  next periodic re-check.
 - A member's [personal MCP tokens](mcp-tokens.md#what-cuts-a-token-off) stop working only when their
-  `Membership` row is deleted. An app that "removes" a member by changing their role or soft-deleting the row
-  leaves those tokens working. After a deleted membership, the old tokens stay refused even if the user rejoins.
+  `Membership` row is deleted. [Removing a member](#members) does that. An app that "removes" a member by
+  changing their role or soft-deleting the row leaves those tokens working. After a deleted membership, the old tokens stay refused even if the user rejoins.
 - Turning the feature on for an existing app needs the backfill; turning it off again is a manual
   migration.
 - No per-organization database or schema: all organizations share tables, separated by the column.

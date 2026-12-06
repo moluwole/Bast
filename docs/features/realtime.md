@@ -337,11 +337,11 @@ The names are the members of `bast.realtime.CloseCode`. When the server refuses 
 - **Known revocations are immediate.** Revoking or rotating an API key and signing out everywhere (and a
   password reset) trigger a re-check of the affected connections **in every process** as soon as the change
   commits.
-- **Removing a member is immediate only if the removal says so.** Bast has no remove-member action yet. Code
-  of yours that removes a member should emit the event the door listens for, in the same action:
-  `ctx.emit("member.removed", {"organization_id": org_id, "user_id": user_id, "role": role})`. Then the
-  member's connections in that organization close `4442` as soon as it commits. Without the event, the
-  periodic re-check closes them.
+- **Removing a member is immediate.** Bast's `remove_member` action emits `member.removed`, and the member's
+  connections in that organization close `4442` in every process as soon as it commits. Code of yours that
+  deletes a `Membership` another way should emit the same event in the same action
+  (`ctx.emit("member.removed", {"organization_id": org_id, "user_id": user_id, "role": role})`); without it,
+  the periodic re-check closes them.
 - **Everything else is caught by the periodic re-check**, every `REALTIME_RECHECK_INTERVAL` (30 seconds, each
   connection's first at a random point in the second half of the first interval, so connections opened together do not
   re-check together): an account your code deactivates, a membership row deleted by hand, **a role change**.

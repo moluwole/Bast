@@ -27,9 +27,9 @@ from bast.serialization import dumps
 
 
 MEMBER_REMOVED: Final = "member.removed"
-"""Emitted when a member leaves an organization: `{"organization_id", "user_id", "role"}`. Bast has no
-remove-member action yet: an app that removes members itself emits it (`ctx.emit`) for an immediate close;
-otherwise the periodic re-check closes the connection within `REALTIME_RECHECK_INTERVAL`."""
+"""Emitted (by `bast.organizations`' `remove_member`) when a member leaves an organization:
+`{"organization_id", "user_id", "role"}`. Code that deletes a membership another way emits it too for an
+immediate close; otherwise the periodic re-check closes the connection within `REALTIME_RECHECK_INTERVAL`."""
 
 PUBLISH_EVENT: Final = "bast.realtime.publish"
 """The internal event a publication travels as until its transaction commits."""

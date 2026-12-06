@@ -95,6 +95,20 @@ async def test_a_removed_member_is_closed_at_once(shop: ShopFactory) -> None:
             assert await ws.closed(timeout=3) == CloseCode.REMOVED
 
 
+async def test_remove_member_closes_the_members_connections_at_once(shop: ShopFactory) -> None:
+    from bast.organizations.models import Organization
+
+    async with shop(realtime_recheck_interval=3600) as client:
+        owner = await client.users.create(org="Acme")
+        membership = await _membership(owner)
+        async with context(actor=system("t"), org=None, label="t"):
+            org = await Organization.find(membership.organization_id)
+        member = await client.users.create(org=org, role="member")
+        async with client.as_user(member).websocket() as ws:
+            (await client.as_user(owner).in_org(org).call("remove_member", {"user_id": member.id})).ok()
+            assert await ws.closed(timeout=3) == CloseCode.REMOVED
+
+
 async def test_a_removed_members_call_is_refused_before_the_close(shop: ShopFactory) -> None:
     async with shop(realtime_recheck_interval=3600) as client:
         owner = await client.users.create(org="Acme")

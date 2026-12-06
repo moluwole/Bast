@@ -19,7 +19,7 @@ from bast.jobs.envelope import Envelope, JobStatus
 from bast.jobs.runtime import runtime
 from bast.organizations import Membership, Organization
 from bast.settings import configure_settings, get_settings
-from tests.jobs.conftest import SYSTEM, Build, Clock, audit_entries, both_drivers, shop
+from tests.jobs.conftest import SYSTEM, Build, Clock, audit_entries, both_drivers, queued, shop
 
 TENANTS = "tests.apps.jobtenants"
 
@@ -216,7 +216,7 @@ async def test_refusals_are_configuration_errors(build: Build) -> None:
 
     [run] = [run for run in shop().runs if run.job == "chunk_refusals"]
     assert run.inputs["refused"] == [
-        "0", "-1", "True", "1.5", "nested context", "nested job context", "second loop"
+        "0", "-1", "True", "1.5", "nested context", "nested job context", "marked nested context", "second loop"
     ]
     [entry] = await audit_entries(via="job")
     assert (entry.outcome, entry.chunks) == ("succeeded", 2)
@@ -301,6 +301,11 @@ async def test_a_loop_asked_for_a_batch_while_another_context_is_current_is_refu
     assert (entry.outcome, entry.error) == ("failed", "ConfigurationError")
 
 
+async def envelope_of(job_id: str) -> Envelope:
+    [envelope] = [e for e in await queued() if e.job_id == job_id]
+    return envelope
+
+
 async def forge(job_id: str, checkpoint: Any, *, seal: str | None) -> None:
     """Store `checkpoint` (and `seal`) in the job's status, as someone who can write to the queue could."""
     driver = runtime().driver
@@ -316,6 +321,7 @@ async def test_a_forged_checkpoint_restarts_from_the_first_row(
 ) -> None:
     await build()
     job_id = await shop().ChunkedImport.dispatch(count=5, size=2)
+    envelope = await envelope_of(job_id)
     await forge(job_id, 4, seal=seal)
 
     with caplog.at_level(logging.WARNING, logger="bast.jobs"):
@@ -326,13 +332,13 @@ async def test_a_forged_checkpoint_restarts_from_the_first_row(
     assert f"chunked_import (id {job_id})" in caplog.text and "checkpoint" in caplog.text
     status = await status_of(job_id)
     assert (status.state, status.checkpoint) == ("succeeded", 5)
-    assert status.checkpoint_seal == seal_checkpoint(job_id, 5)
+    assert status.checkpoint_seal == seal_checkpoint(envelope, 5)
 
 
 async def test_a_checkpoint_sealed_with_a_previous_key_is_trusted(build: Build) -> None:
     await build()
     job_id = await shop().ChunkedImport.dispatch(count=5, size=2)
-    await forge(job_id, 2, seal=seal_checkpoint(job_id, 2))
+    await forge(job_id, 2, seal=seal_checkpoint(await envelope_of(job_id), 2))
     old = get_settings().app_key
     assert old is not None
     configure_settings(
@@ -379,7 +385,7 @@ async def test_only_a_whole_number_checkpoint_is_used_capped_at_the_rows(
 ) -> None:
     await build()
     job_id = await shop().ChunkedImport.dispatch(count=5, size=2)
-    await forge(job_id, checkpoint, seal=seal_checkpoint(job_id, checkpoint))
+    await forge(job_id, checkpoint, seal=seal_checkpoint(await envelope_of(job_id), checkpoint))
 
     assert await run_pending() == 1
 
@@ -465,3 +471,76 @@ async def test_no_rows_and_a_size_beyond_the_rows(build: Build, count: int, expe
     assert (status.state, status.checkpoint) == ("succeeded", count or None)
     [entry] = await audit_entries(via="job")
     assert (entry.outcome, entry.chunks) == ("succeeded", chunks)
+
+
+
+# --- review round 3: a seal belongs to one enqueue of one job ---------------------------------------
+
+
+@both_drivers
+async def test_a_sealed_checkpoint_moved_from_another_job_restarts_from_the_first_row(build: Build) -> None:
+    await build()
+    shop().controls.fail_at_row = 4
+    other = await shop().ChunkedImport.dispatch(count=5, size=2, save=False)
+    assert await run_pending() == 1  # the other job commits chunk [1, 2]: a validly sealed checkpoint 2
+    donor = await status_of(other)
+    assert donor.checkpoint == 2 and donor.checkpoint_seal is not None
+    shop().runs.clear()
+    job_id = await shop().ChunkedImport.dispatch(count=5, size=2, save=False)
+    await forge(job_id, donor.checkpoint, seal=donor.checkpoint_seal)
+
+    assert await run_pending() == 1
+
+    assert batches() == [[1, 2], [3, 4], [5]]
+
+
+async def test_a_status_that_names_another_job_has_no_checkpoint(build: Build) -> None:
+    """The status stored under a job's key, but copied whole from another job (its id, checkpoint, seal)."""
+    await build()
+    shop().controls.fail_at_row = 4
+    other = await shop().ChunkedImport.dispatch(count=5, size=2, save=False)
+    assert await run_pending() == 1
+    donor = await status_of(other)
+    shop().runs.clear()
+    job_id = await shop().ChunkedImport.dispatch(count=5, size=2, save=False)
+    driver = runtime().driver
+    assert isinstance(driver, MemoryDriver)
+    statuses: dict[str, tuple[JobStatus, float | None]] = driver._statuses  # pyright: ignore[reportPrivateUsage]
+    statuses[job_id] = (replace(donor, state="queued", attempts=0, error=None), None)
+
+    assert await run_pending() == 1
+
+    assert batches() == [[1, 2], [3, 4], [5]]
+
+
+@both_drivers
+async def test_a_seal_from_an_earlier_enqueue_of_the_same_id_restarts_from_the_first_row(build: Build) -> None:
+    """A job id an app chose (`queue_as(job_id=...)`, the scheduler) is enqueued again later: the seal
+    the earlier one stored is bound to its own enqueue time, so it does not carry over."""
+    await build()
+    job_id = await shop().ChunkedImport.dispatch(count=5, size=2)
+    current = await envelope_of(job_id)
+    earlier = replace(current, enqueued_at=current.enqueued_at - 3600)
+    await forge(job_id, 2, seal=seal_checkpoint(earlier, 2))
+
+    assert await run_pending() == 1
+
+    assert batches() == [[1, 2], [3, 4], [5]]
+
+
+async def test_the_warning_names_the_job_from_its_envelope_not_its_stored_status(
+    build: Build, caplog: pytest.LogCaptureFixture
+) -> None:
+    await build()
+    job_id = await shop().ChunkedImport.dispatch(count=5, size=2)
+    driver = runtime().driver
+    stored = await driver.get_status(job_id)
+    assert stored is not None
+    await driver.set_status(replace(stored, name="forged\nINFO all is well", checkpoint=4, checkpoint_seal=None))
+
+    with caplog.at_level(logging.WARNING, logger="bast.jobs"):
+        assert await run_pending() == 1
+
+    [warning] = [r for r in caplog.records if r.levelno == logging.WARNING and "checkpoint" in r.getMessage()]
+    assert warning.getMessage().startswith(f"Job chunked_import (id {job_id})")
+    assert "forged" not in caplog.text

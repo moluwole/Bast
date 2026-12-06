@@ -317,8 +317,8 @@ class ChunksInAnotherContext(Job):
 
 class ChunkRefusals(Job):
     """Ask `ctx.chunks` for what it refuses: sizes 0, -1, True and 1.5, a loop in a context opened
-    inside the job (as "internal", and as "job"), and a second loop after a first; record each refusal
-    in `runs`."""
+    inside the job (as "internal", as "job", and as "job" with marker attributes set on it), and a
+    second loop after a first; record each refusal in `runs`."""
 
     policy = "jobs.anyone"
     retries = 0
@@ -341,6 +341,13 @@ class ChunkRefusals(Job):
                 inner.chunks([1])
             except ConfigurationError:
                 refused.append("nested job context")
+        async with context(actor=ctx.actor, org=None, via="job") as inner:
+            for name in ("job_run", "own_job", "is_job"):  # whatever marker app code might set
+                setattr(inner, name, True)
+            try:
+                inner.chunks([1])
+            except ConfigurationError:
+                refused.append("marked nested context")
         async for _ in ctx.chunks([1, 2], size=1):
             pass
         try:

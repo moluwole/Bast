@@ -73,10 +73,7 @@ class Context:
     wrote: bool = field(default=False, repr=False)
     write_refused: bool = field(default=False, repr=False)
     _session: "AsyncSession | None" = field(default=None, repr=False)
-    # Framework-internal state for a job's chunked loop (see `bast.jobs.chunks`): `job_run` is set by
-    # the pipeline, `chunks_committed` by the loop.
-    job_run: bool = field(default=False, init=False, repr=False)
-    """This is a queued job's own context (the pipeline's run of it): the only one `chunks` runs in."""
+    # Framework-internal state, set by the jobs runtime's chunked loop (see `bast.jobs.chunks`).
     chunks_committed: int | None = field(default=None, repr=False)
     """Committed chunks of the running job's `chunks` loop; None if it never started one."""
 
@@ -151,6 +148,29 @@ class Context:
 
 
 _current: ContextVar[Context | None] = ContextVar("bast_context", default=None)
+
+
+_job_context: ContextVar[Context | None] = ContextVar("bast_job_context", default=None)
+
+
+def job_context() -> Context | None:
+    """Framework-internal: the running job's own context (the one the pipeline opened for its run), else None."""
+    return _job_context.get()
+
+
+@asynccontextmanager
+async def owned_by_job(ctx: Context, own: bool) -> AsyncGenerator[None]:
+    """Framework-internal: inside, with `own`, `ctx` is the running job's own context (`job_context`);
+    the only context a chunked loop runs in, known by identity, so nothing app code sets on another
+    context makes it one. Without `own`, nothing changes."""
+    if not own:
+        yield
+        return
+    token = _job_context.set(ctx)
+    try:
+        yield
+    finally:
+        _job_context.reset(token)
 
 
 @contextmanager

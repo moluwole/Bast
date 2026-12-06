@@ -28,16 +28,18 @@ iterable (which reads the skipped rows again). So the job must give the same row
 on every attempt.
 
 The checkpoint lives in the job's status, beside the queue, unsigned like the rest of it; so it is
-sealed (`seal_checkpoint`: HMAC with a key derived from APP_KEY for it alone, over the job id and the
-checkpoint). With APP_KEY set, a checkpoint whose seal is missing or made with no configured key
+sealed (`seal_checkpoint`: HMAC with a key derived from APP_KEY for it alone, over the job id, its
+enqueue time and the checkpoint, all taken from the job's signed envelope, so a seal cannot be moved to
+another job or to a later enqueue of the same id). A status whose `id` is not the job's has no checkpoint. With APP_KEY set, a checkpoint whose seal is missing or made with no configured key
 (APP_KEY, APP_KEY_NEXT, APP_KEY_PREVIOUS) is not used: the loop starts from the first row, and logs a
 warning naming the job only. Without APP_KEY nothing is sealed, and the checkpoint is used as stored,
 the same trust as unsigned envelopes. Either way only a whole number (not a bool) of 0 or more is used,
 capped at `len(rows)` when the rows are sized; anything else starts from the first row.
 
 Refused (ConfigurationError): a `size` that is not a positive int (a bool included); a loop
-anywhere but a running job's own context (the one the pipeline opened for it: not a `bast.context()`
-opened inside the job, whatever its `via`); asking for a batch while another context is current (a
+anywhere but a running job's own context (the very context the pipeline opened for it, held for the
+run in a private ContextVar: not a `bast.context()` opened inside the job, whatever its `via` or any
+attribute set on it); asking for a batch while another context is current (a
 `bast.context()` the job opened around the loop, or around one `anext`: the rows saved would go to
 that context, not the one the loop commits, and a retry would skip them); and a second loop in one
 attempt (a checkpoint is one offset into one sequence of rows).
@@ -52,7 +54,7 @@ from dataclasses import replace
 from itertools import islice
 from typing import Final
 
-from bast._context import Context, current_context, outside_context
+from bast._context import Context, current_context, job_context, outside_context
 from bast.errors import ConfigurationError, MissingContextError
 from bast.events import dispatch
 from bast.hooks import get_hooks
@@ -66,20 +68,22 @@ logger = logging.getLogger("bast.jobs")
 _SEAL_LABEL: Final = b"bast.jobs.checkpoint"
 
 
-def seal_checkpoint(job_id: str, checkpoint: object) -> str | None:
-    """The seal stored beside a job's `checkpoint`: HMAC-SHA256 over `[job_id, checkpoint]` (canonical
-    JSON) with a key derived from APP_KEY for this purpose alone; None without APP_KEY."""
+def seal_checkpoint(envelope: Envelope, checkpoint: object) -> str | None:
+    """The seal stored beside the job's `checkpoint`: HMAC-SHA256, with a key derived from APP_KEY for
+    this purpose alone, over `[job_id, enqueued_at, checkpoint]` (canonical JSON) taken from the job's
+    signed envelope, never from its stored status. So a seal holds for this enqueue of this job only:
+    not for another job, nor for a later enqueue reusing the id. None without APP_KEY."""
     key = derived_key(_SEAL_LABEL)
-    return None if key is None else _seal(job_id, checkpoint, key)
+    return None if key is None else _seal(envelope, checkpoint, key)
 
 
-def _seal(job_id: str, checkpoint: object, key: bytes) -> str:
-    message = json.dumps([job_id, checkpoint], separators=(",", ":")).encode()
+def _seal(envelope: Envelope, checkpoint: object, key: bytes) -> str:
+    message = json.dumps([envelope.job_id, envelope.enqueued_at, checkpoint], separators=(",", ":")).encode()
     return hmac.new(key, message, hashlib.sha256).hexdigest()
 
 
-def _sealed(status: JobStatus) -> bool:
-    """Whether the status's checkpoint carries a seal made with any configured key (APP_KEY,
+def _sealed(envelope: Envelope, status: JobStatus) -> bool:
+    """Whether the status's checkpoint carries `envelope`'s seal made with any configured key (APP_KEY,
     APP_KEY_NEXT, an APP_KEY_PREVIOUS entry); always true without APP_KEY (nothing is sealed then)."""
     candidates = candidate_keys(_SEAL_LABEL)
     if not candidates:
@@ -88,23 +92,25 @@ def _sealed(status: JobStatus) -> bool:
     if not isinstance(seal, str):
         return False
     try:
-        return any(hmac.compare_digest(seal, _seal(status.id, status.checkpoint, key)) for key in candidates)
+        return any(hmac.compare_digest(seal, _seal(envelope, status.checkpoint, key)) for key in candidates)
     except (TypeError, ValueError):  # a value JSON cannot encode, or a seal that is not ASCII
         return False
 
 
-def resume_at(status: JobStatus, total: int | None) -> int:
-    """Where a loop resumes: the stored `checkpoint` when it is sealed (see `seal_checkpoint`) and a
-    whole number, not a bool, of 0 or more, at most `total` when the rows are sized; else 0 (a
-    checkpoint that is not sealed, or not such a number, is logged as a warning naming the job only)."""
+def resume_at(envelope: Envelope, status: JobStatus, total: int | None) -> int:
+    """Where the loop of the job `envelope` resumes, from its stored `status`: the `checkpoint` when the
+    status is this job's (its `id` is the envelope's), the checkpoint carries this enqueue's seal (see
+    `seal_checkpoint`), and it is a whole number, not a bool, of 0 or more, at most `total` when the rows
+    are sized. Else 0, logged as a warning that names the job from its envelope only (never a value read
+    from the queue's status)."""
     checkpoint = status.checkpoint
     if checkpoint is None:
         return 0
     usable = isinstance(checkpoint, int) and not isinstance(checkpoint, bool) and checkpoint >= 0  # pyright: ignore[reportUnnecessaryIsInstance]
-    if not usable or not _sealed(status):
+    if status.id != envelope.job_id or not usable or not _sealed(envelope, status):
         logger.warning(
             "Job %s (id %s): its stored checkpoint is not one this app wrote; the loop starts from the first row",
-            status.name, status.id,
+            envelope.name, envelope.job_id,
         )  # fmt: skip
         return 0
     return checkpoint if total is None else min(checkpoint, total)
@@ -125,7 +131,7 @@ def open_loop[T](
     int, `ctx` is not the job's own context, or a loop has already started in this attempt."""
     if isinstance(size, bool) or not isinstance(size, int) or size < 1:  # pyright: ignore[reportUnnecessaryIsInstance]
         raise ConfigurationError(f"chunks needs a size that is a positive whole number, not {size!r}")
-    if not ctx.job_run:
+    if job_context() is not ctx:
         raise ConfigurationError("chunks is only available inside a running job, in the job's own context")
     _check_current(ctx)
     if ctx.chunks_committed is not None:
@@ -192,7 +198,7 @@ class _Loop[T]:
         """Skip the rows an earlier attempt committed (the stored status's `checkpoint`)."""
         self._started = True
         status = await status_of(self._driver, self._envelope)
-        skip = resume_at(status, self._total)
+        skip = resume_at(self._envelope, status, self._total)
         self._committed_rows = skip
         rows = self._rows
         if isinstance(rows, AsyncIterable):
@@ -245,7 +251,7 @@ class _Loop[T]:
             done=self._committed_rows,
             total=total,
             checkpoint=self._committed_rows,
-            checkpoint_seal=seal_checkpoint(self._envelope.job_id, self._committed_rows),
+            checkpoint_seal=seal_checkpoint(self._envelope, self._committed_rows),
         )
         if not await self._driver.update_status(self._envelope, written):
             raise DeliveryLost(f"job {self._envelope.name} (id {self._envelope.job_id}) is now run by another worker")

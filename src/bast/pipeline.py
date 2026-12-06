@@ -36,7 +36,7 @@ from bast import policies
 from bast._lazy import is_model_instance
 from bast._redaction import redact_hidden
 from bast.actions import ActionSpec, runs_with
-from bast._context import Actor, Context, Via, open_context
+from bast._context import Actor, Context, Via, open_context, owned_by_job
 from bast.errors import BastError, ConfigurationError, FollowUp, InvalidInput, NotFound, PolicyDenied
 from bast.events import dispatch
 from bast.hooks import AuditRecord, get_hooks
@@ -125,10 +125,10 @@ async def run_action(
                     audit_writes=False,
                     join_request="finish",
                 ) as ctx,
+                owned_by_job(ctx, via == "job"),  # the job's own context: the one its chunked loop may run in
                 leaving,  # exits first: sees the error leaving the action, before the rollback
             ):
                 opened = ctx
-                ctx.job_run = via == "job"  # the job's own context: the one its chunked loop may run in
                 events = ctx.pending_events
                 records = await load_records(spec, validated)
                 if auditing and via == "job" and spec.upload_params:

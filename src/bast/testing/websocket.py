@@ -10,7 +10,7 @@ disconnects the client (code 1000) and waits for the app to finish.
 """
 
 import asyncio
-from collections.abc import AsyncGenerator, Mapping
+from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from typing import Any, Final
 
@@ -47,9 +47,12 @@ class TestWebSocket:
 
     __test__ = False  # not a pytest test class
 
-    def __init__(self, inbox: "asyncio.Queue[Message]", outbox: "asyncio.Queue[Message]") -> None:
+    def __init__(
+        self, inbox: "asyncio.Queue[Message]", outbox: "asyncio.Queue[Message]", task: "asyncio.Task[None]"
+    ) -> None:
         self._inbox = inbox  # to the app
         self._outbox = outbox  # from the app
+        self._task = task
         self.close_code: int | None = None
         """The code the app closed with, once it has."""
         self.close_reason: str = ""
@@ -67,7 +70,7 @@ class TestWebSocket:
         """The next message the app sends; `WebSocketClosed` once it has closed, TimeoutError after `timeout`."""
         if self.close_code is not None:
             raise WebSocketClosed(self.close_code, self.close_reason)
-        message = await asyncio.wait_for(self._outbox.get(), timeout)
+        message = await _next(self._task, self._outbox, timeout)
         if message["type"] == "websocket.close":
             self.close_code = int(message.get("code", 1000))
             self.close_reason = str(message.get("reason") or "")
@@ -95,16 +98,23 @@ class TestWebSocket:
                 return exc.code
 
 
+type HeaderList = Mapping[str, str] | Sequence[tuple[str, str]]
+
+
 @asynccontextmanager
 async def connect(
     app: ASGIApp,
     path: str,
     *,
-    headers: Mapping[str, str] | None = None,
+    headers: HeaderList | None = None,
     client: tuple[str, int] = ("127.0.0.1", 50000),
     timeout: float = DEFAULT_TIMEOUT,
 ) -> AsyncGenerator[TestWebSocket]:
-    """Open a WebSocket to `app` at `path` with `headers` (see the module docstring)."""
+    """Open a WebSocket to `app` at `path` (a query string after `?` is split off) with `headers` (a mapping,
+    or `(name, value)` pairs for a header sent more than once). An exception the app raises is raised here:
+    from `connect` when it comes before the app answers, else on leaving the block."""
+    route, _, query = path.partition("?")
+    pairs = list(headers.items()) if isinstance(headers, Mapping) else list(headers or ())
     inbox: asyncio.Queue[Message] = asyncio.Queue()
     outbox: asyncio.Queue[Message] = asyncio.Queue()
     scope: dict[str, Any] = {
@@ -115,10 +125,10 @@ async def connect(
         "server": ("testserver", 80),
         "client": client,
         "root_path": "",
-        "path": path,
-        "raw_path": path.encode(),
-        "query_string": b"",
-        "headers": [(name.lower().encode("latin-1"), value.encode("latin-1")) for name, value in (headers or {}).items()],
+        "path": route,
+        "raw_path": route.encode(),
+        "query_string": query.encode(),
+        "headers": [(name.lower().encode("latin-1"), value.encode("latin-1")) for name, value in pairs],
         "subprotocols": [],
         "extensions": {"websocket.http.response": {}},
         "state": {},
@@ -136,7 +146,7 @@ async def connect(
     task = asyncio.create_task(serve())
     await inbox.put({"type": "websocket.connect"})
     try:
-        first = await asyncio.wait_for(outbox.get(), timeout)
+        first = await _next(task, outbox, timeout)
         if first["type"] == "websocket.close":
             raise WebSocketRejected(code=int(first.get("code", 1000)), reason=str(first.get("reason") or ""))
         if first["type"] == "websocket.http.response.start":
@@ -150,13 +160,40 @@ async def connect(
             raise WebSocketRejected(status=status, body=body)
         if first["type"] != "websocket.accept":
             raise RuntimeError(f"Unexpected ASGI message from the app: {first['type']}")
-        yield TestWebSocket(inbox, outbox)
-    finally:
-        await inbox.put({"type": "websocket.disconnect", "code": 1000})
-        try:
-            await asyncio.wait_for(asyncio.shield(task), timeout)
-        except TimeoutError:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-        except Exception:
-            pass  # the app's own error after the client left: its server would log it
+        yield TestWebSocket(inbox, outbox, task)
+    except BaseException:
+        await _stop(task)  # the block's own error wins; the app's, if any, is dropped with it
+        raise
+    await inbox.put({"type": "websocket.disconnect", "code": 1000})
+    try:
+        await asyncio.wait_for(asyncio.shield(task), timeout)
+    except TimeoutError:
+        await _stop(task)
+        raise RuntimeError(f"The app did not finish within {timeout} s of the client disconnecting") from None
+    except BaseException:
+        await _stop(task)
+        raise
+
+
+async def _next(task: "asyncio.Task[None]", outbox: "asyncio.Queue[Message]", timeout: float) -> Message:
+    """The app's next message; its own exception if it fails before sending one; TimeoutError after `timeout`."""
+    if not outbox.empty():
+        return outbox.get_nowait()
+    getter = asyncio.ensure_future(outbox.get())
+    try:
+        done, _ = await asyncio.wait({getter, task}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+    except BaseException:
+        getter.cancel()
+        raise
+    if getter in done:
+        return getter.result()
+    getter.cancel()
+    if task in done:
+        task.result()  # raises the app's exception
+        raise RuntimeError("The app finished without sending another WebSocket message")
+    raise TimeoutError(f"The app sent no WebSocket message within {timeout} s")
+
+
+async def _stop(task: "asyncio.Task[None]") -> None:
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)

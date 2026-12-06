@@ -25,6 +25,9 @@ MAX_ID_LENGTH: Final = 64
 MAX_CHANNEL_LENGTH: Final = 200
 """The longest channel name a client may send."""
 
+MAX_ACTION_LENGTH: Final = 200
+"""The longest action name a client may send."""
+
 
 class ProtocolError(Exception):
     """A client message the door cannot read: answered `bad_request`, with `id` when it could be read."""
@@ -68,13 +71,14 @@ class Ping:
 
 type ClientMessage = Auth | Call | Subscribe | Unsubscribe | Ping
 
-_FIELDS: Final[dict[str, frozenset[str]]] = {
-    "auth": frozenset({"type", "token", "api_key", "organization"}),
-    "call": frozenset({"type", "id", "action", "input"}),
-    "subscribe": frozenset({"type", "id", "channel"}),
-    "unsubscribe": frozenset({"type", "id", "channel"}),
-    "ping": frozenset({"type", "id"}),
+_ORDER: Final[dict[str, tuple[str, ...]]] = {
+    "auth": ("type", "token", "api_key", "organization"),
+    "call": ("type", "id", "action", "input"),
+    "subscribe": ("type", "id", "channel"),
+    "unsubscribe": ("type", "id", "channel"),
+    "ping": ("type", "id"),
 }
+_FIELDS: Final[dict[str, frozenset[str]]] = {kind: frozenset(names) for kind, names in _ORDER.items()}
 
 
 def parse(text: str | bytes) -> ClientMessage:
@@ -89,34 +93,49 @@ def parse(text: str | bytes) -> ClientMessage:
     kind = data.get("type")
     if not isinstance(kind, str) or kind not in _FIELDS:
         raise ProtocolError("Unknown message type: send auth, call, subscribe, unsubscribe or ping")
-    id = _id(data, required=kind not in ("auth", "ping")) if kind != "auth" else None
-    unknown = sorted(set(data) - _FIELDS[kind])
-    if unknown:
-        raise ProtocolError(f"Unknown field in a {kind} message: {', '.join(unknown)}"[:200], id)
+    if set(data) - _FIELDS[kind]:
+        allowed = ", ".join(name for name in _ORDER[kind] if name != "type")
+        raise ProtocolError(f"Unknown field in a {kind} message; allowed: {allowed}", _readable_id(data))
     if kind == "auth":
         return _auth(data)
+    if kind == "ping":
+        return Ping(id=_id(data, required=False))
+    message_id = _required_id(data)
     if kind == "call":
-        assert id is not None
         action = data.get("action")
-        if not isinstance(action, str) or not action:
-            raise ProtocolError("A call needs an action name", id)
+        if not isinstance(action, str) or not action or len(action) > MAX_ACTION_LENGTH:
+            raise ProtocolError(f"A call needs an action name of at most {MAX_ACTION_LENGTH} characters", message_id)
         raw = data.get("input", {})
         if not isinstance(raw, dict):
-            raise ProtocolError("A call's input must be a JSON object", id)
-        return Call(id=id, action=action, input=cast(dict[str, Any], raw))
-    if kind == "ping":
-        return Ping(id=id)
-    assert id is not None
+            raise ProtocolError("A call's input must be a JSON object", message_id)
+        return Call(id=message_id, action=action, input=cast(dict[str, Any], raw))
     channel = data.get("channel")
     if not isinstance(channel, str) or not channel or len(channel) > MAX_CHANNEL_LENGTH:
-        raise ProtocolError(f"A {kind} message needs a channel name of at most {MAX_CHANNEL_LENGTH} characters", id)
-    return Subscribe(id=id, channel=channel) if kind == "subscribe" else Unsubscribe(id=id, channel=channel)
+        raise ProtocolError(
+            f"A {kind} message needs a channel name of at most {MAX_CHANNEL_LENGTH} characters", message_id
+        )
+    if kind == "subscribe":
+        return Subscribe(id=message_id, channel=channel)
+    return Unsubscribe(id=message_id, channel=channel)
+
+
+def _readable_id(data: dict[str, object]) -> str | None:
+    """The message's id when it is a valid one, for an error answering it; else None."""
+    value = data.get("id")
+    return value if isinstance(value, str) and 0 < len(value) <= MAX_ID_LENGTH else None
 
 
 def _id(data: dict[str, object], *, required: bool) -> str | None:
     value = data.get("id")
     if value is None and not required:
         return None
+    if not isinstance(value, str) or not value or len(value) > MAX_ID_LENGTH:
+        raise ProtocolError(f"A message id must be a string of 1 to {MAX_ID_LENGTH} characters")
+    return value
+
+
+def _required_id(data: dict[str, object]) -> str:
+    value = data.get("id")
     if not isinstance(value, str) or not value or len(value) > MAX_ID_LENGTH:
         raise ProtocolError(f"A message id must be a string of 1 to {MAX_ID_LENGTH} characters")
     return value

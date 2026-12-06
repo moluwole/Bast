@@ -58,12 +58,28 @@ def test_call_subscribe_unsubscribe_ping() -> None:
         ('{"type": "call", "id": "c", "action": "a", "input": []}', "input"),
         ('{"type": "subscribe", "id": "s"}', "channel"),
         ('{"type": "subscribe", "id": "s", "channel": ""}', "channel"),
-        ('{"type": "call", "id": "c", "action": "a", "extra": 1}', "extra"),
+        ('{"type": "call", "id": "c", "action": "a", "extra": 1}', "allowed: id, action, input"),
+        ('{"type": "auth", "secret": 1}', "allowed: token, api_key, organization"),
+        ('{"type": "auth", "api_key": ""}', "api_key"),
+        ('{"type": "unsubscribe", "id": "s"}', "channel"),
+        ('{"type": "subscribe", "id": "s", "channel": "' + "c" * 201 + '"}', "channel"),
+        ('{"type": "call", "id": "c", "action": "' + "a" * 201 + '"}', "action"),
+        ('{"type": "call", "id": "' + "x" * 65 + '", "action": "a"}', "id"),
     ],
 )
 def test_malformed_messages_are_refused_with_a_reason(text: str, complaint: str) -> None:
     with pytest.raises(ProtocolError, match=complaint):
         parse(text)
+
+
+def test_a_refusal_never_echoes_what_the_client_sent() -> None:
+    with pytest.raises(ProtocolError) as refused:
+        parse('{"type": "call", "id": "a", "SECRET-token-abc": 1}')
+    assert "SECRET" not in refused.value.message
+
+
+def test_a_ping_with_a_null_id_has_none() -> None:
+    assert parse('{"type": "ping", "id": null}') == Ping(id=None)
 
 
 def test_a_refusal_keeps_the_id_it_could_read() -> None:

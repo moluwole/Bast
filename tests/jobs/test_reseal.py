@@ -783,3 +783,58 @@ async def test_reseal_one_refuses_a_secret_only_its_object_marked(build: Build, 
     assert envelope.inputs == {"options": {"stamp": REDACTED}}
     with pytest.raises(InputsDoNotMatch):
         await reseal_one(runtime().driver, envelope, input_keys=[inputs_key_from(LEAKED)])
+
+
+class Lock(BaseModel):
+    pin: str
+    """A plain field that shares its name with `PinPad`'s hidden `pin`."""
+
+
+def sets_lock(seen: list[tuple[str, str]]) -> type[Job]:
+    """A registered job whose plain `lock.pin` shares its name with the hidden `pad.pin`."""
+    pad_input = shop().PinPadInput
+
+    class SetsLock(Job):
+        """Set a lock from a pad."""
+
+        policy = "jobs.anyone"
+
+        async def handle(self, ctx: Context, lock: Lock, pad: pad_input) -> None:  # type: ignore[valid-type]
+            seen.append((lock.pin, getattr(pad, "pin")))
+
+    spec_for(SetsLock)
+    return SetsLock
+
+
+@both_drivers
+async def test_reseal_one_refuses_a_plain_value_changed_under_a_hidden_name(build: Build, clock: Clock) -> None:
+    await build()
+    sets_lock([])
+    queue = runtime().driver
+    envelope = await forged(
+        queue, clock, name="sets_lock",
+        public={"lock": {"pin": REDACTED}, "pad": {"label": "door", "pin": REDACTED}},  # as redaction by name showed it
+        opened={"lock": {"pin": "EVIL"}, "pad": {"label": "door", "pin": "4921"}},
+    )  # fmt: skip
+    await assert_refused_and_unchanged(queue, envelope)
+
+
+@both_drivers
+async def test_reseal_one_accepts_what_dispatch_wrote_for_a_hidden_name_shared_with_a_plain_value(
+    build: Build, clock: Clock
+) -> None:
+    await build()
+    seen: list[tuple[str, str]] = []
+    job = sets_lock(seen)
+    use_keys(LEAKED)
+    job_id = await job.dispatch(lock={"pin": "1111"}, pad={"label": "door", "pin": "4921"})
+    use_keys(NEW)
+    assert await run_pending() == 1  # refused for its envelope: parked
+    found = await runtime().driver.parked_envelope(job_id)
+    assert found is not None
+    envelope, _ = found
+    assert envelope.inputs == {"lock": {"pin": "1111"}, "pad": {"label": "door", "pin": REDACTED}}
+
+    assert await reseal_one(runtime().driver, envelope, input_keys=[inputs_key_from(LEAKED)]) is True
+    assert await run_pending() == 1
+    assert seen == [("1111", "4921")]

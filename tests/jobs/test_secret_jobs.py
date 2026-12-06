@@ -10,11 +10,11 @@ import time
 from datetime import UTC, datetime
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 import httpx
 import pytest
-from pydantic import BaseModel, Secret, SecretStr
+from pydantic import BaseModel, PlainSerializer, Secret, SecretStr, field_serializer
 
 from bast import Context, Job
 from bast._context import Actor, context
@@ -709,3 +709,225 @@ async def test_the_jobs_fake_matches_a_secret_input_on_its_real_value(build: Bui
     with pytest.raises(AssertionError) as raised:
         fake.assert_queued(shop().SetsPin, pad={"label": "other", "pin": "0000"})
     assert PIN not in str(raised.value) and KEY not in str(raised.value)  # the listing shows the public copy
+
+
+# --- dict keys whose JSON text is not their `str`: every subtree is walked, by position -------------
+
+KEY_TYPES: dict[str, tuple[Any, Any]] = {
+    "bool": (bool, True),
+    "datetime": (datetime, datetime(2026, 1, 1)),
+    "tuple": (tuple[int, int], (1, 2)),
+    "bytes": (bytes, b"k"),
+}
+"""Dict keys whose JSON text differs from `str(key)` ("true", an ISO time, "1,2", "k")."""
+
+
+async def dispatch_or_refuse(job: type[Job], **inputs: Any) -> str | None:
+    """The job's id, or None when dispatch refused it (InvalidInput, nothing stored, no value quoted).
+
+    A tuple key is dumped as "1,2", which does not validate back to a tuple: such a job could never run,
+    so refusing it at dispatch is a correct outcome too, as long as nothing is stored."""
+    try:
+        return await job.dispatch(**inputs)
+    except InvalidInput as exc:
+        assert PIN not in str(exc) and "LEAK-API" not in str(exc)
+        assert await nothing_stored()
+        return None
+
+
+@both_drivers
+@pytest.mark.parametrize("key", list(KEY_TYPES))
+@pytest.mark.parametrize("beside", [False, True], ids=["alone", "beside-another-secret"])
+async def test_a_hidden_field_under_any_dict_key_type_is_never_stored_in_clear(
+    build: Build, key: str, beside: bool
+) -> None:
+    await build()
+    key_type, key_value = KEY_TYPES[key]
+    pad_input = shop().PinPadInput
+    seen: list[tuple[dict[Any, str], str | None]] = []
+
+    class SetsPlannedPins(Job):
+        """Record the pin planned under each key."""
+
+        policy = "jobs.anyone"
+
+        async def handle(self, ctx: Context, plan: dict[key_type, pad_input], api: SecretStr | None = None) -> None:  # type: ignore[valid-type]
+            seen.append(({k: getattr(p, "pin") for k, p in plan.items()}, api and api.get_secret_value()))
+
+    extra: dict[str, Any] = {"api": "LEAK-API"} if beside else {}
+    job_id = await dispatch_or_refuse(SetsPlannedPins, plan={key_value: {"label": "a", "pin": PIN}}, **extra)
+    await assert_nowhere(PIN, "LEAK-API")
+    if job_id is None:
+        assert key == "tuple"
+        return
+    envelope = await stored_envelope(job_id)
+    assert envelope.sealed is not None
+    [planned] = envelope.inputs["plan"].values()
+    assert planned == {"label": "a", "pin": "[redacted]"}
+    assert await run_pending() == 1
+    if key != "tuple":
+        assert seen == [({key_value: PIN}, "LEAK-API" if beside else None)]
+
+
+@both_drivers
+@pytest.mark.parametrize("key", list(KEY_TYPES))
+@pytest.mark.parametrize("beside", [False, True], ids=["alone", "beside-another-secret"])
+@pytest.mark.parametrize("typed", [True, False], ids=["secret-str", "any"])
+async def test_a_secret_under_any_dict_key_type_is_never_queued_masked(
+    build: Build, key: str, beside: bool, typed: bool
+) -> None:
+    await build()
+    key_type, key_value = KEY_TYPES[key]
+    value_type: Any = SecretStr if typed else Any
+    seen: list[tuple[dict[Any, Any], str | None]] = []
+
+    class UsesKeyedSecrets(Job):
+        """Record the secret under each key."""
+
+        policy = "jobs.anyone"
+
+        async def handle(self, ctx: Context, by_key: dict[key_type, value_type], api: SecretStr | None = None) -> None:  # type: ignore[valid-type]
+            values = {k: v.get_secret_value() if isinstance(v, SecretStr) else v for k, v in by_key.items()}
+            seen.append((values, api and api.get_secret_value()))
+
+    extra: dict[str, Any] = {"api": "LEAK-API"} if beside else {}
+    job_id = await dispatch_or_refuse(UsesKeyedSecrets, by_key={key_value: SecretStr(PIN)}, **extra)
+    await assert_nowhere(PIN, "LEAK-API")
+    if job_id is None:
+        return  # refused, as the walk could not place it or it would not read back: never masked
+    envelope = await stored_envelope(job_id)
+    assert envelope.sealed is not None
+    assert list(envelope.inputs["by_key"].values()) == ["[redacted]"]
+    assert await run_pending() == 1
+    assert seen == [({key_value: PIN}, "LEAK-API" if beside else None)]
+
+
+# --- a secret its serializer would show in clear is refused ---------------------------------------
+
+
+def _reveal(value: SecretStr) -> str:
+    return value.get_secret_value()
+
+
+class RevealingCfg(BaseModel):
+    token: SecretStr
+
+    @field_serializer("token")
+    def _token(self, value: SecretStr) -> str:
+        return value.get_secret_value()
+
+
+class PlainSerializedCfg(BaseModel):
+    token: Annotated[SecretStr, PlainSerializer(_reveal)]
+
+
+@pytest.mark.parametrize("cfg", [RevealingCfg, PlainSerializedCfg], ids=["field-serializer", "plain-serializer"])
+async def test_a_secret_whose_serializer_reveals_it_is_refused_naming_the_field(build: Build, cfg: Any) -> None:
+    await build()
+
+    class UsesRevealingCfg(Job):
+        """Take a config whose serializer reveals its token."""
+
+        policy = "jobs.anyone"
+
+        async def handle(self, ctx: Context, cfg: cfg) -> None:  # type: ignore[valid-type]
+            return None
+
+    with pytest.raises(InvalidInput) as raised:
+        await UsesRevealingCfg.dispatch(cfg={"token": "TOKEN-LEAK-7722"})
+    message = str(raised.value)
+    assert "uses_revealing_cfg" in message and "token" in message
+    assert "TOKEN-LEAK-7722" not in message
+    assert await nothing_stored()
+
+
+async def test_a_secret_an_untyped_serializer_reveals_is_refused(build: Build) -> None:
+    await build()
+
+    class UsesShownExtras(Job):
+        """Take free-form extras serialized by hand."""
+
+        policy = "jobs.anyone"
+
+        async def handle(
+            self, ctx: Context, extras: Annotated[Any, PlainSerializer(lambda v: {k: _reveal(s) for k, s in v.items()})]
+        ) -> None:
+            return None
+
+    with pytest.raises(InvalidInput) as raised:
+        await UsesShownExtras.dispatch(extras={"stamp": SecretStr("TOKEN-LEAK-7722")})
+    assert "TOKEN-LEAK-7722" not in str(raised.value)
+    assert await nothing_stored()
+
+
+# --- the backstop: hidden values count, the placeholder does not -----------------------------------
+
+
+async def test_a_hidden_value_whose_text_is_also_a_plain_input_is_refused(build: Build) -> None:
+    await build()
+    pad_input = shop().PinPadInput
+
+    class SetsPinWithNote(Job):
+        """Set a pin, with a note."""
+
+        policy = "jobs.anyone"
+
+        async def handle(self, ctx: Context, pad: pad_input, note: str) -> None:  # type: ignore[valid-type]
+            return None
+
+    with pytest.raises(InvalidInput) as raised:
+        await SetsPinWithNote.dispatch(pad={"label": "door", "pin": PIN}, note=PIN)
+    assert PIN not in str(raised.value)
+    assert await nothing_stored()
+
+
+async def test_a_secret_whose_text_is_the_placeholder_is_sealed_not_refused(build: Build) -> None:
+    await build()
+    job_id = await shop().UsesApiKey.dispatch(api_key="[redacted]", label="x")
+    envelope = await stored_envelope(job_id)
+    assert envelope.sealed is not None and envelope.inputs == {"api_key": "[redacted]", "label": "x"}
+    assert await run_pending() == 1
+    assert recorded("uses_api_key") == [{"api_key": "[redacted]", "label": "x"}]
+
+
+# --- hidden fields are redacted where their model sits ----------------------------------------------
+
+
+async def test_a_plain_field_named_like_a_hidden_field_is_not_redacted_below_the_top(build: Build) -> None:
+    await build()
+    pad_input = shop().PinPadInput
+
+    class Lock(BaseModel):
+        pin: str
+
+    class SetsLockAndPad(Job):
+        """Set a lock and a pad, with free-form notes."""
+
+        policy = "jobs.anyone"
+
+        async def handle(self, ctx: Context, lock: Lock, pad: pad_input, notes: dict[str, str]) -> None:  # type: ignore[valid-type]
+            return None
+
+    job_id = await SetsLockAndPad.dispatch(lock={"pin": "1111"}, pad={"label": "door", "pin": PIN}, notes={"pin": "2222"})
+    assert (await stored_envelope(job_id)).inputs == {
+        "lock": {"pin": "1111"}, "pad": {"label": "door", "pin": "[redacted]"}, "notes": {"pin": "2222"},
+    }  # fmt: skip
+    assert PIN not in await stored_text()
+
+
+async def test_a_top_level_input_named_like_a_hidden_field_of_the_jobs_record_model_is_redacted(build: Build) -> None:
+    await build()
+    pin_pad = shop().PinPad
+
+    class ResetsPin(Job):
+        """Set a new pin on a pad."""
+
+        policy = "jobs.anyone"
+
+        async def handle(self, ctx: Context, pad: pin_pad, pin: str) -> None:  # type: ignore[valid-type]
+            return None
+
+    job_id = await ResetsPin.dispatch(pad_id=1, pin=PIN)
+    envelope = await stored_envelope(job_id)
+    assert envelope.sealed is not None and envelope.inputs == {"pad_id": 1, "pin": "[redacted]"}
+    assert PIN not in await stored_text()

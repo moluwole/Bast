@@ -119,7 +119,7 @@ def _check_entry(entry: Schedule, features: frozenset[str]) -> None:
         full, public = split_inputs(spec, validated)
     except InvalidInput as exc:
         raise _error(entry, str(exc)) from None
-    if public != full and derived_key(KEY_LABEL) is None:
+    if public is not full and derived_key(KEY_LABEL) is None:
         raise _error(entry, no_key_for(spec.name))
 
 

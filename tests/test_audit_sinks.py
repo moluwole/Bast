@@ -182,7 +182,8 @@ _IMPORTS = "from bast._redaction import audit_inputs\nfrom bast.hooks import Aud
         _IMPORTS + "import dataclasses\nx = dataclasses.replace(entry, inputs=entry.inputs)\n",
         _IMPORTS + "x = replace(entry, inputs={'a': 1})\n",
         _IMPORTS + "from dataclasses import replace as r\nx = r(entry, inputs=raw)\n",
-        "from bast._redaction import audit_inputs\nimport bast.hooks as h\nx = h.AuditRecord\ny = replace(e, inputs=raw)\n",
+        "from bast._redaction import audit_inputs\nimport bast.hooks as h\n"
+        "x = h.AuditRecord\ny = replace(e, inputs=raw)\n",
         _IMPORTS + "AuditRecord(**kw)\n",
         _IMPORTS + "AuditRecord(inputs={})\n",
         _IMPORTS + "AuditRecord(inputs=self.audit_inputs({}))\n",

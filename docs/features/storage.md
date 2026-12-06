@@ -566,9 +566,11 @@ validation_error`, with the message `The upload's content type is not accepted` 
 too large` on that field, and nothing is audited, as with any invalid input.
 
 **`save(path)` copies; it does not move.** For a multipart file it is the only thing that puts the
-file on a disk. If the action is refused, fails, or never calls `save`, nothing is stored. For a file
-sent by reference, `save` streams a copy to `path` in the same organization's files, and the uploaded
-file stays where it is. Deleting it is your choice.
+file on a disk. If the caller is refused, the input is invalid, or `handle` never calls `save`,
+nothing is stored. Storage is not part of the database transaction, though: a file `handle` saved
+before it failed stays on the disk. Save last, or delete the copy when you catch the failure. For a
+file sent by reference, `save` streams a copy to `path` in the same organization's files, and the
+uploaded file stays where it is. Deleting it is your choice.
 
 ### References
 
@@ -719,6 +721,8 @@ Audit entries and job envelopes hold the file's metadata, never its bytes, and n
   `{"upload": {"disk", "path", "filename", "size", "content_type"}}`.
 - For a multipart file it is `{"upload": {"filename", "size", "content_type"}}`. There is no path:
   the entry is filled in before `handle` runs, when nothing has been stored.
+- For a job whose file could not be read (it was deleted, say, or is outside the job's
+  organization), it is where the file was meant to be: `{"upload": {"disk", "path"}}`.
 
 A job can take an `Upload` input too. `await ProcessCsv.dispatch(file=file)`, with the `Upload` the
 action received, puts `{disk, path, organization_id}` in the signed envelope, and the worker rebuilds

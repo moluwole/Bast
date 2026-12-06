@@ -40,7 +40,7 @@ from bast._context import Actor, Context, Via, open_context
 from bast.errors import BastError, ConfigurationError, FollowUp, InvalidInput, NotFound, PolicyDenied
 from bast.events import dispatch
 from bast.hooks import AuditRecord, get_hooks
-from bast.uploads.resolve import audit_forms, resolve_uploads
+from bast.uploads.resolve import audit_forms, resolve_uploads, stored_audit_forms
 from bast.uploads.upload import JOB_CONTEXT
 
 type _Phase = Literal["load", "run"]
@@ -130,6 +130,9 @@ async def run_action(
                 opened = ctx
                 events = ctx.pending_events
                 records = await load_records(spec, validated)
+                if auditing and via == "job" and spec.upload_params:
+                    # Where a job's file is, until it is resolved: a refusal still says which file.
+                    inputs.update(stored_audit_forms(spec, values))
                 # Still "load": a refused upload is invalid input, not audited from a door.
                 values = await resolve_uploads(spec, values, ctx, job=via == "job")
                 if auditing and spec.upload_params:

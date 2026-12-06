@@ -2,6 +2,7 @@
 one, and `TestFile` inputs go as multipart over REST and GraphQL, and are refused over MCP; the same
 action gets the same result through every door (tests/apps/testing_upload_app.py)."""
 
+import logging
 import time
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -11,6 +12,7 @@ import pytest
 
 from bast import Settings
 from bast._context import ANONYMOUS, Actor, system
+from bast.hooks import get_hooks
 from bast.testing import TestClient, TestFile, Via, doors_for, upload_reference
 from bast.uploads.references import read_reference
 from tests.testing.conftest import built_app
@@ -25,6 +27,15 @@ async def client(tmp_path: Path, settings: Settings, fresh_process: None) -> Asy
     features = ("database", "auth", "organizations", "storage", "mcp")
     upload_settings = settings.model_copy(update={"storage_root": str(tmp_path / "store")})
     async with built_app(APP_MODULE, features, tmp_path, upload_settings) as built, TestClient(built) as c:
+        yield c
+
+
+@pytest.fixture
+async def capped(tmp_path: Path, settings: Settings, fresh_process: None) -> AsyncIterator[TestClient]:
+    """`client`, with REQUEST_UPLOAD_MAX_BYTES at 2048."""
+    features = ("database", "auth", "organizations", "storage", "mcp")
+    update = {"storage_root": str(tmp_path / "store"), "request_upload_max_bytes": 2048}
+    async with built_app(APP_MODULE, features, tmp_path, settings.model_copy(update=update)) as built, TestClient(built) as c:
         yield c
 
 
@@ -173,6 +184,41 @@ async def test_refused_caller_is_refused_before_the_content_type(client: TestCli
     view, _, _ = await _member(client)
     member = await view.rest.post("/api/read-upload", content=b"x", headers={"Content-Type": "text/plain"})
     assert (member.status_code, member.json()["error"]["code"]) == (415, "unsupported_media_type"), member.text
+
+
+async def test_testfile_over_the_cap_is_too_large_on_rest_and_graphql(capped: TestClient) -> None:
+    # Both doors answer 413 with Bast's error body: one test can loop over them.
+    view, _, _ = await _member(capped)
+    big = TestFile(b"x" * 2058, "text/csv", "big.csv")
+    for via in ("rest", "graphql"):
+        result = await view.call("read_upload", {"file": big}, via=via)
+        assert (result.error, result.status) == ("too_large", 413), (via, result)
+        assert result.message == "The request body is larger than allowed (2048 bytes)", via
+
+
+async def test_no_reference_reaches_a_log_line(client: TestClient, caplog: pytest.LogCaptureFixture) -> None:
+    # An anti-goal: no reference in any log line, whatever the door and whatever the outcome.
+    view, actor, org = await _member(client)
+    good = await upload_reference("in/people.csv", CSV, content_type="text/csv", actor=actor, organization_id=org)
+    other = await upload_reference(
+        "in/people.csv", CSV, content_type="text/csv", actor=Actor(type="user", id="999999"), organization_id=org
+    )
+    missing = await upload_reference("in/gone.csv", CSV, content_type="text/csv", actor=actor, organization_id=org)
+    storage = get_hooks().storage
+    assert storage is not None
+    await storage.get().for_organization(org).delete("in/gone.csv")
+    _, payload, signature = good.split(".")
+    forged = f"v1.{payload}.{'A' * len(signature)}"
+    with caplog.at_level(logging.DEBUG):
+        for via in EVERY_DOOR:
+            assert (await view.call("read_upload", {"file": good}, via=via)).ok()["text"] == CSV.decode()
+            for bad in (other, missing, forged):
+                assert (await view.call("read_upload", {"file": bad}, via=via)).error == "validation_error", via
+    assert caplog.records, "nothing was logged: the check would prove nothing"
+    shown = "\n".join(f"{record.getMessage()} {record.args!r} {record.exc_text or ''}" for record in caplog.records)
+    for token in (good, other, missing, forged):
+        for piece in token.split(".")[1:]:
+            assert piece not in shown
 
 
 async def test_testfile_refused_by_the_action_same_way(client: TestClient) -> None:

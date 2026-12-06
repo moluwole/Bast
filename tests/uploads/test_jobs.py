@@ -139,7 +139,23 @@ async def test_job_path_outside_org_refused(
     status = await runtime().driver.get_status(job_id)
     assert status is not None and (status.state, status.error) == ("failed", "InvalidInput")
     [entry] = sink.entries
-    assert (entry.via, entry.outcome, entry.inputs) == ("job", "failed", {"file": "[upload]"})
+    # Where the job's file was meant to be, so an operator can tell which file it was: never a token.
+    shown = {"file": {"upload": {"disk": stored["disk"], "path": stored["path"]}}}
+    assert (entry.via, entry.outcome, entry.inputs) == ("job", "failed", shown)
+
+
+async def test_job_whose_file_is_gone_audits_where_it_was(
+    setup: tuple[Disks, Sink, MemoryDriver], jobs: dict[str, Any]
+) -> None:
+    disks, sink, _ = setup
+    await put(disks)
+    await run_action(jobs["action"], {"file": system_reference()}, actor=SYSTEM, organization_id=1, via="rest")
+    await disks.get().delete("org-1/uploads/a.csv")
+    assert await run_pending() == 1
+    assert jobs["read"] == []
+    entry = next(entry for entry in sink.entries if entry.via == "job")
+    assert (entry.outcome, entry.error) == ("failed", "InvalidInput")
+    assert entry.inputs == {"file": {"upload": {"disk": "local", "path": "org-1/uploads/a.csv"}}}
 
 
 async def test_job_without_organization_needs_organizations_off(

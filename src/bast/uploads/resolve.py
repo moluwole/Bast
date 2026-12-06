@@ -16,13 +16,13 @@ Then, for all three, the parameter's `Accept` rules. Every failure is `InvalidIn
 details={<field>: message})`; no message names a reference, a path or a disk.
 """
 
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, cast
 
 from bast.errors import InvalidInput
 from bast.hooks import get_hooks
 from bast.uploads.multipart import media_type
 from bast.uploads.references import InvalidReference, read_reference
-from bast.uploads.upload import INVALID_REFERENCE, Accept, SpooledPart, Upload, UploadParam
+from bast.uploads.upload import INVALID_REFERENCE, PLACEHOLDER, Accept, SpooledPart, Upload, UploadParam
 
 if TYPE_CHECKING:
     from bast._context import Context
@@ -75,6 +75,31 @@ def audit_forms(spec: "ActionSpec", resolved: dict[str, Any]) -> dict[str, Any]:
         else:
             forms[name] = None if value is None else value.audit_form()
     return forms
+
+
+def stored_audit_forms(spec: "ActionSpec", values: dict[str, Any]) -> dict[str, Any]:
+    """The audited form of each upload input of a job before it is resolved: where the job's file
+    is, `{"upload": {"disk", "path"}}`, from the stored form in its envelope (never a token), so
+    an attempt that fails before the file is read still says which file it was. Any other value
+    shows as `"[upload]"`; None stays None."""
+    forms: dict[str, Any] = {}
+    for name, param in spec.upload_params.items():
+        value = values.get(name)
+        if param.many and isinstance(value, list):
+            forms[name] = [_stored_audit_form(item) for item in cast(list[Any], value)]
+        elif value is not None:
+            forms[name] = _stored_audit_form(value)
+    return forms
+
+
+def _stored_audit_form(value: Any) -> Any:
+    if not isinstance(value, dict):
+        return PLACEHOLDER
+    stored = cast(dict[str, Any], value)
+    disk, path = stored.get("disk"), stored.get("path")
+    if isinstance(disk, str) and isinstance(path, str):
+        return {"upload": {"disk": disk, "path": path}}
+    return PLACEHOLDER
 
 
 async def _resolve(value: Any, param: UploadParam, ctx: "Context", *, job: bool) -> Upload:

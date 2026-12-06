@@ -47,7 +47,7 @@ import logging
 import time
 from collections.abc import Callable
 from dataclasses import replace
-from typing import Any, Final, Literal, cast
+from typing import Any, Final, Literal
 
 from pydantic import ValidationError
 
@@ -61,7 +61,8 @@ from bast.jobs.envelope import REJECTED, Envelope, sign, signed_with_current, ve
 from bast.jobs.job import Job
 from bast.jobs.runtime import running_job, status_of
 from bast.pipeline import record_audit, run_action
-from bast.uploads.upload import JOB_CONTEXT, PLACEHOLDER
+from bast.uploads.resolve import stored_audit_forms
+from bast.uploads.upload import JOB_CONTEXT
 
 logger = logging.getLogger("bast.jobs")
 
@@ -235,12 +236,6 @@ async def _audit(
 
 
 def _without_uploads(spec: ActionSpec, inputs: dict[str, Any]) -> dict[str, Any]:
-    """`inputs` with each upload input shown as "[upload]", as a dump of the input model shows it."""
-    shown = dict(inputs)
-    for name in spec.upload_params:
-        value = shown.get(name)
-        if isinstance(value, list):
-            shown[name] = [PLACEHOLDER for _ in cast(list[Any], value)]
-        elif value is not None:
-            shown[name] = PLACEHOLDER
-    return shown
+    """`inputs` with each upload input shown as where its file is (`stored_audit_forms`), never as
+    the envelope's own form."""
+    return {**inputs, **stored_audit_forms(spec, inputs)}

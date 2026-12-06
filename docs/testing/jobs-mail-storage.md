@@ -180,7 +180,8 @@ tested through `client.call(...)` like any other. Two helpers from `bast.testing
   `via="rest"` it goes as a multipart part named after the input, with the other inputs in the `_json`
   part; through `via="graphql"` it goes by the GraphQL multipart request spec. A `TestFile` with no
   filename and no bytes is a browser's empty file input, which counts as not sent. For a `list[Upload]`
-  input, give a list of them.
+  input, give a list of them. A request over `REQUEST_UPLOAD_MAX_BYTES` is a `Result` with `error ==
+  "too_large"` and status `413` through both doors, so one test can loop over `("rest", "graphql")`.
 - **`await upload_reference(path, content, *, content_type, actor, organization_id, disk=None,
   max_bytes=None)`** puts `content` at `path` in that organization's files and returns a reference to
   it for `actor`, as an upload link made in their context would. It lasts `UPLOAD_REFERENCE_LIFETIME`,

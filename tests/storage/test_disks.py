@@ -655,6 +655,13 @@ def test_startup_refuses_bad_upload_settings(tmp_path: Path, setting: str, value
         build(storage_root=str(tmp_path), **{setting: value})
 
 
+def test_upload_setting_defaults() -> None:
+    # The ticket: multipart requests capped at 10 MB by default; references last 24 hours.
+    settings = Settings()
+    assert settings.request_upload_max_bytes == 10 * 1024 * 1024
+    assert settings.upload_reference_lifetime == 24 * 60 * 60
+
+
 def test_startup_accepts_upload_setting_bounds(tmp_path: Path) -> None:
     build(storage_root=str(tmp_path), upload_reference_lifetime=60)
     build(storage_root=str(tmp_path), upload_reference_lifetime=604800, request_upload_max_bytes=1)

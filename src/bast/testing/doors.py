@@ -146,7 +146,9 @@ async def call_graphql(
 ) -> Result:
     """POST the document `document_for` builds from the app's schema; the answer as a `Result`: the
     first error as its `extensions.code` (status 200, as GraphQL answers), else the field's value in
-    REST's shape (`data_for`: None for an action returning nothing, whose GraphQL value is `true`)."""
+    REST's shape (`data_for`: None for an action returning nothing, whose GraphQL value is `true`).
+    A refusal of the request itself in Bast's error body (`{"error": {...}}`: a multipart request over
+    the cap, 413, or one the transport refused, 400) is that error, with its own status."""
     files = files_in(inputs)
     if not files:
         document, variables = document_for(app.graphql_schema, spec, inputs, select=select)
@@ -169,6 +171,9 @@ async def call_graphql(
         body, content_type = multipart_body([("operations", operations), ("map", json.dumps(paths))], parts)
         response = await client.post(GRAPHQL_PATH, content=body, headers={"Content-Type": content_type})
     body = _object(_json(response, "GraphQL"))
+    refused = body.get("error")
+    if response.status_code != 200 and isinstance(refused, dict) and "data" not in body and "errors" not in body:
+        return _error_result("graphql", cast(dict[str, Any], refused), response.status_code, response)
     errors = body.get("errors")
     if isinstance(errors, list) and errors:
         first = _object(cast(list[Any], errors)[0])

@@ -27,6 +27,9 @@ you which when the app starts.
     "rate_limits"    limits on how often an action may be called (login and password reset are limited
                      out of the box). With RATE_LIMIT_STORE=redis (the default) it needs REDIS_URL and
                      `pip install 'Bast[rate-limits]'`; RATE_LIMIT_STORE=memory needs neither.
+    "cache"          a cache for your own code and cached action results (keys scoped to the organization),
+                     with ETag and Cache-Control on cached REST reads. With CACHE_STORE=redis (the default)
+                     it needs REDIS_URL and `pip install 'Bast[cache]'`; CACHE_STORE=memory needs neither.
 """
 
 features: list[str] = []

@@ -57,7 +57,7 @@ def _after_flush(session: Session, flush_context: UOWTransaction) -> None:
         return
     written = [*session.new, *session.deleted, *(obj for obj in session.dirty if session.is_modified(obj))]
     for obj in written:
-        model = type(obj)
+        model: type[Any] = type(obj)  # pyright: ignore[reportUnknownVariableType]
         if not is_model_class(model):
             continue
         if model.__bast__.tenant:

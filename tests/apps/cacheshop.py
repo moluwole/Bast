@@ -19,8 +19,10 @@ def _member(actor: Actor, record: Any | None) -> bool:
 
 for _op in ("list", "get", "create", "update", "delete"):
     policy(f"customers.{_op}")(_member)
-policy("orders.list")(_member)
-policy("orders.get")(_member)
+# Every order policy the shared shop actions name (`tests.support.shop_actions`, imported by other test modules):
+# booting refuses an app whose registered actions name an unregistered policy.
+for _name in ("orders.list", "orders.get", "orders.create", "orders.approve", "order_items.list", "users.me"):
+    policy(_name)(_member)
 policy("cacheshop.write")(_member)
 
 

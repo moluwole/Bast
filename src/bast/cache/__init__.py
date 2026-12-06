@@ -4,5 +4,6 @@ results cached behind their policy, and HTTP validators on REST `get` and `list`
 Importing this package imports neither redis nor the model layer."""
 
 from bast.cache.api import Cache, cache
+from bast.cache.declare import Cached
 
-__all__ = ["Cache", "cache"]
+__all__ = ["Cache", "Cached", "cache"]

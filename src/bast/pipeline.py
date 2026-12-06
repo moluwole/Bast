@@ -43,6 +43,18 @@ from bast.hooks import AuditRecord, get_hooks
 from bast.uploads.resolve import audit_forms, resolve_uploads, stored_audit_forms
 from bast.uploads.upload import JOB_CONTEXT
 
+
+def cached_form(spec: ActionSpec, render: Callable[[Any], Any] | None) -> str | None:
+    from bast.cache.actions import form_for
+
+    return form_for(spec, render)
+
+
+async def run_cached(*args: Any) -> Any:
+    from bast.cache.actions import run_cached as run
+
+    return await run(*args)
+
 type _Phase = Literal["load", "run"]
 
 logger = logging.getLogger(__name__)
@@ -144,8 +156,18 @@ async def run_action(
                 first = None if first_param is None else records[first_param]
                 await policies.check(spec.policy, actor, first)
                 handle = getattr(spec.action_cls(), "handle")
-                result = await handle(ctx, **records, **values)
-                if render is not None:
+                runtime = get_hooks().cache if spec.cached is not None else None
+                form = None if runtime is None else cached_form(spec, render)
+                if runtime is not None and form is not None:
+                    # After the record load and the policy: a cached answer never skips either.
+                    result = await run_cached(
+                        runtime, spec, ctx, validated, form, lambda: handle(ctx, **records, **values), render
+                    )
+                else:
+                    result = await handle(ctx, **records, **values)
+                if runtime is not None and form is not None:
+                    pass  # already in the form the door asked for (rendered, for `render`)
+                elif render is not None:
                     if ctx.has_session:
                         # What the commit would write is written now, under the same checks, so
                         # the answer shows the stored rows (ids, timestamps, onupdate values).

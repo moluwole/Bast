@@ -109,17 +109,28 @@ def audit_record_problems(source: str, filename: str) -> tuple[int, list[str]]:
     tree = ast.parse(source, filename=filename)
     problems: list[str] = []
     imports_record = False
+    replace_names = {"replace"}  # `from dataclasses import replace as r` adds `r`
     for n in ast.walk(tree):
         if isinstance(n, ast.ImportFrom) and any(a.name == "AuditRecord" for a in n.names):
             imports_record = True
             if any(a.name == "AuditRecord" and a.asname is not None for a in n.names):
                 problems.append(f"{filename}:{n.lineno}: AuditRecord is imported under an alias")
+        elif isinstance(n, ast.ImportFrom) and n.module == "dataclasses":
+            replace_names |= {a.asname for a in n.names if a.name == "replace" and a.asname}
+        elif isinstance(n, ast.Attribute) and n.attr == "AuditRecord":
+            imports_record = True  # reached through a module: `h.AuditRecord`
+        elif isinstance(n, ast.Name) and n.id == "AuditRecord":
+            imports_record = True
+
+    def is_replace(func: ast.expr) -> bool:
+        return (isinstance(func, ast.Name) and func.id in replace_names) or (
+            isinstance(func, ast.Attribute) and func.attr == "replace"
+        )
+
     calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call)]
     builders = [n for n in calls if _call_name(n.func) == "AuditRecord"]
     replaced = [
-        n
-        for n in calls
-        if imports_record and _call_name(n.func) == "replace" and any(kw.arg == "inputs" for kw in n.keywords)
+        n for n in calls if imports_record and is_replace(n.func) and any(kw.arg == "inputs" for kw in n.keywords)
     ]
     if not builders and not replaced:
         return 0, problems
@@ -170,12 +181,24 @@ _IMPORTS = "from bast._redaction import audit_inputs\nfrom bast.hooks import Aud
         _IMPORTS.replace("import AuditRecord", "import AuditRecord as AR") + "AR(inputs=audit_inputs({}))\n",
         _IMPORTS + "import dataclasses\nx = dataclasses.replace(entry, inputs=entry.inputs)\n",
         _IMPORTS + "x = replace(entry, inputs={'a': 1})\n",
+        _IMPORTS + "from dataclasses import replace as r\nx = r(entry, inputs=raw)\n",
+        "from bast._redaction import audit_inputs\nimport bast.hooks as h\nx = h.AuditRecord\ny = replace(e, inputs=raw)\n",
         _IMPORTS + "AuditRecord(**kw)\n",
         _IMPORTS + "AuditRecord(inputs={})\n",
         _IMPORTS + "AuditRecord(inputs=self.audit_inputs({}))\n",
         "from bast.hooks import AuditRecord\nAuditRecord(inputs=audit_inputs({}))\n",
     ],
-    ids=["alias", "attribute-replace", "bare-replace", "kwargs", "raw-inputs", "method-call", "no-import"],
+    ids=[
+        "alias",
+        "attribute-replace",
+        "bare-replace",
+        "aliased-replace",
+        "module-access",
+        "kwargs",
+        "raw-inputs",
+        "method-call",
+        "no-import",
+    ],
 )
 def test_audit_record_guard_flags_bad_builders(source: str) -> None:
     _, problems = audit_record_problems(source, "snippet.py")
@@ -385,7 +408,7 @@ async def test_record_still_redacts_for_direct_callers(database: bast_db.Databas
 
 
 def test_redact_names_returns_a_plain_dict_for_any_mapping() -> None:
-    out = redact_names(OrderedDict([("token", "t"), ("note", "n"), ("nested", OrderedDict(password="p"))]))
+    out = redact_names(OrderedDict([("token", "t"), ("note", "n"), ("nested", OrderedDict[str, str](password="p"))]))
     assert type(out) is dict
     assert type(out["nested"]) is dict
     assert out == {"token": REDACTED, "note": "n", "nested": {"password": REDACTED}}

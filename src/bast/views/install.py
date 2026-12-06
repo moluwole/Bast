@@ -1,7 +1,7 @@
 """Installing the `views` feature into an app (`bast.modules.views`)."""
 
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -88,7 +88,7 @@ def install(app: "Bast", hooks: Hooks) -> None:
 
 
 @asynccontextmanager
-async def _warn_development_cookies() -> AsyncIterator[None]:
+async def _warn_development_cookies() -> AsyncGenerator[None]:
     logger.warning(
         "DEBUG is on with a plain-http localhost APP_URL: session cookies are sent without Secure and the __Host- "
         "prefix. Never run a deployed app this way"

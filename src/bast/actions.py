@@ -302,9 +302,12 @@ def ensure_input_complete(spec: ActionSpec) -> None:
             f"its input model {model.__qualname__}" if culprit is model else culprit.__qualname__
         )
         if isinstance(exc, PydanticUndefinedAnnotation):
+            # Pydantic looks the name up in the module of the class that holds it (the generated
+            # input model's is Bast's own: the action's module is the one to point at then).
+            module = spec.action_cls.__module__ if culprit is model else culprit.__module__
             raise ConfigurationError(
-                f"{where} refers to {exc.name!r}, which cannot be resolved: define or import it at module level "
-                "(a class defined later inside a function cannot be found)"
+                f"{where} refers to {exc.name!r}, which cannot be resolved in module {module}: define or import "
+                "it there, at module level (a class defined later inside a function cannot be found)"
             ) from exc
         reason = (str(exc).splitlines() or [type(exc).__name__])[0]
         raise ConfigurationError(f"{where} cannot be validated: {reason}") from exc

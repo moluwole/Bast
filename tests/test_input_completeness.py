@@ -58,7 +58,7 @@ from bast import Action, Context
 
 
 def test_an_unresolvable_forward_reference_stops_startup(monkeypatch: pytest.MonkeyPatch) -> None:
-    run_module(
+    module = run_module(
         monkeypatch,
         HEADER
         + '''
@@ -79,7 +79,6 @@ class PlaceOrder(Action):
         build()
     message = str(raised.value)
     assert "PlaceOrder" in message and "Order refers to 'Ghost'" in message
-    module = sys.modules[next(name for name in sys.modules if name.startswith("tests._input_completeness_"))]
     assert f"cannot be resolved in module {module.__name__}: define or import it there" in message
 
 

@@ -51,6 +51,7 @@ def test_a_url_that_names_no_driver_is_refused_whatever_is_installed(
     message = str(refused.value)
     assert f"'{backend}' is synchronous" in message and f"{engine.ASYNC_SCHEMES[backend]}://" in message, message
     assert SECRET not in message
+    assert refused.value.__context__ is None and refused.value.__cause__ is None  # no chained text to leak the URL
 
 
 def test_a_url_that_names_an_async_driver_reaches_sqlalchemy(monkeypatch: pytest.MonkeyPatch) -> None:

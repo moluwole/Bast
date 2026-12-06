@@ -13,7 +13,7 @@ from starlette.requests import Request
 from starlette.responses import PlainTextResponse, Response
 from starlette.routing import Route
 
-from bast import Bast, Settings
+from bast import Action, Bast, Context, Middleware, Settings
 from bast import app as bast_app
 from bast.cors import CorsLayer
 from bast.csrf import CrossSiteGuard
@@ -27,7 +27,13 @@ from tests.conftest import ALL_FEATURES
 from tests.support import shop_actions as _shop_actions  # noqa: F401  # registers once, outside any snapshot
 from tests.support.mcp import build_toolbox, running
 from tests.test_caller_queries import World, bearer, make_world
-from tests.test_cors import BARE, _client  # pyright: ignore[reportPrivateUsage]
+from tests.test_cors import (  # pyright: ignore[reportPrivateUsage]
+    BARE,
+    _client,
+    _FeatStamp,
+    _Stamp,
+    _with_feature_middleware,
+)
 
 EVIL = "https://evil.example"
 SPA = "https://spa.example"
@@ -37,9 +43,25 @@ QUOTE = {"symbol": "BAST", "quantity": 3}
 SECRET = SecretStr("csrf-app-tests-secret-key-at-least-32-bytes")
 
 
-def _bare(**settings: Any) -> Bast:
+def _bare(*, middleware: list[object] | None = None, **settings: Any) -> Bast:
     """The kernel-only app (one public action, no database)."""
-    return Bast(modules=[BARE], features=[], settings=Settings(**settings))
+    return Bast(modules=[BARE], features=[], settings=Settings(**settings), middleware=middleware)
+
+
+def _signup_app(**settings: Any) -> tuple[Bast, list[str]]:
+    """The kernel app plus a public, mutating action with a visible side effect: each run appends to the list."""
+    signed_up: list[str] = []
+
+    class SignUp(Action):
+        """Put a name on the list (anyone may)."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context, name: str) -> dict[str, int]:
+            signed_up.append(name)
+            return {"count": len(signed_up)}
+
+    return _bare(**settings), signed_up
 
 
 def _url(tmp_path: Path) -> str:
@@ -112,6 +134,31 @@ async def test_rest_same_origin_and_server_calls_pass(fresh_process: None) -> No
         assert response.json() == {"symbol": "BAST", "total": "7.50"}
 
 
+async def test_rest_cross_site_post_to_public_action_refused_and_not_run(fresh_process: None) -> None:
+    """An action anyone may call: before the guard nothing stopped a cross-site page from running it."""
+    app, signed_up = _signup_app()
+    async with _client(app) as client:
+        refused = await client.post(
+            "/api/sign-up", content=b'{"name": "mallory"}', headers={**CROSS_SITE, "Content-Type": "text/plain"}
+        )
+        assert refused.status_code == 403 and refused.json() == REFUSED_BODY
+        assert signed_up == []
+        served = await client.post("/api/sign-up", json={"name": "ada"})
+    assert served.status_code == 200, served.text
+    assert signed_up == ["ada"]
+
+
+async def test_app_middleware_never_sees_a_refusal(fresh_process: None) -> None:
+    _Stamp.seen = []
+    app = _bare(middleware=[_Stamp])
+    async with _client(app) as client:
+        refused = await client.post("/api/quote", json=QUOTE, headers=CROSS_SITE)
+        assert refused.status_code == 403 and refused.json() == REFUSED_BODY
+        assert "x-stamped" not in refused.headers and _Stamp.seen == []
+        served = await client.post("/api/quote", json=QUOTE)
+    assert served.headers["x-stamped"] == "yes" and _Stamp.seen == ["POST"]
+
+
 # --- GraphQL ------------------------------------------------------------------------------------------------
 
 
@@ -123,6 +170,18 @@ async def test_graphql_cross_site_mutation_refused(shop: Bast, world: World) -> 
         listed = await client.get("/api/customers", headers=member)
     assert refused.status_code == 403 and refused.json() == REFUSED_BODY
     assert listed.json()["items"] == []
+
+
+async def test_graphql_cross_site_public_mutation_refused_and_not_run(fresh_process: None) -> None:
+    app, signed_up = _signup_app()
+    mutation = {"query": 'mutation { signUp(name: "mallory") }'}
+    async with _client(app) as client:
+        refused = await client.post("/graphql", json=mutation, headers=CROSS_SITE)
+        assert refused.status_code == 403 and refused.json() == REFUSED_BODY
+        assert signed_up == []
+        served = await client.post("/graphql", json={"query": 'mutation { signUp(name: "ada") }'})
+    assert served.status_code == 200, served.text
+    assert "errors" not in served.json() and signed_up == ["ada"]
 
 
 async def test_graphiql_get_unaffected(fresh_process: None) -> None:
@@ -204,19 +263,27 @@ async def test_root_path_still_guarded(fresh_process: None) -> None:
     assert served.status_code == 200
 
 
-def test_guard_order_and_presence(settings: Settings, tmp_path: Path, fresh_process: None) -> None:
-    with_cors = _bare(cors_allowed_origins=[SPA])
-    assert with_cors.middleware[0].cls is CorsLayer
-    assert with_cors.middleware[1].cls is CrossSiteGuard
-    assert with_cors.middleware[1].doors == frozenset({"rest", "graphql"})
+def test_guard_order_and_presence(
+    monkeypatch: pytest.MonkeyPatch, settings: Settings, tmp_path: Path, fresh_process: None
+) -> None:
+    """CORS outermost; the guard the last feature entry, right before the app's own middleware."""
+    _with_feature_middleware(monkeypatch, Middleware(_FeatStamp))
+    app = _bare(cors_allowed_origins=[SPA], middleware=[_Stamp])
+    classes = [entry.cls for entry in app.middleware]
+    assert classes.count(CrossSiteGuard) == 1
+    guard = classes.index(CrossSiteGuard)
+    assert classes[0] is CorsLayer and classes.index(_FeatStamp) < guard
+    assert classes[guard + 1 :] == [_Stamp]  # the app's own, and nothing else, inside it
+    assert app.middleware[guard].doors == frozenset({"rest", "graphql"})
 
     without_cors = _bare()
-    assert without_cors.middleware[0].cls is CrossSiteGuard
     assert [entry.cls for entry in without_cors.middleware].count(CrossSiteGuard) == 1
+    assert CorsLayer not in [entry.cls for entry in without_cors.middleware]
 
     store = settings.model_copy(update={"storage_root": str(tmp_path / "store")})
     with_storage = Bast(features=["storage"], settings=store)
-    assert with_storage.middleware[0].doors == frozenset({"rest", "graphql", "storage"})
+    (guarded,) = [entry for entry in with_storage.middleware if entry.cls is CrossSiteGuard]
+    assert guarded.doors == frozenset({"rest", "graphql", "storage"})
 
     off = _bare(csrf_protection=False)
     assert CrossSiteGuard not in [entry.cls for entry in off.middleware]

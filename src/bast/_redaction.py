@@ -305,6 +305,9 @@ class InputPlan:
     the walk does not pair such a field with its validated value by position. No secret type or
     hidden-field model sits below one (`revealed_by`); one passed in an untyped place there is refused
     when the inputs are split."""
+    serialized_models: frozenset[type]
+    """The models in the input schema that dump through a serializer of the developer's own as a whole
+    (`serialized_model`)."""
     plain_classes: frozenset[type]
     """The pydantic models in the input schema whose own schema is inert (as `inert_inputs` judges a
     spec's): an instance of one, dumped by its schema, holds no secret, so the walk skips it."""
@@ -330,6 +333,7 @@ def input_plan(spec: "ActionSpec") -> InputPlan:
         top=frozenset(top),
         by_class={cls: hidden_names_of_class(cls) for cls in classes},
         serialized={cls: serialized_fields(cls) for cls in {*classes, spec.input_model}},
+        serialized_models=frozenset(cls for cls in {*classes, spec.input_model} if serialized_model(cls)),
         plain_classes=frozenset(cls for cls in classes if _plain_model(cls)),
     )
     return _remember(_plan_cache, spec, plan)
@@ -370,6 +374,32 @@ def serialized_fields(cls: type) -> frozenset[str]:
                 if isinstance(alias, str):
                     names.add(alias)
     return frozenset(names)
+
+
+def serialized_model(cls: type) -> bool:
+    """Whether a pydantic model dumps through a serializer of the developer's own as a whole: a
+    `model_serializer` (plain or wrap) on the class, or a `RootModel` whose root type carries one. Its
+    dump may then reshape everything it holds."""
+    schema: Any = getattr(cls, "__pydantic_core_schema__", None)
+    if _node(schema) is None:
+        return False
+    definitions = _definitions(schema, {}, set())
+    node: Any = schema
+    seen: set[int] = set()
+    while True:  # down to the model's own node
+        current = _node(node)
+        if current is None or id(current) in seen:
+            break
+        seen.add(id(current))
+        kind = current.get("type")
+        if kind == "model":
+            serialization = _node(current.get("serialization"))
+            if serialization is not None and getattr(serialization.get("function"), "__name__", None) not in _SECRET_SERIALIZERS:
+                return True
+            # a RootModel's node holds its root type directly, not as a field
+            return bool(current.get("root_model")) and _own_serializer(current.get("schema"), definitions, set())
+        node = definitions.get(cast(str, current.get("schema_ref"))) if kind == "definition-ref" else current.get("schema")
+    return False
 
 
 def _node(value: Any) -> Mapping[str, Any] | None:

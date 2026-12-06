@@ -33,7 +33,9 @@ from pydantic_core import PydanticSerializationError, to_jsonable_python
 
 from bast import policies
 from bast._context import Actor, Context, current_context, system
-from bast._redaction import REDACTED, InputPlan, hidden_names_of_class, input_plan, serialized_fields
+from bast._redaction import (
+    REDACTED, InputPlan, hidden_names_of_class, input_plan, serialized_fields, serialized_model,
+)  # fmt: skip
 from bast.actions import Action, ActionSpec, runs_with, spec_for
 from bast.actors import ActorRef, check_organizations_enabled, ref_of
 from bast.errors import ConfigurationError, InvalidInput, MissingContextError
@@ -262,6 +264,7 @@ class _Split:
         self.plan = plan
         self.root = root
         self.plain = plain
+        self._serialized_models: dict[type, bool] = {}
         """Models whose instances hold no secret (`InputPlan.plain_classes`), when every value matched
         its declared type: the walk skips them."""
         self.revealed = 0
@@ -277,6 +280,11 @@ class _Split:
         """`dumped` revealed and redacted where `python` holds a secret. `value` is the validated value
         `python` was dumped from (`_MISSING` where it is not known)."""
         kind = python.__class__  # its type (`type()` would narrow `python`, `dumped` below, for pyright)
+        if value.__class__ not in _LEAVES and isinstance(value, BaseModel) and self._wholly_serialized(value.__class__):
+            self._check_dumped(value, python)  # dumped through a serializer of the developer's own: it may
+            if _holds_hidden(value, self.plan.by_class, set()):  # reshape anything it holds
+                self.unrevealable = True
+            value = _SERIALIZED
         if kind in _LEAVES:  # most of any input: checked first, by exact type, as cheaply as can be
             if type(value) not in _LEAVES:
                 self._check_dumped(value, python)
@@ -299,6 +307,16 @@ class _Split:
         else:
             self._check_dumped(value, python)
         return dumped, dumped
+
+    def _wholly_serialized(self, cls: type) -> bool:
+        """Whether instances of `cls` dump through a serializer of the developer's own as a whole
+        (`serialized_model`: from the plan for the input schema's models, else once per class per split)."""
+        if cls in self.plan.serialized:  # a model of the input schema: worked out with the plan
+            return cls in self.plan.serialized_models
+        known = self._serialized_models.get(cls)  # one passed in an untyped place
+        if known is None:
+            known = self._serialized_models[cls] = serialized_model(cls)
+        return known
 
     def _check_dumped(self, value: Any, python: Any) -> None:
         """Refuse a validated value holding more secrets than its dump: a serializer of the developer's

@@ -14,7 +14,10 @@ from typing import Annotated, Any
 
 import httpx
 import pytest
-from pydantic import BaseModel, PlainSerializer, Secret, SecretStr, field_serializer, model_serializer
+from pydantic import (
+    BaseModel, PlainSerializer, RootModel, Secret, SecretStr, SerializerFunctionWrapHandler, field_serializer,
+    model_serializer,
+)  # fmt: skip
 
 from bast import Context, Job
 from bast._context import Actor, context
@@ -1120,3 +1123,51 @@ async def test_a_serializer_on_a_sibling_field_does_not_refuse_a_hidden_model_it
     assert envelope.inputs == {"w": {"pad": {"label": "door", "pin": "[redacted]"}, "n": "7"}}
     assert await run_pending() == 1
     assert seen == [(PIN, 7)]
+
+
+def _untyped_holders(pad: Any) -> dict[str, Any]:
+    """Models with a serializer of their own at the class level, each holding a hidden-field model."""
+
+    class ShownPlain(BaseModel):
+        inner: Any
+
+        @model_serializer
+        def _shown(self) -> dict[str, Any]:
+            return {"z": getattr(self.inner, "pin", None)}
+
+    class ShownWrap(BaseModel):
+        inner: Any
+
+        @model_serializer(mode="wrap")
+        def _shown(self, handler: SerializerFunctionWrapHandler) -> str:
+            return str(handler(self))
+
+    shown_root = RootModel[Annotated[Any, PlainSerializer(lambda v: f"{v}")]]
+    value = {"label": "door", "pin": PIN}
+    return {
+        "model-serializer": ShownPlain(inner=pad(**value)),
+        "wrap-model-serializer": ShownWrap(inner=pad(**value)),
+        "root-model-with-a-serialized-root": shown_root(pad(**value)),
+    }
+
+
+@both_drivers
+@pytest.mark.parametrize("holder", ["model-serializer", "wrap-model-serializer", "root-model-with-a-serialized-root"])
+async def test_a_hidden_model_below_a_class_level_serializer_in_an_untyped_place_is_refused(
+    build: Build, holder: str
+) -> None:
+    await build()
+    held = _untyped_holders(shop().PinPadInput)[holder]
+
+    class TakesAnything(Job):
+        """Take anything."""
+
+        policy = "jobs.anyone"
+
+        async def handle(self, ctx: Context, thing: Any) -> None:
+            return None
+
+    with pytest.raises(InvalidInput, match="cannot be queued") as raised:
+        await TakesAnything.dispatch(thing=held)
+    assert PIN not in str(raised.value)
+    assert await nothing_stored()

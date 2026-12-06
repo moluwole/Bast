@@ -22,7 +22,7 @@ from bast.auth.request import (
     stored_actor_lookup,
     stored_record_id,
 )
-from bast.doors import user_confirmed
+from bast.hooks import user_confirmed
 from bast.errors import InvalidInput, Unauthenticated
 from bast.hooks import ActorResolver, Caller, CallerDenied
 from bast.organizations.models import Membership

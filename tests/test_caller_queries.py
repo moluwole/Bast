@@ -20,6 +20,7 @@ from starlette.datastructures import Headers
 
 from bast import Bast, Settings
 from bast import doors as bast_doors
+from bast import hooks as bast_hooks
 from bast._context import ANONYMOUS, Actor, caller_lookup, context, current_context, system
 from bast.actions import ActionSpec
 from bast.actions import registry as action_registry
@@ -538,7 +539,7 @@ async def test_a_step_that_checks_the_account_itself_costs_one_more_query_and_ne
     app_all: Bast, world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A custom step that drops the pending user after checking the account its own way, without telling the
-    fold (`bast.doors.user_confirmed`), is checked again: one more query, never a skipped check."""
+    fold (`bast.hooks.user_confirmed`), is checked again: one more query, never a skipped check."""
 
     class ChecksQuietly(DropsPending):
         async def resolve(self, spec: Any, headers: Any, caller: Caller) -> Caller:
@@ -564,11 +565,11 @@ async def test_the_fold_s_record_of_pending_users_ends_with_it(app_all: Bast, wo
 
     class Nested:
         async def resolve(self, spec: Any, headers: Any, caller: Caller) -> Caller:
-            outer = bast_doors._user_checks.get()  # pyright: ignore[reportPrivateUsage]
+            outer = bast_hooks._user_checks.get()  # pyright: ignore[reportPrivateUsage]
             assert outer is not None and outer.pending
             inner = await run_caller_steps(spec, headers, [AuthStep(app_all.settings)] + _org_steps())
             assert inner.pending_user_id is None
-            assert bast_doors._user_checks.get() is outer  # pyright: ignore[reportPrivateUsage]
+            assert bast_hooks._user_checks.get() is outer  # pyright: ignore[reportPrivateUsage]
             return caller
 
     def _org_steps() -> list[Any]:
@@ -576,10 +577,10 @@ async def test_the_fold_s_record_of_pending_users_ends_with_it(app_all: Bast, wo
 
     with pytest.raises(Unauthenticated):
         await run_caller_steps(spec("list_orders"), Headers({}), [Raises()])
-    assert bast_doors._user_checks.get() is None  # pyright: ignore[reportPrivateUsage]
+    assert bast_hooks._user_checks.get() is None  # pyright: ignore[reportPrivateUsage]
     steps = [AuthStep(app_all.settings), Nested(), *_org_steps()]
     await run_caller_steps(spec("list_orders"), Headers(bearer(world.member)), steps)
-    assert bast_doors._user_checks.get() is None  # pyright: ignore[reportPrivateUsage]
+    assert bast_hooks._user_checks.get() is None  # pyright: ignore[reportPrivateUsage]
 
 
 async def test_the_mcp_organization_rules_step_confirms_the_pending_user(app_all: Bast, world: World) -> None:
@@ -619,3 +620,22 @@ async def test_an_api_key_behind_a_dropping_step_is_unaffected(
         caller = await resolve_caller(spec("list_orders"), Headers({"X-API-Key": world.key}), app_all.settings)
     assert (caller.actor.type, caller.organization_id) == ("api_key", world.org)
     assert counts.caller_statements == 1
+
+
+async def test_a_pending_user_dropped_inside_a_composite_step_is_still_checked(app_all: Bast, world: World) -> None:
+    """Shadow F1: the MCP door's `PersonalTokenStep` folds the REST steps inside itself. A step dropping the
+    pending user in there never hands it back to the doors' fold, which must still check the token's
+    session generation."""
+    from bast.mcp.tokens import PersonalTokenStep
+    from bast.organizations.request import OrganizationStep
+
+    await _sign_out_everywhere(world.member)
+    settings = app_all.settings
+    inner = [AuthStep(settings), DropsPending(), OrganizationStep(settings)]
+    steps = [PersonalTokenStep(settings, inner=inner)]
+    stale = {"Authorization": f"Bearer {issue_access_token(world.member, generation=0)}"}
+    for extra in ({}, {"X-Organization": str(world.org)}):
+        with pytest.raises(Unauthenticated):
+            await resolve_caller(spec("list_orders"), Headers({**stale, **extra}), settings, steps)
+    fresh = Headers({"Authorization": f"Bearer {issue_access_token(world.member, generation=1)}"})
+    assert (await resolve_caller(spec("list_orders"), fresh, settings, steps)).actor.id == str(world.member)

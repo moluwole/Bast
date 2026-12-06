@@ -43,11 +43,16 @@ type, is a `ConfigurationError`.
 
 Every action field: the request's caller (resolved at most once per request for public fields
 and once for the others, see `_RequestContext`) -> `run_served(..., via="graphql")` (`run_action` inside the
-action middleware, see `bast.middleware`, once per root field). Relation fields load through
-`Model.related()` inside a new context (an ordinary one; resolvers only read) for the same actor and organization as the field that
-produced the parent, so organization scoping and policy scopes apply exactly as they do to a
-top-level query; the target's own `get` (or `list`) policy is checked too. A record hidden by
-either scope resolves to `null`.
+action middleware, see `bast.middleware`, once per root field). Relation fields load in batches: the rows of one
+relation under one root field (its response key, so aliases count apart) join one DataLoader
+(`_RequestContext.relation_loader`), whose batch is read by `load_related` (one statement per level
+and relation, chunked) inside a new read-only context for the same actor and organization as the
+root field, so organization scoping and policy scopes apply exactly as they do to a top-level
+query. The target's own `get` policy is then checked per record (or its `list` policy once per
+batch); a refused row is `null` with its own error, its siblings unaffected. A record hidden
+by either scope resolves to `null`.
+Loaders are never shared between root fields, so a mutation's later root field reads what the
+earlier ones wrote.
 
 Errors: a `BastError` becomes a GraphQL error with its message and `extensions.code` (and
 `extensions.details` for `validation_error`); errors in the request itself (syntax, unknown
@@ -70,7 +75,7 @@ import inspect
 import logging
 import re
 import types
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
@@ -105,6 +110,7 @@ from starlette.requests import Request
 from starlette.responses import Response
 from starlette.types import Receive, Scope, Send
 from strawberry.asgi import GraphQL
+from strawberry.dataloader import DataLoader
 from strawberry.extensions import AddValidationRules, QueryDepthLimiter
 from strawberry.http import GraphQLHTTPResponse
 from strawberry.scalars import JSON
@@ -622,6 +628,13 @@ class _Schema(strawberry.Schema):
                 logger.error("Unhandled error at %s", ".".join(str(key) for key in error.path), exc_info=original)
 
 
+def _root_key(path: Any) -> str:
+    """The response key (alias or name) of the root field a resolver's `info.path` is under."""
+    while path.prev is not None:
+        path = path.prev
+    return str(path.key)
+
+
 # --- the request ----------------------------------------------------------------------------------
 
 
@@ -642,6 +655,18 @@ class _RequestContext:
         self.nested_lock = asyncio.Lock()
         """Relation fields load one at a time, so a request holds at most one extra connection."""
         self.relation_loads = 0
+        self._relation_loaders: dict[tuple[str, type[Model], str], DataLoader[_Row, Any]] = {}
+
+    def relation_loader(
+        self, key: "tuple[str, type[Model], str]", factory: Callable[[], DataLoader[_Row, Any]]
+    ) -> DataLoader[_Row, Any]:
+        """The loader for `key` (root field response key, owning model, relation name), made by
+        `factory` on first use. One per root field: a loader never serves two root fields, so a
+        mutation's later root field never reads what an earlier one loaded."""
+        loader = self._relation_loaders.get(key)
+        if loader is None:
+            loader = self._relation_loaders[key] = factory()
+        return loader
 
     def count_relation_load(self) -> None:
         """Count one relation load; past `Settings.graphql_max_relation_loads` the load is refused."""
@@ -1063,46 +1088,91 @@ class _Builder:
         list_spec = self.list_specs.get(target)
         many = relation.kind == "has_many"
 
-        async def authorize(actor: Actor, loaded: Any) -> None:
-            if many and list_spec is not None:
-                await policies.check(list_spec.policy, actor, None)
-            elif many:
-                assert get_spec is not None
-                for record in cast("list[Model]", loaded):
-                    await policies.check(get_spec.policy, actor, record)
-            elif get_spec is not None:
-                await policies.check(get_spec.policy, actor, loaded)
-            else:
-                assert list_spec is not None
-                await policies.check(list_spec.policy, actor, None)
+        where = f"relation {relation.name}"
 
-        async def resolve(root: Any, info: strawberry.Info) -> Any:
-            row = cast(_Row, root)
-            caller = row.caller
-            request = cast(_RequestContext, info.context)
+        async def authorize(actor: Actor, loaded: list[Any]) -> list[Exception | None]:
+            """Each loaded value's refusal, if any, as `authorize` checked one row before batching:
+            a policy that takes no record is checked once for the batch and applies to every key."""
+            outcomes: list[Exception | None] = [None] * len(loaded)
+            present = [index for index, value in enumerate(loaded) if value is not None]
+            if (many and list_spec is not None) or (not many and get_spec is None):
+                assert list_spec is not None
+                if present:
+                    try:
+                        await policies.check(list_spec.policy, actor, None)
+                    except Exception as exc:
+                        for index in present:
+                            outcomes[index] = exc
+                return outcomes
+            assert get_spec is not None
+            for index in present:
+                try:
+                    for record in cast("list[Model]", loaded[index]) if many else [loaded[index]]:
+                        await policies.check(get_spec.policy, actor, record)
+                except Exception as exc:
+                    outcomes[index] = exc
+            return outcomes
+
+        def present(caller: _Caller, value: Any) -> Any:
+            if value is None:
+                return None
+            if many:
+                return [_Row(record, caller) for record in cast("list[Model]", value)]
+            return _Row(cast("Model", value), caller)
+
+        async def load_batch(request: _RequestContext, rows: list[_Row], caller: _Caller) -> list[Any]:
+            from bast.models.persistence import load_related  # a model exists, so the model layer is loaded
+
             try:
-                request.count_relation_load()
                 async with request.nested_lock:
-                    # The parent's context is closed: read in a new one for the same actor and
+                    # The parents' context is closed: read in a new one for the same actor and
                     # organization, so org scoping and policy scopes apply as at the top level.
                     async with open_context(
                         actor=caller.actor,
                         org=caller.organization_id,
                         via="graphql",
-                        label=f"relation {relation.name}",
+                        label=where,
                         defer_events=False,
                         read_only=True,
                         audit_writes=True,
                     ):
-                        loaded = await row.record.related(relation.name)
-                        if loaded is None:
-                            return None
-                        await authorize(caller.actor, loaded)
-                        if many:
-                            return [_Row(record, caller) for record in cast("list[Model]", loaded)]
-                        return _Row(cast("Model", loaded), caller)
+                        loaded = await load_related([row.record for row in rows], relation.name)
+                        refusals = await authorize(caller.actor, loaded)
+                        return [
+                            present(caller, value) if refusal is None else _as_graphql_error(refusal, where)
+                            for value, refusal in zip(loaded, refusals, strict=True)
+                        ]
             except Exception as exc:
-                raise _as_graphql_error(exc, f"relation {relation.name}") from None
+                error = _as_graphql_error(exc, where)  # logged once for the whole batch
+                return [GraphQLError(error.message, extensions=error.extensions) for _ in rows]
+
+        def make_loader(request: _RequestContext) -> DataLoader[_Row, Any]:
+            async def load(rows: list[_Row]) -> list[Any]:
+                # One root field has one caller; grouping by it anyway keeps a batch from ever
+                # reading with another row's actor or organization.
+                groups: dict[int, list[int]] = {}
+                for index, row in enumerate(rows):
+                    groups.setdefault(id(row.caller), []).append(index)
+                results: list[Any] = [None] * len(rows)
+                for indexes in groups.values():
+                    group = [rows[index] for index in indexes]
+                    for index, value in zip(indexes, await load_batch(request, group, group[0].caller), strict=True):
+                        results[index] = value
+                return results
+
+            # No cache: each row loads each relation once, and rows are not hashable by value.
+            return DataLoader(load_fn=load, cache=False)
+
+        async def resolve(root: Any, info: strawberry.Info) -> Any:
+            row = cast(_Row, root)
+            request = cast(_RequestContext, info.context)
+            try:
+                request.count_relation_load()  # refused fields never join a batch
+            except Exception as exc:
+                raise _as_graphql_error(exc, where) from None
+            key = (_root_key(info.path), type(row.record), relation.name)
+            # No await before `load`: sibling rows must all join the batch before it dispatches.
+            return await request.relation_loader(key, lambda: make_loader(request)).load(row)
 
         returns: Any = Optional[list[target_cls] if many else target_cls]  # noqa: UP045
         resolve.__annotations__ = {"root": Any, "info": strawberry.Info, "return": returns}

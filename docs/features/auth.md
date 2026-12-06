@@ -175,9 +175,9 @@ What a sign-out does **not** end:
 
 With `mail` on, `POST /api/auth/password-reset/request` mails a one-hour reset token and
 always answers `{"ok": true}`, known account or not: the answer's body is identical either way, but
-its timing is not. For a known address the request writes the token and hands the mail over before
-it answers; with `jobs` off it waits on the provider too, so a slow response can tell a known address
-from an unknown one. With `jobs` on, handing over is one Redis write. An account saved with an address the mail module
+its timing differs a little. For a known address the request writes the token and hands the mail over
+before it answers, but it never waits on the provider: with `jobs` on, handing over is one Redis write,
+and with `jobs` off the mail is delivered in a background task after the answer. An account saved with an address the mail module
 cannot send to (one it would now refuse at registration) still signs in but cannot reset its password
 by mail; an admin can change the address.
 
@@ -251,8 +251,8 @@ the password. See [Security considerations](#security-considerations).
 already verified one, a malformed address, or a mail that could not be sent. A longer value, or one that
 is not a string, is a `422 validation_error`, the same whatever the address. Only an active, unverified account is mailed, at its stored
 address, and its earlier links stop working. With `EMAIL_VERIFICATION=off` it sends nothing. As with
-[password reset](#password-reset), the body is the same either way but the timing is not: a mailed
-answer takes longer.
+[password reset](#password-reset), the body is the same either way and the answer never waits on
+the mail provider; a mailed answer still writes a row first.
 
 **Signing in under `required`.** Login refuses an unverified user with `403 forbidden`, "Email address
 not verified", and only after the password was correct, so a wrong password never reveals that the

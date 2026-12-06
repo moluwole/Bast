@@ -88,7 +88,9 @@ reads it.
 
 **Where the message goes depends on the `jobs` feature.** With it on, a message is queued as a job on the
 `mail` queue and a worker sends it, so a test must run the queue before it looks. Without `jobs`, the
-message is sent in the request, after the action commits, so it is there as soon as the call returns.
+memory transport gets the message in the request, after the action commits, so it is there as soon as
+the call returns. (A transport that talks to a provider, your own fake of one included, is sent to in a
+background task after the commit instead: `await bast.mail.flush()` before you look.)
 
 ```python title="examples/notes/tests/test_fakes.py"
 --8<-- "examples/notes/tests/test_fakes.py:mail"

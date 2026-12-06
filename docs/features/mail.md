@@ -62,6 +62,12 @@ for an unknown mailer; both before anything is sent. Inside an action `send` ret
 message goes out once the action commits: never for a rolled-back action, never while it holds a
 database transaction. Outside an action it goes out now.
 
+An attachment's content type is a media type such as `application/pdf` or `text/plain; charset=utf-8`.
+Spaces or tabs around it or around a `;`, and one trailing `;`, are accepted, and the message keeps it in
+one form (`" text/plain;\tcharset=utf-8;"` becomes `text/plain; charset=utf-8`), which every transport
+sends. Its parameters (a `charset`, say) reach the attachment's part in SMTP and SES mail. Anything else
+(a line break, no subtype, a parameter without a value, the same parameter twice) is `InvalidInput`.
+
 The errors, as raised: an unknown mailer is `ConfigurationError: Unknown mailer
 'nope' (defined: memory)`; no body is `InvalidInput: A message needs a text or an html body`; a bad
 address is `InvalidInput: A recipient is not a valid address`.
@@ -72,7 +78,9 @@ address is `InvalidInput: A recipient is not a valid address`.
 runs after the commit (that is why a rolled-back action never sends). What the handler does then
 depends on `jobs`:
 
-- **`jobs` off:** the message is delivered right there, after the commit, in the request.
+- **`jobs` off:** the message is delivered after the commit, in a background task, so the response
+  does not wait on the provider. The memory and console transports, which wait on nothing, deliver
+  before the action returns.
 - **`jobs` on:** the message is sealed (encrypted) and queued as a `mail.send` job on the `mail`
   queue, and a worker delivers it ([Retries](#retries-jobs-and-the-mail-queue)).
 
@@ -166,9 +174,13 @@ an unknown mailer or forms a cycle stops startup.
 
 ## Retries: jobs and the `mail` queue
 
-Without the `jobs` feature, mail is sent after the commit, in the request: a slow provider shows up
-as request latency, and a failed send is logged (recipient count and subject, never the body), not
-raised. With `jobs` on, every message is queued as a `mail.send` job on the `mail` queue and a
+Without the `jobs` feature, mail sent from an action is delivered after the commit in a background
+task of the same process: the response does not wait on the provider, and a failed send is logged
+(recipient count and subject, never the body), not raised. At most 256 deliveries run in the background
+at once (`MAX_BACKGROUND_DELIVERIES`); past that a delivery waits inside its request, so none is dropped.
+On shutdown the app waits up to 30 seconds for those still running; a process killed before then loses
+them. `await bast.mail.flush()` waits for them (a test that sends through a transport of its own needs
+it before it looks). `send` outside any action still delivers at once and raises a failure. With `jobs` on, every message is queued as a `mail.send` job on the `mail` queue and a
 worker sends it, so the request never waits on a provider, and a failure is retried with backoff
 (up to 5 retries, starting at 30 seconds). `panther worker` serves `default` and `mail` unless you
 pass `--queue`, which replaces both: `panther worker --queue default` leaves mail unsent, and
@@ -183,6 +195,15 @@ A failure is either:
   included). The job is tried again, and a failover mailer moves on to the next mailer.
 - **Permanent**: a refused recipient or sender, bad credentials, any other HTTP 4xx, an SMTP 5xx
   reply. The job is parked at once, with no retries; `panther jobs:failed` lists it.
+
+**Sent once, and not late.** Every attempt of one mail job carries the same idempotency key,
+`bast-mail-<job id>` (`bast.mail.idempotency_key()`). Resend gets it as the `Idempotency-Key` header and keeps it
+for 24 hours, so a retry after a timeout that Resend had in fact accepted does not send the mail twice.
+A mail job that a worker takes more than `MAIL_JOB_MAX_AGE` seconds (a day by default) after it was
+queued is not sent: it is parked as `failed`, error `MailExpired`, and logged. That covers a long
+outage, a late `panther jobs:retry`, and a captured job pushed into Redis again by someone who can
+write to it: the time it was queued is signed, so such a replay goes to the same recipients and only
+within that window, and Resend, with the default window, drops it as a repeat.
 
 A message whose attachments total more than 10 MiB (`MAX_QUEUED_ATTACHMENT_BYTES`) is refused with
 `InvalidInput` when `jobs` is on, because it travels base64-encoded in the job. Sent directly, Bast
@@ -243,7 +264,9 @@ To use it, make the name available and name it in `config/mail.py` (`"transport"
 
 Names resolve in that order: registered, built-in, entry point. An entry point never replaces a
 built-in name (a package cannot take over `smtp`); `register_transport` can, since it is your own
-code. A transport must work from any event loop, one after another (the app's, a worker's).
+code. A transport must work from any event loop, one after another (the app's, a worker's). A
+provider that deduplicates requests can read `bast.mail.idempotency_key()` in `send`: the same key on
+every attempt of one queued mail, `None` for mail sent directly.
 The step-by-step version is [Write a mail transport](../how-to/mail-transport.md).
 
 ## Password reset and unmailable addresses
@@ -267,8 +290,11 @@ under [`auth`](auth.md#password-reset).
   client input without your own check.
 - **Reset and invitation tokens travel by mail**, in the body. Anyone with the mailbox can use
   them: they last one hour and seven days, and are single use.
-- **Password reset answers are identical** for a known and an unknown address, but a slow provider
-  can make the response slower (see [auth](auth.md#password-reset)).
+- **Password reset answers are identical** for a known and an unknown address, and the response
+  never waits on the provider (see [auth](auth.md#password-reset)).
+- **A captured mail job can be replayed** by someone who can write to Redis: to the same recipients,
+  with the same content, and only within `MAIL_JOB_MAX_AGE` of when it was queued (with Resend, not
+  at all within its 24-hour idempotency window). Keep Redis private.
 
 ## Limitations
 
@@ -277,7 +303,9 @@ under [`auth`](auth.md#password-reset).
 - No batching or per-recipient personalization in `send`: one call, one message.
 - Queued mail holds at most 10 MiB of attachments (`MAX_QUEUED_ATTACHMENT_BYTES`); sent directly there is
   no Bast cap.
-- Without `jobs`, a failed send after the commit is only logged: nothing retries it.
+- Without `jobs`, a failed send after the commit is only logged: nothing retries it, and a delivery
+  still running when the process is killed (or 30 seconds into shutdown) is lost.
+- With `jobs`, a mail not sent within `MAIL_JOB_MAX_AGE` of being queued is parked, not sent.
 - A failover tries mailers in order and cannot spread load.
 - `tags` are passed to providers that support them and ignored by the rest.
 - The SES transport is used from one event loop at a time.
@@ -302,6 +330,7 @@ under [`auth`](auth.md#password-reset).
 | `'mail' with 'jobs' needs an APP_KEY of at least 32 bytes ...` | start-up | use a longer key |
 | `'mail' with 'jobs' needs: pip install 'Bast[jobs]' (it encrypts queued mail with cryptography)` | start-up | install the extra |
 | `Could not send mail 'SUBJECT' to N recipient(s)` (log, with traceback) | after the commit | delivery failed; with `jobs` off nothing retries it |
+| `MailExpired` (parked job's error) | worker | the mail was queued more than `MAIL_JOB_MAX_AGE` seconds before a worker took it: not sent. Send it again if it is still wanted |
 | queued mail never arrives | with `jobs` | no worker serves the `mail` queue: `panther worker` (no `--queue`) or `--queue mail` |
 
 ## Settings
@@ -315,6 +344,7 @@ under [`auth`](auth.md#password-reset).
 | `RESEND_KEY` | none | Resend |
 | `SES_REGION`, `SES_KEY`, `SES_SECRET`, `SES_PROFILE` | none | SES |
 | `APP_KEY` | none | with `jobs`: signs and encrypts queued mail; at least 32 bytes |
+| `MAIL_JOB_MAX_AGE` | `86400` | with `jobs`: seconds after it was queued that a mail may still be sent; at least `3600` |
 
 ## Related
 

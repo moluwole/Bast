@@ -15,6 +15,24 @@ the [quickstart](docs/quickstart.md) shows.
 
 ## Unreleased
 
+### Mail: background delivery without `jobs`, a max age for queued mail, canonical content types
+
+**Likelihood of impact: low.**
+
+- **Without `jobs`, mail sent from an action is delivered in a background task** once the action
+  commits, so the response no longer waits on the provider (a password reset for a known address no
+  longer answers slower). The memory and console transports still deliver before the action returns,
+  so tests on `MAIL_MAILER=memory` and `MailFake` are unchanged. **If a test sends through a transport
+  of your own**, `await bast.mail.flush()` before you look at what it received. On shutdown the app
+  waits up to 30 seconds for deliveries still running; a process killed sooner loses them.
+- **A queued mail older than `MAIL_JOB_MAX_AGE` (a day by default) is not sent.** A worker parks it
+  as `failed`, error `MailExpired`. Raise the setting if your workers can be down for longer than
+  that and the mail is still wanted afterwards.
+- **Resend gets an `Idempotency-Key`** (`bast-mail-<job id>`) for queued mail, the same on every retry.
+- **An attachment's content type is kept in one form.** `" text/plain;charset=utf-8;"` is accepted
+  (it was refused) and becomes `text/plain; charset=utf-8`. Code that reads `message.attachments[i].content_type`
+  back sees that form. SMTP and SES now keep its parameters (a charset) on the attachment's part.
+
 ### File uploads for actions: a `storage` extra, a 415 and two settings
 
 **Likelihood of impact: low.** Actions can now take files: a parameter typed `Upload`, sent by upload

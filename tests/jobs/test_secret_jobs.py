@@ -1075,3 +1075,48 @@ async def test_a_secret_an_untyped_field_holds_under_a_renaming_model_serializer
         await UsesWrapped.dispatch(w={"v": SecretStr("TOKEN-LEAK-6642")})
     assert "TOKEN-LEAK-6642" not in str(raised.value)
     assert await nothing_stored()
+
+
+async def test_the_schedule_check_refuses_a_hidden_model_below_a_serializer_of_your_own(build: Build) -> None:
+    await build(NO_AUTH, app_key=None)  # refused for its shape, before any key is needed
+    kind, value = _below_serializer("as-text", shop().PinPadInput)
+
+    class SetsDoorAsText(Job):
+        """Take a door dumped as text."""
+
+        policy = "jobs.anyone"
+
+        async def handle(self, ctx: Context, door: kind) -> None:  # type: ignore[valid-type]
+            return None
+
+    entry = Schedule("door", SetsDoorAsText, "* * * * *", inputs={"door": value})
+    with pytest.raises(ConfigurationError, match="'door'.*cannot be queued") as raised:
+        check_schedule([entry], frozenset(NO_AUTH))
+    assert PIN not in str(raised.value)
+
+
+@both_drivers
+async def test_a_serializer_on_a_sibling_field_does_not_refuse_a_hidden_model_it_does_not_cover(build: Build) -> None:
+    await build()
+    pad_input = shop().PinPadInput
+    seen: list[tuple[str, int]] = []
+
+    class Sibling(BaseModel):
+        pad: pad_input  # type: ignore[valid-type]
+        n: Annotated[int, PlainSerializer(str)]
+
+    class SetsSibling(Job):
+        """Record a pin and a number."""
+
+        policy = "jobs.anyone"
+
+        async def handle(self, ctx: Context, w: Sibling) -> None:
+            seen.append((getattr(w.pad, "pin"), w.n))
+
+    job_id = await SetsSibling.dispatch(w={"pad": {"label": "door", "pin": PIN}, "n": 7})
+    await assert_nowhere(PIN)
+    envelope = await stored_envelope(job_id)
+    assert envelope.sealed is not None
+    assert envelope.inputs == {"w": {"pad": {"label": "door", "pin": "[redacted]"}, "n": "7"}}
+    assert await run_pending() == 1
+    assert seen == [(PIN, 7)]

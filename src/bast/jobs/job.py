@@ -33,7 +33,7 @@ from pydantic_core import PydanticSerializationError, to_jsonable_python
 
 from bast import policies
 from bast._context import Actor, Context, current_context, system
-from bast._redaction import REDACTED, InputPlan, hidden_names_of_class, input_plan
+from bast._redaction import REDACTED, InputPlan, hidden_names_of_class, input_plan, serialized_fields
 from bast.actions import Action, ActionSpec, runs_with, spec_for
 from bast.actors import ActorRef, check_organizations_enabled, ref_of
 from bast.errors import ConfigurationError, InvalidInput, MissingContextError
@@ -317,14 +317,18 @@ class _Split:
         while isinstance(value, RootModel):  # dumped as its root
             value = cast(Any, value).root
         children, hidden, by_name = self._children(value, source)
-        if value is self.root and self.plan.serialized and not by_name:
-            for index, name in enumerate(source):
-                if name in self.plan.serialized:  # below a serializer of the developer's own
-                    child = children[index]
-                    self._check_dumped(child, source[name])
-                    if _holds_hidden(child, self.plan.by_class, set()):  # it may reshape what it dumps
-                        self.unrevealable = True
-                    children[index] = _SERIALIZED
+        if not by_name and isinstance(value, BaseModel):
+            serialized = self.plan.serialized.get(type(value))
+            if serialized is None:  # a model passed in an untyped place
+                serialized = serialized_fields(type(value))
+            if serialized:
+                for index, name in enumerate(source):
+                    if name in serialized:  # a field with a serializer of the developer's own
+                        child = children[index]
+                        self._check_dumped(child, source[name])
+                        if _holds_hidden(child, self.plan.by_class, set()):  # it may reshape what it dumps
+                            self.unrevealable = True
+                        children[index] = _SERIALIZED
         if len(source) != len(target) or (not isinstance(value, BaseModel) and not _paired(source, target)):
             # pairing is impossible (keys that collide as JSON text, a serializer's own shape): a secret,
             # or a hidden-named value, below it is refused rather than left unredacted (a model's keys are

@@ -4,10 +4,10 @@ key, on both drivers."""
 
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import replace
-from typing import Any
+from typing import Annotated, Any
 
 import pytest
-from pydantic import BaseModel, SecretStr
+from pydantic import BaseModel, PlainSerializer, SecretStr
 
 import bast.mail.job  # noqa: F401  # pyright: ignore[reportUnusedImport]  (registers mail.send before an app is built)
 from bast import Context, Job
@@ -838,3 +838,29 @@ async def test_reseal_one_accepts_what_dispatch_wrote_for_a_hidden_name_shared_w
     assert await reseal_one(runtime().driver, envelope, input_keys=[inputs_key_from(LEAKED)]) is True
     assert await run_pending() == 1
     assert seen == [("1111", "4921")]
+
+
+@both_drivers
+async def test_reseal_one_refuses_a_hidden_model_below_a_serializer_of_its_own(build: Build, clock: Clock) -> None:
+    """Such a job is refused at dispatch, so only a forger could have queued one: the re-split refuses it
+    too, quoting nothing."""
+    await build()
+    pad_input = shop().PinPadInput
+
+    class SetsDoorAsText(Job):
+        """Take a door dumped as text."""
+
+        policy = "jobs.anyone"
+
+        async def handle(
+            self, ctx: Context, door: Annotated[pad_input, PlainSerializer(lambda v: f"pin={v.pin}")]  # type: ignore[valid-type]
+        ) -> None:
+            return None
+
+    spec_for(SetsDoorAsText)
+    queue = runtime().driver
+    envelope = await forged(
+        queue, clock, name="sets_door_as_text",
+        public={"door": "pin=[redacted]"}, opened={"door": {"label": "benign", "pin": "EVIL"}},
+    )  # fmt: skip
+    await assert_refused_and_unchanged(queue, envelope)

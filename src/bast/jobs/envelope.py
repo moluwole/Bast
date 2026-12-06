@@ -20,6 +20,11 @@ reseal commands) re-sign what they queue again. A key dropped from every list, a
 verifies nothing: what it signed is refused (parked as "EnvelopeRejected"), and comes back only
 through `jobs:reseal`, reviewed per job; `jobs:retry` refuses it.
 
+Secret inputs: `sealed`, when present, is the job's secret input values encrypted with a key from
+APP_KEY (`bast.jobs.sealed`), while `inputs` holds a placeholder in their place. It is signed with the
+rest, so it cannot be swapped or dropped. An envelope with no secrets has no `sealed` key at all, and
+serializes and signs exactly as it did before the field existed.
+
 Without APP_KEY (an app without `auth`), or with one shorter than 32 bytes (treated as unset; `auth`
 refuses such a key at startup), envelopes are unsigned and not checked: only system and
 anonymous actors can be stored then.
@@ -80,6 +85,7 @@ class Envelope:
     attempt: int = 0
     delivery: int = 0
     signature: str | None = None
+    sealed: str | None = None
 
     def __post_init__(self) -> None:
         # Times are floats whatever they were given as (`timeout = 600`), so an envelope reads back
@@ -90,6 +96,8 @@ class Envelope:
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
         data["actor"] = self.actor.to_dict()
+        if data["sealed"] is None:
+            del data["sealed"]  # no secrets: serialized, and so signed, as before the field existed
         return data
 
     def to_json(self) -> str:
@@ -99,12 +107,14 @@ class Envelope:
     def from_dict(cls, data: Any) -> "Envelope":
         """The envelope `to_dict` stored. Checks the shape only (ValueError otherwise), not the
         signature: that is `verify`'s."""
-        if not isinstance(data, dict) or frozenset(data) != _FIELDS:  # pyright: ignore[reportUnknownArgumentType]
+        if not isinstance(data, dict) or frozenset(data) not in (_FIELDS, _FIELDS | {"sealed"}):  # pyright: ignore[reportUnknownArgumentType]
             raise ValueError("not a job envelope")
         fields: dict[str, Any] = data  # pyright: ignore[reportUnknownVariableType]
         actor = ActorRef.from_dict(fields["actor"])
         _check(fields, str, "job_id", "name", "queue")
         _check(fields, dict, "inputs")
+        if "sealed" in fields:
+            _check(fields, str, "sealed")
         _check(fields, int, "attempt", "max_retries", "delivery")
         _check(fields, float | int, "timeout", "enqueued_at", "not_before")
         if fields["attempt"] < 0 or fields["max_retries"] < 0 or fields["delivery"] < 0:
@@ -129,6 +139,7 @@ class Envelope:
             attempt=fields["attempt"],
             delivery=fields["delivery"],
             signature=fields["signature"],
+            sealed=fields.get("sealed"),
         )
 
     @classmethod

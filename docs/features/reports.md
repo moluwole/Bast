@@ -301,7 +301,8 @@ How it is kept safe:
 - **Only the answer is kept.** An error is raised and nothing is stored, and it is never handed to another
   caller.
 - **One computation per key at a time.** When several requests miss the same key at once, one computes and
-  the others wait for its answer. If that computation fails, each waiting request computes for itself.
+  the others wait for its answer. If that computation fails or is cancelled, its error goes to its own
+  caller only: the first waiting request to wake computes in its place, and the rest wait on that one.
 
 What you accept by turning it on:
 

@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     from bast.middleware import ActionCall, Middleware
     from bast.models import HasMany, Model, field
     from bast.models.query import Page, Query
+    from bast.notifications import InAppContent, MailContent, Notification
     from bast.pipeline import run_action
     from bast.policies import policy, scope
     from bast.rate_limits import RateLimit
@@ -53,12 +54,15 @@ _EXPORTS: Final[dict[str, str]] = {
     "ConfigurationError": "bast.errors",
     "Context": "bast._context",
     "HasMany": "bast.models",
+    "InAppContent": "bast.notifications",
     "InvalidInput": "bast.errors",
     "Job": "bast.jobs",
+    "MailContent": "bast.notifications",
     "Middleware": "bast.middleware",
     "MissingContextError": "bast.errors",
     "Model": "bast.models",
     "NotFound": "bast.errors",
+    "Notification": "bast.notifications",
     "Page": "bast.models.query",
     "PolicyDenied": "bast.errors",
     "Query": "bast.models.query",
@@ -125,12 +129,15 @@ __all__ = [
     "ConfigurationError",
     "Context",
     "HasMany",
+    "InAppContent",
     "InvalidInput",
     "Job",
+    "MailContent",
     "Middleware",
     "MissingContextError",
     "Model",
     "NotFound",
+    "Notification",
     "Page",
     "PolicyDenied",
     "Query",

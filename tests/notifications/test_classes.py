@@ -1,6 +1,7 @@
 """`Notification`, `MailContent` and `InAppContent`: what a class declares and what its content may hold."""
 
 import gc
+from types import MappingProxyType
 
 import pytest
 
@@ -174,3 +175,41 @@ def test_data_is_copied_so_later_changes_do_not_reach_the_content() -> None:
     content = InAppContent(title="t", data=data)
     data["a"] = 2
     assert content.data == {"a": 1}
+
+
+def test_a_lone_surrogate_is_invalid_input_not_a_crash() -> None:
+    with pytest.raises(InvalidInput, match="data"):
+        InAppContent(title="t", data={"a": "\ud800"})
+    with pytest.raises(InvalidInput, match="title"):
+        InAppContent(title="\ud800")
+    with pytest.raises(InvalidInput, match="body"):
+        InAppContent(title="t", body="\ud800")
+    with pytest.raises(InvalidInput, match="subject"):
+        MailContent(subject="\ud800", text="x")
+    with pytest.raises(InvalidInput, match="text"):
+        MailContent(subject="s", text="\ud800")
+    with pytest.raises(InvalidInput, match="html"):
+        MailContent(subject="s", html="\ud800")
+
+
+def test_mappings_in_data_become_plain_dicts() -> None:
+    content = InAppContent(title="t", data=MappingProxyType({"a": MappingProxyType({"b": (1, 2)}), "c": [MappingProxyType({"d": 1})]}))
+    assert content.data == {"a": {"b": [1, 2]}, "c": [{"d": 1}]}
+    assert type(content.data) is dict and type(content.data["a"]) is dict
+
+
+def test_non_text_title_and_subject_are_invalid_input() -> None:
+    with pytest.raises(InvalidInput, match="title"):
+        InAppContent(title=3)  # pyright: ignore[reportArgumentType]
+    with pytest.raises(InvalidInput, match="subject"):
+        MailContent(subject=None, text="x")  # pyright: ignore[reportArgumentType]
+
+
+@pytest.mark.parametrize("text, html", [("", None), ("  \n", None), (None, ""), ("", "  ")])
+def test_blank_text_and_html_count_as_no_body(text: str | None, html: str | None) -> None:
+    with pytest.raises(InvalidInput, match="text or html"):
+        MailContent(subject="s", text=text, html=html)
+
+
+def test_one_blank_body_is_fine_beside_a_real_one() -> None:
+    assert MailContent(subject="s", text="", html="<p>x</p>").html == "<p>x</p>"

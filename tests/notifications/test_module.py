@@ -126,3 +126,10 @@ print(json.dumps({"loaded": [m for m in sys.modules if m == "bast.notifications"
         env={"PYTHONPATH": str(REPO / "src") + ":" + str(REPO), "PATH": "/usr/bin:/bin"},
     )
     assert json.loads(out.stdout)["loaded"] == []
+
+
+def test_the_content_and_notification_names_are_exported_from_bast() -> None:
+    import bast
+
+    assert bast.Notification is Notification
+    assert bast.MailContent is MailContent and bast.InAppContent is InAppContent

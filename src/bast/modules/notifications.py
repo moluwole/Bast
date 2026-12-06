@@ -11,6 +11,8 @@ if TYPE_CHECKING:
 
 
 class NotificationsModule(Module):
+    """Refuses, at startup, a notification class that sends mail while the `mail` feature is off."""
+
     @override
     def install(self, app: "Bast", hooks: Hooks) -> None:
         from bast.notifications.notification import notification_classes

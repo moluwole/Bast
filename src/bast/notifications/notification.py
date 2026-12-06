@@ -1,8 +1,7 @@
 """`Notification`: a class naming its channels and what it says on each, and the content it returns."""
 
-import copy
 import json
-from collections.abc import Awaitable, Mapping
+from collections.abc import Awaitable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, cast, get_args
 
@@ -32,52 +31,72 @@ class MailContent:
     mailer: str | None = None
 
     def __post_init__(self) -> None:
-        if not self.subject.strip():
-            raise InvalidInput("A mail notification needs a subject")
-        if self.text is None and self.html is None:
+        _text("A mail notification's subject", self.subject, required=True)
+        for name, value in (("text", self.text), ("html", self.html), ("mailer", self.mailer)):
+            if value is not None:
+                _text(f"A mail notification's {name}", value)
+        if not (self.text and self.text.strip()) and not (self.html and self.html.strip()):
             raise InvalidInput("A mail notification needs text or html")
 
 
 @dataclass(frozen=True)
 class InAppContent:
     """What a notification says in the app: a title (at most 255 characters), an optional body, and `data` the
-    client can use (an id to link to): a JSON object of at most 16 KiB. `data` is copied."""
+    client can use (an id to link to): a JSON object of at most 16 KiB. `data` is copied (mappings inside it
+    become plain dicts)."""
 
     title: str
     body: str | None = None
-    data: Mapping[str, Any] = field(default_factory=dict)
+    data: Mapping[str, Any] = field(default_factory=dict[str, Any])
 
     def __post_init__(self) -> None:
-        if not self.title.strip():
-            raise InvalidInput("An in-app notification needs a title")
+        _text("An in-app notification's title", self.title, required=True)
         if len(self.title) > MAX_TITLE_LENGTH:
             raise InvalidInput(f"An in-app notification's title is at most {MAX_TITLE_LENGTH} characters")
+        if self.body is not None:
+            _text("An in-app notification's body", self.body)
         object.__setattr__(self, "data", _checked_data(self.data))
+
+
+def _text(what: str, value: Any, *, required: bool = False) -> None:
+    """`value` must be text that encodes as UTF-8 (a lone surrogate does not), and not blank when `required`."""
+    if not isinstance(value, str):
+        raise InvalidInput(f"{what} must be text")
+    try:
+        value.encode()
+    except UnicodeEncodeError:
+        raise InvalidInput(f"{what} is not valid text (it holds a lone surrogate)") from None
+    if required and not value.strip():
+        raise InvalidInput(f"{what} cannot be empty")
 
 
 def _checked_data(data: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(data, Mapping):  # pyright: ignore[reportUnnecessaryIsInstance]
         raise InvalidInput("An in-app notification's data must be a JSON object")
-    _check_keys(data)
+    plain = _plain(data)
     try:
-        encoded = json.dumps(data, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
-    except (TypeError, ValueError) as error:
+        encoded = json.dumps(plain, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+        size = len(encoded.encode())
+    except (TypeError, ValueError) as error:  # UnicodeEncodeError is a ValueError
         raise InvalidInput(f"An in-app notification's data must be JSON: {error}") from None
-    if len(encoded.encode()) > MAX_DATA_BYTES:
+    if size > MAX_DATA_BYTES:
         raise InvalidInput(f"An in-app notification's data is at most {MAX_DATA_BYTES // 1024} KiB of JSON")
-    return copy.deepcopy(dict(data))
+    return cast("dict[str, Any]", plain)
 
 
-def _check_keys(value: Any) -> None:
-    """Every object key must be text: `json.dumps` quietly turns `1` into `"1"`, so the data would not read back as given."""
+def _plain(value: Any) -> Any:
+    """A copy of `value` with every mapping a plain dict and every sequence a list; every object key must be
+    text (`json.dumps` quietly turns `1` into `"1"`, so the data would not read back as given)."""
     if isinstance(value, Mapping):
-        for key, item in value.items():  # pyright: ignore[reportUnknownVariableType]
+        copied: dict[str, Any] = {}
+        for key, item in cast("Mapping[Any, Any]", value).items():
             if not isinstance(key, str):
                 raise InvalidInput(f"An in-app notification's data must be JSON: the key {key!r} is not text")
-            _check_keys(item)
-    elif isinstance(value, (list, tuple)):
-        for item in value:  # pyright: ignore[reportUnknownVariableType]
-            _check_keys(item)
+            copied[key] = _plain(item)
+        return copied
+    if isinstance(value, (list, tuple)):
+        return [_plain(item) for item in cast("Sequence[Any]", value)]
+    return value
 
 
 class Notification:

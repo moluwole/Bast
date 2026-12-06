@@ -74,7 +74,7 @@ from bast.cors import CorsLayer, cors_config
 from bast.doors import served
 from bast.errors import ConfigurationError
 from bast.graphql import PATH as GRAPHQL_PATH
-from bast.graphql import GraphQLApp, build_schema
+from bast.graphql import GraphQLApp, build_schema, uploads_served
 from bast.hooks import CallerStep
 from bast.middleware import Middleware, request_middleware, wrap
 from bast.middleware import action_middleware as _action_middleware
@@ -224,7 +224,11 @@ class Bast:
         return [
             Route("/health", _health, methods=["GET"]),
             *build_routes(self.specs, self.settings),
-            Route(GRAPHQL_PATH, GraphQLApp(self.graphql_schema, self.settings), methods=graphql_methods),
+            Route(
+                GRAPHQL_PATH,
+                GraphQLApp(self.graphql_schema, self.settings, uploads=uploads_served(self.specs, self.features)),
+                methods=graphql_methods,
+            ),
         ]
 
     @asynccontextmanager

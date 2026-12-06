@@ -1,4 +1,5 @@
-"""Actions taking uploads, served over REST multipart (tests/uploads/test_rest_multipart.py)."""
+"""Actions taking uploads, served over REST and GraphQL multipart (tests/uploads/test_rest_multipart.py,
+tests/uploads/test_graphql_multipart.py)."""
 
 from typing import Annotated, Any
 
@@ -68,6 +69,15 @@ class StoreBroken(Action):
     async def handle(self, ctx: Context, file: Upload) -> None:
         await file.read()
         raise RuntimeError("broken")
+
+
+class StoreWithData(Action):
+    """A file and a JSON value: a file mapped into the JSON value is refused."""
+
+    policy = "public"
+
+    async def handle(self, ctx: Context, file: Upload, data: dict[str, Any] | None = None) -> str:
+        return repr(data)
 
 
 class Echo(Action):

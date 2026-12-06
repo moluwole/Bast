@@ -196,7 +196,7 @@ async def test_chunked_over_cap_413(
     assert response.status_code == 413
     assert response.json() == TOO_LARGE
     assert len(spools) == 1 and spools[0].closed
-    assert sizes == [] or max(sizes) <= CAP  # nothing past the cap reached the spool
+    assert sizes and max(sizes) <= CAP  # written to, and nothing past the cap reached the spool
     assert stored(tmp_path) == []
 
 
@@ -351,6 +351,30 @@ async def test_disconnect_mid_part_closes_spools_quietly(
     assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
     assert sent[0]["status"] == 400
     assert orjson.loads(sent[1]["body"])["error"]["code"] == "bad_request"
+
+
+async def test_disconnect_mid_json_body_quiet(
+    app: Bast, spools: list[SpooledTemporaryFile[bytes]], caplog: pytest.LogCaptureFixture
+) -> None:
+    messages = iter([
+        {"type": "http.request", "more_body": True, "body": b'{"file": "abc", "note": "par'},
+        {"type": "http.disconnect"},
+    ])  # fmt: skip
+
+    async def receive() -> dict[str, Any]:
+        return next(messages)
+
+    sent: list[dict[str, Any]] = []
+
+    async def send(message: dict[str, Any]) -> None:
+        sent.append(message)
+
+    with caplog.at_level(logging.DEBUG):
+        await app(_scope("/api/store-file", b"application/json"), receive, send)
+    assert sent[0]["status"] == 400
+    assert orjson.loads(sent[1]["body"]) == error("bad_request", "The request body was not complete")
+    assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
+    assert all(s.closed for s in spools)  # a JSON body makes none
 
 
 async def test_empty_file_input_counts_as_not_sent(

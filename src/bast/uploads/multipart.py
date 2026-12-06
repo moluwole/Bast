@@ -117,8 +117,6 @@ class _Collector:
     def on_headers_finished(self) -> None:
         from python_multipart.multipart import parse_options_header
 
-        from bast.storage.base import check_content_type
-
         _, options = parse_options_header(self._headers.get(b"content-disposition", b""))
         if b"name" not in options:
             raise InvalidInput("Every part of a multipart body needs a name")
@@ -126,18 +124,8 @@ class _Collector:
         if b"filename" not in options:
             return
         if self._name not in self.file_fields:
-            raise InvalidInput(
-                f"{self._name!r} is not an upload field: only an upload field takes a file",
-                details={self._name: "Not an upload field"},
-            )
-        content_type = _text(self._headers.get(b"content-type", b"")).strip() or DEFAULT_PART_TYPE
-        try:
-            check_content_type(content_type)  # what a disk stores and later serves
-        except ValueError:
-            raise InvalidInput(
-                f"{self._name!r} has a file part whose content type is not valid",
-                details={self._name: "Not a valid content type"},
-            ) from None
+            raise not_upload_field(self._name)
+        content_type = part_content_type(self._name, _text(self._headers.get(b"content-type", b"")))
         filename = _text(options[b"filename"]) or None
         part = SpooledPart(filename=filename, content_type=content_type, size=0, file=_spool())
         self.spools.append(part)
@@ -153,8 +141,7 @@ class _Collector:
     def on_part_end(self) -> None:
         name = self._name
         if self._part is not None:
-            if self._part.filename is None and self._part.size == 0:
-                # A browser's file input left empty (filename="", no bytes): not sent.
+            if not_sent(self._part):
                 self._part.file.close()
                 return
             if name in self.many:
@@ -192,6 +179,35 @@ class _Collector:
                 raise _duplicate(name)
             raw[name] = value
         return raw
+
+
+def not_upload_field(name: str) -> InvalidInput:
+    """The refusal of a file sent for `name`, which is not an upload field."""
+    return InvalidInput(
+        f"{name!r} is not an upload field: only an upload field takes a file", details={name: "Not an upload field"}
+    )
+
+
+def part_content_type(name: str, sent: str) -> str:
+    """The content type of a file part for the field `name`: as sent (stripped), or
+    `DEFAULT_PART_TYPE` when none was. InvalidInput when it is not a valid one: it is what a disk
+    stores and later serves."""
+    from bast.storage.base import check_content_type
+
+    content_type = sent.strip() or DEFAULT_PART_TYPE
+    try:
+        check_content_type(content_type)
+    except ValueError:
+        raise InvalidInput(
+            f"{name!r} has a file part whose content type is not valid", details={name: "Not a valid content type"}
+        ) from None
+    return content_type
+
+
+def not_sent(part: SpooledPart) -> bool:
+    """Whether `part` is a browser's file input left empty (an empty filename, no bytes): such a
+    part counts as not sent."""
+    return part.filename is None and part.size == 0
 
 
 def _duplicate(name: str) -> InvalidInput:

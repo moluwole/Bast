@@ -671,8 +671,8 @@ curl -s -X POST localhost:8000/api/import-rows -H "Authorization: Bearer $TOKEN"
 That ran against an action with `files: Annotated[list[Upload], Accept("text/csv")], sheet: str,
 skip: int = 0, notes: Upload | None = None`, returning the filenames and the other inputs.
 
-On these routes **every body is capped** at `REQUEST_UPLOAD_MAX_BYTES`, JSON or multipart. A body over
-the cap is refused on its `Content-Length` before a byte is read, or while it arrives (a chunked body
+On these routes **a multipart body is capped** at `REQUEST_UPLOAD_MAX_BYTES`; a JSON body (which names
+its files by reference) keeps `REQUEST_MAX_BYTES` (1 MiB), as on any other route. A body over the cap is refused on its `Content-Length` before a byte is read, or while it arrives (a chunked body
 has none), with `413 too_large`: `The request body is larger than allowed (10485760 bytes)`. A file
 part is held in a temporary file, in memory up to 1 MB and on disk after, and closed when the request
 ends, whatever the outcome.
@@ -719,7 +719,7 @@ curl -s localhost:8000/graphql -H "Authorization: Bearer $TOKEN" -H "X-Organizat
   and nothing runs. A file mapped to any other argument is refused: `bad_request` for a typed
   argument such as `String!` (its scalar refuses the file), `validation_error` for a `JSON` one.
 - **Multipart requests are capped** at `REQUEST_UPLOAD_MAX_BYTES`, before the body is parsed: `413
-  too_large`, as over REST. JSON requests to `/graphql` are not capped by it.
+  too_large`, as over REST. JSON requests to `/graphql` are capped at `REQUEST_MAX_BYTES` (1 MiB) instead.
 - Content types, filenames and empty file inputs are handled as over REST: a `[Upload!]!` whose
   every file input was empty is `[]`. A `map` naming a part that is not a file (one named only by
   `filename*`, say) is `400 bad_request`.
@@ -1004,7 +1004,7 @@ scripts/test-s3 stop
 | `422`: "The upload has not arrived" | an action taking an `Upload` | nothing at the reference's path yet: upload first, then call |
 | `422`: "The upload changed after it was checked" | `Upload.read()`, `stream()` | the file was overwritten with a larger one after the check |
 | `422`: "The upload is too large", "The upload's content type is not accepted" | an action taking an `Upload` | the file fails the parameter's `Accept` |
-| `413`: "The request body is larger than allowed (N bytes)" | REST upload routes, multipart GraphQL | over `REQUEST_UPLOAD_MAX_BYTES`; send the file by link instead |
+| `413`: "The request body is larger than allowed (N bytes)" | any route | over `REQUEST_UPLOAD_MAX_BYTES` on REST upload routes and multipart GraphQL (send the file by link instead), over `REQUEST_MAX_BYTES` anywhere else |
 | `415 unsupported_media_type` | REST | multipart to a route whose action takes no `Upload` (or `storage` off), or neither JSON nor multipart to one that does |
 | `ConfigurationError` naming `Bast[storage]` | start-up | an action takes an `Upload` and `python-multipart` is missing: `pip install "Bast[storage]"` |
 | `ConfigurationError`: "save the upload before queueing a job with it" | `Job.dispatch` | call `await file.save(path)` first |
@@ -1021,7 +1021,7 @@ scripts/test-s3 stop
 | `SPACES_ENDPOINT` | `https://<region>.digitaloceanspaces.com` | the Spaces endpoint, if it is not the usual one |
 | `SPACES_PATH_STYLE` | `false` | put the bucket in the URL path instead of the host name (for MinIO standing in for Spaces, see [Testing against SeaweedFS](#testing-against-seaweedfs)) |
 | `UPLOAD_MAX_BYTES` | `10485760` | the ceiling of every upload link, on every disk: `upload_link(max_bytes=...)` above it is `ValueError`. Must be above zero (checked at startup) |
-| `REQUEST_UPLOAD_MAX_BYTES` | `10485760` | the largest request body on a REST route whose action takes an `Upload` (JSON or multipart), and the largest multipart GraphQL request (10 MB). Must be above zero (checked at startup) |
+| `REQUEST_UPLOAD_MAX_BYTES` | `10485760` | the largest multipart request body on a REST route whose action takes an `Upload`, and the largest multipart GraphQL request (10 MB); a JSON body keeps `REQUEST_MAX_BYTES`. Must be above zero and at least `REQUEST_MAX_BYTES` (checked at startup) |
 | `UPLOAD_REFERENCE_LIFETIME` | `86400` | seconds an upload reference stays valid (24 hours), from `60` to `604800` (7 days); never shorter than its link's own lifetime (checked at startup) |
 
 ## Related

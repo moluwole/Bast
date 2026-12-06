@@ -311,9 +311,11 @@ commits, it stays in the status after a failed attempt until the retry's first c
 writing the status), plus dispatching its events. Make a chunk at least about 100 ms of work, or a few
 hundred cheap rows; the default of 500 suits most imports.
 
-The checkpoint is kept in the job's status beside the queue, sealed with a key derived from `APP_KEY`:
-a checkpoint someone wrote to the queue without the key is not used, and the loop starts from the first
-row (logged as a warning with the job's name and id). Without `APP_KEY` it is used as stored.
+The checkpoint is kept in the job's status beside the queue, sealed with a key derived from `APP_KEY`.
+The seal covers the job's id and the time it was queued, both taken from its signed envelope, so it
+holds for that one job only: a checkpoint someone wrote to the queue without the key, or copied from
+another job or from an earlier job with the same id, is not used. The loop then starts from the first
+row and logs a warning with the job's name and id. Without `APP_KEY` the checkpoint is used as stored.
 
 Leaving the loop with `break` leaves the batch in hand to the job's own commit at the end: it is not
 counted as a chunk, and a retry does not skip it. The job's audit entry (one per attempt, as for any

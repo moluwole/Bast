@@ -94,8 +94,12 @@ A notification is a subclass of `Notification` with these class attributes and m
 | `to_in_app(user)` | Returns an `InAppContent` (title of at most 255 characters, optional `body`, and `data`). Required when `channels` lists `"in_app"`. |
 
 `to_mail` and `to_in_app` may be `async`. They run once for each recipient, with that recipient's `User`.
-`data` is a JSON object of at most 16 KiB and at most 32 levels of nesting that the client can use, such as an id to link to; it is copied
-when the content is built.
+
+`data` is a JSON object the client can use, such as an id to link to. It holds at most 16 KiB of JSON, nested
+at most 32 levels deep. Its integers must fit in 64 bits (-2^63 to 2^63 - 1): bigger ones cannot be sent back
+to the client. It is copied when the content is built. No text may hold a NUL character (`\x00`), which
+PostgreSQL cannot store: not the title, body, subject, `text`, `html` or mailer name, and not a key or a value
+inside `data`. Content that breaks one of these rules is `InvalidInput`.
 
 A class is checked where it is defined, so a mistake stops startup instead of the first send: no channel, an
 unknown or repeated channel, a listed channel without its `to_*` method, or a `kind` over 128 characters is a
@@ -109,6 +113,14 @@ Two rules for class hierarchies:
   `Notification`.
 - `kind` is per class, not inherited. A subclass that does not set its own `kind` gets its own name in snake
   case, not its parent's. Set `kind` in the class body to choose one.
+
+### Content
+
+The in-app fields are stored and returned exactly as written. Bast does not escape or clean them, so a
+client must show the title, body and `data` as text, never as HTML: a title built from what a user typed
+could hold markup. The same goes for mail: `text` is sent as plain text, and anything you put into
+`MailContent.html` is HTML, so escape every value in it that came from a user or a record with
+`html.escape`. The notification `panther create:notification` writes uses `text` only.
 
 ## Sending
 
@@ -125,9 +137,14 @@ Two rules for class hierarchies:
   Each new row emits a `bast.notifications.created` event once the action commits, and the mail goes out
   through [`bast.mail.send`](mail.md#sending), so it follows the same rules: after the commit, and queued
   as a job when `jobs` is on.
-- Outside any context, `notify` opens one of its own as the system actor `notifications`, in no
-  organization, and commits it.
+- Outside any context, `notify` opens one of its own as the system actor `notifications`, in the
+  organization it sends in (none by default, see [Organizations](#organizations)), and commits it.
 - A read-only context cannot send an in-app notification (it writes): `ConfigurationError`.
+
+`notify` trusts its recipients: it sends to whichever users you pass, whoever is calling. When the ids come from
+a request, check them first, and pass only users the caller may reach, such as the members of
+`ctx.organization_id`. The `InvalidInput` for an unknown id names the ids, so you can debug it: do not pass
+its message back to a client that sent those ids, or it learns which ids are users.
 
 ### Mail
 
@@ -177,22 +194,24 @@ with the same snake_case keys as REST (`next_before`, `created_at`), as [`jobSta
   "items": [
     {
       "id": 41,
+      "organization_id": null,
       "kind": "invoice_paid",
       "title": "Invoice 1042 paid",
       "body": null,
       "data": {"invoice_id": 7},
       "read": false,
       "read_at": null,
-      "created_at": "2026-12-07T09:30:00"
+      "created_at": "2026-12-07T09:30:00.123456Z"
     }
   ],
   "next_before": null
 }
 ```
 
-The list is newest first. `next_before` is the cursor of the next page: pass it as `before` to get older
-notifications, and stop when it is `null`. A `limit` outside 1 to 100 is a `422` (`validation_error` in
-GraphQL).
+The list is newest first. `organization_id` is the organization a notification was sent in, `null` for a
+personal one. `next_before` is the cursor of the next page: pass it as `before` to get older
+notifications, and stop when it is `null`. A `limit` outside 1 to 100, or a `before` or `notification_id`
+outside 1 to 2^63 - 1, is a `422` (`validation_error` in GraphQL).
 
 === "REST"
 
@@ -208,8 +227,12 @@ GraphQL).
     ```
 
 ```json
-{"count": 3}
+{"count": 3, "latest_id": 41}
 ```
+
+`count` is the number of unread notifications. `latest_id` is the id of the newest notification the caller
+can see, read or not (`null` when there is none): it changes when one arrives even if the count does not
+(the user read one and a new one came in).
 
 === "REST"
 
@@ -245,19 +268,51 @@ There is no push (see [Live updates](#live-updates)). A client keeps its badge c
 
 1. Call the unread count when the app loads, whenever the window regains focus, and about every 30 seconds
    while it is visible.
-2. Fetch the list only when the count differs from the last one you saw, or when the user opens the panel.
+2. Fetch the list only when `count` or `latest_id` differs from the last one you saw, or when the user opens
+   the panel.
 3. Mark a notification read when the user opens it, and use `read-all` for a "mark all read" button.
 
-The count is one indexed query, which is why it is the one to poll.
+The count is one statement that reads two indexes: an index of each user's unread notifications for `count`,
+and one of each user's notifications by id for `latest_id`. Neither reads the user's read notifications one
+by one, which is why it is the one to poll.
 
 ## Organizations
 
-With `organizations` on, an in-app row records the organization of the context it was sent in (none when
-sent outside any organization, such as from a scheduled job). The list, the count and both mark actions then
-show a request only the rows of the organization it acts in (the `X-Organization` header, see
-[Organizations](organizations.md)) plus the personal ones, sent in no organization. A request that names no
-organization sees only the personal ones. A row outside that set is `404`, like a missing id. A user who has
-left the organization is refused when the request names it.
+With `organizations` on, each in-app row records the organization it was sent in. By default that is the
+organization of the context `notify` runs in: the request's organization inside an action, none outside any
+organization. Pass `organization=` to choose:
+
+```python
+await notify(user, InvoicePaid(invoice.number, invoice.id))                     # the context's organization
+await notify(user, PasswordChanged(), organization=None)                        # personal: no organization
+await notify(user, InvoicePaid(invoice.number, invoice.id), organization=org_id)  # that organization
+```
+
+An organization id may differ from the context's. A notification sent in an organization goes only to its
+members: if any recipient of an in-app notification is not a member, `notify` sends nothing and raises
+`InvalidInput` naming them, and says that `organization=None` sends a personal notification. It never quietly
+sends a personal one instead. A notification with only the `mail` channel writes no row and is not checked.
+Without the `organizations` feature an organization id is a `ConfigurationError`.
+
+Send a notification about one organization in that organization, not as a personal one, so it shows only
+where it belongs. An action and a [scheduled job](scheduling.md) with `per_organization` already run in it,
+so the default is right. Code that runs in no organization, such as a plain [event handler](events.md) or a
+scheduled job without one, passes the organization:
+
+```python
+@on("invoices.paid")
+async def tell_owner(payload: dict) -> None:
+    await notify(
+        payload["owner_id"],
+        InvoicePaid(payload["number"], payload["invoice_id"]),
+        organization=payload["organization_id"],
+    )
+```
+
+The list, the count and both mark actions show a request only the rows of the organization it acts in (the
+`X-Organization` header, see [Organizations](organizations.md)) plus the personal ones. A request that names
+no organization sees only the personal ones. A row outside that set is `404`, like a missing id. A user who
+has left the organization is refused when the request names it.
 
 Mail is not scoped: it goes to the user's address whatever organization sent it.
 
@@ -287,8 +342,10 @@ async def push(payload: dict) -> None:
     ...  # tell the user's open connections to poll now
 ```
 
-As with every plain handler, it runs in the process that ran the action and is lost if that process stops
-first; a client that polls still catches up.
+Bast imports a handler only from a module it loads: list `handlers` in `Bast(modules=[...])` (`modules=["models",
+"policies", "actions", "notifications", "handlers"]`), or put the handler in a package already listed there
+([Events](events.md)). As with every plain handler, it runs in the process that ran the action
+and is lost if that process stops first; a client that polls still catches up.
 
 ## What it does not do
 
@@ -298,6 +355,33 @@ first; a client that polls still catches up.
   notification; remove old rows with a [scheduled job](scheduling.md) of your own.
 - The in-app actions are not [MCP](mcp.md) tools.
 - Mail is not batched or digested: one message per recipient per notification.
+- On a database that enforces foreign keys, a user or an organization that has notifications cannot be
+  deleted: the rows refer to it. Delete its notifications first.
+
+## If your app already has a `Notification` model
+
+The in-app actions take the REST path `/api/notifications` and the GraphQL names `notifications`,
+`notificationsUnreadCount`, `markNotificationRead` and `markAllNotificationsRead`. A model of your own named
+`Notification` that is exposed (`Meta.expose`) is served under the same names, so turning the feature on stops
+startup with a `ConfigurationError` naming the clash, such as:
+
+```text
+ConfigurationError: GraphQL field name clash: Query.notifications (list_notifications and notifications)
+```
+
+Either stop exposing your model (drop `expose`), or give it another public name and keep its table:
+
+```python
+class Notification(Model):
+    ...
+
+    class Meta:
+        expose = ["list", "get"]
+        plural = "app_notifications"   # its paths, GraphQL names and policies (app_notifications.list, ...)
+        table = "notifications"        # the table it already has
+```
+
+Renaming it changes its paths and policy names, so update its clients and policies too.
 
 ## Test it
 

@@ -69,6 +69,13 @@ notes/
 │   └── __init__.py     your actions (API operations) go here
 ├── policies/
 │   └── __init__.py     your policies (who may do what) go here
+├── notifications/
+│   └── __init__.py     your notifications (mail and in-app) go here
+├── tests/
+│   ├── __init__.py
+│   ├── conftest.py     test setup: a fresh app and a `client` for each test
+│   └── test_health.py  a first test
+├── pytest.ini
 ├── .env                settings and secrets for this machine; never commit it
 ├── .env.example        every setting, documented; commit it
 └── .gitignore
@@ -80,12 +87,19 @@ notes/
 """The application: `panther run` serves `app`.
 
 Features (database, auth, ...) are chosen in config/app.py. Every .py file in the packages listed
-below is imported at start-up, so models, policies and actions you add there need no registration.
+below is imported at start-up, so models, policies, actions and notifications you add there need no
+registration.
 """
 
-from bast import Bast
+from bast import Bast, Settings
 
-app = Bast(modules=["models", "policies", "actions"])
+
+def create_app(settings: Settings | None = None) -> Bast:
+    """The app. `settings` default to the environment and .env; tests pass their own."""
+    return Bast(modules=["models", "policies", "actions", "notifications"], settings=settings)
+
+
+app = create_app()
 ```
 
 This is the whole application. `Bast(modules=[...])` imports each package you list, **and every
@@ -96,9 +110,9 @@ so does a function decorated with `@policy`, `@scope` or `@bast.on`. That is why
 routes file and no registry to keep up to date: drop `actions/archive_note.py` into `actions/` and it is served at the next start.
 
 The other side of that rule: code in a module **outside** those packages is never imported, so
-anything it defines is silently missing. Keep models, actions, policies and event handlers inside
-the three packages, or add your own package to the list (`modules=["models", "policies", "actions",
-"events"]`).
+anything it defines is silently missing. Keep models, actions, policies, notifications and event
+handlers inside the four packages, or add your own package to the list (`modules=["models", "policies",
+"actions", "notifications", "events"]`).
 
 `panther run` serves `app:app` by default: the `app` object in `app.py`, found from the directory
 you run it in. To serve another object, set `APP_MODULE=module:attr` or pass `--app` *before* the
@@ -148,6 +162,17 @@ A policy is a named rule that answers "may this caller do this, to this record?"
 names one, and so does every model operation you expose. If a name has no policy behind it, the
 app refuses to start. See [Policies](policies.md).
 
+### `notifications/`
+
+A notification is a class that says what a user is told, by mail and in the app's in-app list. It needs the
+`notifications` feature; `panther create:notification NAME` writes one here. See
+[Notifications](features/notifications.md).
+
+### `tests/` and `pytest.ini`
+
+A first test and the setup that gives every test a fresh app with a throwaway database. See
+[Testing](testing/index.md).
+
 ### `.env`, `.env.example` and `.gitignore`
 
 Settings are plain environment variables: `DATABASE_URL`, `APP_KEY` and so on. When the app starts,
@@ -177,7 +202,8 @@ Some files are created by the command that first needs them:
 | `actions/<name>.py`, `policies/<name>.py` | `panther create:action NAME` | a new action and its policy |
 | `models/<name>.py` | `panther create:model NAME` | a new model |
 | `policies/<name>.py` | `panther create:policy NAME` | a new policy |
-| `mailers/`, `tests/` | `panther create:mailer NAME` | a custom mail transport and its test |
+| `notifications/<name>.py` | `panther create:notification NAME` | a new notification |
+| `mailers/`, `tests/test_<name>_mailer.py` | `panther create:mailer NAME` | a custom mail transport and its test |
 
 None of the `create:*` commands ever overwrites a file. If the file exists, they say so and write
 nothing.

@@ -2,7 +2,8 @@
 
 The page's titled blocks (the notification, the action, the event handler) are written into a project with a
 small `Invoice` model, the app is built in a fresh interpreter, and the action is called over REST: it must
-write the in-app row, send the mail and reach the handler.
+write the in-app row, send the mail and reach the handler. The handler module is loaded the way the page says,
+by listing it in `Bast(modules=[...])`.
 """
 
 import json
@@ -38,11 +39,10 @@ def invoices_mark_paid(actor: Actor, record: Any | None = None) -> bool:
 '''
 
 APP = '''
-import handlers  # noqa: F401  (registers the page's @on handler)
 from bast import Bast, Settings
 
 app = Bast(
-    modules=["models", "policies", "actions", "notifications"],
+    modules=["models", "policies", "actions", "notifications", "handlers"],
     features=["database", "auth", "notifications", "mail"],
     settings=Settings(database_url="sqlite+aiosqlite:///docs.db", app_key="docs-notifications-key-at-least-32-bytes!!", mail_mailer="memory"),
 )
@@ -52,6 +52,7 @@ RUN = '''
 import asyncio, json, httpx
 from bast import context
 from bast._context import system
+from bast.hooks import get_hooks
 from bast.auth import User, hash_password, issue_access_token
 from bast.models import registry
 from bast.notifications.models import InAppNotification
@@ -74,7 +75,8 @@ async def main():
         headers = {"Authorization": f"Bearer {issue_access_token(ids[0])}"}
         sent = await client.post(f"/api/invoices/{ids[1]}/mark-paid", json={}, headers=headers)
         listed = await client.post("/api/notifications", json={}, headers=headers)
-    print(json.dumps([[sent.status_code, sent.text], listed.json(), handlers.seen]))
+    mailed = [[list(message.to), message.subject] for message, _ in get_hooks().mail.get().transport.sent]
+    print(json.dumps([[sent.status_code, sent.text], listed.json(), handlers.seen, mailed]))
 
 
 asyncio.run(main())
@@ -94,9 +96,10 @@ def test_the_notifications_page_examples_run_as_written(tmp_path: Path) -> None:
         (tmp_path / name).write_text(body, encoding="utf-8")
     result = subprocess.run([sys.executable, "run.py"], capture_output=True, text=True, cwd=tmp_path, timeout=120)
     assert result.returncode == 0, result.stderr
-    status, page, seen = json.loads(result.stdout.strip().splitlines()[-1])
+    status, page, seen, mailed = json.loads(result.stdout.strip().splitlines()[-1])
     assert status[0] == 200, status
     assert [(item["kind"], item["title"], item["data"]) for item in page["items"]] == [
         ("invoice_paid", "Invoice 1042 paid", {"invoice_id": 1})
     ]
     assert [(event["kind"], event["user_id"]) for event in seen] == [("invoice_paid", 1)]
+    assert mailed == [[["ada@example.com"], "Invoice 1042 paid"]]

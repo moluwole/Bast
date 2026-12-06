@@ -67,9 +67,9 @@ def queue_driver(request: pytest.FixtureRequest) -> str:
 
 @pytest.fixture
 async def build(tmp_path: Path, fresh_process: None, clock: Clock, queue_driver: str) -> AsyncIterator[Build]:
-    """Build the job shop with `features` (database, auth, audit and jobs by default; None: those of
-    `config_package`), reading its schedule from `config_package` when one is given, and its
-    tables, on `queue_driver`; the jobs runtime and its queue run on `clock`."""
+    """Build the job shop (and any further app `modules`) with `features` (database, auth, audit and
+    jobs by default; None: those of `config_package`), reading its schedule from `config_package`
+    when one is given, and its tables, on `queue_driver`; the jobs runtime and its queue run on `clock`."""
     apps: list[Bast] = []
     redis_url = os.environ.get("TEST_REDIS_URL") if queue_driver == "redis" else None
 
@@ -78,12 +78,15 @@ async def build(tmp_path: Path, fresh_process: None, clock: Clock, queue_driver:
         *,
         app_key: SecretStr | None = SECRET,
         config_package: str | None = None,
+        modules: Iterable[str] = (),
         **settings: Any,
     ) -> Bast:
-        sys.modules.pop(APP_MODULE, None)
+        extra = list(modules)
+        for name in (APP_MODULE, *extra):
+            sys.modules.pop(name, None)
         url = os.environ.get("TEST_DATABASE_URL") or f"sqlite+aiosqlite:///{tmp_path}/jobs.db"
         app = Bast(
-            modules=[APP_MODULE],
+            modules=[APP_MODULE, *extra],
             features=features,
             config_package=config_package,
             settings=Settings(

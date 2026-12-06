@@ -41,7 +41,7 @@ See [the database feature](../features/database.md).
 ## Files
 
 - [Upload and download files](files.md): signed links on the local disk.
-- [Use S3, Spaces or MinIO](s3.md): the same links on an S3-compatible service, and testing with MinIO.
+- [Use S3, Spaces or MinIO](s3.md): the same links on an S3-compatible service, and testing with SeaweedFS.
 
 ## Operations
 

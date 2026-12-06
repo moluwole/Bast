@@ -90,6 +90,8 @@ class RequestCounts:
     transactions: int = 0
     """BEGINs (the engine's `begin` event): one per transaction started on a connection."""
     statements: int = 0
+    by_label: dict[str, int] = field(default_factory=lambda: {})
+    """Statements per label of the active context (`"-"` when none is active)."""
 
 
 @contextmanager
@@ -107,6 +109,11 @@ def count_request_queries(engine: AsyncEngine) -> Generator[RequestCounts]:
 
     def on_statement(*_: Any) -> None:
         counts.statements += 1
+        try:
+            label = current_context().label
+        except MissingContextError:
+            label = "-"
+        counts.by_label[label] = counts.by_label.get(label, 0) + 1
 
     event.listen(pool, "checkout", on_checkout)
     event.listen(sync_engine, "begin", on_begin)

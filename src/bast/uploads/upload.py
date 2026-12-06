@@ -50,6 +50,8 @@ REFERENCE_DESCRIPTION: Final = (
 CHANGED: Final = "The upload changed after it was checked"
 INVALID_REFERENCE: Final = "The upload reference is not valid"
 """The one message for every bad reference (the uniform refusal)."""
+DEFAULT_MAX_FILES: Final = 20
+"""The most files a `list[Upload]` parameter takes when its `Accept` sets no `max_files`."""
 JOB_CONTEXT: Final = "bast_job"
 """The pydantic validation-context key only the job runner sets: it allows the stored form."""
 
@@ -75,13 +77,15 @@ class SpooledPart:
 
 @dataclass(frozen=True, init=False)
 class Accept:
-    """The rules on an `Upload` parameter: the content types it accepts (any, when none is given)
-    and the most bytes it may have (no limit of its own, when None)."""
+    """The rules on an `Upload` parameter: the content types it accepts (any, when none is given),
+    the most bytes it may have (no limit of its own, when None) and, for a `list[Upload]` only, the
+    most files it takes (`DEFAULT_MAX_FILES`, when None)."""
 
     content_types: tuple[str, ...]
     max_bytes: int | None
+    max_files: int | None
 
-    def __init__(self, *content_types: str, max_bytes: int | None = None) -> None:
+    def __init__(self, *content_types: str, max_bytes: int | None = None, max_files: int | None = None) -> None:
         from bast.storage.base import check_content_type
 
         for content_type in content_types:
@@ -93,8 +97,11 @@ class Accept:
                 ) from None
         if max_bytes is not None and (type(max_bytes) is not int or max_bytes < 1):
             raise ConfigurationError(f"Accept: max_bytes must be a positive int or None, got {max_bytes!r}")
+        if max_files is not None and (type(max_files) is not int or max_files < 1):
+            raise ConfigurationError(f"Accept: max_files must be a positive int or None, got {max_files!r}")
         object.__setattr__(self, "content_types", tuple(content_types))
         object.__setattr__(self, "max_bytes", max_bytes)
+        object.__setattr__(self, "max_files", max_files)
 
 
 @dataclass(frozen=True)
@@ -107,6 +114,8 @@ class UploadParam:
     optional: bool
     """`Upload | None`, defaulting to None."""
     accept: Accept | None
+    max_files: int | None = None
+    """For `list[Upload]`: the most files it takes (its input field's `max_length`); None otherwise."""
 
 
 # --- the input-model field ----------------------------------------------------------------------------
@@ -228,7 +237,10 @@ class Upload:
             offset = 0
             while True:
                 async with lock:
-                    chunk = await asyncio.to_thread(read_at, offset, chunk_size)
+                    if getattr(part.file, "_rolled", True):  # on disk: read in a thread
+                        chunk = await asyncio.to_thread(read_at, offset, chunk_size)
+                    else:  # still in memory: no I/O, so no thread hop
+                        chunk = read_at(offset, chunk_size)
                 if not chunk:
                     return
                 offset += len(chunk)

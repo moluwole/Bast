@@ -16,6 +16,7 @@ Then, for all three, the parameter's `Accept` rules. Every failure is `InvalidIn
 details={<field>: message})`; no message names a reference, a path or a disk.
 """
 
+import asyncio
 from typing import TYPE_CHECKING, Any, Final, cast
 
 from bast.errors import InvalidInput
@@ -33,6 +34,9 @@ if TYPE_CHECKING:
 NOT_ARRIVED: Final = "The upload has not arrived"
 STORED_REFUSED: Final = "The upload is not available to this job"
 """The one message for every refused stored form (a job's upload), whatever the reason."""
+RESOLVE_CONCURRENCY: Final = 8
+"""The most files of one `list[Upload]` checked at once (each check may be a storage round trip, an
+S3 HEAD, made while the request's database connection is held)."""
 TOO_LARGE: Final = "The upload is too large"
 NOT_ACCEPTED: Final = "The upload's content type is not accepted"
 
@@ -45,8 +49,9 @@ class _Refused(Exception):
 
 async def resolve_uploads(spec: "ActionSpec", values: dict[str, Any], ctx: "Context", *, job: bool) -> dict[str, Any]:
     """`values` with each upload parameter's value replaced by its `Upload` (a list of them for
-    `list[Upload]`; None stays None). `job`: the values came from a job envelope, so the stored form
-    is allowed. InvalidInput on the first value refused."""
+    `list[Upload]`, checked `RESOLVE_CONCURRENCY` at a time; None stays None). `job`: the values
+    came from a job envelope, so the stored form is allowed. InvalidInput on the first value
+    refused, in input order, whichever check ended first."""
     if not spec.upload_params:
         return values
     resolved = dict(values)
@@ -54,13 +59,49 @@ async def resolve_uploads(spec: "ActionSpec", values: dict[str, Any], ctx: "Cont
         value = values.get(name)
         try:
             if param.many:
-                items: list[Any] = list(value or [])
-                resolved[name] = [await _resolve(item, param, ctx, job=job) for item in items]
+                resolved[name] = await _resolve_many(list(value or []), param, ctx, job=job)
             elif value is not None:
                 resolved[name] = await _resolve(value, param, ctx, job=job)
         except _Refused as refused:
             raise InvalidInput(refused.message, details={name: refused.message}) from None
     return resolved
+
+
+async def _resolve_many(items: list[Any], param: UploadParam, ctx: "Context", *, job: bool) -> list[Upload]:
+    """The `Upload` of each of `items`, in order, checked `RESOLVE_CONCURRENCY` at a time (in the
+    caller's context: each task copies it). The error raised is the first item's in list order, as
+    if checked one by one: when item `i` fails, the checks of the items after it are cancelled,
+    and those before it still run to the end. No check outlives the call."""
+    if len(items) <= 1:
+        return [await _resolve(item, param, ctx, job=job) for item in items]
+    slots = asyncio.Semaphore(RESOLVE_CONCURRENCY)  # fair: earlier items get a slot first
+
+    async def one(item: Any) -> Upload:
+        async with slots:
+            return await _resolve(item, param, ctx, job=job)
+
+    tasks = [asyncio.create_task(one(item)) for item in items]
+    index = {task: position for position, task in enumerate(tasks)}
+    first_failed: int | None = None
+    try:
+        pending: set[asyncio.Task[Upload]] = set(tasks)
+        while pending:
+            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_EXCEPTION)
+            failed = [index[task] for task in done if not task.cancelled() and task.exception() is not None]
+            if failed:
+                first_failed = min([*failed, *([] if first_failed is None else [first_failed])])
+                for task in tasks[first_failed + 1 :]:
+                    task.cancel()
+                pending = {task for task in pending if index[task] < first_failed}
+    finally:
+        for task in tasks:
+            task.cancel()  # a no-op for a finished task
+        await asyncio.gather(*tasks, return_exceptions=True)
+    if first_failed is not None:
+        error = tasks[first_failed].exception()
+        assert error is not None
+        raise error
+    return [task.result() for task in tasks]
 
 
 def audit_forms(spec: "ActionSpec", resolved: dict[str, Any]) -> dict[str, Any]:

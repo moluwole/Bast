@@ -17,7 +17,8 @@ both doors share: the GraphQL door uses `too_large`, `check_length`, `not_sent`,
 - A non-file part is a form field: kept as the string sent for a `text_fields` name (a `str` or
   `str | None` parameter), else its value parsed as JSON when it parses, else kept as the
   string. A part named `_json` holding a JSON object is the base input, and the other fields are
-  merged over it. A field sent twice, or both in `_json` and as a part, is `InvalidInput`.
+  merged over it. A field sent twice, or both in `_json` and as a part, is `InvalidInput`; so is
+  one over `MAX_FIELD_BYTES` (it is decoded as JSON, which takes many times its size).
 
 On any error the spools made so far are closed before it is raised; on success the caller closes
 them (`SpooledPart.file`) when the request ends. No message names a file or a path.
@@ -43,6 +44,11 @@ if TYPE_CHECKING:
 
 SPOOL_MEMORY_BYTES: Final = 1024 * 1024
 """A spooled file part stays in memory up to this many bytes, then moves to a temp file on disk."""
+MAX_FIELD_BYTES: Final = 1024 * 1024
+"""The most bytes a form field (a part that is not a file, `_json` included) may have."""
+FLUSH_BYTES: Final = 256 * 1024
+"""File data bound for a spool on disk is held until this much has arrived, then written in one
+thread hop (a hop per chunk would cost more than the write)."""
 MAX_PARTS: Final = 1000
 """The most parts one multipart body may have."""
 BASE_FIELD: Final = "_json"
@@ -156,6 +162,10 @@ class _Collector:
 
     def on_part_data(self, data: bytes, start: int, end: int) -> None:
         if self._part is None:
+            if len(self._data) + end - start > MAX_FIELD_BYTES:  # decoded as JSON later: bounded here
+                raise InvalidInput(
+                    f"{self._name!r} is larger than {MAX_FIELD_BYTES} bytes", details={self._name: "Too large"}
+                )
             self._data += data[start:end]
         else:
             self._part.size += end - start
@@ -267,14 +277,36 @@ def _value(text: str) -> Any:
         return text
 
 
-async def _flush(collector: _Collector) -> None:
-    """Write the file data the parser gave; a spool past its memory size writes in a thread."""
-    for part, data in collector.pending:
-        if part.size > SPOOL_MEMORY_BYTES:
-            await asyncio.to_thread(part.file.write, data)
+async def _flush(collector: _Collector, *, final: bool = False) -> None:
+    """Write the file data the parser gave. While every part it is for still fits in memory, it is
+    written at once (no disk I/O); data bound for a spool on disk is held until `FLUSH_BYTES` have
+    arrived (or the body has ended: `final`), then written in one thread hop."""
+    pending = collector.pending
+    if not pending:
+        return
+    if all(part.size <= SPOOL_MEMORY_BYTES for part, _ in pending):
+        _write(pending)
+    elif final or sum(len(data) for _, data in pending) >= FLUSH_BYTES:
+        await asyncio.to_thread(_write, _coalesced(pending))
+    else:
+        return
+    pending.clear()
+
+
+def _write(writes: list[tuple[SpooledPart, bytes]]) -> None:
+    for part, data in writes:
+        part.file.write(data)
+
+
+def _coalesced(writes: list[tuple[SpooledPart, bytes]]) -> list[tuple[SpooledPart, bytes]]:
+    """`writes` with each run of data for the same part joined into one write, in order."""
+    joined: list[tuple[SpooledPart, list[bytes]]] = []
+    for part, data in writes:
+        if joined and joined[-1][0] is part:
+            joined[-1][1].append(data)
         else:
-            part.file.write(data)
-    collector.pending.clear()
+            joined.append((part, [data]))
+    return [(part, b"".join(chunks)) for part, chunks in joined]
 
 
 async def parse_multipart(
@@ -322,6 +354,7 @@ async def parse_multipart(
                 parser.write(chunk)
                 await _flush(collector)
             parser.finalize()
+            await _flush(collector, final=True)
         except FormParserError:  # malformed, or a boundary too long
             raise InvalidInput(NOT_MULTIPART) from None
         if not collector.ended:

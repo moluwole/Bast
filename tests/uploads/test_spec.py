@@ -12,7 +12,7 @@ from bast import Action, Context
 from bast.actions import spec_for
 from bast.errors import ConfigurationError
 from bast.uploads import Accept, Upload
-from bast.uploads.upload import SpooledPart, UploadParam
+from bast.uploads.upload import DEFAULT_MAX_FILES, SpooledPart, UploadParam
 
 
 class ImportCsv(Action):
@@ -80,7 +80,7 @@ def test_list_and_optional_forms() -> None:
             return None
 
     spec = spec_for(Attach)
-    assert spec.upload_params["files"] == UploadParam(name="files", many=True, optional=False, accept=None)
+    assert spec.upload_params["files"] == UploadParam(name="files", many=True, optional=False, accept=None, max_files=20)
     assert spec.upload_params["cover"] == UploadParam(name="cover", many=False, optional=True, accept=None)
     model = spec.input_model
     assert model.model_validate({"files": ["v1.a.b", part()]}).model_dump(mode="json") == {
@@ -263,6 +263,51 @@ def test_accept_shape() -> None:
 def test_accept_bad_max_bytes_refused(bad: dict[str, Any]) -> None:
     with pytest.raises(ConfigurationError, match="max_bytes"):
         Accept("text/csv", **bad)
+
+
+@pytest.mark.parametrize("bad", [0, -1, True, 1.5, "3"])
+def test_accept_bad_max_files_refused(bad: Any) -> None:
+    with pytest.raises(ConfigurationError, match="max_files"):
+        Accept(max_files=bad)
+
+
+def test_max_files_on_a_single_upload_refused() -> None:
+    with pytest.raises(ConfigurationError, match=r"Accept\(max_files=\.\.\.\) applies only to list\[Upload\]"):
+
+        class Attach(Action):  # pyright: ignore[reportUnusedClass]
+            """Attach."""
+
+            policy = "public"
+
+            async def handle(self, ctx: Context, file: Annotated[Upload, Accept(max_files=3)]) -> None:
+                return None
+
+
+def test_list_upload_has_a_file_count_limit() -> None:
+    class Attach(Action):
+        """Attach."""
+
+        policy = "public"
+
+        async def handle(
+            self, ctx: Context, files: list[Upload], few: Annotated[list[Upload], Accept(max_files=3)]
+        ) -> None:
+            return None
+
+    spec = spec_for(Attach)
+    assert Accept().max_files is None and Accept(max_files=3).max_files == 3
+    assert (spec.upload_params["files"].max_files, spec.upload_params["few"].max_files) == (DEFAULT_MAX_FILES, 3)
+    assert DEFAULT_MAX_FILES == 20
+    model = spec.input_model
+    model.model_validate({"files": ["r"] * 20, "few": ["r"] * 3})
+    with pytest.raises(ValidationError) as caught:
+        model.model_validate({"files": ["r"] * 21, "few": ["r"] * 4})
+    assert sorted((error["loc"], error["type"]) for error in caught.value.errors()) == [
+        (("few",), "too_long"),
+        (("files",), "too_long"),
+    ]
+    properties = model.model_json_schema()["properties"]
+    assert (properties["files"]["maxItems"], properties["few"]["maxItems"]) == (20, 3)
 
 
 @pytest.mark.parametrize("bad", ["csv", "text/csv, text/plain", "", "text/\ncsv"])

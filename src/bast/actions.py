@@ -47,7 +47,7 @@ from pydantic.fields import FieldInfo
 from bast._lazy import is_model_class
 from bast._naming import snake_case
 from bast.errors import AUDITED_NAME_LENGTH, ConfigurationError
-from bast.uploads.upload import Accept, Upload, UploadParam, UploadValue
+from bast.uploads.upload import DEFAULT_MAX_FILES, Accept, Upload, UploadParam, UploadValue
 
 if TYPE_CHECKING:
     from bast.models.base import Model
@@ -358,11 +358,19 @@ def _upload_param(name: str, annotation: Any, where: str) -> tuple[UploadParam, 
         raise ConfigurationError(f"{where}: give at most one Accept(...)")
     for item in others:
         _check_upload_metadata(item, where)
+    accept = accepts[0] if accepts else None
+    if accept is not None and accept.max_files is not None and not many:
+        raise ConfigurationError(f"{where}: Accept(max_files=...) applies only to list[Upload]")
     value: Any = UploadValue  # a runtime type expression, built from parts below
     field_type: Any = list[value] if many else value | None if optional else value
+    max_files = None
+    if many:
+        # Refused as invalid input before any file is looked at: each one may cost a disk round trip.
+        max_files = DEFAULT_MAX_FILES if accept is None or accept.max_files is None else accept.max_files
+        field_type = Annotated[field_type, Field(max_length=max_files)]
     if others:
         field_type = Annotated[field_type, *others]
-    return UploadParam(name=name, many=many, optional=optional, accept=accepts[0] if accepts else None), field_type
+    return UploadParam(name=name, many=many, optional=optional, accept=accept, max_files=max_files), field_type
 
 
 _ALIASES: Final = ("alias", "validation_alias", "serialization_alias")

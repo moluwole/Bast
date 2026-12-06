@@ -547,7 +547,8 @@ A parameter may be:
 
 - `Upload`: one file, required.
 - `Upload | None = None`: one file, or none.
-- `list[Upload]`: any number of files, in one parameter.
+- `list[Upload]`: several files, in one parameter: at most 20 unless its `Accept` sets
+  `max_files`.
 
 Each may sit in `Annotated[..., Accept(...)]`, as `Annotated[list[Upload], Accept("text/csv")]`.
 `Upload` cannot sit inside any other type (a model, a dict, `list[Annotated[Upload, ...]]`): that is a
@@ -560,6 +561,10 @@ Each may sit in `Annotated[..., Accept(...)]`, as `Annotated[list[Upload], Accep
   types given, any type is accepted.
 - **`max_bytes`.** The most bytes the file may have. Without it, the limit is the request cap
   (multipart) or the reference's own `max_bytes`.
+- **`max_files`**, for a `list[Upload]` only: the most files it takes, 20 by default. One more is
+  `422 validation_error` (`too_long` on that input), refused before any file is looked at: each file
+  sent by reference costs a round trip to the disk (an S3 `HEAD`). `Accept(max_files=...)` on a single
+  `Upload` is a `ConfigurationError` when the app starts.
 
 The checks run with the input's validation, before the policy. A file that fails one is `422
 validation_error`, with the message `The upload's content type is not accepted` or `The upload is
@@ -587,7 +592,9 @@ to an action as the value of the `Upload` input. It is signed with a key derived
 
 When the action runs, Bast checks the signature and the expiry, that the caller's organization and
 actor are the ones in the reference, that the file has arrived, and that its stored content type and
-size are within what the link allowed. Then the parameter's `Accept` rules apply.
+size are within what the link allowed. Then the parameter's `Accept` rules apply. The files of a
+`list[Upload]` are checked eight at a time; when several are refused, the error is the first refused
+file's, in the order sent.
 
 - **A file that is not there yet** is `422`: `The upload has not arrived`. The client can call again
   once the upload is done.
@@ -631,7 +638,8 @@ In a multipart body:
   An empty file input under a name that is not an `Upload` input is still refused: only an upload
   input takes a file part.
 - **Other parts are form fields.** Each value is decoded as JSON when it parses, else kept as the
-  string sent (`-F skip=2` is the integer `2`). A value for a `str` or `str | None` input is always
+  string sent (`-F skip=2` is the integer `2`). A form field (`_json` included) may be at most 1 MB;
+  a larger one is `422`. A value for a `str` or `str | None` input is always
   kept as the string sent, so `-F sheet=123` stays `"123"`. Only `str` and `str | None` keep the raw
   string; `Literal` and unions such as `str | int` are decoded as JSON first, so `-F mode=1` is the
   integer `1`.

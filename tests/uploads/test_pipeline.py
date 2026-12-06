@@ -331,3 +331,132 @@ async def test_accept_other_media_type_refused(
 ) -> None:
     error = await refused(spec, part(spools, DATA, "text/plain"), via="rest")
     assert "content type" in str(error)
+
+
+async def test_too_many_references_refused_before_any_disk_call(
+    setup: tuple[Disks, Sink], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A list[Upload] takes at most `max_files` items (20 by default): one more is invalid input,
+    # refused by the input model before a single disk is asked about a file.
+    from bast.storage.disks import DiskView
+
+    disks, _ = setup
+    await put(disks)
+    infos: list[str] = []
+    real_info = DiskView.info
+
+    async def counting(self: DiskView, path: str) -> Any:
+        infos.append(path)
+        return await real_info(self, path)
+
+    monkeypatch.setattr(DiskView, "info", counting)
+
+    class Many(Action):
+        """Take several files."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context, files: list[Upload]) -> int:
+            return len(files)
+
+    class Few(Action):
+        """Take two files at most."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context, files: Annotated[list[Upload], Accept(max_files=2)]) -> int:
+            return len(files)
+
+    spec = spec_for(Many)
+    error = await refused_many(spec, [reference()] * 21)
+    assert [(item["loc"], item["type"]) for item in error.details] == [(("files",), "too_long")]
+    assert infos == []
+    error = await refused_many(spec_for(Few), [reference()] * 3)
+    assert [(item["loc"], item["type"]) for item in error.details] == [(("files",), "too_long")]
+    assert infos == []
+    assert await run_action(spec, {"files": [reference()] * 20}, actor=USER, organization_id=1, via="rest") == 20
+    assert len(infos) == 20
+
+
+@dataclass
+class SlowInfo:
+    """`DiskView.info` made slow (an S3 HEAD stands in), counting the calls in flight at once."""
+
+    delay: float = 0.02
+    in_flight: int = 0
+    peak: int = 0
+    cancelled: int = 0
+    paths: list[str] = field(default_factory=lambda: [])
+
+
+@pytest.fixture
+def slow_info(monkeypatch: pytest.MonkeyPatch) -> SlowInfo:
+    import asyncio
+
+    from bast.storage.disks import DiskView
+
+    slow = SlowInfo()
+    real_info = DiskView.info
+
+    async def info(self: DiskView, path: str) -> Any:
+        slow.paths.append(path)
+        slow.in_flight += 1
+        slow.peak = max(slow.peak, slow.in_flight)
+        try:
+            await asyncio.sleep(slow.delay * (5 if path.endswith("slow.csv") else 1))
+            return await real_info(self, path)
+        except asyncio.CancelledError:
+            slow.cancelled += 1
+            raise
+        finally:
+            slow.in_flight -= 1
+
+    monkeypatch.setattr(DiskView, "info", info)
+    return slow
+
+
+def many_spec() -> ActionSpec:
+    class ManyFiles(Action):
+        """Take several files and say their sizes."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context, files: Annotated[list[Upload], Accept(max_files=50)]) -> list[int]:
+            return [file.size for file in files]
+
+    return spec_for(ManyFiles)
+
+
+async def test_list_references_resolve_concurrently_eight_at_a_time(setup: tuple[Disks, Sink], slow_info: SlowInfo) -> None:
+    # One request's references are checked at once, eight at a time: the request's connection is held
+    # for about one round trip per eight files, not one per file.
+    disks, _ = setup
+    for index in range(12):
+        await put(disks, f"org-1/uploads/{index}.csv", b"x" * index)
+    files = [reference(f"org-1/uploads/{index}.csv") for index in range(12)]
+    sizes = await run_action(many_spec(), {"files": files}, actor=USER, organization_id=1, via="rest")
+    assert sizes == list(range(12))  # in the order sent
+    assert slow_info.peak == 8
+    assert slow_info.in_flight == 0
+
+
+async def test_list_refusal_is_the_first_in_order_and_the_rest_are_cancelled(
+    setup: tuple[Disks, Sink], slow_info: SlowInfo
+) -> None:
+    # The refusal is the one of the first refused file in the list, whichever finished first; the
+    # checks still running for later files are cancelled, and none outlives the call.
+    disks, _ = setup
+    await put(disks)
+    await put(disks, "org-1/uploads/slow.csv")
+    gone = reference("org-1/uploads/missing.csv")  # refused after one round trip
+    forged = reference(actor_id="8")  # refused at once, with no round trip
+    later = [reference("org-1/uploads/slow.csv")] * 5  # round trips five times as long: still running
+    spec = many_spec()
+    error = await refused_many(spec, [reference(), gone, forged, *later])
+    assert (str(error), error.details) == (NOT_ARRIVED, {"files": NOT_ARRIVED})
+    assert slow_info.in_flight == 0
+    assert slow_info.cancelled >= 1  # the later files' checks did not run to the end
+
+    error = await refused_many(spec, [reference(), forged, gone])
+    assert (str(error), error.details) == (INVALID, {"files": INVALID})
+    assert slow_info.in_flight == 0

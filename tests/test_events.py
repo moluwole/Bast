@@ -198,3 +198,108 @@ async def test_observer_sees_events_dispatched_by_the_pipeline(database: Databas
     finally:
         stop()
     assert seen == [("test.pinged", {"n": 1})]
+
+
+# --- queued handlers: registration -------------------------------------------------------------
+
+
+def test_queued_handler_registers_a_job_with_defaults() -> None:
+    from bast.actions import spec_for
+    from bast.events import queued_handlers
+
+    @on("order.approved", queued=True)
+    async def send_receipt(ctx: Any, order: Any) -> None: ...
+
+    (qh,) = queued_handlers("order.approved")
+    spec = spec_for(qh.job)
+    assert (spec.name, qh.job.queue, qh.job.retries, qh.job.backoff, qh.job.timeout) == (
+        "event.order.approved.send_receipt",
+        "events",
+        3,
+        5.0,
+        300.0,
+    )
+    assert spec.policy == "events.handle" and spec.internal and "jobs" in spec.requires
+    assert qh.job_name == spec.name and qh.event == "order.approved" and qh.handler is send_receipt
+    assert "order.approved" in (qh.job.__doc__ or "") and "send_receipt" in (qh.job.__doc__ or "")
+
+
+def test_queued_handler_options_and_job_name_override() -> None:
+    from bast.actions import spec_for
+    from bast.events import queued_handlers
+
+    @on("e", queued=True, queue="mail", retries=1, backoff=2.0, timeout=9.0, job_name="receipts")
+    async def h(ctx: Any, payload: Any) -> None: ...
+
+    (qh,) = queued_handlers("e")
+    assert spec_for(qh.job).name == "receipts"
+    assert (qh.job.queue, qh.job.retries, qh.job.backoff, qh.job.timeout) == ("mail", 1, 2.0, 9.0)
+
+
+async def test_queued_handler_is_not_called_in_process_by_dispatch() -> None:
+    seen: list[Any] = []
+
+    @on("e", queued=True)
+    async def h(ctx: Any, payload: Any) -> None:
+        seen.append(payload)
+
+    await dispatch([("e", 1)])
+    assert seen == []
+
+
+@pytest.mark.parametrize("fn_source", ["one", "three"])
+def test_queued_handler_must_take_ctx_and_payload(fn_source: str) -> None:
+    async def one(payload: Any) -> None: ...
+
+    async def three(ctx: Any, payload: Any, extra: Any) -> None: ...
+
+    with pytest.raises(ConfigurationError, match="ctx, payload"):
+        on("e", queued=True)(one if fn_source == "one" else three)
+
+
+def test_queued_handler_must_be_async() -> None:
+    def sync(ctx: Any, payload: Any) -> None: ...
+
+    with pytest.raises(ConfigurationError, match="must be an async function"):
+        on("e", queued=True)(sync)  # pyright: ignore[reportArgumentType]
+
+
+def test_job_options_without_queued_are_refused() -> None:
+    with pytest.raises(ConfigurationError, match="queued=True"):
+        on("e", queue="x")
+    with pytest.raises(ConfigurationError, match="queued=True"):
+        on("e", job_name="x")
+
+
+def test_colliding_job_names_name_the_fix() -> None:
+    from bast.events import queued_handlers
+
+    def make() -> None:
+        @on("e", queued=True)
+        async def same(ctx: Any, payload: Any) -> None: ...
+
+    make()
+    with pytest.raises(ConfigurationError, match="job_name="):
+        make()
+    assert len(queued_handlers("e")) == 1
+
+
+def test_overlong_job_name_is_refused() -> None:
+    with pytest.raises(ConfigurationError, match="job_name="):
+
+        @on("e", queued=True, job_name="x" * 201)
+        async def h(ctx: Any, payload: Any) -> None: ...
+
+
+def test_queued_registry_isolated_between_tests_a() -> None:
+    @on("qleak", queued=True)
+    async def h(ctx: Any, payload: Any) -> None: ...
+
+
+def test_queued_registry_isolated_between_tests_b() -> None:
+    from bast.events import queued_handlers
+
+    assert queued_handlers("qleak") == []
+    # the same name registers again: the action registry was restored too
+    @on("qleak", queued=True)
+    async def h(ctx: Any, payload: Any) -> None: ...

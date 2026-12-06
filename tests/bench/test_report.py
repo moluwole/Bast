@@ -243,9 +243,8 @@ def test_provisional_baseline_still_fails_on_a_rise_in_non_2xx(
     assert "not 2xx" in capsys.readouterr().out
 
 
-
 def job_runs(*rates: float) -> dict[str, Any]:
-    return {"runs": [{"jobs_per_s": rate, "jobs": 10_000, "seconds": 10_000 / rate} for rate in rates]}
+    return {"runs": [{"jobs_per_s": rate, "jobs": 10_000, "seconds": 10_000 / rate if rate else 0.0} for rate in rates]}
 
 
 def with_jobs(data: dict[str, Any]) -> dict[str, Any]:
@@ -260,9 +259,7 @@ def with_jobs(data: dict[str, Any]) -> dict[str, Any]:
 def test_render_jobs_table() -> None:
     lines = report.render(with_jobs(fixture())).splitlines()
     header = next(line for line in lines if "jobs/s" in line and line.startswith("| workers"))
-    assert header == (
-        "| workers | Bast jobs/s | FastAPI + Celery jobs/s | ratio | Bast ahead |"
-    )
+    assert header == "| workers | Bast jobs/s | FastAPI + Celery jobs/s | ratio | Bast ahead |"
     one = next(line for line in lines if line.startswith("| 1 |"))
     four = next(line for line in lines if line.startswith("| 4 |"))
     assert [c.strip() for c in one.strip("|").split("|")] == ["1", "150", "75", "2.00", "yes"]
@@ -271,6 +268,13 @@ def test_render_jobs_table() -> None:
     assert "panther worker --concurrency N" in text
     assert "celery -A bench.ladder.celery_app:celery worker" in text
     assert "--pool solo" in text and "--pool threads --concurrency 4" in text
+
+
+def test_render_jobs_table_survives_a_zero_rival() -> None:
+    data = with_jobs(fixture())
+    data["jobs"]["concurrency 1"]["fastapi"] = job_runs(0.0)
+    row = next(line for line in report.render(data).splitlines() if line.startswith("| 1 |"))
+    assert [c.strip() for c in row.strip("|").split("|")] == ["1", "150", "0", "n/a", "no"]
 
 
 def test_render_without_jobs_has_no_jobs_table() -> None:

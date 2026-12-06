@@ -70,7 +70,8 @@ def _jobs_lines(jobs: Json) -> list[str]:
     ]
     for label, apps in sorted(jobs.items(), key=lambda item: _workers(item[0])):
         bast, rival = _jobs_rate(apps["bast"]), _jobs_rate(apps["fastapi"])
-        cells = [str(_workers(label)), f"{bast:,.0f}", f"{rival:,.0f}", f"{bast / rival:.2f}", "yes" if bast > rival else "no"]
+        ratio = f"{bast / rival:.2f}" if rival else "n/a"
+        cells = [str(_workers(label)), f"{bast:,.0f}", f"{rival:,.0f}", ratio, "yes" if rival and bast > rival else "no"]
         lines.append("| " + " | ".join(cells) + " |")
     lines += [
         "",

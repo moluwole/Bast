@@ -151,9 +151,11 @@ These bound the shape of a query, not its cost.
 - `GRAPHQL_MAX_ROOT_FIELDS` (20): an operation with more root fields is refused before anything runs
   ([doors](doors.md#limits)).
 
-Each relation field is loaded through `Model.related()` in a context of its own, parent by parent. The
-GraphQL door contains no dataloader, so a query that selects a relation on every item of a list loads it
-once per item. The relation-load limit is the cap on that. This was not measured.
+Relation fields are loaded in batches. Within one root field, a relation selected on every item of a
+list is read with one query per level (more only when the keys exceed one chunk of 500), not one per
+item. The relation-load limit still counts relation fields resolved, not queries. Loaders are per root
+field and keep no cache. Relation loads run one at a time within a request. The batching was not
+benchmarked.
 
 ## Granian
 

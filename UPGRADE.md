@@ -22,7 +22,8 @@ request (any method but `GET`, `HEAD` and `OPTIONS`) to `/api`, any path under `
 (with `storage`) any path under `/storage/` that a browser marks as sent from another origin, including
 a sibling subdomain of the same site, and that carries no `Authorization` or `X-API-Key` header.
 Before, such a request reached the action: a plain HTML form on another origin that posts to a public
-action, or a `fetch` with `mode: "no-cors"`. It now gets a `403` with the message `Cross-site request refused`, and no action runs.
+action, or a `fetch` with `mode: "no-cors"`. It now gets a `403` with the message
+`Cross-site request refused`, and no action runs.
 
 Servers, CLIs, AI clients and callers that send a bearer token or an API key are unaffected, and so are
 pages on the app's own origin with `APP_URL` set to that origin (an older browser that sends no

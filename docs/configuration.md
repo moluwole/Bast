@@ -203,7 +203,7 @@ Closed by default. The list settings take a comma-separated value or a JSON list
 | `UPLOAD_REFERENCE_LIFETIME` | `86400` | Seconds an upload reference stays valid (24 hours), from `60` to `604800` (7 days); never shorter than its link's own lifetime |
 | `GRAPHQL_MAX_DEPTH` | `10` | Deepest selection nesting a GraphQL query may have |
 | `GRAPHQL_MAX_ROOT_FIELDS` | `20` | Most root fields (aliases and root fragments included) in one GraphQL operation |
-| `GRAPHQL_MAX_RELATION_LOADS` | `2000` | Most relation fields one GraphQL request may load |
+| `GRAPHQL_MAX_RELATION_LOADS` | `2000` | Most relation fields one GraphQL request may resolve (batching does not change the count) |
 | `GRAPHQL_IDE` | follows `DEBUG` | Serve the GraphiQL page at `GET /graphql`. Unset or empty, it follows `DEBUG`; `true` or `false` overrides it. Queries are never served over `GET` either way |
 
 ### Reading settings in your code

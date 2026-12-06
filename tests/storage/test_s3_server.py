@@ -1,6 +1,9 @@
-"""The S3 disk against a real S3-compatible service (MinIO). Skipped unless `TEST_S3_URL` is set:
+"""The S3 disk against a real S3-compatible server (SeaweedFS in CI; `scripts/test-s3 start`
+runs the same one). Skipped unless `TEST_S3_URL` is set. Set it with:
 
-    TEST_S3_URL=http://ACCESS_KEY:SECRET_KEY@localhost:9000
+    eval "$(scripts/test-s3 start)"
+
+(or by hand, as `http://KEY:SECRET@127.0.0.1:PORT`).
 
 Each test gets its own new bucket, deleted afterwards.
 """
@@ -76,16 +79,16 @@ def make_bucket() -> Iterator[Any]:
     client.close()
 
 
-class TestS3DiskMinio(DiskContract):
+class TestS3DiskServer(DiskContract):
     @pytest.fixture(autouse=True)
     def _bucket(self, make_bucket: Any) -> None:
         self.make_bucket = make_bucket
 
     def make_disk(self) -> Disk:
-        return S3Disk("minio", bucket=self.make_bucket(), **_settings())
+        return S3Disk("s3", bucket=self.make_bucket(), **_settings())
 
 
-class TestS3DiskPutLinksMinio(DiskContract):
+class TestS3DiskPutLinksServer(DiskContract):
     """The S3 disk with `presigned_post=False` (what R2 needs) passes the suite too."""
 
     @pytest.fixture(autouse=True)
@@ -93,10 +96,10 @@ class TestS3DiskPutLinksMinio(DiskContract):
         self.make_bucket = make_bucket
 
     def make_disk(self) -> Disk:
-        return S3Disk("minio", bucket=self.make_bucket(), presigned_post=False, **_settings())
+        return S3Disk("s3", bucket=self.make_bucket(), presigned_post=False, **_settings())
 
 
-class TestDiskViewMinio(DiskContract):
+class TestDiskViewServer(DiskContract):
     """An organization's view over the S3 disk passes the same suite."""
 
     @pytest.fixture(autouse=True)
@@ -108,7 +111,7 @@ class TestDiskViewMinio(DiskContract):
             await driver.close()
 
     def make_disk(self) -> Disk:
-        driver = S3Disk("minio", bucket=self.make_bucket(), **_settings())
+        driver = S3Disk("s3", bucket=self.make_bucket(), **_settings())
         self.drivers.append(driver)
         return DiskView(driver).for_organization(3)
 
@@ -123,8 +126,8 @@ async def _post(http: httpx.AsyncClient, link: UploadLink, body: bytes, **change
     return await http.post(link.url, data={**link.fields, **changed}, files={"file": ("upload", body)})
 
 
-async def test_s3_multipart_against_minio_leaves_no_orphans(bucket: str) -> None:
-    disk = S3Disk("minio", bucket=bucket, **_settings())
+async def test_s3_multipart_leaves_no_orphans(bucket: str) -> None:
+    disk = S3Disk("s3", bucket=bucket, **_settings())
     block = b"y" * (1024 * 1024)
 
     async def source(fail: bool) -> AsyncIterator[bytes]:
@@ -150,8 +153,8 @@ async def test_s3_multipart_against_minio_leaves_no_orphans(bucket: str) -> None
     client.close()
 
 
-async def test_s3_presigned_download_forces_headers_against_minio(bucket: str) -> None:
-    disk = S3Disk("minio", bucket=bucket, **_settings())
+async def test_s3_presigned_download_forces_headers(bucket: str) -> None:
+    disk = S3Disk("s3", bucket=bucket, **_settings())
     try:
         await disk.put("page.html", b"<script>alert(1)</script>", content_type="text/html")
         await disk.put("pic.png", b"\x89PNG-ish", content_type="image/png")
@@ -177,7 +180,7 @@ async def test_s3_presigned_download_forces_headers_against_minio(bucket: str) -
 
 
 async def test_s3_download_ignores_headers_the_uploader_chose(bucket: str) -> None:
-    disk = S3Disk("minio", bucket=bucket, presigned_post=False, **_settings())
+    disk = S3Disk("s3", bucket=bucket, presigned_post=False, **_settings())
     try:
         link = await disk.upload_link("u/pic.png", content_type="image/png", max_bytes=100, size=6)
         evil = {
@@ -200,7 +203,7 @@ async def test_s3_download_ignores_headers_the_uploader_chose(bucket: str) -> No
 
 
 async def test_s3_post_upload_link_enforces_size_type_and_key(bucket: str) -> None:
-    disk = S3Disk("minio", bucket=bucket, **_settings())
+    disk = S3Disk("s3", bucket=bucket, **_settings())
     try:
         link = await disk.upload_link("in/photo.png", content_type="image/png", max_bytes=10)
         assert link.method == "POST" and link.headers == {}
@@ -222,7 +225,7 @@ async def test_s3_post_upload_link_enforces_size_type_and_key(bucket: str) -> No
 
 
 async def test_s3_post_upload_link_with_an_acl_refuses_another(bucket: str) -> None:
-    disk = S3Disk("minio", bucket=bucket, acl="private", **_settings())
+    disk = S3Disk("s3", bucket=bucket, acl="private", **_settings())
     try:
         link = await disk.upload_link("a.txt", content_type="text/plain", max_bytes=10)
         assert link.fields["acl"] == "private"
@@ -234,7 +237,7 @@ async def test_s3_post_upload_link_with_an_acl_refuses_another(bucket: str) -> N
 
 
 async def test_s3_put_upload_link_signs_size_type_and_acl(bucket: str) -> None:
-    disk = S3Disk("minio", bucket=bucket, acl="private", presigned_post=False, **_settings())
+    disk = S3Disk("s3", bucket=bucket, acl="private", presigned_post=False, **_settings())
     try:
         link = await disk.upload_link("in/photo.png", content_type="image/png", max_bytes=1000, size=6)
         assert link.method == "PUT" and link.headers == {"Content-Type": "image/png", "x-amz-acl": "private"}
@@ -254,7 +257,7 @@ async def test_s3_put_upload_link_signs_size_type_and_acl(bucket: str) -> None:
 
 
 async def test_s3_presigned_links_expire(bucket: str) -> None:
-    disk = S3Disk("minio", bucket=bucket, **_settings())
+    disk = S3Disk("s3", bucket=bucket, **_settings())
     try:
         await disk.put("short.txt", b"soon gone", content_type="text/plain")
         download = await disk.download_link("short.txt", expires_in=timedelta(seconds=2))
@@ -272,7 +275,7 @@ async def test_s3_presigned_links_expire(bucket: str) -> None:
 
 async def test_s3_wrong_credentials_are_a_permission_error_without_secrets(bucket: str) -> None:
     settings = {**_settings(), "secret": "not-the-secret"}
-    disk = S3Disk("minio", bucket=bucket, **settings)
+    disk = S3Disk("s3", bucket=bucket, **settings)
     try:
         with pytest.raises(PermissionError) as info:
             await disk.read("a.txt")
@@ -283,10 +286,14 @@ async def test_s3_wrong_credentials_are_a_permission_error_without_secrets(bucke
 
 
 async def test_s3_missing_bucket_is_an_oserror_naming_the_path() -> None:
-    disk = S3Disk("minio", bucket="bast-no-such-bucket-xyz", **_settings())
+    disk = S3Disk("s3", bucket="bast-no-such-bucket-xyz", **_settings())
     try:
         with pytest.raises(OSError) as info:
             await disk.put("a.txt", b"x")
+        # The code in the message is the provider's own: a wrong secret would say SignatureDoesNotMatch
+        # (and raise PermissionError), so this proves the failure is the missing bucket.
+        assert not isinstance(info.value, PermissionError)
+        assert "NoSuchBucket" in str(info.value)
         assert "a.txt" in str(info.value) and "bast-no-such-bucket-xyz" not in str(info.value)
     finally:
         await disk.close()
@@ -294,7 +301,7 @@ async def test_s3_missing_bucket_is_an_oserror_naming_the_path() -> None:
 
 async def test_s3_unreachable_endpoint_is_an_oserror() -> None:
     settings = {**_settings(), "endpoint": "http://127.0.0.1:1", "timeout": 2.0}
-    disk = S3Disk("minio", bucket="b", **settings)
+    disk = S3Disk("s3", bucket="b", **settings)
     try:
         with pytest.raises(OSError) as info:
             await disk.read("a.txt")
@@ -303,8 +310,8 @@ async def test_s3_unreachable_endpoint_is_an_oserror() -> None:
         await disk.close()
 
 
-async def test_the_settings_spaces_disk_against_minio(bucket: str, tmp_path: Any) -> None:
-    """STORAGE_DISK=spaces pointed at MinIO with SPACES_PATH_STYLE, as docs/modules.md shows."""
+async def test_the_settings_spaces_disk_against_the_server(bucket: str, tmp_path: Any) -> None:
+    """STORAGE_DISK=spaces pointed at the server with SPACES_PATH_STYLE, as docs/features/storage.md shows."""
     from bast.settings import Settings
     from bast.storage.disks import build_disks
 
@@ -333,7 +340,7 @@ async def test_the_settings_spaces_disk_against_minio(bucket: str, tmp_path: Any
 
 
 async def test_a_view_post_link_cannot_reach_another_key_under_its_prefix(bucket: str) -> None:
-    driver = S3Disk("minio", bucket=bucket, **_settings())
+    driver = S3Disk("s3", bucket=bucket, **_settings())
     view = DiskView(driver).for_organization(1)
     try:
         link = await view.upload_link("avatars/me.txt", content_type="text/plain", max_bytes=10)

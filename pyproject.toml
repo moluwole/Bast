@@ -83,5 +83,5 @@ filterwarnings = [
 ]
 markers = [
     "live_mail: sends one real message through a provider sandbox; skipped unless its TEST_* variables are set",
-    "s3: needs an S3-compatible service (MinIO); skipped unless TEST_S3_URL is set",
+    "s3: needs an S3-compatible server (scripts/test-s3); skipped unless TEST_S3_URL is set",
 ]

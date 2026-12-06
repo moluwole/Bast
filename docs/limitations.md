@@ -18,8 +18,10 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
 - GraphQL requests are bounded by depth (10, `GRAPHQL_MAX_DEPTH`), by root fields per operation (20,
   aliases and root fragments included; `GRAPHQL_MAX_ROOT_FIELDS`), by relation loads per request (2000,
   past which relation fields fail with `bad_request`; `GRAPHQL_MAX_RELATION_LOADS`) and by the has-many
-  cap (100 records). There is no finer cost analysis, and a query's root fields still run concurrently,
-  so a wide query can use many connections at once.
+  cap (100 records per parent). Relation fields are loaded in batches (one query per relation per
+  level within a root field), but the relation-load limit still counts relation fields, not queries.
+  There is no finer cost analysis, and a query's root fields still run concurrently, so a wide query
+  can use many connections at once.
 - The GraphQL door takes `POST` with a JSON body only, and also multipart (the GraphQL multipart
   request spec) when the `storage` feature is on and an action takes an `Upload`: no `GET` queries, no
   batching, and no subscriptions or WebSockets. Introspection is always on and cannot be turned off from
@@ -40,8 +42,8 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
   resolved, all of its references not resolved yet stay `JSON` (Pydantic cannot validate that model
   either). A model defined in a function that names a local class defined after it stays `JSON`
   for that field, unless a class of that name exists at module level, which is then used.
-- Has-many relation fields load parent by parent (there is no dataloader). The relation-load limit
-  bounds the cost, and nothing finer does.
+- The relation-load limit counts relation fields resolved, not queries, and there is no finer cost
+  analysis.
 
 ## Data and databases
 

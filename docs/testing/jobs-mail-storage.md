@@ -168,8 +168,8 @@ a context you open yourself with `bast.system(...)` and `org=None` sees the whol
 [Upload and download files](../how-to/files.md).
 
 For S3, Spaces or R2, do not point tests at the real service. Test your code against the local disk,
-and run the same checks against MinIO when you need the S3 behaviour (presigned POST fields, size
-limits): see [Use S3, Spaces or MinIO](../how-to/s3.md#test-against-minio).
+and run the same checks against a local S3 server (SeaweedFS) when you need the S3 behaviour (presigned POST fields, size
+limits): see [Use S3, Spaces or MinIO](../how-to/s3.md#test-against-seaweedfs).
 
 ### Files sent to an action
 

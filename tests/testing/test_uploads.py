@@ -11,7 +11,7 @@ import pytest
 
 from bast import Settings
 from bast._context import ANONYMOUS, Actor, system
-from bast.testing import TestClient, TestFile, Via, upload_reference
+from bast.testing import TestClient, TestFile, Via, doors_for, upload_reference
 from bast.uploads.references import read_reference
 from tests.testing.conftest import built_app
 
@@ -85,6 +85,12 @@ async def test_reference_for_anonymous_refused(client: TestClient) -> None:
         await upload_reference("in/a.csv", CSV, content_type="text/csv", actor=ANONYMOUS, organization_id=None)
 
 
+async def test_reference_bad_path_refused(client: TestClient) -> None:
+    _, actor, org = await _member(client)
+    with pytest.raises(ValueError):
+        await upload_reference("../x", CSV, content_type="text/csv", actor=actor, organization_id=org)
+
+
 async def test_reference_max_bytes_and_disk(client: TestClient) -> None:
     _, actor, org = await _member(client)
     token = await upload_reference(
@@ -121,10 +127,24 @@ async def test_testfile_without_a_filename(client: TestClient) -> None:
 
 async def test_testfile_list_through_rest_and_graphql(client: TestClient) -> None:
     view, _, _ = await _member(client)
-    files = [TestFile(b"a", "text/plain", "a.txt"), TestFile(b"b", "text/plain", 'b "q"\\c.txt')]
-    expected = [{"filename": "a.txt", "text": "a"}, {"filename": 'b "q"\\c.txt', "text": "b"}]
+    files = [
+        TestFile(b"a", "text/plain", "a.txt"),
+        TestFile(b"b", "text/plain", 'b "q"\\c.txt'),
+        TestFile(b"c", "text/csv", "\u00e9.csv"),
+    ]
+    expected = [
+        {"filename": "a.txt", "text": "a"},
+        {"filename": 'b "q"\\c.txt', "text": "b"},
+        {"filename": "\u00e9.csv", "text": "c"},
+    ]
     for via in ("rest", "graphql"):
         assert (await view.call("read_uploads", {"files": files}, via=via)).ok() == expected, via
+
+
+async def test_empty_file_list_through_rest_and_graphql(client: TestClient) -> None:
+    view, _, _ = await _member(client)
+    for via in ("rest", "graphql"):
+        assert (await view.call("read_uploads", {"files": []}, via=via)).ok() == [], via
 
 
 async def test_testfile_refused_by_the_action_same_way(client: TestClient) -> None:
@@ -141,6 +161,28 @@ async def test_testfile_over_mcp_refused(client: TestClient) -> None:
         await view.call("read_upload", {"file": TestFile(CSV, "text/csv")}, via="tool")
     with pytest.raises(ValueError, match="MCP takes upload references only"):
         await view.tool("read_upload", {"file": TestFile(CSV, "text/csv")})
+
+
+async def test_testfile_internal_refused(client: TestClient) -> None:
+    view, _, _ = await _member(client)
+    with pytest.raises(ValueError, match="TestFile goes through REST and GraphQL only; use upload_reference for internal calls"):
+        await view.call("read_upload", {"file": TestFile(CSV, "text/csv")}, via="internal")
+
+
+@pytest.mark.parametrize(
+    "inputs",
+    [
+        pytest.param({"files": [TestFile(b"a", "text/plain"), "v1.not.a-reference"]}, id="list mixing a TestFile"),
+        pytest.param({"files": [{"file": TestFile(b"a", "text/plain")}]}, id="TestFile in a dict in a list"),
+        pytest.param({"note": {"file": TestFile(b"a", "text/plain")}}, id="TestFile in a dict"),
+    ],
+)
+async def test_testfile_out_of_place_refused(client: TestClient, inputs: dict[str, Any]) -> None:
+    view, _, _ = await _member(client)
+    action = "read_uploads" if "files" in inputs else "read_upload"
+    for via in doors_for(view.app, action):
+        with pytest.raises(ValueError, match="A TestFile must be an input's whole value"):
+            await view.call(action, inputs, via=via)
 
 
 async def test_testfile_with_a_line_break_refused(client: TestClient) -> None:

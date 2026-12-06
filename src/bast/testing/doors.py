@@ -45,6 +45,7 @@ MCP_HEADERS: Final = {"Accept": "application/json, text/event-stream", "Content-
 """What every MCP request carries: the door answers JSON, and the transport wants both types accepted."""
 
 _QUERY_METHODS: Final = frozenset({"GET", "DELETE"})
+INTERNAL_NO_FILES: Final = "TestFile goes through REST and GraphQL only; use upload_reference for internal calls"
 MCP_NO_FILES: Final = "MCP takes upload references only: give a reference (bast.testing.upload_reference), not a TestFile"
 
 
@@ -267,7 +268,10 @@ async def call_internal(
     """Run `spec` through `run_action(..., via="internal")`; the result rendered by `to_jsonable` (inside
     the action, as REST renders it), so `data` is what REST sends. A `BastError` becomes an error
     `Result` with REST's status and details; anything else propagates. Its message is always the
-    error's own, even for a 5xx error, whose real message REST hides behind a generic one."""
+    error's own, even for a 5xx error, whose real message REST hides behind a generic one. A
+    `TestFile` input is a `ValueError`: internal calls take upload references."""
+    if files_in(inputs):
+        raise ValueError(INTERNAL_NO_FILES)
     try:
         data = await run_action(
             spec, dict(inputs), actor=actor, organization_id=organization_id, via="internal", render=to_jsonable
@@ -286,16 +290,34 @@ def internal_error(exc: BastError) -> Result:
 
 
 def files_in(inputs: Mapping[str, Any]) -> dict[str, list[TestFile]]:
-    """The inputs that are a `TestFile`, or a non-empty list or tuple of them, each as its list of files."""
+    """The inputs that are a `TestFile`, or a non-empty list or tuple of them, each as its list of files.
+    ValueError for a `TestFile` anywhere else (in a list with other items, inside a dict): no door
+    takes one there."""
     found: dict[str, list[TestFile]] = {}
     for key, value in inputs.items():
         if isinstance(value, TestFile):
             found[key] = [value]
-        elif isinstance(value, list | tuple) and value:
-            items = cast(list[Any] | tuple[Any, ...], value)
-            if all(isinstance(item, TestFile) for item in items):
-                found[key] = cast(list[TestFile], list(items))
+        elif isinstance(value, list | tuple) and value and all(isinstance(item, TestFile) for item in _items(value)):
+            found[key] = cast(list[TestFile], list(_items(value)))
+        elif _holds_test_file(value):
+            raise ValueError(
+                f"A TestFile must be an input's whole value, or every item of a list ({key!r} holds one elsewhere)"
+            )
     return found
+
+
+def _holds_test_file(value: Any) -> bool:
+    if isinstance(value, TestFile):
+        return True
+    if isinstance(value, dict):
+        return any(_holds_test_file(item) for item in cast(dict[Any, Any], value).values())
+    if isinstance(value, list | tuple):
+        return any(_holds_test_file(item) for item in _items(value))
+    return False
+
+
+def _items(value: Any) -> list[Any] | tuple[Any, ...]:
+    return cast(list[Any] | tuple[Any, ...], value)
 
 
 def multipart_body(fields: list[tuple[str, str]], files: list[tuple[str, TestFile]]) -> tuple[bytes, str]:

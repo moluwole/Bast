@@ -105,6 +105,12 @@ def create_engine(url: "str | URL", **options: Any) -> AsyncEngine:
     target = connection_url(url)
     scheme = target.drivername
     backend = target.get_backend_name()
+    if scheme == backend and backend in ASYNC_SCHEMES:
+        # No driver named: refused before SQLAlchemy picks its default, which depends on what is installed
+        # (with psycopg v3 installed, SQLAlchemy 2.1 resolves a bare postgresql:// to psycopg and accepts it).
+        raise ConfigurationError(
+            f"DATABASE_URL: '{scheme}' is synchronous, and Bast needs an async driver: use {ASYNC_SCHEMES[backend]}://"
+        )
     try:
         return create_async_engine(target, **options)
     except NoSuchModuleError:
@@ -123,10 +129,6 @@ def create_engine(url: "str | URL", **options: Any) -> AsyncEngine:
         hint = f"use {suggestion}://" if suggestion else "use the dialect's async driver"
         raise ConfigurationError(f"DATABASE_URL: '{scheme}' is synchronous, and Bast needs an async driver: {hint}") from None
     except ImportError as exc:
-        if scheme == backend and backend in ASYNC_SCHEMES:  # no driver named: SQLAlchemy's default is synchronous
-            raise ConfigurationError(
-                f"DATABASE_URL: '{scheme}' is synchronous, and Bast needs an async driver: use {ASYNC_SCHEMES[backend]}://"
-            ) from None
         hint = f"use {ASYNC_SCHEMES[backend]}:// (async)" if backend in ASYNC_SCHEMES else "install its driver"
         raise ConfigurationError(
             f"DATABASE_URL: the driver for '{scheme}' is not installed ({exc.name or 'unknown module'}): {hint}"

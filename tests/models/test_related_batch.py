@@ -1,6 +1,7 @@
 """`load_related`: one relation over many records in one scoped statement (per chunk of keys),
 with the same answers as `related()` row by row."""
 
+import re
 from collections.abc import Generator
 from contextlib import contextmanager
 from decimal import Decimal
@@ -77,6 +78,11 @@ def captured_sql(engine: AsyncEngine) -> Generator[list[str]]:
         yield seen
     finally:
         event.remove(engine.sync_engine, "before_cursor_execute", on_statement)
+
+
+def bounds_in(sql: str) -> int:
+    """How many row limits `sql` sets: `LIMIT n`, or `TOP n` on SQL Server."""
+    return len(re.findall(r"\b(?:LIMIT|TOP)\b", sql, flags=re.IGNORECASE))
 
 
 def ids_of(value: object) -> object:
@@ -227,7 +233,7 @@ async def test_has_many_bounds_each_parent_in_the_statement(
     assert [[i.sku for i in g] for g in got] == [["A", "B"], ["F"], ["G", "H"]]
     assert len(statements) == 1
     (sql,) = statements
-    assert sql.upper().count("LIMIT") == 3
+    assert bounds_in(sql) == 3
     assert "ROW_NUMBER" not in sql.upper()
 
 
@@ -243,7 +249,7 @@ async def test_has_many_single_parent_is_one_bounded_select(database: Database) 
     assert [[i.sku for i in g] for g in got] == [["A", "B"]]
     assert len(statements) == 1
     (sql,) = statements
-    assert sql.upper().count("LIMIT") == 1
+    assert bounds_in(sql) == 1
     assert "UNION" not in sql.upper() and "ROW_NUMBER" not in sql.upper()
 
 

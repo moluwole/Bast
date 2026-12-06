@@ -302,7 +302,11 @@ async def test_aggregate_beyond_max_rows_is_truncated(app: Bast) -> None:
 
 
 async def test_graphql_several_reports_aliases_and_one_denied(client: httpx.AsyncClient) -> None:
+    from tests.support.shop_models import Country
+
     org, _, _ = await shop()
+    async with context(actor=SYSTEM, org=None):
+        await Country(name="Ghana", code="GH").save()  # so every report the member may run returns rows
     _, _, member = await make_member("member@shop.io", role="member", org=org)
     body = await gql(
         client,
@@ -321,7 +325,7 @@ async def test_graphql_several_reports_aliases_and_one_denied(client: httpx.Asyn
     assert data["revenueByMonth"] is None
     same_rows(data["all"]["rows"], ORG1_ROWS)
     same_rows(data["large"]["rows"], [ORG1_ROWS[0], {"status": "pending", "orders": 1, "revenue": "10"}])
-    assert data["countries"]["rows"] == []
+    assert data["countries"]["rows"] == [{"code": "GH", "name": "Ghana"}]
 
 
 # --- a split series over database rows ------------------------------------------------------------

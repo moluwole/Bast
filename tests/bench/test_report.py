@@ -447,3 +447,167 @@ def test_check_treats_a_partial_baseline_as_broken() -> None:
     baseline = fixture()
     baseline["meta"]["partial"] = True
     assert any("baseline is partial" in m for m in report.regressions(fixture(), baseline))
+
+
+# --- merge: bench.yml runs the ladder as shards on separate runners and joins their JSON into one file
+
+
+def _shard(
+    whole: dict[str, Any], machine: str, rungs: tuple[str, ...] = (), jobs: tuple[str, ...] = (), stretch: bool = False
+) -> dict[str, Any]:
+    """The part of `whole` one shard measures: some rungs, some job concurrencies, maybe the stretch app."""
+    meta = copy.deepcopy(whole["meta"]) | {"machine": machine, "rungs": [int(r) for r in rungs]}
+    meta["job_concurrency"] = [int(label.split()[1]) for label in jobs]
+    data: dict[str, Any] = {"meta": meta, "results": {r: copy.deepcopy(whole["results"][r]) for r in rungs}}
+    if jobs:
+        data["jobs"] = {label: copy.deepcopy(whole["jobs"][label]) for label in jobs}
+        meta["worker_commands"] = {label: {"bast": f"panther {label}", "fastapi": f"celery {label}"} for label in jobs}
+    if stretch:
+        data["stretch"] = copy.deepcopy(whole["stretch"])
+    return data
+
+
+def _shards() -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    whole = with_jobs(fixture())
+    return whole, [
+        _shard(whole, "machine A", rungs=("1",), stretch=True),
+        _shard(whole, "machine B", rungs=("2",)),
+        _shard(whole, "machine A", jobs=("concurrency 1",)),
+        _shard(whole, "machine C", jobs=("concurrency 4",)),
+    ]
+
+
+def test_merge_joins_every_shard_into_one_run() -> None:
+    whole, shards = _shards()
+    merged = report.merge(shards)
+    assert merged["results"] == whole["results"]
+    assert merged["jobs"] == whole["jobs"]
+    assert merged["stretch"] == whole["stretch"]
+    assert merged["meta"]["rungs"] == [1, 2]
+    assert merged["meta"]["job_concurrency"] == [1, 4]
+    assert list(merged["meta"]["worker_commands"]) == ["concurrency 1", "concurrency 4"]
+    assert "partial" not in merged["meta"]
+
+
+def test_merged_run_gates_like_the_whole_run() -> None:
+    whole, shards = _shards()
+    assert report.compare(report.merge(shards), whole) == ([], [])
+
+
+def test_merge_records_each_shard_and_every_machine() -> None:
+    _, shards = _shards()
+    meta = report.merge(shards)["meta"]
+    assert [s["machine"] for s in meta["shards"]] == ["machine A", "machine B", "machine A", "machine C"]
+    assert [s["rungs"] for s in meta["shards"]] == [[1], [2], [], []]
+    assert meta["machine"] == "machine A; machine B; machine C"
+
+
+def test_merge_keeps_one_machine_as_is() -> None:
+    whole, _ = _shards()
+    shards = [_shard(whole, "machine A", rungs=("1",)), _shard(whole, "machine A", rungs=("2",))]
+    assert report.merge(shards)["meta"]["machine"] == "machine A"
+
+
+def test_merged_run_renders() -> None:
+    _, shards = _shards()
+    block = report.render(report.merge(shards))
+    assert "| workers |" in block and "machine B" in block
+
+
+@pytest.mark.parametrize("key", ["results", "jobs", "stretch"])
+def test_merge_refuses_a_key_measured_twice(key: str) -> None:
+    whole, shards = _shards()
+    twice = {"results": _shard(whole, "machine D", rungs=("2",)), "jobs": _shard(whole, "machine D", jobs=("concurrency 4",)),
+             "stretch": _shard(whole, "machine D", stretch=True)}[key]
+    with pytest.raises(report.MergeError, match="more than one shard"):
+        report.merge([*shards, twice])
+
+
+@pytest.mark.parametrize("setting", ["commit", "runs", "duration", "connections", "approve_pool", "jobs"])
+def test_merge_refuses_shards_run_with_different_settings(setting: str) -> None:
+    _, shards = _shards()
+    shards[1]["meta"][setting] = "something else"
+    with pytest.raises(report.MergeError, match=setting):
+        report.merge(shards)
+
+
+def test_merge_refuses_nothing() -> None:
+    with pytest.raises(report.MergeError):
+        report.merge([])
+
+
+def test_merge_of_a_partial_shard_is_partial() -> None:
+    _, shards = _shards()
+    shards[1]["meta"] = {"date": "2026-12-06", "rungs": [2], "partial": True, "error": "RuntimeError('boom')"}
+    merged = report.merge(shards)
+    assert merged["meta"]["partial"] is True
+    assert "boom" in merged["meta"]["error"]
+    assert report.compare(merged, _shards()[0])[0] == ["this run is partial (the run failed before finishing)"]
+
+
+def test_a_missing_shard_fails_the_gate() -> None:
+    whole, shards = _shards()
+    broken, _ = report.compare(report.merge([s for s in shards if s["meta"]["machine"] != "machine C"]), whole)
+    assert broken == ["jobs concurrency 4: in the baseline but missing from this run"]
+
+
+def _write_all(tmp_path: Path, shards: list[dict[str, Any]]) -> list[str]:
+    paths: list[str] = []
+    for number, shard in enumerate(shards):
+        path = tmp_path / f"shard-{number}" / "bench-results.json"
+        path.parent.mkdir()
+        path.write_text(json.dumps(shard))
+        paths.append(str(path))
+    return paths
+
+
+def test_cli_merge_writes_the_joined_file(tmp_path: Path) -> None:
+    whole, shards = _shards()
+    out = tmp_path / "bench-results.json"
+    assert report.main(["merge", str(out), *_write_all(tmp_path, shards)]) == 0
+    assert report.compare(json.loads(out.read_text()), whole) == ([], [])
+    baseline = tmp_path / "baseline.json"
+    baseline.write_text(json.dumps(whole))
+    assert report.main(["check", str(out), str(baseline)]) == 0
+
+
+def test_cli_merge_of_a_partial_shard_writes_the_partial_file_and_fails(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _, shards = _shards()
+    shards[0]["meta"] |= {"partial": True, "error": "RuntimeError('boom')"}
+    out = tmp_path / "bench-results.json"
+    assert report.main(["merge", str(out), *_write_all(tmp_path, shards)]) == 1
+    assert not out.exists()
+    assert json.loads((tmp_path / "bench-results.partial.json").read_text())["meta"]["partial"] is True
+    assert "partial" in capsys.readouterr().out
+
+
+def test_cli_merge_refuses_overlap_and_writes_nothing(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    _, shards = _shards()
+    out = tmp_path / "bench-results.json"
+    assert report.main(["merge", str(out), *_write_all(tmp_path, [*shards, shards[1]])]) == 2
+    assert not out.exists() and not (tmp_path / "bench-results.partial.json").exists()
+    assert "more than one shard" in capsys.readouterr().out
+
+
+def test_cli_merge_refuses_a_missing_input(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert report.main(["merge", str(tmp_path / "out.json"), str(tmp_path / "nope.json")]) == 2
+    assert "nope.json" in capsys.readouterr().out
+
+
+EPYC_7763 = "AMD EPYC 7763 64-Core Processor, 4 CPUs and 15.6 GiB in the Docker VM; host Linux x86_64"
+EPYC_9V74 = "AMD EPYC 9V74 80-Core Processor, 4 CPUs and 15.6 GiB in the Docker VM; host Linux x86_64"
+
+
+def test_run_on_line_of_a_merged_run_names_each_runner() -> None:
+    whole = fixture()
+    merged = report.merge([_shard(whole, EPYC_7763, rungs=("1",)), _shard(whole, EPYC_9V74, rungs=("2",))])
+    line = _run_on_line(merged)
+    assert "on 2 runners (AMD EPYC 7763 64-Core Processor (4 CPUs); AMD EPYC 9V74 80-Core Processor (4 CPUs))" in line
+
+
+def test_run_on_line_of_a_merged_run_on_one_cpu_model_names_it_once() -> None:
+    whole = fixture()
+    merged = report.merge([_shard(whole, EPYC_7763, rungs=("1",)), _shard(whole, EPYC_7763, rungs=("2",))])
+    assert "on AMD EPYC 7763 64-Core Processor (4 CPUs) at commit" in _run_on_line(merged)

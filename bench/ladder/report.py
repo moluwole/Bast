@@ -2,6 +2,7 @@
 
     python -m bench.ladder.report write bench/ladder/results.json [--results bench/RESULTS.md]
     python -m bench.ladder.report check bench/ladder/results.json bench/ladder/baseline.json
+    python -m bench.ladder.report merge bench-results.json shard-1.json shard-2.json ...
 
 `write` replaces what is between `<!-- ladder:start -->` and `<!-- ladder:end -->` (and nothing else);
 `--marker NAME` uses `<!-- NAME:start -->` / `<!-- NAME:end -->` instead.
@@ -22,10 +23,21 @@ job table adds the median of it for each app; older JSON renders without those c
 
 A run that failed writes `"partial": true` in its meta; `check` treats a partial run or baseline as broken.
 
+`merge` joins the JSON of shards of one ladder run (bench.yml runs rung groups, and rung 6 per worker
+concurrency, on separate runners at the same time) into one file that `write` and `check` read like a whole run.
+Every ratio stays within one shard, so within one runner: a rung and endpoint, a job concurrency or the stretch
+app comes from exactly one shard. It refuses (exit 2, nothing written) a key two shards measured and shards
+whose settings differ (commit, runs, duration, connections, warm-up, approve pool, jobs). The merged meta has
+the union of the shards' rungs, job concurrencies and worker commands, each shard's rungs, concurrencies, machine
+and versions under `shards`, and `machine` naming every distinct runner. If any shard is partial the merged run
+is partial too: it goes to the partial path of the output (as a failed run's does) and `merge` exits 1. A shard
+that left no file at all is not merge's to know about: its keys are missing, and `check` fails on that.
+
 The medians are always recomputed from every run's raw numbers in the JSON.
 """
 
 import argparse
+import copy
 import json
 import statistics
 import sys
@@ -170,6 +182,18 @@ def _cpu_model(machine: str) -> str:
     return f"{model} ({cpus})" if cpus.endswith("CPUs") else model
 
 
+def _runners(meta: Json) -> str:
+    """" on <CPU model>" of the run's machine, or " on N runners (<model>; ...)" when its shards ran on different
+    CPU models; "" when the meta names no machine."""
+    machines = [shard["machine"] for shard in meta.get("shards", []) if shard.get("machine")] or (
+        [meta["machine"]] if meta.get("machine") else []
+    )
+    models = list(dict.fromkeys(_cpu_model(machine) for machine in machines))
+    if not models:
+        return ""
+    return f" on {models[0]}" if len(models) == 1 else f" on {len(models)} runners ({'; '.join(models)})"
+
+
 def render(data: Json) -> str:
     """The markdown between the markers."""
     meta: Json = data["meta"]
@@ -182,7 +206,7 @@ def render(data: Json) -> str:
                 if _non_2xx(app) > 0.01:
                     noisy.append(f"{name} at rung {rung} {endpoint} ({_non_2xx(app):.1%})")
     lines = [
-        f"Run on {meta['date']}{f' on {_cpu_model(meta['machine'])}' if meta.get('machine') else ''} at commit `{meta['commit']}` with `python -m bench.ladder.run --runs {meta['runs']} "
+        f"Run on {meta['date']}{_runners(meta)} at commit `{meta['commit']}` with `python -m bench.ladder.run --runs {meta['runs']} "
         f"--duration {meta['duration']} --connections {meta['connections']}"
         f"{_command_flags(meta)}`: the median of {meta['runs']} measured "
         f"runs of {meta['duration']} s per endpoint and app (after a 5 s warm-up), each app under Granian with 1 "
@@ -331,6 +355,86 @@ def p99_notes(current: Json, baseline: Json) -> list[str]:
     return notes
 
 
+class MergeError(ValueError):
+    """Shards that cannot be one run: a key measured twice, different settings, or no shard at all."""
+
+
+SHARED_SETTINGS: Final = ("commit", "runs", "duration", "connections", "warmup", "approve_pool", "jobs")
+"""What every complete shard of one run must agree on: the same checkout, measured the same way."""
+
+
+def merge(shards: list[Json]) -> Json:
+    """One run's JSON from the JSON of its shards (see the module docstring); raises MergeError."""
+    if not shards:
+        raise MergeError("no shard to merge")
+    complete = [shard for shard in shards if not shard.get("meta", {}).get("partial")]
+    for setting in SHARED_SETTINGS:
+        values = {json.dumps(shard["meta"].get(setting)) for shard in complete}
+        if len(values) > 1:
+            raise MergeError(f"the shards differ in {setting}: {', '.join(sorted(values))}")
+    merged: Json = {"meta": {}, "results": {}}
+    owner: dict[tuple[str, ...], int] = {}
+    for number, shard in enumerate(shards):
+        keys = [("results", rung, endpoint) for rung, entries in shard.get("results", {}).items() for endpoint in entries]
+        keys += [("jobs", label) for label in shard.get("jobs", {})] + [("stretch", e) for e in shard.get("stretch", {})]
+        for key in keys:
+            if key in owner:
+                raise MergeError(f"{' '.join(key)}: measured by more than one shard (shards {owner[key] + 1} and {number + 1})")
+            owner[key] = number
+        for rung, entries in shard.get("results", {}).items():
+            merged["results"].setdefault(rung, {}).update(entries)
+        for key in ("jobs", "stretch"):
+            if shard.get(key):
+                merged.setdefault(key, {}).update(shard[key])
+    metas = [shard.get("meta", {}) for shard in shards]
+    meta: Json = copy.deepcopy((complete or shards)[0].get("meta", {}))
+    meta.pop("jobs_only", None)
+    meta["rungs"] = sorted({rung for m in metas for rung in m.get("rungs", [])})
+    meta["job_concurrency"] = sorted({c for m in metas for c in m.get("job_concurrency", [])})
+    commands = {label: apps for m in metas for label, apps in m.get("worker_commands", {}).items()}
+    if commands:
+        meta["worker_commands"] = dict(sorted(commands.items(), key=lambda item: _workers(item[0])))
+    else:
+        meta.pop("worker_commands", None)
+    meta["stretch"] = any(m.get("stretch") for m in metas)
+    machines = list(dict.fromkeys(m["machine"] for m in metas if m.get("machine")))
+    if machines:
+        meta["machine"] = "; ".join(machines)
+    meta["shards"] = [
+        {key: m[key] for key in ("rungs", "job_concurrency", "jobs_only", "machine", "versions", "partial", "error") if key in m}
+        for m in metas
+    ]
+    errors = [m.get("error", "partial") for m in metas if m.get("partial")]
+    if errors:
+        meta |= {"partial": True, "error": "; ".join(errors)}
+    else:
+        meta.pop("partial", None)
+        meta.pop("error", None)
+    merged["meta"] = meta
+    return merged
+
+
+def partial_path(out: Path) -> Path:
+    """Where a partial run goes: next to `out`, `.partial` before its extension (as bench.ladder.run does)."""
+    return out.with_name(f"{out.stem}.partial{out.suffix or '.json'}")
+
+
+def _merge_files(out: Path, inputs: list[Path]) -> int:
+    try:
+        shards = [json.loads(path.read_text()) for path in inputs]
+        merged = merge(shards)
+    except (OSError, ValueError) as exc:  # MergeError and json.JSONDecodeError are ValueErrors
+        print(f"MERGE REFUSED {exc}")
+        return 2
+    target = partial_path(out) if merged["meta"].get("partial") else out
+    target.write_text(json.dumps(merged, indent=2) + "\n")
+    if merged["meta"].get("partial"):
+        print(f"wrote {target}: a shard is partial ({merged['meta']['error']}); {out} is not written")
+        return 1
+    print(f"wrote {target} from {len(inputs)} shard(s)")
+    return 0
+
+
 def is_provisional(baseline: Json) -> bool:
     """Whether the baseline is marked provisional (`"provisional": true` in its `meta`)."""
     return baseline.get("meta", {}).get("provisional") is True
@@ -346,7 +450,12 @@ def main(argv: list[str] | None = None) -> int:
     check = commands.add_parser("check", help="fail when Bast fell behind FastAPI by more than the baseline did")
     check.add_argument("results_json", type=Path)
     check.add_argument("baseline_json", type=Path)
+    join = commands.add_parser("merge", help="join the JSON of a run's shards into one file")
+    join.add_argument("out", type=Path)
+    join.add_argument("shards", type=Path, nargs="+")
     args = parser.parse_args(argv)
+    if args.command == "merge":
+        return _merge_files(args.out, args.shards)
     current: Json = json.loads(args.results_json.read_text())
     if args.command == "write":
         update(args.results, render(current), args.marker)

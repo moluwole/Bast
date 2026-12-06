@@ -1,7 +1,7 @@
 """bench/ladder/run.py: the runner's pure parts (no Docker)."""
 
 import json
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -348,6 +348,18 @@ class FailingBench(RungBench):
         return {"date": "2026-12-06", "commit": "abc1234", "rungs": rungs}
 
 
+def failing_bench(runs: int | None = None, start: bool = True) -> Callable[..., run.Bench]:
+    """A stand-in for `run.Bench` that makes a FailingBench (of `runs` runs, or the command line's), or fails
+    the test when `start` is False and the run gets as far as making one."""
+
+    def make(cli_runs: int, duration: int, connections: int, jobs: int, **kw: Any) -> run.Bench:
+        if not start:
+            pytest.fail("the run must not start")
+        return FailingBench(cli_runs if runs is None else runs, **kw)
+
+    return make
+
+
 def test_partial_path_sits_next_to_out() -> None:
     assert run.partial_path(Path("bench/ladder/results.json")) == Path("bench/ladder/results.partial.json")
     assert run.partial_path(Path("bench-results.json")) == Path("bench-results.partial.json")
@@ -360,7 +372,7 @@ COMPLETE = '{"meta": {"commit": "a complete run"}, "results": {}}\n'
 def test_a_failed_run_writes_what_it_gathered_as_partial(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     out = tmp_path / "results.json"
     out.write_text(COMPLETE)  # the committed record a failed run must not replace
-    monkeypatch.setattr(run, "Bench", lambda runs, duration, connections, jobs, **kw: FailingBench(runs, **kw))
+    monkeypatch.setattr(run, "Bench", failing_bench())
     with pytest.raises(RuntimeError, match="the worker exited"):
         run.main(["--rungs", "6", "--runs", "2", "--out", str(out)])
     assert out.read_text() == COMPLETE
@@ -374,7 +386,7 @@ def test_a_failed_run_writes_what_it_gathered_as_partial(tmp_path: Path, monkeyp
 
 def test_a_finished_run_is_not_partial(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     out = tmp_path / "results.json"
-    monkeypatch.setattr(run, "Bench", lambda runs, duration, connections, jobs, **kw: FailingBench(1, **kw))
+    monkeypatch.setattr(run, "Bench", failing_bench(1))
     assert run.main(["--rungs", "6", "--runs", "1", "--out", str(out)]) == 0
     assert "partial" not in json.loads(out.read_text())["meta"]
 
@@ -382,7 +394,7 @@ def test_a_finished_run_is_not_partial(tmp_path: Path, monkeypatch: pytest.Monke
 def test_a_finished_run_removes_a_stale_partial_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     out, stale = tmp_path / "results.json", tmp_path / "results.partial.json"
     stale.write_text('{"meta": {"partial": true}}')
-    monkeypatch.setattr(run, "Bench", lambda runs, duration, connections, jobs, **kw: FailingBench(1, **kw))
+    monkeypatch.setattr(run, "Bench", failing_bench(1))
     assert run.main(["--rungs", "6", "--runs", "1", "--out", str(out)]) == 0
     assert out.exists() and not stale.exists()
 
@@ -431,7 +443,7 @@ def test_defaults_measure_requests_and_every_job_concurrency() -> None:
 
 
 def test_jobs_only_needs_rung_6_alone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(run, "Bench", lambda *a, **k: pytest.fail("the run must not start"))
+    monkeypatch.setattr(run, "Bench", failing_bench(start=False))
     for rungs in ("5", "5-6", "1-6"):
         with pytest.raises(SystemExit):
             run.main(["--rungs", rungs, "--jobs-only", "--out", str(tmp_path / "out.json")])
@@ -453,7 +465,7 @@ def test_run_rung_jobs_only_measures_no_requests() -> None:
 
 def test_a_jobs_only_run_writes_jobs_and_no_rung_results(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     out = tmp_path / "results.json"
-    monkeypatch.setattr(run, "Bench", lambda runs, duration, connections, jobs, **kw: FailingBench(1, **kw))
+    monkeypatch.setattr(run, "Bench", failing_bench(1))
     assert run.main(["--rungs", "6", "--runs", "1", "--jobs-only", "--job-concurrency", "1", "--out", str(out)]) == 0
     data = json.loads(out.read_text())
     assert data["results"] == {}

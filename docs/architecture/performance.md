@@ -130,10 +130,10 @@ rotates per run, so a slow spell does not land on the same row each time.
 | Worker CPU per job, one at a time (ms) | 1.52 | 1.07 | 1.42 |
 | Worker CPU per job, four at once (ms) | 1.37 | 1.86 | 0.74 |
 
-On the approve request, requests per second is level (1.06 is within noise) and p99 is ahead. Bast is also ahead on four jobs at once, and **behind on one job at a
-time**. Its worker spends more CPU per job than Celery's at one at a time. A profile of that path (in `RESULTS.md`,
+On the approve request, requests per second is level (1.06 is within noise) and p99 is ahead. Bast is also
+ahead on four jobs at once, and **behind on one job at a time**. Its worker spends more CPU per job than Celery's at one at a time. A profile of that path (in `RESULTS.md`,
 "Where Bast's worker CPU goes") found two Redis status reads per job that the worker did not need, and a second HMAC per
-envelope. Removing them cut the worker's busy CPU per job by about 8% to 17%, measured back to back (two runs each). The
+envelope. Removing them cut the worker's busy CPU per job by about 9% to 17%, measured back to back (two runs each). The
 re-recorded ladder above does not show that: Celery moved as much as Bast between recordings, and the ratios barely changed
 (0.78 to 0.80 for jobs per second, 1.45 to 1.42 for CPU per job). The profile is the evidence. What is left is likely
 mostly the async database path, plus the pool's pre-ping, which the twins do not do. CPU per job includes the worker's start-up and

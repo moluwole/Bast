@@ -75,7 +75,7 @@ at a time.** The approve request, queueing included: 1.06 of FastAPI's requests/
 of 0.82 (ahead). Job throughput, one job at a time: 0.80 of Celery's jobs/s (behind). Four at once in one process: 1.11
 (ahead). Bast's worker spends more CPU per job than Celery's at one at a time (1.52 against 1.07 ms) and less at four
 at once (1.37 against 1.86 ms). "Where Bast's worker CPU goes" below profiles the one-at-a-time cost and the two changes
-that cut it (about 8% to 17% less busy CPU per job, measured back to back; the ladder's ratios did not move). All of it is one run on a shared laptop VM: indicative
+that cut it (about 9% to 17% less busy CPU per job, measured back to back; the ladder's ratios did not move). All of it is one run on a shared laptop VM: indicative
 only.
 
 Two things are measured:
@@ -190,9 +190,9 @@ Two changes, neither of which gives up a guarantee of the job pipeline:
 
 Measured back to back on the same filled queue, alternating base and new, two rounds each (n = 2 per arm): busy CPU per
 job (py-spy) went from 1.62 and 1.61 ms to 1.34 and 1.34 ms, and the jobs drained in 20 s from 8,049 and 8,366 to 9,307
-and 10,000. **The direction is firm; the size is approximate: about 8% to 17% less busy CPU per job.**
+and 10,000. **The direction is firm; the size is approximate: about 9% to 17% less busy CPU per job.**
 
-- **8% is what the change removed directly.** Of the 0.28 ms drop, about 0.15 ms is in the frames the change took out:
+- **About 9% is what the change removed directly.** Of the 0.28 ms drop, about 0.15 ms is in the frames the change took out:
   the two status reads and the second HMAC.
 - **The other half is spread across categories.** The ack's frames fell and the take's rose, with no code change in
   either. Part of it may be fewer event-loop wake-ups per job; part is noise between categories.

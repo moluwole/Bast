@@ -15,9 +15,10 @@ a common dependency) does not trip the gate. A baseline whose `meta` has `"provi
 slower ratios into WARNING lines and exit 0; a broken run (a rung and endpoint missing from either
 side, nothing compared, a rising share of non-2xx responses from either app) still fails.
 
-A whole rung the baseline has never measured (a rung added since it was taken) cannot be in it before it merges:
-it is printed as a NOTE (`new_rungs`) and not gated until the next re-baseline. An endpoint missing from a rung the
-baseline does have (a renamed endpoint) is still a broken run.
+A rung added to the ladder since the baseline was taken cannot be in it before it merges: listed in `UNBASELINED`,
+it is printed as a NOTE (`new_rungs`) and not ratio-gated until the next re-baseline (which empties the list), though
+more than 1% non-2xx responses from either app still breaks the run. Any other rung or endpoint missing from the
+baseline (one a re-baseline left out, a renamed endpoint) is a broken run.
 
 Rung 7 (a signed-in HTML page) is an ordinary rung and endpoint; the table adds a line saying what it measures.
 
@@ -300,6 +301,14 @@ def compare(current: Json, baseline: Json) -> tuple[list[str], list[str]]:
         if key[0] in fresh:
             continue  # a new rung: `new_rungs` notes it, nothing to gate on until the next re-baseline
         broken.append(f"{_label(key)}: in this run but missing from the baseline")
+    for rung in sorted(fresh, key=int):  # not ratio-gated yet, but a page answering errors is a broken run
+        for endpoint, apps in current["results"][rung].items():
+            for name, data in apps.items():
+                if _non_2xx(data) > NON_2XX_RISE:
+                    broken.append(
+                        f"rung {rung} {endpoint}: {_non_2xx(data):.1%} of {name}'s responses were not 2xx "
+                        f"(a new rung; the limit is {NON_2XX_RISE:.0%})"
+                    )
     shared = now_keys & then_keys
     if not shared:
         broken.append("nothing to compare: this run and the baseline have no rung and endpoint in common")
@@ -332,27 +341,25 @@ def compare(current: Json, baseline: Json) -> tuple[list[str], list[str]]:
     return broken, slower
 
 
+UNBASELINED: Final[frozenset[str]] = frozenset({"7"})
+"""Rungs added to the ladder since `baseline.json` was taken: measured and reported, not gated. Empty it when the
+baseline is re-taken with them. Any other rung missing from the baseline (one a re-baseline left out, the top one
+included) fails the run."""
+
+
 def _fresh_rungs(current: Json, baseline: Json) -> list[str]:
-    """Rungs above the baseline's highest: added to the ladder since it was taken. A lower rung the baseline lacks
-    is not new (a re-baseline that left it out), so it stays a failure."""
-    highest = max((int(rung) for rung in baseline["results"]), default=0)
-    return sorted((rung for rung in current["results"] if int(rung) > highest), key=int)
+    """The rungs of this run that are in `UNBASELINED` and that the baseline does not have."""
+    return sorted((r for r in current["results"] if r in UNBASELINED and r not in baseline["results"]), key=int)
 
 
 def new_rungs(current: Json, baseline: Json) -> list[str]:
-    """The rungs this run measured that the baseline has never seen: printed, not gated, until a re-baseline.
-    A new rung whose responses are not all 2xx says so, since nothing else checks it yet."""
-    notes: list[str] = []
-    for rung in _fresh_rungs(current, baseline):
-        notes.append(
-            f"rung {rung}: new since the baseline, so not gated (re-baseline from this workflow's bench-results "
-            "artifact to gate it)"
-        )
-        for endpoint, apps in current["results"][rung].items():
-            for name, data in apps.items():
-                if _non_2xx(data) > 0.01:
-                    notes.append(f"rung {rung} {endpoint}: {_non_2xx(data):.1%} of {name}'s responses were not 2xx")
-    return notes
+    """The rungs this run measured that the baseline has never seen (`UNBASELINED`): printed, not gated, until a
+    re-baseline."""
+    return [
+        f"rung {rung}: new since the baseline, so not gated (re-baseline from this workflow's bench-results "
+        "artifact to gate it)"
+        for rung in _fresh_rungs(current, baseline)
+    ]
 
 
 def p99_notes(current: Json, baseline: Json) -> list[str]:

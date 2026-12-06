@@ -218,9 +218,10 @@ for an unknown or ended session, the last-seen write and the 403 of a user no lo
 
 The CI gate runs every rung, rung 7 included, and its `bench-results` artifact has rung 7's numbers. Until a run
 with rung 7 is committed as `bench/ladder/baseline.json`, `report check` prints `NOTE rung 7: new since the
-baseline, so not gated`: a rung above the baseline's highest is reported, not gated, with a further NOTE if more than
-1% of either app's responses were not 2xx. A lower rung the baseline lacks (a re-baseline that left one out), or an
-endpoint missing from a rung the baseline has, still fails the run.
+baseline, so not gated`: a rung listed in `UNBASELINED` (in `bench/ladder/report.py`; empty it in the re-baseline
+commit) is reported, not ratio-gated, though more than 1% non-2xx responses from either app still fails the run. Any
+other rung missing from the baseline (one a re-baseline left out, the top one included), or an endpoint missing from
+a rung the baseline has, fails the run.
 
 ## How it is run
 

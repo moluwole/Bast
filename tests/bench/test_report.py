@@ -477,14 +477,21 @@ def test_a_rung_new_since_the_baseline_is_noted_not_gated(tmp_path: Path, capsys
 
 def test_a_lower_rung_missing_from_the_baseline_still_fails() -> None:
     baseline, current = fixture(), fixture()
-    del baseline["results"]["2"]  # a re-baseline that left a rung out is not a new rung
-    assert any("rung 2" in m and "missing from the baseline" in m for m in report.regressions(current, baseline))
+    del baseline["results"]["1"]  # a re-baseline that left a lower rung out: not a new rung
+    assert any("rung 1" in m and "missing from the baseline" in m for m in report.regressions(current, baseline))
     assert report.new_rungs(current, baseline) == []
 
 
-def test_a_new_rung_answering_errors_is_noted() -> None:
+def test_a_new_rung_answering_errors_fails() -> None:
     baseline, current = fixture(), fixture()
     current["results"]["7"] = {"GET /orders": current["results"]["2"]["GET /api/orders?first=25"]}
     current["results"]["7"]["GET /orders"]["bast"]["runs"][0]["status"] = {"200": 10, "303": 90}
-    notes = report.new_rungs(current, baseline)
-    assert any("rung 7 GET /orders" in n and "bast" in n and "not 2xx" in n for n in notes)
+    broken = report.regressions(current, baseline)
+    assert any("rung 7 GET /orders" in m and "bast" in m and "not 2xx" in m for m in broken)
+
+
+def test_a_top_rung_a_re_baseline_left_out_still_fails() -> None:
+    baseline, current = fixture(), fixture()
+    del baseline["results"]["2"]  # the highest rung, left out: not in UNBASELINED, so not "new"
+    assert any("rung 2" in m and "missing from the baseline" in m for m in report.regressions(current, baseline))
+    assert report.new_rungs(current, baseline) == []

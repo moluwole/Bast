@@ -1,6 +1,8 @@
 """Installing the `views` feature into an app (`bast.modules.views`)."""
 
 import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
@@ -62,10 +64,7 @@ def install(app: "Bast", hooks: Hooks) -> None:
     cross_site = None if app.csrf_config is None else replace(app.csrf_config, exempt_credentials=False)
     names = cookie_names(settings)
     if sessions is not None and not names.secure:
-        logger.warning(
-            "DEBUG is on with a plain-http localhost APP_URL: session cookies are sent without Secure and the __Host- "
-            "prefix. Never run a deployed app this way"
-        )
+        hooks.lifespans = (*hooks.lifespans, _warn_development_cookies)  # said when serving, not by every CLI command
     runtime = ViewsRuntime(templates=templates, static=static, cookies=names, sessions=sessions, cross_site=cross_site)
     hooks.views = runtime
     app.page_specs = own_specs
@@ -86,6 +85,15 @@ def install(app: "Bast", hooks: Hooks) -> None:
     door = pages.PageDoor(runtime, settings, app.specs, own_specs)
     static_route: BaseRoute = Route(f"{settings.static_url}/{{path:path}}", static.serve, methods=["GET"])
     hooks.routes = (*hooks.routes, static_route, *door.routes(specs))
+
+
+@asynccontextmanager
+async def _warn_development_cookies() -> AsyncIterator[None]:
+    logger.warning(
+        "DEBUG is on with a plain-http localhost APP_URL: session cookies are sent without Secure and the __Host- "
+        "prefix. Never run a deployed app this way"
+    )
+    yield
 
 
 def _check_paths(specs: list[pages.PageSpec], static_url: str, existing: tuple[BaseRoute, ...]) -> None:

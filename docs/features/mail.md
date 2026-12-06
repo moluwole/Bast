@@ -18,6 +18,7 @@ queued mail is signed and encrypted with it (see [Retries](#retries-jobs-and-the
 
 ## A basic example
 
+<!-- skip: next "needs a built app with the mail feature on" -->
 ```python
 from bast.mail import send
 

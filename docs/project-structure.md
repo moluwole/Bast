@@ -76,6 +76,7 @@ notes/
 
 ### `app.py`
 
+<!-- skip: next "needs a project's models, policies and actions packages" -->
 ```python
 """The application: `panther run` serves `app`.
 

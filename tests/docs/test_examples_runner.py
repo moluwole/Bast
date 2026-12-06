@@ -205,6 +205,20 @@ def test_a_failed_block_says_its_names_remain(runner: ModuleType) -> None:
     assert "names it bound before failing" in outcome.detail
 
 
+def test_a_failed_block_that_bound_nothing_says_nothing_about_names(runner: ModuleType) -> None:
+    outcome = runner.run("raise ValueError('boom')", "page.md:1")
+    assert outcome.status == "failed"
+    assert "ValueError: boom" in outcome.detail
+    assert "names it bound before failing" not in outcome.detail
+
+
+def test_a_failed_block_that_rebound_a_name_says_its_names_remain(runner: ModuleType) -> None:
+    assert runner.run("x = 1", "page.md:1").status == "passed"
+    outcome = runner.run("x = 2\nraise ValueError('boom')", "page.md:5")
+    assert outcome.status == "failed"
+    assert "names it bound before failing" in outcome.detail
+
+
 def test_the_developers_settings_are_not_inherited(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DATABASE_URL", "sqlite:///leak.db")
     monkeypatch.setenv("BAST_ANYTHING", "1")

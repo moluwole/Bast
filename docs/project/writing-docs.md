@@ -210,6 +210,28 @@ uv run pytest tests/docs tests/test_docs_database.py -q
 If you change something a check reads, such as adding a `panther` command or a driver, the check
 fails until the page is updated. That is its purpose.
 
+### Python examples run as tests
+
+`uv run pytest docs -n auto -rs` runs the complete `python` blocks of every page, and CI runs it too.
+Each page gets a fresh Python, in an empty temporary folder, with none of your settings
+(`DATABASE_URL`, `APP_KEY` and the rest are removed). Its blocks run in order and share their names,
+as if you typed them into one session; top-level `await` works.
+
+- A block that uses a name it never defines (`Note`, `ctx`), imports a module of a project
+  (`from models import Note`), uses a relative import or is a `--8<--` include is a fragment. It is
+  skipped, and `-rs` prints why.
+- A block with a title (`python title="actions/pin_note.py"`) is a file of a project and is not run.
+- A complete block that cannot run on its own, because it needs a project's packages, a running
+  server or a real service, takes a marker on the line just before its fence, at the fence's
+  indentation: `<!-- skip: next "needs the notes app running" -->`. The reason is optional, and
+  `-rs` prints it. Do not use the marker to hide an example that is wrong: fix the example.
+
+A complete block that fails is a failure of the check, with the traceback pointing at the page and
+line. The usual causes are an API that changed and an import the block forgot.
+
+On a pull request, CI also lists the feature pages whose code the pull request changed without
+changing the page. It is a reminder, and never fails the build.
+
 ## Keep the API reference current
 
 The [API reference](../reference/index.md) is generated from the source by mkdocstrings. A reference page
@@ -292,6 +314,7 @@ page that moved or went.
 - [ ] A new page is in `nav` and linked from another page, and ends with Related or Next links.
 - [ ] New public names are in `__all__`, have docstrings and have a `:::` entry.
 - [ ] `uv run pytest tests/docs tests/test_docs_database.py -q` passes.
+- [ ] `uv run pytest docs -n auto -rs` passes.
 - [ ] `uv run zensical build --strict` passes.
 - [ ] A breaking change is in `UPGRADE.md` and the pull request description.
 

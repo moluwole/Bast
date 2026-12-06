@@ -54,9 +54,11 @@ jobs:
           python-version: "3.12"
           enable-cache: true
           cache-dependency-glob: uv.lock
-      - run: uv sync --locked --extra docs
+      - run: uv sync --locked --extra dev  # the examples import every feature
       - name: Build the docs site (fails on any warning, such as a broken link)
         run: uv run zensical build --strict
+      - name: Run the docs' complete Python examples (partial ones are skipped, with the reason)
+        run: uv run pytest docs -n auto -rs -q
       - name: Remind about feature pages a PR's code changes did not touch (warns, never fails)
         if: github.event_name == 'pull_request'
         continue-on-error: true

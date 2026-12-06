@@ -194,6 +194,7 @@ def _run_block(source: str, where: str, namespace: dict[str, Any], runner: async
         return "failed", "".join(traceback.format_exception_only(error))
     if reasons:
         return "skipped", "partial example: " + ", ".join(reasons)
+    before = dict(namespace)  # holds the old values, so an `is` check below is sound
     try:
         # dont_inherit: this file's `from __future__ import annotations` must not leak into the page
         code = compile(source, where, "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT, dont_inherit=True)
@@ -203,8 +204,17 @@ def _run_block(source: str, where: str, namespace: dict[str, Any], runner: async
     except BaseException as error:  # noqa: BLE001 - SystemExit from an example is its failure too
         if isinstance(error, KeyboardInterrupt):
             raise
-        return "failed", _format(error) + BOUND_BEFORE_FAILING
+        detail = _format(error)
+        if _changed(before, namespace):
+            detail += BOUND_BEFORE_FAILING
+        return "failed", detail
     return "passed", ""
+
+
+def _changed(before: dict[str, Any], after: dict[str, Any]) -> bool:
+    """Whether a block bound, rebound or deleted a page name (`__builtins__`, which eval adds, aside)."""
+    names = (before.keys() | after.keys()) - {"__builtins__"}
+    return any(name not in before or name not in after or before[name] is not after[name] for name in names)
 
 
 def _format(error: BaseException) -> str:

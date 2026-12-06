@@ -124,6 +124,7 @@ uv run zensical serve      # http://localhost:8000, rebuilt as you save
 
 ```sh
 uv run pytest tests/docs tests/test_docs_database.py -q   # links, docstrings, CLI docs, examples
+uv run pytest docs -n auto -rs                            # runs the pages' complete Python examples
 uv run zensical build --strict                            # fails on any warning
 ```
 

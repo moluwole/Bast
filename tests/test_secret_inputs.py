@@ -243,3 +243,45 @@ async def test_audit_entry_redacts_an_aliased_secret_sent_under_its_alias() -> N
     assert redact_secrets(spec_for(Link), {"item": {"apiKey": "x", "owner": "me"}}) == {
         "item": {"apiKey": REDACTED, "owner": "me"}
     }
+
+
+type ApiKey = SecretStr
+"""A secret type under a PEP 695 alias: used by two fields, pydantic moves it into the schema's
+`definitions` and each field points at it through a `definition-ref`."""
+
+
+def test_a_secret_type_alias_used_twice_is_named_through_its_definition() -> None:
+    class Twice(Action):
+        """Take two keys of an aliased secret type."""
+
+        policy = "secrets.twice"
+
+        async def handle(self, ctx: Context, key1: ApiKey, key2: ApiKey, label: str) -> None:
+            return None
+
+    spec = spec_for(Twice)
+    assert {"key1", "key2"} <= secret_field_names(spec)
+    assert "label" not in secret_field_names(spec)
+    assert redact_secrets(spec, {"key1": "LEAK1", "key2": "LEAK2", "label": "x"}) == {
+        "key1": REDACTED, "key2": REDACTED, "label": "x",
+    }  # fmt: skip
+
+
+def test_the_name_caches_do_not_keep_a_spec_alive() -> None:
+    import gc
+    import weakref
+
+    class Kept(Action):
+        """Kept."""
+
+        policy = "secrets.kept"
+
+        async def handle(self, ctx: Context, api_key: SecretStr) -> None:
+            return None
+
+    spec = dataclasses.replace(spec_for(Kept))  # a spec nothing else holds
+    assert "api_key" in secret_field_names(spec) and hidden_field_names(spec) == frozenset()
+    gone = weakref.ref(spec)
+    del spec
+    gc.collect()
+    assert gone() is None

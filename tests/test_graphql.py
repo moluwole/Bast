@@ -26,7 +26,7 @@ from bast.models.query import Query
 from bast.organizations import Membership, Organization
 from tests.conftest import ALL_FEATURES
 from tests.support import shop_actions as _shop_actions  # noqa: F401  # registers once, outside any snapshot
-from tests.support.caller_counts import count_caller_queries
+from tests.support.caller_counts import RequestCounts, count_caller_queries, count_request_queries
 from tests.support.shop_models import Customer, Order, OrderItem
 
 SYSTEM = system("test")
@@ -416,6 +416,322 @@ async def test_has_many_relation_is_capped(app: Bast, client: httpx.AsyncClient,
     monkeypatch.setattr(app.settings, "max_page_size", 3)
     body = await gql(client, "query($id: Int!) { order(id: $id) { items { sku } } }", auth, id=order_id)
     assert [i["sku"] for i in body["data"]["order"]["items"]] == ["A", "B", "C"]
+
+
+# --- batched relation loading (17tnw2bpq1c) -------------------------------------------------------
+
+
+async def test_has_many_cap_is_per_parent_in_a_batch(
+    app: Bast, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    org, auth = await make_member("owner@shop.io")
+    for name, skus in (("Ada", "ABCDE"), ("Bob", "FG"), ("Cy", "HIJK")):
+        await add_items(org, await make_order(org, name=name), skus)
+    monkeypatch.setattr(app.settings, "max_page_size", 3)
+    with count_request_queries(app.database.engine) as counts:
+        body = await gql(client, "{ orders { items { items { sku } } } }", auth)
+    assert "errors" not in body, body
+    got = [[i["sku"] for i in o["items"]] for o in body["data"]["orders"]["items"]]
+    assert got == [["A", "B", "C"], ["F", "G"], ["H", "I", "J"]]
+    assert relation_statements(counts) == {"items": 1}
+
+
+def relation_statements(counts: RequestCounts) -> dict[str, int]:
+    """The statements each relation field's loads cost, by relation name."""
+    return {label.removeprefix("relation "): n for label, n in counts.by_label.items() if label.startswith("relation ")}
+
+
+async def make_orders_with_items(org: int, names: str) -> None:
+    for name in names:
+        order_id = await make_order(org, name=name * 3)
+        await add_items(org, order_id, "XY")
+
+
+async def test_relation_statements_do_not_grow_with_rows(app: Bast, client: httpx.AsyncClient) -> None:
+    org, auth = await make_member("owner@shop.io")
+    query = "{ orders { items { customer { name } items { sku } } } }"
+    await make_orders_with_items(org, "AB")
+    with count_request_queries(app.database.engine) as counts2:
+        small = await gql(client, query, auth)
+    assert "errors" not in small, small
+    assert [o["customer"]["name"] for o in small["data"]["orders"]["items"]] == ["AAA", "BBB"]
+    assert [[i["sku"] for i in o["items"]] for o in small["data"]["orders"]["items"]] == [["X", "Y"]] * 2
+
+    await make_orders_with_items(org, "CDEF")
+    with count_request_queries(app.database.engine) as counts6:
+        large = await gql(client, query, auth)
+    assert "errors" not in large, large
+    assert [o["customer"]["name"] for o in large["data"]["orders"]["items"]] == ["AAA", "BBB", "CCC", "DDD", "EEE", "FFF"]
+    assert [[i["sku"] for i in o["items"]] for o in large["data"]["orders"]["items"]] == [["X", "Y"]] * 6
+    assert relation_statements(counts2) == relation_statements(counts6) == {"customer": 1, "items": 1}
+    assert counts6.statements == counts2.statements
+
+
+async def test_nested_batches_per_level(app: Bast, client: httpx.AsyncClient) -> None:
+    org, auth = await make_member("owner@shop.io")
+    query = "{ orders { items { items { order { customer { name } } } } } }"
+    await make_orders_with_items(org, "AB")
+    with count_request_queries(app.database.engine) as counts2:
+        small = await gql(client, query, auth)
+    assert "errors" not in small, small
+    await make_orders_with_items(org, "CD")
+    with count_request_queries(app.database.engine) as counts4:
+        large = await gql(client, query, auth)
+    assert "errors" not in large, large
+    names = [[i["order"]["customer"]["name"] for i in o["items"]] for o in large["data"]["orders"]["items"]]
+    assert names == [["AAA"] * 2, ["BBB"] * 2, ["CCC"] * 2, ["DDD"] * 2]
+    assert relation_statements(counts4) == {"items": 1, "order": 1, "customer": 1}
+    assert counts4.statements == counts2.statements
+
+
+async def test_batched_get_policy_refuses_per_row(
+    app: Bast, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    org, auth = await make_member("owner@shop.io")
+    for name in ("Ada", "Bob", "Ada"):
+        await make_order(org, name=name)
+
+    def only_ada(actor: Actor, record: Any | None) -> bool:
+        return record is not None and record.name == "Ada"
+
+    monkeypatch.setitem(policies._policies, "customers.get", only_ada)  # pyright: ignore[reportPrivateUsage]
+    with count_request_queries(app.database.engine) as counts:
+        body = await gql(client, "{ orders { items { id customer { name } } } }", auth)
+    assert [item["customer"] for item in body["data"]["orders"]["items"]] == [{"name": "Ada"}, None, {"name": "Ada"}]
+    assert codes(body) == ["forbidden"]
+    assert body["errors"][0]["path"] == ["orders", "items", 1, "customer"]
+    assert relation_statements(counts) == {"customer": 1}
+
+
+async def test_batched_scope_hides_per_row(app: Bast, client: httpx.AsyncClient) -> None:
+    org, _ = await make_member("owner@shop.io")
+    viewer = await add_member(org, "viewer@shop.io", "viewer")
+    await make_order(org, name="Ada")
+    await make_order(org, name="Vip", nickname="secret")
+    await make_order(org, name="Bob")
+
+    @scope(Customer)
+    def _hide_vips(actor: Actor, query: Query[Customer]) -> Query[Customer]:
+        return query if "owner" in actor.roles else query.where(nickname__isnull=True)
+
+    with count_request_queries(app.database.engine) as counts:
+        body = await gql(client, "{ orders { items { customer { name } } } }", viewer)
+    assert "errors" not in body, body
+    assert [item["customer"] for item in body["data"]["orders"]["items"]] == [{"name": "Ada"}, None, {"name": "Bob"}]
+    assert relation_statements(counts) == {"customer": 1}
+
+
+async def test_failed_batch_fails_each_row_and_logs_once(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    org, auth = await make_member("owner@shop.io")
+    for name in ("Ada", "Bob"):
+        await make_order(org, name=name)
+    from bast.models import persistence
+
+    async def broken(records: Any, name: str) -> Any:
+        raise RuntimeError("database fell over")
+
+    monkeypatch.setattr(persistence, "load_related", broken)
+    with caplog.at_level(logging.ERROR, logger="bast.graphql"):
+        body = await gql(client, "{ orders { items { id customer { name } } } }", auth)
+    assert [item["customer"] for item in body["data"]["orders"]["items"]] == [None, None]
+    assert codes(body) == ["internal_error", "internal_error"]
+    assert "database fell over" not in str(body)
+    assert [r.getMessage() for r in caplog.records] == ["Unhandled error in relation customer"]
+
+
+async def test_failing_list_policy_logs_once_per_batch(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    org, auth = await make_member("owner@shop.io")
+    for name in ("Ada", "Bob", "Cy"):
+        await make_order(org, name=name)
+
+    def broken(actor: Actor, record: Any | None) -> bool:
+        raise RuntimeError("policy fell over")
+
+    monkeypatch.setitem(policies._policies, "order_items.list", broken)  # pyright: ignore[reportPrivateUsage]
+    with caplog.at_level(logging.ERROR, logger="bast.graphql"):
+        body = await gql(client, "{ orders { items { id items { sku } } } }", auth)
+    assert [item["items"] for item in body["data"]["orders"]["items"]] == [None, None, None]
+    assert codes(body) == ["internal_error"] * 3
+    assert "policy fell over" not in str(body)
+    assert [r.getMessage() for r in caplog.records] == ["Unhandled error in relation items"]
+
+
+def test_copied_errors_do_not_share_extensions() -> None:
+    from graphql import GraphQLError
+
+    original = GraphQLError("No", extensions={"code": "forbidden"})
+    first = graphql_door._copy_error(original)  # pyright: ignore[reportPrivateUsage]
+    second = graphql_door._copy_error(original)  # pyright: ignore[reportPrivateUsage]
+    assert first.extensions == second.extensions == {"code": "forbidden"}
+    assert first.extensions is not second.extensions and first.extensions is not original.extensions
+
+
+async def test_refusing_list_policy_fails_each_row(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    org, _ = await make_member("owner@shop.io")
+    viewer = await add_member(org, "viewer@shop.io", "viewer")
+    for name in ("Ada", "Bob", "Cy"):
+        await make_order(org, name=name)
+
+    def owners_only(actor: Actor, record: Any | None) -> bool:
+        return "owner" in actor.roles
+
+    monkeypatch.setitem(policies._policies, "order_items.list", owners_only)  # pyright: ignore[reportPrivateUsage]
+    with caplog.at_level(logging.ERROR, logger="bast.graphql"):
+        body = await gql(client, "{ orders { items { id items { sku } } } }", viewer)
+    assert [item["items"] for item in body["data"]["orders"]["items"]] == [None, None, None]
+    assert codes(body) == ["forbidden"] * 3
+    assert sorted(error["path"] for error in body["errors"]) == [["orders", "items", i, "items"] for i in range(3)]
+    assert caplog.records == []
+
+
+async def test_relation_budget_still_counts_fields(
+    app: Bast, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    org, auth = await make_member("owner@shop.io")
+    for name in ("Ada", "Bob", "Cy"):
+        await make_order(org, name=name)
+    monkeypatch.setattr(app.settings, "graphql_max_relation_loads", 2)
+    with count_request_queries(app.database.engine) as counts:
+        body = await gql(client, "{ orders { items { id customer { name } } } }", auth)
+    assert [item["customer"] for item in body["data"]["orders"]["items"]] == [{"name": "Ada"}, {"name": "Bob"}, None]
+    assert codes(body) == ["bad_request"]
+    assert body["errors"][0]["path"] == ["orders", "items", 2, "customer"]
+    assert relation_statements(counts) == {"customer": 1}  # the refused field never joined the batch
+
+
+async def test_aliased_root_fields_load_their_own_relations(app: Bast, client: httpx.AsyncClient) -> None:
+    org, auth = await make_member("owner@shop.io")
+    for name in ("Ada", "Bob"):
+        await make_order(org, name=name)
+    query = "{ a: orders { items { customer { name } } } b: orders { items { customer { name } } } }"
+    with count_request_queries(app.database.engine) as counts:
+        body = await gql(client, query, auth)
+    assert "errors" not in body, body
+    expected = [{"customer": {"name": "Ada"}}, {"customer": {"name": "Bob"}}]
+    assert body["data"]["a"]["items"] == body["data"]["b"]["items"] == expected
+    assert relation_statements(counts) == {"customer": 2}  # one loader per root field
+
+
+@pytest.fixture
+async def relation_app(tmp_path: Path, fresh_process: None) -> AsyncIterator[Bast]:
+    """The relation-policy app (tests.apps.relationshop), its models registered only for this test."""
+    built = Bast(modules=["tests.apps.relationshop"], features=ALL_FEATURES, settings=_settings(tmp_path))
+    engine = built.database.engine
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(registry.metadata.create_all)
+        yield built
+    finally:
+        async with engine.begin() as conn:
+            await conn.run_sync(registry.metadata.drop_all)
+        await engine.dispose()
+        bast_db.reset()
+
+
+@pytest.fixture
+async def relation_client(relation_app: Bast) -> AsyncIterator[httpx.AsyncClient]:
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=relation_app), base_url="http://test") as c:
+        yield c
+
+
+async def test_has_many_to_a_get_only_target_checks_each_record(
+    relation_app: Bast, relation_client: httpx.AsyncClient
+) -> None:
+    from tests.support.relation_models import Crate, Widget
+
+    org, auth = await make_member("owner@shop.io")
+    async with context(actor=SYSTEM, org=org):
+        for label, titles in (("a", ["x", "y"]), ("b", ["secret", "z"]), ("c", [])):
+            crate = Crate(label=label)
+            await crate.save()
+            for title in titles:
+                await Widget(crate_id=crate.id, title=title).save()
+    with count_request_queries(relation_app.database.engine) as counts:
+        body = await gql(relation_client, "{ crates { items { label widgets { title } } } }", auth)
+    # One refused widget fails its crate's whole list; the sibling crates are untouched.
+    assert [item["widgets"] for item in body["data"]["crates"]["items"]] == [[{"title": "x"}, {"title": "y"}], None, []]
+    assert codes(body) == ["forbidden"]
+    assert body["errors"][0]["path"] == ["crates", "items", 1, "widgets"]
+    assert relation_statements(counts) == {"widgets": 1}
+
+
+async def test_belongs_to_a_list_only_target_checks_the_list_policy_per_batch(
+    relation_app: Bast, relation_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.support.relation_models import Bin, Gear
+
+    bins_list = policies._policies["bins.list"]  # pyright: ignore[reportPrivateUsage]
+    calls: list[Any] = []
+
+    def counted(actor: Actor, record: Any | None) -> bool:
+        calls.append(record)
+        return bins_list(actor, record)
+
+    monkeypatch.setitem(policies._policies, "bins.list", counted)  # pyright: ignore[reportPrivateUsage]
+    org, owner = await make_member("owner@shop.io")
+    viewer = await add_member(org, "viewer@shop.io", "viewer")
+    async with context(actor=SYSTEM, org=org):
+        for name in ("p", "q", "r"):
+            box = Bin(name=name)
+            await box.save()
+            await Gear(bin_id=box.id, code=name).save()
+    query = "{ gears { items { code bin { name } } } }"
+    with count_request_queries(relation_app.database.engine) as counts:
+        allowed = await gql(relation_client, query, owner)
+    assert "errors" not in allowed, allowed
+    assert [item["bin"]["name"] for item in allowed["data"]["gears"]["items"]] == ["p", "q", "r"]
+    assert relation_statements(counts) == {"bin": 1}
+    calls.clear()
+    with count_request_queries(relation_app.database.engine) as counts:
+        refused = await gql(relation_client, query, viewer)
+    assert calls == [None]  # checked once for the batch of three, with no record
+    assert [item["bin"] for item in refused["data"]["gears"]["items"]] == [None] * 3
+    assert codes(refused) == ["forbidden"] * 3
+    assert relation_statements(counts) == {"bin": 1}  # one load, one list-policy check for the batch
+
+
+async def test_mutation_root_fields_do_not_share_cache(client: httpx.AsyncClient) -> None:
+    # The same order (so the same customer row) is read before and after a sibling root field
+    # renames the customer: a cache shared across root fields, or one keyed by row, would answer
+    # "Old" twice. Guards the outcome, which holds because the loaders keep no cache; that loaders are
+    # per root field is covered by test_aliased_root_fields_load_their_own_relations.
+    org, auth = await make_member("owner@shop.io")
+    order_id = await make_order(org, name="Old")
+    first = await gql(client, "query($id: Int!) { order(id: $id) { customerId } }", auth, id=order_id)
+    customer_id = first["data"]["order"]["customerId"]
+    body = await gql(
+        client,
+        """mutation($id: Int!, $cid: Int!) {
+            a: approveOrder(orderId: $id) { customer { name } }
+            b: updateCustomer(id: $cid, name: "New") { id }
+            c: approveOrder(orderId: $id) { customer { name } }
+        }""",
+        auth,
+        id=order_id,
+        cid=customer_id,
+    )
+    assert "errors" not in body, body
+    assert body["data"]["a"]["customer"] == {"name": "Old"}
+    assert body["data"]["c"]["customer"] == {"name": "New"}
+
+
+async def test_root_field_cap_unchanged_with_relations(
+    app: Bast, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    org, auth = await make_member("owner@shop.io")
+    await make_order(org)
+    limit = app.settings.graphql_max_root_fields
+    over = "{ " + " ".join(f"o{i}: orders {{ items {{ customer {{ name }} }} }}" for i in range(limit + 1)) + " }"
+    with count_request_queries(app.database.engine) as counts:
+        body = await gql(client, over, auth)
+    assert body["data"] is None and codes(body) == ["bad_request"]
+    assert counts.statements == 0
 
 
 async def test_query_depth_is_limited(client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -818,3 +1134,20 @@ async def test_busy_sets_retry_after_on_the_graphql_response(app: Bast) -> None:
     assert response.headers["Retry-After"] == str(Busy.retry_after)
     assert codes(response.json()) == ["busy"]
     await rebuilt.database.engine.dispose()
+
+
+async def test_nested_has_many_values_are_formatted_like_top_level(client: httpx.AsyncClient) -> None:
+    # Each request reads in its own session, so the nested items are loaded fresh by the batch.
+    org, auth = await make_member("owner@shop.io")
+    for name in ("Ada", "Bob"):
+        order_id = await make_order(org, name=name)
+        async with context(actor=SYSTEM, org=org):
+            await OrderItem(order_id=order_id, sku=name[0], quantity=1, unit_price=Decimal("1.50")).save()
+    top = await gql(client, "{ orderItems { items { sku unitPrice createdAt } } }", auth)
+    nested = await gql(client, "{ orders { items { items { sku unitPrice createdAt } } } }", auth)
+    single = await gql(client, "query($id: Int!) { order(id: $id) { items { sku unitPrice createdAt } } }", auth, id=order_id)
+    assert "errors" not in top and "errors" not in nested and "errors" not in single, (top, nested, single)
+    expected = top["data"]["orderItems"]["items"]
+    assert all(item["createdAt"].endswith("Z") and item["unitPrice"] == "1.50" for item in expected), expected
+    assert [i for o in nested["data"]["orders"]["items"] for i in o["items"]] == expected
+    assert single["data"]["order"]["items"] == expected[1:]

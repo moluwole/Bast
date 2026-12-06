@@ -18,7 +18,9 @@ features = ["database", "auth", "organizations", "storage"]
 
 Needs: nothing in `features` beyond `"storage"` (add `organizations` and `auth` if you want
 files kept apart per organization). A local disk needs `APP_KEY` (at least 32 bytes): its links are
-signed with a key derived from it. An `s3` disk needs `pip install "Bast[s3]"`.
+signed with a key derived from it. An `s3` disk needs `pip install "Bast[s3]"`. An action that takes
+a file in a multipart request needs `pip install "Bast[storage]"` (`Bast[s3]` includes it): see
+[Uploads in actions](#uploads-in-actions).
 
 ```sh
 export APP_KEY=change-me-to-at-least-32-random-bytes
@@ -196,7 +198,7 @@ starts.
 | `s3` | `endpoint` | for a service that is not AWS. It must be `https` (plain `http` only to `localhost`, `127.0.0.1` or `::1`), so credentials never travel in the clear |
 | `s3` | `key`, `secret`, `token` | credentials. Give `key` and `secret` together, or neither to use AWS's standard chain (environment, `~/.aws`, instance and container roles, IRSA, SSO). A `SecretStr` works too |
 | `s3` | `profile` | an `~/.aws` profile for the chain |
-| `s3` | `path_style` | `True` puts the bucket in the URL path (MinIO). Otherwise a custom `endpoint` gets the bucket as a host name prefix, as Spaces and R2 document |
+| `s3` | `path_style` | `True` puts the bucket in the URL path (MinIO, SeaweedFS). Otherwise a custom `endpoint` gets the bucket as a host name prefix, as Spaces and R2 document |
 | `s3` | `timeout` | seconds, for connecting and reading (default 30) |
 | `s3` | `acl` | a canned ACL every upload link signs, such as `"private"` (Spaces, MinIO, Ceph). Unset by default: leave it unset on AWS and R2 |
 | `s3` | `presigned_post` | `True` (default): upload links are presigned POSTs that cap the size. `False` for providers without POST Object (R2): upload links are PUTs of an exact `size` |
@@ -336,7 +338,8 @@ A link is a URL that works without signing in, until it expires.
 - A **download link** fetches one file. `disk().download_link(path, expires_in=..., filename=...)`.
 - An **upload link** sends one file. `disk().upload_link(path, expires_in=..., content_type=...,
   max_bytes=...)` returns an `UploadLink`: the `url`, the `method` (`PUT` or `POST`), the `headers`
-  the client must send, the form `fields` (for `POST`; empty for `PUT`), and `expires_at`. A local
+  the client must send, the form `fields` (for `POST`; empty for `PUT`), `expires_at`, and a
+  `reference` an action can take the uploaded file by ([Uploads in actions](#uploads-in-actions)). A local
   disk gives a `PUT` link; an S3 disk gives a `POST` link (a presigned POST) unless it is set up
   with `presigned_post=False` (see [Uploads](#uploads)).
 
@@ -408,8 +411,9 @@ Every download, local or S3, is served so that a stored file cannot run script o
   (so even a file a browser does open runs no script and loads nothing; a PDF is left out because a
   browser's PDF viewer will not show a sandboxed document). A local download opens the file once,
   so a put that replaces it during the download does not change what is sent. S3 links also force
-  `Cache-Control: private, no-store` and `Content-Encoding: identity`. `identity` has been checked
-  on MinIO only, not yet on AWS, R2 or Spaces: if you use one of those, check that a stored
+  `Cache-Control: private, no-store` and `Content-Encoding: identity`. A stored
+  `Content-Encoding: gzip` not reaching the download has been checked on SeaweedFS (CI runs it) and
+  earlier on MinIO, not yet on AWS, R2 or Spaces: if you use one of those, check that a stored
   `Content-Encoding` does not leak into your downloads.
 - Local downloads do not support HTTP `Range` requests: a download is always the whole file.
 - A link does not prove the file exists. A local link to a missing file is a `404` when used.
@@ -426,7 +430,7 @@ An upload link is for one path, one content type and one size limit.
 - **Send exactly the type the link was made for.** The check compares the upload's `Content-Type`
   to the signed one as plain text. A browser or client that adds a charset
   (`text/plain; charset=utf-8` for a link made for `text/plain`) gets `400` from a local link. An S3
-  link has the type signed into it, so S3 itself refuses a different one (`403` on MinIO). Either
+  link has the type signed into it, so S3 itself refuses a different one (`403` on SeaweedFS and MinIO). Either
   way, send exactly the type the link was signed for: set the header from `link.headers` (or the
   `Content-Type` form field from `link.fields`), and do not let the client choose.
 - **No quoted parameters.** A content type may be `type/subtype` or `type/subtype; name=value`,
@@ -476,9 +480,290 @@ so that an upload link cannot make a file public:
   in `config/storage.py` should set `"acl": "private"` too. "Another ACL is refused" holds for POST
   links (the default), whose policy names every field allowed. In PUT mode (`presigned_post=False`)
   the `x-amz-acl` header is signed, but whether Spaces refuses *unsigned* ACL grant headers
-  (`x-amz-grant-read` and the like) added to a PUT is not verified: keep Spaces on POST links. All
-  of this has been checked against MinIO only; behaviour on Spaces itself is not yet verified.
-- **MinIO, Ceph and others that honour ACLs:** set `"acl": "private"`.
+  (`x-amz-grant-read` and the like) added to a PUT is not verified: keep Spaces on POST links. The
+  refusals above were checked on SeaweedFS (CI runs them) and earlier on MinIO; behaviour on Spaces
+  itself is not yet verified.
+- **MinIO, SeaweedFS, Ceph and others that honour ACLs:** set `"acl": "private"`.
+
+## Uploads in actions
+
+An action can take a file as input. Give `handle` a parameter typed `Upload`, and `handle` gets the
+same object whichever way the file arrived:
+
+- **By reference, the main path.** The client uploads the file straight to the disk through an upload
+  link, then calls the action with the link's `reference`. The bytes never pass through the app, so
+  this suits large files.
+- **In the request itself.** REST takes `multipart/form-data`, and GraphQL takes the GraphQL multipart
+  request spec. The whole request is capped at `REQUEST_UPLOAD_MAX_BYTES` (10 MB by default), so this
+  suits small files.
+
+Both go through the same pipeline as any other input: auth, organization, validation, policy,
+transaction, audit and events.
+
+```python
+# actions/pdf.py
+from typing import Annotated
+
+from pydantic import BaseModel
+
+from bast import Action, Context
+from bast.storage import Accept, Upload
+
+from models.notes import Note
+
+
+class Attached(BaseModel):
+    path: str
+    size: int
+
+
+class AttachPdf(Action):
+    """Attach an uploaded PDF to a note."""
+
+    policy = "notes.update"
+
+    async def handle(
+        self, ctx: Context, note: Note, file: Annotated[Upload, Accept("application/pdf", max_bytes=2_000_000)]
+    ) -> Attached:
+        stored = await file.save(f"attachments/note-{note.id}.pdf")
+        return Attached(path=stored.path, size=stored.size)
+```
+
+[Upload and download files](../how-to/files.md#take-the-file-in-an-action) runs this action both ways.
+
+### The `Upload` parameter
+
+`Upload` and `Accept` are imported from `bast.storage` (or `bast.uploads`). An `Upload` has:
+
+| Member | What it is |
+|---|---|
+| `filename` | The client's name for a multipart file, kept as sent; `None` for a file sent by reference. Never use it as a path |
+| `content_type` | The file's content type, as sent or as stored |
+| `size` | Its size in bytes, as checked |
+| `await read()` | The whole file, as bytes |
+| `stream(chunk_size=65536)` | The file in chunks: `async for chunk in file.stream()` |
+| `await save(path, disk=None)` | Store it at `path` in the current organization's view of the disk, and return the `StoredFile` |
+| `stored` | `(disk, full path)` while the file is on a disk (a file sent by reference, or after `save`); `None` for a multipart file not saved |
+
+A parameter may be:
+
+- `Upload`: one file, required.
+- `Upload | None = None`: one file, or none.
+- `list[Upload]`: several files, in one parameter: at most 20 unless its `Accept` sets
+  `max_files`.
+
+Each may sit in `Annotated[..., Accept(...)]`, as `Annotated[list[Upload], Accept("text/csv")]`.
+`Upload` cannot sit inside any other type (a model, a dict, `list[Annotated[Upload, ...]]`): that is a
+`ConfigurationError` when the app starts.
+
+`Accept("text/csv", "application/pdf", max_bytes=5_000_000)` sets the rules for the parameter:
+
+- **Content types.** Only the media type is compared, lower-cased and without parameters, so
+  `text/csv; charset=utf-8` passes `Accept("text/csv")`. The content type is kept as sent. With no
+  types given, any type is accepted.
+- **`max_bytes`.** The most bytes the file may have. Without it, the limit is the request cap
+  (multipart) or the reference's own `max_bytes`.
+- **`max_files`**, for a `list[Upload]` only: the most files it takes, 20 by default. One more is
+  `422 validation_error` (`too_long` on that input), refused before any file is looked at: each file
+  sent by reference costs a round trip to the disk (an S3 `HEAD`). `Accept(max_files=...)` on a single
+  `Upload` is a `ConfigurationError` when the app starts.
+
+The checks run with the input's validation, before the policy. A file that fails one is `422
+validation_error`, with the message `The upload's content type is not accepted` or `The upload is
+too large` on that field, and nothing is audited, as with any invalid input.
+
+**`save(path)` copies; it does not move.** For a multipart file it is the only thing that puts the
+file on a disk. If the caller is refused, the input is invalid, or `handle` never calls `save`,
+nothing is stored. Storage is not part of the database transaction, though: a file `handle` saved
+before it failed stays on the disk. Save last, or delete the copy when you catch the failure. For a
+file sent by reference, `save` streams a copy to `path` in the same organization's files, and the
+uploaded file stays where it is. Deleting it is your choice.
+
+### References
+
+`upload_link(...)` returns an `UploadLink` whose `reference` is a signed string. The client passes it
+to an action as the value of the `Upload` input. It is signed with a key derived from `APP_KEY` (label
+`bast.uploads`), with the same rotation as storage links, and it is bound to:
+
+- the disk and the full path the link was made for (the client never names a path);
+- the organization of the view the link was made in, or none;
+- the actor who asked for the link (a user, an API key or a system actor);
+- the content type and the `max_bytes` of the link;
+- an expiry: `UPLOAD_REFERENCE_LIFETIME`, 24 hours by default, and never sooner than the link itself
+  expires.
+
+When the action runs, Bast checks the signature and the expiry, that the caller's organization and
+actor are the ones in the reference, that the file has arrived, and that its stored content type and
+size are within what the link allowed. Then the parameter's `Accept` rules apply. The files of a
+`list[Upload]` are checked eight at a time; when several are refused, the error is the first refused
+file's, in the order sent.
+
+- **A file that is not there yet** is `422`: `The upload has not arrived`. The client can call again
+  once the upload is done.
+- **Every other failure** is the same `422`: `The upload reference is not valid`. A forged reference,
+  an expired one, one made for another organization and one made for another actor all get this
+  message, so it tells the caller nothing.
+- **A reference can be used again** until it expires. There is no record of spent references. If the
+  file is overwritten through the link between the check and the read, `read()` and `stream()` raise
+  `The upload changed after it was checked` (`422`) once more bytes arrive than were checked.
+
+`reference` is `None` when there is no caller to bind it to:
+
+- outside any context (a script, an event handler), or in a context for another organization than the
+  view's;
+- for the anonymous actor, so a public action cannot hand one out;
+- without a usable `APP_KEY` (an app on an S3 disk need not set one; `upload_link` still works).
+
+**A reference made in a system context binds the system actor**, so a user cannot use it. A link meant
+for a user must come from an action that user calls.
+
+The reference is signed, not encrypted: whoever holds it can read the path in it. Bast never writes a
+reference into a log line, an error, an audit entry or a job envelope, and an `UploadLink`'s `repr`
+shows only its `method` and `expires_at`, never the URL, the fields or the reference. A reference has
+one spelling: one with padding or any character outside base64url is not valid.
+
+### Sending a file over REST
+
+A REST route whose action takes an `Upload` accepts `multipart/form-data` on `POST` and `PATCH` as
+well as JSON. A JSON body passes references as plain strings, like any other input.
+
+In a multipart body:
+
+- **A file part** (a part with a `filename`) fills the `Upload` input of its name. A `list[Upload]`
+  input takes every part of its name; any other input may come once. A file part named after
+  anything but an `Upload` input is `422`. So is a filename longer than 1024 bytes, and a part that
+  names its file only with `filename*` (RFC 7578 says not to send it): send `filename`. A
+  `filename*` next to a `filename` is ignored.
+- **An empty file input counts as not sent.** A browser sends a file field left empty as a part with
+  an empty filename and no bytes; Bast leaves the input out, so `Upload | None` gets `None`. A
+  `list[Upload]` input whose every part was empty gets `[]`: a list was sent, with nothing in it.
+  An empty file input under a name that is not an `Upload` input is still refused: only an upload
+  input takes a file part.
+- **Other parts are form fields.** Each value is decoded as JSON when it parses, else kept as the
+  string sent (`-F skip=2` is the integer `2`). A form field (`_json` included) may be at most 1 MB;
+  a larger one is `422`. A value for a `str` or `str | None` input is always
+  kept as the string sent, so `-F sheet=123` stays `"123"`. Only `str` and `str | None` keep the raw
+  string; `Literal` and unions such as `str | int` are decoded as JSON first, so `-F mode=1` is the
+  integer `1`.
+- **A part named `_json`** holding a JSON object is the base input, and the other parts are merged
+  over it. A `list[Upload]` input may be in both: its references in `_json` and its file parts are one
+  list, the references first, then the files in the order sent (an empty file input adds nothing), and
+  `max_files` counts them all. Only `_json` combines this way: a form field named after the list, next
+  to its file parts, is a duplicate. Any other input sent twice, or both in `_json` and as a part (a
+  single `Upload` included), is `422`: `'skip' was sent more than once`.
+
+```sh
+curl -s -X POST localhost:8000/api/import-rows -H "Authorization: Bearer $TOKEN" -H "X-Organization: 1" \
+  -F '_json={"skip": 1}' -F 'sheet=123' \
+  -F 'files=@rows.csv;type=text/csv' -F 'files=@rows.csv;type=text/csv;filename=more.csv'
+```
+
+```json
+{"files":["rows.csv","more.csv"],"sheet":"123","skip":1,"notes":null}
+```
+
+That ran against an action with `files: Annotated[list[Upload], Accept("text/csv")], sheet: str,
+skip: int = 0, notes: Upload | None = None`, returning the filenames and the other inputs.
+
+On these routes **every body is capped** at `REQUEST_UPLOAD_MAX_BYTES`, JSON or multipart. A body over
+the cap is refused on its `Content-Length` before a byte is read, or while it arrives (a chunked body
+has none), with `413 too_large`: `The request body is larger than allowed (10485760 bytes)`. A file
+part is held in a temporary file, in memory up to 1 MB and on disk after, and closed when the request
+ends, whatever the outcome.
+
+`415 unsupported_media_type` (`This action does not accept a body of this content type`) answers:
+
+- a body that is neither JSON nor multipart, on a route whose action takes an `Upload`;
+- a multipart body sent to any other route;
+- a multipart body when the `storage` feature is off.
+
+The caller is checked first: a caller who is refused gets that refusal (`401`, say), not the `415`.
+
+Multipart needs the `python-multipart` package, 0.0.31 or later, which comes with `Bast[storage]`. An app with
+`storage` on that serves an action taking an `Upload`, without it, fails at start-up with a
+`ConfigurationError` that names `Bast[storage]`.
+
+### Sending a file over GraphQL
+
+An `Upload` input is an argument of the `Upload` scalar: `Upload!`, `Upload` for `Upload | None`, and
+`[Upload!]!` for `list[Upload]`. The scalar takes a reference string in a plain JSON request:
+
+```graphql
+mutation { attachPdf(noteId: 1, file: "v1.WyJsb2NhbCIs...") }
+```
+
+With the `storage` feature on and at least one served action taking an `Upload`, `/graphql` also takes
+`multipart/form-data` in the
+[GraphQL multipart request spec](https://github.com/jaydenseric/graphql-multipart-request-spec):
+an `operations` part (the JSON request, with `null` where each file goes), a `map` part, and the
+files.
+
+```sh
+curl -s localhost:8000/graphql -H "Authorization: Bearer $TOKEN" -H "X-Organization: 1" \
+  -F operations='{"query":"mutation ($file: Upload!) { attachPdf(noteId: 1, file: $file) }","variables":{"file":null}}' \
+  -F map='{"0":["variables.file"]}' \
+  -F '0=@note.pdf;type=application/pdf'
+```
+
+```json
+{"data":{"attachPdf":{"path":"attachments/note-1.pdf","size":13}}}
+```
+
+- **Each file maps to at most one path, under `variables.`** Any other `map` is `400 bad_request`,
+  and nothing runs. A file mapped to any other argument is refused: `bad_request` for a typed
+  argument such as `String!` (its scalar refuses the file), `validation_error` for a `JSON` one.
+- **Multipart requests are capped** at `REQUEST_UPLOAD_MAX_BYTES`, before the body is parsed: `413
+  too_large`, as over REST. JSON requests to `/graphql` are not capped by it.
+- Content types, filenames and empty file inputs are handled as over REST: a `[Upload!]!` whose
+  every file input was empty is `[]`. A `map` naming a part that is not a file (one named only by
+  `filename*`, say) is `400 bad_request`.
+- **One file can be the argument of several fields**, through one variable: each field reads the
+  whole file. Query fields run at the same time; their reads of the one file take turns.
+
+### MCP takes references only
+
+An `Upload` input of a tool is a string in the tool's input schema, described as an upload reference.
+MCP clients cannot send file bytes (no base64 in tool arguments): give them an action that returns an
+upload link, have them upload, then pass the reference.
+
+### Audit entries and job envelopes
+
+Audit entries and job envelopes hold the file's metadata, never its bytes, and never a reference:
+
+- An audited input for a file sent by reference (and a job's file) is
+  `{"upload": {"disk", "path", "filename", "size", "content_type"}}`.
+- For a multipart file it is `{"upload": {"filename", "size", "content_type"}}`. There is no path:
+  the entry is filled in before `handle` runs, when nothing has been stored.
+- For a job whose file could not be read (it was deleted, say, or is outside the job's
+  organization), it is where the file was meant to be: `{"upload": {"disk", "path"}}`.
+
+A job can take an `Upload` input too. `await ProcessCsv.dispatch(file=file)`, with the `Upload` the
+action received, puts `{disk, path, organization_id}` in the signed envelope, and the worker rebuilds
+the `Upload` from the disk in the job's organization.
+
+- **Save a multipart file before you queue a job with it.** Its temporary file is gone when the
+  request ends, so dispatching an unsaved one raises `ConfigurationError`: `save the upload before
+  queueing a job with it`.
+- A job's upload input must be an `Upload`, never a reference string: no door serves a job.
+- The file must be in the organization the job runs in. Queuing it in another is a
+  `ConfigurationError`, and a worker refuses a path outside the job's organization's files
+  (`The upload is not available to this job`).
+
+### Unused uploads
+
+Bast does not list or delete files that were uploaded through a link and never passed to an action,
+or passed and copied elsewhere with `save`. Upload to a prefix of their own (`incoming/`, say) and
+let a **bucket lifecycle rule** expire it, or delete the original in your action once you have saved
+the copy. On a local disk, clean the folder up yourself.
+
+### Cross-site requests
+
+A multipart `POST` is a request a plain HTML form on another site can send. Bast's authentication is
+bearer tokens and API keys only, in headers, with no cookies, so such a form post carries no
+credentials. The cross-site guard, which is on by default, also refuses it with a `403` before the body
+is read, as it does any other state-changing request from another site without credentials (see
+[Refuse cross-site requests (CSRF)](../how-to/csrf.md)). No preflight header (such as
+`Apollo-Require-Preflight`) is required.
 
 ## Organization scoping
 
@@ -565,57 +850,84 @@ anything else you would not want in a log.
 
 Your own logs and your proxy's are another matter: see [Links and lifetimes](#links-and-lifetimes).
 
-## Testing against MinIO
+<a id="testing-against-minio"></a>
 
-MinIO is S3 on your laptop. This is the image CI uses (MinIO's own images are archived, so it is
-pinned by digest):
+## Testing against SeaweedFS
+
+SeaweedFS is S3 on your laptop, and it is the server Bast's own CI runs the S3 tests on. MinIO works
+too (see [Use S3, Spaces or MinIO](../how-to/s3.md)), but its own images are archived, so these
+steps use SeaweedFS, pinned by digest (the image is `chrislusf/seaweedfs:4.56`). The credentials are
+throwaway values, never real ones:
 
 ```sh
-docker run -d --rm --name bast-minio -p 9000:9000 \
-  -e MINIO_ROOT_USER=minioadmin -e MINIO_ROOT_PASSWORD=minioadmin123 \
-  bitnamilegacy/minio@sha256:451fe6858cb770cc9d0e77ba811ce287420f781c7c1b806a386f6896471a349c
-docker exec bast-minio mc alias set local http://localhost:9000 minioadmin minioadmin123
-docker exec bast-minio mc mb local/bast-dev
+docker run -d --rm --name bast-seaweedfs -p 127.0.0.1:8333:8333 \
+  -e AWS_ACCESS_KEY_ID=bastadmin -e AWS_SECRET_ACCESS_KEY=bastadmin-secret \
+  chrislusf/seaweedfs@sha256:01e431db4f26c46be5c9a038e52931e7a067066b4d1fa3cbf08f720481f8466d \
+  server -s3 -dir=/data
 ```
+
+The server can answer before it has loaded the credentials, and a request signed in those first
+seconds fails with an access error. This command returns once they are loaded, or says so if the
+container is gone (then see why with `docker run` without `-d`, as the port may be taken):
+
+```sh
+until docker logs bast-seaweedfs 2>&1 | grep -q "Added admin identity"; do
+  docker container inspect bast-seaweedfs >/dev/null 2>&1 || { echo "bast-seaweedfs is not running"; break; }; sleep 1; done
+```
+
+The first upload after a start can take several seconds, while the server sets up its storage; later
+ones are fast. Bast's disk waits up to 30 s by default (`timeout`), but a client with a shorter timeout
+(httpx's default is 5 s) can give up on that first upload: retry it, or raise the timeout.
+
+There is no bucket to create. With these flags SeaweedFS makes a bucket the first time something is
+put in it, or posted to a link for it. (Bast's own tests turn that off with `-s3.autoCreateBucket=false`,
+so that a missing bucket is an error, as on AWS. Do the same if you want your app to see that error.)
 
 Point a disk at it in `config/storage.py`:
 
 ```python
 disks = {
     "local": {"driver": "local", "root": "storage"},
-    "minio": {
+    "local-s3": {
         "driver": "s3",
         "bucket": "bast-dev",
         "region": "us-east-1",
-        "endpoint": "http://localhost:9000",   # plain http is allowed to localhost only
-        "key": "minioadmin",
-        "secret": "minioadmin123",
+        "endpoint": "http://localhost:8333",   # plain http is allowed to localhost only
+        "key": "bastadmin",
+        "secret": "bastadmin-secret",
         "path_style": True,
     },
 }
 ```
 
-and set `STORAGE_DISK=minio`. Upload links are presigned POSTs, so `max_bytes` is enforced by MinIO
-just as by S3. When you are done, `docker stop bast-minio` removes it (`--rm`).
+and set `STORAGE_DISK=local-s3`. Upload links are presigned POSTs, so `max_bytes` is enforced by the
+server, as by S3. When you are done, `docker stop bast-seaweedfs` removes it (`--rm`), and the files
+with it.
 
-To try the settings-only `spaces` disk against MinIO instead (no `config/storage.py`), point the
-`SPACES_*` settings at it. MinIO answers bucket host names (`bast-dev.localhost:9000`, the virtual-host
-style Spaces uses) only when it is started with `MINIO_DOMAIN`, so the simplest is path style:
+To try the settings-only `spaces` disk against it instead (no `config/storage.py`), point the
+`SPACES_*` settings at it, in path style:
 
 ```sh
 STORAGE_DISK=spaces
-SPACES_KEY=minioadmin
-SPACES_SECRET=minioadmin123
+SPACES_KEY=bastadmin
+SPACES_SECRET=bastadmin-secret
 SPACES_REGION=us-east-1
 SPACES_BUCKET=bast-dev
-SPACES_ENDPOINT=http://localhost:9000     # plain http is allowed to localhost only
-SPACES_PATH_STYLE=true                    # or start MinIO with -e MINIO_DOMAIN=localhost and leave this unset
+SPACES_ENDPOINT=http://localhost:8333     # plain http is allowed to localhost only
+SPACES_PATH_STYLE=true
 ```
 
-The `spaces` disk signs `acl: private` into upload links; MinIO accepts it.
-Bast's own S3 tests run against MinIO the same way: set
-`TEST_S3_URL=http://minioadmin:minioadmin123@127.0.0.1:9000` and run `pytest -m s3`.
-(The credentials here are MinIO's throwaway development defaults, never real ones.)
+The `spaces` disk signs `acl: private` into upload links; SeaweedFS accepts it, and refuses a link
+with another ACL.
+
+To run Bast's own S3 tests (contributors), use the script CI uses; it starts the same image with the
+bucket auto-create off and prints the `TEST_S3_URL` for the tests:
+
+```sh
+eval "$(scripts/test-s3 start)"
+uv run --extra dev pytest -q -m s3
+scripts/test-s3 stop
+```
 
 ## Security considerations
 
@@ -631,6 +943,9 @@ Bast's own S3 tests run against MinIO the same way: set
   it an organization id, or a path, from client input.
 - **Validate what clients upload.** Bast limits size and compares the content type exactly, but it does
   not scan or inspect file contents.
+- **Upload references are bound to the caller.** A reference works only for the actor and organization
+  it was made for, and can be used again until it expires (24 hours by default). It is signed, not
+  encrypted. Cross-site form posts carry no credentials ([Cross-site requests](#cross-site-requests)).
 - **Paths appear in logs and URLs.** Name files by ids, not by personal data.
 
 ## Limits, in one place
@@ -645,11 +960,17 @@ Bast's own S3 tests run against MinIO the same way: set
 - No `Range` requests on local downloads.
 - Upload `Content-Type` is compared exactly; quoted parameters are refused.
 - Every upload link is held to `max_bytes`, at most `UPLOAD_MAX_BYTES`; S3 enforces it at the provider.
-- An ACL signed on Spaces has been checked on MinIO only.
-- `Content-Encoding: identity` on S3 links is verified on MinIO only.
+- An ACL signed on Spaces has been checked on SeaweedFS and earlier on MinIO, not on Spaces itself.
+- A stored `Content-Encoding` not reaching an S3 download has been checked on SeaweedFS and earlier on MinIO, not on AWS, R2 or Spaces.
 - With `organizations` on, `disk()` without an organization is refused in event handlers, scripts and
   door contexts; system contexts and jobs without one get the whole disk.
 - Bast does not resize, scan or transform files, and has no virus scanning or image processing.
+- No resumable or chunked uploads. A file sent through the app is capped at `REQUEST_UPLOAD_MAX_BYTES`
+  for the whole request; larger files go by upload link.
+- MCP tools take upload references only, never file bytes.
+- Upload references can be used again until they expire (`UPLOAD_REFERENCE_LIFETIME`, 24 hours by
+  default); there is no record of spent ones.
+- Files uploaded by link and never used are not cleaned up: use a bucket lifecycle rule.
 - No listing of a disk's files: Bast has `exists`, `info` and `size` for a path you know, not a directory listing.
 
 ## Common errors
@@ -673,6 +994,14 @@ Bast's own S3 tests run against MinIO the same way: set
 | `400` on a local upload | a local upload link | the `Content-Type` is not exactly the signed one |
 | `413`, `409`, `408` on a local upload | a local upload link | too big; a path in the way or an upload in progress; the body arrived too late |
 | `RuntimeError`: "the s3 disk 'media' has been closed" | an S3 disk | it was used after `close()`; build the app again |
+| `422`: "The upload reference is not valid" | an action taking an `Upload` | forged, expired, or made for another actor or organization; or the stored file is not what the link allowed. Get a new link |
+| `422`: "The upload has not arrived" | an action taking an `Upload` | nothing at the reference's path yet: upload first, then call |
+| `422`: "The upload changed after it was checked" | `Upload.read()`, `stream()` | the file was overwritten with a larger one after the check |
+| `422`: "The upload is too large", "The upload's content type is not accepted" | an action taking an `Upload` | the file fails the parameter's `Accept` |
+| `413`: "The request body is larger than allowed (N bytes)" | REST upload routes, multipart GraphQL | over `REQUEST_UPLOAD_MAX_BYTES`; send the file by link instead |
+| `415 unsupported_media_type` | REST | multipart to a route whose action takes no `Upload` (or `storage` off), or neither JSON nor multipart to one that does |
+| `ConfigurationError` naming `Bast[storage]` | start-up | an action takes an `Upload` and `python-multipart` is missing: `pip install "Bast[storage]"` |
+| `ConfigurationError`: "save the upload before queueing a job with it" | `Job.dispatch` | call `await file.save(path)` first |
 
 ## Settings
 
@@ -684,8 +1013,10 @@ Bast's own S3 tests run against MinIO the same way: set
 | `APP_KEY` | none | signs local links; at least 32 bytes |
 | `SPACES_KEY`, `SPACES_SECRET`, `SPACES_REGION`, `SPACES_BUCKET` | none | the `spaces` disk (`STORAGE_DISK=spaces`, no `config/storage.py`). All four are required |
 | `SPACES_ENDPOINT` | `https://<region>.digitaloceanspaces.com` | the Spaces endpoint, if it is not the usual one |
-| `SPACES_PATH_STYLE` | `false` | put the bucket in the URL path instead of the host name (for MinIO standing in for Spaces, see [Testing against MinIO](#testing-against-minio)) |
+| `SPACES_PATH_STYLE` | `false` | put the bucket in the URL path instead of the host name (for MinIO standing in for Spaces, see [Testing against SeaweedFS](#testing-against-seaweedfs)) |
 | `UPLOAD_MAX_BYTES` | `10485760` | the ceiling of every upload link, on every disk: `upload_link(max_bytes=...)` above it is `ValueError`. Must be above zero (checked at startup) |
+| `REQUEST_UPLOAD_MAX_BYTES` | `10485760` | the largest request body on a REST route whose action takes an `Upload` (JSON or multipart), and the largest multipart GraphQL request (10 MB). Must be above zero (checked at startup) |
+| `UPLOAD_REFERENCE_LIFETIME` | `86400` | seconds an upload reference stays valid (24 hours), from `60` to `604800` (7 days); never shorter than its link's own lifetime (checked at startup) |
 
 ## Related
 

@@ -111,15 +111,38 @@ What that means:
 
 - **Events fire after the commit, and only on success.** A rolled-back action emits nothing.
   Follow-ups' events fire when the follow-up committed.
-- **Handlers run in the same process, one after another,** in the request task. A slow handler slows
+- **Plain handlers run in the same process, one after another,** in the request task. A slow handler slows
   the response, because the response is returned after the dispatch.
 - **A handler's failure is logged and swallowed** (logger `bast.events`). It does not change the
   response and does not stop the other handlers.
 - **Handlers have no context.** They run after the commit, with none open. A handler that needs the
   database opens its own `bast.context(...)`. The payload may be a model from a closed session, with its
   relationships not loaded.
-- **Events are at most once.** If the process dies between the commit and the dispatch, or a handler
+- **Plain events are at most once** (a queued handler is a [durable handler](#durable-handlers)). If the process dies between the commit and the dispatch, or a handler
   is cancelled, the event is never delivered. Nothing records that it was pending.
+
+### Durable handlers
+
+`@on(name, queued=True)` registers a handler that is meant to survive the process. `ctx.emit` encodes the
+payload at once (a saved model as its name and id, anything else as plain JSON) and appends one internal
+event, `bast.events.queued`, for each queued handler, after the event itself. A payload that cannot be
+encoded raises `ConfigurationError` in the action, so the action rolls back.
+
+After the commit, the built-in handler of that internal event takes over:
+
+- **With `jobs` on**, it queues the handler's job as the emitter, in the emitter's organization. The job
+  is audited per attempt, retried, and parked when it keeps failing. The worker decodes the payload and
+  reloads a model by id in the job's context, so a record deleted in between parks the job as `failed`
+  (`NotFound`) without calling the handler.
+- **With `jobs` off**, it looks the emitter up again (a deactivated or removed user, or a lost
+  membership, skips the handler with a warning), then runs the handler in-process, once, in a context
+  opened as the emitter. A failure is logged and swallowed.
+
+The gap is the same as for any job: a crash after the commit and before the queue write loses the event.
+There is no outbox. Queued handlers have no ordering between them, or with plain handlers, and a direct
+`bast.events.dispatch([(name, payload)])` call does not reach them: they are reached through
+`ctx.emit`, or by passing `ctx.pending_events` to `dispatch` unchanged. See
+[durable handlers](../features/events.md#durable-handlers).
 
 ### Events and jobs
 
@@ -135,6 +158,9 @@ job. The delivery of the job once queued is at least once.
 | Survives a crash after commit | No | No, if the crash is before the queue write |
 | Retries | None | Per the job's `retries` and backoff |
 | Visible state | None | Status, kept for `JOB_STATUS_RETENTION` seconds |
+
+A [durable handler](#durable-handlers) is an event whose handler runs as a job, so it follows the job
+column.
 
 Choose an event for a light, loss-tolerant reaction (cache warm-up, a log line). Choose a job for work
 that must happen, and write it to be safe to run twice.

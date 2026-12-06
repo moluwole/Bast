@@ -1120,14 +1120,6 @@ class Beta(BaseModel):
     alpha: Alpha
 
 
-class Dangling(BaseModel):
-    """Names a class that does not exist anywhere."""
-
-    label: str
-    ghost: "Nowhere"
-    maybe: "Nowhere | None" = None
-
-
 class TakeOrder(Action):
     """Take an order (and report what the action received)."""
 
@@ -1145,6 +1137,20 @@ class Spin(Action):
 
     async def handle(self, ctx: Context, alpha: Alpha) -> None:
         return None
+'''
+
+BROKEN_SOURCE = '''
+from pydantic import BaseModel
+
+from bast import Action, Context
+
+
+class Dangling(BaseModel):
+    """Names a class that does not exist anywhere."""
+
+    label: str
+    ghost: "Nowhere"
+    maybe: "Nowhere | None" = None
 
 
 class Dangle(Action):
@@ -1195,6 +1201,17 @@ def forward_module(monkeypatch: pytest.MonkeyPatch) -> Any:
     return module
 
 
+def broken_module(monkeypatch: pytest.MonkeyPatch) -> Any:
+    """`BROKEN_SOURCE` run as a new module: actions whose inputs Pydantic can never validate, kept
+    apart from `FORWARD_SOURCE`'s because an app refuses to start with one of them registered."""
+    name = f"tests._broken_refs_{next(_forward_modules)}"
+    module = types.ModuleType(name)
+    monkeypatch.setitem(sys.modules, name, module)
+    exec(BROKEN_SOURCE, module.__dict__)  # noqa: S102
+    assert not module.Dangling.__pydantic_complete__
+    return module
+
+
 def test_mutually_referencing_models_are_typed_without_a_rebuild(monkeypatch: pytest.MonkeyPatch) -> None:
     module = forward_module(monkeypatch)
     sdl = sdl_for(module.TakeOrder)
@@ -1220,19 +1237,17 @@ def test_a_required_cycle_through_a_forward_reference_is_closed_by_the_name_rule
     assert "  alpha: JSON!\n" in block(sdl, "input BetaInput") + "\n"
 
 
-async def test_an_unresolvable_reference_stays_json(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    module = forward_module(monkeypatch)
+def test_an_unresolvable_reference_stays_json(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """The schema built directly types the field `JSON`; an app refuses to start on such an action
+    (tests/test_input_completeness.py), before it builds its schema."""
+    module = broken_module(monkeypatch)
     sdl = sdl_for(module.Dangle)
     dangling = block(sdl, "input DanglingInput") + "\n"
     assert "  label: String!\n" in dangling and "  ghost: JSON!\n" in dangling and "  maybe: JSON\n" in dangling
     assert not module.Dangling.__pydantic_complete__  # the failed rebuild left it as it was
     sys.modules.pop(APP_MODULE, None)
-    app = Bast(modules=[APP_MODULE], features=ALL_FEATURES, settings=_settings(tmp_path))  # starts all the same
-    try:
-        assert "input DanglingInput {" in str(app.graphql_schema)
-    finally:
-        await app.database.engine.dispose()
-        bast_db.reset()
+    with pytest.raises(ConfigurationError, match="Action Dangle: Dangling refers to 'Nowhere'"):
+        Bast(modules=[APP_MODULE], features=ALL_FEATURES, settings=_settings(tmp_path))
 
 
 class Odd(BaseModel):
@@ -1256,15 +1271,15 @@ def test_a_reference_to_a_type_pydantic_cannot_validate_does_not_crash() -> None
 def test_one_missing_name_leaves_every_unresolved_reference_of_the_model_json(monkeypatch: pytest.MonkeyPatch) -> None:
     """Pydantic resolves a model's forward references all at once: one name it cannot find keeps
     the others unresolved too (it cannot validate the model either)."""
-    module = forward_module(monkeypatch)
+    module = broken_module(monkeypatch)
     partial = block(sdl_for(module.Odds), "input PartialInput") + "\n"
     assert "  good: JSON!\n" in partial and "  bad: JSON!\n" in partial
 
 
 def test_a_rebuild_raising_anything_leaves_the_field_json(monkeypatch: pytest.MonkeyPatch) -> None:
-    """`LaterNG[int]` raises a plain `TypeError` when Pydantic evaluates it: the schema (and so the
-    app) still builds, the field stays `JSON`."""
-    module = forward_module(monkeypatch)
+    """`LaterNG[int]` raises a plain `TypeError` when Pydantic evaluates it: the schema still builds,
+    the field stays `JSON` (an app refuses to start on the action)."""
+    module = broken_module(monkeypatch)
     sdl = sdl_for(module.Odds)
     assert "  value: JSON!\n" in block(sdl, "input UnparametrizableInput") + "\n"
 
@@ -1310,19 +1325,21 @@ def test_a_local_class_named_before_it_exists_stays_json() -> None:
 
 
 def test_forward_references_give_the_same_schema_on_every_build(monkeypatch: pytest.MonkeyPatch) -> None:
-    module = forward_module(monkeypatch)
-    first = sdl_for(module.TakeOrder, module.Spin, module.Dangle)
-    assert sdl_for(module.TakeOrder, module.Spin, module.Dangle) == first
-    reordered = sdl_for(module.Dangle, module.Spin, module.TakeOrder)
+    module, broken = forward_module(monkeypatch), broken_module(monkeypatch)
+    first = sdl_for(module.TakeOrder, module.Spin, broken.Dangle)
+    assert sdl_for(module.TakeOrder, module.Spin, broken.Dangle) == first
+    reordered = sdl_for(broken.Dangle, module.Spin, module.TakeOrder)
     assert reordered.split("type Mutation", 1)[0] == first.split("type Mutation", 1)[0]
     script = (
         "import sys, types\n"
         "from bast import graphql as g\n"
         "from bast.actions import spec_for\n"
-        "from tests.test_graphql_inputs import FORWARD_SOURCE\n"
+        "from tests.test_graphql_inputs import BROKEN_SOURCE, FORWARD_SOURCE\n"
         "module = types.ModuleType('forward'); sys.modules['forward'] = module\n"
         "exec(FORWARD_SOURCE, module.__dict__)\n"
-        "print(g.build_schema([spec_for(module.TakeOrder), spec_for(module.Spin), spec_for(module.Dangle)]))\n"
+        "broken = types.ModuleType('broken'); sys.modules['broken'] = broken\n"
+        "exec(BROKEN_SOURCE, broken.__dict__)\n"
+        "print(g.build_schema([spec_for(module.TakeOrder), spec_for(module.Spin), spec_for(broken.Dangle)]))\n"
     )
     root = Path(__file__).resolve().parent.parent
     outputs: set[str] = set()

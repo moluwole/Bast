@@ -8,9 +8,14 @@ that does not serve it, is a mistake in the test: a `LookupError`, never a `Resu
 Nothing here imports httpx or the MCP SDK: the HTTP doors are handed the client's `httpx.AsyncClient`.
 Inputs are given as internal takes them (Python values allowed); the HTTP doors send them in their JSON
 spelling (`jsonable_input`: Decimal and UUID as strings, datetimes as REST spells them).
+
+An input that is a `TestFile` (or a list of them) makes the request multipart: REST sends each file as
+a part named for its input and the other inputs in the `_json` part; GraphQL sends the multipart
+request spec (`operations`, `map`, then the files). The MCP tool door takes references only.
 """
 
 import json
+import secrets
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Final, cast
 
@@ -27,6 +32,8 @@ from bast.rest import RestRoute, plan_routes
 from bast.serialization import to_jsonable
 from bast.testing.graphql_docs import data_for, document_for, jsonable_input
 from bast.testing.result import ALL_DOORS, Result, Via, status_for
+from bast.testing.uploads import TestFile
+from bast.uploads.multipart import BASE_FIELD
 
 if TYPE_CHECKING:
     import httpx
@@ -38,6 +45,8 @@ MCP_HEADERS: Final = {"Accept": "application/json, text/event-stream", "Content-
 """What every MCP request carries: the door answers JSON, and the transport wants both types accepted."""
 
 _QUERY_METHODS: Final = frozenset({"GET", "DELETE"})
+INTERNAL_NO_FILES: Final = "TestFile goes through REST and GraphQL only; use upload_reference for internal calls"
+MCP_NO_FILES: Final = "MCP takes upload references only: give a reference (bast.testing.upload_reference), not a TestFile"
 
 
 # --- lookups ---------------------------------------------------------------------------------------
@@ -93,8 +102,11 @@ def doors_for(app: "Bast", action: str) -> tuple[Via, ...]:
 
 async def call_rest(client: "httpx.AsyncClient", route: RestRoute, inputs: Mapping[str, Any]) -> Result:
     """Send `inputs` (snake_case, as REST takes them) to `route`: its `id_field` fills `{id}`; GET and
-    DELETE send the rest as query parameters (None values left out), other methods as a JSON body."""
-    values = cast(dict[str, Any], jsonable_input(dict(inputs)))
+    DELETE send the rest as query parameters (None values left out), other methods as a JSON body, or
+    as multipart when an input is a `TestFile` (or a list of them): a file part per file, named for
+    its input, and the other inputs in the `_json` part."""
+    files = files_in(inputs)
+    values = cast(dict[str, Any], jsonable_input({key: value for key, value in inputs.items() if key not in files}))
     path = route.path
     if route.id_field is not None:
         if values.get(route.id_field) is None:
@@ -103,6 +115,11 @@ async def call_rest(client: "httpx.AsyncClient", route: RestRoute, inputs: Mappi
     if route.method in _QUERY_METHODS:
         params = {key: value for key, value in values.items() if value is not None}
         response = await client.request(route.method, path, params=params)
+    elif files:
+        fields = [(BASE_FIELD, json.dumps(values))] if values else []
+        parts = [(key, file) for key, given in files.items() for file in given]
+        body, content_type = multipart_body(fields, parts)
+        response = await client.request(route.method, path, content=body, headers={"Content-Type": content_type})
     else:
         response = await client.request(route.method, path, json=values)
     return rest_result(response)
@@ -129,10 +146,34 @@ async def call_graphql(
 ) -> Result:
     """POST the document `document_for` builds from the app's schema; the answer as a `Result`: the
     first error as its `extensions.code` (status 200, as GraphQL answers), else the field's value in
-    REST's shape (`data_for`: None for an action returning nothing, whose GraphQL value is `true`)."""
-    document, variables = document_for(app.graphql_schema, spec, inputs, select=select)
-    response = await client.post(GRAPHQL_PATH, json={"query": document, "variables": variables})
+    REST's shape (`data_for`: None for an action returning nothing, whose GraphQL value is `true`).
+    A refusal of the request itself in Bast's error body (`{"error": {...}}`: a multipart request over
+    the cap, 413, or one the transport refused, 400) is that error, with its own status."""
+    files = files_in(inputs)
+    if not files:
+        document, variables = document_for(app.graphql_schema, spec, inputs, select=select)
+        response = await client.post(GRAPHQL_PATH, json={"query": document, "variables": variables})
+    else:
+        # The multipart request spec: each file's variable is null in `operations`, and `map` says
+        # where each file part goes (one `variables.` path per file).
+        holes = {key: (None if isinstance(inputs[key], TestFile) else [None] * len(given)) for key, given in files.items()}
+        document, variables = document_for(app.graphql_schema, spec, {**inputs, **holes}, select=select)
+        names = root_field(spec).arguments
+        parts: list[tuple[str, TestFile]] = []
+        paths: dict[str, list[str]] = {}
+        for key, given in files.items():
+            single = isinstance(inputs[key], TestFile)
+            for index, file in enumerate(given):
+                part = str(len(parts))
+                parts.append((part, file))
+                paths[part] = [f"variables.{names[key]}" + ("" if single else f".{index}")]
+        operations = json.dumps({"query": document, "variables": variables})
+        body, content_type = multipart_body([("operations", operations), ("map", json.dumps(paths))], parts)
+        response = await client.post(GRAPHQL_PATH, content=body, headers={"Content-Type": content_type})
     body = _object(_json(response, "GraphQL"))
+    refused = body.get("error")
+    if response.status_code != 200 and isinstance(refused, dict) and "data" not in body and "errors" not in body:
+        return _error_result("graphql", cast(dict[str, Any], refused), response.status_code, response)
     errors = body.get("errors")
     if isinstance(errors, list) and errors:
         first = _object(cast(list[Any], errors)[0])
@@ -173,7 +214,10 @@ async def post_graphql(client: "httpx.AsyncClient", document: str, variables: Ma
 async def call_tool(client: "httpx.AsyncClient", name: str, arguments: Mapping[str, Any], rpc_id: int) -> Result:
     """POST a bare JSON-RPC `tools/call` (no `initialize`: the door is stateless) and read its single text
     item: a tool error (`isError`) gives the code's own status, a success 200. A JSON-RPC error in the
-    envelope (the request itself was refused) raises `AssertionError` showing it."""
+    envelope (the request itself was refused) raises `AssertionError` showing it. A `TestFile` input is a
+    `ValueError`: MCP takes upload references only."""
+    if files_in(arguments):
+        raise ValueError(MCP_NO_FILES)
     payload: dict[str, Any] = {
         "jsonrpc": JSONRPC_VERSION,
         "id": rpc_id,
@@ -229,7 +273,10 @@ async def call_internal(
     """Run `spec` through `run_action(..., via="internal")`; the result rendered by `to_jsonable` (inside
     the action, as REST renders it), so `data` is what REST sends. A `BastError` becomes an error
     `Result` with REST's status and details; anything else propagates. Its message is always the
-    error's own, even for a 5xx error, whose real message REST hides behind a generic one."""
+    error's own, even for a 5xx error, whose real message REST hides behind a generic one. A
+    `TestFile` input is a `ValueError`: internal calls take upload references."""
+    if files_in(inputs):
+        raise ValueError(INTERNAL_NO_FILES)
     try:
         data = await run_action(
             spec, dict(inputs), actor=actor, organization_id=organization_id, via="internal", render=to_jsonable
@@ -245,6 +292,72 @@ def internal_error(exc: BastError) -> Result:
 
 
 # --- shared ----------------------------------------------------------------------------------------
+
+
+def files_in(inputs: Mapping[str, Any]) -> dict[str, list[TestFile]]:
+    """The inputs that are a `TestFile`, or a non-empty list or tuple of them, each as its list of files.
+    ValueError for a `TestFile` anywhere else (in a list with other items, inside a dict): no door
+    takes one there."""
+    found: dict[str, list[TestFile]] = {}
+    for key, value in inputs.items():
+        if isinstance(value, TestFile):
+            found[key] = [value]
+        elif isinstance(value, list | tuple) and value and all(isinstance(item, TestFile) for item in _items(value)):
+            found[key] = cast(list[TestFile], list(_items(value)))
+        elif _holds_test_file(value):
+            raise ValueError(
+                f"A TestFile must be an input's whole value, or every item of a list ({key!r} holds one elsewhere)"
+            )
+    return found
+
+
+def _holds_test_file(value: Any) -> bool:
+    if isinstance(value, TestFile):
+        return True
+    if isinstance(value, dict):
+        return any(_holds_test_file(item) for item in cast(dict[Any, Any], value).values())
+    if isinstance(value, list | tuple):
+        return any(_holds_test_file(item) for item in _items(value))
+    return False
+
+
+def _items(value: Any) -> list[Any] | tuple[Any, ...]:
+    return cast(list[Any] | tuple[Any, ...], value)
+
+
+def multipart_body(fields: list[tuple[str, str]], files: list[tuple[str, TestFile]]) -> tuple[bytes, str]:
+    """A `multipart/form-data` body of `fields` then `files`, and its Content-Type. A file with no
+    filename is sent with an empty one (still a file part), which the doors read as no filename."""
+    boundary = secrets.token_hex(16)
+    chunks: list[bytes] = []
+    for name, value in fields:
+        chunks.append(_part_head(boundary, name, None, None) + value.encode() + b"\r\n")
+    for name, file in files:
+        chunks.append(_part_head(boundary, name, file.filename or "", file.content_type) + file.content + b"\r\n")
+    chunks.append(f"--{boundary}--\r\n".encode())
+    return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
+
+
+def _part_head(boundary: str, name: str, filename: str | None, content_type: str | None) -> bytes:
+    disposition = f'form-data; name="{_quoted(name)}"'
+    if filename is not None:
+        disposition += f'; filename="{_quoted(filename)}"'
+    head = f"--{boundary}\r\nContent-Disposition: {disposition}\r\n"
+    if content_type is not None:
+        head += f"Content-Type: {_no_line_break(content_type)}\r\n"
+    return (head + "\r\n").encode()
+
+
+def _quoted(value: str) -> str:
+    """`value` as a quoted-string's content: backslash and quote escaped."""
+    return _no_line_break(value).replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _no_line_break(value: str) -> str:
+    """`value`, which goes in a part's header; ValueError for a line break, which no header may hold."""
+    if "\r" in value or "\n" in value:
+        raise ValueError("A multipart part's name, filename or content type cannot hold a line break")
+    return value
 
 
 def _json(response: "httpx.Response", door: str) -> Any:

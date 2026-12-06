@@ -639,3 +639,29 @@ def test_s3_credentials_may_be_a_secretstr_or_none(tmp_path: Path) -> None:
     with pytest.raises(ConfigurationError) as info:
         build({"m": {"driver": "s3", "bucket": "b", "key": ACCESS_KEY, "secret": None}}, storage_disk="m")
     assert "disk 'm'" in str(info.value) and "secret" in str(info.value) and SECRET not in str(info.value)
+
+
+@pytest.mark.parametrize(
+    ("setting", "value"),
+    [
+        ("request_upload_max_bytes", 0),
+        ("request_upload_max_bytes", -1),
+        ("upload_reference_lifetime", 59),
+        ("upload_reference_lifetime", 604801),
+    ],
+)
+def test_startup_refuses_bad_upload_settings(tmp_path: Path, setting: str, value: int) -> None:
+    with pytest.raises(ConfigurationError, match=setting.upper()):
+        build(storage_root=str(tmp_path), **{setting: value})
+
+
+def test_upload_setting_defaults() -> None:
+    # The ticket: multipart requests capped at 10 MB by default; references last 24 hours.
+    settings = Settings()
+    assert settings.request_upload_max_bytes == 10 * 1024 * 1024
+    assert settings.upload_reference_lifetime == 24 * 60 * 60
+
+
+def test_startup_accepts_upload_setting_bounds(tmp_path: Path) -> None:
+    build(storage_root=str(tmp_path), upload_reference_lifetime=60)
+    build(storage_root=str(tmp_path), upload_reference_lifetime=604800, request_upload_max_bytes=1)

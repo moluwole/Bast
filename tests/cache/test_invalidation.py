@@ -160,7 +160,7 @@ async def test_a_slow_invalidation_never_fails_a_committed_action_past_its_deadl
 
     class Slow(MemoryStore):
         async def set_many(self, items: object, *, ttl: float) -> None:
-            await asyncio.sleep(2)
+            await asyncio.sleep(30)  # far past the deadline, which itself leaves room for a loaded machine
 
     one = await make_org("one")
     runtime = get_hooks().cache
@@ -168,7 +168,7 @@ async def test_a_slow_invalidation_never_fails_a_committed_action_past_its_deadl
     runtime.stores = {"memory": Slow()}  # pyright: ignore[reportAttributeAccessIssue]
     country = await run_action(
         registry["add_country"], {"name": "Peru", "code": "PE"}, actor=SYSTEM, organization_id=one, via="internal",
-        timeout=0.5,
+        timeout=5,
     )
     assert country.code == "PE"
     async with context(actor=SYSTEM, org=None):

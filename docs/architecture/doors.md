@@ -124,7 +124,8 @@ Relation fields load in batches. Within one root field, the parents of a relatio
 are collected and the relation is read with one query for all of them, not one query per parent. A
 list of 100 notes that each ask for `notebook { name }` reads the notebooks with one query. Nested
 relations cost one query per relation per level. A query only splits when the keys do not fit in one
-chunk (500 keys for a belongs-to, 50 parents for a has-many). Hidden fields and the has-many cap (`MAX_PAGE_SIZE` records per parent, by id) apply
+chunk (at most 500 keys for a belongs-to, 50 parents for a has-many, fewer when a policy scope adds many
+values of its own, so a query stays under the database's bind-parameter limit). Hidden fields and the has-many cap (`MAX_PAGE_SIZE` records per parent, by id) apply
 as before. When a policy refuses one related record, that record is `null` with its own error and its
 siblings are unaffected.
 

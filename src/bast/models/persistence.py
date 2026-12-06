@@ -21,16 +21,18 @@ back their own change to the session, so a caught error leaves nothing behind to
 """
 
 from collections.abc import Iterable, Sequence
-from typing import Any, Final
+from typing import Any, Final, cast
 
-from sqlalchemy import column, event, select, union_all
+from sqlalchemy import ColumnElement, column, event, select, union_all
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import InstanceState, Session, UOWTransaction
-from sqlalchemy.sql.elements import ColumnClause
+from sqlalchemy.sql import visitors
+from sqlalchemy.sql.elements import BindParameter, ColumnClause
 
 from bast._context import Context, current_context
+from bast.database.dialect import dialect_name
 from bast.database.engine import BastSession
 from bast.database.session import SESSION_CONTEXT_KEY
 from bast.errors import BastError, ConfigurationError, InvalidInput, MissingContextError, PolicyDenied
@@ -39,18 +41,51 @@ from bast.models.base import Model
 from bast.models.query import _execute  # pyright: ignore[reportPrivateUsage]
 from bast.settings import get_settings
 
-# Bind-parameter budget: every statement `load_related` runs must stay under the smallest bind-parameter
-# limit of a supported database: SQL Server 2100, then SQLite 3.35+ 32766, PostgreSQL (asyncpg) 32767,
-# MySQL/MariaDB 65535. A belongs-to statement has its keys plus the organization filter's and the policy
-# scopes' parameters once. A has-many statement is one bounded select per parent, each repeating those
-# parameters plus its own parent key and limit: 50 x (scope and organization parameters + 2). Policy
-# scopes with many parameters of their own eat into the same budget.
+# Bind-parameter budget: no statement `load_related` runs may send more bind parameters than its
+# database takes. A belongs-to statement sends its keys plus the organization filter's and the policy
+# scopes' parameters once; a has-many statement is one bounded select per parent, each repeating those
+# parameters plus its own parent key and limit. So the chunk sizes below are maxima: each load counts
+# the parameters of the actual scoped conditions (an IN list counts each value) and shrinks its chunk
+# until a statement fits `bind_parameter_budget` for the session's dialect.
 RELATION_BATCH_CHUNK: Final = 500
-"""Belongs-to keys per statement in `load_related` (one IN list)."""
+"""Belongs-to keys per statement in `load_related` (one IN list), at most."""
 
 RELATION_BATCH_HAS_MANY_CHUNK: Final = 50
 """Has-many parents per statement in `load_related` (one bounded select per parent, joined by
-UNION ALL)."""
+UNION ALL), at most."""
+
+_BIND_PARAMETER_LIMITS: Final[dict[str, int]] = {
+    "mssql": 2100,
+    "sqlite": 32766,  # SQLite's default from 3.32 (Bast supports 3.35+)
+    "postgresql": 32767,
+    "mysql": 65535,
+    "mariadb": 65535,
+    "oracle": 65535,
+}
+_UNKNOWN_DIALECT_LIMIT: Final = 999
+_BIND_PARAMETER_MARGIN: Final = 100
+
+
+def bind_parameter_limit(dialect: str) -> int:
+    """The most bind parameters one statement may send on `dialect` (999 for one not listed)."""
+    return _BIND_PARAMETER_LIMITS.get(dialect, _UNKNOWN_DIALECT_LIMIT)
+
+
+def bind_parameter_budget(dialect: str) -> int:
+    """What `load_related` lets one statement use on `dialect`: its limit less a safety margin."""
+    limit = bind_parameter_limit(dialect)
+    return limit - min(_BIND_PARAMETER_MARGIN, limit // 10)
+
+
+def _parameter_count(conditions: Iterable[ColumnElement[Any]]) -> int:
+    """The bind parameters `conditions` send: one each, an expanding IN list one per value."""
+    count = 0
+    for condition in conditions:
+        for element in visitors.iterate(condition):
+            if isinstance(element, BindParameter):
+                bind = cast("BindParameter[Any]", element)
+                count += len(bind.value) if bind.expanding and bind.value is not None else 1
+    return count
 
 
 async def save(obj: Model) -> None:
@@ -147,7 +182,13 @@ async def load_related(records: Sequence[Model], name: str) -> list[Any]:
         assert relation.column is not None
         keys = [getattr(record, relation.column) for record in records]
         found: dict[Any, Model] = {}
-        for chunk in _chunks(keys, RELATION_BATCH_CHUNK):
+        distinct = _distinct(keys)
+        size = RELATION_BATCH_CHUNK
+        if distinct:
+            budget = bind_parameter_budget(dialect_name(ctx.session))
+            scope_parameters = _parameter_count(target.query()._scoped_conditions(ctx))  # pyright: ignore[reportPrivateUsage]
+            size = min(size, max(1, budget - scope_parameters))
+        for chunk in _chunks(distinct, size):
             for row in await target.query().where(id__in=chunk).get():
                 found[row.id] = row
         return [None if key is None else found.get(key) for key in keys]
@@ -166,8 +207,11 @@ async def load_related(records: Sequence[Model], name: str) -> list[Any]:
     typed: dict[str, ColumnClause[Any]] = {key: column(col.name, col.type) for key, col in table.c.items()}
     names = list(typed.values())
     order = [typed[remote], typed["id"]]
-    for chunk in _chunks(parents, RELATION_BATCH_HAS_MANY_CHUNK):
-        scoped = target.query()._scoped_conditions(ctx)  # pyright: ignore[reportPrivateUsage]
+    distinct = _distinct(parents)
+    scoped = target.query()._scoped_conditions(ctx) if distinct else []  # pyright: ignore[reportPrivateUsage]
+    per_parent = _parameter_count(scoped) + 2  # the scope's parameters, the parent key and the limit
+    size = min(RELATION_BATCH_HAS_MANY_CHUNK, max(1, bind_parameter_budget(dialect_name(ctx.session)) // per_parent))
+    for chunk in _chunks(distinct, size):
         # Each bounded select is wrapped as a subquery: SQLite refuses ORDER BY/LIMIT on a bare member
         # of a compound select, and MySQL/MariaDB would need parentheses SQLite does not accept.
         # Members name the columns as plain `column()`s over each wrapped select: going through the
@@ -186,9 +230,13 @@ async def load_related(records: Sequence[Model], name: str) -> list[Any]:
     return [[] if parent is None else list(grouped.get(parent, ())) for parent in parents]
 
 
-def _chunks(keys: Iterable[Any], size: int) -> Iterable[list[Any]]:
-    """The distinct non-null `keys`, in chunks of at most `size`."""
-    distinct = [key for key in dict.fromkeys(keys) if key is not None]
+def _distinct(keys: Iterable[Any]) -> list[Any]:
+    """The distinct non-null `keys`, in first-seen order."""
+    return [key for key in dict.fromkeys(keys) if key is not None]
+
+
+def _chunks(distinct: list[Any], size: int) -> Iterable[list[Any]]:
+    """`distinct` in chunks of at most `size`."""
     for start in range(0, len(distinct), size):
         yield distinct[start : start + size]
 

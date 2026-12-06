@@ -67,6 +67,21 @@ async def load_orders(ids: list[int]) -> list[Order]:
 
 
 @contextmanager
+def captured_parameters(engine: AsyncEngine) -> Generator[list[int]]:
+    """How many bind parameters each statement run on `engine` while open was sent with."""
+    seen: list[int] = []
+
+    def on_statement(_conn: Any, _cursor: Any, _statement: str, parameters: Any, *_: Any) -> None:
+        seen.append(len(parameters))
+
+    event.listen(engine.sync_engine, "before_cursor_execute", on_statement)
+    try:
+        yield seen
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", on_statement)
+
+
+@contextmanager
 def captured_sql(engine: AsyncEngine) -> Generator[list[str]]:
     """The SQL of every statement run on `engine` while open."""
     seen: list[str] = []
@@ -278,6 +293,66 @@ async def test_has_many_rows_keep_their_column_types(database: Database, parents
     assert [[(i.unit_price, i.created_at) for i in g] for g in got] == [
         [(i.unit_price, i.created_at) for i in g] for g in expected
     ]
+
+
+async def test_has_many_with_a_large_policy_scope_stays_under_the_parameter_limit(database: Database) -> None:
+    # 50 parents x a scope of 700 values would need 35,000 parameters in one statement: more than
+    # any supported database takes (SQLite 32766, SQL Server 2100). The chunk shrinks to fit instead.
+    org = await make_org("one")
+    (c1,) = await make_customers(org, ["Ada"])
+    order_ids = await make_orders(org, [c1] * 50)
+    for order_id in order_ids:
+        await add_items(org, order_id, "A")
+    async with context(actor=SYSTEM, org=org):
+        item_ids = [item.id for item in await OrderItem.query().get()]
+    allowed = item_ids[::2] + list(range(10**6, 10**6 + 700 - len(item_ids[::2])))
+
+    @scope(OrderItem)
+    def _allowed(actor: Actor, query: Query[OrderItem]) -> Query[OrderItem]:  # pyright: ignore[reportUnusedFunction]
+        return query.where(id__in=allowed)
+
+    viewer = Actor(type="user", id="2", roles=frozenset({"viewer"}))  # scopes apply to users
+    async with context(actor=viewer, org=org):
+        orders = await load_orders(order_ids)
+        with captured_parameters(database.engine) as sent:
+            got = await load_related(orders, "items")
+    assert [len(g) for g in got] == [1, 0] * 25
+    limit = persistence.bind_parameter_limit(database.engine.dialect.name)
+    assert sent and max(sent) <= limit
+
+
+async def test_batch_sizes_follow_the_parameter_budget(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A small budget (as if the database took 60 parameters) makes both kinds of statement split so
+    # that keys plus the scope's own values fit.
+    monkeypatch.setattr(persistence, "bind_parameter_budget", lambda dialect: 60)
+    org = await make_org("one")
+    customer_ids = await make_customers(org, [f"C{i}" for i in range(12)])
+    order_ids = await make_orders(org, customer_ids)
+    for order_id in order_ids:
+        await add_items(org, order_id, "A")
+    wide = list(range(10**6, 10**6 + 40))  # with the 12 real ids and the org filter: 53 parameters
+
+    @scope(Customer)
+    def _customers(actor: Actor, query: Query[Customer]) -> Query[Customer]:  # pyright: ignore[reportUnusedFunction]
+        return query.where(id__in=[*customer_ids, *wide])
+
+    @scope(OrderItem)
+    def _items(actor: Actor, query: Query[OrderItem]) -> Query[OrderItem]:  # pyright: ignore[reportUnusedFunction]
+        return query.where(quantity__in=[1, *range(100, 120)])
+
+    viewer = Actor(type="user", id="2", roles=frozenset({"viewer"}))  # scopes apply to users
+    async with context(actor=viewer, org=org):
+        orders = await load_orders(order_ids)
+        with captured_parameters(database.engine) as customers_sent:
+            customers = await load_related(orders, "customer")
+        with captured_parameters(database.engine) as items_sent:
+            items = await load_related(orders, "items")
+    assert [ids_of(c) for c in customers] == customer_ids
+    assert [len(g) for g in items] == [1] * 12
+    assert max(customers_sent) <= 60 and len(customers_sent) > 1
+    assert max(items_sent) <= 60 and len(items_sent) > 1
 
 
 async def test_has_many_chunk_is_fifty_parents(database: Database) -> None:

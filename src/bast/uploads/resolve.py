@@ -9,7 +9,8 @@ A value is one of what `UploadValue` lets through:
 - a `SpooledPart` (a multipart door made it);
 - the stored form `{disk, path, organization_id}` (a job only): the path must lie in the job's
   organization's files (`org-<id>/`), or anywhere when the job has no organization and the
-  `organizations` feature is off.
+  `organizations` feature is off; the disk must exist and the file be there. Every failure is the
+  one message `STORED_REFUSED`.
 
 Then, for all three, the parameter's `Accept` rules. Every failure is `InvalidInput(message,
 details={<field>: message})`; no message names a reference, a path or a disk.
@@ -29,7 +30,8 @@ if TYPE_CHECKING:
     from bast.storage.disks import DiskView
 
 NOT_ARRIVED: Final = "The upload has not arrived"
-NOT_IN_ORGANIZATION: Final = "The upload is not in this organization's files"
+STORED_REFUSED: Final = "The upload is not available to this job"
+"""The one message for every refused stored form (a job's upload), whatever the reason."""
 TOO_LARGE: Final = "The upload is too large"
 NOT_ACCEPTED: Final = "The upload's content type is not accepted"
 
@@ -106,21 +108,28 @@ async def _from_reference(token: str, ctx: "Context") -> Upload:
 
 
 async def _from_stored(value: dict[str, Any], ctx: "Context") -> Upload:
+    try:
+        return await _stored_upload(value, ctx)
+    except _Refused:
+        raise _Refused(STORED_REFUSED) from None
+
+
+async def _stored_upload(value: dict[str, Any], ctx: "Context") -> Upload:
+    from bast.storage.paths import clean_path
+
     organization_id = ctx.organization_id
     path: str = value["path"]
     if value["organization_id"] != organization_id:
-        raise _Refused(NOT_IN_ORGANIZATION)
-    from bast.storage.paths import clean_path
-
+        raise _Refused(STORED_REFUSED)
     try:
         clean_path(path)
     except (TypeError, ValueError):
-        raise _Refused(NOT_IN_ORGANIZATION) from None
+        raise _Refused(STORED_REFUSED) from None
     if organization_id is None:
         if "organizations" in get_hooks().features:
-            raise _Refused(NOT_IN_ORGANIZATION)
+            raise _Refused(STORED_REFUSED)
     elif not path.startswith(f"org-{organization_id}/"):
-        raise _Refused(NOT_IN_ORGANIZATION)
+        raise _Refused(STORED_REFUSED)
     raw = _raw_disk(value["disk"])
     return _upload(raw, path, organization_id, await _info(raw, path))
 

@@ -43,7 +43,6 @@ from typing import (
 
 from pydantic import BaseModel, ConfigDict, Field, create_model
 from pydantic.fields import FieldInfo
-from pydantic_core import PydanticUndefined
 
 from bast._lazy import is_model_class
 from bast._naming import snake_case
@@ -367,45 +366,41 @@ def _upload_param(name: str, annotation: Any, where: str) -> tuple[UploadParam, 
 
 
 _ALIASES: Final = ("alias", "validation_alias", "serialization_alias")
-_BEHAVIOUR: Final = (
-    "default_factory",
-    "alias_priority",
-    "field_title_generator",
-    "exclude",
-    "exclude_if",
-    "discriminator",
-    "deprecated",
-    "json_schema_extra",
-    "frozen",
-    "validate_default",
-    "repr",
-    "init",
-    "init_var",
-    "kw_only",
-)
-"""The `FieldInfo` attributes, besides the aliases, the default and the constraints (`metadata`),
-that must keep their unset value on an Upload parameter: each could change how it is validated,
-dumped or shown."""
+_UPLOAD_FIELD_DOCS: Final = frozenset({"description", "title", "examples", "annotation"})
+"""The public `FieldInfo` slots an Upload parameter's `Field` may set: they only document it.
+Every other public slot must keep the value a blank `Field()` has (refused by default)."""
 
 
 def _check_upload_metadata(item: Any, where: str) -> None:
     """Refuse `Annotated` metadata on an Upload parameter other than Accept and a `Field` that only
     documents it (description, title, examples): anything else (a validator, a default, a constraint,
-    an alias) could replace the upload validator or rename the input key."""
+    an alias, or any public `FieldInfo` slot, present or future) could replace the upload validator,
+    rename the input key, or change how it is dumped or shown."""
     if isinstance(item, FieldInfo):
         if any(getattr(item, name) is not None for name in _ALIASES):
             raise ConfigurationError(f"{where}: an Upload parameter cannot have an alias: its input key is its name")
-        unset = Field()
-        if (
-            item.default is PydanticUndefined
-            and not item.metadata
-            and all(getattr(item, name, None) == getattr(unset, name, None) for name in _BEHAVIOUR)
+        blank = Field()
+        slots: tuple[str, ...] = FieldInfo.__slots__
+        if all(
+            _same(getattr(item, name, None), getattr(blank, name, None))
+            for name in slots
+            if not name.startswith("_") and name not in _UPLOAD_FIELD_DOCS
         ):
             return
     raise ConfigurationError(
         f"{where}: an Upload parameter takes only Accept(...) and Field(description=, title=, examples=) "
         "as Annotated metadata: anything else could change how the upload is validated"
     )
+
+
+def _same(value: Any, blank: Any) -> bool:
+    """Whether a `FieldInfo` slot holds its blank value (an odd `__eq__` counts as different)."""
+    if value is blank:
+        return True
+    try:
+        return bool(value == blank)
+    except Exception:
+        return False
 
 
 def _record_type(annotation: Any, where: str) -> tuple[type[Model] | None, bool]:

@@ -437,3 +437,36 @@ def test_title_description_examples_allowed() -> None:
 
     schema = spec_for(Described).input_model.model_json_schema()["properties"]["file"]
     assert (schema["title"], schema["description"], schema["examples"]) == ("Scan", "The scan", ["v1.a.b"])
+
+
+FIELD_INFO_PUBLIC_SLOTS = {
+    "annotation", "default", "default_factory", "alias", "alias_priority", "validation_alias",
+    "serialization_alias", "title", "field_title_generator", "description", "examples", "exclude",
+    "exclude_if", "discriminator", "deprecated", "json_schema_extra", "frozen", "validate_default",
+    "repr", "init", "init_var", "kw_only", "metadata",
+}  # fmt: skip
+
+
+def test_field_info_public_slots_are_known() -> None:
+    # The Upload metadata check refuses any public FieldInfo slot that differs from a blank Field()
+    # (but description, title, examples and annotation). A new slot is refused by default; this pins
+    # the list so a pydantic upgrade that adds one gets looked at.
+    from pydantic.fields import FieldInfo
+
+    assert {name for name in FieldInfo.__slots__ if not name.startswith("_")} == FIELD_INFO_PUBLIC_SLOTS
+
+
+@pytest.mark.parametrize(
+    "field",
+    [Field(repr=False), Field(kw_only=True), Field(init=False), Field(deprecated="old")],
+)
+def test_any_non_documenting_field_slot_refused(field: Any) -> None:
+    with pytest.raises(ConfigurationError, match="Upload"):
+
+        class Bad(Action):
+            """Bad."""
+
+            policy = "public"
+
+            async def handle(self, ctx: Context, file: Annotated[Upload, field]) -> None:  # pyright: ignore[reportInvalidTypeForm]
+                return None

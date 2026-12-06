@@ -10,13 +10,13 @@ from typing import Any
 import pytest
 
 from bast import Action, Context, hooks
-from bast._context import system
+from bast._context import context, system
 from bast.actions import spec_for
 from bast.actors import ref_of
-from bast.errors import ConfigurationError
+from bast.errors import ConfigurationError, InvalidInput
 from bast.jobs import Job, run_pending
 from bast.jobs.drivers.memory import MemoryDriver
-from bast.jobs.job import _envelope  # pyright: ignore[reportPrivateUsage]
+from bast.jobs.job import _envelope, queue_as  # pyright: ignore[reportPrivateUsage]
 from bast.jobs.runtime import JobsRuntime, register_handler, runtime
 from bast.pipeline import run_action
 from bast.storage.disks import Disks
@@ -198,3 +198,72 @@ async def test_dispatch_takes_only_an_upload(
     with pytest.raises(ConfigurationError):
         await jobs["job"].dispatch(file=value())
     assert driver.queued() == []
+
+
+STORED_REFUSED = "The upload is not available to this job"
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [
+        {"disk": "local", "path": "org-2/uploads/a.csv", "organization_id": 1},
+        {"disk": "local", "path": "org-1/uploads/a.csv", "organization_id": 2},
+        {"disk": "local", "path": "org-1/../org-2/uploads/a.csv", "organization_id": 1},
+        {"disk": "elsewhere", "path": "org-1/uploads/a.csv", "organization_id": 1},
+        {"disk": "local", "path": "org-1/uploads/missing.csv", "organization_id": 1},
+    ],
+)
+async def test_every_stored_form_failure_has_one_message(
+    setup: tuple[Disks, Sink, MemoryDriver], jobs: dict[str, Any], stored: dict[str, Any]
+) -> None:
+    disks, _, _ = setup
+    await put(disks)
+    await put(disks, "org-2/uploads/a.csv")
+    with pytest.raises(InvalidInput) as caught:
+        await run_action(spec_for(jobs["job"]), {"file": stored}, actor=SYSTEM, organization_id=1, via="job")
+    assert (str(caught.value), caught.value.details) == (STORED_REFUSED, {"file": STORED_REFUSED})
+
+
+def org_upload(disks: Disks, organization_id: int) -> Upload:
+    raw = disks.get()
+    return Upload._from_disk(  # pyright: ignore[reportPrivateUsage]
+        raw,
+        f"org-{organization_id}/uploads/a.csv",
+        view=raw.for_organization(organization_id),
+        content_type="text/csv",
+        size=len(DATA),
+    )
+
+
+async def test_dispatch_without_context_refuses_an_organization_upload(
+    setup: tuple[Disks, Sink, MemoryDriver], jobs: dict[str, Any]
+) -> None:
+    disks, _, driver = setup
+    with pytest.raises(ConfigurationError, match="organization"):
+        await jobs["job"].dispatch(file=org_upload(disks, 1))
+    assert driver.queued() == []
+
+
+async def test_dispatch_in_another_organization_refused(
+    setup: tuple[Disks, Sink, MemoryDriver], jobs: dict[str, Any]
+) -> None:
+    disks, _, driver = setup
+    with pytest.raises(ConfigurationError, match="organization"):
+        async with context(actor=SYSTEM, org=2):
+            await jobs["job"].dispatch(file=org_upload(disks, 1))
+    assert driver.queued() == []
+
+
+async def test_queue_as_in_another_organization_refused(
+    setup: tuple[Disks, Sink, MemoryDriver], jobs: dict[str, Any]
+) -> None:
+    disks, _, driver = setup
+    with pytest.raises(ConfigurationError, match="organization"):
+        await queue_as(jobs["job"], {"file": org_upload(disks, 1)}, ref_of(SYSTEM, 2))
+    assert driver.queued() == []
+    queued = await queue_as(jobs["job"], {"file": org_upload(disks, 1)}, ref_of(SYSTEM, 1))
+    assert queued.queued
+
+
+def test_job_form_is_private() -> None:
+    assert not hasattr(Upload, "job_form")

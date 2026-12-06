@@ -289,7 +289,7 @@ class Upload:
         self._source, self._view, self.size = source, target, saved.size
         return saved
 
-    def job_form(self) -> dict[str, Any]:
+    def _job_form(self) -> dict[str, Any]:
         """Framework-internal (`Job.dispatch`): where the file is, for a job envelope:
         `{disk, path, organization_id}`, never a token or bytes. ConfigurationError for a spool
         that was not saved: it is gone once the request ends."""

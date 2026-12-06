@@ -93,6 +93,19 @@ def on[F: Callable[[Any, Any], Awaitable[None]]](
 ) -> Callable[[F], F]: ...
 
 
+@overload
+def on(
+    name: str,
+    *,
+    queued: bool,
+    queue: str | None = None,
+    retries: int | None = None,
+    backoff: float | None = None,
+    timeout: float | None = None,
+    job_name: str | None = None,
+) -> Callable[[Any], Any]: ...
+
+
 def on(
     name: str,
     *,
@@ -141,6 +154,7 @@ def on(
         if not queued:
             _handlers.setdefault(name, []).append(fn)
             return fn
+        # Only narrows the types: the queued path above always sets all four.
         assert queue is not None and retries is not None and backoff is not None and timeout is not None
         parameters = list(inspect.signature(fn).parameters.values())
         takes_ctx_and_payload = len(parameters) == 2 and all(
@@ -172,6 +186,11 @@ def on(
     return decorator
 
 
+def _is_finite(value: object) -> bool:
+    """A real, finite number (a bool is not one)."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
 def _check_job_options(
     name: str, queue: str, retries: int, backoff: float, timeout: float, job_name: str | None
 ) -> None:
@@ -183,9 +202,9 @@ def _check_job_options(
         raise ConfigurationError(f"{where}: job_name must not be empty")
     if type(retries) is not int or retries < 0:
         raise ConfigurationError(f"{where}: retries must be an integer, 0 or more, not {retries!r}")
-    if not math.isfinite(backoff) or backoff < 0:
+    if not _is_finite(backoff) or backoff < 0:
         raise ConfigurationError(f"{where}: backoff must be a finite number of seconds, 0 or more, not {backoff!r}")
-    if not math.isfinite(timeout) or timeout <= 0:
+    if not _is_finite(timeout) or timeout <= 0:
         raise ConfigurationError(f"{where}: timeout must be a finite number of seconds above 0, not {timeout!r}")
 
 

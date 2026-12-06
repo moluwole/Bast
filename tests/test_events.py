@@ -300,6 +300,7 @@ def test_queued_registry_isolated_between_tests_b() -> None:
     from bast.events import queued_handlers
 
     assert queued_handlers("qleak") == []
+
     # the same name registers again: the action registry was restored too
     @on("qleak", queued=True)
     async def h(ctx: Any, payload: Any) -> None: ...
@@ -329,6 +330,9 @@ def test_empty_job_name_is_refused() -> None:
         {"timeout": -1.0},
         {"timeout": float("inf")},
         {"timeout": float("nan")},
+        {"backoff": "5"},
+        {"timeout": True},
+        {"backoff": True},
     ],
 )
 def test_queued_job_options_are_validated(option: dict[str, Any]) -> None:

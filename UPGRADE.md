@@ -15,6 +15,15 @@ the [quickstart](docs/quickstart.md) shows.
 
 ## Unreleased
 
+### A DATABASE_URL that names no driver is refused, whatever is installed
+
+**Likelihood of impact: low.** Bast has always refused a `DATABASE_URL` that names no driver, such as
+`postgresql://`, but it relied on SQLAlchemy choosing a synchronous default. With psycopg 3 installed,
+SQLAlchemy chose psycopg for a bare `postgresql://`, and Bast let it through. Bast now refuses a URL that
+names no driver itself, before SQLAlchemy chooses one. **If your URL names a driver
+(`postgresql+asyncpg://` and so on), there is nothing to do.** Otherwise, add the driver the error
+message names.
+
 ### File uploads for actions: a `storage` extra, a 415 and two settings
 
 **Likelihood of impact: low.** Actions can now take files: a parameter typed `Upload`, sent by upload

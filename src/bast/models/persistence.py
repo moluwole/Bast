@@ -23,11 +23,12 @@ back their own change to the session, so a caught error leaves nothing behind to
 from collections.abc import Iterable, Sequence
 from typing import Any, Final
 
-from sqlalchemy import event, select, union_all
+from sqlalchemy import column, event, select, union_all
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import InstanceState, Session, UOWTransaction, aliased
+from sqlalchemy.orm import InstanceState, Session, UOWTransaction
+from sqlalchemy.sql.elements import ColumnClause
 
 from bast._context import Context, current_context
 from bast.database.engine import BastSession
@@ -159,16 +160,23 @@ async def load_related(records: Sequence[Model], name: str) -> list[Any]:
     grouped: dict[Any, list[Model]] = {}
     cap = get_settings().max_page_size
     table = target.__table__
+    names: list[ColumnClause[Any]] = [column(col.name) for col in table.c]
+    order: list[ColumnClause[Any]] = [column(table.c[remote].name), column(table.c.id.name)]
     for chunk in _chunks(parents, RELATION_BATCH_HAS_MANY_CHUNK):
         scoped = target.query()._scoped_conditions(ctx)  # pyright: ignore[reportPrivateUsage]
         # Each bounded select is wrapped as a subquery: SQLite refuses ORDER BY/LIMIT on a bare member
         # of a compound select, and MySQL/MariaDB would need parentheses SQLite does not accept.
+        # Members name the columns as plain `column()`s over each wrapped select: going through the
+        # wrapped selects' `.c` (or an aliased entity over the UNION) would build a proxy of every
+        # column for every parent, the bulk of the statement's construction cost.
         bounded = [
             select(table).where(*scoped, table.c[remote] == parent).order_by(table.c.id).limit(cap).subquery()
             for parent in chunk
         ]
-        rows = bounded[0] if len(bounded) == 1 else union_all(*(select(member) for member in bounded)).subquery()
-        statement = select(aliased(target, rows)).order_by(rows.c[remote], rows.c.id)
+        members = [select(*names).select_from(member) for member in bounded]
+        rows = members[0] if len(members) == 1 else union_all(*members)
+        # `from_statement` loads the rows into `target` by column name.
+        statement = select(target).from_statement(rows.order_by(*order))
         for row in (await _execute(ctx.session, statement)).scalars().all():
             grouped.setdefault(getattr(row, remote), []).append(row)
     return [[] if parent is None else list(grouped.get(parent, ())) for parent in parents]

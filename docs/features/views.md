@@ -102,7 +102,8 @@ Rules that keep a page honest:
 - **Internal actions are never run by a page** (`internal = True` actions stay internal).
 - **Every action a page runs is audited with `via="page"`**, and rate-limited on the `page` door.
 
-A form is read as `application/x-www-form-urlencoded`, at most `VIEWS_FORM_MAX_BYTES` (one million bytes).
+A form is read as `application/x-www-form-urlencoded`, at most `VIEWS_FORM_MAX_BYTES` (one million bytes), and never
+more than the app's `REQUEST_MAX_BYTES` (one MiB): the smaller of the two applies.
 A larger one is a `413` page and a multipart form a `415` page: to upload a file from a page, use a
 [direct-to-storage upload link](storage.md).
 

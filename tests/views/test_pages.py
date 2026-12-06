@@ -219,3 +219,11 @@ async def test_bearer_token_and_api_key_are_ignored_by_pages(app: Bast, world: W
     async with browser(app) as client:
         response = await client.get("/customers", headers={**bearer(world.solo), "X-Organization": str(world.org)})
     assert response.status_code == 303  # not signed in: a page reads only the session cookie
+
+
+async def test_a_form_over_the_apps_request_cap_is_413(tmp_path: Path) -> None:
+    # REQUEST_MAX_BYTES (every door's cap) below the page's own limit: the smaller one refuses, as a 413.
+    async for app in built_app(tmp_path, request_max_bytes=200, request_upload_max_bytes=200):
+        async with browser(app) as client:
+            response = await client.post("/sign-in", data={"email": "a" * 500, "password": "x"})
+        assert response.status_code == 413

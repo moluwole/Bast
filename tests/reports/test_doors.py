@@ -186,7 +186,8 @@ async def gql(client: httpx.AsyncClient, query: str, headers: dict[str, str]) ->
 
 
 def codes(body: dict[str, Any]) -> list[str]:
-    return [error["extensions"]["code"] for error in body.get("errors") or []]
+    errors: list[dict[str, Any]] = body.get("errors") or []
+    return [error["extensions"]["code"] for error in errors]
 
 
 async def test_graphql_report_is_a_query_field(client: httpx.AsyncClient) -> None:

@@ -37,11 +37,14 @@ def _manager(actor: Actor, record: Any | None) -> bool:
     return bool(actor.roles & MANAGERS)
 
 
-# The shared shop models expose CRUD actions, and every served action needs its policy.
+# The shared shop models expose CRUD actions, and the shared shop actions (`tests.support.shop_actions`,
+# registered once another test module imports them) are served too: every served action needs its policy.
 for _op in ("list", "get", "create", "update", "delete"):
     policy(f"customers.{_op}")(_member)
 policy("orders.list")(_member)
 policy("orders.get")(_member)
+policy("orders.create")(_member)
+policy("orders.approve")(_manager)
 policy("reports.orders")(_member)
 policy("reports.revenue")(_manager)
 

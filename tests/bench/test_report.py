@@ -151,10 +151,7 @@ def test_gate_cli_exit_codes(tmp_path: Path) -> None:
     good, bad, base = tmp_path / "good.json", tmp_path / "bad.json", tmp_path / "base.json"
     base.write_text(json.dumps(fixture()))
     good.write_text(json.dumps(fixture()))
-    worse = fixture()
-    for r in worse["results"]["1"]["POST /api/quote"]["bast"]["runs"]:
-        r["rps"] *= 0.5
-    bad.write_text(json.dumps(worse))
+    bad.write_text(json.dumps(_slower(fixture())))
     assert report.main(["check", str(good), str(base)]) == 0
     assert report.main(["check", str(bad), str(base)]) == 1
 
@@ -199,7 +196,7 @@ def _provisional(data: dict[str, Any]) -> dict[str, Any]:
 
 def _slower(data: dict[str, Any]) -> dict[str, Any]:
     for r in data["results"]["1"]["POST /api/quote"]["bast"]["runs"]:
-        r["rps"] *= 0.5
+        r["rps"] = 750  # half the median, every run alike: slower, and not noisy
         r["p99"] *= 3
     return data
 
@@ -341,7 +338,7 @@ def test_render_without_jobs_has_no_jobs_table() -> None:
 
 def test_check_jobs_slower_is_regression(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     baseline, current = with_jobs(fixture()), with_jobs(fixture())
-    current["jobs"]["concurrency 4"]["bast"] = job_runs(200, 300)  # ratio 250/900 against 400/900: -37.5%
+    current["jobs"]["concurrency 4"]["bast"] = job_runs(250, 250)  # ratio 250/900 against 400/900: -37.5%
     found = report.regressions(current, baseline)
     assert len(found) == 1 and "jobs concurrency 4" in found[0] and "jobs/s" in found[0] and "-37.5%" in found[0]
     assert _check(tmp_path, current, baseline) == 1
@@ -648,3 +645,99 @@ def test_cli_merge_prints_a_shard_error_on_one_line(tmp_path: Path, capsys: pyte
     shards[0]["meta"] |= {"partial": True, "error": "x\n::warning::injected"}  # no workflow command in the CI log
     assert report.main(["merge", str(tmp_path / "out.json"), *_write_all(tmp_path, shards)]) == 1
     assert not any(line.startswith("::") for line in capsys.readouterr().out.splitlines())
+
+
+# --- noisy runners: a slower row whose runs spread widely is NOISY (it still fails), and a shard may retry it
+
+
+def tight() -> dict[str, Any]:
+    """The fixture with every app's runs within 1% of each other (no noise)."""
+    data = with_jobs(fixture())
+    for entries in data["results"].values():
+        for apps in entries.values():
+            for app_ in apps.values():
+                first = app_["runs"][0]
+                app_["runs"] = [dict(first), dict(first, rps=first["rps"] * 1.01)]
+    for apps in data["jobs"].values():
+        for app_ in apps.values():
+            rate = app_["runs"][0]["jobs_per_s"]
+            app_["runs"] = [dict(app_["runs"][0]), dict(app_["runs"][0], jobs_per_s=rate * 1.01)]
+    return data
+
+
+def test_spread_is_the_range_over_the_median() -> None:
+    assert report.spread([80.0, 100.0, 120.0]) == pytest.approx(0.4)
+    assert report.spread([100.0]) == 0.0
+
+
+def test_a_slower_row_with_tight_runs_is_not_noisy() -> None:
+    baseline, current = tight(), tight()
+    for r in current["results"]["1"]["POST /api/quote"]["bast"]["runs"]:
+        r["rps"] *= 0.5
+    _, slower = report.compare(current, baseline)
+    assert len(slower) == 1 and report.noisy_slower(current, baseline) == []
+
+
+def test_a_slower_row_whose_runs_spread_beyond_30_percent_is_noisy() -> None:
+    baseline, current = tight(), tight()
+    current["results"]["1"]["POST /api/quote"]["bast"]["runs"] = [run(400, 1, 1), run(500, 1, 1), run(700, 1, 1)]
+    noisy = report.noisy_slower(current, baseline)
+    assert len(noisy) == 1 and "rung 1 POST /api/quote" in noisy[0] and "spread 60%" in noisy[0]
+
+
+def test_a_slower_job_row_whose_runs_spread_is_noisy() -> None:
+    baseline, current = tight(), tight()
+    current["jobs"]["concurrency 4"]["bast"] = job_runs(100, 200, 150)
+    noisy = report.noisy_slower(current, baseline)
+    assert len(noisy) == 1 and "jobs concurrency 4" in noisy[0]
+
+
+def test_check_exits_3_when_every_failure_is_noisy(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    baseline, current = tight(), tight()
+    current["results"]["1"]["POST /api/quote"]["bast"]["runs"] = [run(400, 1, 1), run(500, 1, 1), run(700, 1, 1)]
+    assert _check(tmp_path, current, baseline) == 3
+    out = capsys.readouterr().out
+    assert "NOISY rung 1 POST /api/quote" in out and "REGRESSION" not in out
+
+
+def test_check_exits_1_when_a_failure_is_not_noisy(tmp_path: Path) -> None:
+    baseline, current = tight(), tight()
+    current["results"]["1"]["POST /api/quote"]["bast"]["runs"] = [run(400, 1, 1), run(500, 1, 1), run(700, 1, 1)]
+    for r in current["results"]["2"]["GET /api/orders?first=25"]["bast"]["runs"]:
+        r["rps"] *= 0.5
+    assert _check(tmp_path, current, baseline) == 1
+
+
+def test_check_exits_1_on_a_broken_run_even_with_noisy_rows(tmp_path: Path) -> None:
+    baseline, current = tight(), tight()
+    current["results"]["1"]["POST /api/quote"]["bast"]["runs"] = [run(400, 1, 1), run(500, 1, 1), run(700, 1, 1)]
+    del current["results"]["2"]
+    assert _check(tmp_path, current, baseline) == 1
+
+
+def test_check_names_the_runner(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    current = tight()
+    current["meta"]["machine"] = EPYC_9V74
+    _check(tmp_path, current, tight())
+    assert "AMD EPYC 9V74 80-Core Processor (4 CPUs)" in capsys.readouterr().out
+
+
+def test_shard_check_ignores_what_other_shards_measure(tmp_path: Path) -> None:
+    baseline, current = tight(), tight()
+    del current["results"]["2"], current["jobs"]["concurrency 4"]
+    now, base = tmp_path / "now.json", tmp_path / "base.json"
+    now.write_text(json.dumps(current))
+    base.write_text(json.dumps(baseline))
+    assert report.main(["check", "--shard", str(now), str(base)]) == 0
+    assert report.main(["check", str(now), str(base)]) == 1
+
+
+def test_shard_check_of_a_jobs_only_shard_compares_its_jobs(tmp_path: Path) -> None:
+    baseline, current = tight(), tight()
+    current["results"] = {}
+    del current["jobs"]["concurrency 4"]
+    current["jobs"]["concurrency 1"]["bast"] = job_runs(10, 10)
+    now, base = tmp_path / "now.json", tmp_path / "base.json"
+    now.write_text(json.dumps(current))
+    base.write_text(json.dumps(baseline))
+    assert report.main(["check", "--shard", str(now), str(base)]) == 1

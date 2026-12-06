@@ -23,6 +23,11 @@ job table adds the median of it for each app; older JSON renders without those c
 
 A run that failed writes `"partial": true` in its meta; `check` treats a partial run or baseline as broken.
 
+A too-slow row whose runs spread widely (max - min over the median beyond NOISE_SPREAD, 30%, for either app) is
+printed as NOISY, not REGRESSION: it still fails, and `check` exits 3 instead of 1 when every failure is a noisy
+row, so a CI shard can measure once more (the hosted runners include noisy ones; see "Noisy runners" in
+bench/RESULTS.md). `check --shard` checks one shard of a run: the baseline's keys it lacks are another shard's.
+
 `merge` joins the JSON of shards of one ladder run (bench.yml runs rung groups, and rung 6 per worker
 concurrency, on separate runners at the same time) into one file that `write` and `check` read like a whole run.
 Every ratio stays within one shard, so within one runner: a rung and endpoint, a job concurrency or the stretch
@@ -292,25 +297,60 @@ def regressions(current: Json, baseline: Json) -> list[str]:
     return broken + slower
 
 
-def compare(current: Json, baseline: Json) -> tuple[list[str], list[str]]:
-    """(broken, slower) against the baseline (Bast relative to FastAPI), one message each.
+NOISE_SPREAD: Final = 0.30
+"""A slower row is NOISY when either app's runs spread (max - min over the median) beyond this: on the hosted runners
+a healthy row spreads by 19% at most, while the rows that failed on a noisy runner spread by 37-56%."""
+
+
+def spread(values: list[float]) -> float:
+    """(max - min) / median of `values`: how far one app's runs of one row disagree."""
+    middle = statistics.median(values)
+    return (max(values) - min(values)) / middle if middle else 0.0
+
+
+def _noise(apps: Json, key: str, rival: str) -> str | None:
+    """The noise note of a row (its apps' spreads) when either app's runs spread beyond NOISE_SPREAD, else None."""
+    spreads = {name: spread([float(r[key]) for r in apps[name]["runs"]]) for name in ("bast", "fastapi")}
+    if max(spreads.values()) <= NOISE_SPREAD:
+        return None
+    return (f"noisy: Bast's runs spread {spreads['bast']:.0%}, {rival}'s {spreads['fastapi']:.0%} "
+            f"(above {NOISE_SPREAD:.0%}), so the runner, not Bast, may be what moved")
+
+
+def compare(current: Json, baseline: Json, shard: bool = False) -> tuple[list[str], list[str]]:
+    """(broken, slower) against the baseline (Bast relative to FastAPI), one message each; a slower message
+    of a noisy row (`_noise`) ends with its noise note. `shard`: `current` is one shard of a run, so the
+    baseline's keys it does not have are another shard's, not missing.
 
     Broken: a partial file (a failed run; nothing else is compared), a rung and endpoint in one file and not the other, no comparison at all, and a share of
     non-2xx responses more than one percentage point above the baseline's (an app that starts
     answering fast errors looks faster). Slower: the requests/s or jobs/s ratio beyond the tolerance."""
+    broken, rows = _compare(current, baseline, shard)
+    return broken, [f"{message}; {noise}" if noise else message for message, noise in rows]
+
+
+def noisy_slower(current: Json, baseline: Json, shard: bool = False) -> list[str]:
+    """The slower messages of `compare` whose rows are noisy."""
+    _, rows = _compare(current, baseline, shard)
+    return [f"{message}; {noise}" for message, noise in rows if noise]
+
+
+def _compare(current: Json, baseline: Json, shard: bool) -> tuple[list[str], list[tuple[str, str | None]]]:
+    """`compare`, with each slower message and its noise note apart."""
     broken: list[str] = []
-    slower: list[str] = []
+    slower: list[tuple[str, str | None]] = []
     partial = [name for name, data in (("this run", current), ("the baseline", baseline)) if data.get("meta", {}).get("partial")]
     if partial:  # a failed run's leftovers: some runs may be empty, nothing in it is a measurement to gate on
         return [f"{name} is partial (the run failed before finishing)" for name in partial], []
     now_keys, then_keys = _keys(current), _keys(baseline)
     now_jobs, then_jobs = _job_keys(current), _job_keys(baseline)
     for key in sorted((then_keys | then_jobs) - (now_keys | now_jobs), key=_order):
-        broken.append(f"{_label(key)}: in the baseline but missing from this run")
+        if not shard:
+            broken.append(f"{_label(key)}: in the baseline but missing from this run")
     for key in sorted((now_keys | now_jobs) - (then_keys | then_jobs), key=_order):
         broken.append(f"{_label(key)}: in this run but missing from the baseline")
     shared = now_keys & then_keys
-    if not shared:
+    if not shared and not (shard and now_jobs & then_jobs):
         broken.append("nothing to compare: this run and the baseline have no rung and endpoint in common")
     for _, label in sorted(now_jobs & then_jobs, key=_order):
         now_ratio, then_ratio = _jobs_ratio(current["jobs"][label]), _jobs_ratio(baseline["jobs"][label])
@@ -318,19 +358,21 @@ def compare(current: Json, baseline: Json) -> tuple[list[str], list[str]]:
             broken.append(f"jobs {label}: a median of 0 jobs/s, so there is no ratio to compare")
         elif now_ratio < then_ratio * (1 - RATIO_DROP):
             now_bast = _jobs_rate(current["jobs"][label]["bast"])
-            slower.append(
+            slower.append((
                 f"jobs {label}: Bast/Celery jobs/s ratio {now_ratio:.3f} against a baseline of {then_ratio:.3f} "
-                f"({now_ratio / then_ratio - 1:+.1%}, the limit is -{RATIO_DROP:.0%}; Bast {now_bast:,.0f} jobs/s)"
-            )
+                f"({now_ratio / then_ratio - 1:+.1%}, the limit is -{RATIO_DROP:.0%}; Bast {now_bast:,.0f} jobs/s)",
+                _noise(current["jobs"][label], "jobs_per_s", "Celery"),
+            ))
     for rung, endpoint in sorted(shared, key=_order):
         apps, before = current["results"][rung][endpoint], baseline["results"][rung][endpoint]
         now, then = _ratios(apps), _ratios(before)
         if now["rps"] < then["rps"] * (1 - RATIO_DROP):
-            slower.append(
+            slower.append((
                 f"rung {rung} {endpoint}: Bast/FastAPI requests/s ratio {now['rps']:.3f} against a baseline of "
                 f"{then['rps']:.3f} ({now['rps'] / then['rps'] - 1:+.1%}, the limit is -{RATIO_DROP:.0%}; "
-                f"Bast {_summary(apps['bast'])['rps']:,.0f} requests/s)"
-            )
+                f"Bast {_summary(apps['bast'])['rps']:,.0f} requests/s)",
+                _noise(apps, "rps", "FastAPI"),
+            ))
         for name in ("bast", "fastapi"):  # either app answering fast errors skews the ratio
             bad_now, bad_then = _non_2xx(apps[name]), _non_2xx(before[name])
             if bad_now > bad_then + NON_2XX_RISE:
@@ -459,6 +501,9 @@ def main(argv: list[str] | None = None) -> int:
     check = commands.add_parser("check", help="fail when Bast fell behind FastAPI by more than the baseline did")
     check.add_argument("results_json", type=Path)
     check.add_argument("baseline_json", type=Path)
+    check.add_argument(
+        "--shard", action="store_true", help="the results are one shard of a run: the baseline's other keys are not missing"
+    )
     join = commands.add_parser("merge", help="join the JSON of a run's shards into one file")
     join.add_argument("out", type=Path)
     join.add_argument("shards", type=Path, nargs="+")
@@ -471,12 +516,14 @@ def main(argv: list[str] | None = None) -> int:
         print(f"wrote {args.results}")
         return 0
     baseline: Json = json.loads(args.baseline_json.read_text())
-    broken, slower = compare(current, baseline)
+    broken, slower = compare(current, baseline, args.shard)
+    noisy = set(noisy_slower(current, baseline, args.shard))
     provisional = is_provisional(baseline)
+    print(f"this run{_runners(current.get('meta', {})) or ' (no machine recorded)'}")
     for message in broken:
         print(f"REGRESSION {message}")
     for message in slower:
-        print(f"{'WARNING' if provisional else 'REGRESSION'} {message}")
+        print(f"{'WARNING' if provisional else 'NOISY' if message in noisy else 'REGRESSION'} {message}")
     for message in p99_notes(current, baseline):
         print(f"NOTE {message}")
     failed = broken + ([] if provisional else slower)
@@ -485,6 +532,9 @@ def main(argv: list[str] | None = None) -> int:
             f"{len(slower)} warning(s): the baseline is provisional, so slower numbers do not fail the gate "
             "(re-baseline from this workflow's bench-results artifact and drop the flag)"
         )
+    if failed and not broken and all(message in noisy for message in failed):
+        print(f"{len(failed)} slower row(s), every one noisy: measure again (a shard retries once by itself)")
+        return 3
     print("no regression against the baseline" if not failed else f"{len(failed)} regression(s)")
     return 1 if failed else 0
 

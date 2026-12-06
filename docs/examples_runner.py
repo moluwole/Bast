@@ -8,8 +8,8 @@ shell sees and Bast's process-wide registries never leak from one page into anot
 A block runs only when it is *complete*: every name it uses is defined by itself, by an earlier
 block of the page that ran, or by a builtin, and every module it imports is installed (or its import
 is guarded by `try`/`except ImportError`). Otherwise it is *partial* (a snippet of a larger project)
-and is skipped with the reason. A missing name that is the name of an installed module (`bast`,
-`datetime`) is a forgotten import, not a snippet: the block runs and fails. `classify` decides.
+and is skipped with the reason. A missing name that is a forgotten import (`bast.Model` or
+`datetime.date` with no `import`) is not a snippet: the block runs and fails. `classify` decides.
 
 This module must not import pytest: the child imports it on every page.
 """
@@ -34,21 +34,22 @@ import sys
 import symtable
 import tempfile
 import threading
+import time
 import traceback
 import types
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import IO, Any, Literal
+from typing import IO, Any, Literal, cast
 
 # The only environment the child gets: what Python, the OS and uv need, never a setting or a secret.
 ENV_ALLOWLIST: frozenset[str] = frozenset({
     "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TZ", "TMPDIR", "TEMP", "TMP",
-    "SYSTEMROOT", "SYSTEMDRIVE", "COMSPEC", "PATHEXT", "WINDIR", "VIRTUAL_ENV",
-    "PYTHONPATH", "PYTHONHASHSEED", "PYTHONIOENCODING", "PYTHONUTF8",
+    "SYSTEMROOT", "SYSTEMDRIVE", "COMSPEC", "PATHEXT", "WINDIR", "USERPROFILE", "APPDATA",
+    "LOCALAPPDATA", "VIRTUAL_ENV", "PYTHONPATH", "PYTHONHASHSEED", "PYTHONIOENCODING", "PYTHONUTF8",
 })  # fmt: skip
-ENV_ALLOWED_PREFIXES: tuple[str, ...] = ("LC_", "UV_")
+ENV_ALLOWED_PREFIXES: tuple[str, ...] = ("LC_",)  # not UV_: UV_PUBLISH_TOKEN, UV_INDEX_*_PASSWORD
 
 INCLUDE_MARKER = "--8<--"
 NAMES_LOST = "names earlier blocks of this page defined are lost"
@@ -56,7 +57,11 @@ BOUND_BEFORE_FAILING = "\n(later blocks of this page still see the names it boun
 STARTUP_TIMEOUT = 120.0  # starting a child is not the block's time; a loaded machine can be slow
 STDERR_TAIL = 3000
 OUT_OF_STEP = "the runner's replies are out of step; the page is restarted"
-_IMPORT_HANDLERS = frozenset({"ImportError", "ModuleNotFoundError", "Exception", "BaseException"})
+TRACE_WAIT = 1.0  # how long the parent waits for a hung child's stack trace
+_TRACE_HEADERS = ("Current thread 0x", "Thread 0x")  # how faulthandler starts a thread's stack
+_IMPORT_HANDLERS = frozenset({"ImportError", "ModuleNotFoundError"})
+_NEVER_IMPORTED = frozenset({"antigravity", "this"})  # importing them opens a browser or prints
+_MISSING = object()
 _WRAPPER = "__block__"
 _MODULE_NAMES = frozenset({"__name__", "__doc__", "__builtins__", "__annotations__"})
 _BUILTINS = frozenset(dir(builtins))
@@ -78,10 +83,36 @@ def classify(source: str, defined: set[str]) -> list[str]:
     )
     assert isinstance(tree, ast.Module)
     missing = _free_names(source, tree) - defined - _BUILTINS - _MODULE_NAMES
-    # a missing name that names an installed module is a forgotten `import`: run it, let it fail
-    reasons = {f"uses {name}" for name in missing if not _installed(name)}
-    reasons |= _import_reasons(tree)
-    return sorted(reasons)
+    # `bast.Model` with no `import bast` is a forgotten import: let the block run and fail on it
+    forgotten = {name for name in missing if _forgotten_import(name, tree)}
+    reasons = sorted({f"uses {name}" for name in missing - forgotten} | _import_reasons(tree))
+    if reasons and forgotten:
+        reasons += [f"forgot import {name}?" for name in sorted(forgotten)]
+    return reasons
+
+
+def _forgotten_import(name: str, tree: ast.Module) -> bool:
+    """Whether a missing `name` reads as a module the block forgot to import.
+
+    Only `bast` and the standard library count, and only when every use is `name.attr` with an
+    `attr` the module has: `email.verified` or `print(token)` is a project's variable, not a module.
+    """
+    if name in _NEVER_IMPORTED or (name != "bast" and name not in sys.stdlib_module_names):
+        return False
+    attributes: set[str] = set()
+    bases: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == name:
+            attributes.add(node.attr)
+            bases.add(id(node.value))
+    uses = [node for node in ast.walk(tree) if isinstance(node, ast.Name) and node.id == name]
+    if not uses or any(id(node) not in bases for node in uses):
+        return False
+    try:
+        module = importlib.import_module(name)
+    except Exception:  # noqa: BLE001 - a module that cannot be imported is no forgotten import
+        return False
+    return all(getattr(module, attribute, _MISSING) is not _MISSING for attribute in attributes)
 
 
 def _free_names(source: str, tree: ast.Module) -> set[str]:
@@ -137,7 +168,7 @@ def _comprehension_walrus_targets(tree: ast.Module) -> set[str]:
         for child in ast.iter_child_nodes(node):
             if isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda | ast.ClassDef):
                 continue
-            if isinstance(child, ast.NamedExpr) and in_comprehension and isinstance(child.target, ast.Name):
+            if isinstance(child, ast.NamedExpr) and in_comprehension:  # its target is always a Name
                 targets.add(child.target.id)
             comprehension = isinstance(child, ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp)
             visit(child, in_comprehension or comprehension)
@@ -179,8 +210,9 @@ def _guarded_imports(tree: ast.Module) -> set[ast.AST]:
 
 
 def _catches_import_error(handler: ast.ExceptHandler) -> bool:
+    """Only `except ImportError` or `ModuleNotFoundError` (alone or in a tuple) guard an import."""
     if handler.type is None:
-        return True
+        return False
     types_ = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
     return any(isinstance(t, ast.Name) and t.id in _IMPORT_HANDLERS for t in types_)
 
@@ -221,6 +253,9 @@ def child_main() -> None:
         protocol.write(json.dumps({"id": request_id, "status": status, "detail": detail}) + "\n")
         protocol.flush()
 
+    on_signal = hasattr(signal, "SIGUSR1")
+    if on_signal:
+        faulthandler.register(signal.SIGUSR1, file=sys.stderr, all_threads=True)
     protocol.write(json.dumps({"ready": True}) + "\n")
     protocol.flush()
     with asyncio.Runner() as runner:
@@ -228,14 +263,16 @@ def child_main() -> None:
             if not line.strip():
                 continue
             request = json.loads(line)
-            # shortly before the parent gives up, print where the block is stuck to stderr, which
-            # the parent shows in the timeout's detail
+            # where a hung block is stuck goes to stderr, which the timeout's detail shows: on
+            # POSIX when the parent sends SIGUSR1, elsewhere shortly before the parent gives up
             timeout = float(request["timeout"])
-            faulthandler.dump_traceback_later(max(timeout - min(5.0, timeout / 4), 0.1), file=sys.stderr)
+            if not on_signal:
+                faulthandler.dump_traceback_later(max(timeout - min(5.0, timeout / 4), 0.1), file=sys.stderr)
             try:
                 status, detail = _run_block(request["source"], request["where"], namespace, runner)
             finally:
-                faulthandler.cancel_dump_traceback_later()
+                if not on_signal:
+                    faulthandler.cancel_dump_traceback_later()
             sys.stdout.flush()
             sys.stderr.flush()
             reply(request["id"], status, detail)
@@ -324,7 +361,7 @@ class PageRunner:
         try:
             line = self._lines.get(timeout=self.timeout)
         except queue.Empty:
-            tail = self._stderr_tail()
+            tail = self._hang_trace()
             self._stop()
             detail = (
                 f"{where}: timed out after {self.timeout:g}s; the example process was killed and the next "
@@ -335,16 +372,12 @@ class PageRunner:
             return Outcome("failed", detail)
         if line is None:
             return self._died()
-        try:
-            answer = json.loads(line)
-            matches = isinstance(answer, dict) and answer.get("id") == request_id
-        except ValueError:
-            matches = False
-        if not matches or answer["status"] not in ("passed", "skipped", "failed"):
+        answer = _parse_reply(line, request_id)
+        if answer is None:
             # a block wrote to the protocol's fd: nothing the child says next can be trusted
             self._stop()
             return Outcome("failed", f"{where}: {OUT_OF_STEP}, so {NAMES_LOST}")
-        return Outcome(answer["status"], str(answer["detail"]))
+        return answer
 
     def close(self) -> None:
         if self._closed:
@@ -402,6 +435,28 @@ class PageRunner:
             detail += "\n--- its stderr (last lines) ---\n" + tail
         return Outcome("failed", detail)
 
+    def _hang_trace(self) -> str:
+        """The hung child's stack trace, or the end of its stderr when no trace comes."""
+        proc = self._proc
+        path = self._stderr_path
+        if proc is None or path is None or proc.poll() is not None or not hasattr(signal, "SIGUSR1"):
+            return _from_last_trace(self._stderr_tail(), _TRACE_HEADERS)
+        start = path.stat().st_size
+        with contextlib.suppress(OSError):
+            os.kill(proc.pid, signal.SIGUSR1)
+        deadline = time.monotonic() + TRACE_WAIT
+        size = start
+        while time.monotonic() < deadline:
+            time.sleep(0.05)
+            grown = path.stat().st_size
+            if grown > start and grown == size:
+                break  # it grew, then stopped growing: the trace is written
+            size = grown
+        with open(path, "rb") as stderr:
+            stderr.seek(start)
+            trace = stderr.read().decode("utf-8", errors="replace").strip()
+        return trace[:STDERR_TAIL * 2] if trace else _from_last_trace(self._stderr_tail(), _TRACE_HEADERS)
+
     def _stderr_tail(self) -> str:
         if self._stderr is not None:
             with contextlib.suppress(OSError):
@@ -440,6 +495,33 @@ def _child_env(environ: Mapping[str, str]) -> dict[str, str]:
     }
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     return env
+
+
+def _parse_reply(line: str, request_id: str) -> Outcome | None:
+    """The child's answer to request `request_id`, or None for any line that is not exactly that."""
+    try:
+        answer: object = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(answer, dict):
+        return None
+    fields = cast("dict[str, object]", answer)
+    status, detail = fields.get("status"), fields.get("detail")
+    if fields.get("id") != request_id or not isinstance(detail, str):
+        return None
+    if status == "passed":
+        return Outcome("passed", detail)
+    if status == "skipped":
+        return Outcome("skipped", detail)
+    if status == "failed":
+        return Outcome("failed", detail)
+    return None
+
+
+def _from_last_trace(text: str, headers: tuple[str, ...]) -> str:
+    """`text` from the last stack-trace header on, or all of it when there is none."""
+    start = max(text.rfind(header) for header in headers)
+    return text[start:] if start >= 0 else text
 
 
 def _pump(stream: IO[str] | None, lines: queue.Queue[str | None]) -> None:

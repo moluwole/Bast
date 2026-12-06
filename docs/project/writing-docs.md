@@ -220,9 +220,10 @@ as if you typed them into one session; top-level `await` works.
 
 - A block that uses a name it never defines (`Note`, `ctx`), imports a module of a project
   (`from models import Note`), uses a relative import or is a `--8<--` include is a fragment. It is
-  skipped, and `-rs` prints why (`uses Note`). An unknown name that is an installed module is the
-  exception: a block that uses `bast` or `datetime` without importing it runs and fails, because the
-  import was forgotten.
+  skipped, and `-rs` prints why (`uses Note`). A forgotten import is the exception: a block that
+  only uses `bast.Model` or `datetime.date` (`bast` or a standard-library module, followed by
+  something the module has) without importing it runs and fails. A name used any other way, such as
+  `print(token)` or `email.verified`, is the project's own name and makes the block a fragment.
 - A block with a title (`python title="actions/pin_note.py"`) is a file of a project and is not run.
 - A complete block that cannot run on its own, because it needs a project's packages, a running
   server or a real service, takes a marker on the line just before its fence, at the fence's

@@ -61,21 +61,44 @@ def test_a_missing_name_that_is_an_installed_module_is_a_forgotten_import() -> N
     # not partial: the block runs and fails with NameError, so a lost `import` line is caught
     assert classify("x = bast.Model", set()) == []
     assert classify("print(datetime.date.today())", set()) == []
+    assert classify("app = bast.Bast", set()) == []
+    assert classify("time.sleep(0)", set()) == []
+
+
+@pytest.mark.parametrize(
+    ("source", "defined", "reasons"),
+    [
+        ("await send(email, 'a', 'b')", {"send"}, ["uses email"]),  # not an attribute base
+        ("print(token)", set[str](), ["uses token"]),
+        ("x = code.upper()", set[str](), ["uses code"]),  # the module `code` has no `upper`
+        ("assert email.verified", set[str](), ["uses email"]),
+        ("redis.get('k')", set[str](), ["uses redis"]),  # not bast and not the standard library
+        ("this.s", set[str](), ["uses this"]),  # never antigravity or this
+        ("bast.Model\nprint(bast)", set[str](), ["uses bast"]),  # one use that is not `bast.attr`
+    ],
+)
+def test_a_module_name_used_as_a_variable_is_a_fragment(source: str, defined: set[str], reasons: list[str]) -> None:
+    assert classify(source, defined) == reasons
+
+
+def test_a_fragment_still_names_a_forgotten_import() -> None:
+    assert classify("Note(bast.Model)", set()) == ["uses Note", "forgot import bast?"]
 
 
 def test_a_walrus_in_a_comprehension_binds_at_module_scope() -> None:
     assert classify("[y := i for i in range(3)]\nprint(y)", set()) == []
 
 
-@pytest.mark.parametrize("handler", ["ImportError", "ModuleNotFoundError", "(OSError, ImportError)", "Exception", ""])
+@pytest.mark.parametrize("handler", ["ImportError", "ModuleNotFoundError", "(OSError, ImportError)"])
 def test_an_import_guarded_by_try_except_import_error_is_complete(handler: str) -> None:
     source = f"try:\n    import not_installed_xyz\nexcept {handler}:\n    not_installed_xyz = None\n"
-    assert classify(source.replace("except :", "except:"), set()) == []
+    assert classify(source, set()) == []
 
 
-def test_an_import_guarded_by_an_unrelated_handler_is_partial() -> None:
-    source = "try:\n    import not_installed_xyz\nexcept ValueError:\n    not_installed_xyz = None\n"
-    assert classify(source, set()) == ["imports not_installed_xyz"]
+@pytest.mark.parametrize("handler", ["ValueError", "Exception", "BaseException", ""])
+def test_an_import_guarded_by_a_broader_or_unrelated_handler_is_partial(handler: str) -> None:
+    source = f"try:\n    import not_installed_xyz\nexcept {handler}:\n    not_installed_xyz = None\n"
+    assert classify(source.replace("except :", "except:"), set()) == ["imports not_installed_xyz"]
 
 
 def test_a_relative_import_makes_a_block_partial() -> None:
@@ -241,16 +264,20 @@ def test_a_failed_block_that_rebound_a_name_says_its_names_remain(runner: Module
 
 
 def test_only_an_allowlisted_environment_reaches_the_child(monkeypatch: pytest.MonkeyPatch) -> None:
-    for name in ("GITHUB_TOKEN", "OPENAI_API_KEY", "DATABASE_URL", "QUEUE_DRIVER", "SOMETHING_ELSE"):
+    leaks = ("GITHUB_TOKEN", "OPENAI_API_KEY", "DATABASE_URL", "QUEUE_DRIVER", "SOMETHING_ELSE",
+             "UV_PUBLISH_TOKEN", "UV_INDEX_X_PASSWORD")  # fmt: skip
+    for name in leaks:
         monkeypatch.setenv(name, "leak")
     monkeypatch.setenv("TZ", "UTC")
     monkeypatch.setenv("LC_DOCS_TEST", "kept")
+    monkeypatch.setenv("LOCALAPPDATA", "kept")
     page = PageRunner(timeout=120)
     try:
         source = (
             "import os\n"
-            "for name in ('GITHUB_TOKEN', 'OPENAI_API_KEY', 'DATABASE_URL', 'QUEUE_DRIVER', 'SOMETHING_ELSE'):\n"
+            f"for name in {leaks!r}:\n"
             "    assert name not in os.environ, name\n"
+            "assert os.environ['LOCALAPPDATA'] == 'kept'\n"
             "assert os.environ['TZ'] == 'UTC'\n"
             "assert os.environ['LC_DOCS_TEST'] == 'kept'\n"
             "assert 'PATH' in os.environ\n"
@@ -293,6 +320,49 @@ def test_a_hung_block_times_out_and_the_next_runs_in_a_new_child() -> None:
         assert page.run("print(1)", "page.md:5").status == "passed"
     finally:
         page.close()
+
+
+def test_the_hang_trace_comes_from_the_parent_not_a_timer() -> None:
+    # the block cancels the child's own timer: the trace must still come (the parent asks for it)
+    page = PageRunner(timeout=2)
+    try:
+        source = "import faulthandler, time\nfaulthandler.cancel_dump_traceback_later()\ntime.sleep(30)"
+        outcome = page.run(source, "page.md:1")
+        assert outcome.status == "failed"
+        assert 'File "page.md:1", line 3' in outcome.detail
+    finally:
+        page.close()
+
+
+def test_the_timeout_detail_shows_the_trace_not_earlier_output() -> None:
+    page = PageRunner(timeout=2)
+    try:
+        source = "import sys, time\nsys.stderr.write('JUNK\\n' * 2000)\nsys.stderr.flush()\ntime.sleep(30)"
+        outcome = page.run(source, "page.md:1")
+        assert outcome.status == "failed"
+        assert 'File "page.md:1", line 4' in outcome.detail
+        assert "JUNK" not in outcome.detail
+    finally:
+        page.close()
+
+
+def test_a_reply_with_the_right_id_but_no_status_is_out_of_step(runner: ModuleType) -> None:
+    source = (
+        "import json, os, sys\n"
+        "frame = sys._getframe()\n"
+        "while frame is not None and not isinstance(frame.f_locals.get('request'), dict):\n"
+        "    frame = frame.f_back\n"
+        "line = (json.dumps({'id': frame.f_locals['request']['id']}) + '\\n').encode()\n"
+        "for fd in range(3, 64):\n"
+        "    try:\n"
+        "        os.write(fd, line)\n"
+        "    except OSError:\n"
+        "        pass\n"
+    )
+    outcome = runner.run(source, "page.md:1")
+    assert outcome.status == "failed"
+    assert "out of step" in outcome.detail
+    assert runner.run("print(1)", "page.md:9").status == "passed"
 
 
 def test_a_child_that_dies_fails_the_block_and_the_next_runs(runner: ModuleType) -> None:

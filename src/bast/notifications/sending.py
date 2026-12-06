@@ -3,17 +3,22 @@
 Inside a context (an action, a job, `bast.context()`) everything is part of it: the in-app rows are written in
 its transaction and the `NOTIFICATION_CREATED` events and the mail wait for the commit (mail goes through
 `bast.mail.send`, so with the `jobs` feature it is queued as a job). A rollback leaves no row, no mail and no
-event. Outside any context `notify` opens a context of its own as the system actor "notifications", in no
-organization, and commits it.
+event. Outside any context `notify` opens a context of its own as the system actor "notifications", in the
+organization it sends in (none by default), and commits it.
 """
 
 from collections.abc import Iterable
 from dataclasses import dataclass
+from enum import Enum
 from inspect import isawaitable
 from typing import TYPE_CHECKING, Any, Final
 
+from sqlalchemy import Dialect, insert, select
+from sqlalchemy.exc import IntegrityError
+
 from bast._context import Context, context, current_context, system
-from bast.errors import ConfigurationError, InvalidInput, MissingContextError
+from bast.errors import BastError, ConfigurationError, InvalidInput, MissingContextError
+from bast.hooks import get_hooks
 from bast.notifications.models import InAppNotification
 from bast.notifications.notification import InAppContent, MailContent, Notification
 
@@ -27,6 +32,12 @@ NOTIFICATION_CREATED: Final = "bast.notifications.created"
 MAX_RECIPIENTS: Final = 1000
 
 
+class _Organization(Enum):
+    """`notify`'s default organization: the context's (none outside a context)."""
+
+    OF_THE_CONTEXT = "the context's organization"
+
+
 @dataclass(frozen=True)
 class _Rendered:
     user: "User"
@@ -34,34 +45,56 @@ class _Rendered:
     in_app: InAppContent | None
 
 
-async def notify(recipients: "User | int | Iterable[User | int]", notification: Notification) -> None:
+async def notify(
+    recipients: "User | int | Iterable[User | int]",
+    notification: Notification,
+    *,
+    organization: int | None | _Organization = _Organization.OF_THE_CONTEXT,
+) -> None:
     """Send `notification` to `recipients`: a user, a user id, or an iterable of them.
 
     Ids are looked up in one query: an unknown id is `InvalidInput` and nothing is sent. Inactive users are
     skipped, repeats collapse (the first one's place is kept), and more than 1000 recipients is
     `InvalidInput` (send a bigger fan-out in chunks, from a job). No recipients does nothing.
 
+    `organization` is the one the in-app rows are sent in: by default the context's, None for personal rows
+    (shown in every organization), or an organization's id, which may differ from the context's (a system job
+    sending in one organization). An id needs the `organizations` feature (ConfigurationError otherwise). With
+    an organization, every in-app recipient must be a member of it, or nothing is sent: `InvalidInput` naming
+    the users who are not (mail-only notifications are not checked).
+
     Both channels are rendered for every recipient before anything is written or sent, so a notification that
-    fails to render for one user writes and sends nothing. In-app rows record the context's organization.
-    A read-only context cannot send an in-app notification: ConfigurationError, refused like a write.
+    fails to render for one user writes and sends nothing. A read-only context cannot send an in-app
+    notification: ConfigurationError, refused like a write.
     """
+    if isinstance(organization, bool):
+        raise InvalidInput("organization must be an organization id or None")
+    if isinstance(organization, int) and "organizations" not in get_hooks().features:
+        raise ConfigurationError(
+            f"organizations are not enabled in this app: cannot notify in organization {organization} "
+            "(add 'organizations' to features in config/app.py, or leave organization out)"
+        )
     wanted = _wanted(recipients)
     if not wanted:
         return
     ctx = _active_context()
     if ctx is not None:
-        await _notify(ctx, wanted, notification)
+        target = ctx.organization_id if organization is _Organization.OF_THE_CONTEXT else organization
+        await _notify(ctx, wanted, notification, target)
         return
-    async with context(actor=system("notifications"), org=None, label="notifications.notify") as opened:
-        await _notify(opened, wanted, notification)
+    target = None if organization is _Organization.OF_THE_CONTEXT else organization
+    async with context(actor=system("notifications"), org=target, label="notifications.notify") as opened:
+        await _notify(opened, wanted, notification, target)
 
 
-async def _notify(ctx: Context, wanted: list["User | int"], notification: Notification) -> None:
+async def _notify(ctx: Context, wanted: list["User | int"], notification: Notification, organization: int | None) -> None:
     in_app = "in_app" in notification.channels
     if in_app and ctx.read_only:
         ctx.write_refused = True  # audited "failed" like any refused write
         raise ConfigurationError(f"{ctx.label} is read-only: it cannot send an in-app notification, which writes")
     users = await _users(wanted)
+    if in_app and organization is not None:
+        await _check_members(ctx, users, organization)
     rendered = [await _render(user, notification) for user in users]
     from bast.mail.sending import check, send
 
@@ -70,28 +103,85 @@ async def _notify(ctx: Context, wanted: list["User | int"], notification: Notifi
             if item.mail is not None:
                 check(item.user.email, item.mail.subject, item.mail.text, html=item.mail.html, mailer=item.mail.mailer)
 
+    values = [
+        {
+            "organization_id": organization,
+            "user_id": item.user.id,
+            "kind": notification.kind,
+            "title": item.in_app.title,
+            "body": item.in_app.body,
+            "data": dict(item.in_app.data),
+        }
+        for item in rendered
+        if item.in_app is not None
+    ]
+    ids = await _insert(ctx, values) if values else []
+    for id, row in zip(ids, values, strict=True):
+        payload: dict[str, Any] = {
+            "id": id,
+            "user_id": row["user_id"],
+            "organization_id": organization,
+            "kind": notification.kind,
+        }
+        ctx.emit(NOTIFICATION_CREATED, payload)
     for item in rendered:
-        if item.in_app is not None:
-            content = item.in_app
-            row = InAppNotification(
-                organization_id=ctx.organization_id,
-                user_id=item.user.id,
-                kind=notification.kind,
-                title=content.title,
-                body=content.body,
-                data=dict(content.data),
-            )
-            await row.save()
-            payload: dict[str, Any] = {
-                "id": row.id,
-                "user_id": row.user_id,
-                "organization_id": row.organization_id,
-                "kind": row.kind,
-            }
-            ctx.emit(NOTIFICATION_CREATED, payload)
         if item.mail is not None:
             mail = item.mail
             await send(item.user.email, mail.subject, mail.text, html=mail.html, mailer=mail.mailer)
+
+
+async def _insert(ctx: Context, values: list[dict[str, Any]]) -> list[int]:
+    """Insert one row per item of `values` (each for a different user) and return their ids, in order.
+
+    Where the database returns rows from a many-row INSERT (SQLite, PostgreSQL, MariaDB, SQL Server) it is one
+    statement, `INSERT ... RETURNING user_id, id` (the ORM cannot batch on SQLite: it would need the returned
+    rows in insert order, which SQLite does not promise, so the user id matches each id to its row). The model
+    is global and refers only to global models, so the flush-time organization rules have nothing to check; the
+    session's statement hook still refuses it in a read-only context and records the write for the audit.
+    Elsewhere (MySQL) the rows are added and flushed together, one INSERT each. A row the database refuses is
+    `InvalidInput`, as with `save()`."""
+    session = ctx.session
+    table = InAppNotification.__table__
+    try:
+        if _returns_many((await session.connection()).dialect):
+            result = await session.execute(insert(table).returning(table.c.user_id, table.c.id), values)
+            found: dict[int, int] = {user_id: id for user_id, id in result.all()}
+            return [found[row["user_id"]] for row in values]
+        rows = [InAppNotification(**row) for row in values]
+        session.add_all(rows)
+        try:
+            await session.flush()
+        except BastError:
+            for row in rows:
+                if row in session:
+                    session.expunge(row)
+            raise
+        return [row.id for row in rows]
+    except IntegrityError as exc:  # the transaction is rolled back; the context fails as a whole
+        raise InvalidInput("This InAppNotification conflicts with existing data or is missing a required value") from exc
+
+
+def _returns_many(dialect: Dialect) -> bool:
+    """Whether `dialect` returns rows from a many-row INSERT."""
+    return bool(dialect.insert_executemany_returning)
+
+
+async def _check_members(ctx: Context, users: list["User"], organization: int) -> None:
+    """Every one of `users` must be a member of `organization` (one query), or InvalidInput naming those who are not."""
+    from bast.organizations.models import Membership
+
+    table = Membership.__table__
+    ids = [user.id for user in users]
+    statement = select(table.c.user_id).where(table.c.organization_id == organization, table.c.user_id.in_(ids))
+    members = set((await ctx.session.execute(statement)).scalars().all())
+    outsiders = [id for id in ids if id not in members]
+    if outsiders:
+        shown = ", ".join(str(id) for id in outsiders[:5])
+        more = " and others" if len(outsiders) > 5 else ""
+        raise InvalidInput(
+            f"User {shown}{more} is not a member of organization {organization}: an in-app notification sent in "
+            "an organization goes only to its members (pass organization=None to send a personal notification)"
+        )
 
 
 async def _render(user: "User", notification: Notification) -> _Rendered:

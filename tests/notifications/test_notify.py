@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import pytest
+from sqlalchemy import event as sa_event
 
 from bast import hooks
 from bast._context import Context, context, system
@@ -16,7 +17,7 @@ from bast.mail.mailers import Mailer, Mailers
 from bast.mail.transports.memory import MemoryTransport
 from bast.notifications import NOTIFICATION_CREATED, InAppContent, MailContent, Notification, notify
 from bast.notifications.models import InAppNotification
-from bast.organizations.models import Organization
+from bast.organizations.models import Membership, Organization
 from bast.pipeline import run_action
 
 SYSTEM = system("test")
@@ -135,6 +136,7 @@ async def test_rows_carry_the_organization_of_the_context(shop: Database) -> Non
     async with context(actor=SYSTEM, org=None):
         org = Organization(name="Acme", slug="acme")
         await org.save()
+        await Membership(user_id=user.id, organization_id=org.id, role="member").save()
     async with context(actor=SYSTEM, org=org.id):
         await notify(user, InAppOnly())
     async with context(actor=SYSTEM, org=None):
@@ -399,3 +401,227 @@ async def test_an_unsaved_user_is_invalid_input(shop: Database) -> None:
     unsaved = User(email="u@example.com", password_hash="x", name="u")
     with pytest.raises(InvalidInput, match="saved"):
         await notify(unsaved, InAppOnly())
+
+
+# --- the organization a notification is sent in --------------------------------------------------------------
+
+
+async def make_org(slug: str) -> Organization:
+    async with context(actor=SYSTEM, org=None):
+        org = Organization(name=slug, slug=slug)
+        await org.save()
+    return org
+
+
+async def join(user: User, org: Organization) -> None:
+    async with context(actor=SYSTEM, org=None):
+        await Membership(user_id=user.id, organization_id=org.id, role="member").save()
+
+
+async def test_a_recipient_who_is_not_a_member_of_the_organization_is_refused_before_any_write(
+    shop: Database, kinds: Kinds
+) -> None:
+    transport = install_memory_mail()
+    org = await make_org("acme")
+    ada, bob = await make_user("ada@example.com", "ada"), await make_user("bob@example.com", "bob")
+    await join(ada, org)
+    with pytest.raises(InvalidInput, match=rf"(?s){bob.id}.*not a member.*organization=None"):
+        async with context(actor=SYSTEM, org=org.id):
+            await notify([ada, bob], kinds.Both())
+    assert await rows() == []
+    assert transport.sent == []
+
+
+async def test_organization_none_sends_a_personal_notification_from_inside_an_organization(shop: Database) -> None:
+    org = await make_org("acme")
+    bob = await make_user("bob@example.com", "bob")
+    async with context(actor=SYSTEM, org=org.id):
+        await notify(bob, InAppOnly(), organization=None)
+    assert [(row.user_id, row.organization_id) for row in await rows()] == [(bob.id, None)]
+
+
+async def test_a_member_is_notified_in_the_organization_of_the_context(shop: Database) -> None:
+    org = await make_org("acme")
+    ada = await make_user("ada@example.com", "ada")
+    await join(ada, org)
+    async with context(actor=SYSTEM, org=org.id):
+        await notify(ada, InAppOnly())
+    assert [row.organization_id for row in await rows()] == [org.id]
+
+
+async def test_an_explicit_organization_from_outside_a_context_writes_the_row_in_it(shop: Database) -> None:
+    org = await make_org("acme")
+    ada = await make_user("ada@example.com", "ada")
+    await join(ada, org)
+    await notify(ada, InAppOnly(), organization=org.id)  # a scheduled job, no context
+    assert [row.organization_id for row in await rows()] == [org.id]
+
+
+async def test_an_explicit_organization_other_than_the_context_s_is_allowed(shop: Database) -> None:
+    a, b = await make_org("a"), await make_org("b")
+    ada = await make_user("ada@example.com", "ada")
+    await join(ada, b)
+    async with context(actor=SYSTEM, org=a.id):
+        await notify(ada, InAppOnly(), organization=b.id)
+    assert [row.organization_id for row in await rows()] == [b.id]
+
+
+async def test_an_explicit_organization_without_the_organizations_feature_is_a_configuration_error(shop: Database) -> None:
+    ada = await make_user("ada@example.com", "ada")
+    hooks.get_hooks().features = frozenset(("database", "auth", "notifications"))
+    with pytest.raises(ConfigurationError, match="organizations"):
+        await notify(ada, InAppOnly(), organization=1)
+    assert await rows() == []
+
+
+async def test_a_mail_only_notification_skips_the_membership_check(shop: Database, kinds: Kinds) -> None:
+    transport = install_memory_mail()
+    org = await make_org("acme")
+    bob = await make_user("bob@example.com", "bob")
+    async with context(actor=SYSTEM, org=org.id):
+        await notify(bob, kinds.MailOnly())
+    assert len(transport.sent) == 1
+
+
+async def test_notify_from_an_event_handler_opens_its_own_context(shop: Database) -> None:
+    org = await make_org("acme")
+    ada = await make_user("ada@example.com", "ada")
+    await join(ada, org)
+    handled: list[str] = []
+
+    @on("test.invoice_paid")
+    async def tell(payload: dict[str, Any]) -> None:
+        await notify(ada, InAppOnly(), organization=payload["organization_id"])
+        await notify(ada, InAppOnly())
+        handled.append("done")
+
+    async with context(actor=SYSTEM, org=org.id) as ctx:
+        ctx.emit("test.invoice_paid", {"organization_id": org.id})
+    assert handled == ["done"]
+    assert [row.organization_id for row in await rows()] == [org.id, None]
+
+
+# --- what the content may hold ---------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("number", [2**63, -(2**63) - 1, {"deep": [2**64]}])
+def test_data_integers_outside_64_bits_are_refused(number: Any) -> None:
+    with pytest.raises(InvalidInput, match="64-bit"):
+        InAppContent(title="t", data={"n": number})
+
+
+@pytest.mark.parametrize("number", [2**63 - 1, -(2**63)])
+def test_data_integers_at_the_64_bit_bounds_are_kept(number: int) -> None:
+    assert InAppContent(title="t", data={"n": number}).data == {"n": number}
+
+
+@pytest.mark.parametrize("number", [float("nan"), float("inf"), float("-inf")])
+def test_data_non_finite_floats_are_refused(number: float) -> None:
+    with pytest.raises(InvalidInput):
+        InAppContent(title="t", data={"n": number})
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda: InAppContent(title="a\x00b"),
+        lambda: InAppContent(title="t", body="a\x00b"),
+        lambda: InAppContent(title="t", data={"k": "a\x00b"}),
+        lambda: InAppContent(title="t", data={"a\x00b": 1}),
+        lambda: InAppContent(title="t", data={"k": [{"x": "\x00"}]}),
+        lambda: MailContent(subject="a\x00b", text="t"),
+        lambda: MailContent(subject="s", text="a\x00b"),
+        lambda: MailContent(subject="s", html="a\x00b"),
+        lambda: MailContent(subject="s", text="t", mailer="a\x00b"),
+    ],
+)
+def test_a_nul_character_is_refused_anywhere_in_the_content(build: Any) -> None:
+    with pytest.raises(InvalidInput, match="NUL"):
+        build()
+
+
+# --- how the rows are written ----------------------------------------------------------------------------------
+
+
+async def test_the_rows_of_many_recipients_are_inserted_in_one_statement(shop: Database) -> None:
+    users = [await make_user(f"u{i}@example.com", f"u{i}") for i in range(25)]
+    inserts: list[str] = []
+
+    def record(conn: Any, cursor: Any, statement: str, *args: Any) -> None:
+        if statement.lstrip().upper().startswith("INSERT INTO IN_APP_NOTIFICATIONS"):
+            inserts.append(statement)
+
+    sa_event.listen(shop.engine.sync_engine, "before_cursor_execute", record)
+    try:
+        async with context(actor=SYSTEM, org=None):
+            await notify(users, InAppOnly())
+    finally:
+        sa_event.remove(shop.engine.sync_engine, "before_cursor_execute", record)
+    # One statement wherever a many-row INSERT returns rows (SQLite, PostgreSQL, ...); one per row on MySQL.
+    assert len(inserts) == (1 if shop.engine.dialect.insert_executemany_returning else 25), inserts
+    found = await rows()
+    assert [row.user_id for row in found] == [user.id for user in users]
+    assert len({row.id for row in found}) == 25
+
+
+async def test_every_created_event_names_its_own_row(shop: Database) -> None:
+    a, b, c = [await make_user(f"{n}@example.com", n) for n in "abc"]
+    seen: list[dict[str, Any]] = []
+
+    @on(NOTIFICATION_CREATED)
+    async def created(payload: dict[str, Any]) -> None:
+        seen.append(payload)
+
+    await notify([c, a, b], InAppOnly())
+    assert [(event["id"], event["user_id"]) for event in seen] == [(row.id, row.user_id) for row in await rows()]
+    assert [event["user_id"] for event in seen] == [c.id, a.id, b.id]
+
+
+async def test_a_row_the_database_refuses_is_invalid_input(shop: Database) -> None:
+    class Broken(Notification):
+        def to_in_app(self, user: User) -> InAppContent:  # pyright: ignore[reportIncompatibleMethodOverride]
+            return InAppContent(title="Hi")
+
+    Broken.kind = None  # pyright: ignore[reportAttributeAccessIssue]  (past the class check: the column refuses NULL)
+    ada = await make_user("ada@example.com", "ada")
+    with pytest.raises(InvalidInput, match="conflicts with existing data"):
+        await notify(ada, Broken())
+    assert await rows() == []
+
+
+async def test_the_insert_without_a_many_row_returning_writes_the_same_rows(
+    shop: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bast.notifications import sending
+
+    def never(dialect: Any) -> bool:
+        return False
+
+    monkeypatch.setattr(sending, "_returns_many", never)  # as on MySQL
+    a, b = await make_user("a@example.com", "a"), await make_user("b@example.com", "b")
+    seen: list[dict[str, Any]] = []
+
+    @on(NOTIFICATION_CREATED)
+    async def created(payload: dict[str, Any]) -> None:
+        seen.append(payload)
+
+    await notify([b, a], InAppOnly())
+    assert [(event["id"], event["user_id"]) for event in seen] == [(row.id, row.user_id) for row in await rows()]
+    assert [event["user_id"] for event in seen] == [b.id, a.id]
+
+
+async def test_notify_counts_as_a_write_of_its_context(shop: Database) -> None:
+    ada = await make_user("ada@example.com", "ada")
+    async with context(actor=SYSTEM, org=None) as ctx:
+        await notify(ada, InAppOnly())
+        assert ctx.wrote is True
+
+
+async def test_data_at_the_64_bit_bounds_reads_back_exactly(shop: Database) -> None:
+    class Bounds(Notification):
+        def to_in_app(self, user: User) -> InAppContent:  # pyright: ignore[reportIncompatibleMethodOverride]
+            return InAppContent(title="t", data={"max": 2**63 - 1, "min": -(2**63), "text": "é ✓"})
+
+    await notify(await make_user("a@example.com"), Bounds())
+    [row] = await rows()
+    assert row.data == {"max": 2**63 - 1, "min": -(2**63), "text": "é ✓"}

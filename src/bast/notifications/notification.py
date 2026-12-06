@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, cast, get_args
 
 from bast._naming import snake_case
 from bast.errors import ConfigurationError, InvalidInput
+from bast.models.query import BIGINT_MAX, BIGINT_MIN
 
 if TYPE_CHECKING:
     from bast.auth.models import User
@@ -43,7 +44,8 @@ class MailContent:
 @dataclass(frozen=True)
 class InAppContent:
     """What a notification says in the app: a title (at most 255 characters), an optional body, and `data` the
-    client can use (an id to link to): a JSON object of at most 16 KiB. `data` is copied (mappings inside it
+    client can use (an id to link to): a JSON object of at most 16 KiB, nested at most 32 levels deep, whose
+    integers fit in 64 bits. No text in it may hold a NUL character. `data` is copied (mappings inside it
     become plain dicts)."""
 
     title: str
@@ -60,13 +62,16 @@ class InAppContent:
 
 
 def _text(what: str, value: Any, *, required: bool = False) -> None:
-    """`value` must be text that encodes as UTF-8 (a lone surrogate does not), and not blank when `required`."""
+    """`value` must be text that encodes as UTF-8 (a lone surrogate does not) and holds no NUL character
+    (PostgreSQL stores neither in text nor in JSON), and not blank when `required`."""
     if not isinstance(value, str):
         raise InvalidInput(f"{what} must be text")
     try:
         value.encode()
     except UnicodeEncodeError:
         raise InvalidInput(f"{what} is not valid text (it holds a lone surrogate)") from None
+    if "\x00" in value:
+        raise InvalidInput(f"{what} holds a NUL character")
     if required and not value.strip():
         raise InvalidInput(f"{what} cannot be empty")
 
@@ -88,14 +93,21 @@ def _checked_data(data: Mapping[str, Any]) -> dict[str, Any]:
 def _plain(value: Any, depth: int) -> Any:
     """A copy of `value` with every mapping a plain dict and every sequence a list; every object key must be
     text (`json.dumps` quietly turns `1` into `"1"`, so the data would not read back as given). Containers
-    nested deeper than `MAX_DATA_DEPTH` are refused (the walk is recursive)."""
+    nested deeper than `MAX_DATA_DEPTH` are refused (the walk is recursive). Text, keys included, may hold no
+    NUL character, and an integer must fit in 64 bits: the response encoder refuses a bigger one, and SQLite
+    reads it back as a float."""
     if isinstance(value, (Mapping, list, tuple)) and depth > MAX_DATA_DEPTH:
         raise InvalidInput(f"An in-app notification's data is nested more than {MAX_DATA_DEPTH} levels deep")
+    if isinstance(value, str):
+        _text("An in-app notification's data", value)
+    elif isinstance(value, int) and not isinstance(value, bool) and not BIGINT_MIN <= value <= BIGINT_MAX:
+        raise InvalidInput("An in-app notification's data holds an integer outside the 64-bit range")
     if isinstance(value, Mapping):
         copied: dict[str, Any] = {}
         for key, item in cast("Mapping[Any, Any]", value).items():
             if not isinstance(key, str):
                 raise InvalidInput(f"An in-app notification's data must be JSON: the key {key!r} is not text")
+            _text("An in-app notification's data key", key)
             copied[key] = _plain(item, depth + 1)
         return copied
     if isinstance(value, (list, tuple)):

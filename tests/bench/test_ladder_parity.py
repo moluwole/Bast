@@ -6,13 +6,18 @@ rung's requests run in order, and what came back and what changed are compared. 
 state, so the two apps cannot take turns on one request: each gets its own identical start.) The
 one value that cannot be equal is the `updated_at` an approve stamps with the current time; the
 test checks it moved and compares the rest.
+
+At rung 6 an approve also queues a `notify_customer` job. After the requests each side runs what it
+queued: Bast its memory queue (`run_pending`), the FastAPI twin each recorded `enqueue` call through
+the Celery task, in process (`apply`: no broker, no Redis). Then the audit rows and what the job did
+(`common.NOTIFIED`) are compared too.
 """
 
 import json
 import os
 from base64 import urlsafe_b64encode
 from collections import Counter
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -27,8 +32,9 @@ from starlette.types import ASGIApp
 from bast import Bast, Settings
 from bast.audit import redact
 from bast.database import engine as bast_db
+from bast.jobs import run_pending
 from bast.models import registry
-from bench.ladder import bast_app, common, fastapi_app
+from bench.ladder import bast_app, celery_app, common, fastapi_app
 from bench.ladder.seed import seed
 
 APP_KEY = "ladder-parity-secret-key-at-least-32-bytes"
@@ -58,6 +64,7 @@ class Outcome:
     orders: list[Any]
     audit: list[Any]
     events: tuple[int, list[int]]
+    notified: tuple[int, list[int]]
 
 
 def cursor(order_id: int) -> str:
@@ -128,12 +135,22 @@ def requests_for(rung: int, tokens: dict[str, str]) -> list[Request]:
     return signed_in_requests(tokens, None if rung == 3 else common.LIST_ORG)
 
 
+Queued = tuple[int, int, int]
+"""The arguments of one `notify_customer` job the FastAPI twin queued: order, user, organization."""
+
+NEVER_CONNECTED = "redis://127.0.0.1:1/0"
+"""The Celery app of the test is never connected: the twin queues through the recorder, and the
+queued jobs run in process (`apply`)."""
+
+
 @dataclass
 class Ladder:
     rung: int
     url: str
     bast: Bast
     fastapi: ASGIApp
+    queued: list[Queued]
+    worker: Any  # the Celery app that runs the twin's jobs (rung 6)
     tokens: dict[str, str] = field(default_factory=lambda: {})
 
     async def reset(self) -> None:
@@ -143,8 +160,11 @@ class Ladder:
         )
         self.tokens = {name.removesuffix("_token"): token for name, token in info.items() if name.endswith("_token")}
         common.EVENTS.reset()
+        common.NOTIFIED.reset()
+        self.queued.clear()
 
-    async def run(self, app: ASGIApp) -> Outcome:
+    async def run(self, app: ASGIApp, between: Callable[[], Awaitable[None]] | None = None) -> Outcome:
+        """The rung's requests against `app`; then `between` (if given) and the queued jobs."""
         await self.reset()
         responses: list[tuple[int, Any]] = []
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
@@ -153,13 +173,28 @@ class Ladder:
                 body: Any = response.json()
                 assert response.status_code == request.status, (request.name, response.status_code, body)
                 responses.append((response.status_code, normalise(request, body)))
+        if between is not None:
+            await between()
+        await self.run_jobs(app)
         return Outcome(responses, *await self.side_effects())
 
-    async def side_effects(self) -> tuple[list[Any], list[Any], tuple[int, list[int]]]:
-        """Orders that were approved or touched, the audit rows (without ids and timestamps), the events."""
+    async def run_jobs(self, app: ASGIApp) -> None:
+        """Run every job `app` queued (rung 6): Bast's memory queue, or the twin's recorded calls."""
+        if self.rung < 6:
+            return
+        if app is self.bast:
+            await run_pending()
+            return
+        for args in self.queued:
+            self.worker.tasks[celery_app.NOTIFY_TASK].apply(args=args)
+
+    async def side_effects(self) -> tuple[list[Any], list[Any], tuple[int, list[int]], tuple[int, list[int]]]:
+        """Orders that were approved or touched, the audit rows (without ids and timestamps), the
+        events, and the customers notified."""
         events = (common.EVENTS.count, list(common.EVENTS.recent))
+        notified = (common.NOTIFIED.count, list(common.NOTIFIED.recent))
         if self.rung < 2:
-            return [], [], events
+            return [], [], events, notified
         engine = create_async_engine(self.url)
         try:
             async with engine.connect() as conn:
@@ -180,7 +215,16 @@ class Ladder:
                     audit = [(*row[:8], json.loads(row[8]) if isinstance(row[8], str) else row[8]) for row in rows]
         finally:
             await engine.dispose()
-        return orders, audit, events
+        return orders, audit, events, notified
+
+    async def execute(self, sql: str, **params: Any) -> None:
+        """One statement against the ladder's database, committed (to change things between the requests and the jobs)."""
+        engine = create_async_engine(self.url)
+        try:
+            async with engine.begin() as conn:
+                await conn.execute(text(sql), params)
+        finally:
+            await engine.dispose()
 
 
 def normalise(request: Request, body: Any) -> Any:
@@ -196,26 +240,40 @@ async def ladder(rung: int, tmp_path: Path, fresh_process: None) -> AsyncIterato
     url = os.environ.get("TEST_DATABASE_URL") or f"sqlite+aiosqlite:///{tmp_path}/ladder.db"
     if rung >= 2 and make_url(url).get_backend_name() not in LADDER_DATABASES:
         pytest.skip("the benchmark ladder runs on Postgres (and SQLite for the default suite) only")
-    settings = Settings(database_url=url if rung >= 2 else None, app_key=SecretStr(APP_KEY))
+    settings = Settings(database_url=url if rung >= 2 else None, app_key=SecretStr(APP_KEY), queue_driver="memory")
     app = bast_app.create_app(rung, settings)
-    twin = fastapi_app.create_app(rung, database_url=url if rung >= 2 else None, app_key=APP_KEY)
+    queued: list[Queued] = []
+
+    def enqueue(order_id: int, user_id: int, organization_id: int) -> None:
+        queued.append((order_id, user_id, organization_id))
+
+    twin = fastapi_app.create_app(
+        rung,
+        database_url=url if rung >= 2 else None,
+        app_key=APP_KEY,
+        redis_url=NEVER_CONNECTED if rung >= 6 else None,
+        enqueue=enqueue if rung >= 6 else None,
+    )
+    worker = celery_app.make_celery(NEVER_CONNECTED, url) if rung >= 6 else None
     if rung < 2:
-        yield Ladder(rung, url, app, twin)
+        yield Ladder(rung, url, app, twin, queued, worker)
         return
     engine = app.database.engine
     try:
         async with engine.begin() as conn:
             await conn.run_sync(registry.metadata.create_all)
-        yield Ladder(rung, url, app, twin)
+        yield Ladder(rung, url, app, twin, queued, worker)
     finally:
         async with engine.begin() as conn:
             await conn.run_sync(registry.metadata.drop_all)
         await engine.dispose()
         await twin.state.engine.dispose()
+        if worker is not None:
+            celery_app.dispose(worker)
         bast_db.reset()
 
 
-@pytest.mark.parametrize("rung", common.RUNGS[:5])  # rung 6 has no FastAPI twin yet
+@pytest.mark.parametrize("rung", common.RUNGS)
 async def test_bast_and_fastapi_agree(rung: int, ladder: Ladder) -> None:
     bast = await ladder.run(ladder.bast)
     other = await ladder.run(ladder.fastapi)
@@ -224,6 +282,54 @@ async def test_bast_and_fastapi_agree(rung: int, ladder: Ladder) -> None:
     assert bast.orders == other.orders
     assert bast.audit == other.audit
     assert bast.events == other.events
+    assert bast.notified == other.notified
+
+
+def job_row(outcome: str, error: str | None, order_id: int) -> tuple[Any, ...]:
+    """The audit row of one `notify_customer` attempt, as the manager in the list organization."""
+    return (
+        common.NOTIFY_ACTION, outcome, error, "user", str(common.MANAGER_ID), "job", order_id, common.LIST_ORG,
+        {"order_id": order_id},
+    )
+
+
+@pytest.mark.parametrize("rung", [6])
+async def test_rung_six_runs_one_job_per_approve(rung: int, ladder: Ladder) -> None:
+    out = await ladder.run(ladder.fastapi)
+    assert len(ladder.queued) == 2
+    assert out.notified == (2, [1, BIG_ORDER])
+    assert [row for row in out.audit if row[5] == "job"] == [job_row("succeeded", None, 1), job_row("succeeded", None, BIG_ORDER)]
+
+
+REMOVE_MEMBERSHIP = "DELETE FROM memberships WHERE user_id = :user AND organization_id = :org"
+DEMOTE_TO_CLERK = "UPDATE memberships SET role = 'clerk' WHERE user_id = :user AND organization_id = :org"
+DEACTIVATE = "UPDATE users SET is_active = false WHERE id = :user"
+
+
+@pytest.mark.parametrize(
+    ("rung", "change", "rows"),
+    [
+        # the manager left the organization: the actor's lookup refuses them
+        (6, REMOVE_MEMBERSHIP, [("denied", "CallerDenied", 1), ("denied", "CallerDenied", BIG_ORDER)]),
+        # the account was deactivated: the actor's lookup refuses it first
+        (6, DEACTIVATE, [("denied", "Unauthenticated", 1), ("denied", "Unauthenticated", BIG_ORDER)]),
+        # now a clerk: the policy refuses the small order; the clerk scope hides the big one
+        (6, DEMOTE_TO_CLERK, [("denied", "PolicyDenied", 1), ("failed", "NotFound", BIG_ORDER)]),
+    ],
+    ids=["membership removed", "account deactivated", "demoted to clerk"],
+)
+async def test_rung_six_job_refused_when_the_manager_changed(
+    rung: int, change: str, rows: list[tuple[str, str, int]], ladder: Ladder
+) -> None:
+    async def change_the_manager() -> None:
+        await ladder.execute(change, user=common.MANAGER_ID, org=common.LIST_ORG)
+
+    bast = await ladder.run(ladder.bast, between=change_the_manager)
+    assert bast.notified == (0, [])
+    assert [row for row in bast.audit if row[5] == "job"] == [job_row(*row) for row in rows]
+    other = await ladder.run(ladder.fastapi, between=change_the_manager)
+    assert other.notified == (0, [])
+    assert bast.audit == other.audit
 
 
 @pytest.mark.parametrize("rung", [5])

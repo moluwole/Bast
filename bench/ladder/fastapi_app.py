@@ -12,24 +12,30 @@ no more and no less:
   rung 4  `Depends(current_membership)`: the `X-Organization` membership and its role; every query
           filters on the organization; the clerk scope
   rung 5  an audit row after the commit (its own session and transaction), redacted with the same
-          pattern as `bast.audit` (copied, see `redact`), then the `order.approved` handler
+          pattern as `bast.audit` (copied, see `common.redact`), then the `order.approved` handler
+  rung 6  rung 5's approve (the list is rung 5's), and a `notify_customer` Celery task queued for the
+          order once it is approved: the order is loaded again and the job's policy (manager role)
+          checked before the commit, as Bast's `dispatch` does; `.delay()` is called after the
+          audit row and the event, straight from the async endpoint, as typical code does (one
+          Redis round trip that blocks the event loop). The task is `bench.ladder.celery_app`'s.
 
 Bast's error envelope (`{"error": {"code", "message", "details"}}`) is what this app answers too:
 exception handlers turn `ApiError`, request validation errors and Starlette's 404/405 into it, as
 a team with its own envelope would.
 
-Nothing is built at import. DATABASE_URL and APP_KEY come from the arguments or the environment.
+Nothing is built at import. DATABASE_URL, APP_KEY and (rung 6) REDIS_URL come from the arguments or
+the environment.
 """
 
 import base64
 import json
 import os
 import re
-from collections.abc import AsyncGenerator, AsyncIterator, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Annotated, Any, Final, cast
+from typing import Annotated, Any, Final
 
 import jwt
 from fastapi import Depends, FastAPI, Header, Query, Request
@@ -41,9 +47,12 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from bench.ladder import common
+from bench.ladder.common import redact
 from bench.ladder.models import AuditEntry, Membership, Order, TenantOrder, User, UserRole
 
 Sessions = async_sessionmaker[AsyncSession]
+Enqueue = Callable[[int, int, int], object]
+"""Queues `notify_customer(order_id, user_id, organization_id)` (rung 6): the Celery task's `delay`."""
 
 DEFAULT_PAGE_SIZE: Final = 25
 MAX_PAGE_SIZE: Final = 100
@@ -355,28 +364,6 @@ async def resolve_membership(
 
 # --- the audit row and the event (rung 5) ------------------------------------------------------------
 
-REDACTED: Final = "[redacted]"
-SENSITIVE: Final = re.compile(
-    r"password|passwd|secret|token|authorization|api[_-]?key|credential|cookie|private[_-]?key|session",
-    re.IGNORECASE,
-)
-"""The pattern of `bast.audit`'s redaction, copied (the test compares the two): a baseline must not
-depend on the framework it is measured against, and importing `bast.audit` would register Bast's
-models in this process."""
-
-
-def redact(value: Any) -> Any:
-    """`value` with every value under a sensitive key replaced by "[redacted]" (dicts and lists, recursively)."""
-    if isinstance(value, Mapping):
-        return {
-            str(key): REDACTED if SENSITIVE.search(str(key)) else redact(item)
-            for key, item in cast(Mapping[object, object], value).items()
-        }
-    if isinstance(value, list | tuple):
-        return [redact(item) for item in cast(list[object] | tuple[object, ...], value)]
-    return value
-
-
 async def write_audit(
     sessions: Sessions,
     *,
@@ -405,8 +392,10 @@ async def write_audit(
         await session.commit()
 
 
-def add_orders_rung_4(app: FastAPI, sessions: Sessions, key: bytes, *, audit: bool) -> None:
-    """Rungs 4 and 5 (`audit`): the same routes, every query in the caller's organization."""
+def add_orders_rung_4(
+    app: FastAPI, sessions: Sessions, key: bytes, *, audit: bool, enqueue: Enqueue | None = None
+) -> None:
+    """Rungs 4, 5 (`audit`) and 6 (`enqueue`): the same routes, every query in the caller's organization."""
 
     async def get_session() -> AsyncIterator[AsyncSession]:
         async for session in get_session_from(sessions):
@@ -465,6 +454,21 @@ def add_orders_rung_4(app: FastAPI, sessions: Sessions, key: bytes, *, audit: bo
         items = rows[:size]
         return {"items": items, "next_cursor": next_cursor(items[-1].id) if len(rows) > size else None}
 
+    async def refuse(session: AsyncSession, caller: Caller, order_id: int) -> ApiError:
+        """Roll back and audit a policy refusal (rung 5 and up); the error to raise."""
+        if audit:
+            await session.rollback()
+            await write_audit(
+                sessions,
+                caller=caller,
+                organization_id=caller.organization_id,
+                record_id=order_id,
+                inputs={"order_id": order_id},
+                outcome="denied",
+                error="PolicyDenied",
+            )
+        return forbidden()
+
     @app.post("/api/orders/{order_id}/approve", response_model=TenantOrderOut)
     async def approve_order(
         order_id: int, caller: Caller = Depends(approving_membership), session: AsyncSession = Depends(get_session)
@@ -476,19 +480,14 @@ def add_orders_rung_4(app: FastAPI, sessions: Sessions, key: bytes, *, audit: bo
         if order is None:
             raise not_found("Order not found")  # not found while loading: no audit row, as in Bast
         if not can_approve(caller, order):
-            if audit:
-                await session.rollback()
-                await write_audit(
-                    sessions,
-                    caller=caller,
-                    organization_id=caller.organization_id,
-                    record_id=order_id,
-                    inputs={"order_id": order_id},
-                    outcome="denied",
-                    error="PolicyDenied",
-                )
-            raise forbidden()
+            raise await refuse(session, caller, order_id)
         order.status = "approved"
+        if enqueue is not None:
+            # Bast's `dispatch` loads the job's record again in the action's transaction and checks
+            # the job's policy (manager role, record present) for the caller before queueing.
+            again = (await session.scalars(query.limit(1))).first()
+            if again is None or common.MANAGER_ROLE not in caller.roles:
+                raise await refuse(session, caller, order_id)
         await session.commit()
         if audit:
             await write_audit(
@@ -501,21 +500,32 @@ def add_orders_rung_4(app: FastAPI, sessions: Sessions, key: bytes, *, audit: bo
                 error=None,
             )
             await common.order_approved(order.id)
+        if enqueue is not None:
+            assert caller.user_id is not None and caller.organization_id is not None
+            enqueue(order.id, caller.user_id, caller.organization_id)
         return order
 
 
 # --- the app -----------------------------------------------------------------------------------------
 
 
-def create_app(rung: int, *, database_url: str | None = None, app_key: str | None = None) -> FastAPI:
-    """The FastAPI app of `rung` (1-5); the database URL and signing key default to DATABASE_URL and APP_KEY."""
+def create_app(
+    rung: int,
+    *,
+    database_url: str | None = None,
+    app_key: str | None = None,
+    redis_url: str | None = None,
+    enqueue: Enqueue | None = None,
+) -> FastAPI:
+    """The FastAPI app of `rung` (1-6); the database URL, signing key and (rung 6) Redis URL default
+    to DATABASE_URL, APP_KEY and REDIS_URL. At rung 6 `enqueue` defaults to the Celery task's
+    `delay` (the tests pass a recorder)."""
     if rung not in common.RUNGS:
         raise ValueError(f"The ladder has rungs {common.RUNGS[0]}-{common.RUNGS[-1]}, not {rung}")
-    if rung > 5:
-        raise NotImplementedError("The FastAPI twin has no rung 6 yet")
     engine: AsyncEngine | None = None
     if rung >= 2:
-        engine = create_async_engine(database_url or os.environ["DATABASE_URL"])
+        database_url = database_url or os.environ["DATABASE_URL"]
+        engine = create_async_engine(database_url)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncGenerator[None]:
@@ -541,9 +551,21 @@ def create_app(rung: int, *, database_url: str | None = None, app_key: str | Non
     key = common.auth_key(app_key or os.environ["APP_KEY"])
     if rung == 3:
         add_orders_rung_3(app, sessions, key)
-    else:
+    elif rung < 6:
         add_orders_rung_4(app, sessions, key, audit=rung == 5)
+    else:
+        if enqueue is None:
+            assert database_url is not None
+            enqueue = default_enqueue(redis_url or os.environ["REDIS_URL"], database_url)
+        add_orders_rung_4(app, sessions, key, audit=True, enqueue=enqueue)
     return app
+
+
+def default_enqueue(redis_url: str, database_url: str) -> Enqueue:
+    """The Celery task's `delay` on a Celery app of its own (imported here: rungs 1-5 never load Celery)."""
+    from bench.ladder import celery_app
+
+    return celery_app.make_celery(redis_url, database_url).tasks[celery_app.NOTIFY_TASK].delay
 
 
 def from_env() -> FastAPI:

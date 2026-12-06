@@ -17,10 +17,12 @@ Nothing here imports Bast or FastAPI: the seed script, both apps and the parity 
 
 import hashlib
 import hmac
+import re
 from collections import deque
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import Final
+from typing import Any, Final, cast
 
 RUNGS: Final = (1, 2, 3, 4, 5, 6)
 
@@ -128,7 +130,36 @@ NOTIFIED: Final = EventLog()
 """What the job does in both apps (stands in for sending the email, no network)."""
 
 
-async def customer_notified(order_id: int) -> None:
-    """The work of the `notify_customer` job, shared by both apps."""
+def notify_customer(order_id: int) -> None:
+    """The work of the `notify_customer` job, shared by both apps (the Celery task is sync)."""
     NOTIFIED.count += 1
     NOTIFIED.recent.append(order_id)
+
+
+async def customer_notified(order_id: int) -> None:
+    """`notify_customer`, for Bast's async job."""
+    notify_customer(order_id)
+
+
+# --- the audit rows' redaction (the FastAPI twin, rungs 5 and 6) ------------------------------------
+
+REDACTED: Final = "[redacted]"
+SENSITIVE: Final = re.compile(
+    r"password|passwd|secret|token|authorization|api[_-]?key|credential|cookie|private[_-]?key|session",
+    re.IGNORECASE,
+)
+"""The pattern of `bast.audit`'s redaction, copied (the test compares the two): a baseline must not
+depend on the framework it is measured against, and importing `bast.audit` would register Bast's
+models in this process. Both twins (the FastAPI app and its Celery worker) use it."""
+
+
+def redact(value: Any) -> Any:
+    """`value` with every value under a sensitive key replaced by "[redacted]" (dicts and lists, recursively)."""
+    if isinstance(value, Mapping):
+        return {
+            str(key): REDACTED if SENSITIVE.search(str(key)) else redact(item)
+            for key, item in cast(Mapping[object, object], value).items()
+        }
+    if isinstance(value, list | tuple):
+        return [redact(item) for item in cast(list[object] | tuple[object, ...], value)]
+    return value

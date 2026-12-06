@@ -1,6 +1,7 @@
 """Ladder rung 6, Bast side: approving an order queues one `NotifyCustomer` job, run by a worker as
 the manager who approved, with its own audit row."""
 
+import importlib
 import json
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -16,10 +17,15 @@ from bast import Settings
 from bast.database import engine as bast_db
 from bast.jobs import run_pending
 from bast.models import registry
-from bench.ladder import bast_app, common
+from bench.ladder import bast_app, celery_app, common
 from bench.ladder.seed import seed
 
 APP_KEY = "ladder-parity-secret-key-at-least-32-bytes"
+DENIED_ROW = (
+    "notify_customer", "denied", "CallerDenied", "user", str(common.MANAGER_ID), "job", 1, common.LIST_ORG,
+    {"order_id": 1},
+)
+"""The job's audit row once the manager who approved order 1 has left the organization."""
 
 
 @pytest.fixture
@@ -111,4 +117,55 @@ async def test_the_job_is_denied_when_the_manager_lost_the_role(
     assert rows[1:] == [DENIED_ROW]
 
 
-DENIED_ROW = ("notify_customer", "denied", "CallerDenied", "user", str(common.MANAGER_ID), "job", 1, common.LIST_ORG, {"order_id": 1})
+# --- the FastAPI twin's Celery app ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("url", "sync"),
+    [
+        ("postgresql+asyncpg://u:p@db:5432/ladder", "postgresql+psycopg://u:p@db:5432/ladder"),
+        ("sqlite+aiosqlite:////tmp/ladder.db", "sqlite:////tmp/ladder.db"),
+        ("postgresql+psycopg://u:p@db/ladder", "postgresql+psycopg://u:p@db/ladder"),
+        ("mysql+asyncmy://u:p@db/ladder", "mysql+asyncmy://u:p@db/ladder"),
+    ],
+)
+def test_sync_url(url: str, sync: str) -> None:
+    assert celery_app.sync_url(url) == sync
+
+
+def test_the_celery_app_is_configured_as_bast_s_queue() -> None:
+    app = celery_app.make_celery("redis://redis:6379/0", "sqlite:///unused.db")
+    conf = app.conf
+    assert (conf.broker_url, conf.result_backend) == ("redis://redis:6379/0", "redis://redis:6379/0")
+    assert (conf.task_serializer, conf.result_serializer, conf.accept_content) == ("json", "json", ["json"])
+    assert (conf.task_acks_late, conf.task_track_started, conf.result_expires) == (True, True, 7 * 24 * 3600)
+    task = app.tasks[celery_app.NOTIFY_TASK]
+    assert task.autoretry_for == (Exception,)
+    assert (task.max_retries, task.retry_backoff, task.retry_backoff_max, task.retry_jitter) == (3, 5, 3600, False)
+
+
+def test_importing_the_celery_module_needs_no_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("REDIS_URL", raising=False)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    importlib.reload(celery_app)
+    with pytest.raises(KeyError):
+        _ = celery_app.celery  # built from the environment only when the worker asks for it
+
+
+def test_the_worker_app_comes_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("REDIS_URL", "redis://redis:6379/0")
+    monkeypatch.setenv("DATABASE_URL", "postgresql+asyncpg://u:p@db/ladder")
+    importlib.reload(celery_app)
+    app = celery_app.celery
+    assert app is celery_app.celery  # built once
+    assert app.conf.broker_url == "redis://redis:6379/0"
+    assert celery_app.notify_customer is app.tasks[celery_app.NOTIFY_TASK]
+
+
+def test_each_celery_app_runs_its_own_task(tmp_path: Path) -> None:
+    """Two apps in one process (the tests build one per database): each one's task writes its own database."""
+    first = celery_app.make_celery("redis://127.0.0.1:1/0", f"sqlite:///{tmp_path}/first.db")
+    second = celery_app.make_celery("redis://127.0.0.1:1/0", f"sqlite:///{tmp_path}/second.db")
+    run_first, run_second = first.tasks[celery_app.NOTIFY_TASK], second.tasks[celery_app.NOTIFY_TASK]
+    # Celery's default `shared=True` would hand every app built later the first app's function.
+    assert run_first.__wrapped__ is not run_second.__wrapped__

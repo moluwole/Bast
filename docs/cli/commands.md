@@ -738,6 +738,30 @@ Error: Could not reach Redis: ConnectionError (details withheld: they may contai
 The second message was run; the first and third are the same checks as `worker`. See
 [Scheduling](../features/scheduling.md) and [Schedule a recurring job](../how-to/recurring-job.md).
 
+## `docker`
+
+Write a `Dockerfile`, a `.dockerignore` and a `compose.yaml` that match the features in
+`config/app.py`. Run it in the project's root.
+
+```text
+panther docker [--database postgres|mysql] [--force]
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--database postgres\|mysql` | `postgres` | The database server in `compose.yaml`, with the `database` feature. Without that feature it is ignored, with a warning. `sqlite`, `mssql` and `oracle` are refused. |
+| `--force` | off | Replace the files when they exist. Without it, `panther docker` writes nothing if any of the three exists. |
+
+**Needs no feature.** It reads `config/app.py` without starting the app, so it needs no settings.
+The `Dockerfile` is multi-stage: `uv sync --locked` into a virtualenv, then a slim runtime image
+that runs as user 10001, with a `HEALTHCHECK` that runs [`panther health`](#health). The
+`compose.yaml` is for local development only: the app, plus a database and a `migrate` step,
+Redis, a worker and a scheduler, and an S3 server, as the features need. Every image is pinned by
+digest.
+
+It never edits `pyproject.toml`. When the features need Bast extras the project does not ask for,
+it prints the `uv add` line that adds them, and when there is no `uv.lock` it says to run `uv lock`.
+
 ## `health`
 
 Check that the app, a worker or a scheduler is alive. It is what a container `HEALTHCHECK` runs.

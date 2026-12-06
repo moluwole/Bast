@@ -37,6 +37,9 @@ zero-argument factory returning one. The current directory is importable, as wit
   `APP_KEY` (re-encrypting queued mail), each in a compare-and-set (`bast.jobs.reseal`).
 - `panther new NAME`: creates a project directory (kernel-only: no features on, a fresh `APP_KEY`,
   `DEBUG=true` in its `.env` but not in `.env.example`).
+- `panther docker [--database postgres|mysql] [--force]`: writes a `Dockerfile`, `.dockerignore` and a local
+  development `compose.yaml` for the features in `config/app.py` (`bast.docker`); never overwrites without
+  `--force` and never edits `pyproject.toml` (it prints the `uv add` line for missing extras).
 - `panther create:model|action|policy NAME`: (`create:action` also writes the policy stub) writes `models/`, `actions/` or `policies/<name>.py`
   in the current directory from a template; never overwrites. They need no registration: `Bast`
   imports every file of the listed packages.
@@ -66,6 +69,7 @@ import secrets
 import signal
 import stat
 import sys
+import tomllib
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from datetime import UTC, datetime
 from importlib import resources
@@ -86,6 +90,7 @@ from bast.errors import ConfigurationError
 from bast.graphql import PATH as GRAPHQL_PATH
 
 if TYPE_CHECKING:  # the database extra (alembic, SQLAlchemy) is imported only by the commands that use it
+    from bast.docker import Database
     from alembic.config import Config
     from alembic.util.exc import CommandError
     from sqlalchemy.exc import SQLAlchemyError
@@ -884,6 +889,113 @@ def new(name: str) -> None:
     _write_app_key(env, force=False)
     click.echo(f"Created {name}/ with a new APP_KEY in {name}/.env")
     click.echo(f"Next: cd {name} && panther run   (features are chosen in config/app.py)")
+
+
+_COMPOSE_DATABASES = ("postgres", "mysql")
+_OTHER_DATABASES = {
+    "sqlite": "SQLite runs inside the app's own container, so Compose has no database server for it",
+    "mssql": "SQL Server needs Microsoft's ODBC driver in the image, which the generated Dockerfile does not install",
+    "oracle": "Oracle is supported best-effort only, with no Compose service",
+}
+
+
+def _compose_database(features: tuple[str, ...], database: str | None) -> "Database":
+    """The `--database` for Compose: postgres (the default, said so) or mysql; ignored without `database`."""
+    chosen = database.strip().lower() if database is not None else None
+    if chosen is not None and chosen not in _COMPOSE_DATABASES:
+        reason = _OTHER_DATABASES.get(chosen, f"{database!r} is not a database Compose can run")
+        raise click.UsageError(f"--database: {reason}; use postgres or mysql.")
+    if "database" not in features:
+        if chosen is not None:
+            click.echo("WARNING: the 'database' feature is off in config/app.py, so --database is ignored.", err=True)
+        return "postgres"
+    if chosen is None:
+        click.echo("Database: postgres (the default; pass --database mysql for MySQL).")
+        return "postgres"
+    return chosen
+
+
+def _extras_advice(features: tuple[str, ...], database: "Database") -> None:
+    """Say which Bast extras pyproject.toml lacks for the features, as the `uv add` line that adds them."""
+    from bast.docker import bast_extras, missing_extras, required_extras
+
+    path = Path("pyproject.toml")
+    if not path.is_file():
+        click.echo(
+            "WARNING: there is no pyproject.toml here: the Dockerfile installs the app from pyproject.toml and "
+            "uv.lock (`panther new` writes one).",
+            err=True,
+        )
+        return
+    text = path.read_text(encoding="utf-8")
+    try:
+        asked = bast_extras(text)
+    except tomllib.TOMLDecodeError as exc:
+        click.echo(f"WARNING: pyproject.toml could not be read ({exc}), so its Bast extras were not checked.", err=True)
+        return
+    missing = missing_extras(text, required_extras(features, database))
+    if missing:
+        extras = ",".join([*sorted(missing), *sorted(asked or set())])
+        click.echo(f"pyproject.toml's Bast lacks extras these features need. Add them with:\n  uv add 'Bast[{extras}]'")
+
+
+@main.command("docker")
+@click.option(
+    "--database",
+    default=None,
+    metavar="postgres|mysql",
+    help="The database server in compose.yaml, with the database feature (default: postgres).",
+)
+@click.option("--force", is_flag=True, help="Replace a Dockerfile, .dockerignore or compose.yaml that exists.")
+def docker(database: str | None, force: bool) -> None:
+    """Write a Dockerfile, .dockerignore and compose.yaml for the features in config/app.py.
+
+    Run it in the project's root. It never changes pyproject.toml: it prints the `uv add` line when the
+    features need Bast extras the project does not ask for, and `uv lock` when there is no uv.lock."""
+    from bast.config import find_features
+    from bast.docker import render, storage_disk_snippet
+
+    try:
+        found = find_features()
+    except ConfigurationError as exc:
+        raise click.ClickException(str(exc)) from exc
+    except Exception as exc:
+        raise click.ClickException(f"Reading config/app.py failed: {_describe(exc)}") from exc
+    if found is None:
+        raise click.ClickException(
+            "There is no config/app.py here: run `panther docker` in a project's root (`panther new` makes a project)."
+        )
+    features = found
+    chosen = _compose_database(features, database)
+    has_storage_config = Path("config/storage.py").is_file()
+    files = render(
+        features,
+        database=chosen,
+        has_schedule=Path("config/schedule.py").is_file(),
+        has_storage_config=has_storage_config,
+    )
+    links = [name for name in files if Path(name).is_symlink()]
+    if links:
+        raise click.ClickException(f"{', '.join(links)}: a symbolic link; remove it first. Nothing was written.")
+    existing = [name for name in files if Path(name).exists()]
+    if existing and not force:
+        raise click.ClickException(
+            f"{', '.join(existing)} already exist{'s' if len(existing) == 1 else ''}; nothing was written. "
+            "Pass --force to replace them."
+        )
+    for name, text in files.items():
+        Path(name).write_text(text, encoding="utf-8")
+    click.echo(f"Wrote {', '.join(files)}")
+    if "storage" in features and has_storage_config:
+        click.echo(
+            "config/storage.py exists, so compose.yaml sets no STORAGE_DISK or SPACES_* settings. To use its s3 "
+            "service, add this disk to config/storage.py's disks and set STORAGE_DISK=compose-s3 in compose.yaml:\n"
+            + storage_disk_snippet()
+        )
+    _extras_advice(features, chosen)
+    if not Path("uv.lock").is_file():
+        click.echo("Next: uv lock   (the image installs exactly what uv.lock pins)")
+    click.echo("Then: docker compose up --build")
 
 
 _CREATE_DIRECTORIES = {"model": "models", "action": "actions", "policy": "policies"}

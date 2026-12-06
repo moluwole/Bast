@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Refresh the image digests in the templates `panther docker` writes (src/bast/templates/docker/).
+#
+#   scripts/docker-digests          rewrite each name:tag@sha256:... with the tag's current digest
+#   scripts/docker-digests --check  only list the references whose tag has moved (exit 1 if any)
+#
+# Each reference keeps its tag; only the digest changes. The digest is the multi-platform index's,
+# so the same reference works on amd64 and arm64. Needs docker (buildx). Run the tests after a refresh.
+# SeaweedFS must stay the image CI runs: bump it in scripts/test-s3 (and the docs) in the same change,
+# or tests/docs/test_docker_digests.py fails.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+templates=src/bast/templates/docker
+check=false
+case ${1-} in
+  "") ;;
+  --check) check=true ;;
+  *) echo "usage: $0 [--check]" >&2; exit 2 ;;
+esac
+command -v docker >/dev/null 2>&1 || { echo "$0 needs docker" >&2; exit 2; }
+
+references=$(grep -rhoE '[a-z0-9./_-]+:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}' "$templates" | sort -u)
+moved=0
+for reference in $references; do
+  image=${reference%@*}
+  pinned=${reference#*@}
+  current=$(docker buildx imagetools inspect "$image" --format '{{.Manifest.Digest}}')
+  if [[ ! $current =~ ^sha256:[0-9a-f]{64}$ ]]; then
+    echo "could not read the digest of $image" >&2
+    exit 1
+  fi
+  if [[ $current == "$pinned" ]]; then
+    echo "$image: current"
+    continue
+  fi
+  moved=1
+  echo "$image: $pinned -> $current"
+  if ! $check; then
+    grep -rlF "$reference" "$templates" | while read -r file; do
+      sed -i.bak "s|$image@$pinned|$image@$current|g" "$file" && rm "$file.bak"
+    done
+  fi
+done
+if $check && [[ $moved == 1 ]]; then
+  exit 1
+fi

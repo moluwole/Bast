@@ -1,0 +1,25 @@
+# Written by `panther docker`. What the image build never sees: secrets, local state, tests and the
+# Docker files themselves. pyproject.toml, uv.lock and migrations/ go in.
+.env
+.env.*
+**/.env
+**/.env.*
+!.env.example
+.venv
+**/__pycache__
+**/*.pyc
+*.db
+*.db-*
+*.sqlite3
+storage
+tests
+.git
+.gitignore
+.pytest_cache
+.mypy_cache
+.ruff_cache
+.coverage
+htmlcov
+Dockerfile
+.dockerignore
+compose.yaml

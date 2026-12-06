@@ -1,0 +1,10 @@
+  worker:
+    <<: *app
+    command: ["panther", "worker", "--heartbeat", "/tmp/worker.heartbeat"]
+    healthcheck:
+      test: ["CMD", "panther", "health", "--heartbeat", "/tmp/worker.heartbeat", "--max-age", "60"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+{{depends_on}}

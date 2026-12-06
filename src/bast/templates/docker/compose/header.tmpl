@@ -1,0 +1,17 @@
+# A local development stack, written by `panther docker` from config/app.py. Not for production: DEBUG
+# is on and the passwords are development defaults (change-me; set DB_PASSWORD, DB_ROOT_PASSWORD,
+# REDIS_PASSWORD or S3_SECRET in your shell or in .env to change them).
+#
+#   docker compose up --build        then open http://localhost:8000/health
+#
+# APP_KEY comes from your shell or this folder's .env (`panther generate:key` writes one); .env is
+# read here only to fill in ${...}, never passed to the containers whole.
+# Images are pinned by digest; `scripts/docker-digests` in the Bast repository refreshes them.
+
+# The app's image and settings, shared by every service that runs it.
+x-app: &app
+  build: .
+  environment:
+{{environment}}
+
+services:

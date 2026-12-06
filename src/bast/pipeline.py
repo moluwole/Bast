@@ -34,7 +34,7 @@ from pydantic import ValidationError
 
 from bast import policies
 from bast._lazy import is_model_instance
-from bast._redaction import redact_hidden
+from bast._redaction import audit_inputs
 from bast.actions import ActionSpec, runs_with
 from bast._context import Actor, Context, Via, open_context
 from bast.errors import BastError, ConfigurationError, FollowUp, InvalidInput, NotFound, PolicyDenied
@@ -393,7 +393,7 @@ async def _audit_follow_up(follow_up: FollowUp, via: Via, error: str | None) -> 
         action=follow_up.label,
         via=via,
         record_id=None,
-        inputs={},
+        inputs=audit_inputs({}),
         outcome="succeeded" if error is None else "failed",
         error=error,
     )
@@ -474,7 +474,7 @@ async def _write_audit(
             action=spec.name,
             via=via,
             record_id=record_id,
-            inputs=redact_hidden(spec, inputs),
+            inputs=audit_inputs(inputs, spec),
             outcome=outcome,
             error=error,
             credential=credential,

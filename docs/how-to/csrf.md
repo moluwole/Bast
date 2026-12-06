@@ -5,20 +5,27 @@ another site. The request carries whatever trust the browser holds for that user
 the attacker does not need to know it.
 
 Bast has a guard for this, and it is on by default. It refuses a state-changing request that a browser
-marks as sent from another site, before any action runs. Servers, command-line tools, AI clients and
-pages on the app's own origin are not affected.
+marks as sent from another origin, before any action runs. Another origin includes a sibling subdomain
+of the same site: a page at `https://www.example.com` is another origin to an app at
+`https://api.example.com`. Servers, command-line tools and AI clients are not affected, and neither are
+pages on the app's own origin, as long as `APP_URL` is set to that origin (an older browser that sends
+no `Sec-Fetch-Site` relies on it).
 
 ## When CSRF applies to a Bast app
 
 Bast sets no cookies. It reads credentials only from headers: `Authorization: Bearer` for access tokens
-and personal MCP tokens, and `X-API-Key` for API keys. A browser never adds those headers by itself, and
-Bast's [CORS](cors.md#no-credentials-no-cookies) never lets a page on another origin send cookies. So a
-Bast app on its own gives a forged request nothing to spend.
+and personal MCP tokens, and `X-API-Key` for API keys. A browser never adds those headers by itself. So
+a Bast app on its own gives a forged request nothing to spend.
+
+CORS does not stop a cookie. Bast never sends `Access-Control-Allow-Credentials`, so a page on another
+origin cannot send a cookie-carrying request that needs a preflight, nor read any answer sent with
+cookies (see [CORS](cors.md#no-credentials-no-cookies)). But a plain HTML form post, or a `fetch` with
+`mode: "no-cors"`, needs no preflight, and the browser can attach the user's cookies to it.
 
 An app can still add trust that the browser carries for its user. The guard is there for these cases:
 
-1. **A caller step of your own that reads a cookie.** A cookie goes with every request the browser
-   sends to your app, even one another site started.
+1. **A caller step of your own that reads a cookie.** The browser can attach that cookie to a request
+   another site's page started.
 2. **An auth proxy in front of the app**, such as oauth2-proxy, whose cookie session becomes an identity
    header the app trusts.
 3. **An app on `localhost` or an intranet** whose public actions rely on who can reach the network. A
@@ -73,17 +80,19 @@ request.
 
 ## Which paths it covers
 
+The guard picks requests by path, not by what the router matches.
+
 | Path | Guarded |
 |---|---|
-| REST, under `/api` | Yes |
-| GraphQL, `/graphql` | Yes. GraphiQL is a `GET`, so it is not affected |
-| Storage links, under `/storage` | Yes, when the app has the `storage` feature. A browser upload to a local disk is a `PUT` |
-| The AI tool door, `/mcp` | No. It has its own stricter check and accepts only the origin of `APP_URL`; see [AI tool door](../features/mcp.md#security-considerations) |
+| `/api` and every path under `/api/` (REST) | Yes, a route a feature module adds under `/api/` included |
+| `/graphql` | Yes. GraphiQL is a `GET`, so it is not affected |
+| Every path under `/storage/` | Yes, when the app has the `storage` feature. A browser upload to a local disk is a `PUT` to a signed link there |
+| `/mcp`, the AI tool door | No. It has its own stricter check and accepts only the origin of `APP_URL`; see [AI tool door](../features/mcp.md#security-considerations) |
 | `/health` | No |
-| Any other path, such as an OAuth endpoint a feature module adds | No |
+| Any other path, such as an OAuth endpoint a feature module adds outside `/api/` | No |
 
-An OAuth token endpoint is left out on purpose: browser-based OAuth clients call it from another origin
-with a form body, and it authenticates them without cookies.
+An OAuth token endpoint outside `/api/` is left alone: browser-based OAuth clients call it from another
+origin with a form body, and it authenticates them without cookies.
 
 ## Where it runs
 
@@ -96,18 +105,21 @@ included. Your own middleware (`middleware=`) runs inside it. While the guard is
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `CSRF_PROTECTION` | `true` | Refuse state-changing requests a browser marks as cross-site. `false` installs no guard. |
+| `CSRF_PROTECTION` | `true` | Refuse state-changing requests a browser marks as sent from another origin. `false` installs no guard. |
 | `CSRF_TRUSTED_ORIGINS` | empty | Extra origins whose pages may send state-changing requests without credentials. Comma-separated, or a JSON list. |
 
 Both are read when the app starts. They are also in the [settings reference](../reference/settings.md#csrf).
 
 ## Trust another origin
 
-A page on another site that calls a public action without credentials is refused. A partner's sign-up
-form that posts to your app is an example. To allow it, list the partner's origin:
+A page on another origin that calls a public action without credentials is refused. A partner's sign-up
+form that posts to your app is an example. So is a form on a sibling subdomain of your own site: an HTML
+form at `https://www.example.com` that posts to a public action at `https://api.example.com`. It needs no
+CORS, so it worked before the guard; the browser marks it `same-site`, and it is now refused. To allow
+either, list the page's origin:
 
 ```sh
-CSRF_TRUSTED_ORIGINS=https://partner.example.com
+CSRF_TRUSTED_ORIGINS=https://partner.example.com,https://www.example.com
 ```
 
 `CSRF_TRUSTED_ORIGINS` takes the same forms as `CORS_ALLOWED_ORIGINS`: an exact origin such as
@@ -125,8 +137,8 @@ pattern: the guard trusts those. It does not trust `CORS_ALLOWED_ORIGINS=*`.
 ### A front end with `CORS_ALLOWED_ORIGINS=*`
 
 With `*`, a front end on another origin that calls a public action without a token is refused with a
-`403`. Sign-in, registration and password reset are public actions, and so is an upload to a storage
-link. To fix it, list the front end's origin in `CORS_ALLOWED_ORIGINS` or in `CSRF_TRUSTED_ORIGINS`:
+`403`. Sign-in, registration and password reset are public actions. A browser upload to a signed storage
+link (a `PUT`, with no token) is refused the same way. To fix it, list the front end's origin in `CORS_ALLOWED_ORIGINS` or in `CSRF_TRUSTED_ORIGINS`:
 
 ```sh
 CORS_ALLOWED_ORIGINS=https://app.example.com
@@ -149,30 +161,33 @@ browser, and the app trusts nothing a browser carries for its user. With the gua
 
 ## What changed
 
-Before the guard, a browser on another site could send a state-changing request without credentials to
-a public action, and the action ran. A plain HTML form that posts to your app, or a `fetch` with
-`mode: "no-cors"`, are examples. Now that request is refused with a `403`.
+Before the guard, a page on another origin could make a browser send a state-changing request without
+credentials to a public action, and the action ran. A plain HTML form that posts to your app, or a `fetch`
+with `mode: "no-cors"`, are examples. Now that request is refused with a `403`. This includes a sibling
+subdomain of the same site, such as a form at `https://www.example.com` that posts to
+`https://api.example.com`.
 
-Servers, CLIs, AI clients, pages on the app's own origin and callers that send a bearer token or an API
-key are unaffected. To let a partner site's pages call your public actions, list its origin in
-`CSRF_TRUSTED_ORIGINS`. An app with `CORS_ALLOWED_ORIGINS=*` whose front end calls sign-in, registration
+Servers, CLIs, AI clients and callers that send a bearer token or an API key are unaffected, and so are
+pages on the app's own origin with `APP_URL` set to that origin. To let another origin's pages call your
+public actions, list it in `CSRF_TRUSTED_ORIGINS`. An app with `CORS_ALLOWED_ORIGINS=*` whose front end calls sign-in, registration
 or password reset without a token is affected: list the front end's origin in `CORS_ALLOWED_ORIGINS` or
 `CSRF_TRUSTED_ORIGINS` ([how](#a-front-end-with-cors_allowed_origins)). See the [upgrade guide](https://github.com/moluwole/Bast/blob/main/UPGRADE.md).
 
 ## Verify it
 
-This app has one public action, `Subscribe` (`policy = "public"`), served at `POST /api/subscribe`.
-Send a request the way a page on another site would:
+This uses the [notes example app](https://github.com/moluwole/Bast/tree/main/examples/notes), run as its
+README shows (with `QUEUE_DRIVER=memory`, so it needs no Redis), at `http://127.0.0.1:8000`. Registration,
+`POST /api/auth/register`, is a public action. Send it the way a page on another site would:
 
 ```sh
-curl -si -X POST http://127.0.0.1:8000/api/subscribe \
+curl -si -X POST http://127.0.0.1:8000/api/auth/register \
   -H "Origin: https://evil.example" \
   -H "Sec-Fetch-Site: cross-site" \
   -H "Content-Type: application/json" \
-  -d '{"email": "ada@example.com"}'
+  -d '{"email": "ada@example.com", "password": "correct horse battery", "name": "Ada", "organization_name": "Ada Co"}'
 ```
 
-The guard refuses it, and the action does not run:
+The guard refuses it, and no account is created:
 
 ```text
 HTTP/1.1 403 Forbidden
@@ -181,21 +196,22 @@ content-type: application/json
 {"error":{"code":"forbidden","message":"Cross-site request refused","details":null}}
 ```
 
-Send it again without the `Origin` and `Sec-Fetch-Site` headers, as a server would. The guard lets it
-through, and the action runs:
+The same request with `Origin: https://www.example.com` and `Sec-Fetch-Site: same-site`, a sibling
+subdomain, gets the same `403`. Send it again without the `Origin` and `Sec-Fetch-Site` headers, as a
+server would. The guard lets it through, and the account is created (tokens shortened here):
 
 ```text
 HTTP/1.1 200 OK
 content-type: application/json
 
-{"subscribed":"ada@example.com"}
+{"access_token":"…","refresh_token":"…","token_type":"bearer","organization_id":1}
 ```
 
 ## Troubleshooting
 
 | You see | Cause |
 |---|---|
-| `403` `Cross-site request refused` from a page on another origin | The page sends no credential header and its origin is not trusted. Add it to `CORS_ALLOWED_ORIGINS` (if it also needs to read responses) or to `CSRF_TRUSTED_ORIGINS`. |
+| `403` `Cross-site request refused` from a page on another origin, a sibling subdomain included | The page sends no credential header and its origin is not trusted. Add it to `CORS_ALLOWED_ORIGINS` (if it also needs to read responses) or to `CSRF_TRUSTED_ORIGINS`. |
 | `403` `Cross-site request refused` from your own page, in an older browser | The browser sends `Origin` but not `Sec-Fetch-Site`, and `APP_URL` is not your page's origin. Set `APP_URL` to the address the app is served at. |
 | `403` `Cross-site request refused` with `CORS_ALLOWED_ORIGINS=*` | A lone `*` trusts no origin. List the front end's origin in `CORS_ALLOWED_ORIGINS` or `CSRF_TRUSTED_ORIGINS` ([how](#a-front-end-with-cors_allowed_origins)). |
 | The app stops at start-up with `CSRF_TRUSTED_ORIGINS entry ... is not valid` | An entry is in a form start-up refuses, or is `*`. |

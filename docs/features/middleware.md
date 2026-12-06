@@ -175,9 +175,9 @@ flowchart LR
   other: it answers preflight requests before any other middleware sees them (see [Where it
   runs](../how-to/cors.md#where-it-runs)).
 - **The built-in cross-site guard**, unless `CSRF_PROTECTION=false`, is the last, innermost, feature
-  middleware: after every feature module's own and outside yours. It covers only the REST, GraphQL and
-  storage doors, and refuses a state-changing request a browser marks as sent from another site before
-  any action runs. So the features' middleware (observability's request id, span and duration) sees a
+  middleware: after every feature module's own and outside yours. It covers only `/api`, `/api/…`,
+  `/graphql` and `/storage/…` (with `storage`), and refuses a state-changing request a browser marks as
+  sent from another origin before any action runs. So the features' middleware (observability's request id, span and duration) sees a
   refusal, and yours never does (see [Refuse cross-site requests](../how-to/csrf.md#where-it-runs)).
 - **Your middleware** sits inside Bast's server-error handling and outside routing. An exception
   escaping it is logged and answered as Bast's usual JSON 500

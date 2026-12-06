@@ -106,7 +106,7 @@ preflight and adds the headers. See [Call Bast from a browser](../how-to/cors.md
 
 Bast sets no cookies, so on its own it gives a forged cross-site request nothing to spend. An app can add
 that trust (a cookie read by its own code, an auth proxy, an intranet), so a guard refuses state-changing
-requests a browser marks as sent from another site. It is on by default. See
+requests a browser marks as sent from another origin, a sibling subdomain included. It is on by default. See
 [Refuse cross-site requests (CSRF)](../how-to/csrf.md).
 
 ### How is access controlled?

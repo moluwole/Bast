@@ -80,9 +80,10 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
   attempts is planned.
 - No cookies or sessions, no OAuth or single sign-on, no multi-factor
   authentication. See [Not in Bast yet](project/not-yet.md). A cross-site guard, on by default, refuses
-  state-changing requests a browser marks as sent from another site ([CSRF](how-to/csrf.md)). It covers
-  REST, GraphQL and storage links, not `/mcp` (which has its own `Origin` check), `/health` or routes a
-  feature module adds outside the doors.
+  state-changing requests a browser marks as sent from another origin, a sibling subdomain included
+  ([CSRF](how-to/csrf.md)). It covers `/api`, every path under `/api/` (a feature module's route there
+  included), `/graphql` and, with `storage`, every path under `/storage/`. It does not cover any other path: not `/mcp`
+  (which has its own `Origin` check), not `/health`, and not a route a feature module adds elsewhere.
 - Replacing a leaked `APP_KEY` refuses every access token it signed (clients refresh). A planned rotation does not: see [Rotating `APP_KEY`](deployment/configuration.md#rotating-app_key).
 - Email verification has its own limits (access tokens and API keys are not re-checked, rare deadlocks
   under concurrent confirms): see [Email verification](features/auth.md#email-verification) and the

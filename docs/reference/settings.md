@@ -42,7 +42,7 @@ settings in your own code, call `bast.settings.get_settings()`.
 | `APP_KEY_PREVIOUS` | secret text | none | `auth`, `jobs`, `mail`, `storage` | Retired keys, comma-separated, most recent first, each at least 32 bytes and listed once. Only verify and decrypt. Needs `APP_KEY`. `panther key:rotate` fills it. Remove a key yourself once nothing it signed is still needed |
 | `DEBUG` | true or false | `false` | GraphQL | Local development. Turns on the GraphiQL playground at `GET /graphql` unless `GRAPHQL_IDE` says otherwise. `panther new` sets it to `true` in the project's `.env` (not in `.env.example`). Keep it off in production |
 | `TRUSTED_PROXIES` | comma-separated addresses or CIDR ranges | empty | `rate_limits` | Reverse proxies whose `X-Forwarded-For` header Bast believes when it works out the client address. Empty: the socket peer is the client |
-| `APP_URL` | text | `http://127.0.0.1:8000` | `storage`, `mcp`, the cross-site guard (every app), `bast.testing`'s client | Where the app is reached. Local disks' download and upload links point here. Its origin is the only `Origin` the AI tool door accepts, and one the [cross-site guard](../how-to/csrf.md) trusts. The test client sends requests to its scheme and host. An absolute `http` or `https` URL with a host and no query or fragment |
+| `APP_URL` | text | `http://127.0.0.1:8000` | every app | Where the app is reached. Local disks' download and upload links point here (`storage`). Its origin is the only `Origin` the AI tool door accepts (`mcp`), and one the [cross-site guard](../how-to/csrf.md) trusts (every app, unless `CSRF_PROTECTION=false`). The test client sends requests to its scheme and host. An absolute `http` or `https` URL with a host and no query or fragment |
 
 ## Database
 
@@ -151,7 +151,7 @@ The cross-site guard is on by default. See [Refuse cross-site requests (CSRF)](.
 
 | Variable | Type | Default | Used by | Description |
 |---|---|---|---|---|
-| `CSRF_PROTECTION` | true or false | `true` | every app | Refuse state-changing requests to REST, GraphQL and storage links that a browser marks as sent from another site, unless they carry `Authorization` or `X-API-Key` or come from a trusted origin. `false` installs no guard |
+| `CSRF_PROTECTION` | true or false | `true` | every app | Refuse state-changing requests to `/api`, `/api/…`, `/graphql` and (with `storage`) `/storage/…` that a browser marks as sent from another origin (a sibling subdomain included), unless they carry `Authorization` or `X-API-Key` or come from a trusted origin. `false` installs no guard |
 | `CSRF_TRUSTED_ORIGINS` | list | empty | every app | Extra origins whose pages may send state-changing requests without credentials, in the forms `CORS_ALLOWED_ORIGINS` takes (an exact origin or a `https://*.example.com` pattern). `APP_URL`'s origin and the exact and pattern entries of `CORS_ALLOWED_ORIGINS` are trusted already. The same entries are refused at start-up; a lone `*` is refused too (set `CSRF_PROTECTION=false` instead). Not checked while `CSRF_PROTECTION` is false |
 
 ## Observability

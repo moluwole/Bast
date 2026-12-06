@@ -355,10 +355,25 @@ def _incomplete_culprit(tp: Any, error: Exception, seen: set[type]) -> type | No
 
 
 def _annotations_name(cls: type, name: str) -> bool:
-    """Whether `cls`'s own annotations (not inherited ones, nor a type alias's) name `name` in a
-    string or `ForwardRef` resolved in `cls`'s module."""
-    own: dict[str, Any] = cls.__dict__.get("__annotations__", {})
-    return any(_names(annotation, name, cls.__module__) for annotation in own.values())
+    """Whether `cls`'s annotations name `name` in a string or `ForwardRef` resolved in `cls`'s
+    module (not inside a type alias). A model's inherited fields count: Pydantic resolves them all
+    in the subclass's module. A TypedDict's or dataclass's own annotations only."""
+    owners: list[type] = [cls]
+    if issubclass(cls, BaseModel):
+        owners = [base for base in cls.__mro__ if issubclass(base, BaseModel) and base is not BaseModel]
+    return any(
+        _names(annotation, name, cls.__module__) for owner in owners for annotation in _own_annotations(owner).values()
+    )
+
+
+def _own_annotations(cls: type) -> dict[str, Any]:
+    """`cls`'s own annotations, unevaluated: strings and `ForwardRef`s left as written (Python 3.14
+    no longer stores them in the class `__dict__`, PEP 649)."""
+    if sys.version_info >= (3, 14):
+        import annotationlib
+
+        return annotationlib.get_annotations(cls, format=annotationlib.Format.FORWARDREF)
+    return cls.__dict__.get("__annotations__", {})
 
 
 def _names(annotation: Any, name: str, module: str) -> bool:

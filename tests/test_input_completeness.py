@@ -466,21 +466,6 @@ def test_a_name_inside_a_type_alias_names_no_module(monkeypatch: pytest.MonkeyPa
     assert f"Action Act: Order refers to 'Ghost', {NEUTRAL_HINT}" in message and "in module" not in message
 
 
-def test_an_inherited_field_names_no_module(monkeypatch: pytest.MonkeyPatch) -> None:
-    bases = run_module(monkeypatch, HEADER + 'class Base(BaseModel):\n    x: "Ghost"\n')
-    run_module(
-        monkeypatch,
-        HEADER
-        + f"from {bases.__name__} import Base\n\n\nclass Order(Base):\n    y: int = 0\n"
-        + ACTION_SOURCE.format(parameter="order: Order").split("\n\nclass Ghost", 1)[0],  # no `Ghost` anywhere
-    )
-    with pytest.raises(ConfigurationError) as raised:
-        build()
-    message = str(raised.value)
-    assert "Action Act:" in message and "refers to 'Ghost'" in message and NEUTRAL_HINT in message
-    assert "in module" not in message
-
-
 def test_a_holder_the_search_does_not_cover_falls_back_to_the_input_model_naming_no_module(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -490,3 +475,24 @@ def test_a_holder_the_search_does_not_cover_falls_back_to_the_input_model_naming
     with pytest.raises(ConfigurationError) as raised:
         build()
     assert str(raised.value) == f"Action Act: its input model ActInput refers to 'Ghost', {NEUTRAL_HINT}"
+
+
+def test_an_inherited_field_names_the_subclass_module(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pydantic resolves an inherited field's names in the subclass's module: `Ghost`, defined
+    after `Base` in the base's module, must be defined or imported in the subclass's."""
+    bases = run_module(
+        monkeypatch, HEADER + 'class Base(BaseModel):\n    x: "Ghost"\n\n\nclass Ghost(BaseModel):\n    n: int = 0\n'
+    )
+    orders = run_module(
+        monkeypatch,
+        HEADER
+        + f"from {bases.__name__} import Base\n\n\nclass Order(Base):\n    y: int = 0\n"
+        + ACTION_SOURCE.format(parameter="order: Order").split("\n\nclass Ghost", 1)[0],
+    )
+    with pytest.raises(ConfigurationError) as raised:
+        build()
+    message = str(raised.value)
+    assert (
+        f"Action Act: Order refers to 'Ghost', which cannot be resolved in module {orders.__name__}: "
+        "define or import it there"
+    ) in message

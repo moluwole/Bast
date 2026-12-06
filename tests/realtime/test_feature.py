@@ -83,4 +83,31 @@ def test_middleware_for_the_realtime_door_needs_the_feature(fresh_process: None)
             self.app = app
 
     with pytest.raises(ConfigurationError, match="realtime"):
-        Bast(features=[], settings=Settings(), middleware=[Middleware(Passthrough, doors=("realtime",))])
+        Bast(features=[], settings=Settings(), middleware=[Middleware(Passthrough, doors=("realtime",))])  # pyright: ignore[reportArgumentType]
+
+
+async def test_a_realtime_door_middleware_sees_http_and_websocket_requests_to_realtime_only() -> None:
+    from bast.middleware import wrap
+
+    seen: list[tuple[str, str]] = []
+
+    class Record:
+        def __init__(self, app: object) -> None:
+            self.app = app
+
+        async def __call__(self, scope: dict[str, object], receive: object, send: object) -> None:
+            seen.append((str(scope["type"]), str(scope["path"])))
+
+    async def inner(scope: object, receive: object, send: object) -> None:
+        pass
+
+    app = wrap(inner, Middleware(Record, doors=("realtime",)))  # pyright: ignore[reportArgumentType]
+    for kind, path in [("websocket", "/realtime"), ("http", "/realtime"), ("websocket", "/api/x"), ("http", "/api/x")]:
+        await app({"type": kind, "path": path}, None, None)  # pyright: ignore[reportArgumentType]
+    assert seen == [("websocket", "/realtime"), ("http", "/realtime")]
+
+
+def test_websocket_is_a_door_for_storage_scoping() -> None:
+    from bast.storage.disks import DOORS as STORAGE_DOORS
+
+    assert "websocket" in STORAGE_DOORS

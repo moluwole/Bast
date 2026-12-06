@@ -14,7 +14,7 @@ listed is the outermost. Feature modules add theirs to `Hooks.middleware`; those
 app, outside its server-error handling (so they see its JSON 500s), and outside the app's own,
 which sit inside it, outside routing.
 
-`doors=` limits a middleware to HTTP requests for those doors' paths (`DOORS`); every other scope,
+`doors=` limits a middleware to HTTP and WebSocket requests for those doors' paths (`DOORS`); every other scope,
 the lifespan included, bypasses it. Without it a middleware sees every scope, as ASGI middleware does.
 
 Action-layer middleware: async functions run around each action a door runs (each REST request, each

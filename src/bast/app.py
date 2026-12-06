@@ -285,7 +285,8 @@ class Bast:
 
 
 _GUARDED_DOORS: Final = frozenset({"rest", "graphql", "storage"})
-"""The doors the cross-site guard (`bast.csrf`) covers, when the app serves them."""
+"""The doors the cross-site guard (`bast.csrf`) covers, when the app serves them. Not `/mcp` or `/realtime`:
+each checks the Origin itself."""
 
 
 def _served_doors(features: frozenset[str]) -> frozenset[str]:

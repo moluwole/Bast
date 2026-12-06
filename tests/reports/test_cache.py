@@ -212,6 +212,7 @@ async def test_any_parameter_type_makes_a_key(app: Bast) -> None:
     async with context(actor=SYSTEM, org=org):
         first = await Typed.run(tag=str(one), colour="red", at="09:30")
         assert await Typed.run(tag=one, colour=Colour.RED, at=time(9, 30)) == first  # a hit (same generated_at)
+        assert len(cache._store) == 1  # pyright: ignore[reportPrivateUsage]  # the same values gave the same key
         assert (await Typed.run(tag=str(two), colour="red", at="09:30")).rows == [{"tag": f"{two} red 09:30:00"}]
 
 
@@ -558,5 +559,29 @@ async def test_a_run_result_is_the_caller_s_to_change(app: Bast) -> None:
         assert first.rows is not None
         first.rows[0]["orders"] = 999
         first.rows.append({"orders": -1})
+    await make_orders(org, ("20", "pending", None), name="Bob")  # a fresh computation would count 2
+    async with context(actor=owner, org=org):
         again = await CachedOrderCount.run()
-    assert again.rows == [{"orders": 1}]
+    assert len(cache._store) == 1 and again.generated_at == first.generated_at  # pyright: ignore[reportPrivateUsage]  # a hit
+    assert again.rows == [{"orders": 1}]  # the stored result, untouched by the edits to the first copy
+
+
+async def test_run_copies_only_a_cached_result(app: Bast, monkeypatch: pytest.MonkeyPatch) -> None:
+    from tests.apps.reportshop import CachedOrderCount, OrdersByStatus
+
+    copies: list[ReportData] = []
+    original = ReportData.model_copy
+
+    def counting_copy(self: ReportData, **kwargs: Any) -> ReportData:
+        copies.append(self)
+        return original(self, **kwargs)
+
+    monkeypatch.setattr(ReportData, "model_copy", counting_copy)
+    org, user_id, _ = await make_member("owner@shop.io")
+    await make_orders(org, ("10", "pending", None))
+    owner = Actor(type="user", id=str(user_id), roles=frozenset({"owner"}))
+    async with context(actor=owner, org=org):
+        await OrdersByStatus.run()
+        assert copies == []  # nothing else holds an uncached result: no copy
+        await CachedOrderCount.run()
+        assert len(copies) == 1

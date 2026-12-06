@@ -114,14 +114,18 @@ class Report(Action, abstract=True):
         decides how often it runs. A record parameter is given by id, as the doors take it:
         `await CustomerOrders.run(customer_id=7)`.
 
-        The result is the caller's to change: it is a deep copy, never the object a cached report keeps
-        (the doors only serialize theirs, so they take the stored one without copying).
+        The result is the caller's to change: for a cached report it is a deep copy, never the object the
+        cache keeps (the doors only serialize theirs, so they take the stored one without copying); an
+        uncached report's result is held by nothing else, so it is handed back as it is.
         """
         ctx = current_context()
-        result = await run_action(
-            spec_for(cls), params, actor=ctx.actor, organization_id=ctx.organization_id, via="internal"
+        result = cast(
+            ReportData,
+            await run_action(
+                spec_for(cls), params, actor=ctx.actor, organization_id=ctx.organization_id, via="internal"
+            ),
         )
-        return cast(ReportData, result).model_copy(deep=True)
+        return result if cls.cache_ttl is None else result.model_copy(deep=True)
 
     async def _compute(self, ctx: Context, kwargs: Mapping[str, Any]) -> ReportData:
         """Run `query` with `kwargs`, read at most `max_rows` rows, and shape them."""

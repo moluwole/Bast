@@ -98,13 +98,29 @@ def test_every_audit_record_builder_redacts() -> None:
     found = 0
     unredacted: list[str] = []
     for path in sorted(SRC.rglob("*.py")):
-        for node in ast.walk(ast.parse(path.read_text(), filename=str(path))):
-            if not (isinstance(node, ast.Call) and _call_name(node.func) == "AuditRecord"):
-                continue
+        tree = ast.parse(path.read_text(), filename=str(path))
+        where = str(path.relative_to(SRC.parent.parent))
+        builders = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and _call_name(n.func) == "AuditRecord"]
+        if not builders:
+            continue
+        # `audit_inputs` must be the kernel helper itself: imported unaliased from bast._redaction, not shadowed.
+        imported = any(
+            isinstance(n, ast.ImportFrom)
+            and n.module == "bast._redaction"
+            and any(a.name == "audit_inputs" and a.asname is None for a in n.names)
+            for n in ast.walk(tree)
+        )
+        shadowed = any(
+            isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) and n.name == "audit_inputs"
+            for n in ast.walk(tree)
+        )
+        if not imported or shadowed:
+            unredacted.append(f"{where}: audit_inputs is not imported from bast._redaction, or is shadowed")
+        for node in builders:
             found += 1
             inputs = next((kw.value for kw in node.keywords if kw.arg == "inputs"), None)
             if not (isinstance(inputs, ast.Call) and _call_name(inputs.func) == "audit_inputs"):
-                unredacted.append(f"{path.relative_to(SRC.parent.parent)}:{node.lineno}")
+                unredacted.append(f"{where}:{node.lineno}")
     assert found >= 5, f"only {found} AuditRecord builders found: the guard is not looking in the right place"
     assert not unredacted, f"AuditRecord inputs must be built with audit_inputs(): {unredacted}"
 

@@ -153,7 +153,7 @@ collected for you. For one JSON object per line, use Bast's own formatter, below
 `bast.logging.ContextFilter` adds what Bast knows about where the line was logged from. Use them
 together in the same `dictConfig`, in `app.py` before `Bast(...)`:
 
-<!-- skip: next "needs a project's models, policies and actions packages" -->
+<!-- skip: next "needs DATABASE_URL (the database feature is on)" -->
 ```python
 # app.py
 import logging.config
@@ -278,7 +278,7 @@ and the scheduler alike.
 This sets up the SDK to send traces and metrics over OTLP/HTTP. It needs two more packages,
 `opentelemetry-sdk` and `opentelemetry-exporter-otlp-proto-http`:
 
-<!-- skip: next "needs opentelemetry-sdk, the OTLP exporter and a collector" -->
+<!-- skip: next "needs the OTLP exporter package (opentelemetry-exporter-otlp-proto-http)" -->
 ```python
 # app.py
 from opentelemetry import metrics, trace

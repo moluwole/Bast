@@ -213,6 +213,7 @@ fails until the page is updated. That is its purpose.
 ### Python examples run as tests
 
 `uv run pytest docs -n auto -rs` runs the complete `python` blocks of every page, and CI runs it too.
+It needs `uv sync --extra dev`, because the examples import every feature.
 Each page gets a fresh Python, in an empty temporary folder, with none of your settings
 (`DATABASE_URL`, `APP_KEY` and the rest are removed). Its blocks run in order and share their names,
 as if you typed them into one session; top-level `await` works.

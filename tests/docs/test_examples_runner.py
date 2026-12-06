@@ -312,6 +312,31 @@ def test_a_pages_blocks_stay_on_one_xdist_worker(tmp_path: Path, dist: list[str]
     assert "21 passed" in result.stdout, result.stdout[-3000:]
 
 
+def test_a_skipped_block_is_reported_at_its_page_and_line(tmp_path: Path) -> None:
+    for name in ("conftest.py", "examples_runner.py"):
+        (tmp_path / name).write_text((REPO / "docs" / name).read_text())
+    (tmp_path / "pytest.ini").write_text("[pytest]\n")
+    (tmp_path / "page.md").write_text(
+        "# Page\n\n"
+        '<!-- skip: next "needs a server" -->\n'
+        "```python\nx = 1\n```\n\n"
+        "```python\nprint(Note)\n```\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-rs", "-p", "no:cacheprovider", "page.md"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    assert result.returncode == 0, result.stdout[-3000:] + result.stderr[-2000:]
+    skipped = [line for line in result.stdout.splitlines() if line.startswith("SKIPPED")]
+    assert skipped == [
+        "SKIPPED [1] page.md:4: needs a server",
+        "SKIPPED [1] page.md:8: partial example: uses Note",
+    ], result.stdout[-3000:]
+
+
 def test_the_main_suite_never_collects_the_docs() -> None:
     result = subprocess.run(
         [sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider"],

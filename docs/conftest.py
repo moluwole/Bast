@@ -9,6 +9,7 @@ How it works: docs/examples_runner.py. The main suite (`uv run pytest`) never co
 
 import importlib.util
 import sys
+from collections.abc import Generator
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -60,10 +61,26 @@ def evaluate(example: Example) -> str | None:
         where = f"{path}:{example.line}"
     outcome = example.namespace["_runner"].run(example.parsed, where)
     if outcome.status == "skipped":
-        pytest.skip(f"{where}: {outcome.detail}")  # -rs reports this file's line, so name the page
+        pytest.skip(outcome.detail)  # pytest_runtest_makereport reports it at the page's line
     if outcome.status == "failed":
         return outcome.detail
     return None
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo[None]) -> Generator[None, Any, None]:
+    """Report a skipped block at its page and line, not at the pytest or Sybil line that raised."""
+    outcome = yield
+    report: pytest.TestReport = outcome.get_result()
+    example = getattr(item, "example", None)
+    if not report.skipped or not isinstance(example, Example) or not isinstance(report.longrepr, tuple):
+        return
+    path = Path(example.path).resolve()
+    try:
+        page = path.relative_to(item.config.rootpath).as_posix()
+    except ValueError:
+        page = str(path)
+    report.longrepr = (page, example.line, report.longrepr[2])
 
 
 pytest_collect_file = Sybil(

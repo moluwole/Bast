@@ -120,7 +120,7 @@ uv run zensical serve      # http://localhost:8000, rebuilt as you save
 
 **A change to public behaviour needs a change to the docs, in the same pull request.** That means a new or changed feature, setting, command, error message, default or limit, and a deprecation or a breaking change (which also goes in `UPGRADE.md`). The pull request template has a checkbox for it.
 
-[Writing the docs](https://bast.readthedocs.io/en/latest/project/writing-docs/) is the guide to how the site is organised, how to add a page, how to include code from `examples/`, how to update the API reference and what each docs check does. The docs checks to run before you push:
+[Writing the docs](https://bast.readthedocs.io/en/latest/project/writing-docs/) is the guide to how the site is organised, how to add a page, how to include code from `examples/`, how to update the API reference and what each docs check does. The docs checks to run before you push, which need `uv sync --extra dev` (the examples import every feature):
 
 ```sh
 uv run pytest tests/docs tests/test_docs_database.py -q   # links, docstrings, CLI docs, examples

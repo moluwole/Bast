@@ -1,5 +1,6 @@
 """In-process domain events, delivered after the emitting transaction commits."""
 
+import enum
 import inspect
 import json
 import logging
@@ -80,6 +81,8 @@ def _check_json(value: Any, where: str, seen: set[int]) -> None:
     lists but no tuples, no models. Names the kind of thing refused, never its value."""
     from bast.models.base import Model
 
+    if isinstance(value, enum.Enum):
+        raise _refuse(where, f"an enum member of type {type(value).__name__}; emit its .value")
     if value is None or isinstance(value, (str, bool, int, float)):
         return
     if isinstance(value, Model):
@@ -115,12 +118,13 @@ def encode_payload(payload: Any, event: str | None = None) -> dict[str, Any]:
         if getattr(payload, "id", None) is None:  # typed int, but None until the first save
             raise ConfigurationError(f"{where} is an unsaved {type(payload).__name__}: save it before emitting")
         return {"model": type(payload).__name__, "id": payload.id}
-    _check_json(payload, where, set())
     try:
-        text = json.dumps(payload, allow_nan=False)
+        _check_json(payload, where, set())
+        return {"json": json.loads(json.dumps(payload, allow_nan=False))}
+    except RecursionError:
+        raise ConfigurationError(f"{where} cannot be queued: it is nested too deeply") from None
     except ValueError:
         raise _refuse(where, "NaN or infinity") from None
-    return {"json": json.loads(text)}
 
 
 async def decode_payload(encoded: dict[str, Any]) -> Any:

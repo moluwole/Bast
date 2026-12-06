@@ -1,3 +1,4 @@
+import enum
 import logging
 from collections.abc import Callable
 from datetime import datetime
@@ -415,6 +416,14 @@ class _Thing:
     pass
 
 
+class _Level(enum.IntEnum):
+    HIGH = 3
+
+
+class _Name(enum.StrEnum):
+    A = "secret-enum"
+
+
 @pytest.mark.parametrize(
     "payload",
     [
@@ -426,6 +435,8 @@ class _Thing:
         pytest.param(lambda: {1: "a"}, id="int dict key"),
         pytest.param(lambda: {"a": [(1, 2)]}, id="nested tuple"),
         pytest.param(lambda: (1, 2), id="tuple"),
+        pytest.param(lambda: _Level.HIGH, id="int enum"),
+        pytest.param(lambda: {"k": _Name.A}, id="str enum"),
     ],
 )
 async def test_unencodable_payload_fails_the_action(database: Database, payload: Callable[[], Any]) -> None:
@@ -522,6 +533,21 @@ def test_refusal_messages_name_the_type_never_the_value() -> None:
     with pytest.raises(ConfigurationError) as tupled:
         encode_payload({"a": ("secret-item",)}, "e")
     assert "tuple" in str(tupled.value) and "secret-item" not in str(tupled.value)
+
+
+def test_enum_refusal_names_the_type_never_the_value() -> None:
+    with pytest.raises(ConfigurationError) as refused:
+        encode_payload(_Name.A, "e")
+    assert "enum member of type _Name" in str(refused.value) and "secret-enum" not in str(refused.value)
+
+
+@pytest.mark.parametrize("shape", ["list", "dict"])
+def test_deeply_nested_payload_is_refused_not_a_recursion_error(shape: str) -> None:
+    value: Any = []
+    for _ in range(10_000):
+        value = [value] if shape == "list" else {"k": value}
+    with pytest.raises(ConfigurationError, match="nested too deeply"):
+        encode_payload(value, "e")
 
 
 def test_encode_and_decode_shapes() -> None:

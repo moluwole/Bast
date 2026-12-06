@@ -19,10 +19,11 @@ each measure. Read the numbers as:
   and `REALTIME_SEND_QUEUE=4096` (not the default 256) so a burst of ticks never closes a slow reader 1013;
   the per-caller and waiting-for-`auth` limits are lifted, because every socket is one anonymous client.
 - **One clock.** Fan-out latency is the receiver's clock minus the sender's; both are this machine's.
-- **The server's footprint.** With a local server, its resident memory (peak, sampled every 0.5 s) and CPU
-  seconds are recorded per run; with `--url` they are not.
-- **Unexpected closes** (a socket the server closed during the run) are counted, not raised: the run should
-  show 0.
+- **The server's footprint.** With a local server, the resident memory of its processes together (peak,
+  sampled every 0.5 s) and their CPU seconds during the run are recorded per run; with `--url` they are not.
+- **Unexpected closes** (a socket the server closed during the calls or the fan-out) are counted, and that
+  socket stops taking part; the run goes on. The run should show 0. A run that lost sockets reports fewer
+  calls or fewer deliveries than it would have, so read the rates with the count.
 
 Phases, on the same connections:
 
@@ -53,6 +54,9 @@ from typing import Any, Final
 
 ROOT: Final = Path(__file__).resolve().parents[2]
 
+_closed: list[int] = [0]
+"""Sockets the server closed during the current run (`measure` resets it)."""
+
 
 def _percentile(values: list[float], fraction: float) -> float:
     if not values:
@@ -68,17 +72,33 @@ def _ms(values: list[float]) -> dict[str, float]:
     }
 
 
-def _usage(pid: int) -> tuple[int, float] | None:
-    """The process's resident memory (KiB) and CPU seconds so far, from `ps`; None once it is gone."""
-    out = subprocess.run(["ps", "-o", "rss=,time=", "-p", str(pid)], capture_output=True, text=True).stdout.split()
-    if len(out) != 2:
-        return None
-    seconds = 0.0
-    clock = out[1]
+def _tree(pid: int) -> list[int]:
+    """`pid` and its descendants (Granian's main process serves nothing: its workers are children)."""
+    found, queue = [pid], [pid]
+    while queue:
+        children = subprocess.run(["pgrep", "-P", str(queue.pop())], capture_output=True, text=True).stdout.split()
+        found += [int(child) for child in children]
+        queue += [int(child) for child in children]
+    return found
+
+
+def _cpu_seconds(clock: str) -> float:
     days, _, clock = clock.rpartition("-")
+    seconds = 0.0
     for part in clock.split(":"):
         seconds = seconds * 60 + float(part)
-    return int(out[0]), seconds + (int(days) * 86400 if days else 0)
+    return seconds + (int(days) * 86400 if days else 0)
+
+
+def _usage(pid: int) -> tuple[int, float] | None:
+    """The resident memory (KiB) and CPU seconds so far of the server process and its workers, from `ps`;
+    None once it is gone."""
+    pids = ",".join(str(each) for each in _tree(pid))
+    lines = subprocess.run(["ps", "-o", "rss=,time=", "-p", pids], capture_output=True, text=True).stdout.splitlines()
+    rows = [line.split() for line in lines if len(line.split()) == 2]
+    if not rows:
+        return None
+    return sum(int(rss) for rss, _ in rows), sum(_cpu_seconds(clock) for _, clock in rows)
 
 
 @asynccontextmanager
@@ -166,11 +186,17 @@ async def _call_phase(sockets: list[Any], duration: float) -> dict[str, Any]:
 
     async def loop(ws: Any, index: int) -> None:
         n = 0
+        from websockets.exceptions import ConnectionClosed
+
         while time.perf_counter() < stop:
             n += 1
             started = time.perf_counter()
-            await ws.send(json.dumps({"type": "call", "id": f"c{n}", "action": "echo", "input": {"text": str(index)}}))
-            answer = json.loads(await ws.recv())
+            try:
+                await ws.send(json.dumps({"type": "call", "id": f"c{n}", "action": "echo", "input": {"text": str(index)}}))
+                answer = json.loads(await ws.recv())
+            except ConnectionClosed:
+                _closed[0] += 1
+                return
             if answer.get("type") != "result":
                 raise RuntimeError(f"call failed: {answer}")
             latencies.append(time.perf_counter() - started)
@@ -183,6 +209,7 @@ async def _call_phase(sockets: list[Any], duration: float) -> dict[str, Any]:
 
 
 async def _fanout_phase(url: str, sockets: list[Any], publishes: int) -> dict[str, Any]:
+    sockets = [ws for ws in sockets if ws.close_code is None]  # those the calls phase did not lose
     for index, ws in enumerate(sockets):
         await ws.send(json.dumps({"type": "subscribe", "id": f"s{index}", "channel": "ticks"}))
     for ws in sockets:
@@ -192,8 +219,14 @@ async def _fanout_phase(url: str, sockets: list[Any], publishes: int) -> dict[st
     delays: list[float] = []
 
     async def receive(ws: Any) -> None:
+        from websockets.exceptions import ConnectionClosed
+
         for _ in range(publishes):
-            message = json.loads(await asyncio.wait_for(ws.recv(), 120))
+            try:
+                message = json.loads(await asyncio.wait_for(ws.recv(), 120))
+            except ConnectionClosed:
+                _closed[0] += 1
+                return
             delays.append(time.time() - message["data"]["sent"])
 
     receivers = [asyncio.create_task(receive(ws)) for ws in sockets]
@@ -208,7 +241,7 @@ async def _fanout_phase(url: str, sockets: list[Any], publishes: int) -> dict[st
     finally:
         await publisher.close()
     elapsed = time.perf_counter() - started
-    delivered = publishes * len(sockets)
+    delivered = len(delays)
     return {"publishes": publishes, "subscribers": len(sockets), "delivered": delivered,
             "seconds": round(elapsed, 3), "delivered_per_s": round(delivered / elapsed, 1), **_ms(delays)}
 
@@ -227,13 +260,14 @@ async def measure(
                 peak = max(peak, usage[0])
             await asyncio.sleep(0.5)
 
+    _closed[0] = 0
     before = _usage(pid) if pid is not None else None
     sampler = asyncio.create_task(sample())
     sockets, connect = await _connect_phase(url, connections, open_concurrency)
     try:
         calls = await _call_phase(sockets, duration)
         fanout = await _fanout_phase(url, sockets, publishes)
-        unexpected = sum(1 for ws in sockets if ws.close_code is not None)  # closed by the server meanwhile
+        unexpected = _closed[0]
     finally:
         await asyncio.gather(*(ws.close() for ws in sockets), return_exceptions=True)
         sampling = False

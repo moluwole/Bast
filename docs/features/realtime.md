@@ -297,8 +297,9 @@ read the current state (with a `call`, or over REST) and then subscribe. Treat a
 look again", not as the only record of it.
 
 A pushed record is read once per group of receivers (the same caller in the same organization), up to eight
-groups at a time. A group whose read takes over five seconds misses that push; the others do not wait for it,
-and the miss is logged with the channel and how many groups got it.
+groups at a time. A group whose read takes over five seconds misses that push, and so does every group not
+read 30 seconds after the publication's delivery began; the others do not wait for them, and the miss is
+logged with the channel and how many groups got it.
 
 ## Ending connections
 
@@ -342,7 +343,7 @@ The names are the members of `bast.realtime.CloseCode`. When the server refuses 
   member's connections in that organization close `4442` as soon as it commits. Without the event, the
   periodic re-check closes them.
 - **Everything else is caught by the periodic re-check**, every `REALTIME_RECHECK_INTERVAL` (30 seconds, each
-  connection starting at a random point in the first interval, so connections opened together do not
+  connection's first at a random point in the second half of the first interval, so connections opened together do not
   re-check together): an account your code deactivates, a membership row deleted by hand, **a role change**.
   The longest such a change can go unnoticed is about that interval. A refused re-check is audited as action
   `realtime.recheck`.

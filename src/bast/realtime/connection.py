@@ -514,11 +514,11 @@ class Connection:
 
 
 def recheck_delays(interval: float, rng: random.Random | None = None) -> Iterator[float]:
-    """The waits between one connection's periodic re-checks: a random start within the first `interval`,
-    then `interval` ±10 %. Connections opened together (a deploy, a reconnect storm) do not re-check
+    """The waits between one connection's periodic re-checks: a random start in the second half of the first
+    `interval` (not straight after the lookup `auth` just made), then `interval` ±10 %. Connections opened together (a deploy, a reconnect storm) do not re-check
     together."""
     pick = rng or random.Random()
-    yield pick.uniform(0.0, interval)
+    yield pick.uniform(0.5 * interval, interval)
     while True:
         yield interval * pick.uniform(0.9, 1.1)
 

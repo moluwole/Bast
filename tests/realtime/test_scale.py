@@ -70,6 +70,39 @@ async def test_a_slow_receiver_group_does_not_hold_up_the_others(
         assert f"orders.{order}" in caplog.text
 
 
+async def test_one_publication_has_a_deadline_across_its_groups(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from bast.realtime import runtime as runtime_module
+
+    owner = await client.users.create(org="Acme")
+    other = await _member(client, owner, role="owner")
+    order = await _order(client, owner)
+    runtime = _runtime(client)
+    original = runtime._read_as  # pyright: ignore[reportPrivateUsage]
+    never = asyncio.Event()
+
+    async def read_as(spec: Any, actor: Any, org: Any, record_id: int) -> Any:
+        if actor.id == str(owner.id):
+            await never.wait()  # a stalled database: each group would wait its whole cut-off
+        return await original(spec, actor, org, record_id)
+
+    monkeypatch.setattr(runtime, "_read_as", read_as)
+    monkeypatch.setattr(runtime_module, "_GROUP_TIMEOUT", 3600.0)
+    monkeypatch.setattr(runtime_module, "_PUBLICATION_DEADLINE", 0.5)
+    async with client.as_user(owner).websocket() as slow, client.as_user(other).websocket() as quick:
+        await slow.subscribe(f"orders.{order}")
+        await quick.subscribe(f"orders.{order}")
+        await client.as_user(other).call("touch", {"order_id": order})
+        assert (await quick.next_message())["event"] == "touched"
+        async with asyncio.timeout(5):  # the publication is given up at its deadline, not at the group's
+            while "delivered to 1 of 2" not in caplog.text:
+                await asyncio.sleep(0.05)
+        await quick.subscribe("alerts")
+        await client.as_user(other).call("announce", {"text": "next"})
+        assert (await quick.next_message())["event"] == "published"  # the worker moved on
+
+
 async def test_receiver_groups_are_re_read_concurrently(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
     owner = await client.users.create(org="Acme")
     other = await _member(client, owner, role="owner")
@@ -97,7 +130,7 @@ def test_periodic_re_checks_are_spread_out() -> None:
 
     delays = recheck_delays(30.0, random.Random(7))
     first = [next(recheck_delays(30.0, random.Random(seed))) for seed in range(50)]
-    assert all(0.0 <= delay <= 30.0 for delay in first) and len(set(first)) > 40  # a random start in the interval
+    assert all(15.0 <= delay <= 30.0 for delay in first) and len(set(first)) > 40  # a random start, not straight after auth
     next(delays)
     later = [next(delays) for _ in range(50)]
     assert all(27.0 <= delay <= 33.0 for delay in later) and len(set(later)) > 40  # then the interval, ±10 %

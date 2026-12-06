@@ -34,6 +34,10 @@ _GROUP_TIMEOUT: Final = 5.0
 """Seconds one receiver group's re-read of a pushed record may take; past it that group misses the push
 (logged), and the other groups do not wait for it."""
 
+_PUBLICATION_DEADLINE: Final = 30.0
+"""Seconds one publication's re-reads may take in all (a stalled database must not hold the one delivery
+worker for a wave of `_GROUP_TIMEOUT` per eight groups); the groups not done by then miss it (logged)."""
+
 _READ_CONCURRENCY: Final = 8
 """Receiver groups of one publication re-read at the same time, at most (each holds a database session)."""
 
@@ -57,6 +61,7 @@ class Realtime:
         """Every connection being served, authenticated or not."""
         self._pending: dict[str, int] = {}
         """Connections not yet authenticated, per client address bucket (`address_bucket`)."""
+        self._pending_total = 0
         self._cors = cors
         self._trusted = parse_trusted(settings.trusted_proxies)
         self._origin = url_origin(settings.app_url)
@@ -200,11 +205,17 @@ class Realtime:
                 _send(members, channel, push(channel, event, body))  # still subscribed, after the re-read
             return True
 
-        done = await asyncio.gather(*(one(actor, org, members) for (actor, org), members in groups.items()))
-        if not all(done):
+        tasks = [asyncio.create_task(one(actor, org, members)) for (actor, org), members in groups.items()]
+        finished, late = await asyncio.wait(tasks, timeout=_PUBLICATION_DEADLINE)
+        for task in late:
+            task.cancel()
+        if late:
+            await asyncio.gather(*late, return_exceptions=True)
+        delivered = sum(1 for task in finished if not task.cancelled() and task.exception() is None and task.result())
+        if delivered < len(tasks):
             logger.warning(
                 "Realtime push on %s delivered to %d of %d receiver groups: the rest timed out or failed",
-                channel, sum(done), len(done),
+                channel, delivered, len(tasks),
             )
 
     def _recheck(self, published: dict[str, Any]) -> None:
@@ -248,7 +259,7 @@ class Realtime:
         bucket = address_bucket(self.client_address(websocket.client.host if websocket.client else None, websocket.headers))
         if (
             self._pending.get(bucket, 0) >= self.settings.realtime_max_pending_per_address
-            or sum(self._pending.values()) >= self.settings.realtime_max_pending
+            or self._pending_total >= self.settings.realtime_max_pending
         ):  # before `auth` nothing else bounds a socket: refuse at the handshake, before reading a frame
             if "websocket.http.response" in websocket.scope.get("extensions", {}):
                 body = error_body("too_many_connections", "Too many connections waiting to authenticate")
@@ -257,6 +268,7 @@ class Realtime:
                 await websocket.close(code=CloseCode.TOO_MANY_CONNECTIONS)
             return
         self._pending[bucket] = self._pending.get(bucket, 0) + 1
+        self._pending_total += 1
         connection = Connection(websocket, self)
         connection.pending = bucket
         self.live.add(connection)
@@ -273,6 +285,7 @@ class Realtime:
         bucket, connection.pending = connection.pending, None
         if bucket is None:
             return
+        self._pending_total -= 1
         left = self._pending.get(bucket, 0) - 1
         if left > 0:
             self._pending[bucket] = left

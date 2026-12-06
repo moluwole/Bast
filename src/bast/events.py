@@ -177,13 +177,35 @@ def deliveries(
 ) -> Sequence[tuple[str, Delivery]]:
     """The internal events to raise for `name`: one per queued handler, sharing one encoding of `payload`.
 
-    Empty (one shared empty tuple, and nothing encoded) when the event has no queued handler.
+    Empty (one shared empty tuple, and nothing encoded) when the event has no queued handler. With the
+    `jobs` feature, a ConfigurationError when the handler job's inputs (the encoded payload) are larger
+    than `JOB_PAYLOAD_MAX_BYTES`: the queue and every attempt's audit entry would store them whole, and
+    the job is only queued after the commit, where a refusal could only be logged. So it is refused here,
+    and the emitting action rolls back. The message gives the sizes, never the payload.
     """
     handlers = _queued.get(name)
     if not handlers:
         return _NO_DELIVERIES
     encoded = encode_payload(payload, name)
+    _check_payload_size(name, encoded)
     return [(QUEUED_EVENT, Delivery(handler, actor, organization_id, encoded)) for handler in handlers]
+
+
+def _check_payload_size(name: str, encoded: dict[str, Any]) -> None:
+    """ConfigurationError if, with `jobs` on, a queued handler's job inputs would exceed `JOB_PAYLOAD_MAX_BYTES`,
+    measured as `bast.jobs.job._prepare` measures them (compact UTF-8 JSON). Without `jobs` nothing is stored."""
+    from bast.hooks import get_hooks
+    from bast.settings import get_settings
+
+    if get_hooks().jobs is None:
+        return
+    size = len(json.dumps({"payload": encoded}, separators=(",", ":"), ensure_ascii=False).encode())
+    limit = get_settings().job_payload_max_bytes
+    if size > limit:
+        raise ConfigurationError(
+            f"the payload of event {name!r} cannot be queued: it is {size} bytes as JSON, over "
+            f"JOB_PAYLOAD_MAX_BYTES ({limit}). Emit a saved model or a smaller value"
+        )
 
 
 async def _deliver(delivery: Delivery) -> None:

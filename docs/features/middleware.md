@@ -415,6 +415,9 @@ unless `CSRF_PROTECTION=false` (see [Refuse cross-site requests (CSRF)](../how-t
 
 ## Limitations
 
+- Every request middleware sits inside the body cap: a body it reads is capped at `REQUEST_MAX_BYTES`
+  (1 MiB), and a body over it is answered `413 too_large`. The cap is raised for an upload route only
+  when the route runs, so a middleware that reads every body caps uploads at `REQUEST_MAX_BYTES` too.
 - Action middleware cannot change an action's input or replace its result.
 - Action middleware cannot use the database (see [The database connection](#the-database-connection)).
 - It does not run for jobs, scheduled jobs or `run_action` calls from your own code.

@@ -20,7 +20,7 @@ import math
 import secrets
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, ClassVar, Final
+from typing import Any, ClassVar, Final, cast
 
 from pydantic import BaseModel, ValidationError
 
@@ -33,6 +33,7 @@ from bast.hooks import get_hooks
 from bast.jobs.envelope import Envelope, sign
 from bast.jobs.runtime import QUEUE_EVENT, runtime
 from bast.pipeline import load_records
+from bast.uploads.upload import JOB_CONTEXT, Upload
 
 _DISPATCH_ARGUMENTS: Final = frozenset({"delay", "actor"})
 
@@ -147,11 +148,39 @@ def _prepare(job: type[Job], inputs: Mapping[str, Any]) -> tuple[ActionSpec, Bas
     spec = spec_for(job)
     if not runs_with(spec, get_hooks().features):
         raise ConfigurationError(f"{spec.name} is not available in this app")
+    if spec.upload_params:
+        inputs = _stored_uploads(spec, inputs)
     try:
-        return spec, spec.input_model.model_validate(inputs)
+        # The stored form of an upload is allowed here, as in the worker (`bast.uploads.upload.JOB_CONTEXT`).
+        return spec, spec.input_model.model_validate(inputs, context={JOB_CONTEXT: True} if spec.upload_params else None)
     except ValidationError as exc:
         details = exc.errors(include_url=False, include_context=False, include_input=False)
         raise InvalidInput(details=details) from None
+
+
+def _stored_uploads(spec: ActionSpec, inputs: Mapping[str, Any]) -> dict[str, Any]:
+    """`inputs` with each upload input, an `Upload`, replaced by where its file is (`Upload.job_form`).
+    ConfigurationError for anything else, a reference string above all: no door serves a job, so
+    its inputs never come from a client; and for a spool that was not saved."""
+    converted = dict(inputs)
+    for name, param in spec.upload_params.items():
+        if name not in inputs or (param.optional and inputs[name] is None):
+            continue
+        value = inputs[name]
+        if param.many and isinstance(value, list | tuple):
+            converted[name] = [_job_form(name, item) for item in cast(list[Any], value)]
+        else:
+            converted[name] = _job_form(name, value)
+    return converted
+
+
+def _job_form(name: str, value: Any) -> dict[str, Any]:
+    if not isinstance(value, Upload):
+        raise ConfigurationError(
+            f"{name}: a job's upload input must be an Upload (the one an action received), not a reference "
+            "or anything else: no door serves a job"
+        )
+    return value.job_form()
 
 
 def _envelope(
@@ -160,12 +189,16 @@ def _envelope(
     """The signed envelope of a job queued as `ref`, due in `delay` seconds (with `job_id`, or a
     random id): the one place one is built."""
     now = runtime().clock()
+    inputs = validated.model_dump(mode="json")  # an upload field dumps as "[upload]": put back where it is
+    for field in spec_for(job).upload_params:
+        stored: Any = getattr(validated, field)
+        inputs[field] = [dict(item) for item in cast(list[dict[str, Any]], stored)] if isinstance(stored, list) else stored
     return sign(
         Envelope(
             job_id=job_id if job_id is not None else new_job_id(),
             name=name,
             queue=job.queue,
-            inputs=validated.model_dump(mode="json"),
+            inputs=inputs,
             actor=ref,
             organization_id=ref.organization_id,
             max_retries=job.retries,

@@ -389,6 +389,13 @@ def test_over_long_reference_gets_the_uniform_message() -> None:
         Field(default="v1.a.b"),
         Field(max_length=3),
         Field(description="ok", min_length=1),
+        Field(default=None),
+        Field(default_factory=lambda: "v1.a.b"),
+        Field(strict=True),
+        Field(exclude=True),
+        Field(frozen=True),
+        Field(validate_default=True),
+        Field(json_schema_extra={"type": "integer"}),
         "a string",
     ],
 )

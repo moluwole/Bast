@@ -47,7 +47,7 @@ import logging
 import time
 from collections.abc import Callable
 from dataclasses import replace
-from typing import Any, Final, Literal
+from typing import Any, Final, Literal, cast
 
 from pydantic import ValidationError
 
@@ -61,6 +61,7 @@ from bast.jobs.envelope import REJECTED, Envelope, sign, signed_with_current, ve
 from bast.jobs.job import Job
 from bast.jobs.runtime import running_job, status_of
 from bast.pipeline import record_audit, run_action
+from bast.uploads.upload import JOB_CONTEXT, PLACEHOLDER
 
 logger = logging.getLogger("bast.jobs")
 
@@ -112,7 +113,8 @@ async def run_one(driver: QueueDriver, envelope: Envelope, *, clock: Callable[[]
             await _audit(spec, envelope, "failed", type(exc).__name__)
         return
     try:
-        spec.input_model.model_validate(envelope.inputs)
+        # The one place besides `run_action(via="job")` that allows an upload's stored form.
+        spec.input_model.model_validate(envelope.inputs, context={JOB_CONTEXT: True})
     except ValidationError:
         await _park_audited(driver, spec, envelope, "failed", InvalidInput.__name__)
         return
@@ -226,7 +228,19 @@ async def _audit(
         envelope.organization_id,
         "job",
         record_id if isinstance(record_id, int) and not isinstance(record_id, bool) else None,
-        envelope.inputs,
+        _without_uploads(spec, envelope.inputs),
         outcome,
         error,
     )
+
+
+def _without_uploads(spec: ActionSpec, inputs: dict[str, Any]) -> dict[str, Any]:
+    """`inputs` with each upload input shown as "[upload]", as a dump of the input model shows it."""
+    shown = dict(inputs)
+    for name in spec.upload_params:
+        value = shown.get(name)
+        if isinstance(value, list):
+            shown[name] = [PLACEHOLDER for _ in cast(list[Any], value)]
+        elif value is not None:
+            shown[name] = PLACEHOLDER
+    return shown

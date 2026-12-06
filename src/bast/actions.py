@@ -41,8 +41,9 @@ from typing import (
     get_origin,
 )
 
-from pydantic import BaseModel, ConfigDict, create_model
+from pydantic import BaseModel, ConfigDict, Field, create_model
 from pydantic.fields import FieldInfo
+from pydantic_core import PydanticUndefined
 
 from bast._lazy import is_model_class
 from bast._naming import snake_case
@@ -365,8 +366,26 @@ def _upload_param(name: str, annotation: Any, where: str) -> tuple[UploadParam, 
     return UploadParam(name=name, many=many, optional=optional, accept=accepts[0] if accepts else None), field_type
 
 
-_UPLOAD_FIELD_DOCS: Final = frozenset({"description", "title", "examples"})
-_ALIASES: Final = frozenset({"alias", "validation_alias", "serialization_alias"})
+_ALIASES: Final = ("alias", "validation_alias", "serialization_alias")
+_BEHAVIOUR: Final = (
+    "default_factory",
+    "alias_priority",
+    "field_title_generator",
+    "exclude",
+    "exclude_if",
+    "discriminator",
+    "deprecated",
+    "json_schema_extra",
+    "frozen",
+    "validate_default",
+    "repr",
+    "init",
+    "init_var",
+    "kw_only",
+)
+"""The `FieldInfo` attributes, besides the aliases, the default and the constraints (`metadata`),
+that must keep their unset value on an Upload parameter: each could change how it is validated,
+dumped or shown."""
 
 
 def _check_upload_metadata(item: Any, where: str) -> None:
@@ -374,10 +393,14 @@ def _check_upload_metadata(item: Any, where: str) -> None:
     documents it (description, title, examples): anything else (a validator, a default, a constraint,
     an alias) could replace the upload validator or rename the input key."""
     if isinstance(item, FieldInfo):
-        attributes: dict[str, Any] = getattr(item, "_attributes_set", {})
-        if _ALIASES & set(attributes):
+        if any(getattr(item, name) is not None for name in _ALIASES):
             raise ConfigurationError(f"{where}: an Upload parameter cannot have an alias: its input key is its name")
-        if set(attributes) <= _UPLOAD_FIELD_DOCS and not item.metadata:
+        unset = Field()
+        if (
+            item.default is PydanticUndefined
+            and not item.metadata
+            and all(getattr(item, name, None) == getattr(unset, name, None) for name in _BEHAVIOUR)
+        ):
             return
     raise ConfigurationError(
         f"{where}: an Upload parameter takes only Accept(...) and Field(description=, title=, examples=) "

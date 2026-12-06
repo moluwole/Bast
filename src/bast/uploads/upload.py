@@ -289,6 +289,16 @@ class Upload:
         self._source, self._view, self.size = source, target, saved.size
         return saved
 
+    def job_form(self) -> dict[str, Any]:
+        """Framework-internal (`Job.dispatch`): where the file is, for a job envelope:
+        `{disk, path, organization_id}`, never a token or bytes. ConfigurationError for a spool
+        that was not saved: it is gone once the request ends."""
+        if self._stored is None:
+            raise ConfigurationError("save the upload before queueing a job with it")
+        disk, path = self._stored
+        organization_id = None if self._view is None else self._view.organization_id
+        return {"disk": disk, "path": path, "organization_id": organization_id}
+
     def audit_form(self) -> dict[str, Any]:
         """What an audit entry records for this upload: metadata only, never bytes or a token."""
         if self._stored is None:

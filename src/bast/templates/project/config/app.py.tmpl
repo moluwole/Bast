@@ -27,6 +27,8 @@ you which when the app starts.
     "rate_limits"    limits on how often an action may be called (login and password reset are limited
                      out of the box). With RATE_LIMIT_STORE=redis (the default) it needs REDIS_URL and
                      `pip install 'Bast[rate-limits]'`; RATE_LIMIT_STORE=memory needs neither.
+    "reports"        report classes (bast.reports.Report): counts, sums and date buckets as rows or chart
+                     series, served like any action. Needs "database".
 """
 
 features: list[str] = []

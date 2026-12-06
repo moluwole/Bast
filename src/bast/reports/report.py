@@ -120,10 +120,10 @@ def _check(cls: type[Report]) -> Callable[..., Any]:
         raise ConfigurationError(f"{label} sets mutates: a report only reads")
     keys = _check_columns(cls, label)
     _check_series(cls, label, keys)
-    max_rows: object = cls.max_rows
+    max_rows: object = getattr(cls, "max_rows")  # a class body can set anything
     if isinstance(max_rows, bool) or not isinstance(max_rows, int) or max_rows < 1:
         raise ConfigurationError(f"{label}: max_rows must be a whole number, 1 or more, got {max_rows!r}")
-    ttl: object = cls.cache_ttl
+    ttl: object = getattr(cls, "cache_ttl")
     if ttl is not None and (isinstance(ttl, bool) or not isinstance(ttl, int) or not 1 <= ttl <= MAX_CACHE_TTL):
         raise ConfigurationError(
             f"{label}: cache_ttl must be None or a whole number of seconds from 1 to {MAX_CACHE_TTL}, got {ttl!r}"
@@ -153,7 +153,7 @@ def _check_columns(cls: type[Report], label: str) -> list[str]:
 
 
 def _check_series(cls: type[Report], label: str, keys: list[str]) -> None:
-    series: object = cls.series
+    series: object = getattr(cls, "series")
     if series is None:
         return
     if not isinstance(series, Series):
@@ -213,8 +213,8 @@ async def _collect(cls: type[Report], result: object, max_rows: int) -> tuple[li
     aggregate is run with a limit of `max_rows + 1` (or its own, if that is lower)."""
     wanted = max_rows + 1
     if isinstance(result, Aggregate | Query):
-        own = cast(int | None, result._limit)  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType]
         runner = cast("Aggregate[Any] | Query[Any]", result)
+        own = runner._limit  # pyright: ignore[reportPrivateUsage]
         rows: list[Any] = list(await (runner if own is not None and own < wanted else runner.limit(wanted)).get())
     elif isinstance(result, AsyncIterable):
         rows = []
@@ -222,13 +222,13 @@ async def _collect(cls: type[Report], result: object, max_rows: int) -> tuple[li
             rows.append(row)
             if len(rows) >= wanted:
                 break
-        close = getattr(result, "aclose", None)  # an async generator left early: let it clean up now
-        if close is not None:
-            await close()
+        close: object = getattr(cast(object, result), "aclose", None)  # an async generator left early: let it clean up now
+        if callable(close):
+            await cast(Callable[[], Coroutine[Any, Any, None]], close)()
     elif isinstance(result, Iterable) and not isinstance(result, str | bytes | Mapping):
         rows = list(itertools.islice(cast(Iterable[Any], result), wanted))
     else:
         raise ConfigurationError(
-            f"{cls.__name__}.query must return an Aggregate, a Query or an iterable of rows, got {type(result).__name__}"
+            f"{cls.__name__}.query must return an Aggregate, a Query or an iterable of rows, got {type(cast(object, result)).__name__}"
         )
     return rows[:max_rows], len(rows) > max_rows

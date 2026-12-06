@@ -197,10 +197,13 @@ def _opened(envelope: Envelope, mail_keys: Sequence[bytes]) -> tuple[dict[str, A
     text = envelope.inputs.get("message")
     if not isinstance(text, str):
         raise ValueError("The job's message is not a sealed message")  # noqa: TRY004  (the contract is ValueError)
+    data: dict[str, Any] | None = None
     try:
         data = unseal(text, keys=(*mail_keys, *candidate_keys(KEY_LABEL)))
     except ValueError:
-        raise MessageNotOpened("The job's message does not open with the key given or any configured key") from None
+        pass
+    if data is None:  # raised outside the `except`, so the exception has no __context__ (it may quote the message)
+        raise MessageNotOpened("The job's message does not open with the key given or any configured key")
     return data, Message.from_json(data)  # ValueError naming the bad field, never its value
 
 

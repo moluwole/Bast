@@ -113,10 +113,13 @@ async def run_one(driver: QueueDriver, envelope: Envelope, *, clock: Callable[[]
         if await _failed(driver, spec, envelope, exc):
             await _audit(spec, envelope, "failed", type(exc).__name__)
         return
+    refused = False
     try:
         # The one place besides `run_action(via="job")` that allows an upload's stored form.
         spec.input_model.model_validate(envelope.inputs, context={JOB_CONTEXT: True})
     except ValidationError:
+        refused = True
+    if refused:  # parked outside the `except`: a failure here must not carry the inputs as its __context__
         await _park_audited(driver, spec, envelope, "failed", InvalidInput.__name__)
         return
 

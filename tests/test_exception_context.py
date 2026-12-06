@@ -4,10 +4,14 @@
 import base64
 import dataclasses
 import io
+import json
+import smtplib
 from collections.abc import Iterator
 from email.message import EmailMessage
+from types import SimpleNamespace
 from typing import Any, cast
 
+import click
 import httpx
 import pytest
 from pydantic import SecretStr
@@ -15,12 +19,16 @@ from pydantic import SecretStr
 from bast import Context, Settings, cli
 from bast.auth.tokens import decode_access_claims, issue_access_token
 from bast.errors import InvalidInput, Unauthenticated
+from bast.jobs import reseal
+from bast.jobs.envelope import Envelope
+from bast.jobs.reseal import MessageNotOpened
 from bast.mail import mime, sealed, sending
 from bast.mail.job import SendMail
 from bast.mail.message import Attachment, Message
 from bast.mail.transport import PermanentMailError
 from bast.mail.transports import aws_credentials
 from bast.mail.transports.ses import SesTransport
+from bast.mail.transports.smtp import SmtpTransport
 from bast.rest import _json_object  # pyright: ignore[reportPrivateUsage]
 from bast.settings import configure_settings
 from bast.uploads.multipart import _text  # pyright: ignore[reportPrivateUsage]
@@ -131,5 +139,55 @@ def test_a_refused_old_app_key_is_not_kept(monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setattr(cli, "_stdin_is_terminal", lambda: False)
     monkeypatch.setattr("sys.stdin", io.StringIO("hunter2-" + "x" * 40 + "\udcff\n"))  # an undecodable byte
     with pytest.raises(Exception, match="nothing was changed") as raised:
+        cli._old_mail_key(True)  # pyright: ignore[reportPrivateUsage]
+    assert_unchained(raised.value)
+
+
+async def test_a_refused_smtp_login_keeps_no_server_reply(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(*args: Any) -> None:
+        raise smtplib.SMTPAuthenticationError(535, b"bad credentials hunter2")
+
+    transport = SmtpTransport(host="mail", username="u", password="hunter2")
+    monkeypatch.setattr(transport, "_send", refuse)
+    with pytest.raises(PermanentMailError) as raised:
+        await transport.send(Message(to=("a@example.com",), subject="Hi", text="x"), sender="a@example.com")
+    assert_unchained(raised.value)
+
+
+def test_a_parked_mail_that_does_not_open_keeps_no_plaintext(app_key: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    def not_json(text: str, **kwargs: Any) -> dict[str, Any]:
+        return json.loads("hunter2")  # the error holds the whole decrypted text
+
+    monkeypatch.setattr(sealed, "unseal", not_json)
+    envelope = cast(Envelope, SimpleNamespace(inputs={"message": "x"}))
+    with pytest.raises(MessageNotOpened) as raised:
+        reseal._opened(envelope, ())  # pyright: ignore[reportPrivateUsage]
+    assert_unchained(raised.value)
+
+
+async def test_an_unreachable_redis_keeps_no_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def refuse() -> None:
+        raise ConnectionError("redis://:hunter2@cache")
+
+    monkeypatch.setattr(cli, "_check_queue", refuse)
+    with pytest.raises(click.ClickException, match="details withheld") as raised:
+        await cli._check_redis()  # pyright: ignore[reportPrivateUsage]
+    assert_unchained(raised.value)
+
+
+def test_a_failed_queue_command_keeps_no_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def refuse(app: Any, work: Any) -> None:
+        raise ConnectionError("redis://:hunter2@cache")
+
+    monkeypatch.setattr(cli, "_closing", refuse)
+    with pytest.raises(click.ClickException, match="details withheld") as raised:
+        cli._run_queue_command(cast(Any, None), "app:app", cast(Any, None), "Stopped")  # pyright: ignore[reportPrivateUsage]
+    assert_unchained(raised.value)
+
+
+def test_an_old_app_key_that_cannot_be_decoded_is_not_kept(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cli, "_stdin_is_terminal", lambda: False)
+    monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(b"hunter2-\xff\n"), encoding="utf-8"))
+    with pytest.raises(click.ClickException, match="not valid text") as raised:
         cli._old_mail_key(True)  # pyright: ignore[reportPrivateUsage]
     assert_unchained(raised.value)

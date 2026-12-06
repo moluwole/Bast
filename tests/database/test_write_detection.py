@@ -165,6 +165,9 @@ DIALECT_WRITES = [
     ("postgresql", 'SELECT pg_catalog."pg_advisory_lock"(1)'),
     ("postgresql", 'SELECT U&"set\\005fconfig"(\'x.y\', \'1\', false)'),
     ("oracle", 'SELECT "set_config"(\'x.y\', \'1\', false)'),
+    # Built-ins that run SQL given as a string: the string is never read.
+    ("postgresql", "SELECT query_to_xml('SELECT set_config(''x.y'',''1'',false)', true, false, '')"),
+    ("postgresql", "SELECT * FROM ts_stat('SELECT to_tsvector(''x'')')"),
     # Session state that outlives the transaction (a pooled connection's next user gets it):
     ("postgresql", "SELECT set_config('default_transaction_read_only', 'on', false)"),
     ("postgresql", "SELECT pg_advisory_lock(1)"),

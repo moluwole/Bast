@@ -73,7 +73,7 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
   transaction control other than a savepoint, and a column or function named like a write word that
   the database lets go unquoted (`merge` on MySQL). PostgreSQL with `standard_conforming_strings = off`
   (not the default since 9.1) is not supported: its SQL is read as if the setting were on. A function
-  of your own that changes the session (calls `set_config(..., false)` or takes a session advisory
+  of your own (or a built-in that runs SQL from a string that Bast does not know) that changes the session (calls `set_config(..., false)` or takes a session advisory
   lock) runs in a read-only action on PostgreSQL: `READ ONLY` allows it, and the state stays on the
   pooled connection for its next user.
 - Bast sets no transaction isolation level and has no optimistic locking: two actions that read then write

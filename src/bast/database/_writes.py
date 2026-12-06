@@ -77,12 +77,15 @@ _POSTGRES_WRITE_WORDS: Final = frozenset(
         "PG_ADVISORY_UNLOCK_ALL", "DBLINK", "DBLINK_EXEC", "DBLINK_CONNECT", "DBLINK_CONNECT_U",
         "DBLINK_SEND_QUERY", "DBLINK_OPEN", "PG_TERMINATE_BACKEND", "PG_CANCEL_BACKEND", "PG_RELOAD_CONF",
         "PG_ROTATE_LOGFILE", "LO_IMPORT", "LO_EXPORT",
+        # Built-ins that run SQL given as a string, which no reading of the text sees:
+        "QUERY_TO_XML", "QUERY_TO_XMLSCHEMA", "QUERY_TO_XML_AND_XMLSCHEMA", "CURSOR_TO_XML", "TS_STAT",
     }
 )
 """PostgreSQL functions a READ ONLY transaction still runs that change more than the transaction: the
 session after it (`set_config(..., false)`, session advisory locks, on a pooled connection the next
 user's), another database (`dblink`), other sessions or the server. `pg_advisory_xact_lock` is a read:
-its lock ends with the transaction."""
+its lock ends with the transaction. Last, built-ins that run SQL from a string (`query_to_xml`,
+`ts_stat`): the string is a literal, never read."""
 
 _TSQL_STATEMENT_WORDS: Final = frozenset(
     {

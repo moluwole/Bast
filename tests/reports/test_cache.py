@@ -415,6 +415,93 @@ async def test_a_leader_that_fails_leaves_the_waiters_to_compute() -> None:
     assert not cache._inflight  # pyright: ignore[reportPrivateUsage]
 
 
+async def test_a_failed_leader_hands_over_to_one_waiter() -> None:
+    calls: list[int] = []
+    release = asyncio.Event()
+
+    async def compute() -> ReportData:
+        calls.append(1)
+        await release.wait()
+        if len(calls) == 1:
+            raise RuntimeError("the database went away")
+        return data(len(calls))
+
+    leader = asyncio.create_task(cache.remember("k", 60, compute))
+    await asyncio.sleep(0)
+    waiters = [asyncio.create_task(cache.remember("k", 60, compute)) for _ in range(3)]
+    await asyncio.sleep(0)
+    release.set()
+    with pytest.raises(RuntimeError):
+        await leader
+    results = await asyncio.wait_for(asyncio.gather(*waiters), timeout=5)
+    assert len(calls) == 2  # the leader, then one waiter that took over; the other two waited on it
+    assert all(result.rows == [{"n": 2}] for result in results)
+    assert not cache._inflight  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_a_cancelled_leader_hands_over_to_the_waiter() -> None:
+    calls: list[int] = []
+    started = asyncio.Event()
+
+    async def compute() -> ReportData:
+        calls.append(1)
+        if len(calls) == 1:
+            started.set()
+            await asyncio.Event().wait()  # never finishes: only a cancellation ends it
+        return data(len(calls))
+
+    leader = asyncio.create_task(cache.remember("k", 60, compute))
+    await started.wait()
+    waiter = asyncio.create_task(cache.remember("k", 60, compute))
+    await asyncio.sleep(0)
+    leader.cancel()
+    assert (await asyncio.wait_for(waiter, timeout=5)).rows == [{"n": 2}]
+    with pytest.raises(asyncio.CancelledError):
+        await leader
+    assert not cache._inflight  # pyright: ignore[reportPrivateUsage]
+
+
+def _blocked_leader(key: str) -> tuple[asyncio.AbstractEventLoop, asyncio.Task[ReportData]]:
+    """An event loop (not running) holding a task that leads `key` and never finishes."""
+    loop = asyncio.new_event_loop()
+
+    async def never() -> ReportData:
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    task = loop.create_task(cache.remember(key, 60, never))
+    loop.run_until_complete(asyncio.sleep(0))  # the task starts and registers as the key's leader
+    assert key in cache._inflight  # pyright: ignore[reportPrivateUsage]
+    return loop, task
+
+
+def _close(loop: asyncio.AbstractEventLoop, task: asyncio.Task[ReportData]) -> None:
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        loop.run_until_complete(task)
+    loop.close()
+
+
+def test_clear_forgets_computations_in_flight() -> None:
+    loop, task = _blocked_leader("k")
+    try:
+        cache.clear()
+        assert not cache._inflight  # pyright: ignore[reportPrivateUsage]
+        result = asyncio.run(asyncio.wait_for(cache.remember("k", 60, _counting([])), timeout=5))
+        assert result.rows == [{"n": 1}]
+    finally:
+        _close(loop, task)
+
+
+def test_a_computation_in_another_event_loop_is_not_waited_on() -> None:
+    loop, task = _blocked_leader("k")
+    try:
+        result = asyncio.run(asyncio.wait_for(cache.remember("k", 60, _counting([])), timeout=5))
+        assert result.rows == [{"n": 1}]
+    finally:
+        _close(loop, task)
+
+
 async def test_a_cancelled_waiter_leaves_the_leader_running() -> None:
     release = asyncio.Event()
 

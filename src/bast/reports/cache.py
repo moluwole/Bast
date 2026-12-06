@@ -85,30 +85,33 @@ async def remember(key: str, ttl: int, compute: Callable[[], Awaitable[ReportDat
     in-process one as the fallback) and nothing else in reports changes.
 
     Single flight: while one call computes a key, others that miss it wait for that result rather than
-    run the same query again. If that computation fails, each waiter computes for itself, so an error
-    is never shared (one caller's failure, a timeout say, is not another's) and never stored.
+    run the same query again. If that computation fails or is cancelled, its error is neither shared
+    (one caller's failure, a timeout say, is not another's) nor stored: the waiters look again, the
+    first to wake computes in its place and the rest wait on that one. A computation started in another
+    event loop is not waited on (it cannot be from this one).
 
     The stored object itself is returned, not a copy, so callers must not change it: the doors only
     serialize it, and `Report.run` hands its caller a deep copy.
     """
-    data = _fresh(key)
-    if data is not None:
-        return data
-    pending = _inflight.get(key)
-    if pending is not None:
+    loop = asyncio.get_running_loop()
+    while True:
+        data = _fresh(key)
+        if data is not None:
+            return data
+        pending = _inflight.get(key)
+        if pending is None or pending.get_loop() is not loop:
+            break
         # Shielded: a waiter cancelled here must not cancel the leader's future under the others.
         shared = await asyncio.shield(pending)
         if shared is not None:
             return shared
-        data = await compute()  # the leader failed: compute for ourselves
-        _store_result(key, ttl, data)
-        return data
-    future: asyncio.Future[ReportData | None] = asyncio.get_running_loop().create_future()
+        # The leader failed or was cancelled: look again, and lead if no one has taken over yet.
+    future: asyncio.Future[ReportData | None] = loop.create_future()
     _inflight[key] = future
     try:
         data = await compute()
         _store_result(key, ttl, data)
-    except BaseException:  # an error or a cancellation: the waiters compute for themselves
+    except BaseException:  # an error or a cancellation: signal the waiters to look again, never share it
         future.set_result(None)
         raise
     else:
@@ -163,7 +166,9 @@ def _drop(key: str) -> None:
 
 
 def clear() -> None:
-    """Forget every stored result (an app installing its modules starts with none)."""
+    """Forget every stored result and every computation in flight (an app installing its modules starts
+    with none; a computation still running finishes for its own callers, but no new caller waits on it)."""
     global _rows
     _store.clear()
+    _inflight.clear()
     _rows = 0

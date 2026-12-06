@@ -58,7 +58,8 @@ class InviteMember(Action):
             role=role,
             token_hash=token_hash,
             expires_at=utcnow() + INVITATION_TTL,
-            invited_by_id=user_id_of(ctx.actor),  # None for an API key: no one's removal cancels it
+            # None for an API key, agent or system caller: only the email match cancels it.
+            invited_by_id=user_id_of(ctx.actor),
         )
         await invitation.save()
         body = (
@@ -366,8 +367,9 @@ class RemoveMember(Action):
     deleted, and so are the unaccepted invitations here to their current email address and those they sent
     themselves, to any address (`_cancel_invitations`); accepted ones stay, as history. An invitation with
     no recorded inviter (an API key's, or one sent before invitations recorded it) is cancelled only if it
-    is to their address; one from before stays valid until it expires (INVITATION_TTL). Someone who is not
-    a member of this organization (or does not exist) is "Member not found", whichever of the two it is. The event
+    is to their address, so one they sent before the upgrade, or one an API key sent, stays valid until it
+    expires (INVITATION_TTL). Someone who is not a member of this organization (or does not exist) is
+    "Member not found", whichever of the two it is. The event
     "member.removed" (`organization_id`, `user_id`, `role`) records the role removed, which the audit
     entry, holding only the input, does not.
 

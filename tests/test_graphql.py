@@ -662,10 +662,18 @@ async def test_has_many_to_a_get_only_target_checks_each_record(
 
 
 async def test_belongs_to_a_list_only_target_checks_the_list_policy_per_batch(
-    relation_app: Bast, relation_client: httpx.AsyncClient
+    relation_app: Bast, relation_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from tests.support.relation_models import Bin, Gear
 
+    bins_list = policies._policies["bins.list"]  # pyright: ignore[reportPrivateUsage]
+    calls: list[Any] = []
+
+    def counted(actor: Actor, record: Any | None) -> bool:
+        calls.append(record)
+        return bins_list(actor, record)
+
+    monkeypatch.setitem(policies._policies, "bins.list", counted)  # pyright: ignore[reportPrivateUsage]
     org, owner = await make_member("owner@shop.io")
     viewer = await add_member(org, "viewer@shop.io", "viewer")
     async with context(actor=SYSTEM, org=org):
@@ -679,8 +687,10 @@ async def test_belongs_to_a_list_only_target_checks_the_list_policy_per_batch(
     assert "errors" not in allowed, allowed
     assert [item["bin"]["name"] for item in allowed["data"]["gears"]["items"]] == ["p", "q", "r"]
     assert relation_statements(counts) == {"bin": 1}
+    calls.clear()
     with count_request_queries(relation_app.database.engine) as counts:
         refused = await gql(relation_client, query, viewer)
+    assert calls == [None]  # checked once for the batch of three, with no record
     assert [item["bin"] for item in refused["data"]["gears"]["items"]] == [None] * 3
     assert codes(refused) == ["forbidden"] * 3
     assert relation_statements(counts) == {"bin": 1}  # one load, one list-policy check for the batch

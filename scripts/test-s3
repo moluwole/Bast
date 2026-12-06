@@ -61,6 +61,8 @@ case $action in
     host_port=
     printf 'waiting for %s' "$name" >&2
     for _ in $(seq 1 120); do
+      # With --rm a container that exited is gone: no point waiting out the rest of the 120 s.
+      docker container inspect "$name" >/dev/null 2>&1 || break
       if [[ -z $host_port ]]; then
         host_port=$(docker port "$name" "$port/tcp" 2>/dev/null | head -n1 | sed 's/.*://' || true)
       fi

@@ -364,4 +364,4 @@ jobs:
           PY
       - name: SeaweedFS logs
         if: failure()
-        run: docker logs bast-test-s3 || true
+        run: docker logs "${BAST_TEST_PREFIX:-bast}-test-s3" || true

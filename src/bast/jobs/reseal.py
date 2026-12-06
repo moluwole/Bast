@@ -1,11 +1,12 @@
 """What in the queue still needs an old APP_KEY (`key_report`, for `panther key:status`), and moving
 every waiting or parked job to the current key (`reseal_all`, for `panther key:reseal`).
 
-A job needs an old key when its envelope verifies only with a staged or previous key, or, for a
+A job needs an old key when its envelope verifies only with a staged or previous key, when its sealed
+inputs (`Envelope.sealed`, a job's secret inputs: `bast.jobs.sealed`) open only with one, or, for a
 `mail.send` job, when its sealed message opens only with one: the runner re-signs an envelope it
-retries, but leaves the message as it was sealed, so a mail job can carry a current signature over
-a message only an old key opens. Dropping that key would park the mail as undecryptable, so it
-counts, and is resealed, like an old signature.
+retries, but leaves what was sealed as it was, so a job can carry a current signature over inputs or a
+message only an old key opens. Dropping that key would park the job (InvalidInput) or the mail
+(undecryptable), so it counts, and is resealed, like an old signature.
 
 Only a job some configured key verifies is touched: one no configured key verifies (after a leak, or
 a forgery) is counted and left for review (`jobs:reseal`, per job). A job in flight is left too: the
@@ -14,16 +15,18 @@ knows to wait. Each write is a compare-and-set on the stored envelope (`replace_
 worker taking the job, or anyone changing it, between the read and the write wins, and the job is
 counted as skipped. Running it again finds nothing more to do.
 
-Neither function reads, returns or reports a key, a signature, or a message's content: counts only.
+Neither function reads, returns or reports a key, a signature, a message's content or a sealed
+input: counts only.
 
 After a leak the old key is configured nowhere, so what it signed is refused (parked as
 "EnvelopeRejected") and `reseal_all` leaves it alone: it might be a forgery made with the leaked key.
 Such a job comes back one at a time, reviewed (`panther jobs:reseal`): `review_of` and, for a
 `mail.send` job, `mail_review` are what the operator sees, and `reseal_one` re-signs exactly the
-envelope they saw (a compare-and-set) and queues it again. For a `mail.send` job the message was
-sealed with the leaked key too: the operator gives it (`mail_keys`, from `bast.keys.key_from` via
-`bast.mail.sealed.mail_key_from`) for that one run, so the recipients and subject can be shown and
-the message sealed again with APP_KEY.
+envelope they saw (a compare-and-set) and queues it again. What the job sealed was sealed with the
+leaked key too: the operator gives it, once, for that one run, and both keys are derived from it: for
+a `mail.send` job's message `mail_keys` (`bast.mail.sealed.mail_key_from`), so the recipients and
+subject can be shown, and for sealed inputs `input_keys` (`bast.jobs.sealed.inputs_key_from`), checked
+with `check_inputs_open`. Both are sealed again with APP_KEY; the sealed inputs are never shown.
 """
 
 import hashlib
@@ -32,6 +35,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Final, Literal
 
+from bast._redaction import REDACTED
+from bast.jobs import sealed as sealed_inputs
 from bast.jobs.drivers import QueueDriver
 from bast.jobs.envelope import Envelope, JobStatus, sign, signed_with_current, verify
 from bast.keys import candidate_keys, derived_key, previous_keys
@@ -52,8 +57,8 @@ class KeyReport:
 
     `old_key_only` counts waiting (ready, delayed) and parked jobs that need a staged or previous key;
     `in_flight_old` those a worker holds now. `unverifiable` counts jobs no configured key verifies,
-    and `unopenable` mail jobs a configured key verifies whose message no configured key opens, in
-    any state: both are refused when they run, whatever keys are dropped."""
+    and `unopenable` jobs a configured key verifies whose sealed inputs, or mail message, no
+    configured key opens, in any state: both are refused when they run, whatever keys are dropped."""
 
     staged: bool
     previous: int
@@ -67,7 +72,7 @@ class KeyReport:
 @dataclass(frozen=True)
 class ResealResult:
     """What `reseal_all` did: jobs moved to the current key, jobs it could not write (taken or changed
-    meanwhile), mail jobs it left because no configured key opens their message, and jobs left for
+    meanwhile), jobs it left because no configured key opens their sealed inputs or mail message, and jobs left for
     review because no configured key verifies their envelope (the last two counted in every state, as
     `key_report` counts them)."""
 
@@ -77,8 +82,9 @@ class ResealResult:
     unverifiable: int
 
 
-SEALED: Final = "(sealed message: not shown)"
-"""What a review shows for a `mail.send` job's sealed message, in place of a digest or a value."""
+SEALED: Final = "(sealed: not shown)"
+"""What a review shows for a sealed input (a job's secret input, or a `mail.send` job's message) in
+place of a digest or a value."""
 
 
 @dataclass(frozen=True)
@@ -90,8 +96,10 @@ class Review:
     shown labelled so. Inputs are given as `input_digests` (name, first 12 hex digits of a SHA-256 over
     the value's canonical JSON: enough to tell two jobs apart or match a value you know, without
     showing it), and as `input_values` (name, canonical JSON) for `--show-inputs`, kept out of the repr.
-    A `mail.send` job's sealed message is neither: it is `SEALED` in both (its recipients and subject
-    come from `mail_review`; the body is never read out). Nothing in it is cleaned for a terminal:
+    A sealed input is neither: it is `SEALED` in both. That is a `mail.send` job's message (its
+    recipients and subject come from `mail_review`; the body is never read out), and each name of a
+    job with sealed inputs whose public value is the "[redacted]" placeholder (its value is never
+    opened here). Nothing in it is cleaned for a terminal:
     whoever prints it neutralises control characters."""
 
     job_id: str
@@ -118,6 +126,10 @@ class MessageNotOpened(ValueError):
     """A mail job's message opens with none of the keys tried: the old APP_KEY that sealed it may."""
 
 
+class InputsNotOpened(ValueError):
+    """A job's sealed inputs open with none of the keys tried: the old APP_KEY that sealed them may."""
+
+
 def _canonical(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
 
@@ -134,10 +146,13 @@ def input_digest(value: Any) -> str:
 
 def review_of(envelope: Envelope, status: JobStatus) -> Review:
     """What to show of the parked `envelope` (its parked `status` beside it). Opens nothing: a mail
-    job's recipients and subject are `mail_review`'s, once the key that opens it is known."""
+    job's recipients and subject are `mail_review`'s, once the key that opens it is known, and sealed
+    inputs are never shown."""
     actor = envelope.actor
     names = sorted(envelope.inputs)
     sealed = {"message"} if envelope.name == MAIL_JOB else set[str]()
+    if envelope.sealed is not None:  # a secret's public value is the placeholder: its digest says nothing
+        sealed |= {name for name in names if envelope.inputs[name] == REDACTED}
     return Review(
         job_id=envelope.job_id,
         name=envelope.name,
@@ -167,12 +182,28 @@ def mail_review(envelope: Envelope, *, mail_keys: Sequence[bytes] = ()) -> MailR
     return MailReview(recipients=recipients, subject=message.subject)
 
 
-async def reseal_one(driver: QueueDriver, envelope: Envelope, *, mail_keys: Sequence[bytes] = ()) -> bool:
+def check_inputs_open(envelope: Envelope, *, input_keys: Sequence[bytes] = ()) -> None:
+    """Whether the job's sealed inputs open with `input_keys` (`bast.jobs.sealed.inputs_key_from`) or a
+    configured key: `InputsNotOpened` when not, nothing when they open or nothing is sealed. What they
+    hold stays here: a review shows no sealed input."""
+    if envelope.sealed is not None:
+        _opened_inputs(envelope, input_keys)
+
+
+async def reseal_one(
+    driver: QueueDriver,
+    envelope: Envelope,
+    *,
+    mail_keys: Sequence[bytes] = (),
+    input_keys: Sequence[bytes] = (),
+) -> bool:
     """Re-sign the parked `envelope` (as `parked_envelope` read it, and the operator reviewed it) with
-    APP_KEY, a `mail.send` job's message sealed again with it first (opened with `mail_keys` or a
-    configured key), and queue it again. False, and nothing changed, if the stored job is no longer
-    exactly `envelope` (changed, taken or requeued since it was read); False too if it was written
-    but someone queued it meanwhile. ValueError, nothing changed, if a mail job's message does not open.
+    APP_KEY, what it sealed sealed again with it first (a `mail.send` job's message opened with
+    `mail_keys`, its sealed inputs with `input_keys`, either or a configured key), and queue it again.
+    False, and nothing changed, if the stored job is no longer exactly `envelope` (changed, taken or
+    requeued since it was read); False too if it was written but someone queued it meanwhile.
+    ValueError (`MessageNotOpened`, `InputsNotOpened` when a key would help), nothing changed, if what
+    it sealed does not open.
 
     It does not check that `envelope` verifies: re-signing what nobody can vouch for is the point, and
     the review before it is the check. So only call it for an envelope a person has just reviewed."""
@@ -182,6 +213,11 @@ async def reseal_one(driver: QueueDriver, envelope: Envelope, *, mail_keys: Sequ
 
         data, _ = _opened(envelope, mail_keys)  # sealed again as it was, not as `Message` would write it
         resealed = replace(envelope, inputs={**envelope.inputs, "message": seal(data)})
+    if envelope.sealed is not None:
+        opened = _opened_inputs(envelope, input_keys)
+        resealed = replace(
+            resealed, sealed=sealed_inputs.seal(opened, name=envelope.name, job_id=envelope.job_id)
+        )
     if not await driver.replace_envelope(envelope, sign(resealed)):
         return False
     return await driver.requeue(envelope.job_id)
@@ -202,6 +238,17 @@ def _opened(envelope: Envelope, mail_keys: Sequence[bytes]) -> tuple[dict[str, A
     except ValueError:
         raise MessageNotOpened("The job's message does not open with the key given or any configured key") from None
     return data, Message.from_json(data)  # ValueError naming the bad field, never its value
+
+
+def _opened_inputs(envelope: Envelope, input_keys: Sequence[bytes]) -> dict[str, Any]:
+    """A job's sealed inputs opened with `input_keys` or any configured key; `InputsNotOpened` (naming
+    no key, value or ciphertext) when none opens them."""
+    assert envelope.sealed is not None
+    keys = (*input_keys, *candidate_keys(sealed_inputs.KEY_LABEL))
+    try:
+        return sealed_inputs.unseal(envelope.sealed, name=envelope.name, job_id=envelope.job_id, keys=keys)
+    except ValueError:
+        raise InputsNotOpened("The job's sealed inputs do not open with the key given or any configured key") from None
 
 
 async def key_report(driver: QueueDriver) -> KeyReport:
@@ -227,8 +274,9 @@ async def key_report(driver: QueueDriver) -> KeyReport:
 
 
 async def reseal_all(driver: QueueDriver) -> ResealResult:
-    """Re-sign with APP_KEY every waiting or parked job that needs an old key (re-encrypting a mail
-    job's message first), each in one compare-and-set; leave in-flight and unverifiable jobs alone."""
+    """Re-sign with APP_KEY every waiting or parked job that needs an old key (re-encrypting its sealed
+    inputs and a mail job's message first), each in one compare-and-set; leave in-flight, unverifiable
+    and unopenable jobs alone."""
     resealed = skipped = unopenable = unverifiable = 0
     for envelope, where in await driver.stored_envelopes():
         standing = _standing(envelope)
@@ -249,15 +297,33 @@ async def reseal_all(driver: QueueDriver) -> ResealResult:
 
 def _standing(envelope: Envelope) -> _Standing:
     """Whether the job needs only APP_KEY, an old key, or opens with none: its envelope by signature,
-    and a mail job's message too ("unopenable": the envelope verifies, the message opens with no key)."""
+    its sealed inputs and a mail job's message too ("unopenable": the envelope verifies, but what it
+    sealed opens with no configured key)."""
     if not verify(envelope):
         return "unverifiable"
-    message = _message_standing(envelope)
-    if message == "unopenable":
+    sealed = (_message_standing(envelope), _inputs_standing(envelope))
+    if "unopenable" in sealed:
         return "unopenable"
-    if message == "old" or not signed_with_current(envelope):
+    if "old" in sealed or not signed_with_current(envelope):
         return "old"
     return "current"
+
+
+def _inputs_standing(envelope: Envelope) -> Literal["current", "old", "unopenable"] | None:
+    """For a job with sealed inputs: whether they open with the current key, only with an old one, or
+    with none (None when nothing is sealed)."""
+    if envelope.sealed is None:
+        return None
+    current = derived_key(sealed_inputs.KEY_LABEL)
+    if current is None:  # no APP_KEY: nothing was sealed with one, and nothing can be resealed
+        return "current"
+    for keys in ([current], None):  # the current key alone, then every configured one
+        try:
+            sealed_inputs.unseal(envelope.sealed, name=envelope.name, job_id=envelope.job_id, keys=keys)
+        except ValueError:
+            continue
+        return "current" if keys is not None else "old"
+    return "unopenable"
 
 
 def _message_standing(envelope: Envelope) -> Literal["current", "old", "unopenable"] | None:
@@ -283,9 +349,13 @@ def _message_standing(envelope: Envelope) -> Literal["current", "old", "unopenab
 
 
 def _resealed(envelope: Envelope) -> Envelope:
-    """`envelope` signed with APP_KEY, a mail job's message sealed again with it first."""
+    """`envelope` signed with APP_KEY, its sealed inputs and a mail job's message sealed again with it first."""
     if _message_standing(envelope) == "old":
         from bast.mail.sealed import reseal
 
         envelope = replace(envelope, inputs={**envelope.inputs, "message": reseal(envelope.inputs["message"])})
+    if envelope.sealed is not None and _inputs_standing(envelope) == "old":
+        envelope = replace(
+            envelope, sealed=sealed_inputs.reseal(envelope.sealed, name=envelope.name, job_id=envelope.job_id)
+        )
     return sign(envelope)

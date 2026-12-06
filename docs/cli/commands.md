@@ -835,8 +835,8 @@ panther jobs:reseal JOB_ID [--yes] [--old-key-stdin] [--show-inputs]
 | Option | Default | Meaning |
 |---|---|---|
 | `--yes` | off | Do not ask before re-signing, for scripts. The job is still shown. |
-| `--old-key-stdin` | off | For a `mail.send` job, read the old `APP_KEY` from the first line of standard input instead of a hidden prompt. On a terminal the key is still asked for hidden, so it is never echoed. |
-| `--show-inputs` | off | Show the values of the job's inputs, cleaned and cut short, instead of a digest of each. A `mail.send` job's sealed message is never shown. |
+| `--old-key-stdin` | off | For a `mail.send` job, or a job with sealed inputs, read the old `APP_KEY` from the first line of standard input instead of a hidden prompt. On a terminal the key is still asked for hidden, so it is never echoed. |
+| `--show-inputs` | off | Show the values of the job's inputs, cleaned and cut short, instead of a digest of each. A sealed input (a job's secret input, or a `mail.send` job's message) is never shown. |
 
 **Needs the `jobs` feature, with `QUEUE_DRIVER=redis`.** This is the way back for jobs refused after
 a leaked key was replaced ([`key:rotate --leaked`](#keyrotate)). The old key is configured nowhere,
@@ -875,7 +875,7 @@ and queues it again, with its attempts reset, and then it prints `Re-signed JOB_
 queued it again`. A no, or no answer, leaves it parked, unchanged.
 
 A `mail.send` job's message was encrypted with the leaked key too. The command shows the job first,
-with the message as `message=(sealed message: not shown)`, then asks for the old `APP_KEY` with a
+with the message as `message=(sealed: not shown)`, then asks for the old `APP_KEY` with a
 hidden prompt. It uses the key for this run only, and never prints or stores it (surrounding spaces
 and the final newline are dropped). It then adds two lines, marked `(unverified)`: `Recipients` (to,
 then cc and bcc, each marked) and `Subject`. It never shows the body, with or without
@@ -890,6 +890,12 @@ After you confirm, it encrypts the message again with `APP_KEY`. A key that does
 stops the command, and nothing is changed. Without the old key the mail job cannot be resealed. A
 parked mail job you will not reseal still holds a message anyone with the leaked key can read: delete
 it, as [the leak steps](../deployment/configuration.md#a-leaked-key) show.
+
+A job with secret inputs keeps them encrypted with the leaked key too. Each of them is shown as
+`name=(sealed: not shown)`, with or without `--show-inputs`, and the command asks for the old
+`APP_KEY` the same way. A job that has both a mail message and sealed inputs is asked for the key
+once. After you confirm, the inputs are encrypted again with `APP_KEY`; a key that does not open
+them stops the command, and nothing is changed.
 
 With no terminal, pass the key on standard input with `--old-key-stdin`, so it is never in the
 command line or your shell history, for example
@@ -928,19 +934,20 @@ Jobs signed with APP_KEY: 42
 Jobs that need a previous key (ready, delayed or parked): 0
 Jobs that need a previous key (in flight): 0
 Jobs no configured key verifies: 0
-Mail no configured key opens: 0
+Jobs whose sealed inputs or mail no configured key opens: 0
 Safe to remove APP_KEY_PREVIOUS from the queue's side
 Also wait until access tokens signed with an old key have expired (900 seconds, ACCESS_TOKEN_TTL) and no storage link an old key signed is still needed (they last up to 7 days) before removing it
 ```
 
 - `Jobs that need a previous key` counts jobs a staged or previous key signed. A `mail.send` job
-  counts too when its message is still sealed with an old key. Jobs a worker holds right now are
+  counts too when its message is still sealed with an old key, and so does a job whose sealed inputs
+  are. Jobs a worker holds right now are
   counted on their own line.
 - `Jobs no configured key verifies` are refused when they run, whichever keys you keep. After a leak,
   these are the jobs to review with [`jobs:failed`](#jobsfailed) and [`jobs:reseal`](#jobsreseal).
-- `Mail no configured key opens` counts `mail.send` jobs whose envelope verifies but whose message no
-  configured key decrypts. They fail when they run too. [`key:reseal`](#keyreseal) counts them under
-  the same name.
+- `Jobs whose sealed inputs or mail no configured key opens` counts jobs whose envelope verifies but
+  whose sealed inputs, or `mail.send` message, no configured key decrypts. They fail when they run
+  too. [`key:reseal`](#keyreseal) counts them under the same name.
 - While any job still needs a previous key, the safe line is replaced by `Not yet: run `panther
   key:reseal` (a job in flight moves to APP_KEY when it is retried or finishes), then `panther
   key:status` again`. With no previous keys configured it says `No previous keys are configured: there
@@ -969,19 +976,20 @@ panther key:reseal
 
 It takes no options. **Needs the `jobs` feature, with `QUEUE_DRIVER=redis`.** Run it after you
 promote a key. It moves every ready, delayed or parked job that a staged or previous key signed to
-`APP_KEY`. For a `mail.send` job it also encrypts the queued message again with `APP_KEY` first.
+`APP_KEY`. It also encrypts a job's sealed inputs, and a `mail.send` job's queued message, again with
+`APP_KEY` first.
 
 ```text
 Resealed: 42
 Skipped (taken or changed meanwhile): 0
-Mail no configured key opens: 0
+Jobs whose sealed inputs or mail no configured key opens: 0
 Left for review (no configured key verifies them): 0
 ```
 
 - Each job is written back only if nobody took or changed it in the meantime. One that was is
   counted as skipped. Run the command again.
-- A `mail.send` job whose message no configured key opens is left as it is, and counted under the
-  same name [`key:status`](#keystatus) uses.
+- A job whose sealed inputs, or `mail.send` message, no configured key opens is left as it is, and
+  counted under the same name [`key:status`](#keystatus) uses.
 - Jobs in flight are left alone: the worker re-signs one when it retries or parks it.
 - Jobs no configured key verifies are left for review, never re-signed in bulk. After a leak, use
   [`jobs:reseal`](#jobsreseal) for them.

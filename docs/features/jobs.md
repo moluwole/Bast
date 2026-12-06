@@ -294,7 +294,9 @@ What is stored:
   secret elsewhere shares its name. A hidden field is redacted where its model sits, under whatever
   dict key or list it is passed in. A plain field that shares a hidden field's name (a `pin` in
   another model, or a key of a `dict[str, str]`) is stored as it is, with one exception: a job's own
-  parameter named like a hidden field of its resource or record model is redacted.
+  parameter named like a hidden field of its resource or record model is redacted. A model's fields
+  passed as a plain dict in an untyped field (`Any`, `dict[str, Any]`) are not that model, so they are
+  stored as given: type the field with the model.
 - The full inputs are encrypted with AES-256-GCM into the envelope's `sealed` field, with a key
   derived from `APP_KEY`. The ciphertext is tied to the job's name and id, so it does not open in
   another job. `sealed` is signed with the rest of the envelope.
@@ -317,8 +319,10 @@ Rules to know:
   field, or on a model or container around it) may be dumped as plain text, where Bast cannot tell
   it was a secret. `dispatch` refuses such a job with `InvalidInput` naming the field, even when the
   serializer only applies to JSON. Take the secret in a field without one, and reveal it in
-  `handle`. A secret in an untyped place that such a serializer turns into text is refused the same
-  way.
+  `handle`. A secret in an untyped place that such a serializer turns into text is refused too
+  (`InvalidInput`: "a secret input in this shape cannot be queued", without naming the field). Below a serializer of
+  your own, a hidden field is redacted by its name wherever it appears, since the serializer may
+  reorder what it dumps.
 - **If the worker cannot open the sealed inputs**, the job is parked `failed` with the error
   `InvalidInput`, and never runs. This happens when the signature is valid but no configured key
   opens the text, for example after the key that sealed it was dropped. Fix the key, then run
@@ -441,7 +445,9 @@ read), raise an error that is `NotRetryable`: `class Unreadable(Exception, NotRe
 | `QueueUnavailable` | `run_pending` | the queue kept failing |
 | a parked job with `EnvelopeRejected` | `panther jobs:failed` | `APP_KEY` changed, or the job was written without the key; review it with `panther jobs:reseal` |
 | `ConfigurationError: NAME takes a secret input: set APP_KEY (panther generate:key) to queue it encrypted` | `dispatch`, start-up (schedule) | set `APP_KEY`; see [secret inputs](#secret-inputs) |
-| `InvalidInput`: "NAME: a secret input in this shape cannot be queued" | `dispatch` | a set of secrets, or `SecretBytes` that are not UTF-8 text; change the shape |
+| `InvalidInput`: "NAME: a secret input in this shape cannot be queued" | `dispatch` | a set of secrets, a secret as a dict key, `SecretBytes` that are not UTF-8 text, or a secret in an untyped place that a serializer of your own turns into text; change the shape |
+| `InvalidInput`: "NAME: the secret input 'FIELD' has a serializer of its own, which could store it in clear, so it cannot be queued" | `dispatch`, start-up (schedule) | remove the serializer from the job's input type; reveal the secret in `handle` |
+| `InvalidInput`: "NAME: a secret input has the same value as a plain input, so it cannot be queued" | `dispatch` | a secret (or a hidden field's value) is also passed as a plain value; do not repeat it |
 | a parked job with `InvalidInput` and sealed inputs | `panther jobs:failed` | no configured key opens its sealed inputs; fix `APP_KEY`, then `panther jobs:retry` |
 | a parked job with `AttemptsExhausted` | `panther jobs:failed` | a worker died or hung on it too often; fix the cause, `jobs:retry` |
 | `No parked job with that id` | `panther jobs:retry` | the id is not parked |

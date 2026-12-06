@@ -157,7 +157,8 @@ as a consistency edge on the [transactions and events](transactions-and-events.m
 
 The entry records the actor, organization, action name, `via`, record id, outcome, error class and the
 inputs. The inputs are cleaned twice before the entry reaches any audit sink, the database sink or a
-custom one installed through `bast.hooks`. Both steps run in one kernel helper, `audit_inputs`.
+custom one installed through `bast.hooks`. Both steps run in one internal kernel helper,
+`audit_inputs` in `_redaction.py`, which is not public API.
 
 - **Hidden fields.** The value of every `field(hidden=True)` of the action's models is replaced by
   `[redacted]`. Bast finds them by name at any depth of the inputs, whatever the field is called
@@ -170,8 +171,8 @@ custom one installed through `bast.hooks`. Both steps run in one kernel helper, 
   `private_key` (same variants) or `session`, ignoring case.
 
 An input field that holds a secret, is not marked `hidden` and has a name that matches none of those
-patterns reaches the audit sinks, and is stored in the audit log, as it was sent. Mark such fields `hidden=True`. A hidden field is redacted
-whether or not it is read-only; `read_only=False` is needed only for a generated create or update, or
+patterns reaches the audit sinks, and is stored in the audit log, as it was sent. Mark such fields
+`hidden=True`. A hidden field is redacted whether or not it is read-only; `read_only=False` is needed only for a generated create or update, or
 `Model.input_model()`, to accept the value, not for redaction. It also lets anyone allowed to update
 replace the value.
 

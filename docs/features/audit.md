@@ -112,7 +112,8 @@ is never swallowed, so an action does not quietly go unrecorded.
 ### Redacted from the stored inputs
 
 Bast redacts the inputs before the entry reaches any audit sink, not inside the database sink, so
-the rules below apply to every entry whichever sink receives it. The value becomes `"[redacted]"`; the key stays:
+the rules below apply to every entry whichever sink receives it. The value becomes `"[redacted]"`;
+the key stays:
 
 - any key whose name contains password, passwd, secret, token, authorization, api key
   (`api_key`, `api-key`, `apikey`), credential, cookie, private key or session, in any case;
@@ -139,10 +140,8 @@ so a custom sink never receives a hidden field or a secret-named key in clear. T
 then only converts the inputs to JSON; it does not redact a second time.
 
 This holds for every entry Bast builds. If your own code builds an `AuditRecord` and hands it to a
-sink, Bast is not in that path: redact the inputs first with `bast.audit.redact()`, which redacts by
-key name and cleans to JSON (it needs the `database` and `audit` features). It does not know the
-action's hidden fields, so mark such a secret under a name that matches the patterns, or leave it
-out of the record.
+sink, Bast is not in that path: redact the inputs yourself, by key name and by hidden field, before
+you hand the record to the sink.
 
 ## Advanced use
 
@@ -158,8 +157,8 @@ out of the record.
 
 - **The log holds personal data:** actor ids, record ids and the inputs of every write. Restrict who
   can read the table, and decide how long to keep it.
-- **Redaction is by key name, and happens before any sink.** A secret passed under an ordinary key (`note`, `body`) or inside a
-  free-text string is stored as written. Name secret fields `password`, `token` and so on, or mark
+- **Redaction is by key name, and happens before any sink.** A secret passed under an ordinary key
+  (`note`, `body`) or inside a free-text string is stored as written. Name secret fields `password`, `token` and so on, or mark
   them `field(hidden=True)`: that is redacted whether or not the field is read-only.
 - **Errors are class names only.** The `error` column never holds an exception's text, since a message
   can carry anything the action saw.

@@ -138,9 +138,21 @@ def test_values_are_coerced_to_the_column_type(kind: ColumnType, value: object, 
         ("integer", "3"),
         ("number", True),
         ("number", "1.5"),
+        ("number", float("nan")),
+        ("number", float("inf")),
+        ("number", float("-inf")),
+        ("number", Decimal("NaN")),
+        ("number", Decimal("Infinity")),
+        ("number", 10**400),
         ("decimal", True),
         ("decimal", "not a number"),
         ("decimal", date(2026, 1, 1)),
+        ("decimal", float("nan")),
+        ("decimal", float("inf")),
+        ("decimal", Decimal("NaN")),
+        ("decimal", Decimal("-Infinity")),
+        ("decimal", "NaN"),
+        ("decimal", "Infinity"),
         ("boolean", 2),
         ("boolean", "true"),
         ("date", datetime(2026, 1, 1, tzinfo=UTC)),
@@ -217,9 +229,29 @@ def test_series_split_by_one_series_per_value_with_gaps_as_null() -> None:
     assert data["series"] == [
         {"key": "pending", "label": "pending", "type": "integer", "data": [4, None]},
         {"key": "approved", "label": "approved", "type": "integer", "data": [2, 5]},
-        {"key": "", "label": "(none)", "type": "integer", "data": [None, 1]},
+        {"key": "null", "label": "(none)", "type": "integer", "data": [None, 1]},
     ]
     assert "rows" not in data
+
+
+def test_split_keys_are_the_json_spelling_of_the_value() -> None:
+    columns = (Column("day", type="integer"), Column("tag"), Column("n", type="integer"))
+    rows = [{"day": 1, "tag": None, "n": 1}, {"day": 1, "tag": "", "n": 2}, {"day": 2, "tag": "vip", "n": 3}]
+    data = wire(shape("r", columns, Series(x="day", split_by="tag"), rows, False))
+    assert [(s["key"], s["label"], s["data"]) for s in data["series"]] == [
+        ("null", "(none)", [1, None]),
+        ("", "", [2, None]),
+        ("vip", "vip", [None, 3]),
+    ]
+
+    flags = (Column("day", type="integer"), Column("paid", type="boolean"), Column("n", type="integer"))
+    rows = [{"day": 1, "paid": True, "n": 1}, {"day": 1, "paid": False, "n": 2}]
+    data = wire(shape("r", flags, Series(x="day", split_by="paid"), rows, False))
+    assert [(s["key"], s["label"]) for s in data["series"]] == [("true", "true"), ("false", "false")]
+
+    numbers = (Column("day", type="integer"), Column("tier", type="integer"), Column("n", type="integer"))
+    data = wire(shape("r", numbers, Series(x="day", split_by="tier"), [{"day": 1, "tier": 3, "n": 1}], False))
+    assert [s["key"] for s in data["series"]] == ["3"]
 
 
 def test_series_labels_are_distinct_by_json_spelling() -> None:

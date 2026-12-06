@@ -3,17 +3,20 @@
 
 Only declared columns leave a report, each value coerced to its column's type and spelled as every
 Bast value is (`to_jsonable`: a Decimal as a string, a date in ISO-8601). A value that does not fit
-its column, or a row without one of the columns, is a bug in the report: ConfigurationError, never
-a guess, and the message names the report, the column and the value's type, never the value.
+its column (NaN or infinity included: JSON has no spelling for them), or a row without one of the
+columns, is a bug in the report: ConfigurationError, never a guess, and the message names the
+report, the column and the value's type, never the value.
 """
 
 import json
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any, Final, Literal, cast, get_args
 
+import orjson
 from pydantic import BaseModel, ConfigDict, SerializerFunctionWrapHandler, model_serializer
 
 from bast._lazy import is_model_instance
@@ -49,7 +52,11 @@ class Column:
 class Series:
     """A report drawn as series rather than rows: `x` is the column along the axis; `figures` the
     value columns (every column but `x` and `split_by` when not given); `split_by` a column whose
-    values each become one series (then exactly one figure)."""
+    values each become one series (then exactly one figure).
+
+    A split series is keyed by its value as JSON spells it, so no two values share a key: a string
+    stays as it is ("" stays ""), a boolean is `true` or `false`, a number its digits, and None is
+    `null` (labelled "(none)")."""
 
     x: str
     figures: tuple[str, ...] | None = None
@@ -163,9 +170,16 @@ def _pivot(columns: Sequence[Column], series: Series, values: list[dict[str, Any
             entry = splits.setdefault(json.dumps(value), (value, [None] * len(labels)))
             entry[1][position[json.dumps(row[series.x])]] = row[figure.key]
         for value, data in splits.values():
-            key = "" if value is None else str(value)
+            key = _split_key(value)
             out.append(SeriesOut(key=key, label="(none)" if value is None else key, type=figure.type, data=data))
     return {"x": series.x, "labels": labels, "series": out}
+
+
+def _split_key(value: Any) -> str:
+    """A split value's series key: a string as it is, anything else spelled as JSON (see `Series`)."""
+    if isinstance(value, str):
+        return value
+    return orjson.dumps(to_jsonable(value)).decode()
 
 
 _ABSENT: Final = object()
@@ -221,7 +235,12 @@ def _coerce(report: str, column: Column, value: Any) -> Any:
             result = int(value)
     elif kind == "number":
         if isinstance(value, int | float | Decimal) and not isinstance(value, bool):
-            result = float(value)
+            try:
+                number = float(value)
+            except OverflowError:  # an int too large for a float
+                number = math.inf
+            if math.isfinite(number):  # NaN and infinity have no JSON spelling
+                result = number
     elif kind == "decimal":
         if isinstance(value, Decimal):
             result = value
@@ -234,6 +253,8 @@ def _coerce(report: str, column: Column, value: Any) -> Any:
                 result = Decimal(value)
             except InvalidOperation:
                 pass
+        if isinstance(result, Decimal) and not result.is_finite():  # "NaN" and "Infinity" are not amounts
+            result = _ABSENT
     elif kind == "boolean":
         if isinstance(value, bool):
             result = value

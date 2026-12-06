@@ -8,7 +8,7 @@ sha256 hashes.
 from datetime import datetime, timedelta
 from typing import Any, Final, cast
 
-from sqlalchemy import ColumnElement, CursorResult, delete, select, update
+from sqlalchemy import ColumnElement, CursorResult, delete, func, select, update
 
 from bast._context import Context
 from bast.actions import Action
@@ -199,25 +199,78 @@ class ListMembers(Action):
         ]
 
 
-async def _locked_membership(ctx: Context, organization_id: int, user_id: int) -> Membership | None:
-    """The membership of `user_id` in this organization, locked for update until the action ends, or None.
+async def _scoped_membership(ctx: Context, organization_id: int, user_id: int) -> tuple[int, str] | None:
+    """The id and role of `user_id`'s membership in this organization, read without a lock, or None.
 
-    Looked up first without a lock, with the organization: a user who is not a member here (another
-    organization's member, or no user at all) is None and nothing is locked. A locking read filtered by
-    organization would still lock another organization's row on InnoDB (or take a gap lock for a missing
-    row), which would let one tenant queue behind another and show by timing that the user exists. Only a
-    membership in scope is then locked, by primary key, so MariaDB locks that row alone (see
-    `locked_api_key`); the scope stays in that statement, and `populate_existing` replaces any older copy
-    the session holds."""
+    Read with the organization: a user who is not a member here (another organization's member, or no
+    user at all) is None and nothing is locked. A locking read filtered by organization would still lock
+    another organization's row on InnoDB (or take a gap lock for a missing row), which would let one tenant
+    queue behind another and show by timing that the user exists. The role only decides what to lock next
+    (see `RemoveMember`); it is checked again on the locked row."""
     table = Membership.__table__
-    scope = (table.c.organization_id == organization_id, table.c.user_id == user_id)
-    found = await ctx.session.execute(select(table.c.id).where(*scope))
-    membership_id = found.scalar_one_or_none()
-    if membership_id is None:
-        return None
-    statement = for_update(select(Membership).where(table.c.id == membership_id, *scope), table)
-    statement = statement.execution_options(populate_existing=True)
+    found = await ctx.session.execute(
+        select(table.c.id, table.c.role).where(table.c.organization_id == organization_id, table.c.user_id == user_id)
+    )
+    row = found.one_or_none()
+    return None if row is None else (row.id, row.role)
+
+
+async def _locked_membership(ctx: Context, organization_id: int, user_id: int, membership_id: int) -> Membership | None:
+    """The membership `membership_id` (found by `_scoped_membership`), locked for update until the action
+    ends, or None if it has gone since.
+
+    Locked by primary key, so MariaDB locks that row alone (see `locked_api_key`); the organization and
+    user stay in the statement, and `populate_existing` replaces any older copy the session holds."""
+    table = Membership.__table__
+    scope = (table.c.id == membership_id, table.c.organization_id == organization_id, table.c.user_id == user_id)
+    statement = for_update(select(Membership).where(*scope), table).execution_options(populate_existing=True)
     return (await ctx.session.execute(statement)).scalars().first()
+
+
+async def _lock_owners(ctx: Context, organization_id: int) -> list[int]:
+    """Lock every owner membership of this organization, in id order, until the action ends; their ids.
+
+    The ids are read without a lock and then locked by primary key (REVOKE_BATCH to a statement, still in id
+    order), as `locked_api_key` does, so InnoDB and MariaDB lock those rows alone and nothing outside this
+    organization. Two removals that both lock the owners take them in the same order, so they queue rather
+    than deadlock; the second sees the first's delete once it has the locks (a locking read reads the
+    latest committed rows), and counts one owner fewer. `role` stays in the locking statement, so an owner
+    demoted since the read is not counted."""
+    table = Membership.__table__
+    scope = (table.c.organization_id == organization_id, table.c.role == "owner")
+    found = await ctx.session.execute(select(table.c.id).where(*scope).order_by(table.c.id))
+    ids = list(found.scalars().all())
+    locked: list[int] = []
+    for start in range(0, len(ids), REVOKE_BATCH):
+        batch = ids[start : start + REVOKE_BATCH]
+        statement = for_update(select(Membership).where(table.c.id.in_(batch), *scope).order_by(table.c.id), table)
+        rows = await ctx.session.execute(statement.execution_options(populate_existing=True))
+        locked.extend(membership.id for membership in rows.scalars().all())
+    return locked
+
+
+async def _owners_left(ctx: Context, organization_id: int) -> int:
+    """How many owner memberships this organization has, as this transaction sees them.
+
+    Read after the delete, for SQLite: it has no row locks, so two owners removing each other both count
+    two owners in `_lock_owners`. Its write lock serialises the deletes, though: the second waits for the
+    first to commit, and its count, read after its own delete, sees both and is zero. On the databases with
+    row locks the count in `_lock_owners` has already refused the second removal."""
+    table = Membership.__table__
+    scope = (table.c.organization_id == organization_id, table.c.role == "owner")
+    found = await ctx.session.execute(select(func.count()).select_from(table).where(*scope))
+    return found.scalar_one()
+
+
+def _refuse_last_owner() -> InvalidInput:
+    return InvalidInput(
+        "An organization must keep at least one owner", details={"user_id": "The last owner cannot be removed"}
+    )
+
+
+def _check_may_remove_owner(ctx: Context) -> None:
+    if not ctx.actor.has_role("owner"):
+        raise PolicyDenied("Only an owner can remove an owner")
 
 
 async def _delete_membership(ctx: Context, membership: Membership) -> None:
@@ -294,7 +347,17 @@ class RemoveMember(Action):
     organization (or does not exist) is "Member not found", whichever of the two it is.
 
     The membership row is locked and the delete is guarded (see `_delete_membership`), so two concurrent
-    removals of the same person cannot both succeed."""
+    removals of the same person cannot both succeed. The last owner cannot be removed, even by two owners
+    removing each other at once: removing an owner first locks every owner membership of the organization
+    (`_lock_owners`) and refuses if only one is left, and counts the owners again after the delete
+    (`_owners_left`, for SQLite).
+
+    Lock order: the owner rows are locked in id order and the target is one of them, so the owners are
+    locked before the target's own row is (its role is decided from the unlocked read, then re-checked on
+    the locked row). Locking the target first would let owner A lock x and wait for y while owner B locks
+    y and waits for x. A member made an owner between the two reads (no action does this today) is the
+    exception: their owners are locked after their row, and a deadlock the database detects there rolls
+    one of the two actions back."""
 
     policy = "members.manage"
     requires = ("auth", "organizations")
@@ -307,12 +370,26 @@ class RemoveMember(Action):
                 "You cannot remove yourself from the organization",
                 details={"user_id": "You cannot remove yourself"},
             )
-        membership = await _locked_membership(ctx, organization_id, user_id)
+        scoped = await _scoped_membership(ctx, organization_id, user_id)
+        if scoped is None:
+            raise NotFound("Member not found")
+        membership_id, role = scoped
+        owners: list[int] | None = None
+        if role == "owner":  # lock the owners before the target, the order every owner removal takes
+            _check_may_remove_owner(ctx)
+            owners = await _lock_owners(ctx, organization_id)
+        membership = await _locked_membership(ctx, organization_id, user_id, membership_id)
         if membership is None:
             raise NotFound("Member not found")
-        if membership.role == "owner" and not ctx.actor.has_role("owner"):
-            raise PolicyDenied("Only an owner can remove an owner")
+        if membership.role == "owner":
+            _check_may_remove_owner(ctx)
+            if owners is None:  # made an owner since the first read: lock the owners now, out of order
+                owners = await _lock_owners(ctx, organization_id)
+            if len(owners) <= 1:
+                raise _refuse_last_owner()
         await _delete_membership(ctx, membership)
+        if membership.role == "owner" and await _owners_left(ctx, organization_id) < 1:
+            raise _refuse_last_owner()
         users = User.__table__
         email = (await ctx.session.execute(select(users.c.email).where(users.c.id == user_id))).scalar_one()
         await _cancel_invitations(ctx, organization_id, email)

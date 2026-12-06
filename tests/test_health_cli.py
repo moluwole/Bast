@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import socket
 import threading
 import time
 from collections.abc import Iterator
@@ -11,10 +12,10 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 
-from bast import cli
+from bast import cli, health
 from bast.health import beat, heartbeat_fresh
 from tests.test_cli_jobs import (  # noqa: F401  (fixtures)
-    Build, StartWorker, env_for, project, redis_only, start_worker,
+    Build, StartWorker, Worker, env_for, project, redis_only, spawn, start_worker, write_schedule,
 )  # fmt: skip
 from tests.jobs.conftest import build, clock, queue_driver  # noqa: F401  (fixtures)
 
@@ -149,9 +150,100 @@ async def test_worker_writes_its_heartbeat(
 
 async def test_the_heartbeat_is_written_before_the_body_runs_and_ends_with_it(tmp_path: Path) -> None:
     path = tmp_path / "hb"
-    stop = asyncio.Event()
     before = set(asyncio.all_tasks())
-    async with cli._heartbeat(path, stop):  # pyright: ignore[reportPrivateUsage]
+    async with cli._heartbeat(path):  # pyright: ignore[reportPrivateUsage]
         assert path.exists()
     assert set(asyncio.all_tasks()) == before  # the timer was cancelled and awaited
-    assert not stop.is_set()
+
+
+async def test_the_heartbeat_keeps_beating_until_the_body_returns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "hb"
+    real_beat = health.beat
+
+    async def fast(path: Path, stop: asyncio.Event, interval: float = 10.0) -> None:
+        await real_beat(path, stop, interval=0.05)
+
+    monkeypatch.setattr(health, "beat", fast)
+    async with cli._heartbeat(path):  # pyright: ignore[reportPrivateUsage]
+        first = path.stat().st_mtime
+        await asyncio.sleep(0.6)  # the body is still draining: the file keeps moving
+        assert path.stat().st_mtime > first
+
+
+def test_a_heartbeat_dated_far_ahead_is_not_fresh(tmp_path: Path) -> None:
+    path = tmp_path / "hb"
+    path.touch()
+    ahead = time.time() + 3600
+    os.utime(path, (ahead, ahead))
+    assert not heartbeat_fresh(path, 60)
+    near = time.time() + 5
+    os.utime(path, (near, near))
+    assert heartbeat_fresh(path, 60)
+
+
+def test_health_fails_cleanly_on_a_port_that_does_not_speak_http() -> None:
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen()
+
+    def garbage() -> None:
+        while True:
+            try:
+                conn, _ = server.accept()
+            except OSError:
+                return
+            conn.sendall(b"\x00not http at all\r\n\r\n")
+            conn.close()
+
+    threading.Thread(target=garbage, daemon=True).start()
+    try:
+        result = CliRunner().invoke(cli.main, ["health", "--url", f"http://127.0.0.1:{server.getsockname()[1]}/health"])
+    finally:
+        server.close()
+    assert result.exit_code == 1
+    assert "Traceback" not in result.output
+    assert len(result.output.strip().splitlines()) == 1
+
+
+def test_health_fails_cleanly_on_a_port_that_is_not_a_number(monkeypatch: pytest.MonkeyPatch) -> None:
+    result = CliRunner().invoke(cli.main, ["health", "--url", "http://127.0.0.1:abc/health"])
+    assert result.exit_code == 1
+    assert "Traceback" not in result.output
+    assert len(result.output.strip().splitlines()) == 1
+    monkeypatch.setenv("PORT", "abc")
+    result = CliRunner().invoke(cli.main, ["health"])
+    assert result.exit_code == 1
+    assert "Traceback" not in result.output
+
+
+def test_health_ignores_proxy_settings(app_server: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("HTTP_PROXY", "http_proxy"):
+        monkeypatch.setenv(name, f"http://127.0.0.1:{_free_port()}")
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+    result = CliRunner().invoke(cli.main, ["health", "--url", f"http://127.0.0.1:{app_server}/health"])
+    assert result.exit_code == 0, result.output
+
+
+@redis_only
+async def test_scheduler_writes_its_heartbeat(
+    build: Build, redis_url: str, project: Path, tmp_path: Path
+) -> None:
+    app = await build()
+    write_schedule(project)
+    path = tmp_path / "hb"
+    env = env_for(project, app.settings.database_url or "", redis_url=redis_url)
+    process = Worker(await spawn(project, env, "scheduler", "--heartbeat", str(path)))
+    try:
+        await process.wait_for(r"^Scheduler serving")
+        deadline = time.monotonic() + 10
+        while not path.exists() and time.monotonic() < deadline:
+            await asyncio.sleep(0.1)
+        assert path.exists()
+        assert await process.stop() == 0
+    finally:
+        if process.process.returncode is None:
+            process.process.kill()
+            await process.process.wait()

@@ -1200,15 +1200,15 @@ def _check_heartbeat_path(heartbeat: Path | None) -> None:
 
 
 @contextlib.asynccontextmanager
-async def _heartbeat(path: Path | None, stop: asyncio.Event) -> AsyncGenerator[None]:
-    """Touch `path` on a timer beside the body (the first touch is made before the body starts), and end
-    the timer, awaited, when the body ends."""
+async def _heartbeat(path: Path | None) -> AsyncGenerator[None]:
+    """Touch `path` on a timer beside the body (the first touch is made before the body starts). The timer
+    runs until the body returns, not until the stop signal: a worker draining its jobs is still alive."""
     if path is None:
         yield
         return
     from bast.health import beat
 
-    task = asyncio.ensure_future(beat(path, stop))
+    task = asyncio.ensure_future(beat(path, asyncio.Event()))  # an event that is never set
     await asyncio.sleep(0)  # let the first touch happen
     try:
         yield
@@ -1285,7 +1285,7 @@ async def _serve(queues: tuple[str, ...], concurrency: int, heartbeat: Path | No
     if not await _reached_redis(stop):
         return
     click.echo(f"Worker serving {', '.join(queues)} (concurrency {concurrency})", err=True)
-    async with _heartbeat(heartbeat, stop):
+    async with _heartbeat(heartbeat):
         await work(runtime(), queues, concurrency=concurrency, stop=stop, report=click.echo)
 
 
@@ -1316,7 +1316,7 @@ async def _run_scheduler(heartbeat: Path | None) -> None:
     _stop_on_signals(stop, "Stopping the scheduler (signal again to quit now)")
     if not await _reached_redis(stop):
         return
-    async with _heartbeat(heartbeat, stop):
+    async with _heartbeat(heartbeat):
         await _schedule(stop)
 
 

@@ -4,6 +4,7 @@ check starts fast and needs no app or settings."""
 
 import asyncio
 import contextlib
+import http.client
 import os
 import time
 import urllib.error
@@ -39,19 +40,23 @@ async def beat(path: Path, stop: asyncio.Event, interval: float = 10.0) -> None:
 
 
 def heartbeat_fresh(path: Path, max_age: float) -> bool:
-    """True when `path` exists and was touched within the last `max_age` seconds."""
+    """True when `path` exists and was touched within `max_age` seconds of now. A touch dated ahead of
+    the clock (the clock was stepped back) counts only while it is no more than `max_age` ahead."""
     try:
-        return time.time() - path.stat().st_mtime <= max_age
+        return abs(time.time() - path.stat().st_mtime) <= max_age
     except OSError:
         return False
 
 
 def web_healthy(url: str, timeout: float) -> bool:
-    """True when a GET of `url` answers 200 within `timeout` seconds. Only http and https are fetched."""
+    """True when a GET of `url` answers 200 within `timeout` seconds. Only http and https are fetched, and
+    never through a proxy: the check is of the app itself."""
     if urlsplit(url).scheme not in ("http", "https"):
         return False
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as response:  # noqa: S310  (scheme checked above)
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(url, timeout=timeout) as response:
             return response.status == 200
-    except (OSError, urllib.error.URLError, ValueError):  # refused, timed out, a non-2xx status, a bad URL
+    except (OSError, urllib.error.URLError, http.client.HTTPException, ValueError):
+        # refused, timed out, a non-2xx status, a bad URL or port, an answer that is not HTTP
         return False

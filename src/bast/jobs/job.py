@@ -224,7 +224,7 @@ def split_inputs(spec: ActionSpec, validated: BaseModel) -> tuple[dict[str, Any]
     try:  # a value that does not match its declared type (a model built unvalidated) refuses to dump
         dumped, typed = validated.model_dump(mode="json", warnings="error"), True
     except PydanticSerializationError:
-        dumped, typed = validated.model_dump(mode="json"), False
+        dumped, typed = validated.model_dump(mode="json", warnings=False), False  # handled: no warning
     if plan.inert and typed:  # every value dumped by a plain declared type: no secret can be among them
         return dumped, dumped
     if plan.revealed_by is not None:
@@ -232,7 +232,7 @@ def split_inputs(spec: ActionSpec, validated: BaseModel) -> tuple[dict[str, Any]
             f"{spec.name}: the secret input {plan.revealed_by!r} has a serializer of its own, which could "
             "store it in clear, so it cannot be queued"
         )
-    python = validated.model_dump(mode="python")
+    python = validated.model_dump(mode="python", warnings=typed)
     split = _Split(plan, validated, plain=plan.plain_classes if typed else frozenset())
     full, public = split.walk(validated, python, dumped)
     if split.unrevealable or (split.revealed and not _round_trips(spec, full, python)):
@@ -314,6 +314,11 @@ class _Split:
         while isinstance(value, RootModel):  # dumped as its root
             value = cast(Any, value).root
         children, hidden, by_name = self._children(value, source)
+        if value is self.root and self.plan.serialized and not by_name:
+            for index, name in enumerate(source):
+                if name in self.plan.serialized:  # below a serializer of the developer's own: by name
+                    self._check_dumped(children[index], source[name])
+                    children[index] = _MISSING
         if len(source) != len(target) or (not isinstance(value, BaseModel) and not _paired(source, target)):
             # pairing is impossible (keys that collide as JSON text, a serializer's own shape): a secret,
             # or a hidden-named value, below it is refused rather than left unredacted (a model's keys are
@@ -391,6 +396,7 @@ class _Split:
             elif name in cls.__pydantic_computed_fields__:
                 children.append(_MISSING)
             else:
+                self._check_dumped(value, source)
                 return [_MISSING] * len(source), hidden | self.plan.hidden, True
         return children, hidden | aliases, False
 

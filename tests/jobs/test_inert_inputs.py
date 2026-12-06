@@ -175,7 +175,7 @@ def test_a_list_default_factory_stays_inert() -> None:
     assert inert_inputs(spec_taking(d=Defaults)) is True
 
 
-@pytest.mark.filterwarnings("ignore::UserWarning")  # pydantic warns about the mismatch it dumps
+@pytest.mark.filterwarnings("error")  # the mismatch is handled, not warned about
 @pytest.mark.parametrize("beside", [False, True], ids=["inert-spec", "beside-a-secret"])
 def test_a_secret_smuggled_into_a_plain_field_unvalidated_is_still_redacted(beside: bool) -> None:
     """Pydantic keeps a model instance passed in as it is, unvalidated: one built with `model_construct`

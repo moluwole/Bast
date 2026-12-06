@@ -298,6 +298,10 @@ class InputPlan:
     stand for one of their fields, so those names are redacted at the top level."""
     by_class: Mapping[type, frozenset[str]]
     """The hidden fields of every class in the input schema (none for a class that is no Model's)."""
+    serialized: frozenset[str]
+    """The top-level inputs with a serializer of the developer's own anywhere in their schema: it may
+    reorder or reshape what it dumps, so the walk cannot pair it with the validated value by position,
+    and redacts hidden names by name below it (over-redacting is safe)."""
     plain_classes: frozenset[type]
     """The pydantic models in the input schema whose own schema is inert (as `inert_inputs` judges a
     spec's): an instance of one, dumped by its schema, holds no secret, so the walk skips it."""
@@ -315,15 +319,61 @@ def input_plan(spec: "ActionSpec") -> InputPlan:
         top |= _hidden_names_of(model)
     classes: set[type] = set()
     _classes_in(schema, classes, set())
+    definitions = _definitions(schema, {}, set())
     plan = InputPlan(
         inert=not hidden and _plain_schema(schema, set()),
-        revealed_by=_revealing_field(schema, _definitions(schema, {}, set()), None, set()),
+        revealed_by=_revealing_field(schema, definitions, None, set()),
         hidden=hidden,
         top=frozenset(top),
         by_class={cls: hidden_names_of_class(cls) for cls in classes},
+        serialized=_serialized_inputs(schema, definitions),
         plain_classes=frozenset(cls for cls in classes if _plain_model(cls)),
     )
     return _remember(_plan_cache, spec, plan)
+
+
+def _serialized_inputs(schema: Any, definitions: Mapping[str, Any]) -> frozenset[str]:
+    """The top-level fields of an input model's schema with a serializer of the developer's own anywhere
+    below them (see `InputPlan.serialized`)."""
+    names: set[str] = set()
+    fields: Any = None
+    node: Any = schema
+    while isinstance(node, Mapping) and fields is None:  # down to the input model's own fields
+        node = cast("Mapping[str, Any]", node)
+        if node.get("type") == "model-fields":
+            fields = node.get("fields")
+        else:
+            node = node.get("schema")
+    if isinstance(fields, Mapping):
+        for name, entry in cast("Mapping[str, Any]", fields).items():
+            if _own_serializer(entry, definitions, set()):
+                names.add(name)
+    return frozenset(names)
+
+
+def _own_serializer(schema: Any, definitions: Mapping[str, Any], seen: set[int]) -> bool:
+    """Whether a core schema holds, at any depth (through `definition-ref`s), a node with a serializer
+    other than pydantic's own secret serializers."""
+    if id(schema) in seen:
+        return False
+    seen.add(id(schema))
+    if isinstance(schema, Mapping):
+        node = cast("Mapping[str, Any]", schema)
+        kind = node.get("type")
+        if isinstance(kind, str):
+            serialization = node.get("serialization")
+            if isinstance(serialization, Mapping) and getattr(
+                cast("Mapping[str, Any]", serialization).get("function"), "__name__", None
+            ) not in _SECRET_SERIALIZERS:
+                return True
+            if kind == "definition-ref":
+                target = definitions.get(cast(str, node.get("schema_ref")))
+                if target is not None and _own_serializer(target, definitions, seen):
+                    return True
+        return any(_own_serializer(value, definitions, seen) for key, value in node.items() if key != "metadata")
+    if isinstance(schema, list | tuple):
+        return any(_own_serializer(item, definitions, seen) for item in cast("list[Any] | tuple[Any, ...]", schema))
+    return False
 
 
 def _plain_model(cls: type) -> bool:

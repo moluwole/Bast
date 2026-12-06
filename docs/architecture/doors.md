@@ -120,6 +120,19 @@ scopes apply as they do to a top-level query, and the target's own `get` (or `li
 checked too. A record hidden by either resolves to `null`. A relation does not leak what a direct
 query would refuse.
 
+Relation fields load in batches. Within one root field, the parents of a relation at one level
+are collected and the relation is read with one query for all of them, not one query per parent. A
+list of 100 notes that each ask for `notebook { name }` reads the notebooks with one query. Nested
+relations cost one query per relation per level. A query only splits when the keys do not fit in one
+chunk (at most 500 keys for a belongs-to, 50 parents for a has-many, fewer when a policy scope adds many
+values of its own, so a query stays under the database's bind-parameter limit). Hidden fields and the has-many cap (`MAX_PAGE_SIZE` records per parent, by id) apply
+as before. When a policy refuses one related record, that record is `null` with its own error and its
+siblings are unaffected.
+
+Each root field has its own loaders, and they keep nothing after the field is done. A later root field
+in the same mutation reads what the earlier ones wrote. Relation loads still run one at a time within
+a request, using one extra connection.
+
 ### Limits
 
 | Limit | Setting | Default | What happens past it |
@@ -129,7 +142,8 @@ query would refuse.
 | Relation loads per request | `GRAPHQL_MAX_RELATION_LOADS` | 2000 | Further relation fields resolve to `null`, with a `bad_request` error |
 
 The limits bound the shape of a query. They are not a cost model: a query within them can still ask
-for 2000 relation loads. Pagination caps (`MAX_PAGE_SIZE`) apply per list.
+for 2000 relation loads. `GRAPHQL_MAX_RELATION_LOADS` counts relation fields resolved, not queries run,
+so batching does not change what it counts. Pagination caps (`MAX_PAGE_SIZE`) apply per list.
 
 ### What the GraphQL door does not do
 

@@ -49,6 +49,12 @@ signs a `PutObject` URL with that `Content-Length`, the content type and the ACL
 link signs: set `private` on Spaces, leave it unset on AWS (with Object Ownership set to bucket
 owner enforced, ACLs are refused) and R2 (no ACLs).
 
+`public_endpoint` is the address links point at, when whoever follows them reaches the server
+differently from the app (a browser on the host and `http://localhost:8333`, the app inside a
+Compose network and `http://s3:8333`). Links are signed for it; every other request goes to `endpoint`.
+Plain http to a host other than this machine is refused for both unless `allow_http=True`, which
+`bast.storage.disks` sets only for STORAGE_ALLOW_HTTP_ENDPOINT (itself refused without DEBUG).
+
 Links carry their signature in the query string: treat them as secrets (access logs record them) and
 keep lifetimes short.
 
@@ -69,6 +75,7 @@ import re
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final
+from urllib.parse import urlsplit
 
 from bast.errors import ConfigurationError
 from bast._net import is_safe_endpoint
@@ -216,6 +223,8 @@ class S3Disk:
         timeout: float = 30.0,
         acl: str | None = None,
         presigned_post: bool = True,
+        public_endpoint: str | None = None,
+        allow_http: bool = False,
     ) -> None:
         _require_aiobotocore()
         if not bucket:
@@ -224,10 +233,22 @@ class S3Disk:
             raise ConfigurationError(
                 f"The s3 disk {name!r} needs both a key and a secret (or neither, to use AWS's credential chain)"
             )
-        if endpoint is not None and not is_safe_endpoint(endpoint):
-            raise ConfigurationError(
-                f"The option 'endpoint' of s3 disk {name!r} must be an https URL "
-                "(plain http only to localhost, 127.0.0.1 or ::1): credentials would travel in the clear"
+        plain_http = False
+        for option, url in (("endpoint", endpoint), ("public_endpoint", public_endpoint)):
+            if url is None or is_safe_endpoint(url):
+                continue
+            if not allow_http or urlsplit(url.strip()).scheme.lower() != "http":
+                raise ConfigurationError(
+                    f"The option {option!r} of s3 disk {name!r} must be an https URL "
+                    "(plain http only to localhost, 127.0.0.1 or ::1): credentials would travel in the clear"
+                    + ("" if allow_http else " (in development, STORAGE_ALLOW_HTTP_ENDPOINT=true with DEBUG=true allows plain http)")
+                )
+            plain_http = True
+        if plain_http:
+            logger.warning(
+                "The s3 disk %r uses a plain-http endpoint (STORAGE_ALLOW_HTTP_ENDPOINT, development only): "
+                "its traffic is not encrypted",
+                name,
             )
         if not timeout > 0:
             raise ConfigurationError(f"The option 'timeout' of s3 disk {name!r} must be positive")
@@ -240,12 +261,15 @@ class S3Disk:
         self._bucket = bucket
         self._acl = acl
         self._presigned_post = presigned_post
+        self._public_endpoint = public_endpoint
         self._settings: dict[str, Any] = {
             "region": region, "endpoint": endpoint, "key": key, "secret": secret, "token": token,
             "path_style": path_style, "profile": profile, "timeout": timeout,
         }
         self._client: Any = None
         self._context: Any = None
+        self._link_client: Any = None  # presigns for `public_endpoint`; never makes a request
+        self._link_context: Any = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._lock: asyncio.Lock | None = None
         self._closed = False
@@ -265,7 +289,7 @@ class S3Disk:
         self._check_open()
         loop = asyncio.get_running_loop()
         if self._loop is not loop:
-            self._client = self._context = None  # another loop's connections are not ours to use
+            self._client = self._context = self._link_client = self._link_context = None  # another loop's connections are not ours to use
             self._lock = asyncio.Lock()
             self._loop = loop
         assert self._lock is not None
@@ -285,22 +309,48 @@ class S3Disk:
                 self._context, self._client = context, client
             return self._client
 
+    async def _link_client_for_this_loop(self) -> Any:
+        """The client that signs links: the one that serves requests, or (with a `public_endpoint`) one for that address."""
+        client = await self._client_for_this_loop()
+        if self._public_endpoint is None:
+            return client
+        assert self._lock is not None
+        async with self._lock:
+            self._check_open()
+            if self._link_client is None:
+                failure: str | None = None
+                context: Any = None
+                link_client: Any = None
+                try:
+                    link_settings: dict[str, Any] = {**self._settings, "endpoint": self._public_endpoint}
+                    context = _create_client(**link_settings)
+                    link_client = await context.__aenter__()
+                except _failure_types() as error:
+                    failure = type(error).__name__
+                if failure is not None:
+                    raise ConfigurationError(f"The s3 disk {self.name!r} could not be set up ({failure})")
+                self._link_context, self._link_client = context, link_client
+            return self._link_client
+
     async def close(self) -> None:
         """Close the client; from then on every use is a RuntimeError (no client is made again)."""
         self._closed = True
         if self._loop is not asyncio.get_running_loop() or self._lock is None:
-            self._client = self._context = None  # its loop is not this one (and may be closed)
+            self._client = self._context = self._link_client = self._link_context = None  # its loop is not this one (and may be closed)
             return
         async with self._lock:  # not while a client is being made
-            context, self._client, self._context = self._context, None, None
-            if context is not None:
-                with contextlib.suppress(Exception):
-                    await context.__aexit__(None, None, None)
+            contexts = [self._context, self._link_context]
+            self._client = self._context = self._link_client = self._link_context = None
+            for context in contexts:
+                if context is not None:
+                    with contextlib.suppress(Exception):
+                        await context.__aexit__(None, None, None)
 
-    async def _run[T](self, path: str, work: Callable[[Any], Awaitable[T]]) -> T:
+    async def _run[T](self, path: str, work: Callable[[Any], Awaitable[T]], *, links: bool = False) -> T:
         """Run `work(client)`; a failure is re-raised as `_translate` makes it, outside the `except`
-        block so the provider's exception (which can hold URLs) is neither chained nor in the context."""
-        client = await self._client_for_this_loop()
+        block so the provider's exception (which can hold URLs) is neither chained nor in the context.
+        `links` runs it on the client that signs links (see `public_endpoint`)."""
+        client = await (self._link_client_for_this_loop() if links else self._client_for_this_loop())
         failure: OSError | None = None
         try:
             return await work(client)
@@ -477,6 +527,7 @@ class S3Disk:
             lambda client: client.generate_presigned_url(
                 "get_object", Params=params, ExpiresIn=_seconds(expires_in)
             ),
+            links=True,
         )
         return str(url)
 
@@ -508,6 +559,7 @@ class S3Disk:
         url = await self._run(
             key,
             lambda client: client.generate_presigned_url("put_object", Params=params, ExpiresIn=_seconds(expires_in)),
+            links=True,
         )
         return UploadLink(url=str(url), method="PUT", headers=headers, fields={}, expires_at=expires_at)
 
@@ -526,6 +578,7 @@ class S3Disk:
             lambda client: client.generate_presigned_post(
                 Bucket=self._bucket, Key=key, Fields=dict(fields), Conditions=conditions, ExpiresIn=_seconds(expires_in)
             ),
+            links=True,
         )
         return UploadLink(
             url=str(signed["url"]),

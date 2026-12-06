@@ -665,3 +665,52 @@ def test_upload_setting_defaults() -> None:
 def test_startup_accepts_upload_setting_bounds(tmp_path: Path) -> None:
     build(storage_root=str(tmp_path), upload_reference_lifetime=60)
     build(storage_root=str(tmp_path), upload_reference_lifetime=604800, request_upload_max_bytes=1)
+
+
+# --- plain-http endpoints in debug, and the link endpoint ---------------------------------------------
+
+
+S3_HTTP = {"s3": {"driver": "s3", "bucket": "assets", "endpoint": "http://s3:8333", "key": ACCESS_KEY, "secret": SECRET}}
+
+
+def test_http_endpoint_to_another_host_is_refused_by_default(tmp_path: Path) -> None:
+    needs_s3()
+    with pytest.raises(ConfigurationError, match="endpoint"):
+        build(S3_HTTP, storage_disk="s3", storage_root=str(tmp_path))
+    with pytest.raises(ConfigurationError, match="SPACES_ENDPOINT"):
+        build(storage_disk="spaces", storage_root=str(tmp_path), spaces_endpoint="http://s3:8333", debug=True, **SPACES)
+
+
+def test_http_endpoint_allowed_in_debug_with_the_setting(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    needs_s3()
+    from bast.storage.s3 import S3Disk
+
+    with caplog.at_level(logging.WARNING, logger="bast.storage"):
+        disks = build(S3_HTTP, storage_disk="s3", storage_root=str(tmp_path), debug=True, storage_allow_http_endpoint=True)
+    assert isinstance(inner(disks.get()), S3Disk)
+    warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "'s3'" in warnings[0].getMessage() and "s3:8333" not in warnings[0].getMessage()
+    assert SECRET not in caplog.text and ACCESS_KEY not in caplog.text
+
+
+def test_spaces_http_endpoint_allowed_in_debug(tmp_path: Path) -> None:
+    needs_s3()
+    disks = build(
+        storage_disk="spaces", storage_root=str(tmp_path), spaces_endpoint="http://s3:8333",
+        spaces_public_endpoint="http://localhost:8333", spaces_path_style=True,
+        debug=True, storage_allow_http_endpoint=True, **SPACES,
+    )
+    assert inner(disks.get())._settings["endpoint"] == "http://s3:8333"  # pyright: ignore[reportPrivateUsage]
+    assert inner(disks.get())._public_endpoint == "http://localhost:8333"  # pyright: ignore[reportPrivateUsage]
+
+
+def test_public_endpoint_obeys_the_same_rule(tmp_path: Path) -> None:
+    needs_s3()
+    config = {"s3": {**S3_HTTP["s3"], "endpoint": "https://s3.example", "public_endpoint": "http://cdn.example"}}
+    with pytest.raises(ConfigurationError, match="public_endpoint"):
+        build(config, storage_disk="s3", storage_root=str(tmp_path))
+    built = build(config, storage_disk="s3", storage_root=str(tmp_path), debug=True, storage_allow_http_endpoint=True)
+    assert inner(built.get())._public_endpoint == "http://cdn.example"  # pyright: ignore[reportPrivateUsage]
+    with pytest.raises(ConfigurationError, match="SPACES_PUBLIC_ENDPOINT"):
+        build(storage_disk="spaces", storage_root=str(tmp_path), spaces_public_endpoint="http://cdn.example", **SPACES)

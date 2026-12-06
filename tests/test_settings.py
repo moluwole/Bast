@@ -151,3 +151,11 @@ def test_trusted_proxies(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TRUSTED_PROXIES", "nonsense")
     with pytest.raises(ValidationError, match="nonsense"):
         Settings()
+
+
+def test_allow_http_without_debug_is_refused() -> None:
+    with pytest.raises(ValidationError) as info:
+        Settings(storage_allow_http_endpoint=True, debug=False)
+    assert "STORAGE_ALLOW_HTTP_ENDPOINT" in str(info.value) and "DEBUG" in str(info.value)
+    assert Settings(storage_allow_http_endpoint=True, debug=True).storage_allow_http_endpoint is True
+    assert Settings().storage_allow_http_endpoint is False and Settings().spaces_public_endpoint is None

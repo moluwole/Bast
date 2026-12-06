@@ -6,7 +6,7 @@ import json
 import math
 from typing import Annotated, Final, Literal, cast
 
-from pydantic import AfterValidator, BeforeValidator, Field, SecretStr
+from pydantic import AfterValidator, BeforeValidator, Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from bast._client import parse_trusted
@@ -172,6 +172,12 @@ class Settings(BaseSettings):
     spaces_endpoint: str | None = None
     spaces_path_style: bool = False
     """Put the bucket in the URL path (`SPACES_ENDPOINT` pointing at MinIO without MINIO_DOMAIN) rather than the host name."""
+    spaces_public_endpoint: str | None = None
+    """Where presigned links point, when a browser reaches the storage server differently from the app
+    (`http://localhost:8333` for a server the app reaches as `http://s3:8333`). Unset, links use `SPACES_ENDPOINT`."""
+    storage_allow_http_endpoint: bool = False
+    """Accept plain-http S3 endpoints to hosts other than this machine, for a storage server in a local
+    Compose network. Honoured only with `DEBUG=true`: set without it, startup refuses (credentials would travel in the clear)."""
     upload_max_bytes: int = 10 * 1024 * 1024
     """The largest file an upload may be (10 MB)."""
     request_upload_max_bytes: int = 10 * 1024 * 1024
@@ -206,6 +212,15 @@ class Settings(BaseSettings):
     rate_limit_fail: Literal["open", "closed"] = "open"
     """What a limit does when the store cannot be reached (`RATE_LIMIT_FAIL`): let the call through (open) or refuse it
     (closed). A limit that sets its own `fail` keeps it; the built-in auth limits fail closed."""
+
+    @model_validator(mode="after")
+    def _http_endpoint_only_in_debug(self) -> "Settings":
+        if self.storage_allow_http_endpoint and not self.debug:
+            raise ValueError(
+                "STORAGE_ALLOW_HTTP_ENDPOINT=true is only for development: set DEBUG=true as well, or remove "
+                "STORAGE_ALLOW_HTTP_ENDPOINT (production S3 endpoints must be https)"
+            )
+        return self
 
     @property
     def graphql_ide_enabled(self) -> bool:

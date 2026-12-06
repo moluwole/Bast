@@ -15,8 +15,8 @@ the app for migrations):
    `action_middleware` are read the same way, each independently: the given list (`[]` is none),
    else the same name in the config package's `app.py` (nothing when features were given in code
    without a `config_package`). The settings then become the process-wide settings, and the CORS
-   settings are checked (`bast.cors`): a bad `CORS_ALLOWED_ORIGINS` entry is a `ConfigurationError`
-   before anything is imported.
+   and CSRF settings are checked (`bast.cors`, `bast.csrf`): a bad `CORS_ALLOWED_ORIGINS` or
+   `CSRF_TRUSTED_ORIGINS` entry is a `ConfigurationError` before anything is imported.
 3. The enabled modules' packages are imported (`bast.auth` registers the built-in account models,
    actions and policies), then every module in `modules`; a package is imported with all its
    submodules. Importing registers models, actions, policies and event handlers.
@@ -42,7 +42,13 @@ the app for migrations):
    app's, run by every door around each action it runs. With CORS on (`CORS_ALLOWED_ORIGINS` set),
    `bast.cors.CorsLayer` is the first feature middleware, so the outermost of all: it answers
    preflights (which reach no other middleware) and adds the CORS headers to every response, errors
-   included, on every door but `/mcp`. With it off there is no CORS entry.
+   included, on every door but `/mcp`. With it off there is no CORS entry. The cross-site guard
+   (`bast.csrf.CrossSiteGuard`, on unless `CSRF_PROTECTION=false`) is the last, innermost, feature
+   middleware, after the modules' own (so observability measures a refusal and gives it a request
+   id) and outside the app's, scoped with `doors=` to the REST, GraphQL and storage doors the app
+   serves: it refuses state-changing requests a browser marks as sent from another site, before
+   any action runs. `/mcp` (its own Origin check), `/health` and routes outside the doors are not
+   guarded. A refusal still gets CORS headers for an allowed origin.
 
 On startup the modules' lifespans (`Hooks.lifespans`) are entered; on shutdown they are exited (last
 first), then the modules' shutdown callbacks run (last registered first), then the database
@@ -56,7 +62,8 @@ import pkgutil
 import sys
 from collections.abc import AsyncGenerator, Iterable, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
-from typing import TYPE_CHECKING, cast
+from dataclasses import replace
+from typing import TYPE_CHECKING, Final, cast
 
 import strawberry
 from starlette.applications import Starlette
@@ -68,13 +75,14 @@ from starlette.routing import BaseRoute, Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from bast import actions, policies
-from bast.actions import ActionSpec, runs_with
+from bast.actions import ActionSpec, ensure_input_complete, runs_with
 from bast.config import find_features, find_middleware
 from bast.cors import CorsLayer, cors_config
+from bast.csrf import CrossSiteGuard, csrf_config
 from bast.doors import served
 from bast.errors import ConfigurationError
 from bast.graphql import PATH as GRAPHQL_PATH
-from bast.graphql import GraphQLApp, build_schema
+from bast.graphql import GraphQLApp, build_schema, uploads_served
 from bast.hooks import CallerStep
 from bast.middleware import Middleware, request_middleware, wrap
 from bast.middleware import action_middleware as _action_middleware
@@ -124,8 +132,8 @@ class Bast:
     came from, or the one given; None when the features were given in code without one, and then
     no schedule is read."""
     middleware: tuple[Middleware, ...]
-    """The request middleware, outermost first: the features' (`Hooks.middleware`, CORS first when on), then
-    the app's."""
+    """The request middleware, outermost first: the features' (`Hooks.middleware`: CORS first when on, then the
+    modules' own, then the cross-site guard unless `CSRF_PROTECTION=false`), then the app's."""
 
     def __init__(
         self,
@@ -157,6 +165,7 @@ class Bast:
         self._action_entries = _action_middleware(action_middleware or ())
         configure_settings(self.settings)
         cors = cors_config(self.settings)  # a bad CORS_ALLOWED_ORIGINS entry fails here, before any import
+        csrf = csrf_config(self.settings, cors)  # and a bad CSRF_TRUSTED_ORIGINS entry
         self._database: Database | None = None
 
         import_packages(self.features)
@@ -168,6 +177,8 @@ class Bast:
             _refuse_models()
 
         runnable = [spec for spec in actions.registry.values() if runs_with(spec, self.features)]
+        for spec in runnable:  # a forward reference that never resolves: refused now, not a 500 on every call
+            ensure_input_complete(spec)
         policies.ensure_registered(spec.policy for spec in runnable)
         self.specs = served(runnable, self.features)
         # Route and name clashes are configuration errors too, raised before any side effect.
@@ -179,6 +190,18 @@ class Bast:
         routes = self._routes()
 
         self._hooks = install_modules(self.features, self)
+        if csrf is not None:
+            # The cross-site guard covers the doors a browser page could spend ambient trust on (REST, GraphQL,
+            # storage's signed links); /mcp has its own Origin check, and /health and routes outside the doors
+            # (an OAuth token endpoint, say) are left alone. It is the innermost feature middleware, so the modules'
+            # own (observability's request id, span and duration) see a refusal; CORS, outermost, still puts its
+            # headers on it. The app's own middleware sits inside it and never sees a refused request.
+            # A credential header carries a request past the guard only when a caller step checks it: in an app
+            # with none (the kernel alone), a junk bearer token after an approved preflight would otherwise do.
+            # Known only now, once the features have installed their caller steps.
+            csrf = replace(csrf, exempt_credentials=bool(self._hooks.callers))
+            guarded = served_doors & _GUARDED_DOORS
+            self._hooks.middleware = (*self._hooks.middleware, Middleware(CrossSiteGuard, doors=guarded, config=csrf))
         if cors is not None:
             # CORS goes first, outermost, so a preflight is answered before any other middleware sees it
             # and every response gets its headers. Observability's request middleware sits inside it, so a
@@ -224,7 +247,11 @@ class Bast:
         return [
             Route("/health", _health, methods=["GET"]),
             *build_routes(self.specs, self.settings),
-            Route(GRAPHQL_PATH, GraphQLApp(self.graphql_schema, self.settings), methods=graphql_methods),
+            Route(
+                GRAPHQL_PATH,
+                GraphQLApp(self.graphql_schema, self.settings, uploads=uploads_served(self.specs, self.features)),
+                methods=graphql_methods,
+            ),
         ]
 
     @asynccontextmanager
@@ -255,6 +282,10 @@ class Bast:
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         await self._asgi(scope, receive, send)
+
+
+_GUARDED_DOORS: Final = frozenset({"rest", "graphql", "storage"})
+"""The doors the cross-site guard (`bast.csrf`) covers, when the app serves them."""
 
 
 def _served_doors(features: frozenset[str]) -> frozenset[str]:

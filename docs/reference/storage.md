@@ -10,6 +10,10 @@ Import these from `bast.storage` (the `storage` feature).
 
 ::: bast.storage.base.UploadLink
 
+::: bast.uploads.upload.Upload
+
+::: bast.uploads.upload.Accept
+
 ::: bast.storage.paths.clean_path
 
 ::: bast.storage.disks.close

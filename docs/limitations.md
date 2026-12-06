@@ -18,10 +18,13 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
 - GraphQL requests are bounded by depth (10, `GRAPHQL_MAX_DEPTH`), by root fields per operation (20,
   aliases and root fragments included; `GRAPHQL_MAX_ROOT_FIELDS`), by relation loads per request (2000,
   past which relation fields fail with `bad_request`; `GRAPHQL_MAX_RELATION_LOADS`) and by the has-many
-  cap (100 records). There is no finer cost analysis, and a query's root fields still run concurrently,
-  so a wide query can use many connections at once.
-- The GraphQL door takes `POST` with a JSON body only: no `GET` queries, no batching, no multipart
-  uploads, and no subscriptions or WebSockets. Introspection is always on and cannot be turned off from
+  cap (100 records per parent). Relation fields are loaded in batches (one query per relation per
+  level within a root field), but the relation-load limit still counts relation fields, not queries.
+  There is no finer cost analysis, and a query's root fields still run concurrently, so a wide query
+  can use many connections at once.
+- The GraphQL door takes `POST` with a JSON body only, and also multipart (the GraphQL multipart
+  request spec) when the `storage` feature is on and an action takes an `Upload`: no `GET` queries, no
+  batching, and no subscriptions or WebSockets. Introspection is always on and cannot be turned off from
   settings. GraphiQL is served at `GET /graphql` only when `GRAPHQL_IDE` is on, which by default means
   when `DEBUG` is on.
 - GraphQL answers `200` even when a field fails. The errors are in the response body
@@ -35,12 +38,17 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
   keep the field as `JSON`, and so does the field closing a cycle of required object fields (such
   as `next: "Chain"` on `Chain`, which GraphQL cannot type): its value is written with REST keys.
   A string forward reference is resolved when the schema is built, as Pydantic resolves it at the
-  model's first validation (rebuilding the model). If any of a model's references cannot be
-  resolved, all of its references not resolved yet stay `JSON` (Pydantic cannot validate that model
-  either). A model defined in a function that names a local class defined after it stays `JSON`
-  for that field, unless a class of that name exists at module level, which is then used.
-- Has-many relation fields load parent by parent (there is no dataloader). The relation-load limit
-  bounds the cost, and nothing finer does.
+  model's first validation (rebuilding the model). A reference that cannot be resolved (or names a
+  class Pydantic cannot validate) stops the app at startup with a `ConfigurationError` naming the
+  action, the class that holds the reference and the missing name (or why Pydantic cannot validate the class it names). This covers a model, `TypedDict` or
+  dataclass nested in the input, and a model defined in a function that names a local class defined
+  after it, unless a class of that name exists at module level, which is then used. An action the app
+  does not run (its feature is off) is not checked, and neither is an action defined in a module
+  imported after `Bast(...)` is built: the check runs once, over the actions registered by then, so import
+  every module that defines actions before (or through) `Bast(...)`, as the `modules=` argument does. A schema built directly (`build_schema`) still
+  types such a reference `JSON`.
+- The relation-load limit counts relation fields resolved, not queries, and there is no finer cost
+  analysis.
 
 ## Data and databases
 
@@ -66,7 +74,10 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
 - A policy sees the first record parameter only. Further record parameters are scoped and
   organization-filtered, but not policy-checked.
 - Events are in process and at most once: a crash between the commit and the dispatch loses them, and a
-  failing handler is logged and swallowed.
+  failing handler is logged and swallowed. A handler registered with `queued=True` runs as a job when
+  `jobs` is on, but the event is still lost if the process crashes after the commit and before the queue
+  write (there is no outbox), queued handlers have no ordering, and a hand-built
+  `dispatch([(name, payload)])` does not reach them ([durable handlers](features/events.md#durable-handlers)).
 
 ## Auth
 
@@ -79,7 +90,11 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
   [the built-in auth limits](features/rate-limiting.md#the-built-in-auth-limits)). Counting only failed
   attempts is planned.
 - No cookies or sessions, no OAuth or single sign-on, no multi-factor
-  authentication. See [Not in Bast yet](project/not-yet.md).
+  authentication. See [Not in Bast yet](project/not-yet.md). A cross-site guard, on by default, refuses
+  state-changing requests a browser marks as sent from another origin, a sibling subdomain included
+  ([CSRF](how-to/csrf.md)). It covers `/api`, every path under `/api/` (a feature module's route there
+  included), `/graphql` and, with `storage`, every path under `/storage/`. It does not cover any other path: not `/mcp`
+  (which has its own `Origin` check), not `/health`, and not a route a feature module adds elsewhere.
 - Replacing a leaked `APP_KEY` refuses every access token it signed (clients refresh). A planned rotation does not: see [Rotating `APP_KEY`](deployment/configuration.md#rotating-app_key).
 - Email verification has its own limits (access tokens and API keys are not re-checked, rare deadlocks
   under concurrent confirms): see [Email verification](features/auth.md#email-verification) and the
@@ -118,6 +133,15 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
 
 - Storage links are secrets that access logs record, and local upload links can be reused until they
   expire: see [Storage](features/storage.md).
+- Files sent to an action ([Uploads in actions](features/storage.md#uploads-in-actions)):
+    - No resumable or chunked uploads. A file sent inside the request is capped, with the rest of the
+      request, at `REQUEST_UPLOAD_MAX_BYTES` (10 MB); larger files go by upload link.
+    - MCP tools take upload references only: no file bytes (no base64 in tool arguments).
+    - An upload reference can be used again until it expires (`UPLOAD_REFERENCE_LIFETIME`, 24 hours by
+      default). There is no record of spent references.
+    - Files uploaded by link and never used are not cleaned up: leave them to a bucket lifecycle rule.
+    - `REQUEST_UPLOAD_MAX_BYTES` caps bodies only on REST routes whose action takes an `Upload`, and
+      multipart GraphQL requests. Other JSON bodies have no cap of Bast's own.
 - Disks come from `config/storage.py` with two drivers, `local` and `s3`. There is no way to register a
   disk of your own ([extension points](architecture/extension-points.md#custom-disks)).
 - A disk you create yourself does not get the per-organization `org-<id>/` prefix. `disk(unscoped=True)`
@@ -135,7 +159,8 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
 - With no peer address (a server on a unix socket behind a proxy), every client counts as one address and a
   per-address limit applies site-wide. Connect the proxy over TCP.
 - The Redis key prefix of the rate limiter is fixed (`bast:rl:`): give each app its own Redis database.
-- CORS is built in and closed by default ([how](how-to/cors.md)). Action middleware cannot use the
+- CORS is built in and closed by default ([how](how-to/cors.md)). The cross-site guard is built in and on
+  by default ([how](how-to/csrf.md)). Action middleware cannot use the
   database, does not run for jobs, and cannot change an action's input or result.
 - Bast sets no limit on the size of a request body, and none on how long a request action may run. The
   body of a `POST` or `PATCH` is read in full before the caller is resolved, so an unauthenticated

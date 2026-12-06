@@ -15,6 +15,85 @@ the [quickstart](docs/quickstart.md) shows.
 
 ## Unreleased
 
+### File uploads for actions: a `storage` extra, a 415 and two settings
+
+**Likelihood of impact: low.** Actions can now take files: a parameter typed `Upload`, sent by upload
+link reference or inside a multipart request. See
+[Uploads in actions](docs/features/storage.md#uploads-in-actions). Three things change for existing
+apps:
+
+- **A new `storage` extra.** Multipart uploads need `python-multipart` 0.0.31 or later, which comes
+  with `pip install "Bast[storage]"`. Earlier versions have published denial-of-service advisories
+  (unbounded part headers, large preambles), and the parser runs before the caller is checked, so if
+  your own lock file pins an older one, upgrade it. `Bast[s3]` now includes it, and so does `Bast[all]`. An app with the
+  `storage` feature on that serves an action taking an `Upload` refuses to start without it, with a
+  `ConfigurationError` naming `Bast[storage]`. **If none of your actions takes an `Upload`, there is
+  nothing to do.**
+- **A multipart body sent to a REST route whose action takes no `Upload` is now `415`**
+  (`unsupported_media_type`: `This action does not accept a body of this content type`). It was `422`
+  (`validation_error`: `The request body is not valid JSON`). A client that checks for `422` there
+  should check for `415`. Other bodies that are not JSON are still `422` on those routes. The caller
+  is still checked first, so a caller who is refused (credentials that are not valid: `401`) gets the
+  same answer as before.
+- **Two new settings**, both checked at start-up when `storage` is on:
+    - `REQUEST_UPLOAD_MAX_BYTES` (default `10485760`, 10 MB): the largest request body on a REST route
+      whose action takes an `Upload`, JSON or multipart, and the largest multipart GraphQL request.
+      Must be above zero.
+    - `UPLOAD_REFERENCE_LIFETIME` (default `86400`, 24 hours): seconds an upload reference stays valid,
+      from `60` to `604800`.
+
+  `UPLOAD_MAX_BYTES` keeps its meaning: the ceiling of `upload_link(max_bytes=...)`.
+
+`UploadLink` has a new field, `reference` (`None` unless the link was made by a caller in its
+organization, with a usable `APP_KEY`). Code that builds an `UploadLink` itself, or compares one
+field by field, sees it.
+
+### Cross-site requests without credentials are refused
+
+**Likelihood of impact: medium.** A cross-site guard is now on by default. It refuses a state-changing
+request (any method but `GET`, `HEAD` and `OPTIONS`) to `/api`, any path under `/api/`, `/graphql` or
+(with `storage`) any path under `/storage/` that a browser marks as sent from another origin, including
+a sibling subdomain of the same site, and that carries neither a bearer token (`Authorization: Bearer`)
+nor an API key (`X-API-Key`). HTTP authentication a browser adds by itself (`Authorization: Basic`,
+`Digest`, `Negotiate` or `NTLM`) does not exempt a request, and in an app with no caller steps (no `auth`
+feature, no caller step of your own) nothing does.
+Before, such a request reached the action: a plain HTML form on another origin that posts to a public
+action, or a `fetch` with `mode: "no-cors"`. It now gets a `403` with the message
+`Cross-site request refused`, and no action runs.
+
+Servers, CLIs, AI clients and callers that send a bearer token or an API key are unaffected, and so are
+pages on the app's own origin with `APP_URL` set to that origin (an older browser that sends no
+`Sec-Fetch-Site` relies on `APP_URL`). `/mcp`, `/health` and paths outside those above are not guarded.
+A page on an origin listed in `CORS_ALLOWED_ORIGINS` (as an exact origin or a pattern, not `*`) or on
+`APP_URL`'s origin is trusted.
+
+- **A sibling subdomain posts to your app:** an HTML form at `https://www.example.com` that posts to a
+  public action at `https://api.example.com` needs no CORS, so it worked before. The browser marks it
+  `same-site`, and it is now refused. List its origin: `CSRF_TRUSTED_ORIGINS=https://www.example.com`.
+- **A partner site's pages call your public actions without credentials:** list its origin in
+  `CSRF_TRUSTED_ORIGINS`, such as `CSRF_TRUSTED_ORIGINS=https://partner.example.com`.
+- **You use `CORS_ALLOWED_ORIGINS=*` with a browser front end:** a lone `*` trusts no origin. A front end
+  on another origin that calls a public action without a token (sign-in, registration, password reset)
+  now gets a `403`, and so does its browser upload to a signed storage link (a `PUT`). Fix it by listing
+  the front end's origin in `CORS_ALLOWED_ORIGINS` or in `CSRF_TRUSTED_ORIGINS`, such as
+  `CSRF_TRUSTED_ORIGINS=https://app.example.com`.
+- **To keep the old behaviour:** set `CSRF_PROTECTION=false`.
+
+See [Refuse cross-site requests (CSRF)](docs/how-to/csrf.md).
+
+### An action input with an unresolvable forward reference stops startup
+
+**Likelihood of impact: low.** `Bast(...)` now refuses to start, with a `ConfigurationError`, when an
+action the app runs has an input model (or a model, `TypedDict` or dataclass nested in it) with a string
+forward reference that cannot be resolved, such as `customer: "Ghost"` when no `Ghost` exists, or a local
+class defined after the model inside a function. The error names the action, the class that holds the
+reference and the missing name. Before, the app started and every call to that action failed with a `500`.
+A forward reference that resolves later in the same module still works, and an action the app does not
+run (its feature is off) is not checked. **If your app still starts after upgrading, there is nothing to do.**
+
+- If the app now refuses to start, define or import the named class at module level in the module that
+  holds the reference. A class defined inside a function after the model cannot be found from the model's annotation.
+
 ### SQLite no longer hands out a deleted row's id again
 
 **Likelihood of impact: low.** On SQLite, Bast tables are now created with `AUTOINCREMENT`, so in a table

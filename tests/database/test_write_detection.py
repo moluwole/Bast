@@ -130,6 +130,8 @@ DIALECT_READS = [
     ("mariadb", "SELECT 1 # delete from t"),
     ("mssql", "SELECT [drop] FROM t"),
     ("mssql", "SELECT CASE WHEN a = 1 THEN 'x' ELSE 'y' END FROM t"),
+    ("postgresql", "SELECT 1 /**/ FROM t"),
+    ("postgresql", 'SELECT "SET_CONFIG" FROM t'),  # a column: quoted, case counts
     ("mssql", "SELECT [a]]b; delete] FROM t"),
     ("mssql", "SELECT 'C:\\' AS p FROM t"),
     ("sqlite", "SELECT [drop], `insert` FROM t"),
@@ -154,6 +156,15 @@ DIALECT_WRITES = [
     ("postgresql", "SELECT 1 /* /* */ ' */ ; DELETE FROM t; --'"),
     ("mssql", "SELECT 1 /* /* */ ' */ DELETE FROM t --'"),
     ("oracle", "SELECT 1 /* /* */ ' */ DELETE FROM t --'"),
+    # `/*/`: PostgreSQL reads a nested opener there (its `*` is not also the start of `*/`).
+    ("postgresql", "SELECT 1 /* /*/ ' */ */ , set_config('default_transaction_read_only','on',false) --'"),
+    ("mssql", "SELECT 1 /* /*/ ' */ */ DELETE FROM t --'"),
+    ("oracle", "SELECT 1 /* /*/ ' */ */ DELETE FROM t --'"),
+    # A quoted function name is the same function.
+    ("postgresql", 'SELECT "set_config"(\'default_transaction_read_only\', \'on\', false)'),
+    ("postgresql", 'SELECT pg_catalog."pg_advisory_lock"(1)'),
+    ("postgresql", 'SELECT U&"set\\005fconfig"(\'x.y\', \'1\', false)'),
+    ("oracle", 'SELECT "set_config"(\'x.y\', \'1\', false)'),
     # Session state that outlives the transaction (a pooled connection's next user gets it):
     ("postgresql", "SELECT set_config('default_transaction_read_only', 'on', false)"),
     ("postgresql", "SELECT pg_advisory_lock(1)"),

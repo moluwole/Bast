@@ -933,4 +933,4 @@ async def test_a_read_only_action_that_catches_its_refused_write_is_still_audite
         )
     assert response.status_code == 200, response.text
     [entry] = await audit_entries("read_only_probe")
-    assert entry.outcome == "succeeded"
+    assert (entry.outcome, entry.error) == ("failed", "ConfigurationError")

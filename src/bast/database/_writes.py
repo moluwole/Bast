@@ -16,13 +16,14 @@ database reads it (where its string literals, quoted identifiers and comments be
   `MERGE`, `TRUNCATE`, `CREATE`, `DROP`, `ALTER`, `GRANT`, `REVOKE`, `INTO`, `EXEC`, `EXECUTE`, or a
   row lock (`FOR UPDATE`, `FOR [KEY] SHARE`, `LOCK IN SHARE MODE`); on PostgreSQL also a function that
   changes the session past the transaction or reaches outside it (`set_config`, session advisory
-  locks, `dblink`, ...: `_POSTGRES_WRITE_WORDS`), which its READ ONLY allows;
+  locks, `dblink`, ...: `_POSTGRES_WRITE_WORDS`, quoted or not), which its READ ONLY allows. A
+  function of the app's own that calls one of them is not seen;
 - and, for a SQLite `PRAGMA`, one that only reads (`table_info(t)`, `user_version` without a value).
 
 So `WITH x AS (INSERT ... RETURNING ...) SELECT ...`, `EXPLAIN ANALYZE DELETE ...`, `SELECT ... INTO`
 and `SELECT 1; CALL p()` are writes, and so is anything else: an empty statement, `SET`, `CALL`,
 `DO`, a literal or comment that never ends, a `/*` inside a block comment (PostgreSQL and SQL Server
-nest them; no reading of the text is taken on trust there). Row locks count as writes because PostgreSQL refuses
+nest them; no reading of the text is taken on trust there), a PostgreSQL `U&"..."` identifier. Row locks count as writes because PostgreSQL refuses
 them in a read-only transaction: every database then behaves the same.
 
 The rules per database: PostgreSQL has dollar quotes and `E'...'` escapes; MySQL and MariaDB have
@@ -208,8 +209,8 @@ def _words(sql: str, rules: _Rules) -> list[str] | None:
                 i += len(live)  # its text is run: read on as SQL (its `*/` is skipped as a sign)
                 continue
             end = sql.find("*/", i + 2)
-            if end < 0 or sql.find("/*", i + 2, end) >= 0:
-                return None  # never ends, or nests (PostgreSQL, SQL Server): not read on trust
+            if end < 0 or sql.find("/*", i + 2, end + 1) >= 0:
+                return None  # never ends, or nests (PostgreSQL, SQL Server; `/*/` too): not read on trust
             i = end + 2
         elif ch == "'" or (ch == '"' and rules.double_quoted_strings):
             escapes = rules.backslash or (
@@ -219,9 +220,16 @@ def _words(sql: str, rules: _Rules) -> list[str] | None:
             if i < 0:
                 return None
         elif ch == '"' or (ch == "`" and rules.backticks):
-            i = _skip_quoted(sql, i + 1, ch, False)
+            start = i + 1
+            i = _skip_quoted(sql, start, ch, False)
             if i < 0:
                 return None
+            if ch == '"' and rules.write_words:
+                if sql[max(0, start - 3) : start - 1].upper() == "U&":
+                    return None  # PostgreSQL's `U&"..."` escapes: any name may hide behind them
+                name = sql[start : i - 1]
+                if name == name.lower() and name.upper() in rules.write_words:
+                    out.append(name.upper())  # `"set_config"(...)` is the same function
         elif ch == "[" and rules.brackets:
             j = i + 1
             while True:

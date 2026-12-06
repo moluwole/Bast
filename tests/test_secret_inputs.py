@@ -2,10 +2,11 @@
 `Secret[...]`) in its input model, and the audit entry's redaction of them."""
 
 import dataclasses
-from typing import Any
+from typing import Any, TypedDict
 
 import pytest
-from pydantic import BaseModel, Secret, SecretBytes, SecretStr
+from pydantic import AliasChoices, AliasPath, BaseModel, Field, Secret, SecretBytes, SecretStr
+from pydantic.dataclasses import dataclass as pydantic_dataclass
 
 from bast import Action, Context, Model, field, policy, run_action
 from bast._context import Actor
@@ -140,3 +141,105 @@ async def test_audit_entry_redacts_secret_str_input() -> None:
     assert entry.outcome == "succeeded"
     assert entry.inputs == {"api_key": REDACTED, "label": "front", "stamp": REDACTED}
     assert "s3cret-value" not in repr(entry) and "odd-name-secret" not in repr(entry)
+
+
+def test_bare_secret_generic_parameter_is_a_secret_name() -> None:
+    class Pin(Action):
+        """Take a generic secret."""
+
+        policy = "secrets.pin"
+
+        async def handle(self, ctx: Context, pin: Secret[int], label: str) -> None:
+            return None
+
+    names = secret_field_names(spec_for(Pin))
+    assert "pin" in names and "label" not in names
+
+
+def test_secret_in_a_dataclass_and_a_typed_dict_is_named() -> None:
+    @pydantic_dataclass
+    class Card:
+        number: SecretStr
+        holder: str
+
+    class Wire(TypedDict):
+        iban: SecretStr
+        memo: str
+
+    class Pay(Action):
+        """Pay with a card or a wire."""
+
+        policy = "secrets.pay"
+
+        async def handle(self, ctx: Context, card: Card, wire: Wire) -> None:
+            return None
+
+    names = secret_field_names(spec_for(Pay))
+    assert {"number", "iban"} <= names
+    assert not {"holder", "memo", "card", "wire"} & names
+
+
+def test_secret_aliases_are_named_in_every_container() -> None:
+    class Nested(BaseModel):
+        tok: SecretStr = Field(validation_alias="apiKey", serialization_alias="sk")
+        deep: SecretStr = Field(validation_alias=AliasPath("outer", "inner"))
+        either: SecretStr = Field(validation_alias=AliasChoices("one", AliasPath("two", "three")))
+
+    @pydantic_dataclass
+    class Boxed:
+        value: SecretStr = Field(validation_alias="boxKey")
+
+    class Alias(Action):
+        """Take aliased secrets."""
+
+        policy = "secrets.alias"
+
+        async def handle(self, ctx: Context, nested: Nested, boxed: Boxed) -> None:
+            return None
+
+    names = secret_field_names(spec_for(Alias))
+    assert {"tok", "apiKey", "sk", "outer", "inner", "one", "two", "three", "value", "boxKey"} <= names
+
+
+async def test_audit_entry_redacts_an_aliased_secret_sent_under_its_alias() -> None:
+    from bast.hooks import AuditRecord, get_hooks, install
+
+    class Nested(BaseModel):
+        tok: SecretStr = Field(validation_alias="apiKey")
+        owner: str
+
+    class Link(Action):
+        """Link with an aliased secret in a nested model."""
+
+        policy = "secrets.link_alias"
+
+        async def handle(self, ctx: Context, item: Nested) -> None:
+            return None
+
+    got: list[AuditRecord] = []
+
+    class Sink:
+        async def record(self, entry: AuditRecord) -> None:
+            got.append(entry)
+
+    policy("secrets.link_alias")(lambda actor, record: True)
+    previous = get_hooks()
+    install(dataclasses.replace(previous, audit=Sink()))
+    try:
+        await run_action(
+            spec_for(Link),
+            {"item": {"apiKey": "alias-secret-value", "owner": "me"}},
+            actor=Actor(type="user", id="1"),
+            organization_id=None,
+            via="internal",
+        )
+    finally:
+        install(previous)
+    [entry] = got
+    assert entry.outcome == "succeeded"
+    assert list(entry.inputs["item"].values()) == [REDACTED, "me"]  # keyed as the pipeline dumps it
+    assert "alias-secret-value" not in repr(entry)
+    # and a raw input still keyed by the alias (as a caller sent it) is redacted too
+    assert redact_secrets(spec_for(Link), {"item": {"apiKey": "x", "owner": "me"}}) == {
+        "item": {"apiKey": REDACTED, "owner": "me"}
+    }

@@ -17,7 +17,7 @@ The kernel imports this module, so it never imports `bast.models` (see `bast._la
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Final, cast
 
-from pydantic.types import _SecretBase  # pyright: ignore[reportPrivateUsage]
+from pydantic import Secret, SecretBytes, SecretStr
 
 from bast._lazy import is_model_class
 
@@ -103,8 +103,10 @@ def hidden_field_names(spec: "ActionSpec") -> frozenset[str]:
 def _is_secret_type(schema: Any, seen: set[int]) -> bool:
     """Whether a field's core schema is, or wraps (list, dict, optional, ...), a pydantic secret.
 
-    `SecretStr` and `SecretBytes` carry their class in an `is-instance` node; a generic
-    `Secret[...]` carries none, but is serialised by pydantic's secret serialiser, which marks it."""
+    `SecretStr`, `SecretBytes` and `Secret` carry their class in an `is-instance` node. A bare
+    `Secret[T]` carries none: its only marker is pydantic's own serialiser function, matched by
+    name (a pydantic internal, pinned by `test_secret_inputs.py`: the bare `Secret[...]` parameter
+    and the `dict[str, Secret[int]]` tests fail loudly if a pydantic upgrade renames it)."""
     if id(schema) in seen:
         return False
     seen.add(id(schema))
@@ -113,7 +115,7 @@ def _is_secret_type(schema: Any, seen: set[int]) -> bool:
         if node.get("type") in _FIELD_CONTAINERS:
             return False
         cls = node.get("cls")
-        if isinstance(cls, type) and issubclass(cls, _SecretBase):
+        if isinstance(cls, type) and issubclass(cls, (Secret, SecretStr, SecretBytes)):
             return True
         if getattr(node.get("function"), "__name__", None) == "_serialize_secret":
             return True
@@ -121,6 +123,26 @@ def _is_secret_type(schema: Any, seen: set[int]) -> bool:
     if isinstance(schema, list | tuple):
         return any(_is_secret_type(item, seen) for item in schema)  # pyright: ignore[reportUnknownVariableType]
     return False
+
+
+def _alias_names(value: Any) -> set[str]:
+    """Every string in an alias: a plain name, an `AliasPath` or the choices of an `AliasChoices`
+    (pydantic stores them as a string, a list or a list of lists; path indexes are not strings)."""
+    if isinstance(value, str):
+        return {value}
+    if isinstance(value, list):
+        names: set[str] = set()
+        for item in cast("list[Any]", value):
+            names |= _alias_names(item)
+        return names
+    return set()
+
+
+def _add_secret_field(entry: Mapping[str, Any], name: str, found: set[str]) -> None:
+    """Add a secret field's name, and every alias it is sent or dumped under: the audited inputs
+    are keyed as the caller sent them, so an aliased secret would otherwise go out in clear."""
+    found.add(name)
+    found |= _alias_names(entry.get("validation_alias")) | _alias_names(entry.get("serialization_alias"))
 
 
 def _secret_fields_in(schema: Any, found: set[str], seen: set[int]) -> None:
@@ -136,12 +158,12 @@ def _secret_fields_in(schema: Any, found: set[str], seen: set[int]) -> None:
         if kind in ("model-fields", "typed-dict") and isinstance(fields, Mapping):
             for name, entry in fields.items():  # pyright: ignore[reportUnknownVariableType]
                 if isinstance(name, str) and _is_secret_type(entry, set()):
-                    found.add(name)
+                    _add_secret_field(cast("Mapping[str, Any]", entry), name, found)
         elif kind == "dataclass-args" and isinstance(fields, list):
             for entry in fields:  # pyright: ignore[reportUnknownVariableType]
                 name = cast("Mapping[str, Any]", entry).get("name") if isinstance(entry, Mapping) else None
                 if isinstance(name, str) and _is_secret_type(entry, set()):
-                    found.add(name)
+                    _add_secret_field(cast("Mapping[str, Any]", entry), name, found)
         for value in node.values():
             _secret_fields_in(value, found, seen)
     elif isinstance(schema, list | tuple):

@@ -123,9 +123,9 @@ async def test_the_job_is_denied_when_the_manager_lost_the_role(
 @pytest.mark.parametrize(
     ("url", "sync"),
     [
-        ("postgresql+asyncpg://u:p@db:5432/ladder", "postgresql+psycopg://u:p@db:5432/ladder"),
+        ("postgresql+asyncpg://u:p@db:5432/ladder", "postgresql+psycopg2://u:p@db:5432/ladder"),
         ("sqlite+aiosqlite:////tmp/ladder.db", "sqlite:////tmp/ladder.db"),
-        ("postgresql+psycopg://u:p@db/ladder", "postgresql+psycopg://u:p@db/ladder"),
+        ("postgresql+psycopg2://u:p@db/ladder", "postgresql+psycopg2://u:p@db/ladder"),
         ("mysql+asyncmy://u:p@db/ladder", "mysql+asyncmy://u:p@db/ladder"),
     ],
 )

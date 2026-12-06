@@ -6,7 +6,7 @@
 (`--pool threads --concurrency 4` for four jobs at a time in one process.) The app is built from
 REDIS_URL and DATABASE_URL only when the worker asks for `celery` (or `notify_customer`): importing
 this module needs no environment. DATABASE_URL may be the async URL the FastAPI app uses; the
-task, sync as Celery tasks typically are, opens it with the sync driver (`sync_url`).
+task, sync as Celery tasks typically are, opens it with the sync driver, psycopg2 (`sync_url`).
 
 Configured as Bast's queue behaves (design 0002 rung 6): JSON messages, `task_acks_late` (at least
 once), `task_track_started` (Bast keeps a running/succeeded status in Redis), results kept 7 days
@@ -55,14 +55,14 @@ MAX_BACKOFF: Final = 3600
 RESULT_EXPIRES: Final = 7 * 24 * 3600
 """Bast's job defaults: `Job.retries`, `Job.backoff`, the runner's MAX_BACKOFF, the status retention."""
 
-_SYNC_DRIVERS: Final = {"postgresql+asyncpg": "postgresql+psycopg", "sqlite+aiosqlite": "sqlite"}
+_SYNC_DRIVERS: Final = {"postgresql+asyncpg": "postgresql+psycopg2", "sqlite+aiosqlite": "sqlite"}
 
 Outcome = tuple[Literal["succeeded", "denied", "failed"], str | None]
 Sessions = sessionmaker[Session]
 
 
 def sync_url(url: str) -> str:
-    """`url` with the sync driver the task uses (asyncpg -> psycopg 3, aiosqlite -> sqlite); other drivers unchanged."""
+    """`url` with the sync driver the task uses (asyncpg -> psycopg2, aiosqlite -> sqlite); other drivers unchanged."""
     parsed = make_url(url)
     driver = _SYNC_DRIVERS.get(parsed.drivername)
     if driver is None:

@@ -41,8 +41,8 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
   resolved, all of its references not resolved yet stay `JSON` (Pydantic cannot validate that model
   either). A model defined in a function that names a local class defined after it stays `JSON`
   for that field, unless a class of that name exists at module level, which is then used.
-- Has-many relation fields load parent by parent (there is no dataloader). The relation-load limit
-  bounds the cost, and nothing finer does.
+- The relation-load limit counts relation fields resolved, not queries, and there is no finer cost
+  analysis.
 
 ## Data and databases
 

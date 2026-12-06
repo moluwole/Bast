@@ -156,7 +156,8 @@ class Settings(BaseSettings):
     graphql_max_connections: int = Field(default=1, ge=1)
     """Most database connections one GraphQL request holds at once (`GRAPHQL_MAX_CONNECTIONS`): root fields
     and relation loads past it wait their turn inside the request. At most `database_pool_size` +
-    `database_max_overflow`, so one request can never take the whole pool."""
+    `database_max_overflow` (refused above it). Keep it below the pool: equal to it, one request can still
+    hold every connection."""
     graphql_ide: Annotated[bool | None, BeforeValidator(_empty_is_unset)] = None
     """Serve GraphiQL at GET /graphql; unset (or empty), it follows `debug`. Read `graphql_ide_enabled`, the
     effective value, rather than this field. Introspection is always on."""
@@ -217,7 +218,7 @@ class Settings(BaseSettings):
         if self.graphql_max_connections > pool:
             raise ValueError(
                 f"GRAPHQL_MAX_CONNECTIONS ({self.graphql_max_connections}) is more than the pool holds "
-                f"(DATABASE_POOL_SIZE + DATABASE_MAX_OVERFLOW = {pool}): one GraphQL request could take every connection"
+                f"(DATABASE_POOL_SIZE + DATABASE_MAX_OVERFLOW = {pool}): one GraphQL request could want more connections than the pool has"
             )
         return self
 

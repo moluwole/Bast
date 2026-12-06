@@ -1058,6 +1058,37 @@ async def test_relation_loads_share_the_request_connection_limit(app: Bast, clie
     assert peak == [1]
 
 
+async def test_relation_batch_takes_a_connection_turn(
+    app: Bast, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A relation batch loads holding one of the request's turns: with one root field (whose own turn is
+    given back before its relations resolve), the turn is taken only while the batch reads."""
+    from bast.models import persistence
+
+    org, auth = await make_member("owner@shop.io")
+    for name in ("Ada", "Bob"):
+        await make_order(org, name=name)
+    contexts: list[Any] = []
+    real_init = graphql_door._RequestContext.__init__  # pyright: ignore[reportPrivateUsage]
+
+    def capture(self: Any, *args: Any, **kwargs: Any) -> None:
+        real_init(self, *args, **kwargs)
+        contexts.append(self)
+
+    held: list[bool] = []
+    real_load = persistence.load_related
+
+    async def spy(records: Any, name: str) -> Any:
+        held.append(contexts[-1].slots.locked())
+        return await real_load(records, name)
+
+    monkeypatch.setattr(graphql_door._RequestContext, "__init__", capture)  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(persistence, "load_related", spy)
+    body = await gql(client, "{ orders { items { customer { name } } } }", auth)
+    assert body.get("errors") is None, body
+    assert held == [True]  # one batch for both orders, read inside a turn
+
+
 @pytest.mark.parametrize("limit", [2, 3])
 async def test_connection_limit_follows_the_setting(
     app: Bast, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, limit: int
@@ -1071,7 +1102,7 @@ async def test_connection_limit_follows_the_setting(
         body = await gql(client, query, auth)
     assert body.get("errors") is None, body
     assert len(body["data"]) == 20
-    assert 1 <= peak[0] <= limit
+    assert peak == [limit]  # the limit is reached and never passed
 
 
 async def test_refused_root_field_releases_its_connection_slot(app: Bast, client: httpx.AsyncClient) -> None:

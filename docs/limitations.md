@@ -18,11 +18,12 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
 - GraphQL requests are bounded by depth (10, `GRAPHQL_MAX_DEPTH`), by root fields per operation (20,
   aliases and root fragments included; `GRAPHQL_MAX_ROOT_FIELDS`), by relation loads per request (2000,
   past which relation fields fail with `bad_request`; `GRAPHQL_MAX_RELATION_LOADS`) and by the has-many
-  cap (100 records per parent). A request holds at most `GRAPHQL_MAX_CONNECTIONS` (1) connections at
-  once: at the default, a query's root fields read one after another, not in parallel. Relation fields are loaded in batches (one query per relation per
-  level within a root field), but the relation-load limit still counts relation fields, not queries.
-  There is no finer cost analysis, and a query's root fields still run concurrently, so a wide query
-  can use many connections at once.
+  cap (100 records per parent). Relation fields are loaded in batches (one query per relation per level
+  within a root field), but the relation-load limit still counts relation fields, not queries. There is
+  no finer cost analysis.
+- A GraphQL request holds at most `GRAPHQL_MAX_CONNECTIONS` (1) database connections at once: root fields
+  and relation loads wait their turn, so a wide query cannot take the pool (while the setting stays below
+  the pool size). At the default, its root fields read one after another rather than in parallel.
 - The GraphQL door takes `POST` with a JSON body only, and also multipart (the GraphQL multipart
   request spec) when the `storage` feature is on and an action takes an `Upload`: no `GET` queries, no
   batching, and no subscriptions or WebSockets. Introspection is always on and cannot be turned off from

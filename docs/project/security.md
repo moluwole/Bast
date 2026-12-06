@@ -65,8 +65,9 @@ These behaviours are built in. They are facts about this version, not settings.
 - **GraphQL is bounded.** Query depth (10), root fields (20) and relation fields (2000) are limited.
   `GRAPHQL_MAX_DEPTH`, `GRAPHQL_MAX_ROOT_FIELDS` and `GRAPHQL_MAX_RELATION_LOADS` set them. One request
   holds at most `GRAPHQL_MAX_CONNECTIONS` (1) database connections at once, so a query with many root
-  fields cannot take the connection pool from other requests. The GraphiQL page is on when `DEBUG` is on, unless
-  `GRAPHQL_IDE=false`, or when `GRAPHQL_IDE=true`; leave both off in production.
+  fields cannot take the connection pool from other requests (keep `GRAPHQL_MAX_CONNECTIONS` below the
+  pool size). The GraphiQL page is on when `DEBUG` is on, unless `GRAPHQL_IDE=false`, or when
+  `GRAPHQL_IDE=true`; leave both off in production.
 
 ## What Bast leaves to you
 

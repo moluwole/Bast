@@ -200,26 +200,39 @@ the door's own cost, not a comparison. On the same connections, in order:
   delivered per second (50 x 1000 / elapsed), and the delay from publish to receipt.
 
 <!-- realtime:start -->
-Run on 2026-12-06 at commit `f840615` with `python -m bench.ladder.realtime --connections 1000 --duration 15
---publishes 50`, on the macOS development machine (10 CPUs), **not in Docker and not on an idle machine: the load
-average was about 58 throughout**, from other work running at the same time. These numbers are a floor, not a
-baseline; raw output in `bench/ladder/results-realtime.json`.
+Run on 2026-12-06 at commit `1cbe2d0` with `python -m bench.ladder.realtime --connections 1000 --duration 15
+--publishes 50 --runs 3`, on the macOS development machine (10 CPUs), **not in Docker and not on an idle machine: the
+load average was 60 to 65 throughout**, from other work running at the same time. These numbers are a floor, not a
+baseline. Each value is the median of 3 runs, each on a fresh server; every run is in
+`bench/ladder/results-realtime.json`.
 
-| phase | measure | result | p50 (ms) | p99 (ms) |
+| phase | measure | median of 3 | p99 (ms) | the 3 runs |
 |---|---|---|---|---|
-| connect | 1000 connections opened and authenticated | 80.8 /s (12.4 s) | 1633 | 3670 |
-| calls | `echo` round trips, 1000 connections | 716.9 /s | 1271 | 2529 |
-| fan-out | 50 publishes x 1000 subscribers | 3685.2 msg/s | 290 | 912 |
+| connect | 1000 connections opened and authenticated | 270.0 /s | 931 | 173.3, 270.0, 356.2 /s |
+| calls | `echo` round trips, 1000 connections, one in flight each | 1300.2 /s | 1311 | 1299.3, 1300.2, 3135.6 /s |
+| fan-out | 50 publishes x 1000 subscribers | 7974.2 msg/s | 590 | 6495.6, 7974.2, 13873.9 msg/s |
+
+Server (Granian's processes together): peak resident memory 247.5 MiB with 1000 connections (median; 233 to 262),
+4.3 CPU seconds per run (median). Unexpected closes: 0 in all three runs.
 <!-- realtime:end -->
 
 What it says, plainly:
 
-- **One process held 1000 connections** and kept answering on all of them; nothing was dropped or closed 1013.
+- **One process held 1000 connections** in every run and kept answering on all of them; none was closed by the
+  server (no `1013`), and every one of the 50,000 pushes per run arrived.
 - **Fan-out is cheaper than calls** per message: a publication is one pipeline run and one encoded frame queued
   to every subscriber, where every call is a pipeline run of its own.
-- **The latencies are the machine's, not the door's.** With the load average near 58 on 10 CPUs, the client, the
-  server and unrelated work queued for CPU. Re-run it on an idle machine, or in the ladder's Docker VM, before
-  reading anything into them; that run will replace this block.
+- **The spread between runs is the machine's.** With the load average above 60 on 10 CPUs, the client, the
+  server and unrelated work queued for CPU (one run answered 2.4 times the calls of the others). Re-run it on an
+  idle machine, or in the ladder's Docker VM, before reading anything into the numbers; that run will replace
+  this block.
+- **How to read it.** The loop is closed: each connection has one call in flight, and the publisher waits for each
+  `tick` to be answered, so the rates are what the server answered at that concurrency, not an offered load it
+  kept up with. `echo` and `tick` touch no database, so this is the door's cheapest path. The server ran the
+  memory broker, one worker, `REALTIME_SEND_QUEUE=4096` (not the default 256, so a burst of ticks never closes a
+  slow reader) and the per-caller and waiting-for-`auth` limits lifted (every socket is one anonymous client on
+  127.0.0.1). Fan-out latency is the receiver's clock minus the sender's, both this machine's. Opening many
+  sockets needs file descriptors: the runner stops with the `ulimit -n` to set if it runs out.
 - Not measured: the Redis broker (every process sees every publication), record pushes (a database re-read per
   receiver group) and many processes. A rung with Redis and several Granian workers is a follow-up.
 

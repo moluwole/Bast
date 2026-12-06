@@ -1,42 +1,132 @@
 {
   "meta": {
-    "date": "2026-12-06T22:29:40+00:00",
-    "commit": "f840615",
+    "date": "2026-12-06T23:03:36+00:00",
+    "commit": "1cbe2d0",
     "machine": "Darwin arm64, 10 CPUs",
     "load_average": [
-      57.97021484375,
-      59.96923828125,
-      63.037109375
+      63.38671875,
+      65.63427734375,
+      61.1025390625
     ],
     "server": "local Granian, 1 worker, memory broker",
     "args": {
       "connections": 1000,
       "duration": 15.0,
       "publishes": 50,
-      "open_concurrency": 200
+      "open_concurrency": 200,
+      "runs": 3
+    },
+    "send_queue": 4096
+  },
+  "median": {
+    "connect": {
+      "connections_per_s": 270.0,
+      "p99_ms": 930.6
+    },
+    "calls": {
+      "calls_per_s": 1300.2,
+      "p99_ms": 1311.3
+    },
+    "fanout": {
+      "delivered_per_s": 7974.2,
+      "p99_ms": 589.9
+    },
+    "unexpected_closes": 0,
+    "server": {
+      "peak_rss_mib": 247.5,
+      "cpu_seconds": 4.3
     }
   },
-  "connect": {
-    "connections": 1000,
-    "seconds": 12.383,
-    "connections_per_s": 80.8,
-    "p50_ms": 1633.08,
-    "p99_ms": 3670.45
-  },
-  "calls": {
-    "calls": 11659,
-    "seconds": 16.264,
-    "calls_per_s": 716.9,
-    "p50_ms": 1271.18,
-    "p99_ms": 2529.41
-  },
-  "fanout": {
-    "publishes": 50,
-    "subscribers": 1000,
-    "delivered": 50000,
-    "seconds": 13.568,
-    "delivered_per_s": 3685.2,
-    "p50_ms": 290.46,
-    "p99_ms": 912.1
-  }
+  "runs": [
+    {
+      "connect": {
+        "connections": 1000,
+        "seconds": 3.704,
+        "connections_per_s": 270.0,
+        "p50_ms": 544.59,
+        "p99_ms": 930.64
+      },
+      "calls": {
+        "calls": 20720,
+        "seconds": 15.936,
+        "calls_per_s": 1300.2,
+        "p50_ms": 728.57,
+        "p99_ms": 1657.39
+      },
+      "fanout": {
+        "publishes": 50,
+        "subscribers": 1000,
+        "delivered": 50000,
+        "seconds": 7.698,
+        "delivered_per_s": 6495.6,
+        "p50_ms": 185.27,
+        "p99_ms": 589.85
+      },
+      "unexpected_closes": 0,
+      "server": {
+        "peak_rss_mib": 247.5,
+        "cpu_seconds": 4.3
+      }
+    },
+    {
+      "connect": {
+        "connections": 1000,
+        "seconds": 5.772,
+        "connections_per_s": 173.3,
+        "p50_ms": 842.44,
+        "p99_ms": 2430.66
+      },
+      "calls": {
+        "calls": 20229,
+        "seconds": 15.569,
+        "calls_per_s": 1299.3,
+        "p50_ms": 717.72,
+        "p99_ms": 1311.26
+      },
+      "fanout": {
+        "publishes": 50,
+        "subscribers": 1000,
+        "delivered": 50000,
+        "seconds": 3.604,
+        "delivered_per_s": 13873.9,
+        "p50_ms": 59.17,
+        "p99_ms": 362.22
+      },
+      "unexpected_closes": 0,
+      "server": {
+        "peak_rss_mib": 233.4,
+        "cpu_seconds": 4.0
+      }
+    },
+    {
+      "connect": {
+        "connections": 1000,
+        "seconds": 2.808,
+        "connections_per_s": 356.2,
+        "p50_ms": 471.91,
+        "p99_ms": 882.88
+      },
+      "calls": {
+        "calls": 47664,
+        "seconds": 15.201,
+        "calls_per_s": 3135.6,
+        "p50_ms": 210.88,
+        "p99_ms": 1156.0
+      },
+      "fanout": {
+        "publishes": 50,
+        "subscribers": 1000,
+        "delivered": 50000,
+        "seconds": 6.27,
+        "delivered_per_s": 7974.2,
+        "p50_ms": 117.08,
+        "p99_ms": 742.72
+      },
+      "unexpected_closes": 0,
+      "server": {
+        "peak_rss_mib": 261.8,
+        "cpu_seconds": 6.2
+      }
+    }
+  ]
 }

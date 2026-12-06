@@ -1,8 +1,8 @@
 # Errors
 
 Every error Bast raises on purpose is a subclass of `BastError`, with a stable `code` and an HTTP
-`status`. Import them from `bast.errors`. `Busy`, `RateLimitUnavailable` and `NotRetryable` are only
-available there. The others are also exported from `bast`.
+`status`. Import them from `bast.errors`. `Busy`, `RateLimitUnavailable`, `TooLarge`,
+`UnsupportedMediaType` and `NotRetryable` are only available there. The others are also exported from `bast`.
 
 Raise one from `handle` to answer a client with that status and code. Anything that is not a `BastError`
 is a `500` with a generic message.
@@ -15,6 +15,8 @@ is a `500` with a generic message.
 | `PolicyDenied` | 403 | `forbidden` | A policy said no, or a user named an organization they are not in. Also the flush checks of [tenant isolation](../architecture/tenant-isolation.md) | No: parked as `denied` |
 | `NotFound` | 404 | `not_found` | The record does not exist, or the caller cannot see it. Also a URL id that is malformed | No: parked as `failed` |
 | `InvalidInput` | 422 | `validation_error` | Input refused: validation, a body that is not a JSON object, an organization header on an app without `organizations`, a database constraint or a bad value | No: parked as `failed` |
+| `TooLarge` | 413 | `too_large` | Bast raises it only in the doors: a request body over `REQUEST_UPLOAD_MAX_BYTES` (a REST route whose action takes an `Upload`, or a multipart GraphQL request). Nothing ran | Yes, if raised by `handle` |
+| `UnsupportedMediaType` | 415 | `unsupported_media_type` | Bast raises it only in the REST door: a body of a content type the action does not take (see [uploads](../features/storage.md#sending-a-file-over-rest)). Nothing ran | Yes, if raised by `handle` |
 | `RateLimited` | 429 | `rate_limited` | The caller is over a [rate limit](../features/rate-limiting.md). Nothing ran | Yes. Jobs are never rate limited, so a job meets it only when its own code raises it |
 | `Busy` | 503 | `busy` | A database lock wait timed out | Yes |
 | `RateLimitUnavailable` | 503 | `busy` | The rate-limit store could not be reached and a limit on the action fails closed. A `Busy`, answered the same way | Yes |

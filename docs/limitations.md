@@ -26,8 +26,9 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
   level within a root field), but the relation-load limit still counts relation fields, not queries.
   There is no finer cost analysis, and a query's root fields still run concurrently, so a wide query
   can use many connections at once.
-- The GraphQL door takes `POST` with a JSON body only: no `GET` queries, no batching, no multipart
-  uploads, and no subscriptions or WebSockets. Introspection is always on and cannot be turned off from
+- The GraphQL door takes `POST` with a JSON body only, and also multipart (the GraphQL multipart
+  request spec) when the `storage` feature is on and an action takes an `Upload`: no `GET` queries, no
+  batching, and no subscriptions or WebSockets. Introspection is always on and cannot be turned off from
   settings. GraphiQL is served at `GET /graphql` only when `GRAPHQL_IDE` is on, which by default means
   when `DEBUG` is on.
 - GraphQL answers `200` even when a field fails. The errors are in the response body
@@ -136,6 +137,15 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
 
 - Storage links are secrets that access logs record, and local upload links can be reused until they
   expire: see [Storage](features/storage.md).
+- Files sent to an action ([Uploads in actions](features/storage.md#uploads-in-actions)):
+    - No resumable or chunked uploads. A file sent inside the request is capped, with the rest of the
+      request, at `REQUEST_UPLOAD_MAX_BYTES` (10 MB); larger files go by upload link.
+    - MCP tools take upload references only: no file bytes (no base64 in tool arguments).
+    - An upload reference can be used again until it expires (`UPLOAD_REFERENCE_LIFETIME`, 24 hours by
+      default). There is no record of spent references.
+    - Files uploaded by link and never used are not cleaned up: leave them to a bucket lifecycle rule.
+    - `REQUEST_UPLOAD_MAX_BYTES` caps bodies only on REST routes whose action takes an `Upload`, and
+      multipart GraphQL requests. Other JSON bodies have no cap of Bast's own.
 - Disks come from `config/storage.py` with two drivers, `local` and `s3`. There is no way to register a
   disk of your own ([extension points](architecture/extension-points.md#custom-disks)).
 - A disk you create yourself does not get the per-organization `org-<id>/` prefix. `disk(unscoped=True)`

@@ -285,25 +285,55 @@ runner printed `--rungs`, `--jobs` and `--stretch`; regenerating it from a JSON 
 
 ## The CI gate
 
-`.github/workflows/bench.yml` runs `--runs 3 --duration 15` (all six rungs, with the Redis container and the job phase) on pull requests that touch `src/bast/**` or `bench/**` and
-fails when, at any rung and endpoint, Bast's median requests/s is more than 10% below `bench/ladder/baseline.json` or its
-median p99 more than 15% above. At rung 6 it also fails when a job throughput (jobs/s) is more than 10% below the baseline. It never fails on Bast against FastAPI (that is the release gate, read from the table
-above). **`baseline.json` was produced on the laptop VM above** (for rungs 1 to 5, identical to the `results.json` of that run), not on a
-GitHub runner. **Its rung 6 entries (the approve row and the jobs/s) come from the separate rung 6 run above**
-(`bench/ladder/results-rung6.json`, 2026-12-06, 5 runs), merged in; the note is in `meta.rung6`. Rungs 1 to 5 are from the earlier run. Absolute numbers differ between the laptop VM and a runner, so it is marked **provisional** (`"provisional": true` in
-its `meta`): `report check` prints each slower number as a `WARNING` line and exits 0, while a broken run (a rung and
-endpoint missing from either side, nothing compared, a rising share of non-2xx responses) still fails. To arm the gate,
-replace `baseline.json` with the `bench-results` artifact of the first workflow run on the integration branch (see the
-comment in the workflow); that file has no `provisional` flag.
+`.github/workflows/bench.yml` runs `--runs 3 --duration 15` (all six rungs, with the Redis container and the job phase)
+on pull requests that touch `src/bast/**` or `bench/**`. **It gates on Bast relative to FastAPI in the same run, not on
+absolute numbers**: it fails when, at any rung and endpoint, Bast's median requests/s divided by FastAPI's is more than
+**12%** below the same ratio in `bench/ladder/baseline.json`, or when, at rung 6 and either worker concurrency, Bast's
+median jobs/s divided by Celery's is more than 12% below the baseline's. A rise of the p99 ratio of more than 15% is
+printed as a `NOTE` and does not fail. A broken run (a rung and endpoint missing from either side, nothing compared,
+either app's share of non-2xx responses up by more than a point) fails as before. The report's "Run on" line names the
+runner's CPU model, so absolute numbers can be compared like with like by hand.
 
-Two things to settle before the gate is armed at rung 6:
+**The baseline** is the `bench-results` artifact of bench.yml run
+[47636681660](https://github.com/moluwole/Bast/actions/runs/47636681660) (2026-12-06, commit `253c64c`, all six
+rungs, `--jobs 10000`, an AMD EPYC 7763 runner with 4 CPUs), committed as is: it has no `provisional` flag, so slower
+ratios fail the build. That job took **47 minutes** of its 90 (rungs 1 to 5 alone take 21 to 23), so `--jobs 10000`
+stays. Its requests/s ratios are within 4% of the median of the seven CI runs below at every row.
 
-- **The jobs/s tolerance.** The 10% tolerance was chosen for requests/s. Job throughput moved by far more than 10%
-  between runs of the same app on the laptop VM (for example Bast one at a time, 277 to 476 jobs/s in five runs), so
-  at 10% the gate would fail at random. Set the tolerance for jobs/s from the CI runner's own run-to-run spread first.
-  The baseline stays provisional until then.
-- **The run's cost on a runner.** The extra time the Redis container and the job phase add to the workflow (the comment
-  in the workflow estimates 25 to 30 minutes, inside the 90-minute limit) has not been checked on a GitHub runner.
+**Why a ratio and not absolute numbers.** Seven bench.yml runs on 2026-12-06 (runs 47628259521, 47629248492,
+47630703962, 47632090645, 47633248200, 47636681660, 47638035812) landed on three CPU models, and the CPU alone moves
+both apps' absolute numbers far past any useful tolerance. Bast's median requests/s:
+
+| rung, endpoint | Intel Xeon 6975P (1 run) | AMD EPYC 9V74 (3 runs) | AMD EPYC 7763 (3 runs) |
+|---|---:|---:|---:|
+| 1, quote | 9,424 | 6,047 to 6,324 | 3,997 to 4,186 |
+| 2, list | 856 | 720 to 781 | 572 to 588 |
+| 3, approve | 528 | 375 to 462 | 350 to 371 |
+| 5, approve | 368 | 285 to 338 | 258 to 266 |
+
+Up to 2.3x between CPU models (rung 1), so a baseline from one runner would fail every run that lands on a slower
+one. FastAPI moves with it, and the Bast/FastAPI ratio holds: no run falls more than 4.1% below a row's median except one
+(rung 3 approve, 9.8% below on an EPYC 9V74, where that run's own three Bast runs spread from 339 to 421).
+
+**Why 12%.** Against the committed baseline, the seven runs' requests/s ratios fall by at most 7.4% at every row but
+one, and by 11.5% at rung 3 approve (the EPYC 9V74 run above). 12% passes all seven runs, on all three CPU models, and
+still fails a change that costs Bast more than 12% of its speed against FastAPI. A tighter limit would need a quieter
+runner (a fixed self-hosted machine), not a different number. The jobs/s ratio gets the same 12%: there is one CI run
+of rung 6 so far, and inside it Bast's jobs/s fall run by run (154, 145, 139 at concurrency 1; 192, 184, 178 at 4)
+while Celery's barely move, so the ratio of single runs spans 0.62 to 0.67 and 0.72 to 0.75, an 8% and 5% spread.
+Revisit it once a few more runs exist.
+
+**Why p99 does not gate.** Against the same baseline, the p99 ratio of the seven runs rose by up to 62% (rung 3 approve)
+and by more than 15% at 16 of 54 row-runs. A p99 limit loose enough to pass that would catch nothing, so a rise beyond
+15% is printed for a reader and the requests/s ratio carries the gate.
+
+**What it cannot see.** A regression that slows Bast and FastAPI alike (the shared harness, Postgres, the Redis
+container, a dependency both apps use such as SQLAlchemy or Granian) leaves the ratio unchanged and does not trip the
+gate. Choosing the ratio over per-CPU absolute baselines was a judgement call, made because the bar the ladder is
+read against is itself relative (Bast ahead of the typical-team FastAPI app at every rung); it can be overruled.
+
+To re-baseline: run bench.yml on the integration branch (`workflow_dispatch`), download the `bench-results` artifact
+and commit its `bench-results.json` as `bench/ladder/baseline.json`.
 
 A failed run is not lost: the results gathered so far are written next to `--out` as `<name>.partial.json` (for
 example `bench/ladder/results.partial.json`), marked `"partial": true` with the error in `meta`, and `--out` is left
@@ -343,8 +373,8 @@ Step 1 of the request-session work (commit `2527944`): the user, the membership 
 resolved in one lookup session with one query, instead of two serial ORM queries. The ladder was re-run at rungs 2 to 5 the way Phase 1
 ran it (same Docker Desktop VM and laptop, `python -m bench.ladder.run --runs 3 --duration 15 --connections 64
 --rungs 2-5`, 3 runs of 15 s per endpoint and app, medians). Raw numbers: `bench/ladder/results-caller-step1.json`;
-the Phase 1 numbers (the table above) stay in `bench/ladder/baseline.json`, which this run does not replace (it
-covers rungs 2 to 5 only). Rung 1 was not re-run: step 1 does not touch it.
+the Phase 1 numbers (the table above) stayed in `bench/ladder/baseline.json`, which this run did not replace (it
+covers rungs 2 to 5 only; the baseline is now a CI-runner run, see "The CI gate"). Rung 1 was not re-run: step 1 does not touch it.
 
 Ratios are Bast divided by FastAPI (above 1 is better for req/s, below 1 for p99). "Phase 1" is the ratio of the
 table above, "change" is this run's ratio minus Phase 1's.

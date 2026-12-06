@@ -107,26 +107,44 @@ def test_cli_writes_the_block(tmp_path: Path) -> None:
     assert "old table" not in text and "1,500" in text
 
 
-def test_gate_passes_within_tolerance_and_ignores_fastapi() -> None:
+def test_gate_passes_when_the_ratio_to_fastapi_holds_within_tolerance() -> None:
     baseline, current = fixture(), fixture()
-    bast = current["results"]["1"]["POST /api/quote"]["bast"]["runs"]
-    for r in bast:  # RPS 9% down, p99 14% up: inside the 10% / 15% tolerance
-        r["rps"] *= 0.91
-        r["p99"] *= 1.14
-    current["results"]["1"]["POST /api/quote"]["fastapi"]["runs"] = [run(1, 1, 1000)]
+    for r in current["results"]["1"]["POST /api/quote"]["bast"]["runs"]:  # ratio 11% down: inside 12%
+        r["rps"] *= 0.89
+        r["p99"] *= 3  # p99 never fails the gate
     assert report.regressions(current, baseline) == []
 
 
-def test_gate_flags_rps_and_p99_regressions() -> None:
+def test_gate_ignores_a_slower_runner_that_slows_both_apps() -> None:
+    baseline, current = fixture(), fixture()
+    for apps in current["results"].values():
+        for both in apps.values():
+            for name in ("bast", "fastapi"):
+                for r in both[name]["runs"]:  # a CPU half as fast: absolute numbers halve, ratios hold
+                    r["rps"] *= 0.5
+                    r["p99"] *= 2
+    assert report.regressions(current, baseline) == []
+
+
+def test_gate_flags_a_drop_in_the_ratio_to_fastapi() -> None:
     baseline, current = fixture(), copy.deepcopy(fixture())
     for r in current["results"]["1"]["POST /api/quote"]["bast"]["runs"]:
         r["rps"] *= 0.85
-    for r in current["results"]["2"]["GET /api/orders?first=25"]["bast"]["runs"]:
-        r["p99"] *= 1.2
+    for r in current["results"]["2"]["GET /api/orders?first=25"]["fastapi"]["runs"]:
+        r["rps"] *= 1.2  # FastAPI faster on the same runner: Bast's ratio falls by 1/6
     found = report.regressions(current, baseline)
     assert len(found) == 2
-    assert "rung 1" in found[0] and "requests/s" in found[0]
-    assert "rung 2" in found[1] and "p99" in found[1]
+    assert "rung 1" in found[0] and "requests/s" in found[0] and "ratio" in found[0]
+    assert "rung 2" in found[1] and "-16.7%" in found[1]
+
+
+def test_p99_ratio_rise_is_a_note_not_a_regression() -> None:
+    baseline, current = fixture(), fixture()
+    for r in current["results"]["2"]["GET /api/orders?first=25"]["bast"]["runs"]:
+        r["p99"] *= 1.5
+    assert report.regressions(current, baseline) == []
+    notes = report.p99_notes(current, baseline)
+    assert len(notes) == 1 and "rung 2" in notes[0] and "p99" in notes[0] and "+50.0%" in notes[0]
 
 
 def test_gate_cli_exit_codes(tmp_path: Path) -> None:
@@ -182,7 +200,7 @@ def _provisional(data: dict[str, Any]) -> dict[str, Any]:
 def _slower(data: dict[str, Any]) -> dict[str, Any]:
     for r in data["results"]["1"]["POST /api/quote"]["bast"]["runs"]:
         r["rps"] *= 0.5
-        r["p99"] *= 2
+        r["p99"] *= 3
     return data
 
 
@@ -199,7 +217,8 @@ def test_provisional_baseline_warns_on_slower_numbers_and_passes(
     assert _check(tmp_path, _slower(fixture()), _provisional(fixture())) == 0
     lines = capsys.readouterr().out.splitlines()
     warnings = [line for line in lines if line.startswith("WARNING ")]
-    assert len(warnings) == 2 and all("rung 1 POST /api/quote" in line for line in warnings)
+    assert len(warnings) == 1 and "rung 1 POST /api/quote" in warnings[0]
+    assert any(line.startswith("NOTE rung 1 POST /api/quote: p99") for line in lines)
     assert not any(line.startswith("REGRESSION") for line in lines)
     assert "provisional" in lines[-2] and lines[-1] == "no regression against the baseline"
 
@@ -209,7 +228,8 @@ def test_firm_baseline_still_fails_on_slower_numbers(tmp_path: Path, capsys: pyt
     assert report.is_provisional(baseline) is False
     assert _check(tmp_path, _slower(fixture()), baseline) == 1
     lines = capsys.readouterr().out.splitlines()
-    assert len([line for line in lines if line.startswith("REGRESSION ")]) == 2
+    assert len([line for line in lines if line.startswith("REGRESSION ")]) == 1
+    assert len([line for line in lines if line.startswith("NOTE ")]) == 1
     assert not any(line.startswith("WARNING") for line in lines)
 
 
@@ -321,9 +341,9 @@ def test_render_without_jobs_has_no_jobs_table() -> None:
 
 def test_check_jobs_slower_is_regression(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     baseline, current = with_jobs(fixture()), with_jobs(fixture())
-    current["jobs"]["concurrency 4"]["bast"] = job_runs(200, 300)  # median 250 against 400: -37%
+    current["jobs"]["concurrency 4"]["bast"] = job_runs(200, 300)  # ratio 250/900 against 400/900: -37.5%
     found = report.regressions(current, baseline)
-    assert len(found) == 1 and "jobs concurrency 4" in found[0] and "jobs/s" in found[0]
+    assert len(found) == 1 and "jobs concurrency 4" in found[0] and "jobs/s" in found[0] and "-37.5%" in found[0]
     assert _check(tmp_path, current, baseline) == 1
     assert "REGRESSION jobs concurrency 4" in capsys.readouterr().out
     # a provisional baseline only warns
@@ -331,11 +351,26 @@ def test_check_jobs_slower_is_regression(tmp_path: Path, capsys: pytest.CaptureF
     assert "WARNING jobs concurrency 4" in capsys.readouterr().out
 
 
-def test_check_jobs_within_tolerance_and_celery_ignored() -> None:
+def test_check_jobs_ratio_within_tolerance() -> None:
     baseline, current = with_jobs(fixture()), with_jobs(fixture())
-    current["jobs"]["concurrency 1"]["bast"] = job_runs(137, 137)  # 137 against 150: -8.7%
-    current["jobs"]["concurrency 1"]["fastapi"] = job_runs(1)
+    current["jobs"]["concurrency 1"]["bast"] = job_runs(134, 134)  # ratio 134/75 against 150/75: -10.7%
     assert report.regressions(current, baseline) == []
+
+
+def test_check_jobs_follows_celery_on_the_same_runner() -> None:
+    baseline, current = with_jobs(fixture()), with_jobs(fixture())
+    current["jobs"]["concurrency 1"]["bast"] = job_runs(75, 75)  # half as fast, and so is Celery: ratio holds
+    current["jobs"]["concurrency 1"]["fastapi"] = job_runs(37.5, 37.5)
+    assert report.regressions(current, baseline) == []
+    current["jobs"]["concurrency 1"]["fastapi"] = job_runs(75, 75)  # Celery unchanged: ratio -50%
+    found = report.regressions(current, baseline)
+    assert len(found) == 1 and "jobs concurrency 1" in found[0]
+
+
+def test_run_on_line_names_the_cpu_model() -> None:
+    data = fixture()
+    data["meta"]["machine"] = "AMD EPYC 7763 64-Core Processor, 4 CPUs and 15.6 GiB in the Docker VM; host Linux x86_64"
+    assert "on AMD EPYC 7763 64-Core Processor (4 CPUs)" in _run_on_line(data)
 
 
 def test_check_jobs_missing_from_baseline_is_broken(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

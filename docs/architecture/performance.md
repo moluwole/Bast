@@ -103,9 +103,12 @@ How to read it:
 - **Single laptop VM, indicative.** The numbers were not measured on a CI runner or on production hardware.
 
 The CI job `bench.yml` compares each pull request that touches `src/bast/**` or `bench/**` with
-`bench/ladder/baseline.json` and fails on a drop of more than 10% in requests per second or a rise of more
-than 15% in p99. The baseline is marked provisional: it came from the laptop VM, so slower numbers
-produce warnings, not failures, until it is replaced by a CI run.
+`bench/ladder/baseline.json`, a run of the same job on a GitHub runner. It gates on Bast relative to
+FastAPI in the same run: it fails when Bast's requests per second divided by FastAPI's (or, at rung 6,
+Bast's jobs per second divided by Celery's) falls more than 12% below the baseline's ratio. Absolute
+numbers are not gated, because hosted runners land on different CPU models that move them by up to 2.3x;
+a p99 rise is reported but does not fail. A slowdown that hits both apps alike does not trip the gate.
+The reasoning and the numbers are in "The CI gate" in `bench/RESULTS.md`.
 
 ### Rung 6: a queued job
 

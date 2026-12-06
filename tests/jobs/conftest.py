@@ -2,6 +2,7 @@
 tests marked `both_drivers`; a clock the tests move by hand; and helpers to read what the jobs did
 and what the queue holds, whichever driver holds it."""
 
+import asyncio
 import json
 import os
 import sys
@@ -205,3 +206,68 @@ async def make_user(email: str, *, roles: tuple[str, ...] = ("editor",), active:
 async def audit_entries(**where: Any) -> list[AuditEntry]:
     async with context(actor=SYSTEM, org=None):
         return list(await AuditEntry.where(**where).order_by("id").get())
+
+
+# --- the job shop as a project the `panther` CLI runs (tests/test_cli_jobs.py, and jobs tests that
+# check what a command prints) -----------------------------------------------------------------------
+
+REPO = Path(__file__).resolve().parents[2]
+
+APP_SOURCE = """
+import os
+
+from bast import Bast, Settings
+
+app = Bast(
+    modules=["tests.apps.jobshop"],
+    features=("database", "auth", "audit", "jobs"),
+    settings=Settings(),
+    config_package="config",  # the schedule, when a test writes one
+)
+if os.environ.get("QUEUE_DRIVER") == "redis" and os.environ.get("TEST_QUEUE_PREFIX"):
+    from bast.jobs.drivers.redis import RedisDriver
+    from bast.jobs.runtime import runtime
+
+    jobs = runtime()
+    jobs.driver = RedisDriver(
+        os.environ["REDIS_URL"],
+        prefix=os.environ["TEST_QUEUE_PREFIX"],
+        status_retention=app.settings.job_status_retention,
+        visibility_margin=app.settings.job_visibility_margin,
+    )
+"""
+
+redis_only = pytest.mark.parametrize("queue_driver", ["redis"], indirect=True)
+
+
+def env_for(tmp_path: Path, database_url: str, *, redis_url: str | None, driver: str = "redis") -> dict[str, str]:
+    env = {key: value for key, value in os.environ.items() if key not in ("APP_MODULE", "REDIS_URL")}
+    env.update(
+        PYTHONPATH=str(REPO),
+        DATABASE_URL=database_url,
+        APP_KEY=SECRET.get_secret_value(),
+        QUEUE_DRIVER=driver,
+        TEST_QUEUE_PREFIX=REDIS_PREFIX,
+    )
+    if redis_url is not None:
+        env["REDIS_URL"] = redis_url
+    return env
+
+
+@pytest.fixture
+def project(tmp_path: Path) -> Path:
+    (tmp_path / "jobapp.py").write_text(APP_SOURCE)
+    return tmp_path
+
+
+async def spawn(project: Path, env: dict[str, str], *args: str) -> asyncio.subprocess.Process:
+    return await asyncio.create_subprocess_exec(
+        sys.executable, "-m", "bast.cli", "--app", "jobapp:app", *args,
+        cwd=project, env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+    )  # fmt: skip
+
+
+async def cli_run(project: Path, env: dict[str, str], *args: str) -> tuple[int, str]:
+    process = await spawn(project, env, *args)
+    out, _ = await asyncio.wait_for(process.communicate(), timeout=60)
+    return process.returncode or 0, out.decode()

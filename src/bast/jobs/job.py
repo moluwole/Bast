@@ -20,11 +20,10 @@ place, and the real inputs are sealed with a key from APP_KEY (`bast.jobs.sealed
 open. Without a usable APP_KEY such a job is refused (ConfigurationError) and nothing is queued.
 """
 
-import base64
 import inspect
 import math
 import secrets
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any, ClassVar, Final, cast
 
@@ -200,63 +199,78 @@ def no_key_for(name: str) -> str:
 
 def split_inputs(spec: ActionSpec, validated: BaseModel) -> tuple[dict[str, Any], dict[str, Any]]:
     """The validated inputs as JSON twice: `full`, with every secret value revealed (a `SecretStr` as
-    its text, a `SecretBytes` as text the input model reads back as the same bytes), and `public`,
-    with every secret name redacted (`bast._redaction.redact_secrets`). They are equal when the job
-    has no secret value.
+    its text, a `SecretBytes` as UTF-8 text, which the input model reads back as the same bytes), and
+    `public`, with every secret name redacted (`bast._redaction.redact_secrets`). They are equal when
+    the job has no secret value.
 
-    InvalidInput (never quoting a value) when a revealed value would not validate back to the same
-    thing (a `SecretBytes` that is not UTF-8 text, say): the job could not get what it was given."""
+    InvalidInput (never quoting a value) when a secret cannot be revealed (in a set, say) or would not
+    validate back to the same thing (a `SecretBytes` that is not UTF-8 text): the job would otherwise
+    run with "**********", or with something it was not given."""
     dumped = validated.model_dump(mode="json")
     if not secret_field_names(spec):  # no secret: today's inputs, untouched
         return dumped, dumped
+    python = validated.model_dump(mode="python")
+    present = _count_secrets(python)
+    if not present:
+        return dumped, redact_secrets(spec, dumped)
     revealed: list[bool] = []
-    full = _reveal(validated.model_dump(mode="python"), dumped, _bytes_mode(spec), revealed)
-    if revealed:
-        try:
-            again = spec.input_model.model_validate(full)
-        except ValidationError:
-            again = None
-        if again is None or _plain(again.model_dump(mode="python")) != _plain(validated.model_dump(mode="python")):
-            raise InvalidInput(
-                f"{spec.name}: a secret input would not reach the job as it was given (a SecretBytes must be text)"
-            )
+    full = _reveal(python, dumped, revealed)
+    if len(revealed) != present or not _round_trips(spec, full, python):
+        raise InvalidInput(f"{spec.name}: a secret input in this shape cannot be queued")
     return full, redact_secrets(spec, full)
 
 
-def _bytes_mode(spec: ActionSpec) -> str:
-    """How the input model reads bytes from text ("utf8", "base64" or "hex")."""
-    return str(spec.input_model.model_config.get("val_json_bytes", "utf8"))
+def _round_trips(spec: ActionSpec, full: dict[str, Any], python: dict[str, Any]) -> bool:
+    """Whether `full` validates back to the inputs it was made from, secrets included."""
+    try:
+        again = spec.input_model.model_validate(full)
+    except ValidationError:
+        return False
+    return _plain(again.model_dump(mode="python")) == _plain(python)
 
 
-def _reveal(python: Any, dumped: Any, bytes_mode: str, revealed: list[bool]) -> Any:
+def _count_secrets(value: Any) -> int:
+    """How many pydantic secrets a Python dump holds, wherever they are (sets included)."""
+    if isinstance(value, Secret | SecretStr | SecretBytes):
+        return 1
+    if isinstance(value, Mapping):
+        return sum(_count_secrets(item) for item in cast(Mapping[Any, Any], value).values())
+    if isinstance(value, list | tuple | set | frozenset):
+        return sum(_count_secrets(item) for item in cast(Iterable[Any], value))
+    return 0
+
+
+def _reveal(python: Any, dumped: Any, revealed: list[bool]) -> Any:
     """`dumped` (the JSON dump) with each pydantic secret found at the same place in `python` (the
     Python dump, which keeps the secret objects) replaced by its value as JSON; `revealed` gets an
-    entry for each. A place whose shapes differ keeps its dumped value: the round trip in
-    `split_inputs` then refuses the inputs rather than queue a masked value."""
+    entry for each. A dict key the JSON dump turned into text (an int key) is matched by its text.
+    A place whose shapes differ (a set) keeps its dumped value: `split_inputs` then counts a secret
+    not revealed and refuses the inputs rather than queue a masked value."""
     if isinstance(python, Secret | SecretStr | SecretBytes):
         revealed.append(True)
-        return _json_value(cast(Any, python).get_secret_value(), bytes_mode)
+        return _json_value(cast(Any, python).get_secret_value())
     if isinstance(python, Mapping) and isinstance(dumped, dict):
         source = cast(Mapping[Any, Any], python)
+        by_text = {str(key): key for key in source}
         target = cast(dict[str, Any], dumped)
-        return {
-            key: _reveal(source[key], value, bytes_mode, revealed) if key in source else value
-            for key, value in target.items()
-        }
+        result: dict[str, Any] = {}
+        for key, value in target.items():
+            original = key if key in source else by_text.get(key, _MISSING)
+            result[key] = value if original is _MISSING else _reveal(source[original], value, revealed)
+        return result
     if isinstance(python, list | tuple) and isinstance(dumped, list):
         items = cast(list[Any] | tuple[Any, ...], python)
         values = cast(list[Any], dumped)
         if len(items) == len(values):
-            return [_reveal(item, value, bytes_mode, revealed) for item, value in zip(items, values, strict=True)]
+            return [_reveal(item, value, revealed) for item, value in zip(items, values, strict=True)]
     return cast(Any, dumped)
 
 
-def _json_value(value: Any, bytes_mode: str) -> Any:
+_MISSING: Final = object()
+
+
+def _json_value(value: Any) -> Any:
     if isinstance(value, bytes):
-        if bytes_mode == "base64":
-            return base64.urlsafe_b64encode(value).decode("ascii")
-        if bytes_mode == "hex":
-            return value.hex()
         try:
             return value.decode("utf-8")
         except UnicodeDecodeError:

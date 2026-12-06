@@ -28,9 +28,9 @@ from bast.jobs.schedule import Schedule, check_schedule
 from bast.jobs.sealed import seal
 from bast.settings import configure_settings, get_settings
 from tests.jobs.conftest import (
-    SYSTEM, Build, Clock, audit_entries, both_drivers, make_user, nothing_stored, queued, shop, tamper,
+    SYSTEM, Build, Clock, audit_entries, both_drivers, cli_run, env_for, make_user, nothing_stored, queued,
+    redis_only, shop, tamper,
 )  # fmt: skip
-from tests.test_cli_jobs import cli_run, env_for, project, redis_only  # noqa: F401  (`project` is a fixture)
 
 KEY = "real-key-123"
 PIN = "4921-pin"
@@ -118,13 +118,17 @@ async def test_hidden_field_job_receives_the_real_value(build: Build) -> None:
     assert envelope.inputs == {"pad": {"label": "front door", "pin": "[redacted]"}}
     assert await run_pending() == 1
     assert recorded("sets_pin") == [{"pin": PIN}]
+    entries = await audit_entries(via="job")
+    assert [(e.action, e.outcome, e.inputs) for e in entries] == [
+        ("sets_pin", "succeeded", {"pad": {"label": "front door", "pin": "[redacted]"}})
+    ]
 
 
 async def test_secret_bytes_job_receives_the_same_bytes(build: Build) -> None:
     await build()
-    token = "tök-\x00-bytes".encode()
+    token = "tök-\x00-MARKER-bytes".encode()
     job_id = await shop().UsesToken.dispatch(token=token)
-    assert token.decode() not in await stored_text()
+    assert "MARKER" not in await stored_text()  # ASCII, so no JSON escaping can hide a clear copy
     assert (await stored_envelope(job_id)).inputs == {"token": "[redacted]"}
     assert await run_pending() == 1
     assert recorded("uses_token") == [{"token": token}]
@@ -174,6 +178,25 @@ async def test_secrets_inside_lists_models_and_generic_secrets_reach_the_job(bui
     }  # fmt: skip
     assert await run_pending() == 1
     assert seen == [([KEY, "second-key"], 42, "ada", PIN)]
+
+
+async def test_secrets_in_an_int_keyed_dict_reach_the_job(build: Build) -> None:
+    await build()
+    job_id = await shop().UsesKeyMap.dispatch(by_id={1: KEY, 2: "second-key"})
+    text = await stored_text()
+    assert KEY not in text and "second-key" not in text and "**********" not in text
+    assert (await stored_envelope(job_id)).inputs == {"by_id": "[redacted]"}
+    assert await run_pending() == 1
+    assert recorded("uses_key_map") == [{"by_id": {1: KEY, 2: "second-key"}}]
+
+
+async def test_secrets_in_a_shape_that_cannot_be_queued_are_refused_never_masked(build: Build) -> None:
+    await build()
+    with pytest.raises(InvalidInput) as raised:
+        await shop().UsesKeySet.dispatch(group=[KEY])
+    assert KEY not in str(raised.value) and "SecretBytes" not in str(raised.value)
+    assert await nothing_stored()
+    assert recorded("uses_key_set") == []
 
 
 # --- nothing in clear at rest ----------------------------------------------------------------------

@@ -292,6 +292,26 @@ class UsesToken(Job):
         runs.append(Run("uses_token", ctx.actor, ctx.organization_id, ctx.via, {"token": token.get_secret_value()}))
 
 
+class UsesKeyMap(Job):
+    """Record the keys it was given by id (SecretStr values under int keys)."""
+
+    policy = "jobs.anyone"
+
+    async def handle(self, ctx: Context, by_id: dict[int, SecretStr]) -> None:
+        keys = {number: key.get_secret_value() for number, key in by_id.items()}
+        runs.append(Run("uses_key_map", ctx.actor, ctx.organization_id, ctx.via, {"by_id": keys}))
+
+
+class UsesKeySet(Job):
+    """Record the keys it was given as a set (SecretStr in a frozenset)."""
+
+    policy = "jobs.anyone"
+
+    async def handle(self, ctx: Context, group: frozenset[SecretStr]) -> None:
+        keys = sorted(key.get_secret_value() for key in group)
+        runs.append(Run("uses_key_set", ctx.actor, ctx.organization_id, ctx.via, {"group": keys}))
+
+
 class SetsPin(Job):
     """Record the pin it was given (a hidden field of a model input)."""
 

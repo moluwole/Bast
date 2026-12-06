@@ -1,9 +1,11 @@
 """Listing and removing the members of an organization."""
 
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import pytest
 
+from bast import events
 from bast._context import ANONYMOUS, Actor, context, current_context, system
 from bast.audit import AuditEntry
 from bast.auth import ApiKey, User, hash_password, new_api_key
@@ -51,6 +53,19 @@ async def test_list_members_requires_owner_or_admin(database: Database) -> None:
     with pytest.raises(PolicyDenied):
         await run(ListMembers, {}, actor=ANONYMOUS, org=org_id)
     assert len(await run(ListMembers, {}, actor=user_actor(owner_id, "admin"), org=org_id)) == 1
+
+
+async def test_listing_members_is_audited(database: Database) -> None:
+    """The list holds every member's email: a read by a leaked admin key, say, must leave a trace."""
+    owner_id, org_id = await _owner_org()
+
+    await run(ListMembers, {}, actor=user_actor(owner_id, "owner"), org=org_id)
+
+    async with context(actor=SYSTEM, org=None):
+        entries = await AuditEntry.where(action="list_members").get()
+    [entry] = entries
+    assert (entry.outcome, entry.actor_type, entry.actor_id) == ("succeeded", "user", str(owner_id))
+    assert entry.organization_id == org_id
 
 
 async def test_list_members_needs_an_organization(database: Database) -> None:
@@ -251,6 +266,65 @@ async def test_removal_is_audited(database: Database) -> None:
     assert done.inputs == {"user_id": member_id}
     assert (refused.outcome, refused.error) == ("denied", "PolicyDenied")
     assert refused.actor_id == str(member_id)
+
+
+def _key_actor(role: str) -> Actor:
+    """An API key, as the request layer makes it (`bast.auth.request`): no user id, the key's one role."""
+    return Actor(type="api_key", id="1", roles=frozenset({role}))
+
+
+async def test_an_admin_api_key_cannot_remove_an_owner(database: Database) -> None:
+    owner_id, org_id = await _owner_org()
+    member_id = await _member(org_id, "member@example.com", "member")
+
+    with pytest.raises(PolicyDenied, match="Only an owner can remove an owner"):
+        await run(RemoveMember, {"user_id": owner_id}, actor=_key_actor("admin"), org=org_id)
+    await run(RemoveMember, {"user_id": member_id}, actor=_key_actor("admin"), org=org_id)
+
+    assert await _roles(org_id) == {owner_id: "owner"}
+
+
+async def test_an_owner_api_key_removes_an_owner_but_not_the_last(database: Database) -> None:
+    owner_id, org_id = await _owner_org()
+    second_owner = await _member(org_id, "second@example.com", "owner")
+    key = _key_actor("owner")
+
+    await run(RemoveMember, {"user_id": second_owner}, actor=key, org=org_id)
+    with pytest.raises(InvalidInput, match="An organization must keep at least one owner") as caught:
+        await run(RemoveMember, {"user_id": owner_id}, actor=key, org=org_id)
+
+    assert caught.value.details == {"user_id": "The last owner cannot be removed"}
+    assert await _roles(org_id) == {owner_id: "owner"}
+
+
+@pytest.mark.parametrize("role", ["owner", "admin", "member"])
+async def test_removal_emits_member_removed_with_the_role_removed(database: Database, role: str) -> None:
+    """The membership is deleted and the audit entry records only the input: the event keeps the role."""
+    owner_id, org_id = await _owner_org()
+    target = await _member(org_id, "target@example.com", role)
+    seen: list[tuple[str, Any]] = []
+    stop = events.observe(lambda name, payload: seen.append((name, payload)))
+    try:
+        await run(RemoveMember, {"user_id": target}, actor=user_actor(owner_id, "owner"), org=org_id)
+    finally:
+        stop()
+
+    assert [p for name, p in seen if name == "member.removed"] == [
+        {"organization_id": org_id, "user_id": target, "role": role}
+    ]
+
+
+async def test_a_refused_removal_emits_nothing(database: Database) -> None:
+    owner_id, org_id = await _owner_org()
+    seen: list[str] = []
+    stop = events.observe(lambda name, payload: seen.append(name))
+    try:
+        with pytest.raises(InvalidInput):
+            await run(RemoveMember, {"user_id": owner_id}, actor=_key_actor("owner"), org=org_id)
+    finally:
+        stop()
+
+    assert "member.removed" not in seen
 
 
 async def test_api_keys_survive_removal(database: Database) -> None:

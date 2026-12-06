@@ -176,12 +176,16 @@ class AcceptInvitation(Action):
 
 class ListMembers(Action):
     """List the members of the current organization, oldest membership first: each user's id, name, email,
-    role and when they joined. Nothing else of the account is returned."""
+    role and when they joined. Nothing else of the account is returned.
+
+    Audited although it only reads: it returns every member's email, so a read by a leaked admin API key,
+    say, leaves a trace."""
 
     policy = "members.manage"
     requires = ("auth", "organizations")
     path = "/auth/members/list"
     mutates = False
+    audit_reads = True
 
     async def handle(self, ctx: Context) -> list[dict[str, Any]]:
         organization_id = require_organization(ctx)
@@ -285,7 +289,7 @@ async def _delete_membership(ctx: Context, membership: Membership) -> None:
     The row lock of `_locked_membership` makes a concurrent removal wait and then find the membership gone
     on databases with row locks; this guard covers those without (SQLite), where every racer read the row
     and only the first delete removes it. The role is matched too: ids are never reused, so this covers a
-    role changed in place on the same row (a role-change action, or an owner demoted concurrently), which
+    role changed in place on the same row (by `users:grant --organization`, or an owner demoted concurrently), which
     is never deleted on the strength of the role that was checked."""
     table = Membership.__table__
     removed = await ctx.session.execute(
@@ -309,8 +313,9 @@ async def _delete_by_id(ctx: Context, table: Any, ids: list[int], *guards: Colum
 
 
 async def _cancel_invitations(ctx: Context, organization_id: int, email: str) -> None:
-    """Delete the unaccepted invitations to `email` in this organization (expired or not), so an old
-    invitation cannot bring the removed member back; accepted ones are history and stay.
+    """Delete the unaccepted invitations to `email` in this organization (expired or not); accepted ones
+    are history and stay. Only these: an invitation to another address of the removed person (one they
+    issued themselves, say) stays valid until it expires (see `RemoveMember`).
 
     The ids are read first and the delete goes by id, as `_revoke_refresh_tokens` does: a DELETE filtered
     by email makes InnoDB lock every row it scans. An invitation issued concurrently can be missed: this
@@ -343,14 +348,19 @@ async def _delete_mcp_tokens(ctx: Context, organization_id: int, user_id: int) -
 
 class RemoveMember(Action):
     """Remove a member from the current organization. Owners can remove anyone and admins anyone but an
-    owner; nobody can remove themselves.
+    owner; no user can remove themselves. An API key with the owner or admin role may too, by the same
+    rules (it has no user id, so the rule about yourself does not apply to it).
 
-    The membership is deleted, which is the whole cut-off: every request, queued job and personal MCP
-    token re-reads it, so the person loses access to this organization from their next call, with no
-    sign-out. Their account, sessions and other memberships are untouched, and so are the organization's
-    API keys. Their personal MCP tokens here are deleted, and so are the unaccepted invitations to their
-    email address here, so an old invitation cannot bring them back. Someone who is not a member of this
-    organization (or does not exist) is "Member not found", whichever of the two it is.
+    The membership is deleted, which is the whole cut-off: every request, queued job attempt and personal
+    MCP token call re-reads it, so the person loses access to this organization from their next one, with
+    no sign-out; one already running finishes with the old role. Their account, sessions and other
+    memberships are untouched, and so are the organization's API keys. Their personal MCP tokens here are
+    deleted, and so are the unaccepted invitations to their current email address here. Nothing else is:
+    an invitation they issued themselves (to another mailbox, say) stays valid until it expires, as
+    invitations record no inviter and cannot yet be revoked. Someone who is not a member of this
+    organization (or does not exist) is "Member not found", whichever of the two it is. The event
+    "member.removed" (`organization_id`, `user_id`, `role`) records the role removed, which the audit
+    entry, holding only the input, does not.
 
     The membership row is locked and the delete is guarded (see `_delete_membership`), so two concurrent
     removals of the same person cannot both succeed. The last owner cannot be removed, even by two owners
@@ -361,9 +371,10 @@ class RemoveMember(Action):
     Lock order: the owner rows are locked in id order and the target is one of them, so the owners are
     locked before the target's own row is (its role is decided from the unlocked read, then re-checked on
     the locked row). Locking the target first would let owner A lock x and wait for y while owner B locks
-    y and waits for x. A member made an owner between the two reads (no action does this today) would
-    need the owners locked after their own row, out of that order, so the removal is refused with `Busy`
-    instead: nothing is changed, and a retry reads them as an owner and takes the ordered path."""
+    y and waits for x. A member made an owner between the two reads (no action does this, but the
+    `users:grant --organization` command changes a role in place) would need the owners locked after
+    their own row, out of that order, so the removal is refused with `Busy` instead: nothing is changed,
+    and a retry reads them as an owner and takes the ordered path."""
 
     policy = "members.manage"
     requires = ("auth", "organizations")
@@ -401,6 +412,8 @@ class RemoveMember(Action):
         await _cancel_invitations(ctx, organization_id, email)
         if "mcp" in get_hooks().features:
             await _delete_mcp_tokens(ctx, organization_id, user_id)
+        # The membership is gone and the audit entry records only `user_id`: the event keeps the role removed.
+        ctx.emit("member.removed", {"organization_id": organization_id, "user_id": user_id, "role": membership.role})
         return {"ok": True, "user_id": user_id}
 
 

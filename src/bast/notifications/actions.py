@@ -20,6 +20,7 @@ from bast.actions import Action
 from bast.auth.actions import utcnow
 from bast.errors import NotFound
 from bast.hooks import get_hooks
+from bast.models.query import BIGINT_MAX
 from bast.notifications.models import InAppNotification
 from bast.policies import register_builtin
 
@@ -30,6 +31,10 @@ NOTIFICATIONS_READ: Final = "bast.notifications.read"
 `organization_id` is the request's organization, the scope the marking was done in. The notifications marked
 include the personal ones (no organization), which are visible in every organization, so a live-push consumer
 should refresh all of the user's badges, not only that organization's."""
+
+
+NotificationId = Annotated[int, Field(ge=1, le=BIGINT_MAX)]
+"""A notification id (or a `before` cursor) as input: a positive 64-bit integer, like every id."""
 
 
 def _own(actor: Actor, record: Any | None = None) -> bool:
@@ -43,6 +48,8 @@ class NotificationOut(BaseModel):
     """One notification as its owner sees it."""
 
     id: int
+    organization_id: int | None
+    """The organization it was sent in; None for a personal notification, shown in every organization."""
     kind: str
     title: str
     body: str | None
@@ -60,9 +67,11 @@ class NotificationPage(BaseModel):
 
 
 class UnreadCount(BaseModel):
-    """How many unread notifications the caller has."""
+    """How many unread notifications the caller has, and the id of the newest one they can see, read or not
+    (None when there is none): a poll that sees either change fetches the list."""
 
     count: int
+    latest_id: int | None
 
 
 class MarkedRead(BaseModel):
@@ -96,6 +105,7 @@ def _select(ctx: Context, *extra: ColumnElement[bool]) -> Select[Any]:
 def _present(row: Any) -> NotificationOut:
     return NotificationOut(
         id=row["id"],
+        organization_id=row["organization_id"],
         kind=row["kind"],
         title=row["title"],
         body=row["body"],
@@ -121,7 +131,7 @@ class ListNotifications(Action):
         ctx: Context,
         unread_only: bool = False,
         limit: Annotated[int, Field(ge=1, le=100)] = 20,
-        before: int | None = None,
+        before: NotificationId | None = None,
     ) -> NotificationPage:
         table = InAppNotification.__table__
         extra: list[ColumnElement[bool]] = []
@@ -138,7 +148,7 @@ class ListNotifications(Action):
 
 
 class UnreadNotificationCount(Action):
-    """Count the caller's unread notifications (the cheap call to poll)."""
+    """Count the caller's unread notifications and give the id of their newest one (the cheap call to poll)."""
 
     name = "notifications_unread_count"
     policy = "notifications.own"
@@ -148,8 +158,11 @@ class UnreadNotificationCount(Action):
 
     async def handle(self, ctx: Context) -> UnreadCount:
         table = InAppNotification.__table__
-        statement = select(func.count()).select_from(table).where(and_(*_visible(ctx), table.c.read_at.is_(None)))
-        return UnreadCount(count=int((await ctx.session.execute(statement)).scalar_one()))
+        unread = select(func.count()).select_from(table).where(and_(*_visible(ctx), table.c.read_at.is_(None)))
+        # Newest first, one row: a backward scan of the (user_id, id) index that stops at the first visible row.
+        latest = select(table.c.id).where(and_(*_visible(ctx))).order_by(table.c.id.desc()).limit(1)
+        row = (await ctx.session.execute(select(unread.scalar_subquery(), latest.scalar_subquery()))).one()
+        return UnreadCount(count=int(row[0]), latest_id=row[1])
 
 
 class MarkNotificationRead(Action):
@@ -160,24 +173,26 @@ class MarkNotificationRead(Action):
     requires = ("notifications",)
     path = "/notifications/read"
 
-    async def handle(self, ctx: Context, notification_id: int) -> NotificationOut:
+    async def handle(self, ctx: Context, notification_id: NotificationId) -> NotificationOut:
         table = InAppNotification.__table__
         found = (await ctx.session.execute(_select(ctx, table.c.id == notification_id))).mappings().first()
         if found is None:
             raise NotFound()
-        if found["read_at"] is None:
-            marked = await ctx.session.execute(
-                update(table)
-                .where(and_(*_visible(ctx), table.c.id == notification_id, table.c.read_at.is_(None)))
-                .values(read_at=utcnow())
-            )
-            if cast(CursorResult[Any], marked).rowcount:
-                ctx.emit(
-                    NOTIFICATIONS_READ,
-                    {"user_id": _user_id(ctx), "organization_id": ctx.organization_id, "ids": [notification_id]},
-                )
-            found = (await ctx.session.execute(_select(ctx, table.c.id == notification_id))).mappings().one()
-        return _present(found)
+        if found["read_at"] is not None:
+            return _present(found)
+        now = utcnow()
+        marked = await ctx.session.execute(
+            update(table)
+            .where(and_(*_visible(ctx), table.c.id == notification_id, table.c.read_at.is_(None)))
+            .values(read_at=now)
+        )
+        if not cast(CursorResult[Any], marked).rowcount:  # marked read by another request in between: show its time
+            return _present((await ctx.session.execute(_select(ctx, table.c.id == notification_id))).mappings().one())
+        ctx.emit(
+            NOTIFICATIONS_READ,
+            {"user_id": _user_id(ctx), "organization_id": ctx.organization_id, "ids": [notification_id]},
+        )
+        return _present({**found, "read_at": now})
 
 
 class MarkAllNotificationsRead(Action):

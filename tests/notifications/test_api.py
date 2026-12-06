@@ -116,7 +116,10 @@ async def test_list_is_newest_first_with_the_public_shape(plain: httpx.AsyncClie
     body = r.json()
     assert body["next_before"] is None
     assert [item["id"] for item in body["items"]] == [second, first]
-    assert set(body["items"][0]) == {"id", "kind", "title", "body", "data", "read", "read_at", "created_at"}
+    assert set(body["items"][0]) == {
+        "id", "organization_id", "kind", "title", "body", "data", "read", "read_at", "created_at"
+    }
+    assert body["items"][0]["organization_id"] is None
     assert body["items"][0]["read"] is True and body["items"][0]["read_at"] is not None
     assert body["items"][1]["read"] is False and body["items"][1]["read_at"] is None
     assert body["items"][1]["data"] == {"n": "one"} and body["items"][1]["kind"] == "t.kind"
@@ -182,7 +185,46 @@ async def test_unread_count(plain: httpx.AsyncClient) -> None:
     await _add(me, "c", read=True)
     await _add(other, "d")
     r = await _post(plain, "/notifications/unread-count", _bearer(me))
-    assert r.status_code == 200 and r.json() == {"count": 2}
+    latest = max((await _rows(me)).values(), key=lambda row: row.id).id  # read or not
+    assert r.status_code == 200 and r.json() == {"count": 2, "latest_id": latest}
+
+
+async def test_unread_count_with_no_notifications_has_no_latest_id(plain: httpx.AsyncClient) -> None:
+    me = await _user("me@example.com")
+    assert (await _post(plain, "/notifications/unread-count", _bearer(me))).json() == {"count": 0, "latest_id": None}
+
+
+async def test_latest_id_changes_when_a_notification_arrives_even_if_the_count_does_not(plain: httpx.AsyncClient) -> None:
+    me = await _user("me@example.com")
+    await _add(me, "a")
+    before = (await _post(plain, "/notifications/unread-count", _bearer(me))).json()
+    await _post(plain, "/notifications/read-all", _bearer(me))
+    newer = await _add(me, "b")
+    after = (await _post(plain, "/notifications/unread-count", _bearer(me))).json()
+    assert before["count"] == after["count"] == 1
+    assert after["latest_id"] == newer != before["latest_id"]
+
+
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [
+        ("/notifications", {"before": 2**63}),
+        ("/notifications", {"before": 0}),
+        ("/notifications/read", {"notification_id": 2**63}),
+        ("/notifications/read", {"notification_id": 0}),
+    ],
+)
+async def test_ids_outside_1_to_the_64_bit_maximum_are_422(plain: httpx.AsyncClient, path: str, body: dict[str, Any]) -> None:
+    me = await _user("me@example.com")
+    r = await _post(plain, path, _bearer(me), body)
+    assert r.status_code == 422, r.text
+    assert r.json()["error"]["code"] == "validation_error"
+
+
+async def test_the_largest_id_is_accepted(plain: httpx.AsyncClient) -> None:
+    me = await _user("me@example.com")
+    assert (await _post(plain, "/notifications", _bearer(me), {"before": 2**63 - 1})).status_code == 200
+    assert (await _post(plain, "/notifications/read", _bearer(me), {"notification_id": 2**63 - 1})).status_code == 404
 
 
 # --- mark one -----------------------------------------------------------------------------------
@@ -197,7 +239,31 @@ async def test_mark_one_read_is_idempotent_and_keeps_the_first_read_at(plain: ht
     assert first["id"] == nid and first["read"] is True and first["read_at"] is not None
     again = (await _post(plain, "/notifications/read", _bearer(me), {"notification_id": nid})).json()
     assert again["read_at"] == first["read_at"]
-    assert (await _post(plain, "/notifications/unread-count", _bearer(me))).json() == {"count": 0}
+    assert (await _post(plain, "/notifications/unread-count", _bearer(me))).json() == {"count": 0, "latest_id": nid}
+    assert (await _rows(me))["a"].read_at is not None
+
+
+async def test_mark_one_returns_the_stored_read_at_without_reading_the_row_again(plain: httpx.AsyncClient) -> None:
+    from sqlalchemy import event as sa_event
+    from sqlalchemy.engine import Engine
+
+    me = await _user("me@example.com")
+    nid = await _add(me, "a")
+    statements: list[str] = []
+
+    def record(conn: Any, cursor: Any, statement: str, *args: Any) -> None:
+        if "in_app_notifications" in statement:
+            statements.append(statement.split(None, 1)[0].upper())
+
+    sa_event.listen(Engine, "before_cursor_execute", record)
+    try:
+        out = (await _post(plain, "/notifications/read", _bearer(me), {"notification_id": nid})).json()
+    finally:
+        sa_event.remove(Engine, "before_cursor_execute", record)
+    assert statements == ["SELECT", "UPDATE"]
+    stored = (await _rows(me))["a"].read_at
+    assert stored is not None and out["read_at"] is not None
+    assert datetime.fromisoformat(out["read_at"].replace("Z", "+00:00")) == stored
 
 
 async def test_marking_an_already_read_one_keeps_its_old_read_at(plain: httpx.AsyncClient) -> None:
@@ -298,7 +364,11 @@ async def test_with_organizations_a_request_sees_its_organization_and_personal_r
     personal = await _add(orgs.user, "personal")
     page = (await _post(tenant, "/notifications", _bearer(orgs.user, orgs.a))).json()
     assert [i["id"] for i in page["items"]] == [personal, in_a]
-    assert (await _post(tenant, "/notifications/unread-count", _bearer(orgs.user, orgs.a))).json() == {"count": 2}
+    assert (await _post(tenant, "/notifications/unread-count", _bearer(orgs.user, orgs.a))).json() == {
+        "count": 2,
+        "latest_id": personal,
+    }
+    assert [i["organization_id"] for i in page["items"]] == [None, orgs.a]
 
 
 async def test_a_request_without_an_organization_sees_only_personal_rows(tenant: httpx.AsyncClient, orgs: Orgs) -> None:
@@ -384,10 +454,10 @@ async def _gql(c: httpx.AsyncClient, query: str, headers: dict[str, str], variab
 async def test_graphql_queries_and_mutations(plain: httpx.AsyncClient) -> None:
     me = await _user("me@example.com")
     one = await _add(me, "a")
-    await _add(me, "b")
+    two = await _add(me, "b")
     headers = _bearer(me)
     data = await _gql(plain, "{ notificationsUnreadCount }", headers)
-    assert data["data"]["notificationsUnreadCount"] == {"count": 2}
+    assert data["data"]["notificationsUnreadCount"] == {"count": 2, "latest_id": two}
     data = await _gql(
         plain, "query($l: Int) { notifications(limit: $l) }", headers, {"l": 1}
     )

@@ -713,7 +713,7 @@ curl -s localhost:8000/graphql -H "Authorization: Bearer $TOKEN" -H "X-Organizat
   and nothing runs. A file mapped to any other argument is refused: `bad_request` for a typed
   argument such as `String!` (its scalar refuses the file), `validation_error` for a `JSON` one.
 - **Multipart requests are capped** at `REQUEST_UPLOAD_MAX_BYTES`, before the body is parsed: `413
-  too_large`, as over REST. JSON requests to `/graphql` are not capped by it.
+  too_large`, as over REST. JSON requests to `/graphql` are capped at `REQUEST_MAX_BYTES` (1 MiB) instead.
 - Content types, filenames and empty file inputs are handled as over REST: a `[Upload!]!` whose
   every file input was empty is `[]`. A `map` naming a part that is not a file (one named only by
   `filename*`, say) is `400 bad_request`.
@@ -998,7 +998,7 @@ scripts/test-s3 stop
 | `422`: "The upload has not arrived" | an action taking an `Upload` | nothing at the reference's path yet: upload first, then call |
 | `422`: "The upload changed after it was checked" | `Upload.read()`, `stream()` | the file was overwritten with a larger one after the check |
 | `422`: "The upload is too large", "The upload's content type is not accepted" | an action taking an `Upload` | the file fails the parameter's `Accept` |
-| `413`: "The request body is larger than allowed (N bytes)" | REST upload routes, multipart GraphQL | over `REQUEST_UPLOAD_MAX_BYTES`; send the file by link instead |
+| `413`: "The request body is larger than allowed (N bytes)" | any route | over `REQUEST_UPLOAD_MAX_BYTES` on REST upload routes and multipart GraphQL (send the file by link instead), over `REQUEST_MAX_BYTES` anywhere else |
 | `415 unsupported_media_type` | REST | multipart to a route whose action takes no `Upload` (or `storage` off), or neither JSON nor multipart to one that does |
 | `ConfigurationError` naming `Bast[storage]` | start-up | an action takes an `Upload` and `python-multipart` is missing: `pip install "Bast[storage]"` |
 | `ConfigurationError`: "save the upload before queueing a job with it" | `Job.dispatch` | call `await file.save(path)` first |

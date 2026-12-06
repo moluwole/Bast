@@ -1134,3 +1134,20 @@ async def test_busy_sets_retry_after_on_the_graphql_response(app: Bast) -> None:
     assert response.headers["Retry-After"] == str(Busy.retry_after)
     assert codes(response.json()) == ["busy"]
     await rebuilt.database.engine.dispose()
+
+
+async def test_nested_has_many_values_are_formatted_like_top_level(client: httpx.AsyncClient) -> None:
+    # Each request reads in its own session, so the nested items are loaded fresh by the batch.
+    org, auth = await make_member("owner@shop.io")
+    for name in ("Ada", "Bob"):
+        order_id = await make_order(org, name=name)
+        async with context(actor=SYSTEM, org=org):
+            await OrderItem(order_id=order_id, sku=name[0], quantity=1, unit_price=Decimal("1.50")).save()
+    top = await gql(client, "{ orderItems { items { sku unitPrice createdAt } } }", auth)
+    nested = await gql(client, "{ orders { items { items { sku unitPrice createdAt } } } }", auth)
+    single = await gql(client, "query($id: Int!) { order(id: $id) { items { sku unitPrice createdAt } } }", auth, id=order_id)
+    assert "errors" not in top and "errors" not in nested and "errors" not in single, (top, nested, single)
+    expected = top["data"]["orderItems"]["items"]
+    assert all(item["createdAt"].endswith("Z") and item["unitPrice"] == "1.50" for item in expected), expected
+    assert [i for o in nested["data"]["orders"]["items"] for i in o["items"]] == expected
+    assert single["data"]["order"]["items"] == expected[1:]

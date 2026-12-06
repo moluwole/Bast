@@ -52,6 +52,19 @@ stored exactly as before. See [secret inputs](docs/features/jobs.md#secret-input
   those jobs again.
 - **Audit entries** now show `"[redacted]"` for a `SecretStr` input too.
 
+### An action input with an unresolvable forward reference stops startup
+
+**Likelihood of impact: low.** `Bast(...)` now refuses to start, with a `ConfigurationError`, when an
+action the app runs has an input model (or a model, `TypedDict` or dataclass nested in it) with a string
+forward reference that cannot be resolved, such as `customer: "Ghost"` when no `Ghost` exists, or a local
+class defined after the model inside a function. The error names the action, the class that holds the
+reference and the missing name. Before, the app started and every call to that action failed with a `500`.
+A forward reference that resolves later in the same module still works, and an action the app does not
+run (its feature is off) is not checked. **If your app still starts after upgrading, there is nothing to do.**
+
+- If the app now refuses to start, define or import the named class at module level in the module that
+  holds the reference. A class defined inside a function after the model cannot be found from the model's annotation.
+
 ### SQLite no longer hands out a deleted row's id again
 
 **Likelihood of impact: low.** On SQLite, Bast tables are now created with `AUTOINCREMENT`, so in a table

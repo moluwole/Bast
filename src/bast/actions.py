@@ -17,6 +17,7 @@ becomes a validated input field with its default. Input models forbid unknown fi
 
 from __future__ import annotations
 
+import ast
 import inspect
 import re
 import sys
@@ -24,10 +25,11 @@ import types
 import typing
 from collections.abc import Generator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, is_dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeGuard, Union, cast, get_args, get_origin
 
 from pydantic import BaseModel, ConfigDict, create_model
+from pydantic.errors import PydanticUndefinedAnnotation
 
 from bast._lazy import is_model_class
 from bast._naming import snake_case
@@ -277,6 +279,180 @@ def _feature_names(cls: type[Action], attribute: str) -> tuple[str, ...]:
 def runs_with(spec: ActionSpec, features: frozenset[str]) -> bool:
     """Whether an app with `features` serves `spec`: its `requires` are on and its `excluded_by` are off."""
     return set(spec.requires) <= features and not set(spec.excluded_by) & features
+
+
+def ensure_input_complete(spec: ActionSpec) -> None:
+    """ConfigurationError unless Pydantic can validate `spec`'s input model.
+
+    Pydantic defers a model whose string forward reference names a class that does not exist yet
+    and fails only when it first validates one, so the action would fail on every call. The model
+    is rebuilt here as the GraphQL door resolves it (`graphql._model_fields`): against its module
+    and the namespace it was defined in, never this one's. The error names the class that holds
+    the reference: the deepest incomplete model, TypedDict or dataclass that fails the same way on
+    its own."""
+    model = spec.input_model
+    if model.__pydantic_complete__:
+        return
+    try:
+        # Private, as in `graphql._model_fields`: should a release drop `_types_namespace`, this
+        # raises and the app refuses to start; never retried without it (Bast's frame would leak in).
+        model.model_rebuild(raise_errors=True, _types_namespace={})
+    except Exception as exc:
+        culprit = _incomplete_culprit(model, exc, set()) or model
+        where = f"Action {spec.action_cls.__name__}: " + (
+            f"its input model {model.__qualname__}" if culprit is model else culprit.__qualname__
+        )
+        if isinstance(exc, PydanticUndefinedAnnotation):
+            # A module is named only when it is certainly where the name is looked up: the culprit's
+            # annotations (a model's inherited ones too) name it. Through a type alias or a holder the
+            # search does not walk (a NamedTuple: the fallback to the input model), it is elsewhere.
+            try:
+                exact = culprit is not model and exc.name is not None and _annotations_name(culprit, exc.name)
+            except Exception:  # noqa: BLE001  (reading annotations runs code on 3.14: never hide the error)
+                exact = False
+            if exact:
+                hint = f"which cannot be resolved in module {culprit.__module__}: define or import it there, at module level"
+            else:
+                hint = "which cannot be resolved: define or import it at module level where the annotation is written"
+            raise ConfigurationError(
+                f"{where} refers to {exc.name!r}, {hint} (a class defined later inside a function cannot be found)"
+            ) from exc
+        reason = (str(exc).splitlines() or [type(exc).__name__])[0]
+        raise ConfigurationError(f"{where} cannot be validated: {reason}") from exc
+
+
+def _incomplete_culprit(tp: Any, error: Exception, seen: set[type]) -> type | None:
+    """The deepest model, TypedDict or dataclass reachable from `tp` (through its fields and type
+    arguments) whose own resolution fails like `error` (for a missing name: on the same name); None
+    if none. A TypedDict's or dataclass's names are resolved with `typing.get_type_hints`, against
+    its own module (never this one's); only a missing name is pinned on one of them."""
+    for arg in get_args(tp):
+        found = _incomplete_culprit(arg, error, seen)
+        if found is not None:
+            return found
+    if not isinstance(tp, type):
+        return None
+    cls = cast(type[object], tp)
+    if cls in seen:
+        return None
+    seen.add(cls)
+    if issubclass(cls, BaseModel):
+        # Tried first: a rebuild that fails still swaps the names it did resolve into the fields,
+        # so the classes they name can be walked.
+        fails = _model_fails_like(cls, error)
+        children: list[Any] = [info.annotation for info in cls.model_fields.values()]
+    elif _is_typeddict(cls) or is_dataclass(cls):  # standard and Pydantic dataclasses too
+        try:
+            children = list(typing.get_type_hints(cls, include_extras=True).values())
+            fails = False
+        except NameError as exc:  # what Pydantic reports as an undefined annotation
+            children = []
+            fails = isinstance(error, PydanticUndefinedAnnotation) and exc.name == error.name
+        except Exception:  # noqa: BLE001
+            children, fails = [], False
+    else:
+        return None
+    for child in children:
+        found = _incomplete_culprit(child, error, seen)
+        if found is not None:
+            return found
+    return cls if fails else None
+
+
+def _annotations_name(cls: type, name: str) -> bool:
+    """Whether `cls`'s annotations name `name` in a string or `ForwardRef` resolved in `cls`'s
+    module (not inside a type alias). A model's inherited fields count: Pydantic resolves them all
+    in the subclass's module. A TypedDict's or dataclass's own annotations only."""
+    owners: list[type] = [cls]
+    if issubclass(cls, BaseModel):
+        owners = [base for base in cls.__mro__ if issubclass(base, BaseModel) and base is not BaseModel]
+    return any(
+        _names(annotation, name, cls.__module__) for owner in owners for annotation in _own_annotations(owner).values()
+    )
+
+
+def _own_annotations(cls: type) -> dict[str, Any]:
+    """`cls`'s own annotations, unevaluated: strings and `ForwardRef`s left as written (Python 3.14
+    no longer stores them in the class `__dict__`, PEP 649).
+
+    On 3.14 this calls the class's `__annotate__`, running its annotation expressions again: keep it
+    on the startup-error path (the hint) only, never on a path every app or request takes."""
+    if sys.version_info >= (3, 14):
+        import annotationlib
+
+        return annotationlib.get_annotations(cls, format=annotationlib.Format.FORWARDREF)
+    return cls.__dict__.get("__annotations__", {})
+
+
+def _names(annotation: Any, name: str, module: str) -> bool:
+    """Whether `annotation` refers to `name` as a class (not inside a type alias, a `Literal`'s
+    values or `Annotated` metadata)."""
+    if isinstance(annotation, str):
+        return name in _referenced_names(annotation)
+    if isinstance(annotation, typing.ForwardRef):
+        # A TypedDict lists inherited keys too, their references marked with the parent's module.
+        elsewhere = annotation.__forward_module__ not in (None, module)
+        return not elsewhere and _names(annotation.__forward_arg__, name, module)
+    origin = get_origin(annotation)
+    if origin is Literal:
+        return False
+    args = get_args(annotation)
+    if origin is typing.Annotated:
+        args = args[:1]
+    return any(_names(arg, name, module) for arg in args)
+
+
+def _referenced_names(text: str) -> set[str]:
+    """The names a string annotation refers to: its `Name`s (an attribute chain's leading one), and
+    those of the string annotations nested in it; not a `Literal`'s values, call arguments (such as
+    `Field(description=...)`) or any other string. Nothing when it does not parse."""
+    try:
+        tree = ast.parse(text, mode="eval")
+    except Exception:  # noqa: BLE001  (SyntaxError, ValueError for a NUL, RecursionError)
+        return set()
+    found: set[str] = set()
+
+    def visit(node: ast.AST) -> None:
+        if isinstance(node, ast.Name):
+            found.add(node.id)
+        elif isinstance(node, ast.Attribute):
+            visit(node.value)
+        elif isinstance(node, ast.Subscript):
+            visit(node.value)
+            literal = (isinstance(node.value, ast.Name) and node.value.id == "Literal") or (
+                isinstance(node.value, ast.Attribute) and node.value.attr == "Literal"
+            )
+            if not literal:
+                visit(node.slice)
+        elif isinstance(node, ast.Call):
+            visit(node.func)
+        elif isinstance(node, ast.Constant):
+            if isinstance(node.value, str):
+                found.update(_referenced_names(node.value))
+        else:
+            for child in ast.iter_child_nodes(node):
+                visit(child)
+
+    visit(tree)
+    return found
+
+
+def _is_typeddict(cls: type) -> bool:
+    """`typing.is_typeddict`, also for `typing_extensions.TypedDict` classes (as the GraphQL door tells them)."""
+    return issubclass(cls, dict) and hasattr(cast(object, cls), "__required_keys__")
+
+
+def _model_fails_like(model: type[BaseModel], error: Exception) -> bool:
+    """Whether rebuilding `model` on its own raises an error like `error` (a missing name: the same name)."""
+    if model.__pydantic_complete__:
+        return False
+    try:
+        model.model_rebuild(raise_errors=True, _types_namespace={})
+    except PydanticUndefinedAnnotation as exc:
+        return isinstance(error, PydanticUndefinedAnnotation) and exc.name == error.name
+    except Exception as exc:  # noqa: BLE001
+        return type(exc) is type(error)
+    return False
 
 
 def _type_hints(cls: type, handle: Any) -> dict[str, Any]:

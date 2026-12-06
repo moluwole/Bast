@@ -143,7 +143,12 @@ stability promise, and a minor release may change or remove them.
   and `Hooks.action_middleware`). The hooks are process-wide.
 - **`CallerStep`.** The protocol of a caller step, such as the `auth` and `organizations` ones. Writing
   your own would give you a custom credential scheme, but you would have to install it into the hooks
-  yourself, after the features, and match the order and error rules the doors assume.
+  yourself, after the features, and match the order and error rules the doors assume. The
+  [cross-site guard](../how-to/csrf.md#what-the-guard-checks) decides once, while `Bast(...)` builds the
+  app, whether a bearer token or an API key exempts a request: only when caller steps are installed by
+  then. `Bast(...)` installs fresh hooks, so a step of your own can only be added after it. In an app with
+  no other caller steps (no `auth` feature), bearer and API-key callers from browser pages on other
+  origins then stay subject to the guard's `Origin` checks: list their origins in `CSRF_TRUSTED_ORIGINS`.
 - **`bast.events.register_builtin` and `bast.policies.register_builtin`.** How Bast's own features
   register handlers and policies that must survive test snapshots.
 - **`FollowUp` and `after_rollback`.** Work that must run after an action rolled back (used for

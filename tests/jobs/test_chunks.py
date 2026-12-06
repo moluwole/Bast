@@ -63,6 +63,28 @@ async def test_a_retry_resumes_from_the_checkpoint(build: Build, clock: Clock) -
     assert (status.done, status.checkpoint, status.total) == (5, 5, 5)
 
 
+@both_drivers
+async def test_jobs_retry_of_a_parked_chunked_job_resumes_from_its_checkpoint(build: Build, clock: Clock) -> None:
+    """`jobs:retry` requeues through the driver's `requeue`: the status, and so the checkpoint, stays."""
+    await build()
+    job_id = await shop().ChunkedImport.dispatch(count=5, size=2)
+    for _ in range(3):  # retries = 2: three attempts, each failing on row 4 after chunk [1, 2]
+        shop().controls.fail_at_row = 4
+        assert await run_pending() == 1
+        clock.advance(20)
+    status = await status_of(job_id)
+    assert (status.state, status.checkpoint) == ("failed", 2)
+    assert [s.id for s in await runtime().driver.parked()] == [job_id]
+
+    assert await runtime().driver.requeue(job_id)
+    assert await run_pending() == 1
+
+    assert batches() == [[1, 2], [3, 4], [3, 4], [3, 4], [3, 4], [5]]  # every attempt after the first starts at row 3
+    assert await stored_rows() == [1, 2, 3, 4, 5]
+    status = await status_of(job_id)
+    assert (status.state, status.done, status.checkpoint) == ("succeeded", 5, 5)
+
+
 async def test_each_attempt_is_audited_once_with_its_chunk_count(build: Build, clock: Clock) -> None:
     await build()
     shop().controls.fail_at_row = 4

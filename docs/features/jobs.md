@@ -458,7 +458,7 @@ read), raise an error that is `NotRetryable`: `class Unreadable(Exception, NotRe
 | `ConfigurationError: chunks is only available inside a running job` (or `..., in the job's own context`) | `ctx.chunks` | call it only from a job's `handle`, in the job's own context, not inside a `bast.context()` it opens |
 | `ConfigurationError: a job runs one chunks loop per attempt: ...` | `ctx.chunks` | use one loop per job; split the work into two jobs if it needs two |
 | `ConfigurationError: chunks needs a size that is a positive whole number, not 0` | `ctx.chunks` | pass an `int` of 1 or more (not `True`, not `1.5`) |
-| `DeliveryLost` in the audit log | a chunked job | it ran past its time limit and another worker took it; raise `timeout` |
+| `DeliveryLost` in the audit log | a chunked job | the worker ran past its time limit plus margin (blocking synchronous work, a hang, clock skew) and another worker took the job: find what blocked, and keep `timeout` above the real run time (see [where the time limit is enforced](../architecture/jobs.md#where-the-time-limit-is-enforced)) |
 | `InvalidInput`: "delay must be a finite number of seconds, 0 or more, not ..." | `dispatch` | pass a finite number, 0 or more |
 | `Could not reach Redis: ConnectionError (details withheld: they may contain the Redis URL)` | `panther worker` | start Redis, check `REDIS_URL` |
 | `Could not queue job NAME (id ID) on queue 'default': ConnectionError` (log) | a committed action | Redis was down; the job is lost, queue it again |

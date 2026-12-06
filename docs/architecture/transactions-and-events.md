@@ -31,11 +31,15 @@ as having written. In a read-only context (an action with `mutates = False`), it
 
 Textual SQL is read fail-safe: only what is recognisably a read counts as one. That is a single
 statement starting with `SELECT`, `WITH`, `VALUES`, `TABLE`, `SHOW`, `EXPLAIN` or a read-only SQLite
-`PRAGMA`, or transaction control (`BEGIN`, `SAVEPOINT`, ...), with no write word anywhere outside its
-literals and comments. So `WITH x AS (INSERT ... RETURNING id) SELECT ...`, `EXPLAIN ANALYZE DELETE ...`,
-`SELECT ... INTO`, a row lock (`FOR UPDATE`, `FOR SHARE`) and `SELECT 1; CALL p()` are all writes. The
-SQL is read with the rules of the database it runs on (where its literals, quoted identifiers and
-comments begin and end).
+`PRAGMA`, or a savepoint (`SAVEPOINT x`, `RELEASE x`, `ROLLBACK TO x`: how `begin_nested` works), with
+no write word anywhere outside its literals and comments. So `WITH x AS (INSERT ... RETURNING id) SELECT ...`,
+`EXPLAIN ANALYZE DELETE ...`, `SELECT ... INTO`, a row lock (`FOR UPDATE`, `FOR SHARE`) and
+`SELECT 1; CALL p()` are all writes. So is any other transaction control (`COMMIT`, a bare `ROLLBACK`,
+`BEGIN`, `START TRANSACTION`): a read-only context cannot end its own transaction and carry on outside
+it. On PostgreSQL, functions that change the session beyond the transaction or reach outside it
+(`set_config(..., false)`, session advisory locks, `dblink`) count as writes too. The SQL is read with
+the rules of the database it runs on (where its literals, quoted identifiers and comments begin and
+end); a comment nested in a block comment is not read on trust, and counts as a write.
 
 On PostgreSQL the database enforces it too: a read-only context's transaction is a `READ ONLY`
 transaction. That catches what no reading of the SQL can, such as a function that writes

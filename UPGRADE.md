@@ -27,14 +27,17 @@ On PostgreSQL a read-only action's transaction is also `READ ONLY`. What changes
 - **Refused in a read-only action, with the same `ConfigurationError` as any write:** a row lock
   (`SELECT ... FOR UPDATE`, `FOR SHARE`); `SELECT ... INTO`; more than one statement in one call; a
   statement that does not start with a read keyword (`SET`, `CALL`, `DO`, `EXEC`); on SQLite a `PRAGMA`
-  that sets a value or does work (`PRAGMA optimize`); on PostgreSQL a function that writes
-  (`SELECT nextval('s')`). If one of your read-only actions does any of these, declare it mutating
+  that sets a value or does work (`PRAGMA optimize`); transaction control other than a savepoint
+  (`COMMIT`, a bare `ROLLBACK`, `BEGIN` except SQLite's, `START TRANSACTION`); on PostgreSQL a function
+  that writes (`SELECT nextval('s')`) or changes the session past the transaction (`set_config(...,
+  false)`, `pg_advisory_lock`, `dblink`). If one of your read-only actions does any of these, declare it mutating
   (drop `mutates = False`).
 - **A raw write in a plain context is now audited.** A write sent through the session's connection, or
   hidden in a `WITH`, in `bast.context()` now records the context's audit entry, as a model save does.
-  So does a row lock (`SELECT ... FOR UPDATE`), and a raw write that fails (recorded as `failed`).
+  So does a row lock (`SELECT ... FOR UPDATE`), and a raw write that fails (recorded as `failed`). A
+  read-only action that catches its own refused write and answers normally is audited too.
 - **`SessionProvider.request()` takes `read_only`.** A custom session provider (`bast.hooks`) must
-  accept `request(*, read_only: bool = False)`. The REST door passes it. Bast's own provider is
+  accept `request(*, read_only: bool = False)`. The REST and MCP doors pass it. Bast's own provider is
   unaffected.
 
 ### File uploads for actions: a `storage` extra, a 415 and two settings

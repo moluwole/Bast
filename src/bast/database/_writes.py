@@ -6,16 +6,23 @@ database reads it (where its string literals, quoted identifiers and comments be
 - one statement: nothing but comments after a `;`. In T-SQL a statement needs no `;`, so a T-SQL
   statement word (`EXEC`, `DBCC`, `SET`, `UPDATETEXT`, ...) anywhere counts as a second statement;
 - that starts with a read keyword (`SELECT`, `WITH`, `VALUES`, `TABLE`, `SHOW`, `EXPLAIN`, `PRAGMA`),
-  or is transaction control on its own (`BEGIN`, `COMMIT`, `SAVEPOINT x`, `ROLLBACK TO SAVEPOINT x`,
-  ...; never a T-SQL `BEGIN ... END` block);
+  or is a savepoint on its own (`SAVEPOINT x`, `RELEASE [SAVEPOINT] x`, `ROLLBACK [WORK] TO
+  [SAVEPOINT] x`; T-SQL `SAVE TRANSACTION x`, `ROLLBACK TRANSACTION x`), which is how `begin_nested`
+  works, or a SQLite `BEGIN [DEFERRED | IMMEDIATE | EXCLUSIVE] [TRANSACTION]`. Any other transaction
+  control (`COMMIT`, `END`, `ABORT`, a bare `ROLLBACK`, `BEGIN`, `START TRANSACTION`, `SET
+  TRANSACTION`) is a write: it would end or replace the transaction, and with it PostgreSQL's
+  READ ONLY;
 - with no word that writes anywhere outside literals and comments: `INSERT`, `UPDATE`, `DELETE`,
   `MERGE`, `TRUNCATE`, `CREATE`, `DROP`, `ALTER`, `GRANT`, `REVOKE`, `INTO`, `EXEC`, `EXECUTE`, or a
-  row lock (`FOR UPDATE`, `FOR [KEY] SHARE`, `LOCK IN SHARE MODE`);
+  row lock (`FOR UPDATE`, `FOR [KEY] SHARE`, `LOCK IN SHARE MODE`); on PostgreSQL also a function that
+  changes the session past the transaction or reaches outside it (`set_config`, session advisory
+  locks, `dblink`, ...: `_POSTGRES_WRITE_WORDS`), which its READ ONLY allows;
 - and, for a SQLite `PRAGMA`, one that only reads (`table_info(t)`, `user_version` without a value).
 
 So `WITH x AS (INSERT ... RETURNING ...) SELECT ...`, `EXPLAIN ANALYZE DELETE ...`, `SELECT ... INTO`
 and `SELECT 1; CALL p()` are writes, and so is anything else: an empty statement, `SET`, `CALL`,
-`DO`, a literal or comment that never ends. Row locks count as writes because PostgreSQL refuses
+`DO`, a literal or comment that never ends, a `/*` inside a block comment (PostgreSQL and SQL Server
+nest them; no reading of the text is taken on trust there). Row locks count as writes because PostgreSQL refuses
 them in a read-only transaction: every database then behaves the same.
 
 The rules per database: PostgreSQL has dollar quotes and `E'...'` escapes; MySQL and MariaDB have
@@ -27,7 +34,8 @@ write when any reading finds one.
 
 What no reading of the text can see: a function that writes (`SELECT nextval('s')`,
 `SELECT my_procedure()`). PostgreSQL refuses those itself in a read-only transaction (see
-`bast.database.session`). Accepted false refusals: on MySQL, a column named `merge`; anywhere, a
+`bast.database.session`). Not supported: PostgreSQL with `standard_conforming_strings = off`, where a backslash
+escapes in plain `'...'` literals (off by default since PostgreSQL 9.1). Accepted false refusals: on MySQL, a column named `merge`; anywhere, a
 column or function named like a write word that the database lets go unquoted.
 """
 
@@ -39,20 +47,17 @@ from typing import Final
 _READ_STARTS: Final = frozenset({"SELECT", "WITH", "VALUES", "TABLE", "SHOW", "EXPLAIN", "PRAGMA"})
 """A statement whose first word is one of these may be a read."""
 
-_CONTROL_STARTS: Final = frozenset({"BEGIN", "START", "COMMIT", "END", "SAVEPOINT", "RELEASE", "ROLLBACK", "SAVE"})
-"""Transaction control (savepoints are how `begin_nested` works): a read when made only of `_CONTROL_WORDS`."""
-
-_CONTROL_WORDS: Final = frozenset(
-    {
-        "TRANSACTION", "TRAN", "WORK", "TO", "SAVEPOINT", "RELEASE", "IMMEDIATE", "DEFERRED", "EXCLUSIVE",
-        "ISOLATION", "LEVEL", "READ", "ONLY", "WRITE", "COMMITTED", "UNCOMMITTED", "REPEATABLE",
-        "SERIALIZABLE", "DEFERRABLE", "NOT", "AND", "NO", "CHAIN", "WITH", "CONSISTENT", "SNAPSHOT",
-    }
+_SAVEPOINT: Final = re.compile(
+    r"SAVEPOINT \S+|RELEASE (SAVEPOINT )?\S+|ROLLBACK ((WORK|TRANSACTION|TRAN) )?TO (SAVEPOINT )?\S+"
+    r"|(SAVE|ROLLBACK) (TRANSACTION|TRAN) \S+"
 )
+"""Savepoint statements (how `begin_nested` works), as their words joined by spaces: reads. The last
+line is SQL Server's (elsewhere a syntax error); a named `ROLLBACK TRANSACTION` there may name the
+transaction itself, but SQL Server has no READ ONLY transaction to lose and every later statement is
+still checked."""
 
-_NAMED_BY: Final = frozenset({"SAVEPOINT", "TO", "RELEASE", "TRANSACTION", "TRAN"})
-"""In `SAVEPOINT x`, `ROLLBACK TO [SAVEPOINT] x`, `RELEASE [SAVEPOINT] x`, `SAVE TRANSACTION x`, the
-word after one of these, last in the statement, is the savepoint's name."""
+_SQLITE_BEGIN: Final = re.compile(r"BEGIN( (DEFERRED|IMMEDIATE|EXCLUSIVE))?( TRANSACTION)?")
+"""SQLite: a `BEGIN` sent by the driver (or an app's `begin` listener): SQLite has no READ ONLY to lose."""
 
 _WRITE_WORDS: Final = frozenset(
     {
@@ -64,6 +69,20 @@ _WRITE_WORDS: Final = frozenset(
 Common function and column names (`replace`, `copy`, `lock`, `share`) are left out: they only write
 as a statement's first word, which counts as a write already."""
 
+_POSTGRES_WRITE_WORDS: Final = frozenset(
+    {
+        "SET_CONFIG", "PG_ADVISORY_LOCK", "PG_ADVISORY_LOCK_SHARED", "PG_TRY_ADVISORY_LOCK",
+        "PG_TRY_ADVISORY_LOCK_SHARED", "PG_ADVISORY_UNLOCK", "PG_ADVISORY_UNLOCK_SHARED",
+        "PG_ADVISORY_UNLOCK_ALL", "DBLINK", "DBLINK_EXEC", "DBLINK_CONNECT", "DBLINK_CONNECT_U",
+        "DBLINK_SEND_QUERY", "DBLINK_OPEN", "PG_TERMINATE_BACKEND", "PG_CANCEL_BACKEND", "PG_RELOAD_CONF",
+        "PG_ROTATE_LOGFILE", "LO_IMPORT", "LO_EXPORT",
+    }
+)
+"""PostgreSQL functions a READ ONLY transaction still runs that change more than the transaction: the
+session after it (`set_config(..., false)`, session advisory locks, on a pooled connection the next
+user's), another database (`dblink`), other sessions or the server. `pg_advisory_xact_lock` is a read:
+its lock ends with the transaction."""
+
 _TSQL_STATEMENT_WORDS: Final = frozenset(
     {
         "DBCC", "BACKUP", "RESTORE", "KILL", "SHUTDOWN", "RECONFIGURE", "BULK", "DENY", "OPENQUERY",
@@ -73,7 +92,12 @@ _TSQL_STATEMENT_WORDS: Final = frozenset(
     }
 )
 """SQL Server: statement words (and pass-through queries), reserved there, that start a statement with
-no `;` before it. Not `FETCH`: it is also `OFFSET ... FETCH NEXT n ROWS ONLY`, how SQL Server pages."""
+no `;` before it. Not `FETCH`: it is also `OFFSET ... FETCH NEXT n ROWS ONLY`, how SQL Server pages.
+Not `END`: it closes `CASE`."""
+
+_TSQL_BEFORE_CONVERSATION: Final = frozenset({"END", "MOVE", "GET"})
+"""SQL Server: `CONVERSATION` after one of these is a Service Broker statement (`END CONVERSATION`,
+`MOVE CONVERSATION`, `GET CONVERSATION GROUP`)."""
 
 _MYSQL_FUNCTIONS: Final = frozenset({"INSERT", "TRUNCATE"})
 """MySQL functions named like a write word: `insert(...)`, `truncate(...)` right before `(` are calls."""
@@ -128,9 +152,11 @@ class _Rules:
     backticks: bool = False  # `` `...` `` quotes an identifier
     tsql: bool = False  # statements need no `;` between them
     mysql_functions: bool = False
+    write_words: frozenset[str] = frozenset()  # this database's own words that write (`_POSTGRES_WRITE_WORDS`)
+    sqlite_begin: bool = False  # a plain `BEGIN` is a read (`_SQLITE_BEGIN`)
 
 
-_POSTGRES: Final = _Rules(dollar_quotes=True, e_strings=True)
+_POSTGRES: Final = _Rules(dollar_quotes=True, e_strings=True, write_words=_POSTGRES_WRITE_WORDS)
 _MYSQL: Final = _Rules(
     backslash=True,
     double_quoted_strings=True,
@@ -148,7 +174,7 @@ _MYSQL_STANDARD: Final = _Rules(
     mysql_functions=True,
 )
 """MySQL under `NO_BACKSLASH_ESCAPES` and `ANSI_QUOTES` (`sql_mode`): read too, as a server set so would."""
-_SQLITE: Final = _Rules(brackets=True, backticks=True)
+_SQLITE: Final = _Rules(brackets=True, backticks=True, sqlite_begin=True)
 _MSSQL: Final = _Rules(brackets=True, tsql=True)
 
 _RULES: Final[dict[str, tuple[_Rules, ...]]] = {
@@ -182,8 +208,8 @@ def _words(sql: str, rules: _Rules) -> list[str] | None:
                 i += len(live)  # its text is run: read on as SQL (its `*/` is skipped as a sign)
                 continue
             end = sql.find("*/", i + 2)
-            if end < 0:
-                return None
+            if end < 0 or sql.find("/*", i + 2, end) >= 0:
+                return None  # never ends, or nests (PostgreSQL, SQL Server): not read on trust
             i = end + 2
         elif ch == "'" or (ch == '"' and rules.double_quoted_strings):
             escapes = rules.backslash or (
@@ -263,17 +289,19 @@ def _writes(words: list[str] | None, rules: _Rules) -> bool:
     if not names:
         return True  # empty, or only comments
     first = names[0]  # a leading `(` does not count: `(SELECT 1) UNION (SELECT 2)`
-    if first in _CONTROL_STARTS:
-        return not _is_control(names)
     if first not in _READ_STARTS:
-        return True
+        return not (len(names) == len(words) and _is_savepoint(" ".join(names), rules))
     previous = ""
     for at, word in enumerate(words):
-        if word in _WRITE_WORDS:
+        if word in _WRITE_WORDS or word in rules.write_words:
             calls = rules.mysql_functions and word in _MYSQL_FUNCTIONS and words[at + 1 : at + 2] == ["("]
             if not calls:
                 return True
-        if (word == "SHARE" and previous in _LOCK_BEFORE_SHARE) or (rules.tsql and word in _TSQL_STATEMENT_WORDS):
+        if word == "SHARE" and previous in _LOCK_BEFORE_SHARE:
+            return True
+        if rules.tsql and (
+            word in _TSQL_STATEMENT_WORDS or (word == "CONVERSATION" and previous in _TSQL_BEFORE_CONVERSATION)
+        ):
             return True
         previous = word
     leading = [name for name in names if name not in _EXPLAIN_WORDS][:1] if first == "EXPLAIN" else [first]
@@ -282,15 +310,12 @@ def _writes(words: list[str] | None, rules: _Rules) -> bool:
     return False
 
 
-def _is_control(names: list[str]) -> bool:
-    """Whether `names` (starting with a `_CONTROL_STARTS` word) is transaction control and nothing else."""
-    for at, name in enumerate(names[1:], start=1):
-        if name in _CONTROL_WORDS:
-            continue
-        named = at == len(names) - 1 and names[at - 1] in _NAMED_BY and names[0] in ("SAVEPOINT", "RELEASE", "ROLLBACK", "SAVE")
-        if not named:
-            return False
-    return True
+def _is_savepoint(statement: str, rules: _Rules) -> bool:
+    """Whether `statement` (its words joined by spaces) is a savepoint statement, or a SQLite `BEGIN`."""
+    return bool(
+        _SAVEPOINT.fullmatch(statement)
+        or (rules.sqlite_begin and _SQLITE_BEGIN.fullmatch(statement))
+    )
 
 
 def _reads_pragma(words: list[str]) -> bool:

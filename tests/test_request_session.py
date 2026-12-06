@@ -33,6 +33,7 @@ from bast.database import engine as bast_db
 from bast.database.engine import get_database
 from bast.database import session as session_module
 from bast.database.session import _RequestSession  # pyright: ignore[reportPrivateUsage]
+from bast.errors import ConfigurationError
 from bast.events import on
 from bast.hooks import Caller, get_hooks
 from bast.models import registry
@@ -209,11 +210,15 @@ def _define_shop_actions(probe: Probe) -> None:
         mutates = False
         path = "/test/read-only-probe"
 
-        async def handle(self, ctx: Context, write: str = "") -> dict[str, str | None]:
+        async def handle(self, ctx: Context, write: str = "", catch: bool = False) -> dict[str, str | None]:
             postgres = ctx.session.get_bind().dialect.name == "postgresql"
             state = (await ctx.session.execute(text("SHOW transaction_read_only"))).scalar_one() if postgres else None
             if write:
-                await ctx.session.execute(text(write))
+                try:
+                    await ctx.session.execute(text(write))
+                except ConfigurationError:
+                    if not catch:
+                        raise
             return {"read_only": state}
 
     del ReloadMyKey, ReadOnlyProbe
@@ -917,3 +922,15 @@ async def test_a_read_only_rest_action_that_writes_is_refused_and_audited(app_al
     assert after.status_code == 201, after.text
     [entry] = await audit_entries("read_only_probe")
     assert (entry.outcome, entry.error) == ("failed", "ConfigurationError")
+
+
+async def test_a_read_only_action_that_catches_its_refused_write_is_still_audited(app_all: Bast, world: World) -> None:
+    """The attempt is recorded even when the action swallows the refusal and answers normally."""
+    write = "WITH x AS (SELECT 1) INSERT INTO organizations (name, slug) SELECT 'X', 'x' FROM x"
+    async with _client(app_all) as client:
+        response = await client.post(
+            "/api/test/read-only-probe", json={"write": write, "catch": True}, headers=member_headers(world)
+        )
+    assert response.status_code == 200, response.text
+    [entry] = await audit_entries("read_only_probe")
+    assert entry.outcome == "succeeded"

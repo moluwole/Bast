@@ -89,6 +89,7 @@ READ_ONLY_TRANSACTION: Final = "25006"
 
 _UNKNOWN: Final = object()
 
+
 @dataclass(eq=False)
 class _RequestSession:
     """A REST request's one session (`DatabaseSessions.request`), opened on first use."""

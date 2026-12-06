@@ -14,7 +14,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from bast._context import Context, context, open_context, system
 from bast.audit import AuditEntry
-from bast.database import Database
+from bast.database import BastSession, Database
+from bast.database.session import READ_ONLY_KEY
 from bast.database._writes import _TSQL_STATEMENT_WORDS, is_write_sql  # pyright: ignore[reportPrivateUsage]
 from bast.errors import ConfigurationError
 from tests.support.shop_models import Country
@@ -44,10 +45,9 @@ READS = [
     "ROLLBACK TO SAVEPOINT sa_savepoint_1",
     "SAVE TRANSACTION sa_savepoint_1",
     "ROLLBACK TRANSACTION sa_savepoint_1",
-    "BEGIN",
-    "BEGIN IMMEDIATE",
-    "START TRANSACTION READ ONLY",
-    "COMMIT",
+    "ROLLBACK TO sa_savepoint_1",
+    "ROLLBACK WORK TO SAVEPOINT sa_savepoint_1",
+    "RELEASE sa_savepoint_1",
     "(SELECT 1) UNION (SELECT 2)",
     "SELECT prénom FROM clients",
     "SELECT 1;",
@@ -94,6 +94,16 @@ WRITES = [
     "SELECT 1; CALL p()",
     "BEGIN; CALL p()",
     "ROLLBACK TO SAVEPOINT x; CALL p()",
+    # Ending or starting the transaction itself: what follows would run outside it (and its READ ONLY).
+    "COMMIT",
+    "COMMIT WORK",
+    "END",
+    "ABORT",
+    "ROLLBACK",
+    "ROLLBACK TRANSACTION",
+    "START TRANSACTION READ WRITE",
+    "START TRANSACTION READ ONLY",
+    "SET TRANSACTION READ WRITE",
     # Transaction control is a read only as itself, never as a block around other statements:
     "BEGIN EXEC sp_x END",
     "BEGIN TRY EXEC sp_x END TRY BEGIN CATCH END CATCH",
@@ -119,6 +129,7 @@ DIALECT_READS = [
     ("sqlite", "EXPLAIN QUERY PLAN SELECT * FROM t"),
     ("mariadb", "SELECT 1 # delete from t"),
     ("mssql", "SELECT [drop] FROM t"),
+    ("mssql", "SELECT CASE WHEN a = 1 THEN 'x' ELSE 'y' END FROM t"),
     ("mssql", "SELECT [a]]b; delete] FROM t"),
     ("mssql", "SELECT 'C:\\' AS p FROM t"),
     ("sqlite", "SELECT [drop], `insert` FROM t"),
@@ -127,6 +138,10 @@ DIALECT_READS = [
     ("sqlite", "PRAGMA user_version"),
     ("sqlite", "PRAGMA foreign_keys"),
     ("sqlite", "PRAGMA integrity_check(10)"),
+    ("sqlite", "BEGIN"),
+    ("sqlite", "BEGIN IMMEDIATE"),
+    ("sqlite", "BEGIN DEFERRED TRANSACTION"),
+    ("postgresql", "SELECT pg_advisory_xact_lock(1)"),
 ]
 
 # (dialect, sql): writes under that database's own rules (text another database would hide is live here).
@@ -134,6 +149,18 @@ DIALECT_WRITES = [
     ("postgresql", "SELECT (ARRAY[1,2])[(WITH x AS (INSERT INTO t DEFAULT VALUES RETURNING 1) SELECT 1)]"),
     ("postgresql", "SELECT 1; DO $$ BEGIN DELETE FROM t; END $$"),
     ("postgresql", "SELECT `x; DELETE FROM t; SELECT ` FROM t"),
+    ("postgresql", "BEGIN"),
+    # Block comments nest on PostgreSQL and SQL Server: an inner `/*` is never taken at its word.
+    ("postgresql", "SELECT 1 /* /* */ ' */ ; DELETE FROM t; --'"),
+    ("mssql", "SELECT 1 /* /* */ ' */ DELETE FROM t --'"),
+    ("oracle", "SELECT 1 /* /* */ ' */ DELETE FROM t --'"),
+    # Session state that outlives the transaction (a pooled connection's next user gets it):
+    ("postgresql", "SELECT set_config('default_transaction_read_only', 'on', false)"),
+    ("postgresql", "SELECT pg_advisory_lock(1)"),
+    ("postgresql", "SELECT pg_try_advisory_lock_shared(1)"),
+    ("postgresql", "SELECT * FROM dblink('remote', 'DELETE FROM t') AS x(a int)"),
+    ("mssql", "SELECT 1 END CONVERSATION @h"),
+    ("mssql", "SELECT 1 MOVE CONVERSATION @h TO @g"),
     ("mysql", "SELECT 1 /*! ; DELETE FROM t */"),
     ("mariadb", "WITH x AS (SELECT 1) /*M!100000 DELETE FROM t */"),
     ("mysql", "WITH x AS (SELECT 1) #'\n DELETE FROM t #'"),
@@ -431,3 +458,23 @@ async def test_an_apps_own_read_only_option_is_kept(database: Database, countrie
         async with database.engine.connect() as conn:
             conn = await conn.execution_options(postgresql_readonly=True)
             assert (await conn.exec_driver_sql("SHOW transaction_read_only")).scalar_one() == "on"
+    # On one connection: the app's option set, a read-only session's transaction on it, then the app's next.
+    async with database.engine.connect() as conn:
+        conn = await conn.execution_options(postgresql_readonly=True)
+        session = AsyncSession(bind=conn, sync_session_class=BastSession)
+        session.info[READ_ONLY_KEY] = True
+        assert await _transaction_read_only(session) == "on"
+        await session.commit()
+        await session.close()
+        async with conn.begin():
+            assert (await conn.exec_driver_sql("SHOW transaction_read_only")).scalar_one() == "on"
+
+
+@postgres_only
+@pytest.mark.parametrize("escape", ["COMMIT", "ROLLBACK", "END", "START TRANSACTION READ WRITE"])
+async def test_a_read_only_context_cannot_end_its_own_transaction(countries: str, escape: str) -> None:
+    with pytest.raises(ConfigurationError, match=READ_ONLY_MESSAGE):
+        async with _read_only() as ctx:
+            conn = await ctx.session.connection()
+            await conn.exec_driver_sql(escape)
+

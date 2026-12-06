@@ -189,8 +189,12 @@ async def run_action(
         raise
     if record_id is None:
         record_id = _record_id(result)
-    # Committed: audit first, then events, so a slow or cancelled handler cannot cost the entry.
-    await record_audit(spec, actor, organization_id, via, record_id, inputs, "succeeded", None, credential=credential)
+    # Committed: audit first, then events, so a slow or cancelled handler cannot cost the entry. A
+    # refused write the action caught itself is still an attempt: audited whatever its audit settings.
+    attempted = opened.write_refused
+    await record_audit(
+        spec, actor, organization_id, via, record_id, inputs, "succeeded", None, force=attempted, credential=credential
+    )
     await _release_request()
     await dispatch(events)
     return result

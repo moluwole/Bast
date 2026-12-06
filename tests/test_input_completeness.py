@@ -281,3 +281,108 @@ class Customer(BaseModel):
     assert "  customer: CustomerInput!\n" in sdl and "JSON" not in sdl.split("input OrderInput", 1)[1].split("}", 1)[0]
     assert sdl == str(graphql_door.build_schema(app.specs))
     assert isinstance(module.Customer, type) and issubclass(module.Customer, BaseModel)
+
+
+DATACLASS_HEADER = """
+import dataclasses
+
+import pydantic
+from pydantic import BaseModel
+
+from bast import Action, Context
+"""
+
+
+@pytest.mark.parametrize("decorator", ["dataclasses.dataclass", "pydantic.dataclasses.dataclass"])
+def test_the_missing_name_is_reported_on_the_dataclass_that_holds_it(monkeypatch: pytest.MonkeyPatch, decorator: str) -> None:
+    run_module(
+        monkeypatch,
+        DATACLASS_HEADER
+        + f'''
+@{decorator}
+class Item:
+    x: "Ghost"
+
+
+class Stock(Action):
+    """Stock an item."""
+
+    policy = "public"
+
+    async def handle(self, ctx: Context, item: Item) -> None:
+        return None
+''',
+    )
+    with pytest.raises(ConfigurationError) as raised:
+        build()
+    message = str(raised.value)
+    assert "Action Stock: Item refers to 'Ghost'" in message and "StockInput" not in message
+
+
+def test_a_model_inside_a_dataclass_is_searched_for_the_missing_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    run_module(
+        monkeypatch,
+        DATACLASS_HEADER
+        + '''
+@dataclasses.dataclass
+class Crate:
+    item: "Item"
+
+
+class Stock(Action):
+    """Stock a crate."""
+
+    policy = "public"
+
+    async def handle(self, ctx: Context, crate: Crate) -> None:
+        return None
+
+
+class Item(BaseModel):
+    x: "Ghost"
+''',
+    )
+    with pytest.raises(ConfigurationError) as raised:
+        build()
+    message = str(raised.value)
+    assert "Action Stock: Item refers to 'Ghost'" in message
+
+
+def test_a_rebuild_refusing_the_namespace_argument_stops_startup(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Should a Pydantic release drop the private `_types_namespace` argument, startup refuses the
+    action (naming it), and the rebuild is never retried without it (that would resolve names in
+    Bast's frame)."""
+    module = run_module(
+        monkeypatch,
+        HEADER
+        + '''
+class Order(BaseModel):
+    customer: "Customer"
+
+
+class PlaceOrder(Action):
+    """Place an order."""
+
+    policy = "public"
+
+    async def handle(self, ctx: Context, order: Order) -> None:
+        return None
+
+
+class Customer(BaseModel):
+    name: str
+''',
+    )
+    calls: list[dict[str, Any]] = []
+
+    def refuse(**kwargs: Any) -> None:
+        calls.append(kwargs)
+        raise TypeError("model_rebuild() got an unexpected keyword argument '_types_namespace'")
+
+    monkeypatch.setattr(spec_for(module.PlaceOrder).input_model, "model_rebuild", refuse)
+    monkeypatch.setattr(module.Order, "model_rebuild", refuse)
+    with pytest.raises(ConfigurationError) as raised:
+        build()
+    message = str(raised.value)
+    assert "Action PlaceOrder" in message and "_types_namespace" in message
+    assert calls and all(call.get("_types_namespace") == {} for call in calls)  # never without it

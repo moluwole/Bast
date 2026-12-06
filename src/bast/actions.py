@@ -24,7 +24,7 @@ import types
 import typing
 from collections.abc import Generator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, is_dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeGuard, Union, cast, get_args, get_origin
 
 from pydantic import BaseModel, ConfigDict, create_model
@@ -287,11 +287,14 @@ def ensure_input_complete(spec: ActionSpec) -> None:
     and fails only when it first validates one, so the action would fail on every call. The model
     is rebuilt here as the GraphQL door resolves it (`graphql._model_fields`): against its module
     and the namespace it was defined in, never this one's. The error names the class that holds
-    the reference: the deepest incomplete model or TypedDict that fails the same way on its own."""
+    the reference: the deepest incomplete model, TypedDict or dataclass that fails the same way on
+    its own."""
     model = spec.input_model
     if model.__pydantic_complete__:
         return
     try:
+        # Private, as in `graphql._model_fields`: should a release drop `_types_namespace`, this
+        # raises and the app refuses to start; never retried without it (Bast's frame would leak in).
         model.model_rebuild(raise_errors=True, _types_namespace={})
     except Exception as exc:
         culprit = _incomplete_culprit(model, exc, set()) or model
@@ -308,8 +311,10 @@ def ensure_input_complete(spec: ActionSpec) -> None:
 
 
 def _incomplete_culprit(tp: Any, error: Exception, seen: set[type]) -> type | None:
-    """The deepest model or TypedDict reachable from `tp` (through its fields and type arguments)
-    whose own resolution fails like `error` (for a missing name: on the same name); None if none."""
+    """The deepest model, TypedDict or dataclass reachable from `tp` (through its fields and type
+    arguments) whose own resolution fails like `error` (for a missing name: on the same name); None
+    if none. A TypedDict's or dataclass's names are resolved with `typing.get_type_hints`, against
+    its own module (never this one's); only a missing name is pinned on one of them."""
     for arg in get_args(tp):
         found = _incomplete_culprit(arg, error, seen)
         if found is not None:
@@ -325,7 +330,7 @@ def _incomplete_culprit(tp: Any, error: Exception, seen: set[type]) -> type | No
         # so the classes they name can be walked.
         fails = _model_fails_like(cls, error)
         children: list[Any] = [info.annotation for info in cls.model_fields.values()]
-    elif _is_typeddict(cls):
+    elif _is_typeddict(cls) or is_dataclass(cls):  # standard and Pydantic dataclasses too
         try:
             children = list(typing.get_type_hints(cls, include_extras=True).values())
             fails = False

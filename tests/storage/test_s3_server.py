@@ -290,6 +290,10 @@ async def test_s3_missing_bucket_is_an_oserror_naming_the_path() -> None:
     try:
         with pytest.raises(OSError) as info:
             await disk.put("a.txt", b"x")
+        # The code in the message is the provider's own: a wrong secret would say SignatureDoesNotMatch
+        # (and raise PermissionError), so this proves the failure is the missing bucket.
+        assert not isinstance(info.value, PermissionError)
+        assert "NoSuchBucket" in str(info.value)
         assert "a.txt" in str(info.value) and "bast-no-such-bucket-xyz" not in str(info.value)
     finally:
         await disk.close()

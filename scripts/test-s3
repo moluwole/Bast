@@ -34,9 +34,11 @@ name=$prefix-test-s3
 
 # /healthz answers before the admin identity from the environment is necessarily loaded, so ready also
 # means a signed request succeeds.
+# The last failure's stderr is kept in $ready_error, for the timeout message.
+ready_error=
 ready() {
-  curl -sf -o /dev/null "http://127.0.0.1:$1/healthz" || return 1
-  uv run --quiet --extra dev python -c '
+  ready_error=$(curl -sf -o /dev/null "http://127.0.0.1:$1/healthz" 2>&1) || { ready_error=${ready_error:-"/healthz did not answer"}; return 1; }
+  ready_error=$(uv run --quiet --extra dev python -c '
 import sys
 import botocore.session
 from botocore.config import Config
@@ -46,11 +48,20 @@ client = botocore.session.get_session().create_client(
     region_name="us-east-1", config=Config(s3={"addressing_style": "path"}, retries={"max_attempts": 1},
                                             connect_timeout=2, read_timeout=5))
 client.list_buckets()
-' "http://127.0.0.1:$1" "$KEY" "$SECRET" >/dev/null 2>&1
+' "http://127.0.0.1:$1" "$KEY" "$SECRET" 2>&1 >/dev/null)
 }
 
 case $action in
   start)
+    for tool in docker curl uv; do
+      if ! command -v "$tool" >/dev/null 2>&1; then
+        case $tool in
+          docker) echo "$0 needs docker" >&2 ;;
+          *) echo "$0 needs $tool (for the readiness check)" >&2 ;;
+        esac
+        exit 2
+      fi
+    done
     if docker container inspect "$name" >/dev/null 2>&1; then
       echo "$name is already running; stop it first: $0 stop" >&2
       exit 1
@@ -70,6 +81,11 @@ case $action in
       fi
       if [[ -z $host_port ]]; then
         host_port=$(docker port "$name" "$port/tcp" 2>/dev/null | head -n1 | sed 's/.*://' || true)
+        if [[ -n $host_port && ! $host_port =~ ^[0-9]+$ ]]; then
+          echo >&2
+          echo "unexpected host port from docker: $host_port" >&2
+          exit 1
+        fi
       fi
       if [[ -n $host_port ]] && ready "$host_port"; then
         echo >&2
@@ -81,6 +97,7 @@ case $action in
     done
     echo >&2
     echo "$name did not become ready; see: docker logs $name" >&2
+    [[ -z $ready_error ]] || printf "last readiness check error:\n%s\n" "$(printf %s "$ready_error" | tail -n 3)" >&2
     exit 1
     ;;
   stop)

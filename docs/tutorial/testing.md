@@ -161,7 +161,7 @@ failed or denied makes `run_all` fail the test, naming it, so a broken job is no
   tutorial itself ran against Redis in [Background work](background-work.md); do the same before you
   ship.
 - **S3.** The upload test uses the local disk, which serves its own links. An S3 disk's links go to
-  the bucket, so an upload test against one needs the bucket (or MinIO).
+  the bucket, so an upload test against one needs the bucket (or a local S3 server such as SeaweedFS).
 - **Migrations.** The plugin builds tables from the models, so a migration that does not match them
   is not caught here. [Shipping](shipping.md) runs the real migrations on the real database.
 - **Time.** Link expiry and job timeouts are not tested here.

@@ -1,15 +1,29 @@
 """Name-pattern audit redaction as a kernel helper (`bast._redaction`), shared by every audit sink."""
 
+import ast
+import dataclasses
+import sys
+from collections.abc import AsyncIterator, Iterator
 from decimal import Decimal
+from pathlib import Path
 from typing import Any
 
 import pytest
+from pydantic import SecretStr
 
-from bast import Model, field
+from bast import Action, Bast, Context, Model, Settings, field, policy, run_action
+from bast._context import Actor, context, system
 from bast._redaction import audit_inputs, redact_names
+from bast.actions import spec_for
 from bast.audit import REDACTED, redact
+from bast.auth import User, hash_password
 from bast.crud import generate_crud
+from bast.database import engine as bast_db
+from bast.errors import PolicyDenied
+from bast.hooks import AuditRecord, get_hooks, install
 from bast.models import registry as models_registry
+
+APP_MODULE = "tests.apps.vaultshop"
 
 
 @pytest.fixture
@@ -65,3 +79,131 @@ def test_audit_inputs_applies_hidden_and_names(vault: Any) -> None:
 def test_audit_redact_is_unchanged() -> None:
     out = redact({"password": "p", "amount": Decimal("1.5"), "Cookie": "c", "ok": 1})
     assert out == {"password": REDACTED, "amount": "1.5", "Cookie": REDACTED, "ok": 1}
+
+
+# --- every audit sink sees the pattern-redacted entry ------------------------------------------------
+
+SRC = Path(__file__).resolve().parent.parent / "src" / "bast"
+
+
+def _call_name(func: ast.expr) -> str | None:
+    if isinstance(func, ast.Name):
+        return func.id
+    if isinstance(func, ast.Attribute):
+        return func.attr
+    return None
+
+
+def test_every_audit_record_builder_redacts() -> None:
+    found = 0
+    unredacted: list[str] = []
+    for path in sorted(SRC.rglob("*.py")):
+        for node in ast.walk(ast.parse(path.read_text(), filename=str(path))):
+            if not (isinstance(node, ast.Call) and _call_name(node.func) == "AuditRecord"):
+                continue
+            found += 1
+            inputs = next((kw.value for kw in node.keywords if kw.arg == "inputs"), None)
+            if not (isinstance(inputs, ast.Call) and _call_name(inputs.func) == "audit_inputs"):
+                unredacted.append(f"{path.relative_to(SRC.parent.parent)}:{node.lineno}")
+    assert found >= 5, f"only {found} AuditRecord builders found: the guard is not looking in the right place"
+    assert not unredacted, f"AuditRecord inputs must be built with audit_inputs(): {unredacted}"
+
+
+class Recorder:
+    def __init__(self) -> None:
+        self.got: list[AuditRecord] = []
+
+    async def record(self, entry: AuditRecord) -> None:
+        self.got.append(entry)
+
+
+@pytest.fixture
+def recorder() -> Iterator[Recorder]:
+    sink = Recorder()
+    previous = get_hooks()
+    install(dataclasses.replace(previous, audit=sink))
+    try:
+        yield sink
+    finally:
+        install(previous)
+
+
+async def test_custom_sink_gets_pattern_redacted_inputs(recorder: Recorder) -> None:
+    class KeepSecrets(Action):
+        """Take secret-named inputs."""
+
+        policy = "sinks.keep"
+
+        async def handle(self, ctx: Context, api_token: str, nested: dict[str, Any], note: str) -> None:
+            return None
+
+    policy("sinks.keep")(lambda actor, record: True)
+    inputs = {"api_token": "LEAK", "nested": {"password": "LEAK"}, "note": "n"}
+    await run_action(spec_for(KeepSecrets), inputs, actor=Actor(type="user", id="1"), organization_id=None, via="internal")
+    [entry] = recorder.got
+    assert entry.outcome == "succeeded"
+    assert "LEAK" not in repr(entry.inputs)
+    assert entry.inputs == {"api_token": REDACTED, "nested": {"password": REDACTED}, "note": "n"}
+    assert inputs == {"api_token": "LEAK", "nested": {"password": "LEAK"}, "note": "n"}  # the caller's dict is not touched
+
+
+async def test_denied_action_entry_is_redacted(recorder: Recorder) -> None:
+    class Refused(Action):
+        """Refused by its policy."""
+
+        policy = "sinks.refused"
+
+        async def handle(self, ctx: Context, api_token: str, note: str) -> None:
+            raise AssertionError("must not run")
+
+    policy("sinks.refused")(lambda actor, record: False)
+    with pytest.raises(PolicyDenied):
+        await run_action(
+            spec_for(Refused),
+            {"api_token": "LEAK", "note": "n"},
+            actor=Actor(type="user", id="1"),
+            organization_id=None,
+            via="internal",
+        )
+    [entry] = recorder.got
+    assert entry.outcome == "denied"
+    assert entry.inputs == {"api_token": REDACTED, "note": "n"}
+
+
+@pytest.fixture
+async def app(tmp_path: Path, fresh_process: None) -> AsyncIterator[Bast]:
+    sys.modules.pop(APP_MODULE, None)
+    built = Bast(
+        modules=[APP_MODULE],
+        features=("database", "auth", "audit", "jobs"),
+        settings=Settings(
+            database_url=f"sqlite+aiosqlite:///{tmp_path}/sinks.db",
+            app_key=SecretStr("sink-tests-secret-key-at-least-32-bytes-long"),
+            queue_driver="memory",
+        ),
+    )
+    try:
+        async with built.database.engine.begin() as conn:
+            await conn.run_sync(models_registry.metadata.create_all)
+        yield built
+    finally:
+        from bast.jobs.runtime import runtime
+
+        await runtime().close()
+        await built.database.engine.dispose()
+        bast_db.reset()
+
+
+async def test_custom_sink_gets_redacted_inputs_from_a_job_run(app: Bast, recorder: Recorder) -> None:
+    from bast.jobs import run_pending
+
+    async with context(actor=system("test"), org=None):
+        user = User(email="job@sinks.io", password_hash=hash_password("correct horse battery"), name="Job")
+        await user.save()
+    shop = sys.modules[APP_MODULE]
+    await shop.RotateKey.dispatch(actor=Actor(type="user", id=str(user.id)), api_token="LEAK", note="n")
+    assert await run_pending() == 1
+
+    [entry] = [e for e in recorder.got if e.via == "job"]
+    assert (entry.action, entry.outcome) == ("rotate_key", "succeeded")
+    assert entry.inputs == {"api_token": REDACTED, "note": "n"}

@@ -120,7 +120,11 @@ class CallerStep(Protocol):
         caller only while `bast.doors.user_check_deferred()` is true, and otherwise a checked one. A
         pending caller carries the access token's session generation (`pending_generation`; a Caller
         refuses `pending_user_id` without it), and the step that checks the account refuses the token unless
-        it is the user's current generation (`bast.auth.request.account_usable`).
+        it is the user's current generation (`bast.auth.request.account_usable`). The doors' fold
+        remembers every pending user a step returned and, once every step has run, checks the account of
+        any it did not see confirmed (`bast.doors.user_confirmed`), so a step that drops
+        `pending_user_id` cannot skip the check; a step that checks the account itself without calling
+        `user_confirmed` costs that one extra account query, and is never skipped.
         """
         ...
 

@@ -6,13 +6,14 @@ import asyncio
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Final
 
 from starlette.datastructures import Headers
 
 from bast._action_chain import ActionCall, run_chain
-from bast._context import ANONYMOUS, Via, caller_lookup
+from bast._context import ANONYMOUS, Actor, Via, caller_lookup
 from bast.actions import ActionSpec, runs_with
 from bast.errors import BastError, ConfigurationError, InvalidInput, PolicyDenied, Unauthenticated
 from bast.hooks import AuditRecord, Caller, CallerDenied, CallerStep, CredentialRefused, get_hooks
@@ -99,6 +100,28 @@ def _defer_user_check() -> Generator[None]:
         _user_check_deferred.reset(token)
 
 
+@dataclass
+class _UserChecks:
+    """The fold's record of pending users: each `(user id, token generation)` a step returned pending, and each
+    one an account check passed for (`user_confirmed`)."""
+
+    pending: set[tuple[int, int]] = field(default_factory=set[tuple[int, int]])
+    confirmed: set[tuple[int, int]] = field(default_factory=set[tuple[int, int]])
+
+
+_user_checks: ContextVar[_UserChecks | None] = ContextVar("bast_user_checks", default=None)
+
+
+def user_confirmed(user_id: int, generation: int | None) -> None:
+    """Record, during the doors' fold (`run_caller_steps`), that the account of `user_id` was checked and may
+    act with an access token of session `generation`. The built-in account checks call it once they pass;
+    outside a fold it does nothing. A step that checks a pending user's account itself may call it too: a
+    pending user the fold did not see confirmed is checked again once every step has run."""
+    checks = _user_checks.get()
+    if checks is not None and generation is not None:
+        checks.confirmed.add((user_id, generation))
+
+
 async def run_caller_steps(spec: ActionSpec, headers: Headers, steps: Sequence[CallerStep] | None = None) -> Caller:
     """Fold the caller `steps` (None: the installed ones, `Hooks.callers`) over `headers`, starting
     from an anonymous caller in no organization (which is who calls when no step is installed).
@@ -108,17 +131,41 @@ async def run_caller_steps(spec: ActionSpec, headers: Headers, steps: Sequence[C
     (`user_check_deferred`), so the account and the membership come back in one query; a caller
     still pending a user check after every step is a misconfiguration (ConfigurationError): it
     must never reach an action.
+
+    The fold remembers every pending user a step returned (with its token's session generation), and once
+    every step has run checks the account of any whose check it did not see pass (`user_confirmed`):
+    a step that drops `pending_user_id` cannot skip the check (`Unauthenticated` if the account is gone,
+    inactive or signed out of that generation). With the built-in steps that costs no query.
     """
     caller = Caller()
-    async with caller_lookup():
-        with _defer_user_check():
-            for step in get_hooks().callers if steps is None else steps:
-                caller = await step.resolve(spec, headers, caller)
-    if caller.pending_user_id is not None:
-        raise ConfigurationError(
-            "a caller step left the user unchecked (is the 'organizations' caller step installed after 'auth'?)"
-        )
+    checks = _UserChecks()
+    token = _user_checks.set(checks)
+    try:
+        async with caller_lookup():
+            with _defer_user_check():
+                for step in get_hooks().callers if steps is None else steps:
+                    caller = await step.resolve(spec, headers, caller)
+                    if caller.pending_user_id is not None:
+                        assert caller.pending_generation is not None  # a Caller refuses one without the other
+                        checks.pending.add((caller.pending_user_id, caller.pending_generation))
+            if caller.pending_user_id is not None:
+                raise ConfigurationError(
+                    "a caller step left the user unchecked (is the 'organizations' caller step installed after 'auth'?)"
+                )
+            # One query per unconfirmed user: more than one only with unusual custom steps.
+            for user_id, generation in sorted(checks.pending - checks.confirmed):
+                await _confirm_dropped_user(user_id, generation)
+    finally:
+        _user_checks.reset(token)
     return caller
+
+
+async def _confirm_dropped_user(user_id: int, generation: int) -> None:
+    """Check the account of a pending user a caller step dropped unchecked, in the fold's lookup."""
+    from bast.auth.request import confirm_user  # the auth feature is what returns pending users
+
+    pending = Caller(Actor(type="user", id=str(user_id)), None, pending_user_id=user_id, pending_generation=generation)
+    await confirm_user(pending)
 
 
 async def audit_refused_caller(

@@ -583,6 +583,13 @@ docker run -d --rm --name bast-seaweedfs -p 127.0.0.1:8333:8333 \
   server -s3 -dir=/data
 ```
 
+The server can answer before it has loaded the credentials, and a request signed in those first
+seconds fails with an access error. This command returns once the credentials are loaded; run it before you start your app:
+
+```sh
+until docker logs bast-seaweedfs 2>&1 | grep -q "Added admin identity"; do sleep 1; done
+```
+
 There is no bucket to create. With these flags SeaweedFS makes a bucket the first time something is
 put in it, or posted to a link for it. (Bast's own tests turn that off with `-s3.autoCreateBucket=false`,
 so that a missing bucket is an error, as on AWS. Do the same if you want your app to see that error.)

@@ -563,7 +563,7 @@ def _as_graphql_error(exc: Exception, where: str) -> GraphQLError:
 
 def _copy_error(error: GraphQLError) -> GraphQLError:
     """A fresh error with `error`'s message and extensions: one per key of a batch sharing a cause."""
-    return GraphQLError(error.message, extensions=error.extensions)
+    return GraphQLError(error.message, extensions=dict(error.extensions or {}))
 
 
 def _format_error(error: GraphQLError) -> dict[str, Any]:

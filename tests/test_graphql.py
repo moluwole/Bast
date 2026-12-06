@@ -545,6 +545,36 @@ async def test_failing_list_policy_logs_once_per_batch(
     assert [r.getMessage() for r in caplog.records] == ["Unhandled error in relation items"]
 
 
+def test_copied_errors_do_not_share_extensions() -> None:
+    from graphql import GraphQLError
+
+    original = GraphQLError("No", extensions={"code": "forbidden"})
+    first = graphql_door._copy_error(original)  # pyright: ignore[reportPrivateUsage]
+    second = graphql_door._copy_error(original)  # pyright: ignore[reportPrivateUsage]
+    assert first.extensions == second.extensions == {"code": "forbidden"}
+    assert first.extensions is not second.extensions and first.extensions is not original.extensions
+
+
+async def test_refusing_list_policy_fails_each_row(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    org, _ = await make_member("owner@shop.io")
+    viewer = await add_member(org, "viewer@shop.io", "viewer")
+    for name in ("Ada", "Bob", "Cy"):
+        await make_order(org, name=name)
+
+    def owners_only(actor: Actor, record: Any | None) -> bool:
+        return "owner" in actor.roles
+
+    monkeypatch.setitem(policies._policies, "order_items.list", owners_only)  # pyright: ignore[reportPrivateUsage]
+    with caplog.at_level(logging.ERROR, logger="bast.graphql"):
+        body = await gql(client, "{ orders { items { id items { sku } } } }", viewer)
+    assert [item["items"] for item in body["data"]["orders"]["items"]] == [None, None, None]
+    assert codes(body) == ["forbidden"] * 3
+    assert sorted(error["path"] for error in body["errors"]) == [["orders", "items", i, "items"] for i in range(3)]
+    assert caplog.records == []
+
+
 async def test_relation_budget_still_counts_fields(
     app: Bast, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:

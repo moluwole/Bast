@@ -130,6 +130,7 @@ async def run_one(driver: QueueDriver, envelope: Envelope, *, clock: Callable[[]
                 organization_id=envelope.organization_id,
                 via="job",
                 timeout=envelope.timeout,
+                audited_inputs=None if envelope.sealed is None else envelope.inputs,
             )
     except PolicyDenied as exc:
         await _park(driver, envelope, "denied", type(exc).__name__)

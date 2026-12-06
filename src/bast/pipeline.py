@@ -67,6 +67,7 @@ async def run_action(
     render: Callable[[Any], Any] | None = None,
     timeout: float | None = None,
     credential: str | None = None,
+    audited_inputs: Mapping[str, Any] | None = None,
 ) -> Any:
     """Run the action described by `spec` for `actor` in `organization_id`; return what `handle`
     returns, or with `render`, `render(` that `)`, computed inside the action's context before its
@@ -76,7 +77,12 @@ async def run_action(
     TimeoutError (audited as such): the job worker's time limit.
 
     `credential` is the name of the credential the call came through when it is not the actor
-    itself (a personal MCP token's name); it goes into the action's audit entries as it is."""
+    itself (a personal MCP token's name); it goes into the action's audit entries as it is.
+
+    `audited_inputs`, when given, are what the audit entries record in place of the validated inputs
+    (still redacted by the secret names): the job runner gives a job's public copy, redacted where each
+    secret sat when it was queued, which the opened inputs no longer show (a `SecretStr` passed in a
+    `dict[str, Any]` comes back a plain `str`)."""
     _ensure_available(spec, get_hooks().features)
     deadline = None if timeout is None else asyncio.get_running_loop().time() + timeout
     try:
@@ -87,7 +93,13 @@ async def run_action(
         raise InvalidInput(details=details) from None
     # The audited inputs, as received (dumped before `handle` can touch them); with no audit
     # sink nothing is ever recorded, so nothing is dumped.
-    inputs: dict[str, Any] = {} if get_hooks().audit is None else validated.model_dump(mode="json")
+    inputs: dict[str, Any] = (
+        {}
+        if get_hooks().audit is None
+        else dict(audited_inputs)
+        if audited_inputs is not None
+        else validated.model_dump(mode="json")
+    )
     record_fields = {f"{param}_id" for param in spec.record_params}
     values = {name: getattr(validated, name) for name in type(validated).model_fields if name not in record_fields}
 

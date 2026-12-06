@@ -14,10 +14,11 @@
 A job is an action like any other (its policy applies, it runs in its caller's organization, every
 attempt is audited, via "job"), but no door serves it: only `dispatch` queues it.
 
-Secret inputs (a hidden field of the job's models, or an input typed `SecretStr`, `SecretBytes` or
-`Secret[...]`) never reach the queue in clear: the envelope's `inputs` hold "[redacted]" in their
-place, and the real inputs are sealed with a key from APP_KEY (`bast.jobs.sealed`) for the worker to
-open. Without a usable APP_KEY such a job is refused (ConfigurationError) and nothing is queued.
+Secret inputs (a hidden field of the job's models, or a `SecretStr`, `SecretBytes` or `Secret[...]`
+wherever it is passed) never reach the queue in clear: the envelope's `inputs` hold "[redacted]" in
+their place (`split_inputs`), and the real inputs are sealed with a key from APP_KEY
+(`bast.jobs.sealed`) for the worker to open. Without a usable APP_KEY such a job is refused
+(ConfigurationError) and nothing is queued. A secret that is None is no secret: nothing is sealed.
 """
 
 import inspect
@@ -32,7 +33,7 @@ from pydantic_core import to_jsonable_python
 
 from bast import policies
 from bast._context import Actor, Context, current_context, system
-from bast._redaction import redact_secrets, secret_field_names
+from bast._redaction import REDACTED, hidden_field_names
 from bast.actions import Action, ActionSpec, runs_with, spec_for
 from bast.actors import ActorRef, check_organizations_enabled, ref_of
 from bast.errors import ConfigurationError, InvalidInput, MissingContextError
@@ -200,24 +201,136 @@ def no_key_for(name: str) -> str:
 def split_inputs(spec: ActionSpec, validated: BaseModel) -> tuple[dict[str, Any], dict[str, Any]]:
     """The validated inputs as JSON twice: `full`, with every secret value revealed (a `SecretStr` as
     its text, a `SecretBytes` as UTF-8 text, which the input model reads back as the same bytes), and
-    `public`, with every secret name redacted (`bast._redaction.redact_secrets`). They are equal when
-    the job has no secret value.
+    `public`, the copy anyone may read. They are the same object when the job has no secret value.
 
-    InvalidInput (never quoting a value) when a secret cannot be revealed (in a set, say) or would not
-    validate back to the same thing (a `SecretBytes` that is not UTF-8 text): the job would otherwise
-    run with "**********", or with something it was not given."""
+    `public` is redacted by position: "[redacted]" wherever a pydantic secret object actually sits in
+    the inputs, whatever its field is called or typed (an aliased secret type, a `SecretStr` passed in a
+    `dict[str, Any]`), and in place of the value of every key named like a hidden field of the job's
+    models (a hidden field is a plain `str` once validated, so only its name marks it). A value that is
+    None is no secret: it is neither redacted nor sealed. Queueing a job and `jobs:reseal`'s match check
+    both build the public copy here, so what is shown is what was checked.
+
+    InvalidInput (with a fixed message, never quoting a value) when a secret cannot be revealed (in a
+    set, or as a dict key), would not validate back to the same thing (a `SecretBytes` that is not
+    UTF-8 text), or has the same text as a plain value of the public copy: the job would otherwise run
+    with "**********", with something it was not given, or show its secret in clear."""
     dumped = validated.model_dump(mode="json")
-    if not secret_field_names(spec):  # no secret: today's inputs, untouched
-        return dumped, dumped
     python = validated.model_dump(mode="python")
-    present = _count_secrets(python)
-    if not present:
-        return dumped, redact_secrets(spec, dumped)
-    revealed: list[bool] = []
-    full = _reveal(python, dumped, revealed)
-    if len(revealed) != present or not _round_trips(spec, full, python):
+    split = _Split(hidden_field_names(spec))
+    full, public = split.walk(python, dumped)
+    if split.unrevealable or (split.revealed and not _round_trips(spec, full, python)):
         raise InvalidInput(f"{spec.name}: a secret input in this shape cannot be queued")
-    return full, redact_secrets(spec, full)
+    if split.texts and _shows_any(public, split.texts):
+        raise InvalidInput(f"{spec.name}: a secret input has the same value as a plain input, so it cannot be queued")
+    return full, public
+
+
+_SECRETS: Final = (Secret, SecretStr, SecretBytes)
+_MISSING: Final = object()
+_LEAVES: Final = frozenset({str, int, float, bool, type(None)})
+
+
+class _Split:
+    """One walk of a model's Python dump beside its JSON dump (`walk`), building the revealed and the
+    public copy together. A copy shares every part of the JSON dump in which nothing changed, so inputs
+    with no secret cost one walk and no new containers."""
+
+    def __init__(self, hidden: frozenset[str]) -> None:
+        self.hidden = hidden
+        self.revealed = 0
+        """How many secret objects were revealed."""
+        self.texts: set[str] = set()
+        """Their values that are text (not empty), for the check that none shows in the public copy."""
+        self.unrevealable = False
+        """A secret sits where its place in the JSON dump cannot be found (a set, a dict key)."""
+
+    def walk(self, python: Any, dumped: Any) -> tuple[Any, Any]:
+        """`dumped` revealed and redacted where `python` holds a secret (each place matched by
+        position: a dict key the JSON dump turned into text, an int key, is matched by its text)."""
+        kind: type = type(cast(object, python))
+        if kind in _LEAVES:  # most of any input: checked first, by exact type, as cheaply as can be
+            return dumped, dumped
+        if kind is dict and type(dumped) is dict:
+            return self._mapping(cast(dict[Any, Any], python), cast(dict[str, Any], dumped))
+        if isinstance(python, _SECRETS):
+            value = _json_value(cast(Any, python).get_secret_value())
+            self.revealed += 1
+            if isinstance(value, str) and value:
+                self.texts.add(value)
+            return value, REDACTED
+        if isinstance(python, Mapping) and isinstance(dumped, dict):
+            return self._mapping(cast(Mapping[Any, Any], python), cast(dict[str, Any], dumped))
+        if isinstance(python, list | tuple) and isinstance(dumped, list):
+            items, values = cast(list[Any] | tuple[Any, ...], python), cast(list[Any], dumped)
+            if len(items) == len(values):
+                return self._list(items, values)
+        if _count_secrets(python):  # a set, or a shape the JSON dump changed: its secrets have no place
+            self.unrevealable = True
+        same = cast(Any, dumped)
+        return same, same
+
+    def _mapping(self, source: Mapping[Any, Any], target: dict[str, Any]) -> tuple[Any, Any]:
+        full: dict[str, Any] = target
+        public: dict[str, Any] = target
+        by_text: dict[str, Any] | None = None
+        if len(source) != len(target):
+            self.unrevealable = self.unrevealable or bool(_count_secrets(source))
+        for key, value in target.items():
+            if key in source:
+                original = source[key]
+            else:
+                if by_text is None:
+                    by_text = {}
+                    for name, item in source.items():
+                        by_text.setdefault(str(name), item)
+                    # a secret as a key is dumped masked, never revealed: refused
+                    self.unrevealable = self.unrevealable or any(isinstance(name, _SECRETS) for name in source)
+                original = by_text.get(key, _MISSING)
+                if original is _MISSING:
+                    continue
+            if type(original) in _LEAVES:  # no call for a plain value: most of any input
+                item_full = item_public = value
+            else:
+                item_full, item_public = self.walk(original, value)
+            if value is not None and key in self.hidden:
+                item_public = REDACTED
+            if item_full is not value:
+                if full is target:
+                    full = dict(target)
+                full[key] = item_full
+            if item_public is not value:
+                if public is target:
+                    public = dict(target)
+                public[key] = item_public
+        return full, public
+
+    def _list(self, items: list[Any] | tuple[Any, ...], values: list[Any]) -> tuple[Any, Any]:
+        full: list[Any] = values
+        public: list[Any] = values
+        for index, (item, value) in enumerate(zip(items, values, strict=True)):
+            if type(item) in _LEAVES:
+                continue
+            item_full, item_public = self.walk(item, value)
+            if item_full is not value:
+                if full is values:
+                    full = list(values)
+                full[index] = item_full
+            if item_public is not value:
+                if public is values:
+                    public = list(values)
+                public[index] = item_public
+        return full, public
+
+
+def _shows_any(value: Any, texts: set[str]) -> bool:
+    """Whether a JSON value holds, as a value or a key, one of `texts`."""
+    if isinstance(value, str):
+        return value in texts
+    if isinstance(value, dict):
+        return any(key in texts or _shows_any(item, texts) for key, item in cast(dict[str, Any], value).items())
+    if isinstance(value, list):
+        return any(_shows_any(item, texts) for item in cast(list[Any], value))
+    return False
 
 
 def _round_trips(spec: ActionSpec, full: dict[str, Any], python: dict[str, Any]) -> bool:
@@ -230,43 +343,15 @@ def _round_trips(spec: ActionSpec, full: dict[str, Any], python: dict[str, Any])
 
 
 def _count_secrets(value: Any) -> int:
-    """How many pydantic secrets a Python dump holds, wherever they are (sets included)."""
-    if isinstance(value, Secret | SecretStr | SecretBytes):
+    """How many pydantic secrets a Python dump holds, wherever they are (sets and dict keys included)."""
+    if isinstance(value, _SECRETS):
         return 1
     if isinstance(value, Mapping):
-        return sum(_count_secrets(item) for item in cast(Mapping[Any, Any], value).values())
+        mapping = cast(Mapping[Any, Any], value)
+        return sum(_count_secrets(key) + _count_secrets(item) for key, item in mapping.items())
     if isinstance(value, list | tuple | set | frozenset):
         return sum(_count_secrets(item) for item in cast(Iterable[Any], value))
     return 0
-
-
-def _reveal(python: Any, dumped: Any, revealed: list[bool]) -> Any:
-    """`dumped` (the JSON dump) with each pydantic secret found at the same place in `python` (the
-    Python dump, which keeps the secret objects) replaced by its value as JSON; `revealed` gets an
-    entry for each. A dict key the JSON dump turned into text (an int key) is matched by its text.
-    A place whose shapes differ (a set) keeps its dumped value: `split_inputs` then counts a secret
-    not revealed and refuses the inputs rather than queue a masked value."""
-    if isinstance(python, Secret | SecretStr | SecretBytes):
-        revealed.append(True)
-        return _json_value(cast(Any, python).get_secret_value())
-    if isinstance(python, Mapping) and isinstance(dumped, dict):
-        source = cast(Mapping[Any, Any], python)
-        by_text = {str(key): key for key in source}
-        target = cast(dict[str, Any], dumped)
-        result: dict[str, Any] = {}
-        for key, value in target.items():
-            original = key if key in source else by_text.get(key, _MISSING)
-            result[key] = value if original is _MISSING else _reveal(source[original], value, revealed)
-        return result
-    if isinstance(python, list | tuple) and isinstance(dumped, list):
-        items = cast(list[Any] | tuple[Any, ...], python)
-        values = cast(list[Any], dumped)
-        if len(items) == len(values):
-            return [_reveal(item, value, revealed) for item, value in zip(items, values, strict=True)]
-    return cast(Any, dumped)
-
-
-_MISSING: Final = object()
 
 
 def _json_value(value: Any) -> Any:

@@ -4,8 +4,10 @@ key from APP_KEY; the worker opens them and the job gets the real values. Withou
 is refused, and sealed inputs that do not open park the job, never run it."""
 
 import json
+import logging
 import re
 import time
+from datetime import UTC, datetime
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -25,8 +27,10 @@ from bast.jobs.envelope import Envelope, JobStatus, sign
 from bast.jobs.job import queue_as
 from bast.jobs.runtime import runtime
 from bast.jobs.schedule import Schedule, check_schedule
+from bast.jobs.scheduler import run_due
 from bast.jobs.sealed import seal
 from bast.settings import configure_settings, get_settings
+from bast.testing import JobsFake
 from tests.jobs.conftest import (
     SYSTEM, Build, Clock, audit_entries, both_drivers, cli_run, env_for, make_user, nothing_stored, queued,
     redis_only, shop, tamper,
@@ -174,8 +178,8 @@ async def test_secrets_inside_lists_models_and_generic_secrets_reach_the_job(bui
     text = await stored_text()
     assert KEY not in text and "second-key" not in text and PIN not in text
     assert (await stored_envelope(job_id)).inputs == {
-        "keys": "[redacted]", "count": "[redacted]", "creds": {"user": "ada", "password": "[redacted]"},
-    }  # fmt: skip
+        "keys": ["[redacted]", "[redacted]"], "count": "[redacted]", "creds": {"user": "ada", "password": "[redacted]"},
+    }  # fmt: skip  (redacted where each secret sits)
     assert await run_pending() == 1
     assert seen == [([KEY, "second-key"], 42, "ada", PIN)]
 
@@ -185,7 +189,7 @@ async def test_secrets_in_an_int_keyed_dict_reach_the_job(build: Build) -> None:
     job_id = await shop().UsesKeyMap.dispatch(by_id={1: KEY, 2: "second-key"})
     text = await stored_text()
     assert KEY not in text and "second-key" not in text and "**********" not in text
-    assert (await stored_envelope(job_id)).inputs == {"by_id": "[redacted]"}
+    assert (await stored_envelope(job_id)).inputs == {"by_id": {"1": "[redacted]", "2": "[redacted]"}}
     assert await run_pending() == 1
     assert recorded("uses_key_map") == [{"by_id": {1: KEY, 2: "second-key"}}]
 
@@ -378,3 +382,330 @@ async def test_jobs_failed_never_shows_the_secret(build: Build, clock: Clock, re
     assert code == 0, out
     assert re.search(rf"^{re.escape(job_id)} always_fails_with_secret failed RuntimeError", out, re.MULTILINE)
     assert KEY not in out
+
+
+# --- secrets the field names do not show: sealed where they sit, never queued in clear or masked ----
+
+type ApiKey = SecretStr
+"""Used by two fields, pydantic moves the alias into the schema's `definitions`."""
+
+MASK = "**********"
+
+
+async def assert_nowhere(*secrets: str) -> None:
+    """None of `secrets`, and no pydantic mask, is stored anywhere in the queue."""
+    text = await stored_text()
+    assert all(secret not in text for secret in secrets)
+    assert MASK not in text
+
+
+@both_drivers
+async def test_a_reused_secret_type_alias_is_sealed_alone(build: Build) -> None:
+    await build()
+    seen: list[tuple[str, str]] = []
+
+    class UsesAliasedKeys(Job):
+        """Record two keys of an aliased secret type."""
+
+        policy = "jobs.anyone"
+
+        async def handle(self, ctx: Context, key1: ApiKey, key2: ApiKey) -> None:
+            seen.append((key1.get_secret_value(), key2.get_secret_value()))
+
+    job_id = await UsesAliasedKeys.dispatch(key1="LEAK1", key2="LEAK2")
+    await assert_nowhere("LEAK1", "LEAK2")
+    envelope = await stored_envelope(job_id)
+    assert envelope.sealed is not None and envelope.inputs == {"key1": "[redacted]", "key2": "[redacted]"}
+    assert await run_pending() == 1
+    assert seen == [("LEAK1", "LEAK2")]  # not the mask
+
+
+@both_drivers
+async def test_a_reused_secret_type_alias_is_sealed_beside_another_secret(build: Build) -> None:
+    await build()
+    seen: list[tuple[str, str, str]] = []
+
+    class UsesAliasedAndOther(Job):
+        """Record two keys of an aliased secret type and a plain SecretStr."""
+
+        policy = "jobs.anyone"
+
+        async def handle(self, ctx: Context, key1: ApiKey, key2: ApiKey, other: SecretStr) -> None:
+            seen.append((key1.get_secret_value(), key2.get_secret_value(), other.get_secret_value()))
+
+    job_id = await UsesAliasedAndOther.dispatch(key1="LEAK1", key2="LEAK2", other="LEAK-OTHER")
+    await assert_nowhere("LEAK1", "LEAK2", "LEAK-OTHER")
+    assert (await stored_envelope(job_id)).inputs == {"key1": "[redacted]", "key2": "[redacted]", "other": "[redacted]"}
+    assert await run_pending() == 1
+    assert seen == [("LEAK1", "LEAK2", "LEAK-OTHER")]
+    [entry] = await audit_entries(via="job")
+    assert entry.inputs == {"key1": "[redacted]", "key2": "[redacted]", "other": "[redacted]"}
+
+
+@both_drivers
+@pytest.mark.parametrize("beside", [False, True], ids=["alone", "beside-another-secret"])
+async def test_a_secret_object_in_a_free_form_dict_is_sealed_where_it_sits(build: Build, beside: bool) -> None:
+    await build()
+    seen: list[dict[str, Any]] = []
+
+    class UsesOptions(Job):
+        """Record free-form options, and a key when given one."""
+
+        policy = "jobs.anyone"
+
+        async def handle(self, ctx: Context, options: dict[str, Any], api: SecretStr | None = None) -> None:
+            seen.append({**options, "api": None if api is None else api.get_secret_value()})
+
+    extra: dict[str, Any] = {"api": "LEAK-API"} if beside else {}
+    job_id = await UsesOptions.dispatch(options={"stamp": SecretStr("LEAK3"), "region": "eu"}, **extra)
+    await assert_nowhere("LEAK3", "LEAK-API")
+    envelope = await stored_envelope(job_id)
+    assert envelope.sealed is not None
+    assert envelope.inputs == {
+        "options": {"stamp": "[redacted]", "region": "eu"}, "api": "[redacted]" if beside else None,
+    }  # fmt: skip
+    assert await run_pending() == 1
+    assert seen == [{"stamp": "LEAK3", "region": "eu", "api": "LEAK-API" if beside else None}]
+    [entry] = await audit_entries(via="job")  # the worker sees a plain str there: the entry must not
+    assert entry.outcome == "succeeded" and "LEAK3" not in repr(entry.inputs) and "LEAK-API" not in repr(entry.inputs)
+    assert entry.inputs["options"] == {"stamp": "[redacted]", "region": "eu"}
+
+
+async def test_a_secret_used_as_a_dict_key_is_refused_never_masked(build: Build) -> None:
+    await build()
+
+    class UsesKeyedSecrets(Job):
+        """Take secrets as dict keys."""
+
+        policy = "jobs.anyone"
+
+        async def handle(self, ctx: Context, by_key: dict[SecretStr, str]) -> None:
+            return None
+
+    with pytest.raises(InvalidInput) as raised:
+        await UsesKeyedSecrets.dispatch(by_key={"LEAK-KEY": "v"})
+    assert "LEAK-KEY" not in str(raised.value)
+    assert await nothing_stored()
+
+
+async def test_a_secret_whose_text_is_also_a_plain_input_is_refused(build: Build) -> None:
+    await build()
+    with pytest.raises(InvalidInput) as raised:
+        await shop().UsesApiKey.dispatch(api_key="same-text-in-both", label="same-text-in-both")
+    assert "same-text-in-both" not in str(raised.value)
+    assert await nothing_stored()
+
+
+# --- a None secret is no secret ----------------------------------------------------------------------
+
+
+@both_drivers
+async def test_an_optional_secret_given_none_needs_no_app_key_and_is_not_sealed(build: Build) -> None:
+    await build(NO_AUTH, app_key=None)
+    seen: list[Any] = []
+
+    class MaybeKey(Job):
+        """Record whether it was given a key."""
+
+        policy = "jobs.anyone"
+
+        async def handle(self, ctx: Context, api_key: SecretStr | None = None, label: str = "") -> None:
+            seen.append(api_key)
+
+    left_out = await MaybeKey.dispatch(label="a")
+    given_none = await MaybeKey.dispatch(api_key=None, label="b")
+    for job_id in (left_out, given_none):
+        envelope = await stored_envelope(job_id)
+        assert envelope.sealed is None and envelope.inputs["api_key"] is None
+    assert await run_pending() == 2
+    assert seen == [None, None]
+
+    with pytest.raises(ConfigurationError, match="APP_KEY"):
+        await MaybeKey.dispatch(api_key=KEY, label="c")
+    assert KEY not in await stored_text()
+
+
+async def test_a_hidden_field_given_none_needs_no_app_key_and_is_not_redacted(build: Build) -> None:
+    await build(NO_AUTH, app_key=None)
+    seen: list[Any] = []
+    pad_input = shop().PinPadInput
+
+    class MaybePad(Job):
+        """Record its pad and notes."""
+
+        policy = "jobs.anyone"
+
+        async def handle(self, ctx: Context, notes: dict[str, str | None], pad: pad_input | None = None) -> None:  # type: ignore[valid-type]
+            seen.append((notes, pad))
+
+    job_id = await MaybePad.dispatch(notes={"pin": None, "label": "x"})  # `pin` is PinPad's hidden field
+    envelope = await stored_envelope(job_id)
+    assert envelope.sealed is None and envelope.inputs == {"notes": {"pin": None, "label": "x"}, "pad": None}
+    assert await run_pending() == 1
+    assert seen == [({"pin": None, "label": "x"}, None)]
+
+    with pytest.raises(ConfigurationError):
+        await MaybePad.dispatch(notes={}, pad={"label": "door", "pin": PIN})
+
+
+async def test_an_optional_secret_given_none_is_not_sealed_with_app_key_either(build: Build) -> None:
+    await build()
+
+    class MaybeKeyToo(Job):
+        """Take an optional key."""
+
+        policy = "jobs.anyone"
+
+        async def handle(self, ctx: Context, api_key: SecretStr | None = None) -> None:
+            return None
+
+    envelope = await stored_envelope(await MaybeKeyToo.dispatch())
+    assert envelope.sealed is None and '"sealed"' not in envelope.to_json()
+
+
+# --- every place a secret job is shown or run ------------------------------------------------------
+
+GRAPHQL_STATUS = "query ($id: String!) { jobStatus(jobId: $id) }"
+
+
+@both_drivers
+async def test_graphql_status_never_shows_the_secret(build: Build) -> None:
+    app = await build()
+    ada = await make_user("ada@example.com")
+    async with context(actor=ada, org=None):
+        job_id = await shop().AlwaysFailsWithSecret.dispatch(api_key=KEY)
+
+    async def status() -> httpx.Response:
+        who = {"Authorization": f"Bearer {issue_access_token(int(ada.id or 0))}"}
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:  # pyright: ignore[reportArgumentType]
+            query = {"query": GRAPHQL_STATUS, "variables": {"id": job_id}}
+            return await client.post("/graphql", json=query, headers=who)
+
+    queued_answer = await status()
+    assert queued_answer.json()["data"]["jobStatus"]["state"] == "queued" and KEY not in queued_answer.text
+    await run_pending()
+    failed_answer = await status()
+    assert failed_answer.json()["data"]["jobStatus"]["state"] == "failed" and KEY not in failed_answer.text
+
+
+@both_drivers
+async def test_worker_logs_never_show_the_secret(build: Build, clock: Clock, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG)
+    await build()
+    shop().controls.failures = 1
+    await shop().FlakySecret.dispatch(api_key=KEY)  # retried, then succeeds
+    await shop().AlwaysFailsWithSecret.dispatch(api_key=KEY)  # parked
+    await shop().UsesApiKey.dispatch(api_key=KEY, label="x")  # succeeds
+    await run_pending()
+    clock.advance(10)
+    await run_pending()
+    assert recorded("flaky_secret") == [{"api_key": KEY}]
+    assert caplog.records
+    text = "\n".join(f"{record.getMessage()} {record.exc_info!r}" for record in caplog.records)
+    assert KEY not in text and KEY not in caplog.text
+
+
+def _epoch(*parts: int) -> float:
+    return datetime(*parts, tzinfo=UTC).timestamp()
+
+
+@both_drivers
+async def test_a_scheduled_fire_is_sealed_and_runs_with_the_real_value(build: Build, clock: Clock) -> None:
+    await build()
+    entry = Schedule("keys", shop().UsesApiKey, "0 3 * * *", inputs={"api_key": KEY, "label": "scheduled"})
+    [job_id] = await run_due([entry], since=_epoch(2026, 12, 7, 2, 59, 30), until=_epoch(2026, 12, 7, 3, 0, 30))
+    assert_sealed_at_rest(await stored_text(), await stored_envelope(job_id))
+    clock.now = _epoch(2026, 12, 7, 3, 1)
+    assert await run_pending() == 1
+    assert recorded("uses_api_key") == [{"api_key": KEY, "label": "scheduled"}]
+
+
+@both_drivers
+async def test_hidden_fields_nested_in_a_list_of_models_are_sealed(build: Build) -> None:
+    await build()
+    seen: list[list[str]] = []
+    pad_input = shop().PinPadInput
+
+    class Panel(BaseModel):
+        name: str
+        pads: list[pad_input]  # type: ignore[valid-type]
+
+    class SetsPins(Job):
+        """Record every pin of a panel."""
+
+        policy = "jobs.anyone"
+
+        async def handle(self, ctx: Context, panel: Panel, note: str) -> None:
+            seen.append([getattr(pad, "pin") for pad in panel.pads])
+
+    job_id = await SetsPins.dispatch(
+        panel={"name": "hall", "pads": [{"label": "a", "pin": PIN}, {"label": "b", "pin": "7777-other"}]}, note="n"
+    )
+    await assert_nowhere(PIN, "7777-other")
+    assert (await stored_envelope(job_id)).inputs == {
+        "panel": {"name": "hall", "pads": [{"label": "a", "pin": "[redacted]"}, {"label": "b", "pin": "[redacted]"}]},
+        "note": "n",
+    }
+    assert await run_pending() == 1
+    assert seen == [[PIN, "7777-other"]]
+
+
+@both_drivers
+async def test_an_envelope_queued_before_the_upgrade_still_runs(build: Build, clock: Clock) -> None:
+    await build()
+    old = sign(
+        Envelope(
+            job_id="pre-upgrade-job-0000001", name="record_run", queue="default", inputs={"label": "old"},
+            actor=ref_of(SYSTEM, None), organization_id=None, max_retries=0, timeout=60.0,
+            enqueued_at=clock(), not_before=clock(),
+        )
+    )  # fmt: skip
+    assert '"sealed"' not in old.to_json()
+    await runtime().driver.push(old, status=JobStatus.queued(old))
+    assert await run_pending() == 1
+    status = await runtime().driver.get_status(old.job_id)
+    assert status is not None and status.state == "succeeded"
+
+
+@redis_only
+async def test_a_sealed_job_an_old_worker_parked_is_recovered_by_jobs_reseal(
+    build: Build, clock: Clock, redis_url: str, project: Path
+) -> None:
+    from bast.jobs.drivers.redis import RedisDriver
+    from bast.jobs.envelope import REJECTED
+
+    app = await build()
+    clock.now = time.time()
+    job_id = await shop().UsesApiKey.dispatch(api_key=KEY, label="upgrade")
+    queue = runtime().driver
+    assert isinstance(queue, RedisDriver)
+    taken = await queue.reserve(["default"], wait=0)  # an old worker takes it, cannot read `sealed`, parks it
+    assert taken is not None and taken.delivery is not None
+    await queue._reject(taken.job_id, taken.queue, taken.delivery)  # pyright: ignore[reportPrivateUsage]
+    status = await queue.get_status(job_id)
+    assert status is not None and (status.state, status.error) == ("failed", REJECTED)
+
+    env = env_for(project, app.settings.database_url or "", redis_url=redis_url)
+    code, out = await cli_run(project, env, "jobs:reseal", job_id, "--yes")
+    assert code == 0, out
+    assert KEY not in out
+    clock.now = time.time() + 5
+    assert await run_pending() == 1
+    assert recorded("uses_api_key") == [{"api_key": KEY, "label": "upgrade"}]
+    assert KEY not in await stored_text()
+
+
+# --- the test fake ---------------------------------------------------------------------------------
+
+
+async def test_the_jobs_fake_matches_a_secret_input_on_its_real_value(build: Build) -> None:
+    app = await build()
+    fake = JobsFake.for_app(app)
+    await shop().SetsPin.dispatch(pad={"label": "door", "pin": PIN})
+    await shop().UsesApiKey.dispatch(api_key=KEY, label="x")
+
+    fake.assert_queued(shop().SetsPin, pad={"label": "door", "pin": PIN})
+    fake.assert_queued(shop().UsesApiKey, api_key=KEY, label="x")
+    with pytest.raises(AssertionError) as raised:
+        fake.assert_queued(shop().SetsPin, pad={"label": "other", "pin": "0000"})
+    assert PIN not in str(raised.value) and KEY not in str(raised.value)  # the listing shows the public copy

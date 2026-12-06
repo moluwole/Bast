@@ -1,18 +1,17 @@
 name: Bench
 
 # The regression gate for Bast's own speed: the ladder (bench/ladder) against the baseline committed in
-# bench/ladder/baseline.json. It fails when a rung's Bast median requests/s is more than 10% below the
-# baseline or its median p99 more than 15% above it. It never fails on Bast against FastAPI: that is the
-# release gate, recorded in bench/RESULTS.md.
+# bench/ladder/baseline.json, measured as Bast relative to FastAPI in the same run (hosted runners land
+# on different CPU models, which move absolute numbers by up to 2.3x; the ratio holds). It fails when,
+# at a rung and endpoint, Bast's median requests/s divided by FastAPI's is more than 12% below the
+# baseline's ratio, or (rung 6) Bast's median jobs/s divided by Celery's at a worker concurrency is. A
+# p99 ratio rise is printed as a NOTE only. A broken run (a rung missing from either side, nothing
+# compared, a rising share of non-2xx responses) also fails. A slowdown that hits both apps alike does
+# not. Reasoning and numbers: "The CI gate" in bench/RESULTS.md. The run covers every rung, 1-6; with
+# rung 6's Redis container and two 10,000-job fills and drains per app it took 47 minutes on a runner.
 #
-# To re-baseline (the baseline must come from this workflow's own runner, whose absolute numbers differ
-# from a laptop's): run this workflow on the integration branch, download the `bench-results` artifact
-# and commit its bench-results.json as bench/ladder/baseline.json.
-#
-# The committed baseline is provisional (`"provisional": true` in its meta): it was taken on a laptop's
-# Docker VM, so slower numbers are printed as WARNING lines and do not fail the job. A broken run (a rung
-# missing from either side, nothing compared, a rising share of non-2xx responses) still fails. Re-baseline
-# from the first CI run's `bench-results` artifact as above; the new file has no flag, which arms the gate.
+# To re-baseline: run this workflow on the integration branch (workflow_dispatch), download the
+# `bench-results` artifact and commit its bench-results.json as bench/ladder/baseline.json.
 
 on:
   pull_request:
@@ -43,7 +42,10 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
           name: bench-results
-          path: bench-results.json
+          # A run that fails part-way writes what it gathered to bench-results.partial.json instead.
+          path: |
+            bench-results.json
+            bench-results.partial.json
           if-no-files-found: ignore
       - name: Compare Bast with the baseline
         run: python -m bench.ladder.report check bench-results.json bench/ladder/baseline.json

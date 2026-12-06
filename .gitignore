@@ -18,6 +18,8 @@ htmlcov/
 
 # Benchmark output (bench/run.sh)
 bench/ladder/results.json
+# What a failed ladder run gathered (bench/ladder/run.py writes it next to --out)
+bench/**/*.partial.json
 
 # Local settings (APP_KEY, DATABASE_URL, mail credentials) and what running the shop writes
 .env

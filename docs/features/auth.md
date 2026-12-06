@@ -364,8 +364,11 @@ in front of the app ([reverse proxy](../deployment/reverse-proxy.md)).
   API keys and personal MCP tokens are not: one an unverified user created under `optional` keeps working.
 - **A stolen session can ask to change the address, but not quietly.** The request needs the password,
   the current address is told at once, and a password reset cancels the pending change.
-- **Sessions are tokens, not cookies.** There is no session cookie and so no CSRF surface; the client
-  holds the tokens. Bast does not do OAuth or single sign-on.
+- **Sessions are tokens, not cookies.** There is no session cookie, so Bast itself gives a cross-site
+  request (CSRF) nothing to spend; the client holds the tokens. An app can add that trust, with a cookie
+  of its own, an auth proxy or a private network, so a cross-site guard refuses state-changing requests
+  a browser marks as sent from another origin. It is on by default. See
+  [Refuse cross-site requests (CSRF)](../how-to/csrf.md). Bast does not do OAuth or single sign-on.
 - **Registering reveals whether an address exists** (the duplicate-address refusal above).
 - **Access tokens cannot be revoked one by one**; they die when they expire or when the user's
   session generation moves on.

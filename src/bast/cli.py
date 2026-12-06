@@ -863,6 +863,7 @@ _BUILT_IN_POLICIES = frozenset(
         "jobs.view",
         "jobs.status",
         "mail.send",
+        "events.handle",
         "mcp_tokens.manage",
     }
 )

@@ -77,6 +77,20 @@ def parse_origin(value: str) -> tuple[str, str, int] | None:
     return None if parsed is None or "*" in parsed[1] else parsed
 
 
+def url_origin(url: str) -> tuple[str, str, int] | None:
+    """The origin of `url` (scheme, host, port; case and default port normalised), or `None` when it has none
+    (not an http(s) URL with a host, or the `null` origin). Lenient: a path, query or surrounding whitespace is
+    ignored, so it suits a configured URL such as `APP_URL`; a request `Origin` is read with `parse_origin`."""
+    try:
+        parts = urlsplit(url.strip())
+        scheme, host, port = parts.scheme.lower(), parts.hostname, parts.port
+    except ValueError:
+        return None
+    if scheme not in _DEFAULT_PORTS or not host:
+        return None
+    return scheme, host.lower(), port if port is not None else _DEFAULT_PORTS[scheme]
+
+
 @dataclass(frozen=True)
 class OriginRule:
     """One allowed origin: exact, or (`wildcard`) any single label in front of `host`."""
@@ -122,25 +136,32 @@ def _never_matches(host: str, port: int) -> str | None:
     return None
 
 
-def _rule(entry: str) -> OriginRule:
+def origin_rule(entry: str, setting: str, *, star: bool = True, risk: str = "read responses") -> OriginRule:
+    """The rule an origin entry of `setting` (`CORS_ALLOWED_ORIGINS`'s syntax) stands for. A lone `*` is the
+    caller's to handle before; `star` says whether the setting accepts one, so the error does not suggest it.
+    `risk`: what a stranger's page could do were a shared-hosting pattern allowed, for that error.
+
+    Raises `ConfigurationError` naming `setting` and the entry for an entry that is not a valid origin rule.
+    """
     parsed = _split(entry) if "://" in entry else None
     if parsed is not None:
         scheme, host, port = parsed
         reason = _never_matches(host, port)
         if reason is not None:
-            raise ConfigurationError(f"CORS_ALLOWED_ORIGINS entry {entry!r} is not valid: {reason}")
+            raise ConfigurationError(f"{setting} entry {entry!r} is not valid: {reason}")
         if "*" not in host:
             return OriginRule(scheme, host, port, False)
         base = host[2:]
         if host.startswith("*.") and "*" not in base and len(base.split(".")) >= 2 and all(base.split(".")):
             if base in SHARED_HOSTING_BASES:
                 raise ConfigurationError(
-                    f"CORS_ALLOWED_ORIGINS entry {entry!r} is not valid: {base} is a shared domain anyone can host "
-                    "under, so the pattern would let strangers' pages read responses; list your own origins instead"
+                    f"{setting} entry {entry!r} is not valid: {base} is a shared domain anyone can host "
+                    f"under, so the pattern would let strangers' pages {risk}; list your own origins instead"
                 )
             return OriginRule(scheme, base, port, True)
     raise ConfigurationError(
-        f"CORS_ALLOWED_ORIGINS entry {entry!r} is not valid: use '*', an origin such as https://app.example.com, "
+        f"{setting} entry {entry!r} is not valid: use {"'*', " if star else ""}an origin such as "
+        "https://app.example.com, "
         "or https://*.example.com (http or https only; no path, query or user information; '*' only as the whole leftmost host label "
         "with at least two labels after it)"
     )
@@ -203,7 +224,7 @@ def cors_config(settings: Settings) -> CorsConfig | None:
     if not entries:
         return None
     any_origin = "*" in entries
-    rules = tuple(_rule(entry) for entry in entries if entry != "*")
+    rules = tuple(origin_rule(entry, "CORS_ALLOWED_ORIGINS") for entry in entries if entry != "*")
     if any_origin:
         logger.warning("CORS_ALLOWED_ORIGINS contains '*': every origin may read this app's responses")
     methods = [method.upper() for method in _tokens("CORS_ALLOWED_METHODS", settings.cors_allowed_methods, star=False)]

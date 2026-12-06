@@ -7,7 +7,7 @@ the same `Disk` protocol, and `bast.storage.testing.DiskContract` proves a disk 
 
 import re
 from collections.abc import AsyncIterable, AsyncIterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Final, Literal, Protocol
 
@@ -31,13 +31,20 @@ class UploadLink:
 
     `PUT`: send the file as the request body to `url`, with `headers`. `POST` (an S3 presigned
     POST): send a `multipart/form-data` form to `url` with every one of `fields`, then the file as
-    the last part (named `file`); `headers` is empty. `fields` is empty for `PUT`."""
+    the last part (named `file`); `headers` is empty. `fields` is empty for `PUT`.
 
-    url: str
+    Its repr shows only `method` and `expires_at`: the URL, the form fields and the reference are
+    bearer secrets, kept out of a log line or an error tracker's captured locals."""
+
+    url: str = field(repr=False)
     method: Literal["PUT", "POST"]
-    headers: Mapping[str, str]
-    fields: dict[str, str]
+    headers: Mapping[str, str] = field(repr=False)
+    fields: dict[str, str] = field(repr=False)
     expires_at: datetime
+    reference: str | None = field(default=None, repr=False)
+    """A signed reference an action can accept for the uploaded file; set only by a `DiskView`
+    called in a context whose organization is the view's, whose actor is not anonymous, and with a
+    usable APP_KEY (see `bast.uploads.references`), else None."""
 
 
 class Disk(Protocol):

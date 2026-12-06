@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final, Literal
 
 from bast.errors import ConfigurationError, MissingContextError
-from bast.events import dispatch
+from bast.events import deliveries, dispatch
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -93,8 +93,15 @@ class Context:
     def emit(self, name: str, payload: Any) -> None:
         """Raise event `name` with `payload`. Handlers run after the action's transaction commits,
         and not at all if it rolls back.
+
+        A handler registered with `on(name, queued=True)` gets the payload encoded now, so a payload
+        it cannot carry (see `bast.events.encode_payload`) is a ConfigurationError here, which fails and
+        rolls back the action. Queued handlers run as this context's actor, in its organization.
         """
+        queued = deliveries(name, payload, self.actor, self.organization_id)
         self.pending_events.append((name, payload))
+        if queued:
+            self.pending_events.extend(queued)
 
     async def progress(self, done: int, total: int | None = None, note: str | None = None) -> None:
         """Report how far the running job has got (`done` of `total`, with an optional note).

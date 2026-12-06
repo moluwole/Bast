@@ -375,6 +375,7 @@ def test_create_refuses_a_built_in_policy_name(new_project: Path, command: str, 
 def test_the_cli_knows_every_built_in_policy() -> None:
     import bast.auth.policies  # noqa: F401  # each of these registers built-in policies
     import bast.jobs.actions  # noqa: F401
+    import bast.jobs.events  # noqa: F401
     import bast.mail.job  # noqa: F401
     import bast.mcp.actions  # noqa: F401
     import bast.oauth.consent  # noqa: F401

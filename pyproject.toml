@@ -46,7 +46,7 @@ oauth = ["Bast[auth,mcp]", "httpx>=0.28"]  # the oauth feature: sign-in for MCP 
 rate-limits = ["redis>=5.2"]  # RATE_LIMIT_STORE=redis (the default): the rate_limits feature's Redis store
 testing = ["httpx>=0.28", "pytest>=8", "pytest-asyncio>=1.0"]  # bast.testing: the TestClient (an in-process httpx client) and the pytest plugin
 all = ["Bast[postgres,sqlite,mysql,auth,jobs,rate-limits,mailgun,resend,ses,s3,otel,mcp,oauth]"]
-bench = ["fastapi>=0.115"]  # the benchmark apps (bench/run.sh, bench/ladder)
+bench = ["fastapi>=0.115", "celery[redis]>=5.5", "psycopg2-binary>=2.9"]  # the benchmark apps (bench/run.sh, bench/ladder); Celery on Redis and sync psycopg2 for the rung 6 twin
 docs = ["zensical>=0.1.5", "mkdocstrings[python]>=1.0", "sybil>=10.2"]  # the docs site (mkdocs.yml); the API reference is read from source
 dev = [
     "Bast[all,bench,docs,testing]",
@@ -83,5 +83,5 @@ filterwarnings = [
 ]
 markers = [
     "live_mail: sends one real message through a provider sandbox; skipped unless its TEST_* variables are set",
-    "s3: needs an S3-compatible service (MinIO); skipped unless TEST_S3_URL is set",
+    "s3: needs an S3-compatible server (scripts/test-s3); skipped unless TEST_S3_URL is set",
 ]

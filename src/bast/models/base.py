@@ -564,6 +564,8 @@ def build_table(model: type[Model], metadata: MetaData) -> Table:
     A model may list extra unique column sets in a private `_bast_unique_together` class attribute.
     Only `organization_id`, when the `organizations` feature that its field requires is off, is left out of a set (a set left empty
     is a `ConfigurationError`); any other column the features leave out fails as an unknown column.
+    On SQLite the table is AUTOINCREMENT: without it SQLite hands out a deleted row's id again, and stored
+    actor references (API keys, tokens) look rows up by id. Other databases never reuse ids; the flag is ignored there.
     """
     info = model.__bast__
     organization = info.declared_fields.get("organization_id")
@@ -586,7 +588,9 @@ def build_table(model: type[Model], metadata: MetaData) -> Table:
     for spec in info.fields.values():
         if spec.unique and (spec.nullable or info.tenant):
             keys.append(("organization_id", spec.name) if info.tenant else (spec.name,))
-    table = Table(info.table_name, metadata, *_columns(info.fields, info.tenant, keyed))
+    table = Table(
+        info.table_name, metadata, *_columns(info.fields, info.tenant, keyed), sqlite_autoincrement=True
+    )
     for columns in keys:
         _unique_key(table, columns)
     return table

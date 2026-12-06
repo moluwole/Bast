@@ -157,6 +157,10 @@ def test_built_in_values() -> None:
         RateLimit("3/hour", by="input:email", fail="closed"),
     )
     assert BUILT_IN["reset_password"] == (RateLimit("10/hour", by="ip", fail="closed"),)
+    assert BUILT_IN["accept_invitation"] == (
+        RateLimit("20/minute", by="ip", fail="closed"),
+        RateLimit("10/hour", by="input:token", fail="closed"),
+    )
 
 
 # --- config/rate_limits.py -------------------------------------------------------------------------

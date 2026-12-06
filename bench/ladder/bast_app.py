@@ -21,12 +21,13 @@ MODULES: Final[dict[int, tuple[str, ...]]] = {
     3: ("shop_models", "policies", "approve"),
     4: ("shop_models", "policies", "scopes", "approve"),
     5: ("shop_models", "policies", "scopes", "approve_and_emit", "events"),
+    6: ("shop_models", "policies", "scopes", "approve_and_queue", "events", "notify"),
 }
 """The modules each rung imports (see `bench.ladder.bast_rungs`)."""
 
 
 def create_app(rung: int, settings: Settings | None = None) -> Bast:
-    """The Bast app of `rung` (1-5); `settings` default to the environment (and `.env`)."""
+    """The Bast app of `rung` (1-6); `settings` default to the environment (and `.env`)."""
     if rung not in RUNGS:
         raise ValueError(f"The ladder has rungs {RUNGS[0]}-{RUNGS[-1]}, not {rung}")
     return Bast(

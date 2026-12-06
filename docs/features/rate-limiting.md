@@ -142,7 +142,7 @@ Bast picks the limits for an action in this order and stops at the first that ap
 
 1. the action's entry in `limits` in `config/rate_limits.py`;
 2. the action's own `rate_limits`;
-3. the [built-in auth limits](#the-built-in-auth-limits), for those six actions;
+3. the [built-in auth limits](#the-built-in-auth-limits), for those seven actions;
 4. `default` in `config/rate_limits.py`.
 
 `()` means no limit at all, and it wins like any other entry, so it is how you turn a built-in limit off.
@@ -191,6 +191,11 @@ store is down, an attacker does not get unlimited guesses.
 | `register`, `register_without_organizations` | 10 an hour per address |
 | `request_password_reset` | 5 an hour per address; 3 an hour per email |
 | `reset_password` | 10 an hour per address |
+| `accept_invitation` | 20 a minute per address; 10 an hour per invitation token |
+
+The per-token limit on `accept_invitation` counts every attempt, so after ten wrong passwords for one
+invitation, the next attempt is refused for about 6 minutes (one slot refills every 6 minutes), and sustained
+guessing is held to 10 an hour.
 
 !!! warning "The per-email limits can lock an account out"
     The per-email limits on `login` and `request_password_reset` count **every** attempt, right or wrong,

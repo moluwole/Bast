@@ -15,6 +15,81 @@ the [quickstart](docs/quickstart.md) shows.
 
 ## Unreleased
 
+### An action input with an unresolvable forward reference stops startup
+
+**Likelihood of impact: low.** `Bast(...)` now refuses to start, with a `ConfigurationError`, when an
+action the app runs has an input model (or a model, `TypedDict` or dataclass nested in it) with a string
+forward reference that cannot be resolved, such as `customer: "Ghost"` when no `Ghost` exists, or a local
+class defined after the model inside a function. The error names the action, the class that holds the
+reference and the missing name. Before, the app started and every call to that action failed with a `500`.
+A forward reference that resolves later in the same module still works, and an action the app does not
+run (its feature is off) is not checked. **If your app still starts after upgrading, there is nothing to do.**
+
+- If the app now refuses to start, define or import the named class at module level in the module that
+  holds the reference. A class defined inside a function after the model cannot be found from the model's annotation.
+
+### SQLite no longer hands out a deleted row's id again
+
+**Likelihood of impact: low.** On SQLite, Bast tables are now created with `AUTOINCREMENT`, so in a table
+created this way the id of a deleted row is not given to a later row. Before, SQLite reused the highest
+id once its row was deleted. A revoked or rotated API key's id could then go to a newly created key, and a
+job queued by the old key would run as the new one. PostgreSQL, MySQL 8 and later, MariaDB 10.2.4 and later, and SQL Server never
+reused ids. **If you use one of those, there is nothing to do.**
+
+A SQLite database that already exists keeps its old tables, and they keep reusing ids. `migration:create`
+does not see the difference, so it writes no migration for it.
+
+- **Development database:** delete the database file and run `panther migration:run` again. The tables
+  are created new, with `AUTOINCREMENT`. Empty the job queue too: the new file hands out ids from 1 again,
+  and a job queued against the old file (it names its user or API key by id) would run as whoever has
+  that id now. Bast has no command for this: with `QUEUE_DRIVER=redis`, delete the keys that start with
+  `bast:jobs:` on the server your `REDIS_URL` names, or flush your development Redis:
+
+  ```sh
+  redis-cli -u "$REDIS_URL" --scan --pattern 'bast:jobs:*' | xargs -r redis-cli -u "$REDIS_URL" del
+  ```
+
+  `-r` skips the `del` when nothing matches (GNU and macOS `xargs` both accept it). `QUEUE_DRIVER=memory`
+  loses its queue when the process stops. Restoring an older backup has the same effect on any database,
+  since the backup's id counters are older too: empty the queue then as well.
+- **A database you must keep:** rebuild its tables with a migration. `migration:create` writes nothing
+  here, so add the file yourself in `migrations/versions/`. Give it a new `revision`, and set
+  `down_revision` to the revision of your latest migration (it is in that file's name). Put this in
+  `upgrade()` and run `panther migration:run`:
+
+  ```python
+  import sqlalchemy as sa
+  from alembic import op
+
+
+  def upgrade() -> None:
+      if op.get_bind().dialect.name != "sqlite":
+          return
+      for table in sa.inspect(op.get_bind()).get_table_names():
+          if table == "alembic_version":
+              continue
+          with op.batch_alter_table(table, recreate="always", table_kwargs={"sqlite_autoincrement": True}):
+              pass
+  ```
+
+  This copies each table and keeps its rows, columns, indexes, foreign keys and unique constraints. The
+  primary key's constraint name (`pk_<table>`) is not kept; nothing in Bast uses it on SQLite. A table
+  without a single integer primary key (a composite or text key) is rebuilt as it was, without
+  `AUTOINCREMENT`, which SQLite allows only on an integer primary key. An id freed *before* the rebuild can
+  still be handed out once; an id freed after it is not. Back up the file first.
+
+  A later migration that rebuilds one of these tables on SQLite (Alembic does this to drop or alter a
+  column, or to change a constraint) keeps both `AUTOINCREMENT` and the table's id counter. That is done by
+  `bast.models.migrate`, which the generated `env.py` imports: keep that import if you edit `env.py`. If a
+  rebuild cannot carry them over, it prints a warning on stderr naming the table: when it cannot tell which
+  table it copies (two tables whose names share their first 37 characters), or when the table spells
+  `AUTOINCREMENT` in a form Bast does not recognise (a comment between `PRIMARY KEY` and `AUTOINCREMENT`, or
+  `PRIMARY KEY (id AUTOINCREMENT)`). To repair that table, rebuild it on its own with the recipe's line,
+  `op.batch_alter_table("<table>", recreate="always", table_kwargs={"sqlite_autoincrement": True})`. That
+  restores `AUTOINCREMENT` but not the counter: an id freed before then can be handed out once.
+
+See [Database notes](docs/features/database.md#database-notes).
+
 ### Personal MCP tokens are capped per user
 
 **Likelihood of impact: low.** With the `mcp` and `auth` features, a user can now hold at most
@@ -49,6 +124,45 @@ set `EMAIL_VERIFICATION` to `optional` or `required`.
   seconds. Refresh tokens are checked at once. API keys created by an unverified owner keep working.
 
 See [Email verification](docs/features/auth.md#email-verification).
+
+### Accepting an invitation for an existing account needs proof
+
+**Likelihood of impact: medium.** `AcceptInvitation` (`POST /api/auth/invitations/accept`, the GraphQL
+mutation and the MCP tool) used to ignore `password` when the invited address already had an account, so
+the token alone joined that account to the organization. The token proves only who reads the mailbox,
+and someone else may have registered the address first. Now the caller must prove control of the account.
+
+- **Clients that accept for an existing user with the token only now get `422`**
+  (`This invitation is for an existing account: sign in as that account, or send its password`, with
+  `details: {"password": "Sign in as the invited account, or send its password"}`). Nothing is written and
+  the invitation stays usable. Send the user's access token as a bearer (a personal MCP token on the MCP
+  door), or send `password` with the account's current password. A wrong password gives `422`
+  `Incorrect password`. API keys and agents are not proof. An AI client using the user's own personal MCP token
+  counts as the user. Being signed in as a different account is not proof. A client that proves control
+  by password should not send a stale or expired bearer token: it gets `401` `Invalid or expired access
+  token` before the password is checked. An account that is already a member needs proof too.
+- **New accounts work as before** (`password` and `name`), with two client-visible changes. The 12-character
+  minimum is now checked in the action: a short password gives `The password must be at least 12 characters`
+  with `details: {"password": "Must be at least 12 characters"}`, a dict instead of the list of errors
+  pydantic gave. The API schema now shows `password` with `minLength` 1 instead of 12, because the
+  action also takes the password of an existing account, which may be shorter. Update any client that
+  reads the old error shape or the schema's `minLength`.
+- **A squatted address:** a password reset alone does not give the account back. The real owner resets the
+  password (the reset mail goes to the address, and it signs out every session), then revokes the account's
+  [personal MCP tokens](docs/features/mcp-tokens.md#list-and-revoke) in each organization it belongs to,
+  reviews the [API keys](docs/how-to/api-keys-and-roles.md#revoke-or-rotate-an-api-key) of each
+  organization the account administers (keys belong to the organization and record no creator), leaves or
+  deletes organizations they did not create, and only then accepts the invitation. See
+  [Invitations](docs/features/organizations.md#invitations).
+- **An invitation works once.** If two accepts of the same invitation run at the same time, one succeeds and
+  the other gets `Invalid or expired invitation`.
+- An existing account's email verification is unchanged by accepting.
+- **Limited out of the box:** with the `rate_limits` feature on, `accept_invitation` is limited (20 a minute
+  per address; 10 an hour per invitation token), because the password proof makes it a guessing door. After ten wrong passwords for one invitation the next
+  attempt is refused for about 6 minutes, and sustained guessing is held to 10 an hour. See
+  [the built-in auth limits](docs/features/rate-limiting.md#the-built-in-auth-limits).
+
+See [Invitations](docs/features/organizations.md#invitations).
 
 ### `field(hidden=True)` is no longer accepted as input
 

@@ -138,7 +138,7 @@ over a normal HTTP 200:
 
 Write `dueDate`. The same goes for input fields in a mutation. REST keeps the Python names
 (`due_date`). `bad_request` is also what you get for a query past the limits: depth 10, 20 root
-fields (fixed) and 2000 relation loads (`GRAPHQL_MAX_RELATION_LOADS`).
+fields (fixed) and 2000 relation fields resolved (`GRAPHQL_MAX_RELATION_LOADS`).
 
 GraphQL answers HTTP 200 even when a field failed: look at the `errors` array and its
 `extensions.code`. A policy refusal is there too:

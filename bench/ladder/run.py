@@ -545,6 +545,11 @@ class Bench:
         self.reset(rung)
         data = self.oha(endpoint, self.duration)
         percentiles = data["latencyPercentiles"]
+        if percentiles.get("p50") is None or percentiles.get("p99") is None:
+            raise RuntimeError(
+                f"no successful responses for rung {rung} {endpoint.name}: "
+                f"status {data.get('statusCodeDistribution')}, errors {data.get('errorDistribution')}"
+            )
         return {
             "rps": data["summary"]["requestsPerSec"],
             "p50": percentiles["p50"] * 1000,

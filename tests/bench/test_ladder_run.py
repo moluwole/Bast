@@ -430,3 +430,15 @@ def test_tree_dirty_ignores_the_run_outputs_but_not_other_changes(tmp_path: Path
     assert run.tree_dirty(tmp_path) is False
     tracked.write_text("x = 2\n")
     assert run.tree_dirty(tmp_path) is True
+
+
+def test_measure_with_no_successful_responses_says_so() -> None:
+    answer = {
+        "summary": {"requestsPerSec": 0.0},
+        "latencyPercentiles": {"p50": None, "p99": None},
+        "statusCodeDistribution": {},
+        "errorDistribution": {"connection refused": 64},
+    }
+    bench = JobBench([answer, answer])
+    with pytest.raises(RuntimeError, match="no successful responses for rung 6"):
+        bench.measure(6, APPROVE)

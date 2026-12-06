@@ -295,9 +295,9 @@ def compare(current: Json, baseline: Json) -> tuple[list[str], list[str]]:
     now_jobs, then_jobs = _job_keys(current), _job_keys(baseline)
     for key in sorted((then_keys | then_jobs) - (now_keys | now_jobs), key=_order):
         broken.append(f"{_label(key)}: in the baseline but missing from this run")
-    known_rungs = set(baseline["results"])
+    fresh = set(_fresh_rungs(current, baseline))
     for key in sorted((now_keys | now_jobs) - (then_keys | then_jobs), key=_order):
-        if key[0] != "jobs" and key[0] not in known_rungs:
+        if key[0] in fresh:
             continue  # a new rung: `new_rungs` notes it, nothing to gate on until the next re-baseline
         broken.append(f"{_label(key)}: in this run but missing from the baseline")
     shared = now_keys & then_keys
@@ -332,14 +332,27 @@ def compare(current: Json, baseline: Json) -> tuple[list[str], list[str]]:
     return broken, slower
 
 
+def _fresh_rungs(current: Json, baseline: Json) -> list[str]:
+    """Rungs above the baseline's highest: added to the ladder since it was taken. A lower rung the baseline lacks
+    is not new (a re-baseline that left it out), so it stays a failure."""
+    highest = max((int(rung) for rung in baseline["results"]), default=0)
+    return sorted((rung for rung in current["results"] if int(rung) > highest), key=int)
+
+
 def new_rungs(current: Json, baseline: Json) -> list[str]:
-    """The rungs this run measured that the baseline has never seen: printed, not gated, until a re-baseline."""
-    fresh = sorted(set(current["results"]) - set(baseline["results"]), key=lambda rung: (len(rung), rung))
-    return [
-        f"rung {rung}: new since the baseline, so not gated (re-baseline from this workflow's bench-results "
-        "artifact to gate it)"
-        for rung in fresh
-    ]
+    """The rungs this run measured that the baseline has never seen: printed, not gated, until a re-baseline.
+    A new rung whose responses are not all 2xx says so, since nothing else checks it yet."""
+    notes: list[str] = []
+    for rung in _fresh_rungs(current, baseline):
+        notes.append(
+            f"rung {rung}: new since the baseline, so not gated (re-baseline from this workflow's bench-results "
+            "artifact to gate it)"
+        )
+        for endpoint, apps in current["results"][rung].items():
+            for name, data in apps.items():
+                if _non_2xx(data) > 0.01:
+                    notes.append(f"rung {rung} {endpoint}: {_non_2xx(data):.1%} of {name}'s responses were not 2xx")
+    return notes
 
 
 def p99_notes(current: Json, baseline: Json) -> list[str]:

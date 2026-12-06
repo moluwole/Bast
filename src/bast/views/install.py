@@ -1,5 +1,6 @@
 """Installing the `views` feature into an app (`bast.modules.views`)."""
 
+import logging
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
@@ -22,6 +23,8 @@ if TYPE_CHECKING:
     from bast.app import Bast
     from bast.views.sessions import SessionStore
 
+logger = logging.getLogger("bast.views")
+
 _RESERVED: Final = frozenset({"/health", "/ready", GRAPHQL_PATH, "/mcp"})
 
 
@@ -30,6 +33,13 @@ def install(app: "Bast", hooks: Hooks) -> None:
     cwd = Path.cwd()
     templates_dir = cwd / settings.views_templates_dir
     static = StaticFiles.load(cwd / settings.views_static_dir, settings.static_url, debug=settings.debug)
+    if not templates_dir.is_dir() and "views_templates_dir" in settings.model_fields_set:
+        # Set, but missing: read relative to where the app starts, so started elsewhere only Bast's own are found.
+        logger.warning(
+            "No templates directory at %s (VIEWS_TEMPLATES_DIR, relative to %s): only Bast's own templates are used",
+            templates_dir,
+            cwd,
+        )
     templates = Templates(templates_dir if templates_dir.is_dir() else None, debug=settings.debug)
     templates.add_global("static", static.url)
 
@@ -50,9 +60,13 @@ def install(app: "Bast", hooks: Hooks) -> None:
             spec for name in OWN_ACTIONS if (spec := actions.registry.get(name)) is not None and runs_with(spec, hooks.features)
         )
     cross_site = None if app.csrf_config is None else replace(app.csrf_config, exempt_credentials=False)
-    runtime = ViewsRuntime(
-        templates=templates, static=static, cookies=cookie_names(settings), sessions=sessions, cross_site=cross_site
-    )
+    names = cookie_names(settings)
+    if sessions is not None and not names.secure:
+        logger.warning(
+            "DEBUG is on with a plain-http localhost APP_URL: session cookies are sent without Secure and the __Host- "
+            "prefix. Never run a deployed app this way"
+        )
+    runtime = ViewsRuntime(templates=templates, static=static, cookies=names, sessions=sessions, cross_site=cross_site)
     hooks.views = runtime
     app.page_specs = own_specs
 

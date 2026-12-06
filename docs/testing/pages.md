@@ -10,7 +10,8 @@ from bast.testing import TestClient
 
 async def test_a_clerk_sees_only_their_organizations_orders(client: TestClient) -> None:
     ada = await client.users.create(email="ada@example.com", password="a long passphrase")
-    ...  # seed an organization, a membership and orders
+    # Seed an organization with Ada as a member, and orders in it (#1) and in another organization (#9),
+    # as your other tests do.
 
     browser = client.browser()
     (await browser.get("/orders")).assert_redirects_to("/sign-in?next=%2Forders")

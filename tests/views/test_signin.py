@@ -20,6 +20,7 @@ from bast.views.cookies import hash_id
 from bast.views.models import BrowserSession
 from tests.support import shop_actions as _shop_actions  # noqa: F401  # registers once, outside any snapshot
 from tests.views.support import (
+    FEATURES,
     NEW_PASSWORD,
     PASSWORD,
     SYSTEM,
@@ -439,3 +440,101 @@ async def test_session_of_a_user_made_unverified_ends(tmp_path: Path) -> None:
                 user.email_verified = False
                 await user.save()
             assert "home anonymous" in (await client.get("/")).text
+
+
+async def test_purge_deletes_ended_sessions_of_browsers_that_never_come_back(
+    app: Bast, world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bast.views.sessions import purge
+
+    async with browser(app) as old, browser(app) as fresh:
+        await sign_in(old, "solo@x.io")
+        _shift_clock(monkeypatch, app.settings.session_idle_timeout - 30)
+        await sign_in(fresh, "owner@x.io")
+        assert len(await _sessions()) == 2
+        _shift_clock(monkeypatch, app.settings.session_idle_timeout + 5)  # the first is idle, the second is not
+        assert await purge(app.settings) == 1
+        assert [session.user_id for session in await _sessions()] == [world.owner]
+        assert "owner@x.io" in (await fresh.get("/")).text
+
+
+async def test_signing_in_deletes_the_users_sessions_ended_by_sign_out_everywhere(app: Bast, world: World) -> None:
+    async with browser(app) as laptop, browser(app) as phone, browser(app) as tablet:
+        await sign_in(laptop, "solo@x.io")
+        await sign_in(phone, "solo@x.io")
+        await post_form(phone, "/sign-out-everywhere", {})
+        await sign_in(tablet, "solo@x.io")
+    assert len(await _sessions()) == 1  # the laptop's session (an old generation) went at the tablet's sign-in
+
+
+async def test_a_stale_session_is_touched_once(app: Bast, world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    from bast.views.sessions import store
+
+    async with browser(app) as client:
+        await sign_in(client, "solo@x.io")
+    (session,) = await _sessions()
+    seen = session.last_seen_at
+    later, even_later = seen + timedelta(seconds=120), seen + timedelta(seconds=180)
+    async with context(actor=SYSTEM, org=None):
+        await store().touch(session.token_hash, later, seen)
+        await store().touch(session.token_hash, even_later, seen)  # read the same stale value: writes nothing
+    (session,) = await _sessions()
+    assert session.last_seen_at.replace(tzinfo=None) == later.replace(tzinfo=None)
+
+
+async def test_graphql_and_mcp_do_not_accept_the_session_cookie(tmp_path: Path) -> None:
+    async for app in built_app(tmp_path, features=(*FEATURES, "mcp")):
+        await make_world()
+        from bast.testing.lifespan import running
+
+        async with running(app), browser(app) as client:
+            await sign_in(client, "solo@x.io")
+            assert "solo@x.io" in (await client.get("/")).text  # the cookie is live
+            graphql = await client.post("/graphql", json={"query": "{ me { email } }"})
+            mcp = await client.post(
+                "/mcp",
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "me",
+                        "arguments": {},
+                        "_meta": {
+                            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                            "io.modelcontextprotocol/clientCapabilities": {},
+                        },
+                    },
+                },
+                headers={
+                    "Accept": "application/json, text/event-stream",
+                    "MCP-Protocol-Version": "2026-07-28",
+                    "Mcp-Method": "tools/call",
+                    "Mcp-Name": "me",
+                },
+            )
+        assert "solo@x.io" not in graphql.text
+        assert graphql.status_code in (401, 403) or graphql.json().get("errors")
+        # Anonymous to the tool door: `me` is not a tool it offers anonymous callers (a signed-in one is offered it).
+        assert "solo@x.io" not in mcp.text
+        assert mcp.json()["result"]["isError"] is True
+
+
+def _cookie_names(response: httpx.Response) -> list[str]:
+    return [value.split("=", 1)[0] for value in response.headers.get_list("set-cookie")]
+
+
+async def test_each_cookie_is_set_once_per_response(app: Bast, world: World) -> None:
+    async with browser(app) as client:
+        form = await client.get("/sign-in")
+        names = _cookie_names(form)
+        assert len(names) == len(set(names)) and names, names
+        await sign_in(client, "solo@x.io")
+        stale = session_cookie(client)
+        assert stale is not None
+        await post_form(client, "/sign-out", {})
+        client.cookies.set(SESSION, stale, domain="testserver.local")  # an ended session the browser still holds
+        response = await sign_in(client, "solo@x.io")
+        names = _cookie_names(response)
+        assert names.count(SESSION) == 1, response.headers.get_list("set-cookie")
+        assert "solo@x.io" in (await client.get("/")).text  # the cookie that won is the live one

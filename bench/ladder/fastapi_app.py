@@ -579,6 +579,7 @@ def page_error(status: int, message: str) -> HTMLResponse:
 def add_orders_page(app: FastAPI, sessions: Sessions, idle_timeout: int) -> None:
     """Rung 7: `GET /orders`, signed in by the session cookie."""
     templates = Jinja2Templates(directory=TEMPLATES_DIR)
+    templates.env.auto_reload = False  # as Bast outside DEBUG: compiled once, no stat of the file per render
     app.add_exception_handler(SignInRequired, sign_in_required_handler)
 
     async def get_session() -> AsyncIterator[AsyncSession]:

@@ -35,6 +35,7 @@ from jinja2 import (
     PackageLoader,
     StrictUndefined,
     TemplateNotFound,
+    TemplateRuntimeError,
     TemplateSyntaxError,
     nodes,
 )
@@ -64,6 +65,12 @@ def autoescaped(name: str | None) -> bool:
     return name is None or not name.endswith(TEXT_SUFFIX)
 
 
+_TEXT_IN_HTML: Final = (
+    "{!r} is a plain-text template (not escaped): an HTML template cannot include, extend or import it. "
+    "Move what both share into an .html template."
+)
+
+
 class _Environment(Environment):
     """Jinja's environment, refusing `{% autoescape false %}` (and any `autoescape` that is not the constant
     `true`) in every template it compiles."""
@@ -82,7 +89,19 @@ class _Environment(Environment):
                         name,
                         filename,
                     )
+        if autoescaped(name):
+            for node in tree.find_all((nodes.Include, nodes.Extends, nodes.Import, nodes.FromImport)):
+                target = node.template
+                if isinstance(target, nodes.Const) and isinstance(target.value, str) and not autoescaped(target.value):
+                    raise TemplateSyntaxError(_TEXT_IN_HTML.format(target.value), node.lineno, name, filename)
         return tree
+
+    @override
+    def join_path(self, template: str, parent: str) -> str:
+        # Every include, extends and import passes here with its parent, a name computed at render time included.
+        if autoescaped(parent) and not autoescaped(template):
+            raise TemplateRuntimeError(_TEXT_IN_HTML.format(template))
+        return template
 
 
 @dataclass(frozen=True)
@@ -135,14 +154,16 @@ class Templates:
 
     def check(self) -> "list[TemplateProblem]":
         """Compile every template of the app's directory and Bast's own, without rendering any: the problems
-        found (a syntax error, an unknown filter or test, escaping turned off), in name order. Nothing is cached
-        that a later render would not compile the same way."""
+        found, in name and line order. A template's first syntax error (Jinja stops there, as does an attempt to
+        turn escaping off) or every unknown filter and test in it. Hidden files (`.DS_Store`, `.git/...`) are not
+        templates and are skipped. Nothing is cached that a later render would not compile the same way."""
         problems: list[TemplateProblem] = []
         env = self._env
+        assert env.loader is not None
         for name in sorted(env.list_templates()):
+            if any(part.startswith(".") for part in name.split("/")):
+                continue
             try:
-                env.get_template(name)
-                assert env.loader is not None
                 source, filename, _ = env.loader.get_source(env, name)
                 tree = env.parse(source, name, filename)
             except TemplateSyntaxError as exc:
@@ -151,13 +172,21 @@ class Templates:
             except UnicodeDecodeError:
                 problems.append(TemplateProblem(name, None, "not UTF-8 text"))
                 continue
-            # Jinja defers an unknown filter or test inside an `{% if %}` to render time: look for them here.
-            for node in tree.find_all((nodes.Filter, nodes.Test)):
-                known = env.filters if isinstance(node, nodes.Filter) else env.tests
-                if node.name not in known:
-                    kind = "filter" if isinstance(node, nodes.Filter) else "test"
-                    problems.append(TemplateProblem(name, node.lineno, f"No {kind} named {node.name!r}."))
-                    break
+            # Jinja reports only the first unknown filter at compile time and defers one inside an `{% if %}` to
+            # render time: list every one from the parsed tree.
+            unknown = [
+                TemplateProblem(name, node.lineno, f"No {kind} named {node.name!r}.")
+                for node in tree.find_all((nodes.Filter, nodes.Test))
+                for kind, known in [("filter", env.filters) if isinstance(node, nodes.Filter) else ("test", env.tests)]
+                if node.name not in known
+            ]
+            if unknown:
+                problems.extend(sorted(unknown, key=lambda problem: problem.line or 0))
+                continue
+            try:
+                env.get_template(name)
+            except TemplateSyntaxError as exc:
+                problems.append(TemplateProblem(exc.name or name, exc.lineno, exc.message or str(exc)))
         return problems
 
     def add_global(self, name: str, value: Callable[..., Any] | object) -> None:

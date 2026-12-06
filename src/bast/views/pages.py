@@ -539,7 +539,14 @@ class PageDoor:
             signed_in = signed_in or state.signed_in
             if state.set_anonymous_csrf and state.anonymous_csrf is not None:
                 set_cookies.append(cookie_header(cookies.csrf, state.anonymous_csrf, secure=cookies.secure))
-        for value in set_cookies:
+        # One Set-Cookie per name, the last word winning (a stale cookie cleared, then a new session set: only the
+        # new one), and none the response already carries.
+        by_name: dict[str, str] = {}
+        for value in (*response.headers.getlist("set-cookie"), *set_cookies):
+            by_name.pop(value.split("=", 1)[0], None)
+            by_name[value.split("=", 1)[0]] = value
+        del response.headers["set-cookie"]
+        for value in by_name.values():
             response.headers.append("set-cookie", value)
         headers = response.headers
         headers["content-security-policy"] = self._settings.views_csp

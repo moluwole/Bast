@@ -1,6 +1,8 @@
 """The `views` feature as an app turns it on: settings checks, route clashes, error pages, DEBUG, development
 cookies, the Redis session store, rate limits shared with `login`, and pages without `auth`."""
 
+import json
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -186,10 +188,28 @@ async def test_redis_session_store(tmp_path: Path, redis_url: str) -> None:
 
             await post_form(phone, "/sign-out-everywhere", {})
             assert "home anonymous" in (await laptop.get("/")).text
+            await sign_in(laptop, "solo@x.io")  # prunes the two sessions the sign-out everywhere ended
+            assert "solo@x.io" in (await laptop.get("/")).text
         from bast.hooks import get_hooks
+        from bast.views.sessions import RedisSessions
 
         runtime = get_hooks().views
-        assert runtime is not None and runtime.sessions is not None
+        assert runtime is not None and isinstance(runtime.sessions, RedisSessions)
+        client = runtime.sessions._client  # pyright: ignore[reportPrivateUsage]
+        user_keys = [key async for key in client.scan_iter("bast:session:user:*")]
+        assert len(user_keys) == 1 and await client.scard(user_keys[0]) == 1
+        (member,) = await client.smembers(user_keys[0])
+        key = f"bast:session:{member.decode()}"
+        before = await client.pttl(key)
+        record = json.loads(await client.get(key))
+        seen = datetime.fromtimestamp(record["last_seen_at"], UTC)
+        later = seen + timedelta(seconds=120)
+        await runtime.sessions.touch(member.decode(), later, seen)
+        await runtime.sessions.touch(member.decode(), later + timedelta(seconds=60), seen)
+        record = json.loads(await client.get(key))
+        # The second touch read a stale value, so it writes nothing (Lua's cjson keeps 14 digits: compare to the ms).
+        assert record["last_seen_at"] == pytest.approx(later.timestamp(), abs=0.001)
+        assert await client.pttl(key) <= before and await client.pttl(key) > 0  # the expiry is kept
         await runtime.sessions.close()
 
 
@@ -244,3 +264,23 @@ def test_views_check_command(fresh_process: None) -> None:
     finally:
         sys.path.remove(str(Path.cwd()))
         sys.modules.pop("app_views_check", None)
+
+
+def test_sessions_purge_command_needs_auth(fresh_process: None) -> None:
+    import sys
+
+    from click.testing import CliRunner
+
+    from bast.cli import main
+
+    (Path.cwd() / "app_sessions_purge.py").write_text(
+        "from bast import Bast, Settings\n"
+        f"app = Bast(modules=[], features=['views'], settings=Settings(app_key={SECRET.get_secret_value()!r}))\n"
+    )
+    sys.path.insert(0, str(Path.cwd()))
+    try:
+        result = CliRunner().invoke(main, ["--app", "app_sessions_purge:app", "sessions:purge"])
+        assert result.exit_code == 2
+        assert "auth" in result.output
+    finally:
+        sys.path.remove(str(Path.cwd()))

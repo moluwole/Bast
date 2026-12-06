@@ -85,11 +85,19 @@ class SessionStore(Protocol):
 
     async def delete(self, token_hash: str) -> None: ...
 
-    async def delete_user(self, user_id: int) -> None:
-        """Delete every session of `user_id` (sign-out everywhere: the generation already ends them; this is cleanup)."""
+    async def delete_stale(self, user_id: int, now: datetime, idle_timeout: int, generation: int) -> None:
+        """Delete `user_id`'s sessions that have ended (past their expiry, idle, or of another generation: signed out
+        everywhere): cleanup, run at sign-in under the user's lock. An ended session signs nobody in either way."""
         ...
 
-    async def touch(self, token_hash: str, when: datetime) -> None: ...
+    async def purge(self, now: datetime, idle_timeout: int) -> int:
+        """Delete every session past its expiry or idle timeout (`panther sessions:purge`); how many."""
+        ...
+
+    async def touch(self, token_hash: str, when: datetime, seen: datetime) -> None:
+        """Write `when` as the session's last-seen time, unless another request already moved it past `seen` (the
+        time this request read): of a burst of requests on a stale session, one writes."""
+        ...
 
     async def close(self) -> None: ...
 
@@ -188,12 +196,6 @@ class DatabaseSessions:
         table = BrowserSession.__table__
         await current_context().session.execute(delete(table).where(table.c.token_hash == token_hash))
 
-    async def delete_user(self, user_id: int) -> None:
-        from bast.views.models import BrowserSession
-
-        table = BrowserSession.__table__
-        await current_context().session.execute(delete(table).where(table.c.user_id == user_id))
-
     async def delete_stale(self, user_id: int, now: datetime, idle_timeout: int, generation: int) -> None:
         """Delete `user_id`'s sessions that have ended (past their expiry, idle, or of another generation): cleanup,
         run at sign-in under the user's lock."""
@@ -208,16 +210,39 @@ class DatabaseSessions:
             )
         )
 
-    async def touch(self, token_hash: str, when: datetime) -> None:
+    async def purge(self, now: datetime, idle_timeout: int) -> int:
+        from bast.views.models import BrowserSession
+
+        table = BrowserSession.__table__
+        idle_since = now - timedelta(seconds=idle_timeout)
+        result = await current_context().session.execute(
+            delete(table).where((table.c.expires_at <= now) | (table.c.last_seen_at <= idle_since))
+        )
+        return int(getattr(result, "rowcount", 0) or 0)
+
+    async def touch(self, token_hash: str, when: datetime, seen: datetime) -> None:
         from bast.views.models import BrowserSession
 
         table = BrowserSession.__table__
         await current_context().session.execute(
-            update(table).where(table.c.token_hash == token_hash).values(last_seen_at=when)
+            update(table)
+            .where(table.c.token_hash == token_hash, table.c.last_seen_at <= seen)
+            .values(last_seen_at=when)
         )
 
     async def close(self) -> None:
         return None
+
+
+_TOUCH_SCRIPT: Final = """
+local raw = redis.call('GET', KEYS[1])
+if not raw then return 0 end
+local data = cjson.decode(raw)
+if tonumber(data['last_seen_at']) > tonumber(ARGV[2]) then return 0 end
+data['last_seen_at'] = tonumber(ARGV[1])
+redis.call('SET', KEYS[1], cjson.encode(data), 'KEEPTTL', 'XX')
+return 1
+"""
 
 
 class RedisSessions:
@@ -287,20 +312,36 @@ class RedisSessions:
     async def delete(self, token_hash: str) -> None:
         await self._client.delete(self._key(token_hash))
 
-    async def delete_user(self, user_id: int) -> None:
+    async def delete_stale(self, user_id: int, now: datetime, idle_timeout: int, generation: int) -> None:
         user_key = self._user_key(user_id)
-        members = await self._client.smembers(user_key)
-        keys = [self._key(member.decode() if isinstance(member, bytes) else str(member)) for member in members]
-        await self._client.delete(*keys, user_key) if keys else await self._client.delete(user_key)
-
-    async def touch(self, token_hash: str, when: datetime) -> None:
-        key = self._key(token_hash)
-        raw = await self._client.get(key)
-        if raw is None:
+        members = [m.decode() if isinstance(m, bytes) else str(m) for m in await self._client.smembers(user_key)]
+        if not members:
             return
-        data = json.loads(raw)
-        data["last_seen_at"] = _aware(when).timestamp()
-        await self._client.set(key, json.dumps(data), keepttl=True, xx=True)
+        raws = await self._client.mget([self._key(member) for member in members])
+        idle_since = (_aware(now) - timedelta(seconds=idle_timeout)).timestamp()
+        ended: list[str] = []
+        for member, raw in zip(members, raws, strict=True):
+            try:
+                data = json.loads(raw) if raw is not None else None
+                live = data is not None and int(data["generation"]) == generation and float(data["last_seen_at"]) > idle_since
+            except (ValueError, KeyError, TypeError):
+                live = False
+            if not live:
+                ended.append(member)
+        if ended:
+            async with self._client.pipeline(transaction=True) as pipe:
+                pipe.delete(*[self._key(member) for member in ended])
+                pipe.srem(user_key, *ended)
+                await pipe.execute()
+
+    async def purge(self, now: datetime, idle_timeout: int) -> int:
+        return 0  # every key expires at its session's absolute expiry; a user's set is pruned at their next sign-in
+
+    async def touch(self, token_hash: str, when: datetime, seen: datetime) -> None:
+        # One round trip, atomic: rewrite last_seen_at only if no other request moved it past `seen`.
+        await self._client.eval(  # pyright: ignore[reportGeneralTypeIssues, reportUnknownMemberType]
+            _TOUCH_SCRIPT, 1, self._key(token_hash), str(_aware(when).timestamp()), str(_aware(seen).timestamp())
+        )
 
     async def close(self) -> None:
         await self._client.aclose()
@@ -357,7 +398,7 @@ async def after_request(resolved: Resolved, settings: Settings) -> None:
     session = resolved.session
     if session is not None and session.needs_touch(utcnow(), settings.session_idle_timeout):
         async with context(actor=_ACTOR, org=None, label="views.session_seen"):
-            await store().touch(session.token_hash, utcnow())
+            await store().touch(session.token_hash, utcnow(), session.last_seen_at)
 
 
 def new_record(user_id: int, generation: int, organization_id: int | None, settings: Settings) -> tuple[str, SessionRecord]:
@@ -374,3 +415,10 @@ def new_record(user_id: int, generation: int, organization_id: int | None, setti
         expires_at=now + timedelta(seconds=settings.session_absolute_timeout),
     )
     return session_id, record
+
+
+async def purge(settings: Settings) -> int:
+    """Delete every ended session (past its expiry or idle timeout) from the installed store; how many. A session
+    ends on its own when presented; this removes those of browsers that never come back (`panther sessions:purge`)."""
+    async with context(actor=_ACTOR, org=None, label="views.sessions_purge"):
+        return await store().purge(utcnow(), settings.session_idle_timeout)

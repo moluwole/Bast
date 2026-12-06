@@ -39,7 +39,7 @@ class RateLimitsModule(Module):
         from bast.config import load_rate_limits_config
         from bast.rate_limits.limiter import Limiter, rate_limit_middleware
         from bast.rate_limits.store import MemoryStore, Store
-        from bast.rate_limits.table import LimiterConfig, resolve_table
+        from bast.rate_limits.table import LimiterConfig, resolve_table, without_pages
 
         settings = app.settings
         # As mail does: read `config/rate_limits.py` from the app's config package; features given in code
@@ -52,6 +52,12 @@ class RateLimitsModule(Module):
         # The page door's own actions (the cookie sign-in, with `views`) are limited like served ones.
         limited = (*app.specs, *app.page_specs)
         table = resolve_table(registry.values(), limited, default, overrides, where=where)
+        if "views" in hooks.features and (open_to_pages := without_pages(table)):
+            logger.warning(
+                "Rate limits with a `doors` list that leaves out \"page\" do not count what a page runs: %s. "
+                "Add \"page\" to their doors, or leave doors out (every door)",
+                ", ".join(open_to_pages),
+            )
 
         store: Store
         if settings.rate_limit_store == "redis":

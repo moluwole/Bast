@@ -153,3 +153,52 @@ def test_check_finds_every_template_that_does_not_compile(tmp_path: Path) -> Non
 
 def test_the_built_in_templates_compile() -> None:
     assert Templates(None, debug=False).check() == []
+
+
+def test_check_skips_hidden_files_and_lists_every_unknown_name(tmp_path: Path) -> None:
+    templates = _templates(
+        tmp_path,
+        **{
+            "page.html": "{{ a|nope_one }}\n{% if b is nope_two %}{% endif %}\n{{ c|nope_three }}",
+            "ok.html": "fine",
+        },
+    )
+    (tmp_path / ".DS_Store").write_bytes(b"\x00\x87\xff binary")
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".git" / "HEAD").write_bytes(b"\xff\xfe")
+    problems = templates.check()
+    assert [(problem.name, problem.line) for problem in problems] == [("page.html", 1), ("page.html", 2), ("page.html", 3)]
+    assert ["nope_one" in str(problems[0]), "nope_two" in str(problems[1]), "nope_three" in str(problems[2])] == [True] * 3
+
+
+@pytest.mark.parametrize(
+    "page",
+    [
+        '<p>{% include "part.txt" %}</p>',
+        '{% extends "part.txt" %}',
+        '{% import "part.txt" as part %}',
+        '{% from "part.txt" import x %}',
+    ],
+)
+async def test_an_html_template_cannot_pull_in_a_text_one(tmp_path: Path, page: str) -> None:
+    templates = _templates(tmp_path, **{"page.html": page, "part.txt": "Hello {{ name }}"})
+    with pytest.raises(TemplateSyntaxError, match="plain-text template"):
+        await templates.render("page.html", {"name": XSS})
+    assert [problem.name for problem in templates.check()] == ["page.html"]
+
+
+async def test_a_computed_text_include_is_refused_at_render(tmp_path: Path) -> None:
+    from jinja2 import TemplateRuntimeError
+
+    templates = _templates(tmp_path, **{"page.html": "{% include which %}", "part.txt": "Hello {{ name }}"})
+    with pytest.raises(TemplateRuntimeError, match="plain-text template"):
+        await templates.render("page.html", {"name": XSS, "which": "part.txt"})
+
+
+async def test_text_templates_may_include_text_and_html_may_include_html(tmp_path: Path) -> None:
+    templates = _templates(
+        tmp_path,
+        **{"mail.txt": '{% include "sig.txt" %}', "sig.txt": "-- {{ name }}", "a.html": '{% include "b.html" %}', "b.html": "{{ name }}"},
+    )
+    assert await templates.render("mail.txt", {"name": "A & B"}) == "-- A & B"
+    assert await templates.render("a.html", {"name": "A & B"}) == "A &amp; B"

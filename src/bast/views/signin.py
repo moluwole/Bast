@@ -37,7 +37,7 @@ from bast.settings import get_settings
 from bast.views.cookies import cookie_header, hash_id
 from bast.views.models import BrowserSession as BrowserSession  # registers the session model with `auth`
 from bast.views.pages import Page, PageSpec, Redirect, Rendered, local_path
-from bast.views.sessions import DatabaseSessions, new_record, store
+from bast.views.sessions import new_record, store
 
 SIGN_OUT_PATH: Final = "/sign-out"
 SIGN_OUT_EVERYWHERE_PATH: Final = "/sign-out-everywhere"
@@ -77,8 +77,7 @@ async def _start(ctx: Context, user_id: int, organization_id: int | None, replac
     sessions = store()
     if replaced is not None:
         await sessions.delete(replaced)
-    if isinstance(sessions, DatabaseSessions):
-        await sessions.delete_stale(user_id, datetime.now(UTC), settings.session_idle_timeout, generation_of(user))
+    await sessions.delete_stale(user_id, datetime.now(UTC), settings.session_idle_timeout, generation_of(user))
     session_id, record = new_record(user_id, generation_of(user), organization_id, settings)
     await sessions.create(record)
     return StartedSession(session_id)

@@ -76,6 +76,8 @@ class StaticFiles:
     """Plain relative name -> hashed relative name."""
     by_hash: dict[str, str] = field(default_factory=lambda: {})
     """Hashed relative name -> plain relative name."""
+    found: dict[str, tuple[Path, str]] = field(default_factory=lambda: {})
+    """Plain relative name -> (resolved path, media type), outside `debug`: worked out once, not per request."""
 
     @classmethod
     def load(cls, directory: Path, url_prefix: str, *, debug: bool) -> "StaticFiles":
@@ -87,6 +89,9 @@ class StaticFiles:
                 hashed = hashed_name(relative, _digest(root / relative))
                 files.by_name[relative] = hashed
                 files.by_hash[hashed] = relative
+                resolved = files._resolve(relative)
+                if resolved is not None:
+                    files.found[relative] = (resolved, _media_type(resolved))
         return files
 
     def _walk(self) -> list[str]:
@@ -140,20 +145,30 @@ class StaticFiles:
                 relative, cache = plain, IMMUTABLE
             elif requested not in self.by_name:
                 return _not_found()
-        resolved = self._resolve(relative)
-        if resolved is None:
-            return _not_found()
+        if self.debug:
+            resolved = self._resolve(relative)
+            if resolved is None:
+                return _not_found()
+            media_type = _media_type(resolved)
+        else:
+            known = self.found.get(relative)
+            if known is None:
+                return _not_found()
+            resolved, media_type = known
         try:
-            stat = resolved.stat()
+            stat = resolved.stat()  # a file removed since start-up is a 404; its ETag follows its current contents
         except OSError:
             return _not_found()
-        media_type = mimetypes.guess_type(resolved.name)[0] or "application/octet-stream"
         headers = {"Cache-Control": cache, "X-Content-Type-Options": "nosniff"}
         response = FileResponse(resolved, media_type=media_type, headers=headers, stat_result=stat)
         etag = response.headers.get("etag")
         if etag is not None and etag in _if_none_match(request):
             return Response(status_code=304, headers={"ETag": etag, **headers})
         return response
+
+
+def _media_type(path: Path) -> str:
+    return mimetypes.guess_type(path.name)[0] or "application/octet-stream"
 
 
 def _if_none_match(request: Request) -> set[str]:

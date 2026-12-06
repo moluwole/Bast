@@ -133,13 +133,16 @@ on, it shows the error's message, never the template's source or the settings.
 panther views:check
 ```
 
-compiles every template (yours and Bast's) without rendering it and lists each syntax error, unknown filter or
-test, and attempt to turn escaping off, with its line; it exits 1 when there is one. In a test suite,
+compiles every template (yours and Bast's) without rendering it and lists the problems with their lines: every
+unknown filter or test, and a template's first syntax error or attempt to turn escaping off (Jinja stops reading a
+template there). Hidden files such as `.DS_Store` are skipped. It exits 1 when there is a problem. In a test suite,
 `check_templates()` from `bast.testing` does the same ([Testing pages](../testing/pages.md#check-every-template)).
 Neither can know which variables a page passes: a page test that renders it finds those.
 
 A template whose name ends in `.txt` is plain text: not escaped, served as `text/plain`. Use it for the text
-part of an email, never for HTML.
+part of an email, never for HTML. An HTML template cannot include, extend or import a `.txt` one (it would put
+unescaped text in the page): the template does not compile, or, for a name worked out while rendering, the render
+fails. Put what both share in an `.html` template.
 
 What every template gets:
 
@@ -151,6 +154,8 @@ What every template gets:
 | `static(path)` | The URL of a static file (below). |
 
 With `DEBUG` on, an edited template is picked up on the next request; otherwise each is compiled once.
+`VIEWS_TEMPLATES_DIR` is relative to the directory the app starts in; when you set it and it is not there, start-up
+logs a warning and only Bast's own templates are found.
 
 `render(template, **context)` from `bast.views` renders a template outside a request (no user, no CSRF
 token), for a preview or a document.
@@ -179,7 +184,8 @@ In production, put your reverse proxy or a CDN in front of `STATIC_URL`. Files y
 
 ## Errors
 
-An error a handler does not catch becomes an HTML page with the matching status:
+An error a handler does not catch becomes an HTML page with the matching status. (A path no page, API route or
+static file serves, or a method a path does not take, gets the app's JSON `404` or `405`, as on the API.)
 
 | Error | Page |
 |---|---|

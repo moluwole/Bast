@@ -92,7 +92,7 @@ RateLimit("20/day", by="credential", doors=("rest", "tool"), fail="closed")
 | `rate` | none, required | `"<count>/<n?><unit>"`: the unit is `second`, `minute`, `hour` or `day` (a trailing `s` is fine), so `"10/minute"` and `"5/15minutes"` |
 | `by` | `"caller"` | what is counted separately: one kind, or a tuple of kinds, which counts each combination ([below](#what-a-limit-counts-by)) |
 | `burst` | the whole `count` | how many calls may arrive back to back before the steady rate applies |
-| `doors` | all four | which doors enforce it: `"rest"`, `"graphql"`, `"tool"` (MCP), `"page"` (the [`views` feature](views.md)'s pages) |
+| `doors` | all four | which doors enforce it: `"rest"`, `"graphql"`, `"tool"` (MCP), `"page"` (the [`views` feature](views.md)'s pages). A list written before pages existed (`("rest", "graphql", "tool")`) leaves pages out: with `views` on, start-up logs a warning naming each such action |
 | `fail` | the app's `RATE_LIMIT_FAIL` | `"open"` or `"closed"`: what this limit does when the store is down ([below](#when-the-store-is-down)) |
 
 Everything is checked when the `RateLimit` is built, so a typo such as `"10/minut"` or `by="user"` stops
@@ -192,7 +192,7 @@ store is down, an attacker does not get unlimited guesses.
 | `request_password_reset` | 5 an hour per address; 3 an hour per email |
 | `reset_password` | 10 an hour per address |
 | `accept_invitation` | 20 a minute per address; 10 an hour per invitation token |
-| `sign_in` (the [cookie sign-in](sign-in.md)) | `login`'s limits, **and `login`'s counters**: a guess through the sign-in form and one through `POST /api/auth/login` count against the same budget |
+| `sign_in` (the [cookie sign-in](sign-in.md)) | `login`'s limits, **and `login`'s counters**: a guess through the sign-in form and one through `POST /api/auth/login` count against the same budget. It follows `login` when you change it too: an override of `login` in `config/rate_limits.py` applies to `sign_in` (unless you give `sign_in` one of its own) |
 | `change_password` | 10 an hour per caller |
 
 The per-token limit on `accept_invitation` counts every attempt, so after ten wrong passwords for one

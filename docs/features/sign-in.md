@@ -64,6 +64,11 @@ A session ends:
 | The user is deactivated, or deleted | On the next request. |
 | `EMAIL_VERIFICATION=required` and the address is not verified | On the next request, as for refresh tokens. |
 
+**Cleaning up.** An ended session signs nobody in, and is deleted when its browser comes back or when the user
+next signs in. The rows of browsers that never come back stay in `browser_sessions` until you run
+`panther sessions:purge` ([CLI](../cli/commands.md#sessionspurge)), which deletes every ended one; run it daily from
+cron or your scheduler. With `SESSION_STORE=redis` each session's key expires by itself.
+
 **Organizations.** A user in exactly one organization acts in it from sign-in. A user in several signs in to
 none, and picks one with `POST /organization` (their membership is checked). The role is read from the
 membership on every request, so a role change applies at once; a removed member stays signed in but in no
@@ -102,7 +107,7 @@ end every token and every browser session of the account.
 
 | Setting | Default | What it does |
 |---|---|---|
-| `SESSION_STORE` | `database` | Where sessions are kept: the `browser_sessions` table, or `redis` (needs `REDIS_URL`; each session is a key that expires with it). |
+| `SESSION_STORE` | `database` | Where sessions are kept: the `browser_sessions` table, or `redis` (needs `REDIS_URL`; each session is a key that expires with it). With `redis` a page request still reads the user and their role from the database: Redis adds a round trip rather than saving one, and when it is down a signed-in page fails (after at most a second). |
 | `SESSION_IDLE_TIMEOUT` | `1800` | Seconds of inactivity that end a session (at least 60). |
 | `SESSION_ABSOLUTE_TIMEOUT` | `28800` | Seconds after sign-in that end a session however active (at least 60). |
 | `SIGN_IN_PATH` | `/sign-in` | The sign-in page. |

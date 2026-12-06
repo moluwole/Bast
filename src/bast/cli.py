@@ -39,6 +39,7 @@ zero-argument factory returning one. The current directory is importable, as wit
   `APP_KEY`, `DEBUG=true` in its `.env` but not in `.env.example`); `--pages` turns on `views` with a home page,
   `templates/` and `static/`; `--sign-in` also turns on `database` and `auth` for the cookie sign-in.
 - `panther views:check`: compiles every template (the `views` feature); exit 1 listing each that does not.
+- `panther sessions:purge`: deletes every ended cookie session (the `views` feature with `auth`).
 - `panther create:view NAME`: writes `views/<name>.py` (a page) and `templates/<name>.html`; never overwrites.
 - `panther create:model|action|policy NAME`: (`create:action` also writes the policy stub) writes `models/`, `actions/` or `policies/<name>.py`
   in the current directory from a template; never overwrites. They need no registration: `Bast`
@@ -49,7 +50,7 @@ zero-argument factory returning one. The current directory is importable, as wit
   A generated mailer must be registered: `register_transport` in app code, or a `bast.mail.transports` entry point.
 
 Commands that need a feature the app has off (`migration:*` need `database`, `users:grant`
-needs `auth`, `organizations:backfill` needs `organizations`, `worker`, `scheduler`, `jobs:*`, `key:status` and `key:reseal` need `jobs`, `views:check` needs `views`) exit with code 2 and say which
+needs `auth`, `organizations:backfill` needs `organizations`, `worker`, `scheduler`, `jobs:*`, `key:status` and `key:reseal` need `jobs`, `views:check` needs `views`, `sessions:purge` needs `views` and `auth`) exit with code 2 and say which
 feature to add to `config/app.py`.
 
 Alembic's configuration is built in memory; no `alembic.ini` is written.
@@ -876,7 +877,7 @@ def new(name: str, pages: bool, sign_in: bool) -> None:
     if sign_in:
         click.echo("It needs: pip install 'Bast[views,auth,sqlite]'")
         click.echo(
-            f"Next: cd {name} && panther migration:create init && panther migration:run && panther run   "
+            f"Next: cd {name} && panther migration:create -m init && panther migration:run && panther run   "
             "(register a user with POST /api/auth/register, then sign in at /sign-in)"
         )
     elif pages:
@@ -1111,6 +1112,40 @@ def views_check(ctx: click.Context) -> None:
     if problems:
         raise click.exceptions.Exit(1)
     click.echo("Every template compiles.")
+
+
+@main.command("sessions:purge")
+@click.pass_context
+def sessions_purge(ctx: click.Context) -> None:
+    """Delete every ended cookie session (past its absolute or idle timeout) and say how many.
+
+    An ended session signs nobody in and is deleted when its browser comes back; this removes those of browsers
+    that never do. Run it on a schedule (daily is plenty). With SESSION_STORE=redis sessions expire on their own."""
+    spec = _app_spec(ctx)
+    app = load_app(spec)
+    _require_feature(app, "views")
+    _require_feature(app, "auth")
+    try:
+        count = asyncio.run(_purge_sessions(app))
+    except _database_errors() as exc:
+        raise click.ClickException(_mask(f"Could not purge the sessions: {type(exc).__name__}", spec)) from None
+    click.echo(f"Deleted {count} ended session{'' if count == 1 else 's'}.")
+
+
+async def _purge_sessions(app: Bast) -> int:
+    from bast.hooks import get_hooks
+    from bast.views.sessions import purge
+
+    try:
+        return await purge(app.settings)
+    finally:
+        for callback in reversed(get_hooks().shutdown):
+            try:
+                await callback()
+            except Exception:  # closing never hides the result
+                pass
+        if "database" in app.features:
+            await app.database.engine.dispose()
 
 
 @main.command("users:grant")

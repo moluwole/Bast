@@ -473,3 +473,18 @@ def test_a_rung_new_since_the_baseline_is_noted_not_gated(tmp_path: Path, capsys
     ]
     assert _check(tmp_path, current, baseline) == 0
     assert "NOTE rung 7: new since the baseline" in capsys.readouterr().out
+
+
+def test_a_lower_rung_missing_from_the_baseline_still_fails() -> None:
+    baseline, current = fixture(), fixture()
+    del baseline["results"]["2"]  # a re-baseline that left a rung out is not a new rung
+    assert any("rung 2" in m and "missing from the baseline" in m for m in report.regressions(current, baseline))
+    assert report.new_rungs(current, baseline) == []
+
+
+def test_a_new_rung_answering_errors_is_noted() -> None:
+    baseline, current = fixture(), fixture()
+    current["results"]["7"] = {"GET /orders": current["results"]["2"]["GET /api/orders?first=25"]}
+    current["results"]["7"]["GET /orders"]["bast"]["runs"][0]["status"] = {"200": 10, "303": 90}
+    notes = report.new_rungs(current, baseline)
+    assert any("rung 7 GET /orders" in n and "bast" in n and "not 2xx" in n for n in notes)

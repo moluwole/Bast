@@ -659,8 +659,9 @@ panther views:check
 
 It takes no options. **Needs `views`.**
 
-It compiles every template in `VIEWS_TEMPLATES_DIR` and Bast's own, and lists each that does not compile with
-its line: a syntax error, an unknown filter or test, or escaping turned off (`|safe`, `{% autoescape false %}`).
+It compiles every template in `VIEWS_TEMPLATES_DIR` and Bast's own (hidden files such as `.DS_Store` are
+skipped), and lists the problems with their lines: every unknown filter or test, and a template's first syntax
+error or attempt to turn escaping off (`|safe`, `{% autoescape false %}`, an HTML template including a `.txt` one).
 It exits 1 when there is one, so it can run in CI. It cannot know which variables a page passes; a missing one
 fails when the page renders.
 
@@ -670,6 +671,28 @@ orders/show.html:4: No filter named 'curency'.
 ```
 
 See [Pages and templates](../features/views.md#templates).
+
+## `sessions:purge`
+
+Delete every ended cookie session.
+
+```text
+panther sessions:purge
+```
+
+It takes no options. **Needs `views` and `auth`.**
+
+It deletes every session past its absolute or idle timeout from `browser_sessions` and says how many. An ended
+session signs nobody in and is deleted when its browser comes back; this removes those of browsers that never
+do, so the table does not grow forever. Run it on a schedule: daily is plenty. With `SESSION_STORE=redis` there is
+nothing to delete (each session's key expires by itself), and it reports 0.
+
+```text
+$ panther sessions:purge
+Deleted 312 ended sessions.
+```
+
+See [Cookie sign-in](../features/sign-in.md#how-the-session-works).
 
 ## `users:grant`
 

@@ -200,7 +200,8 @@ inside the Docker network). Per request both apps:
    session's organization (one query), and check the absolute expiry, the idle timeout (30 minutes), `is_active` and
    the session generation;
 2. write the session's last-seen time when it is more than a minute old (the reset before each measurement sets it to
-   now, so a 15 s or 30 s measurement writes it at most once);
+   now, so a 15 s or 30 s measurement does not write it: the rung measures the read path, and the once-a-minute write,
+   guarded so only one of a burst of requests makes it, is left out of the numbers);
 3. list the orders through the same rules as rung 5's list (the organization, the staff policy, the clerk scope, a
    keyset page of 25 with a next-page cursor);
 4. render `bench/ladder/templates/orders.html` (extending `layout.html`; Jinja2, autoescaped) and send it with
@@ -210,14 +211,16 @@ inside the Docker network). Per request both apps:
 Bast does it with a `@page("/orders")` handler that runs the `list_orders` action through the pipeline
 (`page.run`, `via="page"`) and `page.render`. The FastAPI twin does it the typical-team way: a `Depends(current_viewer)`
 that runs the session query with the async SQLAlchemy ORM session, the same query and scope as rung 5's list, and
-`Jinja2Templates.TemplateResponse`. Both render the same template files. The parity test compares the two pages
+`Jinja2Templates.TemplateResponse`. Both render the same template files, each compiled once (the twin's environment
+has `auto_reload` off, as Bast's has outside `DEBUG`). The parity test compares the two pages
 whole (but for Bast's kept trailing newline), the redirect to `/sign-in?next=...` without a cookie, the cleared cookie
 for an unknown or ended session, the last-seen write and the 403 of a user no longer in the organization.
 
 The CI gate runs every rung, rung 7 included, and its `bench-results` artifact has rung 7's numbers. Until a run
 with rung 7 is committed as `bench/ladder/baseline.json`, `report check` prints `NOTE rung 7: new since the
-baseline, so not gated`: a rung the baseline has never measured is reported, not gated (an endpoint missing from a
-rung the baseline does have still fails the run).
+baseline, so not gated`: a rung above the baseline's highest is reported, not gated, with a further NOTE if more than
+1% of either app's responses were not 2xx. A lower rung the baseline lacks (a re-baseline that left one out), or an
+endpoint missing from a rung the baseline has, still fails the run.
 
 ## How it is run
 

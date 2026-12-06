@@ -61,7 +61,7 @@ class _Once:
         return True
 
 
-runtime_logged = _Once()
+_uncacheable_logged = _Once()
 
 _holds_records: dict[int, tuple[ActionSpec, bool]] = {}
 _holds_secrets: dict[int, tuple[ActionSpec, bool]] = {}
@@ -199,7 +199,7 @@ async def run_cached(
         try:
             payload, _ = encode_value(result)
         except TypeError as exc:  # a secret, or a value JSON cannot hold: answered, never stored
-            if runtime_logged.add_once(spec.name):
+            if _uncacheable_logged.add_once(spec.name):
                 logger.warning("Action %s: its result cannot be cached (%s); it is answered uncached", spec.name, exc)
             return None, result
         return payload, result  # this caller gets the result itself; the others, and hits, rebuild it

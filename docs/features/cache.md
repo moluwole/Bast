@@ -282,6 +282,14 @@ What is cached is what the door would have returned, so a hit and a miss look th
 - **A record result in GraphQL runs uncached.** GraphQL builds a record's related fields from the live record,
   so a result typed with a Model or a `Page` is not cached there: the action just runs. The same action is
   cached on REST.
+- **A result typed to hold a secret runs uncached** in GraphQL and from code: its JSON form masks the secret,
+  so a hit could not give it back. Bast sees a `SecretStr` or `SecretBytes` in the return type and in the
+  fields of pydantic models inside it, not in dataclasses, `TypedDict`s or a `dict[str, Any]`: type such a
+  result with a pydantic model, or leave the action uncached. Any other result the cache cannot hold is
+  answered uncached, with one warning. In that case, callers waiting on the same computation in the same
+  process share the one result object, so do not change it in place.
+- **An entry that does not read back as the return type** (a model with computed or excluded fields, say) is
+  a miss, logged at most once a minute: the action runs, never fails.
 
 ## HTTP caching
 

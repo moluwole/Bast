@@ -23,11 +23,25 @@ Without the `database` feature there is no session, and no transaction.
 
 ### Writes are noticed, not declared
 
-The session watches what runs. A flush that inserts, updates or deletes, and any write statement
-(including a textual statement that does not start with `SELECT`, `WITH`, `PRAGMA`, `SHOW`, `EXPLAIN` or
-`VALUES`), marks the context as having written. In a read-only context (an action with
-`mutates = False`), such a statement is refused with a `ConfigurationError`. This is how
-`mutates = False` is enforced rather than trusted.
+The session watches what runs. Every statement sent on the context's connection is checked, whatever
+sent it: a model save, `ctx.session.execute(...)`, or the session's own connection
+(`(await ctx.session.connection()).execute(...)` or `.exec_driver_sql(...)`). A write marks the context
+as having written. In a read-only context (an action with `mutates = False`), it is refused with a
+`ConfigurationError` before it runs. This is how `mutates = False` is enforced rather than trusted.
+
+Textual SQL is read fail-safe: only what is recognisably a read counts as one. That is a single
+statement starting with `SELECT`, `WITH`, `VALUES`, `TABLE`, `SHOW`, `EXPLAIN` or a read-only SQLite
+`PRAGMA`, or transaction control (`BEGIN`, `SAVEPOINT`, ...), with no write word anywhere outside its
+literals and comments. So `WITH x AS (INSERT ... RETURNING id) SELECT ...`, `EXPLAIN ANALYZE DELETE ...`,
+`SELECT ... INTO`, a row lock (`FOR UPDATE`, `FOR SHARE`) and `SELECT 1; CALL p()` are all writes. The
+SQL is read with the rules of the database it runs on (where its literals, quoted identifiers and
+comments begin and end).
+
+On PostgreSQL the database enforces it too: a read-only context's transaction is a `READ ONLY`
+transaction. That catches what no reading of the SQL can, such as a function that writes
+(`SELECT nextval('s')`, a procedure called from a `SELECT`). PostgreSQL's refusal becomes the same
+`ConfigurationError`. With asyncpg it costs nothing: the transaction begins as `BEGIN READ ONLY`, and a
+REST request's caller lookup begins it that way when its action is read-only.
 
 ## The request session and the connection
 

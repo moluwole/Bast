@@ -15,6 +15,27 @@ the [quickstart](docs/quickstart.md) shows.
 
 ## Unreleased
 
+### Read-only actions: every write through the session is refused
+
+**Likelihood of impact: low.** A read-only action (`mutates = False`) could write by hiding the write
+where Bast did not look: inside a `WITH` (`WITH x AS (INSERT ... RETURNING id) SELECT ...`), or through
+the session's connection (`(await ctx.session.connection()).execute(...)`). Every statement sent on the
+context's connection is now checked, and textual SQL counts as a read only when it is recognisably one
+(see [Writes are noticed](docs/architecture/transactions-and-events.md#writes-are-noticed-not-declared)).
+On PostgreSQL a read-only action's transaction is also `READ ONLY`. What changes:
+
+- **Refused in a read-only action, with the same `ConfigurationError` as any write:** a row lock
+  (`SELECT ... FOR UPDATE`, `FOR SHARE`); `SELECT ... INTO`; more than one statement in one call; a
+  statement that does not start with a read keyword (`SET`, `CALL`, `DO`, `EXEC`); on SQLite a `PRAGMA`
+  that sets a value or does work (`PRAGMA optimize`); on PostgreSQL a function that writes
+  (`SELECT nextval('s')`). If one of your read-only actions does any of these, declare it mutating
+  (drop `mutates = False`).
+- **A raw write in a plain context is now audited.** A write sent through the session's connection, or
+  hidden in a `WITH`, in `bast.context()` now records the context's audit entry, as a model save does.
+- **`SessionProvider.request()` takes `read_only`.** A custom session provider (`bast.hooks`) must
+  accept `request(*, read_only: bool = False)`. The REST door passes it. Bast's own provider is
+  unaffected.
+
 ### File uploads for actions: a `storage` extra, a 415 and two settings
 
 **Likelihood of impact: low.** Actions can now take files: a parameter typed `Upload`, sent by upload

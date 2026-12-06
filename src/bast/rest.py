@@ -174,7 +174,7 @@ async def handle(route: RestRoute, request: Request, settings: Settings) -> Resp
     `bast.hooks.SessionProvider.request`), closed before the response is returned.
     """
     provider = get_hooks().session
-    session: AbstractAsyncContextManager[None] = nullcontext() if provider is None else provider.request()
+    session: AbstractAsyncContextManager[None] = nullcontext() if provider is None else provider.request(read_only=not route.spec.mutates)
     body = _NO_BODY
     try:
         try:

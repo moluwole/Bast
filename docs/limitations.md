@@ -64,6 +64,13 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
 - Organization isolation holds for what goes through Bast's model API in a context. Raw SQL and
   statements you build yourself on the session are not filtered or checked
   ([tenant isolation](architecture/tenant-isolation.md#what-you-can-still-get-wrong)).
+- A read-only action (`mutates = False`) cannot write through its session, the session's connection
+  included ([writes are noticed](architecture/transactions-and-events.md#writes-are-noticed-not-declared)).
+  On MySQL, MariaDB, SQLite and SQL Server that rests on reading the SQL, so a function that writes
+  (called from a `SELECT`) is not caught there; on PostgreSQL the database refuses it. A connection you
+  open yourself from the engine, and the driver's own connection (`get_raw_connection()`), are outside
+  any context and not checked. Some reads are refused because they look like writes: a row lock, and
+  a column or function named like a write word that the database lets go unquoted (`merge` on MySQL).
 - Bast sets no transaction isolation level and has no optimistic locking: two actions that read then write
   the same row race, and the last one wins. SQL Server must have `READ_COMMITTED_SNAPSHOT` on.
 - Without `DATABASE_LOCK_TIMEOUT`, lock waits are not limited on PostgreSQL and SQL Server (SQL Server

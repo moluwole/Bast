@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from tempfile import SpooledTemporaryFile
 from typing import TYPE_CHECKING, Annotated, Any, Final, NoReturn
 
@@ -57,12 +57,17 @@ JOB_CONTEXT: Final = "bast_job"
 @dataclass
 class SpooledPart:
     """A multipart file part, spooled to a temp file by a door. JSON cannot express one, so a client
-    cannot forge it. The door that made it closes `file` when the request ends."""
+    cannot forge it. The door that made it closes `file` when the request ends.
+
+    `lock` is the spool's own: every `SpooledPart` and `Upload` over the same `file` must share it
+    (a copy made with `dataclasses.replace` does), so concurrent reads of one spool never
+    interleave their seeks and reads."""
 
     filename: str | None
     content_type: str
     size: int
     file: SpooledTemporaryFile[bytes]
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)
 
     def __repr__(self) -> str:
         return f"SpooledPart(filename={self.filename!r}, content_type={self.content_type!r}, size={self.size})"
@@ -211,8 +216,9 @@ class Upload:
 
     @classmethod
     def _from_spool(cls, part: SpooledPart) -> Upload:
-        """The multipart file in `part`."""
-        lock = asyncio.Lock()  # one seek-and-read at a time: streams may run concurrently
+        """The multipart file in `part`. Each stream keeps its own offset; a seek-and-read holds
+        the spool's lock, shared by every `Upload` over it, so streams of one spool may run at once."""
+        lock = part.lock
 
         def read_at(offset: int, size: int) -> bytes:
             part.file.seek(offset)

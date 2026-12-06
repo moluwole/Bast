@@ -155,7 +155,9 @@ is `200` and the same `code` is in `errors[0].extensions.code`:
 
 That is the reply to `GET /api/notes?page_size=2`. Sending an empty title through both doors returned `validation_error` from each. The codes are
 `unauthenticated` (401), `forbidden` (403), `not_found` (404), `validation_error` (422),
-`method_not_allowed` (405), `busy` (503) and `internal_error` (500). A GraphQL request that cannot be
+`method_not_allowed` (405), `too_large` (413), `unsupported_media_type` (415), `busy` (503) and
+`internal_error` (500). `too_large` and `unsupported_media_type` come only from requests that can
+carry a file (see [uploads](../features/storage.md#uploads-in-actions)). A GraphQL request that cannot be
 parsed or validated, such as a field that does not exist, is `bad_request`. See the
 [error reference](../reference/errors.md).
 

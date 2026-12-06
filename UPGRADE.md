@@ -30,7 +30,9 @@ apps:
 - **A multipart body sent to a REST route whose action takes no `Upload` is now `415`**
   (`unsupported_media_type`: `This action does not accept a body of this content type`). It was `422`
   (`validation_error`: `The request body is not valid JSON`). A client that checks for `422` there
-  should check for `415`. Other bodies that are not JSON are still `422` on those routes.
+  should check for `415`. Other bodies that are not JSON are still `422` on those routes. The caller
+  is still checked first, so a caller who is refused (credentials that are not valid: `401`) gets the
+  same answer as before.
 - **Two new settings**, both checked at start-up when `storage` is on:
     - `REQUEST_UPLOAD_MAX_BYTES` (default `10485760`, 10 MB): the largest request body on a REST route
       whose action takes an `Upload`, JSON or multipart, and the largest multipart GraphQL request.

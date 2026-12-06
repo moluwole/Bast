@@ -40,7 +40,8 @@ class UploadLink:
     expires_at: datetime
     reference: str | None = None
     """A signed reference an action can accept for the uploaded file; set only by a `DiskView`
-    called in a context whose organization is the view's (see `bast.uploads.references`), else None."""
+    called in a context whose organization is the view's, whose actor is not anonymous, and with a
+    usable APP_KEY (see `bast.uploads.references`), else None."""
 
 
 class Disk(Protocol):

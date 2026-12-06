@@ -60,8 +60,10 @@ Uploads: an action's `Upload` parameter (see `bast.uploads`) is an argument of t
 schema whenever a served action takes an `Upload`, whether or not the `storage` feature is on; the
 multipart transport (below) needs `storage`, so without it only a reference reaches it. It takes an
 upload reference string, or a file sent with a multipart request: converted to a `SpooledPart`, its
-content type checked and an empty file input counting as not sent, as over REST multipart; a file
-mapped to any other argument is `validation_error`.
+content type checked and an empty file input counting as not sent, as over REST multipart (a
+`[Upload!]!` whose every file input was empty is `[]`). A file mapped to any other argument is
+refused: `bad_request` for a typed argument (its scalar refuses the file), `validation_error` for a
+`JSON` one.
 
 Transport: POST with a JSON body (no GET queries, no batching). With the `storage` feature on and
 an action taking an `Upload` served, also `multipart/form-data` (the GraphQL multipart request
@@ -103,6 +105,7 @@ from typing import (
     get_origin,
     get_type_hints,
 )
+from weakref import WeakKeyDictionary
 
 import strawberry
 from cross_web import HTTPException as StrawberryHTTPException
@@ -148,7 +151,16 @@ from bast.errors import BastError, Busy, ConfigurationError, InvalidInput, TooLa
 from bast.hooks import Caller
 from bast.serialization import to_jsonable
 from bast.settings import Settings
-from bast.uploads.multipart import NOT_MULTIPART, check_length, not_sent, not_upload_field, part_content_type, too_large
+from bast.uploads.multipart import (
+    INCOMPLETE_BODY,
+    NOT_MULTIPART,
+    check_length,
+    media_type,
+    not_sent,
+    not_upload_field,
+    part_content_type,
+    too_large,
+)
 from bast.uploads.upload import SpooledPart
 
 if TYPE_CHECKING:
@@ -197,6 +209,11 @@ def _parse_text(value: object) -> str:
     return value
 
 
+_SPOOL_LOCKS: Final[WeakKeyDictionary[UploadFile, asyncio.Lock]] = WeakKeyDictionary()
+"""The lock of each multipart file's spool, while the file lives: one GraphQL variable can be the
+argument of several fields, each converted to its own `SpooledPart` over the one spool."""
+
+
 def _parse_upload(value: object) -> str | SpooledPart:
     """An `Upload` argument: a reference string as sent (the action's input model checks it), or a
     file the multipart request mapped to it (a Starlette `UploadFile`, spooled by Starlette's form
@@ -206,6 +223,9 @@ def _parse_upload(value: object) -> str | SpooledPart:
     if isinstance(value, str):
         return value
     if isinstance(value, UploadFile):
+        lock = _SPOOL_LOCKS.get(value)
+        if lock is None:  # one lock per spool: a variable used by several fields shares its file
+            lock = _SPOOL_LOCKS[value] = asyncio.Lock()
         spool = value.file
         spool.seek(0, 2)
         size = spool.tell()
@@ -215,6 +235,7 @@ def _parse_upload(value: object) -> str | SpooledPart:
             content_type=value.headers.get("content-type", ""),
             size=size,
             file=cast(SpooledTemporaryFile[bytes], spool),
+            lock=lock,
         )
     raise ValueError("An upload must be an upload reference (a string) or a file sent with the request")
 
@@ -729,7 +750,7 @@ _BAD_MAP: Final = "The multipart request's map must give each file at most one p
 
 
 def _is_multipart(request: Request) -> bool:
-    return request.headers.get("content-type", "").split(";", 1)[0].strip().lower().startswith("multipart/")
+    return media_type(request.headers.get("content-type", "")).startswith("multipart/")
 
 
 def _capped(receive: Receive, max_bytes: int) -> Receive:
@@ -790,8 +811,9 @@ class GraphQLApp(GraphQL[_RequestContext, None]):
     async def parse_multipart(self, request: AsyncHTTPRequestAdapter) -> dict[str, str]:
         """Strawberry's parse, refusing (400) a `map` that is not an object of files to one path
         each under `variables.` (so a file never lands in `query` or `operationName`, whose errors
-        would echo it, nor in two arguments sharing one spool), and a `map` that does not fit the
-        `operations`, rather than failing the request (500)."""
+        would echo it), and a `map` that does not fit the `operations`, rather than failing the
+        request (500). One variable can still be the argument of several fields: each gets its own
+        `Upload` over the one spool, and they share the spool's lock (`_parse_upload`)."""
         try:
             form = await request.get_form_data()  # parsed once: Starlette keeps the form for the parse below
         except ValueError:
@@ -848,7 +870,7 @@ class GraphQLApp(GraphQL[_RequestContext, None]):
                 raise
             # The client left while sending its body: nobody reads the answer, and it is no error.
             logger.debug("GraphQL: the client disconnected before its multipart body was complete")
-            response = json_response(error_body("bad_request", "The request body was not complete"), 400)
+            response = json_response(error_body("bad_request", INCOMPLETE_BODY), 400)
         finally:
             if multipart:
                 await request.close()  # every file of the form: nothing spooled outlives the request

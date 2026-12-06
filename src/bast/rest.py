@@ -21,7 +21,9 @@ An action taking an `Upload` (see `bast.uploads`) caps its body at `REQUEST_UPLO
 (413 `too_large`, on the `Content-Length` and while reading) and, with the `storage` feature, also
 takes `multipart/form-data` (`bast.uploads.multipart`): its file parts are spooled and closed when
 the request ends, whatever the outcome. Any content type but JSON (or none) and multipart is 415
-`unsupported_media_type` there, and multipart is 415 on every other route.
+`unsupported_media_type` there, and multipart is 415 on every other route. The 413 comes before the
+caller is resolved (the body cannot be read past the cap); the 415, like any refused input, after it,
+so a refused caller is refused first.
 
 Every handler: `resolve_caller` (the installed caller steps) -> `run_served(..., via="rest")` (`run_action`
 inside the action middleware, see `bast.middleware`), whose result is written as JSON inside the action's context (before its commit), all on one database session with the `database` feature (the caller lookup and the action in one
@@ -59,7 +61,7 @@ from bast.errors import (
 from bast.hooks import get_hooks
 from bast.serialization import dumps
 from bast.settings import Settings
-from bast.uploads.multipart import close_spools, parse_multipart, read_capped
+from bast.uploads.multipart import INCOMPLETE_BODY, close_spools, media_type, parse_multipart, read_capped
 from bast.uploads.upload import SpooledPart
 
 logger = logging.getLogger("bast.rest")
@@ -173,15 +175,15 @@ async def handle(route: RestRoute, request: Request, settings: Settings) -> Resp
     """
     provider = get_hooks().session
     session: AbstractAsyncContextManager[None] = nullcontext() if provider is None else provider.request()
-    body = _Body()
+    body = _NO_BODY
     try:
         try:
             if request.method in _BODY_METHODS:
                 # Read before the request session takes a connection (ruling R1): a client that
                 # sends its body slowly never holds one. Its input is refused only after the
                 # caller, as before, so a refused caller is still refused before its input is
-                # looked at; a body over the cap, or of a content type the action does not take,
-                # is refused here.
+                # looked at, a content type the action does not take included; only a body over
+                # the cap is refused here, since it cannot be read.
                 body = await _read_body(route, request, settings)
             async with session:
                 return await _handle(route, request, settings, body)
@@ -190,7 +192,7 @@ async def handle(route: RestRoute, request: Request, settings: Settings) -> Resp
         except ClientDisconnect:
             # The client left while sending its body: nobody reads the answer, and it is no error.
             logger.debug("Action %s: the client disconnected before its body was complete", route.spec.name)
-            return json_response(error_body("bad_request", "The request body was not complete"), 400)
+            return json_response(error_body("bad_request", INCOMPLETE_BODY), 400)
         except Exception:
             logger.exception("Unhandled error in action %s", route.spec.name)
             return internal_error_response()
@@ -206,22 +208,30 @@ class _Body:
     """The input of a multipart body (its file parts as `SpooledPart`s)."""
     data: bytes = b""
     """Any other body, parsed as a JSON object after the caller is resolved."""
-    refused: InvalidInput | None = None
-    """Why a multipart body was refused, raised after the caller is resolved."""
+    refused: BastError | None = None
+    """Why the body was refused (invalid multipart, or a content type the action does not take),
+    raised after the caller is resolved."""
     spools: list[SpooledPart] = field(default_factory=lambda: [])
     """Every spool made for the body: closed when the request ends."""
+
+
+_NO_BODY: Final = _Body()
+"""The body of a request that has none (GET, DELETE): shared, never changed."""
 
 
 async def _read_body(route: RestRoute, request: Request, settings: Settings) -> _Body:
     """The body of `request`. On a route whose action takes an `Upload` it is capped at
     `REQUEST_UPLOAD_MAX_BYTES` (TooLarge), and is JSON (or empty), or multipart with the `storage`
-    feature on; anything else is UnsupportedMediaType. Elsewhere multipart is UnsupportedMediaType,
-    and any other body is read as it is."""
+    feature on; anything else is refused (UnsupportedMediaType, raised after the caller is
+    resolved). Elsewhere a multipart body is refused the same way, and any body is read as it is."""
     params = route.spec.upload_params
-    media_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
-    if media_type.startswith("multipart/"):
-        if not params or "storage" not in get_hooks().features:
-            raise UnsupportedMediaType()
+    content_type = request.headers.get("content-type", "")
+    if not params:  # the common route: no media-type parse unless the body may be multipart
+        if content_type.lstrip()[:10].lower() == "multipart/":
+            return _Body(data=await request.body(), refused=UnsupportedMediaType())
+        return _Body(data=await request.body())
+    media = media_type(content_type)
+    if media.startswith("multipart/") and "storage" in get_hooks().features:
         try:
             raw, spools = await parse_multipart(
                 request,
@@ -233,11 +243,10 @@ async def _read_body(route: RestRoute, request: Request, settings: Settings) -> 
         except InvalidInput as exc:
             return _Body(refused=exc)
         return _Body(raw=raw, spools=spools)
-    if not params:
-        return _Body(data=await request.body())
-    if media_type not in ("", "application/json"):
-        raise UnsupportedMediaType()
-    return _Body(data=await read_capped(request, settings.request_upload_max_bytes))
+    data = await read_capped(request, settings.request_upload_max_bytes)
+    if media not in ("", "application/json"):
+        return _Body(data=data, refused=UnsupportedMediaType())
+    return _Body(data=data)
 
 
 def _text_fields(spec: ActionSpec) -> frozenset[str]:

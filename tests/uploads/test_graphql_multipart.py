@@ -36,7 +36,7 @@ UNSUPPORTED = {"error": {"code": "bad_request", "message": "Unsupported content 
 
 def _settings(tmp_path: Path, **overrides: Any) -> Settings:
     return Settings(
-        storage_root=str(tmp_path / "store"), app_key=SecretStr(APP_KEY), request_upload_max_bytes=CAP, **overrides
+        storage_root=str(tmp_path / "store"), app_key=SecretStr(APP_KEY), **{"request_upload_max_bytes": CAP, **overrides}
     )
 
 
@@ -338,6 +338,17 @@ async def test_graphql_file_outside_an_upload_argument_refused(client: httpx.Asy
     assert body["errors"][0]["extensions"]["details"] == {"data": "Not an upload field"}
 
 
+async def test_graphql_file_in_a_typed_argument_is_a_bad_request(client: httpx.AsyncClient) -> None:
+    # A typed argument's scalar refuses the file itself: a bad variable, so `bad_request` (only an
+    # untyped JSON argument reaches the upload check, as above, and gets `validation_error`).
+    response = await client.post(
+        "/graphql",
+        data=form("mutation($t: String!) { echo(text: $t) }", {"t": None}, {"0": ["variables.t"]}),
+        files={"0": ("a.txt", b"a", "text/plain")},
+    )
+    assert codes(response.json()) == ["bad_request"], response.text
+
+
 async def test_graphql_bad_map_bad_request(client: httpx.AsyncClient) -> None:
     response = await client.post(
         "/graphql",
@@ -473,3 +484,26 @@ async def test_graphql_map_sent_as_a_file_part_bad_request(client: httpx.AsyncCl
     )
     assert response.status_code == 400, response.text
     assert response.json()["error"]["code"] == "bad_request"
+
+
+async def test_graphql_one_file_read_by_concurrent_fields_gives_each_the_right_bytes(
+    tmp_path: Path, fresh_process: None
+) -> None:
+    # One variable used by three Query fields: each gets its own Upload over the one spool (3 MB, so
+    # on disk), and the fields run at once. Each must read the bytes sent, not a mix of the others'.
+    import hashlib
+    import os
+
+    app = Bast(modules=[APP], features=["storage"], settings=_settings(tmp_path, request_upload_max_bytes=4 * 1024 * 1024))
+    content = os.urandom(3 * 1024 * 1024)
+    expected = hashlib.sha256(content).hexdigest()
+    query = "query($f: Upload!) { a: digestUpload(file: $f) b: digestUpload(file: $f) c: digestUpload(file: $f) }"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        for _ in range(3):
+            response = await client.post(
+                "/graphql",
+                data=form(query, {"f": None}, {"0": ["variables.f"]}),
+                files={"0": ("data.bin", content, "application/octet-stream")},
+            )
+            assert response.status_code == 200, response.text
+            assert response.json() == {"data": {"a": expected, "b": expected, "c": expected}}

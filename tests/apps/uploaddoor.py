@@ -1,6 +1,7 @@
 """Actions taking uploads, served over REST and GraphQL multipart (tests/uploads/test_rest_multipart.py,
 tests/uploads/test_graphql_multipart.py)."""
 
+import hashlib
 from typing import Annotated, Any
 
 from bast import Action, Context
@@ -78,6 +79,20 @@ class StoreWithData(Action):
 
     async def handle(self, ctx: Context, file: Upload, data: dict[str, Any] | None = None) -> str:
         return repr(data)
+
+
+class DigestUpload(Action):
+    """Hash the file as it streams, in small chunks (4 KB). Read-only, so GraphQL runs several of its
+    fields at once."""
+
+    policy = "public"
+    mutates = False
+
+    async def handle(self, ctx: Context, file: Upload) -> str:
+        digest = hashlib.sha256()
+        async for chunk in file.stream(4096):
+            digest.update(chunk)
+        return digest.hexdigest()
 
 
 class Echo(Action):

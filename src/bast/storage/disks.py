@@ -54,7 +54,6 @@ import dataclasses
 import importlib
 import logging
 import re
-import time
 from collections.abc import AsyncIterable, AsyncIterator, Mapping, Sequence
 from datetime import timedelta
 from os import PathLike
@@ -202,8 +201,7 @@ class DiskView:
         """`link` with a signed reference bound to the caller; unchanged when there is no caller in
         view: no context, no actor, a context for another organization than this view's, or no usable APP_KEY."""
         from bast._context import current_context
-        from bast.settings import get_settings
-        from bast.uploads.references import UploadClaim, make_reference
+        from bast.uploads.references import claim_for, make_reference
 
         try:
             ctx = current_context()
@@ -211,16 +209,14 @@ class DiskView:
             return link
         if ctx.actor.type == "anonymous" or ctx.organization_id != self.organization_id:
             return link
-        lifetime = max(get_settings().upload_reference_lifetime, int(expires_in.total_seconds()))
-        claim = UploadClaim(
+        claim = claim_for(
             disk=self.name,
             path=path,
             organization_id=self.organization_id,
-            actor_type=ctx.actor.type,
-            actor_id=ctx.actor.id,
+            actor=ctx.actor,
             content_type=content_type,
             max_bytes=max_bytes,
-            expires=int(time.time()) + lifetime,
+            link_lifetime=int(expires_in.total_seconds()),
         )
         try:
             reference = make_reference(claim)  # the one place the key is derived
@@ -348,7 +344,10 @@ def build_disks(
     if settings.upload_max_bytes <= 0:
         raise ConfigurationError("UPLOAD_MAX_BYTES must be a positive number of bytes (the largest upload a link allows)")
     if settings.request_upload_max_bytes <= 0:
-        raise ConfigurationError("REQUEST_UPLOAD_MAX_BYTES must be a positive number of bytes (the largest multipart body an action accepts)")
+        raise ConfigurationError(
+            "REQUEST_UPLOAD_MAX_BYTES must be a positive number of bytes (the largest request body on a REST "
+            "route whose action takes an Upload, JSON or multipart, and the largest multipart GraphQL request)"
+        )
     if not MIN_REFERENCE_LIFETIME <= settings.upload_reference_lifetime <= MAX_REFERENCE_LIFETIME:
         raise ConfigurationError(
             f"UPLOAD_REFERENCE_LIFETIME must be from {MIN_REFERENCE_LIFETIME} to {MAX_REFERENCE_LIFETIME} seconds (how long an upload reference stays valid)"

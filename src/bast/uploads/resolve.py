@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any, Final
 
 from bast.errors import InvalidInput
 from bast.hooks import get_hooks
+from bast.uploads.multipart import media_type
 from bast.uploads.references import InvalidReference, read_reference
 from bast.uploads.upload import INVALID_REFERENCE, Accept, SpooledPart, Upload, UploadParam
 
@@ -163,15 +164,11 @@ def _upload(raw: "DiskView", path: str, organization_id: int | None, info: "Stor
 def _check_accept(upload: Upload, accept: Accept | None) -> None:
     if accept is None:
         return
-    if accept.content_types and _media_type(upload.content_type) not in {
-        _media_type(content_type) for content_type in accept.content_types
+    # The media type only (ruling): `text/csv; charset=utf-8` and `Text/CSV` are `text/csv`.
+    if accept.content_types and media_type(upload.content_type) not in {
+        media_type(content_type) for content_type in accept.content_types
     }:
         raise _Refused(NOT_ACCEPTED)
     if accept.max_bytes is not None and upload.size > accept.max_bytes:
         raise _Refused(TOO_LARGE)
 
-
-def _media_type(content_type: str) -> str:
-    """`type/subtype`, lower-cased, without parameters: what `Accept` compares (ruling: the media
-    type only, so `text/csv; charset=utf-8` and `Text/CSV` are `text/csv`)."""
-    return content_type.split(";", 1)[0].strip().lower()

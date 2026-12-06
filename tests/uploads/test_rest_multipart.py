@@ -223,6 +223,16 @@ async def test_multipart_on_non_upload_route_415(client: httpx.AsyncClient) -> N
     assert response.json() == UNSUPPORTED
 
 
+async def test_multipart_on_non_upload_route_refuses_the_caller_first(client: httpx.AsyncClient) -> None:
+    # An organization header without the `organizations` feature refuses the caller: that comes
+    # before the 415, as a refused caller always comes before its input.
+    response = await client.post(
+        "/api/echo", files={"other": ("a.txt", b"a", "text/plain")}, headers={"X-Organization": "1"}
+    )
+    assert response.status_code == 422, response.text
+    assert response.json()["error"]["code"] == "validation_error"
+
+
 async def test_other_content_type_on_upload_route_415(client: httpx.AsyncClient) -> None:
     response = await client.post("/api/store-file", content=b"file=x", headers={"Content-Type": "application/x-www-form-urlencoded"})
     assert response.status_code == 415

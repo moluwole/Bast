@@ -8,7 +8,6 @@ GraphQL multipart request spec over GraphQL. The MCP tool door takes references 
 Nothing here imports an optional dependency.
 """
 
-import time
 from dataclasses import dataclass
 
 from bast._context import Actor
@@ -50,7 +49,7 @@ async def upload_reference(
     from bast.hooks import get_hooks
     from bast.settings import get_settings
     from bast.storage.base import check_content_type, check_max_bytes
-    from bast.uploads.references import UploadClaim, make_reference
+    from bast.uploads.references import claim_for, make_reference
 
     if actor.type == "anonymous":
         raise ValueError("The anonymous actor never gets an upload reference: give a user, API key or system actor")
@@ -65,14 +64,12 @@ async def upload_reference(
     view = raw if organization_id is None else raw.for_organization(organization_id)
     await view.put(path, content, content_type=content_type)
     return make_reference(
-        UploadClaim(
+        claim_for(
             disk=raw.name,
             path=view.disk_path(path),
             organization_id=organization_id,
-            actor_type=actor.type,
-            actor_id=actor.id,
+            actor=actor,
             content_type=content_type,
             max_bytes=limit,
-            expires=int(time.time()) + settings.upload_reference_lifetime,
         )
     )

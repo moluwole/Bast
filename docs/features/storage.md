@@ -541,6 +541,7 @@ class AttachPdf(Action):
 | `await read()` | The whole file, as bytes |
 | `stream(chunk_size=65536)` | The file in chunks: `async for chunk in file.stream()` |
 | `await save(path, disk=None)` | Store it at `path` in the current organization's view of the disk, and return the `StoredFile` |
+| `stored` | `(disk, full path)` while the file is on a disk (a file sent by reference, or after `save`); `None` for a multipart file not saved |
 
 A parameter may be:
 
@@ -619,10 +620,15 @@ In a multipart body:
   input takes every part of its name; any other input may come once. A file part named after
   anything but an `Upload` input is `422`.
 - **An empty file input counts as not sent.** A browser sends a file field left empty as a part with
-  an empty filename and no bytes; Bast leaves the input out, so `Upload | None` gets `None`.
+  an empty filename and no bytes; Bast leaves the input out, so `Upload | None` gets `None`. A
+  `list[Upload]` input whose every part was empty gets `[]`: a list was sent, with nothing in it.
+  An empty file input under a name that is not an `Upload` input is still refused: only an upload
+  input takes a file part.
 - **Other parts are form fields.** Each value is decoded as JSON when it parses, else kept as the
   string sent (`-F skip=2` is the integer `2`). A value for a `str` or `str | None` input is always
-  kept as the string sent, so `-F sheet=123` stays `"123"`.
+  kept as the string sent, so `-F sheet=123` stays `"123"`. Only `str` and `str | None` keep the raw
+  string; `Literal` and unions such as `str | int` are decoded as JSON first, so `-F mode=1` is the
+  integer `1`.
 - **A part named `_json`** holding a JSON object is the base input, and the other parts are merged
   over it. An input sent twice, or both in `_json` and as a part, is `422`: `'skip' was sent more than
   once`.
@@ -651,6 +657,8 @@ ends, whatever the outcome.
 - a body that is neither JSON nor multipart, on a route whose action takes an `Upload`;
 - a multipart body sent to any other route;
 - a multipart body when the `storage` feature is off.
+
+The caller is checked first: a caller who is refused gets that refusal (`401`, say), not the `415`.
 
 Multipart needs the `python-multipart` package, which comes with `Bast[storage]`. An app with
 `storage` on that serves an action taking an `Upload`, without it, fails at start-up with a
@@ -683,10 +691,14 @@ curl -s localhost:8000/graphql -H "Authorization: Bearer $TOKEN" -H "X-Organizat
 ```
 
 - **Each file maps to at most one path, under `variables.`** Any other `map` is `400 bad_request`,
-  and nothing runs. A file mapped to an argument that is not an `Upload` is a `validation_error`.
+  and nothing runs. A file mapped to any other argument is refused: `bad_request` for a typed
+  argument such as `String!` (its scalar refuses the file), `validation_error` for a `JSON` one.
 - **Multipart requests are capped** at `REQUEST_UPLOAD_MAX_BYTES`, before the body is parsed: `413
   too_large`, as over REST. JSON requests to `/graphql` are not capped by it.
-- Content types and empty file inputs are handled as over REST.
+- Content types and empty file inputs are handled as over REST: a `[Upload!]!` whose every file
+  input was empty is `[]`.
+- **One file can be the argument of several fields**, through one variable: each field reads the
+  whole file. Query fields run at the same time; their reads of the one file take turns.
 
 ### MCP takes references only
 

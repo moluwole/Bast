@@ -1,4 +1,6 @@
-"""Reading a capped request body on a REST route whose action takes an `Upload`.
+"""Reading a capped request body on a REST route whose action takes an `Upload`, and the refusals
+both doors share: the GraphQL door uses `too_large`, `check_length`, `not_sent`,
+`part_content_type`, `not_upload_field`, `media_type`, `NOT_MULTIPART` and `INCOMPLETE_BODY` too.
 
 `parse_multipart` streams a `multipart/form-data` body into python-multipart's `MultipartParser`:
 
@@ -9,7 +11,8 @@
   be an upload field; a field in `many` (a `list[Upload]`) collects every part of that name, any
   other may come once.
 - A file part with an empty filename and no bytes (a browser's empty file input) is not sent:
-  its spool is closed and the field left out, so an `Upload | None` gets None.
+  its spool is closed and the field left out, so an `Upload | None` gets None; a `list[Upload]`
+  whose every part was empty still gets `[]` (a list was sent), as over GraphQL.
 - A non-file part is a form field: kept as the string sent for a `text_fields` name (a `str` or
   `str | None` parameter), else its value parsed as JSON when it parses, else kept as the
   string. A part named `_json` holding a JSON object is the base input, and the other fields are
@@ -43,6 +46,14 @@ MAX_PARTS: Final = 1000
 BASE_FIELD: Final = "_json"
 DEFAULT_PART_TYPE: Final = "application/octet-stream"
 NOT_MULTIPART: Final = "The request body is not valid multipart/form-data"
+INCOMPLETE_BODY: Final = "The request body was not complete"
+"""The `bad_request` answer to a client that disconnected mid-body (nobody reads it), on both doors."""
+
+
+def media_type(content_type: str) -> str:
+    """`type/subtype` of a content type, lower-cased, without parameters (`Text/CSV; charset=utf-8`
+    is `text/csv`): what the doors and `Accept` compare."""
+    return content_type.split(";", 1)[0].strip().lower()
 
 
 def too_large(max_bytes: int) -> TooLarge:
@@ -141,13 +152,17 @@ class _Collector:
     def on_part_end(self) -> None:
         name = self._name
         if self._part is not None:
-            if not_sent(self._part):
-                self._part.file.close()
-                return
             if name in self.many:
+                # A list was sent even when its every file input was empty: the field is [] then.
                 listed = self.files.setdefault(name, [])
                 assert isinstance(listed, list)
-                listed.append(self._part)
+                if not_sent(self._part):
+                    self._part.file.close()
+                else:
+                    listed.append(self._part)
+                return
+            if not_sent(self._part):
+                self._part.file.close()
                 return
             self._unique(name)
             self.files[name] = self._part

@@ -18,9 +18,12 @@ import hmac
 import json
 import time
 from dataclasses import dataclass
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
 from bast.errors import ConfigurationError
+
+if TYPE_CHECKING:
+    from bast._context import Actor
 
 KEY_LABEL: Final = b"bast.uploads"
 _VERSION: Final = "v1"
@@ -44,6 +47,35 @@ class UploadClaim:
     max_bytes: int
     expires: int
     """Unix seconds."""
+
+
+def claim_for(
+    *,
+    disk: str,
+    path: str,
+    organization_id: int | None,
+    actor: "Actor",
+    content_type: str,
+    max_bytes: int,
+    link_lifetime: int = 0,
+) -> UploadClaim:
+    """The claim of a reference for the file at `path` (the full disk path) on `disk`, made for
+    `actor` in organization `organization_id`. It expires `UPLOAD_REFERENCE_LIFETIME` seconds from
+    now, and never before its link does (`link_lifetime` seconds). The one place a claim is built:
+    upload links (`DiskView.upload_link`) and `bast.testing.upload_reference` both use it."""
+    from bast.settings import get_settings
+
+    lifetime = max(get_settings().upload_reference_lifetime, link_lifetime)
+    return UploadClaim(
+        disk=disk,
+        path=path,
+        organization_id=organization_id,
+        actor_type=actor.type,
+        actor_id=actor.id,
+        content_type=content_type,
+        max_bytes=max_bytes,
+        expires=int(time.time()) + lifetime,
+    )
 
 
 def _b64(data: bytes) -> str:

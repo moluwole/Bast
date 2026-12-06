@@ -87,7 +87,7 @@ async def test_reference_for_anonymous_refused(client: TestClient) -> None:
 
 async def test_reference_bad_path_refused(client: TestClient) -> None:
     _, actor, org = await _member(client)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=r"a storage path cannot contain a '\.\.' segment"):
         await upload_reference("../x", CSV, content_type="text/csv", actor=actor, organization_id=org)
 
 
@@ -145,6 +145,34 @@ async def test_empty_file_list_through_rest_and_graphql(client: TestClient) -> N
     view, _, _ = await _member(client)
     for via in ("rest", "graphql"):
         assert (await view.call("read_uploads", {"files": []}, via=via)).ok() == [], via
+
+
+async def test_list_of_only_empty_file_inputs_is_empty_on_rest_and_graphql(client: TestClient) -> None:
+    # A browser's `<input type="file" multiple>` left empty: one part, no filename, no bytes. Each
+    # empty input counts as not sent, but a list was sent: the action gets [] through both doors.
+    view, _, _ = await _member(client)
+    for files in ([TestFile(b"", "application/octet-stream")], [TestFile(b"", "application/octet-stream")] * 2):
+        for via in ("rest", "graphql"):
+            assert (await view.call("read_uploads", {"files": files}, via=via)).ok() == [], (via, len(files))
+
+
+async def test_list_dropping_empty_file_inputs_keeps_the_rest_on_rest_and_graphql(client: TestClient) -> None:
+    view, _, _ = await _member(client)
+    files = [TestFile(b"", "application/octet-stream"), TestFile(b"a", "text/plain", "a.txt")]
+    for via in ("rest", "graphql"):
+        assert (await view.call("read_uploads", {"files": files}, via=via)).ok() == [{"filename": "a.txt", "text": "a"}], via
+
+
+async def test_refused_caller_is_refused_before_the_content_type(client: TestClient) -> None:
+    # A body the route does not take is 415, but only once the caller passes: credentials that are
+    # not valid get 401 first, as with any other refused input.
+    refused = await client.rest.post(
+        "/api/read-upload", content=b"x", headers={"Content-Type": "text/plain", "Authorization": "Bearer not-a-token"}
+    )
+    assert (refused.status_code, refused.json()["error"]["code"]) == (401, "unauthenticated"), refused.text
+    view, _, _ = await _member(client)
+    member = await view.rest.post("/api/read-upload", content=b"x", headers={"Content-Type": "text/plain"})
+    assert (member.status_code, member.json()["error"]["code"]) == (415, "unsupported_media_type"), member.text
 
 
 async def test_testfile_refused_by_the_action_same_way(client: TestClient) -> None:

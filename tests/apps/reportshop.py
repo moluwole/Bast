@@ -1,4 +1,4 @@
-"""A small Bast app for the report door tests: three reports over the shared shop models, and their policies.
+"""A small Bast app for the report door tests: reports over the shared shop models, and their policies.
 
 Like `tests.apps.minishop`, it declares no models of its own, so a test can evict it from
 `sys.modules` and build a fresh app inside its registry snapshot: importing it again registers its
@@ -19,14 +19,16 @@ from bast.models.query import Query
 from bast.reports import Column, Count, Month, Report, Series, Sum
 from bast.settings import Settings
 from tests.conftest import ALL_FEATURES
-from tests.support.shop_models import Customer, Order
+from tests.support.shop_models import Country, Customer, Order
 
 __all__ = [
     "FEATURES",
     "CachedCustomerOrders",
     "CachedMaybeCustomer",
     "CachedOrderCount",
+    "Countries",
     "CustomerOrders",
+    "OrdersByMonthAndStatus",
     "OrdersByStatus",
     "RevenueByMonth",
     "create_app",
@@ -112,6 +114,29 @@ class CustomerOrders(Report):
 
     async def query(self, ctx: Context, customer: Customer) -> Query[Order]:
         return Order.where(customer_id=customer.id).order_by("id")
+
+
+class OrdersByMonthAndStatus(Report):
+    """Orders per month, one series per status (a split series read from the database)."""
+
+    policy = "reports.orders"
+    columns = (Column("month", type="date"), Column("status"), Column("orders", type="integer"))
+    series = Series(x="month", split_by="status")
+
+    async def query(self, ctx: Context) -> Aggregate[Order]:
+        return Order.query().aggregate(month=Month("created_at"), status="status", orders=Count()).order_by(
+            "month", "status"
+        )
+
+
+class Countries(Report):
+    """Every country (a global model: the same rows in every organization)."""
+
+    policy = "reports.orders"
+    columns = (Column("code"), Column("name"))
+
+    async def query(self, ctx: Context) -> Query[Country]:
+        return Country.query().order_by("code")
 
 
 class CachedOrderCount(Report):

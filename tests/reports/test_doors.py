@@ -2,6 +2,7 @@
 pipeline, with their policies and the caller's organization; `Report.run()` does the same for a job."""
 
 import os
+import subprocess
 import sys
 from collections.abc import AsyncIterator
 from datetime import UTC, date, datetime
@@ -16,8 +17,9 @@ from pydantic import SecretStr
 from bast import Bast, Settings
 from bast._context import Actor, context, system
 from bast.auth import User, hash_password, issue_access_token
+from bast.auth.models import UserRole
 from bast.database import engine as bast_db
-from bast.errors import InvalidInput, MissingContextError, PolicyDenied
+from bast.errors import InvalidInput, MissingContextError, NotFound, PolicyDenied
 from bast.models import registry
 from bast.organizations import Membership, Organization
 from bast.reports import Column, Count, Report
@@ -26,6 +28,7 @@ from tests.support.shop_models import Customer, Order
 SYSTEM = system("test")
 SECRET = SecretStr("report-door-tests-secret-key-at-least-32-bytes")
 APP_MODULE = "tests.apps.reportshop"
+REPO = Path(__file__).resolve().parent.parent.parent
 
 
 def _settings(tmp_path: Path) -> Settings:
@@ -293,3 +296,179 @@ async def test_aggregate_beyond_max_rows_is_truncated(app: Bast) -> None:
     assert over.truncated is True and over.rows is not None
     assert [Decimal(r["total"]) for r in over.rows] == [Decimal("1"), Decimal("2")]
     assert limited.truncated is False and limited.rows is not None and len(limited.rows) == 2
+
+
+# --- several reports in one GraphQL request -------------------------------------------------------
+
+
+async def test_graphql_several_reports_aliases_and_one_denied(client: httpx.AsyncClient) -> None:
+    org, _, _ = await shop()
+    _, _, member = await make_member("member@shop.io", role="member", org=org)
+    body = await gql(
+        client,
+        """query {
+            all: ordersByStatus(minTotal: "0")
+            large: ordersByStatus(minTotal: "6")
+            revenueByMonth(start: "2026-01-01", end: "2027-01-01")
+            countries
+        }""",
+        member,
+    )
+    assert codes(body) == ["forbidden"], body  # the member is no manager: only revenueByMonth is refused
+    (error,) = body["errors"]
+    assert error["path"] == ["revenueByMonth"]
+    data = body["data"]
+    assert data["revenueByMonth"] is None
+    same_rows(data["all"]["rows"], ORG1_ROWS)
+    same_rows(data["large"]["rows"], [ORG1_ROWS[0], {"status": "pending", "orders": 1, "revenue": "10"}])
+    assert data["countries"]["rows"] == []
+
+
+# --- a split series over database rows ------------------------------------------------------------
+
+
+async def test_rest_split_series_report(client: httpx.AsyncClient) -> None:
+    _, auth, _ = await shop()
+    response = await client.post("/api/reports/orders-by-month-and-status", json={}, headers=auth)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["kind"] == "series" and body["x"] == "month"
+    assert body["labels"] == ["2026-01-01", "2026-03-01"]  # org2's orders never show
+    assert [(s["key"], s["label"], s["type"], s["data"]) for s in body["series"]] == [
+        ("pending", "pending", "integer", [1, 1]),
+        ("approved", "approved", "integer", [None, 1]),  # no approved order in January: a gap
+    ]
+
+
+# --- a global model -------------------------------------------------------------------------------
+
+
+async def test_report_on_a_global_model_is_the_same_in_every_organization(client: httpx.AsyncClient) -> None:
+    from tests.support.shop_models import Country
+
+    async with context(actor=SYSTEM, org=None):
+        await Country(name="Nigeria", code="NG").save()
+        await Country(name="Ghana", code="GH").save()
+    org1, _, auth1 = await make_member("one@shop.io")
+    _, _, auth2 = await make_member("two@shop.io")
+    expected = [{"code": "GH", "name": "Ghana"}, {"code": "NG", "name": "Nigeria"}]
+    for auth in (auth1, auth2):
+        response = await client.post("/api/reports/countries", json={}, headers=auth)
+        assert response.status_code == 200, response.text
+        assert response.json()["rows"] == expected
+
+    from tests.apps.reportshop import Countries
+
+    async with context(actor=SYSTEM, org=org1):
+        assert (await Countries.run()).rows == expected
+
+
+# --- empty data -----------------------------------------------------------------------------------
+
+
+async def test_empty_data_through_the_doors(client: httpx.AsyncClient) -> None:
+    _, _, auth = await make_member("owner@shop.io")  # an organization with no orders
+
+    rows = (await client.post("/api/reports/orders-by-status", json={}, headers=auth)).json()
+    assert rows["kind"] == "rows" and rows["rows"] == [] and rows["truncated"] is False
+    assert [c["key"] for c in rows["columns"]] == ["status", "orders", "revenue"]
+
+    series = await client.post(
+        "/api/reports/revenue-by-month", json={"start": "2026-01-01", "end": "2027-01-01"}, headers=auth
+    )
+    assert series.status_code == 200, series.text
+    body = series.json()
+    assert body["labels"] == [] and [(s["key"], s["data"]) for s in body["series"]] == [("revenue", [])]
+
+    split = (await client.post("/api/reports/orders-by-month-and-status", json={}, headers=auth)).json()
+    assert split["labels"] == [] and split["series"] == []
+
+    gql_body = await gql(client, "query { ordersByStatus }", auth)
+    assert "errors" not in gql_body and gql_body["data"]["ordersByStatus"]["rows"] == []
+
+
+# --- run() with a record parameter ----------------------------------------------------------------
+
+
+async def test_run_takes_a_record_parameter_by_id(app: Bast) -> None:
+    from tests.apps.reportshop import CustomerOrders
+
+    other, _, _ = await make_member("other@shop.io")
+    theirs = await make_orders(other, ("999", "pending", None), name="Zed")
+    org, _, _ = await make_member("owner@shop.io")
+    mine = await make_orders(org, ("10", "pending", None))
+    async with context(actor=SYSTEM, org=org):
+        data = await CustomerOrders.run(customer_id=mine)
+        assert data.rows is not None and [r["total"] for r in data.rows] == ["10.00"]
+        with pytest.raises(NotFound):
+            await CustomerOrders.run(customer_id=theirs)
+
+
+# --- an app without organizations -----------------------------------------------------------------
+
+
+async def test_reports_in_an_app_without_organizations(tmp_path: Path) -> None:
+    async for built in _tables(_build(tmp_path, ("database", "auth", "reports"))):
+        from tests.apps.reportshop import OrdersByStatus  # the module the app just imported afresh
+
+        assert "organizations" not in built.features
+        await make_orders_anywhere(("10", "pending"), ("20", "approved"), ("5", "pending"))
+        async with context(actor=SYSTEM, org=None):
+            user = User(email="reader@shop.io", password_hash=hash_password("correct horse battery"), name="Reader")
+            await user.save()
+            await UserRole(user_id=user.id, role="reader").save()  # an app-wide role: the policy wants one
+        auth = {"Authorization": f"Bearer {issue_access_token(user.id)}"}
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=built), base_url="http://test") as c:
+            response = await c.post("/api/reports/orders-by-status", json={}, headers=auth)
+        assert response.status_code == 200, response.text
+        expected = [
+            {"status": "approved", "orders": 1, "revenue": "20.00"},
+            {"status": "pending", "orders": 2, "revenue": "15.00"},
+        ]
+        same_rows(response.json()["rows"], expected)
+
+        reader = Actor(type="user", id=str(user.id), roles=frozenset({"reader"}))
+        async with context(actor=reader, org=None):
+            data = await OrdersByStatus.run()
+        assert data.rows is not None
+        same_rows(data.rows, expected)
+
+
+async def make_orders_anywhere(*orders: tuple[str, str]) -> None:
+    """Orders (total, status) of one customer, in an app where the shop models are global."""
+    async with context(actor=SYSTEM, org=None):
+        customer = Customer(name="Ada", email="ada@x.io")
+        await customer.save()
+        for total, status in orders:
+            await Order(customer_id=customer.id, total=Decimal(total), status=status).save()
+
+
+# --- an app without reports never imports them ---------------------------------------------------
+
+
+def test_an_app_without_reports_imports_neither_reports_nor_aggregate(tmp_path: Path) -> None:
+    """In a new process (here, other tests import both), building an app with every other feature
+    leaves `bast.reports` and `bast.models.aggregate` unimported: an app that does not opt in pays nothing."""
+    script = """
+import sys
+from pydantic import SecretStr
+from bast import Bast, Settings
+from tests.conftest import ALL_FEATURES
+
+Bast(modules=["tests.apps.globalshop"], features=ALL_FEATURES, settings=Settings(
+    database_url=sys.argv[1], app_key=SecretStr("fresh-process-secret-key-at-least-32-bytes")))
+loaded = sorted(m for m in sys.modules if m.startswith(("bast.reports", "bast.models.aggregate")))
+print("loaded:", loaded)
+"""
+    env = {key: value for key, value in os.environ.items() if not key.startswith("PYTEST_")}
+    result = subprocess.run(
+        [sys.executable, "-c", script, f"sqlite+aiosqlite:///{tmp_path}/fresh.db"],
+        check=False,
+        capture_output=True,
+        text=True,
+        cwd=REPO,
+        env=env,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "loaded: []" in result.stdout, result.stdout

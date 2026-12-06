@@ -36,6 +36,10 @@ run never replaces a complete file, and CI keeps the artifact. A run that finish
 file. `bench.ladder.report check` treats a partial file as a broken run.
 
 `--stretch` adds the hand-tuned `bench/fastapi_shop.py` as a third app at rung 5.
+
+`--cache` runs the cache rung instead of the ladder (see `bench.ladder.cache_app`): Bast against Bast, the same
+rung-4 shop with `Meta.cached` off, on with the memory store and on with Redis, measuring the list and the get.
+It is not part of the ladder or of the CI gate and writes its own file (default bench/ladder/results-cache.json).
 """
 
 import argparse
@@ -246,6 +250,8 @@ class Endpoint:
     headers: tuple[str, ...] = ()
     body: str | None = None
     approve: bool = False
+    random_path: bool = False
+    """The path is a regex oha expands to a random URL for each request (approve always is)."""
 
 
 @dataclass(frozen=True)
@@ -253,6 +259,8 @@ class AppSpec:
     name: str
     serve: str
     """Granian arguments after `--interface asgi --workers 1`."""
+    env: tuple[tuple[str, str], ...] = ()
+    """Environment of this app on top of the rung's (the cache rung's variant and store)."""
 
 
 def endpoints(rung: int, seed: dict[str, Any], pool: int) -> list[Endpoint]:
@@ -277,6 +285,31 @@ def endpoints(rung: int, seed: dict[str, Any], pool: int) -> list[Endpoint]:
     return [Endpoint("GET /api/orders?first=25", "GET", "/api/orders?first=25", org(common.LIST_ORG)), approve]
 
 
+CACHE_RUNG: Final = 4
+"""The ladder rung the cache rung is built on (database, auth, organizations)."""
+CACHE_APP_MODULE: Final = "bench.ladder.cache_app:from_env"
+CACHE_SEED_ORDERS: Final = 1000
+"""The cache rung needs no approve pool, only the list's orders; the pool stays tiny."""
+CACHE_STORES: Final = (("off", "memory"), ("on-memory", "memory"), ("on-redis", "redis"))
+
+
+def cache_endpoints(seed: dict[str, Any]) -> list[Endpoint]:
+    """The cache rung's requests: rung 4's authenticated, organization-scoped list, and a get of one of a hot set of orders."""
+    headers = (f"Authorization: Bearer {seed['manager_token']}", f"X-Organization: {common.LIST_ORG}")
+    return [
+        Endpoint("GET /api/orders?first=25", "GET", "/api/orders?first=25", headers),
+        Endpoint("GET /api/orders/{id}", "GET", "/api/orders/[1-9][0-9]?", headers, random_path=True),
+    ]
+
+
+def cache_apps() -> list[AppSpec]:
+    """Bast with `Meta.cached` off (the memory store configured, unused), on with the memory store, on with Redis."""
+    return [
+        AppSpec(name, f"--factory {CACHE_APP_MODULE}", (("LADDER_CACHE", name.split("-")[0]), ("CACHE_STORE", store)))
+        for name, store in CACHE_STORES
+    ]
+
+
 class Bench:
     def __init__(self, runs: int, duration: int, connections: int, jobs: int = JOBS) -> None:
         self.runs, self.duration, self.connections, self.job_count = runs, duration, connections, jobs
@@ -291,6 +324,10 @@ class Bench:
         self.in_progress: dict[str, dict[str, Any]] = {}
         """The rung `run_rung` is filling ({rung: result}), for the partial JSON of a failed run."""
         self._clock_ticks: int | None = None
+        self.app_module = "bench.ladder.bast_app:from_env"
+        """The app factory the schema is made from (the cache rung swaps it)."""
+        self.extra_env: dict[str, str] = {}
+        """Environment added to every app and worker: the cache rung's, with Redis."""
 
     # --- containers ----------------------------------------------------------------------------------
 
@@ -341,25 +378,26 @@ class Bench:
             env["DATABASE_URL"] = DB_URL
         if rung >= JOB_RUNG:
             env |= {"QUEUE_DRIVER": "redis", "REDIS_URL": REDIS_URL}
-        return env
+        return env | self.extra_env
 
     # --- one rung ------------------------------------------------------------------------------------
 
-    def prepare(self, rung: int) -> dict[str, Any]:
+    def prepare(self, rung: int, approve_orders: int | None = None) -> dict[str, Any]:
         """Schema from the Bast app of the rung (panther), then the seed; returns the seed's JSON."""
         env = self.app_env(rung)  # the app factory needs the queue settings at rung 6
         if rung < 2:
             return {}
-        log(f"rung {rung}: schema and seed ({self.pool:,} approvable orders)")
+        approve_orders = self.pool if approve_orders is None else approve_orders
+        log(f"rung {rung}: schema and seed ({approve_orders:,} approvable orders)")
         self.psql("DROP SCHEMA public CASCADE; CREATE SCHEMA public")
         self.exec_py(
             "rm -rf /tmp/migrate && mkdir /tmp/migrate && cd /tmp/migrate && "
-            "APP_MODULE=bench.ladder.bast_app:from_env panther migration:create -m ladder && "
-            "APP_MODULE=bench.ladder.bast_app:from_env panther migration:run",
+            f"APP_MODULE={self.app_module} panther migration:create -m ladder && "
+            f"APP_MODULE={self.app_module} panther migration:run",
             env,
         )
         out = self.exec_py(
-            f"cd /work && python -m bench.ladder.seed --rung {rung} --database-url {DB_URL} --approve-orders {self.pool}",
+            f"cd /work && python -m bench.ladder.seed --rung {rung} --database-url {DB_URL} --approve-orders {approve_orders}",
             env,
             timeout=1800,
         )
@@ -380,7 +418,7 @@ class Bench:
 
     @contextmanager
     def serving(self, rung: int, spec: AppSpec) -> Generator[None]:
-        args = [x for k, v in self.app_env(rung).items() for x in ("-e", f"{k}={v}")]
+        args = [x for k, v in (self.app_env(rung) | dict(spec.env)).items() for x in ("-e", f"{k}={v}")]
         script = (
             "echo $$ > /tmp/app.pid; exec granian --interface asgi --workers 1 "
             f"--host 0.0.0.0 --port {PORT} {spec.serve} > /tmp/app.log 2>&1"
@@ -522,7 +560,7 @@ class Bench:
             cmd += ["-H", header]
         if endpoint.body is not None:
             cmd += ["-d", endpoint.body]
-        cmd += ["--rand-regex-url", url] if endpoint.approve else [url]
+        cmd += ["--rand-regex-url", url] if endpoint.approve or endpoint.random_path else [url]
         try:
             return json.loads(sh(*cmd, timeout=timeout))
         finally:  # a timeout kills the docker client, not the container: remove it (a no-op after --rm)
@@ -565,6 +603,32 @@ class Bench:
                                   f"({one['jobs']:,} in {one['seconds']:.1f} s"
                                   f"{', ' + format(one['cpu_ms_per_job'], '.2f') + ' ms CPU/job' if 'cpu_ms_per_job' in one else ''})",
                                   flush=True)
+        for entries in result.values():
+            for app in entries.values():
+                app["median"] = summarise(app["runs"])
+        self.in_progress = {}
+        return result
+
+    def run_cache(self) -> dict[str, dict[str, Any]]:
+        """The cache rung: `cache_apps` take turns (the order rotates), each measured on the list and the get.
+        The Redis store is flushed before every app's turn, so each starts cold and is warmed by the warm-up."""
+        self.app_module = CACHE_APP_MODULE
+        self.extra_env = {"REDIS_URL": REDIS_URL, "LADDER_CACHE": "on", "CACHE_STORE": "memory"}  # the schema needs an app; each app overrides
+        apps = cache_apps()
+        seed = self.prepare(CACHE_RUNG, approve_orders=CACHE_SEED_ORDERS)
+        todo = cache_endpoints(seed)
+        result: dict[str, dict[str, Any]] = {e.name: {a.name: {"runs": []} for a in apps} for e in todo}
+        self.in_progress = {"cache": result}
+        for number in range(self.runs):
+            turn = number % len(apps)
+            for spec in apps[turn:] + apps[:turn]:
+                log(f"cache rung, run {number + 1}/{self.runs}: {spec.name}")
+                sh("docker", "exec", self.redis, "redis-cli", "FLUSHALL")
+                with self.serving(CACHE_RUNG, spec):
+                    for endpoint in todo:
+                        one = self.measure(CACHE_RUNG, endpoint)
+                        result[endpoint.name][spec.name]["runs"].append(one)
+                        print(f"   {endpoint.name}: {one['rps']:,.0f} req/s, p99 {one['p99']:.1f} ms, {one['status']}", flush=True)
         for entries in result.values():
             for app in entries.values():
                 app["median"] = summarise(app["runs"])
@@ -633,12 +697,17 @@ def parser() -> argparse.ArgumentParser:
         "--jobs", type=parse_jobs, default=JOBS, help=f"approves per queue fill at rung 6, at least {MIN_JOBS} (default {JOBS:,})"
     )
     parser.add_argument("--stretch", action="store_true", help="also run bench/fastapi_shop.py at rung 5")
-    parser.add_argument("--out", type=Path, default=ROOT / "bench/ladder/results.json")
+    parser.add_argument(
+        "--cache", action="store_true", help="run the cache rung (Bast with Meta.cached off and on) instead of the ladder"
+    )
+    parser.add_argument("--out", type=Path, default=None, help="default bench/ladder/results.json (results-cache.json with --cache)")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
+    if args.out is None:
+        args.out = ROOT / ("bench/ladder/results-cache.json" if args.cache else "bench/ladder/results.json")
     bench = Bench(args.runs, args.duration, args.connections, args.jobs)
     signal.signal(signal.SIGTERM, _terminate)
     results: dict[str, Any] = {}
@@ -646,6 +715,14 @@ def main(argv: list[str] | None = None) -> int:
     finished = False
     try:
         bench.start()
+        if args.cache:
+            ran = bench.run_cache()
+            data = {"meta": bench.meta([CACHE_RUNG], False) | {"kind": "cache", "cache_ttl": common.CACHE_TTL}, "results": {"cache": ran}}
+            args.out.write_text(json.dumps(data, indent=2) + "\n")
+            partial_path(args.out).unlink(missing_ok=True)
+            finished = True
+            log(f"wrote {args.out}")
+            return 0
         for rung in args.rungs:
             module = {"bast": "bench.ladder.bast_app:from_env", "fastapi": "bench.ladder.fastapi_app:from_env"}
             apps = [AppSpec(name, f"--factory {target}") for name, target in module.items()]

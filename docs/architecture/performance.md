@@ -28,6 +28,11 @@ checks that both apps return the same status and body and leave the same rows be
 The code is in [`bench/ladder`](https://github.com/moluwole/Bast/tree/main/bench/ladder). The run command
 is `python -m bench.ladder.run --runs 3 --duration 15 --connections 64` (it needs Docker). `--rungs 6` runs rung 6 alone and `--jobs N` sets how many approve requests fill the queue for each job measurement (10 000 by default); the jobs queued are the 2xx subset, about 0.3% fewer.
 
+**The cache rung.** `python -m bench.ladder.run --cache` is a seventh measurement outside the ladder: Bast against
+Bast, not FastAPI. It runs rung 4's authenticated, organization-scoped `GET /api/orders?first=25` and
+`GET /api/orders/{id}` with `Meta.cached` off, on with the memory store, and on with Redis (the `cache` feature is on
+in all three). It writes its own JSON and its own block of `bench/RESULTS.md`, and the CI gate does not read it.
+
 ### Conditions
 
 - **PostgreSQL 16 with asyncpg, only.** The ladder's tests run on PostgreSQL and SQLite and are skipped on

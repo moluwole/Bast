@@ -6,7 +6,7 @@ organization itself. It is not exposed through CRUD.
 """
 
 from datetime import datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from bast.auth.models import User
 from bast.models.base import Model
@@ -32,6 +32,11 @@ class InAppNotification(Model):
     body: str | None = None
     data: dict[str, Any] = field(default={})
     read_at: datetime | None = None
+
+    _bast_indexes: ClassVar[tuple[tuple[tuple[str, ...], str | None], ...]] = (
+        (("user_id", "id"), None),  # the list, newest first, and the newest id the unread count returns
+        (("user_id", "id", "organization_id"), "read_at"),  # the unread count and list: unread rows only
+    )
 
     class Meta:
         global_model = True

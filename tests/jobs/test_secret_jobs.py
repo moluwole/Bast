@@ -3,6 +3,8 @@ the envelope stores a public copy with "[redacted]" in their place and the real 
 key from APP_KEY; the worker opens them and the job gets the real values. Without APP_KEY such a job
 is refused, and sealed inputs that do not open park the job, never run it."""
 
+import collections
+import enum
 import json
 import logging
 import re
@@ -1237,3 +1239,101 @@ async def test_a_hidden_field_model_a_computed_field_returns_in_an_untyped_place
     envelope = await stored_envelope(job_id)
     assert envelope.sealed is not None
     assert envelope.inputs["thing"] == {"label": "door", "pad": {"label": "door", "pin": "[redacted]"}}
+
+
+# --- a container the walk does not know, in an untyped place: walked exactly, or refused ---------------
+
+
+def _held(what: str) -> Any:
+    return shop().PinPadInput(label="door", pin=PIN) if what == "hidden-field-model" else SecretStr(PIN)
+
+
+def _takes_anything(seen: list[Any]) -> type[Job]:
+    class TakesAnything(Job):
+        """Take anything."""
+
+        policy = "jobs.anyone"
+
+        async def handle(self, ctx: Context, thing: Any) -> None:
+            seen.append(thing)
+
+    return TakesAnything
+
+
+@both_drivers
+@pytest.mark.parametrize("what", ["hidden-field-model", "secret-str"])
+async def test_a_secret_in_a_deque_in_an_untyped_place_is_sealed(build: Build, what: str) -> None:
+    await build()
+    seen: list[Any] = []
+    job_id = await _takes_anything(seen).dispatch(thing=collections.deque([_held(what), "plain"]))
+    await assert_nowhere(PIN)
+    envelope = await stored_envelope(job_id)
+    assert envelope.sealed is not None
+    shown = {"label": "door", "pin": "[redacted]"} if what == "hidden-field-model" else "[redacted]"
+    assert envelope.inputs["thing"] == [shown, "plain"]
+    assert await run_pending() == 1
+    assert PIN in repr(seen)
+
+
+def _generator(held: Any) -> Any:
+    yield held
+
+
+@both_drivers
+@pytest.mark.parametrize("holder", ["generator", "enum-member", "enum-member-in-a-list"])
+@pytest.mark.parametrize("what", ["hidden-field-model", "secret-str"])
+async def test_a_secret_in_a_container_the_walk_cannot_pair_is_refused(build: Build, holder: str, what: str) -> None:
+    await build()
+    held = _held(what)
+    if holder == "generator":
+        thing: Any = _generator(held)
+    else:
+        member = enum.Enum("Held", {"A": [held] if what == "secret-str" else held}).A  # pyright: ignore[reportAttributeAccessIssue]
+        thing = [member] if holder == "enum-member-in-a-list" else member
+    with pytest.raises(InvalidInput, match="cannot be queued") as raised:
+        await _takes_anything([]).dispatch(thing=thing)
+    assert PIN not in str(raised.value)
+    assert "*" * 10 not in str(raised.value)
+    assert await nothing_stored()
+
+
+class _Colour(enum.Enum):
+    RED = "red"
+
+
+@both_drivers
+async def test_typed_sets_deques_and_enums_beside_a_secret_still_queue(build: Build) -> None:
+    await build()
+    seen: list[Any] = []
+
+    class TakesPlainThings(Job):
+        """Take plain things beside a secret."""
+
+        policy = "jobs.anyone"
+
+        async def handle(
+            self,
+            ctx: Context,
+            key: SecretStr,
+            tags: set[str],
+            colours: frozenset[_Colour],
+            queue: collections.deque[str],
+            colour: _Colour,
+        ) -> None:
+            seen.append((key.get_secret_value(), tags, colours, queue, colour))
+
+    job_id = await TakesPlainThings.dispatch(
+        key=SecretStr(PIN),
+        tags={"a"},
+        colours=frozenset({_Colour.RED}),
+        queue=collections.deque(["b"]),
+        colour=_Colour.RED,
+    )
+    await assert_nowhere(PIN)
+    envelope = await stored_envelope(job_id)
+    assert envelope.sealed is not None
+    assert envelope.inputs["key"] == "[redacted]"
+    assert (envelope.inputs["tags"], envelope.inputs["colours"]) == (["a"], ["red"])
+    assert (envelope.inputs["queue"], envelope.inputs["colour"]) == (["b"], "red")
+    assert await run_pending() == 1
+    assert seen == [(PIN, {"a"}, frozenset({_Colour.RED}), collections.deque(["b"]), _Colour.RED)]

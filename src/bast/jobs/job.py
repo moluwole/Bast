@@ -24,8 +24,10 @@ their place (`split_inputs`), and the real inputs are sealed with a key from APP
 import inspect
 import math
 import secrets
+from collections import deque
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, fields, is_dataclass
+from enum import Enum
 from typing import Any, ClassVar, Final, cast
 
 from pydantic import BaseModel, RootModel, Secret, SecretBytes, SecretStr, ValidationError
@@ -305,8 +307,13 @@ class _Split:
             return self._mapping(value, python, dumped)
         if isinstance(python, list | tuple) and dumped.__class__ is list and len(cast(Any, python)) == len(dumped):
             return self._list(value, python, dumped)
+        if isinstance(python, deque) and dumped.__class__ is list and len(cast(Any, python)) == len(dumped):
+            return self._list(value, list(cast(Any, python)), dumped)  # dumped item by item, as a list is
         if _count_secrets(python):  # a set, or a shape the JSON dump changed: its secrets have no place
             self.unrevealable = True
+        elif (dumped.__class__ is dict or dumped.__class__ is list) and not _inert(python):
+            self.unrevealable = True  # a container the walk does not know (a generator, an enum member that
+            # holds one): nothing can pair what it holds with its dump, so it is refused, whatever it holds
         else:
             self._check_dumped(value, python)
         return dumped, dumped
@@ -442,7 +449,7 @@ class _Split:
     def _list(self, value: Any, items: Any, values: Any) -> tuple[Any, Any]:
         """`walk` of a list or tuple (`items`, from the Python dump) and its JSON dump (`values`, a list
         of the same length)."""
-        if isinstance(value, list | tuple) and len(cast(Any, value)) == len(items):
+        if isinstance(value, list | tuple | deque) and len(cast(Any, value)) == len(items):
             children: Any = cast(Any, value)
         else:
             self._check_dumped(value, items)
@@ -510,7 +517,7 @@ def _holds_hidden(value: Any, by_class: Mapping[type, frozenset[str]], seen: set
     if isinstance(value, Mapping):
         mapping = cast(Mapping[Any, Any], value)
         return any(_holds_hidden(item, by_class, seen) for item in mapping.values())
-    if isinstance(value, list | tuple | set | frozenset):
+    if isinstance(value, list | tuple | set | frozenset | deque):
         return any(_holds_hidden(item, by_class, seen) for item in cast(Iterable[Any], value))
     if is_dataclass(value) and not isinstance(value, type):
         return any(_holds_hidden(getattr(value, f.name, None), by_class, seen) for f in fields(value))
@@ -532,7 +539,7 @@ def _held_secrets(value: Any, seen: set[int]) -> int:
     if isinstance(value, Mapping):
         mapping = cast(Mapping[Any, Any], value)
         return sum(_held_secrets(key, seen) + _held_secrets(item, seen) for key, item in mapping.items())
-    if isinstance(value, list | tuple | set | frozenset):
+    if isinstance(value, list | tuple | set | frozenset | deque):
         return sum(_held_secrets(item, seen) for item in cast(Iterable[Any], value))
     if is_dataclass(value) and not isinstance(value, type):
         return sum(_held_secrets(getattr(value, f.name, None), seen) for f in fields(value))
@@ -572,7 +579,7 @@ def _count_secrets(value: Any) -> int:
     if isinstance(value, Mapping):
         mapping = cast(Mapping[Any, Any], value)
         return sum(_count_secrets(key) + _count_secrets(item) for key, item in mapping.items())
-    if isinstance(value, list | tuple | set | frozenset):
+    if isinstance(value, list | tuple | set | frozenset | deque):
         return sum(_count_secrets(item) for item in cast(Iterable[Any], value))
     return 0
 
@@ -586,14 +593,28 @@ def _json_value(value: Any) -> Any:
     return to_jsonable_python(value)
 
 
+def _inert(python: Any) -> bool:
+    """Whether a Python dump the walk cannot pair holds nothing but plain values (in sets, deques, lists,
+    tuples, dicts, enum members' values), so its JSON dump has nothing to redact."""
+    if python.__class__ in _LEAVES:
+        return True
+    if isinstance(python, Enum):
+        return _inert(python.value)
+    if isinstance(python, list | tuple | set | frozenset | deque):
+        return all(_inert(item) for item in cast(Iterable[Any], python))
+    if isinstance(python, Mapping):
+        return all(_inert(key) and _inert(item) for key, item in cast(Mapping[Any, Any], python).items())
+    return False
+
+
 def _plain(value: Any) -> Any:
     """A Python dump with every pydantic secret replaced by its value, to compare two of them."""
     if isinstance(value, Secret | SecretStr | SecretBytes):
         return _plain(cast(Any, value).get_secret_value())
     if isinstance(value, Mapping):
         return {key: _plain(item) for key, item in cast(Mapping[Any, Any], value).items()}
-    if isinstance(value, list | tuple):
-        return [_plain(item) for item in cast(list[Any] | tuple[Any, ...], value)]
+    if isinstance(value, list | tuple | deque):
+        return [_plain(item) for item in cast(Iterable[Any], value)]
     return value
 
 

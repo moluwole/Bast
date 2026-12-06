@@ -48,6 +48,8 @@ REFERENCE_DESCRIPTION: Final = (
     "An upload reference: the `reference` of an upload link this app gave you, after the file was uploaded to it."
 )
 CHANGED: Final = "The upload changed after it was checked"
+INVALID_REFERENCE: Final = "The upload reference is not valid"
+"""The one message for every bad reference (the uniform refusal)."""
 JOB_CONTEXT: Final = "bast_job"
 """The pydantic validation-context key only the job runner sets: it allows the stored form."""
 
@@ -124,7 +126,7 @@ def _job_form(value: dict[Any, Any]) -> dict[str, Any]:
 def _validate(value: Any, info: ValidationInfo) -> str | SpooledPart | dict[str, Any]:
     if isinstance(value, str):
         if len(value) > MAX_REFERENCE_LENGTH:
-            _refuse()
+            raise PydanticCustomError("upload_reference", INVALID_REFERENCE)
         return value
     if isinstance(value, SpooledPart):
         return value
@@ -265,8 +267,9 @@ class Upload:
 
         A multipart upload goes to `disk()` (the default, or `disk`): the current context's
         organization view. A referenced upload is copied (streamed) within the organization view it
-        was resolved in, on its own disk or on `disk`; the original stays where it is. Afterwards
-        `stored` names the saved copy, and a referenced upload reads from it."""
+        was resolved in, on its own disk or on `disk`; the original stays where it is.
+        Afterwards, for either kind, `stored` names the saved copy and reads come from that copy
+        (not from the spool or the original)."""
         from bast.storage.disks import disk as get_disk
 
         if self._view is None:
@@ -279,12 +282,11 @@ class Upload:
                 target = target.for_organization(self._view.organization_id)
         saved = await target.put(path, self.stream(), content_type=self.content_type)
         self._stored = (target.name, target.disk_path(saved.path))
-        if self._view is not None:
 
-            def source(chunk_size: int) -> AsyncIterator[bytes]:
-                return target.stream(saved.path, chunk_size=chunk_size)
+        def source(chunk_size: int) -> AsyncIterator[bytes]:
+            return target.stream(saved.path, chunk_size=chunk_size)
 
-            self._source, self._view, self.size = source, target, saved.size
+        self._source, self._view, self.size = source, target, saved.size
         return saved
 
     def audit_form(self) -> dict[str, Any]:

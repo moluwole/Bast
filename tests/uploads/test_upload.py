@@ -142,17 +142,35 @@ async def test_overwritten_same_size_or_smaller_reads(disks: Disks) -> None:
     assert await upload.read() == b"abc"
 
 
-async def test_filename_never_used_as_path(disks: Disks, tmp_path: Path) -> None:
+@pytest.mark.parametrize("filename", ["../../x", "a\\b", "n" * 300])
+async def test_filename_never_used_as_path(disks: Disks, tmp_path: Path, filename: str) -> None:
     assert inspect.signature(Upload.save).parameters["path"].default is inspect.Parameter.empty
-    upload = Upload._from_spool(spooled(b"data", filename="../../x"))  # pyright: ignore[reportPrivateUsage]
-    assert upload.filename == "../../x"
+    upload = Upload._from_spool(spooled(b"data", filename=filename))  # pyright: ignore[reportPrivateUsage]
+    assert upload.filename == filename  # kept verbatim
     with pytest.raises(TypeError):
         await upload.save()  # type: ignore[call-arg]  # pyright: ignore[reportCallIssue]
     async with context(actor=ACTOR, org=1):
         await upload.save("safe.csv")
-    root = tmp_path / "store" / "files"  # where LocalDisk keeps file bodies
-    assert sorted(p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()) == ["org-1/safe.csv"]
-    assert not (tmp_path / "x").exists() and not (tmp_path.parent / "x").exists()
+    assert upload.filename == filename
+    store = tmp_path / "store"
+    files = store / "files"  # where LocalDisk keeps file bodies
+    assert sorted(p.relative_to(files).as_posix() for p in files.rglob("*") if p.is_file()) == ["org-1/safe.csv"]
+    # Nothing anywhere else: every file under tmp_path is the disk's own (bodies and their metadata).
+    outside = [p for p in tmp_path.rglob("*") if p.is_file() and not p.is_relative_to(store)]
+    assert outside == []
+    assert {p.relative_to(store).parts[0] for p in store.rglob("*") if p.is_file()} <= {"files", "meta"}
+    assert not (tmp_path.parent / "x").exists()
+
+
+async def test_spool_reads_from_the_stored_copy_after_save(disks: Disks) -> None:
+    part = spooled(b"hello")
+    upload = Upload._from_spool(part)  # pyright: ignore[reportPrivateUsage]
+    async with context(actor=ACTOR, org=1):
+        await upload.save("kept.csv")
+    part.file.close()  # the door closes the spool when the request ends
+    assert await upload.read() == b"hello"
+    assert await collect(upload, 2) == b"hello"
+    assert upload.stored == ("local", "org-1/kept.csv")
 
 
 async def test_audit_form_has_no_bytes_or_token(disks: Disks) -> None:

@@ -32,6 +32,7 @@ from typing import (
     Annotated,
     Any,
     ClassVar,
+    Final,
     Literal,
     TypeGuard,
     Union,
@@ -41,6 +42,7 @@ from typing import (
 )
 
 from pydantic import BaseModel, ConfigDict, create_model
+from pydantic.fields import FieldInfo
 
 from bast._lazy import is_model_class
 from bast._naming import snake_case
@@ -354,13 +356,33 @@ def _upload_param(name: str, annotation: Any, where: str) -> tuple[UploadParam, 
         return None
     if len(accepts) > 1:
         raise ConfigurationError(f"{where}: give at most one Accept(...)")
-    if any(_mentions(item, lambda tp: tp is Upload or isinstance(tp, Accept)) for item in others):
-        raise ConfigurationError(f"{where}: Upload and Accept(...) cannot sit inside other types")
+    for item in others:
+        _check_upload_metadata(item, where)
     value: Any = UploadValue  # a runtime type expression, built from parts below
     field_type: Any = list[value] if many else value | None if optional else value
     if others:
         field_type = Annotated[field_type, *others]
     return UploadParam(name=name, many=many, optional=optional, accept=accepts[0] if accepts else None), field_type
+
+
+_UPLOAD_FIELD_DOCS: Final = frozenset({"description", "title", "examples"})
+_ALIASES: Final = frozenset({"alias", "validation_alias", "serialization_alias"})
+
+
+def _check_upload_metadata(item: Any, where: str) -> None:
+    """Refuse `Annotated` metadata on an Upload parameter other than Accept and a `Field` that only
+    documents it (description, title, examples): anything else (a validator, a default, a constraint,
+    an alias) could replace the upload validator or rename the input key."""
+    if isinstance(item, FieldInfo):
+        attributes: dict[str, Any] = getattr(item, "_attributes_set", {})
+        if _ALIASES & set(attributes):
+            raise ConfigurationError(f"{where}: an Upload parameter cannot have an alias: its input key is its name")
+        if set(attributes) <= _UPLOAD_FIELD_DOCS and not item.metadata:
+            return
+    raise ConfigurationError(
+        f"{where}: an Upload parameter takes only Accept(...) and Field(description=, title=, examples=) "
+        "as Annotated metadata: anything else could change how the upload is validated"
+    )
 
 
 def _record_type(annotation: Any, where: str) -> tuple[type[Model] | None, bool]:

@@ -6,7 +6,7 @@ from tempfile import SpooledTemporaryFile
 from typing import Annotated, Any
 
 import pytest
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import AfterValidator, BaseModel, BeforeValidator, Field, PlainValidator, ValidationError, WrapValidator
 
 from bast import Action, Context
 from bast.actions import spec_for
@@ -368,3 +368,65 @@ def test_optional_and_list_schemas_show_strings() -> None:
     properties = spec_for(Attach).input_model.model_json_schema()["properties"]
     assert properties["files"]["items"]["type"] == "string"
     assert {"type": "string", "description": properties["files"]["items"]["description"]} in properties["cover"]["anyOf"]
+
+
+def test_over_long_reference_gets_the_uniform_message() -> None:
+    with pytest.raises(ValidationError) as caught:
+        spec_for(ImportCsv).input_model.model_validate({"file": "x" * 4097})
+    assert caught.value.errors()[0]["msg"] == "The upload reference is not valid"
+    with pytest.raises(ValidationError) as caught:
+        spec_for(ImportCsv).input_model.model_validate({"file": 3})
+    assert caught.value.errors()[0]["msg"] == "An upload must be an upload reference (a string)"
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        PlainValidator(lambda v: v),  # pyright: ignore[reportUnknownLambdaType]
+        WrapValidator(lambda v, h: v),  # pyright: ignore[reportUnknownLambdaType]
+        BeforeValidator(lambda v: v),  # pyright: ignore[reportUnknownLambdaType]
+        AfterValidator(lambda v: v),  # pyright: ignore[reportUnknownLambdaType]
+        Field(default="v1.a.b"),
+        Field(max_length=3),
+        Field(description="ok", min_length=1),
+        "a string",
+    ],
+)
+def test_metadata_that_could_change_validation_refused(metadata: Any) -> None:
+    with pytest.raises(ConfigurationError, match="Upload"):
+
+        class Bad(Action):
+            """Bad."""
+
+            policy = "public"
+
+            async def handle(self, ctx: Context, file: Annotated[Upload, metadata]) -> None:  # pyright: ignore[reportInvalidTypeForm]
+                return None
+
+
+@pytest.mark.parametrize("field", [Field(alias="f"), Field(validation_alias="f"), Field(serialization_alias="f")])
+def test_alias_on_upload_refused(field: Any) -> None:
+    with pytest.raises(ConfigurationError, match="alias"):
+
+        class Bad(Action):
+            """Bad."""
+
+            policy = "public"
+
+            async def handle(self, ctx: Context, file: Annotated[Upload, field]) -> None:  # pyright: ignore[reportInvalidTypeForm]
+                return None
+
+
+def test_title_description_examples_allowed() -> None:
+    class Described(Action):
+        """Described."""
+
+        policy = "public"
+
+        async def handle(
+            self, ctx: Context, file: Annotated[Upload, Field(title="Scan", description="The scan", examples=["v1.a.b"])]
+        ) -> None:
+            return None
+
+    schema = spec_for(Described).input_model.model_json_schema()["properties"]["file"]
+    assert (schema["title"], schema["description"], schema["examples"]) == ("Scan", "The scan", ["v1.a.b"])

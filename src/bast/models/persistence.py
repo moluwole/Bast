@@ -124,7 +124,7 @@ async def load_related(records: Sequence[Model], name: str) -> list[Any]:
         return []
     model = type(records[0])
     if any(type(record) is not model for record in records):
-        raise InvalidInput("load_related needs records of one model", details={name: "Mixed models"})
+        raise InvalidInput("load_related needs records of one model", details={"records": "Mixed models"})
     relation = model.__bast__.relations.get(name)
     if relation is None:
         raise InvalidInput(f"{model.__name__} has no relation {name!r}", details={name: "Unknown relation"})
@@ -138,6 +138,8 @@ async def load_related(records: Sequence[Model], name: str) -> list[Any]:
             for row in await target.query().where(id__in=chunk).get():
                 found[row.id] = row
         return [None if key is None else found.get(key) for key in keys]
+    # has-many: this select must stay in step with `Query._select`, i.e. built on the target's
+    # `_scoped_conditions` (organization filter plus the actor's policy scopes), never bypassing them.
     assert relation.remote_column is not None
     remote = relation.remote_column
     parents = [getattr(record, "id", None) for record in records]

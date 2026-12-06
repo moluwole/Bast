@@ -158,6 +158,24 @@ async def test_batch_respects_policy_scope(database: Database) -> None:
     assert got[1] is not None and got[1].id == plain
 
 
+async def test_has_many_batch_respects_policy_scope(database: Database) -> None:
+    org = await make_org("one")
+    (c1,) = await make_customers(org, ["Ada"])
+    first, second = await make_orders(org, [c1, c1])
+    await add_items(org, first, "ASB")
+    await add_items(org, second, "C")
+
+    @scope(OrderItem)
+    def _hide_secret(actor: Actor, query: Query[OrderItem]) -> Query[OrderItem]:  # pyright: ignore[reportUnusedFunction]
+        return query if "owner" in actor.roles else query.where(sku__in=["A", "B", "C"])
+
+    viewer = Actor(type="user", id="2", roles=frozenset({"viewer"}))
+    async with context(actor=viewer, org=org):
+        orders = await load_orders([first, second])
+        got = await load_related(orders, "items")
+    assert [[i.sku for i in g] for g in got] == [["A", "B"], ["C"]]
+
+
 async def test_batch_chunks_keys(database: Database, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(persistence, "RELATION_BATCH_CHUNK", 2)
     org = await make_org("one")
@@ -214,5 +232,6 @@ async def test_mixed_models_refused(database: Database) -> None:
     async with context(actor=SYSTEM, org=org):
         (order,) = await load_orders([order_id])
         (item,) = await OrderItem.query().get()
-        with pytest.raises(InvalidInput):
+        with pytest.raises(InvalidInput) as refused:
             await load_related([order, item], "order")
+    assert refused.value.details == {"records": "Mixed models"}

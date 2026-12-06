@@ -2,10 +2,11 @@
 
 import inspect
 import logging
+import math
 from collections.abc import Awaitable, Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal, overload
 
 from bast.errors import AUDITED_NAME_LENGTH, ConfigurationError
 
@@ -75,16 +76,33 @@ def register_builtin(name: str, handler: Handler) -> None:
     _handlers.setdefault(name, []).append(handler)
 
 
-def on[F: Callable[..., Awaitable[None]]](
+@overload
+def on[F: Handler](name: str, *, queued: Literal[False] = False) -> Callable[[F], F]: ...
+
+
+@overload
+def on[F: Callable[[Any, Any], Awaitable[None]]](
+    name: str,
+    *,
+    queued: Literal[True],
+    queue: str | None = None,
+    retries: int | None = None,
+    backoff: float | None = None,
+    timeout: float | None = None,
+    job_name: str | None = None,
+) -> Callable[[F], F]: ...
+
+
+def on(
     name: str,
     *,
     queued: bool = False,
-    queue: str = "events",
-    retries: int = 3,
-    backoff: float = 5.0,
-    timeout: float = 300.0,
+    queue: str | None = None,
+    retries: int | None = None,
+    backoff: float | None = None,
+    timeout: float | None = None,
     job_name: str | None = None,
-) -> Callable[[F], F]:
+) -> Callable[[Any], Any]:
     """Register `async def handler(payload)` for the event `name`.
 
     Handlers run after the emitting transaction commits, sequentially in registration
@@ -97,29 +115,44 @@ def on[F: Callable[..., Awaitable[None]]](
     job (named `event.<name>.<function name>`, or `job_name`) on `queue`, with `retries`,
     `backoff` and `timeout` (see `bast.jobs.job.Job`). Those options need `queued=True`.
     """
-    options_given = (queue, retries, backoff, timeout, job_name) != ("events", 3, 5.0, 300.0, None)
-    if not queued and options_given:
-        raise ConfigurationError(
-            f"on({name!r}): queue, retries, backoff, timeout and job_name need queued=True"
+    given = {
+        key: value
+        for key, value in (
+            ("queue", queue),
+            ("retries", retries),
+            ("backoff", backoff),
+            ("timeout", timeout),
+            ("job_name", job_name),
         )
+        if value is not None
+    }
+    if not queued and given:
+        raise ConfigurationError(f"on({name!r}): {', '.join(given)} need queued=True")
+    if queued:
+        queue = "events" if queue is None else queue
+        retries = 3 if retries is None else retries
+        backoff = 5.0 if backoff is None else backoff
+        timeout = 300.0 if timeout is None else timeout
+        _check_job_options(name, queue, retries, backoff, timeout, job_name)
 
-    def decorator(fn: F) -> F:
+    def decorator(fn: Callable[..., Awaitable[None]]) -> Callable[..., Awaitable[None]]:
         if not inspect.iscoroutinefunction(fn):
             raise ConfigurationError(f"Event handler for {name!r} must be an async function")
         if not queued:
             _handlers.setdefault(name, []).append(fn)
             return fn
-        positional = [
-            p
-            for p in inspect.signature(fn).parameters.values()
-            if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
-        ]
-        if len(positional) != 2 or len(inspect.signature(fn).parameters) != 2:
+        assert queue is not None and retries is not None and backoff is not None and timeout is not None
+        parameters = list(inspect.signature(fn).parameters.values())
+        takes_ctx_and_payload = len(parameters) == 2 and all(
+            p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD) for p in parameters
+        )
+        if not takes_ctx_and_payload:
             raise ConfigurationError(f"A queued handler for {name!r} must take (ctx, payload)")
         from bast.actions import registry
         from bast.jobs.events import build_handler_job
 
-        resolved = job_name or f"event.{name}.{getattr(fn, '__name__', None) or repr(fn)}"
+        default_name = f"event.{name}.{getattr(fn, '__name__', None) or repr(fn)}"
+        resolved = job_name if job_name is not None else default_name
         if len(resolved) > AUDITED_NAME_LENGTH:
             raise ConfigurationError(
                 f"The job name {resolved!r} is {len(resolved)} characters; at most {AUDITED_NAME_LENGTH}: "
@@ -127,7 +160,8 @@ def on[F: Callable[..., Awaitable[None]]](
             )
         if resolved in registry:
             raise ConfigurationError(
-                f"A job named {resolved!r} is already registered: pass a distinct job_name= to on({name!r}, queued=True)"
+                f"A job named {resolved!r} is already registered: "
+                f"pass a distinct job_name= to on({name!r}, queued=True)"
             )
         job = build_handler_job(
             name, fn, job_name=resolved, queue=queue, retries=retries, backoff=backoff, timeout=timeout
@@ -136,6 +170,23 @@ def on[F: Callable[..., Awaitable[None]]](
         return fn
 
     return decorator
+
+
+def _check_job_options(
+    name: str, queue: str, retries: int, backoff: float, timeout: float, job_name: str | None
+) -> None:
+    """ConfigurationError for a queued handler's option that no job could run with."""
+    where = f"on({name!r}, queued=True)"
+    if not queue:
+        raise ConfigurationError(f"{where}: queue must not be empty")
+    if job_name is not None and not job_name:
+        raise ConfigurationError(f"{where}: job_name must not be empty")
+    if type(retries) is not int or retries < 0:
+        raise ConfigurationError(f"{where}: retries must be an integer, 0 or more, not {retries!r}")
+    if not math.isfinite(backoff) or backoff < 0:
+        raise ConfigurationError(f"{where}: backoff must be a finite number of seconds, 0 or more, not {backoff!r}")
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ConfigurationError(f"{where}: timeout must be a finite number of seconds above 0, not {timeout!r}")
 
 
 def observe(callback: Callable[[str, Any], None]) -> Callable[[], None]:

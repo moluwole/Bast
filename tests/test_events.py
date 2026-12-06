@@ -303,3 +303,45 @@ def test_queued_registry_isolated_between_tests_b() -> None:
     # the same name registers again: the action registry was restored too
     @on("qleak", queued=True)
     async def h(ctx: Any, payload: Any) -> None: ...
+
+
+def test_explicit_default_job_option_without_queued_is_refused() -> None:
+    for option in ({"queue": "events"}, {"retries": 3}, {"backoff": 5.0}, {"timeout": 300.0}):
+        with pytest.raises(ConfigurationError, match="queued=True"):
+            on("e", **option)  # pyright: ignore[reportArgumentType, reportCallIssue]
+
+
+def test_empty_job_name_is_refused() -> None:
+    with pytest.raises(ConfigurationError, match="job_name"):
+        on("e", queued=True, job_name="")
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        {"retries": -1},
+        {"retries": True},
+        {"retries": 1.5},
+        {"backoff": -1.0},
+        {"backoff": float("nan")},
+        {"backoff": float("inf")},
+        {"timeout": 0},
+        {"timeout": -1.0},
+        {"timeout": float("inf")},
+        {"timeout": float("nan")},
+    ],
+)
+def test_queued_job_options_are_validated(option: dict[str, Any]) -> None:
+    key = next(iter(option))
+    with pytest.raises(ConfigurationError, match=key):
+        on("e", queued=True, **option)
+
+
+def test_custom_job_name_colliding_with_a_default_name_names_the_fix() -> None:
+    @on("e", queued=True)
+    async def first(ctx: Any, payload: Any) -> None: ...
+
+    with pytest.raises(ConfigurationError, match="job_name="):
+
+        @on("other", queued=True, job_name="event.e.first")
+        async def second(ctx: Any, payload: Any) -> None: ...

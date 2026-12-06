@@ -18,6 +18,7 @@ CHANNELS: Final[tuple[str, ...]] = get_args(Channel)
 MAX_KIND_LENGTH: Final = 128
 MAX_TITLE_LENGTH: Final = 255
 MAX_DATA_BYTES: Final = 16 * 1024
+MAX_DATA_DEPTH: Final = 32
 
 
 @dataclass(frozen=True)
@@ -73,7 +74,7 @@ def _text(what: str, value: Any, *, required: bool = False) -> None:
 def _checked_data(data: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(data, Mapping):  # pyright: ignore[reportUnnecessaryIsInstance]
         raise InvalidInput("An in-app notification's data must be a JSON object")
-    plain = _plain(data)
+    plain = _plain(data, 1)
     try:
         encoded = json.dumps(plain, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
         size = len(encoded.encode())
@@ -84,18 +85,21 @@ def _checked_data(data: Mapping[str, Any]) -> dict[str, Any]:
     return cast("dict[str, Any]", plain)
 
 
-def _plain(value: Any) -> Any:
+def _plain(value: Any, depth: int) -> Any:
     """A copy of `value` with every mapping a plain dict and every sequence a list; every object key must be
-    text (`json.dumps` quietly turns `1` into `"1"`, so the data would not read back as given)."""
+    text (`json.dumps` quietly turns `1` into `"1"`, so the data would not read back as given). Containers
+    nested deeper than `MAX_DATA_DEPTH` are refused (the walk is recursive)."""
+    if isinstance(value, (Mapping, list, tuple)) and depth > MAX_DATA_DEPTH:
+        raise InvalidInput(f"An in-app notification's data is nested more than {MAX_DATA_DEPTH} levels deep")
     if isinstance(value, Mapping):
         copied: dict[str, Any] = {}
         for key, item in cast("Mapping[Any, Any]", value).items():
             if not isinstance(key, str):
                 raise InvalidInput(f"An in-app notification's data must be JSON: the key {key!r} is not text")
-            copied[key] = _plain(item)
+            copied[key] = _plain(item, depth + 1)
         return copied
     if isinstance(value, (list, tuple)):
-        return [_plain(item) for item in cast("Sequence[Any]", value)]
+        return [_plain(item, depth + 1) for item in cast("Sequence[Any]", value)]
     return value
 
 

@@ -1,6 +1,7 @@
 """`Notification`, `MailContent` and `InAppContent`: what a class declares and what its content may hold."""
 
 import gc
+from typing import Any
 from types import MappingProxyType
 
 import pytest
@@ -213,3 +214,27 @@ def test_blank_text_and_html_count_as_no_body(text: str | None, html: str | None
 
 def test_one_blank_body_is_fine_beside_a_real_one() -> None:
     assert MailContent(subject="s", text="", html="<p>x</p>").html == "<p>x</p>"
+
+
+def test_deeply_nested_data_is_invalid_input_not_a_recursion_error() -> None:
+    from bast.notifications.notification import MAX_DATA_DEPTH
+
+    data: dict[str, Any] = {}
+    for _ in range(MAX_DATA_DEPTH + 1):
+        data = {"a": data}
+    with pytest.raises(InvalidInput, match="nested"):
+        InAppContent(title="t", data=data)
+    deep: Any = []
+    for _ in range(100_000):
+        deep = [deep]
+    with pytest.raises(InvalidInput, match="nested"):
+        InAppContent(title="t", data={"a": deep})
+
+
+def test_data_nested_to_the_cap_is_accepted() -> None:
+    from bast.notifications.notification import MAX_DATA_DEPTH
+
+    data: Any = 1
+    for _ in range(MAX_DATA_DEPTH - 1):
+        data = {"a": data}
+    assert InAppContent(title="t", data={"a": data}).data

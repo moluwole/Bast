@@ -110,12 +110,14 @@ def _worker_redis(url: str, number: int) -> str:
 
 
 @pytest.fixture(autouse=True)
-def _forget_test_notification_classes() -> Iterator[None]:
-    """`Notification` subclasses are tracked weakly, so a class a test defined is gone once collected; collect
-    around each test, so one test's mail notification never reaches another test's startup check."""
-    gc.collect()
-    yield
-    gc.collect()
+def _forget_test_notification_classes() -> None:
+    """`Notification` subclasses are tracked weakly, so a class a test defined is gone once collected. Collect
+    before a test that finds a function-local one still alive (an earlier test's, in a reference cycle), so it
+    never reaches this test's startup check; a class defined at a module's top level is meant to stay, and the
+    rest of the suite pays nothing."""
+    module = sys.modules.get("bast.notifications.notification")
+    if module is not None and any("<locals>" in cls.__qualname__ for cls in module.notification_classes()):
+        gc.collect()
 
 
 @pytest.fixture(autouse=True)

@@ -30,7 +30,7 @@ if TYPE_CHECKING:
     from bast.middleware import ActionCall, Middleware
     from bast.models import HasMany, Model, field
     from bast.models.query import Page, Query
-    from bast.notifications import InAppContent, MailContent, Notification
+    from bast.notifications import InAppContent, MailContent, Notification, notify
     from bast.pipeline import run_action
     from bast.policies import policy, scope
     from bast.rate_limits import RateLimit
@@ -79,6 +79,7 @@ _EXPORTS: Final[dict[str, str]] = {
     "field": "bast.models",
     "hourly": "bast.jobs",
     "monthly": "bast.jobs",
+    "notify": "bast.notifications",
     "on": "bast.events",
     "policy": "bast.policies",
     "run_action": "bast.pipeline",
@@ -155,6 +156,7 @@ __all__ = [
     "field",
     "hourly",
     "monthly",
+    "notify",
     "on",
     "policy",
     "run_action",

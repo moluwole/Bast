@@ -20,6 +20,10 @@ A notification is a class naming its channels and what each one says::
 and that it writes what each channel needs. The in-app copy is stored as an `InAppNotification` row
 (`bast.notifications.models`), a global model carrying the organization it was sent in.
 
+`await notify(user_or_users, InvoicePaid(invoice))` sends it: the in-app rows and the mail are part of the
+action that calls it (written and sent only if it commits), each new row emits `NOTIFICATION_CREATED` once
+committed, and outside an action it opens and commits a context of its own.
+
 With the feature on, a notification that lists `mail` while the `mail` feature is off stops startup.
 """
 
@@ -31,5 +35,14 @@ from bast.notifications.notification import (
     Notification,
     notification_classes,
 )
+from bast.notifications.sending import NOTIFICATION_CREATED, notify
 
-__all__ = ["Channel", "InAppContent", "MailContent", "Notification", "notification_classes"]
+__all__ = [
+    "NOTIFICATION_CREATED",
+    "Channel",
+    "InAppContent",
+    "MailContent",
+    "Notification",
+    "notification_classes",
+    "notify",
+]

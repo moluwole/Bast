@@ -355,6 +355,39 @@ async def test_batch_sizes_follow_the_parameter_budget(
     assert max(items_sent) <= 60 and len(items_sent) > 1
 
 
+async def test_a_scope_over_the_budget_still_loads_one_key_per_statement(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A budget smaller than the scope's own parameters leaves no room for keys; the floor of one key
+    # (belongs-to) or one parent (has-many) per statement keeps the load working.
+    monkeypatch.setattr(persistence, "bind_parameter_budget", lambda dialect: 5)
+    org = await make_org("one")
+    customer_ids = await make_customers(org, ["A", "B", "C"])
+    order_ids = await make_orders(org, customer_ids)
+    for order_id, sku in zip(order_ids, "XYZ", strict=True):
+        await add_items(org, order_id, sku)
+
+    @scope(Customer)
+    def _customers(actor: Actor, query: Query[Customer]) -> Query[Customer]:  # pyright: ignore[reportUnusedFunction]
+        return query.where(id__in=[*customer_ids, *range(10**6, 10**6 + 10)])
+
+    @scope(OrderItem)
+    def _items(actor: Actor, query: Query[OrderItem]) -> Query[OrderItem]:  # pyright: ignore[reportUnusedFunction]
+        return query.where(quantity__in=[1, *range(100, 110)])
+
+    viewer = Actor(type="user", id="2", roles=frozenset({"viewer"}))
+    async with context(actor=viewer, org=org):
+        orders = await load_orders(order_ids)
+        with count_request_queries(database.engine) as customer_counts:
+            customers = await load_related(orders, "customer")
+        with count_request_queries(database.engine) as item_counts:
+            items = await load_related(orders, "items")
+    assert [ids_of(c) for c in customers] == customer_ids
+    assert [[i.sku for i in g] for g in items] == [["X"], ["Y"], ["Z"]]
+    assert customer_counts.statements == 3  # one key each
+    assert item_counts.statements == 3  # one parent each
+
+
 async def test_has_many_chunk_is_fifty_parents(database: Database) -> None:
     assert persistence.RELATION_BATCH_HAS_MANY_CHUNK == 50
     org = await make_org("one")

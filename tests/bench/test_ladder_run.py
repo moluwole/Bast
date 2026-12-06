@@ -346,12 +346,23 @@ class FailingBench(RungBench):
         return {"date": "2026-12-06", "commit": "abc1234", "rungs": rungs}
 
 
+def test_partial_path_sits_next_to_out() -> None:
+    assert run.partial_path(Path("bench/ladder/results.json")) == Path("bench/ladder/results.partial.json")
+    assert run.partial_path(Path("bench-results.json")) == Path("bench-results.partial.json")
+    assert run.partial_path(Path("out")) == Path("out.partial.json")
+
+
+COMPLETE = '{"meta": {"commit": "a complete run"}, "results": {}}\n'
+
+
 def test_a_failed_run_writes_what_it_gathered_as_partial(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     out = tmp_path / "results.json"
+    out.write_text(COMPLETE)  # the committed record a failed run must not replace
     monkeypatch.setattr(run, "Bench", lambda runs, duration, connections, jobs: FailingBench(runs))
     with pytest.raises(RuntimeError, match="the worker exited"):
         run.main(["--rungs", "6", "--runs", "2", "--out", str(out)])
-    data = json.loads(out.read_text())
+    assert out.read_text() == COMPLETE
+    data = json.loads((tmp_path / "results.partial.json").read_text())
     assert data["meta"]["partial"] is True and "the worker exited" in data["meta"]["error"]
     assert data["meta"]["commit"] == "abc1234"
     approve = data["results"]["6"]["POST /api/orders/{id}/approve"]
@@ -364,3 +375,11 @@ def test_a_finished_run_is_not_partial(tmp_path: Path, monkeypatch: pytest.Monke
     monkeypatch.setattr(run, "Bench", lambda runs, duration, connections, jobs: FailingBench(1))
     assert run.main(["--rungs", "6", "--runs", "1", "--out", str(out)]) == 0
     assert "partial" not in json.loads(out.read_text())["meta"]
+
+
+def test_a_finished_run_removes_a_stale_partial_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    out, stale = tmp_path / "results.json", tmp_path / "results.partial.json"
+    stale.write_text('{"meta": {"partial": true}}')
+    monkeypatch.setattr(run, "Bench", lambda runs, duration, connections, jobs: FailingBench(1))
+    assert run.main(["--rungs", "6", "--runs", "1", "--out", str(out)]) == 0
+    assert out.exists() and not stale.exists()

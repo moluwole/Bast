@@ -30,8 +30,10 @@ the apps do. Worker CPU per job is the worker process's utime + stime (`/proc/<p
 pid file appears to the end of the drain, over the jobs. Those runs go under a top-level `jobs` key:
 `{"concurrency N": {app: {"runs": [{"jobs_per_s", "jobs", "seconds", "started", "cpu_ms_per_job"}]}}}`.
 
-A run that fails still writes what it gathered to `--out`, with `"partial": true` in its meta (and the
-error), so CI keeps the artifact; `bench.ladder.report check` treats a partial file as a broken run.
+A run that fails still writes what it gathered, with `"partial": true` in its meta (and the error), next
+to `--out` with `.partial` before the extension (`results.json` gives `results.partial.json`): a failed
+run never replaces a complete file, and CI keeps the artifact. A run that finishes removes a stale partial
+file. `bench.ladder.report check` treats a partial file as a broken run.
 
 `--stretch` adds the hand-tuned `bench/fastapi_shop.py` as a third app at rung 5.
 """
@@ -661,6 +663,7 @@ def main(argv: list[str] | None = None) -> int:
         if stretch:
             data["stretch"] = stretch
         args.out.write_text(json.dumps(data, indent=2) + "\n")
+        partial_path(args.out).unlink(missing_ok=True)  # a failed earlier run's leftovers are not this run's
         finished = True
         log(f"wrote {args.out}")
     finally:
@@ -670,10 +673,15 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
+def partial_path(out: Path) -> Path:
+    """Where a failed run's results go: next to `out`, `.partial` before its extension."""
+    return out.with_name(f"{out.stem}.partial{out.suffix or '.json'}")
+
+
 def write_partial(bench: Bench, args: argparse.Namespace, results: dict[str, Any], stretch: dict[str, Any],
                   error: BaseException | None) -> None:
-    """Write what a failed run gathered to `--out`, marked `"partial": true`, so the artifact survives (and
-    `report check` fails on it). Never raises: the run's own error is the one to see."""
+    """Write what a failed run gathered to `partial_path(--out)`, marked `"partial": true`, so the artifact
+    survives (and `report check` fails on it) and a complete `--out` is left as it was. Never raises: the run's own error is the one to see."""
     try:
         try:
             meta = bench.meta(args.rungs, args.stretch)
@@ -686,8 +694,9 @@ def write_partial(bench: Bench, args: argparse.Namespace, results: dict[str, Any
             data["jobs"] = bench.jobs
         if stretch:
             data["stretch"] = stretch
-        args.out.write_text(json.dumps(data, indent=2) + "\n")
-        log(f"the run failed: wrote what it gathered to {args.out} (partial)")
+        out = partial_path(args.out)
+        out.write_text(json.dumps(data, indent=2) + "\n")
+        log(f"the run failed: wrote what it gathered to {out} (partial); {args.out} is unchanged")
     except Exception as exc:
         log(f"the run failed, and writing the partial results failed too: {exc!r}")
 

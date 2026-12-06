@@ -220,6 +220,34 @@ async def test_caller_steps_keep_credential_exemption(shop: Bast, world: World) 
     assert created.status_code == 201, created.text
 
 
+async def test_protection_off_serves_cross_site_post(fresh_process: None) -> None:
+    app, signed_up = _signup_app(csrf_protection=False)
+    async with _client(app) as client:
+        served = await client.post(
+            "/api/sign-up", content=b'{"name": "mallory"}', headers={**CROSS_SITE, "Content-Type": "text/plain"}
+        )
+    assert served.status_code == 200, served.text
+    assert signed_up == ["mallory"]
+
+
+async def test_trusted_origin_served_and_other_refused(fresh_process: None) -> None:
+    app, signed_up = _signup_app(csrf_trusted_origins=["https://partner.example"])
+    async with _client(app) as client:
+        partner = await client.post(
+            "/api/sign-up",
+            json={"name": "ada"},
+            headers={"Origin": "https://partner.example", "Sec-Fetch-Site": "cross-site"},
+        )
+        other = await client.post(
+            "/api/sign-up",
+            json={"name": "mallory"},
+            headers={"Origin": "https://other.example", "Sec-Fetch-Site": "cross-site"},
+        )
+    assert partner.status_code == 200, partner.text
+    assert other.status_code == 403 and other.json() == REFUSED_BODY
+    assert signed_up == ["ada"]
+
+
 async def test_app_middleware_never_sees_a_refusal(fresh_process: None) -> None:
     _Stamp.seen = []
     app = _bare(middleware=[_Stamp])
@@ -254,6 +282,17 @@ async def test_graphql_cross_site_public_mutation_refused_and_not_run(fresh_proc
         served = await client.post("/graphql", json={"query": 'mutation { signUp(name: "ada") }'})
     assert served.status_code == 200, served.text
     assert "errors" not in served.json() and signed_up == ["ada"]
+
+
+async def test_graphql_bearer_mutation_cross_site_passes(shop: Bast, world: World) -> None:
+    mutation = {"query": 'mutation { createCustomer(name: "Ada", email: "ada@x.io") { id } }'}
+    member = {**bearer(world.member), "X-Organization": str(world.org)}
+    async with _client(shop) as client:
+        created = await client.post("/graphql", json=mutation, headers={**CROSS_SITE, **member})
+        listed = await client.get("/api/customers", headers=member)
+    assert created.status_code == 200, created.text
+    assert "errors" not in created.json(), created.text
+    assert [item["name"] for item in listed.json()["items"]] == ["Ada"]
 
 
 async def test_graphiql_get_unaffected(fresh_process: None) -> None:

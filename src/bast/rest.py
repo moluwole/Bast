@@ -17,6 +17,12 @@ else is `not_found` (a route never reveals what an id looks like). POST and PATC
 object body (an empty body is `{}`); GET and DELETE take query parameters, each at most once. The
 URL's id may not also be sent as input.
 
+An action taking an `Upload` (see `bast.uploads`) caps its body at `REQUEST_UPLOAD_MAX_BYTES`
+(413 `too_large`, on the `Content-Length` and while reading) and, with the `storage` feature, also
+takes `multipart/form-data` (`bast.uploads.multipart`): its file parts are spooled and closed when
+the request ends, whatever the outcome. Any content type but JSON (or none) and multipart is 415
+`unsupported_media_type` there, and multipart is 415 on every other route.
+
 Every handler: `resolve_caller` (the installed caller steps) -> `run_served(..., via="rest")` (`run_action`
 inside the action middleware, see `bast.middleware`), whose result is written as JSON inside the action's context (before its commit), all on one database session with the `database` feature (the caller lookup and the action in one
 transaction, the audit entry in a second). For actions whose
@@ -29,7 +35,7 @@ import logging
 import re
 from collections.abc import Awaitable, Callable, Iterable
 from contextlib import AbstractAsyncContextManager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Final, cast
 
 import orjson
@@ -40,10 +46,20 @@ from starlette.routing import Route
 
 from bast.actions import ActionSpec
 from bast.doors import audit_refused_caller, error_details, resolve_caller, retry_after, run_served, served
-from bast.errors import BastError, Busy, ConfigurationError, InvalidInput, NotFound, RateLimitUnavailable
+from bast.errors import (
+    BastError,
+    Busy,
+    ConfigurationError,
+    InvalidInput,
+    NotFound,
+    RateLimitUnavailable,
+    UnsupportedMediaType,
+)
 from bast.hooks import get_hooks
 from bast.serialization import dumps
 from bast.settings import Settings
+from bast.uploads.multipart import close_spools, parse_multipart, read_capped
+from bast.uploads.upload import SpooledPart
 
 logger = logging.getLogger("bast.rest")
 
@@ -156,22 +172,69 @@ async def handle(route: RestRoute, request: Request, settings: Settings) -> Resp
     """
     provider = get_hooks().session
     session: AbstractAsyncContextManager[None] = nullcontext() if provider is None else provider.request()
+    body = _Body()
     try:
-        if request.method in _BODY_METHODS:
-            # Buffered before the request session takes a connection (ruling R1): a client that
-            # sends its body slowly never holds one. Parsed after the caller, as before, so a
-            # refused caller is still refused before its input is looked at.
-            await request.body()
-        async with session:
-            return await _handle(route, request, settings)
-    except BastError as exc:
-        return error_response(exc, action=route.spec.name)
-    except Exception:
-        logger.exception("Unhandled error in action %s", route.spec.name)
-        return internal_error_response()
+        try:
+            if request.method in _BODY_METHODS:
+                # Read before the request session takes a connection (ruling R1): a client that
+                # sends its body slowly never holds one. Its input is refused only after the
+                # caller, as before, so a refused caller is still refused before its input is
+                # looked at; a body over the cap, or of a content type the action does not take,
+                # is refused here.
+                body = await _read_body(route, request, settings)
+            async with session:
+                return await _handle(route, request, settings, body)
+        except BastError as exc:
+            return error_response(exc, action=route.spec.name)
+        except Exception:
+            logger.exception("Unhandled error in action %s", route.spec.name)
+            return internal_error_response()
+    finally:
+        close_spools(body.spools)  # whatever the outcome: nothing spooled outlives the request
 
 
-async def _handle(route: RestRoute, request: Request, settings: Settings) -> Response:
+@dataclass
+class _Body:
+    """A POST or PATCH body, read before the request session opens."""
+
+    raw: dict[str, Any] | None = None
+    """The input of a multipart body (its file parts as `SpooledPart`s)."""
+    data: bytes = b""
+    """Any other body, parsed as a JSON object after the caller is resolved."""
+    refused: InvalidInput | None = None
+    """Why a multipart body was refused, raised after the caller is resolved."""
+    spools: list[SpooledPart] = field(default_factory=lambda: [])
+    """Every spool made for the body: closed when the request ends."""
+
+
+async def _read_body(route: RestRoute, request: Request, settings: Settings) -> _Body:
+    """The body of `request`. On a route whose action takes an `Upload` it is capped at
+    `REQUEST_UPLOAD_MAX_BYTES` (TooLarge), and is JSON (or empty), or multipart with the `storage`
+    feature on; anything else is UnsupportedMediaType. Elsewhere multipart is UnsupportedMediaType,
+    and any other body is read as it is."""
+    params = route.spec.upload_params
+    media_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if media_type.startswith("multipart/"):
+        if not params or "storage" not in get_hooks().features:
+            raise UnsupportedMediaType()
+        try:
+            raw, spools = await parse_multipart(
+                request,
+                max_bytes=settings.request_upload_max_bytes,
+                file_fields=frozenset(params),
+                many=frozenset(name for name, param in params.items() if param.many),
+            )
+        except InvalidInput as exc:
+            return _Body(refused=exc)
+        return _Body(raw=raw, spools=spools)
+    if not params:
+        return _Body(data=await request.body())
+    if media_type not in ("", "application/json"):
+        raise UnsupportedMediaType()
+    return _Body(data=await read_capped(request, settings.request_upload_max_bytes))
+
+
+async def _handle(route: RestRoute, request: Request, settings: Settings, received: _Body) -> Response:
     try:
         record_id = _record_id(route, request)
         try:
@@ -179,7 +242,7 @@ async def _handle(route: RestRoute, request: Request, settings: Settings) -> Res
         except BastError as exc:
             await audit_refused_caller(route.spec, request.headers, settings, exc, "rest")
             raise
-        raw = await _read_input(route, request, record_id)
+        raw = _read_input(route, request, record_id, received)
         # The JSON is written inside the action's context, before its commit is awaited: the
         # records it was made from are not kept alive across that round trip.
         body = await run_served(
@@ -206,10 +269,12 @@ def _record_id(route: RestRoute, request: Request) -> int | None:
     return int(value)
 
 
-async def _read_input(route: RestRoute, request: Request, record_id: int | None) -> dict[str, Any]:
+def _read_input(route: RestRoute, request: Request, record_id: int | None, received: _Body) -> dict[str, Any]:
     raw: dict[str, Any]
     if request.method in _BODY_METHODS:
-        raw = await _json_object(request)
+        if received.refused is not None:
+            raise received.refused
+        raw = received.raw if received.raw is not None else _json_object(received.data)
     else:
         raw = {}
         for key, value in request.query_params.multi_items():
@@ -226,8 +291,7 @@ async def _read_input(route: RestRoute, request: Request, record_id: int | None)
     return raw
 
 
-async def _json_object(request: Request) -> dict[str, Any]:
-    body = await request.body()
+def _json_object(body: bytes) -> dict[str, Any]:
     if not body.strip():
         return {}
     try:

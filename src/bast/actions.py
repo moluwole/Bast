@@ -366,9 +366,12 @@ def _upload_param(name: str, annotation: Any, where: str) -> tuple[UploadParam, 
 
 
 _ALIASES: Final = ("alias", "validation_alias", "serialization_alias")
-_UPLOAD_FIELD_DOCS: Final = frozenset({"description", "title", "examples", "annotation"})
-"""The public `FieldInfo` slots an Upload parameter's `Field` may set: they only document it.
-Every other public slot must keep the value a blank `Field()` has (refused by default)."""
+_UPLOAD_FIELD_ARGS: Final = ("description", "title", "examples")
+"""The `Field(...)` arguments an Upload parameter may set: they only document it."""
+_UPLOAD_FIELD_DOCS: Final = frozenset({*_UPLOAD_FIELD_ARGS, "annotation"})
+"""The public `FieldInfo` slots not compared with a blank `Field()`: the documenting ones, and
+`annotation` (pydantic's own, not an argument a `Field` in `Annotated` sets). Every other public slot
+must keep the value a blank `Field()` has (refused by default)."""
 
 
 def _check_upload_metadata(item: Any, where: str) -> None:
@@ -388,8 +391,9 @@ def _check_upload_metadata(item: Any, where: str) -> None:
         ):
             return
     raise ConfigurationError(
-        f"{where}: an Upload parameter takes only Accept(...) and Field(description=, title=, examples=) "
-        "as Annotated metadata: anything else could change how the upload is validated"
+        f"{where}: an Upload parameter takes only Accept(...) and a Field(...) that sets nothing but "
+        f"{', '.join(_UPLOAD_FIELD_ARGS[:-1])} or {_UPLOAD_FIELD_ARGS[-1]} as Annotated metadata: anything else "
+        "could change how the upload is validated"
     )
 
 

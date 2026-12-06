@@ -453,7 +453,31 @@ def test_field_info_public_slots_are_known() -> None:
     # the list so a pydantic upgrade that adds one gets looked at.
     from pydantic.fields import FieldInfo
 
-    assert {name for name in FieldInfo.__slots__ if not name.startswith("_")} == FIELD_INFO_PUBLIC_SLOTS
+    slots = {name for name in FieldInfo.__slots__ if not name.startswith("_")}
+    assert slots == FIELD_INFO_PUBLIC_SLOTS, (
+        f"pydantic's FieldInfo has new public slots {sorted(slots - FIELD_INFO_PUBLIC_SLOTS)} (and lost "
+        f"{sorted(FIELD_INFO_PUBLIC_SLOTS - slots)}). For each new one: if it only documents the field, add it to "
+        "bast.actions._UPLOAD_FIELD_ARGS and FIELD_INFO_PUBLIC_SLOTS; otherwise add it to FIELD_INFO_PUBLIC_SLOTS "
+        "only, accepting that an Upload parameter's Field refuses it"
+    )
+
+
+def test_refused_metadata_message_lists_what_is_allowed() -> None:
+    with pytest.raises(ConfigurationError) as caught:
+
+        class Bad(Action):
+            """Bad."""
+
+            policy = "public"
+
+            async def handle(self, ctx: Context, file: Annotated[Upload, Field(repr=False)]) -> None:
+                return None
+
+    assert str(caught.value) == (
+        "Bad.handle parameter 'file': an Upload parameter takes only Accept(...) and a Field(...) that sets "
+        "nothing but description, title or examples as Annotated metadata: anything else could change how the "
+        "upload is validated"
+    )
 
 
 @pytest.mark.parametrize(

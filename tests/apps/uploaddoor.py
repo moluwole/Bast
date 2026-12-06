@@ -1,0 +1,70 @@
+"""Actions taking uploads, served over REST multipart (tests/uploads/test_rest_multipart.py)."""
+
+from typing import Annotated, Any
+
+from bast import Action, Context
+from bast._context import Actor
+from bast.policies import policy
+from bast.storage import Accept, Upload
+
+
+@policy("uploaddoor.never")
+def never(actor: Actor, record: Any | None) -> bool:
+    return False
+
+
+class StoreFile(Action):
+    """Save the uploaded file and say what arrived."""
+
+    policy = "public"
+
+    async def handle(
+        self, ctx: Context, file: Annotated[Upload, Accept("text/csv", "text/plain")], note: str = "", tags: list[str] | None = None
+    ) -> dict[str, Any]:
+        data = await file.read()
+        await file.save("saved/file.txt")
+        return {
+            "filename": file.filename,
+            "content_type": file.content_type,
+            "size": file.size,
+            "text": data.decode(),
+            "note": note,
+            "tags": tags,
+        }
+
+
+class StoreMany(Action):
+    """Say what files arrived."""
+
+    policy = "public"
+
+    async def handle(self, ctx: Context, files: list[Upload]) -> list[str | None]:
+        return [file.filename for file in files]
+
+
+class StoreDenied(Action):
+    """Never allowed: its handler would save the file."""
+
+    policy = "uploaddoor.never"
+
+    async def handle(self, ctx: Context, file: Upload) -> None:
+        await file.save("denied/file.txt")
+
+
+class StoreBroken(Action):
+    """Reads the file, then fails."""
+
+    policy = "public"
+
+    async def handle(self, ctx: Context, file: Upload) -> None:
+        await file.read()
+        raise RuntimeError("broken")
+
+
+class Echo(Action):
+    """No upload: echoes its text."""
+
+    policy = "public"
+
+    async def handle(self, ctx: Context, text: str) -> str:
+        return text

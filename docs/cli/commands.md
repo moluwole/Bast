@@ -31,7 +31,7 @@ panther new NAME
 
 | Argument | Meaning |
 |---|---|
-| `NAME` | One directory name, made of letters, digits, `.`, `_` and `-`. It starts with a letter or digit, does not end with `.`, and is at most 255 characters. Not a path, and not a Windows device name (`con`, `nul`, `com1` and so on). |
+| `NAME` | One directory name, made of letters, digits, `.`, `_` and `-`. It starts with a letter or digit, does not end with `.`, and is at most 255 characters. Not a path, not a Windows device name (`con`, `nul`, `com1` and so on), and not `bast` in any spelling (the project would depend on itself). |
 
 It takes no options. **Needs no feature.**
 

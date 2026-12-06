@@ -778,16 +778,32 @@ def _template(*parts: str) -> str:
 _BAST_REPOSITORY = "https://github.com/moluwole/Bast"
 
 
+def _is_bast_repository(url: object) -> bool:
+    """Whether `url` (from `direct_url.json`) is the Bast repository on GitHub, over https. A fork's or a
+    mirror's commit may not exist there, so only this one's commit is pinned."""
+    if not isinstance(url, str):
+        return False
+    parts = urlsplit(url)
+    path = parts.path.rstrip("/").removesuffix(".git")
+    return (
+        parts.scheme in ("https", "git+https")
+        and parts.netloc.lower() == "github.com"
+        and path.lower() == urlsplit(_BAST_REPOSITORY).path.lower()
+    )
+
+
 def _bast_source() -> str:
     """The uv source for Bast in a new project's pyproject.toml. Bast is not on PyPI (the name there
-    is the old 1.x), so it comes from git: the commit this install was made from, else `main`."""
+    is the old 1.x), so it comes from git: the commit this install was made from when that was the Bast
+    repository itself (not a fork or a mirror), else `main`."""
     commit: object = None
     try:
         raw = importlib.metadata.distribution("Bast").read_text("direct_url.json")
         origin: Any = json.loads(raw) if raw else None
-        vcs: Any = cast("dict[str, Any]", origin).get("vcs_info") if isinstance(origin, dict) else None
-        if isinstance(vcs, dict) and cast("dict[str, Any]", vcs).get("vcs") == "git":
-            commit = cast("dict[str, Any]", vcs).get("commit_id")
+        if isinstance(origin, dict) and _is_bast_repository(cast("dict[str, Any]", origin).get("url")):
+            vcs: Any = cast("dict[str, Any]", origin).get("vcs_info")
+            if isinstance(vcs, dict) and cast("dict[str, Any]", vcs).get("vcs") == "git":
+                commit = cast("dict[str, Any]", vcs).get("commit_id")
     except (importlib.metadata.PackageNotFoundError, ValueError, OSError):
         pass
     if isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{40}", commit):
@@ -821,6 +837,10 @@ def _check_project_name(name: str) -> None:
         )
     if name.split(".")[0].lower() in _RESERVED_PROJECT_NAMES:
         raise click.UsageError(f"{name!r} cannot be a project name: Windows reserves it for a device.")
+    if _distribution_name(name) == "bast":
+        raise click.UsageError(
+            f"{name!r} cannot be a project name: the project would depend on itself (it needs Bast). Pick another name."
+        )
 
 
 def _development_env(example: str) -> str:

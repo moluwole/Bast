@@ -175,7 +175,7 @@ async def test_custom_sink_gets_pattern_redacted_inputs(recorder: Recorder) -> N
 
 
 async def test_denied_action_entry_is_redacted(recorder: Recorder) -> None:
-    class Refused(Action):
+    class RefusedSinkAction(Action):
         """Refused by its policy."""
 
         policy = "sinks.refused"
@@ -186,7 +186,7 @@ async def test_denied_action_entry_is_redacted(recorder: Recorder) -> None:
     policy("sinks.refused")(lambda actor, record: False)
     with pytest.raises(PolicyDenied):
         await run_action(
-            spec_for(Refused),
+            spec_for(RefusedSinkAction),
             {"api_token": "LEAK", "note": "n"},
             actor=Actor(type="user", id="1"),
             organization_id=None,
@@ -234,3 +234,88 @@ async def test_custom_sink_gets_redacted_inputs_from_a_job_run(app: Bast, record
     [entry] = [e for e in recorder.got if e.via == "job"]
     assert (entry.action, entry.outcome) == ("rotate_key", "succeeded")
     assert entry.inputs == {"api_token": REDACTED, "note": "n"}
+
+
+# --- the database sink cleans to JSON but does not redact a second time ------------------------------
+
+
+class NameSpy:
+    """Stands in for `SENSITIVE_NAME` and records every `.search` call."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    def search(self, text: str) -> None:
+        self.calls.append(text)
+        return None
+
+
+async def _stored(action: str) -> list[Any]:
+    from bast.audit import AuditEntry
+
+    async with context(actor=system("test"), org=None):
+        return await AuditEntry.where(action=action).get()
+
+
+async def test_database_sink_does_not_redact_again(database: bast_db.Database, monkeypatch: pytest.MonkeyPatch) -> None:
+    import bast.audit as audit_module
+
+    spy = NameSpy()
+    monkeypatch.setattr(audit_module, "SENSITIVE_NAME", spy)
+    entry = AuditRecord(
+        actor=Actor(type="user", id="1"),
+        organization_id=None,
+        action="sinks.twice",
+        via="internal",
+        record_id=None,
+        inputs={"password": REDACTED, "amount": Decimal("1.5")},
+        outcome="succeeded",
+    )
+    await audit_module.DatabaseAuditSink().record(entry)
+    assert spy.calls == []
+    [stored] = await _stored("sinks.twice")
+    assert stored.inputs == {"password": REDACTED, "amount": "1.5"}
+
+
+async def test_database_sink_gets_redacted_inputs_end_to_end(database: bast_db.Database) -> None:
+    from bast.audit import DatabaseAuditSink
+
+    class StoreToken(Action):
+        """Take a secret-named input."""
+
+        policy = "sinks.store"
+
+        async def handle(self, ctx: Context, api_token: str, note: str) -> None:
+            return None
+
+    policy("sinks.store")(lambda actor, record: True)
+    previous = get_hooks()
+    install(dataclasses.replace(previous, audit=DatabaseAuditSink()))
+    try:
+        await run_action(
+            spec_for(StoreToken),
+            {"api_token": "LEAK", "note": "n"},
+            actor=Actor(type="user", id="1"),
+            organization_id=None,
+            via="internal",
+        )
+    finally:
+        install(previous)
+    [stored] = await _stored("store_token")
+    assert stored.inputs == {"api_token": "[redacted]", "note": "n"}
+
+
+async def test_record_still_redacts_for_direct_callers(database: bast_db.Database) -> None:
+    from bast.audit import record
+
+    await record(
+        ctx_actor=Actor(type="user", id="1"),
+        organization_id=None,
+        action="sinks.direct",
+        via="internal",
+        record_id=None,
+        inputs={"token": "t", "note": "n"},
+        outcome="succeeded",
+    )
+    [stored] = await _stored("sinks.direct")
+    assert stored.inputs == {"token": REDACTED, "note": "n"}

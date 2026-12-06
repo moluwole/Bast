@@ -4,7 +4,6 @@ objects, see `docs/features/realtime.md`) to each process's `deliver`.
 `MemoryBroker` (`REALTIME_BROKER=memory`) delivers in this process only.
 """
 
-import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from typing import Any, Protocol
@@ -29,31 +28,17 @@ class Broker(Protocol):
 
 
 class MemoryBroker:
-    """This process only: each message is delivered in a task of its own, so the publisher does not wait."""
+    """This process only: a message goes straight to `deliver` (`Realtime.receive`, which only queues it)."""
 
     def __init__(self, deliver: Deliver) -> None:
         self._deliver: Deliver | None = deliver
-        self._tasks: set[asyncio.Task[None]] = set()
 
     async def start(self) -> None:
         pass
 
     async def publish(self, message: dict[str, Any]) -> None:
-        if self._deliver is None:
-            return
-        task = asyncio.create_task(self._run(self._deliver, message))
-        self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
+        if self._deliver is not None:
+            await self._deliver(message)
 
     async def close(self) -> None:
         self._deliver = None
-        for task in list(self._tasks):
-            task.cancel()
-        await asyncio.gather(*self._tasks, return_exceptions=True)
-
-    @staticmethod
-    async def _run(deliver: Deliver, message: dict[str, Any]) -> None:
-        try:
-            await deliver(message)
-        except Exception:
-            logger.exception("Delivering a realtime publication failed")

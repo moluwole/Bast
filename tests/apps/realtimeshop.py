@@ -194,3 +194,16 @@ class Cancel(Action):
         await order.delete()
         realtime.publish_record(order, event="deleted")
         return {"ok": True}
+
+
+class Nap(Action):
+    """Take `seconds` to answer (a call still running when the connection closes)."""
+
+    policy = "public"
+    mutates = False
+
+    async def handle(self, ctx: Context, seconds: float) -> dict[str, Any]:
+        import asyncio
+
+        await asyncio.sleep(seconds)
+        return {"slept": seconds}

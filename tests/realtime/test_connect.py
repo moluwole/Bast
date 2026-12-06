@@ -285,12 +285,10 @@ def test_hub_counts_and_forgets() -> None:
     assert hub.admit(("user", "1"), second)  # pyright: ignore[reportArgumentType]
 
 
-async def test_a_connection_opened_during_shutdown_is_refused_1001(shop: ShopFactory) -> None:
+async def test_a_connection_opened_during_shutdown_is_closed_1001(shop: ShopFactory) -> None:
     async with shop() as client:
         runtime = client.app._hooks.realtime  # pyright: ignore[reportPrivateUsage]
         assert runtime is not None
         await runtime.shut_down()
-        with pytest.raises(WebSocketRejected) as refused:
-            async with client.websocket():
-                pass
-        assert refused.value.code == CloseCode.GOING_AWAY
+        async with client.websocket(authenticate=False) as ws:  # accepted, then closed: a code the client sees
+            assert await ws.closed() == CloseCode.GOING_AWAY

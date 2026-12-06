@@ -4,7 +4,7 @@ endpoint itself, built by the `realtime` feature when the app is."""
 import asyncio
 import logging
 from collections.abc import AsyncGenerator, Sequence
-from typing import Any
+from typing import Any, Final
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
 
 from starlette.datastructures import Headers
@@ -30,6 +30,9 @@ from bast.settings import Settings
 
 logger = logging.getLogger("bast.realtime")
 
+_INBOX_SIZE: Final = 10_000
+"""Publications waiting for delivery in this process, at most; one more is dropped (and logged)."""
+
 
 class Realtime:
     """What the door needs while the app runs (one per built app; see the module docstring)."""
@@ -49,9 +52,11 @@ class Realtime:
             if spec.crud_op == "get" and spec.resource is not None
         }
         """The served CRUD `get` of each model, by plural: the models with record channels."""
-        self.broker: Broker = MemoryBroker(self.deliver)
+        self.broker: Broker = MemoryBroker(self.receive)
+        self._inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=_INBOX_SIZE)
+        self._worker: asyncio.Task[None] | None = None
         self.stopping = False
-        """Shutting down: a new connection is refused 1001, and one just accepted closes at once."""
+        """Shutting down: a new connection is accepted and closed 1001 at once (a client sees why)."""
 
     def origin_allowed(self, origin: str | None) -> bool:
         """A browser's `Origin` must be the app's own (`APP_URL`) or one CORS allows; no `Origin` (not a
@@ -104,10 +109,34 @@ class Realtime:
                 raise NotFound()
             await policies.check(spec.policy, actor, record)
 
+    async def receive(self, published: dict[str, Any]) -> None:
+        """A broker message for this process: a re-check is done at once; a publication waits its turn. One
+        task delivers them, one at a time, in the order received, so pushes keep their order and a burst
+        never holds more than one database session for re-reads."""
+        if published.get("kind") == "recheck":
+            self._recheck(published)
+            return
+        try:
+            self._inbox.put_nowait(published)
+        except asyncio.QueueFull:
+            logger.warning("Realtime delivery is %d publications behind: one was dropped", _INBOX_SIZE)
+            return
+        if self._worker is None or self._worker.done():
+            self._worker = asyncio.create_task(self._deliver_all())
+
+    async def _deliver_all(self) -> None:
+        while True:
+            published = await self._inbox.get()
+            try:
+                await self.deliver(published)
+            except Exception:
+                logger.exception("Delivering a realtime publication failed")
+
     async def deliver(self, published: dict[str, Any]) -> None:
         """Hand a broker message to this process's connections: those in exactly its organization subscribed
         to its channel; a record re-read per receiver group (see the module docstring)."""
         if published.get("kind") == "recheck":
+            self._recheck(published)
             return
         organization, channel, event = published.get("organization"), published["channel"], published["event"]
         receivers = [
@@ -119,14 +148,10 @@ class Realtime:
         if not receivers:
             return
         if published["kind"] == "topic":
-            data = push(channel, event, dumps(published.get("data")))
-            for connection in receivers:
-                connection.send(data)
+            _send(receivers, channel, push(channel, event, dumps(published.get("data"))))
             return
         if event == "deleted":
-            data = push(channel, event, dumps({"id": published["id"]}))
-            for connection in receivers:
-                connection.send(data)
+            _send(receivers, channel, push(channel, event, dumps({"id": published["id"]})))
             return
         spec = self._records.get(published["model"])
         if spec is None or spec.resource is None:
@@ -142,9 +167,18 @@ class Realtime:
                 continue
             if body is None:
                 continue
-            data = push(channel, event, body)
-            for connection in members:
-                connection.send(data)
+            _send(members, channel, push(channel, event, body))  # still subscribed, after the re-read
+
+    def _recheck(self, published: dict[str, Any]) -> None:
+        """Re-check, now, this process's connections of the actor a credential change names (in the
+        organization it names, when it names one)."""
+        actor_type, actor_id = published.get("actor_type"), published.get("actor_id")
+        if not isinstance(actor_type, str) or not isinstance(actor_id, str):
+            return
+        organization = published.get("organization")
+        for connection in self.hub.of_actor(actor_type, actor_id):
+            if organization is None or connection.caller.organization_id == organization:
+                connection.recheck_soon(force=True)
 
     async def _read_as(self, spec: ActionSpec, actor: Actor, org: int | None, record_id: int) -> bytes | None:
         """The record rendered as `actor` in `org` would get it from the `get` action; None when they cannot."""
@@ -163,12 +197,10 @@ class Realtime:
             return dumps(record)
 
     def recheck_soon(self, connection: Connection) -> None:
-        """Check `connection`'s caller again now (a call was refused as it: the credential may be gone)."""
+        """Check `connection`'s caller again soon (a call was refused as it: the credential may be gone)."""
+        connection.recheck_soon()
 
     async def endpoint(self, websocket: WebSocket) -> None:
-        if self.stopping:
-            await websocket.close(code=CloseCode.GOING_AWAY, reason="Server shutting down")
-            return
         if not self.origin_allowed(websocket.headers.get("origin")):
             if "websocket.http.response" in websocket.scope.get("extensions", {}):
                 await websocket.send_denial_response(json_response(error_body("forbidden", "Origin not allowed"), 403))
@@ -177,7 +209,7 @@ class Realtime:
             return
         connection = Connection(websocket, self)
         self.live.add(connection)
-        if self.stopping:  # began shutting down while this one was arriving
+        if self.stopping:  # accepted, then closed 1001 at once: a code a client can tell from a refusal
             connection.close_soon(CloseCode.GOING_AWAY, "Server shutting down")
         try:
             await connection.serve()
@@ -202,3 +234,13 @@ class Realtime:
         finally:
             await self.shut_down()
             await self.broker.close()
+            if self._worker is not None:
+                self._worker.cancel()
+                await asyncio.gather(self._worker, return_exceptions=True)
+
+
+def _send(connections: list[Connection], channel: str, data: bytes) -> None:
+    """Queue `data` to each of `connections` still subscribed to `channel` now."""
+    for connection in connections:
+        if channel in connection.subscriptions:
+            connection.send(data)

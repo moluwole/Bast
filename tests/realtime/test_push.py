@@ -237,3 +237,63 @@ async def test_a_topic_whose_policy_is_not_registered_fails_the_build(
     with pytest.raises(ConfigurationError, match="ghost.read"):
         async with shop():
             pass
+
+
+async def test_a_record_channel_has_one_name(client: TestClient) -> None:
+    owner = await client.users.create(org="Acme")
+    order = await _order(client, owner)
+    async with client.as_user(owner).websocket() as ws:
+        assert _code(await ws.subscribe(f"orders.0{order}")) == "not_found"
+
+
+async def test_a_push_never_reaches_a_connection_that_unsubscribed_meanwhile(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    owner = await client.users.create(org="Acme")
+    order = await _order(client, owner)
+    runtime = client.app._hooks.realtime  # pyright: ignore[reportPrivateUsage]
+    assert runtime is not None
+    reading, release = asyncio.Event(), asyncio.Event()
+    original = runtime._read_as  # pyright: ignore[reportPrivateUsage]
+
+    async def slow(*args: Any) -> Any:
+        reading.set()
+        await release.wait()
+        return await original(*args)
+
+    monkeypatch.setattr(runtime, "_read_as", slow)
+    async with client.as_user(owner).websocket() as ws:
+        await ws.subscribe(f"orders.{order}")
+        await client.as_user(owner).call("touch", {"order_id": order})
+        await asyncio.wait_for(reading.wait(), 3)
+        await ws.unsubscribe(f"orders.{order}")
+        release.set()
+        await ws.no_message(wait=0.3)
+
+
+async def test_topic_data_is_taken_when_published(client: TestClient) -> None:
+    owner = await client.users.create(org="Acme")
+    async with client.as_user(owner).websocket() as ws:
+        await ws.subscribe("alerts")
+        organization = ws.ready["organization"]
+        data = {"n": 1}
+        async with context(actor=system("t"), org=None, label="t"):
+            realtime.publish("alerts", data, organization_id=organization)
+            data["n"] = 2
+        assert (await ws.next_message())["data"] == {"n": 1}
+
+
+async def test_deliver_filters_by_exact_organization(client: TestClient) -> None:
+    first = await client.users.create(org="First")
+    async with client.as_user(first).websocket() as ws:
+        await ws.subscribe("alerts")
+        runtime = client.app._hooks.realtime  # pyright: ignore[reportPrivateUsage]
+        assert runtime is not None
+        mine = ws.ready["organization"]
+        for organization in (None, mine + 1000):
+            await runtime.deliver({"kind": "topic", "organization": organization, "channel": "alerts", "event": "x", "data": 1})
+        await ws.no_message()
+        await runtime.deliver({"kind": "topic", "organization": mine, "channel": "alerts", "event": "x", "data": 1})
+        assert (await ws.next_message())["data"] == 1

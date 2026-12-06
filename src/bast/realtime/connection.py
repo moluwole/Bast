@@ -17,6 +17,7 @@ messages already queued are written first, then the close frame.
 
 import asyncio
 import logging
+import time
 from contextlib import AbstractAsyncContextManager, nullcontext
 from typing import TYPE_CHECKING, Any, Final, NoReturn, cast
 
@@ -41,6 +42,11 @@ logger = logging.getLogger("bast.realtime")
 _INTERNAL_MESSAGE: Final = "Internal server error"
 _DRAIN_SECONDS: Final = 1.0
 """How long a closing connection waits for its queued messages to be written before the close frame."""
+_CALL_GRACE_SECONDS: Final = 1.0
+"""How long a closing connection lets a call already running finish before it is cancelled."""
+_RECHECK_SPACING_SECONDS: Final = 1.0
+"""The least time between two re-checks a refused call asks for (a client calling a forbidden action in a
+loop must not make a caller lookup each time)."""
 
 CONNECT_SPEC: Final = ActionSpec(
     name="realtime.connect",
@@ -82,6 +88,11 @@ class Connection:
         self.key: ActorKey | None = None
         self.subscriptions: set[str] = set()
         """The channels this connection receives publications on."""
+        self.expires_at: int | None = None
+        """When the access token the connection authenticated with expires (Unix seconds)."""
+        self._watchers: list[asyncio.Task[None]] = []
+        self._rechecking: asyncio.Task[None] | None = None
+        self._last_recheck = 0.0
 
     # --- lifetime ------------------------------------------------------------------------------------
 
@@ -92,19 +103,34 @@ class Connection:
     async def serve(self) -> None:
         await self._ws.accept()
         writer = asyncio.create_task(self._write())
+        reader = asyncio.create_task(self._read())
+        closer = asyncio.ensure_future(self._close_event.wait())
         try:
-            await self._authenticate()
-            while True:
-                await self._handle(await self._next(self._settings.realtime_idle_timeout, "Idle for too long"))
+            await asyncio.wait({reader, closer}, return_when=asyncio.FIRST_COMPLETED)
+            if not reader.done():  # closing from elsewhere while a message is handled: let it finish, briefly
+                await asyncio.wait({reader}, timeout=_CALL_GRACE_SECONDS)
+            if reader.done():
+                reader.result()
         except _Stop:
             pass
         except Exception:
             logger.exception("Unhandled error on a realtime connection")
             self.close_soon(1011, "Internal error")
         finally:
+            closer.cancel()
+            tasks = [reader, *self._watchers, *([self._rechecking] if self._rechecking else [])]
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
             if self.key is not None:
                 self._runtime.hub.remove(self.key, self)
             await self._finish(writer)
+
+    async def _read(self) -> None:
+        await self._authenticate()
+        self._watch()
+        while True:
+            await self._handle(await self._next(self._settings.realtime_idle_timeout, "Idle for too long"))
 
     def close_soon(self, code: int, reason: str) -> None:
         """Close the connection with `code`: the reader stops at once, and nothing more is queued."""
@@ -213,6 +239,10 @@ class Connection:
         if not self._runtime.hub.admit(key, self):
             self._refuse(CloseCode.TOO_MANY_CONNECTIONS, "too_many_connections", "Too many open connections")
         self.key, self.caller, self.headers = key, caller, headers
+        if first.token is not None:
+            from bast.auth.tokens import access_token_expiry
+
+            self.expires_at = access_token_expiry(first.token)
         actor = caller.actor
         self.send(message("ready", actor={"type": actor.type, "id": actor.id}, organization=caller.organization_id))
 
@@ -232,6 +262,83 @@ class Connection:
         if auth.organization is not None:
             raw.append((self._settings.organization_header.lower().encode("latin-1"), str(auth.organization).encode()))
         return Headers(raw=raw)
+
+    # --- re-checking the caller ---------------------------------------------------------------------
+
+    def _watch(self) -> None:
+        """Close at the token's expiry, and re-check the caller every `REALTIME_RECHECK_INTERVAL`."""
+        self._watchers.append(asyncio.create_task(self._recheck_every(self._settings.realtime_recheck_interval)))
+        if self.expires_at is not None:
+            self._watchers.append(asyncio.create_task(self._expire(self.expires_at)))
+
+    async def _expire(self, at: int) -> None:
+        await asyncio.sleep(max(0.0, at - time.time()))
+        self.close_soon(CloseCode.EXPIRED, "Token expired")
+
+    async def _recheck_every(self, interval: float) -> None:
+        while True:
+            await asyncio.sleep(interval)
+            await self.recheck()
+
+    def recheck_soon(self, *, force: bool = False) -> None:
+        """Re-check the caller in a task of its own: at once when `force` (a credential is known to have
+        changed), else (a refused call) unless one is running or ran within `_RECHECK_SPACING_SECONDS`."""
+        if self.key is None or self.closing:
+            return
+        if self._rechecking is not None and not self._rechecking.done():
+            return
+        now = time.monotonic()
+        if not force and now - self._last_recheck < _RECHECK_SPACING_SECONDS:
+            return
+        self._last_recheck = now
+        self._rechecking = asyncio.create_task(self.recheck())
+
+    async def recheck(self) -> None:
+        """Resolve the caller again from the connection's headers: refused, the connection closes (4440 past
+        the token's expiry, else 4441; 4442 when it may no longer act in the organization). An error that
+        is no refusal (the database down) is logged and the connection kept: every call re-resolves anyway.
+        A caller whose roles changed has its subscriptions checked again; one it may no longer hold is
+        dropped (`unsubscribed` with no id)."""
+        if self.closing:
+            return
+        try:
+            caller = await self._runtime.resolve(self.headers)
+        except Unauthenticated:
+            if self.expires_at is not None and time.time() >= self.expires_at:
+                self.close_soon(CloseCode.EXPIRED, "Token expired")
+            else:
+                self.close_soon(CloseCode.REVOKED, "Credential revoked")
+            return
+        except PolicyDenied:
+            self.close_soon(CloseCode.REMOVED, "No longer allowed in the organization")
+            return
+        except Exception:
+            logger.exception("Re-checking a realtime connection's caller failed; the connection is kept")
+            return
+        if caller.actor != self.caller.actor or caller.organization_id != self.caller.organization_id:
+            if (caller.actor.type, caller.actor.id, caller.organization_id) != (
+                self.caller.actor.type, self.caller.actor.id, self.caller.organization_id
+            ):  # cannot happen with the built-in steps: never let a connection change hands
+                self.close_soon(CloseCode.REVOKED, "Credential changed")
+                return
+            self.caller = caller
+            await self._recheck_subscriptions()
+
+    async def _recheck_subscriptions(self) -> None:
+        for channel in sorted(self.subscriptions):
+            try:
+                await self._check_channel(channel)
+            except BastError:
+                self.subscriptions.discard(channel)
+                self.send(message("unsubscribed", id=None, channel=channel))
+            except Exception:
+                logger.exception("Re-checking a realtime subscription failed; it is kept")
+
+    async def _check_channel(self, channel: str) -> None:
+        provider = get_hooks().session
+        session: AbstractAsyncContextManager[None] = nullcontext() if provider is None else provider.request()
+        async with session:
+            await self._runtime.check_subscribe(channel, self.caller.actor, self.caller.organization_id)
 
     # --- messages ------------------------------------------------------------------------------------
 
@@ -265,11 +372,8 @@ class Connection:
             if len(self.subscriptions) >= limit:
                 self.send(error(request.id, "bad_request", f"At most {limit} subscriptions per connection", None))
                 return
-            provider = get_hooks().session
-            session: AbstractAsyncContextManager[None] = nullcontext() if provider is None else provider.request()
             try:
-                async with session:
-                    await self._runtime.check_subscribe(channel, self.caller.actor, self.caller.organization_id)
+                await self._check_channel(channel)
             except BastError as exc:
                 self._send_error(request.id, exc, f"subscribe {channel}")
                 return

@@ -21,6 +21,15 @@ import orjson
 from bast._context import current_context
 from bast.errors import ConfigurationError
 from bast.events import register_builtin
+from bast.serialization import dumps
+
+CREDENTIALS_CHANGED: Final = "bast.auth.credentials_changed"
+"""Emitted (by `bast.auth`) when an actor's credential stops working: an API key revoked or rotated, a user
+signed out everywhere. Payload: `{"actor_type": ..., "actor_id": ...}`."""
+
+MEMBER_REMOVED: Final = "member.removed"
+"""Emitted (by `bast.organizations`) when a member leaves an organization: `{"organization_id", "user_id",
+"role"}`."""
 
 PUBLISH_EVENT: Final = "bast.realtime.publish"
 """The internal event a publication travels as until its transaction commits."""
@@ -28,8 +37,9 @@ PUBLISH_EVENT: Final = "bast.realtime.publish"
 DEFAULT_EVENT: Final = "published"
 """A topic publication's `event` when none is given."""
 
-RECORD_CHANNEL: Final = re.compile(r"^([a-z][a-z0-9_]*)\.([0-9]{1,18})$")
-"""A record channel: `<model plural>.<id>`."""
+RECORD_CHANNEL: Final = re.compile(r"^([a-z][a-z0-9_]*)\.([1-9][0-9]{0,17})$")
+"""A record channel: `<model plural>.<id>`, the id written as `str(id)` (no leading zero), so one record has one
+channel name."""
 
 _TOPIC_NAME: Final = re.compile(r"^[a-z][a-z0-9_.:-]{0,199}$")
 _EVENT_NAME: Final = re.compile(r"^[a-z][a-z0-9_.:-]{0,63}$")
@@ -81,9 +91,9 @@ def publish(
             "or publish a record with realtime.publish_record"
         )
     _check_event(event)
-    try:
-        orjson.dumps(data)
-    except TypeError as exc:
+    try:  # taken now, as JSON: a change to `data` after this call is not sent
+        data = orjson.loads(dumps(data))
+    except (TypeError, ValueError) as exc:
         raise ConfigurationError(f"Data published to {channel!r} must be JSON: {exc}") from None
     organization = organization_id if organization_id is not None else ctx.organization_id
     ctx.emit(
@@ -138,4 +148,28 @@ async def _published(payload: dict[str, Any]) -> None:
         await runtime.broker.publish(payload)
 
 
+async def _credentials_changed(payload: dict[str, Any]) -> None:
+    """After the commit: every process re-checks the actor's connections now."""
+    await _publish_recheck(payload.get("actor_type"), payload.get("actor_id"), None)
+
+
+async def _member_removed(payload: dict[str, Any]) -> None:
+    """After the commit: every process re-checks the removed member's connections in that organization now."""
+    user_id, organization = payload.get("user_id"), payload.get("organization_id")
+    if user_id is not None and isinstance(organization, int):
+        await _publish_recheck("user", str(user_id), organization)
+
+
+async def _publish_recheck(actor_type: object, actor_id: object, organization: int | None) -> None:
+    from bast.hooks import get_hooks
+
+    runtime = get_hooks().realtime
+    if runtime is not None and isinstance(actor_type, str) and isinstance(actor_id, str):
+        await runtime.broker.publish(
+            {"kind": "recheck", "actor_type": actor_type, "actor_id": actor_id, "organization": organization}
+        )
+
+
 register_builtin(PUBLISH_EVENT, _published)
+register_builtin(CREDENTIALS_CHANGED, _credentials_changed)
+register_builtin(MEMBER_REMOVED, _member_removed)

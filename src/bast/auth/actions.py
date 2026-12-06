@@ -50,6 +50,9 @@ logger = logging.getLogger("bast.auth")
 
 MIN_PASSWORD_LENGTH: Final = 12
 PASSWORD_RESET_TTL: Final = timedelta(hours=1)
+CREDENTIALS_CHANGED: Final = "bast.auth.credentials_changed"
+"""Emitted when an actor's credential stops working (an API key revoked or rotated, a user signed out
+everywhere), `{"actor_type": ..., "actor_id": ...}`: the realtime door re-checks their open connections."""
 
 _AUTH_ACTOR: Final = system("auth")
 _BAD_CREDENTIALS: Final = "Invalid email or password"
@@ -248,6 +251,8 @@ async def _sign_out_everywhere(
     user = await locked_user(ctx, user_id)
     if user is None:
         return False
+    # Open realtime connections of this user are re-checked (and closed) once this commits.
+    ctx.emit(CREDENTIALS_CHANGED, {"actor_type": "user", "actor_id": str(user_id)})
     if expected_generation is not None:
         table = User.__table__
         current = table.c.session_generation
@@ -678,6 +683,8 @@ async def _delete_api_key(ctx: Context, key: ApiKey) -> None:
     )
     if cast(CursorResult[Any], result).rowcount != 1:
         raise NotFound("API key not found")
+    # Open realtime connections with this key are re-checked (and closed) once this commits.
+    ctx.emit(CREDENTIALS_CHANGED, {"actor_type": "api_key", "actor_id": str(key.id)})
 
 
 def _check_owner_key(ctx: Context, key: ApiKey, verb: str) -> None:

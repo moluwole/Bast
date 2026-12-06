@@ -66,7 +66,9 @@ class Caller:
     such a caller, leaving the check to a later step so it is done in the same query as that
     step's own lookup (the `auth` step leaves it for the `organizations` step). The fold refuses a
     caller still pending once every step has run (ConfigurationError); everywhere else a step
-    returns a checked caller (`pending_user_id` None).
+    returns a checked caller (`pending_user_id` None). The fold also checks, at its end, the account of
+    every pending caller built while it ran and not confirmed (`track_user_checks`), so build one only
+    for the user the request is from: one built for anyone else is checked too, and can refuse the request.
     """
 
     actor: Actor = ANONYMOUS

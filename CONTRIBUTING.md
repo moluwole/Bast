@@ -96,7 +96,7 @@ uv run --extra dev pytest -q -m s3
 scripts/test-s3 stop
 ```
 
-CI runs the same script, so the same pinned image and flags. Docker picks a free port on 127.0.0.1, and the credentials are throwaway values. The server runs with `-s3.autoCreateBucket=false`, because the tests assert that a missing bucket is an error, as on AWS. `BAST_TEST_PREFIX` names the container as it does for `scripts/test-db` (`<prefix>-test-s3`, default `bast`). `stop` removes the container and its data.
+`scripts/test-s3 start` needs Docker, plus `curl` and `uv` (its readiness check uses both). CI runs the same script, so the same pinned image and flags. Docker picks a free port on 127.0.0.1, and the credentials are throwaway values. The server runs with `-s3.autoCreateBucket=false`, because the tests assert that a missing bucket is an error, as on AWS. `BAST_TEST_PREFIX` names the container as it does for `scripts/test-db` (`<prefix>-test-s3`, default `bast`). `stop` removes the container and its data.
 
 Pull requests that change `src/bast/` or `bench/` also run the benchmark ladder against FastAPI (`.github/workflows/bench.yml`). It is not a required check, but read its result: a slowdown beyond the tolerance against `bench/ladder/baseline.json` is reported there (see `bench/RESULTS.md`).
 

@@ -567,6 +567,8 @@ anything else you would not want in a log.
 
 Your own logs and your proxy's are another matter: see [Links and lifetimes](#links-and-lifetimes).
 
+<a id="testing-against-minio"></a>
+
 ## Testing against SeaweedFS
 
 SeaweedFS is S3 on your laptop, and it is the server Bast's own CI runs the S3 tests on. MinIO works
@@ -660,7 +662,7 @@ scripts/test-s3 stop
 - Upload `Content-Type` is compared exactly; quoted parameters are refused.
 - Every upload link is held to `max_bytes`, at most `UPLOAD_MAX_BYTES`; S3 enforces it at the provider.
 - An ACL signed on Spaces has been checked on SeaweedFS and earlier on MinIO, not on Spaces itself.
-- A stored `Content-Encoding` not reaching an S3 download has been checked on SeaweedFS and earlier on MinIO only.
+- A stored `Content-Encoding` not reaching an S3 download has been checked on SeaweedFS and earlier on MinIO, not on AWS, R2 or Spaces.
 - With `organizations` on, `disk()` without an organization is refused in event handlers, scripts and
   door contexts; system contexts and jobs without one get the whole disk.
 - Bast does not resize, scan or transform files, and has no virus scanning or image processing.

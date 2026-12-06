@@ -1,12 +1,18 @@
 """Listing and removing the members of an organization."""
 
+from datetime import UTC, datetime, timedelta
+
 import pytest
 
-from bast._context import ANONYMOUS, context, system
-from bast.auth import User, hash_password
+from bast._context import ANONYMOUS, Actor, context, system
+from bast.audit import AuditEntry
+from bast.auth import ApiKey, User, hash_password, new_api_key
 from bast.database import Database
-from bast.errors import PolicyDenied
-from bast.organizations import ListMembers, Membership
+from bast.errors import InvalidInput, NotFound, PolicyDenied
+from bast.hooks import Caller, CallerDenied
+from bast.organizations import Invitation, ListMembers, Membership, OrganizationStep, RemoveMember
+from bast.organizations.request import resolve_stored_member
+from bast.settings import get_settings
 from tests.auth.test_auth_actions import PASSWORD, _owner_org, register, run, user_actor
 
 SYSTEM = system("test")
@@ -50,3 +56,210 @@ async def test_list_members_needs_an_organization(database: Database) -> None:
     owner_id, _ = await _owner_org()
     with pytest.raises(PolicyDenied):
         await run(ListMembers, {}, actor=user_actor(owner_id, "owner"), org=None)
+
+
+async def test_list_members_refuses_a_plain_member_with_no_organization(database: Database) -> None:
+    owner_id, _ = await _owner_org()
+    with pytest.raises(PolicyDenied):
+        await run(ListMembers, {}, actor=user_actor(owner_id, "member"), org=None)
+
+
+async def test_list_members_of_a_user_in_two_organizations_shows_each_organizations_own_role(
+    database: Database,
+) -> None:
+    owner_id, org_id = await _owner_org()
+    other = await register("other@example.com", "Other Org")
+    other_org = other["organization_id"]
+    shared = await _member(org_id, "shared@example.com", "member")
+    async with context(actor=SYSTEM, org=None):
+        await Membership(user_id=shared, organization_id=other_org, role="admin").save()
+
+    here = await run(ListMembers, {}, actor=user_actor(owner_id, "owner"), org=org_id)
+    there = await run(ListMembers, {}, actor=user_actor(owner_id, "owner"), org=other_org)
+
+    [row] = [row for row in here if row["user_id"] == shared]
+    assert row["role"] == "member"
+    assert isinstance(row["joined_at"], datetime)
+    [other_row] = [row for row in there if row["user_id"] == shared]
+    assert other_row["role"] == "admin"
+    assert [r["user_id"] for r in here].count(shared) == 1
+
+
+# --- RemoveMember ----------------------------------------------------------------------------------
+
+
+async def _roles(org_id: int) -> dict[int, str]:
+    async with context(actor=SYSTEM, org=None):
+        found = await Membership.where(organization_id=org_id).get()
+    return {m.user_id: m.role for m in found}
+
+
+async def test_owner_removes_a_member(database: Database) -> None:
+    owner_id, org_id = await _owner_org()
+    member_id = await _member(org_id, "member@example.com", "member")
+
+    result = await run(RemoveMember, {"user_id": member_id}, actor=user_actor(owner_id, "owner"), org=org_id)
+
+    assert result == {"ok": True, "user_id": member_id}
+    assert await _roles(org_id) == {owner_id: "owner"}
+    async with context(actor=SYSTEM, org=None):
+        user = await User.find_or_fail(member_id)
+    assert user.is_active
+
+
+async def test_owner_removes_an_admin_and_another_owner(database: Database) -> None:
+    owner_id, org_id = await _owner_org()
+    admin_id = await _member(org_id, "admin@example.com", "admin")
+    second_owner = await _member(org_id, "second@example.com", "owner")
+    actor = user_actor(owner_id, "owner")
+
+    await run(RemoveMember, {"user_id": admin_id}, actor=actor, org=org_id)
+    await run(RemoveMember, {"user_id": second_owner}, actor=actor, org=org_id)
+
+    assert await _roles(org_id) == {owner_id: "owner"}
+
+
+async def test_admin_removes_a_member_and_an_admin_but_not_an_owner(database: Database) -> None:
+    owner_id, org_id = await _owner_org()
+    admin_id = await _member(org_id, "admin@example.com", "admin")
+    other_admin = await _member(org_id, "admin2@example.com", "admin")
+    member_id = await _member(org_id, "member@example.com", "member")
+    actor = user_actor(admin_id, "admin")
+
+    await run(RemoveMember, {"user_id": member_id}, actor=actor, org=org_id)
+    await run(RemoveMember, {"user_id": other_admin}, actor=actor, org=org_id)
+    with pytest.raises(PolicyDenied, match="Only an owner can remove an owner"):
+        await run(RemoveMember, {"user_id": owner_id}, actor=actor, org=org_id)
+
+    assert await _roles(org_id) == {owner_id: "owner", admin_id: "admin"}
+
+
+async def test_a_member_cannot_remove_anyone(database: Database) -> None:
+    owner_id, org_id = await _owner_org()
+    member_id = await _member(org_id, "member@example.com", "member")
+    with pytest.raises(PolicyDenied):
+        await run(RemoveMember, {"user_id": owner_id}, actor=user_actor(member_id, "member"), org=org_id)
+    with pytest.raises(PolicyDenied):
+        await run(RemoveMember, {"user_id": member_id}, actor=ANONYMOUS, org=org_id)
+    with pytest.raises(PolicyDenied):
+        await run(RemoveMember, {"user_id": member_id}, actor=user_actor(owner_id, "owner"), org=None)
+    assert set(await _roles(org_id)) == {owner_id, member_id}
+
+
+@pytest.mark.parametrize("role", ["owner", "admin"])
+async def test_you_cannot_remove_yourself(database: Database, role: str) -> None:
+    owner_id, org_id = await _owner_org()
+    caller = owner_id if role == "owner" else await _member(org_id, "admin@example.com", "admin")
+    await _member(org_id, "second@example.com", "owner")  # so an owner is not also the last one
+
+    with pytest.raises(InvalidInput, match="You cannot remove yourself from the organization") as caught:
+        await run(RemoveMember, {"user_id": caller}, actor=user_actor(caller, role), org=org_id)
+
+    assert caught.value.details == {"user_id": "You cannot remove yourself"}
+    assert caller in await _roles(org_id)
+
+
+async def test_an_unknown_or_foreign_member_is_not_found(database: Database) -> None:
+    owner_id, org_id = await _owner_org()
+    other = await register("other@example.com", "Other Org")
+    foreign = await _member(other["organization_id"], "foreign@example.com", "member")
+    async with context(actor=SYSTEM, org=None):
+        stranger = User(email="stranger@example.com", password_hash=hash_password(PASSWORD), name="S")
+        await stranger.save()
+    actor = user_actor(owner_id, "owner")
+
+    for user_id in (987654, stranger.id, foreign):
+        with pytest.raises(NotFound, match="Member not found"):
+            await run(RemoveMember, {"user_id": user_id}, actor=actor, org=org_id)
+
+    assert foreign in await _roles(other["organization_id"])
+
+
+async def test_removal_cancels_unaccepted_invitations_to_their_address_here_only(database: Database) -> None:
+    owner_id, org_id = await _owner_org()
+    other = await register("other@example.com", "Other Org")
+    other_org = other["organization_id"]
+    member_id = await _member(org_id, "member@example.com", "member")
+    later = datetime.now(UTC) + timedelta(days=3)
+
+    async def invite(org: int, email: str, accepted: bool = False, expires: datetime = later) -> None:
+        async with context(actor=SYSTEM, org=None):
+            await Invitation(
+                organization_id=org,
+                email=email,
+                role="member",
+                token_hash=f"{org}-{email}-{accepted}-{expires.timestamp()}",
+                expires_at=expires,
+                accepted_at=datetime.now(UTC) if accepted else None,
+            ).save()
+
+    await invite(org_id, "member@example.com")
+    await invite(org_id, "member@example.com", expires=datetime.now(UTC) - timedelta(days=1))  # expired, unaccepted
+    await invite(org_id, "member@example.com", accepted=True)
+    await invite(org_id, "someone-else@example.com")
+    await invite(other_org, "member@example.com")
+
+    await run(RemoveMember, {"user_id": member_id}, actor=user_actor(owner_id, "owner"), org=org_id)
+
+    async with context(actor=SYSTEM, org=None):
+        left = await Invitation.query().order_by("id").get()
+    assert [(i.organization_id, i.email, i.accepted_at is not None) for i in left] == [
+        (org_id, "member@example.com", True),
+        (org_id, "someone-else@example.com", False),
+        (other_org, "member@example.com", False),
+    ]
+
+
+async def test_a_removed_member_is_refused_in_that_organization_only(database: Database) -> None:
+    owner_id, org_a = await _owner_org()
+    other = await register("other@example.com", "Other Org")
+    org_b = other["organization_id"]
+    target = await _member(org_a, "target@example.com", "member")
+    async with context(actor=SYSTEM, org=None):
+        await Membership(user_id=target, organization_id=org_b, role="admin").save()
+    step = OrganizationStep(get_settings())
+    header = get_settings().organization_header
+    caller = Caller(Actor(type="user", id=str(target)), None)
+    before = await step.resolve_headers({header: str(org_a)}, caller)
+    assert before.organization_id == org_a
+
+    await run(RemoveMember, {"user_id": target}, actor=user_actor(owner_id, "owner"), org=org_a)
+
+    with pytest.raises(CallerDenied):
+        await step.resolve_headers({header: str(org_a)}, caller)
+    with pytest.raises(CallerDenied):
+        await resolve_stored_member(target, org_a)
+    still = await step.resolve_headers({header: str(org_b)}, caller)
+    assert still.actor.roles == frozenset({"admin"})
+    assert (await resolve_stored_member(target, org_b)).roles == frozenset({"admin"})
+
+
+async def test_removal_is_audited(database: Database) -> None:
+    owner_id, org_id = await _owner_org()
+    member_id = await _member(org_id, "member@example.com", "member")
+
+    await run(RemoveMember, {"user_id": member_id}, actor=user_actor(owner_id, "owner"), org=org_id)
+    with pytest.raises(PolicyDenied):
+        await run(RemoveMember, {"user_id": owner_id}, actor=user_actor(member_id, "member"), org=org_id)
+
+    async with context(actor=SYSTEM, org=None):
+        entries = await AuditEntry.where(action="remove_member").order_by("id").get()
+    done, refused = entries
+    assert (done.outcome, done.actor_type, done.actor_id) == ("succeeded", "user", str(owner_id))
+    assert done.organization_id == org_id
+    assert done.inputs == {"user_id": member_id}
+    assert (refused.outcome, refused.error) == ("denied", "PolicyDenied")
+    assert refused.actor_id == str(member_id)
+
+
+async def test_api_keys_survive_removal(database: Database) -> None:
+    owner_id, org_id = await _owner_org()
+    member_id = await _member(org_id, "member@example.com", "member")
+    _, prefix, secret_hash = new_api_key()
+    async with context(actor=SYSTEM, org=None):
+        await ApiKey(name="ci", prefix=prefix, secret_hash=secret_hash, role="agent", organization_id=org_id).save()
+
+    await run(RemoveMember, {"user_id": member_id}, actor=user_actor(owner_id, "owner"), org=org_id)
+
+    async with context(actor=SYSTEM, org=None):
+        assert await ApiKey.where(organization_id=org_id).count() == 1

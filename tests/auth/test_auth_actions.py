@@ -427,9 +427,11 @@ def test_auth_actions_are_registered_with_paths() -> None:
         "accept_invitation": "/auth/invitations/accept",
         "create_api_key": "/auth/api-keys",
         "list_members": "/auth/members/list",
+        "remove_member": "/auth/members/remove",
     }
     assert {name: registry[name].path for name in expected} == expected
     assert registry["list_members"].policy == "members.manage"
+    assert registry["remove_member"].policy == "members.manage"
     assert registry["invite_member"].policy == "members.invite"
     assert registry["create_api_key"].policy == "api_keys.create"
 

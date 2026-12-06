@@ -1,4 +1,4 @@
-"""The `organizations` feature's built-in actions: inviting, accepting invitations and listing members.
+"""The `organizations` feature's built-in actions: inviting, accepting invitations, listing and removing members.
 
 Like the account flows of `bast.auth.actions` they are ordinary actions (validation, policy, audit
 with secrets redacted, events). Invitation tokens appear only in mail; the database stores their
@@ -8,13 +8,15 @@ sha256 hashes.
 from datetime import datetime, timedelta
 from typing import Any, Final, cast
 
-from sqlalchemy import CursorResult, select, update
+from sqlalchemy import CursorResult, delete, select, update
 
 from bast._context import Context
 from bast.actions import Action
 from bast.auth.actions import (
     MIN_PASSWORD_LENGTH,
+    REVOKE_BATCH,
     Email,
+    KeyId,
     Name,
     Password,
     Role,
@@ -30,7 +32,9 @@ from bast.auth.actions import (
 )
 from bast.auth.models import User
 from bast.auth.tokens import hash_token, new_opaque_token
-from bast.errors import InvalidInput
+from bast.database.dialect import for_update
+from bast.errors import InvalidInput, NotFound, PolicyDenied
+from bast.hooks import get_hooks
 from bast.organizations.models import Invitation, Membership, Organization
 
 INVITATION_TTL: Final = timedelta(days=7)
@@ -195,4 +199,124 @@ class ListMembers(Action):
         ]
 
 
-__all__ = ["INVITATION_TTL", "AcceptInvitation", "InviteMember", "ListMembers"]
+async def _locked_membership(ctx: Context, organization_id: int, user_id: int) -> Membership | None:
+    """The membership of `user_id` in this organization, locked for update until the action ends, or None.
+
+    Looked up first without a lock, with the organization: a user who is not a member here (another
+    organization's member, or no user at all) is None and nothing is locked. A locking read filtered by
+    organization would still lock another organization's row on InnoDB (or take a gap lock for a missing
+    row), which would let one tenant queue behind another and show by timing that the user exists. Only a
+    membership in scope is then locked, by primary key, so MariaDB locks that row alone (see
+    `locked_api_key`); the scope stays in that statement, and `populate_existing` replaces any older copy
+    the session holds."""
+    table = Membership.__table__
+    scope = (table.c.organization_id == organization_id, table.c.user_id == user_id)
+    found = await ctx.session.execute(select(table.c.id).where(*scope))
+    membership_id = found.scalar_one_or_none()
+    if membership_id is None:
+        return None
+    statement = for_update(select(Membership).where(table.c.id == membership_id, *scope), table)
+    statement = statement.execution_options(populate_existing=True)
+    return (await ctx.session.execute(statement)).scalars().first()
+
+
+async def _delete_membership(ctx: Context, membership: Membership) -> None:
+    """Delete this membership; NotFound (rolling the action back) unless exactly this row went.
+
+    The row lock of `_locked_membership` makes a concurrent removal wait and then find the membership gone
+    on databases with row locks; this guard covers those without (SQLite), where every racer read the row
+    and only the first delete removes it. The role is matched too, so a membership that has been deleted
+    and re-created with another role (an owner who left and was re-invited as a member) is never deleted
+    on the strength of the role that was checked."""
+    table = Membership.__table__
+    removed = await ctx.session.execute(
+        delete(table).where(
+            table.c.id == membership.id,
+            table.c.organization_id == membership.organization_id,
+            table.c.user_id == membership.user_id,
+            table.c.role == membership.role,
+        )
+    )
+    if cast(CursorResult[Any], removed).rowcount != 1:
+        raise NotFound("Member not found")
+
+
+async def _delete_by_id(ctx: Context, table: Any, ids: list[int]) -> None:
+    """Delete these rows of `table` by primary key, REVOKE_BATCH to a statement (SQL Server takes at most
+    2100 parameters)."""
+    for start in range(0, len(ids), REVOKE_BATCH):
+        await ctx.session.execute(delete(table).where(table.c.id.in_(ids[start : start + REVOKE_BATCH])))
+
+
+async def _cancel_invitations(ctx: Context, organization_id: int, email: str) -> None:
+    """Delete the unaccepted invitations to `email` in this organization (expired or not), so an old
+    invitation cannot bring the removed member back; accepted ones are history and stay.
+
+    The ids are read first and the delete goes by id, as `_revoke_refresh_tokens` does: a DELETE filtered
+    by email makes InnoDB lock every row it scans. An invitation issued concurrently can be missed: this
+    is cleanup, and whoever invites the address again meant to."""
+    table = Invitation.__table__
+    found = await ctx.session.execute(
+        select(table.c.id)
+        .where(table.c.organization_id == organization_id, table.c.email == email, table.c.accepted_at.is_(None))
+        .order_by(table.c.id)
+    )
+    await _delete_by_id(ctx, table, list(found.scalars().all()))
+
+
+async def _delete_mcp_tokens(ctx: Context, organization_id: int, user_id: int) -> None:
+    """Delete the user's personal MCP tokens in this organization (by id, as `_cancel_invitations` does).
+
+    They stopped working with the membership; deleting them stops them counting against
+    MCP_TOKEN_MAX_PER_USER and frees their names if the person is invited back."""
+    from bast.mcp.tokens import McpToken  # only apps with the `mcp` feature have the table
+
+    table = McpToken.__table__
+    found = await ctx.session.execute(
+        select(table.c.id)
+        .where(table.c.organization_id == organization_id, table.c.user_id == user_id)
+        .order_by(table.c.id)
+    )
+    await _delete_by_id(ctx, table, list(found.scalars().all()))
+
+
+class RemoveMember(Action):
+    """Remove a member from the current organization. Owners can remove anyone and admins anyone but an
+    owner; nobody can remove themselves.
+
+    The membership is deleted, which is the whole cut-off: every request, queued job and personal MCP
+    token re-reads it, so the person loses access to this organization from their next call, with no
+    sign-out. Their account, sessions and other memberships are untouched, and so are the organization's
+    API keys. Their personal MCP tokens here are deleted, and so are the unaccepted invitations to their
+    email address here, so an old invitation cannot bring them back. Someone who is not a member of this
+    organization (or does not exist) is "Member not found", whichever of the two it is.
+
+    The membership row is locked and the delete is guarded (see `_delete_membership`), so two concurrent
+    removals of the same person cannot both succeed."""
+
+    policy = "members.manage"
+    requires = ("auth", "organizations")
+    path = "/auth/members/remove"
+
+    async def handle(self, ctx: Context, user_id: KeyId) -> dict[str, Any]:
+        organization_id = require_organization(ctx)
+        if user_id_of(ctx.actor) == user_id:
+            raise InvalidInput(
+                "You cannot remove yourself from the organization",
+                details={"user_id": "You cannot remove yourself"},
+            )
+        membership = await _locked_membership(ctx, organization_id, user_id)
+        if membership is None:
+            raise NotFound("Member not found")
+        if membership.role == "owner" and not ctx.actor.has_role("owner"):
+            raise PolicyDenied("Only an owner can remove an owner")
+        await _delete_membership(ctx, membership)
+        users = User.__table__
+        email = (await ctx.session.execute(select(users.c.email).where(users.c.id == user_id))).scalar_one()
+        await _cancel_invitations(ctx, organization_id, email)
+        if "mcp" in get_hooks().features:
+            await _delete_mcp_tokens(ctx, organization_id, user_id)
+        return {"ok": True, "user_id": user_id}
+
+
+__all__ = ["INVITATION_TTL", "AcceptInvitation", "InviteMember", "ListMembers", "RemoveMember"]

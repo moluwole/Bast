@@ -10,7 +10,7 @@ report, the column and the value's type, never the value.
 
 import json
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
@@ -21,7 +21,7 @@ from pydantic import BaseModel, ConfigDict, SerializerFunctionWrapHandler, model
 
 from bast._lazy import is_model_instance
 from bast.errors import ConfigurationError
-from bast.serialization import to_jsonable
+from bast.serialization import _datetime, to_jsonable  # pyright: ignore[reportPrivateUsage]
 
 type ColumnType = Literal["string", "integer", "number", "decimal", "boolean", "date", "datetime"]
 
@@ -146,29 +146,35 @@ def shape(
 def _pivot(report: str, columns: Sequence[Column], series: Series, values: list[dict[str, Any]]) -> dict[str, Any]:
     by_key = {c.key: c for c in columns}
     labels: list[Any] = []
-    position: dict[str, int] = {}
+    position: dict[bytes, int] = {}
+    at: list[int] = []  # each row's label position, worked out once and reused by every figure
     for row in values:
-        spelling = json.dumps(row[series.x])
-        if spelling not in position:
-            position[spelling] = len(labels)
+        spelling = _spell(row[series.x])
+        index = position.get(spelling)
+        if index is None:
+            index = position[spelling] = len(labels)
             labels.append(row[series.x])
+        at.append(index)
     figures = series.figures_of(columns)
 
     out: list[SeriesOut] = []
     if series.split_by is None:
         for key in figures:
             data: list[Any] = [None] * len(labels)
-            for row in values:
-                data[position[json.dumps(row[series.x])]] = row[key]
+            for index, row in zip(at, values, strict=True):
+                data[index] = row[key]
             column = by_key[key]
             out.append(SeriesOut(key=key, label=column.title, type=column.type, data=data))
     else:
         figure = by_key[figures[0]]
-        splits: dict[str, tuple[Any, list[Any]]] = {}
-        for row in values:
+        splits: dict[bytes, tuple[Any, list[Any]]] = {}
+        for index, row in zip(at, values, strict=True):
             value = row[series.split_by]
-            entry = splits.setdefault(json.dumps(value), (value, [None] * len(labels)))
-            entry[1][position[json.dumps(row[series.x])]] = row[figure.key]
+            spelling = _spell(value)
+            entry = splits.get(spelling)
+            if entry is None:  # a new split: only now its row of gaps
+                entry = splits[spelling] = (value, [None] * len(labels))
+            entry[1][index] = row[figure.key]
         keys: set[str] = set()
         for value, data in splits.values():
             key = _split_key(value)
@@ -179,6 +185,15 @@ def _pivot(report: str, columns: Sequence[Column], series: Series, values: list[
             keys.add(key)
             out.append(SeriesOut(key=key, label="(none)" if value is None else key, type=figure.type, data=data))
     return {"x": series.x, "labels": labels, "series": out}
+
+
+def _spell(value: Any) -> bytes:
+    """A JSON value's spelling, to tell labels and splits apart (`1` and `1.0` and `true` stay distinct).
+    orjson for speed; the standard library for an integer orjson cannot write (past 64 bits)."""
+    try:
+        return orjson.dumps(value)
+    except orjson.JSONEncodeError:
+        return json.dumps(value).encode()
 
 
 def _split_key(value: Any) -> str:
@@ -192,18 +207,19 @@ _ABSENT: Final = object()
 
 
 class _Table:
-    """Reads rows by a report's columns (the hidden fields of each model met looked up once)."""
+    """Reads rows by a report's columns (the hidden fields of each model met looked up once), each value
+    written by its column's emitter, chosen once here rather than worked out again for every value."""
 
     def __init__(self, report: str, columns: Sequence[Column]) -> None:
         self.report = report
-        self.columns = columns
+        self.columns = [(column, _EMITTERS.get(column.type, _as_is)) for column in columns]
         self.hidden: dict[type, set[str]] = {}
 
     def read(self, row: Any) -> dict[str, Any]:
         out: dict[str, Any] = {}
-        for column in self.columns:
-            value = self._value(row, column.key)
-            out[column.key] = to_jsonable(_coerce(self.report, column, value))
+        for column, emit in self.columns:
+            value = _coerce(self.report, column, self._value(row, column.key))
+            out[column.key] = None if value is None else emit(value)
         return out
 
     def _value(self, row: Any, key: str) -> Any:
@@ -225,6 +241,27 @@ class _Table:
         if value is _ABSENT:
             raise ConfigurationError(f"{self.report}: a row has no value for column {key!r}")
         return value
+
+
+def _as_is(value: Any) -> Any:
+    return value
+
+
+def _decimal(value: Decimal) -> str:
+    return str(value)
+
+
+def _date(value: date) -> str:
+    return value.isoformat()
+
+
+_EMITTERS: Final[Mapping[str, Callable[[Any], Any]]] = {
+    "decimal": _decimal,
+    "date": _date,
+    "datetime": _datetime,
+}
+"""How a coerced value of each column type is written, as `to_jsonable` writes it; a type not here
+(integer, number, boolean, string) is already a JSON value."""
 
 
 def _coerce(report: str, column: Column, value: Any) -> Any:

@@ -296,3 +296,44 @@ def test_report_data_is_frozen() -> None:
     data = shape("r", SALES, None, [], False)
     with pytest.raises(Exception):  # noqa: B017, PT011  (pydantic's ValidationError for a frozen model)
         data.report = "other"  # pyright: ignore[reportAttributeAccessIssue]
+
+
+# --- many labels ----------------------------------------------------------------------------------
+
+
+def test_five_thousand_labels_with_one_split() -> None:
+    columns = (Column("day", type="integer"), Column("branch"), Column("sales", type="integer"))
+    rows = [{"day": i, "branch": "north", "sales": i * 2} for i in range(5000)]
+    rows.append({"day": 4999, "branch": "south", "sales": 1})  # a second split, seen last, at the last label
+    data = shape("r", columns, Series(x="day", split_by="branch"), rows, False, generated_at=AT)
+    assert data.labels == list(range(5000))
+    assert data.series is not None
+    north, south = data.series
+    assert north.key == "north" and north.data == [i * 2 for i in range(5000)]
+    assert south.key == "south" and south.data == [None] * 4999 + [1]
+
+
+def test_an_integer_label_past_64_bits_is_still_a_label() -> None:
+    columns = (Column("n", type="integer"), Column("v", type="integer"))
+    big = 2**70
+    data = shape("r", columns, Series(x="n"), [{"n": big, "v": 1}, {"n": 1, "v": 2}, {"n": big, "v": 3}], False)
+    assert data.labels == [big, 1]
+    assert data.series is not None and data.series[0].data == [3, 2]
+
+
+@pytest.mark.parametrize(
+    ("kind", "value"),
+    [
+        ("decimal", Decimal("1.50")),
+        ("date", date(2026, 1, 2)),
+        ("datetime", datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)),
+        ("datetime", datetime(2026, 1, 2, 3, 4, 5)),  # naive: taken to be UTC
+        ("integer", 7),
+        ("number", 1.25),
+        ("boolean", True),
+        ("string", "x"),
+    ],
+)
+def test_each_value_is_spelled_as_to_jsonable_spells_it(kind: ColumnType, value: object) -> None:
+    data = shape("r", (Column("v", type=kind),), None, [{"v": value}, {"v": None}], False)
+    assert data.rows == [{"v": to_jsonable(value)}, {"v": None}]

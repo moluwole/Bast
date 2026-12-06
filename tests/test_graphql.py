@@ -3,7 +3,7 @@
 import logging
 import os
 import sys
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Generator
 from contextlib import contextmanager
 from decimal import Decimal
 from pathlib import Path
@@ -1006,7 +1006,7 @@ async def test_relation_loads_are_capped_per_request(
 
 
 @contextmanager
-def peak_connections(engine: AsyncEngine) -> Iterator[list[int]]:
+def peak_connections(engine: AsyncEngine) -> Generator[list[int]]:
     """The most connections checked out of `engine`'s pool at once while open (`[peak]`)."""
     pool = engine.sync_engine.pool
     state = {"now": 0}

@@ -3,6 +3,7 @@
 import ast
 import dataclasses
 import sys
+from collections import OrderedDict
 from collections.abc import AsyncIterator, Iterator
 from decimal import Decimal
 from pathlib import Path
@@ -94,46 +95,104 @@ def _call_name(func: ast.expr) -> str | None:
     return None
 
 
+def _is_audit_inputs_call(value: ast.expr | None) -> bool:
+    return isinstance(value, ast.Call) and isinstance(value.func, ast.Name) and value.func.id == "audit_inputs"
+
+
+def audit_record_problems(source: str, filename: str) -> tuple[int, list[str]]:
+    """How many `AuditRecord(...)` builders `source` has, and what is wrong with its audit-record code.
+
+    Every builder (and every `replace(..., inputs=...)` of a record, in a module that imports `AuditRecord`)
+    must pass `inputs=audit_inputs(...)`, and `audit_inputs` must be the kernel helper: bound exactly once,
+    by an unaliased module-level `from bast._redaction import audit_inputs`. An aliased import of
+    `AuditRecord` is refused, so no builder can hide under another name."""
+    tree = ast.parse(source, filename=filename)
+    problems: list[str] = []
+    imports_record = False
+    for n in ast.walk(tree):
+        if isinstance(n, ast.ImportFrom) and any(a.name == "AuditRecord" for a in n.names):
+            imports_record = True
+            if any(a.name == "AuditRecord" and a.asname is not None for a in n.names):
+                problems.append(f"{filename}:{n.lineno}: AuditRecord is imported under an alias")
+    calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call)]
+    builders = [n for n in calls if _call_name(n.func) == "AuditRecord"]
+    replaced = [
+        n
+        for n in calls
+        if imports_record and _call_name(n.func) == "replace" and any(kw.arg == "inputs" for kw in n.keywords)
+    ]
+    if not builders and not replaced:
+        return 0, problems
+    kernel_import = [
+        n
+        for n in tree.body
+        if isinstance(n, ast.ImportFrom)
+        and n.module == "bast._redaction"
+        and n.level == 0
+        and any(a.name == "audit_inputs" and a.asname is None for a in n.names)
+    ]
+    bindings = 0
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Name) and n.id == "audit_inputs" and isinstance(n.ctx, ast.Store | ast.Del):
+            bindings += 1
+        elif isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) and n.name == "audit_inputs":
+            bindings += 1
+        elif isinstance(n, ast.arg) and n.arg == "audit_inputs":
+            bindings += 1
+        elif isinstance(n, ast.Import | ast.ImportFrom):
+            bindings += sum(1 for a in n.names if (a.asname or a.name.split(".")[0]) == "audit_inputs")
+    if len(kernel_import) != 1 or bindings != 1:
+        problems.append(f"{filename}: audit_inputs is not bound once, by a module-level import from bast._redaction")
+    for node in builders + replaced:
+        inputs = next((kw.value for kw in node.keywords if kw.arg == "inputs"), None)
+        if not _is_audit_inputs_call(inputs):
+            problems.append(f"{filename}:{node.lineno}: inputs is not built with audit_inputs()")
+    return len(builders), problems
+
+
 def test_every_audit_record_builder_redacts() -> None:
     found = 0
-    unredacted: list[str] = []
+    problems: list[str] = []
     for path in sorted(SRC.rglob("*.py")):
-        tree = ast.parse(path.read_text(), filename=str(path))
-        where = str(path.relative_to(SRC.parent.parent))
-        builders = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and _call_name(n.func) == "AuditRecord"]
-        if not builders:
-            continue
-        # `audit_inputs` must be the kernel helper itself: bound exactly once in the module, by an unaliased
-        # module-level `from bast._redaction import audit_inputs`; any other binding of the name shadows it.
-        kernel_import = [
-            n
-            for n in tree.body
-            if isinstance(n, ast.ImportFrom)
-            and n.module == "bast._redaction"
-            and n.level == 0
-            and any(a.name == "audit_inputs" and a.asname is None for a in n.names)
-        ]
-        bindings = 0
-        for n in ast.walk(tree):
-            if isinstance(n, ast.Name) and n.id == "audit_inputs" and isinstance(n.ctx, ast.Store | ast.Del):
-                bindings += 1
-            elif isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) and n.name == "audit_inputs":
-                bindings += 1
-            elif isinstance(n, ast.arg) and n.arg == "audit_inputs":
-                bindings += 1
-            elif isinstance(n, ast.Import | ast.ImportFrom):
-                bindings += sum(1 for a in n.names if (a.asname or a.name.split(".")[0]) == "audit_inputs")
-        if len(kernel_import) != 1 or bindings != 1:
-            unredacted.append(f"{where}: audit_inputs is not bound once, by a module-level import from bast._redaction")
-        for node in builders:
-            found += 1
-            inputs = next((kw.value for kw in node.keywords if kw.arg == "inputs"), None)
-            if not (
-                isinstance(inputs, ast.Call) and isinstance(inputs.func, ast.Name) and inputs.func.id == "audit_inputs"
-            ):
-                unredacted.append(f"{where}:{node.lineno}")
+        count, bad = audit_record_problems(path.read_text(), str(path.relative_to(SRC.parent.parent)))
+        found += count
+        problems += bad
     assert found >= 5, f"only {found} AuditRecord builders found: the guard is not looking in the right place"
-    assert not unredacted, f"AuditRecord inputs must be built with audit_inputs(): {unredacted}"
+    assert not problems, f"AuditRecord inputs must be built with audit_inputs(): {problems}"
+
+
+_IMPORTS = "from bast._redaction import audit_inputs\nfrom bast.hooks import AuditRecord\n"
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        _IMPORTS.replace("import AuditRecord", "import AuditRecord as AR") + "AR(inputs=audit_inputs({}))\n",
+        _IMPORTS + "import dataclasses\nx = dataclasses.replace(entry, inputs=entry.inputs)\n",
+        _IMPORTS + "x = replace(entry, inputs={'a': 1})\n",
+        _IMPORTS + "AuditRecord(**kw)\n",
+        _IMPORTS + "AuditRecord(inputs={})\n",
+        _IMPORTS + "AuditRecord(inputs=self.audit_inputs({}))\n",
+        "from bast.hooks import AuditRecord\nAuditRecord(inputs=audit_inputs({}))\n",
+    ],
+    ids=["alias", "attribute-replace", "bare-replace", "kwargs", "raw-inputs", "method-call", "no-import"],
+)
+def test_audit_record_guard_flags_bad_builders(source: str) -> None:
+    _, problems = audit_record_problems(source, "snippet.py")
+    assert problems
+
+
+def test_audit_record_guard_accepts_a_good_builder() -> None:
+    source = _IMPORTS + "AuditRecord(inputs=audit_inputs({}))\nx = replace(e, inputs=audit_inputs(e.inputs))\n"
+    assert audit_record_problems(source, "snippet.py") == (1, [])
+
+
+def _allow(actor: Actor, record: Any) -> bool:
+    return True
+
+
+def _deny(actor: Actor, record: Any) -> bool:
+    return False
 
 
 class Recorder:
@@ -164,14 +223,17 @@ async def test_custom_sink_gets_pattern_redacted_inputs(recorder: Recorder) -> N
         async def handle(self, ctx: Context, api_token: str, nested: dict[str, Any], note: str) -> None:
             return None
 
-    policy("sinks.keep")(lambda actor, record: True)
+    policy("sinks.keep")(_allow)
     inputs = {"api_token": "LEAK", "nested": {"password": "LEAK"}, "note": "n"}
-    await run_action(spec_for(KeepSecrets), inputs, actor=Actor(type="user", id="1"), organization_id=None, via="internal")
+    await run_action(
+        spec_for(KeepSecrets), inputs, actor=Actor(type="user", id="1"), organization_id=None, via="internal"
+    )
     [entry] = recorder.got
     assert entry.outcome == "succeeded"
     assert "LEAK" not in repr(entry.inputs)
     assert entry.inputs == {"api_token": REDACTED, "nested": {"password": REDACTED}, "note": "n"}
-    assert inputs == {"api_token": "LEAK", "nested": {"password": "LEAK"}, "note": "n"}  # the caller's dict is not touched
+    # the caller's dict is not touched
+    assert inputs == {"api_token": "LEAK", "nested": {"password": "LEAK"}, "note": "n"}
 
 
 async def test_denied_action_entry_is_redacted(recorder: Recorder) -> None:
@@ -183,7 +245,7 @@ async def test_denied_action_entry_is_redacted(recorder: Recorder) -> None:
         async def handle(self, ctx: Context, api_token: str, note: str) -> None:
             raise AssertionError("must not run")
 
-    policy("sinks.refused")(lambda actor, record: False)
+    policy("sinks.refused")(_deny)
     with pytest.raises(PolicyDenied):
         await run_action(
             spec_for(RefusedSinkAction),
@@ -288,7 +350,7 @@ async def test_database_sink_gets_redacted_inputs_end_to_end(database: bast_db.D
         async def handle(self, ctx: Context, api_token: str, note: str) -> None:
             return None
 
-    policy("sinks.store")(lambda actor, record: True)
+    policy("sinks.store")(_allow)
     assert spec_for(StoreToken).name == "store_token"
     previous = get_hooks()
     install(dataclasses.replace(previous, audit=DatabaseAuditSink()))
@@ -320,3 +382,10 @@ async def test_record_still_redacts_for_direct_callers(database: bast_db.Databas
     )
     [stored] = await _stored("sinks.direct")
     assert stored.inputs == {"token": REDACTED, "note": "n"}
+
+
+def test_redact_names_returns_a_plain_dict_for_any_mapping() -> None:
+    out = redact_names(OrderedDict([("token", "t"), ("note", "n"), ("nested", OrderedDict(password="p"))]))
+    assert type(out) is dict
+    assert type(out["nested"]) is dict
+    assert out == {"token": REDACTED, "note": "n", "nested": {"password": REDACTED}}

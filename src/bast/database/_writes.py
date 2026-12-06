@@ -37,7 +37,8 @@ What no reading of the text can see: a function that writes (`SELECT nextval('s'
 `SELECT my_procedure()`). PostgreSQL refuses those itself in a read-only transaction (see
 `bast.database.session`). Not supported: PostgreSQL with `standard_conforming_strings = off`, where a backslash
 escapes in plain `'...'` literals (off by default since PostgreSQL 9.1). Accepted false refusals: on MySQL, a column named `merge`; anywhere, a
-column or function named like a write word that the database lets go unquoted.
+column or function named like a write word that the database lets go unquoted (`execute`), and on
+PostgreSQL `set_config(..., true)`, harmless but not told apart from `set_config(..., false)`.
 """
 
 import re
@@ -79,6 +80,10 @@ _POSTGRES_WRITE_WORDS: Final = frozenset(
         "PG_ROTATE_LOGFILE", "LO_IMPORT", "LO_EXPORT",
         # Built-ins that run SQL given as a string, which no reading of the text sees:
         "QUERY_TO_XML", "QUERY_TO_XMLSCHEMA", "QUERY_TO_XML_AND_XMLSCHEMA", "CURSOR_TO_XML", "TS_STAT",
+        # Effects outside the transaction that READ ONLY allows:
+        "PG_NOTIFY", "PG_LOGICAL_EMIT_MESSAGE", "PG_STAT_RESET", "PG_STAT_RESET_SHARED",
+        "PG_STAT_RESET_SINGLE_TABLE_COUNTERS", "PG_STAT_RESET_SINGLE_FUNCTION_COUNTERS", "PG_SWITCH_WAL",
+        "PG_CREATE_RESTORE_POINT", "PG_EXPORT_SNAPSHOT",
     }
 )
 """PostgreSQL functions a READ ONLY transaction still runs that change more than the transaction: the
@@ -130,7 +135,7 @@ _GETTER_PRAGMAS: Final = frozenset(
 _EXPLAIN_WORDS: Final = frozenset({"EXPLAIN", "QUERY", "PLAN"})
 """`EXPLAIN [QUERY PLAN]` before a statement: a SQLite `PRAGMA` after it is still judged as a pragma."""
 
-_SIGNS: Final = frozenset({"=", "(", ";", "."})
+_SIGNS: Final = frozenset({"=", "(", ";", ".", ","})
 """The signs `_words` keeps besides words."""
 
 _WORD: Final = re.compile(r"[^\W\d][\w$]*")

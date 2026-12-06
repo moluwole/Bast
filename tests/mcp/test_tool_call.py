@@ -19,6 +19,7 @@ import orjson
 import pytest
 from mcp.types import TextContent
 from pydantic import SecretStr
+from sqlalchemy import event, text
 from starlette.datastructures import Headers
 
 from bast import Action, ActionCall, Bast, Context, Settings
@@ -509,12 +510,26 @@ def _define_tools(probe: Probe) -> None:
         async def handle(self, ctx: Context, customer: Customer) -> dict[str, Any]:
             return {"name": customer.name}
 
+    class ReadProbe(Action):
+        """Say whether the transaction is read-only (PostgreSQL), then write if asked: refused."""
+
+        policy = "orders.list"
+        mutates = False
+        tool = True
+
+        async def handle(self, ctx: Context, write: str = "") -> dict[str, str | None]:
+            postgres = ctx.session.get_bind().dialect.name == "postgresql"
+            state = (await ctx.session.execute(text("SHOW transaction_read_only"))).scalar_one() if postgres else None
+            if write:
+                await ctx.session.execute(text(write))
+            return {"read_only": state}
+
     @on("note.saved")
     async def count_audited(_: Any) -> None:
         async with context(actor=SYSTEM, org=None):
             probe.events.append(len(await AuditEntry.where(action="jot_note").get()))  # committed and audited by now
 
-    del WhoAmI, PublicWho, AddCustomer, OddWrite, JotNote, StallTool, PeekCustomer, count_audited
+    del WhoAmI, PublicWho, AddCustomer, OddWrite, JotNote, StallTool, PeekCustomer, ReadProbe, count_audited
 
 
 @pytest.fixture
@@ -732,3 +747,40 @@ async def test_another_organizations_record_is_not_found(shop: Bast, world: Worl
     assert error(other)["code"] == "not_found"
     assert "theirs" not in orjson.dumps(error(other)).decode()
     assert error(claimed)["code"] == "forbidden"  # not a member of the other organization
+
+
+POSTGRES = os.environ.get("TEST_DATABASE_URL", "").startswith("postgresql")
+
+
+async def test_a_read_only_tool_runs_read_only_with_no_extra_statement(shop: Bast, world: World) -> None:
+    """The MCP door asks for a read-only request session: the caller lookup begins the transaction
+    read-only (PostgreSQL), so no `SET TRANSACTION` is sent."""
+    sent: list[str] = []
+
+    def record(conn: Any, cursor: Any, statement: str, *args: Any) -> None:
+        sent.append(statement)
+
+    engine = shop.database.engine.sync_engine
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        result = await call_tool("read_probe", {}, Headers(member(world)), shop.settings)
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+    assert body(result) == {"read_only": "on" if POSTGRES else None}
+    assert not [statement for statement in sent if "SET TRANSACTION" in statement.upper()]
+
+
+@pytest.mark.parametrize(
+    "write",
+    [
+        "WITH x AS (SELECT 1) INSERT INTO customers (name, email) SELECT 'X', 'x@x.io' FROM x",
+        *(["SELECT nextval(pg_get_serial_sequence('customers', 'id'))"] if POSTGRES else []),
+    ],
+)
+async def test_a_read_only_tool_that_writes_is_refused_and_audited(shop: Bast, world: World, write: str) -> None:
+    refused = await call_tool("read_probe", {"write": write}, Headers(member(world)), shop.settings)
+    assert refused.is_error is True
+    after = await call_tool("add_customer", {"name": "Ada"}, Headers(member(world)), shop.settings)
+    assert body(after)["name"] == "Ada"
+    [entry] = await entries("read_probe")
+    assert (entry.outcome, entry.error) == ("failed", "ConfigurationError")

@@ -131,6 +131,7 @@ DIALECT_READS = [
     ("mssql", "SELECT [drop] FROM t"),
     ("mssql", "SELECT CASE WHEN a = 1 THEN 'x' ELSE 'y' END FROM t"),
     ("postgresql", "SELECT 1 /**/ FROM t"),
+    ("postgresql", "SELECT key, share FROM settings ORDER BY key, share"),
     ("postgresql", 'SELECT "SET_CONFIG" FROM t'),  # a column: quoted, case counts
     ("mssql", "SELECT [a]]b; delete] FROM t"),
     ("mssql", "SELECT 'C:\\' AS p FROM t"),
@@ -168,6 +169,8 @@ DIALECT_WRITES = [
     # Built-ins that run SQL given as a string: the string is never read.
     ("postgresql", "SELECT query_to_xml('SELECT set_config(''x.y'',''1'',false)', true, false, '')"),
     ("postgresql", "SELECT * FROM ts_stat('SELECT to_tsvector(''x'')')"),
+    ("postgresql", "SELECT pg_notify('channel', 'payload')"),
+    ("postgresql", "SELECT set_config('app.org', '1', true)"),  # accepted: the third argument is not read
     # Session state that outlives the transaction (a pooled connection's next user gets it):
     ("postgresql", "SELECT set_config('default_transaction_read_only', 'on', false)"),
     ("postgresql", "SELECT pg_advisory_lock(1)"),
@@ -491,7 +494,6 @@ async def test_a_read_only_context_cannot_end_its_own_transaction(countries: str
         async with _read_only() as ctx:
             conn = await ctx.session.connection()
             await conn.exec_driver_sql(escape)
-
 
 
 async def test_a_long_expanded_in_list_is_read_by_its_compiled_shape(

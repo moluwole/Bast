@@ -1,0 +1,196 @@
+"""The in-app notifications API (the `notifications` feature): the list, the unread count, mark one read and
+mark all read, served over REST (`POST /api/notifications...`) and GraphQL (`notifications`,
+`notificationsUnreadCount`, `markNotificationRead`, `markAllNotificationsRead`). Not MCP tools.
+
+Only a user has notifications: the policy "notifications.own" refuses every other actor. A user sees their
+own rows. With `organizations` on, a request also sees only the rows of the organization it acts in and the
+personal ones (sent outside any organization); a request acting in no organization sees only the personal
+ones. A row outside that set is `NotFound`, the same as a missing id. The model is global, so these filters
+are ours (the tenancy checks do not apply), and they are written once, in `_visible`.
+"""
+
+from datetime import datetime
+from typing import Annotated, Any, Final, cast
+
+from pydantic import BaseModel, Field
+from sqlalchemy import ColumnElement, CursorResult, Select, and_, func, or_, select, update
+
+from bast._context import Actor, Context
+from bast.actions import Action
+from bast.auth.actions import utcnow
+from bast.errors import NotFound
+from bast.hooks import get_hooks
+from bast.notifications.models import InAppNotification
+from bast.policies import register_builtin
+
+NOTIFICATIONS_READ: Final = "bast.notifications.read"
+"""The event emitted, after commit, when marking read changed something. Its payload is
+`{"user_id": int, "organization_id": int | None, "ids": [int]}` for one notification and
+`{"user_id": int, "organization_id": int | None, "all": True}` for all of them: ids only, never content."""
+
+
+def _own(actor: Actor, record: Any | None = None) -> bool:
+    return actor.type == "user"
+
+
+register_builtin("notifications.own", _own)
+
+
+class NotificationOut(BaseModel):
+    """One notification as its owner sees it."""
+
+    id: int
+    kind: str
+    title: str
+    body: str | None
+    data: dict[str, Any]
+    read: bool
+    read_at: datetime | None
+    created_at: datetime
+
+
+class NotificationPage(BaseModel):
+    """A page of notifications, newest first, and the cursor (`before`) of the next page (None at the end)."""
+
+    items: list[NotificationOut]
+    next_before: int | None
+
+
+class UnreadCount(BaseModel):
+    """How many unread notifications the caller has."""
+
+    count: int
+
+
+class MarkedRead(BaseModel):
+    """How many notifications marking all read changed."""
+
+    updated: int
+
+
+def _user_id(ctx: Context) -> int:
+    return int(cast(str, ctx.actor.id))
+
+
+def _visible(ctx: Context) -> list[ColumnElement[bool]]:
+    """The conditions selecting the rows the caller may see (all of the caller's own, narrowed by organization)."""
+    table = InAppNotification.__table__
+    conditions: list[ColumnElement[bool]] = [table.c.user_id == _user_id(ctx)]
+    if "organizations" in get_hooks().features:
+        personal = table.c.organization_id.is_(None)
+        if ctx.organization_id is None:
+            conditions.append(personal)
+        else:
+            conditions.append(or_(table.c.organization_id == ctx.organization_id, personal))
+    return conditions
+
+
+def _select(ctx: Context, *extra: ColumnElement[bool]) -> Select[Any]:
+    table = InAppNotification.__table__
+    return select(table).where(and_(*_visible(ctx), *extra))
+
+
+def _present(row: Any) -> NotificationOut:
+    return NotificationOut(
+        id=row["id"],
+        kind=row["kind"],
+        title=row["title"],
+        body=row["body"],
+        data=row["data"],
+        read=row["read_at"] is not None,
+        read_at=row["read_at"],
+        created_at=row["created_at"],
+    )
+
+
+class ListNotifications(Action):
+    """List the caller's notifications, newest first: `unread_only` hides the read ones, `limit` is the page
+    size (1 to 100) and `before` is the `next_before` of the previous page."""
+
+    name = "notifications"
+    policy = "notifications.own"
+    mutates = False
+    requires = ("notifications",)
+    path = "/notifications"
+
+    async def handle(
+        self,
+        ctx: Context,
+        unread_only: bool = False,
+        limit: Annotated[int, Field(ge=1, le=100)] = 20,
+        before: int | None = None,
+    ) -> NotificationPage:
+        table = InAppNotification.__table__
+        extra: list[ColumnElement[bool]] = []
+        if unread_only:
+            extra.append(table.c.read_at.is_(None))
+        if before is not None:
+            extra.append(table.c.id < before)
+        statement = _select(ctx, *extra).order_by(table.c.id.desc()).limit(limit + 1)
+        rows = list((await ctx.session.execute(statement)).mappings().all())
+        page = rows[:limit]
+        return NotificationPage(
+            items=[_present(row) for row in page], next_before=page[-1]["id"] if len(rows) > limit else None
+        )
+
+
+class UnreadNotificationCount(Action):
+    """Count the caller's unread notifications (the cheap call to poll)."""
+
+    name = "notifications_unread_count"
+    policy = "notifications.own"
+    mutates = False
+    requires = ("notifications",)
+    path = "/notifications/unread-count"
+
+    async def handle(self, ctx: Context) -> UnreadCount:
+        table = InAppNotification.__table__
+        statement = select(func.count()).select_from(table).where(and_(*_visible(ctx), table.c.read_at.is_(None)))
+        return UnreadCount(count=int((await ctx.session.execute(statement)).scalar_one()))
+
+
+class MarkNotificationRead(Action):
+    """Mark one of the caller's notifications read; one already read keeps the time it was first read."""
+
+    name = "mark_notification_read"
+    policy = "notifications.own"
+    requires = ("notifications",)
+    path = "/notifications/read"
+
+    async def handle(self, ctx: Context, notification_id: int) -> NotificationOut:
+        table = InAppNotification.__table__
+        found = (await ctx.session.execute(_select(ctx, table.c.id == notification_id))).mappings().first()
+        if found is None:
+            raise NotFound()
+        if found["read_at"] is None:
+            marked = await ctx.session.execute(
+                update(table)
+                .where(and_(*_visible(ctx), table.c.id == notification_id, table.c.read_at.is_(None)))
+                .values(read_at=utcnow())
+            )
+            if cast(CursorResult[Any], marked).rowcount:
+                ctx.emit(
+                    NOTIFICATIONS_READ,
+                    {"user_id": _user_id(ctx), "organization_id": ctx.organization_id, "ids": [notification_id]},
+                )
+            found = (await ctx.session.execute(_select(ctx, table.c.id == notification_id))).mappings().one()
+        return _present(found)
+
+
+class MarkAllNotificationsRead(Action):
+    """Mark all of the caller's unread notifications read, and say how many that was."""
+
+    name = "mark_all_notifications_read"
+    policy = "notifications.own"
+    requires = ("notifications",)
+    path = "/notifications/read-all"
+
+    async def handle(self, ctx: Context) -> MarkedRead:
+        table = InAppNotification.__table__
+        marked = await ctx.session.execute(
+            update(table).where(and_(*_visible(ctx), table.c.read_at.is_(None))).values(read_at=utcnow())
+        )
+        updated = cast(CursorResult[Any], marked).rowcount
+        if updated:
+            ctx.emit(NOTIFICATIONS_READ, {"user_id": _user_id(ctx), "organization_id": ctx.organization_id, "all": True})
+        return MarkedRead(updated=updated)

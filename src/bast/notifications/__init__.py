@@ -28,7 +28,9 @@ With the feature on, a notification defined in one of the app's modules that lis
 feature is off stops startup.
 """
 
+from bast.notifications import actions as actions  # registers the in-app API and its policy
 from bast.notifications import models as models
+from bast.notifications.actions import NOTIFICATIONS_READ
 from bast.notifications.notification import (
     Channel,
     InAppContent,
@@ -39,6 +41,7 @@ from bast.notifications.notification import (
 from bast.notifications.sending import NOTIFICATION_CREATED, notify
 
 __all__ = [
+    "NOTIFICATIONS_READ",
     "NOTIFICATION_CREATED",
     "Channel",
     "InAppContent",

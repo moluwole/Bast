@@ -273,7 +273,10 @@ class Order(Model):
         # cached = {"list": Cached(ttl=30)}        # or name the operations
 ```
 
-Only `list` and `get` can be cached, and each must be in `expose`. Writes to the model drop these entries
+Only `list` and `get` can be cached, and each must be in `expose`. **Caching `get` rarely pays.** The record
+is loaded for the policy before the cache is asked, so a hit on a `get` skips no database read, only the render
+of one record, and on Redis it costs a round trip. A `list` hit skips its query. Prefer
+`cached = {"list": Cached(ttl=30)}` unless your `get` renders something expensive. Writes to the model drop these entries
 without anything more: `orders` is a default tag.
 
 ### What a hit returns

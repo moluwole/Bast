@@ -58,8 +58,10 @@ MAX_TAG_LENGTH: Final = 200
 TAG_TTL: Final = 30 * 24 * 3600.0
 """Seconds a tag token is kept. When one expires a new one is made: the entries stamped with the old one
 become misses, never stale hits."""
+FIRST_POLL: Final = 0.005
+"""Seconds before the first look at an entry another process is computing (`remember` across processes)."""
 POLL_INTERVAL: Final = 0.05
-"""Seconds between looks at an entry another process is computing (`remember` across processes)."""
+"""The longest gap between those looks: they start at FIRST_POLL and double up to this."""
 OUTAGE_LOG_EVERY: Final = 60.0
 _MAGIC: Final = b"B1"
 
@@ -422,8 +424,10 @@ class CacheRuntime:
         """Poll for the entry another process is computing: its payload once it lands, None once the lock is
         gone (or held too long) without one."""
         deadline = time.monotonic() + self.lock_timeout
+        delay = FIRST_POLL
         while time.monotonic() < deadline:
-            await asyncio.sleep(POLL_INTERVAL)
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, POLL_INTERVAL)  # a fast computation is seen soon, a slow one polled gently
             values = await where.store.get_many([key, lock_key, *tag_keys])
             payload = self.payload_of(values[0], tag_keys, values[2:])
             if payload is not None:

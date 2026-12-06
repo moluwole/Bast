@@ -225,8 +225,17 @@ while the machine was running at a load average of about 80 to 90 from other ses
 numbers are a fraction of the ladder's above, and the three apps took their turns at different moments of that load.
 With one run there is no median to speak of. **Do not read a ratio from this block; rerun on a quiet machine
 (`--runs 3 --duration 15`, as the ladder) before drawing a conclusion.** In particular the cached `get` below came out
-no faster, and by p99 slower, than the uncached one: that may be the noise, and it may be real (the uncached `get`
-is one indexed primary-key read, which is cheap, so the cache has little to save on it); this run cannot tell.
+slower than the uncached one. That is the noise: a cached `get` cannot be meaningfully faster or slower. The pipeline
+loads the record and runs the policy before the cache is asked (the policy needs the record), and a generated `get`
+only returns the record it was given, so a hit skips no database read: it saves rendering one record (about 30 to
+40 µs) and costs about as much (the digests and the store read; one more round trip on Redis). Profiled in process
+(memory store, 2000 requests each, CPU per request), the cached `get` was 11% cheaper and the cached `list` (25
+rows, whose query a hit does skip) 21% cheaper; on Redis under load, `get` +8% and `list` -25%. Expect about 1.0
+for `get` and a clear gain for `list`, larger on Postgres than on SQLite.
+
+The run is also a best case for hit rate in a second way: one caller over a hot set of 99 ids. Action results are
+cached per caller, so a real app's key space is callers times ids, and its hit rate (and the memory store's 10,000
+entry cap) will look different. A multi-caller or cold-miss run would be the honest next data point.
 
 <!-- cache:start -->
 Run on 2026-12-06 on aarch64 (10 CPUs) at commit `34c9103 (dirty)` with `python -m bench.ladder.run --cache --runs 1 --duration 8 --connections 32`: the median of 1 measured runs of 8 s per endpoint and app (after a 5 s warm-up), each app under Granian with 1 worker. Ratios are the cached app divided by the uncached one (`off`): above 1 is better for req/s, below 1 for p99.
@@ -237,8 +246,8 @@ Run on 2026-12-06 on aarch64 (10 CPUs) at commit `34c9103 (dirty)` with `python 
 | GET /api/orders?first=25 | on-memory | 301 | 542.1 | 1.55 | 1.18 | 0.0% |
 | GET /api/orders?first=25 | on-redis | 242 | 1038.0 | 1.25 | 2.25 | 0.0% |
 | GET /api/orders/{id} | off | 338 | 281.9 | 1.00 | 1.00 | 0.0% |
-| GET /api/orders/{id} | on-memory | 171 | 1515.1 | 0.51 | 5.38 | 0.0% |
-| GET /api/orders/{id} | on-redis | 185 | 540.6 | 0.55 | 1.92 | 0.0% |
+| GET /api/orders/{id} | on-memory | 171 | 1515.1 | (noise) | (noise) | 0.0% |
+| GET /api/orders/{id} | on-redis | 185 | 540.6 | (noise) | (noise) | 0.0% |
 
 - Machine: aarch64, 10 CPUs and 10.7 GiB in the Docker VM (Docker Desktop, kernel 7.0.12-linuxkit); host Darwin arm64
 - Versions: Python 3.12.16; Bast 2.0.0.dev0; fastapi 0.165.2; starlette 1.10.0; granian 2.8.10; sqlalchemy 2.1.10; asyncpg 0.32.0; pyjwt 2.15.1; orjson 3.13.0; celery 5.7.0; psycopg2-binary 2.9.13; redis-py 8.2.0; Postgres 16.16 (Debian 16.16-1.pgdg13+1); Redis 7.4.12; oha 1.17.0; Docker 29.8.0

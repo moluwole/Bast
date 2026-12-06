@@ -236,3 +236,26 @@ async def test_a_value_too_big_to_cache_does_not_stall_another_process(redis_url
         await first.clear_all()
         await first.close()
         await second.close()
+
+
+async def test_a_waiter_looks_again_soon_then_backs_off(runtime: CacheRuntime, monkeypatch: pytest.MonkeyPatch):
+    """Another process's computation is often a few milliseconds: the first look comes after 5 ms, and the gaps
+    double up to POLL_INTERVAL, so a fast leader does not cost its waiters a 50 ms floor."""
+    from bast.cache import runtime as runtime_module
+    from bast.cache.runtime import Where
+
+    slept: list[float] = []
+    real_sleep = asyncio.sleep
+
+    async def recording(delay: float) -> None:
+        slept.append(delay)
+        await real_sleep(0)
+
+    monkeypatch.setattr(runtime_module.asyncio, "sleep", recording)
+    store = runtime.stores["main"]
+    await store.add("l:k", b"someone", ttl=60)  # held by another process that never finishes
+    where = Where("main", store, "o:1:", "1")
+    monkeypatch.setattr(runtime, "lock_timeout", 0.3)
+    await runtime._wait(where, "k", [], "l:k")  # pyright: ignore[reportPrivateUsage]
+    assert slept[:5] == [0.005, 0.01, 0.02, 0.04, runtime_module.POLL_INTERVAL]
+    assert max(slept) == runtime_module.POLL_INTERVAL

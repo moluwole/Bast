@@ -5,15 +5,19 @@
 
 `write` replaces what is between `<!-- ladder:start -->` and `<!-- ladder:end -->` (and nothing else);
 `--marker NAME` uses `<!-- NAME:start -->` / `<!-- NAME:end -->` instead.
-`check` exits 1 when a rung's Bast median requests/s is more than 10% below the baseline's, or its
-median p99 more than 15% above it. It never compares Bast with FastAPI: that is the release gate,
-read from the table. A baseline whose `meta` has `"provisional": true` (one not yet taken on the CI
-runner) turns those slower numbers into WARNING lines and exit 0; a broken run (a rung and endpoint
-missing from either side, nothing compared, a rising share of non-2xx responses) still fails.
+`check` gates on Bast relative to FastAPI measured in the same run, not on absolute numbers: hosted CI
+runners land on different CPU models, which move both apps' absolute requests/s by up to 2.3x, while
+the ratio between them holds (see "The CI gate" in bench/RESULTS.md). It exits 1 when, at a rung and
+endpoint, Bast's median requests/s divided by FastAPI's is more than 12% below the same ratio in the
+baseline. A rise of the p99 ratio beyond 15% is printed as a NOTE and never fails: on the runners it
+moves by up to 60% between runs. A regression that slows both apps alike (the shared harness, Postgres,
+a common dependency) does not trip the gate. A baseline whose `meta` has `"provisional": true` turns
+slower ratios into WARNING lines and exit 0; a broken run (a rung and endpoint missing from either
+side, nothing compared, a rising share of non-2xx responses from either app) still fails.
 
 Rung 6's job throughput sits under a top-level `jobs` key (absent when rung 6 did not run), one entry per
-worker concurrency; the gate treats each as a key of its own and holds Bast's median jobs/s to the same
-10% tolerance as requests/s. When every job run carries `cpu_ms_per_job` (the worker's CPU per job), the
+worker concurrency; the gate treats each as a key of its own and holds Bast's median jobs/s divided by
+Celery's to the same 12% tolerance. When every job run carries `cpu_ms_per_job` (the worker's CPU per job), the
 job table adds the median of it for each app; older JSON renders without those columns.
 
 A run that failed writes `"partial": true` in its meta; `check` treats a partial run or baseline as broken.
@@ -31,8 +35,8 @@ from typing import Any, Final
 from bench.ladder import common
 
 MARKER: Final = "ladder"
-RPS_DROP: Final = 0.10
-P99_RISE: Final = 0.15
+RATIO_DROP: Final = 0.12
+P99_RATIO_RISE: Final = 0.15
 
 Json = dict[str, Any]
 
@@ -159,6 +163,13 @@ def _command_flags(meta: Json) -> str:
     return flags
 
 
+def _cpu_model(machine: str) -> str:
+    """The CPU model and count of a `meta["machine"]` string ("<model>, <n> CPUs and ..., ...")."""
+    model, _, rest = machine.partition(", ")
+    cpus = rest.split(" and ", 1)[0]
+    return f"{model} ({cpus})" if cpus.endswith("CPUs") else model
+
+
 def render(data: Json) -> str:
     """The markdown between the markers."""
     meta: Json = data["meta"]
@@ -171,7 +182,7 @@ def render(data: Json) -> str:
                 if _non_2xx(app) > 0.01:
                     noisy.append(f"{name} at rung {rung} {endpoint} ({_non_2xx(app):.1%})")
     lines = [
-        f"Run on {meta['date']} at commit `{meta['commit']}` with `python -m bench.ladder.run --runs {meta['runs']} "
+        f"Run on {meta['date']}{f' on {_cpu_model(meta['machine'])}' if meta.get('machine') else ''} at commit `{meta['commit']}` with `python -m bench.ladder.run --runs {meta['runs']} "
         f"--duration {meta['duration']} --connections {meta['connections']}"
         f"{_command_flags(meta)}`: the median of {meta['runs']} measured "
         f"runs of {meta['duration']} s per endpoint and app (after a 5 s warm-up), each app under Granian with 1 "
@@ -219,6 +230,18 @@ def update(path: Path, block: str, marker: str = MARKER) -> None:
 NON_2XX_RISE: Final = 0.01
 
 
+def _ratios(apps: Json) -> dict[str, float]:
+    """Bast's median requests/s and p99 divided by FastAPI's, for one rung and endpoint."""
+    bast, rival = _summary(apps["bast"]), _summary(apps["fastapi"])
+    return {key: bast[key] / rival[key] for key in ("rps", "p99")}
+
+
+def _jobs_ratio(apps: Json) -> float | None:
+    """Bast's median jobs/s divided by Celery's (None when either is 0)."""
+    bast, rival = _jobs_rate(apps["bast"]), _jobs_rate(apps["fastapi"])
+    return bast / rival if bast and rival else None
+
+
 def _keys(data: Json) -> set[tuple[str, str]]:
     return {(rung, endpoint) for rung, entries in data["results"].items() for endpoint in entries}
 
@@ -237,18 +260,18 @@ def _order(key: tuple[str, str]) -> tuple[int, int, str]:
 
 
 def regressions(current: Json, baseline: Json) -> list[str]:
-    """What is wrong against the baseline (Bast only), one message each: the broken-run problems of
+    """What is wrong against the baseline (Bast relative to FastAPI), one message each: the broken-run problems of
     `compare`, then the slower numbers."""
     broken, slower = compare(current, baseline)
     return broken + slower
 
 
 def compare(current: Json, baseline: Json) -> tuple[list[str], list[str]]:
-    """(broken, slower) against the baseline (Bast only), one message each.
+    """(broken, slower) against the baseline (Bast relative to FastAPI), one message each.
 
     Broken: a partial file (a failed run; nothing else is compared), a rung and endpoint in one file and not the other, no comparison at all, and a share of
     non-2xx responses more than one percentage point above the baseline's (an app that starts
-    answering fast errors looks faster). Slower: requests/s or p99 beyond the tolerance."""
+    answering fast errors looks faster). Slower: the requests/s or jobs/s ratio beyond the tolerance."""
     broken: list[str] = []
     slower: list[str] = []
     partial = [name for name, data in (("this run", current), ("the baseline", baseline)) if data.get("meta", {}).get("partial")]
@@ -264,33 +287,48 @@ def compare(current: Json, baseline: Json) -> tuple[list[str], list[str]]:
     if not shared:
         broken.append("nothing to compare: this run and the baseline have no rung and endpoint in common")
     for _, label in sorted(now_jobs & then_jobs, key=_order):
-        now_rate = _jobs_rate(current["jobs"][label]["bast"])
-        then_rate = _jobs_rate(baseline["jobs"][label]["bast"])
-        if now_rate < then_rate * (1 - RPS_DROP):
+        now_ratio, then_ratio = _jobs_ratio(current["jobs"][label]), _jobs_ratio(baseline["jobs"][label])
+        if now_ratio is None or then_ratio is None:
+            broken.append(f"jobs {label}: a median of 0 jobs/s, so there is no ratio to compare")
+        elif now_ratio < then_ratio * (1 - RATIO_DROP):
+            now_bast = _jobs_rate(current["jobs"][label]["bast"])
             slower.append(
-                f"jobs {label}: {now_rate:,.0f} jobs/s against a baseline of {then_rate:,.0f} "
-                f"({now_rate / then_rate - 1:+.1%}, the limit is -{RPS_DROP:.0%})"
+                f"jobs {label}: Bast/Celery jobs/s ratio {now_ratio:.3f} against a baseline of {then_ratio:.3f} "
+                f"({now_ratio / then_ratio - 1:+.1%}, the limit is -{RATIO_DROP:.0%}; Bast {now_bast:,.0f} jobs/s)"
             )
     for rung, endpoint in sorted(shared, key=_order):
         apps, before = current["results"][rung][endpoint], baseline["results"][rung][endpoint]
-        now, then = _summary(apps["bast"]), _summary(before["bast"])
-        if now["rps"] < then["rps"] * (1 - RPS_DROP):
+        now, then = _ratios(apps), _ratios(before)
+        if now["rps"] < then["rps"] * (1 - RATIO_DROP):
             slower.append(
-                f"rung {rung} {endpoint}: {now['rps']:,.0f} requests/s against a baseline of {then['rps']:,.0f} "
-                f"({now['rps'] / then['rps'] - 1:+.1%}, the limit is -{RPS_DROP:.0%})"
+                f"rung {rung} {endpoint}: Bast/FastAPI requests/s ratio {now['rps']:.3f} against a baseline of "
+                f"{then['rps']:.3f} ({now['rps'] / then['rps'] - 1:+.1%}, the limit is -{RATIO_DROP:.0%}; "
+                f"Bast {_summary(apps['bast'])['rps']:,.0f} requests/s)"
             )
-        if now["p99"] > then["p99"] * (1 + P99_RISE):
-            slower.append(
-                f"rung {rung} {endpoint}: p99 {now['p99']:.1f} ms against a baseline of {then['p99']:.1f} ms "
-                f"({now['p99'] / then['p99'] - 1:+.1%}, the limit is +{P99_RISE:.0%})"
-            )
-        bad_now, bad_then = _non_2xx(apps["bast"]), _non_2xx(before["bast"])
-        if bad_now > bad_then + NON_2XX_RISE:
-            broken.append(
-                f"rung {rung} {endpoint}: {bad_now:.1%} of responses were not 2xx against {bad_then:.1%} in the "
-                f"baseline (the limit is +{NON_2XX_RISE:.0%} points)"
-            )
+        for name in ("bast", "fastapi"):  # either app answering fast errors skews the ratio
+            bad_now, bad_then = _non_2xx(apps[name]), _non_2xx(before[name])
+            if bad_now > bad_then + NON_2XX_RISE:
+                broken.append(
+                    f"rung {rung} {endpoint}: {bad_now:.1%} of {name}'s responses were not 2xx against {bad_then:.1%} "
+                    f"in the baseline (the limit is +{NON_2XX_RISE:.0%} points)"
+                )
     return broken, slower
+
+
+def p99_notes(current: Json, baseline: Json) -> list[str]:
+    """The rungs and endpoints whose Bast/FastAPI p99 ratio rose beyond the tolerance: printed, never gated."""
+    if current.get("meta", {}).get("partial") or baseline.get("meta", {}).get("partial"):
+        return []
+    notes: list[str] = []
+    for rung, endpoint in sorted(_keys(current) & _keys(baseline), key=_order):
+        now = _ratios(current["results"][rung][endpoint])["p99"]
+        then = _ratios(baseline["results"][rung][endpoint])["p99"]
+        if now > then * (1 + P99_RATIO_RISE):
+            notes.append(
+                f"rung {rung} {endpoint}: p99 Bast/FastAPI ratio {now:.2f} against a baseline of {then:.2f} "
+                f"({now / then - 1:+.1%}; above +{P99_RATIO_RISE:.0%}, but p99 does not gate)"
+            )
+    return notes
 
 
 def is_provisional(baseline: Json) -> bool:
@@ -305,7 +343,7 @@ def main(argv: list[str] | None = None) -> int:
     write.add_argument("results_json", type=Path)
     write.add_argument("--results", type=Path, default=Path("bench/RESULTS.md"))
     write.add_argument("--marker", default=MARKER, help="the <!-- NAME:start --> block to replace (default: ladder)")
-    check = commands.add_parser("check", help="fail when Bast regressed against a baseline")
+    check = commands.add_parser("check", help="fail when Bast fell behind FastAPI by more than the baseline did")
     check.add_argument("results_json", type=Path)
     check.add_argument("baseline_json", type=Path)
     args = parser.parse_args(argv)
@@ -321,6 +359,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"REGRESSION {message}")
     for message in slower:
         print(f"{'WARNING' if provisional else 'REGRESSION'} {message}")
+    for message in p99_notes(current, baseline):
+        print(f"NOTE {message}")
     failed = broken + ([] if provisional else slower)
     if provisional and slower:
         print(

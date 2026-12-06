@@ -5,6 +5,7 @@ parked "denied" (5)."""
 
 import logging
 import sys
+import types
 
 import pytest
 
@@ -12,7 +13,8 @@ from bast._context import Actor, context
 from bast.actions import registry
 from bast.actors import ActorRef
 from bast.auth import User, hash_password
-from bast.events import on
+from bast.errors import ConfigurationError
+from bast.events import on, queued_handlers
 from bast.jobs import run_pending
 from bast.jobs.envelope import JobStatus, verify
 from bast.jobs.runtime import runtime
@@ -289,3 +291,79 @@ async def test_event_raised_inside_a_job_is_queued_after_that_job_commits(build:
     assert await run_pending(queues=EVENTS) == 1
     [ran] = shop().runs
     assert (ran.job, ran.actor, ran.inputs) == ("remember_note", ada, {"payload": {"label": "from a job"}})
+
+
+async def unencodable(actor: Actor, email: str, depth: int) -> None:
+    spec = registry["announce_unencodable"]
+    await run_action(spec, {"email": email, "depth": depth}, actor=actor, organization_id=None, via="internal")
+
+
+async def user_exists(email: str) -> bool:
+    async with context(actor=SYSTEM, org=None):
+        return await User.where(email=email).first() is not None
+
+
+@pytest.mark.parametrize("depth", [pytest.param(300, id="300 levels deep"), pytest.param(0, id="infinity")])
+async def test_unencodable_payload_fails_the_action_and_queues_nothing(build: Build, depth: int) -> None:
+    """Review Focus 2, with jobs: refused at emit, so the action fails and rolls back. 300 levels is past
+    MAX_PAYLOAD_DEPTH but within what `json` can encode, and beyond what the job envelope could store."""
+    await build()
+    ada = await make_user("ada@x.io")
+    seen: list[object] = []
+
+    @on("shop.noted")
+    async def plain(payload: object) -> None:
+        seen.append(payload)
+
+    with pytest.raises(ConfigurationError, match="shop.noted"):
+        await unencodable(ada, "kept@x.io", depth)
+    assert not await user_exists("kept@x.io")
+    assert await queued() == []
+    assert seen == []
+    [entry] = await audit_entries(action="announce_unencodable")
+    assert (entry.outcome, entry.error) == ("failed", "ConfigurationError")
+
+
+async def test_queued_handler_that_emits_runs_plain_handlers_in_its_job_and_queues_the_next(build: Build) -> None:
+    await build()
+    ada = await make_user("ada@x.io")
+    seen: list[object] = []
+
+    @on("shop.noted")
+    async def plain(payload: object) -> None:
+        seen.append(payload)
+
+    await announce(ada, "passed on", event="shop.relayed")
+    [first] = await queued()
+    assert first.name == "event.shop.relayed.relay"
+    assert seen == []
+
+    assert await run_pending(queues=("relay",)) == 1  # the relay job only: it raises "shop.noted"
+    assert seen == [{"label": "passed on"}]  # the plain handler ran after the relay job committed
+    [second] = await queued()
+    assert (second.name, second.actor) == (NOTED, ActorRef(type="user", id=ada.id, organization_id=None))
+    assert second.inputs == {"payload": {"json": {"label": "passed on"}}}
+
+    assert await run_pending(queues=EVENTS) == 1
+    assert [(r.job, r.actor) for r in shop().runs] == [("relay", ada), ("remember_note", ada)]
+    entries = await audit_entries(via="job")
+    assert [(e.action, e.outcome) for e in entries] == [
+        ("event.shop.relayed.relay", "succeeded"),
+        (NOTED, "succeeded"),
+    ]
+
+
+def _handler_module(module_name: str) -> types.ModuleType:
+    """A module defining `async def same(ctx, payload)`, queued on "shop.clash"."""
+    module = types.ModuleType(module_name)
+    source = "from bast.events import on\n\n@on('shop.clash', queued=True)\nasync def same(ctx, payload):\n    pass\n"
+    exec(compile(source, f"<{module_name}>", "exec"), module.__dict__)
+    return module
+
+
+def test_default_job_names_colliding_across_modules_name_the_fix() -> None:
+    _handler_module("tests.generated.first")
+    with pytest.raises(ConfigurationError, match="job_name=") as refused:
+        _handler_module("tests.generated.second")
+    assert "event.shop.clash.same" in str(refused.value)
+    assert len(queued_handlers("shop.clash")) == 1

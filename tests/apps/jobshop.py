@@ -312,3 +312,24 @@ class AnnounceFromJob(Job):
         ctx.emit("shop.noted", {"label": label})
         if fail:
             raise RuntimeError("the job could not finish")
+
+
+@on("shop.relayed", queued=True, queue="relay")
+async def relay(ctx: Context, payload: Any) -> None:
+    """Raise "shop.noted" with the same payload, from inside this handler's own job."""
+    runs.append(Run("relay", ctx.actor, ctx.organization_id, ctx.via, {"payload": payload}))
+    ctx.emit("shop.noted", payload)
+
+
+class AnnounceUnencodable(Action):
+    """Save the user `email`, then raise "shop.noted" with a payload a queued handler cannot carry:
+    nested `depth` lists deep, or infinity when `depth` is 0."""
+
+    policy = "authenticated"
+
+    async def handle(self, ctx: Context, email: str, depth: int = 0) -> None:
+        await User(email=email, password_hash="x", name="Kept?", is_active=True).save()
+        payload: Any = float("inf") if depth == 0 else 1
+        for _ in range(depth):
+            payload = [payload]
+        ctx.emit("shop.noted", payload)

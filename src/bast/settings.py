@@ -184,6 +184,12 @@ class Settings(BaseSettings):
     """Response headers a page may read."""
     cors_max_age: int = Field(default=600, ge=0)
     """Seconds a browser may cache a preflight answer."""
+    csrf_protection: bool = True
+    """Refuse state-changing requests a browser marks cross-site (`CSRF_PROTECTION`); false: no guard. Rules:
+    `bast.csrf`."""
+    csrf_trusted_origins: CommaList = []
+    """Extra origins whose pages may send state-changing requests without credentials (`CSRF_TRUSTED_ORIGINS`),
+    in `CORS_ALLOWED_ORIGINS`'s syntax; a lone `*` is refused (set `CSRF_PROTECTION=false` instead)."""
 
     trusted_proxies: Annotated[str, AfterValidator(_trusted_proxies)] = ""
     """Reverse proxies whose `X-Forwarded-For` is believed (`TRUSTED_PROXIES`): comma-separated addresses or CIDR

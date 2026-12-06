@@ -17,6 +17,7 @@ from uuid import UUID
 
 from bast.errors import AUDITED_NAME_LENGTH
 from bast._context import Actor, current_context
+from bast._redaction import SENSITIVE_NAME
 from bast.database.session import write_session
 from bast.hooks import AuditRecord
 from bast.models.base import Model
@@ -27,10 +28,6 @@ if TYPE_CHECKING:
     from bast.organizations.models import Organization  # only with the `organizations` feature
 
 REDACTED: Final = "[redacted]"
-_SENSITIVE: Final = re.compile(
-    r"password|passwd|secret|token|authorization|api[_-]?key|credential|cookie|private[_-]?key|session",
-    re.IGNORECASE,
-)
 _ERROR_CLASS: Final = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$")
 _OUTCOMES: Final = ("succeeded", "denied", "failed")
 ERROR_LENGTH: Final = 200
@@ -90,7 +87,7 @@ def _clean(value: Any, seen: frozenset[int] = frozenset()) -> Any:
         out: dict[str, Any] = {}
         for key, item in value.items():  # pyright: ignore[reportUnknownVariableType]
             name = str(key)  # pyright: ignore[reportUnknownArgumentType]
-            out[name] = REDACTED if _SENSITIVE.search(name) else _clean(item, seen)
+            out[name] = REDACTED if SENSITIVE_NAME.search(name) else _clean(item, seen)
         return out
     if isinstance(value, list | tuple | set | frozenset):
         return [_clean(item, seen) for item in value]  # pyright: ignore[reportUnknownVariableType]

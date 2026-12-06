@@ -19,6 +19,14 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
 _logger = logging.getLogger("bast.cache")
+_finishing: "set[asyncio.Future[None]]" = set()
+"""Invalidations left to finish in the background after their caller's deadline passed (kept referenced)."""
+
+
+def _finished(future: "asyncio.Future[None]") -> None:
+    _finishing.discard(future)
+    if not future.cancelled() and future.exception() is not None:
+        _logger.error("Invalidating the cache after a commit failed; the commit stands", exc_info=future.exception())
 
 ActorType = Literal["user", "api_key", "agent", "system", "anonymous"]
 Via = Literal["rest", "graphql", "tool", "internal", "job"]
@@ -186,11 +194,17 @@ async def open_context(
     finally:
         _current.reset(token)
     if ctx.invalidates and hooks.cache is not None:
-        # Committed: whoever wrote reads their own write once this returns. Shielded, so a cancelled caller
-        # still invalidates what it committed. Nothing the cache does may fail what already committed, nor
-        # keep its events from going out: any error is logged.
+        # Committed: whoever wrote reads their own write once this returns. Nothing the cache does may fail what
+        # already committed, nor keep its events from going out: an error is logged, and a deadline or
+        # cancellation arriving meanwhile (a slow store) is absorbed while the invalidation finishes in the
+        # background. Re-raising it would report a committed action as failed, and a job would run it again.
+        invalidating = asyncio.ensure_future(hooks.cache.invalidate_written(ctx.invalidates))
         try:
-            await asyncio.shield(hooks.cache.invalidate_written(ctx.invalidates))
+            await asyncio.shield(invalidating)
+        except asyncio.CancelledError:
+            _finishing.add(invalidating)
+            invalidating.add_done_callback(_finished)
+            _logger.warning("The cache was still being invalidated when the caller's deadline passed; the commit stands")
         except Exception:
             _logger.exception("Invalidating the cache after a commit failed; the commit stands")
     if not defer_events:

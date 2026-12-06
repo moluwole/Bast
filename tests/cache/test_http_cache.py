@@ -124,3 +124,12 @@ async def test_each_page_of_a_cached_list_is_its_own_entry(client: httpx.AsyncCl
     refused = await client.get("/api/memos?first=0", headers=auth)
     assert refused.status_code == 422
     assert "etag" not in refused.headers
+
+
+def test_a_public_answer_still_varies_on_credentials():
+    """`public` lets shared caches keep it, but never hands an answer made for a signed-in caller to another."""
+    from bast.cache.http import vary
+
+    assert vary(Cached(ttl=60, public=True), "X-Organization") == "Authorization, X-API-Key"
+    assert vary(Cached(ttl=60), "X-Organization") == "Authorization, X-API-Key, X-Organization"
+    assert vary(None, "X-Tenant") == "Authorization, X-API-Key, X-Tenant"

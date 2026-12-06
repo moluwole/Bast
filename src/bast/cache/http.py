@@ -6,8 +6,9 @@ action ran first, policy included: a caller the policy now refuses gets the refu
 
 `Cache-Control` is `private, no-cache` (a browser may keep the answer but asks again each time, cheaply with
 the ETag), `private, max-age=N` with `Cached(http_max_age=N)`, and `public` only with `Cached(public=True)`,
-which the action may declare only when its policy is `"public"`. A private answer varies on the credentials
-and the organization header, so no shared cache serves one caller's answer to another.
+which the action may declare only when its policy is `"public"`. Every answer varies on the credentials, and
+a private one on the organization header too, so no shared cache serves an answer made for one signed-in
+caller to another: a public action's anonymous answer is the one entry shared.
 """
 
 import hashlib
@@ -43,12 +44,18 @@ def matches(if_none_match: str | None, etag: str) -> bool:
     return False
 
 
+def vary(cached: Cached | None, organization_header: str) -> str:
+    """The Vary header: the credentials always (a public action may still answer a signed-in caller its own
+    way), and the organization header unless the action is public (a public action runs in no organization)."""
+    if cached is not None and cached.public:
+        return ", ".join(_CREDENTIAL_HEADERS)
+    return ", ".join((*_CREDENTIAL_HEADERS, organization_header))
+
+
 def answer(request: Request, body: bytes, cached: Cached | None, settings: Settings) -> Response:
     """The 200 answer for `body` with its caching headers, or a 304 when the client holds it already."""
     etag = etag_of(body)
-    headers = {"ETag": etag, "Cache-Control": cache_control(cached)}
-    if cached is None or not cached.public:
-        headers["Vary"] = ", ".join((*_CREDENTIAL_HEADERS, settings.organization_header))
+    headers = {"ETag": etag, "Cache-Control": cache_control(cached), "Vary": vary(cached, settings.organization_header)}
     if matches(request.headers.get("if-none-match"), etag):
         return Response(status_code=304, headers=headers)
     return Response(body, status_code=200, headers=headers, media_type="application/json")

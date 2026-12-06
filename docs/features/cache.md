@@ -34,7 +34,7 @@ environment or .env`. Without the extra, it stops with the usual `needs: pip ins
 
 Set `APP_KEY` (at least 32 bytes). Bast puts a digest of an action's inputs into its cache key, and keys
 that digest with a key derived from `APP_KEY`. Without it the digest is unkeyed, the app logs a warning at
-start-up, and anyone who can read the store could check a guess against it.
+start-up, and anyone who can read the store could check a guess against it, a short secret input included.
 
 ## A basic example
 
@@ -164,7 +164,7 @@ rollback invalidates nothing.
 - A write to a global model, and an ORM bulk `insert`, `update` or `delete` statement (the organizations it
   touched are not known), drop the tag in every organization.
 - **Raw SQL is not seen.** Text you run with `text(...)` is not tied to a model. After it, invalidate by hand
-  (below).
+  (below). Neither are rows the database changes by itself: an `ON DELETE CASCADE`, or a trigger.
 
 ### Tags you add
 
@@ -253,6 +253,12 @@ without a `"public"` policy. Only a successful result is cached. An error never 
 The input is digested into the key, with every field as it was given: a field you hide from output, or a
 secret, still tells two calls apart. Only the keyed digest reaches the store.
 
+**Access decided inside `handle` is frozen for the TTL** unless every model it reads to decide is in `tags`.
+The policy runs on every call, but a filter your handler applies does not: if `documents.list` shows only the
+documents shared with the caller by reading `DocumentShare`, a deleted share bumps `document_shares`, not
+`documents`, and the caller keeps the cached list until the TTL. Name both:
+`Cached(ttl=300, tags=(Document, DocumentShare))`. Put access decisions in the policy where you can.
+
 ### Models: `Meta.cached`
 
 A model's generated `list` and `get` are cached with `Meta.cached`:
@@ -315,9 +321,9 @@ curl -si localhost:8000/api/orders -H "Authorization: Bearer $TOKEN" \
   asking for 30 seconds. `Cached(public=True)` makes it `public`, with `max-age` when `http_max_age` is set.
 - **`public` is a promise.** It is allowed only when the policy is `"public"`, and only you know whether the
   answer depends on who asks. Bast marks nothing else public.
-- **`Vary`** is `Authorization, X-API-Key` and the organization header (`X-Organization`, or your
-  `ORGANIZATION_HEADER`) on every answer that is not `public`, so a shared cache never serves one caller's
-  answer to another.
+- **`Vary`** is `Authorization, X-API-Key` on every answer, and the organization header (`X-Organization`, or
+  your `ORGANIZATION_HEADER`) too on every answer that is not `public`. A shared cache never serves an answer
+  made for one caller to another; for a `public` action, the anonymous answer is the one shared entry.
 - **The policy runs before a `304`.** The `ETag` is compared only after the action produced its body. A
   caller the policy now refuses gets the refusal.
 - **A `304`** has the `ETag`, `Cache-Control` and `Vary`, and no body.
@@ -332,6 +338,17 @@ The default store is named by `CACHE_STORE`.
 
 - `redis` uses `REDIS_URL`, and is shared by every process. Keys start with `CACHE_PREFIX` (`bast:cache:`).
 - `memory` keeps entries in the process. Use it for tests, development and one worker.
+
+**Give each app and environment its own prefix, or its own Redis database.** Keys in an organization's scope
+are `o:{organization}:k:{key}` under the prefix, so two apps (or staging and production) on one Redis with the
+default `CACHE_PREFIX` would read each other's values for organizations with the same id. Set `CACHE_PREFIX`
+(`myshop:prod:cache:`) or use another database number in the URL.
+
+**Bound its memory.** Every entry has a TTL, but an action is cached per caller and per input, and a value may
+be up to `CACHE_MAX_VALUE_BYTES`. `REDIS_URL` is shared with `jobs` and `rate_limits`, so a cache that fills
+Redis can fail job enqueues (`noeviction`) or get queued jobs evicted (`allkeys-*`). Give the cache its own
+Redis database or instance with `maxmemory` and `maxmemory-policy volatile-lru`: an evicted entry or tag token
+is only a miss.
 
 For more than one store, add `config/cache.py`:
 
@@ -365,7 +382,8 @@ The memory store works in **one process only**. Entries, and invalidations, are 
 two workers each have their own cache, and a write in one does not drop the other's entries. A cache that is
 wrong on one worker and right on another is worse than none, so do not use `memory` in a deployment with more
 than one process. It does not use a lock across processes either: `remember` there is single-flight within
-the process only.
+the process only. It is capped by entries (`CACHE_MEMORY_MAX_ENTRIES`), not bytes: 10,000 entries of up to
+`CACHE_MAX_VALUE_BYTES` each can hold a lot of memory, so lower one or the other for large values.
 
 ### When a store is in trouble
 
@@ -414,7 +432,10 @@ To test with a store that is the default in `config/cache.py`, override `bast_se
 ## Limits
 
 - **Reads only.** Mutating actions cannot be cached.
-- **Raw SQL is not seen** by automatic invalidation. Invalidate yourself.
+- **Raw SQL, cascades and triggers are not seen** by automatic invalidation. Invalidate yourself.
+- **Access a handler decides is frozen for the TTL** unless the models it reads to decide are in `tags`.
+- **A busy tenant model churns entries shared across organizations.** Any organization's write drops every
+  `across_organizations()` entry with that tag.
 - **Tags are per model and organization, not per row.** Saving one order drops every entry tagged `orders` in
   that organization.
 - **Values are JSON.** A value comes back in its JSON form, not as the Python object you stored (except an

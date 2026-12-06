@@ -148,3 +148,30 @@ async def test_decimal_is_fine_in_a_tagged_value():
     async with context(actor=SYSTEM, org=one):
         await cache.set("t", {"total": Decimal("1.10")}, ttl=60, tags=(Order,))
         assert await cache.get("t") == {"total": "1.10"}
+
+
+async def test_a_slow_invalidation_never_fails_a_committed_action_past_its_deadline():
+    """The deadline (or a cancellation) arriving while the cache is told about a commit does not turn the
+    committed action into a failure: it returns, and is audited once, as succeeded."""
+    import asyncio
+
+    from bast.audit import AuditEntry
+    from bast.cache.store import MemoryStore
+
+    class Slow(MemoryStore):
+        async def set_many(self, items: object, *, ttl: float) -> None:
+            await asyncio.sleep(2)
+
+    one = await make_org("one")
+    runtime = get_hooks().cache
+    assert runtime is not None
+    runtime.stores = {"memory": Slow()}  # pyright: ignore[reportAttributeAccessIssue]
+    country = await run_action(
+        registry["add_country"], {"name": "Peru", "code": "PE"}, actor=SYSTEM, organization_id=one, via="internal",
+        timeout=0.5,
+    )
+    assert country.code == "PE"
+    async with context(actor=SYSTEM, org=None):
+        assert await Country.query().count() == 1
+        entries = [e for e in await AuditEntry.query().get() if e.action == "add_country"]
+    assert [e.outcome for e in entries] == ["succeeded"]

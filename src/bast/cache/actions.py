@@ -20,13 +20,15 @@ The input digest covers every input field as it was given, a secret's clear valu
 dumps included (only its keyed digest reaches the store), so two calls share an entry only when their input
 is the same.
 
-Any other `render` runs the action uncached. Only a result is cached, never an error. A result typed to hold a
+Any other `render` runs the action uncached, and so does an action that audits its reads and returns a
+record it takes no record parameter for (its audit entry names the record, read from the result). Only a result is cached, never an error. A result typed to hold a
 secret runs uncached in the `value` form (its JSON masks the secret); any other result the cache cannot hold
 is answered uncached, with one warning per action; an entry that does not read
 back as the return type is a miss (logged), so the action is computed rather than failing.
 """
 
 import logging
+import types
 import typing
 from collections.abc import Awaitable, Callable
 from decimal import Decimal
@@ -94,7 +96,10 @@ def _input_part(value: Any) -> Any:
         return sorted((orjson.dumps(item, default=_input_part) for item in value))  # pyright: ignore[reportUnknownVariableType, reportUnknownArgumentType]
     if isinstance(value, bytes):
         return value.hex()
-    return to_jsonable(value)
+    try:
+        return to_jsonable(value)
+    except TypeError:  # a type JSON has no form for (a URL, a duration): its text, under its type's name
+        return {"type": f"{type(value).__module__}.{type(value).__qualname__}", "text": str(value)}
 
 
 def input_digest_source(validated: BaseModel) -> str:
@@ -152,8 +157,20 @@ FORM_JSON: Final = "json"
 FORM_VALUE: Final = "value"
 
 
+def _returns_a_record(spec: ActionSpec) -> bool:
+    """Whether the action returns a record itself (or None): its audit entry names it, from the result."""
+    output = spec.output_type
+    if is_model_class(output):
+        return True
+    if typing.get_origin(output) in (typing.Union, types.UnionType):  # `Order | None`; not a `Page[Order]`
+        return any(is_model_class(arg) for arg in typing.get_args(output))
+    return False
+
+
 def form_for(spec: ActionSpec, render: Callable[[Any], Any] | None) -> str | None:
     """Which form of the result to cache for this call, or None to run it uncached."""
+    if spec.audit_reads and not spec.record_params and _returns_a_record(spec):
+        return None  # the audit entry's record id comes from the result, which a hit does not have
     if render is dumps:
         return FORM_JSON
     if render is None and not holds_records(spec) and not holds_secrets(spec):

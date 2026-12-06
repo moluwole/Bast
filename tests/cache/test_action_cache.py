@@ -322,3 +322,35 @@ async def test_graphql_runs_a_cached_list_of_records_from_the_records(client: ht
     await add_memo(shop, org, "a")
     data = await graphql(client, "{ memos { items { title } } }", ada)
     assert data == {"memos": {"items": [{"title": "a"}]}}
+
+
+async def test_an_audited_read_returning_a_record_without_a_record_parameter_runs_uncached(shop: ModuleType):
+    """Its audit entry names the record it returned, which only the result itself says: caching it would lose it."""
+    import dataclasses
+
+    from bast.actions import registry as actions
+    from bast.cache.actions import FORM_JSON, form_for
+    from bast.serialization import dumps
+
+    listing = next(spec for spec in actions.values() if spec.cached is not None and spec.resource is shop.Memo)
+    stats = actions["memo_stats"]
+    returns_a_memo = dataclasses.replace(stats, output_type=shop.Memo)
+    assert form_for(returns_a_memo, dumps) == FORM_JSON
+    assert form_for(dataclasses.replace(returns_a_memo, audit_reads=True), dumps) is None
+    assert form_for(dataclasses.replace(listing, audit_reads=True), dumps) == FORM_JSON  # a Page: no record id
+
+
+def test_unusual_input_types_still_digest():
+    from datetime import timedelta
+
+    from pydantic import BaseModel, HttpUrl
+
+    from bast.cache.actions import input_digest_source
+
+    class Odd(BaseModel):
+        url: HttpUrl
+        wait: timedelta
+
+    one = input_digest_source(Odd(url=HttpUrl("https://a.example/x"), wait=timedelta(seconds=5)))
+    two = input_digest_source(Odd(url=HttpUrl("https://a.example/y"), wait=timedelta(seconds=5)))
+    assert one != two

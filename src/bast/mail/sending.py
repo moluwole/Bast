@@ -106,6 +106,18 @@ async def send(
         await _hand_over(outgoing)
 
 
+def check(to: str | Sequence[str], subject: str, body: str | None = None, *, html: str | None = None, mailer: str | None = None) -> None:
+    """Raise what `send` with these arguments would raise before emitting or queuing anything (`InvalidInput`
+    for a message that cannot be built, `ConfigurationError` for the feature off or an unknown mailer), and
+    do nothing else: for a caller that must know every message will be accepted before it writes anything."""
+    mailers = _installed()
+    try:
+        Message(to=(to,) if isinstance(to, str) else tuple(to), subject=subject, text=body, html=html)
+    except ValueError as error:
+        raise InvalidInput(str(error)) from None
+    mailers.get(mailers.default if mailer is None else mailer)
+
+
 async def deliver(message: Message, mailer: str | None) -> Sent:
     """Send `message` through the mailer `mailer` names (the default for None), from its resolved sender:
     the message's own, else the mailer's (a failover's members: each its own, see `FailoverTransport`). Raises a `MailError`; a `ConfigurationError` for an unknown

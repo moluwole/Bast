@@ -63,7 +63,12 @@ async def _notify(ctx: Context, wanted: list["User | int"], notification: Notifi
         raise ConfigurationError(f"{ctx.label} is read-only: it cannot send an in-app notification, which writes")
     users = await _users(wanted)
     rendered = [await _render(user, notification) for user in users]
-    from bast.mail.sending import send
+    from bast.mail.sending import check, send
+
+    if "mail" in notification.channels:
+        for item in rendered:  # every send below must be accepted: a refusal after a row was saved would leave it behind
+            if item.mail is not None:
+                check(item.user.email, item.mail.subject, item.mail.text, html=item.mail.html, mailer=item.mail.mailer)
 
     for item in rendered:
         if item.in_app is not None:
@@ -111,19 +116,21 @@ def _wanted(recipients: "User | int | Iterable[User | int]") -> list["User | int
     """The recipients as users and ids, repeats removed (first place kept), at most `MAX_RECIPIENTS`."""
     from bast.auth.models import User
 
-    items: list[Any] = [recipients] if isinstance(recipients, User | int) else list(recipients)
+    items: Iterable[Any] = [recipients] if isinstance(recipients, User | int) else recipients
     seen: set[int] = set()
     wanted: list[User | int] = []
     for item in items:
         if isinstance(item, bool) or not isinstance(item, User | int):
             raise InvalidInput("Recipients must be users or user ids")
         key = item if isinstance(item, int) else item.id
+        if key is None:  # pyright: ignore[reportUnnecessaryComparison]
+            raise InvalidInput("A recipient user must be saved first (it has no id)")
         if key in seen:
             continue
+        if len(wanted) == MAX_RECIPIENTS:  # the 1,001st distinct recipient: stop reading the rest
+            raise InvalidInput(f"A notification goes to at most {MAX_RECIPIENTS} recipients at a time")
         seen.add(key)
         wanted.append(item)
-        if len(wanted) > MAX_RECIPIENTS:
-            raise InvalidInput(f"A notification goes to at most {MAX_RECIPIENTS} recipients at a time")
     return wanted
 
 

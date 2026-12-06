@@ -115,7 +115,9 @@ async def test_notify_in_a_context_writes_rows_and_mails_after_commit(shop: Data
             during.append((len(transport.sent), len(ctx.pending_events)))
 
     await run(Go)
-    assert during == [(0, during[0][1])] and during[0][1] > 0  # nothing sent inside the action
+    [(sent_inside, events_inside)] = during
+    assert sent_inside == 0  # nothing sent inside the action
+    assert events_inside > 0  # the events are waiting for the commit
     found = await rows()
     assert [(row.user_id, row.kind, row.title, row.body, row.data) for row in found] == [
         (ada.id, "both", "Hi ada", "B", {"n": 1}),
@@ -299,3 +301,101 @@ async def test_mail_uses_the_mailer_the_content_names(shop: Database) -> None:
     assert default.sent == []
     [(message, _)] = other.sent
     assert message.html == "<p>x</p>"
+
+
+async def test_a_refused_mail_for_a_later_recipient_leaves_no_row_even_if_the_caller_commits(
+    shop: Database,
+) -> None:
+    transport = install_memory_mail()
+    ada, bob = await make_user("ada@example.com", "ada"), await make_user("bob@example.com", "bob")
+
+    class Picky(Notification):
+        channels = ("mail", "in_app")
+
+        def to_mail(self, user: User) -> MailContent:  # pyright: ignore[reportIncompatibleMethodOverride]
+            return MailContent(subject="S", text="T", mailer="nope" if user.name == "bob" else None)
+
+        def to_in_app(self, user: User) -> InAppContent:  # pyright: ignore[reportIncompatibleMethodOverride]
+            return InAppContent(title="Hi")
+
+    class Swallow(Action):
+        """Notify, catch the refusal and finish normally."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context) -> None:
+            with pytest.raises(ConfigurationError):
+                await notify([ada, bob], Picky())
+
+    await run(Swallow)
+    assert await rows() == []
+    assert transport.sent == []
+
+
+async def test_a_mail_that_cannot_be_built_leaves_no_row(shop: Database) -> None:
+    install_memory_mail()
+    ada = await make_user("ada@example.com", "ada")
+    broken = await make_user("not an address", "broken")
+
+    class Both2(Notification):
+        channels = ("mail", "in_app")
+
+        def to_mail(self, user: User) -> MailContent:  # pyright: ignore[reportIncompatibleMethodOverride]
+            return MailContent(subject="S", text="T")
+
+        def to_in_app(self, user: User) -> InAppContent:  # pyright: ignore[reportIncompatibleMethodOverride]
+            return InAppContent(title="Hi")
+
+    async with context(actor=SYSTEM, org=None):
+        with pytest.raises(InvalidInput):
+            await notify([ada, broken], Both2())
+    assert await rows() == []
+
+
+async def test_a_lazy_iterable_is_not_read_past_the_limit(shop: Database) -> None:
+    install_memory_mail()
+    read = 0
+
+    def endless() -> Any:
+        nonlocal read
+        n = 0
+        while True:
+            n += 1
+            read += 1
+            yield n
+
+    with pytest.raises(InvalidInput, match="at most 1000 recipients"):
+        await notify(endless(), InAppOnly())
+    assert read == 1001
+
+
+async def test_without_organizations_the_row_has_no_organization(shop: Database) -> None:
+    user = await make_user("a@example.com")
+    hooks.get_hooks().features = frozenset(("database", "auth", "notifications"))
+    async with context(actor=SYSTEM, org=None):
+        await notify(user, InAppOnly())
+    assert [row.organization_id for row in await rows()] == [None]
+
+
+async def test_a_mail_only_notification_is_allowed_in_a_read_only_context(shop: Database, kinds: Kinds) -> None:
+    transport = install_memory_mail()
+    user = await make_user("a@example.com")
+
+    class Look(Action):
+        """Mail from a read-only action."""
+
+        policy = "public"
+        mutates = False
+
+        async def handle(self, ctx: Context) -> None:
+            await notify(user, kinds.MailOnly())
+
+    await run(Look)
+    assert len(transport.sent) == 1
+    assert await rows() == []
+
+
+async def test_an_unsaved_user_is_invalid_input(shop: Database) -> None:
+    unsaved = User(email="u@example.com", password_hash="x", name="u")
+    with pytest.raises(InvalidInput, match="saved"):
+        await notify(unsaved, InAppOnly())

@@ -1,7 +1,7 @@
 """Jobs and the actions that queue them (tests/jobs/): what each run saw, kept in `runs`.
 
 It declares no models of its own (`TouchUser` takes the framework's `User`), so a test can evict it from `sys.modules` and build a fresh app:
-importing it again registers its policies, actions and jobs, with empty `runs` and `controls`.
+importing it again registers its policies, actions, jobs and queued event handlers, with empty `runs` and `controls`.
 """
 
 import asyncio
@@ -12,6 +12,7 @@ from bast import Action, Context, Job, policy
 from bast._context import Actor, Via
 from bast.auth import User
 from bast.errors import InvalidInput, NotFound, NotRetryable, PolicyDenied
+from bast.events import on
 
 
 @dataclass(frozen=True)
@@ -250,3 +251,64 @@ class StoreNote(Job):
         from bast.storage import disk
 
         await disk().put(f"notes/{label}.txt", label.encode())
+
+
+# --- queued event handlers (tests/jobs/test_durable_events.py) ----------------------------------
+
+
+@on("shop.noted", queued=True)
+async def remember_note(ctx: Context, payload: Any) -> None:
+    runs.append(Run("remember_note", ctx.actor, ctx.organization_id, ctx.via, {"payload": payload}))
+
+
+@on("shop.user_touched", queued=True)
+async def remember_user(ctx: Context, payload: User) -> None:
+    runs.append(Run("remember_user", ctx.actor, ctx.organization_id, ctx.via, {"user": payload.id}))
+
+
+@on("shop.paired", queued=True, backoff=0)
+async def steady(ctx: Context, payload: Any) -> None:
+    runs.append(Run("steady", ctx.actor, ctx.organization_id, ctx.via, {"payload": payload}))
+
+
+@on("shop.paired", queued=True, backoff=0)
+async def wobbly(ctx: Context, payload: Any) -> None:
+    """Fail while `controls.failures` is above zero."""
+    runs.append(Run("wobbly", ctx.actor, ctx.organization_id, ctx.via, {"payload": payload}))
+    if controls.failures > 0:
+        controls.failures -= 1
+        raise RuntimeError("the secret detail of a failure")
+
+
+class Announce(Action):
+    """Raise `event` (one of the shop's queued events) with `{"label": label}`, then fail if asked to."""
+
+    policy = "authenticated"
+
+    async def handle(self, ctx: Context, label: str, event: str = "shop.noted", fail: bool = False) -> str:
+        ctx.emit(event, {"label": label})
+        if fail:
+            raise RuntimeError("the announcement could not be made")
+        return label
+
+
+class AnnounceUser(Action):
+    """Raise "shop.user_touched" with the user `user_id`."""
+
+    policy = "authenticated"
+
+    async def handle(self, ctx: Context, user_id: int) -> int:
+        ctx.emit("shop.user_touched", await User.find_or_fail(user_id))
+        return user_id
+
+
+class AnnounceFromJob(Job):
+    """Raise "shop.noted" from inside a job, then fail if asked to."""
+
+    policy = "jobs.anyone"
+    retries = 0
+
+    async def handle(self, ctx: Context, label: str, fail: bool = False) -> None:
+        ctx.emit("shop.noted", {"label": label})
+        if fail:
+            raise RuntimeError("the job could not finish")

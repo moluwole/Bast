@@ -1,0 +1,214 @@
+"""Queued event handlers with the `jobs` feature on: each one queued as its own job once the emitting
+transaction commits, run as the emitter in the emitter's organization, with a model payload stored as
+its key and id only (Review Focus 1), a deleted record parked "failed" (3), a deactivated emitter
+parked "denied" (5)."""
+
+import logging
+
+import pytest
+
+from bast._context import Actor, context
+from bast.actions import registry
+from bast.actors import ActorRef
+from bast.auth import User, hash_password
+from bast.jobs import run_pending
+from bast.jobs.envelope import JobStatus, verify
+from bast.jobs.runtime import runtime
+from bast.organizations import Membership, Organization
+from bast.pipeline import run_action
+from tests.jobs.conftest import (
+    SYSTEM, Build, Clock, audit_entries, both_drivers, make_user, nothing_stored, queued, shop,
+)  # fmt: skip
+
+EVENTS = ("events",)
+NOTED = "event.shop.noted.remember_note"
+TOUCHED = "event.shop.user_touched.remember_user"
+
+
+async def status_of(job_id: str) -> JobStatus:
+    status = await runtime().driver.get_status(job_id)
+    assert status is not None
+    return status
+
+
+async def announce(
+    actor: Actor, label: str = "hello", *, organization_id: int | None = None, **inputs: object
+) -> object:
+    values = {"label": label, **inputs}
+    return await run_action(registry["announce"], values, actor=actor, organization_id=organization_id, via="internal")
+
+
+async def announce_user(actor: Actor, user_id: int) -> object:
+    spec = registry["announce_user"]
+    return await run_action(spec, {"user_id": user_id}, actor=actor, organization_id=None, via="internal")
+
+
+@both_drivers
+async def test_queued_handler_is_queued_only_after_commit_and_runs_as_the_emitter(build: Build) -> None:
+    await build()
+    ada = await make_user("ada@x.io")
+    assert await announce(ada) == "hello"
+
+    [envelope] = await queued()
+    assert (envelope.name, envelope.queue) == (NOTED, "events")
+    assert envelope.actor == ActorRef(type="user", id=ada.id, organization_id=None)
+    assert (envelope.max_retries, envelope.timeout) == (3, 300.0)
+    assert envelope.inputs == {"payload": {"json": {"label": "hello"}}}
+    assert verify(envelope)
+    assert shop().runs == []  # queued, not run
+
+    assert await run_pending(queues=EVENTS) == 1
+    [ran] = shop().runs
+    assert (ran.job, ran.actor, ran.organization_id, ran.via) == ("remember_note", ada, None, "job")
+    assert ran.inputs == {"payload": {"label": "hello"}}
+    entries = await audit_entries(via="job")
+    assert [(e.action, e.actor_id, e.outcome) for e in entries] == [(NOTED, ada.id, "succeeded")]
+    assert (await status_of(envelope.job_id)).state == "succeeded"
+
+
+@both_drivers
+async def test_rolled_back_action_queues_nothing(build: Build) -> None:
+    await build()
+    ada = await make_user("ada@x.io")
+    with pytest.raises(RuntimeError):
+        await announce(ada, fail=True)
+    assert await nothing_stored()
+    assert await run_pending(queues=EVENTS) == 0
+    assert shop().runs == []
+
+
+async def test_model_payload_envelope_holds_only_model_and_id(build: Build) -> None:
+    await build()
+    ada = await make_user("ada@x.io")
+    ada_id = int(ada.id or 0)
+    async with context(actor=SYSTEM, org=None):
+        password_hash = (await User.find(ada_id)).password_hash
+    await announce_user(ada, ada_id)
+
+    [envelope] = await queued()
+    assert envelope.name == TOUCHED
+    assert envelope.inputs == {"payload": {"model": "User", "id": ada_id}}
+    stored = envelope.to_json()
+    assert "password" not in stored and password_hash not in stored and "ada@x.io" not in stored
+
+    assert await run_pending(queues=EVENTS) == 1
+    [ran] = shop().runs
+    assert ran.inputs == {"user": ada_id}  # the handler got the reloaded User
+    status = await status_of(envelope.job_id)
+    assert status.state == "succeeded"
+    assert password_hash not in repr(status) and "ada@x.io" not in repr(status)
+    [entry] = await audit_entries(via="job")
+    assert entry.inputs == {"payload": {"model": "User", "id": ada_id}}
+    assert password_hash not in repr(entry.inputs)
+
+
+async def test_deleted_record_parks_not_found_without_calling_handler(build: Build, clock: Clock) -> None:
+    await build()
+    ada = await make_user("ada@x.io")
+    bob = await make_user("bob@x.io", roles=())
+    bob_id = int(bob.id or 0)
+    await announce_user(ada, bob_id)
+    async with context(actor=SYSTEM, org=None):
+        await (await User.find(bob_id)).delete()
+    [envelope] = await queued()
+
+    assert await run_pending(queues=EVENTS) == 1
+    clock.advance(3600)
+    assert await run_pending(queues=EVENTS) == 0  # not retried
+    status = await status_of(envelope.job_id)
+    assert (status.state, status.attempts, status.error) == ("failed", 1, "NotFound")
+    assert [s.id for s in await runtime().driver.parked()] == [envelope.job_id]
+    assert shop().runs == []
+
+
+async def test_failing_handler_retries_alone(build: Build, clock: Clock) -> None:
+    await build()
+    ada = await make_user("ada@x.io")
+    shop().controls.failures = 1
+    await announce(ada, "pair", event="shop.paired")
+    assert sorted(e.name for e in await queued()) == ["event.shop.paired.steady", "event.shop.paired.wobbly"]
+
+    assert await run_pending(queues=EVENTS) == 3  # both, then wobbly's retry (backoff 0: due at once)
+    assert [r.job for r in shop().runs] == ["steady", "wobbly", "wobbly"]
+    entries = await audit_entries(via="job")
+    assert [(e.action, e.outcome) for e in entries] == [
+        ("event.shop.paired.steady", "succeeded"),
+        ("event.shop.paired.wobbly", "failed"),
+        ("event.shop.paired.wobbly", "succeeded"),
+    ]
+
+
+async def test_deactivated_emitter_parks_denied(build: Build) -> None:
+    await build()
+    ada = await make_user("ada@x.io")
+    await announce(ada)
+    [envelope] = await queued()
+    async with context(actor=SYSTEM, org=None):
+        user = await User.find(int(ada.id or 0))
+        user.is_active = False
+        await user.save()
+
+    assert await run_pending(queues=EVENTS) == 1
+    status = await status_of(envelope.job_id)
+    assert (status.state, status.attempts, status.error) == ("denied", 1, "Unauthenticated")
+    assert shop().runs == []
+    assert await queued() == []
+
+
+async def test_handler_in_organization_runs_in_that_organization(build: Build) -> None:
+    await build(["database", "auth", "organizations", "audit", "jobs"])
+    async with context(actor=SYSTEM, org=None):
+        org = Organization(name="Acme", slug="acme")
+        await org.save()
+        user = User(email="ada@x.io", password_hash=hash_password("correct horse"), name="Ada", is_active=True)
+        await user.save()
+        await Membership(user_id=user.id, organization_id=org.id, role="editor").save()
+    ada = Actor(type="user", id=str(user.id), roles=frozenset({"editor"}))
+    await announce(ada, organization_id=org.id)
+
+    [envelope] = await queued()
+    assert envelope.organization_id == org.id
+    assert envelope.actor == ActorRef(type="user", id=ada.id, organization_id=org.id)
+    assert await run_pending(queues=EVENTS) == 1
+    [ran] = shop().runs
+    assert (ran.actor, ran.organization_id) == (ada, org.id)
+
+
+async def test_push_failure_is_logged_without_payload(
+    build: Build, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await build()
+    ada = await make_user("ada@x.io")
+
+    async def unreachable(envelope: object) -> bool:
+        raise ConnectionError("redis://user:secret@host is down")
+
+    monkeypatch.setattr(runtime(), "enqueue", unreachable)
+    with caplog.at_level(logging.DEBUG):
+        assert await announce(ada, "the-secret-label") == "the-secret-label"  # the action is unaffected
+
+    # Bast's own records (aiosqlite's DEBUG lines echo the audit row's SQL, which holds the action's inputs).
+    logged = "\n".join(r.getMessage() + (r.exc_text or "") for r in caplog.records if r.name.startswith("bast"))
+    assert f"Could not queue event handler job {NOTED} (id " in logged
+    assert "on queue 'events': ConnectionError" in logged
+    assert "the-secret-label" not in logged and "secret@host" not in logged
+    [entry] = await audit_entries(action="announce")
+    assert entry.outcome == "succeeded"
+
+
+async def test_event_raised_inside_a_job_is_queued_after_that_job_commits(build: Build) -> None:
+    await build()
+    ada = await make_user("ada@x.io")
+    await shop().AnnounceFromJob.dispatch(label="failed run", fail=True, actor=ada)
+    assert await run_pending() == 1  # the job fails (no retries) and rolls back: nothing queued
+    assert [e.name for e in await queued()] == []
+
+    await shop().AnnounceFromJob.dispatch(label="from a job", actor=ada)
+    [job] = await queued()
+    assert await run_pending() == 1
+    [envelope] = await queued()
+    assert envelope.job_id != job.job_id
+    assert (envelope.name, envelope.actor) == (NOTED, ActorRef(type="user", id=ada.id, organization_id=None))
+    assert await run_pending(queues=EVENTS) == 1
+    [ran] = shop().runs
+    assert (ran.job, ran.actor, ran.inputs) == ("remember_note", ada, {"payload": {"label": "from a job"}})

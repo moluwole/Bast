@@ -165,6 +165,8 @@ def deliveries(name: str, payload: Any, actor: "Actor", organization_id: int | N
 async def _deliver(delivery: Delivery) -> None:
     """Built-in handler of `QUEUED_EVENT`: hand the delivery to the job queue, or run it here.
 
+    With jobs the handler's job is queued as the emitter (`bast.jobs.events.enqueue_delivery`).
+
     Without jobs the handler runs in a context of its own as the emitter, in the emitter's organization,
     after the emitting transaction committed; a failure is logged (never the payload) and swallowed, as
     for a plain handler. Its writes are audited under the handler's job name.
@@ -173,7 +175,14 @@ async def _deliver(delivery: Delivery) -> None:
     from bast.hooks import get_hooks
 
     if get_hooks().jobs is not None:
-        raise NotImplementedError("queued handlers with jobs on arrive with bast.jobs.events.enqueue_delivery")
+        from bast.jobs.events import enqueue_delivery  # bast.jobs imports this module
+
+        try:
+            await enqueue_delivery(delivery)
+        except Exception:
+            label, event = delivery.handler.job_name, delivery.handler.event
+            logger.exception("Event handler %s could not be queued for %r", label, event)
+        return
     label = delivery.handler.job_name
     try:
         async with open_context(

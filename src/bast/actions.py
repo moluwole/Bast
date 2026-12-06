@@ -17,6 +17,7 @@ becomes a validated input field with its default. Input models forbid unknown fi
 
 from __future__ import annotations
 
+import ast
 import inspect
 import re
 import sys
@@ -303,9 +304,13 @@ def ensure_input_complete(spec: ActionSpec) -> None:
         )
         if isinstance(exc, PydanticUndefinedAnnotation):
             # A module is named only when it is certainly where the name is looked up: the culprit's
-            # own annotations name it. Through a type alias, an inherited field or a holder the search
-            # does not walk (a NamedTuple: the fallback to the input model), it is somewhere else.
-            if culprit is not model and exc.name is not None and _annotations_name(culprit, exc.name):
+            # annotations (a model's inherited ones too) name it. Through a type alias or a holder the
+            # search does not walk (a NamedTuple: the fallback to the input model), it is elsewhere.
+            try:
+                exact = culprit is not model and exc.name is not None and _annotations_name(culprit, exc.name)
+            except Exception:  # noqa: BLE001  (reading annotations runs code on 3.14: never hide the error)
+                exact = False
+            if exact:
                 hint = f"which cannot be resolved in module {culprit.__module__}: define or import it there, at module level"
             else:
                 hint = "which cannot be resolved: define or import it at module level where the annotation is written"
@@ -368,7 +373,10 @@ def _annotations_name(cls: type, name: str) -> bool:
 
 def _own_annotations(cls: type) -> dict[str, Any]:
     """`cls`'s own annotations, unevaluated: strings and `ForwardRef`s left as written (Python 3.14
-    no longer stores them in the class `__dict__`, PEP 649)."""
+    no longer stores them in the class `__dict__`, PEP 649).
+
+    On 3.14 this calls the class's `__annotate__`, running its annotation expressions again: keep it
+    on the startup-error path (the hint) only, never on a path every app or request takes."""
     if sys.version_info >= (3, 14):
         import annotationlib
 
@@ -377,13 +385,56 @@ def _own_annotations(cls: type) -> dict[str, Any]:
 
 
 def _names(annotation: Any, name: str, module: str) -> bool:
+    """Whether `annotation` refers to `name` as a class (not inside a type alias, a `Literal`'s
+    values or `Annotated` metadata)."""
     if isinstance(annotation, str):
-        return re.search(rf"\b{re.escape(name)}\b", annotation) is not None
+        return name in _referenced_names(annotation)
     if isinstance(annotation, typing.ForwardRef):
         # A TypedDict lists inherited keys too, their references marked with the parent's module.
         elsewhere = annotation.__forward_module__ not in (None, module)
         return not elsewhere and _names(annotation.__forward_arg__, name, module)
-    return any(_names(arg, name, module) for arg in get_args(annotation))
+    origin = get_origin(annotation)
+    if origin is Literal:
+        return False
+    args = get_args(annotation)
+    if origin is typing.Annotated:
+        args = args[:1]
+    return any(_names(arg, name, module) for arg in args)
+
+
+def _referenced_names(text: str) -> set[str]:
+    """The names a string annotation refers to: its `Name`s (an attribute chain's leading one), and
+    those of the string annotations nested in it; not a `Literal`'s values, call arguments (such as
+    `Field(description=...)`) or any other string. Nothing when it does not parse."""
+    try:
+        tree = ast.parse(text, mode="eval")
+    except Exception:  # noqa: BLE001  (SyntaxError, ValueError for a NUL, RecursionError)
+        return set()
+    found: set[str] = set()
+
+    def visit(node: ast.AST) -> None:
+        if isinstance(node, ast.Name):
+            found.add(node.id)
+        elif isinstance(node, ast.Attribute):
+            visit(node.value)
+        elif isinstance(node, ast.Subscript):
+            visit(node.value)
+            literal = (isinstance(node.value, ast.Name) and node.value.id == "Literal") or (
+                isinstance(node.value, ast.Attribute) and node.value.attr == "Literal"
+            )
+            if not literal:
+                visit(node.slice)
+        elif isinstance(node, ast.Call):
+            visit(node.func)
+        elif isinstance(node, ast.Constant):
+            if isinstance(node.value, str):
+                found.update(_referenced_names(node.value))
+        else:
+            for child in ast.iter_child_nodes(node):
+                visit(child)
+
+    visit(tree)
+    return found
 
 
 def _is_typeddict(cls: type) -> bool:

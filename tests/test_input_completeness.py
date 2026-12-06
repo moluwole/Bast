@@ -496,3 +496,66 @@ def test_an_inherited_field_names_the_subclass_module(monkeypatch: pytest.Monkey
         f"Action Act: Order refers to 'Ghost', which cannot be resolved in module {orders.__name__}: "
         "define or import it there"
     ) in message
+
+
+def test_a_literal_value_is_not_a_reference(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`"Literal['Ghost']"` names no class: the reference is the alias's, in another module."""
+    aliases = run_module(monkeypatch, HEADER + 'type Items = list["Ghost"]\n')
+    run_module(
+        monkeypatch,
+        HEADER
+        + "from typing import Literal\n"
+        + f"from {aliases.__name__} import Items\n\n\n"
+        + "class Order(BaseModel):\n    kind: \"Literal['Ghost']\" = \"Ghost\"\n    items: Items\n"
+        + ACTION_SOURCE.format(parameter="order: Order"),
+    )
+    with pytest.raises(ConfigurationError) as raised:
+        build()
+    message = str(raised.value)
+    assert f"Action Act: Order refers to 'Ghost', {NEUTRAL_HINT}" in message and "in module" not in message
+
+
+def test_a_call_argument_in_a_string_annotation_is_not_a_reference(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Under `from __future__ import annotations` every annotation is a string: the description's
+    words are not references, and the alias's `Ghost` is looked up in the alias's module."""
+    aliases = run_module(monkeypatch, HEADER + 'type Items = list["Ghost"]\n')
+    run_module(
+        monkeypatch,
+        "from __future__ import annotations\n\nfrom typing import Annotated\n"
+        + HEADER
+        + f"from {aliases.__name__} import Items\n\n\n"
+        + 'class Order(BaseModel):\n    items: Annotated[Items, Field(description="Ghost entries")]\n'
+        + ACTION_SOURCE.format(parameter="order: Order").split("\n\nclass Ghost", 1)[0],
+    )
+    with pytest.raises(ConfigurationError) as raised:
+        build()
+    message = str(raised.value)
+    assert f"Action Act: Order refers to 'Ghost', {NEUTRAL_HINT}" in message and "in module" not in message
+
+
+def test_a_nested_string_reference_is_still_found(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = run_module(
+        monkeypatch,
+        "from __future__ import annotations\n\n"
+        + HEADER
+        + "\nclass Order(BaseModel):\n    items: list['Ghost'] | None = None\n"
+        + ACTION_SOURCE.format(parameter="order: Order").split("\n\nclass Ghost", 1)[0],
+    )
+    with pytest.raises(ConfigurationError) as raised:
+        build()
+    assert f"Order refers to 'Ghost', which cannot be resolved in module {module.__name__}" in str(raised.value)
+
+
+def test_a_failure_reading_annotations_falls_back_to_the_neutral_hint(monkeypatch: pytest.MonkeyPatch) -> None:
+    """On Python 3.14 reading annotations runs their expressions, which can raise anything: the
+    startup error stays, with the hint that names no module."""
+    from bast import actions as bast_actions
+
+    def explode(cls: type) -> dict[str, Any]:
+        raise RuntimeError("annotate failed")
+
+    run_module(monkeypatch, HEADER + 'class Order(BaseModel):\n    customer: "Ghost"\n' + ACTION_SOURCE.format(parameter="order: Order").split("\n\nclass Ghost", 1)[0])
+    monkeypatch.setattr(bast_actions, "_own_annotations", explode)
+    with pytest.raises(ConfigurationError) as raised:
+        build()
+    assert str(raised.value) == f"Action Act: Order refers to 'Ghost', {NEUTRAL_HINT}"

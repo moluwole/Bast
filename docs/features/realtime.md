@@ -378,6 +378,10 @@ is kept: the door fails open on its own infrastructure, never on a refusal.
   client only if the proxy is listed in `TRUSTED_PROXIES` ([Rate limiting](rate-limiting.md#client-addresses-and-trusted-proxies));
   otherwise every anonymous client shares the proxy's address. An IPv6 client counts by its `/64`, as the rate
   limiter counts it.
+- **The waiting-for-`auth` caps stop one address, not one network.** A client holding many addresses (an
+  IPv6 `/56` is 256 `/64`s) can fill `REALTIME_MAX_PENDING` with sockets that never authenticate, and new
+  connections to that process are refused `429` until they time out (`REALTIME_AUTH_TIMEOUT`). Connections
+  already open are not affected. Limit the rate of new WebSocket connections per network at the proxy.
 - **There is no cap on all connections together.** Each holds a socket, so the process's open-file limit
   (`ulimit -n`) is the real ceiling: raise it on a server meant for many connections, and cap connections
   at the proxy.

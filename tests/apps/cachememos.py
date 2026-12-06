@@ -9,7 +9,7 @@ model, its policies and actions inside that test's registry snapshot.
 from decimal import Decimal
 from typing import Any
 
-from pydantic import BaseModel, SecretStr
+from pydantic import BaseModel, ConfigDict, SecretStr, computed_field
 
 from bast import Action, Context, Model, field, policy
 from bast._context import Actor
@@ -152,6 +152,47 @@ class MemoTotals(Action):
     async def handle(self, ctx: Context) -> Totals:
         _count("totals")
         return Totals(count=await Memo.query().count(), amount=Decimal("10.50"))
+
+
+class Shaped(BaseModel):
+    """Its JSON form does not validate back into it (a computed field, extra fields forbidden)."""
+
+    model_config = ConfigDict(extra="forbid")
+    x: int
+
+    @computed_field
+    @property
+    def doubled(self) -> int:
+        return self.x * 2
+
+
+class ShapedResult(Action):
+    """A typed result that cannot be rebuilt from its JSON: hits are computed instead, never a failure."""
+
+    policy = "memos.stats"
+    mutates = False
+    cached = Cached(ttl=60, tags=())
+
+    async def handle(self, ctx: Context) -> Shaped:
+        _count("shaped")
+        return Shaped(x=1)
+
+
+class Credentials(BaseModel):
+    user: str
+    token: SecretStr
+
+
+class IssueCredentials(Action):
+    """A result holding a secret: never stored, returned uncached."""
+
+    policy = "memos.stats"
+    mutates = False
+    cached = Cached(ttl=60, tags=())
+
+    async def handle(self, ctx: Context) -> Credentials:
+        _count("credentials")
+        return Credentials(user="ada", token=SecretStr("tok-secret-never-cached"))
 
 
 def create_app(settings: Settings | None = None) -> Bast:

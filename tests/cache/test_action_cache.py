@@ -272,6 +272,31 @@ async def test_a_typed_result_is_the_same_type_on_a_hit(shop: ModuleType):
         assert result.amount == Decimal("10.50")
 
 
+async def _run_twice(shop: ModuleType, name: str) -> list[Any]:
+    from bast._context import Actor
+    from bast.actions import registry as actions
+    from bast.pipeline import run_action
+
+    org, _ = await make_member("ada@x.io")
+    owner = Actor(type="user", id="1", roles=frozenset({"owner"}))
+    return [await run_action(actions[name], {}, actor=owner, organization_id=org, via="internal") for _ in range(2)]
+
+
+async def test_a_result_that_cannot_be_read_back_is_computed_not_failed(shop: ModuleType):
+    results = await _run_twice(shop, "shaped_result")
+    assert all(isinstance(result, shop.Shaped) and result.x == 1 for result in results)
+
+
+async def test_a_result_holding_a_secret_is_returned_uncached(shop: ModuleType):
+    results = await _run_twice(shop, "issue_credentials")
+    assert [result.token.get_secret_value() for result in results] == ["tok-secret-never-cached"] * 2
+    assert shop.CALLS["credentials"] == 2
+    runtime = get_hooks().cache
+    assert runtime is not None
+    stored = runtime.stores["memory"]._entries  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+    assert not any(b"tok-secret" in value for value, _ in stored.values())  # pyright: ignore[reportUnknownVariableType]
+
+
 # --- other doors -------------------------------------------------------------------------------------------
 
 

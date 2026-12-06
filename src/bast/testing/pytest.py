@@ -253,6 +253,8 @@ async def bast_app(
 
 
 async def _clear_cache() -> None:
+    """Empty the app's cache after a test. Belt and braces: each test's app builds new memory stores anyway, so a
+    cache whose hooks were already reset (nothing to clear) is fine."""
     from bast.hooks import get_hooks
 
     runtime = get_hooks().cache

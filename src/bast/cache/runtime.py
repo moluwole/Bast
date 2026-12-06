@@ -173,6 +173,16 @@ class CacheRuntime:
                 exc,
             )
 
+    def unreadable(self, store_name: str, exc: BaseException) -> None:
+        """Log an entry that did not decode (once a minute per store): it is a miss, computed again."""
+        if self._due(store_name, "decode"):
+            logger.warning(
+                "A cached value in store %r could not be read back (%s): it was computed instead. A result type "
+                "whose JSON form does not validate back into it (computed or excluded fields) is never a hit",
+                store_name,
+                type(exc).__name__,
+            )
+
     def invalidation_skipped(self, store_name: str, exc: BaseException) -> None:
         """Log an invalidation the store did not take, at error and apart from read misses (at most once a
         minute per store): the entries it should have dropped are served until their TTL."""
@@ -307,10 +317,11 @@ class CacheRuntime:
         key: str,
         tag_keys: Sequence[str],
         ttl: float,
-        produce: Callable[[], Awaitable[tuple[bytes, _T]]],
+        produce: Callable[[], Awaitable[tuple[bytes | None, _T]]],
         decode: Callable[[bytes], _T],
     ) -> _T:
-        """The entry's value, or `produce()`'s (payload, value), stored. One coroutine per process computes a
+        """The entry's value, or `produce()`'s (payload, value), stored (a payload None: returned, not stored).
+        An entry `decode` refuses is a miss (logged), never an error. One coroutine per process computes a
         missing entry while the others wait for it (if it fails or is cancelled, one of them takes over);
         across processes sharing a store, one holds a lock and the others poll until the entry lands or the
         lock lapses (then compute it themselves).
@@ -323,7 +334,10 @@ class CacheRuntime:
             self.unavailable(where.store_name, exc)
             return (await produce())[1]
         if payload is not None:
-            return decode(payload)
+            try:
+                return decode(payload)
+            except Exception as exc:
+                self.unreadable(where.store_name, exc)
 
         flight_key = (where.store_name, key)
         while (flight := self._flights.get(flight_key)) is not None:
@@ -331,7 +345,13 @@ class CacheRuntime:
                 shared, value = await asyncio.shield(flight)
             except Exception:
                 continue  # the one computing failed or was cancelled: the first waiter to wake takes over
-            return value if shared is None else decode(shared)  # a copy of its own for each waiter
+            if shared is None:
+                return value
+            try:
+                return decode(shared)  # a copy of its own for each waiter
+            except Exception as exc:
+                self.unreadable(where.store_name, exc)
+                return (await produce())[1]
 
         future: asyncio.Future[tuple[bytes | None, Any]] = asyncio.get_running_loop().create_future()
         self._flights[flight_key] = future
@@ -355,7 +375,7 @@ class CacheRuntime:
         tag_keys: Sequence[str],
         known: Sequence[bytes | None],
         ttl: float,
-        produce: Callable[[], Awaitable[tuple[bytes, _T]]],
+        produce: Callable[[], Awaitable[tuple[bytes | None, _T]]],
         decode: Callable[[bytes], _T],
     ) -> tuple[bytes | None, _T]:
         """(payload for the waiters to decode, value): computed here, or found once another process stored it."""
@@ -377,15 +397,19 @@ class CacheRuntime:
                 if not locked:
                     found = await self._wait(where, key, tag_keys, lock_key)
                     if found is not None:
-                        return found, decode(found)
+                        try:
+                            return found, decode(found)
+                        except Exception as exc:
+                            self.unreadable(where.store_name, exc)
             except StoreUnavailable as exc:
                 self.unavailable(where.store_name, exc)
         try:
             payload, value = await produce()
-            try:
-                await self.write(where, key, payload, tag_keys, tokens, ttl)
-            except StoreUnavailable as exc:
-                self.unavailable(where.store_name, exc)
+            if payload is not None:
+                try:
+                    await self.write(where, key, payload, tag_keys, tokens, ttl)
+                except StoreUnavailable as exc:
+                    self.unavailable(where.store_name, exc)
             return payload, value
         finally:
             if locked:

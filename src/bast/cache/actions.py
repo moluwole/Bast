@@ -20,9 +20,13 @@ The input digest covers every input field as it was given, a secret's clear valu
 dumps included (only its keyed digest reaches the store), so two calls share an entry only when their input
 is the same.
 
-Any other `render` runs the action uncached. Only a result is cached, never an error.
+Any other `render` runs the action uncached. Only a result is cached, never an error. A result typed to hold a
+secret runs uncached in the `value` form (its JSON masks the secret); any other result the cache cannot hold
+is answered uncached, with one warning per action; an entry that does not read
+back as the return type is a miss (logged), so the action is computed rather than failing.
 """
 
+import logging
 import typing
 from collections.abc import Awaitable, Callable
 from decimal import Decimal
@@ -41,7 +45,26 @@ from bast.serialization import dumps, to_jsonable
 
 type Produce = Callable[[], Awaitable[Any]]
 
+logger = logging.getLogger("bast.cache")
+
+
+class _Once:
+    """Names already logged (one warning per action and process)."""
+
+    def __init__(self) -> None:
+        self._seen: set[str] = set()
+
+    def add_once(self, name: str) -> bool:
+        if name in self._seen:
+            return False
+        self._seen.add(name)
+        return True
+
+
+runtime_logged = _Once()
+
 _holds_records: dict[int, tuple[ActionSpec, bool]] = {}
+_holds_secrets: dict[int, tuple[ActionSpec, bool]] = {}
 _adapters: dict[int, tuple[ActionSpec, TypeAdapter[Any]]] = {}
 
 
@@ -89,6 +112,28 @@ def holds_records(spec: ActionSpec) -> bool:
     return found
 
 
+def holds_secrets(spec: ActionSpec) -> bool:
+    """Whether the action's return type can hold a secret (computed once per spec): its JSON form masks it, so a
+    hit could never give it back."""
+    known = _holds_secrets.get(id(spec))
+    if known is not None and known[0] is spec:
+        return known[1]
+    found = _mentions_secrets(spec.output_type, set())
+    _holds_secrets[id(spec)] = (spec, found)
+    return found
+
+
+def _mentions_secrets(tp: Any, seen: set[int]) -> bool:
+    if id(tp) in seen:
+        return False
+    seen.add(id(tp))
+    if isinstance(tp, type) and issubclass(tp, SecretStr | SecretBytes):
+        return True
+    if isinstance(tp, type) and issubclass(tp, BaseModel):
+        return any(_mentions_secrets(info.annotation, seen) for info in tp.model_fields.values())
+    return any(_mentions_secrets(arg, seen) for arg in typing.get_args(tp))
+
+
 def _mentions_records(tp: Any, seen: set[int]) -> bool:
     if id(tp) in seen:
         return False
@@ -111,7 +156,7 @@ def form_for(spec: ActionSpec, render: Callable[[Any], Any] | None) -> str | Non
     """Which form of the result to cache for this call, or None to run it uncached."""
     if render is dumps:
         return FORM_JSON
-    if render is None and not holds_records(spec):
+    if render is None and not holds_records(spec) and not holds_secrets(spec):
         return FORM_VALUE
     return None
 
@@ -149,9 +194,14 @@ async def run_cached(
 
     adapter = _adapter(spec)
 
-    async def produce_value() -> tuple[bytes, Any]:
+    async def produce_value() -> tuple[bytes | None, Any]:
         result = await call()
-        payload, _ = encode_value(result)
+        try:
+            payload, _ = encode_value(result)
+        except TypeError as exc:  # a secret, or a value JSON cannot hold: answered, never stored
+            if runtime_logged.add_once(spec.name):
+                logger.warning("Action %s: its result cannot be cached (%s); it is answered uncached", spec.name, exc)
+            return None, result
         return payload, result  # this caller gets the result itself; the others, and hits, rebuild it
 
     return await runtime.remember(where, key, tag_keys, cached.ttl, produce_value, adapter.validate_json)

@@ -16,6 +16,7 @@ import base64
 import hashlib
 import hmac
 import json
+import re
 import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
@@ -28,6 +29,7 @@ if TYPE_CHECKING:
 KEY_LABEL: Final = b"bast.uploads"
 _VERSION: Final = "v1"
 _DOMAIN: Final = b"bast.uploads.v1."
+_B64URL: Final = re.compile(r"[A-Za-z0-9_-]+")
 
 
 class InvalidReference(ValueError):
@@ -83,12 +85,18 @@ def _b64(data: bytes) -> str:
 
 
 def _unb64(text: str) -> bytes:
-    if not text.isascii():
+    """The bytes of `text`, which must be their one canonical spelling: base64url, no padding, no
+    other character (the decoder alone would skip stray characters and extra padding, so one token
+    could be spelled many ways)."""
+    if not _B64URL.fullmatch(text):
         raise InvalidReference("the upload reference is not valid")
     try:
-        return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+        data = base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
     except ValueError:
         raise InvalidReference("the upload reference is not valid") from None
+    if _b64(data) != text:  # unused low bits set in the last character
+        raise InvalidReference("the upload reference is not valid")
+    return data
 
 
 def _mac(key: bytes, payload: bytes) -> bytes:

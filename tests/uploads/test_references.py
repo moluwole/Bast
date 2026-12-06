@@ -1,7 +1,7 @@
 """Signed upload references: the token format, rotation, and which `upload_link` calls get one."""
 
 import base64
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
@@ -74,6 +74,26 @@ def test_bad_format_refused(token: str) -> None:
         read_reference(token, now=0)
 
 
+@pytest.mark.parametrize(
+    "change",
+    [
+        pytest.param(lambda p, s: (p, s[:5] + "!!" + s[5:]), id="character outside the alphabet in the signature"),
+        pytest.param(lambda p, s: (p[:5] + "*" + p[5:], s), id="character outside the alphabet in the payload"),
+        pytest.param(lambda p, s: (p, s + "=="), id="padding on the signature"),
+        pytest.param(lambda p, s: (p + "=", s), id="padding on the payload"),
+        pytest.param(lambda p, s: (p, s + "\n"), id="trailing line break"),
+    ],
+)
+def test_only_the_canonical_spelling_verifies(change: Callable[[str, str], tuple[str, str]]) -> None:
+    # A reference has one spelling: base64url without padding. Any other spelling of the same bytes
+    # is refused, so nothing keyed on the token string can be dodged by respelling it.
+    version, payload, signature = make_reference(claim()).split(".")
+    assert read_reference(f"{version}.{payload}.{signature}", now=0) == claim()
+    payload, signature = change(payload, signature)
+    with pytest.raises(InvalidReference):
+        read_reference(f"{version}.{payload}.{signature}", now=0)
+
+
 def test_invalid_reference_is_a_value_error() -> None:
     assert issubclass(InvalidReference, ValueError)
 
@@ -126,6 +146,18 @@ async def test_view_link_has_reference_in_matching_context(disks: Disks) -> None
     assert got.organization_id == 1
     assert (got.actor_type, got.actor_id) == ("system", "test")
     assert (got.content_type, got.max_bytes) == ("image/png", 100)
+
+
+async def test_upload_link_repr_shows_no_url_fields_or_reference(disks: Disks) -> None:
+    # A link logged with %r, or captured by an error tracker, must not carry its bearer secrets.
+    async with context(actor=ACTOR, org=1):
+        link = await disk().upload_link("a.png", content_type="image/png", max_bytes=100)
+    assert link.reference is not None
+    shown = repr(link)
+    assert link.reference not in shown
+    assert link.url not in shown
+    assert "signature" not in shown and "?" not in shown
+    assert shown.startswith("UploadLink(method='PUT', expires_at=")
 
 
 async def test_no_reference_outside_context(disks: Disks) -> None:

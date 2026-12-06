@@ -607,7 +607,9 @@ size are within what the link allowed. Then the parameter's `Accept` rules apply
 for a user must come from an action that user calls.
 
 The reference is signed, not encrypted: whoever holds it can read the path in it. Bast never writes a
-reference into a log line, an error, an audit entry or a job envelope.
+reference into a log line, an error, an audit entry or a job envelope, and an `UploadLink`'s `repr`
+shows only its `method` and `expires_at`, never the URL, the fields or the reference. A reference has
+one spelling: one with padding or any character outside base64url is not valid.
 
 ### Sending a file over REST
 
@@ -618,7 +620,9 @@ In a multipart body:
 
 - **A file part** (a part with a `filename`) fills the `Upload` input of its name. A `list[Upload]`
   input takes every part of its name; any other input may come once. A file part named after
-  anything but an `Upload` input is `422`.
+  anything but an `Upload` input is `422`. So is a filename longer than 1024 bytes, and a part that
+  names its file only with `filename*` (RFC 7578 says not to send it): send `filename`. A
+  `filename*` next to a `filename` is ignored.
 - **An empty file input counts as not sent.** A browser sends a file field left empty as a part with
   an empty filename and no bytes; Bast leaves the input out, so `Upload | None` gets `None`. A
   `list[Upload]` input whose every part was empty gets `[]`: a list was sent, with nothing in it.
@@ -660,7 +664,7 @@ ends, whatever the outcome.
 
 The caller is checked first: a caller who is refused gets that refusal (`401`, say), not the `415`.
 
-Multipart needs the `python-multipart` package, which comes with `Bast[storage]`. An app with
+Multipart needs the `python-multipart` package, 0.0.31 or later, which comes with `Bast[storage]`. An app with
 `storage` on that serves an action taking an `Upload`, without it, fails at start-up with a
 `ConfigurationError` that names `Bast[storage]`.
 
@@ -695,8 +699,9 @@ curl -s localhost:8000/graphql -H "Authorization: Bearer $TOKEN" -H "X-Organizat
   argument such as `String!` (its scalar refuses the file), `validation_error` for a `JSON` one.
 - **Multipart requests are capped** at `REQUEST_UPLOAD_MAX_BYTES`, before the body is parsed: `413
   too_large`, as over REST. JSON requests to `/graphql` are not capped by it.
-- Content types and empty file inputs are handled as over REST: a `[Upload!]!` whose every file
-  input was empty is `[]`.
+- Content types, filenames and empty file inputs are handled as over REST: a `[Upload!]!` whose
+  every file input was empty is `[]`. A `map` naming a part that is not a file (one named only by
+  `filename*`, say) is `400 bad_request`.
 - **One file can be the argument of several fields**, through one variable: each field reads the
   whole file. Query fields run at the same time; their reads of the one file take turns.
 

@@ -22,8 +22,10 @@ link reference or inside a multipart request. See
 [Uploads in actions](docs/features/storage.md#uploads-in-actions). Three things change for existing
 apps:
 
-- **A new `storage` extra.** Multipart uploads need `python-multipart`, which comes with
-  `pip install "Bast[storage]"`. `Bast[s3]` now includes it, and so does `Bast[all]`. An app with the
+- **A new `storage` extra.** Multipart uploads need `python-multipart` 0.0.31 or later, which comes
+  with `pip install "Bast[storage]"`. Earlier versions have published denial-of-service advisories
+  (unbounded part headers, large preambles), and the parser runs before the caller is checked, so if
+  your own lock file pins an older one, upgrade it. `Bast[s3]` now includes it, and so does `Bast[all]`. An app with the
   `storage` feature on that serves an action taking an `Upload` refuses to start without it, with a
   `ConfigurationError` naming `Bast[storage]`. **If none of your actions takes an `Upload`, there is
   nothing to do.**

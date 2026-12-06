@@ -159,6 +159,7 @@ from bast.uploads.multipart import (
     not_sent,
     not_upload_field,
     part_content_type,
+    part_filename,
     too_large,
 )
 from bast.uploads.upload import SpooledPart
@@ -747,6 +748,7 @@ class _RequestContext:
 
 
 _BAD_MAP: Final = "The multipart request's map must give each file at most one path, under `variables.`"
+_NOT_A_FILE: Final = "The multipart request's map names a part that is not a file"
 
 
 def _is_multipart(request: Request) -> bool:
@@ -830,6 +832,10 @@ class GraphQLApp(GraphQL[_RequestContext, None]):
             for paths in cast(dict[object, object], files_map).values()
         ):
             raise StrawberryHTTPException(400, _BAD_MAP)
+        if any(isinstance(form.form.get(key), str) for key in cast(dict[str, object], files_map)):
+            # A text part (one named only by `filename*`, which the parser ignores, say): its
+            # bytes would be taken as a reference.
+            raise StrawberryHTTPException(400, _NOT_A_FILE)
         try:
             data = await super().parse_multipart(request)
         except (LookupError, TypeError, AttributeError, ValueError):
@@ -1351,11 +1357,14 @@ _NOT_SENT: Final = object()
 
 def _upload_file(name: str, value: Any) -> Any:
     """An `Upload` argument's value with REST's multipart rules: a file whose content type is not
-    valid is refused, an empty file input is `_NOT_SENT`; anything else is left to the input model."""
+    valid, or whose filename is too long, is refused, an empty file input is `_NOT_SENT`; anything
+    else is left to the input model."""
     if not isinstance(value, SpooledPart):
         return value
     if not_sent(value):
         return _NOT_SENT
+    if value.filename is not None:
+        part_filename(name, value.filename)
     return dataclasses.replace(value, content_type=part_content_type(name, value.content_type))
 
 

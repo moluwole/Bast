@@ -1,12 +1,13 @@
 """Reading a capped request body on a REST route whose action takes an `Upload`, and the refusals
 both doors share: the GraphQL door uses `too_large`, `check_length`, `not_sent`,
-`part_content_type`, `not_upload_field`, `media_type`, `NOT_MULTIPART` and `INCOMPLETE_BODY` too.
+`part_content_type`, `part_filename`, `not_upload_field`, `media_type`, `NOT_MULTIPART` and `INCOMPLETE_BODY` too.
 
 `parse_multipart` streams a `multipart/form-data` body into python-multipart's `MultipartParser`:
 
 - Over `max_bytes`: `TooLarge` on the `Content-Length` before a byte is read, and again the moment
   the bytes read pass the cap (a chunked body has no `Content-Length`).
-- A file part (one whose `Content-Disposition` has a `filename`) is spooled to a temp file, in
+- A file part (one whose `Content-Disposition` has a `filename`, of at most `MAX_FILENAME_BYTES`;
+  one named only by `filename*`, which the parser ignores, is refused) is spooled to a temp file, in
   memory up to `SPOOL_MEMORY_BYTES` and on disk after, and becomes a `SpooledPart`. Its name must
   be an upload field; a field in `many` (a `list[Upload]`) collects every part of that name, any
   other may come once.
@@ -27,6 +28,7 @@ installed when a served action takes an `Upload`.
 """
 
 import asyncio
+import re
 from tempfile import SpooledTemporaryFile
 from typing import TYPE_CHECKING, Any, Final
 
@@ -45,6 +47,10 @@ MAX_PARTS: Final = 1000
 """The most parts one multipart body may have."""
 BASE_FIELD: Final = "_json"
 DEFAULT_PART_TYPE: Final = "application/octet-stream"
+MAX_FILENAME_BYTES: Final = 1024
+"""The longest filename a file part may give, in bytes of UTF-8 (any real filename is far shorter):
+an audit entry records it, so its size never rests on the parser's header limits."""
+_FILENAME_STAR: Final = re.compile(rb";\s*filename\*\s*=", re.IGNORECASE)
 NOT_MULTIPART: Final = "The request body is not valid multipart/form-data"
 INCOMPLETE_BODY: Final = "The request body was not complete"
 """The `bad_request` answer to a client that disconnected mid-body (nobody reads it), on both doors."""
@@ -128,16 +134,22 @@ class _Collector:
     def on_headers_finished(self) -> None:
         from python_multipart.multipart import parse_options_header
 
-        _, options = parse_options_header(self._headers.get(b"content-disposition", b""))
+        disposition = self._headers.get(b"content-disposition", b"")
+        _, options = parse_options_header(disposition)
         if b"name" not in options:
             raise InvalidInput("Every part of a multipart body needs a name")
         self._name = _text(options[b"name"])
         if b"filename" not in options:
+            if _FILENAME_STAR.search(disposition):  # the parser ignores it: not a text field either
+                raise InvalidInput(
+                    f"{self._name!r} names its file only with filename*: send filename",
+                    details={self._name: "Send filename, not only filename*"},
+                )
             return
         if self._name not in self.file_fields:
             raise not_upload_field(self._name)
         content_type = part_content_type(self._name, _text(self._headers.get(b"content-type", b"")))
-        filename = _text(options[b"filename"]) or None
+        filename = part_filename(self._name, _text(options[b"filename"])) or None
         part = SpooledPart(filename=filename, content_type=content_type, size=0, file=_spool())
         self.spools.append(part)
         self._part = part
@@ -217,6 +229,17 @@ def part_content_type(name: str, sent: str) -> str:
             f"{name!r} has a file part whose content type is not valid", details={name: "Not a valid content type"}
         ) from None
     return content_type
+
+
+def part_filename(name: str, filename: str) -> str:
+    """The filename of a file part for the field `name`, as sent. InvalidInput when it is longer
+    than `MAX_FILENAME_BYTES` of UTF-8."""
+    if len(filename.encode("utf-8", "surrogatepass")) > MAX_FILENAME_BYTES:
+        raise InvalidInput(
+            f"{name!r} has a file part whose filename is longer than {MAX_FILENAME_BYTES} bytes",
+            details={name: "Filename too long"},
+        )
+    return filename
 
 
 def not_sent(part: SpooledPart) -> bool:

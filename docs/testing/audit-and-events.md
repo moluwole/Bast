@@ -78,6 +78,11 @@ events too, and handlers still run:
 | `assert_emitted(name, where=None, count=None)` | The payload of the last event `name` that `where` accepts (any, when not given). Fails, listing the events, when there is none, or when `count` is given and the number is not exactly that. With `count=0` it answers `None`. |
 | `assert_not_emitted(name)` | Fails unless no event `name` was emitted. |
 
+When an event has queued handlers (`@on(name, queued=True)`), `captured_events()` also records the
+internal `bast.events.queued` entries, one per handler, after the event itself. Assert on your own event
+name, or on `names` knowing the extra entries are there. See
+[durable handlers](../features/events.md#durable-handlers).
+
 Events are recorded after the commit, so a call that fails and rolls back emits nothing. A failure
 lists the events by name and payload **type** only: a payload can hold what a message says (a reset
 token, say), so it is never printed.

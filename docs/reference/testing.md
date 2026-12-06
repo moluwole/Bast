@@ -48,6 +48,12 @@ that order.
 
 ::: bast.testing.fakes.test_storage_config
 
+## Uploads
+
+::: bast.testing.uploads.TestFile
+
+::: bast.testing.uploads.upload_reference
+
 ## Audit and events
 
 ::: bast.testing.asserts.assert_audited

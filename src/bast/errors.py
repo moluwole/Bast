@@ -109,6 +109,24 @@ class InvalidInput(BastError):
         self.details: Any = details
 
 
+class TooLarge(BastError):
+    """The request body is larger than the action accepts (413, `too_large`): refused on its
+    `Content-Length`, or the moment the bytes read pass the cap. The message names no file or path."""
+
+    code = "too_large"
+    status = 413
+    default_message = "The request body is too large"
+
+
+class UnsupportedMediaType(BastError):
+    """The action does not take a body of the request's content type (415, `unsupported_media_type`):
+    multipart sent to an action without an upload, say."""
+
+    code = "unsupported_media_type"
+    status = 415
+    default_message = "This action does not accept a body of this content type"
+
+
 class Busy(BastError):
     """The database could not give the request a lock in time (`DATABASE_LOCK_TIMEOUT`, or a busy SQLite),
     or something the request depended on changed while it ran (a member made an owner by `users:grant

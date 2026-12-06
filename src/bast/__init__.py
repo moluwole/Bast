@@ -34,11 +34,13 @@ if TYPE_CHECKING:
     from bast.policies import policy, scope
     from bast.rate_limits import RateLimit
     from bast.settings import Settings
+    from bast.uploads import Accept, Upload
 
 __version__ = "2.0.0.dev0"
 
 # Each public name and the module it comes from.
 _EXPORTS: Final[dict[str, str]] = {
+    "Accept": "bast.uploads",
     "Action": "bast.actions",
     "ActionCall": "bast.middleware",
     "ActionMiddleware": "bast._action_chain",
@@ -66,6 +68,7 @@ _EXPORTS: Final[dict[str, str]] = {
     "Schedule": "bast.jobs",
     "Settings": "bast.settings",
     "Unauthenticated": "bast.errors",
+    "Upload": "bast.uploads",
     "context": "bast._context",
     "daily": "bast.jobs",
     "every_minutes": "bast.jobs",
@@ -109,6 +112,7 @@ def __dir__() -> list[str]:
 
 
 __all__ = [
+    "Accept",
     "Action",
     "ActionCall",
     "ActionMiddleware",
@@ -136,6 +140,7 @@ __all__ = [
     "Schedule",
     "Settings",
     "Unauthenticated",
+    "Upload",
     "__version__",
     "context",
     "daily",

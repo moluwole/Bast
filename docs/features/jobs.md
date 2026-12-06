@@ -291,8 +291,10 @@ What is stored:
 
 - `inputs` holds `"[redacted]"` in place of each secret, where it sits: a list of two `SecretStr`
   shows as `["[redacted]", "[redacted]"]`, and a plain field never shows as `"[redacted]"` because a
-  secret elsewhere shares its name. A hidden field's value is a plain `str`, so it is redacted by
-  name, at any depth.
+  secret elsewhere shares its name. A hidden field is redacted where its model sits, under whatever
+  dict key or list it is passed in. A plain field that shares a hidden field's name (a `pin` in
+  another model, or a key of a `dict[str, str]`) is stored as it is, with one exception: a job's own
+  parameter named like a hidden field of its resource or record model is redacted.
 - The full inputs are encrypted with AES-256-GCM into the envelope's `sealed` field, with a key
   derived from `APP_KEY`. The ciphertext is tied to the job's name and id, so it does not open in
   another job. `sealed` is signed with the rest of the envelope.
@@ -307,8 +309,16 @@ Rules to know:
   refused when the app starts.
 - **Some shapes cannot be queued.** `dispatch` refuses them with `InvalidInput`, for example a set
   of secrets, a secret used as a dict key, or `SecretBytes` that are not UTF-8 text. A dict with
-  integer keys works. A secret whose text is also the value of a plain input is refused too: the
-  stored copy would show it in clear.
+  integer, `bool`, `datetime` or `bytes` keys works; one with tuple keys does not, because a tuple
+  key does not read back from JSON. A secret (a hidden field's value included) whose text is also
+  the value of a plain input is refused too: the stored copy would show it in clear.
+- **A secret with a serializer of your own is refused.** A `SecretStr`, `SecretBytes` or
+  `Secret[...]` under a `field_serializer`, a `PlainSerializer` or a `model_serializer` (on the
+  field, or on a model or container around it) may be dumped as plain text, where Bast cannot tell
+  it was a secret. `dispatch` refuses such a job with `InvalidInput` naming the field, even when the
+  serializer only applies to JSON. Take the secret in a field without one, and reveal it in
+  `handle`. A secret in an untyped place that such a serializer turns into text is refused the same
+  way.
 - **If the worker cannot open the sealed inputs**, the job is parked `failed` with the error
   `InvalidInput`, and never runs. This happens when the signature is valid but no configured key
   opens the text, for example after the key that sealed it was dropped. Fix the key, then run

@@ -7,8 +7,8 @@ import orjson
 import pytest
 from starlette.types import Message, Receive, Scope, Send
 
-from bast.cors import url_origin
-from bast.csrf import REFUSED_MESSAGE, CrossSiteGuard, csrf_config
+from bast.cors import cors_config, url_origin
+from bast.csrf import REFUSED_MESSAGE, CrossSiteGuard, CsrfConfig, csrf_config
 from bast.errors import ConfigurationError
 from bast.settings import Settings
 
@@ -18,6 +18,11 @@ TRUSTED = "https://*.partner.example"
 EVIL = "https://evil.example"
 
 REFUSED_BODY = {"error": {"code": "forbidden", "message": "Cross-site request refused", "details": None}}
+
+
+def _csrf(settings: Settings) -> CsrfConfig | None:
+    """The CSRF config built as the app builds it: from the CORS config built once before it."""
+    return csrf_config(settings, cors_config(settings))
 
 
 class _Inner:
@@ -40,15 +45,21 @@ def _guard(inner: _Inner, **overrides: Any) -> CrossSiteGuard:
         "csrf_trusted_origins": [TRUSTED],
     }
     values.update(overrides)
-    config = csrf_config(Settings(**values))
+    config = _csrf(Settings(**values))
     assert config is not None
     return CrossSiteGuard(inner, config=config)
 
 
 async def _call(
-    guard: CrossSiteGuard, method: str, headers: list[tuple[str, str]], path: str = "/api/things"
+    guard: CrossSiteGuard,
+    method: str,
+    headers: list[tuple[str, str]],
+    path: str = "/api/things",
+    *,
+    raw_case: bool = False,
 ) -> tuple[int, bytes]:
-    """Drive the guard with one HTTP request whose raw headers are exactly `headers` (duplicates kept)."""
+    """Drive the guard with one HTTP request whose raw headers are exactly `headers` (duplicates kept); names
+    lower-cased as ASGI servers send them, unless `raw_case` keeps them as given."""
     scope: Scope = {
         "type": "http",
         "asgi": {"version": "3.0"},
@@ -59,7 +70,9 @@ async def _call(
         "raw_path": path.encode(),
         "root_path": "",
         "query_string": b"",
-        "headers": [(name.lower().encode("latin-1"), value.encode("latin-1")) for name, value in headers],
+        "headers": [
+            ((name if raw_case else name.lower()).encode("latin-1"), value.encode("latin-1")) for name, value in headers
+        ],
         "client": ("127.0.0.1", 1234),
         "server": ("shop.example", 443),
     }
@@ -98,6 +111,9 @@ async def test_cross_site_post_refused(method: str) -> None:
     inner = _Inner()
     status, body = await _call(_guard(inner), method, CROSS_SITE_FROM_EVIL)
     _assert_refused(status, body, inner)
+
+
+def test_refused_message() -> None:
     assert REFUSED_MESSAGE == "Cross-site request refused"
 
 
@@ -247,12 +263,12 @@ async def test_refusal_logged(caplog: pytest.LogCaptureFixture) -> None:
 
 
 def test_csrf_config_off() -> None:
-    assert csrf_config(Settings(csrf_protection=False)) is None
-    assert csrf_config(Settings()) is not None
+    assert _csrf(Settings(csrf_protection=False)) is None
+    assert _csrf(Settings()) is not None
 
 
 def test_config_trusts() -> None:
-    config = csrf_config(
+    config = _csrf(
         Settings(app_url="http://localhost:8000/app/", cors_allowed_origins=[SPA], csrf_trusted_origins=[TRUSTED])
     )
     assert config is not None
@@ -263,7 +279,7 @@ def test_config_trusts() -> None:
 
 
 def test_config_without_app_origin_trusts_no_app_url() -> None:
-    config = csrf_config(Settings(app_url="not a url"))
+    config = _csrf(Settings(app_url="not a url"))
     assert config is not None and config.app_origin is None and config.rules == ()
     assert not config.trusts("http://localhost:8000")
 
@@ -288,7 +304,7 @@ def test_config_without_app_origin_trusts_no_app_url() -> None:
 )
 def test_trusted_origin_entries_refused(entry: str) -> None:
     with pytest.raises(ConfigurationError, match="CSRF_TRUSTED_ORIGINS") as caught:
-        csrf_config(Settings(csrf_trusted_origins=[entry]))
+        _csrf(Settings(csrf_trusted_origins=[entry]))
     assert entry in str(caught.value)
     assert "CORS_ALLOWED_ORIGINS" not in str(caught.value)
     assert "use '*'" not in str(caught.value)  # never suggests the entry the setting refuses
@@ -296,12 +312,12 @@ def test_trusted_origin_entries_refused(entry: str) -> None:
 
 def test_trusted_star_refused() -> None:
     with pytest.raises(ConfigurationError, match="CSRF_PROTECTION=false") as caught:
-        csrf_config(Settings(csrf_trusted_origins=["https://a.example", "*"]))
+        _csrf(Settings(csrf_trusted_origins=["https://a.example", "*"]))
     assert "CSRF_TRUSTED_ORIGINS" in str(caught.value)
 
 
 def test_bad_trusted_entry_ignored_when_off() -> None:
-    assert csrf_config(Settings(csrf_protection=False, csrf_trusted_origins=["*"])) is None
+    assert _csrf(Settings(csrf_protection=False, csrf_trusted_origins=["*"])) is None
 
 
 def test_settings_from_environment(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -331,3 +347,52 @@ def test_settings_defaults() -> None:
 )
 def test_url_origin(url: str, expected: tuple[str, str, int] | None) -> None:
     assert url_origin(url) == expected
+
+
+@pytest.mark.parametrize(
+    "headers,passes",
+    [
+        ([("Authorization", "Bearer x"), ("Origin", EVIL), ("Sec-Fetch-Site", "cross-site")], True),
+        ([("X-API-Key", "k"), ("Origin", EVIL)], True),
+        ([("Origin", SPA), ("Sec-Fetch-Site", "cross-site")], True),
+        ([("Origin", EVIL), ("Sec-Fetch-Site", "cross-site")], False),
+        ([("Origin", APP_URL), ("ORIGIN", APP_URL)], False),
+        ([("Sec-Fetch-Site", "same-origin"), ("SEC-FETCH-SITE", "same-origin")], False),
+    ],
+)
+async def test_mixed_case_raw_header_names(headers: list[tuple[str, str]], passes: bool) -> None:
+    inner = _Inner()
+    status, body = await _call(_guard(inner), "POST", headers, raw_case=True)
+    if passes:
+        assert status == 200 and inner.ran == ["http"]
+    else:
+        _assert_refused(status, body, inner)
+
+
+async def test_sec_fetch_site_compared_trimmed_and_case_blind() -> None:
+    inner = _Inner()
+    status, _ = await _call(_guard(inner), "POST", [("Origin", EVIL), ("Sec-Fetch-Site", " Same-Origin ")])
+    assert status == 200 and inner.ran == ["http"]
+
+
+async def test_empty_origin_without_fetch_metadata_refused() -> None:
+    inner = _Inner()
+    status, body = await _call(_guard(inner), "POST", [("Origin", "")])
+    _assert_refused(status, body, inner)
+
+
+def test_shared_hosting_trusted_entry_names_the_csrf_risk() -> None:
+    with pytest.raises(ConfigurationError) as caught:
+        _csrf(Settings(csrf_trusted_origins=["https://*.github.io"]))
+    message = str(caught.value)
+    assert "send state-changing requests" in message and "read responses" not in message
+
+
+def test_cors_star_warning_logged_once(caplog: pytest.LogCaptureFixture) -> None:
+    settings = Settings(cors_allowed_origins=["*", SPA])
+    with caplog.at_level(logging.WARNING, logger="bast"):
+        cors = cors_config(settings)
+        config = csrf_config(settings, cors)
+    assert config is not None and len(config.rules) == 1
+    warnings = [record for record in caplog.records if "CORS_ALLOWED_ORIGINS contains '*'" in record.getMessage()]
+    assert len(warnings) == 1

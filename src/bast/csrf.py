@@ -40,7 +40,7 @@ from typing import Final
 
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from bast.cors import OriginRule, cors_config, origin_rule, parse_origin, url_origin
+from bast.cors import CorsConfig, OriginRule, origin_rule, parse_origin, url_origin
 from bast.doors import API_KEY_HEADER
 from bast.errors import ConfigurationError
 from bast.rest import error_body, json_response
@@ -73,11 +73,12 @@ class CsrfConfig:
         return parsed == self.app_origin or any(rule.matches(parsed) for rule in self.rules)
 
 
-def csrf_config(settings: Settings) -> CsrfConfig | None:
-    """The CSRF config, or `None` (no guard) when `CSRF_PROTECTION` is false.
+def csrf_config(settings: Settings, cors: CorsConfig | None) -> CsrfConfig | None:
+    """The CSRF config, or `None` (no guard) when `CSRF_PROTECTION` is false. `cors` is `cors_config(settings)`,
+    built once by the caller (so its warnings are logged once); its explicit and pattern rules are trusted.
 
     Raises `ConfigurationError` naming `CSRF_TRUSTED_ORIGINS` for an entry that is not a valid origin rule, or a
-    lone `*`; and whatever `cors_config` raises for the CORS settings.
+    lone `*`.
     """
     if not settings.csrf_protection:
         return None
@@ -88,8 +89,7 @@ def csrf_config(settings: Settings) -> CsrfConfig | None:
                 "CSRF_TRUSTED_ORIGINS entry '*' is not valid: trusting every origin turns the cross-site guard off; "
                 "set CSRF_PROTECTION=false instead, or list the origins"
             )
-        trusted.append(origin_rule(entry, "CSRF_TRUSTED_ORIGINS", star=False))
-    cors = cors_config(settings)
+        trusted.append(origin_rule(entry, "CSRF_TRUSTED_ORIGINS", star=False, risk="send state-changing requests"))
     cors_rules = () if cors is None else cors.rules  # a lone `*` (cors.any_origin) extends no trust
     return CsrfConfig(app_origin=url_origin(settings.app_url), rules=(*cors_rules, *trusted))
 

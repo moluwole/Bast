@@ -136,9 +136,10 @@ def _never_matches(host: str, port: int) -> str | None:
     return None
 
 
-def origin_rule(entry: str, setting: str, *, star: bool = True) -> OriginRule:
+def origin_rule(entry: str, setting: str, *, star: bool = True, risk: str = "read responses") -> OriginRule:
     """The rule an origin entry of `setting` (`CORS_ALLOWED_ORIGINS`'s syntax) stands for. A lone `*` is the
     caller's to handle before; `star` says whether the setting accepts one, so the error does not suggest it.
+    `risk`: what a stranger's page could do were a shared-hosting pattern allowed, for that error.
 
     Raises `ConfigurationError` naming `setting` and the entry for an entry that is not a valid origin rule.
     """
@@ -155,7 +156,7 @@ def origin_rule(entry: str, setting: str, *, star: bool = True) -> OriginRule:
             if base in SHARED_HOSTING_BASES:
                 raise ConfigurationError(
                     f"{setting} entry {entry!r} is not valid: {base} is a shared domain anyone can host "
-                    "under, so the pattern would let strangers' pages read responses; list your own origins instead"
+                    f"under, so the pattern would let strangers' pages {risk}; list your own origins instead"
                 )
             return OriginRule(scheme, base, port, True)
     raise ConfigurationError(

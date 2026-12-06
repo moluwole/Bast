@@ -83,7 +83,7 @@ each feature's `install` step, run when the app is built
 | [`pipeline.py`](https://github.com/moluwole/Bast/blob/main/src/bast/pipeline.py) | `run_action`: the one sequence every action runs through ([pipeline](action-pipeline.md)) |
 | [`rest.py`](https://github.com/moluwole/Bast/blob/main/src/bast/rest.py), [`graphql.py`](https://github.com/moluwole/Bast/blob/main/src/bast/graphql.py), [`doors.py`](https://github.com/moluwole/Bast/blob/main/src/bast/doors.py) | The two doors, and what they share ([doors](doors.md)) |
 | [`policies.py`](https://github.com/moluwole/Bast/blob/main/src/bast/policies.py) | Named policies and per-model scopes |
-| [`events.py`](https://github.com/moluwole/Bast/blob/main/src/bast/events.py) | In-process events, delivered after the commit |
+| [`events.py`](https://github.com/moluwole/Bast/blob/main/src/bast/events.py) | In-process events, delivered after the commit; queued handlers run as jobs |
 | [`_context.py`](https://github.com/moluwole/Bast/blob/main/src/bast/_context.py), [`actors.py`](https://github.com/moluwole/Bast/blob/main/src/bast/actors.py) | `Context`, `Actor`, and stored actor references (for jobs) |
 | [`errors.py`](https://github.com/moluwole/Bast/blob/main/src/bast/errors.py) | The error classes, each with a code and an HTTP status ([errors](../reference/errors.md)) |
 | [`settings.py`](https://github.com/moluwole/Bast/blob/main/src/bast/settings.py), [`config.py`](https://github.com/moluwole/Bast/blob/main/src/bast/config.py) | Environment settings, and the `config/` package ([settings](../reference/settings.md)) |

@@ -183,6 +183,15 @@ Closed by default. The list settings take a comma-separated value or a JSON list
 | `CORS_EXPOSED_HEADERS` | `Retry-After` | The response headers a page may read. `*` alone exposes every one |
 | `CORS_MAX_AGE` | `600` | Seconds a browser may cache a preflight answer |
 
+### CSRF
+
+On by default. See [Refuse cross-site requests (CSRF)](how-to/csrf.md).
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `CSRF_PROTECTION` | `true` | Refuse state-changing requests a browser marks as sent from another origin, a sibling subdomain included. `false` installs no guard |
+| `CSRF_TRUSTED_ORIGINS` | empty | Extra origins whose pages may send state-changing requests without credentials, in the forms `CORS_ALLOWED_ORIGINS` takes. A lone `*` is refused |
+
 ### Jobs, rate limits, mail, storage and GraphQL
 
 | Setting | Default | Meaning |
@@ -196,7 +205,7 @@ Closed by default. The list settings take a comma-separated value or a JSON list
 | `JOB_VISIBILITY_MARGIN` | `30` | Seconds after a job's time limit before it is handed out again (at least 10) |
 | `MAIL_MAILER` | `console` | The default mailer; see [Mail](features/mail.md) for the `MAIL_*`, `MAILGUN_*`, `RESEND_KEY` and `SES_*` settings |
 | `MAIL_FROM_ADDRESS` | none | The default from address |
-| `APP_URL` | `http://127.0.0.1:8000` | Where the app is reached; local storage links point here |
+| `APP_URL` | `http://127.0.0.1:8000` | Where the app is reached; local storage links point here. Its origin is the only one `/mcp` accepts, and one the cross-site guard trusts |
 | `STORAGE_DISK` | `local` | The default disk; see [Storage](features/storage.md) for `STORAGE_ROOT` and the `SPACES_*` settings |
 | `UPLOAD_MAX_BYTES` | `10485760` | The largest file an upload link may allow (10 MB): the ceiling of `upload_link(max_bytes=...)` |
 | `REQUEST_UPLOAD_MAX_BYTES` | `10485760` | The largest request body on a REST route whose action takes an `Upload`, JSON or multipart, and the largest multipart GraphQL request (10 MB). Over it is `413 too_large`; see [Uploads in actions](features/storage.md#uploads-in-actions) |

@@ -165,7 +165,8 @@ leaves through it last. Bast places the two sources of request middleware like t
 flowchart LR
     server[Server] --> cors["Built-in CORS<br/>(when CORS_ALLOWED_ORIGINS is set)"]
     cors --> feature["Features' middleware<br/>(Hooks.middleware)"]
-    feature --> errors["Bast's JSON 500 handling"]
+    feature --> guard["Built-in cross-site guard<br/>(unless CSRF_PROTECTION=false)"]
+    guard --> errors["Bast's JSON 500 handling"]
     errors --> app["Your middleware<br/>(middleware=...)"]
     app --> routing[Routing] --> door["REST / GraphQL / MCP /<br/>storage / health"]
 ```
@@ -173,6 +174,11 @@ flowchart LR
 - **Built-in CORS**, when `CORS_ALLOWED_ORIGINS` is set, is the first feature middleware, outside every
   other: it answers preflight requests before any other middleware sees them (see [Where it
   runs](../how-to/cors.md#where-it-runs)).
+- **The built-in cross-site guard**, unless `CSRF_PROTECTION=false`, is the last, innermost, feature
+  middleware: after every feature module's own and outside yours. It covers only `/api`, `/api/…`,
+  `/graphql` and `/storage/…` (with `storage`), and refuses a state-changing request a browser marks as
+  sent from another origin before any action runs. So the features' middleware (observability's request id, span and duration) sees a
+  refusal, and yours never does (see [Refuse cross-site requests](../how-to/csrf.md#where-it-runs)).
 - **Your middleware** sits inside Bast's server-error handling and outside routing. An exception
   escaping it is logged and answered as Bast's usual JSON 500
   (`{"error": {"code": "internal_error", ...}}`), like any other unexpected error.
@@ -353,7 +359,8 @@ A feature module adds its own middleware in its `install`, through two fields of
 
 - `Hooks.middleware`: request middleware (`Middleware` entries). It wraps the whole app, outside Bast's
   JSON 500 handling and outside the app's own middleware, in the order the features are installed.
-  Built-in CORS, when on, goes before all of them, so it is the outermost.
+  Built-in CORS, when on, goes before all of them, so it is the outermost. The built-in cross-site guard,
+  when on, goes after all of them, so it is the innermost.
 - `Hooks.action_middleware`: action middleware, outside the app's own.
 
 Both are checked by the same rules as yours, when the app is built. `bast.hooks` is
@@ -377,6 +384,9 @@ middleware sees them and adds the CORS headers to every response (see [Call Bast
 browser](../how-to/cors.md#where-it-runs)). Do not also add a CORS middleware,
 such as Starlette's `CORSMiddleware`: two CORS layers would each add `Access-Control-Allow-Origin`, and
 browsers refuse a response that has two.
+
+The cross-site guard is built in on this API too: Bast adds it as the last feature request middleware
+unless `CSRF_PROTECTION=false` (see [Refuse cross-site requests (CSRF)](../how-to/csrf.md)).
 
 
 ## Security considerations

@@ -48,6 +48,39 @@ apps:
 organization, with a usable `APP_KEY`). Code that builds an `UploadLink` itself, or compares one
 field by field, sees it.
 
+### Cross-site requests without credentials are refused
+
+**Likelihood of impact: medium.** A cross-site guard is now on by default. It refuses a state-changing
+request (any method but `GET`, `HEAD` and `OPTIONS`) to `/api`, any path under `/api/`, `/graphql` or
+(with `storage`) any path under `/storage/` that a browser marks as sent from another origin, including
+a sibling subdomain of the same site, and that carries neither a bearer token (`Authorization: Bearer`)
+nor an API key (`X-API-Key`). HTTP authentication a browser adds by itself (`Authorization: Basic`,
+`Digest`, `Negotiate` or `NTLM`) does not exempt a request, and in an app with no caller steps (no `auth`
+feature, no caller step of your own) nothing does.
+Before, such a request reached the action: a plain HTML form on another origin that posts to a public
+action, or a `fetch` with `mode: "no-cors"`. It now gets a `403` with the message
+`Cross-site request refused`, and no action runs.
+
+Servers, CLIs, AI clients and callers that send a bearer token or an API key are unaffected, and so are
+pages on the app's own origin with `APP_URL` set to that origin (an older browser that sends no
+`Sec-Fetch-Site` relies on `APP_URL`). `/mcp`, `/health` and paths outside those above are not guarded.
+A page on an origin listed in `CORS_ALLOWED_ORIGINS` (as an exact origin or a pattern, not `*`) or on
+`APP_URL`'s origin is trusted.
+
+- **A sibling subdomain posts to your app:** an HTML form at `https://www.example.com` that posts to a
+  public action at `https://api.example.com` needs no CORS, so it worked before. The browser marks it
+  `same-site`, and it is now refused. List its origin: `CSRF_TRUSTED_ORIGINS=https://www.example.com`.
+- **A partner site's pages call your public actions without credentials:** list its origin in
+  `CSRF_TRUSTED_ORIGINS`, such as `CSRF_TRUSTED_ORIGINS=https://partner.example.com`.
+- **You use `CORS_ALLOWED_ORIGINS=*` with a browser front end:** a lone `*` trusts no origin. A front end
+  on another origin that calls a public action without a token (sign-in, registration, password reset)
+  now gets a `403`, and so does its browser upload to a signed storage link (a `PUT`). Fix it by listing
+  the front end's origin in `CORS_ALLOWED_ORIGINS` or in `CSRF_TRUSTED_ORIGINS`, such as
+  `CSRF_TRUSTED_ORIGINS=https://app.example.com`.
+- **To keep the old behaviour:** set `CSRF_PROTECTION=false`.
+
+See [Refuse cross-site requests (CSRF)](docs/how-to/csrf.md).
+
 ### An action input with an unresolvable forward reference stops startup
 
 **Likelihood of impact: low.** `Bast(...)` now refuses to start, with a `ConfigurationError`, when an

@@ -54,6 +54,8 @@ Alembic's configuration is built in memory; no `alembic.ini` is written.
 
 import asyncio
 import importlib
+import importlib.metadata
+import json
 import inspect
 import ipaddress
 import keyword
@@ -68,7 +70,7 @@ from datetime import UTC, datetime
 from importlib import resources
 from string import Template
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import parse_qs, quote, quote_plus, unquote, urlsplit
 
 import click
@@ -758,6 +760,7 @@ _PROJECT_FILES = (
     ("env.example.tmpl", ".env.example"),
     ("gitignore.tmpl", ".gitignore"),
     ("pytest.ini.tmpl", "pytest.ini"),
+    ("pyproject.toml.tmpl", "pyproject.toml"),
     ("tests/__init__.py.tmpl", "tests/__init__.py"),
     ("tests/conftest.py.tmpl", "tests/conftest.py"),
     ("tests/test_health.py.tmpl", "tests/test_health.py"),
@@ -769,6 +772,26 @@ def _template(*parts: str) -> str:
     for part in parts:
         source = source / part
     return source.read_text(encoding="utf-8")
+
+
+_BAST_REPOSITORY = "https://github.com/moluwole/Bast"
+
+
+def _bast_source() -> str:
+    """The uv source for Bast in a new project's pyproject.toml. Bast is not on PyPI (the name there
+    is the old 1.x), so it comes from git: the commit this install was made from, else `main`."""
+    commit: object = None
+    try:
+        raw = importlib.metadata.distribution("Bast").read_text("direct_url.json")
+        origin: Any = json.loads(raw) if raw else None
+        vcs: Any = cast("dict[str, Any]", origin).get("vcs_info") if isinstance(origin, dict) else None
+        if isinstance(vcs, dict) and cast("dict[str, Any]", vcs).get("vcs") == "git":
+            commit = cast("dict[str, Any]", vcs).get("commit_id")
+    except (importlib.metadata.PackageNotFoundError, ValueError, OSError):
+        pass
+    if isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{40}", commit):
+        return f'{{ git = "{_BAST_REPOSITORY}", rev = "{commit}" }}'
+    return f'{{ git = "{_BAST_REPOSITORY}", branch = "main" }}  # follows main: pin a commit with rev = "<sha>"'
 
 
 _PROJECT_NAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9_-])?")
@@ -807,6 +830,11 @@ def _development_env(example: str) -> str:
     return env
 
 
+def _distribution_name(name: str) -> str:
+    """NAME as a normalised (PEP 503) project name, which `uv` requires of `[project] name`."""
+    return re.sub(r"[-_.]+", "-", name).strip("-").lower()
+
+
 @main.command("new")
 @click.argument("name")
 def new(name: str) -> None:
@@ -825,7 +853,10 @@ def new(name: str) -> None:
     for source, target in _PROJECT_FILES:
         destination = root / target
         destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.write_text(_template("project", *source.split("/")), encoding="utf-8")
+        text = _template("project", *source.split("/"))
+        if target == "pyproject.toml":
+            text = Template(text).substitute(name=_distribution_name(name), bast_source=_bast_source())
+        destination.write_text(text, encoding="utf-8")
     env = root / ".env"
     env.touch(mode=0o600)
     env.write_text(_development_env((root / ".env.example").read_text(encoding="utf-8")), encoding="utf-8")

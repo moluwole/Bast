@@ -1,4 +1,4 @@
-"""The `organizations` feature's built-in actions: inviting members and accepting invitations.
+"""The `organizations` feature's built-in actions: inviting, accepting invitations and listing members.
 
 Like the account flows of `bast.auth.actions` they are ordinary actions (validation, policy, audit
 with secrets redacted, events). Invitation tokens appear only in mail; the database stores their
@@ -8,7 +8,7 @@ sha256 hashes.
 from datetime import datetime, timedelta
 from typing import Any, Final, cast
 
-from sqlalchemy import CursorResult, update
+from sqlalchemy import CursorResult, select, update
 
 from bast._context import Context
 from bast.actions import Action
@@ -170,4 +170,29 @@ class AcceptInvitation(Action):
         return {"ok": True, "organization_id": organization_id}
 
 
-__all__ = ["INVITATION_TTL", "AcceptInvitation", "InviteMember"]
+class ListMembers(Action):
+    """List the members of the current organization, oldest membership first: each user's id, name, email,
+    role and when they joined. Nothing else of the account is returned."""
+
+    policy = "members.manage"
+    requires = ("auth", "organizations")
+    path = "/auth/members/list"
+    mutates = False
+
+    async def handle(self, ctx: Context) -> list[dict[str, Any]]:
+        organization_id = require_organization(ctx)
+        memberships, users = Membership.__table__, User.__table__
+        statement = (
+            select(users.c.id, users.c.name, users.c.email, memberships.c.role, memberships.c.created_at)
+            .join(memberships, memberships.c.user_id == users.c.id)
+            .where(memberships.c.organization_id == organization_id)
+            .order_by(memberships.c.id)
+        )
+        found = await ctx.session.execute(statement)
+        return [
+            {"user_id": user_id, "name": name, "email": email, "role": role, "joined_at": joined_at}
+            for user_id, name, email, role, joined_at in found.all()
+        ]
+
+
+__all__ = ["INVITATION_TTL", "AcceptInvitation", "InviteMember", "ListMembers"]

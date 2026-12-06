@@ -104,3 +104,23 @@ class Limited(Action):
 
     async def handle(self, ctx: Context) -> dict[str, Any]:
         return {"ok": True}
+
+
+class WhereAmI(Action):
+    """The organization a signed-in caller acts in."""
+
+    policy = "authenticated"
+    mutates = False
+
+    async def handle(self, ctx: Context) -> dict[str, Any]:
+        return {"actor": ctx.actor.id, "organization_id": ctx.organization_id, "roles": sorted(ctx.actor.roles)}
+
+
+class Hidden(Action):
+    """Only code may run it."""
+
+    policy = "authenticated"
+    internal = True
+
+    async def handle(self, ctx: Context) -> None:
+        return None

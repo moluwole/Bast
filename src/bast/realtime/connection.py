@@ -17,6 +17,7 @@ messages already queued are written first, then the close frame.
 
 import asyncio
 import logging
+from contextlib import AbstractAsyncContextManager, nullcontext
 from typing import TYPE_CHECKING, Any, Final, NoReturn, cast
 
 from pydantic import BaseModel
@@ -24,12 +25,13 @@ from starlette.datastructures import Headers
 from starlette.websockets import WebSocket
 
 from bast.actions import Action, ActionSpec
-from bast.doors import API_KEY_HEADER, error_details, retry_after
+from bast.doors import API_KEY_HEADER, audit_refused_caller, error_details, resolve_caller, retry_after, run_served
 from bast.errors import BastError, Busy, PolicyDenied, RateLimitUnavailable, Unauthenticated
-from bast.hooks import Caller
+from bast.hooks import Caller, get_hooks
 from bast.realtime import CloseCode
 from bast.realtime.hub import ActorKey
-from bast.realtime.protocol import Auth, Call, Ping, ProtocolError, Subscribe, Unsubscribe, error, message, parse
+from bast.realtime.protocol import Auth, Call, Ping, ProtocolError, Subscribe, Unsubscribe, error, message, parse, result
+from bast.serialization import dumps
 
 if TYPE_CHECKING:
     from bast.realtime.runtime import Realtime
@@ -94,6 +96,9 @@ class Connection:
                 await self._handle(await self._next(self._settings.realtime_idle_timeout, "Idle for too long"))
         except _Stop:
             pass
+        except Exception:
+            logger.exception("Unhandled error on a realtime connection")
+            self.close_soon(1011, "Internal error")
         finally:
             if self.key is not None:
                 self._runtime.hub.remove(self.key, self)
@@ -128,18 +133,22 @@ class Connection:
                 self._outbox.task_done()
 
     async def _finish(self, writer: "asyncio.Task[None]") -> None:
+        """Write what is queued (bounded), then the close frame (bounded): a stalled client never keeps the
+        handler. Cancelled (server shutdown), the writer is still stopped."""
         code, reason = self._closing or (1000, "")
-        if not self._client_left and code != CloseCode.SLOW_CLIENT:
-            try:
-                await asyncio.wait_for(self._outbox.join(), _DRAIN_SECONDS)
-            except TimeoutError:
-                pass
-        writer.cancel()
-        await asyncio.gather(writer, return_exceptions=True)
+        try:
+            if not self._client_left and code != CloseCode.SLOW_CLIENT:
+                try:
+                    await asyncio.wait_for(self._outbox.join(), _DRAIN_SECONDS)
+                except TimeoutError:
+                    pass
+        finally:
+            writer.cancel()
+            await asyncio.gather(writer, return_exceptions=True)
         if not self._client_left:
             try:
-                await self._ws.close(code, reason)
-            except Exception:  # the client left in the meantime
+                await asyncio.wait_for(self._ws.close(code, reason), _DRAIN_SECONDS)
+            except Exception:  # the client left, or stalled, in the meantime
                 pass
 
     async def _next(self, timeout: float, idle_reason: str) -> str:
@@ -198,7 +207,7 @@ class Connection:
             self.send(error(None, "internal_error", _INTERNAL_MESSAGE, None))
             self.close_soon(1011, "Internal error")
             raise _Stop from None
-        key = _actor_key(caller, self.client)
+        key = _actor_key(caller, self._runtime.client_address(self.client, self._ws.headers))
         if not self._runtime.hub.admit(key, self):
             self._refuse(CloseCode.TOO_MANY_CONNECTIONS, "too_many_connections", "Too many open connections")
         self.key, self.caller, self.headers = key, caller, headers
@@ -243,7 +252,37 @@ class Connection:
             self.send(error(received.id, "not_found", "Unknown channel", None))
 
     async def _call(self, call: Call) -> None:
-        self.send(error(call.id, "not_found", "Unknown action", None))
+        """Run `call` as the REST door runs a request (`bast.rest.handle`): one request session (with
+        `database`), the caller resolved again from the connection's headers (so an expired, revoked or removed
+        caller is refused here even before a re-check closes the connection), a refused caller audited, then
+        `run_served(..., via="websocket")`, whose result is rendered inside the action's context. Errors are
+        REST's error body."""
+        spec = self._runtime.specs.get(call.action)
+        if spec is None:
+            self.send(error(call.id, "not_found", "Unknown action", None))
+            return
+        provider = get_hooks().session
+        session: AbstractAsyncContextManager[None] = nullcontext() if provider is None else provider.request()
+        try:
+            async with session:
+                try:
+                    caller = await resolve_caller(spec, self.headers, self._settings)
+                except BastError as exc:
+                    await audit_refused_caller(spec, self.headers, self._settings, exc, "websocket")
+                    raise
+                body = await run_served(
+                    spec, call.input, caller, via="websocket", headers=self.headers, client=self.client, render=dumps
+                )
+        except BastError as exc:
+            self._send_error(call.id, exc, spec.name)
+            if isinstance(exc, Unauthenticated | PolicyDenied):
+                self._runtime.recheck_soon(self)
+            return
+        except Exception:
+            logger.exception("Unhandled error in action %s", spec.name)
+            self.send(error(call.id, "internal_error", _INTERNAL_MESSAGE, None))
+            return
+        self.send(result(call.id, body))
 
     def _send_error(self, id: str | None, exc: BastError, action: str) -> None:
         """REST's error body for `exc` (`bast.rest.error_response`'s rules): a server error never shows its

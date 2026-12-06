@@ -50,6 +50,17 @@ if TYPE_CHECKING:
     from bast.testing.websocket import RealtimeSocket
 
 
+def websocket_result(answer: Mapping[str, Any]) -> Result:
+    """A realtime door's answer to a `call` as a `Result` (status 200: the door carries errors in the body)."""
+    if answer.get("type") == "result":
+        return Result(via="websocket", data=answer.get("data"))
+    failure: Mapping[str, Any] = answer["error"]
+    code = str(failure.get("code"))
+    return Result(
+        via="websocket", error=code, message=failure.get("message"), details=failure.get("details"), status=200
+    )
+
+
 class _ViewHttp:
     """A view's own httpx client onto the running app: the root's transport (the same in-process app,
     under the root's lifespan), the view's caller headers. Rebuilt when the root runs again."""
@@ -208,6 +219,9 @@ class TestClient:
             return await call_graphql(self.rest, self.app, spec, values, select)
         if via == "tool":
             return await call_tool(self.rest, spec.name, values, self._rpc_id)
+        if via == "websocket":
+            async with self.websocket() as socket:
+                return websocket_result(await socket.call(spec.name, values))
         self._root._require_running()
         if self._acting.kind in ("client", "system"):
             return await call_internal(spec, values, actor=self._actor(), organization_id=self._org_id())

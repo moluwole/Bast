@@ -171,3 +171,115 @@ async def test_a_closed_socket_raises_on_receive(client: TestClient) -> None:
         await ws.closed()
         with pytest.raises(WebSocketClosed):
             await ws.receive_json()
+
+
+@pytest.mark.parametrize("header", ["X-API-Key", "X-Organization"])
+async def test_other_credential_headers_on_the_handshake_are_ignored(client: TestClient, header: str) -> None:
+    org = await client.orgs.create("Keys")
+    key = await client.api_keys.create(org=org, role="admin")
+    value = key.secret if header == "X-API-Key" else str(org.id)
+    async with client.websocket(headers={header: value}) as ws:
+        assert ws.ready == {"type": "ready", "actor": {"type": "anonymous", "id": None}, "organization": None}
+
+
+async def test_origin_null_is_refused(client: TestClient) -> None:
+    with pytest.raises(WebSocketRejected):
+        async with client.websocket(headers={"Origin": "null"}):
+            pass
+
+
+async def test_a_wildcard_cors_setting_does_not_open_the_door_to_every_origin(shop: ShopFactory) -> None:
+    async with shop(cors_allowed_origins=["*"]) as client:
+        with pytest.raises(WebSocketRejected):
+            async with client.websocket(headers={"Origin": "https://evil.example"}):
+                pass
+
+
+async def test_a_client_leaving_releases_its_place(shop: ShopFactory) -> None:
+    async with shop(realtime_max_connections_per_user=1) as client:
+        user = await client.users.create(org="Acme")
+        view = client.as_user(user)
+        async with view.websocket() as ws:
+            await ws.send_json({"type": "ping"})  # an answer still queued when the client goes
+        for _ in range(3):
+            async with view.websocket() as again:
+                assert (await again.ping())["type"] == "pong"
+
+
+async def test_shutdown_closes_every_connection_1001(shop: ShopFactory) -> None:
+    from bast.realtime.runtime import Realtime
+
+    async with shop() as client:
+        async with client.websocket() as ready, client.websocket(authenticate=False) as waiting:
+            runtimes = [r for r in client.app._hooks.lifespans if isinstance(getattr(r, "__self__", None), Realtime)]  # pyright: ignore[reportPrivateUsage]
+            runtime: Realtime = runtimes[0].__self__  # pyright: ignore[reportFunctionMemberAccess, reportAttributeAccessIssue]
+            await runtime.shut_down()
+            assert await ready.closed() == CloseCode.GOING_AWAY
+            assert await waiting.closed() == CloseCode.GOING_AWAY
+
+
+async def test_an_unexpected_error_while_authenticating_closes_1011(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    from bast.realtime.runtime import Realtime
+
+    async def fail(self: Realtime, headers: object) -> None:
+        raise RuntimeError("secret")
+
+    monkeypatch.setattr(Realtime, "resolve", fail)
+    async with client.websocket(authenticate=False) as ws:
+        await ws.send_json({"type": "auth"})
+        assert (await ws.receive_json())["error"] == {"code": "internal_error", "message": "Internal server error", "details": None}
+        assert await ws.closed() == 1011
+
+
+async def test_an_unexpected_error_handling_a_message_closes_1011(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    from bast.realtime import connection
+
+    def broken(text: str | bytes) -> object:
+        raise RuntimeError("secret")
+
+    async with client.websocket() as ws:
+        monkeypatch.setattr(connection, "parse", broken)
+        await ws.send_json({"type": "ping"})
+        assert await ws.closed() == 1011
+
+
+async def test_a_client_too_slow_to_read_is_closed_1013(shop: ShopFactory) -> None:
+    async with shop(realtime_send_queue=2) as client, client.websocket() as ws:
+        # The test client never blocks a send, so stand a stalled socket in: the writer never finishes one.
+        from bast.realtime.connection import Connection
+
+        connection = next(iter(_connections(client)))
+        stall = asyncio.Event()
+
+        async def stalled(text: str) -> None:
+            await stall.wait()
+
+        connection._ws.send_text = stalled  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]
+        for _ in range(4):
+            connection.send(b'{"type":"pong","id":null}')
+        assert connection.closing
+        assert isinstance(connection, Connection)
+        assert await ws.closed(timeout=5) == CloseCode.SLOW_CLIENT
+
+
+def _connections(client: TestClient) -> list[object]:
+    from bast.realtime.runtime import Realtime
+
+    for lifespan in client.app._hooks.lifespans:  # pyright: ignore[reportPrivateUsage]
+        owner = getattr(lifespan, "__self__", None)
+        if isinstance(owner, Realtime):
+            return list(owner.live)
+    return []
+
+
+def test_hub_counts_and_forgets() -> None:
+    from bast.realtime.hub import Hub
+
+    hub = Hub(1)
+    first, second = object(), object()
+    assert hub.admit(("user", "1"), first)  # pyright: ignore[reportArgumentType]
+    assert not hub.admit(("user", "1"), second)  # pyright: ignore[reportArgumentType]
+    hub.remove(("user", "2"), first)  # pyright: ignore[reportArgumentType]  # an unknown key: nothing happens
+    hub.remove(("user", "1"), first)  # pyright: ignore[reportArgumentType]
+    assert hub.connections() == []
+    assert hub.admit(("user", "1"), second)  # pyright: ignore[reportArgumentType]

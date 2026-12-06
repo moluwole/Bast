@@ -80,6 +80,8 @@ def door_refusal(app: "Bast", spec: ActionSpec, via: Via, routes: Mapping[str, R
             return f"The tool door does not serve {spec.name!r}: {no_mcp()}"
         if not spec.tool:
             return f"The tool door does not serve {spec.name!r}: it is not a tool (mark the action `tool = True`)"
+    if via == "websocket" and "realtime" not in app.features:
+        return f"The websocket door does not serve {spec.name!r}: this app does not have the 'realtime' feature"
     if via == "rest" and spec.name not in (rest_routes(app) if routes is None else routes):
         return f"The rest door does not serve {spec.name!r}: it has no REST route"
     return None

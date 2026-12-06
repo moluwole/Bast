@@ -1,5 +1,5 @@
 """The S3 disk against a fake client (request shapes, multipart, error mapping, per-loop clients) and
-against local signing (credential chain, provider endpoints). The real service is `test_s3_minio.py`."""
+against local signing (credential chain, provider endpoints). The real service is `test_s3_server.py`."""
 
 import asyncio
 import subprocess
@@ -799,7 +799,7 @@ async def test_digitalocean_spaces_endpoint() -> None:
 
 
 async def test_s3_presigned_urls_do_not_use_checksum_parameters() -> None:
-    """Providers other than AWS (R2, Spaces, older MinIO) reject newer default checksums."""
+    """Providers other than AWS (R2, Spaces, older S3-compatible servers) reject newer default checksums."""
     disk = S3Disk("s", bucket="b", region="us-east-1", key="k", secret="s", presigned_post=False)
     link = await disk.upload_link("a.txt", content_type="text/plain", max_bytes=10, size=10)
     query = _query(link.url)

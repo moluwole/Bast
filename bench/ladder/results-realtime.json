@@ -1,0 +1,42 @@
+{
+  "meta": {
+    "date": "2026-12-06T22:29:40+00:00",
+    "commit": "f840615",
+    "machine": "Darwin arm64, 10 CPUs",
+    "load_average": [
+      57.97021484375,
+      59.96923828125,
+      63.037109375
+    ],
+    "server": "local Granian, 1 worker, memory broker",
+    "args": {
+      "connections": 1000,
+      "duration": 15.0,
+      "publishes": 50,
+      "open_concurrency": 200
+    }
+  },
+  "connect": {
+    "connections": 1000,
+    "seconds": 12.383,
+    "connections_per_s": 80.8,
+    "p50_ms": 1633.08,
+    "p99_ms": 3670.45
+  },
+  "calls": {
+    "calls": 11659,
+    "seconds": 16.264,
+    "calls_per_s": 716.9,
+    "p50_ms": 1271.18,
+    "p99_ms": 2529.41
+  },
+  "fanout": {
+    "publishes": 50,
+    "subscribers": 1000,
+    "delivered": 50000,
+    "seconds": 13.568,
+    "delivered_per_s": 3685.2,
+    "p50_ms": 290.46,
+    "p99_ms": 912.1
+  }
+}

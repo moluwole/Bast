@@ -67,6 +67,9 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
 - **A revocation Bast is not told about** (an account your own code deactivates, a membership row deleted by
   hand) closes the connection at the next periodic re-check, up to `REALTIME_RECHECK_INTERVAL` (30 seconds)
   later. Known revocations and token expiry are immediate. Calls re-check the caller every time.
+- **A server restart looks like `1006`, not `1001`.** Under Granian (`panther run`), stopping the server drops
+  open WebSocket connections without a close frame, before the app's lifespan can close them with `1001`.
+  Clients should treat `1001` and `1006` alike and reconnect with backoff.
 - **No uploads over a WebSocket**, no presence, and no automatic push when a record is saved: call
   `realtime.publish_record`. See [Realtime](features/realtime.md).
 

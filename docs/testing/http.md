@@ -29,7 +29,7 @@ A test that runs through every door:
 --8<-- "examples/memos/tests/test_doors.py:every-door"
 ```
 
-The imports are `pytest`, `ALL_DOORS`, `TestClient` and `Via` from `bast.testing`. Each of the four
+The imports are `pytest`, `ALL_DOORS`, `TestClient` and `Via` from `bast.testing`. Each of the five
 parametrized runs makes the call through a different door and checks the same two lines.
 
 ## The same data through every door

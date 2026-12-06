@@ -10,7 +10,7 @@ examples/shop/
   policies.py  who may do what, and what a clerk can see
   actions.py   ApproveOrder, Checkout, OrderInvoiceLink, QueueCustomerImport and the ImportCustomers and CountPendingOrders jobs
   app.py       app = create_app()  (and the create_app factory)
-  config/app.py   features = ["database", "auth", "organizations", "audit", "jobs", "mail", "storage", "mcp"]
+  config/app.py   features = ["database", "auth", "organizations", "audit", "jobs", "mail", "storage", "mcp", "realtime"]
   config/schedule.py   one recurring job: CountPendingOrders, hourly in each organization
   .env.example    the settings it reads
 ```

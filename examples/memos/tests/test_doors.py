@@ -29,7 +29,7 @@ async def test_every_door_gives_the_same_data(client: TestClient) -> None:
 
 # --8<-- [start:doors-for]
 async def test_which_doors_serve_an_action(client: TestClient) -> None:
-    assert doors_for(client.app, "write_memo") == ("rest", "graphql", "tool", "internal")
+    assert doors_for(client.app, "write_memo") == ("rest", "graphql", "tool", "websocket", "internal")
 # --8<-- [end:doors-for]
 
 

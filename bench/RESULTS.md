@@ -185,6 +185,44 @@ Celery's default for a team that wants job status, kept on purpose rather than h
 lets the worker take several messages ahead and slightly favours Celery's throughput; Bast's worker has no such
 setting.
 
+## The realtime rung: WebSocket connections and messages
+
+The `realtime` feature's WebSocket door, measured on its own (`bench/ladder/realtime.py`, app
+`bench/ladder/realtime_app.py`): the door with no database and the memory broker, under Granian with 1 worker,
+driven by a `websockets` client in another process on the same machine. There is no FastAPI twin: the rung measures
+the door's own cost, not a comparison. On the same connections, in order:
+
+- **connect**: open 1000 sockets (200 handshakes in flight) and authenticate each: connections per second, and the
+  p50/p99 of handshake plus `auth`.
+- **calls**: each connection calls `echo` with one call in flight, for 15 s: calls per second (a message in and one
+  out each), and the round trip.
+- **fan-out**: every connection subscribes to one topic, and another connection publishes 50 ticks: messages
+  delivered per second (50 x 1000 / elapsed), and the delay from publish to receipt.
+
+<!-- realtime:start -->
+Run on 2026-12-06 at commit `f840615` with `python -m bench.ladder.realtime --connections 1000 --duration 15
+--publishes 50`, on the macOS development machine (10 CPUs), **not in Docker and not on an idle machine: the load
+average was about 58 throughout**, from other work running at the same time. These numbers are a floor, not a
+baseline; raw output in `bench/ladder/results-realtime.json`.
+
+| phase | measure | result | p50 (ms) | p99 (ms) |
+|---|---|---|---|---|
+| connect | 1000 connections opened and authenticated | 80.8 /s (12.4 s) | 1633 | 3670 |
+| calls | `echo` round trips, 1000 connections | 716.9 /s | 1271 | 2529 |
+| fan-out | 50 publishes x 1000 subscribers | 3685.2 msg/s | 290 | 912 |
+<!-- realtime:end -->
+
+What it says, plainly:
+
+- **One process held 1000 connections** and kept answering on all of them; nothing was dropped or closed 1013.
+- **Fan-out is cheaper than calls** per message: a publication is one pipeline run and one encoded frame queued
+  to every subscriber, where every call is a pipeline run of its own.
+- **The latencies are the machine's, not the door's.** With the load average near 58 on 10 CPUs, the client, the
+  server and unrelated work queued for CPU. Re-run it on an idle machine, or in the ladder's Docker VM, before
+  reading anything into them; that run will replace this block.
+- Not measured: the Redis broker (every process sees every publication), record pushes (a database re-read per
+  receiver group) and many processes. A rung with Redis and several Granian workers is a follow-up.
+
 ## How it is run
 
 `python -m bench.ladder.run --runs 3 --duration 15 --connections 64 --stretch` (`bench/run.sh` is a wrapper), then

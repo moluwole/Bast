@@ -289,7 +289,8 @@ The server ends a connection with a close code. A client should read it to decid
 
 | Code | Name | When | Reconnect? |
 |---|---|---|---|
-| `1001` | going away | the server is shutting down | yes, soon |
+| `1001` | going away | the app's lifespan shuts down and closes the connections itself (see the note below) | yes, with backoff |
+| `1006` | abnormal closure | not sent by Bast: the client sees it when the connection drops without a close frame, as when Granian stops | yes, with backoff |
 | `1009` | too big | a message over `REALTIME_MAX_MESSAGE_BYTES` | fix the client |
 | `1011` | internal error | an unexpected error in the door, or the database was unavailable at `auth` | yes, after a pause |
 | `1013` | try again later | the client read too slowly: `REALTIME_SEND_QUEUE` messages were waiting | yes, and keep up |
@@ -301,6 +302,11 @@ The server ends a connection with a close code. A client should read it to decid
 | `4440` | expired | the access token expired | refresh the token, then reconnect |
 | `4441` | revoked | the credential no longer authenticates: a key revoked or rotated, signed out everywhere, an account deactivated or deleted | sign in again |
 | `4442` | removed | the caller may no longer act in the organization (a member removed) | no |
+
+**Treat `1001` and `1006` alike: reconnect with backoff.** Under Granian (`panther run`), stopping the server
+drops open WebSocket connections without a close frame, before the app's lifespan can close them, so clients
+see `1006`, not `1001`. `1001` is what the app sends when its own lifespan shuts the connections down. Do not
+depend on receiving it.
 
 The names are the members of `bast.realtime.CloseCode`. When the server refuses a connection it also sends an
 `error` message first, so the reason is in the body as well as the code.
@@ -344,8 +350,9 @@ is kept: the door fails open on its own infrastructure, never on a refusal.
   otherwise every anonymous client shares the proxy's address.
 - Send a `ping` now and then (every 20 to 30 seconds) to keep an idle connection open through proxies and
   past the idle timeout.
-- On **shutdown**, every connection is closed `1001` and a new one is accepted and closed `1001` at once, so a
-  client can tell a restart from a refusal.
+- On **shutdown** driven by the app's lifespan, every connection is closed `1001` and a new one is accepted
+  and closed `1001` at once. Under Granian the server drops connections first, and clients see `1006`: treat
+  the two the same.
 - **Closing while a call runs:** the call is allowed to finish for up to one second. Past that it is
   cancelled, and its answer does not reach the client. A client closed mid-call should read the state
   again before it retries.
@@ -425,7 +432,8 @@ The test client raises `LookupError` when the app does not have the `realtime` f
 
 ## Running it
 
-`panther run` serves the door on Granian, which speaks WebSockets, so there is nothing more to set up. Each
+`panther run` serves the door on Granian, which speaks WebSockets, so there is nothing more to set up. Stopping or restarting it drops open connections without a close frame
+(clients see `1006`, not `1001`), so clients must reconnect with backoff. Each
 process holds its own connections, so with the Redis broker you can run as many as you need. Put a proxy in
 front that upgrades WebSocket connections (`Upgrade` and `Connection` headers) and has a read timeout longer
 than your `ping` interval ([Reverse proxy and HTTPS](../deployment/reverse-proxy.md)). A server other than

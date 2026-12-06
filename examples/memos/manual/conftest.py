@@ -5,6 +5,7 @@ import os
 # Before `app` is imported: importing it builds the module-level app from the environment.
 os.environ["DATABASE_URL"] = "sqlite+aiosqlite:///:memory:"
 os.environ["APP_KEY"] = "test-key-for-the-memos-tests-at-least-32-bytes"
+os.environ["REALTIME_BROKER"] = "memory"
 
 from collections.abc import AsyncIterator  # noqa: E402
 from pathlib import Path  # noqa: E402
@@ -26,6 +27,7 @@ async def app(tmp_path: Path) -> AsyncIterator[Bast]:
         app_key=SecretStr("test-key-for-the-memos-tests-at-least-32-bytes"),
         queue_driver="memory",
         mail_mailer="memory",
+        realtime_broker="memory",
     )
     built = create_app(settings)
     await create_tables(built.database.engine)

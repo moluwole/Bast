@@ -1,0 +1,283 @@
+"""An action whose input names a class that cannot be resolved stops the app at startup.
+
+Pydantic defers a model whose string forward reference names a class that does not exist yet, and
+raises (`class-not-fully-defined`) only when it first validates one: so the app started, and every
+call to the action was a 500. `Bast(...)` now completes every input model of an action it runs and
+refuses to start, naming the action, the model and the missing name, when one cannot be completed.
+
+Each test runs its classes in a fresh module (as `tests/test_graphql_inputs.py` does), so no other
+test can have rebuilt the models first, in a fresh process's registries (`fresh_process`), and the
+actions leave the registry when the test ends.
+"""
+
+import sys
+import types
+from collections.abc import Iterator
+from typing import Any
+
+import httpx
+import pytest
+from pydantic import BaseModel
+
+from bast import Action, Bast, Context, Settings
+from bast import graphql as graphql_door
+from bast.actions import _registry_snapshot, spec_for  # pyright: ignore[reportPrivateUsage]
+from bast.errors import ConfigurationError
+
+_modules = iter(range(1_000_000))
+
+
+@pytest.fixture(autouse=True)
+def isolated(fresh_process: None) -> Iterator[None]:
+    """Only Bast's own models and actions registered (no other test's broken or model-needing ones),
+    and this test's actions forgotten afterwards."""
+    with _registry_snapshot():
+        yield
+
+
+def run_module(monkeypatch: pytest.MonkeyPatch, source: str) -> Any:
+    """`source` run as a new module, registered in `sys.modules` (Pydantic resolves names there)."""
+    name = f"tests._input_completeness_{next(_modules)}"
+    module = types.ModuleType(name)
+    monkeypatch.setitem(sys.modules, name, module)
+    exec(source, module.__dict__)  # noqa: S102
+    return module
+
+
+def build(features: list[str] | None = None) -> Bast:
+    return Bast(modules=[], features=features or [], settings=Settings())
+
+
+HEADER = """
+from typing import TypedDict
+
+from pydantic import BaseModel, Field
+
+from bast import Action, Context
+"""
+
+
+def test_an_unresolvable_forward_reference_stops_startup(monkeypatch: pytest.MonkeyPatch) -> None:
+    run_module(
+        monkeypatch,
+        HEADER
+        + '''
+class Order(BaseModel):
+    customer: "Ghost"
+
+
+class PlaceOrder(Action):
+    """Place an order."""
+
+    policy = "public"
+
+    async def handle(self, ctx: Context, order: Order) -> None:
+        return None
+''',
+    )
+    with pytest.raises(ConfigurationError) as raised:
+        build()
+    message = str(raised.value)
+    assert "PlaceOrder" in message and "Order refers to 'Ghost'" in message
+    assert "module level" in message
+
+
+async def test_a_reference_resolved_later_in_the_module_starts_and_validates(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = run_module(
+        monkeypatch,
+        HEADER
+        + '''
+class Order(BaseModel):
+    customer: "Customer"
+
+
+class PlaceOrder(Action):
+    """Place an order."""
+
+    policy = "public"
+
+    async def handle(self, ctx: Context, order: Order) -> str:
+        return order.customer.name
+
+
+class Customer(BaseModel):
+    name: str = Field(min_length=1)
+''',
+    )
+    assert not spec_for(module.PlaceOrder).input_model.__pydantic_complete__
+    app = build()
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        ok = await client.post("/api/place-order", json={"order": {"customer": {"name": "Ada"}}})
+        assert ok.status_code == 200 and ok.json() == "Ada"
+        bad = await client.post("/api/place-order", json={"order": {"customer": {"name": ""}}})
+        assert bad.status_code == 422 and bad.json()["error"]["code"] == "validation_error"
+
+
+def test_the_missing_name_is_reported_on_the_nested_model_that_holds_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    run_module(
+        monkeypatch,
+        HEADER
+        + '''
+class Order(BaseModel):
+    customer: "Customer"
+
+
+class PlaceOrder(Action):
+    """Place an order."""
+
+    policy = "public"
+
+    async def handle(self, ctx: Context, order: Order) -> None:
+        return None
+
+
+class Customer(BaseModel):
+    address: "Ghost"
+''',
+    )
+    with pytest.raises(ConfigurationError) as raised:
+        build()
+    message = str(raised.value)
+    assert "PlaceOrder" in message and "Customer refers to 'Ghost'" in message
+    assert "Order refers" not in message and "PlaceOrderInput" not in message
+
+
+def test_a_typeddict_key_naming_a_missing_class_stops_startup(monkeypatch: pytest.MonkeyPatch) -> None:
+    run_module(
+        monkeypatch,
+        HEADER
+        + '''
+class Basket(TypedDict):
+    item: "Ghost"
+
+
+class Fill(Action):
+    """Fill a basket."""
+
+    policy = "public"
+
+    async def handle(self, ctx: Context, basket: Basket | None = None) -> None:
+        return None
+''',
+    )
+    with pytest.raises(ConfigurationError) as raised:
+        build()
+    message = str(raised.value)
+    assert "Fill" in message and "Basket refers to 'Ghost'" in message
+
+
+def test_a_local_class_named_before_it_exists_stops_startup() -> None:
+    """Pydantic keeps the namespace of the function a model is defined in as it was then: a local
+    class defined after the model is never found (the GraphQL door's rule too)."""
+
+    class Early(BaseModel):
+        late: "Late"
+
+    class Hold(Action):
+        """Hold."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context, early: Early) -> None:
+            return None
+
+    class Late(BaseModel):
+        value: int
+
+    assert Late.model_fields and spec_for(Hold)
+    with pytest.raises(ConfigurationError) as raised:
+        build()
+    message = str(raised.value)
+    assert "Hold" in message and "Early refers to 'Late'" in message and "module level" in message
+
+
+def test_a_forward_reference_to_an_unvalidatable_class_stops_startup(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`Opaque` exists by startup, but Pydantic has no schema for a plain class: the deferred model
+    was not refused when the action was defined, so startup refuses it (not a raw Pydantic error)."""
+    run_module(
+        monkeypatch,
+        HEADER
+        + '''
+class Odd(BaseModel):
+    opaque: "Opaque"
+
+
+class Keep(Action):
+    """Keep."""
+
+    policy = "public"
+
+    async def handle(self, ctx: Context, odd: Odd) -> None:
+        return None
+
+
+class Opaque:
+    """A plain class."""
+''',
+    )
+    with pytest.raises(ConfigurationError) as raised:
+        build()
+    message = str(raised.value)
+    assert "Keep" in message and "Odd" in message and "Opaque" in message
+
+
+def test_an_action_the_app_does_not_run_is_not_checked(monkeypatch: pytest.MonkeyPatch) -> None:
+    run_module(
+        monkeypatch,
+        HEADER
+        + '''
+class Order(BaseModel):
+    customer: "Ghost"
+
+
+class Audited(Action):
+    """Only with the audit feature."""
+
+    policy = "public"
+    requires = ("audit",)
+
+    async def handle(self, ctx: Context, order: Order) -> None:
+        return None
+
+
+class Bare(Action):
+    """Only without the mail feature."""
+
+    policy = "public"
+    excluded_by = ("mail",)
+
+    async def handle(self, ctx: Context, order: Order) -> None:
+        return None
+''',
+    )
+    build(["mail"])  # starts: neither action runs
+
+
+def test_a_valid_app_builds_the_same_graphql_schema(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = run_module(
+        monkeypatch,
+        HEADER
+        + '''
+class Order(BaseModel):
+    customer: "Customer"
+
+
+class PlaceOrder(Action):
+    """Place an order."""
+
+    policy = "public"
+
+    async def handle(self, ctx: Context, order: Order) -> None:
+        return None
+
+
+class Customer(BaseModel):
+    name: str
+''',
+    )
+    app = build()
+    sdl = str(app.graphql_schema)
+    assert "placeOrder(order: OrderInput!)" in sdl
+    assert "  customer: CustomerInput!\n" in sdl and "JSON" not in sdl.split("input OrderInput", 1)[1].split("}", 1)[0]
+    assert sdl == str(graphql_door.build_schema(app.specs))
+    assert isinstance(module.Customer, type) and issubclass(module.Customer, BaseModel)

@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeGuard, Union, cast, get_args, get_origin
 
 from pydantic import BaseModel, ConfigDict, create_model
+from pydantic.errors import PydanticUndefinedAnnotation
 
 from bast._lazy import is_model_class
 from bast._naming import snake_case
@@ -277,6 +278,87 @@ def _feature_names(cls: type[Action], attribute: str) -> tuple[str, ...]:
 def runs_with(spec: ActionSpec, features: frozenset[str]) -> bool:
     """Whether an app with `features` serves `spec`: its `requires` are on and its `excluded_by` are off."""
     return set(spec.requires) <= features and not set(spec.excluded_by) & features
+
+
+def ensure_input_complete(spec: ActionSpec) -> None:
+    """ConfigurationError unless Pydantic can validate `spec`'s input model.
+
+    Pydantic defers a model whose string forward reference names a class that does not exist yet
+    and fails only when it first validates one, so the action would fail on every call. The model
+    is rebuilt here as the GraphQL door resolves it (`graphql._model_fields`): against its module
+    and the namespace it was defined in, never this one's. The error names the class that holds
+    the reference: the deepest incomplete model or TypedDict that fails the same way on its own."""
+    model = spec.input_model
+    if model.__pydantic_complete__:
+        return
+    try:
+        model.model_rebuild(raise_errors=True, _types_namespace={})
+    except Exception as exc:
+        culprit = _incomplete_culprit(model, exc, set()) or model
+        where = f"Action {spec.action_cls.__name__}: " + (
+            f"its input model {model.__qualname__}" if culprit is model else culprit.__qualname__
+        )
+        if isinstance(exc, PydanticUndefinedAnnotation):
+            raise ConfigurationError(
+                f"{where} refers to {exc.name!r}, which cannot be resolved: define or import it at module level "
+                "(a class defined later inside a function cannot be found)"
+            ) from exc
+        reason = (str(exc).splitlines() or [type(exc).__name__])[0]
+        raise ConfigurationError(f"{where} cannot be validated: {reason}") from exc
+
+
+def _incomplete_culprit(tp: Any, error: Exception, seen: set[type]) -> type | None:
+    """The deepest model or TypedDict reachable from `tp` (through its fields and type arguments)
+    whose own resolution fails like `error` (for a missing name: on the same name); None if none."""
+    for arg in get_args(tp):
+        found = _incomplete_culprit(arg, error, seen)
+        if found is not None:
+            return found
+    if not isinstance(tp, type):
+        return None
+    cls = cast(type[object], tp)
+    if cls in seen:
+        return None
+    seen.add(cls)
+    if issubclass(cls, BaseModel):
+        # Tried first: a rebuild that fails still swaps the names it did resolve into the fields,
+        # so the classes they name can be walked.
+        fails = _model_fails_like(cls, error)
+        children: list[Any] = [info.annotation for info in cls.model_fields.values()]
+    elif _is_typeddict(cls):
+        try:
+            children = list(typing.get_type_hints(cls, include_extras=True).values())
+            fails = False
+        except NameError as exc:  # what Pydantic reports as an undefined annotation
+            children = []
+            fails = isinstance(error, PydanticUndefinedAnnotation) and exc.name == error.name
+        except Exception:  # noqa: BLE001
+            children, fails = [], False
+    else:
+        return None
+    for child in children:
+        found = _incomplete_culprit(child, error, seen)
+        if found is not None:
+            return found
+    return cls if fails else None
+
+
+def _is_typeddict(cls: type) -> bool:
+    """`typing.is_typeddict`, also for `typing_extensions.TypedDict` classes (as the GraphQL door tells them)."""
+    return issubclass(cls, dict) and hasattr(cast(object, cls), "__required_keys__")
+
+
+def _model_fails_like(model: type[BaseModel], error: Exception) -> bool:
+    """Whether rebuilding `model` on its own raises an error like `error` (a missing name: the same name)."""
+    if model.__pydantic_complete__:
+        return False
+    try:
+        model.model_rebuild(raise_errors=True, _types_namespace={})
+    except PydanticUndefinedAnnotation as exc:
+        return isinstance(error, PydanticUndefinedAnnotation) and exc.name == error.name
+    except Exception as exc:  # noqa: BLE001
+        return type(exc) is type(error)
+    return False
 
 
 def _type_hints(cls: type, handle: Any) -> dict[str, Any]:

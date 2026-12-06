@@ -682,3 +682,27 @@ async def test_queued_handler_of_a_system_emitter_still_runs_without_jobs(
             ctx.emit("order.shipped", {"n": 1})
     assert seen == [(system("emitter"), {"n": 1})]
     assert caplog.records == []
+
+
+async def test_queued_handler_of_an_agent_emitter_fails_without_jobs(
+    database: Database, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An agent cannot be looked up again (ConfigurationError, as a job parks "failed"): logged at ERROR."""
+    from bast._context import Actor
+
+    seen: list[Any] = []
+
+    @on("order.shipped", queued=True)
+    async def record_it(ctx: Context, payload: Any) -> None:
+        seen.append(payload)
+
+    agent = Actor(type="agent", id="agent-7", roles=frozenset({"support"}))
+    with caplog.at_level(logging.DEBUG, logger="bast.events"):
+        async with context(actor=agent, org=None) as ctx:
+            ctx.emit("order.shipped", {"secret": "hunter2-payload"})
+    assert seen == []
+    [record] = [r for r in caplog.records if r.name == "bast.events"]
+    assert record.levelno == logging.ERROR
+    assert record.getMessage() == "Event handler event.order.shipped.record_it failed for 'order.shipped'"
+    assert record.exc_info is not None and record.exc_info[0] is ConfigurationError
+    assert "hunter2-payload" not in caplog.text

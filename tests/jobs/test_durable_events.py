@@ -367,3 +367,25 @@ def test_default_job_names_colliding_across_modules_name_the_fix() -> None:
         _handler_module("tests.generated.second")
     assert "event.shop.clash.same" in str(refused.value)
     assert len(queued_handlers("shop.clash")) == 1
+
+
+async def test_read_only_action_may_raise_an_event_whose_queued_handler_writes(build: Build) -> None:
+    """Unlike `Job.dispatch` of a writing job, which a read-only action may not do: the handler's job is
+    queued after the commit and writes in its own context."""
+    await build()
+    ada = await make_user("ada@x.io")
+    with pytest.raises(ConfigurationError, match="is read-only: it cannot queue record_run"):
+        await run_action(registry["look_up_then_queue"], {"label": "x"}, actor=ada, organization_id=None, via="rest")
+
+    spec = registry["look_up_then_announce"]
+    assert not spec.mutates
+    await run_action(spec, {"email": "found@x.io"}, actor=ada, organization_id=None, via="rest")
+    [envelope] = await queued()
+    assert envelope.name == "event.shop.looked_up.save_looked_up"
+    assert not await user_exists("found@x.io")
+
+    assert await run_pending(queues=EVENTS) == 1
+    assert [(r.job, r.actor) for r in shop().runs] == [("save_looked_up", ada)]
+    assert await user_exists("found@x.io")
+    [entry] = await audit_entries(via="job")
+    assert (entry.action, entry.outcome) == ("event.shop.looked_up.save_looked_up", "succeeded")

@@ -333,3 +333,21 @@ class AnnounceUnencodable(Action):
         for _ in range(depth):
             payload = [payload]
         ctx.emit("shop.noted", payload)
+
+
+@on("shop.looked_up", queued=True)
+async def save_looked_up(ctx: Context, payload: Any) -> None:
+    """Write: save a user with the payload's email."""
+    runs.append(Run("save_looked_up", ctx.actor, ctx.organization_id, ctx.via, {"payload": payload}))
+    await User(email=payload["email"], password_hash="x", name="Looked up", is_active=True).save()
+
+
+class LookUpThenAnnounce(Action):
+    """Only read, then raise "shop.looked_up" (whose queued handler writes) with `{"email": email}`."""
+
+    policy = "authenticated"
+    mutates = False
+
+    async def handle(self, ctx: Context, email: str) -> str:
+        ctx.emit("shop.looked_up", {"email": email})
+        return email

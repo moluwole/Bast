@@ -175,13 +175,11 @@ async def _deliver(delivery: Delivery) -> None:
     from bast.hooks import get_hooks
 
     if get_hooks().jobs is not None:
-        from bast.jobs.events import enqueue_delivery  # bast.jobs imports this module
+        # bast.jobs imports this module. enqueue_delivery logs and swallows its own failures; if the import
+        # itself fails, `dispatch` logs and swallows that, as for any handler.
+        from bast.jobs.events import enqueue_delivery
 
-        try:
-            await enqueue_delivery(delivery)
-        except Exception:
-            label, event = delivery.handler.job_name, delivery.handler.event
-            logger.exception("Event handler %s could not be queued for %r", label, event)
+        await enqueue_delivery(delivery)
         return
     label = delivery.handler.job_name
     try:

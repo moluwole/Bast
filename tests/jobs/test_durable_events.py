@@ -4,6 +4,7 @@ its key and id only (Review Focus 1), a deleted record parked "failed" (3), a de
 parked "denied" (5)."""
 
 import logging
+import sys
 
 import pytest
 
@@ -11,6 +12,7 @@ from bast._context import Actor, context
 from bast.actions import registry
 from bast.actors import ActorRef
 from bast.auth import User, hash_password
+from bast.events import on
 from bast.jobs import run_pending
 from bast.jobs.envelope import JobStatus, verify
 from bast.jobs.runtime import runtime
@@ -23,6 +25,7 @@ from tests.jobs.conftest import (
 EVENTS = ("events",)
 NOTED = "event.shop.noted.remember_note"
 TOUCHED = "event.shop.user_touched.remember_user"
+TENANTS = "tests.apps.jobtenants"
 
 
 async def status_of(job_id: str) -> JobStatus:
@@ -119,6 +122,62 @@ async def test_deleted_record_parks_not_found_without_calling_handler(build: Bui
     assert (status.state, status.attempts, status.error) == ("failed", 1, "NotFound")
     assert [s.id for s in await runtime().driver.parked()] == [envelope.job_id]
     assert shop().runs == []
+    [entry] = await audit_entries(via="job")
+    assert (entry.action, entry.outcome, entry.error) == (TOUCHED, "failed", "NotFound")
+    assert entry.inputs == {"payload": {"model": "User", "id": bob_id}}
+
+
+async def test_record_of_another_organization_parks_not_found_without_calling_handler(build: Build) -> None:
+    """The reload runs in the job's organization (the emitter's): a record outside it is NotFound."""
+    await build(["database", "auth", "organizations", "audit", "jobs"], modules=[TENANTS])
+    tenants = sys.modules[TENANTS]
+    async with context(actor=SYSTEM, org=None):
+        acme, globex = Organization(name="Acme", slug="acme"), Organization(name="Globex", slug="globex")
+        await acme.save()
+        await globex.save()
+        user = User(email="ada@x.io", password_hash=hash_password("correct horse"), name="Ada", is_active=True)
+        await user.save()
+        for org in (acme, globex):
+            await Membership(user_id=user.id, organization_id=org.id, role="editor").save()
+    async with context(actor=SYSTEM, org=acme.id):
+        parcel = tenants.Parcel(label="acme's")
+        await parcel.save()
+    ada = Actor(type="user", id=str(user.id), roles=frozenset({"editor"}))
+
+    async with context(actor=ada, org=acme.id) as ctx:  # control: in its own organization it reloads
+        ctx.emit("parcel.sent", parcel)
+    async with context(actor=ada, org=globex.id) as ctx:  # emitted in Globex with Acme's record
+        ctx.emit("parcel.sent", parcel)
+    in_acme, in_globex = sorted(await queued(), key=lambda e: e.organization_id == globex.id)
+    assert in_globex.inputs == {"payload": {"model": "Parcel", "id": parcel.id}}
+
+    assert await run_pending(queues=EVENTS) == 2
+    assert tenants.seen == [(acme.id, parcel.id)]  # only the Acme run reached the handler
+    assert (await status_of(in_acme.job_id)).state == "succeeded"
+    status = await status_of(in_globex.job_id)
+    assert (status.state, status.attempts, status.error) == ("failed", 1, "NotFound")
+    assert [s.id for s in await runtime().driver.parked()] == [in_globex.job_id]
+
+
+async def test_handler_module_that_cannot_be_imported_leaves_other_handlers_running(
+    build: Build, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If `_deliver` cannot even import the jobs side, dispatch logs and swallows it, like any handler error."""
+    await build()
+    ada = await make_user("ada@x.io")
+    seen: list[object] = []
+
+    @on("shop.noted")
+    async def plain(payload: object) -> None:
+        seen.append(payload)
+
+    monkeypatch.setitem(sys.modules, "bast.jobs.events", None)  # the lazy import raises ImportError
+    with caplog.at_level(logging.ERROR, logger="bast"):
+        assert await announce(ada, "the-secret-label") == "the-secret-label"
+    assert seen == [{"label": "the-secret-label"}]
+    assert await queued() == []
+    assert "Event handler _deliver failed for 'bast.events.queued'" in caplog.text
+    assert "the-secret-label" not in caplog.text
 
 
 async def test_failing_handler_retries_alone(build: Build, clock: Clock) -> None:

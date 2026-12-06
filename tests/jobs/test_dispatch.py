@@ -285,3 +285,113 @@ async def test_without_the_jobs_feature_queue_as_is_a_configuration_error(build:
     ref = ActorRef(type="system", id="schedule:x", organization_id=None)
     with pytest.raises(ConfigurationError, match="'jobs' feature"):
         await queue_as(shop().RecordRun, {"label": "x"}, ref)
+
+
+# The size cap (JOB_PAYLOAD_MAX_BYTES). RecordRun's inputs encode as {"label":"..."}: 12 bytes plus the label.
+_WRAPPING = len('{"label":""}')
+
+
+def test_the_payload_cap_defaults_to_one_mebibyte_and_refuses_less_than_a_kibibyte() -> None:
+    from pydantic import ValidationError
+
+    from bast.settings import Settings
+
+    assert Settings().job_payload_max_bytes == 1_048_576
+    with pytest.raises(ValidationError):
+        Settings(job_payload_max_bytes=1023)
+
+
+@both_drivers
+async def test_inputs_exactly_at_the_cap_are_queued(build: Build) -> None:
+    await build(job_payload_max_bytes=1024)
+    label = "x" * (1024 - _WRAPPING)
+    await shop().RecordRun.dispatch(label=label)
+    [envelope] = await queued()
+    assert envelope.inputs == {"label": label}
+
+
+@both_drivers
+async def test_inputs_one_byte_over_the_cap_are_refused_outside_a_context(build: Build) -> None:
+    await build(job_payload_max_bytes=1024)
+    label = "x" * (1025 - _WRAPPING)
+    with pytest.raises(ConfigurationError) as raised:
+        await shop().RecordRun.dispatch(label=label)
+    message = str(raised.value)
+    assert "record_run" in message and "1025 bytes" in message and "JOB_PAYLOAD_MAX_BYTES (1024)" in message
+    assert label not in message  # never the inputs themselves
+    assert await nothing_stored()
+
+
+@both_drivers
+async def test_the_cap_counts_utf8_bytes_not_characters(build: Build) -> None:
+    await build(job_payload_max_bytes=1024)
+    fits = "é" * ((1024 - _WRAPPING) // 2)  # two bytes each in UTF-8
+    await shop().RecordRun.dispatch(label=fits)
+    with pytest.raises(ConfigurationError, match="JOB_PAYLOAD_MAX_BYTES"):
+        await shop().RecordRun.dispatch(label=fits + "é")
+    assert [envelope.inputs for envelope in await queued()] == [{"label": fits}]
+
+
+@both_drivers
+async def test_an_action_that_queues_inputs_over_the_cap_fails_and_rolls_back(build: Build) -> None:
+    await build(job_payload_max_bytes=1024)
+    ada = await make_user("ada@x.io")
+    with pytest.raises(ConfigurationError, match="JOB_PAYLOAD_MAX_BYTES"):
+        await run_action(registry["place_order"], {"label": "x" * 2000}, actor=ada, organization_id=None, via="internal")
+    assert await nothing_stored()
+    assert await run_pending() == 0
+    assert [e.outcome for e in await audit_entries(action="place_order")] == ["failed"]
+
+
+@both_drivers
+async def test_inputs_over_the_cap_are_refused_inside_a_context_before_anything_is_queued(build: Build) -> None:
+    await build(job_payload_max_bytes=1024)
+    with pytest.raises(ConfigurationError, match="JOB_PAYLOAD_MAX_BYTES"):
+        async with context(actor=SYSTEM, org=None):
+            await shop().RecordRun.dispatch(label="x" * 2000)
+    assert await nothing_stored()
+
+
+@both_drivers
+async def test_queue_as_refuses_inputs_over_the_cap(build: Build) -> None:
+    await build(job_payload_max_bytes=1024)
+    ref = ActorRef(type="system", id="schedule:x", organization_id=None)
+    with pytest.raises(ConfigurationError, match="JOB_PAYLOAD_MAX_BYTES"):
+        await queue_as(shop().RecordRun, {"label": "x" * 2000}, ref)
+    assert await nothing_stored()
+    assert (await queue_as(shop().RecordRun, {"label": "x" * (1024 - _WRAPPING)}, ref)).queued
+
+
+@both_drivers
+async def test_a_job_s_own_payload_max_bytes_replaces_the_setting(build: Build) -> None:
+    from bast.jobs import Job
+
+    class Roomy(Job):
+        """Take a large note."""
+
+        policy = "jobs.anyone"
+        payload_max_bytes = 4096
+
+        async def handle(self, ctx: Context, note: str) -> None: ...
+
+    class Tight(Job):
+        """Take a small note."""
+
+        policy = "jobs.anyone"
+        payload_max_bytes = 16
+
+        async def handle(self, ctx: Context, note: str) -> None: ...
+
+    await build(job_payload_max_bytes=1024)
+    await Roomy.dispatch(note="x" * 2000)  # over the setting, within its own cap
+    with pytest.raises(ConfigurationError, match=r"over Tight\.payload_max_bytes \(16\)"):
+        await Tight.dispatch(note="x" * 10)  # {"note":"xxxxxxxxxx"} is 21 bytes
+    assert [envelope.name for envelope in await queued()] == ["roomy"]
+
+
+@pytest.mark.parametrize("cap", [0, -1, 1.5, True, "1024"])
+def test_payload_max_bytes_must_be_a_positive_whole_number(cap: object) -> None:
+    from bast.jobs import Job
+
+    with pytest.raises(ConfigurationError, match="payload_max_bytes must be a positive whole number"):
+        type("BadCap", (Job,), {"__doc__": "Bad.", "policy": "jobs.anyone", "payload_max_bytes": cap})

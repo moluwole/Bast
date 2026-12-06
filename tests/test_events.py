@@ -745,3 +745,16 @@ async def test_queued_handler_of_an_agent_emitter_fails_without_jobs(
     assert record.getMessage() == "Event handler event.order.shipped.record_it failed for 'order.shipped'"
     assert record.exc_info is not None and record.exc_info[0] is ConfigurationError
     assert "hunter2-payload" not in caplog.text
+
+
+def test_without_jobs_a_queued_handler_s_payload_is_not_capped() -> None:
+    # Without the `jobs` feature the handler runs in-process: nothing is queued, so nothing is capped.
+    from bast.events import deliveries
+    from bast.hooks import get_hooks
+
+    @on("big", queued=True)
+    async def h(ctx: Any, payload: Any) -> None: ...
+
+    assert get_hooks().jobs is None
+    big = {"label": "x" * 2_000_000}  # over the 1 MiB default
+    assert len(deliveries("big", big, system("test"), None)) == 1

@@ -19,7 +19,7 @@ from bast.doors import has_organization, organizations_disabled, run_caller_step
 from bast.hooks import Caller, get_hooks
 from bast.errors import NotFound, PolicyDenied
 from bast.realtime import CloseCode
-from bast.realtime.broker import Broker, MemoryBroker
+from bast.realtime.broker import Broker, MemoryBroker, RedisBroker
 from bast.realtime.channels import RECORD_CHANNEL, topic_policy
 from bast.realtime.connection import CONNECT_SPEC, Connection
 from bast.realtime.hub import Hub
@@ -52,7 +52,11 @@ class Realtime:
             if spec.crud_op == "get" and spec.resource is not None
         }
         """The served CRUD `get` of each model, by plural: the models with record channels."""
-        self.broker: Broker = MemoryBroker(self.receive)
+        self.broker: Broker = (
+            RedisBroker(settings.redis_url.get_secret_value(), settings.realtime_redis_channel, self.receive)
+            if settings.realtime_broker == "redis" and settings.redis_url is not None
+            else MemoryBroker(self.receive)
+        )
         self._inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=_INBOX_SIZE)
         self._worker: asyncio.Task[None] | None = None
         self.stopping = False

@@ -14,7 +14,8 @@ from bast.audit import AuditEntry
 from bast.auth import User
 from bast.database import Database
 from bast.errors import ConfigurationError, InvalidInput, NotFound
-from bast.events import decode_payload, dispatch, encode_payload
+from bast.events import QUEUED_EVENT, decode_payload, dispatch, encode_payload
+from bast.testing import captured_events
 from tests.support.shop_models import Customer, Order
 
 
@@ -410,6 +411,36 @@ async def test_model_payload_is_reloaded_fresh(database: Database) -> None:
         customer.name = "Unsaved"  # in memory only: the handler must see the committed value
     assert seen == [("Ada Lovelace", "1")]
     assert same_object == [False]
+
+
+async def test_queued_handler_can_load_a_relationship_of_a_reloaded_payload(database: Database) -> None:
+    related: list[Any] = []
+
+    @on("order.placed", queued=True)
+    async def record_it(ctx: Context, payload: Order) -> None:
+        related.append(await payload.related("customer"))
+
+    async with context(actor=system("t"), org=1) as ctx:
+        customer = Customer(name="Ada", email="ada@example.com")
+        await customer.save()
+        order = Order(customer_id=customer.id, total=Decimal("5"))
+        await order.save()
+        ctx.emit("order.placed", order)
+    assert len(related) == 1
+    assert isinstance(related[0], Customer)
+    assert related[0].id == customer.id
+    assert related[0].name == "Ada"
+
+
+async def test_captured_events_records_the_internal_queued_entry(database: Database) -> None:
+    @on("order.shipped", queued=True)
+    async def record_it(ctx: Context, payload: Any) -> None:
+        pass
+
+    with captured_events() as captured:
+        async with context(actor=system("t"), org=1) as ctx:
+            ctx.emit("order.shipped", {"n": 1})
+    assert captured.names == ["order.shipped", QUEUED_EVENT]
 
 
 class _Thing:

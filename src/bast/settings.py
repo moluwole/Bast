@@ -4,9 +4,9 @@ Real environment variables override `.env`. Every setting is optional: each modu
 
 import json
 import math
-from typing import Annotated, Final, Literal, cast
+from typing import Annotated, Final, Literal, Self, cast
 
-from pydantic import AfterValidator, BeforeValidator, Field, SecretStr
+from pydantic import AfterValidator, BeforeValidator, Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from bast._client import parse_trusted
@@ -153,6 +153,10 @@ class Settings(BaseSettings):
     """Most root fields (aliases and fragments included) in one GraphQL operation; refused before execution."""
     graphql_max_relation_loads: int = 2000
     """Most relation fields one GraphQL request may load; further ones fail with `bad_request`."""
+    graphql_max_connections: int = Field(default=1, ge=1)
+    """Most database connections one GraphQL request holds at once (`GRAPHQL_MAX_CONNECTIONS`): root fields
+    and relation loads past it wait their turn inside the request. At most `database_pool_size` +
+    `database_max_overflow`, so one request can never take the whole pool."""
     graphql_ide: Annotated[bool | None, BeforeValidator(_empty_is_unset)] = None
     """Serve GraphiQL at GET /graphql; unset (or empty), it follows `debug`. Read `graphql_ide_enabled`, the
     effective value, rather than this field. Introspection is always on."""
@@ -206,6 +210,16 @@ class Settings(BaseSettings):
     rate_limit_fail: Literal["open", "closed"] = "open"
     """What a limit does when the store cannot be reached (`RATE_LIMIT_FAIL`): let the call through (open) or refuse it
     (closed). A limit that sets its own `fail` keeps it; the built-in auth limits fail closed."""
+
+    @model_validator(mode="after")
+    def _graphql_connections_within_pool(self) -> Self:
+        pool = self.database_pool_size + self.database_max_overflow
+        if self.graphql_max_connections > pool:
+            raise ValueError(
+                f"GRAPHQL_MAX_CONNECTIONS ({self.graphql_max_connections}) is more than the pool holds "
+                f"(DATABASE_POOL_SIZE + DATABASE_MAX_OVERFLOW = {pool}): one GraphQL request could take every connection"
+            )
+        return self
 
     @property
     def graphql_ide_enabled(self) -> bool:

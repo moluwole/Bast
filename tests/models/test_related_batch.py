@@ -388,6 +388,27 @@ async def test_a_scope_over_the_budget_still_loads_one_key_per_statement(
     assert item_counts.statements == 3  # one parent each
 
 
+async def test_belongs_to_applies_the_policy_scope_once_per_load(database: Database) -> None:
+    # The scoped conditions are built once and reused for counting parameters and for every chunk.
+    org = await make_org("one")
+    customer_ids = await make_customers(org, ["A", "B"])
+    order_ids = await make_orders(org, customer_ids)
+    calls: list[str] = []
+
+    @scope(Customer)
+    def _counted(actor: Actor, query: Query[Customer]) -> Query[Customer]:  # pyright: ignore[reportUnusedFunction]
+        calls.append(actor.id or "")
+        return query
+
+    viewer = Actor(type="user", id="2", roles=frozenset({"viewer"}))
+    async with context(actor=viewer, org=org):
+        orders = await load_orders(order_ids)
+        calls.clear()
+        got = await load_related(orders, "customer")
+    assert [ids_of(c) for c in got] == customer_ids
+    assert calls == ["2"]
+
+
 async def test_has_many_chunk_is_fifty_parents(database: Database) -> None:
     assert persistence.RELATION_BATCH_HAS_MANY_CHUNK == 50
     org = await make_org("one")

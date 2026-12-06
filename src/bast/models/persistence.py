@@ -183,13 +183,17 @@ async def load_related(records: Sequence[Model], name: str) -> list[Any]:
         keys = [getattr(record, relation.column) for record in records]
         found: dict[Any, Model] = {}
         distinct = _distinct(keys)
-        size = RELATION_BATCH_CHUNK
-        if distinct:
-            budget = bind_parameter_budget(dialect_name(ctx.session))
-            scope_parameters = _parameter_count(target.query()._scoped_conditions(ctx))  # pyright: ignore[reportPrivateUsage]
-            size = min(size, max(1, budget - scope_parameters))
+        if not distinct:
+            return [None] * len(keys)
+        # Scoped once, like `Query._select` (organization filter plus the actor's policy scopes), and
+        # reused to count the budget and for every chunk; never an unscoped select.
+        scoped = target.query()._scoped_conditions(ctx)  # pyright: ignore[reportPrivateUsage]
+        budget = bind_parameter_budget(dialect_name(ctx.session))
+        size = min(RELATION_BATCH_CHUNK, max(1, budget - _parameter_count(scoped)))
+        id_column = target.__table__.c.id
         for chunk in _chunks(distinct, size):
-            for row in await target.query().where(id__in=chunk).get():
+            statement = select(target).where(*scoped, id_column.in_(chunk))
+            for row in (await _execute(ctx.session, statement)).scalars().all():
                 found[row.id] = row
         return [None if key is None else found.get(key) for key in keys]
     # has-many: each parent's select must stay in step with `Query._select`, i.e. built on the target's

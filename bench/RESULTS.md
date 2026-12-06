@@ -70,8 +70,9 @@ Rung 6 is rung 5 plus the `jobs` feature. Approving an order also queues a "noti
 queues it with Celery on Redis, because the owner's team uses Celery today. This is a separate run of rung 6 only,
 made on 2026-12-06; rungs 1 to 5 were not re-run, and their numbers and findings above are unchanged.
 
-**Bast is ahead on the approve request and on four jobs at once, and behind on one job at a time.** The approve
-request, queueing included: 1.09 of FastAPI's requests/s and a p99 ratio of 0.77 (ahead on both). Job throughput, one
+**Bast is level on the approve request's requests/s, ahead on its p99 and on four jobs at once, and behind on one job
+at a time.** The approve request, queueing included: 1.09 of FastAPI's requests/s (level, within noise) and a p99 ratio
+of 0.77 (ahead). Job throughput, one
 job at a time: 0.78 of Celery's jobs/s (behind). Four at once in one process: 1.12 (ahead). Bast's worker spends more
 CPU per job than Celery's at one at a time (1.88 against 1.29 ms) and less at four at once (1.58 against 2.19 ms); that
 per-job CPU cost is the lead for the job-engine follow-up. All of it is one run on a shared laptop VM: indicative
@@ -115,9 +116,10 @@ Approve pool: 1 600 000 pending orders, reset between runs.
 
 What it says, plainly (medians of 5 runs; raw runs in `bench/ladder/results-rung6.json`):
 
-- **The approve request: Bast is ahead on both.** 517 requests/s against FastAPI's 475 (1.09), p99 323 ms against
-  422 ms (0.77). The five runs overlap (Bast 420 to 647 requests/s, FastAPI 442 to 646; p99 226 to 441 ms and 295 to
-  491 ms), so the lead is real in the median and small against the spread.
+- **The approve request: requests/s is level, p99 is ahead.** 517 requests/s against FastAPI's 475 (1.09): a gap of
+  10% or less is not evidence on this setup, so read it as level. p99 is 323 ms against 422 ms (0.77), a lead of 23%.
+  The five runs overlap (Bast 420 to 647 requests/s, FastAPI 442 to 646; p99 226 to 441 ms and 295 to 491 ms), so
+  even the p99 lead is modest against the spread.
 - **The approve numbers are far from rung 5's recorded run.** Rung 5's approve row above was 589 (Bast) and 922
   (FastAPI) requests/s, in a different run on a different day with different load on the machine; do not read the
   difference as the cost of queueing. A same-session `--rungs 5-6` run would isolate that cost; it has not been made.
@@ -243,8 +245,10 @@ Two things to settle before the gate is armed at rung 6:
 - **The run's cost on a runner.** The extra time the Redis container and the job phase add to the workflow (the comment
   in the workflow estimates 25 to 30 minutes, inside the 90-minute limit) has not been checked on a GitHub runner.
 
-A failed run is not lost: `--out` receives the results gathered so far, marked `"partial": true` with the error in
-`meta`, and `report check` treats a partial run (or a partial baseline) as broken and compares nothing.
+A failed run is not lost: the results gathered so far are written next to `--out` as `<name>.partial.json` (for
+example `bench/ladder/results.partial.json`), marked `"partial": true` with the error in `meta`, and `--out` is left
+unchanged. A finished run deletes a stale partial file. CI uploads it as `bench-results.partial.json` in the same
+`bench-results` artifact. `report check` treats a partial run (or a partial baseline) as broken and compares nothing.
 
 ## Profile next
 

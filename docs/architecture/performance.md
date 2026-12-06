@@ -130,7 +130,7 @@ rotates per run, so a slow spell does not land on the same row each time.
 | Worker CPU per job, one at a time (ms) | 1.88 | 1.29 | 1.45 |
 | Worker CPU per job, four at once (ms) | 1.58 | 2.19 | 0.72 |
 
-Bast is ahead on the approve request (both measures) and on four jobs at once, and **behind on one job at a
+On the approve request, requests per second is level (1.09 is within noise) and p99 is ahead. Bast is also ahead on four jobs at once, and **behind on one job at a
 time**. Its worker spends more CPU per job than Celery's at one at a time; that is the lead for work on the
 job engine. CPU per job includes the worker's start-up and rises when the machine is contended. The runs spread
 widely (Bast one at a time made between 277 and 476 jobs per second), on one laptop VM shared with other

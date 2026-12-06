@@ -33,7 +33,8 @@ the [quickstart](docs/quickstart.md) shows.
   (it was refused) and becomes `text/plain; charset=utf-8`. Code that reads `message.attachments[i].content_type`
   back sees that form. SMTP and SES now keep its parameters (a charset) on the attachment's part.
   A content type that names the same parameter twice (`charset=a; Charset=b`), or is longer than 1024
-  characters, is now refused as `InvalidInput`.
+  characters, or holds an encoded word (`=?`) in a parameter value, is now refused as `InvalidInput`. A
+  `name` or `filename*` parameter is dropped: the attachment's filename is the only name it carries.
 
 ### File uploads for actions: a `storage` extra, a 415 and two settings
 

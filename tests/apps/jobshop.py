@@ -1,8 +1,9 @@
 """Jobs and the actions that queue them (tests/jobs/): what each run saw, kept in `runs`.
 
-Its one model, `PinPad`, is there for a job that takes a hidden field (`SetsPin`). The app is built
-with the `fresh_process` fixture, so a test can evict this module from `sys.modules` and build a fresh
-app: importing it again registers its model, policies, actions and jobs, with empty `runs` and `controls`.
+Its one model, `PinPad`, is there for a job that takes a hidden field (`SetsPin`); `TouchUser` takes the
+framework's `User`. The app is built with the `fresh_process` fixture, so a test can evict this module from
+`sys.modules` and build a fresh app: importing it again registers its model, policies, actions, jobs and
+queued event handlers, with empty `runs` and `controls`.
 """
 
 import asyncio
@@ -16,6 +17,7 @@ from bast import field as model_field
 from bast._context import Actor, Via
 from bast.auth import User
 from bast.errors import InvalidInput, NotFound, NotRetryable, PolicyDenied
+from bast.events import on
 
 
 @dataclass(frozen=True)
@@ -345,3 +347,103 @@ class AlwaysFailsWithSecret(Job):
 
     async def handle(self, ctx: Context, api_key: SecretStr) -> None:
         raise RuntimeError("failed")
+
+
+# --- queued event handlers (tests/jobs/test_durable_events.py) ----------------------------------
+
+
+@on("shop.noted", queued=True)
+async def remember_note(ctx: Context, payload: Any) -> None:
+    runs.append(Run("remember_note", ctx.actor, ctx.organization_id, ctx.via, {"payload": payload}))
+
+
+@on("shop.user_touched", queued=True)
+async def remember_user(ctx: Context, payload: User) -> None:
+    runs.append(Run("remember_user", ctx.actor, ctx.organization_id, ctx.via, {"user": payload.id}))
+
+
+@on("shop.paired", queued=True, backoff=0)
+async def steady(ctx: Context, payload: Any) -> None:
+    runs.append(Run("steady", ctx.actor, ctx.organization_id, ctx.via, {"payload": payload}))
+
+
+@on("shop.paired", queued=True, backoff=0)
+async def wobbly(ctx: Context, payload: Any) -> None:
+    """Fail while `controls.failures` is above zero."""
+    runs.append(Run("wobbly", ctx.actor, ctx.organization_id, ctx.via, {"payload": payload}))
+    if controls.failures > 0:
+        controls.failures -= 1
+        raise RuntimeError("the secret detail of a failure")
+
+
+class Announce(Action):
+    """Raise `event` (one of the shop's queued events) with `{"label": label}`, then fail if asked to."""
+
+    policy = "authenticated"
+
+    async def handle(self, ctx: Context, label: str, event: str = "shop.noted", fail: bool = False) -> str:
+        ctx.emit(event, {"label": label})
+        if fail:
+            raise RuntimeError("the announcement could not be made")
+        return label
+
+
+class AnnounceUser(Action):
+    """Raise "shop.user_touched" with the user `user_id`."""
+
+    policy = "authenticated"
+
+    async def handle(self, ctx: Context, user_id: int) -> int:
+        ctx.emit("shop.user_touched", await User.find_or_fail(user_id))
+        return user_id
+
+
+class AnnounceFromJob(Job):
+    """Raise "shop.noted" from inside a job, then fail if asked to."""
+
+    policy = "jobs.anyone"
+    retries = 0
+
+    async def handle(self, ctx: Context, label: str, fail: bool = False) -> None:
+        ctx.emit("shop.noted", {"label": label})
+        if fail:
+            raise RuntimeError("the job could not finish")
+
+
+@on("shop.relayed", queued=True, queue="relay")
+async def relay(ctx: Context, payload: Any) -> None:
+    """Raise "shop.noted" with the same payload, from inside this handler's own job."""
+    runs.append(Run("relay", ctx.actor, ctx.organization_id, ctx.via, {"payload": payload}))
+    ctx.emit("shop.noted", payload)
+
+
+class AnnounceUnencodable(Action):
+    """Save the user `email`, then raise "shop.noted" with a payload a queued handler cannot carry:
+    nested `depth` lists deep, or infinity when `depth` is 0."""
+
+    policy = "authenticated"
+
+    async def handle(self, ctx: Context, email: str, depth: int = 0) -> None:
+        await User(email=email, password_hash="x", name="Kept?", is_active=True).save()
+        payload: Any = float("inf") if depth == 0 else 1
+        for _ in range(depth):
+            payload = [payload]
+        ctx.emit("shop.noted", payload)
+
+
+@on("shop.looked_up", queued=True)
+async def save_looked_up(ctx: Context, payload: Any) -> None:
+    """Write: save a user with the payload's email."""
+    runs.append(Run("save_looked_up", ctx.actor, ctx.organization_id, ctx.via, {"payload": payload}))
+    await User(email=payload["email"], password_hash="x", name="Looked up", is_active=True).save()
+
+
+class LookUpThenAnnounce(Action):
+    """Only read, then raise "shop.looked_up" (whose queued handler writes) with `{"email": email}`."""
+
+    policy = "authenticated"
+    mutates = False
+
+    async def handle(self, ctx: Context, email: str) -> str:
+        ctx.emit("shop.looked_up", {"email": email})
+        return email

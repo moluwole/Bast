@@ -9,7 +9,7 @@ import pytest
 from starlette.types import Message, Receive, Scope, Send
 
 from bast.cors import cors_config, url_origin
-from bast.csrf import REFUSED_MESSAGE, CrossSiteGuard, CsrfConfig, csrf_config
+from bast.csrf import MAX_ORIGIN_BYTES, REFUSED_MESSAGE, CrossSiteGuard, CsrfConfig, csrf_config
 from bast.errors import ConfigurationError
 from bast.settings import Settings
 
@@ -307,6 +307,37 @@ async def test_refusal_logged(caplog: pytest.LogCaptureFixture) -> None:
     assert records[0].levelno == logging.INFO
     assert "PATCH" in message and "/api/orders/7" in message and EVIL in message
     assert "s3cret" not in message
+
+
+HUGE_PATTERN_ORIGIN = "https://" + "a" * 65_000 + ".partner.example"  # one label: the TRUSTED pattern matches it
+
+
+@pytest.mark.parametrize("sites", [[("Sec-Fetch-Site", "cross-site")], []])
+async def test_overlong_origin_never_trusted(sites: list[tuple[str, str]]) -> None:
+    """Real origins are at most about 270 bytes; a longer one is not parsed (each byte costs Python time)."""
+    inner = _Inner()
+    status, body = await _call(_guard(inner), "POST", [("Origin", HUGE_PATTERN_ORIGIN), *sites])
+    _assert_refused(status, body, inner)
+
+
+async def test_origin_at_the_cap_still_trusted() -> None:
+    origin = "https://" + "a" * (MAX_ORIGIN_BYTES - len("https://.partner.example")) + ".partner.example"
+    assert len(origin) == MAX_ORIGIN_BYTES
+    inner = _Inner()
+    status, _ = await _call(_guard(inner), "POST", [("Origin", origin), ("Sec-Fetch-Site", "cross-site")])
+    assert status == 200 and inner.ran == ["http"]
+
+
+async def test_refusal_log_line_bounded(caplog: pytest.LogCaptureFixture) -> None:
+    inner = _Inner()
+    huge_path = "/api/" + "p" * 65_000
+    with caplog.at_level(logging.INFO, logger="bast"):
+        await _call(_guard(inner), "DELETE", [("Origin", "https://" + "\x01" * 65_000 + ".evil")], path=huge_path)
+    (record,) = [record for record in caplog.records if record.name == "bast"]
+    message = record.getMessage()
+    assert len(message.encode()) < 1024
+    assert "DELETE" in message and "/api/ppp" in message and "…(truncated)" in message
+    assert "\x01" not in message  # still escaped
 
 
 def test_csrf_config_off() -> None:

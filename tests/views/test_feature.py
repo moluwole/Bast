@@ -178,7 +178,7 @@ async def test_sign_in_shares_logins_rate_limit(tmp_path: Path) -> None:
 
 async def test_redis_session_store(tmp_path: Path, redis_url: str) -> None:
     async for app in built_app(tmp_path, session_store="redis", redis_url=redis_url):
-        await make_world()
+        world = await make_world()
         async with browser(app) as laptop, browser(app) as phone:
             await sign_in(laptop, "solo@x.io")
             await sign_in(phone, "solo@x.io")
@@ -196,9 +196,9 @@ async def test_redis_session_store(tmp_path: Path, redis_url: str) -> None:
         runtime = get_hooks().views
         assert runtime is not None and isinstance(runtime.sessions, RedisSessions)
         client = runtime.sessions._client  # pyright: ignore[reportPrivateUsage]
-        user_keys = [key async for key in client.scan_iter("bast:session:user:*")]
-        assert len(user_keys) == 1 and await client.scard(user_keys[0]) == 1
-        (member,) = await client.smembers(user_keys[0])
+        user_key = f"bast:session:user:{world.solo}"
+        assert await client.scard(user_key) == 1
+        (member,) = await client.smembers(user_key)
         key = f"bast:session:{member.decode()}"
         before = await client.pttl(key)
         record = json.loads(await client.get(key))
@@ -225,6 +225,7 @@ async def test_redis_session_store(tmp_path: Path, redis_url: str) -> None:
         stored = json.loads(await client.get(f"bast:session:{big.token_hash}"))
         assert stored["user_id"] == 12345678901234567 and stored["organization_id"] == 98765432109876543
         assert stored["last_seen_at"] == later.timestamp()
+        await client.delete(f"bast:session:{big.token_hash}", f"bast:session:user:{big.user_id}")
         assert await client.pttl(key) <= before and await client.pttl(key) > 0  # the expiry is kept
         await runtime.sessions.close()
 

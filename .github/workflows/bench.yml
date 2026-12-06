@@ -16,7 +16,8 @@ name: Bench
 # gates on them once; a shard that failed or left nothing fails it (its rungs are missing from the run).
 #
 # To re-baseline: run this workflow on the integration branch (workflow_dispatch), download the
-# `bench-results` artifact and commit its bench-results.json as bench/ladder/baseline.json.
+# `bench-results` artifact of that workflow_dispatch run (never of a pull request's run, whose numbers come
+# from the pull request's code) and commit its bench-results.json as bench/ladder/baseline.json.
 
 on:
   pull_request:
@@ -53,6 +54,8 @@ jobs:
             args: --rungs 6 --job-concurrency 1 --jobs-only
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
         with:
           python-version: "3.12"
@@ -60,7 +63,10 @@ jobs:
       - name: Run the shard
         env:
           SHARD_ARGS: ${{ matrix.args }}
-        run: python -m bench.ladder.run --runs 3 --duration 15 --connections 64 $SHARD_ARGS --out bench-results.json
+        # Unquoted on purpose, to split the flags; `set -f` stops any pattern in them from expanding.
+        run: |
+          set -f
+          python -m bench.ladder.run --runs 3 --duration 15 --connections 64 $SHARD_ARGS --out bench-results.json
       - name: Upload the shard's results
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
@@ -80,6 +86,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
         with:
           python-version: "3.12"

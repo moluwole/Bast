@@ -438,7 +438,7 @@ def _merge_files(out: Path, inputs: list[Path]) -> int:
         out.unlink(missing_ok=True)
     target.write_text(json.dumps(merged, indent=2) + "\n")
     if merged["meta"].get("partial"):
-        print(f"wrote {target}: a shard is partial ({merged['meta']['error']}); {out} is not written")
+        print(f"wrote {target}: a shard is partial ({json.dumps(merged['meta']['error'])}); {out} is not written")
         return 1
     print(f"wrote {target} from {len(inputs)} shard(s)")
     return 0

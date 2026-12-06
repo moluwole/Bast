@@ -641,3 +641,10 @@ def test_cli_merge_of_a_partial_shard_removes_a_stale_joined_file(tmp_path: Path
     out.write_text("{}")  # an earlier merge's
     assert report.main(["merge", str(out), *_write_all(tmp_path, shards)]) == 1
     assert not out.exists()
+
+
+def test_cli_merge_prints_a_shard_error_on_one_line(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    _, shards = _shards()
+    shards[0]["meta"] |= {"partial": True, "error": "x\n::warning::injected"}  # no workflow command in the CI log
+    assert report.main(["merge", str(tmp_path / "out.json"), *_write_all(tmp_path, shards)]) == 1
+    assert not any(line.startswith("::") for line in capsys.readouterr().out.splitlines())

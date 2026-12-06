@@ -15,10 +15,14 @@ Each HTTP request is decided in this order:
 
 1. Method GET, HEAD or OPTIONS: pass.
 2. `Origin` or `Sec-Fetch-Site` sent more than once: refuse (fail closed on ambiguity).
-3. An `Authorization` or `X-API-Key` header, whatever its value: pass. A browser sends either cross-origin only
-   after CORS approved a preflight, and such a request never carries cookies, because Bast never sends
-   `Access-Control-Allow-Credentials`; so it carries no trust the caller lacks. This keeps bearer and API-key
-   callers (SPAs on other origins and `CORS_ALLOWED_ORIGINS=*` APIs included) working.
+3. A bearer token or an API key: an `Authorization` header whose scheme (before the first space) is `Bearer`,
+   in any case, followed by a token, or an `X-API-Key` header with any value: pass. A browser never adds either
+   by itself, and sends one cross-origin only after CORS approved a preflight; such a request never carries
+   cookies, because Bast never sends `Access-Control-Allow-Credentials`, so it carries no trust the caller lacks.
+   This keeps bearer and API-key callers (SPAs on other origins and `CORS_ALLOWED_ORIGINS=*` APIs included)
+   working. HTTP authentication a browser does add by itself (`Basic`, `Digest`, `Negotiate`, `NTLM`) is not
+   exempt. Nor is anything when the app has no caller step (`CsrfConfig.exempt_credentials` false): then
+   nothing checks the credential, and with `CORS_ALLOWED_ORIGINS=*` any page could send a junk one.
 4. `Origin` present and trusted: pass. Trusted is `APP_URL`'s origin (normalised as the MCP door normalises it),
    an origin an explicit or pattern entry of `CORS_ALLOWED_ORIGINS` matches (a lone `*` there extends no
    trust), or an origin an entry of `CSRF_TRUSTED_ORIGINS` matches. A request `Origin` is read as `bast.cors`
@@ -52,7 +56,7 @@ REFUSED_MESSAGE: Final = "Cross-site request refused"
 
 SAFE_METHODS: Final = frozenset({"GET", "HEAD", "OPTIONS"})
 
-_CREDENTIAL_HEADERS: Final = frozenset({b"authorization", API_KEY_HEADER.encode("latin-1")})
+_API_KEY: Final = API_KEY_HEADER.encode("latin-1")
 _PASSING_SITES: Final = frozenset({b"same-origin", b"none"})
 
 
@@ -64,6 +68,9 @@ class CsrfConfig:
     """`APP_URL`'s origin; `None` when it is not an http(s) URL with a host (then it trusts nothing)."""
     rules: tuple[OriginRule, ...]
     """`CORS_ALLOWED_ORIGINS`'s explicit and pattern rules, then `CSRF_TRUSTED_ORIGINS`'s."""
+    exempt_credentials: bool = True
+    """Whether a bearer token or an API key carries a request past the guard (step 3). The app sets it false when
+    it has no caller step: then nothing checks the credential, so it proves nothing."""
 
     def trusts(self, origin: str) -> bool:
         """Whether a request `Origin` header value may send state-changing requests."""
@@ -117,7 +124,8 @@ class CrossSiteGuard:
         sites = _values(scope, b"sec-fetch-site")
         if len(origins) > 1 or len(sites) > 1:
             return False
-        if any(name.lower() in _CREDENTIAL_HEADERS for name, _ in scope["headers"]):
+        exempt = self.config.exempt_credentials
+        if exempt and any(_is_credential(name.lower(), value) for name, value in scope["headers"]):
             return True
         origin = origins[0].decode("latin-1") if origins else None
         if origin is not None and self.config.trusts(origin):
@@ -125,6 +133,18 @@ class CrossSiteGuard:
         if sites:
             return sites[0].strip().lower() in _PASSING_SITES
         return origin is None
+
+
+def _is_credential(name: bytes, value: bytes) -> bool:
+    """Whether the header `name` (lower-case) is a credential a page must know to send: `X-API-Key` (any value),
+    or `Authorization` with the `Bearer` scheme (any case) and a token. Not HTTP authentication a browser adds by
+    itself (Basic, Digest, Negotiate, NTLM)."""
+    if name == _API_KEY:
+        return True
+    if name != b"authorization":
+        return False
+    scheme, _, token = value.strip().partition(b" ")
+    return scheme.lower() == b"bearer" and token.strip() != b""
 
 
 def _values(scope: Scope, name: bytes) -> list[bytes]:

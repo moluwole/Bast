@@ -1,6 +1,7 @@
 """The cross-site guard (`bast.csrf`): its settings, which origins it trusts and what it refuses."""
 
 import logging
+from dataclasses import replace
 from typing import Any
 
 import orjson
@@ -126,12 +127,58 @@ async def test_same_site_refused() -> None:
 
 
 @pytest.mark.parametrize(
-    "credential", [("Authorization", "Bearer x"), ("authorization", "junk"), ("X-API-Key", "k")]
+    "credential",
+    [
+        ("Authorization", "Bearer x"),
+        ("authorization", "Bearer junk"),
+        ("Authorization", "bearer x"),
+        ("Authorization", "BEARER x"),
+        ("X-API-Key", "k"),
+        ("X-API-Key", ""),
+    ],
 )
 async def test_credential_headers_exempt(credential: tuple[str, str]) -> None:
     inner = _Inner()
     status, _ = await _call(_guard(inner), "POST", [*CROSS_SITE_FROM_EVIL, credential])
     assert status == 200 and inner.ran == ["http"]
+
+
+@pytest.mark.parametrize(
+    "authorization",
+    ["Basic YWRhOnNlY3JldA==", "Digest username=\"ada\", nonce=\"n\"", "Negotiate YIIB", "NTLM TlRMTVNTUAAB"],
+)
+async def test_browser_http_auth_not_exempt(authorization: str) -> None:
+    """HTTP authentication a browser attaches by itself to a cross-site simple request (a form post, a `no-cors`
+    fetch with a `text/plain` body) is ambient trust, not a credential the page had to know."""
+    inner = _Inner()
+    headers = [*CROSS_SITE_FROM_EVIL, ("Content-Type", "text/plain"), ("Authorization", authorization)]
+    status, body = await _call(_guard(inner), "POST", headers)
+    _assert_refused(status, body, inner)
+
+
+@pytest.mark.parametrize("authorization", ["Bearer", "Bearer ", "bearer   ", "", "Bearerx", "junk"])
+async def test_authorization_without_bearer_token_not_exempt(authorization: str) -> None:
+    inner = _Inner()
+    status, body = await _call(_guard(inner), "POST", [*CROSS_SITE_FROM_EVIL, ("Authorization", authorization)])
+    _assert_refused(status, body, inner)
+
+
+@pytest.mark.parametrize("credential", [("Authorization", "Bearer x"), ("X-API-Key", "k")])
+async def test_no_credential_exemption_without_caller_steps(credential: tuple[str, str]) -> None:
+    """An app with no caller step checks no credential, so a credential header proves nothing: with
+    `CORS_ALLOWED_ORIGINS=*` a page on any origin could send a junk one after an approved preflight."""
+    inner = _Inner()
+    guard = _guard(inner, cors_allowed_origins=["*"], csrf_trusted_origins=[])
+    guard.config = replace(guard.config, exempt_credentials=False)
+    status, body = await _call(guard, "POST", [*CROSS_SITE_FROM_EVIL, credential])
+    _assert_refused(status, body, inner)
+    status, _ = await _call(guard, "POST", [credential])  # a server's call, no browser headers: still passes
+    assert status == 200
+
+
+def test_config_exempts_credentials_by_default() -> None:
+    config = _csrf(Settings())
+    assert config is not None and config.exempt_credentials is True
 
 
 @pytest.mark.parametrize(

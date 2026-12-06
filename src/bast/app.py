@@ -62,6 +62,7 @@ import pkgutil
 import sys
 from collections.abc import AsyncGenerator, Iterable, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
+from dataclasses import replace
 from typing import TYPE_CHECKING, Final, cast
 
 import strawberry
@@ -193,6 +194,10 @@ class Bast:
             # (an OAuth token endpoint, say) are left alone. It is the innermost feature middleware, so the modules'
             # own (observability's request id, span and duration) see a refusal; CORS, outermost, still puts its
             # headers on it. The app's own middleware sits inside it and never sees a refused request.
+            # A credential header carries a request past the guard only when a caller step checks it: in an app
+            # with none (the kernel alone), a junk bearer token after an approved preflight would otherwise do.
+            # Known only now, once the features have installed their caller steps.
+            csrf = replace(csrf, exempt_credentials=bool(self._hooks.callers))
             guarded = served_doors & _GUARDED_DOORS
             self._hooks.middleware = (*self._hooks.middleware, Middleware(CrossSiteGuard, doors=guarded, config=csrf))
         if cors is not None:

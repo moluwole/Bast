@@ -19,7 +19,7 @@ from bast.cors import CorsLayer
 from bast.csrf import CrossSiteGuard
 from bast.database import engine as bast_db
 from bast.errors import ConfigurationError
-from bast.hooks import Hooks
+from bast.hooks import Caller, Hooks
 from bast.mcp import PATH as MCP_PATH
 from bast.models import registry
 from bast.storage import disk
@@ -146,6 +146,78 @@ async def test_rest_cross_site_post_to_public_action_refused_and_not_run(fresh_p
         served = await client.post("/api/sign-up", json={"name": "ada"})
     assert served.status_code == 200, served.text
     assert signed_up == ["ada"]
+
+
+class _ProxyUserStep:
+    """A caller step of the app's own that trusts identity an HTTP-auth proxy put in front of the app vouches
+    for, and never reads `Authorization`: the browser attaches Basic/Digest/Negotiate/NTLM by itself."""
+
+    async def resolve(self, spec: Any, headers: Any, caller: Caller) -> Caller:
+        return caller
+
+
+def _with_caller_step(monkeypatch: pytest.MonkeyPatch) -> None:
+    install = bast_app.install_modules
+
+    def installing(features: frozenset[str], app: Bast) -> Hooks:
+        hooks = install(features, app)
+        hooks.callers = (*hooks.callers, _ProxyUserStep())
+        return hooks
+
+    monkeypatch.setattr(bast_app, "install_modules", installing)
+
+
+@pytest.mark.parametrize(
+    "authorization", ["Basic YWRhOnNlY3JldA==", 'Digest username="ada"', "Negotiate YIIB", "NTLM TlRMTVNTUAAB"]
+)
+async def test_browser_http_auth_cross_site_refused_and_not_run(
+    authorization: str, monkeypatch: pytest.MonkeyPatch, fresh_process: None
+) -> None:
+    """Behind an HTTP-auth proxy the browser adds `Authorization` to a cross-site form post by itself."""
+    _with_caller_step(monkeypatch)
+    app, signed_up = _signup_app()
+    headers = {**CROSS_SITE, "Content-Type": "text/plain", "Authorization": authorization}
+    async with _client(app) as client:
+        refused = await client.post("/api/sign-up", content=b'{"name": "mallory"}', headers=headers)
+        assert refused.status_code == 403 and refused.json() == REFUSED_BODY
+        assert signed_up == []
+        bearer_call = await client.post(
+            "/api/sign-up", json={"name": "ada"}, headers={**CROSS_SITE, "Authorization": "bearer anything"}
+        )
+    assert bearer_call.status_code == 200, bearer_call.text  # the app's caller steps judge a bearer token
+    assert signed_up == ["ada"]
+
+
+async def test_no_caller_steps_no_credential_exemption(fresh_process: None) -> None:
+    """A kernel app checks no credential, so with `CORS_ALLOWED_ORIGINS=*` (a preflight for `Authorization`
+    approved for any page) a junk bearer token must not carry a cross-site request past the guard."""
+    app, signed_up = _signup_app(cors_allowed_origins=["*"])
+    async with _client(app) as client:
+        refused = await client.post(
+            "/api/sign-up", json={"name": "mallory"}, headers={**CROSS_SITE, "Authorization": "Bearer junk"}
+        )
+        keyed = await client.post(
+            "/api/sign-up", json={"name": "mallory"}, headers={**CROSS_SITE, "X-API-Key": "junk"}
+        )
+        server = await client.post("/api/sign-up", json={"name": "ada"}, headers={"Authorization": "Bearer junk"})
+    assert refused.status_code == 403 and refused.json() == REFUSED_BODY
+    assert keyed.status_code == 403
+    assert server.status_code == 200, server.text
+    assert signed_up == ["ada"]
+    (guard,) = [entry for entry in app.middleware if entry.cls is CrossSiteGuard]
+    assert guard.options["config"].exempt_credentials is False
+
+
+async def test_caller_steps_keep_credential_exemption(shop: Bast, world: World) -> None:
+    """With `auth` installed a bearer token is checked, so a valid one passes cross-site."""
+    (guard,) = [entry for entry in shop.middleware if entry.cls is CrossSiteGuard]
+    assert guard.options["config"].exempt_credentials is True
+    member = {**bearer(world.member), "X-Organization": str(world.org)}
+    async with _client(shop) as client:
+        created = await client.post(
+            "/api/customers", json={"name": "Ada", "email": "ada@x.io"}, headers={**CROSS_SITE, **member}
+        )
+    assert created.status_code == 201, created.text
 
 
 async def test_app_middleware_never_sees_a_refusal(fresh_process: None) -> None:

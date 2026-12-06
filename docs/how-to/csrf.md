@@ -138,7 +138,8 @@ pattern: the guard trusts those. It does not trust `CORS_ALLOWED_ORIGINS=*`.
 
 With `*`, a front end on another origin that calls a public action without a token is refused with a
 `403`. Sign-in, registration and password reset are public actions. A browser upload to a signed storage
-link (a `PUT`, with no token) is refused the same way. To fix it, list the front end's origin in `CORS_ALLOWED_ORIGINS` or in `CSRF_TRUSTED_ORIGINS`:
+link (a `PUT`, with no token) is refused the same way. To fix it, list the front end's origin in
+`CORS_ALLOWED_ORIGINS` or in `CSRF_TRUSTED_ORIGINS`:
 
 ```sh
 CORS_ALLOWED_ORIGINS=https://app.example.com
@@ -176,8 +177,10 @@ or password reset without a token is affected: list the front end's origin in `C
 ## Verify it
 
 This uses the [notes example app](https://github.com/moluwole/Bast/tree/main/examples/notes), run as its
-README shows (with `QUEUE_DRIVER=memory`, so it needs no Redis), at `http://127.0.0.1:8000`. Registration,
-`POST /api/auth/register`, is a public action. Send it the way a page on another site would:
+README shows (with `QUEUE_DRIVER=memory`, so it needs no Redis), at `http://127.0.0.1:8000`. Run the
+README's migration steps, `panther migration:create -m start` and `panther migration:run`, first:
+registration needs the tables. Registration, `POST /api/auth/register`, is a public action. Send it the
+way a page on another site would:
 
 ```sh
 curl -si -X POST http://127.0.0.1:8000/api/auth/register \

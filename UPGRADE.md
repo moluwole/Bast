@@ -23,7 +23,7 @@ forward reference that cannot be resolved, such as `customer: "Ghost"` when no `
 class defined after the model inside a function. The error names the action, the class that holds the
 reference and the missing name. Before, the app started and every call to that action failed with a `500`.
 A forward reference that resolves later in the same module still works, and an action the app does not
-run (its feature is off) is not checked. **If your app starts today, there is nothing to do.**
+run (its feature is off) is not checked. **If your app still starts after upgrading, there is nothing to do.**
 
 - If the app now refuses to start, define or import the named class at module level in the module that
   holds the reference. A class defined inside a function after the model cannot be found from the model's annotation.

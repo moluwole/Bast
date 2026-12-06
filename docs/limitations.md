@@ -40,7 +40,9 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
   action, the class that holds the reference and the missing name (or why Pydantic cannot validate the class it names). This covers a model, `TypedDict` or
   dataclass nested in the input, and a model defined in a function that names a local class defined
   after it, unless a class of that name exists at module level, which is then used. An action the app
-  does not run (its feature is off) is not checked. A schema built directly (`build_schema`) still
+  does not run (its feature is off) is not checked, and neither is an action defined in a module
+  imported after `Bast(...)` is built: the check runs once, over the actions registered by then, so import
+  every module that defines actions before (or through) `Bast(...)`, as the `modules=` argument does. A schema built directly (`build_schema`) still
   types such a reference `JSON`.
 - Has-many relation fields load parent by parent (there is no dataloader). The relation-load limit
   bounds the cost, and nothing finer does.

@@ -79,7 +79,8 @@ class PlaceOrder(Action):
         build()
     message = str(raised.value)
     assert "PlaceOrder" in message and "Order refers to 'Ghost'" in message
-    assert "module level" in message
+    module = sys.modules[next(name for name in sys.modules if name.startswith("tests._input_completeness_"))]
+    assert f"cannot be resolved in module {module.__name__}: define or import it there" in message
 
 
 async def test_a_reference_resolved_later_in_the_module_starts_and_validates(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -188,7 +189,9 @@ def test_a_local_class_named_before_it_exists_stops_startup() -> None:
     with pytest.raises(ConfigurationError) as raised:
         build()
     message = str(raised.value)
-    assert "Hold" in message and "Early refers to 'Late'" in message and "module level" in message
+    assert "Hold" in message and "Early refers to 'Late'" in message
+    assert f"in module {__name__}: define or import it there" in message
+    assert "a class defined later inside a function cannot be found" in message
 
 
 def test_a_forward_reference_to_an_unvalidatable_class_stops_startup(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -386,3 +389,42 @@ class Customer(BaseModel):
     message = str(raised.value)
     assert "Action PlaceOrder" in message and "_types_namespace" in message
     assert calls and all(call.get("_types_namespace") == {} for call in calls)  # never without it
+
+
+def test_the_hint_names_the_module_the_missing_name_is_looked_up_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`Customer` exists, but only in the action's module: Pydantic looks it up in `Order`'s."""
+    models = run_module(
+        monkeypatch,
+        HEADER
+        + """
+class Order(BaseModel):
+    customer: "Customer"
+""",
+    )
+    run_module(
+        monkeypatch,
+        HEADER
+        + f"""
+from {models.__name__} import Order
+
+
+class Customer(BaseModel):
+    name: str
+
+
+class PlaceOrder(Action):
+    \"\"\"Place an order.\"\"\"
+
+    policy = "public"
+
+    async def handle(self, ctx: Context, order: Order) -> None:
+        return None
+""",
+    )
+    with pytest.raises(ConfigurationError) as raised:
+        build()
+    message = str(raised.value)
+    assert (
+        f"Action PlaceOrder: Order refers to 'Customer', which cannot be resolved in module {models.__name__}: "
+        "define or import it there"
+    ) in message

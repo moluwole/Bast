@@ -29,12 +29,13 @@ Each HTTP request is decided in this order:
    reads it: `null`, anything but a bare http(s) origin, or one longer than `MAX_ORIGIN_BYTES` (not parsed) is
    never trusted.
 5. `Sec-Fetch-Site` present: pass if `same-origin` or `none` (the user typed the URL or used a bookmark), refuse
-   otherwise (`cross-site`, `same-site`, an unknown value).
+   otherwise (`cross-site`, `same-site`, an unknown value, one longer than `MAX_SEC_FETCH_SITE_BYTES`).
 6. No `Sec-Fetch-Site` but `Origin` present (`null` and unparsable values included): refuse.
 7. Neither header (servers, CLIs, MCP clients, old browsers): pass.
 
 A refusal is `403` with REST's error body (`forbidden`, "Cross-site request refused") and one INFO line on the
-`bast` logger naming the method, the path and the `Origin` (each escaped and cut to `LOGGED_CHARS` characters);
+`bast` logger naming the method, the path and the `Origin` (each escaped and cut to `LOGGED_CHARS` characters,
+between whole escapes);
 no other header is logged. The guard never reads the body, and a refused request never reaches the app. A
 non-HTTP scope passes through untouched. Which paths the guard covers is the installer's choice (`bast.app`):
 the guard itself judges every HTTP request it is given.
@@ -61,6 +62,10 @@ SAFE_METHODS: Final = frozenset({"GET", "HEAD", "OPTIONS"})
 MAX_ORIGIN_BYTES: Final = 300
 """A longer `Origin` is never trusted, and not parsed: a real one (scheme, a host of at most 253 bytes, a port)
 is at most about 270 bytes, and parsing costs Python time per byte of untrusted input."""
+
+MAX_SEC_FETCH_SITE_BYTES: Final = 32
+"""A longer `Sec-Fetch-Site` is an unknown value (refused), never stripped or lower-cased: real ones are at most
+11 bytes (`same-origin`, `cross-site`)."""
 
 LOGGED_CHARS: Final = 200
 """The refusal log line keeps at most this many characters of the path and of the `Origin`, each."""
@@ -125,9 +130,14 @@ class CrossSiteGuard:
         if scope["type"] != "http" or scope["method"] in SAFE_METHODS or self._allowed(scope):
             await self.app(scope, receive, send)
             return
-        origin = ", ".join(value.decode("latin-1") for value in _values(scope, b"origin")) or "-"
+        # Cut each raw value to one character past the cap before joining or decoding it: a huge one costs nothing.
+        head = LOGGED_CHARS + 1
+        origin = b", ".join(value[:head] for value in _values(scope, b"origin"))[:head].decode("latin-1") or "-"
         logger.info(
-            "Cross-site request refused: %s %s (Origin: %s)", scope["method"], _loggable(scope["path"]), _loggable(origin)
+            "Cross-site request refused: %s %s (Origin: %s)",
+            scope["method"],
+            _loggable(scope["path"][:head]),
+            _loggable(origin),
         )
         await json_response(error_body("forbidden", REFUSED_MESSAGE), 403)(scope, receive, send)
 
@@ -153,7 +163,8 @@ class CrossSiteGuard:
         if origins and len(origins[0]) <= MAX_ORIGIN_BYTES and self.config.trusts(origins[0].decode("latin-1")):
             return True
         if sites:
-            return sites[0].strip().lower() in _PASSING_SITES
+            site = sites[0]
+            return len(site) <= MAX_SEC_FETCH_SITE_BYTES and site.strip().lower() in _PASSING_SITES
         return not origins
 
 
@@ -175,10 +186,17 @@ def _values(scope: Scope, name: bytes) -> list[bytes]:
 
 
 def _loggable(text: str) -> str:
-    """`text` with control and non-ASCII characters escaped, so a value cannot forge a log line, cut to
-    `LOGGED_CHARS` characters (marked `TRUNCATED`) so a huge value cannot flood the log. Only the first
-    `LOGGED_CHARS` characters are escaped, and the escaped text is cut again: escaping cannot grow it back."""
-    escaped = text[:LOGGED_CHARS].encode("unicode_escape").decode("ascii")
-    if len(text) <= LOGGED_CHARS and len(escaped) <= LOGGED_CHARS:
-        return escaped
-    return escaped[:LOGGED_CHARS] + TRUNCATED
+    """`text` with backslashes, control and non-ASCII characters escaped, so a value cannot forge a log line, and
+    at most `LOGGED_CHARS` characters long once escaped (then marked `TRUNCATED`), so a huge value cannot flood the
+    log. It is cut between whole escapes, never inside one."""
+    if len(text) <= LOGGED_CHARS and text.isascii() and text.isprintable() and "\\" not in text:
+        return text  # nothing to escape or cut: the common case
+    kept: list[str] = []
+    size = 0
+    for char in text[:LOGGED_CHARS]:
+        escaped = char.encode("unicode_escape").decode("ascii")
+        size += len(escaped)
+        if size > LOGGED_CHARS:
+            return "".join(kept) + TRUNCATED
+        kept.append(escaped)
+    return "".join(kept) + (TRUNCATED if len(text) > LOGGED_CHARS else "")

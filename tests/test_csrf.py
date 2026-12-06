@@ -9,7 +9,16 @@ import pytest
 from starlette.types import Message, Receive, Scope, Send
 
 from bast.cors import cors_config, url_origin
-from bast.csrf import MAX_ORIGIN_BYTES, REFUSED_MESSAGE, CrossSiteGuard, CsrfConfig, csrf_config
+from bast.csrf import (
+    LOGGED_CHARS,
+    MAX_ORIGIN_BYTES,
+    MAX_SEC_FETCH_SITE_BYTES,
+    REFUSED_MESSAGE,
+    TRUNCATED,
+    CrossSiteGuard,
+    CsrfConfig,
+    csrf_config,
+)
 from bast.errors import ConfigurationError
 from bast.settings import Settings
 
@@ -328,16 +337,51 @@ async def test_origin_at_the_cap_still_trusted() -> None:
     assert status == 200 and inner.ran == ["http"]
 
 
+async def test_overlong_sec_fetch_site_refused() -> None:
+    """Real values are at most 11 bytes; a longer one is unknown (refused) and never stripped or lower-cased."""
+    inner = _Inner()
+    padded = " " * 65_000 + "same-origin" + " " * 65_000
+    status, body = await _call(_guard(inner), "POST", [("Sec-Fetch-Site", padded)])
+    _assert_refused(status, body, inner)
+
+
+async def test_sec_fetch_site_at_the_cap_still_read() -> None:
+    value = " " * (MAX_SEC_FETCH_SITE_BYTES - len("same-origin")) + "same-origin"
+    assert len(value) == MAX_SEC_FETCH_SITE_BYTES
+    inner = _Inner()
+    status, _ = await _call(_guard(inner), "POST", [("Origin", EVIL), ("Sec-Fetch-Site", value)])
+    assert status == 200 and inner.ran == ["http"]
+
+
 async def test_refusal_log_line_bounded(caplog: pytest.LogCaptureFixture) -> None:
     inner = _Inner()
     huge_path = "/api/" + "p" * 65_000
     with caplog.at_level(logging.INFO, logger="bast"):
-        await _call(_guard(inner), "DELETE", [("Origin", "https://" + "\x01" * 65_000 + ".evil")], path=huge_path)
+        await _call(_guard(inner), "DELETE", [("Origin", "https://" + "\x01" * 4_000_000 + ".evil")], path=huge_path)
     (record,) = [record for record in caplog.records if record.name == "bast"]
     message = record.getMessage()
     assert len(message.encode()) < 1024
     assert "DELETE" in message and "/api/ppp" in message and "…(truncated)" in message
     assert "\x01" not in message  # still escaped
+
+
+async def test_refusal_log_never_ends_in_half_an_escape(caplog: pytest.LogCaptureFixture) -> None:
+    inner = _Inner()
+    origin = "h" * (LOGGED_CHARS - 1) + "\x01" * 10
+    with caplog.at_level(logging.INFO, logger="bast"):
+        await _call(_guard(inner), "POST", [("Origin", origin)])
+    (record,) = [record for record in caplog.records if record.name == "bast"]
+    message = record.getMessage()
+    assert message.endswith("h" + TRUNCATED + ")"), message[-40:]
+    assert "\\" + TRUNCATED not in message
+
+
+async def test_refusal_log_joins_every_origin(caplog: pytest.LogCaptureFixture) -> None:
+    inner = _Inner()
+    with caplog.at_level(logging.INFO, logger="bast"):
+        await _call(_guard(inner), "POST", [("Origin", EVIL), ("Origin", "https://b.example\n")])
+    (record,) = [record for record in caplog.records if record.name == "bast"]
+    assert record.getMessage().endswith("(Origin: https://evil.example, https://b.example\\n)")
 
 
 def test_csrf_config_off() -> None:

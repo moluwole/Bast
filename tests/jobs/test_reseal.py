@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 
+import bast.mail.job  # noqa: F401  # pyright: ignore[reportUnusedImport]  (registers mail.send before an app is built)
 from bast._redaction import REDACTED
 from bast.actors import ActorRef
 from bast.jobs import run_pending
@@ -576,7 +577,10 @@ async def test_reseal_one_with_old_key_typed_in(build: Build) -> None:
     assert [run.inputs for run in shop().runs if run.job == "uses_api_key"] == [{"api_key": API_KEY, "label": "x"}]
 
 
-async def test_reseal_one_with_the_wrong_inputs_key_changes_nothing(queue: QueueDriver, clock: Clock) -> None:
+@both_drivers
+async def test_reseal_one_with_the_wrong_inputs_key_changes_nothing(build: Build, clock: Clock) -> None:
+    await build()  # the job is registered: its sealed inputs can be checked
+    queue = runtime().driver
     use_keys(LEAKED)
     leaked = secret_job(clock, "job-1", sealed_under=LEAKED, signed_under=LEAKED)
     use_keys(NEW)
@@ -590,7 +594,10 @@ async def test_reseal_one_with_the_wrong_inputs_key_changes_nothing(queue: Queue
     assert [s.id for s in await queue.parked()] == ["job-1"]
 
 
-async def test_reseal_one_of_a_mail_job_with_sealed_inputs_uses_both_keys(queue: QueueDriver, clock: Clock) -> None:
+@both_drivers
+async def test_reseal_one_of_a_mail_job_with_sealed_inputs_uses_both_keys(build: Build, clock: Clock) -> None:
+    await build()  # mail.send is registered (imported above): its sealed inputs can be checked
+    queue = runtime().driver
     leaked = mail_with_sealed_inputs(clock, "mail-1", sealed_under=LEAKED, signed_under=LEAKED)
     use_keys(NEW)
     envelope, _ = await parked_rejected(queue, leaked)
@@ -659,22 +666,19 @@ async def test_reseal_one_refuses_a_placeholder_where_the_job_has_no_secret(buil
         ({"label": "benign"}, {"label": "benign", "extra": "EVIL"}),
         ({"label": "benign", "api_key": REDACTED}, {"label": "benign"}),
         ({"items": [{"token": REDACTED}]}, {"items": [{"token": "t"}, "EVIL"]}),
-        ({"items": [REDACTED]}, {"items": ["EVIL"]}),  # a placeholder stands only for a key's value
+        ({"items": [REDACTED]}, {"items": ["EVIL"]}),
+        ({"a": REDACTED}, {"a": {"b": "EVIL"}}),  # a placeholder over anything at all
+        (
+            {"creds": {"token": REDACTED, "user": "a"}, "items": [{"key": REDACTED}, 3]},
+            {"creds": {"token": "t", "user": "a"}, "items": [{"key": "k"}, 3]},
+        ),  # even what looks consistent: without the job's spec nobody can say what is secret
     ],
-    ids=["nested-value", "extra-name", "missing-name", "longer-list", "list-item"],
+    ids=["nested-value", "extra-name", "missing-name", "longer-list", "list-item", "placeholder-over-a-tree", "consistent"],
 )
-async def test_an_unregistered_job_is_compared_value_by_value(
+async def test_an_unregistered_job_with_sealed_inputs_is_refused_whatever_they_hold(
     queue: QueueDriver, clock: Clock, public: dict[str, Any], opened: dict[str, Any]
 ) -> None:
     envelope = await forged(queue, clock, name="not.a.registered.job", public=public, opened=opened)
     await assert_refused_and_unchanged(queue, envelope)
-
-
-async def test_an_unregistered_job_whose_placeholders_stand_for_its_values_is_resealed(
-    queue: QueueDriver, clock: Clock
-) -> None:
-    public = {"creds": {"token": REDACTED, "user": "a"}, "items": [{"key": REDACTED}, 3]}
-    opened = {"creds": {"token": "t", "user": "a"}, "items": [{"key": {"deep": 1}}, 3]}
-    envelope = await forged(queue, clock, name="not.a.registered.job", public=public, opened=opened)
-    check_inputs_open(envelope, input_keys=[inputs_key_from(LEAKED)])
-    assert await reseal_one(queue, envelope, input_keys=[inputs_key_from(LEAKED)]) is True
+    with pytest.raises(InputsDoNotMatch, match="not a job this app runs"):
+        check_inputs_open(envelope, input_keys=[inputs_key_from(LEAKED)])

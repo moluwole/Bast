@@ -17,6 +17,7 @@ import pytest
 from click.testing import CliRunner, Result
 from pydantic import SecretStr
 
+import bast.mail.job  # noqa: F401  # pyright: ignore[reportUnusedImport]  (registers mail.send before an app is built)
 from bast import cli
 from bast._redaction import REDACTED
 from bast.actors import ActorRef

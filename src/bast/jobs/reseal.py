@@ -33,7 +33,7 @@ import hashlib
 import json
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, Final, Literal, cast
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 from bast._redaction import REDACTED, redact_secrets
 from bast.jobs import sealed as sealed_inputs
@@ -131,8 +131,9 @@ class InputsNotOpened(ValueError):
 
 
 class InputsDoNotMatch(ValueError):
-    """A job's sealed inputs are not the inputs its review shows, their secrets aside: whoever wrote it
-    (holding a leaked key) may show one job and run another, so it is not resealed."""
+    """A job's sealed inputs are not the inputs its review shows, their secrets aside, or cannot be
+    checked (no job of its name is registered): whoever wrote it (holding a leaked key) may show one
+    job and run another, so it is not resealed."""
 
 
 def _canonical(value: Any) -> str:
@@ -191,7 +192,7 @@ def check_inputs_open(envelope: Envelope, *, input_keys: Sequence[bytes] = ()) -
     """Whether the job's sealed inputs open with `input_keys` (`bast.jobs.sealed.inputs_key_from`) or a
     configured key, and are the inputs its review shows: nothing when they are (or nothing is sealed),
     `InputsNotOpened` when no key tried opens them, `InputsDoNotMatch` when they hold other inputs than
-    the ones shown, ConfigurationError when there is no key to try at all (no usable APP_KEY and no
+    the ones shown (or the app registers no job of its name, before any key is tried), ConfigurationError when there is no key to try at all (no usable APP_KEY and no
     `input_keys`). What they hold stays here: a review shows no sealed input."""
     if envelope.sealed is not None:
         _checked_inputs(envelope, input_keys)
@@ -271,45 +272,25 @@ def _opened_inputs(envelope: Envelope, input_keys: Sequence[bytes]) -> dict[str,
 
 def _checked_inputs(envelope: Envelope, input_keys: Sequence[bytes]) -> dict[str, Any]:
     """`_opened_inputs`, refused (`InputsDoNotMatch`, naming no value) unless they are what the
-    envelope's public inputs show."""
-    opened = _opened_inputs(envelope, input_keys)
-    if not _shown_by(envelope, opened):
-        raise InputsDoNotMatch(
-            "The job's sealed inputs do not match the inputs shown for it: it may be forged, and was not resealed"
-        )
-    return opened
-
-
-def _shown_by(envelope: Envelope, opened: dict[str, Any]) -> bool:
-    """Whether the public inputs are `opened` with their secrets redacted. For a registered job that is
-    exactly what queueing it wrote (`bast._redaction.redact_secrets` with its spec); for any other name,
-    the same names and values at every depth, a placeholder standing only for a key's value. Compared
-    as canonical JSON, so `true` is not `1`."""
+    envelope's public inputs show: the opened inputs with the job's secrets redacted, as queueing it
+    wrote them (`bast._redaction.redact_secrets` with its spec), compared as canonical JSON so `true`
+    is not `1`. A name this app registers no job for is refused before anything is opened: without
+    its spec nobody can say which values were secret, and nothing could run it now anyway."""
     from bast.actions import registry
     from bast.jobs.job import Job
 
     spec = registry.get(envelope.name)
-    if spec is not None and issubclass(spec.action_cls, Job):
-        return _canonical(redact_secrets(spec, opened)) == _canonical(envelope.inputs)
-    return _same_but_placeholders(envelope.inputs, opened)
-
-
-def _same_but_placeholders(public: Any, opened: Any) -> bool:
-    if isinstance(public, dict):
-        if not isinstance(opened, dict):
-            return False
-        shown, held = cast(dict[str, Any], public), cast(dict[str, Any], opened)
-        if set(shown) != set(held):
-            return False
-        return all(shown[key] == REDACTED or _same_but_placeholders(shown[key], held[key]) for key in shown)
-    if isinstance(public, list):
-        if not isinstance(opened, list):
-            return False
-        shown_items, held_items = cast(list[Any], public), cast(list[Any], opened)
-        return len(shown_items) == len(held_items) and all(
-            _same_but_placeholders(item, other) for item, other in zip(shown_items, held_items, strict=True)
+    if spec is None or not issubclass(spec.action_cls, Job):
+        raise InputsDoNotMatch(
+            "The job's name is not a job this app runs: its sealed inputs cannot be checked against the "
+            "inputs shown, and it was not resealed"
         )
-    return _canonical(public) == _canonical(opened)
+    opened = _opened_inputs(envelope, input_keys)
+    if _canonical(redact_secrets(spec, opened)) != _canonical(envelope.inputs):
+        raise InputsDoNotMatch(
+            "The job's sealed inputs do not match the inputs shown for it: it may be forged, and was not resealed"
+        )
+    return opened
 
 
 async def key_report(driver: QueueDriver) -> KeyReport:

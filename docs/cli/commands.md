@@ -898,7 +898,9 @@ once. A key that does not open them stops the command, and nothing is changed. T
 job with the encrypted inputs, not the ones shown, so before it asks you to confirm the command
 checks that they are the inputs it showed, apart from the secrets. A job whose encrypted inputs say
 anything else was forged, by whoever held the leaked key, to show you one job and run another: it is
-refused, left parked and unchanged. After you confirm, the inputs are encrypted again with `APP_KEY`.
+refused, left parked and unchanged. So is a job with encrypted inputs whose name is not a job this
+app runs: without it nothing can say which inputs were secret. After you confirm, the inputs are
+encrypted again with `APP_KEY`.
 
 With no terminal, pass the key on standard input with `--old-key-stdin`, so it is never in the
 command line or your shell history, for example

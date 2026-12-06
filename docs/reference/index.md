@@ -13,6 +13,7 @@ Anything else is internal and may change without notice.
 - [Jobs](jobs.md): `bast.jobs`
 - [Mail](mail.md): `bast.mail`
 - [Storage](storage.md): `bast.storage`
+- [Reports](reports.md): `bast.reports`
 - [MCP](mcp.md): `bast.mcp`
 - [Testing](testing.md): `bast.testing` and the pytest plugin `bast.testing.pytest`
 

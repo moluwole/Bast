@@ -35,8 +35,8 @@ async databases are best-effort: nothing tests them. See [Database](../features/
 
 ### What are the features?
 
-Ten, each off until you list it in `config/app.py`: `observability`, `database`, `auth`, `organizations`, `audit`,
-`jobs`, `mail`, `storage`, `mcp` and `rate_limits`. Events are part of the kernel. See [Features](../features/index.md).
+Eleven, each off until you list it in `config/app.py`: `observability`, `database`, `auth`, `organizations`, `audit`,
+`jobs`, `mail`, `storage`, `mcp`, `rate_limits` and `reports`. Events are part of the kernel. See [Features](../features/index.md).
 
 ### Where do I start?
 
@@ -80,7 +80,7 @@ links. All of it goes through the one pipeline. See [Architecture](../architectu
 
 Bast has no sessions or cookies, no OAuth or
 SSO, no WebSockets or GraphQL subscriptions, no templating, no caching, no
-translation (i18n) support. Planned but unbuilt: notifications, reports, and an
+translation (i18n) support. Planned but unbuilt: notifications, report exports and schedules, and an
 approval step and OAuth sign-in for the AI tool door. Each has a line in [Not in Bast yet](not-yet.md), with what to use instead.
 
 ### Can I add a middleware, or my own route?

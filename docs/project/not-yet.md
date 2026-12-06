@@ -9,13 +9,13 @@ promise or a date. If a page elsewhere in these docs describes something as work
 | Planned | What exists today |
 |---|---|
 | **Notifications** (a feature for telling users about events, on top of mail and jobs) | Nothing. Send [mail](../features/mail.md) from an action, or queue a [job](../features/jobs.md). |
-| **Reports** (a feature for building and delivering reports) | Nothing. Write an action that returns the data, or a [scheduled job](../features/scheduling.md) that produces it. |
+| **Report exports and scheduled reports** (a report as a file, and reports delivered to recipients on a schedule) | The [`reports` feature](../features/reports.md) answers a report as rows or series. Call `Report.run` from a [scheduled job](../features/scheduling.md) and write the file yourself. |
 | **Approval and OAuth for the tool door** (a pending-approval step for mutating tools, OAuth sign-in for MCP clients) | The [`mcp` feature](../features/mcp.md) serves marked actions as tools now; a mutating tool runs straight away, and a client uses a [personal MCP token](../features/mcp-tokens.md), an access token or an API key. See [AI safety](../ai-safety.md). |
 | **A per-address flood guard** on the middleware API, and **limiting of failed credentials** (a bad bearer token or API key is refused with `401` before the limiter runs and is not counted) | The [`rate_limits` feature](../features/rate-limiting.md) limits actions. Limit floods and repeated bad credentials at the proxy. |
 | **Counting only failed sign-ins** for the per-email limits on `login` and `request_password_reset`, so a stranger who knows an email cannot lock its owner out | The built-in limits count every attempt. Override them to count the email per address ([the built-in auth limits](../features/rate-limiting.md#the-built-in-auth-limits)). |
 
-Only ten features exist: `observability`, `database`, `auth`, `organizations`, `audit`, `jobs`, `mail`,
-`storage`, `mcp` and `rate_limits`.
+Only eleven features exist: `observability`, `database`, `auth`, `organizations`, `audit`, `jobs`, `mail`,
+`storage`, `mcp`, `rate_limits` and `reports`.
 
 ## Not part of Bast
 

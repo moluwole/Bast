@@ -64,6 +64,8 @@ from bast.jobs.job import Job
 from bast.jobs.runtime import running_job, status_of
 from bast.jobs.sealed import unseal
 from bast.pipeline import record_audit, run_action
+from bast.uploads.resolve import stored_audit_forms
+from bast.uploads.upload import JOB_CONTEXT
 
 logger = logging.getLogger("bast.jobs")
 
@@ -116,7 +118,8 @@ async def run_one(driver: QueueDriver, envelope: Envelope, *, clock: Callable[[]
         return
     try:
         inputs = _inputs_of(envelope)
-        spec.input_model.model_validate(inputs)
+        # The one place besides `run_action(via="job")` that allows an upload's stored form.
+        spec.input_model.model_validate(inputs, context={JOB_CONTEXT: True})
     except (ValueError, ValidationError):  # sealed inputs that do not open, or inputs that no longer validate
         await _park_audited(driver, spec, envelope, "failed", InvalidInput.__name__)
         return
@@ -244,7 +247,13 @@ async def _audit(
         envelope.organization_id,
         "job",
         record_id if isinstance(record_id, int) and not isinstance(record_id, bool) else None,
-        envelope.inputs,
+        _without_uploads(spec, envelope.inputs),
         outcome,
         error,
     )
+
+
+def _without_uploads(spec: ActionSpec, inputs: dict[str, Any]) -> dict[str, Any]:
+    """`inputs` with each upload input shown as where its file is (`stored_audit_forms`), never as
+    the envelope's own form."""
+    return {**inputs, **stored_audit_forms(spec, inputs)}

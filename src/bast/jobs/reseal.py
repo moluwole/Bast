@@ -276,7 +276,7 @@ def _opened_inputs(envelope: Envelope, input_keys: Sequence[bytes]) -> dict[str,
 def _checked_inputs(envelope: Envelope, input_keys: Sequence[bytes]) -> dict[str, Any]:
     """`_opened_inputs`, refused (`InputsDoNotMatch`, naming no value) unless they are what the
     envelope's public inputs show: validated with the job's input model, as the worker will, and split
-    again by `bast.jobs.job.split_inputs`, the function queueing it used, so the public copy is
+    again by `bast.jobs.job.envelope_inputs`, the function queueing it used, so the public copy is
     redacted where each secret really sits, never where a plain value merely shares a secret's name.
     Compared as canonical JSON so `true` is not `1`. Inputs the job would not accept, or could not have
     been queued with, are refused the same way. A name this app registers no job for is refused before
@@ -286,7 +286,8 @@ def _checked_inputs(envelope: Envelope, input_keys: Sequence[bytes]) -> dict[str
 
     from bast.actions import registry
     from bast.errors import InvalidInput
-    from bast.jobs.job import Job, split_inputs
+    from bast.jobs.job import Job, envelope_inputs
+    from bast.uploads.upload import JOB_CONTEXT
 
     spec = registry.get(envelope.name)
     if spec is None or not issubclass(spec.action_cls, Job):
@@ -296,7 +297,7 @@ def _checked_inputs(envelope: Envelope, input_keys: Sequence[bytes]) -> dict[str
         )
     opened = _opened_inputs(envelope, input_keys)
     try:
-        _, public = split_inputs(spec, spec.input_model.model_validate(opened))
+        _, public = envelope_inputs(spec, spec.input_model.model_validate(opened, context={JOB_CONTEXT: True}))
     except (ValidationError, InvalidInput):
         public = None
     if public is None or _canonical(public) != _canonical(envelope.inputs):

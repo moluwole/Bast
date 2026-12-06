@@ -176,6 +176,82 @@ For S3, Spaces or R2, do not point tests at the real service. Test your code aga
 and run the same checks against a local S3 server (SeaweedFS) when you need the S3 behaviour (presigned POST fields, size
 limits): see [Use S3, Spaces or MinIO](../how-to/s3.md#test-against-seaweedfs).
 
+### Files sent to an action
+
+An action that takes an `Upload` ([Uploads in actions](../features/storage.md#uploads-in-actions)) is
+tested through `client.call(...)` like any other. Two helpers from `bast.testing` give it a file:
+
+- **`TestFile(content, content_type, filename=None)`** is a file sent inside the request. Through
+  `via="rest"` it goes as a multipart part named after the input, with the other inputs in the `_json`
+  part; through `via="graphql"` it goes by the GraphQL multipart request spec. A `TestFile` with no
+  filename and no bytes is a browser's empty file input, which counts as not sent. For a `list[Upload]`
+  input, give a list of them. A request over `REQUEST_UPLOAD_MAX_BYTES` is a `Result` with `error ==
+  "too_large"` and status `413` through both doors, so one test can loop over `("rest", "graphql")`.
+- **`await upload_reference(path, content, *, content_type, actor, organization_id, disk=None,
+  max_bytes=None)`** puts `content` at `path` in that organization's files and returns a reference to
+  it for `actor`, as an upload link made in their context would. It lasts `UPLOAD_REFERENCE_LIFETIME`,
+  and `max_bytes` defaults to `UPLOAD_MAX_BYTES`. The anonymous actor never gets a reference
+  (`ValueError`).
+
+MCP tools and internal calls take references only: a `TestFile` through `via="tool"` or
+`via="internal"` is a `ValueError`. A reference works through every door.
+
+These tests are for the `AttachPdf` action of
+[Upload and download files](../how-to/files.md#take-the-file-in-an-action), added to the notes app as
+`actions/pdf.py` (the app has no such action):
+
+```python title="tests/test_pdf.py"
+import pytest
+
+from bast import Actor
+from bast.testing import TestClient, TestFile, upload_reference
+
+from tests.helpers import make_note
+
+PDF = b"%PDF-1.4 demo"
+
+
+async def test_attach_a_pdf_sent_with_the_request(client: TestClient) -> None:
+    acme = await client.orgs.create("Acme")
+    ada = client.as_user(await client.users.create(email="ada@example.com", org=acme, role="owner"), acme)
+    note_id = await make_note(ada)
+
+    pdf = TestFile(PDF, "application/pdf", "contract.pdf")
+    for via in ("rest", "graphql"):  # sent as multipart
+        result = await ada.call("attach_pdf", {"note_id": note_id, "file": pdf}, via=via)
+        assert result.ok() == {"path": f"attachments/note-{note_id}.pdf", "size": len(PDF)}
+
+    text = TestFile(b"hello", "text/plain", "hello.txt")
+    refused = await ada.call("attach_pdf", {"note_id": note_id, "file": text}, via="rest")
+    assert refused.failed_with("validation_error")
+    assert refused.message == "The upload's content type is not accepted"
+
+
+async def test_attach_a_pdf_by_reference(client: TestClient) -> None:
+    acme = await client.orgs.create("Acme")
+    user = await client.users.create(email="ada@example.com", org=acme, role="owner")
+    ada = client.as_user(user, acme)
+    note_id = await make_note(ada)
+
+    reference = await upload_reference(
+        "incoming/contract.pdf",
+        PDF,
+        content_type="application/pdf",
+        actor=Actor(type="user", id=str(user.id)),
+        organization_id=acme.id,
+    )
+    for via in ("rest", "graphql", "internal"):  # a reference goes through every door
+        result = await ada.call("attach_pdf", {"note_id": note_id, "file": reference}, via=via)
+        assert result.ok()["size"] == len(PDF)
+
+    with pytest.raises(ValueError):  # internal calls (and MCP) take references only
+        await ada.call("attach_pdf", {"note_id": note_id, "file": TestFile(PDF, "application/pdf")}, via="internal")
+```
+
+`upload_reference` needs the actor as an `Actor`: a user's is `Actor(type="user", id=str(user.id))`. A
+reference for another actor, or another organization, is refused as it would be in production, with
+`The upload reference is not valid`.
+
 ## External services
 
 Bast has nothing to mock for your own HTTP calls, so the way to test them is yours to choose. The

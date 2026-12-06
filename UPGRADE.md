@@ -52,6 +52,39 @@ stored exactly as before. See [secret inputs](docs/features/jobs.md#secret-input
   those jobs again.
 - **Audit entries** now show `"[redacted]"` for a `SecretStr` input too.
 
+### File uploads for actions: a `storage` extra, a 415 and two settings
+
+**Likelihood of impact: low.** Actions can now take files: a parameter typed `Upload`, sent by upload
+link reference or inside a multipart request. See
+[Uploads in actions](docs/features/storage.md#uploads-in-actions). Three things change for existing
+apps:
+
+- **A new `storage` extra.** Multipart uploads need `python-multipart` 0.0.31 or later, which comes
+  with `pip install "Bast[storage]"`. Earlier versions have published denial-of-service advisories
+  (unbounded part headers, large preambles), and the parser runs before the caller is checked, so if
+  your own lock file pins an older one, upgrade it. `Bast[s3]` now includes it, and so does `Bast[all]`. An app with the
+  `storage` feature on that serves an action taking an `Upload` refuses to start without it, with a
+  `ConfigurationError` naming `Bast[storage]`. **If none of your actions takes an `Upload`, there is
+  nothing to do.**
+- **A multipart body sent to a REST route whose action takes no `Upload` is now `415`**
+  (`unsupported_media_type`: `This action does not accept a body of this content type`). It was `422`
+  (`validation_error`: `The request body is not valid JSON`). A client that checks for `422` there
+  should check for `415`. Other bodies that are not JSON are still `422` on those routes. The caller
+  is still checked first, so a caller who is refused (credentials that are not valid: `401`) gets the
+  same answer as before.
+- **Two new settings**, both checked at start-up when `storage` is on:
+    - `REQUEST_UPLOAD_MAX_BYTES` (default `10485760`, 10 MB): the largest request body on a REST route
+      whose action takes an `Upload`, JSON or multipart, and the largest multipart GraphQL request.
+      Must be above zero.
+    - `UPLOAD_REFERENCE_LIFETIME` (default `86400`, 24 hours): seconds an upload reference stays valid,
+      from `60` to `604800`.
+
+  `UPLOAD_MAX_BYTES` keeps its meaning: the ceiling of `upload_link(max_bytes=...)`.
+
+`UploadLink` has a new field, `reference` (`None` unless the link was made by a caller in its
+organization, with a usable `APP_KEY`). Code that builds an `UploadLink` itself, or compares one
+field by field, sees it.
+
 ### Cross-site requests without credentials are refused
 
 **Likelihood of impact: medium.** A cross-site guard is now on by default. It refuses a state-changing

@@ -2,7 +2,7 @@
 
 Order: validate the input, open a context (read-only for an action declared `mutates = False`;
 with a session when the `database` feature is on), load the record parameters (org-scoped, through
-the record hook), check the policy against the first record parameter's record, run `handle`,
+the record hook), resolve the upload parameters into `Upload`s (`bast.uploads.resolve`), check the policy against the first record parameter's record, run `handle`,
 render the result (when the door asks for it), commit, audit, then dispatch the emitted events.
 A door that turns the result into its answer anyway (REST: JSON bytes) passes `render`: pending
 changes are flushed (as the commit would, under the same checks), then the result is rendered
@@ -19,8 +19,8 @@ What is audited (when the action mutates, or opts in with `audit_reads`): a comp
 included, as "failed" with its class name. A refusal (BastError) that leaves the action alone in an
 exception group (a TaskGroup child's) is treated as itself, the group as its context; a group of several
 errors, or of one that is not a refusal, stays the group. A non-mutating action that attempts a write is refused
-(ConfigurationError) and audited as "failed" even without `audit_reads`. Invalid input and a record that is not found while
-loading are not audited: nothing was attempted yet. Audit entries go to the audit hook (`bast.hooks`); with none installed nothing is audited. Audit
+(ConfigurationError) and audited as "failed" even without `audit_reads`. Invalid input, a refused upload and a record that is not found while
+loading are not audited (except in a job, whose every attempt is): nothing was attempted yet. Audit entries go to the audit hook (`bast.hooks`); with none installed nothing is audited. Audit
 writes are shielded from cancellation. Database errors escaping the action are never shown to
 callers: the session provider's `translate_error` turns constraint and data errors into InvalidInput.
 """
@@ -40,6 +40,8 @@ from bast._context import Actor, Context, Via, open_context
 from bast.errors import BastError, ConfigurationError, FollowUp, InvalidInput, NotFound, PolicyDenied
 from bast.events import dispatch
 from bast.hooks import AuditRecord, get_hooks
+from bast.uploads.resolve import audit_forms, resolve_uploads, stored_audit_forms
+from bast.uploads.upload import JOB_CONTEXT
 
 type _Phase = Literal["load", "run"]
 
@@ -86,19 +88,20 @@ async def run_action(
     _ensure_available(spec, get_hooks().features)
     deadline = None if timeout is None else asyncio.get_running_loop().time() + timeout
     try:
-        validated = spec.input_model.model_validate(dict(raw_input))
+        # Only a job's inputs may hold an upload's stored form (`bast.uploads.upload.JOB_CONTEXT`).
+        validated = spec.input_model.model_validate(
+            dict(raw_input), context={JOB_CONTEXT: True} if via == "job" else None
+        )
     except ValidationError as exc:
         # Neither the submitted values nor exception objects are echoed back: only where and why.
         details = exc.errors(include_url=False, include_context=False, include_input=False)
         raise InvalidInput(details=details) from None
     # The audited inputs, as received (dumped before `handle` can touch them); with no audit
-    # sink nothing is ever recorded, so nothing is dumped.
+    # sink nothing is ever recorded, so nothing is dumped. An upload field dumps as "[upload]"
+    # until it is resolved, then as its metadata (`Upload.audit_form`): never a token or bytes.
+    auditing = get_hooks().audit is not None
     inputs: dict[str, Any] = (
-        {}
-        if get_hooks().audit is None
-        else dict(audited_inputs)
-        if audited_inputs is not None
-        else validated.model_dump(mode="json")
+        {} if not auditing else dict(audited_inputs) if audited_inputs is not None else validated.model_dump(mode="json")
     )
     record_fields = {f"{param}_id" for param in spec.record_params}
     values = {name: getattr(validated, name) for name in type(validated).model_fields if name not in record_fields}
@@ -135,6 +138,13 @@ async def run_action(
                 opened = ctx
                 events = ctx.pending_events
                 records = await load_records(spec, validated)
+                if auditing and via == "job" and spec.upload_params:
+                    # Where a job's file is, until it is resolved: a refusal still says which file.
+                    inputs.update(stored_audit_forms(spec, values))
+                # Still "load": a refused upload is invalid input, not audited from a door.
+                values = await resolve_uploads(spec, values, ctx, job=via == "job")
+                if auditing and spec.upload_params:
+                    inputs.update(audit_forms(spec, values))
                 phase = "run"
                 first = None if first_param is None else records[first_param]
                 await policies.check(spec.policy, actor, first)

@@ -133,9 +133,10 @@ class UnsupportedMediaType(BastError):
 
 
 class Busy(BastError):
-    """The database could not give the request a lock in time (`DATABASE_LOCK_TIMEOUT`, or a busy SQLite):
-    nothing was changed, and the same request may well succeed in a moment. REST answers 503 with
-    `Retry-After`; it is not logged as a server error."""
+    """The database could not give the request a lock in time (`DATABASE_LOCK_TIMEOUT`, or a busy SQLite),
+    or something the request depended on changed while it ran (a member made an owner by `users:grant
+    --organization`, say, while they were being removed): nothing was changed, and the same request may
+    well succeed in a moment. REST answers 503 with `Retry-After`; it is not logged as a server error."""
 
     code = "busy"
     status = 503

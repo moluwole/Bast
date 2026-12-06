@@ -62,7 +62,12 @@ case $action in
     printf 'waiting for %s' "$name" >&2
     for _ in $(seq 1 120); do
       # With --rm a container that exited is gone: no point waiting out the rest of the 120 s.
-      docker container inspect "$name" >/dev/null 2>&1 || break
+      if ! docker container inspect "$name" >/dev/null 2>&1; then
+        echo >&2
+        echo "$name exited during startup and was removed (--rm), so it has no logs. To see why, run it again in the foreground:" >&2
+        echo "  docker run --rm -p 127.0.0.1::$port -e AWS_ACCESS_KEY_ID=$KEY -e AWS_SECRET_ACCESS_KEY=$SECRET $image server -s3 -s3.autoCreateBucket=false -dir=/data" >&2
+        exit 1
+      fi
       if [[ -z $host_port ]]; then
         host_port=$(docker port "$name" "$port/tcp" 2>/dev/null | head -n1 | sed 's/.*://' || true)
       fi

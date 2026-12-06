@@ -23,7 +23,7 @@ back their own change to the session, so a caught error leaves nothing behind to
 from collections.abc import Iterable, Sequence
 from typing import Any, Final
 
-from sqlalchemy import event, func, select
+from sqlalchemy import event, select, union_all
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -38,9 +38,18 @@ from bast.models.base import Model
 from bast.models.query import _execute  # pyright: ignore[reportPrivateUsage]
 from bast.settings import get_settings
 
+# Bind-parameter budget: every statement `load_related` runs must stay under the smallest limit of a
+# supported database (SQLite builds before 3.32 allow 999). A statement's parameters are its keys plus
+# the organization filter's and the policy scopes' own parameters. A belongs-to statement carries the
+# scope parameters once beside its IN list; a has-many statement is one bounded select per parent, and
+# each of those repeats the scope parameters (and its own key and cap), which is why it takes far
+# fewer parents. Policy scopes with many parameters of their own eat into the same budget.
 RELATION_BATCH_CHUNK: Final = 500
-"""Keys per statement in `load_related`, so an IN list stays under every supported database's
-bind-parameter limit."""
+"""Belongs-to keys per statement in `load_related` (one IN list)."""
+
+RELATION_BATCH_HAS_MANY_CHUNK: Final = 50
+"""Has-many parents per statement in `load_related` (one bounded select per parent, joined by
+UNION ALL)."""
 
 
 async def save(obj: Model) -> None:
@@ -116,8 +125,10 @@ async def load_related(records: Sequence[Model], name: str) -> list[Any]:
     in order, with the answers of `related()` row by row: a belongs-to gives the instance or None, a
     has-many a list of at most `max_page_size` records by id (the cap applies per parent).
 
-    Each chunk of distinct keys (`RELATION_BATCH_CHUNK`) costs one statement, scoped exactly like
-    `Target.query()` (organization filter, then the actor's policy scopes). Internal: the GraphQL
+    Each chunk of distinct keys (`RELATION_BATCH_CHUNK` belongs-to keys, `RELATION_BATCH_HAS_MANY_CHUNK`
+    has-many parents) costs one statement, scoped exactly like `Target.query()` (organization filter,
+    then the actor's policy scopes). A has-many statement bounds each parent itself (`ORDER BY id
+    LIMIT max_page_size` per parent), so no parent's surplus children are read. Internal: the GraphQL
     door batches nested relation fields with it.
     """
     if not records:
@@ -134,36 +145,38 @@ async def load_related(records: Sequence[Model], name: str) -> list[Any]:
         assert relation.column is not None
         keys = [getattr(record, relation.column) for record in records]
         found: dict[Any, Model] = {}
-        for chunk in _chunks(keys):
+        for chunk in _chunks(keys, RELATION_BATCH_CHUNK):
             for row in await target.query().where(id__in=chunk).get():
                 found[row.id] = row
         return [None if key is None else found.get(key) for key in keys]
-    # has-many: this select must stay in step with `Query._select`, i.e. built on the target's
+    # has-many: each parent's select must stay in step with `Query._select`, i.e. built on the target's
     # `_scoped_conditions` (organization filter plus the actor's policy scopes), never bypassing them.
+    # Each parent is cut to the cap inside the statement (`ORDER BY id LIMIT cap`), so a parent with a
+    # great many children costs no more than one with `cap`.
     assert relation.remote_column is not None
     remote = relation.remote_column
     parents = [getattr(record, "id", None) for record in records]
     grouped: dict[Any, list[Model]] = {}
     cap = get_settings().max_page_size
     table = target.__table__
-    for chunk in _chunks(parents):
-        conditions = target.query().where(**{f"{remote}__in": chunk})._scoped_conditions(ctx)  # pyright: ignore[reportPrivateUsage]
-        rank = func.row_number().over(partition_by=table.c[remote], order_by=table.c.id).label("_bast_rank")
-        ranked = select(target, rank).where(*conditions).subquery()
-        statement = (
-            select(aliased(target, ranked))
-            .where(ranked.c["_bast_rank"] <= cap)
-            .order_by(ranked.c[remote], ranked.c.id)
-        )
+    for chunk in _chunks(parents, RELATION_BATCH_HAS_MANY_CHUNK):
+        scoped = target.query()._scoped_conditions(ctx)  # pyright: ignore[reportPrivateUsage]
+        # Each bounded select is wrapped as a subquery: SQLite refuses ORDER BY/LIMIT on a bare member
+        # of a compound select, and MySQL/MariaDB would need parentheses SQLite does not accept.
+        bounded = [
+            select(table).where(*scoped, table.c[remote] == parent).order_by(table.c.id).limit(cap).subquery()
+            for parent in chunk
+        ]
+        rows = bounded[0] if len(bounded) == 1 else union_all(*(select(member) for member in bounded)).subquery()
+        statement = select(aliased(target, rows)).order_by(rows.c[remote], rows.c.id)
         for row in (await _execute(ctx.session, statement)).scalars().all():
             grouped.setdefault(getattr(row, remote), []).append(row)
     return [[] if parent is None else list(grouped.get(parent, ())) for parent in parents]
 
 
-def _chunks(keys: Iterable[Any]) -> Iterable[list[Any]]:
-    """The distinct non-null `keys`, in chunks of at most `RELATION_BATCH_CHUNK`."""
+def _chunks(keys: Iterable[Any], size: int) -> Iterable[list[Any]]:
+    """The distinct non-null `keys`, in chunks of at most `size`."""
     distinct = [key for key in dict.fromkeys(keys) if key is not None]
-    size = RELATION_BATCH_CHUNK
     for start in range(0, len(distinct), size):
         yield distinct[start : start + size]
 

@@ -1,10 +1,14 @@
 """`load_related`: one relation over many records in one scoped statement (per chunk of keys),
 with the same answers as `related()` row by row."""
 
+from collections.abc import Generator
+from contextlib import contextmanager
 from decimal import Decimal
+from typing import Any
 
 import pytest
-from sqlalchemy import insert, update
+from sqlalchemy import event, insert, update
+from sqlalchemy.ext.asyncio import AsyncEngine
 
 from bast._context import Actor, context, current_context, system
 from bast.database import Database
@@ -58,6 +62,21 @@ async def add_items(org_id: int, order_id: int, skus: str) -> None:
 async def load_orders(ids: list[int]) -> list[Order]:
     by_id = {o.id: o for o in await Order.where(id__in=ids).get()}
     return [by_id[i] for i in ids]
+
+
+@contextmanager
+def captured_sql(engine: AsyncEngine) -> Generator[list[str]]:
+    """The SQL of every statement run on `engine` while open."""
+    seen: list[str] = []
+
+    def on_statement(_conn: Any, _cursor: Any, statement: str, *_: Any) -> None:
+        seen.append(statement)
+
+    event.listen(engine.sync_engine, "before_cursor_execute", on_statement)
+    try:
+        yield seen
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", on_statement)
 
 
 def ids_of(value: object) -> object:
@@ -189,8 +208,62 @@ async def test_batch_chunks_keys(database: Database, monkeypatch: pytest.MonkeyP
     assert counts.statements == 3
 
 
+async def test_has_many_bounds_each_parent_in_the_statement(
+    database: Database, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A parent with many children must not make the database read them all: each parent's rows are
+    # cut to the cap inside the statement (one LIMIT per parent), not filtered after ranking them all.
+    monkeypatch.setattr(settings, "max_page_size", 2)
+    org = await make_org("one")
+    (c1,) = await make_customers(org, ["Ada"])
+    order_ids = await make_orders(org, [c1, c1, c1])
+    await add_items(org, order_ids[0], "ABCDE")
+    await add_items(org, order_ids[1], "F")
+    await add_items(org, order_ids[2], "GH")
+    async with context(actor=SYSTEM, org=org):
+        orders = await load_orders(order_ids)
+        with captured_sql(database.engine) as statements:
+            got = await load_related(orders, "items")
+    assert [[i.sku for i in g] for g in got] == [["A", "B"], ["F"], ["G", "H"]]
+    assert len(statements) == 1
+    (sql,) = statements
+    assert sql.upper().count("LIMIT") == 3
+    assert "ROW_NUMBER" not in sql.upper()
+
+
+async def test_has_many_single_parent_is_one_bounded_select(database: Database) -> None:
+    org = await make_org("one")
+    (c1,) = await make_customers(org, ["Ada"])
+    (order_id,) = await make_orders(org, [c1])
+    await add_items(org, order_id, "AB")
+    async with context(actor=SYSTEM, org=org):
+        orders = await load_orders([order_id])
+        with captured_sql(database.engine) as statements:
+            got = await load_related(orders, "items")
+    assert [[i.sku for i in g] for g in got] == [["A", "B"]]
+    assert len(statements) == 1
+    (sql,) = statements
+    assert sql.upper().count("LIMIT") == 1
+    assert "UNION" not in sql.upper() and "ROW_NUMBER" not in sql.upper()
+
+
+async def test_has_many_chunk_is_fifty_parents(database: Database) -> None:
+    assert persistence.RELATION_BATCH_HAS_MANY_CHUNK == 50
+    org = await make_org("one")
+    (c1,) = await make_customers(org, ["Ada"])
+    order_ids = await make_orders(org, [c1] * 100)
+    await add_items(org, order_ids[0], "A")
+    await add_items(org, order_ids[-1], "Z")
+    async with context(actor=SYSTEM, org=org):
+        orders = await load_orders(order_ids)
+        with count_request_queries(database.engine) as counts:
+            got = await load_related(orders, "items")
+    assert [[i.sku for i in g] for g in got] == [["A"]] + [[]] * 98 + [["Z"]]
+    assert counts.statements == 2
+
+
 async def test_has_many_chunks_keys(database: Database, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(persistence, "RELATION_BATCH_CHUNK", 2)
+    monkeypatch.setattr(persistence, "RELATION_BATCH_HAS_MANY_CHUNK", 2)
     org = await make_org("one")
     (c1,) = await make_customers(org, ["Ada"])
     order_ids = await make_orders(org, [c1, c1, c1])

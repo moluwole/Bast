@@ -50,6 +50,7 @@ from starlette.responses import Response, StreamingResponse
 from starlette.routing import Route
 
 from bast.body_limit import allow_body
+from bast.errors import TooLarge
 from bast.rest import error_body, json_response
 from bast.storage.headers import attachment, response_content_type, served_inline
 from bast.storage.local import LocalDisk
@@ -210,7 +211,7 @@ async def _upload(
 
     try:
         await disk.put(cleaned, body(), content_type=content_type)
-    except _TooLarge:
+    except (_TooLarge, TooLarge):  # TooLarge: the app's body cap, set to this link's limit, counted first
         return _too_large(limit)
     except _TooSlow:
         return _error(408, "request_timeout", "The upload did not finish before its link expired")

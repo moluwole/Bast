@@ -103,6 +103,13 @@ async def test_a_malformed_content_length_is_ignored_and_the_body_counted(length
     assert (small.status, large.status) == (200, 413)
 
 
+@pytest.mark.parametrize("digits", [20, 5000])
+async def test_a_content_length_too_long_to_be_real_is_refused_before_the_app_runs(digits: int) -> None:
+    client = Client([b"x"], {"content-length": "9" * digits})
+    await run(client)
+    assert (client.status, client.body["error"]["code"], client.taken) == (413, "too_large", 0)
+
+
 async def test_a_declared_length_over_the_ceiling_is_refused_before_the_app_runs() -> None:
     reached: list[bool] = []
 
@@ -127,16 +134,20 @@ async def test_a_route_may_raise_its_limit_before_it_reads() -> None:
     assert (accepted.status, accepted.body, refused.status, refused.taken) == (200, {"length": 400}, 413, 2)
 
 
-async def test_raising_the_limit_after_reading_began_is_a_programming_error() -> None:
+async def test_raising_the_limit_after_reading_began_counts_what_was_read() -> None:
+    # App middleware may read (part of) the body before the route raises its limit: the bytes it took
+    # under the default still count, and the rest is capped at the route's limit.
     async def late(scope: Scope, receive: Receive, send: Send) -> None:
-        await receive()
-        with pytest.raises(RuntimeError, match="before"):
-            allow_body(scope, 500)
-        await JSONResponse({})(scope, receive, send)
+        first = await receive()
+        allow_body(scope, 150)
+        await echo_length(scope, receive, send)
+        assert first["body"] == b"x" * 60
 
-    client = Client([b"x"])
-    await run(client, late)
-    assert client.status == 200
+    taken = Client([b"x" * 60, b"x" * 60])
+    refused = Client([b"x" * 60, b"x" * 60, b"x" * 60])
+    await run(taken, late)
+    await run(refused, late)
+    assert (taken.status, refused.status) == (200, 413)
 
 
 async def test_a_limit_over_the_ceiling_is_refused() -> None:

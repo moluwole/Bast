@@ -25,6 +25,7 @@ never audited.
 `BodyLimit` is the counter on its own, for any other stream to cap (WebSocket messages, say).
 """
 
+import sys
 from typing import Final
 
 import orjson
@@ -51,7 +52,7 @@ class BodyLimit:
         self.max_bytes = max_bytes
         self.seen = 0
         self.started = False
-        """Whether reading has begun: the limit can no longer be changed."""
+        """Whether reading has begun (the `Content-Length` has been checked)."""
 
     def add(self, size: int) -> None:
         """Count `size` more bytes; TooLarge once the total passes `max_bytes`."""
@@ -61,15 +62,17 @@ class BodyLimit:
 
 
 def allow_body(scope: Scope, max_bytes: int) -> None:
-    """Let this request's body be up to `max_bytes` (an upload route's own limit). Call it before
-    reading: after is a RuntimeError, and above the ceiling a ValueError (both programming errors).
-    Outside a Bast app (no limit in the scope) it does nothing."""
+    """Let this request's body be up to `max_bytes` (an upload route's own limit); above the ceiling is
+    a ValueError (a programming error). Outside a Bast app (no limit in the scope) it does nothing.
+
+    Call it before reading: the `Content-Length` is checked against the limit in force at the first
+    `receive()`. Called later (app middleware read the body first), what was read still counts, and
+    whatever that middleware read was capped at `REQUEST_MAX_BYTES`: middleware that reads every body
+    caps uploads at it too."""
     limit = scope.get(SCOPE_KEY)
     if limit is None:
         return
     assert isinstance(limit, _RequestLimit)
-    if limit.started:
-        raise RuntimeError("allow_body must be called before the request body is read")
     if max_bytes > limit.ceiling:
         raise ValueError(f"{max_bytes} bytes is over the ceiling of {limit.ceiling} bytes")
     limit.max_bytes = max_bytes
@@ -83,11 +86,19 @@ class _RequestLimit(BodyLimit):
         self.ceiling = ceiling
 
 
+_LONGEST_LENGTH: Final = 18
+"""More digits than this is no real body (an exabyte): over every limit, never parsed (`int()` refuses
+over 4300 digits, and parsing a long one costs time)."""
+
+
 def _declared_length(scope: Scope) -> int | None:
-    """The request's `Content-Length`, when it is plain digits; else None (not trusted)."""
+    """The request's `Content-Length`, when it is plain digits (one too long to be real: over every
+    limit); else None (not trusted: the body is counted as it arrives)."""
     for name, value in scope["headers"]:
         if name == b"content-length":
-            return int(value) if value.isdigit() else None
+            if not value.isdigit():
+                return None
+            return int(value) if len(value) <= _LONGEST_LENGTH else sys.maxsize
     return None
 
 

@@ -15,6 +15,22 @@ the [quickstart](docs/quickstart.md) shows.
 
 ## Unreleased
 
+### Audit redaction runs before every audit sink
+
+**Likelihood of impact: low.** Bast now redacts the inputs of an audit entry before the entry
+reaches any audit sink. A custom sink installed through `bast.hooks` now receives entries with
+secret-named keys and hidden fields already redacted. Before, only the database sink redacted by
+key name. In turn, `DatabaseAuditSink` no longer redacts by key name itself: it only cleans the
+inputs to JSON.
+
+Only an app that builds its own `AuditRecord` and hands it to a sink is affected, including
+through a fan-out sink that forwards to the database sink. Its inputs are now stored as given.
+**If you do not do that, there is nothing to do.**
+
+- Redact the inputs yourself, by key name and by hidden field, before you hand the record to a sink.
+
+See [Custom audit sinks](docs/features/audit.md#custom-audit-sinks).
+
 ### Every request body is capped at 1 MiB (`REQUEST_MAX_BYTES`)
 
 **Likelihood of impact: medium.** Before, only REST routes whose action takes an `Upload` and multipart
@@ -121,6 +137,18 @@ A page on an origin listed in `CORS_ALLOWED_ORIGINS` (as an exact origin or a pa
 - **To keep the old behaviour:** set `CSRF_PROTECTION=false`.
 
 See [Refuse cross-site requests (CSRF)](docs/how-to/csrf.md).
+
+### A schedule entry whose cron can never fire stops startup
+
+**Likelihood of impact: very low.** An entry in `config/schedule.py` whose cron names only days of the
+month that its months never have, such as `0 0 30 2 *` (February 30) or `0 0 31 4,6,9,11 *`, now stops
+the app with a `ConfigurationError` naming the entry. Before, the app started and the entry silently never
+queued anything (`panther scheduler` listed its next fire as `-`). A leap day (`0 0 29 2 *`) is still
+accepted, and so is a cron that restricts both the day of the month and the day of the week, since either
+one matching is enough. **If your app still starts after upgrading, there is nothing to do.**
+
+- If it now refuses to start, fix the entry's cron (for the last day of a month, use the 28th, or one
+  entry per month length), or remove the entry.
 
 ### An action input with an unresolvable forward reference stops startup
 

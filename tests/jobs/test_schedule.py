@@ -98,6 +98,17 @@ def test_bad_name_cron_or_timezone_rejected(
         check([Schedule(name, declared.Sweep, cron, timezone=zone)])
 
 
+def test_a_cron_that_can_never_fire_rejected(declared: SimpleNamespace) -> None:
+    """Accepted, it would never queue anything, and nothing would say so."""
+    with pytest.raises(ConfigurationError, match=r"config/schedule\.py.*'sweep'.*'0 0 30 2 \*' can never fire"):
+        check([Schedule("sweep", declared.Sweep, "0 0 30 2 *")])
+
+
+def test_a_leap_day_cron_accepted(declared: SimpleNamespace) -> None:
+    entry = Schedule("sweep", declared.Sweep, "0 0 29 2 *")
+    assert check([entry]) == (entry,)
+
+
 @pytest.mark.parametrize(
     ("field", "value", "needle"),
     [

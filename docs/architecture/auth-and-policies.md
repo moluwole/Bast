@@ -180,8 +180,9 @@ Read these as a map of where to be careful, not as a security review.
   mail ([jobs](jobs.md)). Access tokens are signed with a key derived from it (`bast.auth`). A planned rotation keeps tokens
   and queued jobs valid; replacing a leaked key refuses what it signed
   ([Rotating `APP_KEY`](../deployment/configuration.md#rotating-app_key)).
-- **Audit entries redact by name.** A secret in an input field that is not marked `hidden` and has an
-  unlisted name is stored as sent ([pipeline](action-pipeline.md#what-an-entry-holds)).
+- **Audit entries redact by name, before any sink.** A secret in an input field that is not marked
+  `hidden` and has an unlisted name is stored as sent
+  ([pipeline](action-pipeline.md#what-an-entry-holds)).
 - **Error messages of 5xx are hidden,** so an exception cannot leak a value to a client
   ([request lifecycle](request-lifecycle.md#9-the-response)). Messages of `4xx` are written by Bast
   or by your code: do not put secrets in a `PolicyDenied("...")` message.

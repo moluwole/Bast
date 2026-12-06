@@ -191,11 +191,13 @@ These bound the shape of a query, not its cost.
 - `GRAPHQL_MAX_ROOT_FIELDS` (20): an operation with more root fields is refused before anything runs
   ([doors](doors.md#limits)).
 - `GRAPHQL_MAX_CONNECTIONS` (1): the most connections one request holds at once. Query root fields run
-  concurrently, but each root field's database work and each relation batch waits for one of these turns,
-  so a query with 20 root fields cannot take a 15-connection pool from every other request. At the
-  default, root fields read one after another: a query with many root fields takes longer than with
-  them in parallel, and other requests keep their connections. Raising it trades a fairer share of the
-  pool for that one query's latency; it cannot be set above `DATABASE_POOL_SIZE` + `DATABASE_MAX_OVERFLOW`.
+  concurrently, but each root field's database work and each relation batch waits for one of these turns.
+  Without the bound, a query with 20 root fields could check out up to the whole 15-connection pool and
+  leave other requests waiting. At the default, root fields read one after another: a 20-field query
+  makes its round trips (a caller lookup, then the action's own) one field at a time, so it takes longer
+  than with its fields in parallel, and other requests keep their connections. Raising it trades a fairer
+  share of the pool for that one query's latency; it cannot be set above `DATABASE_POOL_SIZE` +
+  `DATABASE_MAX_OVERFLOW`, and should stay below it.
 
 Relation fields are loaded in batches. Within one root field, a relation selected on every item of a
 list is read with one query per level, not one per item. A query splits only when the keys do not fit in

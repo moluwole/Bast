@@ -83,13 +83,14 @@ class Job(Action, abstract=True):
     async def dispatch(cls, *, delay: float = 0, actor: Actor | None = None, **inputs: Any) -> str:
         """Queue the job to run in `delay` seconds; return its id.
 
-        The inputs are validated now, and so is `delay` (a finite number, 0 or more): InvalidInput, and nothing is queued.
-        Inputs larger than the job's cap once encoded (`payload_max_bytes`, else `JOB_PAYLOAD_MAX_BYTES`) are a ConfigurationError, and nothing is
-        queued (inside a context, the context rolls back like on any error). Inside a context (an
-        action, `bast.context()`), a read-only one (an action declared `mutates = False`) cannot
-        queue a job that mutates: ConfigurationError, refused like a write, and nothing is queued.
-        The job's policy is checked now for the context's actor (with
-        its record parameters loaded in the context): PolicyDenied here, and nothing is queued. It
+        The inputs are validated now, and so is `delay` (a finite number, 0 or more): InvalidInput,
+        and nothing is queued. Inputs larger than the job's cap once encoded (`payload_max_bytes`,
+        else `JOB_PAYLOAD_MAX_BYTES`) are a ConfigurationError, and nothing is queued (inside a
+        context, the context rolls back as on any error). Inside a context (an action,
+        `bast.context()`), a read-only one (an action declared `mutates = False`) cannot queue a job
+        that mutates: ConfigurationError, refused like a write, and nothing is queued. The job's
+        policy is checked now for the context's actor (with its record parameters loaded in the
+        context): PolicyDenied here, and nothing is queued. It
         will run as that actor, in that organization, and is queued only once the context commits:
         if it rolls back, the job never existed. Outside any context it is queued at once, to run
         as `actor` (a system actor, "dispatch", by default) in no organization; its policy is
@@ -146,9 +147,8 @@ async def queue_as(
 
     The inputs are validated now (InvalidInput, and nothing is queued), and refused past the job's
     cap (`payload_max_bytes`, else `JOB_PAYLOAD_MAX_BYTES`: ConfigurationError, and nothing is queued).
-    There is no context and no
-    policy check here: the policy is checked when the job runs. A `ref` naming an organization in
-    an app without `organizations` is a ConfigurationError.
+    There is no context and no policy check here: the policy is checked when the job runs. A `ref`
+    naming an organization in an app without `organizations` is a ConfigurationError.
     """
     jobs = runtime()
     spec, validated, encoded = _prepare(job, inputs)

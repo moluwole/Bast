@@ -47,9 +47,9 @@ def build_handler_job(
         policy = "events.handle"
         requires = ("jobs",)
         payload_max_bytes = sys.maxsize
-        """Not capped here: this job is queued after the emitting transaction committed, where a refusal
-        could only be logged and the event lost. Capping an event's payload belongs where it is emitted,
-        so the emitting action rolls back; until that is done, handler jobs are not capped."""
+        """Not capped again here: `bast.events.deliveries` already held the payload to
+        `JOB_PAYLOAD_MAX_BYTES` when it was emitted, where a refusal rolls the action back. This job is
+        queued after the commit, where a refusal could only be logged and the event lost."""
 
         async def handle(self, ctx: Context, payload: dict[str, Any]) -> None:
             await handler(ctx, await decode_payload(payload))

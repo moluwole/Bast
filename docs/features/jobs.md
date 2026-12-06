@@ -148,8 +148,9 @@ class ImportCustomers(Job):
 ```
 
 Queued [mail](mail.md) has its own cap (32 MiB), not this setting: its attachments are already capped
-at 10 MiB when you call `send`. The jobs of [queued event handlers](events.md) are not capped: they are
-queued after the emitting action committed, where a refusal could only be logged and the event lost.
+at 10 MiB when you call `send`. A [queued event handler](events.md#the-payload)'s payload is held to
+this setting when `ctx.emit` runs, so an event too large fails the emitting action, which rolls back;
+its job, queued after the commit, is not checked again.
 
 If Redis cannot be reached at the moment a committed action tries to queue its job, the failure is
 logged (`Could not queue job NAME (id ID) on queue 'default': ConnectionError`) and the job is
@@ -344,8 +345,10 @@ read), raise an error that is `NotRetryable`: `class Unreadable(Exception, NotRe
 
 ## Security considerations
 
-- **Inputs are capped** at `JOB_PAYLOAD_MAX_BYTES` (1 MiB by default), so one call cannot make the
-  queue and the audit log store an unbounded value on every attempt ([the size cap](#the-size-cap-on-inputs)).
+- **Inputs are capped** at `JOB_PAYLOAD_MAX_BYTES` (1 MiB by default), and so are queued event
+  payloads (when they are emitted), so one call cannot make the queue and the audit log store an
+  unbounded value on every attempt ([the size cap](#the-size-cap-on-inputs)). Queued mail has its own
+  32 MiB cap.
 - **Keep Redis private**, and set `APP_KEY` so jobs are signed (see above). Anyone who can write to
   an unsigned queue can run any job as a system actor.
 - **A job runs with its caller's rights.** The policy is checked when you dispatch and again when the

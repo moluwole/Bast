@@ -68,9 +68,9 @@ What follows from that:
 - **Not before the commit, never on a rollback.** If the action raises, nothing was committed and no
   handler runs. The tests check both: the handler has not run inside the action, and it does not run
   if the block raises.
-- **One at a time.** Handlers for an event run one after another, never together. The next one
+- **One at a time.** Plain handlers for an event run one after another, never together. The next one
   starts when the previous one has finished.
-- **The caller waits for them.** The pipeline awaits the handlers before it returns the action's
+- **The caller waits for plain handlers.** The pipeline awaits them before it returns the action's
   result to the door, so a slow handler makes the response slow. For slow work (sending a message
   to a provider, a long computation), have the handler [queue a job](jobs.md) and return.
 - **Failures are logged and swallowed.** A handler that raises is logged on the `bast.events` logger
@@ -171,14 +171,22 @@ A queued handler's payload is encoded when `ctx.emit` runs, inside the action:
 - **Hidden fields** (a user's password hash, say) never reach the queue, the job status or the audit
   log: a model payload carries only its name and id.
 
+For example, when an action emits a saved `Order` (a model of your own), the handler receives a fresh
+copy and can load its relationships:
+
 ```python
+from bast import Context, on
+
+from models import Order  # your own model
+
+
 @on("order.approved", queued=True)
 async def send_receipt(ctx: Context, order: Order) -> None:
     customer = await order.related("customer")
     ...
 ```
 
-Emit with `ctx.emit("order.approved", order)` for a saved `order`. The handler's `order` is a fresh copy.
+The action emits it with `ctx.emit("order.approved", order)`.
 
 #### When the record has gone
 
@@ -250,9 +258,9 @@ when tests reset the handler registry.
 
 ## Limitations
 
-- **In-process, no broker.** Events do not cross processes. A handler runs in the process that
-  handled the request (or the worker, for an event raised in a job). Another worker or host never
-  sees it.
+- **Plain handlers are in-process, with no broker.** They do not cross processes. A plain handler runs
+  in the process that handled the request (or the worker, for an event raised in a job). Another worker
+  or host never sees it. A queued handler runs as a job, in a worker.
 - **At most once, no retry, for plain handlers.** A handler that fails is not retried. If the process stops after the
   commit and before the handlers have run, the events are lost. For work that must happen, queue a
   [job](jobs.md): jobs are stored, retried and delivered at least once. A [durable handler](#durable-handlers) gives

@@ -111,14 +111,14 @@ What that means:
 
 - **Events fire after the commit, and only on success.** A rolled-back action emits nothing.
   Follow-ups' events fire when the follow-up committed.
-- **Handlers run in the same process, one after another,** in the request task. A slow handler slows
+- **Plain handlers run in the same process, one after another,** in the request task. A slow handler slows
   the response, because the response is returned after the dispatch.
 - **A handler's failure is logged and swallowed** (logger `bast.events`). It does not change the
   response and does not stop the other handlers.
 - **Handlers have no context.** They run after the commit, with none open. A handler that needs the
   database opens its own `bast.context(...)`. The payload may be a model from a closed session, with its
   relationships not loaded.
-- **Events are at most once.** If the process dies between the commit and the dispatch, or a handler
+- **Plain events are at most once** (a queued handler is a [durable handler](#durable-handlers)). If the process dies between the commit and the dispatch, or a handler
   is cancelled, the event is never delivered. Nothing records that it was pending.
 
 ### Durable handlers

@@ -85,7 +85,7 @@ the job. Bast has no outbox. See [where a job can still be lost](jobs.md#where-a
 
 ## Why events are at most once
 
-Events are in-process and run after the commit. They are a convenience for light reactions. Bast does not
+Plain events are in-process and run after the commit. They are a convenience for light reactions. Bast does not
 make them durable, because durable delivery is what a job is. The two guarantees are different on purpose:
 an event is cheap and may be lost, a job is recorded and may repeat. Pick the one whose failure you can
 live with ([transactions and events](transactions-and-events.md#events-and-jobs)).

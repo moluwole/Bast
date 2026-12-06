@@ -297,9 +297,10 @@ def test_measure_jobs_does_not_retry_a_fill_that_queued_too_little() -> None:
 class RungBench(run.Bench):
     """`run_rung` without Docker: records the order of the job measurements."""
 
-    def __init__(self, runs: int) -> None:
-        super().__init__(runs, 5, 1)
+    def __init__(self, runs: int, **kw: Any) -> None:
+        super().__init__(runs, 5, 1, **kw)
         self.order: list[tuple[str, int]] = []
+        self.measured = 0
 
     def prepare(self, rung: int) -> dict[str, Any]:
         return SEED
@@ -309,6 +310,7 @@ class RungBench(run.Bench):
         yield
 
     def measure(self, rung: int, endpoint: run.Endpoint) -> dict[str, Any]:
+        self.measured += 1
         return {"rps": 1.0, "p50": 1.0, "p99": 1.0, "status": {"200": 1}}
 
     def measure_jobs(self, rung: int, app: str, approve: run.Endpoint, concurrency: int) -> dict[str, Any]:
@@ -358,7 +360,7 @@ COMPLETE = '{"meta": {"commit": "a complete run"}, "results": {}}\n'
 def test_a_failed_run_writes_what_it_gathered_as_partial(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     out = tmp_path / "results.json"
     out.write_text(COMPLETE)  # the committed record a failed run must not replace
-    monkeypatch.setattr(run, "Bench", lambda runs, duration, connections, jobs: FailingBench(runs))
+    monkeypatch.setattr(run, "Bench", lambda runs, duration, connections, jobs, **kw: FailingBench(runs, **kw))
     with pytest.raises(RuntimeError, match="the worker exited"):
         run.main(["--rungs", "6", "--runs", "2", "--out", str(out)])
     assert out.read_text() == COMPLETE
@@ -372,7 +374,7 @@ def test_a_failed_run_writes_what_it_gathered_as_partial(tmp_path: Path, monkeyp
 
 def test_a_finished_run_is_not_partial(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     out = tmp_path / "results.json"
-    monkeypatch.setattr(run, "Bench", lambda runs, duration, connections, jobs: FailingBench(1))
+    monkeypatch.setattr(run, "Bench", lambda runs, duration, connections, jobs, **kw: FailingBench(1, **kw))
     assert run.main(["--rungs", "6", "--runs", "1", "--out", str(out)]) == 0
     assert "partial" not in json.loads(out.read_text())["meta"]
 
@@ -380,7 +382,7 @@ def test_a_finished_run_is_not_partial(tmp_path: Path, monkeypatch: pytest.Monke
 def test_a_finished_run_removes_a_stale_partial_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     out, stale = tmp_path / "results.json", tmp_path / "results.partial.json"
     stale.write_text('{"meta": {"partial": true}}')
-    monkeypatch.setattr(run, "Bench", lambda runs, duration, connections, jobs: FailingBench(1))
+    monkeypatch.setattr(run, "Bench", lambda runs, duration, connections, jobs, **kw: FailingBench(1, **kw))
     assert run.main(["--rungs", "6", "--runs", "1", "--out", str(out)]) == 0
     assert out.exists() and not stale.exists()
 
@@ -405,3 +407,61 @@ def test_tree_dirty_ignores_the_run_outputs_but_not_other_changes(tmp_path: Path
     assert run.tree_dirty(tmp_path) is False
     tracked.write_text("x = 2\n")
     assert run.tree_dirty(tmp_path) is True
+
+
+# --- running one shard of the ladder (bench.yml runs rung groups, and rung 6 per worker concurrency, in parallel)
+
+
+def test_parse_job_concurrency_takes_a_subset_of_job_concurrency() -> None:
+    assert run.parse_job_concurrency("1,4") == (1, 4)
+    assert run.parse_job_concurrency("4") == (4,)
+    assert run.parse_job_concurrency("4,1") == (1, 4)  # always in JOB_CONCURRENCY's order
+
+
+@pytest.mark.parametrize("bad", ["", "2", "1,2", "x", "4,4", "1,"])
+def test_parse_job_concurrency_refuses_anything_else(bad: str) -> None:
+    with pytest.raises(SystemExit):
+        run.parser().parse_args(["--job-concurrency", bad])
+
+
+def test_defaults_measure_requests_and_every_job_concurrency() -> None:
+    args = run.parser().parse_args([])
+    assert args.job_concurrency == run.JOB_CONCURRENCY
+    assert args.jobs_only is False
+
+
+def test_jobs_only_needs_rung_6_alone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(run, "Bench", lambda *a, **k: pytest.fail("the run must not start"))
+    for rungs in ("5", "5-6", "1-6"):
+        with pytest.raises(SystemExit):
+            run.main(["--rungs", rungs, "--jobs-only", "--out", str(tmp_path / "out.json")])
+
+
+def test_run_rung_measures_only_the_chosen_job_concurrency() -> None:
+    bench = RungBench(2, job_concurrency=(4,))
+    bench.run_rung(6, APPS)
+    assert bench.order == [("bast", 4), ("fastapi", 4), ("fastapi", 4), ("bast", 4)]
+    assert list(bench.jobs) == ["concurrency 4"]
+
+
+def test_run_rung_jobs_only_measures_no_requests() -> None:
+    bench = RungBench(1, job_concurrency=(1,), jobs_only=True)
+    assert bench.run_rung(6, APPS) == {}
+    assert bench.measured == 0
+    assert bench.order == [("bast", 1), ("fastapi", 1)]
+
+
+def test_a_jobs_only_run_writes_jobs_and_no_rung_results(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    out = tmp_path / "results.json"
+    monkeypatch.setattr(run, "Bench", lambda runs, duration, connections, jobs, **kw: FailingBench(1, **kw))
+    assert run.main(["--rungs", "6", "--runs", "1", "--jobs-only", "--job-concurrency", "1", "--out", str(out)]) == 0
+    data = json.loads(out.read_text())
+    assert data["results"] == {}
+    assert list(data["jobs"]) == ["concurrency 1"]
+
+
+def test_job_meta_records_the_chosen_concurrency_and_jobs_only() -> None:
+    assert run.job_meta([1, 2], (1, 4), False) == {"job_concurrency": [1, 4], "jobs_only": False}
+    meta = run.job_meta([6], (4,), True)
+    assert meta["job_concurrency"] == [4] and meta["jobs_only"] is True
+    assert meta["worker_commands"] == {"concurrency 4": run.worker_commands()["concurrency 4"]}

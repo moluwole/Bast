@@ -215,5 +215,21 @@ def signed_with_current(envelope: Envelope) -> bool:
     return key is None or _signed_with(envelope, key)
 
 
+def check_signature(envelope: Envelope) -> Literal["current", "other", "rejected"]:
+    """`verify` and `signed_with_current` in one pass, as the worker needs both: "current" if signed
+    with APP_KEY (or there is no APP_KEY), "other" if signed with another configured key (staged or
+    previous: it runs, and is re-signed when written again), else "rejected". An envelope signed with
+    APP_KEY, the usual case, costs one HMAC: APP_KEY is the first candidate, so it is tried once."""
+    candidates = candidate_keys(_KEY_LABEL)
+    if not candidates:
+        return "current"
+    if envelope.signature is None:
+        return "rejected"
+    current, *others = candidates  # `candidate_keys` lists APP_KEY first
+    if _signed_with(envelope, current):
+        return "current"
+    return "other" if any(_signed_with(envelope, key) for key in others) else "rejected"
+
+
 def _signed_with(envelope: Envelope, key: bytes) -> bool:
     return envelope.signature is not None and hmac.compare_digest(envelope.signature, _signature(envelope, key))

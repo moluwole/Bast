@@ -7,7 +7,8 @@ import pytest
 from bast import cli
 from bast.actors import ActorRef
 from bast.jobs import run_pending
-from bast.jobs.envelope import Envelope, sign, signed_with_current, verify
+from bast.jobs import envelope as envelope_module
+from bast.jobs.envelope import Envelope, check_signature, sign, signed_with_current, verify
 from bast.jobs.runtime import runtime
 from bast.settings import configure_settings, get_settings
 from tests.jobs.conftest import SECRET, Build, Clock, both_drivers, queued, shop, tamper, use_keys
@@ -70,6 +71,36 @@ def test_signed_with_current_false_for_unsigned_or_tampered() -> None:
 def test_without_app_key_every_envelope_verifies_and_counts_as_current() -> None:
     configure_settings(get_settings().model_copy(update={"app_key": None}))
     assert verify(envelope()) and signed_with_current(envelope())
+
+
+def test_check_signature_tells_current_other_and_rejected_apart() -> None:
+    use_keys(OLD)
+    old = sign(envelope())
+    assert check_signature(old) == "current"
+    use_keys(NEW, previous=OLD, next_key=STAGED)
+    assert check_signature(old) == "other"  # verifies, to be re-signed when written again
+    assert check_signature(sign(old)) == "current"
+    assert check_signature(envelope()) == "rejected"  # unsigned, with APP_KEY set
+    assert check_signature(Envelope.from_dict({**sign(old).to_dict(), "inputs": {"label": "y"}})) == "rejected"
+    use_keys(NEW)
+    assert check_signature(old) == "rejected"  # its key dropped
+    configure_settings(get_settings().model_copy(update={"app_key": None}))
+    assert check_signature(envelope()) == "current"
+
+
+def test_an_envelope_signed_with_the_current_key_is_checked_with_one_hmac(monkeypatch: pytest.MonkeyPatch) -> None:
+    use_keys(NEW, previous=OLD, next_key=STAGED)
+    signed = sign(envelope())
+    calls: list[bytes] = []
+    real = envelope_module._signature  # pyright: ignore[reportPrivateUsage]
+
+    def counting(env: Envelope, key: bytes) -> str:
+        calls.append(key)
+        return real(env, key)
+
+    monkeypatch.setattr(envelope_module, "_signature", counting)
+    assert check_signature(signed) == "current"
+    assert len(calls) == 1
 
 
 # --- the runner re-signs what it writes again ----------------------------------------------------

@@ -57,7 +57,7 @@ from bast.actors import resolve_actor
 from bast.errors import ConfigurationError, InvalidInput, NotFound, NotRetryable, PolicyDenied, Unauthenticated
 from bast.hooks import get_hooks
 from bast.jobs.drivers import QueueDriver
-from bast.jobs.envelope import REJECTED, Envelope, JobStatus, sign, signed_with_current, verify
+from bast.jobs.envelope import REJECTED, Envelope, JobStatus, check_signature, sign
 from bast.jobs.job import Job
 from bast.jobs.runtime import running_job, status_of
 from bast.pipeline import record_audit, run_action
@@ -78,10 +78,11 @@ async def run_one(
 
     Returns the status the job was acknowledged with when it succeeded (what the driver now stores),
     else None: a retry, a park or a stale delivery, whose stored status the driver built."""
-    if not verify(envelope):
+    signature = check_signature(envelope)
+    if signature == "rejected":
         await _park(driver, envelope, "failed", REJECTED, trusted=False)
         return None
-    if not signed_with_current(envelope):
+    if signature == "other":
         # Signed with a staged or previous key: whatever writes it again from here on (a retry, a
         # park) stores it signed with the current one. Only the signature changes, and the driver
         # fences on the delivery, which the signature does not cover.

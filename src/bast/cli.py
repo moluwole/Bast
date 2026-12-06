@@ -862,6 +862,7 @@ _BUILT_IN_POLICIES = frozenset(
         "public",
         "authenticated",
         "members.invite",
+        "members.manage",
         "api_keys.create",
         "api_keys.manage",
         "roles.assign",
@@ -957,7 +958,7 @@ def create_action(name: str) -> None:
     "orders.list" (a last word ending in -s, other than -ss, -us or -is, is taken as already plural;
     a model named like a plural, such as Series, needs Meta.plural set to match). A one-word NAME has no
     noun and names the policy after itself: Ping is "ping". A name that would be a built-in policy's
-    (public, authenticated, members.invite, api_keys.create, api_keys.manage, roles.assign, jobs.view,
+    (public, authenticated, members.invite, members.manage, api_keys.create, api_keys.manage, roles.assign, jobs.view,
     jobs.status, mail.send, mcp_tokens.manage) is refused, and a name that is also a model operation's
     policy (orders.list) is pointed out.
     """
@@ -975,7 +976,7 @@ def create_policy(name: str) -> None:
     "orders.list" (a last word ending in -s, other than -ss, -us or -is, is taken as already plural;
     a model named like a plural, such as Series, needs Meta.plural set to match). A one-word NAME has no
     noun and names the policy after itself: Ping is "ping". A name that would be a built-in policy's
-    (public, authenticated, members.invite, api_keys.create, api_keys.manage, roles.assign, jobs.view,
+    (public, authenticated, members.invite, members.manage, api_keys.create, api_keys.manage, roles.assign, jobs.view,
     jobs.status, mail.send, mcp_tokens.manage) is refused, and a name that is also a model operation's
     policy (orders.list) is pointed out.
     """

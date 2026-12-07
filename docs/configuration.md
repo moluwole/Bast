@@ -41,6 +41,7 @@ imported. With no features, Bast is a plain action server, with no database and 
 | `notifications` | notifications by mail and in an in-app list | `database` and `auth`; a mail notification needs `mail` |
 | `rate_limits` | limits on how often an action may be called, with built-in limits on login, registration and password reset ([details](features/rate-limiting.md)) | `REDIS_URL` and `Bast[rate-limits]`, or `RATE_LIMIT_STORE=memory` |
 | `cache` | a cache scoped to the organization, tag invalidation, cached read actions and `ETag`/`304` on REST reads ([details](features/cache.md)) | `REDIS_URL` and `Bast[cache]`, or `CACHE_STORE=memory` |
+| `reports` | report classes: policy-checked, organization-scoped dashboard data as rows or series, with an optional short cache ([details](features/reports.md)) | `database` |
 | `mcp` | actions marked `tool = True` served to AI agents as tools at `/mcp` ([details](features/mcp.md)); with `auth`, people can create personal tokens for their AI clients ([details](features/mcp-tokens.md)) | `Bast[mcp]`, and an ASGI server that runs the app's lifespan |
 
 Order in the list does not matter. Bast always loads features in dependency order. Each feature's

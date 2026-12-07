@@ -625,6 +625,8 @@ class ChangePassword(Action):
         locked.password_hash = password_hash
         locked.session_generation = generation_of(locked) + 1
         await locked.save()
+        # Open realtime connections of this user are re-checked (and closed) once this commits.
+        ctx.emit(CREDENTIALS_CHANGED, {"actor_type": "user", "actor_id": str(user_id)})
         return {"ok": True}
 
 

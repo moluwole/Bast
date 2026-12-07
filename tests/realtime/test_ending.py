@@ -81,6 +81,20 @@ async def test_signing_out_everywhere_closes_the_users_connections_at_once(shop:
             assert (await bystander.ping("p"))["type"] == "pong"
 
 
+async def test_changing_the_password_closes_the_users_connections_at_once(shop: ShopFactory) -> None:
+    async with shop(realtime_recheck_interval=3600) as client:
+        owner = await client.users.create(org="Acme")
+        other = await client.users.create(org="Elsewhere")
+        async with client.as_user(owner).websocket() as ws, client.as_user(other).websocket() as bystander:
+            changed = await client.as_user(owner).call(
+                "change_password",
+                {"current_password": "password-for-tests", "new_password": "a-fresh-long-passphrase-9"},
+            )
+            assert changed.ok, changed
+            assert await ws.closed(timeout=3) == CloseCode.REVOKED
+            assert (await bystander.ping("p"))["type"] == "pong"
+
+
 async def test_a_removed_member_is_closed_at_once(shop: ShopFactory) -> None:
     async with shop(realtime_recheck_interval=3600) as client:
         owner = await client.users.create(org="Acme")

@@ -1,0 +1,9 @@
+"""The home page. Every .py file in views/ is imported at start-up: `panther create:view NAME` adds one."""
+
+from bast.views import Page, Rendered, page
+
+
+@page("/")
+async def home(page: Page) -> Rendered:
+    """Show templates/home.html (`current_user` is the signed-in user, or None)."""
+    return await page.render("home.html")

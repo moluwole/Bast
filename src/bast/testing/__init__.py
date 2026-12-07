@@ -10,6 +10,7 @@ from bast.testing.result import ALL_DOORS, Result, Via, status_for
 
 if TYPE_CHECKING:
     from bast.testing.acting import TestApiKey
+    from bast.testing.browser import Browser, PageResult, check_templates
     from bast.testing.asserts import CapturedEvents, assert_audited, assert_not_audited, captured_events
     from bast.testing.client import TestClient
     from bast.testing.doors import doors_for
@@ -19,10 +20,12 @@ if TYPE_CHECKING:
 
 __all__ = [
     "ALL_DOORS",
+    "Browser",
     "CapturedEvents",
     "Factory",
     "JobsFake",
     "MailFake",
+    "PageResult",
     "Result",
     "Sequence",
     "StorageFake",
@@ -34,6 +37,7 @@ __all__ = [
     "assert_audited",
     "assert_not_audited",
     "captured_events",
+    "check_templates",
     "doors_for",
     "reset_all_sequences",
     "status_for",
@@ -60,6 +64,10 @@ def __getattr__(name: str) -> Any:
         from bast.testing.doors import doors_for
 
         return doors_for
+    if name in ("Browser", "PageResult", "check_templates"):
+        from bast.testing import browser
+
+        return getattr(browser, name)
     if name in _FACTORY_NAMES:
         from bast.testing import factories
 

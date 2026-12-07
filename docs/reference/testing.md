@@ -99,6 +99,7 @@ The ini option is `bast_app_factory` (default `app:create_app`): where the app i
 | `bast_app` | The app, on clean tables. |
 | `client` | A running `TestClient`. |
 | `mail`, `jobs`, `storage` | A `MailFake`, a `JobsFake`, a `StorageFake`. |
+| `bast_cache` | The app's cache runtime (`bast_cache.stores`), all memory stores, empty at the start of each test. |
 | `events` | A `CapturedEvents`. |
 | `bast_app_factory` | The factory path, a string. |
 

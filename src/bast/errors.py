@@ -117,6 +117,11 @@ class TooLarge(BastError):
     status = 413
     default_message = "The request body is too large"
 
+    def __init__(self, message: str = "", *, max_bytes: int | None = None) -> None:
+        super().__init__(message)
+        self.max_bytes = max_bytes
+        """The cap the body passed, when known (the MCP door's error data carries it)."""
+
 
 class UnsupportedMediaType(BastError):
     """The action does not take a body of the request's content type (415, `unsupported_media_type`):
@@ -128,9 +133,10 @@ class UnsupportedMediaType(BastError):
 
 
 class Busy(BastError):
-    """The database could not give the request a lock in time (`DATABASE_LOCK_TIMEOUT`, or a busy SQLite):
-    nothing was changed, and the same request may well succeed in a moment. REST answers 503 with
-    `Retry-After`; it is not logged as a server error."""
+    """The database could not give the request a lock in time (`DATABASE_LOCK_TIMEOUT`, or a busy SQLite),
+    or something the request depended on changed while it ran (a member made an owner by `users:grant
+    --organization`, say, while they were being removed): nothing was changed, and the same request may
+    well succeed in a moment. REST answers 503 with `Retry-After`; it is not logged as a server error."""
 
     code = "busy"
     status = 503

@@ -20,13 +20,20 @@ and `STORAGE_DISK` names the default. Read credentials through `get_settings()`:
 only real environment variables in `os.environ`, not `.env`. Options: `local` takes `root` (required; relative to the
 working directory at startup) and `url` (where its links point; `APP_URL` by default); `s3` takes
 `bucket` (required), `region`, `key`, `secret`, `token`, `endpoint`, `path_style`, `profile`,
-`timeout`, `acl` and `presigned_post` (see `bast.storage.s3.S3Disk`; a `SecretStr` is accepted for the credentials). A disk name
+`timeout`, `acl`, `presigned_post` and `public_endpoint` (see `bast.storage.s3.S3Disk`; a `SecretStr` is accepted for the credentials). A disk name
 is part of link URLs, so it is 1 to 64 ASCII letters, digits, `_` or `-`, starting with a letter or
 digit. A bad name, a missing, unknown or mistyped option, an unknown driver or default, the `s3`
 extra not installed, or a local disk without an APP_KEY of at least 32 bytes (its links are signed
 with a key derived from it) raises ConfigurationError at startup naming what to add. No error, repr
 or log line shows an option's value; a disk name, driver or STORAGE_DISK value is repeated only
 when it is name-shaped.
+
+Plain-http S3 endpoints (a storage server in a local Compose network, `http://s3:8333`) are refused
+except to this machine. In development, STORAGE_ALLOW_HTTP_ENDPOINT=true allows them for every s3
+disk and the `spaces` disk, and only with DEBUG=true: set without it, startup refuses. A disk's
+`public_endpoint` (SPACES_PUBLIC_ENDPOINT for `spaces`) is the address its presigned links point at,
+for a browser that reaches the server differently from the app (`http://localhost:8333`); it follows
+the same https rule.
 
 Organization scoping: `disk()` inside a context acting in an organization returns that
 organization's view (`DiskView`), which stores every path under `org-<id>/` and gives out links
@@ -63,7 +70,7 @@ from urllib.parse import urlsplit
 
 from pydantic import SecretStr
 
-from bast._net import is_safe_endpoint
+from bast._net import endpoint_allowed, endpoint_refusal
 from bast.errors import ConfigurationError, MissingContextError, PolicyDenied
 from bast.settings import DEFAULT_APP_URL, Settings
 from bast.storage.base import DEFAULT_LINK_LIFETIME, Disk, StoredFile, UploadLink, check_max_bytes
@@ -95,6 +102,7 @@ _S3_OPTIONS: Final[dict[str, tuple[type, ...]]] = {
     "timeout": (int, float),
     "acl": (str,),
     "presigned_post": (bool,),
+    "public_endpoint": (str,),
 }
 _SPACES_REGION: Final = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 
@@ -275,7 +283,7 @@ class Disks:
                 logger.error("Could not close the %r storage disk (%s)", name, type(error).__name__)
 
 
-DOORS: Final = frozenset({"rest", "graphql", "tool"})
+DOORS: Final = frozenset({"rest", "graphql", "tool", "page"})
 """The ways in from outside (`Context.via`): a context from one of them without an organization
 gets no disk, when the `organizations` feature is on."""
 
@@ -345,8 +353,8 @@ def build_disks(
         raise ConfigurationError("UPLOAD_MAX_BYTES must be a positive number of bytes (the largest upload a link allows)")
     if settings.request_upload_max_bytes <= 0:
         raise ConfigurationError(
-            "REQUEST_UPLOAD_MAX_BYTES must be a positive number of bytes (the largest request body on a REST "
-            "route whose action takes an Upload, JSON or multipart, and the largest multipart GraphQL request)"
+            "REQUEST_UPLOAD_MAX_BYTES must be a positive number of bytes (the largest multipart body on a REST "
+            "route whose action takes an Upload, and the largest multipart GraphQL request)"
         )
     if not MIN_REFERENCE_LIFETIME <= settings.upload_reference_lifetime <= MAX_REFERENCE_LIFETIME:
         raise ConfigurationError(
@@ -391,7 +399,7 @@ def build_disks(
         if driver == "local":
             built[name] = _local(name, options, settings, key, verify_keys)
         elif driver == "s3":
-            built[name] = _s3(name, options)
+            built[name] = _s3(name, options, settings)
         else:
             shown = f" {driver!r}" if DISK_NAME.fullmatch(driver) else ""
             raise ConfigurationError(
@@ -484,7 +492,7 @@ def _is_app_url(url: str) -> bool:
     )
 
 
-def _s3(name: str, options: Mapping[str, Any]) -> Disk:
+def _s3(name: str, options: Mapping[str, Any], settings: Settings) -> Disk:
     _check_options(name, options, frozenset(_S3_OPTIONS))
     try:
         importlib.import_module("aiobotocore.session")
@@ -504,7 +512,13 @@ def _s3(name: str, options: Mapping[str, Any]) -> Disk:
                 f"{WHERE}: the {option!r} of disk {name!r} must be {' or '.join(kind.__name__ for kind in kinds)}"
             )
         arguments[option] = value.get_secret_value() if isinstance(value, SecretStr) else value
-    return S3Disk(name, **arguments)
+    return S3Disk(name, allow_http=_allow_http(settings), **arguments)
+
+
+def _allow_http(settings: Settings) -> bool:
+    """Whether plain-http endpoints are allowed: the setting, and only in debug (Settings refuses it otherwise;
+    this holds for one built without validation, such as `model_copy(update=...)`)."""
+    return settings.storage_allow_http_endpoint and settings.debug
 
 
 def _spaces(settings: Settings) -> Disk:
@@ -523,15 +537,16 @@ def _spaces(settings: Settings) -> Disk:
     if not _SPACES_REGION.fullmatch(region):
         raise ConfigurationError("SPACES_REGION must be a Spaces region name, such as nyc3")
     endpoint = settings.spaces_endpoint or f"https://{region}.digitaloceanspaces.com"
-    if not is_safe_endpoint(endpoint):
-        raise ConfigurationError(
-            "SPACES_ENDPOINT must be an https URL (plain http only to localhost, 127.0.0.1 or ::1): "
-            "credentials would travel in the clear"
-        )
+    allowed = _allow_http(settings)
+    for setting, url in (("SPACES_ENDPOINT", endpoint), ("SPACES_PUBLIC_ENDPOINT", settings.spaces_public_endpoint)):
+        if url is not None and not endpoint_allowed(url, allow_http=allowed):
+            raise ConfigurationError(endpoint_refusal(setting, allow_http=allowed))
     return _s3(
         "spaces",
         {
             "bucket": settings.spaces_bucket, "region": region, "endpoint": endpoint, "key": settings.spaces_key,
             "secret": secret, "acl": "private", "path_style": settings.spaces_path_style,
+            "public_endpoint": settings.spaces_public_endpoint,
         },
+        settings,
     )

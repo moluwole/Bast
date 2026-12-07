@@ -3,7 +3,8 @@
 import logging
 import os
 import sys
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Generator
+from contextlib import contextmanager
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -11,7 +12,8 @@ from typing import Any
 import httpx
 import pytest
 from pydantic import SecretStr
-from sqlalchemy import update
+from sqlalchemy import event, update
+from sqlalchemy.ext.asyncio import AsyncEngine
 
 from bast import Action, Bast, Context, Settings, policy, run_action, scope
 from bast.database import engine as bast_db
@@ -1001,6 +1003,116 @@ async def test_relation_loads_are_capped_per_request(
     customers = [item["customer"] for item in body["data"]["orders"]["items"]]
     assert customers[:2] == [{"name": "Ada"}, {"name": "Bob"}] and customers[2] is None
     assert codes(body) == ["bad_request"]
+
+
+@contextmanager
+def peak_connections(engine: AsyncEngine) -> Generator[list[int]]:
+    """The most connections checked out of `engine`'s pool at once while open (`[peak]`)."""
+    pool = engine.sync_engine.pool
+    state = {"now": 0}
+    peak = [0]
+
+    def on_checkout(*_: Any) -> None:
+        state["now"] += 1
+        peak[0] = max(peak[0], state["now"])
+
+    def on_checkin(*_: Any) -> None:
+        state["now"] -= 1
+
+    event.listen(pool, "checkout", on_checkout)
+    event.listen(pool, "checkin", on_checkin)
+    try:
+        yield peak
+    finally:
+        event.remove(pool, "checkout", on_checkout)
+        event.remove(pool, "checkin", on_checkin)
+
+
+async def test_graphql_request_holds_one_connection_by_default(app: Bast, client: httpx.AsyncClient) -> None:
+    """17tnw2bpq1d: query root fields run concurrently, but by default a request holds at most one
+    connection at a time, so the most root fields allowed cannot take the pool."""
+    assert app.settings.graphql_max_connections == 1
+    org, auth = await make_member("owner@shop.io")
+    await make_order(org)
+    limit = app.settings.graphql_max_root_fields
+    query = "{ " + " ".join(f"c{i}: countOrders" for i in range(limit)) + " }"
+    with peak_connections(app.database.engine) as peak:
+        body = await gql(client, query, auth)
+    assert body.get("errors") is None, body
+    assert body["data"] == {f"c{i}": 1 for i in range(limit)}
+    assert peak == [1]
+
+
+async def test_relation_loads_share_the_request_connection_limit(app: Bast, client: httpx.AsyncClient) -> None:
+    """Relation batch loads take the same per-request limit as root fields: at the default, two
+    root fields with nested relations still hold one connection at a time, and nothing deadlocks."""
+    org, auth = await make_member("owner@shop.io")
+    for name in ("Ada", "Bob", "Cy"):
+        await make_order(org, name=name)
+    query = "{ a: orders { items { customer { name } } } b: orders { items { customer { name } } } }"
+    with peak_connections(app.database.engine) as peak:
+        body = await gql(client, query, auth)
+    assert body.get("errors") is None, body
+    for key in ("a", "b"):
+        assert sorted(item["customer"]["name"] for item in body["data"][key]["items"]) == ["Ada", "Bob", "Cy"]
+    assert peak == [1]
+
+
+async def test_relation_batch_takes_a_connection_turn(
+    app: Bast, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A relation batch loads holding one of the request's turns: with one root field (whose own turn is
+    given back before its relations resolve), the turn is taken only while the batch reads."""
+    from bast.models import persistence
+
+    org, auth = await make_member("owner@shop.io")
+    for name in ("Ada", "Bob"):
+        await make_order(org, name=name)
+    contexts: list[Any] = []
+    real_init = graphql_door._RequestContext.__init__  # pyright: ignore[reportPrivateUsage]
+
+    def capture(self: Any, *args: Any, **kwargs: Any) -> None:
+        real_init(self, *args, **kwargs)
+        contexts.append(self)
+
+    held: list[bool] = []
+    real_load = persistence.load_related
+
+    async def spy(records: Any, name: str) -> Any:
+        held.append(contexts[-1].slots.locked())
+        return await real_load(records, name)
+
+    monkeypatch.setattr(graphql_door._RequestContext, "__init__", capture)  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(persistence, "load_related", spy)
+    body = await gql(client, "{ orders { items { customer { name } } } }", auth)
+    assert body.get("errors") is None, body
+    assert held == [True]  # one batch for both orders, read inside a turn
+
+
+@pytest.mark.parametrize("limit", [2, 3])
+async def test_connection_limit_follows_the_setting(
+    app: Bast, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, limit: int
+) -> None:
+    """`GRAPHQL_MAX_CONNECTIONS` bounds the connections one request holds at once."""
+    monkeypatch.setattr(app.settings, "graphql_max_connections", limit)
+    org, auth = await make_member("owner@shop.io")
+    await make_order(org)
+    query = "{ " + " ".join(f"c{i}: countOrders" for i in range(20)) + " }"
+    with peak_connections(app.database.engine) as peak:
+        body = await gql(client, query, auth)
+    assert body.get("errors") is None, body
+    assert len(body["data"]) == 20
+    assert peak == [limit]  # the limit is reached and never passed
+
+
+async def test_refused_root_field_releases_its_connection_slot(app: Bast, client: httpx.AsyncClient) -> None:
+    """A root field that fails (here: no credentials for a non-public action) gives its turn back:
+    at a limit of one, the fields after it still answer."""
+    org, _ = await make_member("owner@shop.io")
+    body = await gql(client, "{ a: countOrders p: ping b: countOrders q: ping }", {"X-Organization": str(org)})
+    assert codes(body) == ["unauthenticated", "unauthenticated"]
+    assert body["data"]["a"] is None and body["data"]["b"] is None
+    assert body["data"]["p"]["reply"] == body["data"]["q"]["reply"] == "pong"
 
 
 async def test_crud_create_and_update_enforce_max_length(client: httpx.AsyncClient) -> None:

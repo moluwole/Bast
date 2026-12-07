@@ -96,7 +96,9 @@ class ChainCredentials:
         except (NoCredentials, ConfigurationError):
             raise
         except Exception as error:
-            raise CredentialsFailed(type(error).__name__) from None
+            kind = type(error).__name__
+        # raised outside the `except`, so the exception has no __context__ (it may quote credentials)
+        raise CredentialsFailed(kind)
 
     def check_at_startup(self) -> None:
         """Resolve once now or raise `ConfigurationError` naming what is missing."""

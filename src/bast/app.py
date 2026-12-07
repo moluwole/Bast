@@ -76,18 +76,19 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from bast import actions, policies
 from bast.actions import ActionSpec, ensure_input_complete, runs_with
+from bast.body_limit import RequestBodyLimit, body_limits
 from bast.config import find_features, find_middleware
 from bast.cors import CorsLayer, cors_config
-from bast.csrf import CrossSiteGuard, csrf_config
+from bast.csrf import CrossSiteGuard, CsrfConfig, csrf_config
 from bast.doors import served
-from bast.errors import ConfigurationError
+from bast.errors import ConfigurationError, TooLarge
 from bast.graphql import PATH as GRAPHQL_PATH
 from bast.graphql import GraphQLApp, build_schema, uploads_served
 from bast.hooks import CallerStep
 from bast.middleware import Middleware, request_middleware, wrap
 from bast.middleware import action_middleware as _action_middleware
 from bast.modules import import_packages, install_modules, resolve
-from bast.rest import build_routes, http_exception_handler, json_response, unhandled_exception_handler
+from bast.rest import build_routes, http_exception_handler, json_response, too_large_handler, unhandled_exception_handler
 from bast.settings import Settings, configure_settings, get_settings
 
 if TYPE_CHECKING:
@@ -127,6 +128,12 @@ class Bast:
     mcp_caller_steps: tuple[CallerStep, ...] | None
     """The caller steps the MCP door runs instead of its own (the personal token step, then the REST steps);
     None: its own. With `organizations`, REST's organization rules still run after them."""
+    csrf_config: CsrfConfig | None
+    """The cross-site guard's rules (`bast.csrf`); None with `CSRF_PROTECTION=false`. The page door (`views`)
+    applies them to page posts too."""
+    page_specs: tuple[ActionSpec, ...] = ()
+    """The actions only the page door runs (the `views` feature's cookie sign-in: `sign_in`, `sign_out`, ...),
+    which no other door serves; set by the `views` feature, read by `rate_limits`."""
     config_package: str | None
     """The package `config/schedule.py` is read from (with the `jobs` feature): the one the features
     came from, or the one given; None when the features were given in code without one, and then
@@ -147,6 +154,7 @@ class Bast:
         mcp_caller_steps: Sequence[CallerStep] | None = None,
     ) -> None:
         self.settings = settings if settings is not None else get_settings()
+        self.modules = tuple(modules)
         if features is None:
             self.config_package = config_package or "config"
             features = _configured_features(modules, self.config_package)
@@ -166,6 +174,8 @@ class Bast:
         configure_settings(self.settings)
         cors = cors_config(self.settings)  # a bad CORS_ALLOWED_ORIGINS entry fails here, before any import
         csrf = csrf_config(self.settings, cors)  # and a bad CSRF_TRUSTED_ORIGINS entry
+        self.csrf_config = csrf
+        body_default, body_ceiling = body_limits(self.settings, self.features)  # and a bad REQUEST_*_MAX_BYTES
         self._database: Database | None = None
 
         import_packages(self.features)
@@ -215,7 +225,11 @@ class Bast:
         self._starlette = Starlette(
             routes=[*routes, *self._hooks.routes],
             middleware=[_starlette_middleware(m) for m in app_middleware],
-            exception_handlers={HTTPException: http_exception_handler, Exception: unhandled_exception_handler},
+            exception_handlers={
+                HTTPException: http_exception_handler,
+                TooLarge: too_large_handler,
+                Exception: unhandled_exception_handler,
+            },
             lifespan=self._lifespan,
         )
         self._starlette.router.redirect_slashes = False
@@ -225,6 +239,9 @@ class Bast:
         for entry in reversed(feature_middleware):  # the last innermost, so the first is the outermost
             asgi = wrap(asgi, entry)
         self._asgi: ASGIApp = asgi
+        # The body cap is outermost, below no middleware at all, so nothing reads a body uncapped: a door
+        # (or a door added later) that does nothing gets REQUEST_MAX_BYTES; upload routes allow more.
+        self._capped: ASGIApp = RequestBodyLimit(asgi, default=body_default, ceiling=body_ceiling)
 
     @property
     def database(self) -> "Database":
@@ -281,7 +298,7 @@ class Bast:
                 await self._database.engine.dispose()
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        await self._asgi(scope, receive, send)
+        await self._capped(scope, receive, send)
 
 
 _GUARDED_DOORS: Final = frozenset({"rest", "graphql", "storage"})

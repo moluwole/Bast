@@ -20,6 +20,7 @@ every door enforces the same rules without you wiring them up again. It gives yo
 - [An audit entry](https://bast.readthedocs.io/en/latest/features/audit/) for every mutating action.
 - [Background jobs](https://bast.readthedocs.io/en/latest/features/jobs/), workers and [recurring jobs](https://bast.readthedocs.io/en/latest/features/scheduling/).
 - [Mail](https://bast.readthedocs.io/en/latest/features/mail/) through named mailers (SMTP, Mailgun, Resend, SES, failover).
+- [Notifications](https://bast.readthedocs.io/en/latest/features/notifications/) by mail and in an in-app list, with an API for the list.
 - [File storage](https://bast.readthedocs.io/en/latest/features/storage/) on local or S3-compatible disks, with expiring links.
 - [Rate limiting](https://bast.readthedocs.io/en/latest/features/rate-limiting/) per action, on every door, with sign-in and password reset limited out of the box.
 - [AI tools (MCP)](https://bast.readthedocs.io/en/latest/features/mcp/): the actions you mark, served to AI clients under the caller's own rights ([AI safety](https://bast.readthedocs.io/en/latest/ai-safety/)).

@@ -15,7 +15,9 @@ from bast import settings as bast_settings
 from bast import actions, events, hooks, policies
 from bast import audit as _audit  # noqa: F401  # registers the built-in models and actions before any snapshot
 from bast import auth as _auth  # noqa: F401
+from bast import notifications as _notifications  # noqa: F401
 from bast import organizations as _organizations  # noqa: F401
+from bast.views import signin as _signin  # noqa: F401  # the cookie sign-in's internal actions and session model
 from bast.app import Bast
 from bast.database import engine as bast_db
 from bast.models import registry
@@ -252,8 +254,11 @@ def fresh_process() -> Iterator[None]:
 
 @pytest.fixture(autouse=True)
 def policy_registry() -> Iterator[None]:
-    """Policy, event-handler and action registrations made by a test never leak into the next one (built-ins survive)."""
+    """Policy, event-handler, action and page registrations made by a test never leak into the next one (built-ins survive)."""
+    from bast.views import pages
+
     with (
+        pages._registry_snapshot(),  # pyright: ignore[reportPrivateUsage]
         policies._registry_snapshot(),  # pyright: ignore[reportPrivateUsage]
         events._registry_snapshot(),  # pyright: ignore[reportPrivateUsage]
         actions._registry_snapshot(),  # pyright: ignore[reportPrivateUsage]

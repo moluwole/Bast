@@ -46,7 +46,7 @@ See [the database feature](../features/database.md).
 ## Operations
 
 - [Write scripts and seeds](scripts-and-seeds.md): use your models outside a request, safely.
-- [Deploy with Docker](docker.md): a Dockerfile and a Compose file for the app, a worker, the scheduler, PostgreSQL and Redis.
+- [Deploy with Docker](docker.md): `panther docker` writes a hardened Dockerfile and a development Compose stack for the features you use, and the page covers building and running the image.
 
 ## Not here yet
 

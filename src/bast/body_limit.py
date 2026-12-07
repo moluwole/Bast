@@ -83,7 +83,10 @@ class _RequestLimit(BodyLimit):
     __slots__ = ("ceiling",)
 
     def __init__(self, max_bytes: int, ceiling: int) -> None:
-        super().__init__(max_bytes)
+        # BodyLimit's fields set here, not through super().__init__: one call less on every request.
+        self.max_bytes = max_bytes
+        self.seen = 0
+        self.started = False
         self.ceiling = ceiling
 
 
@@ -124,10 +127,14 @@ class RequestBodyLimit:
             if not limit.started:
                 limit.started = True
                 if declared is not None and declared > limit.max_bytes:
-                    raise too_large(limit.max_bytes)
+                    raise too_large(limit.max_bytes)  # the Content-Length first: nothing is taken
             message = await receive()
             if message["type"] == "http.request":
-                limit.add(len(message.get("body", b"")))
+                # Every body is counted, whatever it declared (a lying Content-Length, a chunked body):
+                # `BodyLimit.add`, inlined, as this runs for every message of every request.
+                limit.seen += len(message.get("body", b""))
+                if limit.seen > limit.max_bytes:
+                    raise too_large(limit.max_bytes)
             return message
 
         started = False

@@ -12,11 +12,19 @@ from typing import Any, Final
 from starlette.datastructures import Headers
 
 from bast._action_chain import ActionCall, run_chain
-from bast._context import ANONYMOUS, Via, caller_lookup
+from bast._context import ANONYMOUS, Actor, Via, caller_lookup
 from bast._redaction import audit_inputs
 from bast.actions import ActionSpec, runs_with
 from bast.errors import BastError, ConfigurationError, InvalidInput, PolicyDenied, Unauthenticated
-from bast.hooks import AuditRecord, Caller, CallerDenied, CallerStep, CredentialRefused, get_hooks
+from bast.hooks import (
+    AuditRecord,
+    Caller,
+    CallerDenied,
+    CallerStep,
+    CredentialRefused,
+    get_hooks,
+    track_user_checks,
+)
 from bast.pipeline import run_action
 from bast.serialization import to_jsonable
 from bast.settings import Settings
@@ -109,17 +117,35 @@ async def run_caller_steps(spec: ActionSpec, headers: Headers, steps: Sequence[C
     (`user_check_deferred`), so the account and the membership come back in one query; a caller
     still pending a user check after every step is a misconfiguration (ConfigurationError): it
     must never reach an action.
+
+    The fold remembers every pending user built while it runs (`bast.hooks.track_user_checks`: any
+    `Caller` with `pending_user_id`, in a step or in steps a step runs itself, with its token's session
+    generation), and once every step has run checks the account of any whose check it did not see pass
+    (`bast.hooks.user_confirmed`): a step that drops `pending_user_id` cannot skip the check (`Unauthenticated` if the account is gone,
+    inactive or signed out of that generation). With the built-in steps that costs no query.
     """
     caller = Caller()
-    async with caller_lookup():
-        with _defer_user_check():
-            for step in get_hooks().callers if steps is None else steps:
-                caller = await step.resolve(spec, headers, caller)
-    if caller.pending_user_id is not None:
-        raise ConfigurationError(
-            "a caller step left the user unchecked (is the 'organizations' caller step installed after 'auth'?)"
-        )
+    with track_user_checks() as checks:
+        async with caller_lookup():
+            with _defer_user_check():
+                for step in get_hooks().callers if steps is None else steps:
+                    caller = await step.resolve(spec, headers, caller)
+            if caller.pending_user_id is not None:
+                raise ConfigurationError(
+                    "a caller step left the user unchecked (is the 'organizations' caller step installed after 'auth'?)"
+                )
+            # One query per unconfirmed user: more than one only with unusual custom steps.
+            for user_id, generation in sorted(checks.pending - checks.confirmed):
+                await _confirm_dropped_user(user_id, generation)
     return caller
+
+
+async def _confirm_dropped_user(user_id: int, generation: int) -> None:
+    """Check the account of a pending user a caller step dropped unchecked, in the fold's lookup."""
+    from bast.auth.request import confirm_user  # the auth feature is what returns pending users
+
+    pending = Caller(Actor(type="user", id=str(user_id)), None, pending_user_id=user_id, pending_generation=generation)
+    await confirm_user(pending)
 
 
 async def audit_refused_caller(

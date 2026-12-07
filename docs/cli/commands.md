@@ -39,7 +39,10 @@ The directory is made in the current directory. An existing empty directory is u
 that has files in it, a file, or a symbolic link is refused. The project has no features on, a
 `.env` that holds a fresh `APP_KEY` (mode `0600`) and `DEBUG=true` (the local `.env` is for development;
 `DEBUG=true` turns on the GraphiQL playground, see [`run`](#run)), a `.env.example` (with `DEBUG`
-off), a `.gitignore`, `app.py` (with a `create_app(settings)` factory),
+off), a `.gitignore`, a `pyproject.toml` for [uv](https://docs.astral.sh/uv/) (the project's name, Python 3.12 or
+newer, a dependency on `Bast[sqlite]` and the `[tool.uv.sources]` entry that fetches Bast from GitHub: pinned to the
+commit you installed from when that is a GitHub install, otherwise to the `main` branch, with a comment to pin it),
+`app.py` (with a `create_app(settings)` factory),
 `config/app.py`, empty `models/`, `actions/` and `policies/` packages, and a test setup: `pytest.ini`
 and a `tests/` package with a `conftest.py` that loads the `bast.testing.pytest` plugin and a passing
 `test_health.py`. Install the test tools with `pip install "bast[sqlite,testing]"` and run
@@ -59,6 +62,7 @@ notes/
   .env.example
   .gitignore
   app.py
+  pyproject.toml
   actions/__init__.py
   config/__init__.py
   config/app.py
@@ -668,7 +672,7 @@ panther worker [--queue NAME ...] [--concurrency N] [--heartbeat PATH]
 |---|---|---|
 | `--queue NAME` | `default` and `mail` | A queue to serve. Repeat it to serve several; earlier ones are served first. Giving any `--queue` replaces both defaults. |
 | `--concurrency INTEGER` | `4` | Jobs to run at once, from 1 to 256. |
-| `--heartbeat PATH` | `BAST_HEARTBEAT_FILE`, else none | A file to touch every 10 seconds while the worker runs, for [`panther health --heartbeat`](#health). The directory must exist and be writable, or the worker refuses to start. |
+| `--heartbeat PATH` | `BAST_HEARTBEAT_FILE`, else none | A file to touch every 10 seconds while the worker runs, for [`panther health --heartbeat`](#health). The first touch is made before the worker takes a job, and it keeps touching while it finishes its jobs on shutdown. The directory must exist and be writable, or the worker refuses to start. Without it nothing is written. |
 
 **Needs the `jobs` feature, with `QUEUE_DRIVER=redis`** and a reachable Redis or Valkey 7+ server.
 `mail` is a built-in queue; the default serves it so queued mail is sent.
@@ -698,6 +702,8 @@ $ panther worker --concurrency 0
 Error: Invalid value for '--concurrency': 0 is not in the range 1<=x<=256.
 $ panther worker --queue ""
 Error: --queue needs a name.
+$ panther worker --heartbeat /nonexistent/w.beat
+Error: The heartbeat directory /nonexistent does not exist: create it or give another path.
 ```
 
 Run as many workers as you need, on one host or several. Delivery is at least once, so write jobs
@@ -755,12 +761,57 @@ panther docker [--database postgres|mysql] [--force]
 **Needs no feature.** It reads `config/app.py` without starting the app, so it needs no settings.
 The `Dockerfile` is multi-stage: `uv sync --locked` into a virtualenv, then a slim runtime image
 that runs as user 10001, with a `HEALTHCHECK` that runs [`panther health`](#health). The
-`compose.yaml` is for local development only: the app, plus a database and a `migrate` step,
-Redis, a worker and a scheduler, and an S3 server, as the features need. Every image is pinned by
-digest.
+`compose.yaml` is for local development only: `DEBUG` is on and the passwords are throwaway. Every
+image is pinned by digest. Which services it holds depends on the features:
+
+| Feature | Services added |
+|---|---|
+| (always) | `app`, on `127.0.0.1:8000` |
+| `database` | `db` (PostgreSQL 17, or MySQL 8.4 with `--database mysql`) and `migrate`, which runs `panther migration:run` once |
+| `jobs` | `worker`, `redis`, and `scheduler` when `config/schedule.py` exists. Worker and scheduler health checks use [`--heartbeat`](#worker) |
+| `rate_limits` | `redis`, with `RATE_LIMIT_STORE=redis` |
+| `storage` | `s3` (SeaweedFS, on `127.0.0.1:8333`) and `s3-bucket`, which creates the bucket `bast-dev`. The app gets `STORAGE_ALLOW_HTTP_ENDPOINT=true`; see [S3 in the stack](../how-to/docker.md#s3-in-the-stack) |
+
+The passwords come from `DB_PASSWORD`, `DB_ROOT_PASSWORD`, `REDIS_PASSWORD` and `S3_SECRET` in your
+shell or in the `.env` next to the file, and default to `change-me`. `DB_PASSWORD` and `REDIS_PASSWORD`
+go into URLs as they are, so use only letters, digits and `-`, `.`, `_`, `~` in them. `APP_KEY` is
+required and comes from the same places.
+
+```text
+$ panther docker
+Database: postgres (the default; pass --database mysql for MySQL).
+Wrote Dockerfile, .dockerignore, compose.yaml
+pyproject.toml: its Bast lacks extras these features need. Fix it with:
+  uv add 'Bast[auth,jobs,postgres,s3,sqlite]'
+Next: uv lock   (the image installs exactly what uv.lock pins)
+Then: docker compose up --build
+```
 
 It never edits `pyproject.toml`. When the features need Bast extras the project does not ask for,
 it prints the `uv add` line that adds them, and when there is no `uv.lock` it says to run `uv lock`.
+Without a `[tool.uv.sources]` entry for Bast, it prints a `uv add` line with `--git` as well, because
+Bast is not on PyPI.
+
+With `storage` and a `config/storage.py`, `compose.yaml` sets no `STORAGE_DISK` or `SPACES_*`.
+It passes the server's address as `DEV_S3_*` variables, and `panther docker` prints a snippet to add
+at the end of `config/storage.py` (a disk named `compose-s3` that exists only when those variables are
+set) and a `compose.override.yaml` that makes it the default. The command never writes that file, and
+`--force` never touches it. See [S3 in the stack](../how-to/docker.md#s3-in-the-stack).
+
+Refusals, as printed:
+
+```text
+$ panther docker              # the files exist
+Database: postgres (the default; pass --database mysql for MySQL).
+Error: Dockerfile, .dockerignore, compose.yaml already exist; nothing was written. Pass --force to replace them.
+$ panther docker --database sqlite
+Error: --database: SQLite runs inside the app's own container, so Compose has no database server for it; use postgres or mysql.
+$ panther docker --database mssql
+Error: --database: SQL Server needs Microsoft's ODBC driver in the image, which the generated Dockerfile does not install; use postgres or mysql.
+```
+
+A symbolic link in place of one of the files is refused, even with `--force`. See
+[Deploy with Docker](../how-to/docker.md).
 
 ## `health`
 
@@ -779,12 +830,26 @@ panther health --heartbeat PATH [--max-age SECONDS]
 | `--max-age SECONDS` | `60` | How old the heartbeat file may be. |
 
 It exits 0 when healthy and 1 when not, with one line on standard error saying why. It does not load
-your app or its settings, so it starts fast and works with no environment.
+your app or its settings, so it starts fast and works with no environment. It uses the standard library
+only, asks the URL directly (never through a proxy) and fetches only `http` and `https` URLs.
+
+For the web app, it asks `GET /health` for a `200` within `--timeout` seconds. For a heartbeat, the
+file must exist and have been touched within `--max-age` seconds of now. A file dated in the future
+counts only while it is no more than `--max-age` ahead, so a clock stepped back does not hide a stuck
+process. The check proves the process is running. It does not check Redis, the database or the jobs.
 
 ```text
+$ panther health --url http://127.0.0.1:9/health --timeout 1
+Unhealthy: http://127.0.0.1:9/health did not answer 200 within 1 seconds.
+$ panther health --heartbeat /tmp/nope.beat
+Unhealthy: the heartbeat /tmp/nope.beat is missing.
 $ panther health --heartbeat /tmp/worker.beat --max-age 60
 Unhealthy: the heartbeat /tmp/worker.beat is stale (older than 60 seconds).
 ```
+
+All three were run for this page (the last on a file dated 2020). A healthy check prints nothing and exits 0. The image's `HEALTHCHECK` runs
+`panther health`; Compose runs the heartbeat form for the worker and the scheduler. See
+[Deploy with Docker](../how-to/docker.md#health-checks-for-workers-and-schedulers).
 
 ## `jobs:failed`
 

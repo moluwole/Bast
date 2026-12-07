@@ -606,3 +606,28 @@ async def test_a_committed_chunk_invalidates_the_cache_even_when_a_later_chunk_f
     assert await stored_rows() == [1, 2]  # chunk [1, 2] committed; the job failed in chunk [3, 4]
     async with context(actor=SYSTEM, org=None):
         assert await cache.get("users") is None
+
+
+async def test_a_slow_cache_after_a_chunk_still_ends_the_job_at_its_time_limit(build: Build) -> None:
+    """The time limit passing while a committed chunk's cache invalidation is awaited does not fail that chunk
+    (counted, checkpointed) and is not lost either: the job stops there as timed out, running no later chunk."""
+    import asyncio
+
+    from bast.cache.store import MemoryStore
+
+    class Slow(MemoryStore):
+        async def set_many(self, items: object, *, ttl: float) -> None:
+            await asyncio.sleep(30)  # past ChunkedImport's 2 s time limit
+
+    await build((*JOBS, "cache"), cache_store="memory")
+    cache = get_hooks().cache
+    assert cache is not None
+    cache.stores = {"memory": Slow()}  # pyright: ignore[reportAttributeAccessIssue]
+    job_id = await shop().ChunkedImport.dispatch(count=5, size=2)
+
+    assert await run_pending() == 1
+
+    status = await status_of(job_id)
+    assert (status.state, status.error, status.checkpoint) == ("retrying", "TimeoutError", 2)
+    assert batches() == [[1, 2]]  # chunk [3, 4] never started
+    assert await stored_rows() == [1, 2]

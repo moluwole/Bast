@@ -152,7 +152,7 @@ async def run_action(
                 events = ctx.pending_events
                 if spec.invalidates:  # once the action commits; a rollback drops them with the context
                     segment = "-" if organization_id is None else str(organization_id)
-                    ctx.invalidates.update((segment, tag) for tag in spec.invalidates)
+                    ctx.declared_invalidates = frozenset((segment, tag) for tag in spec.invalidates)
                 records = await load_records(spec, validated)
                 if auditing and via == "job" and spec.upload_params:
                     # Where a job's file is, until it is resolved: a refusal still says which file.

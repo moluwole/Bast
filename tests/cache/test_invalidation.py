@@ -175,3 +175,17 @@ async def test_a_slow_invalidation_never_fails_a_committed_action_past_its_deadl
         assert await Country.query().count() == 1
         entries = [e for e in await AuditEntry.query().get() if e.action == "add_country"]
     assert [e.outcome for e in entries] == ["succeeded"]
+
+
+async def test_an_actions_declared_tags_are_invalidated_on_every_commit_of_its_context():
+    """A job's `chunks` loop commits its context more than once: the tags its action declares in `invalidates`
+    go at each commit, not only the first, or a reader re-caching them from partial data keeps them past the end."""
+    from bast._context import invalidate_committed
+
+    async with context(actor=SYSTEM, org=None) as ctx:
+        pass
+    ctx.declared_invalidates = frozenset({("-", "imports")})
+    for _ in range(2):  # a chunk's commit, then the next one (or the job's own)
+        await remember_in(None, "imports", ("imports",))
+        assert await invalidate_committed(ctx) is False
+        assert await cached_in(None, "imports") is None

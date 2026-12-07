@@ -5,10 +5,12 @@ loop asks for the next batch (or ends) after the job handled one, that chunk is 
 
 1. the job's transaction is committed (`SessionProvider.commit`; nothing to commit without a
    session provider): everything the job wrote so far, work before the loop included, stays
-   committed if the job later fails; with the `cache` feature, the tags its writes touched are
-   invalidated at once, as after the job's own commit (a failure or a slow store never fails the chunk);
+   committed if the job later fails;
 2. the context's `chunks_committed` goes up by one (the attempt's audit entry carries it), at once,
-   so a time limit while the events are dispatched still counts the committed chunk;
+   so a time limit while the events are dispatched still counts the committed chunk; with the
+   `cache` feature, the tags its writes touched and its action declares are then invalidated, as
+   after the job's own commit (an error or a slow store never fails the chunk; a time limit or a
+   shutdown arriving meanwhile is raised once steps 3 and 4 are done, so no later chunk runs);
 3. the events emitted so far are dispatched and cleared, outside the job's context, exactly as after
    the job's own commit: a job queued inside the chunk is queued now, and a handler that dispatches
    a job, sends mail or writes does so on its own, never inside the job's next chunk;
@@ -46,6 +48,7 @@ that context, not the one the loop commits, and a retry would skip them); and a 
 attempt (a checkpoint is one offset into one sequence of rows).
 """
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -234,9 +237,11 @@ class _Loop[T]:
         provider = get_hooks().session
         if provider is not None and ctx.has_session:
             await provider.commit(ctx)
-        await invalidate_committed(ctx)  # never raises: the chunk is committed whatever the cache does
         # Counted as soon as it is committed: a time limit while its events are dispatched still counts it.
         ctx.chunks_committed = (ctx.chunks_committed or 0) + 1
+        # Never raises: the chunk is committed whatever the cache does. A time limit or a shutdown arriving
+        # meanwhile is held until the chunk's events and checkpoint are out, then raised (see the end).
+        interrupted = await invalidate_committed(ctx)
         events = list(ctx.pending_events)
         with outside_context():  # as after the job's own commit: a handler never runs in the job's context
             await dispatch(events)
@@ -262,4 +267,6 @@ class _Loop[T]:
                     f"job {self._envelope.name} (id {self._envelope.job_id}) is now run by another worker"
                 )
             running.status = written
+        if interrupted:  # the job's time limit (asyncio.timeout makes it its TimeoutError) or a shutdown
+            raise asyncio.CancelledError
 

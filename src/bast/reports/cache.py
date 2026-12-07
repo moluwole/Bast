@@ -14,8 +14,9 @@ TTLs keep it small.
 Memory is bounded by weight, not only in entries. A result weighs its cells (rows x columns; for a
 series, labels x series), plus one per row (one per label for a series: a row's dict costs about as
 much as a cell whatever its width), plus 4 per series (each is an object of its own), plus the total
-length of its text and bytes values (and series keys and labels) in units of 128 (`weight_of`). The store holds at most `MAX_STORED_WEIGHT` in all and `MAX_ENTRIES` results, and a result
-over `MAX_ENTRY_WEIGHT` is returned but never stored (one large export must not push out every small
+length of its text and bytes values (and series keys and labels) in units of 128 (`weight_of`). The
+store holds at most `MAX_STORED_WEIGHT` in all and `MAX_ENTRIES` results, and a result over
+`MAX_ENTRY_WEIGHT` is returned but never stored (one large export must not push out every small
 dashboard). Past either bound, the least recently used results go. Expired results are dropped whenever
 one is stored.
 

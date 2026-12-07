@@ -13,7 +13,9 @@ no `Sec-Fetch-Site` relies on it).
 
 ## When CSRF applies to a Bast app
 
-Bast sets no cookies. It reads credentials only from headers: `Authorization: Bearer` for access tokens
+Bast's API sets and reads no cookies. (The [`views` feature](../features/views.md)'s pages do: they have
+their own checks, a CSRF token on every form on top of this guard's rules, and the API never accepts their
+cookie.) The API reads credentials only from headers: `Authorization: Bearer` for access tokens
 and personal MCP tokens, and `X-API-Key` for API keys. A browser never adds a bearer token or an API key
 by itself. So a Bast app on its own gives a forged request nothing to spend.
 

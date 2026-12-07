@@ -15,6 +15,73 @@ the [quickstart](docs/quickstart.md) shows.
 
 ## Unreleased
 
+### Chunked commits in jobs add an audit column and a session provider method
+
+**Likelihood of impact: high for an app with `audit` on, low otherwise.** Jobs can now commit their work
+a chunk at a time with `ctx.chunks`, and a retry resumes after the last chunk that committed. See
+[Chunked commits](docs/features/jobs.md#chunked-commits). Two things change for existing apps:
+
+- **A new nullable column, `bast_audit_entries.chunks`**, with `audit` on. It holds the number of
+  chunks a job attempt committed; it is empty for existing rows, for jobs that never use `ctx.chunks`
+  and for every other action. With `audit` on, **until the `chunks` column is migrated, every audited
+  request returns a 500** (requests refused for invalid input still get 422), because the new code
+  writes the column, as `NULL`, on every audit entry, and a refused call is audited too. That includes
+  sign-in and token refresh, so nobody can sign in, and every job attempt. An audited call's own data
+  change is committed before the audit write fails, so the 500 does not mean the change was rolled
+  back. Generate and apply a migration as for any model change, with the new Bast installed and your
+  `features` as they will run:
+
+  ```sh
+  panther migration:create -m "audit chunks"
+  panther migration:run
+  ```
+
+  Read the generated file before you commit it (it should add only this column), and apply it on each
+  deploy before the new version starts serving, as the [deploying guide](docs/deploying.md#migrations)
+  describes.
+- **`SessionProvider` has a new method, `commit(ctx)`**, which commits a context's transaction mid-way.
+  Bast's own `database` feature provides it. A session provider of your own (`bast.hooks` is internal,
+  see [extension points](docs/architecture/extension-points.md#internal-may-change)) must add it, or a
+  job's chunked loop fails when it commits its first chunk. **If you do not install your own session
+  provider, there is nothing to do.**
+
+### Secret job inputs are sealed in the queue
+
+**Likelihood of impact: medium if a job takes a hidden field or a `SecretStr`, none otherwise.** A job's
+secret inputs (a hidden field of its models, or a `SecretStr`, `SecretBytes` or `Secret[...]`, wherever
+it is passed) used to sit in clear in the queue, in Redis. They are now encrypted into a signed
+`sealed` field of the job, and `inputs` holds `"[redacted]"` in their place. A job with no secret is
+stored exactly as before. See [secret inputs](docs/features/jobs.md#secret-inputs).
+
+- **A `SecretStr` job input now reaches `handle` as its real value.** Before, it arrived as
+  `"**********"`. That was a bug: if a job worked around it, remove the workaround.
+- **Queuing such a job needs `APP_KEY`.** Without a usable one it raises `ConfigurationError` and
+  nothing is queued. Without one, a schedule entry with secret inputs is refused at start-up.
+- **A plain `str` is still stored in clear.** Type a secret parameter as `SecretStr`.
+- **A secret input below a serializer of your own is refused.** A `SecretStr`, `SecretBytes` or
+  `Secret[...]` job input, or a model with a hidden field, under a `field_serializer`,
+  `PlainSerializer`, `WrapSerializer` or `model_serializer` could be stored in clear, so `dispatch`
+  refuses the job with `InvalidInput` naming the field. Remove the serializer from the job's input
+  type and reveal the secret in `handle`.
+- **Some untyped inputs are refused too.** In an `Any` or `dict[str, Any]` input, `dispatch` refuses
+  (`InvalidInput`: "a secret input in this shape cannot be queued") a secret or a hidden-field model
+  below a serializer of your own, a generator, and an enum member whose value is or holds a model or
+  a secret. Pass a list, dict or tuple, or type the field.
+- **An optional secret left out needs nothing.** A secret whose value is `None` is not encrypted, and
+  needs no `APP_KEY`.
+- **`JobsFake.queued()` shows `"[redacted]"` for a secret input.** A test that read a hidden field's
+  value from `queued()` now sees the placeholder. `JobsFake.assert_queued` still matches on the real
+  value: it opens the sealed inputs with the test app's `APP_KEY`.
+- **Upgrade workers before, or together with, the processes that queue jobs.** An old worker does not
+  know the `sealed` field. It parks a job with sealed inputs as `EnvelopeRejected` and never runs it
+  with `"[redacted]"`. `panther jobs:retry` refuses a job parked as `EnvelopeRejected`. After the
+  upgrade, review it with `panther jobs:reseal JOB_ID`: the Redis driver keeps the envelope as it was
+  queued, so the command can read it, and it queues the job again once you confirm.
+- **Jobs already queued keep their inputs in clear.** A job queued before the upgrade is not sealed
+  afterwards: its inputs stay as they were until it runs. Let the queue drain, or delete and queue
+  those jobs again.
+- **Audit entries** now show `"[redacted]"` for a `SecretStr` input too.
+
 ### GraphQL requests hold one database connection at a time
 
 **Likelihood of impact: low.** A GraphQL query's root fields used to run their database work in

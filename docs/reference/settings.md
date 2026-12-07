@@ -32,6 +32,13 @@ settings in your own code, call `bast.settings.get_settings()`.
 `attr` is a `Bast` instance or a zero-argument factory that returns one. The default is `app:app`. The
 `--app` option overrides it. See the [CLI](../cli/index.md).
 
+## `BAST_HEARTBEAT_FILE`
+
+`BAST_HEARTBEAT_FILE` is not a `Settings` field either. `panther worker` and `panther scheduler` read it as
+the default of `--heartbeat`: a file they touch every 10 seconds, for `panther health --heartbeat`. Unset,
+nothing is written. See [`worker`](../cli/commands.md#worker) and
+[`health`](../cli/commands.md#health).
+
 ## Core and security
 
 | Variable | Type | Default | Used by | Description |
@@ -86,7 +93,7 @@ settings in your own code, call `bast.settings.get_settings()`.
 | Variable | Type | Default | Used by | Description |
 |---|---|---|---|---|
 | `QUEUE_DRIVER` | `redis` or `memory` | `redis` | `jobs` | Where work is queued. `memory` is one process, for tests and scripts |
-| `REDIS_URL` | secret text | none | `jobs`, `rate_limits` | The Redis (or Valkey) server. Required with `QUEUE_DRIVER=redis`; also used by `rate_limits`. With `rate_limits`, a single Redis or Valkey server, not Cluster |
+| `REDIS_URL` | secret text | none | `jobs`, `rate_limits`, `cache`, `views` | The Redis (or Valkey) server. Required with `QUEUE_DRIVER=redis`; also used by `rate_limits`, `cache` and `views` (`SESSION_STORE=redis`). With `rate_limits`, a single Redis or Valkey server, not Cluster |
 | `JOB_STATUS_RETENTION` | integer (seconds) | `604800` | `jobs` | How long a finished job's status is kept (seven days) |
 | `JOB_VISIBILITY_MARGIN` | integer, at least 10 | `30` | `jobs` | Seconds added to a job's time limit before an unsettled job is delivered again |
 | `JOB_PAYLOAD_MAX_BYTES` | integer, at least 1024 | `1048576` | `jobs` | The largest a job's inputs may be, as compact UTF-8 JSON (1 MiB). Larger is a `ConfigurationError` at `dispatch` and `queue_as`, and nothing is queued. A job's own `payload_max_bytes` replaces it ([the size cap](../features/jobs.md#the-size-cap-on-inputs)) |
@@ -116,9 +123,23 @@ settings in your own code, call `bast.settings.get_settings()`.
 |---|---|---|---|---|
 | `RATE_LIMIT_STORE` | `redis` or `memory` | `redis` | `rate_limits` | Where the counters are kept. `memory` counts per process: for tests, development and one worker |
 | `RATE_LIMIT_FAIL` | `open` or `closed` | `open` | `rate_limits` | What a limit does when the store cannot be reached: let the call through, or refuse it. A limit's own `fail` wins; the built-in auth limits fail closed |
-| `REDIS_URL` | secret text | none | `jobs`, `rate_limits` | The Redis (or Valkey) server. Shared with `jobs`. Required with `RATE_LIMIT_STORE=redis`. A single Redis or Valkey server, not Cluster |
+| `REDIS_URL` | secret text | none | `jobs`, `rate_limits`, `cache` | The Redis (or Valkey) server. Shared with `jobs` and `cache`. Required with `RATE_LIMIT_STORE=redis`. A single Redis or Valkey server, not Cluster |
 
 See [Rate limiting](../features/rate-limiting.md). `TRUSTED_PROXIES`, under Core and security, sets which proxies are believed.
+
+## Cache
+
+| Variable | Type | Default | Used by | Description |
+|---|---|---|---|---|
+| `CACHE_STORE` | text | `redis` | `cache` | The default store. A store named in `config/cache.py`, or (without that file) `redis` (uses `REDIS_URL`, shared by every process) or `memory` (one process: for tests and development). With the file, the name must be one of its stores |
+| `CACHE_PREFIX` | text | `bast:cache:` | `cache` | The start of every key the Redis store writes. A store in `config/cache.py` gets this plus its name and `:`, unless it sets its own `prefix` |
+| `CACHE_MAX_VALUE_BYTES` | integer, at least 1 | `1048576` | `cache` | The largest value stored, as encoded (1 MiB). A larger one is not cached and a warning is logged |
+| `CACHE_TIMEOUT` | number above 0 | `0.25` | `cache` | Seconds a Redis cache call may take before it counts as a miss. Not `nan` or `inf` |
+| `CACHE_LOCK_TIMEOUT` | number above 0 | `10` | `cache` | Seconds other processes wait for one computing a missing `remember` value before they compute it themselves. Not `nan` or `inf` |
+| `CACHE_MEMORY_MAX_ENTRIES` | integer, at least 1 | `10000` | `cache` | The most entries a memory store keeps; past it the least recently used go |
+| `REDIS_URL` | secret text | none | `jobs`, `rate_limits`, `cache` | The Redis (or Valkey) server. Required with `CACHE_STORE=redis`, unless every Redis store in `config/cache.py` has its own `url` |
+
+See [Cache](../features/cache.md).
 
 ## Storage
 
@@ -133,6 +154,8 @@ See [Rate limiting](../features/rate-limiting.md). `TRUSTED_PROXIES`, under Core
 | `SPACES_BUCKET` | text | none | `storage` | The bucket |
 | `SPACES_ENDPOINT` | text | none | `storage` | A custom S3-compatible endpoint, such as MinIO |
 | `SPACES_PATH_STYLE` | true or false | `false` | `storage` | Put the bucket in the URL path, not the host name. For a MinIO endpoint without a domain |
+| `SPACES_PUBLIC_ENDPOINT` | text | none | `storage` | The address links are signed for, when a browser reaches the server differently from the app (`http://localhost:8333` for a server the app reaches as `http://s3:8333`). Unset, links use `SPACES_ENDPOINT`. Follows the same https rule |
+| `STORAGE_ALLOW_HTTP_ENDPOINT` | true or false | `false` | `storage` | Development only: allow plain-http S3 endpoints to hosts other than this machine. Needs `DEBUG=true`: without it, start-up is refused. See [a server in a Compose network](../features/storage.md#a-server-in-a-compose-network) |
 
 ## CORS
 
@@ -156,6 +179,22 @@ The cross-site guard is on by default. See [Refuse cross-site requests (CSRF)](.
 | `CSRF_PROTECTION` | true or false | `true` | every app | Refuse state-changing requests to `/api`, `/api/…`, `/graphql` and (with `storage`) `/storage/…` that a browser marks as sent from another origin (a sibling subdomain included), unless they carry a bearer token (`Authorization: Bearer`) or an API key (`X-API-Key`), and the app has a caller step to check it, or come from a trusted origin. `false` installs no guard |
 | `CSRF_TRUSTED_ORIGINS` | list | empty | every app | Extra origins whose pages may send state-changing requests without credentials, in the forms `CORS_ALLOWED_ORIGINS` takes (an exact origin or a `https://*.example.com` pattern). `APP_URL`'s origin and the exact and pattern entries of `CORS_ALLOWED_ORIGINS` are trusted already. The same entries are refused at start-up; a lone `*` is refused too (set `CSRF_PROTECTION=false` instead). Not checked while `CSRF_PROTECTION` is false |
 
+## Views
+
+| Variable | Type | Default | Used by | Description |
+|---|---|---|---|---|
+| `VIEWS_TEMPLATES_DIR` | text | `templates` | `views` | The templates directory, relative to the working directory |
+| `VIEWS_STATIC_DIR` | text | `static` | `views` | The static files directory, relative to the working directory |
+| `STATIC_URL` | text | `/static` | `views` | Where static files are served: a path starting with `/`, not `/` itself |
+| `VIEWS_CSP` | text | `default-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; object-src 'none'` | `views` | Every page's `Content-Security-Policy`. One line, with a `frame-ancestors` directive |
+| `VIEWS_FORM_MAX_BYTES` | integer, at least 1 | `1000000` | `views` | The largest form body a page accepts; larger is a `413` page |
+| `SESSION_STORE` | `database` or `redis` | `database` | `views` with `auth` | Where cookie sessions are kept. `redis` needs `REDIS_URL` |
+| `SESSION_IDLE_TIMEOUT` | integer, at least 60 | `1800` | `views` with `auth` | Seconds of inactivity that end a session |
+| `SESSION_ABSOLUTE_TIMEOUT` | integer, at least 60 | `28800` | `views` with `auth` | Seconds after sign-in that end a session however active |
+| `SIGN_IN_PATH` | text | `/sign-in` | `views` with `auth` | The sign-in page's path |
+
+See [Pages and templates](../features/views.md) and [Cookie sign-in](../features/sign-in.md).
+
 ## Observability
 
 | Variable | Type | Default | Used by | Description |
@@ -174,7 +213,9 @@ The cross-site guard is on by default. See [Refuse cross-site requests (CSRF)](.
 | `jobs` | `REDIS_URL`, unless `QUEUE_DRIVER=memory`. `APP_KEY` for signing envelopes: without it (or if shorter than 32 bytes) envelopes are unsigned |
 | `mail` | `MAIL_MAILER` and what that mailer needs. With `jobs`, also `APP_KEY` and the `cryptography` package |
 | `rate_limits` | `REDIS_URL`, unless `RATE_LIMIT_STORE=memory`. `TRUSTED_PROXIES` when behind a proxy |
+| `cache` | `REDIS_URL`, unless `CACHE_STORE=memory`. `APP_KEY` (at least 32 bytes), so the keys' digests of an action's inputs are keyed |
 | `storage` | For a local disk, `APP_KEY` of at least 32 bytes (its links are signed with a key derived from it) |
+| `views` | Nothing. With `SESSION_STORE=redis`, `REDIS_URL` |
 
 ## Related
 

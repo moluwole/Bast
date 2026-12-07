@@ -9,7 +9,7 @@ has a sharp edge, the page says so.
 
 ## The shape of Bast
 
-Bast is a small **kernel** plus eleven **features** that you switch on one by one in `config/app.py`.
+Bast is a small **kernel** plus fourteen **features** that you switch on one by one in `config/app.py`.
 A feature that is off does no work: its packages are not imported, it adds no per-request step and
 it creates no tables. Both the kernel and the features are code in
 [`src/bast`](https://github.com/moluwole/Bast/tree/main/src/bast).

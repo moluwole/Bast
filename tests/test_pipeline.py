@@ -492,3 +492,36 @@ def test_the_sole_refusal_of_a_group_is_its_only_leaf_when_that_is_a_bast_error(
     assert _sole_refusal(ExceptionGroup("plain", [RuntimeError("boom")])) is None
     assert _sole_refusal(BaseExceptionGroup("cancelled", [asyncio.CancelledError()])) is None
     assert _sole_refusal(gone) is None
+
+
+@pytest.mark.parametrize("ending", ["succeeded", "denied", "failed"])
+async def test_the_contexts_chunk_count_goes_into_the_entry(database: Database, ending: str) -> None:
+    """The committed-chunk count of the action's context (a job's `ctx.chunks` loop) is audited, whatever the outcome."""
+
+    class Chunked(Action):
+        """Commit two chunks, then end as asked."""
+
+        policy = "public"
+
+        async def handle(self, ctx: Context, ending: str) -> None:
+            ctx.chunks_committed = 2
+            if ending == "denied":
+                raise PolicyDenied()
+            if ending == "failed":
+                raise RuntimeError("boom")
+
+    if ending == "succeeded":
+        await run_action(spec_for(Chunked), {"ending": ending}, actor=MANAGER, organization_id=None, via="internal")
+    else:
+        with pytest.raises(PolicyDenied if ending == "denied" else RuntimeError):
+            await run_action(spec_for(Chunked), {"ending": ending}, actor=MANAGER, organization_id=None, via="internal")
+    [entry] = await audit_entries()
+    assert (entry.outcome, entry.chunks) == (ending, 2)
+
+
+async def test_an_entry_without_chunks_has_no_count(database: Database) -> None:
+    org = await make_org("acme")
+    order_id = await make_order(org)
+    await run_action(spec_for(ApproveOrder), {"order_id": order_id}, actor=MANAGER, organization_id=org, via="internal")
+    [entry] = await audit_entries()
+    assert entry.chunks is None

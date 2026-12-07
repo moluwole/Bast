@@ -20,7 +20,7 @@ it is the exception itself.
 | `APP_KEY must be at least 32 bytes long` | Run `panther generate:key`, or set a longer `APP_KEY`. A shorter key is not accepted. |
 | `'jobs' needs REDIS_URL (or QUEUE_DRIVER=memory): set it in the environment or .env` | Set `REDIS_URL`, or use `QUEUE_DRIVER=memory` for tests and scripts. |
 | `invalid settings for database_lock_timeout (values withheld)` | A setting has an invalid value. The message names the setting and never the value. |
-| `Unknown feature 'databse': the features are observability, database, auth, organizations, audit, jobs, mail, storage, mcp, rate_limits, reports` | A misspelled feature name. (From the source; not run.) |
+| `Unknown feature 'databse': the features are observability, database, auth, organizations, audit, jobs, mail, storage, notifications, mcp, views, rate_limits, cache, reports` | A misspelled feature name. (From the source; not run.) |
 | `'auth' needs: pip install 'Bast[auth]'` | The feature's packages are not installed. Install the extra it names. (From the source; not run.) |
 
 Things to check when none of those match:

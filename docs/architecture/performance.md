@@ -9,7 +9,7 @@ Source: [`bench/`](https://github.com/moluwole/Bast/tree/main/bench). The full r
 
 ## What is measured
 
-The benchmark is a **ladder**: six rungs of one shop API, each switching on one more Bast feature. At each
+The benchmark is a **ladder**: seven rungs of one shop, each switching on one more Bast feature. At each
 rung a parity FastAPI app, written the way a typical team writes it (Pydantic models, an async SQLAlchemy
 session per request, `Depends` for auth, its own tenancy filters and audit insert), answers the same
 requests. A test
@@ -24,9 +24,15 @@ checks that both apps return the same status and body and leave the same rows be
 | 4 | + organizations | the same, with `X-Organization` and membership roles |
 | 5 | + audit | the same, with an audit row and an event |
 | 6 | + jobs | the same, and the approve also queues a `notify_customer` job |
+| 7 | rung 5's + views | `GET /orders`, a signed-in HTML page (session cookie, Jinja2 template); not yet measured |
 
 The code is in [`bench/ladder`](https://github.com/moluwole/Bast/tree/main/bench/ladder). The run command
-is `python -m bench.ladder.run --runs 3 --duration 15 --connections 64` (it needs Docker). `--rungs 6` runs rung 6 alone and `--jobs N` sets how many approve requests fill the queue for each job measurement (10 000 by default); the jobs queued are the 2xx subset, about 0.3% fewer.
+is `python -m bench.ladder.run --runs 3 --duration 15 --connections 64` (it needs Docker). `--rungs 6` runs rung 6 alone and `--jobs N` sets how many approve requests fill the queue for each job measurement (10 000 by default); the jobs queued are the 2xx subset, about 0.3% fewer. `--job-concurrency 1` or `4` measures rung 6's jobs at one worker concurrency, and `--jobs-only` (with `--rungs 6`) leaves out its requests; CI uses them to run rung 6 as two shards, and `python -m bench.ladder.report merge` joins the shards' JSON into one run.
+
+**The cache rung.** `python -m bench.ladder.run --cache` is a seventh measurement outside the ladder: Bast against
+Bast, not FastAPI. It runs rung 4's authenticated, organization-scoped `GET /api/orders?first=25` and
+`GET /api/orders/{id}` with `Meta.cached` off, on with the memory store, and on with Redis (the `cache` feature is on
+in all three). It writes its own JSON and its own block of `bench/RESULTS.md`, and the CI gate does not read it.
 
 ### Conditions
 
@@ -103,7 +109,9 @@ How to read it:
 - **Single laptop VM, indicative.** The numbers were not measured on a CI runner or on production hardware.
 
 The CI job `bench.yml` compares each pull request that touches `src/bast/**` or `bench/**` with
-`bench/ladder/baseline.json`, a run of the same job on a GitHub runner. It gates on Bast relative to
+`bench/ladder/baseline.json`, a run of the same job on GitHub runners. The ladder runs there as five shards
+on separate runners at the same time (rungs 1-3, rungs 4-5, rung 6 split by worker concurrency, and rung 7), joined
+into one result before the check; each ratio is still measured within one runner. It gates on Bast relative to
 FastAPI in the same run: it fails when Bast's requests per second divided by FastAPI's (or, at rung 6,
 Bast's jobs per second divided by Celery's) falls more than 12% below the baseline's ratio. Absolute
 numbers are not gated, because hosted runners land on different CPU models that move them by up to 2.3x;
@@ -118,26 +126,30 @@ and **job throughput**: the queue is filled through each app's own approve endpo
 drains it, and jobs per second is read from the job's audit-row timestamps, so worker start-up is not in the
 number. It is run for one job at a time (Bast `panther worker --concurrency 1`, Celery `--pool solo`) and
 four at once in one process (`--concurrency 4`, Celery `--pool threads --concurrency 4`). The Celery task
-does the same work as Bast's job pipeline, apart from five Bast guarantees it does not mirror (listed in
-`RESULTS.md`).
+does the same work as Bast's job pipeline, apart from six Bast costs it does not mirror: five guarantees and
+the database pool's pre-ping, listed in `RESULTS.md`.
 
 Result, one run, medians of five, ratios Bast divided by FastAPI or Celery. The order of the two worker rows
 rotates per run, so a slow spell does not land on the same row each time.
 
 | Row | Bast | FastAPI + Celery | Ratio |
 |---|---:|---:|---:|
-| Approve, requests per second | 517 | 475 | 1.09 |
-| Approve, p99 (ms) | 323.4 | 422.1 | 0.77 |
-| Jobs per second, one at a time | 401 | 514 | 0.78 |
-| Jobs per second, four at once | 653 | 583 | 1.12 |
-| Worker CPU per job, one at a time (ms) | 1.88 | 1.29 | 1.45 |
-| Worker CPU per job, four at once (ms) | 1.58 | 2.19 | 0.72 |
+| Approve, requests per second | 633 | 599 | 1.06 |
+| Approve, p99 (ms) | 303.6 | 370.1 | 0.82 |
+| Jobs per second, one at a time | 499 | 625 | 0.80 |
+| Jobs per second, four at once | 768 | 689 | 1.11 |
+| Worker CPU per job, one at a time (ms) | 1.52 | 1.07 | 1.42 |
+| Worker CPU per job, four at once (ms) | 1.37 | 1.86 | 0.74 |
 
-On the approve request, requests per second is level (1.09 is within noise) and p99 is ahead. Bast is also ahead on four jobs at once, and **behind on one job at a
-time**. Its worker spends more CPU per job than Celery's at one at a time; that is the lead for work on the
-job engine. CPU per job includes the worker's start-up and rises when the machine is contended. The runs spread
-widely (Bast one at a time made between 277 and 476 jobs per second), on one laptop VM shared with other
-sessions, so treat the ratios as indicative. The approve numbers are far from rung 5's recorded run, which was a
+On the approve request, requests per second is level (1.06 is within noise) and p99 is ahead. Bast is also
+ahead on four jobs at once, and **behind on one job at a time**. Its worker spends more CPU per job than Celery's at one at a time. A profile of that path (in `RESULTS.md`,
+"Where Bast's worker CPU goes") found two Redis status reads per job that the worker did not need, and a second HMAC per
+envelope. Removing them cut the worker's busy CPU per job by about 9% to 17%, measured back to back (two runs each). The
+re-recorded ladder above does not show that: Celery moved as much as Bast between recordings, and the ratios barely changed
+(0.78 to 0.80 for jobs per second, 1.45 to 1.42 for CPU per job). The profile is the evidence. What is left is likely
+mostly the async database path, plus the pool's pre-ping, which the twins do not do. CPU per job includes the worker's start-up and
+rises when the machine is contended. The runs spread widely (Celery one at a time made between 403 and 652 jobs per
+second), on one laptop VM shared with other sessions, so treat the ratios as indicative. The approve numbers are far from rung 5's recorded run, which was a
 different run under different load; they do not measure the cost of queueing, and a same-session `--rungs 5-6`
 run to do that has not been made. Celery keeps its default prefetch, which slightly favours its throughput.
 The numbers, the noise, and what the Celery twin does and does not do per job are in

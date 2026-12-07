@@ -1,0 +1,12 @@
+  scheduler:
+    <<: *app
+    pull_policy: never
+    command: ["panther", "scheduler", "--heartbeat", "/tmp/scheduler.heartbeat"]
+    healthcheck:
+      test: ["CMD", "python", "-m", "bast.health", "--heartbeat", "/tmp/scheduler.heartbeat", "--max-age", "60"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      start_interval: 1s
+      retries: 3
+{{depends_on}}

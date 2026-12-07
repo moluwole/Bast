@@ -34,7 +34,7 @@ with TestClient(app) as client:
 
 
 def _purge_project_modules() -> None:
-    for name in [n for n in sys.modules if n.split(".")[0] in {"config", "app", "models", "actions", "policies"}]:
+    for name in [n for n in sys.modules if n.split(".")[0] in {"config", "app", "models", "actions", "policies", "views", "notifications"}]:
         del sys.modules[name]
 
 
@@ -73,6 +73,7 @@ def test_new_project_starts_with_no_features_and_serves(tmp_path: Path, monkeypa
         "models/__init__.py",
         "actions/__init__.py",
         "policies/__init__.py",
+        "notifications/__init__.py",
         ".env.example",
         ".env",
         ".gitignore",
@@ -495,3 +496,174 @@ def test_create_mailer_keeps_an_existing_tests_init(new_project: Path) -> None:
     (new_project / "tests" / "__init__.py").write_text("# mine\n")
     assert runner.invoke(main, ["create:mailer", "Postmark"]).exit_code == 0
     assert (new_project / "tests" / "__init__.py").read_text() == "# mine\n"
+
+
+# --- pages (`panther new --pages`, `--sign-in`, `create:view`) -------------------------------------------------
+
+
+def test_new_with_pages_serves_its_home_page(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    result = runner.invoke(main, ["new", "site", "--pages"])
+    assert result.exit_code == 0, result.output
+    root = tmp_path / "site"
+    for name in ("views/__init__.py", "views/home.py", "templates/base.html", "templates/home.html", "static/app.css"):
+        assert (root / name).is_file(), name
+    assert 'features: list[str] = ["views"]' in (root / "config" / "app.py").read_text()
+    assert '"views"]' in (root / "app.py").read_text()
+    checks = (
+        'r = client.get("/"); print(r.status_code, "It works" in r.text, "/static/app." in r.text);'
+        ' print(client.get("/static/app.css").status_code)'
+    )
+    served = _python(root, SERVE.format(checks=checks))
+    assert served.returncode == 0, served.stderr
+    assert served.stdout.split() == ["200", "True", "True", "200"]
+
+
+def test_new_with_sign_in_turns_on_auth_and_a_database(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    result = runner.invoke(main, ["new", "site", "--sign-in"])
+    assert result.exit_code == 0, result.output
+    root = tmp_path / "site"
+    assert 'features: list[str] = ["database", "auth", "views"]' in (root / "config" / "app.py").read_text()
+    assert re.search(r"^DATABASE_URL=sqlite\+aiosqlite:///app\.db$", (root / ".env").read_text(), re.M)
+    assert re.search(r"^# DATABASE_URL=$", (root / ".env.example").read_text(), re.M)
+    assert "csrf_field()" in (root / "templates" / "home.html").read_text()
+    checks = 'r = client.get("/sign-in"); print(r.status_code, "Sign in" in r.text)'
+    served = _python(root, SERVE.format(checks=checks))
+    assert served.returncode == 0, served.stderr
+    assert served.stdout.split() == ["200", "True"]
+
+
+def test_create_view_writes_a_page_and_its_template(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    assert runner.invoke(main, ["new", "site", "--pages"]).exit_code == 0
+    monkeypatch.chdir(tmp_path / "site")
+    result = runner.invoke(main, ["create:view", "OrderHistory"])
+    assert result.exit_code == 0, result.output
+    root = tmp_path / "site"
+    assert '@page("/order-history")' in (root / "views" / "order_history.py").read_text()
+    assert "Order history" in (root / "views" / "order_history.py").read_text()
+    assert (root / "templates" / "order_history.html").is_file()
+    assert "WARNING" not in result.output and "NOTE" not in result.output
+    served = _python(root, SERVE.format(checks='r = client.get("/order-history"); print(r.status_code, "Order history" in r.text)'))
+    assert served.returncode == 0, served.stderr
+    assert served.stdout.split() == ["200", "True"]
+    again = runner.invoke(main, ["create:view", "OrderHistory"])
+    assert again.exit_code != 0
+    assert "already exists" in again.output
+
+
+def test_create_view_points_out_what_is_missing(new_project: Path) -> None:
+    result = runner.invoke(main, ["create:view", "about"])
+    assert result.exit_code == 0, result.output
+    assert "'views' feature is off" in result.output
+    assert 'add "views" to modules in app.py' in result.output
+    assert "templates/base.html" in result.output
+
+
+NOTIFICATION_NAMES = [("InvoicePaid", "invoice_paid"), ("order-shipped", "order_shipped")]
+
+
+def test_new_project_lists_the_notifications_package_and_creates_it(new_project: Path) -> None:
+    app_text = (new_project / "app.py").read_text()
+    assert 'modules=["models", "policies", "actions", "notifications"]' in app_text
+    assert "notifications" in app_text.split("Bast(")[0]  # the docstring says so
+    assert (new_project / "notifications" / "__init__.py").read_text() == ""
+
+
+@pytest.mark.parametrize(("name", "snake"), NOTIFICATION_NAMES)
+def test_create_notification_writes_a_notification_with_both_channels(new_project: Path, name: str, snake: str) -> None:
+    (new_project / "config" / "app.py").write_text('features: list[str] = ["database", "auth", "notifications", "mail"]\n')
+    result = runner.invoke(main, ["create:notification", name])
+    assert result.exit_code == 0, result.output
+    assert f"notifications/{snake}.py" in result.output
+    assert "WARNING" not in result.output
+    assert (new_project / "notifications" / "__init__.py").is_file()
+    checked = _python(
+        new_project,
+        f"import notifications.{snake} as m\n"
+        "from bast.notifications import Notification\n"
+        "cls = [c for c in vars(m).values() if isinstance(c, type) and issubclass(c, Notification) and c is not Notification]\n"
+        "assert len(cls) == 1, cls\n"
+        "print(cls[0].channels, cls[0].kind)",
+    )
+    assert checked.returncode == 0, checked.stderr
+    assert checked.stdout.strip() == f"('mail', 'in_app') {snake}"
+
+
+def test_create_notification_refuses_to_overwrite(new_project: Path) -> None:
+    assert runner.invoke(main, ["create:notification", "InvoicePaid"]).exit_code == 0
+    path = new_project / "notifications" / "invoice_paid.py"
+    path.write_text("# edited")
+    again = runner.invoke(main, ["create:notification", "InvoicePaid"])
+    assert again.exit_code != 0
+    assert "already exists" in again.output
+    assert path.read_text() == "# edited"
+
+
+@pytest.mark.parametrize("bad", ["9notice", "a.b", "notification"])
+def test_create_notification_rejects_unusable_names(new_project: Path, bad: str) -> None:
+    assert runner.invoke(main, ["create:notification", bad]).exit_code != 0
+    assert not (new_project / "notifications" / f"{bad}.py").exists()
+
+
+def test_create_notification_warns_about_features_that_are_off(new_project: Path) -> None:
+    result = runner.invoke(main, ["create:notification", "InvoicePaid"])
+    assert result.exit_code == 0, result.output
+    assert "'notifications' feature is off" in result.output
+    assert "'mail' feature is off" in result.output
+    (new_project / "config" / "app.py").write_text('features: list[str] = ["database", "auth", "notifications", "mail"]\n')
+    _purge_project_modules()
+    quiet = runner.invoke(main, ["create:notification", "OrderShipped"])
+    assert quiet.exit_code == 0, quiet.output
+    assert "WARNING" not in quiet.output
+
+
+def test_create_notification_warns_when_the_app_does_not_list_the_package(new_project: Path) -> None:
+    (new_project / "config" / "app.py").write_text('features: list[str] = ["database", "auth", "notifications", "mail"]\n')
+    app_file = new_project / "app.py"
+    app_file.write_text(app_file.read_text().replace(', "notifications"', ""))
+    result = runner.invoke(main, ["create:notification", "InvoicePaid"])
+    assert result.exit_code == 0, result.output
+    assert "WARNING" in result.output
+    assert "app.py" in result.output and '"notifications"' in result.output and "modules" in result.output
+
+
+def _start_command(root: Path) -> subprocess.CompletedProcess[str]:
+    return _python(root, "from starlette.testclient import TestClient\nfrom app import app\nwith TestClient(app): print('started')")
+
+
+def test_a_mail_notification_stops_startup_while_mail_is_off_and_starts_with_it_on(new_project: Path) -> None:
+    (new_project / ".env").write_text(
+        (new_project / ".env").read_text() + "\nDATABASE_URL=sqlite+aiosqlite:///app.db\n"
+    )
+    config = new_project / "config" / "app.py"
+    config.write_text('features: list[str] = ["database", "auth", "notifications"]\n')
+    assert runner.invoke(main, ["create:notification", "InvoicePaid"]).exit_code == 0
+    refused = _start_command(new_project)
+    assert refused.returncode != 0
+    assert "InvoicePaid sends mail but the 'mail' feature is off" in refused.stderr
+    config.write_text('features: list[str] = ["database", "auth", "notifications", "mail"]\n')
+    started = _start_command(new_project)
+    assert started.returncode == 0, started.stderr
+    assert started.stdout.strip() == "started"
+
+
+def test_create_notification_accepts_names_only_other_templates_import(new_project: Path) -> None:
+    assert runner.invoke(main, ["create:notification", "Model"]).exit_code == 0
+    assert (new_project / "notifications" / "model.py").is_file()
+    assert runner.invoke(main, ["create:notification", "MailContent"]).exit_code != 0
+
+
+def test_create_notification_ignores_a_commented_out_modules_line(new_project: Path) -> None:
+    (new_project / "config" / "app.py").write_text('features: list[str] = ["database", "auth", "notifications", "mail"]\n')
+    app_file = new_project / "app.py"
+    app_file.write_text(
+        app_file.read_text().replace(
+            'modules=["models", "policies", "actions", "notifications"]', 'modules=["models", "policies", "actions"]'
+        )
+        + '\n# Bast(modules=["models", "notifications"])\n'
+    )
+    result = runner.invoke(main, ["create:notification", "InvoicePaid"])
+    assert result.exit_code == 0, result.output
+    assert 'does not list "notifications"' in result.output

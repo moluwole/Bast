@@ -119,7 +119,7 @@ class JobsRuntime:
             raise ConfigurationError("chunks is only available inside a running job")
         from bast.jobs.chunks import open_loop  # bast.jobs.chunks imports this module
 
-        return open_loop(ctx, running.driver, running.envelope, rows, size)
+        return open_loop(ctx, running, rows, size)
 
     async def close(self) -> None:
         await self.driver.close()

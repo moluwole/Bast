@@ -58,9 +58,8 @@ from bast._context import Context, current_context, job_context, outside_context
 from bast.errors import ConfigurationError, MissingContextError
 from bast.events import dispatch
 from bast.hooks import get_hooks
-from bast.jobs.drivers import QueueDriver
 from bast.jobs.envelope import Envelope, JobStatus
-from bast.jobs.runtime import status_of
+from bast.jobs.runtime import _Running  # pyright: ignore[reportPrivateUsage]
 from bast.keys import candidate_keys, derived_key
 
 logger = logging.getLogger("bast.jobs")
@@ -124,9 +123,9 @@ class DeliveryLost(Exception):
 
 
 def open_loop[T](
-    ctx: Context, driver: QueueDriver, envelope: Envelope, rows: Iterable[T] | AsyncIterable[T], size: int
+    ctx: Context, running: _Running, rows: Iterable[T] | AsyncIterable[T], size: int
 ) -> AsyncIterator[list[T]]:
-    """The chunked loop over `rows` for the running job `envelope` (taken from `driver`), in `ctx`;
+    """The chunked loop over `rows` for the running job `running`, in `ctx`;
     `ctx.chunks_committed` becomes 0. ConfigurationError, and no loop, if `size` is not a positive
     int, `ctx` is not the job's own context, or a loop has already started in this attempt."""
     if isinstance(size, bool) or not isinstance(size, int) or size < 1:  # pyright: ignore[reportUnnecessaryIsInstance]
@@ -139,7 +138,7 @@ def open_loop[T](
             "a job runs one chunks loop per attempt: its checkpoint is one offset into one set of rows"
         )
     ctx.chunks_committed = 0
-    return _Loop(ctx, driver, envelope, rows, size)
+    return _Loop(ctx, running, rows, size)
 
 
 def _check_current(ctx: Context) -> None:
@@ -156,19 +155,18 @@ def _check_current(ctx: Context) -> None:
 
 
 class _Loop[T]:
-    """One chunked loop over `rows` for the job `envelope`, running in `ctx`."""
+    """One chunked loop over `rows` for the running job `running`, in `ctx`."""
 
     def __init__(
         self,
         ctx: Context,
-        driver: QueueDriver,
-        envelope: Envelope,
+        running: _Running,
         rows: Iterable[T] | AsyncIterable[T],
         size: int,
     ) -> None:
         self._ctx = ctx
-        self._driver = driver
-        self._envelope = envelope
+        self._running = running
+        self._envelope = running.envelope
         self._rows = rows
         self._size = size
         self._total = len(rows) if isinstance(rows, Sized) else None
@@ -197,7 +195,8 @@ class _Loop[T]:
     async def _start(self) -> None:
         """Skip the rows an earlier attempt committed (the stored status's `checkpoint`)."""
         self._started = True
-        status = await status_of(self._driver, self._envelope)
+        # The status the worker stored for this delivery as the run began: it carries any checkpoint.
+        status = self._running.status
         skip = resume_at(self._envelope, status, self._total)
         self._committed_rows = skip
         rows = self._rows
@@ -243,16 +242,22 @@ class _Loop[T]:
         del ctx.pending_events[: len(events)]
         self._committed_rows += self._handed
         self._handed = 0
-        status = await status_of(self._driver, self._envelope)
-        total = status.total if self._total is None else self._total
-        written = replace(
-            status,
-            state="running",
-            done=self._committed_rows,
-            total=total,
-            checkpoint=self._committed_rows,
-            checkpoint_seal=seal_checkpoint(self._envelope, self._committed_rows),
-        )
-        if not await self._driver.update_status(self._envelope, written):
-            raise DeliveryLost(f"job {self._envelope.name} (id {self._envelope.job_id}) is now run by another worker")
+        running = self._running
+        # Written from the status this worker last stored, under the lock progress writes take, and
+        # kept on the running job once stored: the worker settles the job from it.
+        async with running.lock:
+            total = running.status.total if self._total is None else self._total
+            written = replace(
+                running.status,
+                state="running",
+                done=self._committed_rows,
+                total=total,
+                checkpoint=self._committed_rows,
+                checkpoint_seal=seal_checkpoint(self._envelope, self._committed_rows),
+            )
+            if not await running.driver.update_status(self._envelope, written):
+                raise DeliveryLost(
+                    f"job {self._envelope.name} (id {self._envelope.job_id}) is now run by another worker"
+                )
+            running.status = written
 

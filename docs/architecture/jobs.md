@@ -172,7 +172,9 @@ this order:
    entry (the `chunks` column) when the attempt ends.
 4. **Checkpoint.** The job's status is written with `checkpoint` and `done` set to the rows committed in
    total, and `total` set to `len(rows)` when the rows have a size (otherwise the total already
-   reported is kept). The write is fenced on the delivery, like every status write.
+   reported is kept). The write is fenced on the delivery, like every status write. It starts from the
+   status this worker last stored, under the lock `ctx.progress` writes take, and once it goes through
+   it becomes that status: the worker settles the job from it, so the final status keeps the count.
 
 Events go before the checkpoint on purpose. A commit and a status write are two systems (the database
 and Redis), and there is no transaction across them. A worker that dies after step 1 has committed rows
@@ -180,7 +182,7 @@ that no checkpoint records, so the retry does that chunk again: its rows are wri
 queued jobs are queued again. The other order would lose the chunk's queued jobs instead. So a chunk
 is **at least once**, like the job.
 
-**Resume.** On its first batch the loop reads the stored status and skips `checkpoint` rows: it slices
+**Resume.** On its first batch the loop takes the status the worker stored as the run began and skips `checkpoint` rows: it slices
 a sequence, and advances any other iterable or async iterable. The checkpoint survives a retry, and
 `panther jobs:retry` of a parked job keeps it. The public status does not show `checkpoint` (`done` has
 the same number). Nothing checks that the rows are the same as last time: that is the job's promise.

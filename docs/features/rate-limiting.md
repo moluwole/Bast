@@ -327,8 +327,8 @@ calls there, because the limiter already logs and audits them. It refuses before
 refused call never changes data.
 
 Among features, the order is the install order (`database`, `auth`, `organizations`, `audit`, `jobs`, `mail`,
-`storage`, `notifications`, `mcp`, `rate_limits`), and the first installed is the outermost. `rate_limits` is last, so it is the
-innermost feature middleware. A feature installed after it would run inside the limiter, not around it.
+`storage`, `notifications`, `mcp`, `views`, `rate_limits`, `cache`), and the first installed is the outermost. `cache` adds no
+middleware, so `rate_limits` is the innermost feature middleware. A feature installed after it would run inside the limiter, not around it.
 
 ## Related
 

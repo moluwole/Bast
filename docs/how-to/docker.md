@@ -135,7 +135,7 @@ For production you build the image and run it on your own platform; see
 | `app` | always | Builds the image and serves it on `127.0.0.1:8000`. |
 | `db` | `database` | PostgreSQL 17, or MySQL 8.4 with `--database mysql`. Data is in the `db` volume. |
 | `migrate` | `database` | Runs `panther migration:run` once and exits. The app, worker and scheduler wait for it to succeed. |
-| `redis` | `jobs` or `rate_limits` | Valkey 8 (a Redis-compatible server), with a password. |
+| `redis` | `jobs`, `rate_limits` or `cache` | Valkey 8 (a Redis-compatible server), with a password. |
 | `worker` | `jobs` | `panther worker`, with a heartbeat health check. |
 | `scheduler` | `jobs`, and `config/schedule.py` has entries | `panther scheduler`, with a heartbeat health check. With no entries the scheduler would exit at start, so `panther docker` leaves it out and says so; add entries and run `panther docker --force`. |
 | `s3`, `s3-bucket` | `storage` | An S3 server (SeaweedFS) on `127.0.0.1:8333`, and a one-shot step that creates the bucket `bast-dev`. Data is in the `s3` volume. |
@@ -181,6 +181,21 @@ services:
 
 The `x-app` block in `compose.yaml` is shared by `app`, `migrate`, `worker` and `scheduler`. An
 override for a setting the worker also needs has to name that service too.
+
+## The cache in the stack
+
+With the `cache` feature, the stack runs `redis` and sets `CACHE_STORE=redis` with `REDIS_URL`. With a
+`config/cache.py`, it sets no `CACHE_STORE`, because `redis` would name none of that file's stores and the
+app would refuse to start. Name its default store in `compose.override.yaml`, as `panther docker` prints;
+its redis stores without a `url` of their own reach the `redis` service through `REDIS_URL`:
+
+```yaml
+# compose.override.yaml
+services:
+  app:
+    environment:
+      CACHE_STORE: main
+```
 
 ## S3 in the stack
 

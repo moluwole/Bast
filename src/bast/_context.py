@@ -4,6 +4,8 @@ The active context lives in a ContextVar, so each asyncio task (each request)
 sees only its own. This isolation is what keeps organizations apart.
 """
 
+import asyncio
+import logging
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Generator, Iterable
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager, contextmanager
 from contextvars import ContextVar
@@ -15,6 +17,16 @@ from bast.events import deliveries, dispatch
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
+
+_logger = logging.getLogger("bast.cache")
+_finishing: "set[asyncio.Future[None]]" = set()
+"""Invalidations left to finish in the background after their caller's deadline passed (kept referenced)."""
+
+
+def _finished(future: "asyncio.Future[None]") -> None:
+    _finishing.discard(future)
+    if not future.cancelled() and future.exception() is not None:
+        _logger.error("Invalidating the cache after a commit failed; the commit stands", exc_info=future.exception())
 
 ActorType = Literal["user", "api_key", "agent", "system", "anonymous"]
 Via = Literal["rest", "graphql", "tool", "internal", "job"]
@@ -72,6 +84,12 @@ class Context:
     read_only: bool = field(default=False, repr=False)
     wrote: bool = field(default=False, repr=False)
     write_refused: bool = field(default=False, repr=False)
+    invalidates: set[tuple[str | None, str]] = field(default_factory=lambda: set[tuple[str | None, str]](), repr=False)
+    """Cache tags to invalidate once the context commits, as (organization segment, tag); segment None: across
+    organizations. Filled by the `cache` feature's write listeners; cleared by each commit that invalidates them."""
+    declared_invalidates: frozenset[tuple[str | None, str]] = field(default=frozenset(), repr=False)
+    """The tags the running action declares in `invalidates`, as `invalidates`: invalidated at every commit of
+    the context (a job's `chunks` loop commits more than once), never cleared."""
     _session: "AsyncSession | None" = field(default=None, repr=False)
     # Framework-internal state, set by the jobs runtime's chunked loop (see `bast.jobs.chunks`).
     chunks_committed: int | None = field(default=None, repr=False)
@@ -237,8 +255,39 @@ async def open_context(
                 yield ctx
     finally:
         _current.reset(token)
+    await invalidate_committed(ctx)
     if not defer_events:
         await dispatch(ctx.pending_events)
+
+
+async def invalidate_committed(ctx: Context) -> bool:
+    """Invalidate the cache tags `ctx`'s committed writes touched and its action declares (feature `cache`), and
+    forget the written ones: called once the context commits, and by a job's `chunks` loop as each chunk
+    commits, so a later chunk that fails does not leave a committed chunk's entries to live until their TTL.
+
+    Committed: whoever wrote reads their own write once this returns. Nothing the cache does may fail what
+    already committed, nor keep its events from going out: an error is logged, and a deadline or cancellation
+    arriving meanwhile (a slow store) is absorbed while the invalidation finishes in the background. True when
+    one was absorbed: the end of a context lets it go (re-raising it would report a committed action as failed,
+    and a job would run it again), a chunk re-raises it once the chunk is counted, or the job's time limit and
+    a worker's shutdown would be lost for the chunks after it."""
+    from bast.hooks import get_hooks  # bast.hooks imports this module
+
+    cache = get_hooks().cache
+    if cache is None or not (ctx.invalidates or ctx.declared_invalidates):
+        return False
+    written, ctx.invalidates = ctx.invalidates | ctx.declared_invalidates, set()
+    invalidating = asyncio.ensure_future(cache.invalidate_written(written))
+    try:
+        await asyncio.shield(invalidating)
+    except asyncio.CancelledError:
+        _finishing.add(invalidating)
+        invalidating.add_done_callback(_finished)
+        _logger.warning("The cache was still being invalidated when the caller's deadline passed; the commit stands")
+        return True
+    except Exception:
+        _logger.exception("Invalidating the cache after a commit failed; the commit stands")
+    return False
 
 
 def context(

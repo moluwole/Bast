@@ -56,12 +56,13 @@ from bast.models.fields import (
 )
 
 if TYPE_CHECKING:
+    from bast.cache.declare import Cached
     from bast.models.query import Query
 
 Operation = Literal["list", "get", "create", "update", "delete"]
 OPERATIONS: Final[frozenset[str]] = frozenset({"list", "get", "create", "update", "delete"})
 META_OPTIONS: Final[frozenset[str]] = frozenset(
-    {"table", "global_model", "expose", "tools", "plural", "requires", "excluded_by"}
+    {"table", "global_model", "expose", "tools", "plural", "requires", "excluded_by", "cached"}
 )
 
 
@@ -98,6 +99,8 @@ class ModelInfo:
     requires: tuple[str, ...] = ()
     excluded_by: tuple[str, ...] = ()
     tools: tuple[Operation, ...] = ()
+    cached: "dict[str, Cached]" = dataclass_field(default_factory=lambda: {})
+    """`Meta.cached`: the cache of the generated `list` and `get`, by operation."""
     fields: dict[str, FieldSpec] = dataclass_field(default_factory=lambda: {})
     relations: dict[str, Relation] = dataclass_field(default_factory=lambda: {})
     tenant: bool = False
@@ -321,6 +324,29 @@ class _Meta:
     requires: tuple[str, ...]
     excluded_by: tuple[str, ...]
     tools: tuple[Operation, ...] = ()
+    cached: "dict[str, Cached]" = dataclass_field(default_factory=lambda: {})
+
+
+def _cached_ops(where: str, raw: Any, expose: tuple[Operation, ...]) -> "dict[str, Cached]":
+    """`Meta.cached` as {operation: Cached}: one Cached for every exposed `list` and `get`, or a dict naming them."""
+    from bast.cache.declare import Cached
+
+    if raw is None:
+        return {}
+    if isinstance(raw, Cached):
+        return {op: raw for op in ("list", "get") if op in expose}
+    if not isinstance(raw, dict):
+        raise ConfigurationError(f"{where} must be a Cached, or a dict of 'list'/'get' to a Cached")
+    out: dict[str, Cached] = {}
+    for op, value in cast(dict[object, object], raw).items():
+        if op not in ("list", "get"):
+            raise ConfigurationError(f"{where}: only 'list' and 'get' can be cached (they do not write), not {op!r}")
+        if op not in expose:
+            raise ConfigurationError(f"{where} names {op!r}, which is not exposed: add it to Meta.expose")
+        if not isinstance(value, Cached):
+            raise ConfigurationError(f"{where}[{op!r}] must be a bast.cache.Cached")
+        out[op] = value
+    return out
 
 
 def _feature_names(where: str, value: Any) -> tuple[str, ...]:
@@ -364,7 +390,8 @@ def _parse_meta(cls: type) -> _Meta:
         raise ConfigurationError(f"{cls.__name__}.Meta.table and Meta.plural must be strings")
     requires = _feature_names(f"{cls.__name__}.Meta.requires", options.get("requires", ()))
     excluded_by = _feature_names(f"{cls.__name__}.Meta.excluded_by", options.get("excluded_by", ()))
-    return _Meta(table, plural, global_model, expose, requires, excluded_by, tools)
+    cached = _cached_ops(f"{cls.__name__}.Meta.cached", options.get("cached"), expose)
+    return _Meta(table, plural, global_model, expose, requires, excluded_by, tools, cached)
 
 
 def _declare(cls: type[Model]) -> None:
@@ -522,6 +549,7 @@ def _declare(cls: type[Model]) -> None:
         requires=meta.requires,
         excluded_by=meta.excluded_by,
         tools=meta.tools,
+        cached=meta.cached,
     )
     registry.register(cls)
 

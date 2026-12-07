@@ -40,6 +40,10 @@ a feature apply only when that feature is on in `config/app.py`.
       Redis or Valkey server, and `TRUSTED_PROXIES` set to your proxy, so limits count clients, not the proxy.
       The proxy reaches the app over TCP, not a unix socket. Each app has its own Redis database: the
       limiter's key prefix (`bast:rl:`) is the same in every app. [Rate limiting](../features/rate-limiting.md)
+- [ ] With `cache` on: `CACHE_STORE=redis` (the memory store is one process, so entries and invalidations are
+      not shared between workers) and `APP_KEY` set. Redis trouble is a logged miss, not an error: alert on
+      the `bast.cache` logger's error-level line, which means an invalidation was skipped and entries are served
+      until their TTL. [Cache](../features/cache.md#when-a-store-is-in-trouble)
 - [ ] A limit at the proxy as well, especially on login, registration and password reset: Bast does not
       count failed credentials or floods. [Reverse proxy](reverse-proxy.md#what-bast-does-not-do)
 - [ ] If a browser app on another origin calls the API, `CORS_ALLOWED_ORIGINS` names its exact origins

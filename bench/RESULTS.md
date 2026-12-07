@@ -245,6 +245,74 @@ Celery's default for a team that wants job status, kept on purpose rather than h
 lets the worker take several messages ahead and slightly favours Celery's throughput; Bast's worker has no such
 setting.
 
+## The cache rung: cached against uncached (Bast against Bast)
+
+This is not a rung of the ladder, has no FastAPI twin and is not part of the CI gate (`report check` refuses its
+JSON). It answers one question about the `cache` feature: what does `Meta.cached` buy on a REST `get` and `list`?
+
+What is compared: the same Bast app three ways, built from `bench/ladder/cache_app.py`. All three are rung 4's shop
+(database, auth, organizations) with the `cache` feature on, the same `Order` model, policies, rows and routes. The
+only difference is the model module: `orders_uncached.py` has no `Meta.cached`, `orders_cached.py` has
+`Meta.cached = Cached(ttl=300)`.
+
+| app | `Meta.cached` | store |
+|---|---|---|
+| `off` | no | memory (configured, unused) |
+| `on-memory` | yes | memory |
+| `on-redis` | yes | Redis 7 in the benchmark's Docker network |
+
+Requests, as rung 4's manager in organization 1 (a bearer token and `X-Organization`; the policy runs on every call,
+cached or not):
+
+- `GET /api/orders?first=25`: the same list as rung 4's, one cache entry.
+- `GET /api/orders/{id}`: one of orders 1 to 99 at random (`--rand-regex-url`), a hot set of 99 entries, so after
+  the 5 s warm-up nearly every request is a hit. A hit rate of about 100% is the best case, not a typical one.
+
+Every 200 also carries an `ETag`. The conditional request (`If-None-Match`, answered 304) is not measured here: it is
+covered by `tests/bench/test_ladder_cache.py`, not timed.
+
+Both numbers are warm (the cache is full when the measured run starts; the Redis store is flushed before each app's
+turn and filled by the warm-up). A cold, all-miss run is not measured. The cache is never invalidated during a run (the
+rung writes nothing), so there are no invalidation costs in these numbers either.
+
+Run: `python -m bench.ladder.run --cache --runs N --duration S --connections C [--out bench/ladder/results-cache.json]`,
+then `python -m bench.ladder.report write bench/ladder/results-cache.json` (it writes the `cache` block below). The
+tests are `tests/bench/test_ladder_cache.py` (the apps build, list and get answer 200, a cached app serves hits: an
+order changed straight in the database still reads the old way, the uncached app reads it fresh).
+
+**These numbers are indicative only.** They are one run of 8 s per endpoint and app (not three runs of 15 s), made
+while the machine was running at a load average of about 80 to 90 from other sessions, so every app's absolute
+numbers are a fraction of the ladder's above, and the three apps took their turns at different moments of that load.
+With one run there is no median to speak of. **Do not read a ratio from this block; rerun on a quiet machine
+(`--runs 3 --duration 15`, as the ladder) before drawing a conclusion.** In particular the cached `get` below came out
+slower than the uncached one. That is the noise: a cached `get` cannot be meaningfully faster or slower. The pipeline
+loads the record and runs the policy before the cache is asked (the policy needs the record), and a generated `get`
+only returns the record it was given, so a hit skips no database read: it saves rendering one record (about 30 to
+40 µs) and costs about as much (the digests and the store read; one more round trip on Redis). Profiled in process
+(memory store, 2000 requests each, CPU per request), the cached `get` was 11% cheaper and the cached `list` (25
+rows, whose query a hit does skip) 21% cheaper; on Redis under load, `get` +8% and `list` -25%. Expect about 1.0
+for `get` and a clear gain for `list`, larger on Postgres than on SQLite.
+
+The run is also a best case for hit rate in a second way: one caller over a hot set of 99 ids. Action results are
+cached per caller, so a real app's key space is callers times ids, and its hit rate (and the memory store's 10,000
+entry cap) will look different. A multi-caller or cold-miss run would be the honest next data point.
+
+<!-- cache:start -->
+Run on 2026-12-06 on aarch64 (10 CPUs) at commit `34c9103 (dirty)` with `python -m bench.ladder.run --cache --runs 1 --duration 8 --connections 32`: the median of 1 measured runs of 8 s per endpoint and app (after a 5 s warm-up), each app under Granian with 1 worker. Ratios are the cached app divided by the uncached one (`off`): above 1 is better for req/s, below 1 for p99.
+
+| endpoint | app | req/s | p99 (ms) | req/s ratio | p99 ratio | non-2xx |
+|---|---|---:|---:|---:|---:|---:|
+| GET /api/orders?first=25 | off | 194 | 460.4 | 1.00 | 1.00 | 0.0% |
+| GET /api/orders?first=25 | on-memory | 301 | 542.1 | 1.55 | 1.18 | 0.0% |
+| GET /api/orders?first=25 | on-redis | 242 | 1038.0 | 1.25 | 2.25 | 0.0% |
+| GET /api/orders/{id} | off | 338 | 281.9 | 1.00 | 1.00 | 0.0% |
+| GET /api/orders/{id} | on-memory | 171 | 1515.1 | (noise) | (noise) | 0.0% |
+| GET /api/orders/{id} | on-redis | 185 | 540.6 | (noise) | (noise) | 0.0% |
+
+- Machine: aarch64, 10 CPUs and 10.7 GiB in the Docker VM (Docker Desktop, kernel 7.0.12-linuxkit); host Darwin arm64
+- Versions: Python 3.12.16; Bast 2.0.0.dev0; fastapi 0.165.2; starlette 1.10.0; granian 2.8.10; sqlalchemy 2.1.10; asyncpg 0.32.0; pyjwt 2.15.1; orjson 3.13.0; celery 5.7.0; psycopg2-binary 2.9.13; redis-py 8.2.0; Postgres 16.16 (Debian 16.16-1.pgdg13+1); Redis 7.4.12; oha 1.17.0; Docker 29.8.0
+<!-- cache:end -->
+
 ## How it is run
 
 `python -m bench.ladder.run --runs 3 --duration 15 --connections 64 --stretch` (`bench/run.sh` is a wrapper), then

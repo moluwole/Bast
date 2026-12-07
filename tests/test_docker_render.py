@@ -30,6 +30,7 @@ def _files(
     database: str = "postgres",
     has_schedule: bool = False,
     has_storage_config: bool = False,
+    has_cache_config: bool = False,
     project: str = "app",
 ) -> dict[str, str]:
     return render(
@@ -37,6 +38,7 @@ def _files(
         database=database,  # pyright: ignore[reportArgumentType]
         has_schedule=has_schedule,
         has_storage_config=has_storage_config,
+        has_cache_config=has_cache_config,
         project=project,
     )
 
@@ -254,6 +256,26 @@ def test_compose_rate_limits_alone_adds_redis_without_worker() -> None:
     assert "QUEUE_DRIVER" not in environment
 
 
+def test_compose_cache_alone_adds_redis_without_worker() -> None:
+    # CACHE_STORE's default is redis: a stack with the cache feature gets the server and its address.
+    services = _services("cache")
+    assert set(services) == {"app", "redis"}
+    environment = services["app"]["environment"]
+    assert environment["CACHE_STORE"] == "redis"
+    assert "@redis:6379" in environment["REDIS_URL"]
+    assert "QUEUE_DRIVER" not in environment
+    assert services["app"]["depends_on"]["redis"]["condition"] == "service_healthy"
+
+
+def test_compose_cache_with_config_leaves_the_store_to_it() -> None:
+    # config/cache.py names its own stores: CACHE_STORE=redis would name none of them and stop the app.
+    services = _services("cache", has_cache_config=True)
+    assert set(services) == {"app", "redis"}
+    environment = services["app"]["environment"]
+    assert "CACHE_STORE" not in environment
+    assert "@redis:6379" in environment["REDIS_URL"]  # a redis-driver store there falls back to REDIS_URL
+
+
 def test_compose_storage_without_config() -> None:
     assert SEAWEEDFS is not None
     compose = _compose("storage")
@@ -356,6 +378,7 @@ def test_required_extras() -> None:
     features = ("database", "auth", "jobs", "storage", "observability", "mcp", "rate_limits")
     assert required_extras(features, "postgres") == {"postgres", "auth", "jobs", "s3", "otel", "mcp", "rate-limits"}
     assert required_extras(features, "mysql") == {"mysql", "auth", "jobs", "s3", "otel", "mcp", "rate-limits"}
+    assert required_extras(("cache",), "postgres") == {"cache"}  # the redis client its default store needs
     assert required_extras((), "postgres") == set()
     assert required_extras(("mail", "audit"), "postgres") == set()  # audit only with database, which it needs
 
@@ -411,7 +434,7 @@ def test_included_extras_match_the_pyproject() -> None:
         ('"Bast[sqlite,jobs]"', {"postgres", "jobs"}, {"postgres"}),
         ('"bast[Postgres, JOBS]"', {"postgres", "jobs"}, set()),
         ('"Bast[rate_limits]"', {"rate-limits"}, set()),  # extras are normalised (PEP 685)
-        ('"Bast[all]"', {"postgres", "jobs", "s3", "otel", "mcp", "rate-limits", "auth"}, set()),
+        ('"Bast[all]"', {"postgres", "jobs", "s3", "otel", "mcp", "rate-limits", "auth", "cache"}, set()),
         ('"Bast"', {"jobs"}, {"jobs"}),
         ('"Bast >= 2.0; python_version >= \\"3.12\\""', {"jobs"}, {"jobs"}),
         ('"httpx", "Bast[jobs] @ git+https://github.com/moluwole/Bast"', {"jobs"}, set()),
@@ -651,6 +674,20 @@ def test_docker_reads_the_schedule_and_storage_config(tmp_path: Path, monkeypatc
     assert storage_disk_snippet() in result.output
     assert "compose.override.yaml" in result.output
     assert "STORAGE_DISK: compose-s3" in result.output
+
+
+def test_docker_reads_the_cache_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = _project(tmp_path, monkeypatch, ["cache"], dependency="Bast[cache]")
+    result = runner.invoke(main, ["docker"])
+    assert result.exit_code == 0, result.output
+    assert yaml.safe_load((root / "compose.yaml").read_text())["services"]["app"]["environment"]["CACHE_STORE"] == "redis"
+    assert "config/cache.py" not in result.output
+    (root / "config" / "cache.py").write_text("stores = {}\n")
+    result = runner.invoke(main, ["docker", "--force"])
+    assert result.exit_code == 0, result.output
+    assert "CACHE_STORE" not in yaml.safe_load((root / "compose.yaml").read_text())["services"]["app"]["environment"]
+    assert "config/cache.py exists" in result.output
+    assert "CACHE_STORE: <a store in config/cache.py>" in result.output
 
 
 def _storage_settings(**values: Any) -> Settings:

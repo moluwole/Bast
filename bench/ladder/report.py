@@ -21,6 +21,10 @@ worker concurrency; the gate treats each as a key of its own and holds Bast's me
 Celery's to the same 12% tolerance. When every job run carries `cpu_ms_per_job` (the worker's CPU per job), the
 job table adds the median of it for each app; older JSON renders without those columns.
 
+The cache rung (`bench.ladder.run --cache`, its own JSON with `"kind": "cache"` in its meta) is Bast against Bast, `Meta.cached`
+off and on, and is outside the gate: `write` renders it between `<!-- cache:start -->` and `<!-- cache:end -->` and
+`check` refuses it.
+
 A run that failed writes `"partial": true` in its meta; `check` treats a partial run or baseline as broken.
 
 A too-slow row whose runs spread widely (max - min over the median beyond NOISE_SPREAD, 30%, for either app) is
@@ -241,6 +245,43 @@ def render(data: Json) -> str:
         lines += ["", "Rung 6: jobs/s is the median of the runs; ratios are Bast divided by Celery.", "", *_jobs_lines(jobs, meta.get("worker_commands"))]
     pool = f"{meta['approve_pool']:,}".replace(",", " ")
     lines += ["", f"Approve pool: {pool} pending orders, reset between runs."]
+    versions = "; ".join(f"{name} {version}" for name, version in meta["versions"].items())
+    lines += ["", f"- Machine: {meta['machine']}", f"- Versions: {versions}"]
+    return "\n".join(lines)
+
+
+CACHE_MARKER: Final = "cache"
+CACHE_BASE: Final = "off"
+"""The app the cache rung's ratios are taken against: the same shop without `Meta.cached`."""
+
+
+def is_cache(data: Json) -> bool:
+    """Whether `data` is the JSON of the cache rung (`bench.ladder.run --cache`) and not of the ladder."""
+    return data.get("meta", {}).get("kind") == "cache"
+
+
+def render_cache(data: Json) -> str:
+    """The markdown of the cache rung between its markers: per endpoint, each variant's median req/s and p99 and the ratio to the uncached one."""
+    meta: Json = data["meta"]
+    lines = [
+        f"Run on {meta['date']}{f' on {_cpu_model(meta['machine'])}' if meta.get('machine') else ''} at commit `{meta['commit']}` with "
+        f"`python -m bench.ladder.run --cache --runs {meta['runs']} --duration {meta['duration']} "
+        f"--connections {meta['connections']}`: the median of {meta['runs']} measured runs of {meta['duration']} s per "
+        f"endpoint and app (after a 5 s warm-up), each app under Granian with 1 worker. Ratios are the cached app divided "
+        f"by the uncached one (`{CACHE_BASE}`): above 1 is better for req/s, below 1 for p99.",
+        "",
+        "| endpoint | app | req/s | p99 (ms) | req/s ratio | p99 ratio | non-2xx |",
+        "|---|---|---:|---:|---:|---:|---:|",
+    ]
+    for entries in data["results"]["cache"].items():
+        endpoint, apps = entries
+        base = _summary(apps[CACHE_BASE])
+        for name, app in apps.items():
+            now = _summary(app)
+            ratios = ("1.00", "1.00") if name == CACHE_BASE else (f"{now['rps'] / base['rps']:.2f}", f"{now['p99'] / base['p99']:.2f}")
+            lines.append(
+                f"| {endpoint} | {name} | {now['rps']:,.0f} | {now['p99']:.1f} | {ratios[0]} | {ratios[1]} | {_non_2xx(app):.1%} |"
+            )
     versions = "; ".join(f"{name} {version}" for name, version in meta["versions"].items())
     lines += ["", f"- Machine: {meta['machine']}", f"- Versions: {versions}"]
     return "\n".join(lines)
@@ -518,10 +559,17 @@ def main(argv: list[str] | None = None) -> int:
         return _merge_files(args.out, args.shards)
     current: Json = json.loads(args.results_json.read_text())
     if args.command == "write":
-        update(args.results, render(current), args.marker)
+        if is_cache(current):  # its own block, unless --marker names one
+            marker = CACHE_MARKER if args.marker == MARKER else args.marker
+            update(args.results, render_cache(current), marker)
+        else:
+            update(args.results, render(current), args.marker)
         _say(f"wrote {args.results}")
         return 0
     baseline: Json = json.loads(args.baseline_json.read_text())
+    if is_cache(current) or is_cache(baseline):
+        _say("REGRESSION the cache rung is not part of the gate: check takes the ladder's results")
+        return 1
     broken, slower = compare(current, baseline, args.shard)
     noisy = set(noisy_slower(current, baseline, args.shard))
     provisional = is_provisional(baseline)

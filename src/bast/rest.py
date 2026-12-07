@@ -30,7 +30,9 @@ inside the action middleware, see `bast.middleware`), whose result is written as
 transaction, the audit entry in a second). For actions whose
 policy is "public" the organization header is ignored (ruling R14): credentials are still
 resolved, but the action runs in no organization. A `BastError` becomes the standard error body
-and status; anything else is logged on the `bast.rest` logger and answered with a generic 500.
+and status; anything else is logged on the `bast.rest` logger and answered with a generic 500. With the
+`cache` feature on, a `get` or `list` answer carries an ETag and Cache-Control and may be a 304
+(`bast.cache.http`).
 """
 
 import logging
@@ -265,6 +267,10 @@ def _text_fields(spec: ActionSpec) -> frozenset[str]:
     )
 
 
+_READ_METHODS: Final = frozenset({"GET", "HEAD"})
+"""The methods of the `get` and `list` routes: answered with an ETag and Cache-Control with the cache on."""
+
+
 async def _handle(route: RestRoute, request: Request, settings: Settings, received: _Body) -> Response:
     try:
         record_id = _record_id(route, request)
@@ -283,6 +289,10 @@ async def _handle(route: RestRoute, request: Request, settings: Settings, receiv
         )
         if route.status == 204:
             return Response(status_code=204)
+        if request.method in _READ_METHODS and get_hooks().cache is not None:
+            from bast.cache.http import answer  # the cache feature's module: loaded only with it on
+
+            return answer(request, body, route.spec.cached, settings)
         return Response(body, status_code=route.status, media_type="application/json")
     except BastError as exc:
         return error_response(exc, action=route.spec.name)

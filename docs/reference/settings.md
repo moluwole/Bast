@@ -93,7 +93,7 @@ nothing is written. See [`worker`](../cli/commands.md#worker) and
 | Variable | Type | Default | Used by | Description |
 |---|---|---|---|---|
 | `QUEUE_DRIVER` | `redis` or `memory` | `redis` | `jobs` | Where work is queued. `memory` is one process, for tests and scripts |
-| `REDIS_URL` | secret text | none | `jobs`, `rate_limits` | The Redis (or Valkey) server. Required with `QUEUE_DRIVER=redis`; also used by `rate_limits`. With `rate_limits`, a single Redis or Valkey server, not Cluster |
+| `REDIS_URL` | secret text | none | `jobs`, `rate_limits`, `cache` | The Redis (or Valkey) server. Required with `QUEUE_DRIVER=redis`; also used by `rate_limits` and `cache`. With `rate_limits`, a single Redis or Valkey server, not Cluster |
 | `JOB_STATUS_RETENTION` | integer (seconds) | `604800` | `jobs` | How long a finished job's status is kept (seven days) |
 | `JOB_VISIBILITY_MARGIN` | integer, at least 10 | `30` | `jobs` | Seconds added to a job's time limit before an unsettled job is delivered again |
 | `JOB_PAYLOAD_MAX_BYTES` | integer, at least 1024 | `1048576` | `jobs` | The largest a job's inputs may be, as compact UTF-8 JSON (1 MiB). Larger is a `ConfigurationError` at `dispatch` and `queue_as`, and nothing is queued. A job's own `payload_max_bytes` replaces it ([the size cap](../features/jobs.md#the-size-cap-on-inputs)) |
@@ -123,9 +123,23 @@ nothing is written. See [`worker`](../cli/commands.md#worker) and
 |---|---|---|---|---|
 | `RATE_LIMIT_STORE` | `redis` or `memory` | `redis` | `rate_limits` | Where the counters are kept. `memory` counts per process: for tests, development and one worker |
 | `RATE_LIMIT_FAIL` | `open` or `closed` | `open` | `rate_limits` | What a limit does when the store cannot be reached: let the call through, or refuse it. A limit's own `fail` wins; the built-in auth limits fail closed |
-| `REDIS_URL` | secret text | none | `jobs`, `rate_limits` | The Redis (or Valkey) server. Shared with `jobs`. Required with `RATE_LIMIT_STORE=redis`. A single Redis or Valkey server, not Cluster |
+| `REDIS_URL` | secret text | none | `jobs`, `rate_limits`, `cache` | The Redis (or Valkey) server. Shared with `jobs` and `cache`. Required with `RATE_LIMIT_STORE=redis`. A single Redis or Valkey server, not Cluster |
 
 See [Rate limiting](../features/rate-limiting.md). `TRUSTED_PROXIES`, under Core and security, sets which proxies are believed.
+
+## Cache
+
+| Variable | Type | Default | Used by | Description |
+|---|---|---|---|---|
+| `CACHE_STORE` | text | `redis` | `cache` | The default store. A store named in `config/cache.py`, or (without that file) `redis` (uses `REDIS_URL`, shared by every process) or `memory` (one process: for tests and development). With the file, the name must be one of its stores |
+| `CACHE_PREFIX` | text | `bast:cache:` | `cache` | The start of every key the Redis store writes. A store in `config/cache.py` gets this plus its name and `:`, unless it sets its own `prefix` |
+| `CACHE_MAX_VALUE_BYTES` | integer, at least 1 | `1048576` | `cache` | The largest value stored, as encoded (1 MiB). A larger one is not cached and a warning is logged |
+| `CACHE_TIMEOUT` | number above 0 | `0.25` | `cache` | Seconds a Redis cache call may take before it counts as a miss. Not `nan` or `inf` |
+| `CACHE_LOCK_TIMEOUT` | number above 0 | `10` | `cache` | Seconds other processes wait for one computing a missing `remember` value before they compute it themselves. Not `nan` or `inf` |
+| `CACHE_MEMORY_MAX_ENTRIES` | integer, at least 1 | `10000` | `cache` | The most entries a memory store keeps; past it the least recently used go |
+| `REDIS_URL` | secret text | none | `jobs`, `rate_limits`, `cache` | The Redis (or Valkey) server. Required with `CACHE_STORE=redis`, unless every Redis store in `config/cache.py` has its own `url` |
+
+See [Cache](../features/cache.md).
 
 ## Storage
 
@@ -183,6 +197,7 @@ The cross-site guard is on by default. See [Refuse cross-site requests (CSRF)](.
 | `jobs` | `REDIS_URL`, unless `QUEUE_DRIVER=memory`. `APP_KEY` for signing envelopes: without it (or if shorter than 32 bytes) envelopes are unsigned |
 | `mail` | `MAIL_MAILER` and what that mailer needs. With `jobs`, also `APP_KEY` and the `cryptography` package |
 | `rate_limits` | `REDIS_URL`, unless `RATE_LIMIT_STORE=memory`. `TRUSTED_PROXIES` when behind a proxy |
+| `cache` | `REDIS_URL`, unless `CACHE_STORE=memory`. `APP_KEY` (at least 32 bytes), so the keys' digests of an action's inputs are keyed |
 | `storage` | For a local disk, `APP_KEY` of at least 32 bytes (its links are signed with a key derived from it) |
 
 ## Related

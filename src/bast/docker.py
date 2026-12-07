@@ -5,7 +5,7 @@ returns each file's text. The templates are in `bast/templates/docker/`; every i
 digest (`scripts/docker-digests` refreshes them).
 
 The Compose stack is for local development: the `app` service, a one-shot `migrate` and a `db`
-(Postgres or MySQL) with `database`, `redis` with `jobs` or `rate_limits`, a `worker` with `jobs` (and a
+(Postgres or MySQL) with `database`, `redis` with `jobs`, `rate_limits` or `cache`, a `worker` with `jobs` (and a
 `scheduler` when `config/schedule.py` has entries), and an `s3` server (SeaweedFS) with a one-shot
 `s3-bucket` with `storage`.
 
@@ -53,17 +53,18 @@ _FEATURE_EXTRAS = {
     "observability": "otel",
     "mcp": "mcp",
     "rate_limits": "rate-limits",
+    "cache": "cache",
 }
 # What `Bast[all]` and the extras that include others bring, directly or not (pyproject.toml's
 # optional-dependencies; tests/test_docker_render.py checks the two agree).
 _INCLUDED_EXTRAS = {
     "dev": {
-        "all", "bench", "docs", "testing", "postgres", "sqlite", "mysql", "auth", "jobs", "rate-limits", "mailgun",
-        "resend", "ses", "storage", "s3", "otel", "mcp", "database",
+        "all", "bench", "docs", "testing", "postgres", "sqlite", "mysql", "auth", "jobs", "rate-limits", "cache",
+        "mailgun", "resend", "ses", "storage", "s3", "otel", "mcp", "database",
     },
     "all": {
-        "postgres", "sqlite", "mysql", "auth", "jobs", "rate-limits", "mailgun", "resend", "ses", "storage", "s3",
-        "otel", "mcp", "database",
+        "postgres", "sqlite", "mysql", "auth", "jobs", "rate-limits", "cache", "mailgun", "resend", "ses", "storage",
+        "s3", "otel", "mcp", "database",
     },
     "s3": {"storage"},
     "auth": {"database"},
@@ -109,7 +110,7 @@ def _depends_on(conditions: dict[str, str]) -> str:
 
 
 def _environment(
-    features: tuple[str, ...], database: Database, *, redis: bool, has_storage_config: bool
+    features: tuple[str, ...], database: Database, *, redis: bool, has_storage_config: bool, has_cache_config: bool = False
 ) -> dict[str, str]:
     environment = {"APP_KEY": _APP_KEY, "DEBUG": "true"}
     if "database" in features:
@@ -119,6 +120,8 @@ def _environment(
         environment["QUEUE_DRIVER"] = "redis"
     if "rate_limits" in features:
         environment["RATE_LIMIT_STORE"] = "redis"
+    if "cache" in features and not has_cache_config:  # config/cache.py names its own stores (and the default)
+        environment["CACHE_STORE"] = "redis"
     if redis:
         environment["REDIS_URL"] = _REDIS_URL
     if "storage" in features:
@@ -148,11 +151,17 @@ def image_name(project: str) -> str:
 
 
 def _compose(
-    features: tuple[str, ...], database: Database, *, has_schedule: bool, has_storage_config: bool, project: str
+    features: tuple[str, ...],
+    database: Database,
+    *,
+    has_schedule: bool,
+    has_storage_config: bool,
+    has_cache_config: bool = False,
+    project: str,
 ) -> str:
     has_database = "database" in features
     jobs = "jobs" in features
-    redis = jobs or "rate_limits" in features
+    redis = jobs or "rate_limits" in features or "cache" in features
     storage = "storage" in features
 
     # What a service running the app's image waits for.
@@ -164,7 +173,9 @@ def _compose(
     if storage:
         ready["s3-bucket"] = "service_completed_successfully"
 
-    environment = _environment(features, database, redis=redis, has_storage_config=has_storage_config)
+    environment = _environment(
+        features, database, redis=redis, has_storage_config=has_storage_config, has_cache_config=has_cache_config
+    )
     if any('"' in value or "\\" in value for value in environment.values()):
         raise RuntimeError("a compose.yaml setting has a quote or a backslash")  # each is written in quotes as it is
     parts = [
@@ -199,18 +210,25 @@ def render(
     database: Database,
     has_schedule: bool,
     has_storage_config: bool,
+    has_cache_config: bool = False,
     project: str = "app",
 ) -> dict[str, str]:
     """Each file's text by its path in the project: `Dockerfile`, `.dockerignore` and `compose.yaml`.
 
     `database` picks the Compose database server (used only with the `database` feature);
     `has_schedule` adds a `scheduler` (with `jobs`); `has_storage_config` (a `config/storage.py`) leaves
-    the storage settings to that file's disks; `project` names the image Compose builds (`<project>:dev`)."""
+    the storage settings to that file's disks; `has_cache_config` (a `config/cache.py`) leaves `CACHE_STORE`
+    to that file's stores; `project` names the image Compose builds (`<project>:dev`)."""
     return {
         "Dockerfile": _template("Dockerfile.tmpl"),
         ".dockerignore": _template("dockerignore.tmpl"),
         "compose.yaml": _compose(
-            features, database, has_schedule=has_schedule, has_storage_config=has_storage_config, project=project
+            features,
+            database,
+            has_schedule=has_schedule,
+            has_storage_config=has_storage_config,
+            has_cache_config=has_cache_config,
+            project=project,
         ),
     }
 

@@ -49,6 +49,7 @@ and a `.env` with a fresh `APP_KEY`. Every setting, with its default, is in the
 | `storage` | nothing (a local disk needs `APP_KEY`, at least 32 bytes) | none for local disks; `Bast[storage]` for actions that take a file in a multipart request; `Bast[s3]` (which includes it) for S3, Spaces, R2 and MinIO | `STORAGE_DISK`, `STORAGE_ROOT`, `APP_URL`, `APP_KEY`, `SPACES_*`, `UPLOAD_MAX_BYTES`, `REQUEST_UPLOAD_MAX_BYTES`, `UPLOAD_REFERENCE_LIFETIME` |
 | `notifications` | `database` and `auth` | none beyond `auth` | none |
 | `mcp` | nothing (`database` and `auth` if tools need records and callers) | `Bast[mcp]` | `MCP_TOKEN_DEFAULT_TTL_DAYS`, `MCP_TOKEN_MAX_PER_USER` (personal MCP tokens, with `auth`) |
+| `realtime` | nothing (`auth` for signed-in callers, `database` for record channels) | `Bast[realtime]` | `REALTIME_BROKER`, `REALTIME_REDIS_CHANNEL`, `REALTIME_AUTH_TIMEOUT`, `REALTIME_IDLE_TIMEOUT`, `REALTIME_MAX_MESSAGE_BYTES`, `REALTIME_MAX_CONNECTIONS_PER_USER`, `REALTIME_MAX_PENDING_PER_ADDRESS`, `REALTIME_MAX_PENDING`, `REALTIME_MAX_SUBSCRIPTIONS`, `REALTIME_SEND_QUEUE`, `REALTIME_RECHECK_INTERVAL`, `REDIS_URL` (with the default Redis broker) |
 | `views` | nothing (`database` and `auth` for the cookie sign-in) | `Bast[views]` | `VIEWS_TEMPLATES_DIR`, `VIEWS_STATIC_DIR`, `STATIC_URL`, `VIEWS_CSP`, `VIEWS_FORM_MAX_BYTES`, `SESSION_STORE`, `SESSION_IDLE_TIMEOUT`, `SESSION_ABSOLUTE_TIMEOUT`, `SIGN_IN_PATH`, `REDIS_URL` (with `SESSION_STORE=redis`) |
 | `rate_limits` | nothing (`REDIS_URL` with the default Redis store: a single Redis or Valkey server, not Cluster) | `Bast[rate-limits]` with `RATE_LIMIT_STORE=redis` (the default); none with `memory` | `RATE_LIMIT_STORE`, `RATE_LIMIT_FAIL`, `REDIS_URL`, `TRUSTED_PROXIES` |
 | `cache` | nothing (`REDIS_URL` with the default Redis store) | `Bast[cache]` with `CACHE_STORE=redis` (the default); none with `memory` | `CACHE_STORE`, `CACHE_PREFIX`, `CACHE_MAX_VALUE_BYTES`, `CACHE_TIMEOUT`, `CACHE_LOCK_TIMEOUT`, `CACHE_MEMORY_MAX_ENTRIES`, `REDIS_URL` |
@@ -77,6 +78,8 @@ flowchart LR
     notifications -.->|mail channel| mail
     mcp -.-> database
     mcp -.-> auth
+    realtime -.-> auth
+    realtime -.->|record channels| database
     views -.->|cookie sign-in with| auth
     mail -.->|renders templates with| views
 ```
@@ -93,6 +96,9 @@ flowchart LR
   sends mail needs `mail`; with `jobs`, that mail is queued and retried.
 - `mcp` starts alone. Its tools need `database` when they touch records, and `auth` for callers
   other than anonymous ones, exactly as on REST.
+- `realtime` starts alone: anonymous callers and declared topics. With `auth` connections sign in and are
+  closed when their credentials end; record channels need `database`. Its default broker needs Redis;
+  `REALTIME_BROKER=memory` reaches one process only.
 - `views` starts alone: pages for anonymous visitors. With `auth` it adds the cookie sign-in; with `mail`,
   mail can be rendered from its templates.
 - `rate_limits` starts alone. It limits the actions every door serves; the built-in limits on login and

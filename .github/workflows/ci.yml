@@ -44,17 +44,29 @@ jobs:
 
   docs:
     runs-on: ubuntu-latest
+    timeout-minutes: 15  # a hung example fails the job, not six hours later
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
         with:
           version: "0.11.21"
           python-version: "3.12"
           enable-cache: true
           cache-dependency-glob: uv.lock
-      - run: uv sync --locked --extra docs
+      - run: uv sync --locked --extra dev  # the examples import every feature
       - name: Build the docs site (fails on any warning, such as a broken link)
         run: uv run zensical build --strict
+      - name: Run the docs' complete Python examples (partial ones are skipped, with the reason)
+        run: uv run pytest docs -n auto -rs -q
+      - name: Remind about feature pages a PR's code changes did not touch (warns, never fails)
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: git -c core.quotePath=false diff --name-only --no-renames "origin/${BASE_REF}...HEAD" | uv run python scripts/docs_reminder.py
 
   test-sqlite:
     runs-on: ubuntu-latest

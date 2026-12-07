@@ -14,7 +14,7 @@ from starlette.types import Message
 from bast import Bast
 from bast.errors import BastError, InvalidInput
 from bast.views.cookies import _decode, token_matches  # pyright: ignore[reportPrivateUsage]
-from bast.views.pages import FORM_MEDIA_TYPE, PageDoor
+from bast.views.pages import FORM_MEDIA_TYPE, MAX_FORM_FIELDS, PageDoor, Values
 from tests.support import shop_actions as _shop_actions  # noqa: F401  # registers once, outside any snapshot
 from tests.views.support import browser, built_app, csrf_from
 
@@ -47,20 +47,40 @@ def _request(body: bytes) -> Request:
     return Request(scope, receive)
 
 
-async def test_a_form_that_is_not_utf8_is_not_kept() -> None:
-    door = SimpleNamespace(_settings=SimpleNamespace(views_form_max_bytes=64 * 1024))
-    with pytest.raises(InvalidInput) as raised:
-        await PageDoor._read_form(door, _request(NOT_UTF8_FORM))  # pyright: ignore[reportArgumentType, reportPrivateUsage]
+async def _read_form(body: bytes) -> Values:
+    door = SimpleNamespace(_settings=SimpleNamespace(views_form_max_bytes=1024 * 1024))
+    return await PageDoor._read_form(door, _request(body))  # pyright: ignore[reportArgumentType, reportPrivateUsage]
+
+
+TOO_MANY_FIELDS = "&".join(f"f{n}=1" for n in range(MAX_FORM_FIELDS)).encode() + f"&password={SECRET_WORD}".encode()
+
+
+@pytest.mark.parametrize("body", [NOT_UTF8_FORM, TOO_MANY_FIELDS], ids=["not-utf8", "too-many-fields"])
+async def test_a_form_that_cannot_be_read_is_not_kept(body: bytes) -> None:
+    with pytest.raises(InvalidInput, match="could not be read") as raised:
+        await _read_form(body)
     assert_unchained(raised.value)
     assert SECRET_WORD not in str(raised.value)
     assert SECRET_WORD not in repr(raised.value.__dict__)
 
 
-def test_a_token_that_is_not_base64_is_not_kept() -> None:
+async def test_a_readable_form_still_reads() -> None:
+    assert dict(await _read_form(b"a=1&b=&c=%C3%A9")) == {"a": "1", "b": "", "c": "é"}
+    assert dict(await _read_form(b"")) == {}
+
+
+# Non-ASCII text fails in b64decode with a ValueError (holding the text); a bad length with a binascii.Error.
+@pytest.mark.parametrize("token", [NOT_A_TOKEN, f"{SECRET_WORD}AAA"], ids=["not-ascii", "bad-length"])
+def test_a_token_that_is_not_base64_is_not_kept(token: str) -> None:
     with pytest.raises(ValueError, match="not a token") as raised:
-        _decode(NOT_A_TOKEN)
+        _decode(token)
     assert_unchained(raised.value)
     assert SECRET_WORD not in str(raised.value)
+
+
+def test_a_token_that_is_base64_still_decodes() -> None:
+    assert _decode("") == b""
+    assert _decode("AAAA") == b"\x00\x00\x00"
 
 
 def test_a_token_that_is_not_base64_does_not_match() -> None:

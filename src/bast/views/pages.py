@@ -498,7 +498,9 @@ class PageDoor:
             pairs = parse_qsl(text, keep_blank_values=True, strict_parsing=False, max_num_fields=MAX_FORM_FIELDS)
         except (UnicodeDecodeError, ValueError):
             pass
-        if pairs is None:  # raised outside the `except`, so the exception has no __context__ (the whole form body)
+        # Raised outside the `except`: no __context__ or __cause__ (the whole form body).
+        # tests/views/test_exception_context.py checks it.
+        if pairs is None:
             raise InvalidInput("The form could not be read")
         return Values(pairs)
 

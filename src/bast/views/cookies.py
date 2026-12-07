@@ -156,7 +156,9 @@ def _decode(text: str) -> bytes:
         raw = base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
     except (binascii.Error, ValueError):
         pass
-    if raw is None:  # raised outside the `except`, so the exception has no __context__ (the token text)
+    # Raised outside the `except`: no __context__ or __cause__ (the token text).
+    # tests/views/test_exception_context.py checks it.
+    if raw is None:
         raise ValueError("not a token")
     return raw
 

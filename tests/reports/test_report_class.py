@@ -535,7 +535,7 @@ def test_cache_ttl_is_refused_when_pydantic_s_secret_serializers_are_not_found(m
     from bast.reports import report as report_module
 
     assert report_module._SECRET_SERIALIZERS  # pyright: ignore[reportPrivateUsage]  # found on the pydantic we pin
-    monkeypatch.setattr(report_module, "_SECRET_SERIALIZERS", frozenset())
+    monkeypatch.setattr(report_module, "_SECRET_SERIALIZERS", frozenset[object]())
     for annotation in (Secret[int], int):
         with pytest.raises(ConfigurationError) as caught:
             declare(query=_taking(annotation), cache_ttl=60)

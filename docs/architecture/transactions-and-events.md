@@ -27,11 +27,35 @@ Without the `database` feature there is no session, and no transaction.
 
 ### Writes are noticed, not declared
 
-The session watches what runs. A flush that inserts, updates or deletes, and any write statement
-(including a textual statement that does not start with `SELECT`, `WITH`, `PRAGMA`, `SHOW`, `EXPLAIN` or
-`VALUES`), marks the context as having written. In a read-only context (an action with
-`mutates = False`), such a statement is refused with a `ConfigurationError`. This is how
-`mutates = False` is enforced rather than trusted.
+The session watches what runs. Every statement sent on the context's connection is checked, whatever
+sent it: a model save, `ctx.session.execute(...)`, or the session's own connection
+(`(await ctx.session.connection()).execute(...)` or `.exec_driver_sql(...)`). A write marks the context
+as having written. In a read-only context (an action with `mutates = False`), it is refused with a
+`ConfigurationError` before it runs. This is how `mutates = False` is enforced rather than trusted.
+
+Textual SQL is read fail-safe: only what is recognisably a read counts as one. That is a single
+statement starting with `SELECT`, `WITH`, `VALUES`, `TABLE`, `SHOW`, `EXPLAIN` or a read-only SQLite
+`PRAGMA`, or a savepoint (`SAVEPOINT x`, `RELEASE x`, `ROLLBACK TO x`: how `begin_nested` works), with
+no write word anywhere outside its literals and comments. So `WITH x AS (INSERT ... RETURNING id) SELECT ...`,
+`EXPLAIN ANALYZE DELETE ...`, `SELECT ... INTO`, a row lock (`FOR UPDATE`, `FOR SHARE`) and
+`SELECT 1; CALL p()` are all writes. So is any other transaction control (`COMMIT`, a bare `ROLLBACK`,
+`BEGIN`, `START TRANSACTION`): a read-only context cannot end its own transaction and carry on outside
+it. On PostgreSQL, functions that change the session beyond the transaction or reach outside it
+(`set_config(..., false)`, session advisory locks, `dblink`) count as writes too. The SQL is read with
+the rules of the database it runs on (where its literals, quoted identifiers and comments begin and
+end); a comment nested in a block comment is not read on trust, and counts as a write.
+
+On PostgreSQL the database enforces it too: a read-only context's transaction is a `READ ONLY`
+transaction. That catches what no reading of the SQL can, such as a function that writes
+(`SELECT nextval('s')`, a procedure called from a `SELECT`). PostgreSQL's refusal becomes the same
+`ConfigurationError`. With asyncpg it costs nothing: the transaction begins as `BEGIN READ ONLY`, and a
+REST request's or MCP tool call's caller lookup begins it that way when its action is read-only. (A
+read-only context that joins a transaction already running read-write sends one
+`SET TRANSACTION READ ONLY`. An engine set to `AUTOCOMMIT` has no transaction to make read-only: only
+the statement check applies there.)
+
+A write is noted before it runs, so a context whose write fails (a constraint violation, say) still
+records its audit entry, as `failed`.
 
 ## The request session and the connection
 

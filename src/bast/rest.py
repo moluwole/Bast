@@ -189,7 +189,7 @@ async def handle(route: RestRoute, request: Request, settings: Settings) -> Resp
                 body = await _read_body(route, request, settings)
             if provider is None:  # no database: no request session to open
                 return await _handle(route, request, settings, body)
-            async with provider.request():
+            async with provider.request(read_only=not route.spec.mutates):
                 return await _handle(route, request, settings, body)
         except BastError as exc:
             return error_response(exc, action=route.spec.name)

@@ -197,10 +197,11 @@ class SessionProvider(Protocol):
         one. Otherwise, as without it."""
         ...
 
-    def request(self) -> AbstractAsyncContextManager[None]:
+    def request(self, *, read_only: bool = False) -> AbstractAsyncContextManager[None]:
         """One session for a REST request: the contexts that join it (`scope`'s `join_request`)
         and the audit entries written after them share its one connection. Closed, its
-        connection returned, on exit."""
+        connection returned, on exit. `read_only`: the request's action does not mutate, so the
+        transaction the caller lookup begins for it may be read-only from its start."""
         ...
 
     async def release_request(self) -> None:

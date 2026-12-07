@@ -38,6 +38,8 @@ you which when the app starts.
     "cache"          a cache for your own code and cached action results (keys scoped to the organization),
                      with ETag and Cache-Control on cached REST reads. With CACHE_STORE=redis (the default)
                      it needs REDIS_URL and `pip install 'Bast[cache]'`; CACHE_STORE=memory needs neither.
+    "reports"        report classes (bast.reports.Report): counts, sums and date buckets as rows or chart
+                     series, served like any action. Needs "database".
 """
 
 features: list[str] = []

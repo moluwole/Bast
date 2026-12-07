@@ -261,6 +261,10 @@ SQL Server have no `NULLS LAST`, so Bast sorts on a `CASE WHEN col IS NULL ...` 
 the column cannot serve that sort. On a large table, sort by a column that is not null, or accept
 the scan.
 
+`Query.aggregate()` (grouped counts, sums and day, month and year buckets, used by
+[reports](reports.md)) groups in a subquery and orders its result, nulls last in the same way. That keeps
+MySQL's `only_full_group_by` mode satisfied on every database.
+
 ## Database notes
 
 - **SQL Server needs `READ_COMMITTED_SNAPSHOT ON`.** Without it a read waits for another

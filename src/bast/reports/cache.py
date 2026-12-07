@@ -163,6 +163,8 @@ async def remember(key: str, ttl: int, compute: Callable[[], Awaitable[ReportDat
         if pending is None or pending.get_loop() is not loop:
             break
         if waited >= _MAX_WAITS:  # two computations failed under this caller: no queueing on a third
+            # Deliberately not registered as the key's leader: another call leads it, and this one only
+            # stops waiting. Its result is still stored, so a later caller may find it.
             data = await compute()
             _store_result(key, ttl, data)
             return data

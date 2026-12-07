@@ -8,7 +8,7 @@ from decimal import Decimal
 from typing import Annotated, Any, NewType, TypedDict, cast
 
 import pytest
-from pydantic import BaseModel, Field, RootModel, Secret, SecretBytes, SecretStr
+from pydantic import BaseModel, ConfigDict, Field, RootModel, Secret, SecretBytes, SecretStr
 from pydantic.dataclasses import dataclass as pydantic_dataclass
 
 from bast import Context, Settings, actions
@@ -543,6 +543,20 @@ def test_cache_ttl_is_refused_on_a_parameter_whose_type_cannot_be_checked() -> N
     assert "SalesByMonth" in message and "cache_ttl" in message and "'param'" in message
     assert "could not be checked" in message
     assert "sales_by_month" not in actions.registry
+
+
+def test_an_unbuildable_input_it_cannot_pin_on_a_field_is_not_blamed_on_the_first() -> None:
+    """When pydantic cannot build the input model but every field builds on its own, no field is named."""
+    from bast.reports.report import _unbuildable  # pyright: ignore[reportPrivateUsage]
+
+    class Deferred(BaseModel):
+        model_config = ConfigDict(defer_build=True)
+        first: int
+        second: str
+
+    assert not Deferred.__pydantic_complete__
+    assert _unbuildable(Deferred) is None
+    assert _unbuildable(Pending) == "inner"
 
 
 def test_cache_ttl_is_refused_when_pydantic_s_secret_serializers_are_not_found(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -107,8 +107,9 @@ class Report(Action, abstract=True):
             del registry[spec.name]
             param, why = lossy
             if why == "unchecked":
+                which = f"query parameter {param!r}" if param else "a query parameter (Bast could not tell which)"
                 raise ConfigurationError(
-                    f"Report {cls.__name__} sets cache_ttl, but the type of query parameter {param!r} could not be "
+                    f"Report {cls.__name__} sets cache_ttl, but the type of {which} could not be "
                     "checked (pydantic cannot build it yet: a name not defined, or a model needing model_rebuild()), "
                     "so it may hold a secret or excluded field the cache key cannot hold; define it first or drop cache_ttl"
                 )
@@ -270,10 +271,11 @@ def _make_handle(cls: type[Report], query: Callable[..., Any]) -> Callable[..., 
     return handle
 
 
-def _lossy_input(spec: ActionSpec) -> tuple[str, str] | None:
+def _lossy_input(spec: ActionSpec) -> tuple[str | None, str] | None:
     """The first input a cache key could not tell two callers' values apart by, and why: `"lossy"` if its
     JSON form loses its value (a secret, dumped as asterisks, or a field excluded from dumps or a dataclass
-    `InitVar`, never dumped, anywhere in it), `"unchecked"` if its type cannot be looked at (pydantic cannot build it yet). None if none.
+    `InitVar`, never dumped, anywhere in it), `"unchecked"` if its type cannot be looked at (pydantic cannot
+    build it yet; the input is None when no one parameter can be blamed). None if none.
 
     It reads the input model's resolved core schema, the one the doors validate and the key dumps with,
     so every shape a value may take is seen the way pydantic sees it: models, dataclasses, TypedDicts,
@@ -286,7 +288,7 @@ def _lossy_input(spec: ActionSpec) -> tuple[str, str] | None:
     _collect_definitions(schema, definitions)
     fields = _input_fields(schema, definitions)
     if fields is None:
-        return next(iter(model.model_fields), "?"), "unchecked"
+        return None, "unchecked"
     for name, field in fields.items():
         verdict = _verdict(field, definitions, set())
         if verdict is not None:
@@ -294,15 +296,16 @@ def _lossy_input(spec: ActionSpec) -> tuple[str, str] | None:
     return None
 
 
-def _unbuildable(model: type[BaseModel]) -> str:
-    """The first input of `model` whose type pydantic cannot build on its own (the first input if none is)."""
+def _unbuildable(model: type[BaseModel]) -> str | None:
+    """The first input of `model` whose type pydantic cannot build on its own; None if each builds on its own
+    (then Bast cannot tell which one keeps the model from building, and names none rather than guess)."""
     for name, field in model.model_fields.items():
         try:
             if not TypeAdapter(cast(Any, field.annotation)).pydantic_complete:
                 return name
         except Exception:
             return name
-    return next(iter(model.model_fields), "?")
+    return None
 
 
 _NOT_SCHEMA: Final = frozenset({"metadata", "default", "expected", "config", "ref", "schema_ref"})

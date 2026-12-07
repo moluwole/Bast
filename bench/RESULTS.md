@@ -312,7 +312,8 @@ than **30%** for either app `NOISY` (it still fails, and the line names the spre
 models first, and exits 3 when every failure is a noisy row. Each shard checks its own rows (`check --shard`)
 and on exit 3 measures once more on the same runner, keeping the first attempt as `noisy-attempt.json` in its
 artifact; a regression on steady runs is not retried. A clean run costs nothing more; a retried shard about
-doubles its time (up to about 28 minutes for the longest).
+doubles its time (about 30 minutes for the longest). The cost: on a noisy runner a real regression gets a second
+draw, and only the second counts; but a 12% drop on a runner whose runs move by 37-56% was never resolvable there.
 
 To re-baseline: run bench.yml on the integration branch (`workflow_dispatch`), download the `bench-results` artifact
 of that run (never of a pull request's run, whose numbers come from the pull request's code) and commit its

@@ -80,6 +80,8 @@ jobs:
             echo "::notice::every slower row of this shard is noisy: measuring it once more"
             mv bench-results.json noisy-attempt.json
             ladder
+          elif [ "$status" -ne 0 ]; then
+            echo "::warning::this shard's rows failed the check (exit $status); the ladder job gates on the joined run"
           fi
       - name: Upload the shard's results
         if: always()

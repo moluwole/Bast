@@ -741,3 +741,39 @@ def test_shard_check_of_a_jobs_only_shard_compares_its_jobs(tmp_path: Path) -> N
     now.write_text(json.dumps(current))
     base.write_text(json.dumps(baseline))
     assert report.main(["check", "--shard", str(now), str(base)]) == 1
+
+
+def test_shard_check_of_an_unchanged_jobs_only_shard_passes(tmp_path: Path) -> None:
+    baseline, current = tight(), tight()
+    current["results"] = {}
+    del current["jobs"]["concurrency 4"]
+    now, base = tmp_path / "now.json", tmp_path / "base.json"
+    now.write_text(json.dumps(current))
+    base.write_text(json.dumps(baseline))
+    assert report.main(["check", "--shard", str(now), str(base)]) == 0
+
+
+def test_shard_check_exits_3_and_says_it_retries(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    baseline, current = tight(), tight()
+    del current["results"]["2"]
+    current["results"]["1"]["POST /api/quote"]["bast"]["runs"] = [run(400, 1, 1), run(500, 1, 1), run(700, 1, 1)]
+    now, base = tmp_path / "now.json", tmp_path / "base.json"
+    now.write_text(json.dumps(current))
+    base.write_text(json.dumps(baseline))
+    assert report.main(["check", "--shard", str(now), str(base)]) == 3
+    assert "measuring the shard once more" in capsys.readouterr().out
+    assert report.main(["check", str(now), str(base)]) == 1  # the whole run: rung 2 is missing
+
+
+def test_whole_run_check_of_noisy_rows_does_not_promise_a_retry(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    baseline, current = tight(), tight()
+    current["results"]["1"]["POST /api/quote"]["bast"]["runs"] = [run(400, 1, 1), run(500, 1, 1), run(700, 1, 1)]
+    assert _check(tmp_path, current, baseline) == 3
+    out = capsys.readouterr().out
+    assert "retr" not in out and "noisy runner" in out
+
+
+def test_provisional_baseline_only_warns_on_a_noisy_row(tmp_path: Path) -> None:
+    baseline, current = _provisional(tight()), tight()
+    current["results"]["1"]["POST /api/quote"]["bast"]["runs"] = [run(400, 1, 1), run(500, 1, 1), run(700, 1, 1)]
+    assert _check(tmp_path, current, baseline) == 0

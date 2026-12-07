@@ -211,11 +211,13 @@ On by default. See [Refuse cross-site requests (CSRF)](how-to/csrf.md).
 | `STORAGE_ALLOW_HTTP_ENDPOINT` | `false` | Development only: allow a plain-http S3 endpoint to a host other than this machine, such as `http://s3:8333` in Docker Compose. Needs `DEBUG=true`; with `DEBUG` off the app refuses to start. See [a server in a Compose network](features/storage.md#a-server-in-a-compose-network) |
 | `SPACES_PUBLIC_ENDPOINT` | none | The address S3 links are signed for when a browser reaches the server differently from the app (`http://localhost:8333`). Unset, links use `SPACES_ENDPOINT` |
 | `UPLOAD_MAX_BYTES` | `10485760` | The largest file an upload link may allow (10 MB): the ceiling of `upload_link(max_bytes=...)` |
-| `REQUEST_UPLOAD_MAX_BYTES` | `10485760` | The largest request body on a REST route whose action takes an `Upload`, JSON or multipart, and the largest multipart GraphQL request (10 MB). Over it is `413 too_large`; see [Uploads in actions](features/storage.md#uploads-in-actions) |
+| `REQUEST_MAX_BYTES` | `1048576` | The largest request body on any route but an upload route (1 MiB): REST, GraphQL, `/mcp` and any route a module adds. Over it is `413 too_large`, refused on its `Content-Length` before a byte is read, or the moment a streamed body passes it. Must be above zero (checked at startup) |
+| `REQUEST_UPLOAD_MAX_BYTES` | `10485760` | The largest multipart request body on a REST route whose action takes an `Upload`, and the largest multipart GraphQL request (10 MB). A JSON body keeps `REQUEST_MAX_BYTES`, even on those routes. Over it is `413 too_large`; see [Uploads in actions](features/storage.md#uploads-in-actions). Must be at least `REQUEST_MAX_BYTES` (checked at startup) |
 | `UPLOAD_REFERENCE_LIFETIME` | `86400` | Seconds an upload reference stays valid (24 hours), from `60` to `604800` (7 days); never shorter than its link's own lifetime |
 | `GRAPHQL_MAX_DEPTH` | `10` | Deepest selection nesting a GraphQL query may have |
 | `GRAPHQL_MAX_ROOT_FIELDS` | `20` | Most root fields (aliases and root fragments included) in one GraphQL operation |
 | `GRAPHQL_MAX_RELATION_LOADS` | `2000` | Most relation fields one GraphQL request may resolve (batching does not change the count) |
+| `GRAPHQL_MAX_CONNECTIONS` | `1` | Most database connections one GraphQL request holds at once; root fields and relation loads past it wait their turn. At most `DATABASE_POOL_SIZE` + `DATABASE_MAX_OVERFLOW`; keep it below, or one request can hold every connection |
 | `GRAPHQL_IDE` | follows `DEBUG` | Serve the GraphiQL page at `GET /graphql`. Unset or empty, it follows `DEBUG`; `true` or `false` overrides it. Queries are never served over `GET` either way |
 
 ### Reading settings in your code

@@ -51,6 +51,10 @@ class Invitation(Model):
     token_hash: str = field(unique=True, hidden=True, max_length=64)
     expires_at: datetime
     accepted_at: datetime | None = None
+    invited_by_id: int | None = field(default=None, hidden=True, read_only=True)
+    """The user who sent it, so removing them from the organization cancels it (NULL: sent by an API key or
+    another caller with no user id, or from before the column). A plain column, not a foreign key, as
+    `AuditEntry.actor_id` is: a record of who acted, which never blocks deleting that user."""
 
     class Meta:
         global_model = True

@@ -4,9 +4,9 @@ Real environment variables override `.env`. Every setting is optional: each modu
 
 import json
 import math
-from typing import Annotated, Final, Literal, cast
+from typing import Annotated, Final, Literal, Self, cast
 
-from pydantic import AfterValidator, BeforeValidator, Field, SecretStr, ValidationInfo, field_validator
+from pydantic import AfterValidator, BeforeValidator, Field, SecretStr, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from bast._client import parse_trusted
@@ -153,6 +153,11 @@ class Settings(BaseSettings):
     """Most root fields (aliases and fragments included) in one GraphQL operation; refused before execution."""
     graphql_max_relation_loads: int = 2000
     """Most relation fields one GraphQL request may load; further ones fail with `bad_request`."""
+    graphql_max_connections: int = Field(default=1, ge=1)
+    """Most database connections one GraphQL request holds at once (`GRAPHQL_MAX_CONNECTIONS`): root fields
+    and relation loads past it wait their turn inside the request. At most `database_pool_size` +
+    `database_max_overflow` (refused above it). Keep it below the pool: equal to it, one request can still
+    hold every connection."""
     graphql_ide: Annotated[bool | None, BeforeValidator(_empty_is_unset)] = None
     """Serve GraphiQL at GET /graphql; unset (or empty), it follows `debug`. Read `graphql_ide_enabled`, the
     effective value, rather than this field. Introspection is always on."""
@@ -180,9 +185,14 @@ class Settings(BaseSettings):
     Compose network. Honoured only with `DEBUG=true`: set without it, startup refuses (credentials would travel in the clear)."""
     upload_max_bytes: int = 10 * 1024 * 1024
     """The largest file an upload may be (10 MB)."""
+    request_max_bytes: int = 1024 * 1024
+    """The largest request body on any route but an upload route (1 MiB): over it is 413 `too_large`,
+    refused on its `Content-Length` before a byte is read, or the moment a streamed body passes it.
+    Checked at startup to be above zero (see `bast.body_limit`)."""
     request_upload_max_bytes: int = 10 * 1024 * 1024
-    """The largest request body on a REST route whose action takes an `Upload` (JSON or multipart),
-    and the largest multipart GraphQL request (10 MB); checked at startup to be above zero."""
+    """The largest multipart request body on a REST route whose action takes an `Upload` (a JSON body there keeps `REQUEST_MAX_BYTES`),
+    and the largest multipart GraphQL request (10 MB); checked at startup to be above zero and at least
+    `REQUEST_MAX_BYTES`."""
     upload_reference_lifetime: int = 24 * 60 * 60
     """Seconds an upload reference stays valid (24 h), from 60 to 604800 (7 days); never shorter than its link's own lifetime."""
     cors_allowed_origins: CommaList = []
@@ -225,6 +235,16 @@ class Settings(BaseSettings):
                 "STORAGE_ALLOW_HTTP_ENDPOINT (production S3 endpoints must be https)"
             )
         return value
+
+    @model_validator(mode="after")
+    def _graphql_connections_within_pool(self) -> Self:
+        pool = self.database_pool_size + self.database_max_overflow
+        if self.graphql_max_connections > pool:
+            raise ValueError(
+                f"GRAPHQL_MAX_CONNECTIONS ({self.graphql_max_connections}) is more than the pool holds "
+                f"(DATABASE_POOL_SIZE + DATABASE_MAX_OVERFLOW = {pool}): one GraphQL request could want more connections than the pool has"
+            )
+        return self
 
     @property
     def graphql_ide_enabled(self) -> bool:

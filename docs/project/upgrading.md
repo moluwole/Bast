@@ -26,6 +26,17 @@ for how releases are made and where their notes are.
 
 ## Unreleased
 
+### Audit redaction runs before every audit sink
+
+**Likelihood of impact: low.** A custom audit sink installed through `bast.hooks` now receives
+entries with secret-named keys and hidden fields already redacted. `DatabaseAuditSink` no longer
+redacts by key name itself: it only cleans the inputs to JSON.
+
+An app that builds its own `AuditRecord` and hands it to a sink (including through a fan-out sink
+that forwards to the database sink) now has its inputs stored as given. Redact them yourself, by key
+name and by hidden field, before you hand the record to a sink. Any other app has nothing to do. See
+[Custom audit sinks](../features/audit.md#custom-audit-sinks).
+
 ### `DATABASE_URL` needs `@`, `#` and `?` percent-encoded on server databases
 
 **Likelihood of impact: low.** On PostgreSQL, MySQL, MariaDB and SQL Server, start-up refuses a

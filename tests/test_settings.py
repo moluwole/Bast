@@ -126,6 +126,28 @@ def test_mcp_token_default_ttl_days_out_of_range_is_refused(days: int, monkeypat
         Settings()
 
 
+def test_graphql_max_connections_defaults_to_one(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A GraphQL request holds at most one connection at a time unless `GRAPHQL_MAX_CONNECTIONS` says more."""
+    assert Settings().graphql_max_connections == 1
+    monkeypatch.setenv("GRAPHQL_MAX_CONNECTIONS", "4")
+    assert Settings().graphql_max_connections == 4
+
+
+@pytest.mark.parametrize("value", [0, -1])
+def test_graphql_max_connections_below_one_is_refused(value: int) -> None:
+    with pytest.raises(ValidationError, match="graphql_max_connections"):
+        Settings(graphql_max_connections=value)
+
+
+def test_graphql_max_connections_above_the_pool_is_refused() -> None:
+    """A limit above the pool (`DATABASE_POOL_SIZE` + `DATABASE_MAX_OVERFLOW`) would let one request
+    take every connection again: refused when settings load."""
+    with pytest.raises(ValidationError, match="GRAPHQL_MAX_CONNECTIONS"):
+        Settings(database_pool_size=1, database_max_overflow=1, graphql_max_connections=3)
+    at_pool = Settings(database_pool_size=1, database_max_overflow=1, graphql_max_connections=2)
+    assert at_pool.graphql_max_connections == 2
+
+
 def test_mcp_token_max_per_user(monkeypatch: pytest.MonkeyPatch) -> None:
     """Live personal MCP tokens one user may hold: 25, set by environment."""
     monkeypatch.delenv("MCP_TOKEN_MAX_PER_USER", raising=False)

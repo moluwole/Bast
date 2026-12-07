@@ -5,7 +5,8 @@ loop asks for the next batch (or ends) after the job handled one, that chunk is 
 
 1. the job's transaction is committed (`SessionProvider.commit`; nothing to commit without a
    session provider): everything the job wrote so far, work before the loop included, stays
-   committed if the job later fails;
+   committed if the job later fails; with the `cache` feature, the tags its writes touched are
+   invalidated at once, as after the job's own commit (a failure or a slow store never fails the chunk);
 2. the context's `chunks_committed` goes up by one (the attempt's audit entry carries it), at once,
    so a time limit while the events are dispatched still counts the committed chunk;
 3. the events emitted so far are dispatched and cleared, outside the job's context, exactly as after
@@ -54,7 +55,7 @@ from dataclasses import replace
 from itertools import islice
 from typing import Final
 
-from bast._context import Context, current_context, job_context, outside_context
+from bast._context import Context, current_context, invalidate_committed, job_context, outside_context
 from bast.errors import ConfigurationError, MissingContextError
 from bast.events import dispatch
 from bast.hooks import get_hooks
@@ -233,6 +234,7 @@ class _Loop[T]:
         provider = get_hooks().session
         if provider is not None and ctx.has_session:
             await provider.commit(ctx)
+        await invalidate_committed(ctx)  # never raises: the chunk is committed whatever the cache does
         # Counted as soon as it is committed: a time limit while its events are dispatched still counts it.
         ctx.chunks_committed = (ctx.chunks_committed or 0) + 1
         events = list(ctx.pending_events)

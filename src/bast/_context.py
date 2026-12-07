@@ -252,22 +252,35 @@ async def open_context(
                 yield ctx
     finally:
         _current.reset(token)
-    if ctx.invalidates and hooks.cache is not None:
-        # Committed: whoever wrote reads their own write once this returns. Nothing the cache does may fail what
-        # already committed, nor keep its events from going out: an error is logged, and a deadline or
-        # cancellation arriving meanwhile (a slow store) is absorbed while the invalidation finishes in the
-        # background. Re-raising it would report a committed action as failed, and a job would run it again.
-        invalidating = asyncio.ensure_future(hooks.cache.invalidate_written(ctx.invalidates))
-        try:
-            await asyncio.shield(invalidating)
-        except asyncio.CancelledError:
-            _finishing.add(invalidating)
-            invalidating.add_done_callback(_finished)
-            _logger.warning("The cache was still being invalidated when the caller's deadline passed; the commit stands")
-        except Exception:
-            _logger.exception("Invalidating the cache after a commit failed; the commit stands")
+    await invalidate_committed(ctx)
     if not defer_events:
         await dispatch(ctx.pending_events)
+
+
+async def invalidate_committed(ctx: Context) -> None:
+    """Invalidate the cache tags `ctx`'s committed writes touched (feature `cache`), and forget them: called once
+    the context commits, and by a job's `chunks` loop as each chunk commits, so a later chunk that fails does not
+    leave a committed chunk's entries to live until their TTL.
+
+    Committed: whoever wrote reads their own write once this returns. Nothing the cache does may fail what
+    already committed, nor keep its events from going out: an error is logged, and a deadline or cancellation
+    arriving meanwhile (a slow store) is absorbed while the invalidation finishes in the background. Re-raising
+    it would report a committed action as failed, and a job would run it again."""
+    from bast.hooks import get_hooks  # bast.hooks imports this module
+
+    cache = get_hooks().cache
+    if not ctx.invalidates or cache is None:
+        return
+    written, ctx.invalidates = ctx.invalidates, set()
+    invalidating = asyncio.ensure_future(cache.invalidate_written(written))
+    try:
+        await asyncio.shield(invalidating)
+    except asyncio.CancelledError:
+        _finishing.add(invalidating)
+        invalidating.add_done_callback(_finished)
+        _logger.warning("The cache was still being invalidated when the caller's deadline passed; the commit stands")
+    except Exception:
+        _logger.exception("Invalidating the cache after a commit failed; the commit stands")
 
 
 def context(

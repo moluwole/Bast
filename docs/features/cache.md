@@ -158,7 +158,8 @@ A tag names what an entry depends on. Invalidating the tag makes every entry tha
 With `database` on, the cache watches what each context writes through the ORM. When the context commits,
 the tag of every model it wrote is invalidated: `orders` for `Order`. This covers actions, `bast.context(...)`
 blocks and jobs, and it happens before the context returns, so whoever wrote reads their own write. A
-rollback invalidates nothing.
+rollback invalidates nothing. A job's [`ctx.chunks`](jobs.md) loop commits each chunk, and each chunk's
+writes are invalidated as it commits, so a later chunk that fails leaves no committed write cached.
 
 - A write to a row of a tenant model drops that organization's entries with the tag.
 - A write to a global model, and an ORM bulk `insert`, `update` or `delete` statement (the organizations it

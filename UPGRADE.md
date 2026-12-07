@@ -15,6 +15,37 @@ the [quickstart](docs/quickstart.md) shows.
 
 ## Unreleased
 
+### GraphQL requests hold one database connection at a time
+
+**Likelihood of impact: low.** A GraphQL query's root fields used to run their database work in
+parallel, one connection each, so one query with 20 root fields could take every connection of the
+default 15-connection pool and leave other requests waiting. A new setting, `GRAPHQL_MAX_CONNECTIONS`
+(default `1`), bounds the connections one GraphQL request holds at once; root fields and relation loads
+past it wait their turn inside the request, and none is refused. Two things change:
+
+- **At the default, a query's root fields read one after another.** A query with many root fields takes
+  longer than before when the server is otherwise idle; under load, other requests keep their
+  connections. To get the old parallelism back for such queries, set `GRAPHQL_MAX_CONNECTIONS` higher,
+  but below `DATABASE_POOL_SIZE` + `DATABASE_MAX_OVERFLOW`, so one request cannot hold every connection.
+- **`GRAPHQL_MAX_CONNECTIONS` above `DATABASE_POOL_SIZE` + `DATABASE_MAX_OVERFLOW` is refused when
+  settings load.** Only a value you set yourself can be; the default always fits.
+
+### Audit redaction runs before every audit sink
+
+**Likelihood of impact: low.** Bast now redacts the inputs of an audit entry before the entry
+reaches any audit sink. A custom sink installed through `bast.hooks` now receives entries with
+secret-named keys and hidden fields already redacted. Before, only the database sink redacted by
+key name. In turn, `DatabaseAuditSink` no longer redacts by key name itself: it only cleans the
+inputs to JSON.
+
+Only an app that builds its own `AuditRecord` and hands it to a sink is affected, including
+through a fan-out sink that forwards to the database sink. Its inputs are now stored as given.
+**If you do not do that, there is nothing to do.**
+
+- Redact the inputs yourself, by key name and by hidden field, before you hand the record to a sink.
+
+See [Custom audit sinks](docs/features/audit.md#custom-audit-sinks).
+
 ### Every request body is capped at 1 MiB (`REQUEST_MAX_BYTES`)
 
 **Likelihood of impact: medium.** Before, only REST routes whose action takes an `Upload` and multipart
@@ -122,6 +153,18 @@ A page on an origin listed in `CORS_ALLOWED_ORIGINS` (as an exact origin or a pa
 
 See [Refuse cross-site requests (CSRF)](docs/how-to/csrf.md).
 
+### A schedule entry whose cron can never fire stops startup
+
+**Likelihood of impact: very low.** An entry in `config/schedule.py` whose cron names only days of the
+month that its months never have, such as `0 0 30 2 *` (February 30) or `0 0 31 4,6,9,11 *`, now stops
+the app with a `ConfigurationError` naming the entry. Before, the app started and the entry silently never
+queued anything (`panther scheduler` listed its next fire as `-`). A leap day (`0 0 29 2 *`) is still
+accepted, and so is a cron that restricts both the day of the month and the day of the week, since either
+one matching is enough. **If your app still starts after upgrading, there is nothing to do.**
+
+- If it now refuses to start, fix the entry's cron (for the last day of a month, use the 28th, or one
+  entry per month length), or remove the entry.
+
 ### An action input with an unresolvable forward reference stops startup
 
 **Likelihood of impact: low.** `Bast(...)` now refuses to start, with a `ConfigurationError`, when an
@@ -196,6 +239,24 @@ does not see the difference, so it writes no migration for it.
   restores `AUTOINCREMENT` but not the counter: an id freed before then can be handed out once.
 
 See [Database notes](docs/features/database.md#database-notes).
+
+### Invitations record who sent them
+
+**Likelihood of impact: medium.** Invitations now record the user who sent them, in a new nullable column,
+`invitations.invited_by_id`. Removing a member now also cancels the unaccepted invitations they sent in
+that organization, to any address, as well as those to their own address.
+
+- Run `panther migration:create` and `panther migration:run` **before** you deploy the new code. Every
+  read of the `invitations` table selects the new column, so inviting, accepting and removing members fail
+  until it exists.
+- Invitations sent before the upgrade have no recorded sender, so removing the person who sent them does
+  not cancel them (only those to that person's own address). They expire within seven days. During that
+  time, when you remove an owner or admin you do not trust, check the `invitations` table for unaccepted
+  rows in the organization and delete the ones you did not expect.
+- An invitation sent with an API key records no sender either, and API keys stay when a member is
+  removed. Revoke the keys a removed manager could have used.
+
+See [Members](docs/features/organizations.md#members).
 
 ### Personal MCP tokens are capped per user
 

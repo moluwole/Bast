@@ -159,3 +159,31 @@ def test_next_fire_dst_in_london() -> None:
     assert next_fire(cron, LONDON, utc(2027, 10, 31, 0, 30)) == utc(2027, 11, 1, 1, 30)
     # An hour field of `*` fires on both passes through the repeated hour.
     assert next_fire(Cron.parse("0 * * * *"), LONDON, utc(2027, 10, 31, 0)) == utc(2027, 10, 31, 1)
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "0 0 30 2 *",  # February 30
+        "0 0 30,31 feb *",
+        "0 0 31 2,4,6,9,11 *",  # the months with 30 days or fewer
+        "0 0 31 4 */2",  # a weekday restricted with "*": day and weekday must both match
+    ],
+)
+def test_a_cron_whose_day_no_month_has_can_never_fire(expression: str) -> None:
+    assert not Cron.parse(expression).can_fire
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "* * * * *",
+        "0 0 29 2 *",  # a leap day: every four years
+        "0 0 31 1-12 *",
+        "0 0 */15 2 *",  # 1, 16 and 31: February has the first two
+        "0 0 30 2 1",  # day and weekday both restricted: either matches, so every Monday in February
+        "0 0 31 4,5 *",
+    ],
+)
+def test_a_cron_with_a_day_some_month_has_can_fire(expression: str) -> None:
+    assert Cron.parse(expression).can_fire

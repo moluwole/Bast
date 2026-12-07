@@ -26,6 +26,8 @@ _SEARCH_DAYS: Final = 366
 _MONTHS: Final = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
 _WEEKDAYS: Final = ("sun", "mon", "tue", "wed", "thu", "fri", "sat")
 _TIME: Final = re.compile(r"(\d{2}):(\d{2})")
+_LONGEST: Final = (31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+"""The most days each month has (February 29, in a leap year)."""
 
 
 def _value(text: str, names: tuple[str, ...], offset: int) -> int:
@@ -101,6 +103,17 @@ class Cron:
             any_weekday=weekday.startswith("*"),
             fixed_hour=not hour.startswith("*"),
         )
+
+    @property
+    def can_fire(self) -> bool:
+        """Whether some date matches: False for a day of month that no month it names has, such as
+        "0 0 30 2 *". When day of month and day of week combine with "and" (either starts with `*`),
+        a date some month has is enough, since every date falls on every weekday within 28 years; a
+        leap day can fire. When both are restricted they combine with "or", and the weekday side
+        always matches some date."""
+        if not (self.any_day or self.any_weekday):
+            return True
+        return any(day <= _LONGEST[month - 1] for month in self.months for day in self.days)
 
     def day_matches(self, day: date) -> bool:
         if day.month not in self.months:

@@ -177,7 +177,8 @@ you have paged. A query asks for one more row than the page size to know whether
 
 The pool belongs to the SQLAlchemy engine. It is sized by `DATABASE_POOL_SIZE` (5) plus
 `DATABASE_MAX_OVERFLOW` (10), so at most 15 connections per process. A request that cannot get one waits
-`DATABASE_POOL_TIMEOUT` seconds (30) and then fails. A process uses at most one connection per request, and
+`DATABASE_POOL_TIMEOUT` seconds (30) and then fails. A request holds at most one connection at a time (a
+GraphQL request at most `GRAPHQL_MAX_CONNECTIONS`, which defaults to 1; see below), and
 a worker process has its own pool, so `workers x 15` is the most connections the database sees from the app
 (a job worker and a scheduler have their own pools as well). Set `DATABASE_LOCK_TIMEOUT` so a slow lock
 does not hold a connection for long. See [transactions and events](transactions-and-events.md#isolation-and-locking)
@@ -191,6 +192,14 @@ These bound the shape of a query, not its cost.
 - `GRAPHQL_MAX_RELATION_LOADS` (2000): past it, further relation fields resolve to `null` with an error.
 - `GRAPHQL_MAX_ROOT_FIELDS` (20): an operation with more root fields is refused before anything runs
   ([doors](doors.md#limits)).
+- `GRAPHQL_MAX_CONNECTIONS` (1): the most connections one request holds at once. Query root fields run
+  concurrently, but each root field's database work and each relation batch waits for one of these turns.
+  Without the bound, a query with 20 root fields could check out up to the whole 15-connection pool and
+  leave other requests waiting. At the default, root fields read one after another: a 20-field query
+  makes its round trips (a caller lookup, then the action's own) one field at a time, so it takes longer
+  than with its fields in parallel, and other requests keep their connections. Raising it trades a fairer
+  share of the pool for that one query's latency; it cannot be set above `DATABASE_POOL_SIZE` +
+  `DATABASE_MAX_OVERFLOW`, and should stay below it.
 
 Relation fields are loaded in batches. Within one root field, a relation selected on every item of a
 list is read with one query per level, not one per item. A query splits only when the keys do not fit in

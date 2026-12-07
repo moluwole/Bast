@@ -128,6 +128,8 @@ def dumps(value: object) -> bytes:
     page = _page_json(value)
     if page is not None:
         return page
+    if isinstance(value, BaseModel):  # what `to_jsonable` gives one (a record and a page are not BaseModels)
+        return orjson.dumps(value.model_dump(mode="json"))
     return orjson.dumps(to_jsonable(value))
 
 

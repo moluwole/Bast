@@ -15,10 +15,12 @@ from typing import Any
 import httpx
 import pytest
 from pydantic import SecretStr
+from sqlalchemy import select, update
 from starlette.datastructures import Headers
 
 from bast import Bast, Settings
 from bast import doors as bast_doors
+from bast import hooks as bast_hooks
 from bast._context import ANONYMOUS, Actor, caller_lookup, context, current_context, system
 from bast.actions import ActionSpec
 from bast.actions import registry as action_registry
@@ -441,3 +443,199 @@ async def test_unauthenticated_from_shared_lookup_leaves_no_context(app_all: Bas
         await resolve_caller(spec("list_orders"), headers, app_all.settings)
     with pytest.raises(MissingContextError):
         current_context()
+
+
+# --- a custom step that drops the pending user cannot skip the account check (17tnw2bpq0j) ------
+
+
+class DropsPending:
+    """A custom caller step that rebuilds the caller and loses `pending_user_id` (and its generation)."""
+
+    async def resolve(self, spec: Any, headers: Any, caller: Caller) -> Caller:
+        return Caller(caller.actor, caller.organization_id, credential=caller.credential)
+
+
+async def _sign_out_everywhere(user_id: int) -> None:
+    """Move the user to session generation 1: every access token of generation 0 is signed out."""
+    async with context(actor=SYSTEM, org=None) as ctx:
+        users = User.__table__
+        await ctx.session.execute(update(users).where(users.c.id == user_id).values(session_generation=1))
+
+
+def _with_step_after_auth(monkeypatch: pytest.MonkeyPatch, step: Any) -> None:
+    hooks = get_hooks()
+    names = [type(each).__name__ for each in hooks.callers]
+    at = names.index("AuthStep") + 1
+    monkeypatch.setattr(hooks, "callers", (*hooks.callers[:at], step, *hooks.callers[at:]))
+
+
+@pytest.mark.parametrize("with_header", [False, True])
+async def test_dropping_the_pending_user_still_refuses_an_inactive_account(
+    app_all: Bast, world: World, monkeypatch: pytest.MonkeyPatch, with_header: bool
+) -> None:
+    _with_step_after_auth(monkeypatch, DropsPending())
+    headers = {**bearer(world.inactive_member), **({"X-Organization": str(world.org)} if with_header else {})}
+    with pytest.raises(Unauthenticated):
+        await resolve_caller(spec("list_orders"), Headers(headers), app_all.settings)
+
+
+async def test_dropping_the_pending_user_still_refuses_a_signed_out_token(
+    app_all: Bast, world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The token's session generation is remembered with the user: a token from before a sign-out everywhere
+    is refused even though the step dropped the generation along with the pending user."""
+    await _sign_out_everywhere(world.member)
+    _with_step_after_auth(monkeypatch, DropsPending())
+    for extra in ({}, {"X-Organization": str(world.org)}):
+        headers = Headers({"Authorization": f"Bearer {issue_access_token(world.member, generation=0)}", **extra})
+        with pytest.raises(Unauthenticated):
+            await resolve_caller(spec("list_orders"), headers, app_all.settings)
+    fresh = Headers({"Authorization": f"Bearer {issue_access_token(world.member, generation=1)}"})
+    caller = await resolve_caller(spec("list_orders"), fresh, app_all.settings)
+    assert caller.actor.id == str(world.member)
+
+
+async def test_dropping_the_pending_user_lets_a_usable_account_through(
+    app_all: Bast, world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _with_step_after_auth(monkeypatch, DropsPending())
+    headers = Headers({**bearer(world.member), "X-Organization": str(world.org)})
+    caller = await resolve_caller(spec("list_orders"), headers, app_all.settings)
+    assert (caller.actor.roles, caller.organization_id, caller.pending_user_id) == (frozenset({"owner"}), world.org, None)
+
+
+async def test_a_step_dropping_the_pending_user_after_the_check_costs_no_query(
+    app_all: Bast, world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The organizations step confirmed the account: the fold does not check it again."""
+    hooks = get_hooks()
+    monkeypatch.setattr(hooks, "callers", (*hooks.callers, DropsPending()))
+    headers = Headers({**bearer(world.member), "X-Organization": str(world.org)})
+    with count_caller_queries(app_all.database.engine) as counts:
+        await resolve_caller(spec("list_orders"), headers, app_all.settings)
+    assert counts.caller_statements == 1
+
+
+async def test_a_confirmation_for_another_generation_does_not_count(
+    app_all: Bast, world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A step that swaps the pending generation for the current one and has that confirmed cannot launder
+    the stale token: the fold checks the generation the token carried."""
+
+    class FreshensGeneration:
+        async def resolve(self, spec: Any, headers: Any, caller: Caller) -> Caller:
+            if caller.pending_user_id is None:
+                return caller
+            return Caller(caller.actor, None, pending_user_id=caller.pending_user_id, pending_generation=1)
+
+    await _sign_out_everywhere(world.member)
+    _with_step_after_auth(monkeypatch, FreshensGeneration())
+    headers = Headers({"Authorization": f"Bearer {issue_access_token(world.member, generation=0)}"})
+    with pytest.raises(Unauthenticated):
+        await resolve_caller(spec("list_orders"), headers, app_all.settings)
+
+
+async def test_a_step_that_checks_the_account_itself_costs_one_more_query_and_never_skips_it(
+    app_all: Bast, world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A custom step that drops the pending user after checking the account its own way, without telling the
+    fold (`bast.hooks.user_confirmed`), is checked again: one more query, never a skipped check."""
+
+    class ChecksQuietly(DropsPending):
+        async def resolve(self, spec: Any, headers: Any, caller: Caller) -> Caller:
+            async with lookup("auth.resolve") as ctx:
+                users = User.__table__
+                await ctx.session.execute(select(users.c.is_active).where(users.c.id == caller.pending_user_id))
+            return await super().resolve(spec, headers, caller)
+
+    _with_step_after_auth(monkeypatch, ChecksQuietly())
+    with count_caller_queries(app_all.database.engine) as counts:
+        caller = await resolve_caller(spec("list_orders"), Headers(bearer(world.member)), app_all.settings)
+    assert caller.actor.id == str(world.member)
+    assert (counts.caller_checkouts, counts.caller_statements) == (1, 2)  # its own and the fold's; no header: org step runs none
+
+
+async def test_the_fold_s_record_of_pending_users_ends_with_it(app_all: Bast, world: World) -> None:
+    """Whether the fold returns or a step raises, its record is gone: `user_confirmed` outside a fold is a
+    no-op, and a fold inside a fold keeps its own record."""
+
+    class Raises:
+        async def resolve(self, spec: Any, headers: Any, caller: Caller) -> Caller:
+            raise Unauthenticated("no")
+
+    class Nested:
+        async def resolve(self, spec: Any, headers: Any, caller: Caller) -> Caller:
+            outer = bast_hooks._user_checks.get()  # pyright: ignore[reportPrivateUsage]
+            assert outer is not None and outer.pending
+            inner = await run_caller_steps(spec, headers, [AuthStep(app_all.settings)] + _org_steps())
+            assert inner.pending_user_id is None
+            assert bast_hooks._user_checks.get() is outer  # pyright: ignore[reportPrivateUsage]
+            return caller
+
+    def _org_steps() -> list[Any]:
+        return [step for step in get_hooks().callers if type(step).__name__ == "OrganizationStep"]
+
+    with pytest.raises(Unauthenticated):
+        await run_caller_steps(spec("list_orders"), Headers({}), [Raises()])
+    assert bast_hooks._user_checks.get() is None  # pyright: ignore[reportPrivateUsage]
+    steps = [AuthStep(app_all.settings), Nested(), *_org_steps()]
+    await run_caller_steps(spec("list_orders"), Headers(bearer(world.member)), steps)
+    assert bast_hooks._user_checks.get() is None  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_the_mcp_organization_rules_step_confirms_the_pending_user(app_all: Bast, world: World) -> None:
+    """On the MCP door's replaced steps, `OrganizationRulesStep` checks a pending user itself: the fold sees
+    it and adds no query."""
+    from bast.organizations.request import OrganizationRulesStep
+
+    steps = [AuthStep(app_all.settings), DropsPending(), OrganizationRulesStep(app_all.settings)]
+    steps_kept = [AuthStep(app_all.settings), OrganizationRulesStep(app_all.settings)]
+    headers = Headers({**bearer(world.member), "X-Organization": str(world.org)})
+    with count_caller_queries(app_all.database.engine) as counts:
+        caller = await run_caller_steps(spec("list_orders"), headers, steps_kept)
+    assert (caller.actor.roles, caller.organization_id) == (frozenset({"owner"}), world.org)
+    assert counts.caller_statements == 1
+    inactive = Headers(bearer(world.inactive_member))
+    with pytest.raises(Unauthenticated):
+        await run_caller_steps(spec("list_orders"), inactive, steps)
+
+
+async def test_rest_answers_401_for_a_deactivated_user_behind_a_dropping_step(
+    app_all: Bast, world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _with_step_after_auth(monkeypatch, DropsPending())
+    async with _client(app_all) as client:
+        for extra in ({}, {"X-Organization": str(world.org)}):
+            response = await client.post("/api/me", headers={**bearer(world.inactive_member), **extra})
+            assert response.status_code == 401
+        response = await client.post("/api/me", headers=bearer(10_000_000))  # a deleted (never existing) user
+        assert response.status_code == 401
+
+
+async def test_an_api_key_behind_a_dropping_step_is_unaffected(
+    app_all: Bast, world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _with_step_after_auth(monkeypatch, DropsPending())
+    with count_caller_queries(app_all.database.engine) as counts:
+        caller = await resolve_caller(spec("list_orders"), Headers({"X-API-Key": world.key}), app_all.settings)
+    assert (caller.actor.type, caller.organization_id) == ("api_key", world.org)
+    assert counts.caller_statements == 1
+
+
+async def test_a_pending_user_dropped_inside_a_composite_step_is_still_checked(app_all: Bast, world: World) -> None:
+    """Shadow F1: the MCP door's `PersonalTokenStep` folds the REST steps inside itself. A step dropping the
+    pending user in there never hands it back to the doors' fold, which must still check the token's
+    session generation."""
+    from bast.mcp.tokens import PersonalTokenStep
+    from bast.organizations.request import OrganizationStep
+
+    await _sign_out_everywhere(world.member)
+    settings = app_all.settings
+    inner = [AuthStep(settings), DropsPending(), OrganizationStep(settings)]
+    steps = [PersonalTokenStep(settings, inner=inner)]
+    stale = {"Authorization": f"Bearer {issue_access_token(world.member, generation=0)}"}
+    for extra in ({}, {"X-Organization": str(world.org)}):
+        with pytest.raises(Unauthenticated):
+            await resolve_caller(spec("list_orders"), Headers({**stale, **extra}), settings, steps)
+    fresh = Headers({"Authorization": f"Bearer {issue_access_token(world.member, generation=1)}"})
+    assert (await resolve_caller(spec("list_orders"), fresh, settings, steps)).actor.id == str(world.member)

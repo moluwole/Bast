@@ -1,5 +1,6 @@
 # Written by `panther docker`. What the image build never sees: secrets and credentials, local state,
-# tests and the Docker files themselves. pyproject.toml, uv.lock and migrations/ go in.
+# logs, tests and the Docker and Compose files (compose.override.yaml holds your own settings and keys).
+# pyproject.toml, uv.lock and migrations/ go in. `**/` also matches at the top.
 .env
 .env.*
 **/.env
@@ -9,19 +10,36 @@
 **/__pycache__
 **/*.pyc
 *.db
+**/*.db
 *.db-*
 *.sqlite3
 storage
 tests
 .git
 .envrc
+**/.envrc
 .netrc
+**/.netrc
 .aws
+**/.aws
 .ssh
+**/.ssh
 *.pem
 *.key
 **/*.pem
 **/*.key
+**/.git-credentials
+**/.pypirc
+**/.npmrc
+**/.docker
+**/id_rsa*
+**/id_ed25519*
+**/id_ecdsa*
+**/*.p12
+**/*.pfx
+**/credentials.json
+.claude
+**/*.log
 .gitignore
 .pytest_cache
 .mypy_cache
@@ -30,4 +48,5 @@ tests
 htmlcov
 Dockerfile
 .dockerignore
-compose.yaml
+compose*.y*ml
+docker-compose*.y*ml

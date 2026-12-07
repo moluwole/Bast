@@ -929,6 +929,30 @@ def _project_name() -> str:
     return name if isinstance(name, str) and name else Path.cwd().name
 
 
+def _check_writable(files: dict[str, str], *, force: bool) -> None:
+    """Refuse, before anything is written, every target `panther docker` could not write whole."""
+    paths = [Path(name) for name in files]
+    links = [path.name for path in paths if path.is_symlink()]
+    if links:
+        raise click.ClickException(f"{', '.join(links)}: a symbolic link; remove it first. Nothing was written.")
+    directories = [path.name for path in paths if path.is_dir()]
+    if directories:
+        what = "is a directory; remove it" if len(directories) == 1 else "are directories; remove them"
+        raise click.ClickException(f"{', '.join(directories)} {what} first. Nothing was written.")
+    existing = [path for path in paths if path.exists()]
+    if existing and not force:
+        raise click.ClickException(
+            f"{', '.join(path.name for path in existing)} already exist{'s' if len(existing) == 1 else ''}; nothing "
+            "was written. Pass --force to replace them."
+        )
+    locked = [path.name for path in existing if not os.access(path, os.W_OK)]
+    if locked:
+        verb = "is" if len(locked) == 1 else "are"
+        raise click.ClickException(f"{', '.join(locked)} {verb} not writable; nothing was written.")
+    if len(existing) < len(paths) and not os.access(Path.cwd(), os.W_OK | os.X_OK):
+        raise click.ClickException(f"The directory {Path.cwd()} is not writable; nothing was written.")
+
+
 def _extras_advice(features: tuple[str, ...], database: "Database") -> None:
     """Say which Bast extras pyproject.toml lacks for the features, as the `uv add` line that adds them; the
     line also gives the git source when pyproject.toml has none (Bast on PyPI is the old 1.x)."""
@@ -978,7 +1002,7 @@ def docker(database: str | None, force: bool) -> None:
     Run it in the project's root. It never changes pyproject.toml: it prints the `uv add` line when the
     features need Bast extras the project does not ask for, and `uv lock` when there is no uv.lock."""
     from bast.config import find_features
-    from bast.docker import render, storage_disk_snippet
+    from bast.docker import render, schedule_is_empty, storage_disk_snippet
 
     try:
         found = find_features()
@@ -993,25 +1017,31 @@ def docker(database: str | None, force: bool) -> None:
     features = found
     chosen = _compose_database(features, database)
     has_storage_config = Path("config/storage.py").is_file()
+    schedule = Path("config/schedule.py")
+    has_schedule = schedule.is_file()
+    try:  # read as text: importing it would import the app's actions
+        empty_schedule = "jobs" in features and has_schedule and schedule_is_empty(schedule.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError):
+        empty_schedule = False  # unreadable here: keep the scheduler, which reports its own error
     files = render(
         features,
         database=chosen,
-        has_schedule=Path("config/schedule.py").is_file(),
+        has_schedule=has_schedule and not empty_schedule,
         has_storage_config=has_storage_config,
         project=_project_name(),
     )
-    links = [name for name in files if Path(name).is_symlink()]
-    if links:
-        raise click.ClickException(f"{', '.join(links)}: a symbolic link; remove it first. Nothing was written.")
-    existing = [name for name in files if Path(name).exists()]
-    if existing and not force:
-        raise click.ClickException(
-            f"{', '.join(existing)} already exist{'s' if len(existing) == 1 else ''}; nothing was written. "
-            "Pass --force to replace them."
-        )
+    _check_writable(files, force=force)
     for name, text in files.items():
-        Path(name).write_text(text, encoding="utf-8")
+        try:
+            Path(name).write_text(text, encoding="utf-8")
+        except OSError as exc:  # checked above; this is a race or a full disk
+            raise click.ClickException(f"Writing {name} failed: {exc.strerror or type(exc).__name__}") from exc
     click.echo(f"Wrote {', '.join(files)}")
+    if empty_schedule:
+        click.echo(
+            "config/schedule.py has no entries, so compose.yaml has no scheduler (it would exit at start). "
+            "Add entries, then run `panther docker --force`."
+        )
     if "storage" in features and has_storage_config:
         click.echo(
             "config/storage.py exists, so compose.yaml sets no STORAGE_DISK or SPACES_* settings; it gives the app "

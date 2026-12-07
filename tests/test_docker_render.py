@@ -1,5 +1,6 @@
 """`panther docker` writes a Dockerfile, a .dockerignore and a compose.yaml that match the app's features."""
 
+import os
 import re
 import sys
 from collections.abc import Iterator
@@ -11,7 +12,7 @@ import yaml
 from click.testing import CliRunner
 
 from bast.cli import main
-from bast.docker import _INCLUDED_EXTRAS, missing_extras, render, required_extras, storage_disk_snippet  # pyright: ignore[reportPrivateUsage]
+from bast.docker import _INCLUDED_EXTRAS, missing_extras, render, required_extras, schedule_is_empty, storage_disk_snippet  # pyright: ignore[reportPrivateUsage]
 from bast.errors import ConfigurationError
 from bast.settings import Settings
 from bast.storage.disks import build_disks
@@ -80,10 +81,13 @@ def test_dockerfile_is_multistage_non_root_and_pinned() -> None:
     final = stages[-1]
     assert any(re.fullmatch(r"USER 10001(:10001)?", line) for line in final)
     healthcheck = next(line for line in final if line.startswith("HEALTHCHECK"))
-    assert '["panther", "health"]' in healthcheck
+    # The light entry point, not `panther health`, which loads the whole CLI first.
+    assert healthcheck.endswith('CMD ["python", "-m", "bast.health"]')
     assert "--timeout=5s" in healthcheck
     assert "--start-period=" in healthcheck
-    assert 'CMD ["panther", "run", "--host", "0.0.0.0", "--port", "8000"]' in final
+    assert "--start-interval=1s" in healthcheck
+    # No --port: `panther run` listens on PORT when a platform sets it, where the health check looks.
+    assert 'CMD ["panther", "run", "--host", "0.0.0.0"]' in final
     assert "EXPOSE 8000" in final
     assert "uv sync --locked --no-dev" in dockerfile
     assert not any("uv" in source for line in final for source in re.findall(r"--from=(\S+)", line))
@@ -104,14 +108,27 @@ def test_dockerfile_installs_dependencies_before_copying_the_project() -> None:
 
 def test_dockerfile_runs_with_the_virtualenv_on_path() -> None:
     final = "\n".join(_stages(_files()["Dockerfile"])[-1])
-    assert 'PATH="/app/.venv/bin:$PATH"' in final
+    assert 'PATH="/opt/venv/bin:$PATH"' in final
     assert "PYTHONDONTWRITEBYTECODE=1" in final
     assert "PYTHONUNBUFFERED=1" in final
 
 
+def test_dockerfile_copies_the_virtualenv_and_the_code_in_separate_layers() -> None:
+    """A code-only change re-ships only the small code layer: the virtualenv's layer comes first and stays."""
+    build, final = _stages(_files()["Dockerfile"])[-2:]
+    assert "UV_PROJECT_ENVIRONMENT=/opt/venv" in "\n".join(build)
+    copies = [line for line in final if line.startswith("COPY --from=build")]
+    assert copies == ["COPY --from=build /opt/venv /opt/venv", "COPY --from=build /app /app"]
+    # Nothing runs after the code is copied, so a code change makes exactly one new layer.
+    after = final[final.index(copies[-1]) + 1 :]
+    assert not [line for line in after if line.startswith(("RUN", "COPY", "ADD"))]
+    storage = next(line for line in final if "/app/storage" in line)
+    assert final.index(storage) < final.index(copies[0])
+
+
 def test_dockerignore_keeps_env_out() -> None:
     lines = _files()[".dockerignore"].splitlines()
-    for pattern in (".env", ".env.*", "!.env.example", ".venv", ".git", "*.db", "tests", "Dockerfile", "compose.yaml"):
+    for pattern in (".env", ".env.*", "!.env.example", ".venv", ".git", "*.db", "tests", "Dockerfile", "compose*.y*ml"):
         assert pattern in lines, pattern
     assert lines.index("!.env.example") > lines.index(".env.*")
     assert "uv.lock" not in lines
@@ -123,6 +140,22 @@ def test_dockerignore_keeps_credentials_out() -> None:
     lines = _files()[".dockerignore"].splitlines()
     for pattern in (".envrc", ".netrc", ".aws", ".ssh", "*.pem", "*.key", "**/*.pem", "**/*.key"):
         assert pattern in lines, pattern
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        # Compose files: compose.override.yaml is where the docs send a developer's own settings and keys.
+        "compose*.y*ml", "docker-compose*.y*ml",
+        # Credential files, at the top and nested.
+        "**/.git-credentials", "**/.pypirc", "**/.npmrc", "**/.docker", "**/id_rsa*", "**/id_ed25519*", "**/id_ecdsa*",
+        "**/*.p12", "**/*.pfx", "**/credentials.json", "**/.netrc", "**/.envrc", "**/.aws", "**/.ssh", "**/*.db",
+        # Tool state and logs.
+        ".claude", "**/*.log",
+    ],
+)  # fmt: skip
+def test_dockerignore_keeps_compose_files_credentials_and_logs_out(pattern: str) -> None:
+    assert pattern in _files()[".dockerignore"].splitlines()
 
 
 # compose.yaml
@@ -178,8 +211,9 @@ def test_compose_jobs() -> None:
     assert worker["command"][:2] == ["panther", "worker"]
     heartbeat = worker["command"][worker["command"].index("--heartbeat") + 1]
     test = worker["healthcheck"]["test"]
-    assert test[:4] == ["CMD", "panther", "health", "--heartbeat"]
-    assert test[4] == heartbeat
+    assert test[:5] == ["CMD", "python", "-m", "bast.health", "--heartbeat"]
+    assert test[5] == heartbeat
+    assert worker["healthcheck"]["start_interval"] == "1s"
     assert worker["depends_on"]["redis"]["condition"] == "service_healthy"
     for service in (services["app"], worker):
         assert service["environment"]["QUEUE_DRIVER"] == "redis"
@@ -194,7 +228,9 @@ def test_compose_scheduler_only_with_a_schedule() -> None:
     scheduler = services["scheduler"]
     assert scheduler["command"][:2] == ["panther", "scheduler"]
     heartbeat = scheduler["command"][scheduler["command"].index("--heartbeat") + 1]
-    assert scheduler["healthcheck"]["test"][4] == heartbeat
+    assert scheduler["healthcheck"]["test"][:5] == ["CMD", "python", "-m", "bast.health", "--heartbeat"]
+    assert scheduler["healthcheck"]["test"][5] == heartbeat
+    assert scheduler["healthcheck"]["start_interval"] == "1s"
     worker = services["worker"]["command"]
     assert heartbeat != worker[worker.index("--heartbeat") + 1]  # each its own file
     assert "scheduler" not in _services("jobs", has_schedule=False)
@@ -269,6 +305,20 @@ def test_compose_services_from_the_app_image_share_one_environment() -> None:
     assert all(services[name]["pull_policy"] == "never" for name in own if name != "app")
     environments = [services[name]["environment"] for name in own]
     assert all(environment == environments[0] for environment in environments)
+
+
+def test_compose_app_keeps_the_image_healthcheck() -> None:
+    """The app's check (and its 1 s start interval) is the image's HEALTHCHECK; compose.yaml does not repeat it."""
+    assert "healthcheck" not in _services()["app"]
+
+
+def test_compose_services_from_the_app_image_are_hardened() -> None:
+    services = _services("database", "jobs", has_schedule=True)
+    for name in ("app", "migrate", "worker", "scheduler"):
+        assert services[name]["security_opt"] == ["no-new-privileges:true"], name
+        assert services[name]["cap_drop"] == ["ALL"], name
+    for name in ("db", "redis"):  # their images need their own capabilities (to change user at start)
+        assert "cap_drop" not in services[name], name
 
 
 def test_compose_one_shot_services_have_no_web_healthcheck() -> None:
@@ -369,6 +419,43 @@ def test_included_extras_match_the_pyproject() -> None:
 )
 def test_missing_extras(dependency: str, needed: set[str], missing: set[str]) -> None:
     assert missing_extras(PYPROJECT.format(dependency=dependency), needed) == missing
+
+
+SCHEDULE = """from bast import Schedule, every_minutes
+
+from actions.ping import Ping
+
+schedule = [Schedule("ping", Ping, every_minutes(1))]
+"""
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "schedule = []\n",
+        "schedule: list[object] = []\n",
+        "schedule = ()\n",
+        "from bast import Schedule\n\n# nothing yet\n",
+        "",
+    ],
+)
+def test_a_schedule_without_entries(source: str) -> None:
+    assert schedule_is_empty(source)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        SCHEDULE,
+        "schedule = []\nschedule.append(make())\n",
+        "schedule = []\nschedule += more\n",
+        "from elsewhere import schedule\n",
+        "schedule = build()\n",
+        "schedule = [\n",  # not Python: `panther docker` cannot tell, so it keeps the scheduler
+    ],
+)
+def test_a_schedule_with_entries_or_that_cannot_be_told(source: str) -> None:
+    assert not schedule_is_empty(source)
 
 
 # The command
@@ -552,7 +639,7 @@ def test_docker_prints_uv_lock_without_a_lock_file(tmp_path: Path, monkeypatch: 
 
 def test_docker_reads_the_schedule_and_storage_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     root = _project(tmp_path, monkeypatch, ["jobs", "storage"], dependency="Bast[jobs,s3]")
-    (root / "config" / "schedule.py").write_text("schedule = []\n")
+    (root / "config" / "schedule.py").write_text(SCHEDULE)
     (root / "config" / "storage.py").write_text("disks = {}\n")
     result = runner.invoke(main, ["docker"])
     assert result.exit_code == 0, result.output
@@ -625,3 +712,56 @@ def test_docker_storage_without_config_prints_no_disk_snippet(tmp_path: Path, mo
     result = runner.invoke(main, ["docker"])
     assert result.exit_code == 0, result.output
     assert '"driver": "s3"' not in result.output
+
+
+def test_docker_leaves_out_the_scheduler_while_the_schedule_is_empty(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = _project(tmp_path, monkeypatch, ["jobs"], dependency="Bast[jobs]")
+    (root / "config" / "schedule.py").write_text("schedule = []\n")
+    result = runner.invoke(main, ["docker"])
+    assert result.exit_code == 0, result.output
+    assert "scheduler" not in yaml.safe_load((root / "compose.yaml").read_text())["services"]
+    assert "config/schedule.py has no entries" in result.output
+    (root / "config" / "schedule.py").write_text(SCHEDULE)
+    again = runner.invoke(main, ["docker", "--force"])
+    assert "scheduler" in yaml.safe_load((root / "compose.yaml").read_text())["services"]
+    assert "has no entries" not in again.output
+
+
+POSIX_NOT_ROOT = pytest.mark.skipif(
+    sys.platform == "win32" or os.geteuid() == 0, reason="needs POSIX permissions, which root bypasses"
+)
+
+
+def test_docker_force_refuses_a_directory_in_place_of_a_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = _project(tmp_path, monkeypatch, [])
+    (root / "compose.yaml").mkdir()
+    result = runner.invoke(main, ["docker", "--force"])
+    assert result.exit_code == 1
+    assert result.output == "Error: compose.yaml is a directory; remove it first. Nothing was written.\n"
+    assert not (root / "Dockerfile").exists() and not (root / ".dockerignore").exists()
+
+
+@POSIX_NOT_ROOT
+def test_docker_force_in_a_read_only_directory_writes_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = _project(tmp_path, monkeypatch, [])
+    (root / "Dockerfile").write_text("# mine\n")
+    root.chmod(0o555)
+    try:
+        result = runner.invoke(main, ["docker", "--force"])
+    finally:
+        root.chmod(0o755)
+    assert result.exit_code == 1
+    assert result.output == f"Error: The directory {Path.cwd()} is not writable; nothing was written.\n"
+    assert (root / "Dockerfile").read_text() == "# mine\n"
+    assert not (root / "compose.yaml").exists()
+
+
+@POSIX_NOT_ROOT
+def test_docker_force_over_a_read_only_file_writes_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = _project(tmp_path, monkeypatch, [])
+    (root / "compose.yaml").write_text("services: {}\n")
+    (root / "compose.yaml").chmod(0o444)
+    result = runner.invoke(main, ["docker", "--force"])
+    assert result.exit_code == 1
+    assert result.output == "Error: compose.yaml is not writable; nothing was written.\n"
+    assert not (root / "Dockerfile").exists()

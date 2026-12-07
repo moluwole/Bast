@@ -9,12 +9,18 @@
 # read here only to fill in ${...}, never passed to the containers whole.
 # Images are pinned by digest; `scripts/docker-digests` in the Bast repository refreshes them.
 # Settings of your own (STORAGE_DISK, MAIL_*, ...) go in compose.override.yaml, which Compose merges in
-# and `panther docker --force` never touches.
+# and `panther docker --force` never touches (and the image build never sees).
+# A failing health check marks a container unhealthy; Compose does not restart it for that.
 
 # The app's image and settings, shared by every service that runs it. `app` builds the image; the
 # others run the same one (start them with `docker compose up`, which builds it first).
 x-app: &app
 {{image}}
+  # Hardening: no process gains privileges (setuid), and the app needs no Linux capabilities.
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
   environment:
 {{environment}}
 

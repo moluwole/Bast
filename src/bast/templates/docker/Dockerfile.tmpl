@@ -7,7 +7,7 @@
 # Settings come from the environment at run time (APP_KEY, DATABASE_URL, ...): .env is never copied in.
 # Base images are pinned by digest; `scripts/docker-digests` in the Bast repository refreshes them.
 
-# Build: resolve and install the locked dependencies into /app/.venv.
+# Build: resolve and install the locked dependencies into /opt/venv, outside the code in /app.
 FROM python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7 AS build
 COPY --from=ghcr.io/astral-sh/uv:0.13.13@sha256:b22461f453ec935bce4a4c3f81f6a0b108868936a28d19ba268187a561bb27af /uv /usr/local/bin/uv
 # git: Bast is a git dependency (see [tool.uv.sources] in pyproject.toml).
@@ -17,7 +17,7 @@ RUN apt-get update \
 ENV UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy \
     UV_PYTHON_DOWNLOADS=0 \
-    UV_PROJECT_ENVIRONMENT=/app/.venv
+    UV_PROJECT_ENVIRONMENT=/opt/venv
 WORKDIR /app
 # The dependencies first, in their own layer: it is rebuilt only when uv.lock or pyproject.toml changes.
 RUN --mount=type=cache,target=/root/.cache/uv \
@@ -32,14 +32,18 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 FROM python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PATH="/app/.venv/bin:$PATH"
+    PATH="/opt/venv/bin:$PATH"
 RUN groupadd --system --gid 10001 app \
     && useradd --system --uid 10001 --gid 10001 --home-dir /app --no-create-home --shell /usr/sbin/nologin app
 WORKDIR /app
 # The code stays owned by root, so the app cannot change it; storage/ (the local disk) is its to write.
-COPY --from=build /app /app
 RUN mkdir -p /app/storage && chown 10001:10001 /app/storage
+# The virtualenv, then the code, each in its own layer: a change to the code alone ships only the code.
+COPY --from=build /opt/venv /opt/venv
+COPY --from=build /app /app
 USER 10001:10001
+# `panther run` listens on PORT when the platform sets one (8000 otherwise); the health check asks there.
 EXPOSE 8000
-HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 CMD ["panther", "health"]
-CMD ["panther", "run", "--host", "0.0.0.0", "--port", "8000"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --start-interval=1s --retries=3 \
+    CMD ["python", "-m", "bast.health"]
+CMD ["panther", "run", "--host", "0.0.0.0"]

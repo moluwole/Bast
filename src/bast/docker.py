@@ -13,10 +13,14 @@ With a `config/storage.py`, compose.yaml sets no STORAGE_DISK or SPACES_* settin
 S3 server's address and development credentials as `DEV_S3_*` variables instead, which the disk from
 `storage_disk_snippet` reads (and without which it is not defined, so the app starts anywhere else).
 
+`schedule_is_empty` reads `config/schedule.py` as text (never importing the app's actions) to tell when
+it has no entries, so the scheduler would exit at start.
+
 `required_extras` and `missing_extras` say which Bast extras the features need and which of them the
 project's `pyproject.toml` does not ask for yet.
 """
 
+import ast
 import re
 import tomllib
 from importlib import resources
@@ -287,3 +291,41 @@ def storage_disk_snippet() -> str:
             "    }",
         ]
     )
+
+
+def schedule_is_empty(source: str) -> bool:
+    """Whether the text of a `config/schedule.py` surely has no entries, read without running it: the name
+    `schedule` never appears, or appears once, set to an empty list or tuple. Anything else (entries, a
+    list built some other way, text that is not Python) is taken as having entries."""
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return False
+    mentions = [node for node in ast.walk(tree) if isinstance(node, ast.Name) and node.id == "schedule"]
+    imported = [
+        alias
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Import | ast.ImportFrom)
+        for alias in node.names
+        if (alias.asname or alias.name) == "schedule"
+    ]
+    defined = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) and node.name == "schedule"
+    ]
+    if imported or defined:
+        return False
+    if not mentions:
+        return True
+    if len(mentions) > 1:
+        return False
+    for statement in tree.body:
+        if isinstance(statement, ast.Assign) and statement.targets == [mentions[0]]:
+            value = statement.value
+        elif isinstance(statement, ast.AnnAssign) and statement.target is mentions[0]:
+            value = statement.value
+        else:
+            continue
+        return isinstance(value, ast.List | ast.Tuple) and not value.elts
+    return False

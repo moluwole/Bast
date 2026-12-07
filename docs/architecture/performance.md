@@ -26,7 +26,7 @@ checks that both apps return the same status and body and leave the same rows be
 | 6 | + jobs | the same, and the approve also queues a `notify_customer` job |
 
 The code is in [`bench/ladder`](https://github.com/moluwole/Bast/tree/main/bench/ladder). The run command
-is `python -m bench.ladder.run --runs 3 --duration 15 --connections 64` (it needs Docker). `--rungs 6` runs rung 6 alone and `--jobs N` sets how many approve requests fill the queue for each job measurement (10 000 by default); the jobs queued are the 2xx subset, about 0.3% fewer.
+is `python -m bench.ladder.run --runs 3 --duration 15 --connections 64` (it needs Docker). `--rungs 6` runs rung 6 alone and `--jobs N` sets how many approve requests fill the queue for each job measurement (10 000 by default); the jobs queued are the 2xx subset, about 0.3% fewer. `--job-concurrency 1` or `4` measures rung 6's jobs at one worker concurrency, and `--jobs-only` (with `--rungs 6`) leaves out its requests; CI uses them to run rung 6 as two shards, and `python -m bench.ladder.report merge` joins the shards' JSON into one run.
 
 ### Conditions
 
@@ -103,7 +103,9 @@ How to read it:
 - **Single laptop VM, indicative.** The numbers were not measured on a CI runner or on production hardware.
 
 The CI job `bench.yml` compares each pull request that touches `src/bast/**` or `bench/**` with
-`bench/ladder/baseline.json`, a run of the same job on a GitHub runner. It gates on Bast relative to
+`bench/ladder/baseline.json`, a run of the same job on GitHub runners. The ladder runs there as four shards
+on separate runners at the same time (rungs 1-3, rungs 4-5, and rung 6 split by worker concurrency), joined
+into one result before the check; each ratio is still measured within one runner. It gates on Bast relative to
 FastAPI in the same run: it fails when Bast's requests per second divided by FastAPI's (or, at rung 6,
 Bast's jobs per second divided by Celery's) falls more than 12% below the baseline's ratio. Absolute
 numbers are not gated, because hosted runners land on different CPU models that move them by up to 2.3x;

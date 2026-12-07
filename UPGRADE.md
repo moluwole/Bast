@@ -15,6 +15,43 @@ the [quickstart](docs/quickstart.md) shows.
 
 ## Unreleased
 
+### Secret job inputs are sealed in the queue
+
+**Likelihood of impact: medium if a job takes a hidden field or a `SecretStr`, none otherwise.** A job's
+secret inputs (a hidden field of its models, or a `SecretStr`, `SecretBytes` or `Secret[...]`, wherever
+it is passed) used to sit in clear in the queue, in Redis. They are now encrypted into a signed
+`sealed` field of the job, and `inputs` holds `"[redacted]"` in their place. A job with no secret is
+stored exactly as before. See [secret inputs](docs/features/jobs.md#secret-inputs).
+
+- **A `SecretStr` job input now reaches `handle` as its real value.** Before, it arrived as
+  `"**********"`. That was a bug: if a job worked around it, remove the workaround.
+- **Queuing such a job needs `APP_KEY`.** Without a usable one it raises `ConfigurationError` and
+  nothing is queued. Without one, a schedule entry with secret inputs is refused at start-up.
+- **A plain `str` is still stored in clear.** Type a secret parameter as `SecretStr`.
+- **A secret input below a serializer of your own is refused.** A `SecretStr`, `SecretBytes` or
+  `Secret[...]` job input, or a model with a hidden field, under a `field_serializer`,
+  `PlainSerializer`, `WrapSerializer` or `model_serializer` could be stored in clear, so `dispatch`
+  refuses the job with `InvalidInput` naming the field. Remove the serializer from the job's input
+  type and reveal the secret in `handle`.
+- **Some untyped inputs are refused too.** In an `Any` or `dict[str, Any]` input, `dispatch` refuses
+  (`InvalidInput`: "a secret input in this shape cannot be queued") a secret or a hidden-field model
+  below a serializer of your own, a generator, and an enum member whose value is or holds a model or
+  a secret. Pass a list, dict or tuple, or type the field.
+- **An optional secret left out needs nothing.** A secret whose value is `None` is not encrypted, and
+  needs no `APP_KEY`.
+- **`JobsFake.queued()` shows `"[redacted]"` for a secret input.** A test that read a hidden field's
+  value from `queued()` now sees the placeholder. `JobsFake.assert_queued` still matches on the real
+  value: it opens the sealed inputs with the test app's `APP_KEY`.
+- **Upgrade workers before, or together with, the processes that queue jobs.** An old worker does not
+  know the `sealed` field. It parks a job with sealed inputs as `EnvelopeRejected` and never runs it
+  with `"[redacted]"`. `panther jobs:retry` refuses a job parked as `EnvelopeRejected`. After the
+  upgrade, review it with `panther jobs:reseal JOB_ID`: the Redis driver keeps the envelope as it was
+  queued, so the command can read it, and it queues the job again once you confirm.
+- **Jobs already queued keep their inputs in clear.** A job queued before the upgrade is not sealed
+  afterwards: its inputs stay as they were until it runs. Let the queue drain, or delete and queue
+  those jobs again.
+- **Audit entries** now show `"[redacted]"` for a `SecretStr` input too.
+
 ### GraphQL requests hold one database connection at a time
 
 **Likelihood of impact: low.** A GraphQL query's root fields used to run their database work in

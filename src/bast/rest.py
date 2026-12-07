@@ -335,10 +335,14 @@ def _read_input(route: RestRoute, request: Request, record_id: int | None, recei
 def _json_object(body: bytes) -> dict[str, Any]:
     if not body.strip():
         return {}
+    parsed: object = None
+    invalid = False
     try:
-        parsed: object = orjson.loads(body)
+        parsed = orjson.loads(body)
     except orjson.JSONDecodeError:
-        raise InvalidInput("The request body is not valid JSON") from None
+        invalid = True
+    if invalid:  # raised outside the `except`, so the exception has no __context__ (the body)
+        raise InvalidInput("The request body is not valid JSON")
     if not isinstance(parsed, dict):
         raise InvalidInput("The request body must be a JSON object")
     return cast(dict[str, Any], parsed)

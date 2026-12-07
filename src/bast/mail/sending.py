@@ -172,6 +172,8 @@ def _prepared(
     feature is off or the mailer is unknown, `InvalidInput` when the message cannot be built. The one place
     `send` and `check` validate, so they cannot drift."""
     mailers = _installed()
+    message: Message | None = None
+    problem = ""
     try:
         message = Message(
             to=(to,) if isinstance(to, str) else tuple(to),
@@ -187,7 +189,9 @@ def _prepared(
             tags=tags or {},
         )
     except ValueError as error:
-        raise InvalidInput(str(error)) from None
+        problem = str(error)
+    if message is None:  # raised outside the `except`, so the exception has no __context__ (the message)
+        raise InvalidInput(problem)
     chosen = mailers.get(mailer)  # ConfigurationError for an unknown mailer, now rather than after the commit
     return Outgoing(message, chosen.name)
 

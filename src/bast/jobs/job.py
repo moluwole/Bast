@@ -197,12 +197,15 @@ def _prepare(
         raise ConfigurationError(f"{spec.name} is not available in this app")
     if spec.upload_params:
         inputs = _stored_uploads(spec, inputs)
+    validated: BaseModel | None = None
+    details: list[Any] = []
     try:
         # The stored form of an upload is allowed here, as in the worker (`bast.uploads.upload.JOB_CONTEXT`).
         validated = spec.input_model.model_validate(inputs, context={JOB_CONTEXT: True} if spec.upload_params else None)
     except ValidationError as exc:
         details = exc.errors(include_url=False, include_context=False, include_input=False)
-        raise InvalidInput(details=details) from None
+    if validated is None:  # raised outside the `except`, so the exception has no __context__ (the input values)
+        raise InvalidInput(details=details)
     full, public = envelope_inputs(spec, validated)  # InvalidInput for secret inputs that cannot be queued
     size = len(json.dumps(full, separators=(",", ":"), ensure_ascii=False).encode())
     own = job.payload_max_bytes

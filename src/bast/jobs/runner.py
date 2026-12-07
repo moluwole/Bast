@@ -122,11 +122,15 @@ async def run_one(
         if await _failed(driver, spec, envelope, exc):
             await _audit(spec, envelope, "failed", type(exc).__name__)
         return None
+    inputs: dict[str, Any] = {}
+    refused = False
     try:
         inputs = _inputs_of(envelope)
         # The one place besides `run_action(via="job")` that allows an upload's stored form.
         spec.input_model.model_validate(inputs, context={JOB_CONTEXT: True})
     except (ValueError, ValidationError):  # sealed inputs that do not open, or inputs that no longer validate
+        refused = True
+    if refused:  # parked outside the `except`: a failure here must not carry the inputs as its __context__
         await _park_audited(driver, spec, envelope, "failed", InvalidInput.__name__)
         return None
 

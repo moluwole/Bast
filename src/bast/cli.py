@@ -1572,7 +1572,9 @@ def _run_queue_command(app: Bast, spec: str, work: Awaitable[Any], what: str) ->
     except click.ClickException:
         raise
     except Exception as exc:
-        raise _queue_failure(exc, spec, what) from None
+        failure = _queue_failure(exc, spec, what)
+    # raised outside the `except`, so the exception has no __context__ (the Redis URL)
+    raise failure
 
 
 async def _check_queue() -> None:
@@ -1655,10 +1657,11 @@ def _stop_on_signals(stop: asyncio.Event, message: str) -> None:
 async def _check_redis() -> None:
     try:
         await _check_queue()
+        return
     except Exception as exc:
-        raise click.ClickException(
-            f"Could not reach Redis: {type(exc).__name__} (details withheld: they may contain the Redis URL)"
-        ) from None
+        kind = type(exc).__name__
+    # raised outside the `except`, so the exception has no __context__ (the Redis URL)
+    raise click.ClickException(f"Could not reach Redis: {kind} (details withheld: they may contain the Redis URL)")
 
 
 async def _reached_redis(stop: asyncio.Event) -> bool:
@@ -2031,7 +2034,14 @@ def _old_keys(from_stdin: bool, *, mail: bool, inputs: bool) -> tuple[tuple[byte
 
     what = "This job's sealed message or inputs open"
     if from_stdin and not _stdin_is_terminal():
-        raw = sys.stdin.readline()
+        line: str | None = None
+        try:
+            line = sys.stdin.readline()
+        except UnicodeDecodeError:
+            pass
+        if line is None:  # raised outside the `except`, so the exception has no __context__ (the key's bytes)
+            raise click.ClickException("The old APP_KEY is not valid text: nothing was changed")
+        raw = line
     elif _stdin_is_terminal():  # even with --old-key-stdin: read on a terminal, a key would echo
         click.echo(f"{what} only with the old APP_KEY (used for this run only, never stored)")
         try:
@@ -2046,9 +2056,11 @@ def _old_keys(from_stdin: bool, *, mail: bool, inputs: bool) -> tuple[tuple[byte
     try:
         mail_keys = (mail_key_from(raw.strip()),) if mail else ()
         input_keys = (inputs_key_from(raw.strip()),) if inputs else ()
-    except ValueError as exc:  # names the minimum length, never the value
-        raise click.ClickException(f"{exc}: nothing was changed") from None
-    return mail_keys, input_keys
+        return mail_keys, input_keys
+    except ValueError as exc:  # names the problem; an encoding error also holds the key itself
+        problem = "The old APP_KEY is not valid text" if isinstance(exc, UnicodeError) else str(exc)
+    # raised outside the `except`, so the exception has no __context__ (the key)
+    raise click.ClickException(f"{problem}: nothing was changed")
 
 
 def _clean_words(text: str | None) -> str:

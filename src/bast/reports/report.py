@@ -26,6 +26,7 @@ from collections.abc import AsyncIterable, Callable, Coroutine, Iterable, Mappin
 from datetime import UTC, datetime
 from typing import Any, ClassVar, Final, cast
 
+import pydantic
 import pydantic.types
 from pydantic import BaseModel, Secret, SecretBytes, SecretStr, TypeAdapter
 
@@ -92,6 +93,13 @@ class Report(Action, abstract=True):
             raise ConfigurationError(
                 f"Report {cls.__name__}: query takes an Upload ({', '.join(spec.upload_params)}); a report reads, "
                 "it takes no files"
+            )
+        if cls.cache_ttl is not None and not _SECRET_SERIALIZERS:
+            del registry[spec.name]
+            raise ConfigurationError(
+                f"Report {cls.__name__} sets cache_ttl, but pydantic {pydantic.VERSION} does not name the functions "
+                "Bast finds a Secret[...] parameter by, so a secret the cache key cannot hold could go unseen; "
+                "drop cache_ttl, or use a pydantic version Bast supports"
             )
         lossy = _lossy_input(spec) if cls.cache_ttl is not None else None
         if lossy is not None:
@@ -384,7 +392,11 @@ def _verdict(node: object, definitions: Mapping[str, Mapping[str, object]], seen
 _SECRET_SERIALIZERS: Final = frozenset(
     fn for fn in (getattr(pydantic.types, name, None) for name in ("_serialize_secret", "_serialize_secret_field")) if fn
 )
-"""The functions pydantic dumps `SecretStr`, `SecretBytes` and `Secret[...]` (and their subclasses) with."""
+"""The functions pydantic dumps `SecretStr`, `SecretBytes` and `Secret[...]` (and their subclasses) with.
+
+They are private to pydantic, and `Secret[...]` is found only by them (its schema names no class to check). A
+pydantic that renames them leaves this empty, and then every report setting `cache_ttl` is refused rather than
+a `Secret[int]` parameter slipping through: fail closed."""
 
 
 def _is_secret_schema(schema: Mapping[str, object]) -> bool:

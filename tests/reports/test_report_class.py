@@ -529,6 +529,22 @@ def test_cache_ttl_is_refused_on_a_parameter_whose_type_cannot_be_checked() -> N
     assert "sales_by_month" not in actions.registry
 
 
+def test_cache_ttl_is_refused_when_pydantic_s_secret_serializers_are_not_found(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail closed: `Secret[T]` is found by the function pydantic dumps it with (a private name). A pydantic that
+    renames it would let a `Secret[int]` through, so then no cached report is accepted at all."""
+    from bast.reports import report as report_module
+
+    assert report_module._SECRET_SERIALIZERS  # pyright: ignore[reportPrivateUsage]  # found on the pydantic we pin
+    monkeypatch.setattr(report_module, "_SECRET_SERIALIZERS", frozenset())
+    for annotation in (Secret[int], int):
+        with pytest.raises(ConfigurationError) as caught:
+            declare(query=_taking(annotation), cache_ttl=60)
+        message = str(caught.value)
+        assert "SalesByMonth" in message and "cache_ttl" in message and "secret" in message
+        assert "sales_by_month" not in actions.registry
+    declare("Uncached", query=_taking(Secret[int]))
+
+
 async def _record_and_plain_query(
     self: Any, ctx: Context, customer: Customer, region: Region, limit: Limit, where: PlainDict, chain: PlainChain,
     pairs: dict[str, tuple[int, str]] | None = None,

@@ -227,6 +227,7 @@ other text matches the variants above too; make the field unique or indexed if i
 SQLite's `lower()` folds only ASCII letters (`A` to `Z`): `contains="é"` does not find `É` there. The
 other databases fold Unicode.
 
+<!-- skip: next "needs a built app and a database, as in seed.py above" -->
 ```python
 await Customer.where(name__contains="ada").get()   # finds "Ada", "ADA" and "Granada"
 ```

@@ -23,7 +23,7 @@ from bast.auth.request import (
     stored_record_id,
 )
 from bast.errors import InvalidInput, Unauthenticated
-from bast.hooks import ActorResolver, Caller, CallerDenied
+from bast.hooks import ActorResolver, Caller, CallerDenied, user_confirmed
 from bast.organizations.models import Membership
 from bast.settings import Settings
 
@@ -166,6 +166,7 @@ async def _check_account(user_id: int, generation: int | None) -> None:
         rows = await lookup_rows(select(users.c.is_active, users.c.session_generation).where(users.c.id == user_id))
     if not rows or not account_usable(rows[0], generation):
         raise invalid_access_token()
+    user_confirmed(user_id, generation)
 
 
 async def _account_and_membership(user_id: int, org_id: int, generation: int | None) -> str | None:
@@ -187,6 +188,7 @@ async def _membership_role(user_id: int, org_id: int, generation: int | None) ->
     rows = await lookup_rows(statement)
     if not rows or not account_usable(rows[0], generation):
         raise invalid_access_token()
+    user_confirmed(user_id, generation)
     role: str | None = rows[0].role  # one membership per user and organization: at most one row
     return role
 

@@ -1,0 +1,224 @@
+"""Action results cached behind the policy: what the pipeline runs instead of `handle` for an action declared
+`cached` (see `bast.cache.Cached`).
+
+The pipeline has already validated the input, loaded the record parameters in the context's organization and
+checked the policy: a cached answer never skips either. The entry is keyed by the action, a digest of its
+validated input, the organization and the caller (actor type, id and roles):
+
+    o:{org}:c:{caller}:r:{action}:{input digest}:{form}
+
+What is cached is what the door gets, so a hit and a miss answer alike:
+
+- `json`, for a door that renders with `bast.serialization.dumps` (REST, MCP): the rendered bytes;
+- `value`, for a door that renders nothing (GraphQL, `run_action` from code) when the result holds no
+  records: its JSON form (`to_jsonable`), validated back into the action's declared return type on a hit, so
+  the caller gets the same type cached or not (a `Decimal` stays a `Decimal`, a model stays that model; a
+  result typed `Any` or `dict` comes back as its JSON). GraphQL builds a record's relation fields from the
+  live record, so a result typed with a Model or Page is not cached there: the action simply runs.
+
+The input digest covers every input field as it was given, a secret's clear value and a field excluded from
+dumps included (only its keyed digest reaches the store), so two calls share an entry only when their input
+is the same.
+
+Any other `render` runs the action uncached, and so does an action that audits its reads and returns a
+record it takes no record parameter for (its audit entry names the record, read from the result). Only a result is cached, never an error. A result typed to hold a
+secret runs uncached in the `value` form (its JSON masks the secret); any other result the cache cannot hold
+is answered uncached, with one warning per action; an entry that does not read
+back as the return type is a miss (logged), so the action is computed rather than failing.
+"""
+
+import logging
+import types
+import typing
+from collections.abc import Awaitable, Callable
+from decimal import Decimal
+from enum import Enum
+from typing import Any, Final
+
+import orjson
+from pydantic import BaseModel, SecretBytes, SecretStr, TypeAdapter
+
+from bast._context import Context
+from bast._lazy import is_model_class
+from bast.actions import ActionSpec
+from bast.cache.api import encode_value
+from bast.cache.runtime import CacheRuntime, Where
+from bast.serialization import dumps, to_jsonable
+
+type Produce = Callable[[], Awaitable[Any]]
+
+logger = logging.getLogger("bast.cache")
+
+
+class _Once:
+    """Names already logged (one warning per action and process)."""
+
+    def __init__(self) -> None:
+        self._seen: set[str] = set()
+
+    def add_once(self, name: str) -> bool:
+        if name in self._seen:
+            return False
+        self._seen.add(name)
+        return True
+
+
+_uncacheable_logged = _Once()
+
+_holds_records: dict[int, tuple[ActionSpec, bool]] = {}
+_holds_secrets: dict[int, tuple[ActionSpec, bool]] = {}
+_adapters: dict[int, tuple[ActionSpec, TypeAdapter[Any]]] = {}
+
+
+def _adapter(spec: ActionSpec) -> TypeAdapter[Any]:
+    """A validator for the action's return type (built once per spec)."""
+    known = _adapters.get(id(spec))
+    if known is not None and known[0] is spec:
+        return known[1]
+    adapter: TypeAdapter[Any] = TypeAdapter(spec.output_type if spec.output_type is not None else Any)
+    _adapters[id(spec)] = (spec, adapter)
+    return adapter
+
+
+def _input_part(value: Any) -> Any:
+    """`orjson` default for the input digest: nothing masked, nothing left out."""
+    if isinstance(value, SecretStr):
+        return {"secret": value.get_secret_value()}
+    if isinstance(value, SecretBytes):
+        return {"secret_bytes": value.get_secret_value().hex()}
+    if isinstance(value, BaseModel):
+        return {name: getattr(value, name) for name in type(value).model_fields}
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, Enum):
+        return value.value
+    if isinstance(value, set | frozenset):
+        return sorted((orjson.dumps(item, default=_input_part) for item in value))  # pyright: ignore[reportUnknownVariableType, reportUnknownArgumentType]
+    if isinstance(value, bytes):
+        return value.hex()
+    try:
+        return to_jsonable(value)
+    except TypeError:  # a type JSON has no form for (a URL, a duration): its text, under its type's name
+        return {"type": f"{type(value).__module__}.{type(value).__qualname__}", "text": str(value)}
+
+
+def input_digest_source(validated: BaseModel) -> str:
+    """The validated input as canonical JSON, every field included (see the module docstring)."""
+    return orjson.dumps(_input_part(validated), default=_input_part, option=orjson.OPT_SORT_KEYS).decode()
+
+
+def holds_records(spec: ActionSpec) -> bool:
+    """Whether the action's return type mentions a Model or a Page (computed once per spec)."""
+    known = _holds_records.get(id(spec))
+    if known is not None and known[0] is spec:
+        return known[1]
+    found = _mentions_records(spec.output_type, set())
+    _holds_records[id(spec)] = (spec, found)
+    return found
+
+
+def holds_secrets(spec: ActionSpec) -> bool:
+    """Whether the action's return type can hold a secret (computed once per spec): its JSON form masks it, so a
+    hit could never give it back."""
+    known = _holds_secrets.get(id(spec))
+    if known is not None and known[0] is spec:
+        return known[1]
+    found = _mentions_secrets(spec.output_type, set())
+    _holds_secrets[id(spec)] = (spec, found)
+    return found
+
+
+def _mentions_secrets(tp: Any, seen: set[int]) -> bool:
+    if id(tp) in seen:
+        return False
+    seen.add(id(tp))
+    if isinstance(tp, type) and issubclass(tp, SecretStr | SecretBytes):
+        return True
+    if isinstance(tp, type) and issubclass(tp, BaseModel):
+        return any(_mentions_secrets(info.annotation, seen) for info in tp.model_fields.values())
+    return any(_mentions_secrets(arg, seen) for arg in typing.get_args(tp))
+
+
+def _mentions_records(tp: Any, seen: set[int]) -> bool:
+    if id(tp) in seen:
+        return False
+    seen.add(id(tp))
+    if is_model_class(tp):
+        return True
+    origin = typing.get_origin(tp)
+    if origin is not None and getattr(origin, "__name__", "") == "Page" and origin.__module__ == "bast.models.query":
+        return True
+    if isinstance(tp, type) and tp.__name__ == "Page" and tp.__module__ == "bast.models.query":
+        return True
+    return any(_mentions_records(arg, seen) for arg in typing.get_args(tp))
+
+
+FORM_JSON: Final = "json"
+FORM_VALUE: Final = "value"
+
+
+def _returns_a_record(spec: ActionSpec) -> bool:
+    """Whether the action returns a record itself (or None): its audit entry names it, from the result."""
+    output = spec.output_type
+    if is_model_class(output):
+        return True
+    if typing.get_origin(output) in (typing.Union, types.UnionType):  # `Order | None`; not a `Page[Order]`
+        return any(is_model_class(arg) for arg in typing.get_args(output))
+    return False
+
+
+def form_for(spec: ActionSpec, render: Callable[[Any], Any] | None) -> str | None:
+    """Which form of the result to cache for this call, or None to run it uncached."""
+    if spec.audit_reads and not spec.record_params and _returns_a_record(spec):
+        return None  # the audit entry's record id comes from the result, which a hit does not have
+    if render is dumps:
+        return FORM_JSON
+    if render is None and not holds_records(spec) and not holds_secrets(spec):
+        return FORM_VALUE
+    return None
+
+
+async def run_cached(
+    runtime: CacheRuntime,
+    spec: ActionSpec,
+    ctx: Context,
+    validated: BaseModel,
+    form: str,
+    call: Produce,
+    render: Callable[[Any], Any] | None,
+) -> Any:
+    """The action's cached answer, or `call()`'s (rendered for the `json` form), cached."""
+    cached = spec.cached
+    assert cached is not None
+    name, store = runtime.store(cached.store)
+    org = runtime.org_segment(ctx.organization_id)
+    where = Where(name, store, f"o:{org}:c:{runtime.caller_digest(ctx.actor)}:", org)
+    inputs = input_digest_source(validated)
+    key = f"{where.scope}r:{spec.name}:{runtime.digest('inputs', spec.name, inputs)}:{form}"
+    tag_keys = runtime.tag_keys(where, cached.tags or ())
+
+    if form == FORM_JSON:
+        assert render is not None
+
+        async def produce_json() -> tuple[bytes, Any]:
+            result = await call()
+            if ctx.has_session:
+                await ctx.session.flush()  # as the pipeline does before it renders
+            body: bytes = render(result)
+            return body, body
+
+        return await runtime.remember(where, key, tag_keys, cached.ttl, produce_json, lambda payload: payload)
+
+    adapter = _adapter(spec)
+
+    async def produce_value() -> tuple[bytes | None, Any]:
+        result = await call()
+        try:
+            payload, _ = encode_value(result)
+        except TypeError as exc:  # a secret, or a value JSON cannot hold: answered, never stored
+            if _uncacheable_logged.add_once(spec.name):
+                logger.warning("Action %s: its result cannot be cached (%s); it is answered uncached", spec.name, exc)
+            return None, result
+        return payload, result  # this caller gets the result itself; the others, and hits, rebuild it
+
+    return await runtime.remember(where, key, tag_keys, cached.ttl, produce_value, adapter.validate_json)

@@ -21,7 +21,7 @@ from bast.jobs.envelope import Envelope, JobStatus
 from bast.jobs.runtime import runtime
 from bast.organizations import Membership, Organization
 from bast.settings import configure_settings, get_settings
-from tests.jobs.conftest import SYSTEM, Build, Clock, audit_entries, both_drivers, queued, shop
+from tests.jobs.conftest import JOBS, SYSTEM, Build, Clock, audit_entries, both_drivers, queued, shop
 
 TENANTS = "tests.apps.jobtenants"
 
@@ -588,3 +588,46 @@ async def test_the_warning_names_the_job_from_its_envelope_not_its_stored_status
     [warning] = [r for r in caplog.records if r.levelno == logging.WARNING and "checkpoint" in r.getMessage()]
     assert warning.getMessage().startswith(f"Job chunked_import (id {job_id})")
     assert "forged" not in caplog.text
+
+
+async def test_a_committed_chunk_invalidates_the_cache_even_when_a_later_chunk_fails(build: Build) -> None:
+    """A chunk's commit is a commit: the cache entries its writes touched go then, not when the job ends,
+    and a later chunk that fails does not keep them alive until their TTL (feature `cache`)."""
+    from bast.cache import cache
+
+    await build((*JOBS, "cache"), cache_store="memory")
+    async with context(actor=SYSTEM, org=None):
+        assert await cache.set("users", "before the import", ttl=600, tags=(User,))
+    shop().controls.fail_at_row = 4
+    await shop().ChunkedImport.dispatch(count=5, size=2)
+
+    assert await run_pending() == 1
+
+    assert await stored_rows() == [1, 2]  # chunk [1, 2] committed; the job failed in chunk [3, 4]
+    async with context(actor=SYSTEM, org=None):
+        assert await cache.get("users") is None
+
+
+async def test_a_slow_cache_after_a_chunk_still_ends_the_job_at_its_time_limit(build: Build) -> None:
+    """The time limit passing while a committed chunk's cache invalidation is awaited does not fail that chunk
+    (counted, checkpointed) and is not lost either: the job stops there as timed out, running no later chunk."""
+    import asyncio
+
+    from bast.cache.store import MemoryStore
+
+    class Slow(MemoryStore):
+        async def set_many(self, items: object, *, ttl: float) -> None:
+            await asyncio.sleep(30)  # past ChunkedImport's 2 s time limit
+
+    await build((*JOBS, "cache"), cache_store="memory")
+    cache = get_hooks().cache
+    assert cache is not None
+    cache.stores = {"memory": Slow()}  # pyright: ignore[reportAttributeAccessIssue]
+    job_id = await shop().ChunkedImport.dispatch(count=5, size=2)
+
+    assert await run_pending() == 1
+
+    status = await status_of(job_id)
+    assert (status.state, status.error, status.checkpoint) == ("retrying", "TimeoutError", 2)
+    assert batches() == [[1, 2]]  # chunk [3, 4] never started
+    assert await stored_rows() == [1, 2]

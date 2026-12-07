@@ -40,7 +40,7 @@ door (request middleware can be limited to a door's paths, but runs in front of 
 
 ## Why features are opt-in
 
-The kernel knows nothing about databases, accounts, organizations or audit. Each of the eleven features is
+The kernel knows nothing about databases, accounts, organizations or audit. Each of the twelve features is
 off until you list it in `config/app.py`. A feature that is off imports none of its packages, adds no
 per-request work and creates no tables.
 

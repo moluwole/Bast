@@ -223,6 +223,22 @@ class Settings(BaseSettings):
     """What a limit does when the store cannot be reached (`RATE_LIMIT_FAIL`): let the call through (open) or refuse it
     (closed). A limit that sets its own `fail` keeps it; the built-in auth limits fail closed."""
 
+    cache_store: str = "redis"
+    """The default cache store (`CACHE_STORE`, the `cache` feature): a store named in `config/cache.py`, or (without
+    that file) `redis` (`REDIS_URL`), shared by every process, or `memory`, one process's own (tests, development)."""
+    cache_prefix: str = "bast:cache:"
+    """The prefix of every key the Redis cache store writes (`CACHE_PREFIX`); a store in `config/cache.py` gets
+    this plus its name unless it sets its own `prefix`."""
+    cache_max_value_bytes: int = Field(default=1024 * 1024, ge=1)
+    """The largest value the cache stores, encoded (`CACHE_MAX_VALUE_BYTES`, 1 MiB): a larger one is not cached."""
+    cache_timeout: float = Field(default=0.25, gt=0, allow_inf_nan=False)
+    """Seconds a Redis cache call may take before it counts as a miss (`CACHE_TIMEOUT`)."""
+    cache_lock_timeout: float = Field(default=10, gt=0, allow_inf_nan=False)
+    """Seconds other processes wait for one computing a missing `remember` value before computing it themselves
+    (`CACHE_LOCK_TIMEOUT`)."""
+    cache_memory_max_entries: int = Field(default=10_000, ge=1)
+    """The most entries the memory cache store keeps (`CACHE_MEMORY_MAX_ENTRIES`); past it the least recently used go."""
+
     @field_validator("storage_allow_http_endpoint")
     @classmethod
     def _http_endpoint_only_in_debug(cls, value: bool, info: ValidationInfo) -> bool:

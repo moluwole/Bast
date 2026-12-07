@@ -35,8 +35,8 @@ async databases are best-effort: nothing tests them. See [Database](../features/
 
 ### What are the features?
 
-Eleven, each off until you list it in `config/app.py`: `observability`, `database`, `auth`, `organizations`, `audit`,
-`jobs`, `mail`, `storage`, `notifications`, `mcp` and `rate_limits`. Events are part of the kernel. See [Features](../features/index.md).
+Twelve, each off until you list it in `config/app.py`: `observability`, `database`, `auth`, `organizations`, `audit`,
+`jobs`, `mail`, `storage`, `notifications`, `mcp`, `rate_limits` and `cache`. Events are part of the kernel. See [Features](../features/index.md).
 
 ### Where do I start?
 
@@ -79,9 +79,17 @@ links. All of it goes through the one pipeline. See [Architecture](../architectu
 ### What does it not do?
 
 Bast has no sessions or cookies, no OAuth or
-SSO, no WebSockets or GraphQL subscriptions, no templating, no caching, no
+SSO, no WebSockets or GraphQL subscriptions, no templating, no
 translation (i18n) support. Planned but unbuilt: reports, and an
 approval step and OAuth sign-in for the AI tool door. Each has a line in [Not in Bast yet](not-yet.md), with what to use instead.
+
+### Does Bast cache?
+
+Yes, with the opt-in `cache` feature. You get a cache whose keys are scoped to the organization by default,
+`remember` with protection against a stampede, tags that are dropped when a model is written, read actions
+cached behind their policy, and an `ETag` and `304` on REST `get` and `list`. Redis holds the entries (or
+memory, for one process). It caches reads only, does not see raw SQL writes, and a store that is down is a
+miss, not an error. See [Cache](../features/cache.md).
 
 ### Can I add a middleware, or my own route?
 

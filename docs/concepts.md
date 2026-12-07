@@ -76,6 +76,7 @@ class ApproveOrder(Action):
         return order
 ```
 
+<!-- skip: next "needs the shop project (examples/shop)" -->
 ```python
 # shop/app.py (which features are on comes from config/app.py, next section)
 from bast import Bast

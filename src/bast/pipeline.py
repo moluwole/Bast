@@ -36,7 +36,7 @@ from bast import policies
 from bast._lazy import is_model_instance
 from bast._redaction import audit_inputs
 from bast.actions import ActionSpec, runs_with
-from bast._context import Actor, Context, Via, open_context, owned_by_job
+from bast._context import NOTHING, Actor, Context, Via, open_context, owned_by_job
 from bast.errors import BastError, ConfigurationError, FollowUp, InvalidInput, NotFound, PolicyDenied
 from bast.events import dispatch
 from bast.hooks import AuditRecord, get_hooks
@@ -97,7 +97,8 @@ async def run_action(
     (still redacted by the secret names): the job runner gives a job's public copy, redacted where each
     secret sat when it was queued, which the opened inputs no longer show (a `SecretStr` passed in a
     `dict[str, Any]` comes back a plain `str`)."""
-    _ensure_available(spec, get_hooks().features)
+    hooks = get_hooks()
+    _ensure_available(spec, hooks.features)
     deadline = None if timeout is None else asyncio.get_running_loop().time() + timeout
     validated: BaseModel | None = None
     details: list[Any] = []
@@ -114,7 +115,7 @@ async def run_action(
     # The audited inputs, as received (dumped before `handle` can touch them); with no audit
     # sink nothing is ever recorded, so nothing is dumped. An upload field dumps as "[upload]"
     # until it is resolved, then as its metadata (`Upload.audit_form`): never a token or bytes.
-    auditing = get_hooks().audit is not None
+    auditing = hooks.audit is not None
     inputs: dict[str, Any] = (
         {} if not auditing else dict(audited_inputs) if audited_inputs is not None else validated.model_dump(mode="json")
     )
@@ -137,7 +138,7 @@ async def run_action(
             # request it runs on the request's session, in the caller lookup's transaction, and
             # ends that transaction where its own would end.
             async with (
-                asyncio.timeout(timeout),
+                NOTHING if timeout is None else asyncio.timeout(timeout),
                 open_context(
                     actor=actor,
                     org=organization_id,
@@ -156,19 +157,20 @@ async def run_action(
                 if spec.invalidates:  # once the action commits; a rollback drops them with the context
                     segment = "-" if organization_id is None else str(organization_id)
                     ctx.declared_invalidates = frozenset((segment, tag) for tag in spec.invalidates)
-                records = await load_records(spec, validated)
+                records = await load_records(spec, validated) if spec.record_params else {}
                 if auditing and via == "job" and spec.upload_params:
                     # Where a job's file is, until it is resolved: a refusal still says which file.
                     inputs.update(stored_audit_forms(spec, values))
                 # Still "load": a refused upload is invalid input, not audited from a door.
-                values = await resolve_uploads(spec, values, ctx, job=via == "job")
+                if spec.upload_params:
+                    values = await resolve_uploads(spec, values, ctx, job=via == "job")
                 if auditing and spec.upload_params:
                     inputs.update(audit_forms(spec, values))
                 phase = "run"
                 first = None if first_param is None else records[first_param]
                 await policies.check(spec.policy, actor, first)
                 handle = getattr(spec.action_cls(), "handle")
-                runtime = get_hooks().cache if spec.cached is not None else None
+                runtime = hooks.cache if spec.cached is not None else None
                 form = None if runtime is None else cached_form(spec, render)
                 if runtime is not None and form is not None:
                     # After the record load and the policy: a cached answer never skips either.
@@ -196,7 +198,7 @@ async def run_action(
                 raise refusal
             # A unique/foreign-key/check violation or a value the database rejects: the caller's
             # input, but never the database's message, which can quote table names and values.
-            provider = get_hooks().session
+            provider = hooks.session
             translated = None if provider is None else provider.translate_error(exc)
             if translated is None:
                 raise
@@ -229,11 +231,13 @@ async def run_action(
     if record_id is None:
         record_id = _record_id(result)
     # Committed: audit first, then events, so a slow or cancelled handler cannot cost the entry.
-    await record_audit(
-        spec, actor, organization_id, via, record_id, inputs, "succeeded", None, credential=credential, chunks=opened.chunks_committed
-    )
+    if auditing:  # with no audit sink nothing is recorded (as `record_audit` itself would decide)
+        await record_audit(
+            spec, actor, organization_id, via, record_id, inputs, "succeeded", None, credential=credential, chunks=opened.chunks_committed
+        )
     await _release_request()
-    await dispatch(events)
+    if events:
+        await dispatch(events)
     return result
 
 

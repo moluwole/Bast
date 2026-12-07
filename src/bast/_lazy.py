@@ -6,7 +6,7 @@ functions instead of importing the classes.
 """
 
 import sys
-from typing import TYPE_CHECKING, Any, TypeGuard, cast
+from typing import TYPE_CHECKING, Any, TypeGuard
 
 if TYPE_CHECKING:
     from bast.models.base import Model
@@ -16,13 +16,14 @@ if TYPE_CHECKING:
 def model_class() -> "type[Model] | None":
     """`bast.models.base.Model`, if it has been loaded."""
     base = sys.modules.get("bast.models.base")
-    return None if base is None else cast("type[Model]", base.Model)
+    # No `cast`: it is a real call, and these run several times per request.
+    return None if base is None else base.Model  # pyright: ignore[reportAny]
 
 
 def page_class() -> "type[Page[Any]] | None":
     """`bast.models.query.Page`, if it has been loaded."""
     query = sys.modules.get("bast.models.query")
-    return None if query is None else cast("type[Page[Any]]", query.Page)
+    return None if query is None else query.Page  # pyright: ignore[reportAny]
 
 
 def is_model_instance(value: object) -> "TypeGuard[Model]":

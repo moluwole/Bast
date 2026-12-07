@@ -26,7 +26,8 @@ from collections.abc import AsyncIterable, Callable, Coroutine, Iterable, Mappin
 from datetime import UTC, datetime
 from typing import Any, ClassVar, Final, cast
 
-from pydantic import BaseModel, Secret, SecretBytes, SecretStr
+import pydantic.types
+from pydantic import BaseModel, Secret, SecretBytes, SecretStr, TypeAdapter
 
 from bast._context import Context, current_context
 from bast._naming import snake_case
@@ -56,8 +57,8 @@ class Report(Action, abstract=True):
     - `series`: None for a table of rows; a `Series` to send the values as series along an axis.
     - `max_rows`: the most rows read (1 to 100000); more, and the first `max_rows` are sent with `truncated` set.
     - `cache_ttl`: seconds a result may be reused (1 to 3600), or None not to cache it. Refused on a report
-      with a secret or excluded parameter, or a model parameter holding one at any depth, whose value the
-      cache key cannot hold.
+      with a parameter that is or holds a secret or excluded field at any depth (in any shape pydantic
+      validates), whose value the cache key cannot hold, or whose type pydantic cannot build yet.
 
     `query`'s parameters after `ctx` are the report's parameters, with every rule of an action's
     `handle` (a parameter typed as a Model is loaded, org-scoped, and the first one is the record
@@ -95,9 +96,16 @@ class Report(Action, abstract=True):
         lossy = _lossy_input(spec) if cls.cache_ttl is not None else None
         if lossy is not None:
             del registry[spec.name]
+            param, why = lossy
+            if why == "unchecked":
+                raise ConfigurationError(
+                    f"Report {cls.__name__} sets cache_ttl, but the type of query parameter {param!r} could not be "
+                    "checked (pydantic cannot build it yet: a name not defined, or a model needing model_rebuild()), "
+                    "so it may hold a secret or excluded field the cache key cannot hold; define it first or drop cache_ttl"
+                )
             raise ConfigurationError(
-                f"Report {cls.__name__} sets cache_ttl, but query parameter {lossy!r} is a secret or excluded field, "
-                "which the cache key cannot hold (callers giving different values would share one result); "
+                f"Report {cls.__name__} sets cache_ttl, but query parameter {param!r} is or holds a secret or excluded "
+                "field, which the cache key cannot hold (callers giving different values would share one result); "
                 "drop cache_ttl or the parameter"
             )
 
@@ -250,39 +258,145 @@ def _make_handle(cls: type[Report], query: Callable[..., Any]) -> Callable[..., 
     return handle
 
 
-def _lossy_input(spec: ActionSpec) -> str | None:
-    """The first input whose JSON form loses its value, so a cache key built from it could not tell
-    two callers' values apart: a secret (dumped as asterisks) or a field excluded from dumps, either the
-    parameter itself or anywhere inside a model it holds. None if none."""
-    for name, field in spec.input_model.model_fields.items():
-        if field.exclude or _loses_value(field.annotation, set()):
-            return name
+def _lossy_input(spec: ActionSpec) -> tuple[str, str] | None:
+    """The first input a cache key could not tell two callers' values apart by, and why: `"lossy"` if its
+    JSON form loses its value (a secret, dumped as asterisks, or a field excluded from dumps, anywhere in
+    it), `"unchecked"` if its type cannot be looked at (pydantic cannot build it yet). None if none.
+
+    It reads the input model's resolved core schema, the one the doors validate and the key dumps with,
+    so every shape a value may take is seen the way pydantic sees it: models, dataclasses, TypedDicts,
+    containers, unions, `Annotated`, `NewType`, `type` aliases and root models alike."""
+    model = spec.input_model
+    if not model.__pydantic_complete__:
+        return _unbuildable(model), "unchecked"
+    schema = cast(object, model.__pydantic_core_schema__)
+    definitions: dict[str, Mapping[str, object]] = {}
+    _collect_definitions(schema, definitions)
+    fields = _input_fields(schema, definitions)
+    if fields is None:
+        return next(iter(model.model_fields), "?"), "unchecked"
+    for name, field in fields.items():
+        verdict = _verdict(field, definitions, set())
+        if verdict is not None:
+            return name, verdict
     return None
 
 
-def _loses_value(annotation: object, seen: set[type[BaseModel]]) -> bool:
-    """Whether a value of type `annotation` dumps without all of itself: a secret, or a model with a
-    secret or excluded field at any depth, looking through unions, `Optional`, `Annotated` and containers.
-    `seen` holds the models already being looked at, so a model that refers to itself ends the search."""
-    if _is_secret(annotation):
-        return True
-    if typing.get_origin(annotation) is not None:
-        return any(_loses_value(arg, seen) for arg in typing.get_args(annotation))
-    if isinstance(annotation, type) and issubclass(annotation, BaseModel):
-        if annotation in seen:
-            return False
-        seen.add(annotation)
-        return any(field.exclude or _loses_value(field.annotation, seen) for field in annotation.model_fields.values())
-    return False
+def _unbuildable(model: type[BaseModel]) -> str:
+    """The first input of `model` whose type pydantic cannot build on its own (the first input if none is)."""
+    for name, field in model.model_fields.items():
+        try:
+            if not TypeAdapter(cast(Any, field.annotation)).pydantic_complete:
+                return name
+        except Exception:
+            return name
+    return next(iter(model.model_fields), "?")
 
 
-def _is_secret(annotation: object) -> bool:
-    """Whether `annotation` is a pydantic secret type, or one inside a union or `Annotated`."""
-    origin = typing.get_origin(annotation)
-    if origin is not None and origin is not Secret and not (isinstance(origin, type) and issubclass(origin, Secret)):
-        return any(_is_secret(arg) for arg in typing.get_args(annotation))
-    target = origin if origin is not None else annotation
-    return isinstance(target, type) and issubclass(target, SecretStr | SecretBytes | Secret)
+_NOT_SCHEMA: Final = frozenset({"metadata", "default", "expected", "config", "ref", "schema_ref"})
+"""Keys of a core schema whose values are data, not schemas: never searched."""
+
+_FIELD_TYPES: Final = frozenset({"model-field", "dataclass-field", "typed-dict-field"})
+
+
+def _schema_nodes(node: object) -> Iterable[object]:
+    """The values directly inside `node` (a core schema dict, or a list of them) that may hold a schema."""
+    if isinstance(node, Mapping):
+        items = cast(Mapping[str, object], node)
+        return [value for key, value in items.items() if key not in _NOT_SCHEMA]
+    if isinstance(node, list | tuple):
+        return cast(Iterable[object], node)
+    return ()
+
+
+def _collect_definitions(node: object, found: dict[str, Mapping[str, object]]) -> None:
+    """Every schema in `node` that a `definition-ref` may name, by its `ref`."""
+    stack: list[object] = [node]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, Mapping):
+            schema = cast(Mapping[str, object], current)
+            ref = schema.get("ref")
+            if isinstance(ref, str) and "type" in schema and ref not in found:
+                found[ref] = schema
+        stack.extend(_schema_nodes(cast(object, current)))
+
+
+def _follow(node: object, definitions: Mapping[str, Mapping[str, object]]) -> Mapping[str, object] | None:
+    """`node` with any `definitions` wrapper or `definition-ref` in front of it passed through."""
+    for _ in range(len(definitions) + 2):
+        if not isinstance(node, Mapping):
+            return None
+        schema = cast(Mapping[str, object], node)
+        kind = schema.get("type")
+        if kind == "definitions":
+            node = schema.get("schema")
+        elif kind == "definition-ref":
+            node = definitions.get(cast(str, schema.get("schema_ref")))
+        else:
+            return schema
+    return None
+
+
+def _input_fields(schema: object, definitions: Mapping[str, Mapping[str, object]]) -> Mapping[str, object] | None:
+    """The input model's fields in its core schema (name -> field schema), or None if it is not one."""
+    model = _follow(schema, definitions)
+    inner = _follow(model.get("schema"), definitions) if model is not None and model.get("type") == "model" else None
+    if inner is None or inner.get("type") != "model-fields":
+        return None
+    return cast(Mapping[str, object], inner.get("fields"))
+
+
+def _verdict(node: object, definitions: Mapping[str, Mapping[str, object]], seen: set[str]) -> str | None:
+    """`"lossy"` if a value of the schema `node` dumps without all of itself, `"unchecked"` if part of it
+    cannot be looked at (a reference to a definition that is not there), else None. `seen` holds the
+    definitions already being looked at, so a type that refers to itself ends the search."""
+    stack: list[object] = [node]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, Mapping):
+            schema = cast(Mapping[str, object], current)
+            kind = schema.get("type")
+            if kind in _FIELD_TYPES and (
+                schema.get("serialization_exclude") is True or schema.get("serialization_exclude_if") is not None
+            ):
+                return "lossy"
+            if isinstance(kind, str) and _is_secret_schema(schema):
+                return "lossy"
+            ref = schema.get("ref")
+            if isinstance(ref, str) and isinstance(kind, str):
+                seen.add(ref)
+            if kind == "definition-ref":
+                target = schema.get("schema_ref")
+                if not isinstance(target, str) or target not in definitions:
+                    return "unchecked"
+                if target not in seen:
+                    seen.add(target)
+                    stack.append(definitions[target])
+                continue
+        stack.extend(_schema_nodes(cast(object, current)))
+    return None
+
+
+_SECRET_SERIALIZERS: Final = frozenset(
+    fn for fn in (getattr(pydantic.types, name, None) for name in ("_serialize_secret", "_serialize_secret_field")) if fn
+)
+"""The functions pydantic dumps `SecretStr`, `SecretBytes` and `Secret[...]` (and their subclasses) with."""
+
+
+def _is_secret_schema(schema: Mapping[str, object]) -> bool:
+    """Whether `schema` is that of a pydantic secret: dumped by pydantic's secret serializer, or checked to be
+    (or built as) an instance of a secret class."""
+    serialization = schema.get("serialization")
+    if isinstance(serialization, Mapping):
+        function = cast(Mapping[str, object], serialization).get("function")
+        if function is not None and function in _SECRET_SERIALIZERS:
+            return True
+    candidates: list[object] = [schema.get("cls")]
+    function = schema.get("function")
+    if isinstance(function, Mapping):
+        candidates.append(cast(Mapping[str, object], function).get("function"))
+    return any(isinstance(c, type) and issubclass(c, SecretStr | SecretBytes | Secret) for c in candidates)
 
 
 def _cache_inputs(spec: ActionSpec, kwargs: Mapping[str, Any]) -> dict[str, Any]:

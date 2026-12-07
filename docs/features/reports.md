@@ -292,12 +292,18 @@ How it is kept safe:
 - **Keyed per organization, caller and inputs.** The key holds the report, the organization, the caller
   (actor type, id and roles) and the validated inputs (a record parameter by its id), so one organization
   or caller never receives another's rows. An absent optional record is its own key.
-- **Only inputs the key can hold.** A parameter typed `SecretStr`, `SecretBytes` or `Secret[...]` (also
-  inside `Optional`), or a field marked `exclude=True`, has no value in the key: two callers with different
-  values would share one answer. The same goes for a parameter typed as a pydantic model that holds such a
-  field at any depth (directly, in a nested model, in a list or `Optional` of models). `cache_ttl` on such
-  a report is refused when the class is defined, with a `ConfigurationError` that names the report and the
-  parameter.
+- **Only inputs the key can hold.** A parameter typed `SecretStr`, `SecretBytes` or `Secret[...]` (or a
+  subclass, a `NewType` or a `type` alias of one), or a field marked `exclude=True` or `exclude_if=...`, has
+  no value in the key: two callers with different values would share one answer. The same goes for a
+  parameter that holds such a field at any depth: in a pydantic model or dataclass, a standard dataclass, a
+  `TypedDict` or a `RootModel`, inside lists, tuples, dicts and sets, unions, `Optional` and `Annotated`,
+  and through models that refer to themselves. Bast reads this from the schema pydantic validates the
+  parameters with, so it sees every shape pydantic does. A parameter whose type pydantic cannot build yet
+  (a name not defined when the report is, or a model that needs `model_rebuild()`) could hold anything, so
+  it is refused too. `cache_ttl` on such a report is refused when the class is defined, with a
+  `ConfigurationError` that names the report and the parameter. A custom serializer (`PlainSerializer`,
+  `field_serializer`, `model_serializer`) that drops part of a value collapses the key in the same way, and
+  Bast cannot see what it drops: keeping such a parameter out of a cached report is up to you.
 - **Only the answer is kept.** An error is raised and nothing is stored, and it is never handed to another
   caller.
 - **One computation per key at a time.** When several requests miss the same key at once, one computes and

@@ -1,13 +1,15 @@
 """`Report`: declaring a report class, what it refuses, the action it becomes, and the `reports` feature."""
 
+import dataclasses
 import inspect
 from collections.abc import AsyncIterator, Iterator
 from datetime import date
 from decimal import Decimal
-from typing import Annotated, Any, cast
+from typing import Annotated, Any, NewType, TypedDict, cast
 
 import pytest
-from pydantic import BaseModel, Field, Secret, SecretBytes, SecretStr
+from pydantic import BaseModel, Field, RootModel, Secret, SecretBytes, SecretStr
+from pydantic.dataclasses import dataclass as pydantic_dataclass
 
 from bast import Context, Settings, actions
 from bast.actions import spec_for
@@ -361,6 +363,181 @@ def test_cache_ttl_is_refused_on_a_secret_inside_a_model_parameter(query: Any, p
 
 def test_cache_ttl_is_accepted_on_models_with_nothing_secret_even_self_referencing() -> None:
     report = declare(query=_recursive_plain_query, cache_ttl=60)
+    assert report.cache_ttl == 60
+
+
+# Every shape a parameter's value may take that dumps without all of itself. Each is checked through the
+# report's input model (as the doors validate with), so a secret or an excluded field is found wherever it is.
+
+
+@dataclasses.dataclass
+class StdlibLogin:
+    user: str
+    token: SecretStr
+
+
+@pydantic_dataclass
+class PydanticLogin:
+    user: str
+    token: SecretStr
+
+
+class LoginDict(TypedDict):
+    user: str
+    token: SecretStr
+
+
+Token = NewType("Token", SecretStr)
+type TokenAlias = SecretStr
+type TokenList = list[SecretStr]
+
+
+class MyToken(SecretStr):
+    pass
+
+
+class Pin(Secret[int]):
+    pass
+
+
+class WithNewType(BaseModel):
+    token: Token
+
+
+class WithAlias(BaseModel):
+    token: TokenAlias
+
+
+class WithExcludeIf(BaseModel):
+    shown: str
+    hidden: str = Field(default="", exclude_if=lambda value: True)
+
+
+@pydantic_dataclass
+class DataclassExcluded:
+    shown: str
+    hidden: str = Field(default="", exclude=True)
+
+
+@dataclasses.dataclass
+class StdlibExcludeIf:
+    shown: str
+    hidden: Annotated[str, Field(exclude_if=lambda value: True)] = ""
+
+
+class DictExcluded(TypedDict):
+    shown: str
+    hidden: Annotated[str, Field(exclude=True)]
+
+
+class SecretRoot(RootModel[SecretStr]):
+    pass
+
+
+class LoginsRoot(RootModel[list[Credentials]]):
+    pass
+
+
+@dataclasses.dataclass
+class SecretChain:
+    """A dataclass that refers to itself, with a secret in it."""
+
+    pin: Secret[int]
+    next: "SecretChain | None" = None
+
+
+@dataclasses.dataclass
+class PlainChain:
+    """A dataclass that refers to itself, with nothing secret in it."""
+
+    name: str
+    next: "PlainChain | None" = None
+
+
+class PlainDict(TypedDict):
+    region: str
+    limit: int
+
+
+Region = NewType("Region", str)
+type Limit = int
+
+
+class Pending(BaseModel):
+    """A model whose field names a class not defined when the report is: pydantic cannot build it yet."""
+
+    inner: "NotYetDefined"  # pyright: ignore[reportUndefinedVariable]  # noqa: F821
+
+
+def _taking(annotation: object) -> Any:
+    """A query whose one parameter, `param`, is typed `annotation`."""
+
+    async def query(self: Any, ctx: Context, param: Any) -> list[Any]:
+        return []
+
+    query.__annotations__ = query.__annotations__ | {"param": annotation}
+    return query
+
+
+SHAPES_LOSSY: list[tuple[str, object]] = [
+    ("stdlib dataclass with a SecretStr", StdlibLogin),
+    ("pydantic dataclass with a SecretStr", PydanticLogin),
+    ("TypedDict with a SecretStr", LoginDict),
+    ("list of TypedDicts", list[LoginDict]),
+    ("tuple holding a SecretStr", tuple[str, SecretStr]),
+    ("dict of lists of SecretStr", dict[str, list[SecretStr]]),
+    ("set of SecretStr", set[SecretStr]),
+    ("frozenset of SecretBytes", frozenset[SecretBytes]),
+    ("union with a secret-bearing dataclass", int | StdlibLogin),
+    ("Optional pydantic dataclass", PydanticLogin | None),
+    ("Annotated model", Annotated[Credentials, Field(description="who")]),
+    ("NewType of SecretStr", Token),
+    ("model with a NewType field", WithNewType),
+    ("PEP 695 alias of SecretStr", TokenAlias),
+    ("PEP 695 alias of a list of SecretStr", TokenList),
+    ("model with a PEP 695 alias field", WithAlias),
+    ("subclass of SecretStr", MyToken),
+    ("subclass of Secret[int]", Pin),
+    ("RootModel of SecretStr", SecretRoot),
+    ("RootModel of a list of models", LoginsRoot),
+    ("model field with exclude_if", WithExcludeIf),
+    ("pydantic dataclass field with exclude=True", DataclassExcluded),
+    ("stdlib dataclass field with exclude_if", StdlibExcludeIf),
+    ("TypedDict field with exclude=True", DictExcluded),
+    ("self-referencing dataclass with a secret", SecretChain),
+]
+
+
+@pytest.mark.parametrize("annotation", [a for _, a in SHAPES_LOSSY], ids=[c[0] for c in SHAPES_LOSSY])
+def test_cache_ttl_is_refused_on_a_secret_or_excluded_field_in_any_shape(annotation: object) -> None:
+    with pytest.raises(ConfigurationError) as caught:
+        declare(query=_taking(annotation), cache_ttl=60)
+    message = str(caught.value)
+    assert "SalesByMonth" in message and "cache_ttl" in message and "'param'" in message
+    assert "secret or excluded" in message
+    assert "sales_by_month" not in actions.registry
+    declare("Uncached", query=_taking(annotation))
+
+
+def test_cache_ttl_is_refused_on_a_parameter_whose_type_cannot_be_checked() -> None:
+    """Fail closed: a model pydantic cannot build yet (a name not defined) may hold anything."""
+    with pytest.raises(ConfigurationError) as caught:
+        declare(query=_taking(Pending), cache_ttl=60)
+    message = str(caught.value)
+    assert "SalesByMonth" in message and "cache_ttl" in message and "'param'" in message
+    assert "could not be checked" in message
+    assert "sales_by_month" not in actions.registry
+
+
+async def _record_and_plain_query(
+    self: Any, ctx: Context, customer: Customer, region: Region, limit: Limit, where: PlainDict, chain: PlainChain,
+    pairs: dict[str, tuple[int, str]] | None = None,
+) -> list[Any]:
+    return []
+
+
+def test_cache_ttl_is_accepted_on_record_parameters_and_plain_shapes() -> None:
+    report = declare(query=_record_and_plain_query, cache_ttl=60)
     assert report.cache_ttl == 60
 
 

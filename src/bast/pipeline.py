@@ -233,7 +233,9 @@ async def run_action(
     # Committed: audit first, then events, so a slow or cancelled handler cannot cost the entry. A
     # refused write the action caught itself is still an attempt: audited as failed, whatever its
     # audit settings.
-    if auditing:  # with no audit sink nothing is recorded (as `record_audit` itself would decide)
+    # With no audit sink nothing is recorded (as `record_audit` itself decides); a refused write is
+    # always handed to it, so a sink installed meanwhile still records the attempt.
+    if auditing or opened.write_refused:
         outcome: Literal["succeeded", "failed"] = "failed" if opened.write_refused else "succeeded"
         error = ConfigurationError.__name__ if opened.write_refused else None
         await record_audit(

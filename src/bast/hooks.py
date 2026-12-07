@@ -33,12 +33,14 @@ A hook left `None` (or no caller steps) means the feature is off: contexts have 
 take no record parameters, every request is anonymous in no organization, nothing is audited.
 
 The installed hooks are process-wide, like the settings: `install(hooks)` replaces them,
-`get_hooks()` reads them (an empty `Hooks()` until something is installed).
+`get_hooks()` reads them (an empty `Hooks()` until something is installed). The one request-scoped
+state here is the doors' fold's record of pending users (`track_user_checks`, `user_confirmed`).
 """
 
-from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Iterable, Mapping
-from contextlib import AbstractAsyncContextManager
-from dataclasses import dataclass
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Generator, Iterable, Mapping
+from contextlib import AbstractAsyncContextManager, contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from bast._context import ANONYMOUS, Actor, RequestJoin
@@ -70,7 +72,9 @@ class Caller:
     such a caller, leaving the check to a later step so it is done in the same query as that
     step's own lookup (the `auth` step leaves it for the `organizations` step). The fold refuses a
     caller still pending once every step has run (ConfigurationError); everywhere else a step
-    returns a checked caller (`pending_user_id` None).
+    returns a checked caller (`pending_user_id` None). The fold also checks, at its end, the account of
+    every pending caller built while it ran and not confirmed (`track_user_checks`), so build one only
+    for the user the request is from: one built for anyone else is checked too, and can refuse the request.
     """
 
     actor: Actor = ANONYMOUS
@@ -86,10 +90,51 @@ class Caller:
     token's name (`bast.mcp.tokens.PersonalTokenStep`). None for every other caller."""
 
     def __post_init__(self) -> None:
-        if self.pending_user_id is not None and self.pending_generation is None:
-            raise ConfigurationError(
-                "A Caller with pending_user_id needs pending_generation: the access token's session generation"
-            )
+        if self.pending_user_id is not None:
+            if self.pending_generation is None:
+                raise ConfigurationError(
+                    "A Caller with pending_user_id needs pending_generation: the access token's session generation"
+                )
+            checks = _user_checks.get()
+            if checks is not None:  # the doors' fold: it checks this user at its end unless confirmed
+                checks.pending.add((self.pending_user_id, self.pending_generation))
+
+
+@dataclass
+class UserChecks:
+    """The doors' fold's record of pending users (`track_user_checks`): each `(user id, token generation)` a
+    `Caller` was built pending for while it ran, and each one an account check passed for (`user_confirmed`)."""
+
+    pending: set[tuple[int, int]] = field(default_factory=set[tuple[int, int]])
+    confirmed: set[tuple[int, int]] = field(default_factory=set[tuple[int, int]])
+
+
+_user_checks: ContextVar[UserChecks | None] = ContextVar("bast_user_checks", default=None)
+
+
+@contextmanager
+def track_user_checks() -> Generator[UserChecks]:
+    """Record, while open, every pending user built (`Caller.pending_user_id`, wherever it is built: in a caller
+    step or in steps a step runs itself) and every confirmation (`user_confirmed`); the doors' fold
+    (`bast.doors.run_caller_steps`) checks at its end each one not confirmed. A nested use keeps its own
+    record and restores the outer one on exit."""
+    checks = UserChecks()
+    token = _user_checks.set(checks)
+    try:
+        yield checks
+    finally:
+        _user_checks.reset(token)
+
+
+def user_confirmed(user_id: int, generation: int | None) -> None:
+    """Record, during the doors' fold (`bast.doors.run_caller_steps`), that the account of `user_id` was checked
+    and may act with an access token of session `generation`. Call it only after a real check of the account
+    against that generation (`bast.auth.request.account_usable`): the built-in checks call it once they
+    pass. Outside a fold it does nothing; a pending user the fold did not see confirmed is checked again
+    once every step has run."""
+    checks = _user_checks.get()
+    if checks is not None and generation is not None:
+        checks.confirmed.add((user_id, generation))
 
 
 class CallerDenied(PolicyDenied):
@@ -125,7 +170,11 @@ class CallerStep(Protocol):
         caller only while `bast.doors.user_check_deferred()` is true, and otherwise a checked one. A
         pending caller carries the access token's session generation (`pending_generation`; a Caller
         refuses `pending_user_id` without it), and the step that checks the account refuses the token unless
-        it is the user's current generation (`bast.auth.request.account_usable`).
+        it is the user's current generation (`bast.auth.request.account_usable`). The doors' fold
+        remembers every pending caller built while it runs (`track_user_checks`) and, once every step has
+        run, checks the account of any it did not see confirmed (`bast.hooks.user_confirmed`), so a step that drops
+        `pending_user_id` cannot skip the check; a step that checks the account itself without calling
+        `user_confirmed` costs that one extra account query, and is never skipped.
         """
         ...
 

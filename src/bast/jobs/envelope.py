@@ -3,8 +3,8 @@ how an envelope is signed so a worker only runs what this app queued.
 
 Signing: with APP_KEY set, every envelope is signed when it is built (`sign`) with HMAC-SHA256
 over its canonical JSON (sorted keys, no whitespace), keyed by a key derived from APP_KEY with the
-label "bast.jobs". The worker checks the signature (`verify`) before it looks the actor up or runs
-anything; an envelope whose signature is missing or wrong is refused (parked as "failed", error
+label "bast.jobs". The worker checks the signature (`check_signature`) before it looks the actor up
+or runs anything; an envelope whose signature is missing or wrong is refused (parked as "failed", error
 "EnvelopeRejected"). So someone who can write to the queue but does not hold APP_KEY cannot change
 who a job runs as, or what it is given.
 
@@ -15,7 +15,7 @@ more times, the same job runs.
 Rotation (see `bast.keys`): only APP_KEY signs, but `verify` accepts a signature made with any
 configured key: APP_KEY, APP_KEY_NEXT (staged), or an APP_KEY_PREVIOUS entry. So jobs queued before a
 planned rotation still run. A job written again moves to the current key: the runner re-signs an
-envelope it retries or parks when it is not `signed_with_current`, and `jobs:retry` (and the
+envelope it retries or parks when `check_signature` finds another key signed it, and `jobs:retry` (and the
 reseal commands) re-sign what they queue again. A key dropped from every list, as after a leak,
 verifies nothing: what it signed is refused (parked as "EnvelopeRejected"), and comes back only
 through `jobs:reseal`, reviewed per job; `jobs:retry` refuses it.
@@ -220,6 +220,22 @@ def signed_with_current(envelope: Envelope) -> bool:
     envelope that `verify`s but is not signed with the current key is re-signed when written again."""
     key = _key()
     return key is None or _signed_with(envelope, key)
+
+
+def check_signature(envelope: Envelope) -> Literal["current", "other", "rejected"]:
+    """`verify` and `signed_with_current` in one pass, as the worker needs both: "current" if signed
+    with APP_KEY (or there is no usable APP_KEY), "other" if signed with another configured key (staged
+    or previous: it runs, and is re-signed when written again), else "rejected". APP_KEY is tried
+    first, so an envelope it signed, the usual case, costs one HMAC."""
+    current = _key()
+    if current is None:
+        return "current"
+    if envelope.signature is None:
+        return "rejected"
+    if _signed_with(envelope, current):
+        return "current"
+    others = (key for key in candidate_keys(_KEY_LABEL) if key != current)
+    return "other" if any(_signed_with(envelope, key) for key in others) else "rejected"
 
 
 def _signed_with(envelope: Envelope, key: bytes) -> bool:

@@ -1,12 +1,13 @@
 """The `jobs` feature's runtime (`hooks.jobs`): the queue driver, the clock, the running job's
 progress, and queuing a job once the transaction that dispatched it has committed."""
 
+import asyncio
 import logging
 import time
 from collections.abc import AsyncIterable, AsyncIterator, Callable, Generator, Iterable
 from contextlib import AbstractAsyncContextManager, contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Final, Protocol
 
 from bast._context import Context
@@ -56,10 +57,18 @@ def current_instruments() -> JobInstrumentsLike | None:
     return instruments
 
 
-@dataclass(frozen=True)
+@dataclass
 class _Running:
+    """The job this task is running, and the status its worker last stored for this delivery. Only the
+    worker holding the delivery writes a running job's status (fenced), so `status` is the stored one
+    for as long as the delivery is held: the worker settles from it instead of reading it back.
+    Progress writes take `lock`, so concurrent ones (tasks the job started) are stored and recorded
+    here in the same order."""
+
     driver: QueueDriver
     envelope: Envelope
+    status: JobStatus
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 _running: ContextVar[_Running | None] = ContextVar("bast_running_job", default=None)
@@ -97,10 +106,10 @@ class JobsRuntime:
         if running is None:
             raise ConfigurationError("progress is only available inside a running job")
         # Fenced on the delivery: a worker whose job was delivered again elsewhere writes nothing.
-        status = await status_of(running.driver, running.envelope)
-        await running.driver.update_status(
-            running.envelope, replace(status, state="running", done=done, total=total, note=note)
-        )
+        async with running.lock:
+            status = replace(running.status, state="running", done=done, total=total, note=note)
+            if await running.driver.update_status(running.envelope, status):
+                running.status = status
 
     def chunks[T](self, ctx: Context, rows: Iterable[T] | AsyncIterable[T], size: int) -> AsyncIterator[list[T]]:
         """The running job's chunked loop over `rows` (`Context.chunks`; see `bast.jobs.chunks`).
@@ -117,11 +126,14 @@ class JobsRuntime:
 
 
 @contextmanager
-def running_job(driver: QueueDriver, envelope: Envelope) -> Generator[None]:
-    """Inside, `envelope` is the job (delivery) this task is running: its progress goes to its status."""
-    token = _running.set(_Running(driver, envelope))
+def running_job(driver: QueueDriver, envelope: Envelope, status: JobStatus) -> Generator[_Running]:
+    """Inside, `envelope` is the job (delivery) this task is running, `status` the one its worker
+    stored for it: its progress goes to its status. Yields the running job, whose `status` follows
+    every progress write that went through."""
+    running = _Running(driver, envelope, status)
+    token = _running.set(running)
     try:
-        yield
+        yield running
     finally:
         _running.reset(token)
 

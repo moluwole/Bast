@@ -471,7 +471,10 @@ class Connection:
             self.send(error(call.id, "unsupported_media_type", "This action takes file uploads: call it over REST", None))
             return
         provider = get_hooks().session
-        session: AbstractAsyncContextManager[None] = nullcontext() if provider is None else provider.request()
+        # As on REST: a read-only action's request session starts read-only (no extra round trip on PostgreSQL).
+        session: AbstractAsyncContextManager[None] = (
+            nullcontext() if provider is None else provider.request(read_only=not spec.mutates)
+        )
         try:
             async with session:
                 try:

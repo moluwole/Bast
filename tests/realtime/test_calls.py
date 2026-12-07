@@ -74,6 +74,30 @@ async def _org(client: TestClient, org_id: int) -> Any:
         return await Organization.find(org_id)
 
 
+async def test_a_read_only_call_opens_a_read_only_request_session(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # As REST and MCP do: a read-only action's request session starts read-only (one round trip less on PostgreSQL).
+    from bast.hooks import get_hooks
+
+    provider = get_hooks().session
+    assert provider is not None
+    original = provider.request
+    asked: list[bool] = []
+
+    def request(*, read_only: bool = False) -> Any:
+        asked.append(read_only)
+        return original(read_only=read_only)
+
+    monkeypatch.setattr(provider, "request", request)
+    user = await client.users.create(org="Acme")
+    async with client.as_user(user).websocket() as ws:
+        asked.clear()  # the connect's own caller lookup
+        await ws.call("where_am_i")
+        await ws.call("place_order", {"item": "tea"})
+    assert asked == [True, False]
+
+
 async def test_an_unknown_or_internal_action_is_not_found(client: TestClient) -> None:
     async with client.websocket() as ws:
         assert _error(await ws.call("no_such_action")) == "not_found"

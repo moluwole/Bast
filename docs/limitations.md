@@ -4,7 +4,7 @@ Bast 2 is a first release. Know these before you depend on it. The list is group
 each limit. What Bast does not have at all (sessions, OAuth, GraphQL subscriptions and the
 rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that exist but have an edge.
 
-- Fourteen features exist (`observability`, `database`, `auth`, `organizations`, `audit`, `jobs`, `mail`, `storage`,
+- Fifteen features exist (`observability`, `database`, `auth`, `organizations`, `audit`, `jobs`, `mail`, `storage`,
   `notifications`, `mcp`, `realtime`, `views`, `rate_limits`, `cache`, `reports`). Reports have no file exports or schedules yet.
 - The `mcp` tool door has no approval step (a mutating tool runs straight away), serves tools only (no resources
   or prompts), and has no OAuth sign-in for MCP clients yet: see [MCP](features/mcp.md#not-built-yet) and

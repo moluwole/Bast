@@ -620,7 +620,15 @@ async def test_waiters_wait_on_at_most_two_failed_computations() -> None:
     await _until(lambda: len(gates) == 1, "the leader computes")
     callers |= {f"w{i}": asyncio.create_task(cache.remember("k", 60, failing(f"w{i}"))) for i in range(5)}
     await _settle()
-    released = 0
+    assert len(gates) == 1  # every waiter waits on the leader
+    gates[0].set()  # the leader fails: the first waiter takes over, the other four wait on it
+    await _settle()
+    assert len(gates) == 2 and seen == {"leader": 0, "w0": 1}
+    gates[1].set()  # the handover fails too: the next leads and the other three, capped, compute at once
+    await _settle()
+    assert failed == 2 and len(gates) == 6
+    assert seen == {"leader": 0, "w0": 1} | {f"w{i}": 2 for i in range(1, 5)}
+    released = 2
     while not all(task.done() for task in callers.values()):
         await _until(lambda: released < len(gates) or all(t.done() for t in callers.values()), "a computation starts")
         if released < len(gates):
@@ -631,7 +639,7 @@ async def test_waiters_wait_on_at_most_two_failed_computations() -> None:
         error = task.exception()
         assert isinstance(error, RuntimeError) and str(error) == who  # each caller gets its own error, never another's
     assert set(seen) == set(callers)  # every caller computed once, for itself
-    assert max(seen.values()) <= 2, seen  # and none after waiting through more than two failures
+    assert max(seen.values()) == 2, seen  # and none after waiting through more than two failures
     assert not cache._store and not cache._inflight  # pyright: ignore[reportPrivateUsage]
 
 

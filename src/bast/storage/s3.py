@@ -53,7 +53,9 @@ owner enforced, ACLs are refused) and R2 (no ACLs).
 differently from the app (a browser on the host and `http://localhost:8333`, the app inside a
 Compose network and `http://s3:8333`). Links are signed for it; every other request goes to `endpoint`.
 Plain http to a host other than this machine is refused for both unless `allow_http=True`, which
-`bast.storage.disks` sets only for STORAGE_ALLOW_HTTP_ENDPOINT (itself refused without DEBUG).
+`bast.storage.disks` sets only for STORAGE_ALLOW_HTTP_ENDPOINT (itself refused without DEBUG). It is
+honoured only while the process settings (`get_settings()`) have DEBUG on, so a disk built directly
+cannot opt in on a production server either.
 
 Links carry their signature in the query string: treat them as secrets (access logs record them) and
 keep lifetimes short.
@@ -232,6 +234,10 @@ class S3Disk:
             raise ConfigurationError(
                 f"The s3 disk {name!r} needs both a key and a secret (or neither, to use AWS's credential chain)"
             )
+        if allow_http:
+            from bast.settings import get_settings
+
+            allow_http = get_settings().debug
         plain_http = False
         for option, url in (("endpoint", endpoint), ("public_endpoint", public_endpoint)):
             if url is None:

@@ -14,6 +14,7 @@ import pytest
 from botocore.exceptions import ClientError, ConnectTimeoutError, EndpointConnectionError, NoCredentialsError
 
 from bast.errors import ConfigurationError
+from bast.settings import Settings
 from bast.storage import s3 as s3_module
 from bast.storage.s3 import S3Disk
 
@@ -849,7 +850,8 @@ async def test_every_post_policy_names_the_exact_key(path: str, acl: str | None)
     await disk.close()
 
 
-async def test_download_link_uses_the_public_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_download_link_uses_the_public_endpoint(monkeypatch: pytest.MonkeyPatch, settings: Settings) -> None:
+    settings.debug = True  # allow_http is honoured only in debug
     disk = S3Disk(
         "dev", bucket="assets", region="nyc3", endpoint="http://s3:8333", public_endpoint="http://localhost:8333",
         key="k", secret="s", path_style=True, allow_http=True,
@@ -892,3 +894,11 @@ async def test_allow_http_still_needs_a_parseable_http_url_with_a_host(url: str)
         S3Disk("dev", bucket="b", endpoint=url, allow_http=True)
     with pytest.raises(ConfigurationError, match="public_endpoint"):
         S3Disk("dev", bucket="b", endpoint="https://s3.example", public_endpoint=url, allow_http=True)
+
+
+async def test_allow_http_is_ignored_without_debug() -> None:
+    # The process settings (the `settings` fixture) have DEBUG off: a disk built directly cannot opt in.
+    with pytest.raises(ConfigurationError, match="endpoint"):
+        S3Disk("dev", bucket="b", endpoint="http://s3:8333", allow_http=True)
+    with pytest.raises(ConfigurationError, match="public_endpoint"):
+        S3Disk("dev", bucket="b", endpoint="https://s3.example", public_endpoint="http://cdn.example", allow_http=True)

@@ -159,3 +159,39 @@ def test_allow_http_without_debug_is_refused() -> None:
     assert "STORAGE_ALLOW_HTTP_ENDPOINT" in str(info.value) and "DEBUG" in str(info.value)
     assert Settings(storage_allow_http_endpoint=True, debug=True).storage_allow_http_endpoint is True
     assert Settings().storage_allow_http_endpoint is False and Settings().spaces_public_endpoint is None
+
+
+def test_allow_http_refusal_names_the_setting_and_withholds_other_values(monkeypatch: pytest.MonkeyPatch) -> None:
+    app_key = "Zk3Q9xW2mP7vB4nL8cR1tY6uH0jK5sD3"
+    database_url = "postgresql+asyncpg://bast:hunter2-db-password@db:5432/bast"
+    monkeypatch.setenv("APP_KEY", app_key)
+    monkeypatch.setenv("DATABASE_URL", database_url)
+    monkeypatch.setenv("STORAGE_ALLOW_HTTP_ENDPOINT", "true")
+    with pytest.raises(ValidationError) as info:
+        Settings()
+    assert [error["loc"] for error in info.value.errors()] == [("storage_allow_http_endpoint",)]
+    text = str(info.value)
+    assert "STORAGE_ALLOW_HTTP_ENDPOINT" in text and "DEBUG" in text
+    for secret in (app_key, database_url):
+        for start in range(0, len(secret) - 4):
+            assert secret[start : start + 5] not in text, secret[start : start + 5]
+
+
+def test_cli_names_the_allow_http_setting(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from click.testing import CliRunner
+
+    from bast import cli
+
+    # The module reads the settings as it is imported, so the import fails and nothing is served.
+    (tmp_path / "noteapp.py").write_text("from bast.settings import Settings\n\napp = Settings()\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("STORAGE_ALLOW_HTTP_ENDPOINT", "true")
+    result = CliRunner().invoke(cli.main, ["--app", "noteapp:app", "run"])
+    assert result.exit_code != 0
+    assert "invalid settings for storage_allow_http_endpoint (values withheld)" in result.output
+
+
+@pytest.mark.parametrize("value", ["", "  "])
+def test_an_empty_spaces_public_endpoint_is_unset(value: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SPACES_PUBLIC_ENDPOINT", value)
+    assert Settings().spaces_public_endpoint is None

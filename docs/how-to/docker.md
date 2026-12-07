@@ -179,12 +179,14 @@ with `DEBUG` off, startup refuses it.
 
 ```text
 $ DEBUG=false STORAGE_ALLOW_HTTP_ENDPOINT=true panther run
-Error: Importing app module 'app' failed: invalid settings for  (values withheld)
+Usage: panther run [OPTIONS]
+Try 'panther run --help' for help.
+
+Error: Importing app module 'app' failed: invalid settings for storage_allow_http_endpoint (values withheld)
 ```
 
-The message does not name the setting, and the values are withheld. The cause here is
-`STORAGE_ALLOW_HTTP_ENDPOINT=true` without `DEBUG=true`: remove the setting, or use an `https` endpoint.
-A production S3 endpoint keeps the normal rule.
+The message names the setting and withholds every value. Remove `STORAGE_ALLOW_HTTP_ENDPOINT`, or use an
+`https` endpoint. A production S3 endpoint keeps the normal rule.
 
 **Links must open in your browser.** The app signs a link with the address it reaches the server at
 (`http://s3:8333`), which your browser cannot resolve. `SPACES_PUBLIC_ENDPOINT` (or the disk option
@@ -412,7 +414,7 @@ signed link is read back. They run in CI (`pytest -m docker`, with `BAST_DOCKER_
 | `Unhealthy: the heartbeat ... is stale` or `is missing` | What `panther health --heartbeat` prints when the process stopped or never started, or `--heartbeat` was not given to it |
 | `The heartbeat directory ... does not exist` | `--heartbeat` names a directory that is not there. Use a path in `/tmp` or create the directory |
 | `SPACES_ENDPOINT must be an https URL ...` | An `http` S3 endpoint outside `localhost` without `STORAGE_ALLOW_HTTP_ENDPOINT=true` and `DEBUG=true`. In production use an `https` endpoint |
-| `invalid settings for  (values withheld)` at start-up | Often `STORAGE_ALLOW_HTTP_ENDPOINT=true` without `DEBUG=true`. Remove it, or fix the other setting named in `.env` |
+| `invalid settings for storage_allow_http_endpoint (values withheld)` at start-up | `STORAGE_ALLOW_HTTP_ENDPOINT=true` without `DEBUG=true`. Remove it in production, or set `DEBUG=true` in development |
 | A download link does not open in the browser | The link was signed for `http://s3:8333`. Set `SPACES_PUBLIC_ENDPOINT` (or the disk's `public_endpoint`) to `http://localhost:8333` |
 | `port is already allocated` on 8000 or 8333 | Another process uses it. Stop it, or change the port in `compose.override.yaml` with `ports: !override` (Compose 2.24 or later) |
 | `docker compose` says the app is `unhealthy` | The `/health` call failed. Read `docker compose logs app` |

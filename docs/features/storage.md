@@ -942,9 +942,10 @@ STORAGE_ALLOW_HTTP_ENDPOINT=true
 ```
 
 `STORAGE_ALLOW_HTTP_ENDPOINT` applies to every `s3` disk and to the `spaces` disk. It is honoured only
-with `DEBUG=true`: set without it, the app refuses to start (the error says `invalid settings` and
-withholds the values), so it cannot be left on in production by accident. A production endpoint keeps
-the `https` rule.
+with `DEBUG=true`: set without it, the app refuses to start (`invalid settings for
+storage_allow_http_endpoint (values withheld)`), so it cannot be left on in production by accident. A
+production endpoint keeps the `https` rule. An `S3Disk` you build in code is held to the same rule: its
+`allow_http` is ignored while `DEBUG` is off.
 
 A browser on your machine cannot resolve `s3`. Give the disk a `public_endpoint` (the settings-only
 `spaces` disk takes `SPACES_PUBLIC_ENDPOINT`) for the address the browser uses, such as
@@ -1039,7 +1040,7 @@ A browser on your machine cannot resolve `s3`. Give the disk a `public_endpoint`
 | `SPACES_KEY`, `SPACES_SECRET`, `SPACES_REGION`, `SPACES_BUCKET` | none | the `spaces` disk (`STORAGE_DISK=spaces`, no `config/storage.py`). All four are required |
 | `SPACES_ENDPOINT` | `https://<region>.digitaloceanspaces.com` | the Spaces endpoint, if it is not the usual one |
 | `SPACES_PATH_STYLE` | `false` | put the bucket in the URL path instead of the host name (for MinIO standing in for Spaces, see [Testing against SeaweedFS](#testing-against-seaweedfs)) |
-| `SPACES_PUBLIC_ENDPOINT` | none | the `public_endpoint` of the `spaces` disk: the address its links are signed for. Unset, links use `SPACES_ENDPOINT` |
+| `SPACES_PUBLIC_ENDPOINT` | none | the `public_endpoint` of the `spaces` disk: the address its links are signed for. Unset or empty, links use `SPACES_ENDPOINT` |
 | `STORAGE_ALLOW_HTTP_ENDPOINT` | `false` | development only: allow plain-`http` endpoints (`SPACES_ENDPOINT`, `SPACES_PUBLIC_ENDPOINT`, and `endpoint` and `public_endpoint` of every `s3` disk) to hosts other than this machine, such as `http://s3:8333` in a Compose network. Honoured only with `DEBUG=true`: with `DEBUG` off, startup refuses it. Startup logs a warning while a plain-http endpoint is in use |
 | `UPLOAD_MAX_BYTES` | `10485760` | the ceiling of every upload link, on every disk: `upload_link(max_bytes=...)` above it is `ValueError`. Must be above zero (checked at startup) |
 | `REQUEST_UPLOAD_MAX_BYTES` | `10485760` | the largest request body on a REST route whose action takes an `Upload` (JSON or multipart), and the largest multipart GraphQL request (10 MB). Must be above zero (checked at startup) |

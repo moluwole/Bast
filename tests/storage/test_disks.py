@@ -681,8 +681,11 @@ def test_http_endpoint_to_another_host_is_refused_by_default(tmp_path: Path) -> 
         build(storage_disk="spaces", storage_root=str(tmp_path), spaces_endpoint="http://s3:8333", debug=True, **SPACES)
 
 
-def test_http_endpoint_allowed_in_debug_with_the_setting(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+def test_http_endpoint_allowed_in_debug_with_the_setting(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, settings: Settings
+) -> None:
     needs_s3()
+    settings.debug = True  # the process runs in debug too, as an app built with these settings does
     from bast.storage.s3 import S3Disk
 
     with caplog.at_level(logging.WARNING, logger="bast.storage"):
@@ -694,8 +697,9 @@ def test_http_endpoint_allowed_in_debug_with_the_setting(tmp_path: Path, caplog:
     assert SECRET not in caplog.text and ACCESS_KEY not in caplog.text
 
 
-def test_spaces_http_endpoint_allowed_in_debug(tmp_path: Path) -> None:
+def test_spaces_http_endpoint_allowed_in_debug(tmp_path: Path, settings: Settings) -> None:
     needs_s3()
+    settings.debug = True
     disks = build(
         storage_disk="spaces", storage_root=str(tmp_path), spaces_endpoint="http://s3:8333",
         spaces_public_endpoint="http://localhost:8333", spaces_path_style=True,
@@ -705,8 +709,9 @@ def test_spaces_http_endpoint_allowed_in_debug(tmp_path: Path) -> None:
     assert inner(disks.get())._public_endpoint == "http://localhost:8333"  # pyright: ignore[reportPrivateUsage]
 
 
-def test_public_endpoint_obeys_the_same_rule(tmp_path: Path) -> None:
+def test_public_endpoint_obeys_the_same_rule(tmp_path: Path, settings: Settings) -> None:
     needs_s3()
+    settings.debug = True
     config = {"s3": {**S3_HTTP["s3"], "endpoint": "https://s3.example", "public_endpoint": "http://cdn.example"}}
     with pytest.raises(ConfigurationError, match="public_endpoint"):
         build(config, storage_disk="s3", storage_root=str(tmp_path))

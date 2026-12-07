@@ -6,7 +6,7 @@ import json
 import math
 from typing import Annotated, Final, Literal, cast
 
-from pydantic import AfterValidator, BeforeValidator, Field, SecretStr, model_validator
+from pydantic import AfterValidator, BeforeValidator, Field, SecretStr, ValidationInfo, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from bast._client import parse_trusted
@@ -172,9 +172,9 @@ class Settings(BaseSettings):
     spaces_endpoint: str | None = None
     spaces_path_style: bool = False
     """Put the bucket in the URL path (`SPACES_ENDPOINT` pointing at MinIO without MINIO_DOMAIN) rather than the host name."""
-    spaces_public_endpoint: str | None = None
+    spaces_public_endpoint: Annotated[str | None, BeforeValidator(_empty_is_unset)] = None
     """Where presigned links point, when a browser reaches the storage server differently from the app
-    (`http://localhost:8333` for a server the app reaches as `http://s3:8333`). Unset, links use `SPACES_ENDPOINT`."""
+    (`http://localhost:8333` for a server the app reaches as `http://s3:8333`). Unset (or empty), links use `SPACES_ENDPOINT`."""
     storage_allow_http_endpoint: bool = False
     """Accept plain-http S3 endpoints to hosts other than this machine, for a storage server in a local
     Compose network. Honoured only with `DEBUG=true`: set without it, startup refuses (credentials would travel in the clear)."""
@@ -213,14 +213,18 @@ class Settings(BaseSettings):
     """What a limit does when the store cannot be reached (`RATE_LIMIT_FAIL`): let the call through (open) or refuse it
     (closed). A limit that sets its own `fail` keeps it; the built-in auth limits fail closed."""
 
-    @model_validator(mode="after")
-    def _http_endpoint_only_in_debug(self) -> "Settings":
-        if self.storage_allow_http_endpoint and not self.debug:
+    @field_validator("storage_allow_http_endpoint")
+    @classmethod
+    def _http_endpoint_only_in_debug(cls, value: bool, info: ValidationInfo) -> bool:
+        # A field error, not a model one: it names this setting, and its input is this value alone (a
+        # model-level error would quote the start of every setting, APP_KEY first). `debug` is declared
+        # above, so it is read already; when it is itself invalid, its own error is reported instead.
+        if value and info.data.get("debug") is False:
             raise ValueError(
                 "STORAGE_ALLOW_HTTP_ENDPOINT=true is only for development: set DEBUG=true as well, or remove "
                 "STORAGE_ALLOW_HTTP_ENDPOINT (production S3 endpoints must be https)"
             )
-        return self
+        return value
 
     @property
     def graphql_ide_enabled(self) -> bool:

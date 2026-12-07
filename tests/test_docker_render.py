@@ -583,7 +583,8 @@ def test_the_storage_snippet_adds_nothing_outside_compose(monkeypatch: pytest.Mo
     assert built is not None
 
 
-def test_the_storage_snippet_builds_the_compose_disk(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_storage_snippet_builds_the_compose_disk(monkeypatch: pytest.MonkeyPatch, settings: Settings) -> None:
+    settings.debug = True  # the process settings: compose.yaml runs the app with DEBUG on
     environment = yaml.safe_load(_files("storage", has_storage_config=True)["compose.yaml"])["services"]["app"]["environment"]
     for name, value in environment.items():
         if name.startswith("DEV_S3_"):

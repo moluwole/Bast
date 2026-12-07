@@ -539,7 +539,10 @@ def main(argv: list[str] | None = None) -> int:
             "(re-baseline from this workflow's bench-results artifact and drop the flag)"
         )
     if failed and not broken and all(message in noisy for message in failed):
-        then = "measuring the shard once more" if args.shard else "a noisy runner, not necessarily Bast; re-run the failing shard (or the workflow)"
+        if args.shard:
+            then = "measuring the shard once more"
+        else:
+            then = "a noisy runner, not necessarily Bast; re-run the failing shard (or the workflow)"
         _say(f"{len(failed)} slower row(s), every one noisy: {then}")
         return 3
     _say("no regression against the baseline" if not failed else f"{len(failed)} regression(s)")

@@ -102,8 +102,8 @@ PostgreSQL cannot store: not the title, body, subject, `text`, `html` or mailer 
 inside `data`. Content that breaks one of these rules is `InvalidInput`.
 
 A class is checked where it is defined, so a mistake stops startup instead of the first send: no channel, an
-unknown or repeated channel, a listed channel without its `to_*` method, or a `kind` over 128 characters or
-holding a NUL character is a `ConfigurationError`.
+unknown or repeated channel, a listed channel without its `to_*` method, or a `kind` over 128 characters,
+holding a NUL character or not valid UTF-8 text is a `ConfigurationError`.
 
 Two rules for class hierarchies:
 

@@ -159,7 +159,8 @@ class UnreadNotificationCount(Action):
     async def handle(self, ctx: Context) -> UnreadCount:
         table = InAppNotification.__table__
         unread = select(func.count()).select_from(table).where(and_(*_visible(ctx), table.c.read_at.is_(None)))
-        # Newest first, one row: a backward scan of the (user_id, id) index that stops at the first visible row.
+        # Newest first, one row: a backward scan of the (user_id, id, organization_id) index, read from the index
+        # alone, that stops at the first row the organization filter lets through.
         latest = select(table.c.id).where(and_(*_visible(ctx))).order_by(table.c.id.desc()).limit(1)
         row = (await ctx.session.execute(select(unread.scalar_subquery(), latest.scalar_subquery()))).one()
         return UnreadCount(count=int(row[0]), latest_id=row[1])

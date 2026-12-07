@@ -102,6 +102,11 @@ def test_a_kind_holding_a_nul_character_is_refused() -> None:
         type("Nul", (Notification,), {"kind": "a\x00b", "to_in_app": _in_app})
 
 
+def test_a_kind_that_is_not_valid_utf8_is_refused() -> None:
+    with pytest.raises(ConfigurationError, match="Lone.*kind.*UTF-8"):
+        type("Lone", (Notification,), {"kind": "a\ud800b", "to_in_app": _in_app})
+
+
 def test_a_kind_must_be_text() -> None:
     with pytest.raises(ConfigurationError, match="Odd.*kind"):
         type("Odd", (Notification,), {"kind": 3, "to_in_app": _in_app})

@@ -19,8 +19,8 @@ from sqlalchemy.exc import IntegrityError
 from bast._context import Context, context, current_context, system
 from bast.errors import BastError, ConfigurationError, InvalidInput, MissingContextError, PolicyDenied
 from bast.hooks import get_hooks
-from bast.notifications.models import InAppNotification
 from bast.models.query import BIGINT_MAX
+from bast.notifications.models import InAppNotification
 from bast.notifications.notification import InAppContent, MailContent, Notification
 
 if TYPE_CHECKING:

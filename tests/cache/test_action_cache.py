@@ -172,7 +172,8 @@ async def test_a_cached_list_is_served_until_a_write_invalidates_it(client: http
     # A row added behind the cache's back is not seen: the list is served from the cache.
     await raw_sql(
         "INSERT INTO memos (title, locked, pin, organization_id, created_at, updated_at) "
-        "VALUES ('sneaky', false, 'p', :org, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+        "VALUES ('sneaky', :locked, 'p', :org, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+        locked=False,  # bound, never a literal: SQL Server reads a bare false as a column name
         org=org,
     )
     assert titles((await client.get("/api/memos", headers=ada)).json()) == ["first"]

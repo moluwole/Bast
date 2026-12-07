@@ -160,7 +160,7 @@ Worker serving default, mail (concurrency 4)
   to Redis can run any job as a system actor with every role. The clocks of worker hosts must
   agree to well within `JOB_VISIBILITY_MARGIN` (30 seconds by default).
 - In a container, give the worker `--heartbeat PATH` and a health check that runs
-  `panther health --heartbeat PATH`: see [Deploy with Docker](how-to/docker.md#health-checks-for-workers-and-schedulers).
+  `python -m bast.health --heartbeat PATH` (the light form of `panther health --heartbeat PATH`): see [Deploy with Docker](how-to/docker.md#health-checks-for-workers-and-schedulers).
 
 `panther jobs:failed` lists jobs that failed for good, and `panther jobs:retry JOB_ID` queues one
 again; check it regularly, as nothing alerts you to a parked job (see

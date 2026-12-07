@@ -527,17 +527,19 @@ Each touches the file when it starts and every 10 seconds from a task on its eve
 also come from `BAST_HEARTBEAT_FILE`. The directory must exist and be writable, or the process
 refuses to start. Without the option nothing is written.
 
-A container or platform health check then runs `panther health`:
+A container or platform health check then runs `python -m bast.health` (the same check as
+`panther health`, without loading the CLI, so it starts fast):
 
 ```sh
-panther health --heartbeat /tmp/worker.heartbeat --max-age 60
+python -m bast.health --heartbeat /tmp/worker.heartbeat --max-age 60
 ```
 
 It exits 0 when the file was touched in the last `--max-age` seconds (60 by default) and 1 when it is
 missing or stale, with a line on standard error saying which. A stale file means the process stopped,
 or its event loop was blocked for longer than `--max-age`. It does **not** mean Redis is reachable or
-that jobs are succeeding: use [what to monitor](#what-to-monitor) for those. The web app has no
-heartbeat: `panther health` with no options asks its own `/health`. See
+that jobs are succeeding: use [what to monitor](#what-to-monitor) for those. An unhealthy container
+is only marked so: Docker and Compose do not restart it for that. The web app has no heartbeat: the
+check with no options asks its own `/health`. See
 [`health`](../cli/commands.md#health) and
 [Deploy with Docker](../how-to/docker.md#health-checks-for-workers-and-schedulers).
 

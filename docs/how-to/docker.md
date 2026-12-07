@@ -22,6 +22,9 @@ For production you build the image and run it on your own platform; see
 - Network access to GitHub while the image builds. Bast is not on PyPI, so `pyproject.toml` takes it from
   its GitHub repository, and the commit `uv.lock` pins must be there (see
   [Official image: not yet](#official-image-not-yet)).
+- A `uv.lock` that pins a Bast with `panther docker` in it. The files call `python -m bast.health` and
+  `--heartbeat`, which an older Bast lacks. A project locked before this release must run
+  `uv lock --upgrade-package bast` (or move the `rev` in `[tool.uv.sources]`) before it builds.
 
 ## Steps
 
@@ -56,6 +59,8 @@ For production you build the image and run it on your own platform; see
     `panther docker` never edits `pyproject.toml`. When the features need Bast extras the project does
     not ask for, it prints the `uv add` line that adds them. It never replaces a file you may have
     edited: if any of the three exists, it writes nothing and says so (pass `--force` to replace them).
+    It checks every file before it writes any, so a refusal (a directory or a read-only file in the way)
+    leaves all three as they were.
 
 3. **Add the extras it asked for, and lock the dependencies:**
 
@@ -74,11 +79,13 @@ For production you build the image and run it on your own platform; see
 5. **Build and start the stack:**
 
     ```sh
-    docker compose up --build --wait
+    docker compose up --build
     ```
 
     The first run pulls the images and builds yours, which takes minutes. Compose starts the services in
-    order and returns when every long-running one is healthy.
+    order and shows their logs; `Ctrl-C` stops them. To run it in the background instead, add `-d --wait`
+    (`docker compose up --build -d --wait`): Compose then returns once every long-running service is
+    healthy.
 
 6. **Open it:**
 
@@ -95,25 +102,31 @@ For production you build the image and run it on your own platform; see
 | File | What it is |
 |---|---|
 | `Dockerfile` | A two-stage build. One image serves every process; the command picks the role (`panther run`, `panther worker`, `panther scheduler`, `panther migration:run`). |
-| `.dockerignore` | Keeps secrets and local state out of the build: `.env` and `.env.*` (but not `.env.example`), `.venv`, `*.db`, `storage/`, `tests/`, `.git`, key and certificate files, and the Docker files themselves. |
+| `.dockerignore` | Keeps secrets and local state out of the build: `.env` and `.env.*` (but not `.env.example`), `.venv`, `*.db`, `storage/`, `tests/`, `.git`, credential files (keys and certificates, `.netrc`, `.aws`, `.ssh`, `.pypirc`, `.npmrc`, `.docker`, `.git-credentials`, `id_rsa*` and the like, `credentials.json`, at any depth), `*.log`, `.claude/`, and the Docker and Compose files themselves, `compose.override.yaml` included. |
 | `compose.yaml` | A development stack. Re-running `panther docker --force` rewrites it, so put settings of your own in a `compose.override.yaml` instead (see below). |
 
 ### The image
 
 - **Build stage:** `python:3.13-slim` with `git` (Bast is a git dependency) and `uv`, which runs
-  `uv sync --locked --no-dev` into `/app/.venv`. The dependencies are their own layer, so editing your
+  `uv sync --locked --no-dev` into `/opt/venv`. The dependencies are their own layer, so editing your
   code does not reinstall them.
-- **Run stage:** the same `python:3.13-slim`, with the virtualenv and your code. It has no `uv`, no
-  `git`, no compilers and no `.env`.
+- **Run stage:** the same `python:3.13-slim`, with the virtualenv (`/opt/venv`) and your code (`/app`)
+  copied in as two layers. A change to your code alone makes a new code layer of a few hundred kilobytes;
+  the virtualenv's layer (about 90 MB) is reused, so a push or a pull moves only the code. It has no `uv`,
+  no `git`, no compilers and no `.env`.
 - **Pinned by digest.** The base image and the `uv` image are written as `name:tag@sha256:...`, so a
   build does not change when an upstream tag moves.
 - **Not root.** It runs as user `10001`. The code is owned by root, so the app cannot change it. Only
   `/app/storage`, where the `local` disk writes, belongs to the app user. Files written there are lost
   with the container: mount a volume on it, or use an S3 disk.
 - **Port 8000**, bound to `0.0.0.0` inside the container (the default `127.0.0.1` would not be
-  reachable from outside it).
-- **A `HEALTHCHECK`** that runs [`panther health`](../cli/commands.md#health): it asks the app's own
-  `/health` for a `200`.
+  reachable from outside it). A platform that sets `PORT` moves it: `panther run` listens on `PORT` when
+  it is set, and the health check asks there too.
+- **A `HEALTHCHECK`** that runs `python -m bast.health`, the check of
+  [`panther health`](../cli/commands.md#health) without the rest of the CLI: it asks the app's own
+  `/health` for a `200`. It costs about 0.1 s of CPU, so it stays within its 5-second timeout even at
+  0.2 CPUs. It probes every second until the app first answers (`--start-interval=1s`), then every 30
+  seconds.
 
 ### The Compose services
 
@@ -124,12 +137,14 @@ For production you build the image and run it on your own platform; see
 | `migrate` | `database` | Runs `panther migration:run` once and exits. The app, worker and scheduler wait for it to succeed. |
 | `redis` | `jobs` or `rate_limits` | Valkey 8 (a Redis-compatible server), with a password. |
 | `worker` | `jobs` | `panther worker`, with a heartbeat health check. |
-| `scheduler` | `jobs`, and `config/schedule.py` exists | `panther scheduler`, with a heartbeat health check. |
+| `scheduler` | `jobs`, and `config/schedule.py` has entries | `panther scheduler`, with a heartbeat health check. With no entries the scheduler would exit at start, so `panther docker` leaves it out and says so; add entries and run `panther docker --force`. |
 | `s3`, `s3-bucket` | `storage` | An S3 server (SeaweedFS) on `127.0.0.1:8333`, and a one-shot step that creates the bucket `bast-dev`. Data is in the `s3` volume. |
 
 Only the app and the S3 API publish a port, and both are bound to `127.0.0.1`, so nothing else on your
-network can reach the stack. Every third-party image is pinned by digest. `docker compose down -v`
-removes the containers and their volumes.
+network can reach the stack. Every third-party image is pinned by digest. The services that run your
+image (`app`, `migrate`, `worker`, `scheduler`) drop every Linux capability (`cap_drop: [ALL]`) and
+cannot gain privileges (`no-new-privileges`). `docker compose down -v` removes the containers and their
+volumes.
 
 With `--database mysql` the database is MySQL. `sqlite`, `mssql` and `oracle` are refused, because
 Compose has no database server for SQLite and the image has no driver for the other two; see
@@ -153,7 +168,8 @@ digits and `-`, `.`, `_`, `~`**. A password with `@`, `/`, `:`, `%` or `#` in it
 
 Compose passes the app its settings as environment variables, never the whole `.env`. Anything else you
 need (`MAIL_*`, a `STORAGE_DISK`, `CORS_ALLOWED_ORIGINS`) goes in a `compose.override.yaml`, which Compose
-merges in and `panther docker --force` never touches:
+merges in and `panther docker --force` never touches. `.dockerignore` keeps it out of the image, so a key
+in it stays on your machine:
 
 ```yaml
 # compose.override.yaml
@@ -286,7 +302,21 @@ Leave `DEBUG` unset. Then:
     Do not run them from the app's start command: two replicas would race.
 - **Run the worker and the scheduler from the same image**, with another command
   (`panther worker`, `panther scheduler`). Run as many workers as the load needs. The scheduler is safe
-  to run more than once: each fire is queued once.
+  to run more than once: each fire is queued once. The image's `HEALTHCHECK` asks for the web app, which
+  a worker does not serve, so replace it, or a worker is marked unhealthy (and Swarm restarts it):
+
+    ```sh
+    docker run -d -e APP_KEY="$APP_KEY" -e REDIS_URL="$REDIS_URL" \
+      --health-cmd "python -m bast.health --heartbeat /tmp/worker.heartbeat --max-age 60" \
+      notes panther worker --heartbeat /tmp/worker.heartbeat
+    ```
+
+    or pass `--no-healthcheck` when your platform watches the process another way.
+- **Harden the container.** The image runs as a non-root user. Your platform can go further: run with a
+  read-only root filesystem (`--read-only`) and a `tmpfs` on `/tmp` (where the heartbeats go), with a
+  writable volume on `/app/storage` if you use the `local` disk; drop every capability
+  (`--cap-drop ALL`; the app needs none to listen on 8000); and forbid gaining privileges
+  (`--security-opt no-new-privileges:true`). The generated `compose.yaml` does the last two.
 - **Put a reverse proxy with HTTPS in front.** The image speaks plain HTTP. See
   [Reverse proxy and HTTPS](../deployment/reverse-proxy.md).
 
@@ -295,8 +325,9 @@ Leave `DEBUG` unset. Then:
 The web app answers `GET /health`, so the image's `HEALTHCHECK` is a request to it. A worker or a
 scheduler has no port, so they write a **heartbeat** instead: with `--heartbeat PATH` (or the
 `BAST_HEARTBEAT_FILE` variable) each touches the file when it starts and every 10 seconds after, from a
-task on its event loop. `panther health --heartbeat PATH` exits 0 when the file was touched in the last
-`--max-age` seconds (60 by default). Both use the standard library only, so the check starts fast.
+task on its event loop. `python -m bast.health --heartbeat PATH` (the same check as
+`panther health --heartbeat PATH`) exits 0 when the file was touched in the last `--max-age` seconds
+(60 by default). It loads only the standard library, so it starts fast: about 0.07 s of CPU.
 
 The generated `compose.yaml` wires it for both, with the heartbeat in `/tmp`:
 
@@ -304,28 +335,38 @@ The generated `compose.yaml` wires it for both, with the heartbeat in `/tmp`:
   worker:
     command: ["panther", "worker", "--heartbeat", "/tmp/worker.heartbeat"]
     healthcheck:
-      test: ["CMD", "panther", "health", "--heartbeat", "/tmp/worker.heartbeat", "--max-age", "60"]
+      test: ["CMD", "python", "-m", "bast.health", "--heartbeat", "/tmp/worker.heartbeat", "--max-age", "60"]
       interval: 30s
       timeout: 5s
       start_period: 20s
+      start_interval: 1s
       retries: 3
 ```
 
 Because the image's `HEALTHCHECK` asks for the web app, which a worker does not serve, Compose
 replaces it for the worker and the scheduler as above. Do the same on your platform: some platforms
 ignore the image's `HEALTHCHECK` and want their own probe, such as a command probe running
-`panther health --heartbeat ...`. Without `--heartbeat` a worker writes nothing, as before.
+`python -m bast.health --heartbeat ...`. Without `--heartbeat` a worker writes nothing, as before.
 
-A heartbeat says the process's event loop is running. It does not check Redis or the jobs themselves. A
-worker whose loop is blocked for longer than `--max-age` (a job that does blocking work on the loop)
-shows as unhealthy; so does one that has stopped. A worker that is shutting down and finishing jobs
-keeps beating. See [Observability](../deployment/observability.md#health-checks-for-workers-and-schedulers).
+A heartbeat proves the process's event loop is turning, and nothing more. It does not check Redis or the
+jobs themselves: a job that hangs while awaiting something leaves the loop turning, and the heartbeat
+fresh. A worker whose loop is blocked for longer than `--max-age` (a job that does blocking work on the
+loop) shows as unhealthy; so does one that has stopped. A worker that is shutting down and finishing
+jobs keeps beating. With the generated settings a stuck worker is marked unhealthy about two minutes
+after it stalls.
+
+**Unhealthy does not mean restarted.** Docker and Compose only mark the container `unhealthy`; neither
+restarts it for that (a `restart:` policy acts only when the process exits). An orchestrator that acts
+on health (Swarm, or your platform's own probes) does, or you restart it yourself. See [Observability](../deployment/observability.md#health-checks-for-workers-and-schedulers).
 
 ## SQL Server and Oracle
 
 `panther docker` refuses them, and the image does not carry their drivers:
 
 ```text
+Usage: panther docker [OPTIONS]
+Try 'panther docker --help' for help.
+
 Error: --database: SQL Server needs Microsoft's ODBC driver in the image, which the generated Dockerfile does not install; use postgres or mysql.
 ```
 
@@ -382,7 +423,9 @@ Read the worker's and scheduler's logs with `docker compose logs worker schedule
 The repository's own tests build the generated files and bring up the stack for real, on PostgreSQL and
 on MySQL: the image runs as user 10001 with no `.env` in it and becomes healthy; the stack comes up with
 the app, worker, scheduler, database, Redis and S3 healthy, a user registers, and an upload through a
-signed link is read back. They run in CI (`pytest -m docker`, with `BAST_DOCKER_TESTS=1`).
+signed link is read back. They also check that a `compose.override.yaml` and credential files in the
+project stay out of the image, and that `PORT` moves the server and its health check. They run in CI
+(`pytest -m docker`, with `BAST_DOCKER_TESTS=1`).
 
 ## Not covered here
 
@@ -407,17 +450,21 @@ signed link is read back. They run in CI (`pytest -m docker`, with `BAST_DOCKER_
 | `panther docker` printed a `uv add` line | The Bast requirement in `pyproject.toml` lacks extras the features need. Run the line, then `uv lock` |
 | The build cannot clone Bast | The build fetches Bast from GitHub at the locked commit. It needs network access, and the commit must be on GitHub. Pin `rev` in `[tool.uv.sources]` |
 | `required variable APP_KEY is missing a value` | Compose has no `APP_KEY`. Export it, or put it in a `.env` next to `compose.yaml` (`panther generate:key`) |
-| `429 Too Many Requests` while pulling an image | Docker Hub limits anonymous pulls. Wait, or log in to Docker Hub yourself and run again |
+| `429 Too Many Requests` or `toomanyrequests` while pulling an image | Docker Hub limits anonymous pulls. Wait, or log in to Docker Hub yourself and run again |
 | `Could not reach the database` in the app's log | The URL is wrong, often a `DB_PASSWORD` with a character outside letters, digits and `- . _ ~`. Use only those |
 | `migrate` exits non-zero and the app never starts | Read `docker compose logs migrate`. The app waits for it to succeed |
 | `worker` or `scheduler` is `unhealthy` | The heartbeat file is missing or older than 60 seconds: read `docker compose logs worker`. A worker that cannot reach Redis exits at start-up instead |
 | `Unhealthy: the heartbeat ... is stale` or `is missing` | What `panther health --heartbeat` prints when the process stopped or never started, or `--heartbeat` was not given to it |
 | `The heartbeat directory ... does not exist` | `--heartbeat` names a directory that is not there. Use a path in `/tmp` or create the directory |
+| `No module named bast.health`, or `No such option: --heartbeat` | `uv.lock` pins a Bast older than `panther docker`. Run `uv lock --upgrade-package bast` (or move the `rev` in `[tool.uv.sources]`), then build again |
+| A worker run with `docker run` is `unhealthy` | It kept the image's web `HEALTHCHECK`. Pass `--health-cmd "python -m bast.health --heartbeat ..."` or `--no-healthcheck`; see [Build and run the image](#build-and-run-the-image) |
+| `config/schedule.py has no entries, so compose.yaml has no scheduler` | The schedule is empty, and a scheduler would exit at start. Add entries, then run `panther docker --force` |
+| `compose.yaml is a directory; remove it first. Nothing was written.` | Something other than a file is in the way, or the file or folder is not writable. Fix it and run again: nothing was changed |
 | `SPACES_ENDPOINT must be an https URL ...` | An `http` S3 endpoint outside `localhost` without `STORAGE_ALLOW_HTTP_ENDPOINT=true` and `DEBUG=true`. In production use an `https` endpoint |
 | `invalid settings for storage_allow_http_endpoint (values withheld)` at start-up | `STORAGE_ALLOW_HTTP_ENDPOINT=true` without `DEBUG=true`. Remove it in production, or set `DEBUG=true` in development |
 | A download link does not open in the browser | The link was signed for `http://s3:8333`. Set `SPACES_PUBLIC_ENDPOINT` (or the disk's `public_endpoint`) to `http://localhost:8333` |
 | `port is already allocated` on 8000 or 8333 | Another process uses it. Stop it, or change the port in `compose.override.yaml` with `ports: !override` (Compose 2.24 or later) |
-| `docker compose` says the app is `unhealthy` | The `/health` call failed. Read `docker compose logs app` |
+| `docker compose` says the app is `unhealthy` | The `/health` call failed. Read `docker compose logs app`. Compose does not restart it for that |
 | A migration is "not found" in the container | `migrations/` is not in the image, or `.dockerignore` excludes it |
 | An older project has no `pyproject.toml` | `panther new` now writes one. Add one by hand with a `Bast` requirement and the `[tool.uv.sources]` entry shown in a new project, then `uv lock` |
 

@@ -585,7 +585,7 @@ panther run [--host HOST] [--port PORT] [--reload]
 | Option | Default | Meaning |
 |---|---|---|
 | `--host TEXT` | `127.0.0.1` | The address to listen on. The default is reachable only from this machine; use `0.0.0.0` (or a specific address) for a proxy or container to reach it. |
-| `--port INTEGER` | `8000` | The port to listen on. |
+| `--port INTEGER` | `PORT`, else `8000` | The port to listen on. A platform that sets `PORT` (and the generated `Dockerfile`, which passes no `--port`) moves it there, where `panther health` asks too. |
 | `--reload` | off | Restart when source files change. For development only. |
 
 **Needs no feature.** With the `database` feature on, it first checks the database server's
@@ -703,6 +703,9 @@ Error: Invalid value for '--concurrency': 0 is not in the range 1<=x<=256.
 $ panther worker --queue ""
 Error: --queue needs a name.
 $ panther worker --heartbeat /nonexistent/w.beat
+Usage: panther worker [OPTIONS]
+Try 'panther worker --help' for help.
+
 Error: The heartbeat directory /nonexistent does not exist: create it or give another path.
 ```
 
@@ -760,7 +763,8 @@ panther docker [--database postgres|mysql] [--force]
 
 **Needs no feature.** It reads `config/app.py` without starting the app, so it needs no settings.
 The `Dockerfile` is multi-stage: `uv sync --locked` into a virtualenv, then a slim runtime image
-that runs as user 10001, with a `HEALTHCHECK` that runs [`panther health`](#health). The
+that runs as user 10001, with a `HEALTHCHECK` that runs `python -m bast.health` (the check of
+[`panther health`](#health), which starts faster). The
 `compose.yaml` is for local development only: `DEBUG` is on and the passwords are throwaway. Every
 image is pinned by digest. Which services it holds depends on the features:
 
@@ -768,7 +772,7 @@ image is pinned by digest. Which services it holds depends on the features:
 |---|---|
 | (always) | `app`, on `127.0.0.1:8000` |
 | `database` | `db` (PostgreSQL 17, or MySQL 8.4 with `--database mysql`) and `migrate`, which runs `panther migration:run` once |
-| `jobs` | `worker`, `redis`, and `scheduler` when `config/schedule.py` exists. Worker and scheduler health checks use [`--heartbeat`](#worker) |
+| `jobs` | `worker`, `redis`, and `scheduler` when `config/schedule.py` has entries (read as text; an empty schedule is left out, with a note). Worker and scheduler health checks use [`--heartbeat`](#worker) |
 | `rate_limits` | `redis`, with `RATE_LIMIT_STORE=redis` |
 | `storage` | `s3` (SeaweedFS, on `127.0.0.1:8333`) and `s3-bucket`, which creates the bucket `bast-dev`. The app gets `STORAGE_ALLOW_HTTP_ENDPOINT=true`; see [S3 in the stack](../how-to/docker.md#s3-in-the-stack) |
 
@@ -805,13 +809,29 @@ $ panther docker              # the files exist
 Database: postgres (the default; pass --database mysql for MySQL).
 Error: Dockerfile, .dockerignore, compose.yaml already exist; nothing was written. Pass --force to replace them.
 $ panther docker --database sqlite
+Usage: panther docker [OPTIONS]
+Try 'panther docker --help' for help.
+
 Error: --database: SQLite runs inside the app's own container, so Compose has no database server for it; use postgres or mysql.
 $ panther docker --database mssql
+Usage: panther docker [OPTIONS]
+Try 'panther docker --help' for help.
+
 Error: --database: SQL Server needs Microsoft's ODBC driver in the image, which the generated Dockerfile does not install; use postgres or mysql.
+$ panther docker --force      # a directory named compose.yaml
+Database: postgres (the default; pass --database mysql for MySQL).
+Error: compose.yaml is a directory; remove it first. Nothing was written.
 ```
 
-A symbolic link in place of one of the files is refused, even with `--force`. See
-[Deploy with Docker](../how-to/docker.md).
+Every file is checked before any is written, so a refusal changes nothing. A symbolic link in place of
+one of the files is refused, even with `--force`, and so is a file or folder it cannot write. With
+`jobs` and a `config/schedule.py` that has no entries, it writes no `scheduler` and says so:
+
+```text
+config/schedule.py has no entries, so compose.yaml has no scheduler (it would exit at start). Add entries, then run `panther docker --force`.
+```
+
+See [Deploy with Docker](../how-to/docker.md).
 
 ## `health`
 
@@ -829,9 +849,13 @@ panther health --heartbeat PATH [--max-age SECONDS]
 | `--heartbeat PATH` | none | Check a heartbeat file of a worker or scheduler instead of the web app. |
 | `--max-age SECONDS` | `60` | How old the heartbeat file may be. |
 
-It exits 0 when healthy and 1 when not, with one line on standard error saying why. It does not load
-your app or its settings, so it starts fast and works with no environment. It uses the standard library
-only, asks the URL directly (never through a proxy) and fetches only `http` and `https` URLs.
+It exits 0 when healthy and 1 when not, with one line on standard error saying why, and 2 for a bad
+option. It does not load your app or its settings, so it works with no environment. It asks the URL
+directly (never through a proxy) and fetches only `http` and `https` URLs.
+
+`python -m bast.health` runs the same check with the same options, exit codes and messages, without
+loading the rest of the CLI: about 0.1 s of CPU against about 0.4 s for `panther health`. The generated
+`Dockerfile` and `compose.yaml` use it, so a check stays well inside its timeout under a CPU limit.
 
 For the web app, it asks `GET /health` for a `200` within `--timeout` seconds. For a heartbeat, the
 file must exist and have been touched within `--max-age` seconds of now. A file dated in the future
@@ -840,15 +864,18 @@ process. The check proves the process is running. It does not check Redis, the d
 
 ```text
 $ panther health --url http://127.0.0.1:9/health --timeout 1
-Unhealthy: http://127.0.0.1:9/health did not answer 200 within 1 seconds.
+Unhealthy: could not connect to http://127.0.0.1:9/health.
 $ panther health --heartbeat /tmp/nope.beat
 Unhealthy: the heartbeat /tmp/nope.beat is missing.
 $ panther health --heartbeat /tmp/worker.beat --max-age 60
 Unhealthy: the heartbeat /tmp/worker.beat is stale (older than 60 seconds).
 ```
 
-All three were run for this page (the last on a file dated 2020). A healthy check prints nothing and exits 0. The image's `HEALTHCHECK` runs
-`panther health`; Compose runs the heartbeat form for the worker and the scheduler. See
+All three were run for this page (the last on a file dated 2020). The other answers are
+`Unhealthy: URL did not answer within 3 seconds.` (a slow app), `Unhealthy: URL answered 503, not 200.`
+and `Unhealthy: URL is not an http or https URL with a host and a valid port.` A healthy check prints
+nothing and exits 0. The image's `HEALTHCHECK` runs `python -m bast.health`; Compose runs its heartbeat
+form for the worker and the scheduler. See
 [Deploy with Docker](../how-to/docker.md#health-checks-for-workers-and-schedulers).
 
 ## `jobs:failed`

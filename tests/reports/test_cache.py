@@ -398,9 +398,9 @@ def text_rows(n: int, width: int, text: str) -> ReportData:
 def test_weight_of_a_result() -> None:
     assert cache.weight_of(rows_of(7)) == 14  # 7 cells, plus 7 rows
     assert cache.weight_of(rows_of(7, width=4)) == 35
-    assert cache.weight_of(series_of(5, 3)) == 20  # 5 labels x 3 series, plus the 5 labels
+    assert cache.weight_of(series_of(5, 3)) == 32  # 5 labels x 3 series, plus the 5 labels, plus 4 per series
     assert cache.weight_of(rows_of(0, width=4)) == 0
-    assert cache.weight_of(series_of(0, 3)) == 0
+    assert cache.weight_of(series_of(0, 3)) == 12  # no labels, but three series
 
 
 def test_a_wide_result_weighs_more_than_a_narrow_one() -> None:
@@ -426,7 +426,27 @@ def test_text_in_a_series_counts_in_its_labels_and_values() -> None:
         report="r", kind="series", generated_at=datetime.now(UTC), truncated=False, columns=[], x="x", labels=labels,
         series=[SeriesOut(key="s", label="S", type="string", data=[b"y" * 256] * 10)],
     )
-    assert cache.weight_of(text) == 10 + 10 + (10 * 1024 + 10 * 256) // 128
+    assert cache.weight_of(text) == 10 + 10 + 4 + (10 * 1024 + 10 * 256 + 2) // 128  # and the series' key and label
+
+
+def split_series(splits: int, value: str) -> ReportData:
+    """A series split by `value`-like text (one label), as `shape` builds it: each series' label is its key."""
+    keys = [f"{i:08d}{value}" for i in range(splits)]
+    return ReportData(
+        report="r", kind="series", generated_at=datetime.now(UTC), truncated=False, columns=[], x="x", labels=["a"],
+        series=[SeriesOut(key=key, label=key, type="integer", data=[i]) for i, key in enumerate(keys)],
+    )
+
+
+def test_a_split_series_weighs_its_series_and_their_keys() -> None:
+    """Each series is an object of its own (about 620 bytes measured with one label): 4 units, plus its key's
+    text; a label that is its key is the same text, counted once."""
+    short = cache.weight_of(split_series(100, "ab"))
+    long = cache.weight_of(split_series(100, "z" * 1024))
+    assert short == 101 + 400 + (100 * 10) // 128
+    assert long == 101 + 400 + (100 * 1032) // 128
+    # Measured: 632 bytes a series with short keys, 1,646 with 1 KB keys (about 2.6 times).
+    assert 2.3 <= long / short <= 2.9
 
 
 async def test_stored_weight_never_exceeds_the_budget(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -437,10 +457,10 @@ async def test_stored_weight_never_exceeds_the_budget(monkeypatch: pytest.Monkey
         assert cache.stored_weight() <= 200
         assert cache.stored_weight() == sum(cache.weight_of(d) for _, d, _ in cache._store.values())  # pyright: ignore[reportPrivateUsage]
     assert list(cache._store) == ["k7", "k8", "k9"]  # pyright: ignore[reportPrivateUsage]  # least recently used went first
-    await cache.remember("series", 60, _returning(series_of(25, 4), calls))  # 125: two of the three go
-    assert list(cache._store) == ["k9", "series"] and cache.stored_weight() == 185  # pyright: ignore[reportPrivateUsage]
+    await cache.remember("series", 60, _returning(series_of(25, 3), calls))  # 112: two of the three go
+    assert list(cache._store) == ["k9", "series"] and cache.stored_weight() == 172  # pyright: ignore[reportPrivateUsage]
     await cache.remember("wide", 60, _returning(rows_of(10, width=3), calls))  # 40, not 20: "k9" goes
-    assert list(cache._store) == ["series", "wide"] and cache.stored_weight() == 165  # pyright: ignore[reportPrivateUsage]
+    assert list(cache._store) == ["series", "wide"] and cache.stored_weight() == 152  # pyright: ignore[reportPrivateUsage]
     cache.clear()
     assert cache.stored_weight() == 0
 

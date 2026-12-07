@@ -13,8 +13,8 @@ TTLs keep it small.
 
 Memory is bounded by weight, not only in entries. A result weighs its cells (rows x columns; for a
 series, labels x series), plus one per row (one per label for a series: a row's dict costs about as
-much as a cell whatever its width), plus the total length of its text and bytes values in units of 128
-(`weight_of`). The store holds at most `MAX_STORED_WEIGHT` in all and `MAX_ENTRIES` results, and a result
+much as a cell whatever its width), plus 4 per series (each is an object of its own), plus the total
+length of its text and bytes values (and series keys and labels) in units of 128 (`weight_of`). The store holds at most `MAX_STORED_WEIGHT` in all and `MAX_ENTRIES` results, and a result
 over `MAX_ENTRY_WEIGHT` is returned but never stored (one large export must not push out every small
 dashboard). Past either bound, the least recently used results go. Expired results are dropped whenever
 one is stored.
@@ -22,9 +22,11 @@ one is stored.
 A unit of weight is meant to be about 128 bytes. Measured with tracemalloc (20,000-row results; 1 to 12
 columns; short text, integers, floats; and 1 KB text values), a unit of a rows result took 92 to 138
 bytes (the most for one column of short text) and 125 to 130 with 1 KB text values; a series of short
-values about 40, and of 1 KB text about 117. So a store full of the worst measured shape is in the region
-of 140 MB per process. Values are counted by `len()`: text of characters outside Latin-1 costs Python 2
-to 4 bytes per character, so a store full of such text could hold up to about four times that.
+values about 50, and of 1 KB text about 124; a series split into thousands of one-label series 123 to
+128, with short or 1 KB split values. So a store full of the worst measured shape is in the region of
+140 MB per process. Values are counted by `len()`, and text of characters outside Latin-1 costs Python 2
+or 4 bytes a character: such text was measured at up to about 440 bytes a unit (about three times), so a
+store full of it could take around 430 MB. That is a known limit of counting by length.
 """
 
 import asyncio
@@ -54,6 +56,10 @@ its caller but not stored; it is a tenth of the store, so one result can never p
 _TEXT_UNIT: Final = 128
 """Bytes of text (by `len()`) that weigh as much as one cell."""
 
+_SERIES_UNITS: Final = 4
+"""What one series weighs besides its values and text: it is an object of its own (about 620 bytes
+measured, with one label), so a split series of many short values is not weighed as a few cells."""
+
 _store: OrderedDict[str, tuple[float, ReportData, int]] = OrderedDict()
 """key -> (monotonic time it expires, the result, its weight), least recently used first."""
 
@@ -75,26 +81,33 @@ def _now() -> float:
 
 
 def _shape_weight(data: ReportData) -> int:
-    """The weight of `data` without its text: cells plus one per row (per label, for a series)."""
+    """The weight of `data` without its text: cells plus one per row (per label, for a series), plus
+    `_SERIES_UNITS` per series."""
     if data.rows is not None:
         return len(data.rows) * (max(1, len(data.columns)) + 1)
     labels = len(data.labels or ())
-    return labels * (len(data.series or ()) + 1)
+    series = len(data.series or ())
+    return labels * (series + 1) + series * _SERIES_UNITS
 
 
 def _text_weight(data: ReportData) -> int:
-    """The total `len()` of the text and bytes values in `data`, in units of `_TEXT_UNIT`."""
+    """The total `len()` of the text and bytes values in `data` (for a series, also each series' key and
+    label; a label that is its key, as a split's is, is the same text and counted once), in units of
+    `_TEXT_UNIT`."""
     if data.rows is not None:
         values: Iterable[object] = (value for row in data.rows for value in row.values())
     else:
-        values = itertools.chain(data.labels or (), *(series.data for series in data.series or ()))
+        series = data.series or ()
+        names = (name for s in series for name in ((s.key,) if s.label is s.key else (s.key, s.label)))
+        values = itertools.chain(data.labels or (), names, *(s.data for s in series))
     return sum(len(value) for value in values if isinstance(value, str | bytes)) // _TEXT_UNIT
 
 
 def weight_of(data: ReportData) -> int:
     """What `data` weighs against the budget: its cells (rows x columns, at least one column; for a series
-    labels x series), plus one per row (per label for a series), plus the total length of its text and
-    bytes values // 128. One unit is about 128 bytes in memory (see the module's docstring)."""
+    labels x series), plus one per row (per label for a series), plus 4 per series, plus the total length
+    of its text and bytes values (and series keys and labels) // 128. One unit is about 128 bytes in memory
+    (see the module's docstring)."""
     return _shape_weight(data) + _text_weight(data)
 
 

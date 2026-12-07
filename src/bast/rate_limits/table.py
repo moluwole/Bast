@@ -96,10 +96,16 @@ def resolve_table(
     return table
 
 
+def without_door(table: Mapping[str, tuple[RateLimit, ...]], door: str) -> list[str]:
+    """The actions with a limit whose `doors` leave out `door`: written as "every door" before that door existed,
+    such a limit does not count what it runs. Warned about at start-up for `"page"` when `views` is on and for
+    `"websocket"` when `realtime` is on."""
+    return sorted(name for name, limits in table.items() if any(door not in limit.doors for limit in limits))
+
+
 def without_pages(table: Mapping[str, tuple[RateLimit, ...]]) -> list[str]:
-    """The actions with a limit whose `doors` leave out `"page"`: written as "every door" before pages existed, such
-    a limit does not count what a page form runs. Warned about at start-up when `views` is on."""
-    return sorted(name for name, limits in table.items() if any("page" not in limit.doors for limit in limits))
+    """`without_door(table, "page")`."""
+    return without_door(table, "page")
 
 
 def _check_inputs(spec: ActionSpec, limits: tuple[RateLimit, ...], where: str) -> None:

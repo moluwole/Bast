@@ -92,7 +92,7 @@ RateLimit("20/day", by="credential", doors=("rest", "tool", "websocket"), fail="
 | `rate` | none, required | `"<count>/<n?><unit>"`: the unit is `second`, `minute`, `hour` or `day` (a trailing `s` is fine), so `"10/minute"` and `"5/15minutes"` |
 | `by` | `"caller"` | what is counted separately: one kind, or a tuple of kinds, which counts each combination ([below](#what-a-limit-counts-by)) |
 | `burst` | the whole `count` | how many calls may arrive back to back before the steady rate applies |
-| `doors` | all five | which doors enforce it: `"rest"`, `"graphql"`, `"tool"` (MCP), `"websocket"` ([Realtime](realtime.md)), `"page"` (the [`views` feature](views.md)'s pages). A list written before pages existed (`("rest", "graphql", "tool")`) leaves pages out: with `views` on, start-up logs a warning naming each such action |
+| `doors` | all five | which doors enforce it: `"rest"`, `"graphql"`, `"tool"` (MCP), `"websocket"` ([Realtime](realtime.md)), `"page"` (the [`views` feature](views.md)'s pages). A list written before pages existed (`("rest", "graphql", "tool")`) leaves pages and WebSocket connections out: with `views` on, start-up logs a warning naming each such action, and with `realtime` on, another for the `"websocket"` door |
 | `fail` | the app's `RATE_LIMIT_FAIL` | `"open"` or `"closed"`: what this limit does when the store is down ([below](#when-the-store-is-down)) |
 
 Everything is checked when the `RateLimit` is built, so a typo such as `"10/minut"` or `by="user"` stops

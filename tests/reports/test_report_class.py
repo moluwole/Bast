@@ -5,10 +5,10 @@ import inspect
 from collections.abc import AsyncIterator, Iterator
 from datetime import date
 from decimal import Decimal
-from typing import Annotated, Any, NewType, TypedDict, cast
+from typing import Annotated, Any, Literal, NewType, TypedDict, cast
 
 import pytest
-from pydantic import BaseModel, ConfigDict, Field, RootModel, Secret, SecretBytes, SecretStr
+from pydantic import BaseModel, ConfigDict, Field, RootModel, Secret, SecretBytes, SecretStr, model_serializer
 from pydantic.dataclasses import dataclass as pydantic_dataclass
 
 from bast import Context, Settings, actions
@@ -468,6 +468,30 @@ class StdlibInitOnly:
     token: dataclasses.InitVar[str] = ""
 
 
+class ByCard(BaseModel):
+    kind: Literal["card"]
+    last4: str
+
+
+class ByToken(BaseModel):
+    kind: Literal["token"]
+    token: SecretStr
+
+
+Payment = Annotated[ByCard | ByToken, Field(discriminator="kind")]
+
+
+class Summarised(BaseModel):
+    """A model that writes its own dump: what it leaves out is its author's to know (see the docs)."""
+
+    region: str
+    limit: int
+
+    @model_serializer
+    def _summary(self) -> dict[str, Any]:
+        return {"region": self.region}
+
+
 class PlainDict(TypedDict):
     region: str
     limit: int
@@ -521,6 +545,7 @@ SHAPES_LOSSY: list[tuple[str, object]] = [
     ("self-referencing dataclass with a secret", SecretChain),
     ("pydantic dataclass with an InitVar", PydanticInitOnly),
     ("stdlib dataclass with an InitVar", StdlibInitOnly),
+    ("discriminated union with a secret in one member", Payment),
 ]
 
 
@@ -535,14 +560,22 @@ def test_cache_ttl_is_refused_on_a_secret_or_excluded_field_in_any_shape(annotat
     declare("Uncached", query=_taking(annotation))
 
 
-def test_cache_ttl_is_refused_on_a_parameter_whose_type_cannot_be_checked() -> None:
-    """Fail closed: a model pydantic cannot build yet (a name not defined) may hold anything."""
+@pytest.mark.parametrize("annotation", [Pending, list[Pending]], ids=["model", "list of models"])
+def test_cache_ttl_is_refused_on_a_parameter_whose_type_cannot_be_checked(annotation: object) -> None:
+    """Fail closed: a model pydantic cannot build yet (a name not defined) may hold anything, alone or nested."""
     with pytest.raises(ConfigurationError) as caught:
-        declare(query=_taking(Pending), cache_ttl=60)
+        declare(query=_taking(annotation), cache_ttl=60)
     message = str(caught.value)
     assert "SalesByMonth" in message and "cache_ttl" in message and "'param'" in message
     assert "could not be checked" in message
     assert "sales_by_month" not in actions.registry
+
+
+def test_cache_ttl_is_accepted_on_a_model_that_writes_its_own_dump() -> None:
+    """A `model_serializer` is not looked into: what it leaves out of the key is its author's responsibility,
+    as the docs say (like custom serializers, `Any` and `SerializeAsAny`)."""
+    report = declare(query=_taking(Summarised), cache_ttl=60)
+    assert report.cache_ttl == 60
 
 
 def test_an_unbuildable_input_it_cannot_pin_on_a_field_is_not_blamed_on_the_first() -> None:

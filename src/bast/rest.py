@@ -262,10 +262,16 @@ async def _receive_body(request: Request) -> bytes:
     on every request: the same messages taken in the same order (each still counted by the app's body cap, which
     is the `receive` the request holds), messages other than `http.request` skipped, ClientDisconnect on
     `http.disconnect`. Only REST's own body read uses it, once per request; a body already read (cached on the
-    request by `Request.body()`) is returned as it is, and once read it is cached there too."""
+    request by `Request.body()`) is returned as it is, and once read it is cached there too.
+
+    It keeps Starlette's own bookkeeping (`Request.stream`'s private fields, pinned by tests/test_hot_path.py): a
+    stream already consumed without a cached body is a RuntimeError, as there; once read, the stream is consumed
+    and `body()`, `json()` and `stream()` replay the cached bytes; a disconnect marks the request disconnected."""
     cached: bytes | None = getattr(request, "_body", None)
     if cached is not None:
         return cached
+    if request._stream_consumed:  # pyright: ignore[reportPrivateUsage]
+        raise RuntimeError("Stream consumed")
     receive = request.receive
     chunks: list[bytes] = []
     while True:
@@ -278,8 +284,10 @@ async def _receive_body(request: Request) -> bytes:
             if not message.get("more_body", False):
                 break
         elif kind == "http.disconnect":
+            request._is_disconnected = True  # pyright: ignore[reportPrivateUsage]
             raise ClientDisconnect()
     body = chunks[0] if len(chunks) == 1 else b"".join(chunks)
+    request._stream_consumed = True  # pyright: ignore[reportPrivateUsage]
     request._body = body  # pyright: ignore[reportPrivateUsage]  # what `Request.body()` returns from now on
     return body
 

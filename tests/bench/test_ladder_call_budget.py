@@ -20,8 +20,9 @@ from starlette.types import Message
 
 from bast import Bast
 
-BUDGET: Final = 230
-"""Python and C calls per rung 1 request (it was 276 before 17tnw2bq7ck; 220 before the creep)."""
+BUDGET: Final = 205
+"""Python and C calls per rung 1 request: about 200 since 17tnw2bq7ck (276 before it; 220 before the creep), the
+same on Python 3.12 and 3.13. Tight on purpose: the creep this guards against was a few calls per merge."""
 
 BODY: Final = orjson.dumps({"symbol": "ABC", "quantity": 3})
 SCOPE: Final[dict[str, Any]] = {

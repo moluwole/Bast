@@ -235,8 +235,7 @@ async def run_action(
         await record_audit(
             spec, actor, organization_id, via, record_id, inputs, "succeeded", None, credential=credential, chunks=opened.chunks_committed
         )
-    if hooks.session is not None:  # `_release_request`, inlined: no session provider, no request connection
-        await hooks.session.release_request()
+    await _release_request()
     if events:
         await dispatch(events)
     return result

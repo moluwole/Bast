@@ -3,6 +3,8 @@
 import asyncio
 import os
 import socket
+import subprocess
+import sys
 import threading
 import time
 from collections.abc import Iterator
@@ -247,3 +249,87 @@ async def test_scheduler_writes_its_heartbeat(
         if process.process.returncode is None:
             process.process.kill()
             await process.process.wait()
+
+
+# --- `python -m bast.health`, the light entry point the image's health checks use, and its messages ------
+
+
+def _check(entry: str, *args: str, env: dict[str, str] | None = None) -> tuple[int, str]:
+    """Run a health check as `panther health` (in process) or `python -m bast.health`; (exit code, output)."""
+    if entry == "panther":
+        result = CliRunner().invoke(cli.main, ["health", *args], env=env)
+        return result.exit_code, result.output
+    process = subprocess.run(
+        [sys.executable, "-m", "bast.health", *args],
+        capture_output=True, text=True, timeout=30, env={**os.environ, **(env or {})},
+    )  # fmt: skip
+    return process.returncode, process.stdout + process.stderr
+
+
+ENTRIES = pytest.mark.parametrize("entry", ["panther", "module"])
+
+
+@ENTRIES
+def test_a_healthy_app_passes_quietly(entry: str, app_server: int) -> None:
+    assert _check(entry, "--url", f"http://127.0.0.1:{app_server}/health") == (0, "")
+    assert _check(entry, env={"PORT": str(app_server)}) == (0, "")
+
+
+@ENTRIES
+def test_nothing_listening_says_it_could_not_connect(entry: str) -> None:
+    url = f"http://127.0.0.1:{_free_port()}/health"
+    code, output = _check(entry, "--url", url, "--timeout", "1")
+    assert code == 1
+    assert output == f"Unhealthy: could not connect to {url}.\n"
+
+
+@ENTRIES
+def test_a_slow_app_did_not_answer_in_time(entry: str, app_server: int) -> None:
+    url = f"http://127.0.0.1:{app_server}/slow"
+    assert _check(entry, "--url", url, "--timeout", "1") == (1, f"Unhealthy: {url} did not answer within 1 second.\n")
+
+
+@ENTRIES
+def test_a_non_200_names_the_status(entry: str, app_server: int) -> None:
+    url = f"http://127.0.0.1:{app_server}/nope"
+    assert _check(entry, "--url", url) == (1, f"Unhealthy: {url} answered 404, not 200.\n")
+
+
+@ENTRIES
+def test_a_bad_url_is_one_line(entry: str) -> None:
+    for url in ("http://127.0.0.1:abc/health", "ftp://127.0.0.1/health", "http:///health"):
+        code, output = _check(entry, "--url", url)
+        assert code == 1
+        assert output == f"Unhealthy: {url} is not an http or https URL with a host and a valid port.\n"
+
+
+@ENTRIES
+def test_the_heartbeat_messages(entry: str, tmp_path: Path) -> None:
+    path = tmp_path / "hb"
+    assert _check(entry, "--heartbeat", str(path)) == (1, f"Unhealthy: the heartbeat {path} is missing.\n")
+    path.touch()
+    assert _check(entry, "--heartbeat", str(path)) == (0, "")
+    old = time.time() - 120
+    os.utime(path, (old, old))
+    assert _check(entry, "--heartbeat", str(path), "--max-age", "1") == (
+        1, f"Unhealthy: the heartbeat {path} is stale (older than 1 second).\n",
+    )  # fmt: skip
+    assert _check(entry, "--heartbeat", str(path), "--max-age", "60") == (
+        1, f"Unhealthy: the heartbeat {path} is stale (older than 60 seconds).\n",
+    )  # fmt: skip
+
+
+@ENTRIES
+@pytest.mark.parametrize("args", [["--max-age", "-1"], ["--timeout", "0"], ["--timeout", "x"], ["--nope"]])
+def test_bad_options_are_a_usage_error(entry: str, args: list[str]) -> None:
+    code, output = _check(entry, *args)
+    assert code == 2
+    assert "Traceback" not in output
+
+
+def test_importing_bast_health_is_light() -> None:
+    """The check runs every few seconds in a container: it loads neither the CLI nor asyncio nor urllib."""
+    heavy = ("asyncio", "urllib.request", "bast.cli", "click", "pydantic", "bast.app")
+    code = f"import sys, bast.health; print([m for m in {heavy!r} if m in sys.modules])"
+    loaded = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30, check=True)
+    assert loaded.stdout.strip() == "[]"

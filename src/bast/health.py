@@ -1,16 +1,31 @@
 """Liveness signals for containers: a heartbeat file the worker and scheduler touch on a timer, and the
-checks `panther health` runs against it or against the web app's `/health`. Standard library only, so the
-check starts fast and needs no app or settings."""
+checks against it or against the web app's `/health`.
 
-import asyncio
-import contextlib
-import http.client
+The checks run every few seconds inside a container, so this module is cheap to import: standard library
+only, and only what a check needs (no asyncio, no urllib, no app, no settings). `python -m bast.health`
+runs one with the options of `panther health` (which delegates here); the image's health checks use it,
+since `panther` loads the whole CLI first.
+
+    python -m bast.health [--url URL] [--timeout SECONDS]
+    python -m bast.health --heartbeat PATH [--max-age SECONDS]
+
+Exit 0 when healthy, 1 when not (with one line on stderr), 2 for a bad option.
+"""
+
 import os
+import sys
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
-from urllib.parse import urlsplit
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import asyncio
+    from collections.abc import Callable
+
+DEFAULT_TIMEOUT = 3.0
+"""Seconds the web check waits for the app (`--timeout`)."""
+DEFAULT_MAX_AGE = 60.0
+"""Seconds a heartbeat may be old (`--max-age`)."""
 
 
 def writable_directory(path: Path) -> str | None:
@@ -25,10 +40,13 @@ def writable_directory(path: Path) -> str | None:
     return None
 
 
-async def beat(path: Path, stop: asyncio.Event, interval: float = 10.0) -> None:
+async def beat(path: Path, stop: "asyncio.Event", interval: float = 10.0) -> None:
     """Touch `path` now, then every `interval` seconds until `stop` is set. The first touch happens before
     this first waits, so a start-up failure shows as a missing file. A touch that fails is retried on the
-    next beat (a stale file is what `panther health` reports)."""
+    next beat (a stale file is what the heartbeat check reports)."""
+    import asyncio
+    import contextlib
+
     while True:
         with contextlib.suppress(OSError):
             path.touch()
@@ -37,6 +55,10 @@ async def beat(path: Path, stop: asyncio.Event, interval: float = 10.0) -> None:
         except TimeoutError:
             continue
         return
+
+
+def _seconds(value: float) -> str:
+    return f"{value:g} second{'' if value == 1 else 's'}"
 
 
 def heartbeat_fresh(path: Path, max_age: float) -> bool:
@@ -48,15 +70,104 @@ def heartbeat_fresh(path: Path, max_age: float) -> bool:
         return False
 
 
-def web_healthy(url: str, timeout: float) -> bool:
-    """True when a GET of `url` answers 200 within `timeout` seconds. Only http and https are fetched, and
-    never through a proxy: the check is of the app itself."""
-    if urlsplit(url).scheme not in ("http", "https"):
-        return False
+def check_heartbeat(path: Path, max_age: float) -> str | None:
+    """Why the heartbeat at `path` is unhealthy (one line), or None when it is fresh."""
+    if heartbeat_fresh(path, max_age):
+        return None
+    state = "is missing" if not path.exists() else f"is stale (older than {_seconds(max_age)})"
+    return f"Unhealthy: the heartbeat {path} {state}."
+
+
+def default_url() -> str:
+    """The app's health URL in its own container: `http://127.0.0.1:$PORT/health`, PORT 8000 when unset."""
+    return f"http://127.0.0.1:{os.environ.get('PORT') or 8000}/health"
+
+
+def check_web(url: str, timeout: float) -> str | None:
+    """Why a GET of `url` is unhealthy (one line), or None when it answers 200 within `timeout` seconds.
+    Only http and https are fetched, and never through a proxy: the check is of the app itself."""
+    import http.client
+    from urllib.parse import urlsplit
+
+    invalid = f"Unhealthy: {url} is not an http or https URL with a host and a valid port."
     try:
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(url, timeout=timeout) as response:
-            return response.status == 200
-    except (OSError, urllib.error.URLError, http.client.HTTPException, ValueError):
-        # refused, timed out, a non-2xx status, a bad URL or port, an answer that is not HTTP
-        return False
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:  # a port that is not a number, or out of range
+        return invalid
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        return invalid
+    kind = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
+    connection = kind(parts.hostname, port, timeout=timeout)
+    try:
+        try:
+            connection.connect()
+        except TimeoutError:
+            return f"Unhealthy: {url} did not accept a connection within {_seconds(timeout)}."
+        except OSError:  # refused, no route, a name that does not resolve
+            return f"Unhealthy: could not connect to {url}."
+        connection.request("GET", (parts.path or "/") + (f"?{parts.query}" if parts.query else ""))
+        status = connection.getresponse().status
+    except TimeoutError:
+        return f"Unhealthy: {url} did not answer within {_seconds(timeout)}."
+    except (OSError, http.client.HTTPException, ValueError):  # reset, or an answer that is not HTTP
+        return f"Unhealthy: {url} did not give an HTTP answer."
+    finally:
+        connection.close()
+    if status != 200:
+        return f"Unhealthy: {url} answered {status}, not 200."
+    return None
+
+
+def _seconds_option(*, zero_allowed: bool) -> "Callable[[str], float]":
+    """An argparse type for a number of seconds above 0 (or, `zero_allowed`, of 0 or more)."""
+    import argparse
+
+    def read(text: str) -> float:
+        try:
+            value = float(text)
+        except ValueError:
+            value = float("nan")
+        if not (value >= 0 if zero_allowed else value > 0):  # NaN fails both
+            bound = "of 0 or more" if zero_allowed else "above 0"
+            raise argparse.ArgumentTypeError(f"{text!r} is not a number of seconds {bound}")
+        return value
+
+    return read
+
+
+def main(argv: list[str] | None = None) -> int:
+    """`python -m bast.health`: the options, exit codes and messages of `panther health`."""
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        prog="python -m bast.health",
+        description="Exit 0 when the app (or a heartbeat file) is healthy, 1 when not: a container HEALTHCHECK.",
+    )
+    parser.add_argument(
+        "--url", metavar="URL", help="The app's health URL (default: http://127.0.0.1:$PORT/health, PORT 8000)."
+    )
+    parser.add_argument(
+        "--timeout", type=_seconds_option(zero_allowed=False), default=DEFAULT_TIMEOUT, metavar="SECONDS",
+        help="Seconds to wait for the app (default: 3).",
+    )  # fmt: skip
+    parser.add_argument(
+        "--heartbeat", type=Path, metavar="PATH", help="Check a worker or scheduler heartbeat file instead of the web app."
+    )
+    parser.add_argument(
+        "--max-age", type=_seconds_option(zero_allowed=True), default=DEFAULT_MAX_AGE, metavar="SECONDS",
+        help="Seconds a heartbeat may be old (default: 60).",
+    )  # fmt: skip
+    options = parser.parse_args(argv)
+    if options.heartbeat is not None:
+        problem = check_heartbeat(options.heartbeat, options.max_age)
+    else:
+        problem = check_web(options.url or default_url(), options.timeout)
+    if problem is None:
+        return 0
+    print(problem, file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

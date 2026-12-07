@@ -4,8 +4,8 @@ Users never touch Alembic or Granian directly. The app comes from `--app module:
 `APP_MODULE` environment variable (default `app:app`); `attr` is a `Bast` instance or a
 zero-argument factory returning one. The current directory is importable, as with uvicorn.
 
-- `panther run [--host H] [--port P] [--reload]`: serves the app with Granian; prints the GraphiQL
-  playground's URL when it is on (`Settings.graphql_ide_enabled`).
+- `panther run [--host H] [--port P] [--reload]`: serves the app with Granian (the port defaults to
+  PORT, else 8000); prints the GraphiQL playground's URL when it is on (`Settings.graphql_ide_enabled`).
 - `panther migration:create -m "message"`: creates `./migrations/` on first use, then writes a
   revision for the difference between the registered models and the database (nothing, and "No
   changes detected", when there is none).
@@ -1886,7 +1886,7 @@ def _playground_url(host: str, port: int) -> str:
 
 @main.command()
 @click.option("--host", default="127.0.0.1", show_default=True)
-@click.option("--port", default=8000, show_default=True, type=int)
+@click.option("--port", default=8000, show_default=True, type=int, envvar="PORT", help="The port (or set PORT).")
 @click.option("--reload", "reload", is_flag=True, help="Restart when source files change.")
 @click.pass_context
 def run(ctx: click.Context, host: str, port: int, reload: bool) -> None:
@@ -1927,18 +1927,15 @@ def run(ctx: click.Context, host: str, port: int, reload: bool) -> None:
 )
 @click.option("--max-age", default=60.0, show_default=True, type=click.FloatRange(min=0), help="Seconds a heartbeat may be old.")
 def health(url: str | None, timeout: float, heartbeat: Path | None, max_age: float) -> None:
-    """Exit 0 when the app (or a heartbeat file) is healthy, 1 when not: a container HEALTHCHECK."""
-    from bast.health import heartbeat_fresh, web_healthy
+    """Exit 0 when the app (or a heartbeat file) is healthy, 1 when not: a container HEALTHCHECK.
 
-    if heartbeat is not None:
-        if not heartbeat_fresh(heartbeat, max_age):
-            state = "is missing" if not heartbeat.exists() else f"is stale (older than {max_age:g} seconds)"
-            click.echo(f"Unhealthy: the heartbeat {heartbeat} {state}.", err=True)
-            raise SystemExit(1)
-        return
-    target = url or f"http://127.0.0.1:{os.environ.get('PORT') or 8000}/health"
-    if not web_healthy(target, timeout):
-        click.echo(f"Unhealthy: {target} did not answer 200 within {timeout:g} seconds.", err=True)
+    `python -m bast.health` takes the same options and starts faster (the generated Dockerfile and
+    compose.yaml use it)."""
+    from bast.health import check_heartbeat, check_web, default_url
+
+    problem = check_heartbeat(heartbeat, max_age) if heartbeat is not None else check_web(url or default_url(), timeout)
+    if problem is not None:
+        click.echo(problem, err=True)
         raise SystemExit(1)
 
 

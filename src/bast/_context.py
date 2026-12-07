@@ -176,19 +176,41 @@ def job_context() -> Context | None:
     return _job_context.get()
 
 
-@asynccontextmanager
-async def owned_by_job(ctx: Context, own: bool) -> AsyncGenerator[None]:
+class _Nothing:
+    """An async context manager that does nothing: stateless, so one is shared by every request."""
+
+    __slots__ = ()
+
+    async def __aenter__(self) -> None:
+        return None
+
+    async def __aexit__(self, kind: object, error: object, traceback: object) -> None:
+        return None
+
+
+NOTHING: Final = _Nothing()
+"""Framework-internal: the shared do-nothing async context manager (the pipeline's, for an action with no time
+limit and outside a job): two plain calls, where a generator-based one costs a dozen on every request."""
+
+
+class _OwnedByJob:
+    __slots__ = ("ctx", "token")
+
+    def __init__(self, ctx: Context) -> None:
+        self.ctx = ctx
+
+    async def __aenter__(self) -> None:
+        self.token = _job_context.set(self.ctx)
+
+    async def __aexit__(self, kind: object, error: object, traceback: object) -> None:
+        _job_context.reset(self.token)
+
+
+def owned_by_job(ctx: Context, own: bool) -> AbstractAsyncContextManager[None]:
     """Framework-internal: inside, with `own`, `ctx` is the running job's own context (`job_context`);
     the only context a chunked loop runs in, known by identity, so nothing app code sets on another
-    context makes it one. Without `own`, nothing changes."""
-    if not own:
-        yield
-        return
-    token = _job_context.set(ctx)
-    try:
-        yield
-    finally:
-        _job_context.reset(token)
+    context makes it one. Without `own`, nothing changes (`NOTHING`)."""
+    return _OwnedByJob(ctx) if own else NOTHING
 
 
 @contextmanager
@@ -255,8 +277,9 @@ async def open_context(
                 yield ctx
     finally:
         _current.reset(token)
-    await invalidate_committed(ctx)
-    if not defer_events:
+    if hooks.cache is not None and (ctx.invalidates or ctx.declared_invalidates):  # else nothing to invalidate
+        await invalidate_committed(ctx)
+    if not defer_events and ctx.pending_events:
         await dispatch(ctx.pending_events)
 
 

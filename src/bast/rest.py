@@ -38,7 +38,6 @@ and status; anything else is logged on the `bast.rest` logger and answered with 
 import logging
 import re
 from collections.abc import Awaitable, Callable, Iterable
-from contextlib import AbstractAsyncContextManager, nullcontext
 from dataclasses import dataclass, field
 from types import NoneType, UnionType
 from typing import Any, Final, Union, cast, get_args, get_origin
@@ -165,8 +164,8 @@ def build_routes(specs: Iterable[ActionSpec], settings: Settings) -> list[Route]
 
 def _endpoint(methods: dict[str, RestRoute], settings: Settings) -> Endpoint:
     async def endpoint(request: Request) -> Response:
-        method = "GET" if request.method == "HEAD" else request.method
-        return await handle(methods[method], request, settings)
+        method: str = request.scope["method"]  # `request.method`, without a property call per use
+        return await handle(methods["GET" if method == "HEAD" else method], request, settings)
 
     return endpoint
 
@@ -178,18 +177,19 @@ async def handle(route: RestRoute, request: Request, settings: Settings) -> Resp
     `bast.hooks.SessionProvider.request`), closed before the response is returned.
     """
     provider = get_hooks().session
-    session: AbstractAsyncContextManager[None] = nullcontext() if provider is None else provider.request()
     body = _NO_BODY
     try:
         try:
-            if request.method in _BODY_METHODS:
+            if request.scope["method"] in _BODY_METHODS:
                 # Read before the request session takes a connection (ruling R1): a client that
                 # sends its body slowly never holds one. Its input is refused only after the
                 # caller, as before, so a refused caller is still refused before its input is
                 # looked at, a content type the action does not take included; only a body over
                 # the cap is refused here, since it cannot be read.
                 body = await _read_body(route, request, settings)
-            async with session:
+            if provider is None:  # no database: no request session to open
+                return await _handle(route, request, settings, body)
+            async with provider.request():
                 return await _handle(route, request, settings, body)
         except BastError as exc:
             return error_response(exc, action=route.spec.name)
@@ -201,7 +201,8 @@ async def handle(route: RestRoute, request: Request, settings: Settings) -> Resp
             logger.exception("Unhandled error in action %s", route.spec.name)
             return internal_error_response()
     finally:
-        close_spools(body.spools)  # whatever the outcome: nothing spooled outlives the request
+        if body.spools:
+            close_spools(body.spools)  # whatever the outcome: nothing spooled outlives the request
 
 
 @dataclass
@@ -235,7 +236,7 @@ async def _read_body(route: RestRoute, request: Request, settings: Settings) -> 
     if not params:  # the common route: no media-type parse unless the body may be multipart
         if content_type.lstrip()[:10].lower() == "multipart/":
             return _Body(refused=UnsupportedMediaType())
-        return _Body(data=await request.body())
+        return _Body(data=await _receive_body(request))
     media = media_type(content_type)
     if media.startswith("multipart/") and "storage" in get_hooks().features:
         allow_body(request.scope, settings.request_upload_max_bytes)  # file bytes travel in this body
@@ -253,7 +254,42 @@ async def _read_body(route: RestRoute, request: Request, settings: Settings) -> 
     if media not in ("", "application/json"):
         return _Body(refused=UnsupportedMediaType())
     # JSON names its files by reference: it keeps REQUEST_MAX_BYTES, the app's body cap.
-    return _Body(data=await request.body())
+    return _Body(data=await _receive_body(request))
+
+
+async def _receive_body(request: Request) -> bytes:
+    """The whole body of `request`, as `Request.body()` reads it, without its async generator (`Request.stream`)
+    on every request: the same messages taken in the same order (each still counted by the app's body cap, which
+    is the `receive` the request holds), messages other than `http.request` skipped, ClientDisconnect on
+    `http.disconnect`. Only REST's own body read uses it, once per request; a body already read (cached on the
+    request by `Request.body()`) is returned as it is, and once read it is cached there too.
+
+    It keeps Starlette's own bookkeeping (`Request.stream`'s private fields, pinned by tests/test_hot_path.py): a
+    stream already consumed without a cached body is a RuntimeError, as there; once read, the stream is consumed
+    and `body()`, `json()` and `stream()` replay the cached bytes; a disconnect marks the request disconnected."""
+    cached: bytes | None = getattr(request, "_body", None)
+    if cached is not None:
+        return cached
+    if request._stream_consumed:  # pyright: ignore[reportPrivateUsage]
+        raise RuntimeError("Stream consumed")
+    receive = request.receive
+    chunks: list[bytes] = []
+    while True:
+        message = await receive()
+        kind = message["type"]
+        if kind == "http.request":
+            chunk: bytes = message.get("body", b"")
+            if chunk:
+                chunks.append(chunk)
+            if not message.get("more_body", False):
+                break
+        elif kind == "http.disconnect":
+            request._is_disconnected = True  # pyright: ignore[reportPrivateUsage]
+            raise ClientDisconnect()
+    body = chunks[0] if len(chunks) == 1 else b"".join(chunks)
+    request._stream_consumed = True  # pyright: ignore[reportPrivateUsage]
+    request._body = body  # pyright: ignore[reportPrivateUsage]  # what `Request.body()` returns from now on
+    return body
 
 
 def _text_fields(spec: ActionSpec) -> frozenset[str]:
@@ -274,22 +310,25 @@ _READ_METHODS: Final = frozenset({"GET", "HEAD"})
 async def _handle(route: RestRoute, request: Request, settings: Settings, received: _Body) -> Response:
     try:
         record_id = _record_id(route, request)
+        headers = request.headers
         try:
-            caller = await resolve_caller(route.spec, request.headers, settings)
+            caller = await resolve_caller(route.spec, headers, settings)
         except BastError as exc:
-            await audit_refused_caller(route.spec, request.headers, settings, exc, "rest")
+            await audit_refused_caller(route.spec, headers, settings, exc, "rest")
             raise
-        raw = _read_input(route, request, record_id, received)
+        method: str = request.scope["method"]
+        raw = _read_input(route, request, method, record_id, received)
+        client = request.client
         # The JSON is written inside the action's context, before its commit is awaited: the
         # records it was made from are not kept alive across that round trip.
         body = await run_served(
-            route.spec, raw, caller, via="rest", headers=request.headers,
-            client=request.client.host if request.client else None,
+            route.spec, raw, caller, via="rest", headers=headers,
+            client=client.host if client else None,
             render=None if route.status == 204 else dumps,
         )
         if route.status == 204:
             return Response(status_code=204)
-        if request.method in _READ_METHODS and get_hooks().cache is not None:
+        if method in _READ_METHODS and get_hooks().cache is not None:
             from bast.cache.http import answer  # the cache feature's module: loaded only with it on
 
             return answer(request, body, route.spec.cached, settings)
@@ -310,9 +349,9 @@ def _record_id(route: RestRoute, request: Request) -> int | None:
     return int(value)
 
 
-def _read_input(route: RestRoute, request: Request, record_id: int | None, received: _Body) -> dict[str, Any]:
+def _read_input(route: RestRoute, request: Request, method: str, record_id: int | None, received: _Body) -> dict[str, Any]:
     raw: dict[str, Any]
-    if request.method in _BODY_METHODS:
+    if method in _BODY_METHODS:
         if received.refused is not None:
             raise received.refused
         raw = received.raw if received.raw is not None else _json_object(received.data)

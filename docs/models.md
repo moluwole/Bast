@@ -30,6 +30,7 @@ panther create:model Notebook
 Created models/notebook.py
 ```
 
+<!-- skip: next "the generated file the page deletes next; models/notes.py declares Notebook again" -->
 ```python
 # models/notebook.py
 """The Notebook model. Needs the "database" feature (config/app.py)."""
@@ -315,6 +316,7 @@ example `NoteTag` with `note: Note` and `tag: Tag`.
 Inside an action, models query the database directly. Each call is scoped to the caller: rows of
 another organization, or rows a [scope](policies.md#scopes) hides, are never returned.
 
+<!-- skip: next "inside an action: needs a built app and the notes database" -->
 ```python
 note = await Note.find(1)               # a Note, or None
 note = await Note.find_or_fail(1)       # a Note, or 404 not_found

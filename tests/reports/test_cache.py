@@ -258,6 +258,9 @@ def test_large_integers_and_lone_surrogates_make_a_key() -> None:
     assert len(ints) == 5
     texts = {cache.cache_key("r", ctx_of(1, OWNER), {"t": t}) for t in ("\ud800", "\udfff", "\\ud800", "", "\ud800x")}
     assert len(texts) == 5
+    # A character outside the BMP and the surrogate pair that spells it are different strings: different keys.
+    pair = {cache.cache_key("r", ctx_of(1, OWNER), {"t": t}) for t in ("\U0001f600", chr(0xD83D) + chr(0xDE00))}
+    assert len(pair) == 2
 
 
 async def test_awkward_values_through_rest_are_keyed_apart(app: Bast, client: httpx.AsyncClient) -> None:

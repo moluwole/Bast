@@ -297,9 +297,10 @@ How it is kept safe:
   no value in the key: two callers with different values would share one answer. The same goes for a
   parameter that holds such a field at any depth: in a pydantic model or dataclass, a standard dataclass, a
   `TypedDict` or a `RootModel`, inside lists, tuples, dicts and sets, unions (discriminated ones included),
-  `Optional` and `Annotated`, and through models that refer to themselves. A dataclass `InitVar` is taken by
-  the constructor and never kept, so it has no value in the key either, and is refused the same way. Bast reads this from the schema pydantic validates the
-  parameters with, so it sees every shape pydantic does. A parameter whose type pydantic cannot build yet
+  `Optional` and `Annotated`, and through models that refer to themselves. A dataclass `InitVar` is taken
+  by the constructor and never kept, so it has no value in the key either, and is refused the same way.
+  Bast reads this from the schema pydantic validates the parameters with, so it sees every shape pydantic
+  does. A parameter whose type pydantic cannot build yet
   (a name not defined when the report is, or a model that needs `model_rebuild()`) could hold anything, so
   it is refused too. `cache_ttl` on such a report is refused when the class is defined, with a
   `ConfigurationError` that names the report and the parameter. A custom serializer (`PlainSerializer`,
@@ -348,7 +349,7 @@ What you accept by turning it on:
   or 1 KB split values). So a full cache is in the region of 140 MB per worker at the worst measured.
 - **Text outside Latin-1 weighs less than it costs (a known limit).** Text is counted in characters, and
   Python stores text mostly outside Latin-1 at two or four bytes a character. Such text was measured at up
-  to about 440 bytes a unit, about three times the rest, so a cache full of it could use around 430 MB per
+  to about 460 bytes a unit, over three times the rest, so a cache full of it could use around 460 MB per
   worker.
 
 This store will move onto the `cache` feature when that exists (a shared store, with the in-process one as

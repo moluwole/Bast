@@ -26,8 +26,8 @@ bytes (the most for one column of short text) and 125 to 130 with 1 KB text valu
 values about 50, and of 1 KB text about 124; a series split into thousands of one-label series 123 to
 128, with short or 1 KB split values. So a store full of the worst measured shape is in the region of
 140 MB per process. Values are counted by `len()`, and text of characters outside Latin-1 costs Python 2
-or 4 bytes a character: such text was measured at up to about 440 bytes a unit (about three times), so a
-store full of it could take around 430 MB. That is a known limit of counting by length.
+or 4 bytes a character: such text was measured at up to about 460 bytes a unit (over three times), so a
+store full of it could take around 460 MB. That is a known limit of counting by length.
 """
 
 import asyncio
@@ -124,12 +124,14 @@ def cache_key(report: str, ctx: Context, inputs: Mapping[str, Any]) -> str:
     Written by the standard library's encoder, not orjson, so every value has a spelling of its own:
     infinity and NaN, at any depth, are the bare `Infinity`, `-Infinity` and `NaN` (orjson writes all three
     as null, so they would share None's key; and they are not the strings "Infinity" or "NaN"), an integer
-    past 64 bits is its digits and a lone surrogate is its escape (orjson refuses both). The inputs are a
+    past 64 bits is its digits and a lone surrogate is kept as itself (orjson refuses both). The inputs are a
     handful of values, so the slower encoder costs nothing that shows."""
     actor = ctx.actor
     parts = [report, ctx.organization_id, actor.type, actor.id, sorted(actor.roles), to_jsonable(dict(inputs))]
-    canonical = json.dumps(parts, sort_keys=True, ensure_ascii=True, allow_nan=True, separators=(",", ":"))
-    return hashlib.sha256(canonical.encode("ascii")).hexdigest()
+    canonical = json.dumps(parts, sort_keys=True, ensure_ascii=False, allow_nan=True, separators=(",", ":"))
+    # Not ensure_ascii: it would write a character outside the BMP and the surrogate pair that spells it the
+    # same way. Written raw, surrogatepass keeps lone surrogates as bytes of their own.
+    return hashlib.sha256(canonical.encode("utf-8", "surrogatepass")).hexdigest()
 
 
 async def remember(key: str, ttl: int, compute: Callable[[], Awaitable[ReportData]]) -> ReportData:

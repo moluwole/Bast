@@ -134,6 +134,9 @@ class Report(Action, abstract=True):
                 spec_for(cls), params, actor=ctx.actor, organization_id=ctx.organization_id, via="internal"
             ),
         )
+        # Uncached, no copy: this relies on nothing in the pipeline (the doors, hooks, event handlers,
+        # the audit) keeping a reference to the result it handed back. Anything that starts to must
+        # copy what it keeps, or this must copy every result.
         return result if cls.cache_ttl is None else result.model_copy(deep=True)
 
     async def _compute(self, ctx: Context, kwargs: Mapping[str, Any]) -> ReportData:

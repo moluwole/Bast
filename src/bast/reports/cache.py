@@ -147,8 +147,10 @@ async def remember(key: str, ttl: int, compute: Callable[[], Awaitable[ReportDat
     first to wake computes in its place and the rest wait on that one. A caller waits on at most
     `_MAX_WAITS` computations: once two it waited on have failed, it computes for itself (leading the
     key if no one else is, else on its own), so with a query that keeps failing no caller waits through
-    more than about two attempts before its own. A computation started in another event loop is not
-    waited on (it cannot be from this one).
+    more than about two attempts before its own. Past that point the callers of such a key compute at the
+    same time, as they would with no `cache_ttl`: the cache bounds each caller's wait at about three
+    attempts, and adds no load beyond what an uncached report would. A computation started in another
+    event loop is not waited on (it cannot be from this one).
 
     The stored object itself is returned, not a copy, so callers must not change it: the doors only
     serialize it, and `Report.run` hands its caller a deep copy.

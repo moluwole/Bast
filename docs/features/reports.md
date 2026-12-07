@@ -296,14 +296,17 @@ How it is kept safe:
   subclass, a `NewType` or a `type` alias of one), or a field marked `exclude=True` or `exclude_if=...`, has
   no value in the key: two callers with different values would share one answer. The same goes for a
   parameter that holds such a field at any depth: in a pydantic model or dataclass, a standard dataclass, a
-  `TypedDict` or a `RootModel`, inside lists, tuples, dicts and sets, unions, `Optional` and `Annotated`,
-  and through models that refer to themselves. Bast reads this from the schema pydantic validates the
+  `TypedDict` or a `RootModel`, inside lists, tuples, dicts and sets, unions (discriminated ones included),
+  `Optional` and `Annotated`, and through models that refer to themselves. A dataclass `InitVar` is taken by
+  the constructor and never kept, so it has no value in the key either, and is refused the same way. Bast reads this from the schema pydantic validates the
   parameters with, so it sees every shape pydantic does. A parameter whose type pydantic cannot build yet
   (a name not defined when the report is, or a model that needs `model_rebuild()`) could hold anything, so
   it is refused too. `cache_ttl` on such a report is refused when the class is defined, with a
   `ConfigurationError` that names the report and the parameter. A custom serializer (`PlainSerializer`,
   `field_serializer`, `model_serializer`) that drops part of a value collapses the key in the same way, and
-  Bast cannot see what it drops: keeping such a parameter out of a cached report is up to you.
+  Bast cannot see what it drops: keeping such a parameter out of a cached report is up to you. Likewise, a
+  value typed `Any`, `object`, a bare `BaseModel` or `SerializeAsAny[...]` is checked by its declared type
+  only: a secret passed through one is yours to keep out of a cached report.
 - **Only the answer is kept.** An error is raised and nothing is stored, and it is never handed to another
   caller.
 - **One computation per key at a time.** When several requests miss the same key at once, one computes and
@@ -312,6 +315,11 @@ How it is kept safe:
   request waits on at most two computations: if the one that took over fails too, each request still
   waiting computes for itself, so when a query keeps failing no request waits through more than about two
   attempts before its own.
+- **A key that keeps failing gets no protection from load.** Once a request has waited on two failed
+  computations it computes for itself, so with a query that keeps failing the remaining requests then
+  compute at the same time, as they would with no `cache_ttl`. The cache bounds each request's wait at
+  about three attempts (two it waited on, then its own); it does not add load beyond what an uncached
+  report would.
 
 What you accept by turning it on:
 
@@ -326,16 +334,22 @@ What you accept by turning it on:
   rule: two apps built in one process (as tests do) share it.
 - **Its size is bounded by weight.** An answer weighs its cells (rows x columns; for a series, labels x
   series), plus one per row (per label in a series, since a row costs about as much as a cell whatever its
-  width), plus the total length of its text values in units of 128 characters. So one column of short
-  values weighs two per row, and a 1 KB text value about eight times a short one. The cache holds at most
-  1,000,000 in all and at most 1024 answers. An answer weighing more than 100,000 (20,000 rows of four
-  numeric columns) is returned but never kept, so one large export cannot push every dashboard out. Past
+  width), plus four per series (each series is an object of its own), plus the total length of its text
+  values (and of each series' key and label) in units of 128 characters. So one column of short values
+  weighs two per row, and a 1 KB text value about eight times a short one. The cache holds at most
+  1,000,000 in all and at most 1024 answers. An answer weighing more than 100,000 is returned but never
+  kept, so one large export cannot push every dashboard out. 20,000 rows of four columns weigh exactly
+  100,000 when they are all numbers, so they are kept; with a text column the same answer weighs more, so
+  the largest answer kept is somewhat smaller (anything above it is still returned, just not kept). Past
   either bound, the least recently used answers go, and expired ones are dropped as new ones are stored.
 - **What that costs in memory.** A unit of weight is meant to be about 128 bytes. Measured, it took 92 to
   138 bytes in a table of rows (the most for one column of short text), 125 to 130 with 1 KB text values,
-  and about 40 in a series of short values. So a full cache is in the region of 140 MB per worker at the
-  worst measured. Text is counted in characters: text mostly outside Latin-1 takes Python two to four bytes
-  per character, so a cache full of it could use up to about four times that.
+  about 50 in a series of short values, and 123 to 128 in a series split into thousands of series (short
+  or 1 KB split values). So a full cache is in the region of 140 MB per worker at the worst measured.
+- **Text outside Latin-1 weighs less than it costs (a known limit).** Text is counted in characters, and
+  Python stores text mostly outside Latin-1 at two or four bytes a character. Such text was measured at up
+  to about 440 bytes a unit, about three times the rest, so a cache full of it could use around 430 MB per
+  worker.
 
 This store will move onto the `cache` feature when that exists (a shared store, with the in-process one as
 the fallback). `cache_ttl` stays as it is, so report code does not change.
@@ -416,7 +430,9 @@ see [Not in Bast yet](../project/not-yet.md).
 | `Report X: series <x, split_by or figures> names '...', which is not one of its columns` | class definition | name only declared columns in `Series` |
 | `Report X: query takes an Upload ...` | class definition | a report takes no files |
 | `Report X: max_rows must be a whole number from 1 to 100000` | class definition | lower `max_rows`, or split the report |
-| `Report X sets cache_ttl, but query parameter '...' is a secret or excluded field ...` | class definition | drop `cache_ttl`, or the secret parameter |
+| `Report X sets cache_ttl, but query parameter '...' is or holds a secret or excluded field ...` | class definition | drop `cache_ttl`, or the secret parameter |
+| `Report X sets cache_ttl, but the type of query parameter '...' could not be checked ...` | class definition | define the type first (or call `model_rebuild()`), or drop `cache_ttl` |
+| `Report X sets cache_ttl, but pydantic ... does not name the functions Bast finds a Secret[...] parameter by ...` | class definition | a pydantic release Bast does not support yet: drop `cache_ttl`, or use a supported pydantic |
 | `Say order_by and limit on the aggregate, not on the query` | `aggregate()` | move `order_by` and `limit` after `aggregate(...)` |
 | `Order.salary is hidden: a report cannot aggregate it` | `aggregate()` | choose a field that is not hidden |
 | `aggregate() needs a measure: add a measure such as Count()` | `aggregate()` | add at least one measure |

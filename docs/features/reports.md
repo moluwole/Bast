@@ -308,7 +308,10 @@ How it is kept safe:
   caller.
 - **One computation per key at a time.** When several requests miss the same key at once, one computes and
   the others wait for its answer. If that computation fails or is cancelled, its error goes to its own
-  caller only: the first waiting request to wake computes in its place, and the rest wait on that one.
+  caller only: the first waiting request to wake computes in its place, and the rest wait on that one. A
+  request waits on at most two computations: if the one that took over fails too, each request still
+  waiting computes for itself, so when a query keeps failing no request waits through more than about two
+  attempts before its own.
 
 What you accept by turning it on:
 

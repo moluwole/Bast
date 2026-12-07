@@ -65,6 +65,11 @@ _inflight: dict[str, asyncio.Future[ReportData | None]] = {}
 """key -> the result being computed for it now; None in it means the computation failed."""
 
 
+_MAX_WAITS: Final = 2
+"""The most failed computations a caller waits on (the first, and one that took over) before it computes
+for itself."""
+
+
 def _now() -> float:
     # Its own function so a test can move the cache's clock without moving the event loop's.
     return time.monotonic()
@@ -119,13 +124,17 @@ async def remember(key: str, ttl: int, compute: Callable[[], Awaitable[ReportDat
     Single flight: while one call computes a key, others that miss it wait for that result rather than
     run the same query again. If that computation fails or is cancelled, its error is neither shared
     (one caller's failure, a timeout say, is not another's) nor stored: the waiters look again, the
-    first to wake computes in its place and the rest wait on that one. A computation started in another
-    event loop is not waited on (it cannot be from this one).
+    first to wake computes in its place and the rest wait on that one. A caller waits on at most
+    `_MAX_WAITS` computations: once two it waited on have failed, it computes for itself (leading the
+    key if no one else is, else on its own), so with a query that keeps failing no caller waits through
+    more than about two attempts before its own. A computation started in another event loop is not
+    waited on (it cannot be from this one).
 
     The stored object itself is returned, not a copy, so callers must not change it: the doors only
     serialize it, and `Report.run` hands its caller a deep copy.
     """
     loop = asyncio.get_running_loop()
+    waited = 0
     while True:
         data = _fresh(key)
         if data is not None:
@@ -133,10 +142,15 @@ async def remember(key: str, ttl: int, compute: Callable[[], Awaitable[ReportDat
         pending = _inflight.get(key)
         if pending is None or pending.get_loop() is not loop:
             break
+        if waited >= _MAX_WAITS:  # two computations failed under this caller: no queueing on a third
+            data = await compute()
+            _store_result(key, ttl, data)
+            return data
         # Shielded: a waiter cancelled here must not cancel the leader's future under the others.
         shared = await asyncio.shield(pending)
         if shared is not None:
             return shared
+        waited += 1
         # The leader failed or was cancelled: look again, and lead if no one has taken over yet.
     future: asyncio.Future[ReportData | None] = loop.create_future()
     _inflight[key] = future

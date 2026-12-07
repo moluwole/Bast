@@ -476,28 +476,90 @@ async def test_a_leader_that_fails_leaves_the_waiters_to_compute() -> None:
     assert not cache._inflight  # pyright: ignore[reportPrivateUsage]
 
 
+async def _until(condition: Any, what: str) -> None:
+    """Let the event loop run (no wall-clock sleeps) until `condition()` holds."""
+    for _ in range(1000):
+        if condition():
+            return
+        await asyncio.sleep(0)
+    raise AssertionError(f"never: {what}")
+
+
+async def _settle() -> None:
+    """Let every task that can run do so, until each is parked on something only the test sets."""
+    for _ in range(50):
+        await asyncio.sleep(0)
+
+
 async def test_a_failed_leader_hands_over_to_one_waiter() -> None:
     calls: list[int] = []
     release = asyncio.Event()
+    second = asyncio.Event()
 
     async def compute() -> ReportData:
         calls.append(1)
-        await release.wait()
         if len(calls) == 1:
+            await release.wait()
             raise RuntimeError("the database went away")
+        await second.wait()  # the one that took over is still computing while the others look again
         return data(len(calls))
 
     leader = asyncio.create_task(cache.remember("k", 60, compute))
-    await asyncio.sleep(0)
+    await _until(lambda: "k" in cache._inflight, "the leader registers")  # pyright: ignore[reportPrivateUsage]
+    leader_future = cache._inflight["k"]  # pyright: ignore[reportPrivateUsage]
     waiters = [asyncio.create_task(cache.remember("k", 60, compute)) for _ in range(3)]
-    await asyncio.sleep(0)
+    await _settle()
+    # Parked: the leader's computation is the one in flight, and every waiter is waiting on it.
+    assert cache._inflight.get("k") is leader_future and calls == [1]  # pyright: ignore[reportPrivateUsage]
+    assert not any(waiter.done() for waiter in waiters)
     release.set()
     with pytest.raises(RuntimeError):
         await leader
+    await _settle()
+    assert len(calls) == 2  # one waiter took over; the other two wait on it rather than compute
+    second.set()
     results = await asyncio.wait_for(asyncio.gather(*waiters), timeout=5)
-    assert len(calls) == 2  # the leader, then one waiter that took over; the other two waited on it
+    assert len(calls) == 2  # the leader, then the one that took over
     assert all(result.rows == [{"n": 2}] for result in results)
     assert not cache._inflight  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_waiters_wait_on_at_most_two_failed_computations() -> None:
+    """A computation that always fails: a waiter waits on the first and on one handover at most, then
+    computes for itself, so no one waits through every other caller's failure in turn."""
+    failed = 0
+    seen: dict[str, int] = {}  # caller -> failed computations finished when its own started
+    gates: list[asyncio.Event] = []
+
+    def failing(who: str) -> Any:
+        async def compute() -> ReportData:
+            nonlocal failed
+            seen[who] = failed
+            gate = asyncio.Event()
+            gates.append(gate)
+            await gate.wait()
+            failed += 1
+            raise RuntimeError(who)
+
+        return compute
+
+    callers = {"leader": asyncio.create_task(cache.remember("k", 60, failing("leader")))}
+    await _until(lambda: len(gates) == 1, "the leader computes")
+    callers |= {f"w{i}": asyncio.create_task(cache.remember("k", 60, failing(f"w{i}"))) for i in range(5)}
+    await _settle()
+    released = 0
+    while not all(task.done() for task in callers.values()):
+        await _until(lambda: released < len(gates) or all(t.done() for t in callers.values()), "a computation starts")
+        if released < len(gates):
+            gates[released].set()  # one computation at a time fails, oldest first
+            released += 1
+        await _settle()
+    for who, task in callers.items():
+        error = task.exception()
+        assert isinstance(error, RuntimeError) and str(error) == who  # each caller gets its own error, never another's
+    assert set(seen) == set(callers)  # every caller computed once, for itself
+    assert max(seen.values()) <= 2, seen  # and none after waiting through more than two failures
+    assert not cache._store and not cache._inflight  # pyright: ignore[reportPrivateUsage]
 
 
 async def test_a_cancelled_leader_hands_over_to_the_waiter() -> None:

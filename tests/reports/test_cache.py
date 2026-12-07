@@ -3,6 +3,7 @@ organization, caller and inputs, and only once the pipeline has loaded records a
 
 import asyncio
 import enum
+import math
 import uuid
 from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, datetime, time
@@ -238,6 +239,58 @@ def test_key_separates_organizations_callers_and_inputs() -> None:
         cache.cache_key("r", ctx_of(1, OWNER), {"a": 1}),
     ]
     assert len({base, *others}) == len(others) + 1
+
+
+def test_non_finite_floats_and_none_are_four_keys() -> None:
+    """JSON has no spelling for infinity or NaN: the key must not write them all as null, at any depth."""
+    values = [math.inf, -math.inf, math.nan, None]
+    top = {cache.cache_key("r", ctx_of(1, OWNER), {"x": value}) for value in values}
+    nested = {cache.cache_key("r", ctx_of(1, OWNER), {"p": {"xs": [1.5, value]}}) for value in values}
+    assert len(top) == 4 and len(nested) == 4
+    # Nor as the text a caller might send for a string parameter.
+    spelled = {cache.cache_key("r", ctx_of(1, OWNER), {"x": text}) for text in ("Infinity", "-Infinity", "NaN", "inf")}
+    assert not spelled & top
+
+
+def test_large_integers_and_lone_surrogates_make_a_key() -> None:
+    big = 2**70
+    ints = {cache.cache_key("r", ctx_of(1, OWNER), {"n": n}) for n in (big, big + 1, -big, 2**63 - 1, float(big))}
+    assert len(ints) == 5
+    texts = {cache.cache_key("r", ctx_of(1, OWNER), {"t": t}) for t in ("\ud800", "\udfff", "\\ud800", "", "\ud800x")}
+    assert len(texts) == 5
+
+
+async def test_awkward_values_through_rest_are_keyed_apart(app: Bast, client: httpx.AsyncClient) -> None:
+    """Values orjson cannot write (an integer past 64 bits, a lone surrogate) or writes as null (infinity, NaN)
+    each get their own entry, never a 500 and never another value's result."""
+    org, _, auth = await make_member("owner@shop.io")
+    url = "/api/reports/cached-echo"
+    bodies = [
+        '{"n": "1180591620717411303424"}',  # a JSON number this long is refused by the parser; a string is read
+        '{"n": "1180591620717411303425"}',
+        '{"x": "inf"}',
+        '{"x": "-inf"}',
+        '{"x": "nan"}',
+        '{"x": null}',
+        '{"x": 1.5}',
+    ]
+    echoes: list[str] = []
+    for body in bodies:
+        response = await client.post(url, content=body, headers=auth | {"content-type": "application/json"})
+        assert response.status_code == 200, (body, response.text)
+        echoes.append(response.json()["rows"][0]["echo"])
+    assert len(set(echoes)) == len(bodies), echoes
+    assert len(cache._store) == len(bodies)  # pyright: ignore[reportPrivateUsage]
+
+    # A lone surrogate is not valid JSON text, so REST refuses it before any key; from code it is a key of its own.
+    refused = await client.post(url, content='{"tag": "\\ud800"}', headers=auth | {"content-type": "application/json"})
+    assert refused.status_code == 422
+    from tests.apps.reportshop import CachedEcho
+
+    async with context(actor=SYSTEM, org=org):
+        tags = [(await CachedEcho.run(tag=tag)).rows for tag in ("\ud800", "\udfff", "\\ud800")]
+    assert len({str(rows) for rows in tags}) == 3
+    assert len(cache._store) == len(bodies) + 3  # pyright: ignore[reportPrivateUsage]
 
 
 # --- the store ------------------------------------------------------------------------------------

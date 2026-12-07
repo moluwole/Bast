@@ -30,12 +30,11 @@ to 4 bytes per character, so a store full of such text could hold up to about fo
 import asyncio
 import hashlib
 import itertools
+import json
 import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from typing import Any, Final
-
-import orjson
 
 from bast._context import Context
 from bast.reports.shape import ReportData
@@ -106,10 +105,17 @@ def stored_weight() -> int:
 
 def cache_key(report: str, ctx: Context, inputs: Mapping[str, Any]) -> str:
     """The SHA-256 (hex) of the canonical JSON of the report name, `ctx`'s organization and caller
-    (actor type, id, sorted roles) and `inputs` (JSON values; keys sorted, so their order does not count)."""
+    (actor type, id, sorted roles) and `inputs` (JSON values; keys sorted, so their order does not count).
+
+    Written by the standard library's encoder, not orjson, so every value has a spelling of its own:
+    infinity and NaN, at any depth, are the bare `Infinity`, `-Infinity` and `NaN` (orjson writes all three
+    as null, so they would share None's key; and they are not the strings "Infinity" or "NaN"), an integer
+    past 64 bits is its digits and a lone surrogate is its escape (orjson refuses both). The inputs are a
+    handful of values, so the slower encoder costs nothing that shows."""
     actor = ctx.actor
     parts = [report, ctx.organization_id, actor.type, actor.id, sorted(actor.roles), to_jsonable(dict(inputs))]
-    return hashlib.sha256(orjson.dumps(parts, option=orjson.OPT_SORT_KEYS)).hexdigest()
+    canonical = json.dumps(parts, sort_keys=True, ensure_ascii=True, allow_nan=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("ascii")).hexdigest()
 
 
 async def remember(key: str, ttl: int, compute: Callable[[], Awaitable[ReportData]]) -> ReportData:

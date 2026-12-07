@@ -24,6 +24,7 @@ from tests.support.shop_models import Country, Customer, Order
 __all__ = [
     "FEATURES",
     "CachedCustomerOrders",
+    "CachedEcho",
     "CachedMaybeCustomer",
     "CachedOrderCount",
     "Countries",
@@ -167,6 +168,17 @@ class CachedMaybeCustomer(Report):
     async def query(self, ctx: Context, customer: Customer | None = None) -> Aggregate[Order]:
         orders = Order.query() if customer is None else Order.where(customer_id=customer.id)
         return orders.aggregate(orders=Count())
+
+
+class CachedEcho(Report):
+    """Its parameters, as given, reused for a minute: values a cache key must tell apart."""
+
+    policy = "reports.orders"
+    columns = (Column("echo"),)
+    cache_ttl = 60
+
+    async def query(self, ctx: Context, n: int = 0, x: float | None = None, tag: str = "") -> list[dict[str, Any]]:
+        return [{"echo": f"{n} {x} {tag!r}"}]
 
 
 def create_app(settings: Settings | None = None, features: Sequence[str] = FEATURES) -> Bast:

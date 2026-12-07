@@ -398,11 +398,12 @@ organization, as above.
   report **filters or sorts on**. A `where` or `order_by` on a hidden field reveals it by inference (which
   rows come back, and in what order), all the more when the caller chooses the value. Do not filter or
   sort on a hidden field in a report.
-- `mutates = False` guards Bast's ORM paths: a save or delete through a model is refused while a report
-  runs. Textual SQL sent through the session is classified by its first keyword only, so a statement that
-  writes behind a reading keyword (`WITH ... DELETE`, say) is not caught; a report should not send textual
-  SQL that writes. A raw database connection, or a nested `bast.context()`, is not guarded at all. A report
-  must not write, by any path.
+- `mutates = False` is enforced, not trusted: every statement on the report's connection is checked,
+  whether a model save, `ctx.session.execute(...)` or the session's own connection, and a write (a write
+  CTE such as `WITH ... DELETE` included) is refused before it runs. On PostgreSQL the transaction is also
+  `READ ONLY`. See [transactions and events](../architecture/transactions-and-events.md) for what counts as
+  a write. A connection opened from the engine, the driver's own connection, or a nested `bast.context()`
+  is outside the report's context and not checked. A report must not write, by any path.
 - When a caller chooses a field name (a column to group or sort by), allow-list it with a `Literal`
   parameter (`group: Literal["status", "branch"]`), so input validation refuses anything else before the
   query is built.

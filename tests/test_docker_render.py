@@ -379,6 +379,7 @@ def test_required_extras() -> None:
     assert required_extras(features, "postgres") == {"postgres", "auth", "jobs", "s3", "otel", "mcp", "rate-limits"}
     assert required_extras(features, "mysql") == {"mysql", "auth", "jobs", "s3", "otel", "mcp", "rate-limits"}
     assert required_extras(("cache",), "postgres") == {"cache"}  # the redis client its default store needs
+    assert required_extras(("views",), "sqlite") == {"views"}  # Jinja2; templates/ and static/ ship with COPY . .
     assert required_extras((), "postgres") == set()
     assert required_extras(("mail", "audit"), "postgres") == set()  # audit only with database, which it needs
 

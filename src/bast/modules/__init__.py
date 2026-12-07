@@ -40,11 +40,12 @@ logger = logging.getLogger("bast")
 
 FEATURES: tuple[str, ...] = (
     "observability", "database", "auth", "organizations", "audit", "jobs", "mail", "storage", "notifications", "mcp",
-    "rate_limits", "cache",
+    "views", "rate_limits", "cache",
 )
 """Every feature module, in the order they are checked and installed (`observability` first, so its middleware
-is the outermost: the request id and the HTTP span cover the rest of the middleware; `rate_limits` last, so
-the limiter is the innermost feature action middleware; `cache` adds none)."""
+is the outermost: the request id and the HTTP span cover the rest of the middleware; `views` before `rate_limits`,
+so the limiter sees the page door's own actions; `rate_limits` last, so the limiter is the innermost feature action
+middleware; `cache` adds none)."""
 
 _WHERE: Final = "add it to features in config/app.py"
 

@@ -16,6 +16,13 @@ a common dependency) does not trip the gate. A baseline whose `meta` has `"provi
 slower ratios into WARNING lines and exit 0; a broken run (a rung and endpoint missing from either
 side, nothing compared, a rising share of non-2xx responses from either app) still fails.
 
+A rung added to the ladder since the baseline was taken cannot be in it before it merges: listed in `UNBASELINED`,
+it is printed as a NOTE (`new_rungs`) and not ratio-gated until the next re-baseline (which empties the list), though
+more than 1% non-2xx responses from either app still breaks the run. Any other rung or endpoint missing from the
+baseline (one a re-baseline left out, a renamed endpoint) is a broken run.
+
+Rung 7 (a signed-in HTML page) is an ordinary rung and endpoint; the table adds a line saying what it measures.
+
 Rung 6's job throughput sits under a top-level `jobs` key (absent when rung 6 did not run), one entry per
 worker concurrency; the gate treats each as a key of its own and holds Bast's median jobs/s divided by
 Celery's to the same 12% tolerance. When every job run carries `cpu_ms_per_job` (the worker's CPU per job), the
@@ -60,6 +67,12 @@ from bench.ladder import common
 MARKER: Final = "ladder"
 RATIO_DROP: Final = 0.12
 P99_RATIO_RISE: Final = 0.15
+PAGE_RUNG: Final = 7
+PAGE_NOTE: Final = (
+    "Rung 7: `GET /orders` is a server-rendered HTML page signed in by a session cookie (Bast's `views`: a `@page` "
+    "running the list action, then a Jinja2 template); the FastAPI twin loads the session in a dependency and renders "
+    "the same template with `Jinja2Templates`."
+)
 
 Json = dict[str, Any]
 
@@ -230,6 +243,8 @@ def render(data: Json) -> str:
     lines += ["", f"Bast is ahead on both req/s and p99 in {ahead_both} of {len(rows)} rows."]
     if noisy:
         lines += ["", "More than 1% of responses were not 2xx for: " + "; ".join(noisy) + "."]
+    if str(PAGE_RUNG) in data["results"]:
+        lines += ["", PAGE_NOTE]
     stretch: Json | None = data.get("stretch")
     if stretch:
         lines += [
@@ -388,10 +403,21 @@ def _compare(current: Json, baseline: Json, shard: bool) -> tuple[list[str], lis
     for key in sorted((then_keys | then_jobs) - (now_keys | now_jobs), key=_order):
         if not shard:
             broken.append(f"{_label(key)}: in the baseline but missing from this run")
+    fresh = set(_fresh_rungs(current, baseline))
     for key in sorted((now_keys | now_jobs) - (then_keys | then_jobs), key=_order):
+        if key[0] in fresh:
+            continue  # a new rung: `new_rungs` notes it, nothing to gate on until the next re-baseline
         broken.append(f"{_label(key)}: in this run but missing from the baseline")
+    for rung in sorted(fresh, key=int):  # not ratio-gated yet, but a page answering errors is a broken run
+        for endpoint, apps in current["results"][rung].items():
+            for name, data in apps.items():
+                if _non_2xx(data) > NON_2XX_RISE:
+                    broken.append(
+                        f"rung {rung} {endpoint}: {_non_2xx(data):.1%} of {name}'s responses were not 2xx "
+                        f"(a new rung; the limit is {NON_2XX_RISE:.0%})"
+                    )
     shared = now_keys & then_keys
-    if not shared and not (shard and now_jobs & then_jobs):
+    if not shared and not (shard and (now_jobs & then_jobs or fresh)):  # a shard may measure only a new rung
         broken.append("nothing to compare: this run and the baseline have no rung and endpoint in common")
     for _, label in sorted(now_jobs & then_jobs, key=_order):
         now_ratio, then_ratio = _jobs_ratio(current["jobs"][label]), _jobs_ratio(baseline["jobs"][label])
@@ -422,6 +448,27 @@ def _compare(current: Json, baseline: Json, shard: bool) -> tuple[list[str], lis
                     f"in the baseline (the limit is +{NON_2XX_RISE:.0%} points)"
                 )
     return broken, slower
+
+
+UNBASELINED: Final[frozenset[str]] = frozenset({"7"})
+"""Rungs added to the ladder since `baseline.json` was taken: measured and reported, not gated. Empty it when the
+baseline is re-taken with them. Any other rung missing from the baseline (one a re-baseline left out, the top one
+included) fails the run."""
+
+
+def _fresh_rungs(current: Json, baseline: Json) -> list[str]:
+    """The rungs of this run that are in `UNBASELINED` and that the baseline does not have."""
+    return sorted((r for r in current["results"] if r in UNBASELINED and r not in baseline["results"]), key=int)
+
+
+def new_rungs(current: Json, baseline: Json) -> list[str]:
+    """The rungs this run measured that the baseline has never seen (`UNBASELINED`): printed, not gated, until a
+    re-baseline."""
+    return [
+        f"rung {rung}: new since the baseline, so not gated (re-baseline from this workflow's bench-results "
+        "artifact to gate it)"
+        for rung in _fresh_rungs(current, baseline)
+    ]
 
 
 def p99_notes(current: Json, baseline: Json) -> list[str]:
@@ -578,7 +625,7 @@ def main(argv: list[str] | None = None) -> int:
         _say(f"REGRESSION {message}")
     for message in slower:
         _say(f"{'WARNING' if provisional else 'NOISY' if message in noisy else 'REGRESSION'} {message}")
-    for message in p99_notes(current, baseline):
+    for message in (*new_rungs(current, baseline), *p99_notes(current, baseline)):
         _say(f"NOTE {message}")
     failed = broken + ([] if provisional else slower)
     if provisional and slower:

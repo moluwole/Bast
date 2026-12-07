@@ -9,13 +9,14 @@ name: Bench
 # compared, a rising share of non-2xx responses) also fails. A slowdown that hits both apps alike does
 # not. Reasoning and numbers: "The CI gate" in bench/RESULTS.md.
 #
-# The ladder runs as four shards on separate runners at the same time (it took 47 minutes as one job,
+# The ladder runs as five shards on separate runners at the same time (it took 47 minutes as one job,
 # rung 6 alone 23): rungs 1-3, rungs 4-5, rung 6's requests with its jobs at worker concurrency 4, and
-# rung 6's jobs at concurrency 1. Every ratio is still Bast against its rival in one shard, on one runner.
+# rung 6's jobs at concurrency 1, and rung 7. Every ratio is still Bast against its rival in one shard, on one runner.
 # The `ladder` job then joins the shards (`bench.ladder.report merge`), uploads the joined results and
 # gates on them once; a shard that failed or left nothing fails it (its rungs are missing from the run).
 # A shard whose too-slow rows are all NOISY (runs spread beyond 30%, a noisy runner) measures once more by
-# itself; a NOISY row that is still too slow after that fails the gate like any other.
+# itself; a NOISY row that is still too slow after that fails the gate like any other. A rung new since
+# the baseline (`UNBASELINED` in bench/ladder/report.py, now rung 7) is noted, not gated, until a re-baseline.
 #
 # To re-baseline: run this workflow on the integration branch (workflow_dispatch), download the
 # `bench-results` artifact of that workflow_dispatch run (never of a pull request's run, whose numbers come
@@ -54,6 +55,9 @@ jobs:
           - name: rung 6, jobs at concurrency 1
             id: rung-6-c1
             args: --rungs 6 --job-concurrency 1 --jobs-only
+          - name: rung 7
+            id: rung-7
+            args: --rungs 7
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:

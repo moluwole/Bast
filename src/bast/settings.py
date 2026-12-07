@@ -70,6 +70,10 @@ CommaList = Annotated[list[str], NoDecode, BeforeValidator(_comma_list)]
 """A list setting that takes a comma-separated string or a JSON list from the environment, or a list."""
 
 
+DEFAULT_CSP: Final = "default-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; object-src 'none'"
+"""The default `Content-Security-Policy` of a page (`VIEWS_CSP`)."""
+
+
 class Settings(BaseSettings):
     """The app's settings: one field per environment variable (`DATABASE_URL` is `database_url`).
 
@@ -215,6 +219,25 @@ class Settings(BaseSettings):
     trusted_proxies: Annotated[str, AfterValidator(_trusted_proxies)] = ""
     """Reverse proxies whose `X-Forwarded-For` is believed (`TRUSTED_PROXIES`): comma-separated addresses or CIDR
     ranges. Empty: the socket peer is the client. Read through `bast._client.parse_trusted`."""
+
+    views_templates_dir: str = "templates"
+    """The app's templates (`VIEWS_TEMPLATES_DIR`, the `views` feature), relative to the working directory at startup."""
+    views_static_dir: str = "static"
+    """The app's static files (`VIEWS_STATIC_DIR`), relative to the working directory at startup; served at `STATIC_URL`."""
+    static_url: str = "/static"
+    """The path static files are served under (`STATIC_URL`): starts with `/`, no trailing `/`."""
+    views_csp: str = DEFAULT_CSP
+    """The `Content-Security-Policy` of every page (`VIEWS_CSP`); it must contain a `frame-ancestors` directive."""
+    views_form_max_bytes: int = Field(default=1_000_000, ge=1)
+    """The largest form body a page route takes (`VIEWS_FORM_MAX_BYTES`); larger is refused with 413."""
+    session_store: Literal["database", "redis"] = "database"
+    """Where cookie sign-in sessions are kept (`SESSION_STORE`): the database, or Redis (`REDIS_URL`)."""
+    session_idle_timeout: int = Field(default=1800, ge=60)
+    """Seconds a signed-in browser session may go unused before it ends (`SESSION_IDLE_TIMEOUT`, 30 minutes)."""
+    session_absolute_timeout: int = Field(default=28800, ge=60)
+    """Seconds after sign-in a browser session ends however it is used (`SESSION_ABSOLUTE_TIMEOUT`, 8 hours)."""
+    sign_in_path: str = "/sign-in"
+    """Where an anonymous visitor is sent when a page's action needs a signed-in user (`SIGN_IN_PATH`)."""
 
     rate_limit_store: Literal["redis", "memory"] = "redis"
     """Where the `rate_limits` feature keeps its counters (`RATE_LIMIT_STORE`): Redis (`REDIS_URL`), shared by every

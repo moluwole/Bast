@@ -18,7 +18,7 @@ many recipients the message had.
 import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Final
+from typing import Any, Final
 
 from bast._context import Context, current_context, system
 from bast.actors import ref_of
@@ -59,11 +59,17 @@ async def send(
     headers: Mapping[str, str] | None = None,
     tags: Mapping[str, str] | None = None,
     mailer: str | None = None,
+    template: str | None = None,
+    context: Mapping[str, Any] | None = None,
 ) -> None:
     """Send an email through the named mailer (the default, `MAIL_MAILER`, without one).
 
     `body` is the text body and `html` the HTML one: a message needs at least one. `sender` overrides the
     mailer's own from address. `tags` are provider metadata that a transport may ignore.
+
+    `template` (the `views` feature) renders the bodies from the app's templates instead, with `context`:
+    `template="mail/welcome"` makes `html` from `mail/welcome.html` (escaped like every page) and `body` from
+    `mail/welcome.txt` when that file exists. Give a template or `body`/`html`, not both.
 
     A message that cannot be sent (no recipient or body, a line break in a header, a bad address) is
     `InvalidInput`, and an unknown mailer or the `mail` feature being off is a `ConfigurationError`,
@@ -72,6 +78,12 @@ async def send(
     now: with the `jobs` feature it is queued (an `InvalidInput` when its attachments total more than
     `MAX_QUEUED_ATTACHMENT_BYTES`), without it it is delivered and a failure raises the `MailError`.
     """
+    if template is not None:
+        if body is not None or html is not None:
+            raise InvalidInput("Give send() a template or a body and html, not both")
+        body, html = await _rendered(template, context or {})
+    elif context is not None:
+        raise InvalidInput("send(context=...) is for a template: give template= too")
     outgoing = _prepared(
         to,
         subject,
@@ -99,6 +111,19 @@ async def send(
         ctx.emit(MAIL_EVENT, outgoing)
     else:
         await _hand_over(outgoing)
+
+
+async def _rendered(template: str, context: Mapping[str, Any]) -> tuple[str | None, str]:
+    """The text and HTML bodies from `<template>.txt` (when it exists) and `<template>.html` (`ConfigurationError`
+    without the `views` feature)."""
+
+    runtime = get_hooks().views
+    if runtime is None:
+        raise ConfigurationError("send(template=...) needs the 'views' feature: add it to features in config/app.py")
+    html = await runtime.templates.render(f"{template}.html", context)
+    text_name = f"{template}.txt"
+    text = await runtime.templates.render(text_name, context) if runtime.templates.exists(text_name) else None
+    return text, html
 
 
 def check(to: str | Sequence[str], subject: str, body: str | None = None, *, html: str | None = None, mailer: str | None = None) -> None:

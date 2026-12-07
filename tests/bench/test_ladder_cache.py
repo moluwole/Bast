@@ -109,7 +109,7 @@ def test_an_unknown_variant_is_refused() -> None:
 
 
 def test_the_cache_rung_is_not_a_rung_of_the_ladder() -> None:
-    assert common.RUNGS == (1, 2, 3, 4, 5, 6)
+    assert common.RUNGS == (1, 2, 3, 4, 5, 6, 7)
     assert set(common.FEATURES) == set(common.RUNGS)
 
 

@@ -1,5 +1,6 @@
 """bench/ladder/run.py: the runner's pure parts (no Docker)."""
 
+import argparse
 import json
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
@@ -81,9 +82,25 @@ def test_rung_5_still_measures_list_and_approve() -> None:
     ]
 
 
-def test_parse_rungs_reaches_rung_6() -> None:
+def test_parse_rungs_reaches_rung_7() -> None:
     assert run.parse_rungs("1-6") == [1, 2, 3, 4, 5, 6]
-    assert run.parse_rungs("6") == [6]
+    assert run.parse_rungs("1-7") == [1, 2, 3, 4, 5, 6, 7]
+    assert run.parse_rungs("7") == [7]
+    with pytest.raises(argparse.ArgumentTypeError):
+        run.parse_rungs("1-8")
+
+
+def test_rung_7_measures_the_signed_in_page_only() -> None:
+    (page,) = run.endpoints(7, SEED, run.POOL_STEP)
+    assert page.name == "GET /orders" and page.method == "GET" and page.path == "/orders"
+    assert page.headers == (f"Cookie: __Host-bast_session={common.MANAGER_SESSION}",)
+    assert not page.approve and page.body is None
+
+
+def test_rung_7_app_environment_has_no_queue() -> None:
+    env = run.Bench(1, 5, 64).app_env(7)
+    assert env["DATABASE_URL"] == run.DB_URL and env["LADDER_RUNG"] == "7"
+    assert "REDIS_URL" not in env and "QUEUE_DRIVER" not in env
 
 
 def test_defaults_run_every_rung_with_ten_thousand_jobs() -> None:
@@ -330,6 +347,14 @@ def test_run_rung_rotates_the_concurrency_order_with_the_run() -> None:
     ]
 
 
+def test_run_rung_7_has_no_job_phase() -> None:
+    bench = RungBench(2)
+    result = bench.run_rung(7, APPS)
+    assert list(result) == ["GET /orders"]
+    assert [len(result["GET /orders"][app.name]["runs"]) for app in APPS] == [2, 2]
+    assert bench.order == [] and bench.jobs == {}
+
+
 class FailingBench(RungBench):
     """A run that fails in its second run of rung 6, after one run of results."""
 
@@ -419,6 +444,18 @@ def test_tree_dirty_ignores_the_run_outputs_but_not_other_changes(tmp_path: Path
     assert run.tree_dirty(tmp_path) is False
     tracked.write_text("x = 2\n")
     assert run.tree_dirty(tmp_path) is True
+
+
+def test_measure_with_no_successful_responses_says_so() -> None:
+    answer = {
+        "summary": {"requestsPerSec": 0.0},
+        "latencyPercentiles": {"p50": None, "p99": None},
+        "statusCodeDistribution": {},
+        "errorDistribution": {"connection refused": 64},
+    }
+    bench = JobBench([answer, answer])
+    with pytest.raises(RuntimeError, match="no successful responses for rung 6"):
+        bench.measure(6, APPROVE)
 
 
 # --- running one shard of the ladder (bench.yml runs rung groups, and rung 6 per worker concurrency, in parallel)

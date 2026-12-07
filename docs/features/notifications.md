@@ -102,8 +102,8 @@ PostgreSQL cannot store: not the title, body, subject, `text`, `html` or mailer 
 inside `data`. Content that breaks one of these rules is `InvalidInput`.
 
 A class is checked where it is defined, so a mistake stops startup instead of the first send: no channel, an
-unknown or repeated channel, a listed channel without its `to_*` method, or a `kind` over 128 characters is a
-`ConfigurationError`.
+unknown or repeated channel, a listed channel without its `to_*` method, or a `kind` over 128 characters or
+holding a NUL character is a `ConfigurationError`.
 
 Two rules for class hierarchies:
 
@@ -143,7 +143,9 @@ could hold markup. The same goes for mail: `text` is sent as plain text, and any
 
 `notify` trusts its recipients: it sends to whichever users you pass, whoever is calling. When the ids come from
 a request, check them first, and pass only users the caller may reach, such as the members of
-`ctx.organization_id`. The `InvalidInput` for an unknown id names the ids, so you can debug it: do not pass
+`ctx.organization_id`. It does not trust an organization the same way: in a context whose actor is not a system
+actor, `organization=` may only be the context's organization or `None`, and any other is `PolicyDenied`
+(see [Organizations](#organizations)). The `InvalidInput` for an unknown id names the ids, so you can debug it: do not pass
 its message back to a client that sent those ids, or it learns which ids are users.
 
 ### Mail
@@ -273,7 +275,7 @@ There is no push (see [Live updates](#live-updates)). A client keeps its badge c
 3. Mark a notification read when the user opens it, and use `read-all` for a "mark all read" button.
 
 The count is one statement that reads two indexes: an index of each user's unread notifications for `count`,
-and one of each user's notifications by id for `latest_id`. Neither reads the user's read notifications one
+and one of each user's notifications by id and organization for `latest_id`. Neither reads the user's read notifications one
 by one, which is why it is the one to poll.
 
 ## Organizations
@@ -288,7 +290,13 @@ await notify(user, PasswordChanged(), organization=None)                        
 await notify(user, InvoicePaid(invoice.number, invoice.id), organization=org_id)  # that organization
 ```
 
-An organization id may differ from the context's. A notification sent in an organization goes only to its
+An organization id may differ from the context's only for a system actor: a job, a
+`context(actor=system(...))` block, or `notify` called outside any context. Anyone else (a user, an API key,
+an agent) may pass only the context's organization or `None`; another organization is `PolicyDenied`, checked
+before anything is rendered or written, so a request cannot send into an organization it does not act in. The
+organization must be a positive 64-bit integer or `None`: anything else is `InvalidInput`.
+
+A notification sent in an organization goes only to its
 members: if any recipient of an in-app notification is not a member, `notify` sends nothing and raises
 `InvalidInput` naming them, and says that `organization=None` sends a personal notification. It never quietly
 sends a personal one instead. A notification with only the `mail` channel writes no row and is not checked.

@@ -97,6 +97,11 @@ def test_a_kind_over_128_characters_is_refused() -> None:
         type("Long", (Notification,), {"kind": "k" * 129, "to_in_app": _in_app})
 
 
+def test_a_kind_holding_a_nul_character_is_refused() -> None:
+    with pytest.raises(ConfigurationError, match="Nul.*kind.*NUL"):
+        type("Nul", (Notification,), {"kind": "a\x00b", "to_in_app": _in_app})
+
+
 def test_a_kind_must_be_text() -> None:
     with pytest.raises(ConfigurationError, match="Odd.*kind"):
         type("Odd", (Notification,), {"kind": 3, "to_in_app": _in_app})
@@ -238,3 +243,11 @@ def test_data_nested_to_the_cap_is_accepted() -> None:
     for _ in range(MAX_DATA_DEPTH - 1):
         data = {"a": data}
     assert InAppContent(title="t", data={"a": data}).data
+
+
+def test_the_default_organization_reads_well_in_help() -> None:
+    import inspect
+
+    from bast.notifications import notify
+
+    assert str(inspect.signature(notify)).endswith("= <the context's organization>) -> None")

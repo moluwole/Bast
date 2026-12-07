@@ -124,7 +124,7 @@ class Notification:
     that does not set its own gets its own name.
 
     A class that lists no channel, an unknown or repeated one, a channel it does not write, or a too long
-    kind is a ConfigurationError where it is defined.
+    kind or one holding a NUL character is a ConfigurationError where it is defined.
     """
 
     channels: ClassVar[tuple[Channel, ...]] = ("in_app",)
@@ -153,6 +153,8 @@ class Notification:
             raise ConfigurationError(f"{name}.kind must be a non-empty string")
         if len(kind) > MAX_KIND_LENGTH:
             raise ConfigurationError(f"{name}.kind is at most {MAX_KIND_LENGTH} characters")
+        if "\x00" in kind:  # PostgreSQL stores no NUL in text: every send would fail
+            raise ConfigurationError(f"{name}.kind holds a NUL character")
 
     def to_mail(self, user: "User") -> MailContent | Awaitable[MailContent]:
         """What the `mail` channel sends `user` (override it, sync or async, when `channels` lists "mail")."""

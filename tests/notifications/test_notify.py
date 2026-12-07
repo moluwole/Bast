@@ -7,11 +7,11 @@ import pytest
 from sqlalchemy import event as sa_event
 
 from bast import hooks
-from bast._context import Context, context, system
+from bast._context import Actor, Context, context, system
 from bast.actions import Action, spec_for
 from bast.auth.models import User
 from bast.database import Database
-from bast.errors import ConfigurationError, InvalidInput
+from bast.errors import ConfigurationError, InvalidInput, PolicyDenied
 from bast.events import on
 from bast.mail.mailers import Mailer, Mailers
 from bast.mail.transports.memory import MemoryTransport
@@ -464,6 +464,65 @@ async def test_an_explicit_organization_other_than_the_context_s_is_allowed(shop
     async with context(actor=SYSTEM, org=a.id):
         await notify(ada, InAppOnly(), organization=b.id)
     assert [row.organization_id for row in await rows()] == [b.id]
+
+
+def user_actor(user: User) -> Actor:
+    return Actor(type="user", id=str(user.id))
+
+
+async def test_a_user_actor_cannot_send_in_another_organization(shop: Database, kinds: Kinds) -> None:
+    transport = install_memory_mail()
+    a, b = await make_org("a"), await make_org("b")
+    ada = await make_user("ada@example.com", "ada")
+    await join(ada, a)
+    await join(ada, b)
+    rendered: list[str] = []
+
+    class Watched(Notification):
+        def to_in_app(self, user: User) -> InAppContent:  # pyright: ignore[reportIncompatibleMethodOverride]
+            rendered.append(user.name)
+            return InAppContent(title="Hi")
+
+    with pytest.raises(PolicyDenied):
+        async with context(actor=user_actor(ada), org=a.id):
+            await notify(ada, Watched(), organization=b.id)
+    with pytest.raises(PolicyDenied):
+        async with context(actor=user_actor(ada), org=a.id):
+            await notify(ada, kinds.Both(), organization=b.id)
+    with pytest.raises(PolicyDenied):  # a user acting in no organization cannot pick one either
+        async with context(actor=user_actor(ada), org=None):
+            await notify(ada, Watched(), organization=b.id)
+    assert rendered == []
+    assert await rows() == []
+    assert transport.sent == []
+
+
+async def test_a_user_actor_may_name_its_own_organization_or_none(shop: Database) -> None:
+    a = await make_org("a")
+    ada = await make_user("ada@example.com", "ada")
+    await join(ada, a)
+    async with context(actor=user_actor(ada), org=a.id):
+        await notify(ada, InAppOnly(), organization=a.id)
+        await notify(ada, InAppOnly(), organization=None)
+        await notify(ada, InAppOnly())
+    assert [row.organization_id for row in await rows()] == [a.id, None, a.id]
+
+
+async def test_a_system_actor_may_send_in_any_organization(shop: Database) -> None:
+    a, b = await make_org("a"), await make_org("b")
+    ada = await make_user("ada@example.com", "ada")
+    await join(ada, b)
+    async with context(actor=system("job"), org=a.id):
+        await notify(ada, InAppOnly(), organization=b.id)
+    assert [row.organization_id for row in await rows()] == [b.id]
+
+
+@pytest.mark.parametrize("organization", ["1", 1.0, 0, -1, 2**63, True, [1]])
+async def test_an_organization_that_is_not_an_id_is_invalid_input(shop: Database, organization: Any) -> None:
+    ada = await make_user("ada@example.com", "ada")
+    with pytest.raises(InvalidInput, match="organization"):
+        await notify(ada, InAppOnly(), organization=organization)
+    assert await rows() == []
 
 
 async def test_an_explicit_organization_without_the_organizations_feature_is_a_configuration_error(shop: Database) -> None:

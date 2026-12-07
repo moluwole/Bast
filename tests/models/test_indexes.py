@@ -158,7 +158,9 @@ def test_in_app_notifications_index_the_list_and_the_unread_count() -> None:
 
     registry.configure(features=frozenset((*ALL_FEATURES, "notifications")))
     found = _indexes(registry.metadata.tables["in_app_notifications"])
-    assert [c.name for c in found["ix_in_app_notifications_user_id_id"].columns] == ["user_id", "id"]
+    latest = found["ix_in_app_notifications_user_id_id_organization_id"]  # the newest id, per organization
+    assert [c.name for c in latest.columns] == ["user_id", "id", "organization_id"]
+    assert "WHERE" not in str(CreateIndex(latest).compile(dialect=postgresql.dialect()))
     unread = found["ix_in_app_notifications_user_id_id_organization_id_read_at_null"]
     assert [c.name for c in unread.columns] == ["user_id", "id", "organization_id"]
     assert str(CreateIndex(unread).compile(dialect=postgresql.dialect())).endswith('WHERE "read_at" IS NULL')

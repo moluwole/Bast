@@ -17,9 +17,10 @@ from sqlalchemy import Dialect, insert, select
 from sqlalchemy.exc import IntegrityError
 
 from bast._context import Context, context, current_context, system
-from bast.errors import BastError, ConfigurationError, InvalidInput, MissingContextError
+from bast.errors import BastError, ConfigurationError, InvalidInput, MissingContextError, PolicyDenied
 from bast.hooks import get_hooks
 from bast.notifications.models import InAppNotification
+from bast.models.query import BIGINT_MAX
 from bast.notifications.notification import InAppContent, MailContent, Notification
 
 if TYPE_CHECKING:
@@ -36,6 +37,9 @@ class _Organization(Enum):
     """`notify`'s default organization: the context's (none outside a context)."""
 
     OF_THE_CONTEXT = "the context's organization"
+
+    def __repr__(self) -> str:  # how the default reads in `notify`'s signature (hover help, the reference page)
+        return f"<{self.value}>"
 
 
 @dataclass(frozen=True)
@@ -59,16 +63,18 @@ async def notify(
 
     `organization` is the one the in-app rows are sent in: by default the context's, None for personal rows
     (shown in every organization), or an organization's id, which may differ from the context's (a system job
-    sending in one organization). An id needs the `organizations` feature (ConfigurationError otherwise). With
-    an organization, every in-app recipient must be a member of it, or nothing is sent: `InvalidInput` naming
-    the users who are not (mail-only notifications are not checked).
+    sending in one organization). Only a system actor (or a call outside any context) may name an organization
+    other than the context's: anyone else gets PolicyDenied, before anything is rendered or written. An id is a
+    positive 64-bit integer (InvalidInput otherwise) and needs the `organizations` feature (ConfigurationError
+    otherwise). With an organization, every in-app recipient must be a member of it, or nothing is sent:
+    `InvalidInput` naming the users who are not (mail-only notifications are not checked).
 
     Both channels are rendered for every recipient before anything is written or sent, so a notification that
     fails to render for one user writes and sends nothing. A read-only context cannot send an in-app
     notification: ConfigurationError, refused like a write.
     """
-    if isinstance(organization, bool):
-        raise InvalidInput("organization must be an organization id or None")
+    if organization is not _Organization.OF_THE_CONTEXT and organization is not None and not _is_id(organization):
+        raise InvalidInput("organization must be an organization id (a positive 64-bit integer) or None")
     if isinstance(organization, int) and "organizations" not in get_hooks().features:
         raise ConfigurationError(
             f"organizations are not enabled in this app: cannot notify in organization {organization} "
@@ -80,6 +86,11 @@ async def notify(
     ctx = _active_context()
     if ctx is not None:
         target = ctx.organization_id if organization is _Organization.OF_THE_CONTEXT else organization
+        if target is not None and target != ctx.organization_id and ctx.actor.type != "system":
+            raise PolicyDenied(
+                f"Only a system actor may notify in another organization: this context acts in "
+                f"{ctx.organization_id if ctx.organization_id is not None else 'no organization'}, not {target}"
+            )
         await _notify(ctx, wanted, notification, target)
         return
     target = None if organization is _Organization.OF_THE_CONTEXT else organization
@@ -235,6 +246,11 @@ async def _users(wanted: list["User | int"]) -> list["User"]:
         shown = ", ".join(str(id) for id in missing[:5])
         raise InvalidInput(f"No user with id {shown}{' and others' if len(missing) > 5 else ''}")
     return [found[id] for id in ids if found[id].is_active]
+
+
+def _is_id(value: object) -> bool:
+    """Whether `value` is an id a row can have: an int (not a bool) from 1 to the largest signed 64-bit one."""
+    return isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= BIGINT_MAX
 
 
 def _active_context() -> Context | None:

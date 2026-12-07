@@ -34,7 +34,8 @@ class InAppNotification(Model):
     read_at: datetime | None = None
 
     _bast_indexes: ClassVar[tuple[tuple[tuple[str, ...], str | None], ...]] = (
-        (("user_id", "id"), None),  # the list, newest first, and the newest id the unread count returns
+        # the list, newest first, and the unread count's newest id (its organization filter read from the index)
+        (("user_id", "id", "organization_id"), None),
         (("user_id", "id", "organization_id"), "read_at"),  # the unread count and list: unread rows only
     )
 

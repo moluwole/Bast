@@ -492,11 +492,14 @@ class PageDoor:
             return Values()
         if media != FORM_MEDIA_TYPE:
             raise _UnsupportedForm()
+        pairs: list[tuple[str, str]] | None = None
         try:
             text = bytes(body).decode("utf-8")
             pairs = parse_qsl(text, keep_blank_values=True, strict_parsing=False, max_num_fields=MAX_FORM_FIELDS)
         except (UnicodeDecodeError, ValueError):
-            raise InvalidInput("The form could not be read") from None
+            pass
+        if pairs is None:  # raised outside the `except`, so the exception has no __context__ (the whole form body)
+            raise InvalidInput("The form could not be read")
         return Values(pairs)
 
     def _refuse_post(self, spec: PageSpec, request: Request, resolved: Resolved, form: Values) -> Response | None:

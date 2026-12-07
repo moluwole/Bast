@@ -22,6 +22,8 @@ you which when the app starts.
                      and MAIL_FROM_ADDRESS.
     "storage"        files on named disks with expiring links (local by default, DigitalOcean Spaces or
                      any S3-compatible service with `pip install 'Bast[s3]'`). Local disks need APP_KEY.
+    "notifications"  tell users that something happened, by mail and in the app. Needs "database" and
+                     "auth"; a notification that sends mail needs "mail".
     "mcp"            actions marked `tool = True` served to AI agents over MCP at /mcp. Needs
                      `pip install 'Bast[mcp]'` and an ASGI server that runs the app's lifespan.
     "rate_limits"    limits on how often an action may be called (login and password reset are limited
@@ -30,6 +32,9 @@ you which when the app starts.
     "views"          server-rendered pages: Jinja2 templates in templates/, static files in static/, and
                      with "auth" a cookie sign-in at /sign-in. Needs `pip install 'Bast[views]'`.
                      SESSION_STORE=redis keeps sessions in Redis (needs REDIS_URL).
+    "cache"          a cache for your own code and cached action results (keys scoped to the organization),
+                     with ETag and Cache-Control on cached REST reads. With CACHE_STORE=redis (the default)
+                     it needs REDIS_URL and `pip install 'Bast[cache]'`; CACHE_STORE=memory needs neither.
 """
 
 features: list[str] = []

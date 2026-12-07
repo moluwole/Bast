@@ -151,10 +151,7 @@ def test_gate_cli_exit_codes(tmp_path: Path) -> None:
     good, bad, base = tmp_path / "good.json", tmp_path / "bad.json", tmp_path / "base.json"
     base.write_text(json.dumps(fixture()))
     good.write_text(json.dumps(fixture()))
-    worse = fixture()
-    for r in worse["results"]["1"]["POST /api/quote"]["bast"]["runs"]:
-        r["rps"] *= 0.5
-    bad.write_text(json.dumps(worse))
+    bad.write_text(json.dumps(_slower(fixture())))
     assert report.main(["check", str(good), str(base)]) == 0
     assert report.main(["check", str(bad), str(base)]) == 1
 
@@ -199,7 +196,7 @@ def _provisional(data: dict[str, Any]) -> dict[str, Any]:
 
 def _slower(data: dict[str, Any]) -> dict[str, Any]:
     for r in data["results"]["1"]["POST /api/quote"]["bast"]["runs"]:
-        r["rps"] *= 0.5
+        r["rps"] = 750  # half the median, every run alike: slower, and not noisy
         r["p99"] *= 3
     return data
 
@@ -341,7 +338,7 @@ def test_render_without_jobs_has_no_jobs_table() -> None:
 
 def test_check_jobs_slower_is_regression(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     baseline, current = with_jobs(fixture()), with_jobs(fixture())
-    current["jobs"]["concurrency 4"]["bast"] = job_runs(200, 300)  # ratio 250/900 against 400/900: -37.5%
+    current["jobs"]["concurrency 4"]["bast"] = job_runs(250, 250)  # ratio 250/900 against 400/900: -37.5%
     found = report.regressions(current, baseline)
     assert len(found) == 1 and "jobs concurrency 4" in found[0] and "jobs/s" in found[0] and "-37.5%" in found[0]
     assert _check(tmp_path, current, baseline) == 1
@@ -495,3 +492,356 @@ def test_a_top_rung_a_re_baseline_left_out_still_fails() -> None:
     del baseline["results"]["2"]  # the highest rung, left out: not in UNBASELINED, so not "new"
     assert any("rung 2" in m and "missing from the baseline" in m for m in report.regressions(current, baseline))
     assert report.new_rungs(current, baseline) == []
+
+
+# --- merge: bench.yml runs the ladder as shards on separate runners and joins their JSON into one file
+
+
+def _shard(
+    whole: dict[str, Any], machine: str, rungs: tuple[str, ...] = (), jobs: tuple[str, ...] = (), stretch: bool = False
+) -> dict[str, Any]:
+    """The part of `whole` one shard measures: some rungs, some job concurrencies, maybe the stretch app."""
+    meta = copy.deepcopy(whole["meta"]) | {"machine": machine, "rungs": [int(r) for r in rungs]}
+    meta["job_concurrency"] = [int(label.split()[1]) for label in jobs]
+    data: dict[str, Any] = {"meta": meta, "results": {r: copy.deepcopy(whole["results"][r]) for r in rungs}}
+    if jobs:
+        data["jobs"] = {label: copy.deepcopy(whole["jobs"][label]) for label in jobs}
+        meta["worker_commands"] = {label: {"bast": f"panther {label}", "fastapi": f"celery {label}"} for label in jobs}
+    if stretch:
+        data["stretch"] = copy.deepcopy(whole["stretch"])
+    return data
+
+
+def _shards() -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    whole = with_jobs(fixture())
+    return whole, [
+        _shard(whole, "machine A", rungs=("1",), stretch=True),
+        _shard(whole, "machine B", rungs=("2",)),
+        _shard(whole, "machine A", jobs=("concurrency 1",)),
+        _shard(whole, "machine C", jobs=("concurrency 4",)),
+    ]
+
+
+def test_merge_joins_every_shard_into_one_run() -> None:
+    whole, shards = _shards()
+    merged = report.merge(shards)
+    assert merged["results"] == whole["results"]
+    assert merged["jobs"] == whole["jobs"]
+    assert merged["stretch"] == whole["stretch"]
+    assert merged["meta"]["rungs"] == [1, 2]
+    assert merged["meta"]["job_concurrency"] == [1, 4]
+    assert list(merged["meta"]["worker_commands"]) == ["concurrency 1", "concurrency 4"]
+    assert "partial" not in merged["meta"]
+
+
+def test_merged_run_gates_like_the_whole_run() -> None:
+    whole, shards = _shards()
+    assert report.compare(report.merge(shards), whole) == ([], [])
+
+
+def test_merge_records_each_shard_and_every_machine() -> None:
+    _, shards = _shards()
+    meta = report.merge(shards)["meta"]
+    assert [s["machine"] for s in meta["shards"]] == ["machine A", "machine B", "machine A", "machine C"]
+    assert [s["rungs"] for s in meta["shards"]] == [[1], [2], [], []]
+    assert meta["machine"] == "machine A; machine B; machine C"
+
+
+def test_merge_keeps_one_machine_as_is() -> None:
+    whole, _ = _shards()
+    shards = [_shard(whole, "machine A", rungs=("1",)), _shard(whole, "machine A", rungs=("2",))]
+    assert report.merge(shards)["meta"]["machine"] == "machine A"
+
+
+def test_merged_run_renders() -> None:
+    _, shards = _shards()
+    block = report.render(report.merge(shards))
+    assert "| workers |" in block and "machine B" in block
+
+
+@pytest.mark.parametrize("key", ["results", "jobs", "stretch"])
+def test_merge_refuses_a_key_measured_twice(key: str) -> None:
+    whole, shards = _shards()
+    twice = {"results": _shard(whole, "machine D", rungs=("2",)), "jobs": _shard(whole, "machine D", jobs=("concurrency 4",)),
+             "stretch": _shard(whole, "machine D", stretch=True)}[key]
+    with pytest.raises(report.MergeError, match="more than one shard"):
+        report.merge([*shards, twice])
+
+
+@pytest.mark.parametrize("setting", ["commit", "runs", "duration", "connections", "approve_pool", "jobs"])
+def test_merge_refuses_shards_run_with_different_settings(setting: str) -> None:
+    _, shards = _shards()
+    shards[1]["meta"][setting] = "something else"
+    with pytest.raises(report.MergeError, match=setting):
+        report.merge(shards)
+
+
+def test_merge_refuses_nothing() -> None:
+    with pytest.raises(report.MergeError):
+        report.merge([])
+
+
+def test_merge_of_a_partial_shard_is_partial() -> None:
+    _, shards = _shards()
+    shards[1]["meta"] = {"date": "2026-12-06", "rungs": [2], "partial": True, "error": "RuntimeError('boom')"}
+    merged = report.merge(shards)
+    assert merged["meta"]["partial"] is True
+    assert "boom" in merged["meta"]["error"]
+    assert report.compare(merged, _shards()[0])[0] == ["this run is partial (the run failed before finishing)"]
+
+
+def test_a_missing_shard_fails_the_gate() -> None:
+    whole, shards = _shards()
+    broken, _ = report.compare(report.merge([s for s in shards if s["meta"]["machine"] != "machine C"]), whole)
+    assert broken == ["jobs concurrency 4: in the baseline but missing from this run"]
+
+
+def _write_all(tmp_path: Path, shards: list[dict[str, Any]]) -> list[str]:
+    paths: list[str] = []
+    for number, shard in enumerate(shards):
+        path = tmp_path / f"shard-{number}" / "bench-results.json"
+        path.parent.mkdir()
+        path.write_text(json.dumps(shard))
+        paths.append(str(path))
+    return paths
+
+
+def test_cli_merge_writes_the_joined_file(tmp_path: Path) -> None:
+    whole, shards = _shards()
+    out = tmp_path / "bench-results.json"
+    assert report.main(["merge", str(out), *_write_all(tmp_path, shards)]) == 0
+    assert report.compare(json.loads(out.read_text()), whole) == ([], [])
+    baseline = tmp_path / "baseline.json"
+    baseline.write_text(json.dumps(whole))
+    assert report.main(["check", str(out), str(baseline)]) == 0
+
+
+def test_cli_merge_of_a_partial_shard_writes_the_partial_file_and_fails(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _, shards = _shards()
+    shards[0]["meta"] |= {"partial": True, "error": "RuntimeError('boom')"}
+    out = tmp_path / "bench-results.json"
+    assert report.main(["merge", str(out), *_write_all(tmp_path, shards)]) == 1
+    assert not out.exists()
+    assert json.loads((tmp_path / "bench-results.partial.json").read_text())["meta"]["partial"] is True
+    assert "partial" in capsys.readouterr().out
+
+
+def test_cli_merge_refuses_overlap_and_writes_nothing(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    _, shards = _shards()
+    out = tmp_path / "bench-results.json"
+    assert report.main(["merge", str(out), *_write_all(tmp_path, [*shards, shards[1]])]) == 2
+    assert not out.exists() and not (tmp_path / "bench-results.partial.json").exists()
+    assert "more than one shard" in capsys.readouterr().out
+
+
+def test_cli_merge_refuses_a_missing_input(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert report.main(["merge", str(tmp_path / "out.json"), str(tmp_path / "nope.json")]) == 2
+    assert "nope.json" in capsys.readouterr().out
+
+
+EPYC_7763 = "AMD EPYC 7763 64-Core Processor, 4 CPUs and 15.6 GiB in the Docker VM; host Linux x86_64"
+EPYC_9V74 = "AMD EPYC 9V74 80-Core Processor, 4 CPUs and 15.6 GiB in the Docker VM; host Linux x86_64"
+
+
+def test_run_on_line_of_a_merged_run_names_each_runner() -> None:
+    whole = fixture()
+    merged = report.merge([_shard(whole, EPYC_7763, rungs=("1",)), _shard(whole, EPYC_9V74, rungs=("2",))])
+    line = _run_on_line(merged)
+    assert "on 2 runners (AMD EPYC 7763 64-Core Processor (4 CPUs); AMD EPYC 9V74 80-Core Processor (4 CPUs))" in line
+
+
+def test_run_on_line_of_a_merged_run_on_one_cpu_model_names_it_once() -> None:
+    whole = fixture()
+    merged = report.merge([_shard(whole, EPYC_7763, rungs=("1",)), _shard(whole, EPYC_7763, rungs=("2",))])
+    assert "on AMD EPYC 7763 64-Core Processor (4 CPUs) at commit" in _run_on_line(merged)
+
+
+def test_cli_merge_refuses_a_shard_with_no_meta(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    _, shards = _shards()
+    out = tmp_path / "bench-results.json"
+    assert report.main(["merge", str(out), *_write_all(tmp_path, [*shards, {"results": {}}])]) == 2
+    assert not out.exists() and "no meta" in capsys.readouterr().out
+
+
+def test_merge_refuses_a_partial_shard_from_another_commit() -> None:
+    _, shards = _shards()
+    shards[1]["meta"] |= {"commit": "0000000", "partial": True, "error": "RuntimeError('boom')"}
+    with pytest.raises(report.MergeError, match="commit"):
+        report.merge(shards)
+
+
+def test_merge_names_the_shard_of_each_error() -> None:
+    _, shards = _shards()
+    shards[1]["meta"] |= {"partial": True, "error": "RuntimeError('one')"}
+    shards[3]["meta"] |= {"partial": True, "error": "RuntimeError('two')"}
+    assert report.merge(shards)["meta"]["error"] == "shard 2: RuntimeError('one'); shard 4: RuntimeError('two')"
+
+
+def test_cli_merge_of_a_partial_shard_removes_a_stale_joined_file(tmp_path: Path) -> None:
+    _, shards = _shards()
+    shards[0]["meta"] |= {"partial": True, "error": "RuntimeError('boom')"}
+    out = tmp_path / "bench-results.json"
+    out.write_text("{}")  # an earlier merge's
+    assert report.main(["merge", str(out), *_write_all(tmp_path, shards)]) == 1
+    assert not out.exists()
+
+
+def test_cli_merge_prints_a_shard_error_on_one_line(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    _, shards = _shards()
+    shards[0]["meta"] |= {"partial": True, "error": "x\n::warning::injected"}  # no workflow command in the CI log
+    assert report.main(["merge", str(tmp_path / "out.json"), *_write_all(tmp_path, shards)]) == 1
+    assert not any(line.startswith("::") for line in capsys.readouterr().out.splitlines())
+
+
+# --- noisy runners: a slower row whose runs spread widely is NOISY (it still fails), and a shard may retry it
+
+
+def tight() -> dict[str, Any]:
+    """The fixture with every app's runs within 1% of each other (no noise)."""
+    data = with_jobs(fixture())
+    for entries in data["results"].values():
+        for apps in entries.values():
+            for app_ in apps.values():
+                first = app_["runs"][0]
+                app_["runs"] = [dict(first), dict(first, rps=first["rps"] * 1.01)]
+    for apps in data["jobs"].values():
+        for app_ in apps.values():
+            rate = app_["runs"][0]["jobs_per_s"]
+            app_["runs"] = [dict(app_["runs"][0]), dict(app_["runs"][0], jobs_per_s=rate * 1.01)]
+    return data
+
+
+def test_spread_is_the_range_over_the_median() -> None:
+    assert report.spread([80.0, 100.0, 120.0]) == pytest.approx(0.4)
+    assert report.spread([100.0]) == 0.0
+
+
+def test_a_slower_row_with_tight_runs_is_not_noisy() -> None:
+    baseline, current = tight(), tight()
+    for r in current["results"]["1"]["POST /api/quote"]["bast"]["runs"]:
+        r["rps"] *= 0.5
+    _, slower = report.compare(current, baseline)
+    assert len(slower) == 1 and report.noisy_slower(current, baseline) == []
+
+
+def test_a_slower_row_whose_runs_spread_beyond_30_percent_is_noisy() -> None:
+    baseline, current = tight(), tight()
+    current["results"]["1"]["POST /api/quote"]["bast"]["runs"] = [run(400, 1, 1), run(500, 1, 1), run(700, 1, 1)]
+    noisy = report.noisy_slower(current, baseline)
+    assert len(noisy) == 1 and "rung 1 POST /api/quote" in noisy[0] and "spread 60%" in noisy[0]
+
+
+def test_a_slower_job_row_whose_runs_spread_is_noisy() -> None:
+    baseline, current = tight(), tight()
+    current["jobs"]["concurrency 4"]["bast"] = job_runs(100, 200, 150)
+    noisy = report.noisy_slower(current, baseline)
+    assert len(noisy) == 1 and "jobs concurrency 4" in noisy[0]
+
+
+def test_check_exits_3_when_every_failure_is_noisy(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    baseline, current = tight(), tight()
+    current["results"]["1"]["POST /api/quote"]["bast"]["runs"] = [run(400, 1, 1), run(500, 1, 1), run(700, 1, 1)]
+    assert _check(tmp_path, current, baseline) == 3
+    out = capsys.readouterr().out
+    assert "NOISY rung 1 POST /api/quote" in out and "REGRESSION" not in out
+
+
+def test_check_exits_1_when_a_failure_is_not_noisy(tmp_path: Path) -> None:
+    baseline, current = tight(), tight()
+    current["results"]["1"]["POST /api/quote"]["bast"]["runs"] = [run(400, 1, 1), run(500, 1, 1), run(700, 1, 1)]
+    for r in current["results"]["2"]["GET /api/orders?first=25"]["bast"]["runs"]:
+        r["rps"] *= 0.5
+    assert _check(tmp_path, current, baseline) == 1
+
+
+def test_check_exits_1_on_a_broken_run_even_with_noisy_rows(tmp_path: Path) -> None:
+    baseline, current = tight(), tight()
+    current["results"]["1"]["POST /api/quote"]["bast"]["runs"] = [run(400, 1, 1), run(500, 1, 1), run(700, 1, 1)]
+    del current["results"]["2"]
+    assert _check(tmp_path, current, baseline) == 1
+
+
+def test_check_names_the_runner(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    current = tight()
+    current["meta"]["machine"] = EPYC_9V74
+    _check(tmp_path, current, tight())
+    assert "AMD EPYC 9V74 80-Core Processor (4 CPUs)" in capsys.readouterr().out
+
+
+def test_shard_check_ignores_what_other_shards_measure(tmp_path: Path) -> None:
+    baseline, current = tight(), tight()
+    del current["results"]["2"], current["jobs"]["concurrency 4"]
+    now, base = tmp_path / "now.json", tmp_path / "base.json"
+    now.write_text(json.dumps(current))
+    base.write_text(json.dumps(baseline))
+    assert report.main(["check", "--shard", str(now), str(base)]) == 0
+    assert report.main(["check", str(now), str(base)]) == 1
+
+
+def test_shard_check_of_a_jobs_only_shard_compares_its_jobs(tmp_path: Path) -> None:
+    baseline, current = tight(), tight()
+    current["results"] = {}
+    del current["jobs"]["concurrency 4"]
+    current["jobs"]["concurrency 1"]["bast"] = job_runs(10, 10)
+    now, base = tmp_path / "now.json", tmp_path / "base.json"
+    now.write_text(json.dumps(current))
+    base.write_text(json.dumps(baseline))
+    assert report.main(["check", "--shard", str(now), str(base)]) == 1
+
+
+def test_shard_check_of_an_unchanged_jobs_only_shard_passes(tmp_path: Path) -> None:
+    baseline, current = tight(), tight()
+    current["results"] = {}
+    del current["jobs"]["concurrency 4"]
+    now, base = tmp_path / "now.json", tmp_path / "base.json"
+    now.write_text(json.dumps(current))
+    base.write_text(json.dumps(baseline))
+    assert report.main(["check", "--shard", str(now), str(base)]) == 0
+
+
+def test_shard_check_exits_3_and_says_it_retries(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    baseline, current = tight(), tight()
+    del current["results"]["2"]
+    current["results"]["1"]["POST /api/quote"]["bast"]["runs"] = [run(400, 1, 1), run(500, 1, 1), run(700, 1, 1)]
+    now, base = tmp_path / "now.json", tmp_path / "base.json"
+    now.write_text(json.dumps(current))
+    base.write_text(json.dumps(baseline))
+    assert report.main(["check", "--shard", str(now), str(base)]) == 3
+    assert "measuring the shard once more" in capsys.readouterr().out
+    assert report.main(["check", str(now), str(base)]) == 1  # the whole run: rung 2 is missing
+
+
+def test_whole_run_check_of_noisy_rows_does_not_promise_a_retry(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    baseline, current = tight(), tight()
+    current["results"]["1"]["POST /api/quote"]["bast"]["runs"] = [run(400, 1, 1), run(500, 1, 1), run(700, 1, 1)]
+    assert _check(tmp_path, current, baseline) == 3
+    out = capsys.readouterr().out
+    assert "retr" not in out and "noisy runner" in out and "re-run the failing shard" in out
+
+
+def test_provisional_baseline_only_warns_on_a_noisy_row(tmp_path: Path) -> None:
+    baseline, current = _provisional(tight()), tight()
+    current["results"]["1"]["POST /api/quote"]["bast"]["runs"] = [run(400, 1, 1), run(500, 1, 1), run(700, 1, 1)]
+    assert _check(tmp_path, current, baseline) == 0
+
+
+def test_check_prints_every_message_on_one_line(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    baseline, current = tight(), tight()
+    current["meta"]["machine"] = "X\n::warning::m"  # no workflow command in the CI log
+    entries = current["results"]["1"]
+    entries["GET /x\r\n::error::e"] = entries.pop("POST /api/quote")
+    _check(tmp_path, current, baseline)
+    assert not any(line.startswith("::") for line in capsys.readouterr().out.splitlines())
+
+
+def test_shard_check_of_a_shard_with_only_a_new_rung_passes(tmp_path: Path) -> None:
+    baseline, current = tight(), tight()
+    current["results"] = {"7": {"GET /orders": current["results"]["2"]["GET /api/orders?first=25"]}}
+    del current["jobs"]
+    now, base = tmp_path / "now.json", tmp_path / "base.json"
+    now.write_text(json.dumps(current))
+    base.write_text(json.dumps(baseline))
+    assert report.main(["check", "--shard", str(now), str(base)]) == 0
+    assert report.main(["check", str(now), str(base)]) == 1  # the whole run: every baselined rung is missing

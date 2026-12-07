@@ -1,6 +1,7 @@
 """Run the benchmark ladder: every rung's Bast app and FastAPI twin under the same load.
 
     python -m bench.ladder.run --runs 5 --duration 30 --connections 64 [--rungs 1-7] [--jobs 10000] [--stretch]
+                               [--job-concurrency 1,4] [--jobs-only]
                                [--out bench/ladder/results.json]
 
 Needs Docker and nothing else (this module uses only the standard library, so any Python 3.12 will do).
@@ -30,6 +31,13 @@ the apps do. Worker CPU per job is the worker process's utime + stime (`/proc/<p
 pid file appears to the end of the drain, over the jobs. Those runs go under a top-level `jobs` key:
 `{"concurrency N": {app: {"runs": [{"jobs_per_s", "jobs", "seconds", "started", "cpu_ms_per_job"}]}}}`.
 
+One run can be one shard of the ladder (bench.yml runs its shards on separate runners at the same time, then
+`bench.ladder.report merge` joins them): `--rungs` picks the rungs, `--job-concurrency` picks rung 6's worker
+concurrencies (a subset of JOB_CONCURRENCY), and `--jobs-only` (with `--rungs 6` alone) makes rung 6 measure job
+throughput only, with no request results, so another shard can own rung 6's requests. Each number is measured
+with the same procedure as in a full run (every job measurement starts from its own reset); a shard only leaves
+out the measurements of the app's turn that another shard takes.
+
 A run that fails still writes what it gathered, with `"partial": true` in its meta (and the error), next
 to `--out` with `.partial` before the extension (`results.json` gives `results.partial.json`): a failed
 run never replaces a complete file, and CI keeps the artifact. A run that finishes removes a stale partial
@@ -41,6 +49,10 @@ sessions' last-seen time to now, so every measurement starts from the same point
 last-seen write.
 
 `--stretch` adds the hand-tuned `bench/fastapi_shop.py` as a third app at rung 5.
+
+`--cache` runs the cache rung instead of the ladder (see `bench.ladder.cache_app`): Bast against Bast, the same
+rung-4 shop with `Meta.cached` off, on with the memory store and on with Redis, measuring the list and the get.
+It is not part of the ladder or of the CI gate and writes its own file (default bench/ladder/results-cache.json).
 """
 
 import argparse
@@ -189,11 +201,11 @@ def job_timeout(expected: int) -> float:
     return 120 + expected / 20
 
 
-def concurrency_order(number: int) -> tuple[int, ...]:
-    """JOB_CONCURRENCY rotated by the run `number` (0-based), as the apps rotate: run 1 is 1 then 4, run 2
-    is 4 then 1, and so on, so no concurrency always goes first in an app's turn."""
-    turn = number % len(JOB_CONCURRENCY)
-    return JOB_CONCURRENCY[turn:] + JOB_CONCURRENCY[:turn]
+def concurrency_order(number: int, concurrency: tuple[int, ...] = JOB_CONCURRENCY) -> tuple[int, ...]:
+    """`concurrency` (JOB_CONCURRENCY by default) rotated by the run `number` (0-based), as the apps rotate:
+    run 1 is 1 then 4, run 2 is 4 then 1, and so on, so no concurrency always goes first in an app's turn."""
+    turn = number % len(concurrency)
+    return concurrency[turn:] + concurrency[:turn]
 
 
 def cpu_ticks(stat: str) -> int:
@@ -221,9 +233,18 @@ def worker_command(app: str, concurrency: int) -> str:
     raise ValueError(f"no worker for {app!r}")
 
 
-def worker_commands() -> dict[str, dict[str, str]]:
-    """The exact worker command of each app at each JOB_CONCURRENCY (recorded in meta)."""
-    return {f"concurrency {c}": {app: worker_command(app, c) for app in ("bast", "fastapi")} for c in JOB_CONCURRENCY}
+def worker_commands(concurrency: tuple[int, ...] = JOB_CONCURRENCY) -> dict[str, dict[str, str]]:
+    """The exact worker command of each app at each of `concurrency` (recorded in meta)."""
+    return {f"concurrency {c}": {app: worker_command(app, c) for app in ("bast", "fastapi")} for c in concurrency}
+
+
+def job_meta(rungs: list[int], concurrency: tuple[int, ...], jobs_only: bool) -> dict[str, Any]:
+    """The job-phase settings of a run, for its meta: the worker concurrencies rung 6 measures at, whether
+    rung 6 measures job throughput only (no request results), and the exact worker commands (when rung 6 runs)."""
+    meta: dict[str, Any] = {"job_concurrency": list(concurrency), "jobs_only": jobs_only}
+    if JOB_RUNG in rungs:
+        meta["worker_commands"] = worker_commands(concurrency)
+    return meta
 
 
 def parse_jobs(text: str) -> int:
@@ -235,6 +256,18 @@ def parse_jobs(text: str) -> int:
     if value < MIN_JOBS:
         raise argparse.ArgumentTypeError(f"--jobs must be at least {MIN_JOBS}, got {value}")
     return value
+
+
+def parse_job_concurrency(text: str) -> tuple[int, ...]:
+    """`--job-concurrency`: a comma-separated subset of JOB_CONCURRENCY, returned in JOB_CONCURRENCY's order."""
+    try:
+        values = [int(part) for part in text.split(",")]
+    except ValueError:
+        values = []
+    if not values or len(set(values)) != len(values) or any(v not in JOB_CONCURRENCY for v in values):
+        allowed = ",".join(map(str, JOB_CONCURRENCY))
+        raise argparse.ArgumentTypeError(f"--job-concurrency must be a subset of {allowed}, got {text!r}")
+    return tuple(c for c in JOB_CONCURRENCY if c in values)
 
 
 def parse_rungs(spec: str) -> list[int]:
@@ -253,6 +286,8 @@ class Endpoint:
     headers: tuple[str, ...] = ()
     body: str | None = None
     approve: bool = False
+    random_path: bool = False
+    """The path is a regex oha expands to a random URL for each request (approve always is)."""
 
 
 @dataclass(frozen=True)
@@ -260,6 +295,8 @@ class AppSpec:
     name: str
     serve: str
     """Granian arguments after `--interface asgi --workers 1`."""
+    env: tuple[tuple[str, str], ...] = ()
+    """Environment of this app on top of the rung's (the cache rung's variant and store)."""
 
 
 def endpoints(rung: int, seed: dict[str, Any], pool: int) -> list[Endpoint]:
@@ -287,9 +324,36 @@ def endpoints(rung: int, seed: dict[str, Any], pool: int) -> list[Endpoint]:
     return [Endpoint("GET /api/orders?first=25", "GET", "/api/orders?first=25", org(common.LIST_ORG)), approve]
 
 
+CACHE_RUNG: Final = 4
+"""The ladder rung the cache rung is built on (database, auth, organizations)."""
+CACHE_APP_MODULE: Final = "bench.ladder.cache_app:from_env"
+CACHE_SEED_ORDERS: Final = 1000
+"""The cache rung needs no approve pool, only the list's orders; the pool stays tiny."""
+CACHE_STORES: Final = (("off", "memory"), ("on-memory", "memory"), ("on-redis", "redis"))
+
+
+def cache_endpoints(seed: dict[str, Any]) -> list[Endpoint]:
+    """The cache rung's requests: rung 4's authenticated, organization-scoped list, and a get of one of a hot set of orders."""
+    headers = (f"Authorization: Bearer {seed['manager_token']}", f"X-Organization: {common.LIST_ORG}")
+    return [
+        Endpoint("GET /api/orders?first=25", "GET", "/api/orders?first=25", headers),
+        Endpoint("GET /api/orders/{id}", "GET", "/api/orders/[1-9][0-9]?", headers, random_path=True),
+    ]
+
+
+def cache_apps() -> list[AppSpec]:
+    """Bast with `Meta.cached` off (the memory store configured, unused), on with the memory store, on with Redis."""
+    return [
+        AppSpec(name, f"--factory {CACHE_APP_MODULE}", (("LADDER_CACHE", name.split("-")[0]), ("CACHE_STORE", store)))
+        for name, store in CACHE_STORES
+    ]
+
+
 class Bench:
-    def __init__(self, runs: int, duration: int, connections: int, jobs: int = JOBS) -> None:
+    def __init__(self, runs: int, duration: int, connections: int, jobs: int = JOBS,
+                 job_concurrency: tuple[int, ...] = JOB_CONCURRENCY, jobs_only: bool = False) -> None:
         self.runs, self.duration, self.connections, self.job_count = runs, duration, connections, jobs
+        self.job_concurrency, self.jobs_only = job_concurrency, jobs_only
         self.tag = tag = uuid.uuid4().hex[:8]
         self.net, self.pg, self.py = f"bast-bench-{tag}", f"bast-bench-pg-{tag}", f"bast-bench-py-{tag}"
         self.redis = f"bast-bench-redis-{tag}"
@@ -301,6 +365,10 @@ class Bench:
         self.in_progress: dict[str, dict[str, Any]] = {}
         """The rung `run_rung` is filling ({rung: result}), for the partial JSON of a failed run."""
         self._clock_ticks: int | None = None
+        self.app_module = "bench.ladder.bast_app:from_env"
+        """The app factory the schema is made from (the cache rung swaps it)."""
+        self.extra_env: dict[str, str] = {}
+        """Environment added to every app and worker: the cache rung's, with Redis."""
 
     # --- containers ----------------------------------------------------------------------------------
 
@@ -351,25 +419,26 @@ class Bench:
             env["DATABASE_URL"] = DB_URL
         if rung == JOB_RUNG:
             env |= {"QUEUE_DRIVER": "redis", "REDIS_URL": REDIS_URL}
-        return env
+        return env | self.extra_env
 
     # --- one rung ------------------------------------------------------------------------------------
 
-    def prepare(self, rung: int) -> dict[str, Any]:
+    def prepare(self, rung: int, approve_orders: int | None = None) -> dict[str, Any]:
         """Schema from the Bast app of the rung (panther), then the seed; returns the seed's JSON."""
         env = self.app_env(rung)  # the app factory needs the queue settings at rung 6
         if rung < 2:
             return {}
-        log(f"rung {rung}: schema and seed ({self.pool:,} approvable orders)")
+        approve_orders = self.pool if approve_orders is None else approve_orders
+        log(f"rung {rung}: schema and seed ({approve_orders:,} approvable orders)")
         self.psql("DROP SCHEMA public CASCADE; CREATE SCHEMA public")
         self.exec_py(
             "rm -rf /tmp/migrate && mkdir /tmp/migrate && cd /tmp/migrate && "
-            "APP_MODULE=bench.ladder.bast_app:from_env panther migration:create -m ladder && "
-            "APP_MODULE=bench.ladder.bast_app:from_env panther migration:run",
+            f"APP_MODULE={self.app_module} panther migration:create -m ladder && "
+            f"APP_MODULE={self.app_module} panther migration:run",
             env,
         )
         out = self.exec_py(
-            f"cd /work && python -m bench.ladder.seed --rung {rung} --database-url {DB_URL} --approve-orders {self.pool}",
+            f"cd /work && python -m bench.ladder.seed --rung {rung} --database-url {DB_URL} --approve-orders {approve_orders}",
             env,
             timeout=1800,
         )
@@ -392,7 +461,7 @@ class Bench:
 
     @contextmanager
     def serving(self, rung: int, spec: AppSpec) -> Generator[None]:
-        args = [x for k, v in self.app_env(rung).items() for x in ("-e", f"{k}={v}")]
+        args = [x for k, v in (self.app_env(rung) | dict(spec.env)).items() for x in ("-e", f"{k}={v}")]
         script = (
             "echo $$ > /tmp/app.pid; exec granian --interface asgi --workers 1 "
             f"--host 0.0.0.0 --port {PORT} {spec.serve} > /tmp/app.log 2>&1"
@@ -534,7 +603,7 @@ class Bench:
             cmd += ["-H", header]
         if endpoint.body is not None:
             cmd += ["-d", endpoint.body]
-        cmd += ["--rand-regex-url", url] if endpoint.approve else [url]
+        cmd += ["--rand-regex-url", url] if endpoint.approve or endpoint.random_path else [url]
         try:
             return json.loads(sh(*cmd, timeout=timeout))
         finally:  # a timeout kills the docker client, not the container: remove it (a no-op after --rm)
@@ -560,28 +629,56 @@ class Bench:
     def run_rung(self, rung: int, apps: list[AppSpec]) -> dict[str, dict[str, Any]]:
         seed = self.prepare(rung)
         todo = endpoints(rung, seed, self.pool)
-        result: dict[str, dict[str, Any]] = {e.name: {a.name: {"runs": []} for a in apps} for e in todo}
-        self.in_progress = {str(rung): result}
+        jobs_only = self.jobs_only and rung == JOB_RUNG  # job throughput only: no request results at all
+        measured = [] if jobs_only else todo
+        result: dict[str, dict[str, Any]] = {e.name: {a.name: {"runs": []} for a in apps} for e in measured}
+        self.in_progress = {str(rung): result} if result else {}
         if rung == JOB_RUNG:
-            self.jobs = {f"concurrency {c}": {a.name: {"runs": []} for a in apps} for c in JOB_CONCURRENCY}
+            self.jobs = {f"concurrency {c}": {a.name: {"runs": []} for a in apps} for c in self.job_concurrency}
         for number in range(self.runs):
             turn = number % len(apps)
             for spec in apps[turn:] + apps[:turn]:
                 log(f"rung {rung}, run {number + 1}/{self.runs}: {spec.name}")
                 with self.serving(rung, spec):
-                    for endpoint in todo:
+                    for endpoint in measured:
                         one = self.measure(rung, endpoint)
                         result[endpoint.name][spec.name]["runs"].append(one)
                         print(f"   {endpoint.name}: {one['rps']:,.0f} req/s, p99 {one['p99']:.1f} ms, {one['status']}", flush=True)
                     if rung == JOB_RUNG:
                         (approve,) = (e for e in todo if e.approve)
-                        for concurrency in concurrency_order(number):
+                        for concurrency in concurrency_order(number, self.job_concurrency):
                             one = self.measure_jobs(rung, spec.name, approve, concurrency)
                             self.jobs[f"concurrency {concurrency}"][spec.name]["runs"].append(one)
                             print(f"   jobs, concurrency {concurrency}: {one['jobs_per_s']:,.0f} jobs/s "
                                   f"({one['jobs']:,} in {one['seconds']:.1f} s"
                                   f"{', ' + format(one['cpu_ms_per_job'], '.2f') + ' ms CPU/job' if 'cpu_ms_per_job' in one else ''})",
                                   flush=True)
+        for entries in result.values():
+            for app in entries.values():
+                app["median"] = summarise(app["runs"])
+        self.in_progress = {}
+        return result
+
+    def run_cache(self) -> dict[str, dict[str, Any]]:
+        """The cache rung: `cache_apps` take turns (the order rotates), each measured on the list and the get.
+        The Redis store is flushed before every app's turn, so each starts cold and is warmed by the warm-up."""
+        self.app_module = CACHE_APP_MODULE
+        self.extra_env = {"REDIS_URL": REDIS_URL, "LADDER_CACHE": "on", "CACHE_STORE": "memory"}  # the schema needs an app; each app overrides
+        apps = cache_apps()
+        seed = self.prepare(CACHE_RUNG, approve_orders=CACHE_SEED_ORDERS)
+        todo = cache_endpoints(seed)
+        result: dict[str, dict[str, Any]] = {e.name: {a.name: {"runs": []} for a in apps} for e in todo}
+        self.in_progress = {"cache": result}
+        for number in range(self.runs):
+            turn = number % len(apps)
+            for spec in apps[turn:] + apps[:turn]:
+                log(f"cache rung, run {number + 1}/{self.runs}: {spec.name}")
+                sh("docker", "exec", self.redis, "redis-cli", "FLUSHALL")
+                with self.serving(CACHE_RUNG, spec):
+                    for endpoint in todo:
+                        one = self.measure(CACHE_RUNG, endpoint)
+                        result[endpoint.name][spec.name]["runs"].append(one)
+                        print(f"   {endpoint.name}: {one['rps']:,.0f} req/s, p99 {one['p99']:.1f} ms, {one['status']}", flush=True)
         for entries in result.values():
             for app in entries.values():
                 app["median"] = summarise(app["runs"])
@@ -624,8 +721,7 @@ class Bench:
             "stretch": stretch,
             "approve_pool": self.pool,
             "jobs": self.job_count,
-            "job_concurrency": list(JOB_CONCURRENCY),
-            **({"worker_commands": worker_commands()} if JOB_RUNG in rungs else {}),
+            **job_meta(rungs, self.job_concurrency, self.jobs_only),
             "machine": machine,
             "versions": versions,
         }
@@ -649,20 +745,46 @@ def parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--jobs", type=parse_jobs, default=JOBS, help=f"approves per queue fill at rung 6, at least {MIN_JOBS} (default {JOBS:,})"
     )
+    parser.add_argument(
+        "--job-concurrency",
+        type=parse_job_concurrency,
+        default=JOB_CONCURRENCY,
+        help=f"rung 6's worker concurrencies, e.g. 4 (default {','.join(map(str, JOB_CONCURRENCY))})",
+    )
+    parser.add_argument(
+        "--jobs-only", action="store_true", help="rung 6 measures job throughput only, no requests (needs --rungs 6)"
+    )
     parser.add_argument("--stretch", action="store_true", help="also run bench/fastapi_shop.py at rung 5")
-    parser.add_argument("--out", type=Path, default=ROOT / "bench/ladder/results.json")
+    parser.add_argument(
+        "--cache", action="store_true", help="run the cache rung (Bast with Meta.cached off and on) instead of the ladder"
+    )
+    parser.add_argument("--out", type=Path, default=None, help="default bench/ladder/results.json (results-cache.json with --cache)")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = parser().parse_args(argv)
-    bench = Bench(args.runs, args.duration, args.connections, args.jobs)
+    cli = parser()
+    args = cli.parse_args(argv)
+    if args.out is None:
+        args.out = ROOT / ("bench/ladder/results-cache.json" if args.cache else "bench/ladder/results.json")
+    if args.jobs_only and args.rungs != [JOB_RUNG]:
+        cli.error(f"--jobs-only needs --rungs {JOB_RUNG} alone (it drops every request result)")
+    bench = Bench(args.runs, args.duration, args.connections, args.jobs,
+                  job_concurrency=args.job_concurrency, jobs_only=args.jobs_only)
     signal.signal(signal.SIGTERM, _terminate)
     results: dict[str, Any] = {}
     stretch: dict[str, Any] = {}
     finished = False
     try:
         bench.start()
+        if args.cache:
+            ran = bench.run_cache()
+            data = {"meta": bench.meta([CACHE_RUNG], False) | {"kind": "cache", "cache_ttl": common.CACHE_TTL}, "results": {"cache": ran}}
+            args.out.write_text(json.dumps(data, indent=2) + "\n")
+            partial_path(args.out).unlink(missing_ok=True)
+            finished = True
+            log(f"wrote {args.out}")
+            return 0
         for rung in args.rungs:
             module = {"bast": "bench.ladder.bast_app:from_env", "fastapi": "bench.ladder.fastapi_app:from_env"}
             apps = [AppSpec(name, f"--factory {target}") for name, target in module.items()]
@@ -672,7 +794,8 @@ def main(argv: list[str] | None = None) -> int:
             for endpoint, entries in ran.items():
                 if "stretch" in entries:
                     stretch[endpoint] = {"bast": entries["bast"], "stretch": entries.pop("stretch")}
-            results[str(rung)] = ran
+            if ran:  # a --jobs-only rung 6 has no request results
+                results[str(rung)] = ran
         data = {"meta": bench.meta(args.rungs, args.stretch), "results": results}
         if bench.jobs:
             data["jobs"] = bench.jobs
@@ -710,7 +833,8 @@ def write_partial(bench: Bench, args: argparse.Namespace, results: dict[str, Any
             meta = bench.meta(args.rungs, args.stretch)
         except Exception:  # the containers may be what failed
             meta = {"date": date.today().isoformat(), "runs": args.runs, "duration": args.duration,
-                    "connections": args.connections, "rungs": args.rungs, "jobs": args.jobs}
+                    "connections": args.connections, "rungs": args.rungs, "jobs": args.jobs,
+                    **job_meta(args.rungs, args.job_concurrency, args.jobs_only)}
         meta |= {"partial": True, "error": repr(error)}
         data: dict[str, Any] = {"meta": meta, "results": {**bench.in_progress, **results}}
         if bench.jobs:

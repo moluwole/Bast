@@ -48,6 +48,15 @@ FEATURES: Final[dict[int, tuple[str, ...]]] = {
 }
 """The Bast features of each rung."""
 
+CACHE_VARIANTS: Final = ("off", "on")
+"""The cache rung (`bench.ladder.cache_app`, outside the ladder and its gate): rung 4's shop twice, with
+`Meta.cached` off and on."""
+CACHE_FEATURES: Final = ("database", "auth", "organizations", "cache")
+CACHE_TTL: Final = 300
+"""Seconds an entry of the cached app lives: longer than a run, so a run's misses are its first requests."""
+CACHE_GET_IDS: Final = 99
+"""The `get` of the cache rung reads orders 1..CACHE_GET_IDS of the first organization (a hot set)."""
+
 UNIT_PRICE: Final = Decimal("12.50")
 """Rung 1: every symbol costs this much."""
 

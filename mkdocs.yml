@@ -41,7 +41,9 @@ nav:
       - Jobs: features/jobs.md
       - Scheduling: features/scheduling.md
       - Mail: features/mail.md
+      - Notifications: features/notifications.md
       - Rate limiting: features/rate-limiting.md
+      - Cache: features/cache.md
       - Storage: features/storage.md
       - Pages and templates: features/views.md
       - Cookie sign-in: features/sign-in.md
@@ -110,6 +112,7 @@ nav:
       - Database: reference/database.md
       - Jobs: reference/jobs.md
       - Mail: reference/mail.md
+      - Notifications: reference/notifications.md
       - Storage: reference/storage.md
       - MCP: reference/mcp.md
       - Views: reference/views.md

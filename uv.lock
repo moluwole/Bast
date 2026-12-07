@@ -504,6 +504,9 @@ bench = [
     { name = "fastapi" },
     { name = "psycopg2-binary" },
 ]
+cache = [
+    { name = "redis" },
+]
 database = [
     { name = "alembic" },
     { name = "sqlalchemy", extra = ["asyncio"] },
@@ -531,6 +534,7 @@ dev = [
     { name = "pytest-asyncio" },
     { name = "pytest-xdist" },
     { name = "python-multipart" },
+    { name = "pyyaml" },
     { name = "redis" },
     { name = "sqlalchemy", extra = ["asyncio"] },
     { name = "sybil" },
@@ -623,7 +627,7 @@ requires-dist = [
     { name = "bast", extras = ["database"], marker = "extra == 'oracle'" },
     { name = "bast", extras = ["database"], marker = "extra == 'postgres'" },
     { name = "bast", extras = ["database"], marker = "extra == 'sqlite'" },
-    { name = "bast", extras = ["postgres", "sqlite", "mysql", "auth", "jobs", "rate-limits", "mailgun", "resend", "ses", "storage", "s3", "otel", "mcp", "views"], marker = "extra == 'all'" },
+    { name = "bast", extras = ["postgres", "sqlite", "mysql", "auth", "jobs", "rate-limits", "cache", "mailgun", "resend", "ses", "storage", "s3", "otel", "mcp", "views"], marker = "extra == 'all'" },
     { name = "bast", extras = ["storage"], marker = "extra == 's3'" },
     { name = "celery", extras = ["redis"], marker = "extra == 'bench'", specifier = ">=5.5" },
     { name = "click", specifier = ">=8.5" },
@@ -656,6 +660,8 @@ requires-dist = [
     { name = "pytest-xdist", marker = "extra == 'dev'", specifier = ">=3.8" },
     { name = "python-dotenv", specifier = ">=1.0" },
     { name = "python-multipart", marker = "extra == 'storage'", specifier = ">=0.0.31" },
+    { name = "pyyaml", marker = "extra == 'dev'", specifier = ">=6.0" },
+    { name = "redis", marker = "extra == 'cache'", specifier = ">=5.2" },
     { name = "redis", marker = "extra == 'jobs'", specifier = ">=5.2" },
     { name = "redis", marker = "extra == 'rate-limits'", specifier = ">=5.2" },
     { name = "sqlalchemy", extras = ["asyncio"], marker = "extra == 'database'", specifier = ">=2.1,<2.2" },
@@ -664,7 +670,7 @@ requires-dist = [
     { name = "sybil", marker = "extra == 'docs'", specifier = ">=10.2" },
     { name = "zensical", marker = "extra == 'docs'", specifier = ">=0.1.5" },
 ]
-provides-extras = ["database", "auth", "postgres", "sqlite", "mysql", "mssql", "oracle", "jobs", "mailgun", "resend", "ses", "storage", "s3", "otel", "mcp", "rate-limits", "views", "testing", "all", "bench", "docs", "dev"]
+provides-extras = ["database", "auth", "postgres", "sqlite", "mysql", "mssql", "oracle", "jobs", "mailgun", "resend", "ses", "storage", "s3", "otel", "mcp", "cache", "rate-limits", "views", "testing", "all", "bench", "docs", "dev"]
 
 [[package]]
 name = "billiard"

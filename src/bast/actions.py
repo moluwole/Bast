@@ -52,6 +52,7 @@ from bast.errors import AUDITED_NAME_LENGTH, ConfigurationError
 from bast.uploads.upload import DEFAULT_MAX_FILES, Accept, Upload, UploadParam, UploadValue
 
 if TYPE_CHECKING:
+    from bast.cache.declare import Cached
     from bast.models.base import Model
     from bast.rate_limits import RateLimit
 
@@ -95,6 +96,10 @@ class ActionSpec:
     """The action's declared limits (see `bast.rate_limits`); None: none declared, so the app default applies."""
     upload_params: dict[str, UploadParam] = field(default_factory=lambda: {})
     """The `Upload` parameters, by name: their input fields take an upload reference (see `bast.uploads`)."""
+    invalidates: tuple[str, ...] = ()
+    """Cache tags the action invalidates in its organization once it commits (see `bast.cache`)."""
+    cached: Cached | None = None
+    """How the action's result is cached (see `bast.cache.Cached`), its tags resolved; None: not cached."""
 
 
 class Action:
@@ -131,6 +136,13 @@ class Action:
     rate_limits: ClassVar[tuple[RateLimit, ...] | None] = None
     """Limits on how often the action may run (needs the `rate_limits` feature to be enforced). None: none
     declared, so the app's `default` applies; `()`: explicitly unlimited."""
+    cached: ClassVar[Cached | None] = None
+    """Cache the result (`bast.cache.Cached`; needs the `cache` feature to do anything): only for an action that
+    does not mutate and takes no Upload. The policy still runs on every call."""
+    invalidates: ClassVar[tuple[Any, ...]] = ()
+    """Cache tags (strings, or Models for their plural) to invalidate in the action's organization once it commits
+    (needs the `cache` feature to do anything). Writes through the models invalidate their own tags anyway: this
+    is for what they cannot see (raw SQL, data kept elsewhere)."""
     graphql_name: ClassVar[str | None] = None
     """The GraphQL field name, when it must differ from the camel-cased action name: two actions that
     are never served together (by `requires` / `excluded_by`) may share one field name and REST `path`."""
@@ -263,7 +275,54 @@ def _build_spec(cls: type[Action]) -> ActionSpec:
         tool_description=tool_description,
         rate_limits=_rate_limits(cls, label),
         upload_params=upload_params,
+        invalidates=_invalidates(cls, label),
+        cached=_cached(cls, label, policy, resource, record_params, bool(cls.mutates), upload_params),
     )
+
+
+def _cached(
+    cls: type[Action],
+    label: str,
+    policy: str,
+    resource: type[Model] | None,
+    record_params: dict[str, type[Model]],
+    mutates: bool,
+    upload_params: dict[str, UploadParam],
+) -> Cached | None:
+    declared: object = getattr(cls, "cached", None)
+    if declared is None:
+        return None
+    from bast.cache.declare import Cached
+
+    if not isinstance(declared, Cached):
+        raise ConfigurationError(f"Action {label}: `cached` must be a bast.cache.Cached (or None), got {declared!r}")
+    if mutates:
+        raise ConfigurationError(
+            f"Action {label}: only an action that does not write may be cached: set `mutates = False`, or drop `cached`"
+        )
+    if upload_params:
+        raise ConfigurationError(f"Action {label} takes an Upload, so its result cannot be cached")
+    if declared.public and policy != "public":
+        raise ConfigurationError(
+            f"Action {label}: Cached(public=True) lets proxies share the answer between callers, so the policy must "
+            "be \"public\""
+        )
+    if declared.tags is not None:
+        return declared
+    models = [*([resource] if resource is not None else []), *record_params.values()]
+    return declared.with_tags(tuple(dict.fromkeys(model.__bast__.plural for model in models)))
+
+
+def _invalidates(cls: type[Action], label: str) -> tuple[str, ...]:
+    from bast.cache.runtime import tag_names
+
+    tags: object = getattr(cls, "invalidates", ())
+    if not isinstance(tags, tuple):
+        raise ConfigurationError(f"Action {label}: `invalidates` must be a tuple of cache tags, got {tags!r}")
+    try:
+        return tuple(tag_names(cast(tuple[Any, ...], tags)))
+    except (TypeError, ValueError) as exc:
+        raise ConfigurationError(f"Action {label}: `invalidates`: {exc}") from None
 
 
 def _tool_marking(cls: type[Action], label: str) -> tuple[bool, str | None]:

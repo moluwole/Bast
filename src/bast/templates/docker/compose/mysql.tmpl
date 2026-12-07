@@ -1,0 +1,16 @@
+  db:
+    image: mysql:8.4@sha256:dda33f32f0a2dce4cdbf3ffc3ea4db2a99d8f3fa4f22ad41986995f5b9fa46e5
+    environment:
+      MYSQL_DATABASE: bast
+      MYSQL_USER: bast
+      MYSQL_PASSWORD: "${DB_PASSWORD:-change-me}"
+      MYSQL_ROOT_PASSWORD: "${DB_ROOT_PASSWORD:-change-me}"
+    volumes:
+      - db:/var/lib/mysql
+    healthcheck:
+      # Over TCP: during its first start MySQL listens on the socket only, then restarts.
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u bast --password=\"$$MYSQL_PASSWORD\" --silent"]
+      interval: 5s
+      timeout: 5s
+      start_period: 30s
+      retries: 30

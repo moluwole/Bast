@@ -19,6 +19,10 @@ any error, cancellation included. There is no nested transaction and no savepoin
 `handle` that swallows a failed write does not undo it. The flush-time checks refuse a bad write and
 take it back from the session, so a caught refusal leaves nothing to commit.
 
+The one exception is a job that loops with [`ctx.chunks`](../features/jobs.md#chunked-commits): its
+context commits after each chunk, dispatches that chunk's events, and goes on in a new transaction on
+the same session. An error then rolls back only the chunk in progress.
+
 Without the `database` feature there is no session, and no transaction.
 
 ### Writes are noticed, not declared

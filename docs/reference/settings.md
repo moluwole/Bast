@@ -32,6 +32,13 @@ settings in your own code, call `bast.settings.get_settings()`.
 `attr` is a `Bast` instance or a zero-argument factory that returns one. The default is `app:app`. The
 `--app` option overrides it. See the [CLI](../cli/index.md).
 
+## `BAST_HEARTBEAT_FILE`
+
+`BAST_HEARTBEAT_FILE` is not a `Settings` field either. `panther worker` and `panther scheduler` read it as
+the default of `--heartbeat`: a file they touch every 10 seconds, for `panther health --heartbeat`. Unset,
+nothing is written. See [`worker`](../cli/commands.md#worker) and
+[`health`](../cli/commands.md#health).
+
 ## Core and security
 
 | Variable | Type | Default | Used by | Description |
@@ -78,6 +85,7 @@ settings in your own code, call `bast.settings.get_settings()`.
 | `GRAPHQL_MAX_DEPTH` | integer | `10` | GraphQL | Deepest selection nesting. Deeper queries are refused before they run |
 | `GRAPHQL_MAX_ROOT_FIELDS` | integer | `20` | GraphQL | Most root fields (aliases and fragments counted) in one operation; a larger operation is refused before it runs, as `bad_request` |
 | `GRAPHQL_MAX_RELATION_LOADS` | integer | `2000` | GraphQL | Most relation fields one request may load. Past it, further ones are `null` with a `bad_request` error |
+| `GRAPHQL_MAX_CONNECTIONS` | integer, at least 1 and at most `DATABASE_POOL_SIZE` + `DATABASE_MAX_OVERFLOW` | `1` | GraphQL | Most database connections one request holds at once. Root fields and relation loads past it wait their turn inside the request; none is refused. A larger value is refused when settings load; keep it below the pool, or one request can hold every connection |
 | `GRAPHQL_IDE` | true or false | none | GraphQL | Serve GraphiQL at `GET /graphql`. No fixed default: unset or empty, it follows `DEBUG`; `true` or `false` overrides it. Introspection is always on |
 
 ## Jobs
@@ -85,7 +93,7 @@ settings in your own code, call `bast.settings.get_settings()`.
 | Variable | Type | Default | Used by | Description |
 |---|---|---|---|---|
 | `QUEUE_DRIVER` | `redis` or `memory` | `redis` | `jobs` | Where work is queued. `memory` is one process, for tests and scripts |
-| `REDIS_URL` | secret text | none | `jobs`, `rate_limits`, `views` | The Redis (or Valkey) server. Required with `QUEUE_DRIVER=redis`; also used by `rate_limits`. With `rate_limits`, a single Redis or Valkey server, not Cluster |
+| `REDIS_URL` | secret text | none | `jobs`, `rate_limits`, `cache`, `views` | The Redis (or Valkey) server. Required with `QUEUE_DRIVER=redis`; also used by `rate_limits`, `cache` and `views` (`SESSION_STORE=redis`). With `rate_limits`, a single Redis or Valkey server, not Cluster |
 | `JOB_STATUS_RETENTION` | integer (seconds) | `604800` | `jobs` | How long a finished job's status is kept (seven days) |
 | `JOB_VISIBILITY_MARGIN` | integer, at least 10 | `30` | `jobs` | Seconds added to a job's time limit before an unsettled job is delivered again |
 | `JOB_PAYLOAD_MAX_BYTES` | integer, at least 1024 | `1048576` | `jobs` | The largest a job's inputs may be, as compact UTF-8 JSON (1 MiB). Larger is a `ConfigurationError` at `dispatch` and `queue_as`, and nothing is queued. A job's own `payload_max_bytes` replaces it ([the size cap](../features/jobs.md#the-size-cap-on-inputs)) |
@@ -115,9 +123,23 @@ settings in your own code, call `bast.settings.get_settings()`.
 |---|---|---|---|---|
 | `RATE_LIMIT_STORE` | `redis` or `memory` | `redis` | `rate_limits` | Where the counters are kept. `memory` counts per process: for tests, development and one worker |
 | `RATE_LIMIT_FAIL` | `open` or `closed` | `open` | `rate_limits` | What a limit does when the store cannot be reached: let the call through, or refuse it. A limit's own `fail` wins; the built-in auth limits fail closed |
-| `REDIS_URL` | secret text | none | `jobs`, `rate_limits` | The Redis (or Valkey) server. Shared with `jobs`. Required with `RATE_LIMIT_STORE=redis`. A single Redis or Valkey server, not Cluster |
+| `REDIS_URL` | secret text | none | `jobs`, `rate_limits`, `cache` | The Redis (or Valkey) server. Shared with `jobs` and `cache`. Required with `RATE_LIMIT_STORE=redis`. A single Redis or Valkey server, not Cluster |
 
 See [Rate limiting](../features/rate-limiting.md). `TRUSTED_PROXIES`, under Core and security, sets which proxies are believed.
+
+## Cache
+
+| Variable | Type | Default | Used by | Description |
+|---|---|---|---|---|
+| `CACHE_STORE` | text | `redis` | `cache` | The default store. A store named in `config/cache.py`, or (without that file) `redis` (uses `REDIS_URL`, shared by every process) or `memory` (one process: for tests and development). With the file, the name must be one of its stores |
+| `CACHE_PREFIX` | text | `bast:cache:` | `cache` | The start of every key the Redis store writes. A store in `config/cache.py` gets this plus its name and `:`, unless it sets its own `prefix` |
+| `CACHE_MAX_VALUE_BYTES` | integer, at least 1 | `1048576` | `cache` | The largest value stored, as encoded (1 MiB). A larger one is not cached and a warning is logged |
+| `CACHE_TIMEOUT` | number above 0 | `0.25` | `cache` | Seconds a Redis cache call may take before it counts as a miss. Not `nan` or `inf` |
+| `CACHE_LOCK_TIMEOUT` | number above 0 | `10` | `cache` | Seconds other processes wait for one computing a missing `remember` value before they compute it themselves. Not `nan` or `inf` |
+| `CACHE_MEMORY_MAX_ENTRIES` | integer, at least 1 | `10000` | `cache` | The most entries a memory store keeps; past it the least recently used go |
+| `REDIS_URL` | secret text | none | `jobs`, `rate_limits`, `cache` | The Redis (or Valkey) server. Required with `CACHE_STORE=redis`, unless every Redis store in `config/cache.py` has its own `url` |
+
+See [Cache](../features/cache.md).
 
 ## Storage
 
@@ -132,6 +154,8 @@ See [Rate limiting](../features/rate-limiting.md). `TRUSTED_PROXIES`, under Core
 | `SPACES_BUCKET` | text | none | `storage` | The bucket |
 | `SPACES_ENDPOINT` | text | none | `storage` | A custom S3-compatible endpoint, such as MinIO |
 | `SPACES_PATH_STYLE` | true or false | `false` | `storage` | Put the bucket in the URL path, not the host name. For a MinIO endpoint without a domain |
+| `SPACES_PUBLIC_ENDPOINT` | text | none | `storage` | The address links are signed for, when a browser reaches the server differently from the app (`http://localhost:8333` for a server the app reaches as `http://s3:8333`). Unset, links use `SPACES_ENDPOINT`. Follows the same https rule |
+| `STORAGE_ALLOW_HTTP_ENDPOINT` | true or false | `false` | `storage` | Development only: allow plain-http S3 endpoints to hosts other than this machine. Needs `DEBUG=true`: without it, start-up is refused. See [a server in a Compose network](../features/storage.md#a-server-in-a-compose-network) |
 
 ## CORS
 
@@ -189,6 +213,7 @@ See [Pages and templates](../features/views.md) and [Cookie sign-in](../features
 | `jobs` | `REDIS_URL`, unless `QUEUE_DRIVER=memory`. `APP_KEY` for signing envelopes: without it (or if shorter than 32 bytes) envelopes are unsigned |
 | `mail` | `MAIL_MAILER` and what that mailer needs. With `jobs`, also `APP_KEY` and the `cryptography` package |
 | `rate_limits` | `REDIS_URL`, unless `RATE_LIMIT_STORE=memory`. `TRUSTED_PROXIES` when behind a proxy |
+| `cache` | `REDIS_URL`, unless `CACHE_STORE=memory`. `APP_KEY` (at least 32 bytes), so the keys' digests of an action's inputs are keyed |
 | `storage` | For a local disk, `APP_KEY` of at least 32 bytes (its links are signed with a key derived from it) |
 | `views` | Nothing. With `SESSION_STORE=redis`, `REDIS_URL` |
 

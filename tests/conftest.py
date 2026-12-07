@@ -15,6 +15,7 @@ from bast import settings as bast_settings
 from bast import actions, events, hooks, policies
 from bast import audit as _audit  # noqa: F401  # registers the built-in models and actions before any snapshot
 from bast import auth as _auth  # noqa: F401
+from bast import notifications as _notifications  # noqa: F401
 from bast import organizations as _organizations  # noqa: F401
 from bast.views import signin as _signin  # noqa: F401  # the cookie sign-in's internal actions and session model
 from bast.app import Bast

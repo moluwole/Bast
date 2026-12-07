@@ -1,0 +1,11 @@
+[project]
+name = "${name}"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = ["Bast[sqlite]"]
+
+[tool.uv]
+package = false  # an application, not a distributable package
+
+[tool.uv.sources]
+bast = ${bast_source}

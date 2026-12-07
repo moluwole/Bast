@@ -13,7 +13,10 @@ from pathlib import Path
 import httpx
 import pytest
 
-from .conftest import ADD_HOST, Project, Wheel, free_port, make_project, run, unique_name
+from .conftest import (
+    ADD_HOST, PULL_LIMIT_SKIP, Project, Wheel, build_or_skip, free_port, make_project, pull_rate_limited, run,
+    unique_name,
+)  # fmt: skip
 
 pytestmark = pytest.mark.docker
 
@@ -37,11 +40,36 @@ def _container(image: str, *args: str) -> Generator[str]:
         run("docker", "rm", "-f", name, check=False)
 
 
+def _wait_healthy(container: str) -> None:
+    deadline = time.monotonic() + HEALTHY_WITHIN
+    while (status := _health(container)) != "healthy" and time.monotonic() < deadline:
+        time.sleep(1)
+    logs = run("docker", "logs", container, check=False)
+    assert status == "healthy", f"health is {status!r} after {HEALTHY_WITHIN} s:\n{logs.stdout}{logs.stderr}"
+
+
+FAKE_SECRET = "fake-secret-3f9c2a7d"
+# Files a developer has in a project that the generated .dockerignore must keep out of the image.
+KEPT_OUT = {
+    "compose.override.yaml": f"services:\n  app:\n    environment:\n      MAIL_PASSWORD: {FAKE_SECRET}\n",
+    "docker-compose.yml": f"# {FAKE_SECRET}\n",
+    "id_ed25519": f"{FAKE_SECRET}\n",
+    "config/.netrc": f"machine example.com password {FAKE_SECRET}\n",
+    "config/credentials.json": f'{{"key": "{FAKE_SECRET}"}}\n',
+    "debug.log": f"{FAKE_SECRET}\n",
+    ".claude/settings.local.json": f'{{"token": "{FAKE_SECRET}"}}\n',
+}
+
+
 @pytest.fixture(scope="module")
 def plain_project(tmp_path_factory: pytest.TempPathFactory, bast_wheel: Wheel) -> Project:
-    """A project with no features, as `panther new` makes it (with its .env, which must stay out of the image)."""
+    """A project with no features, as `panther new` makes it (with its .env, which must stay out of the image),
+    plus a compose.override.yaml and credential files that must stay out too."""
     project = make_project(tmp_path_factory.mktemp("plain"), bast_wheel)
     assert (project.root / ".env").is_file()
+    for name, text in KEPT_OUT.items():
+        (project.root / name).parent.mkdir(parents=True, exist_ok=True)
+        (project.root / name).write_text(text)
     return project
 
 
@@ -49,7 +77,8 @@ def plain_project(tmp_path_factory: pytest.TempPathFactory, bast_wheel: Wheel) -
 def image(plain_project: Project) -> Generator[str]:
     """The generated Dockerfile, built as it is."""
     tag = f"{plain_project.name}:test"
-    run("docker", "build", "--add-host", ADD_HOST, "-t", tag, ".", cwd=plain_project.root, timeout=BUILD_TIMEOUT)
+    build = ("docker", "build", "--add-host", ADD_HOST, "-t", tag, ".")
+    build_or_skip(*build, cwd=plain_project.root, timeout=BUILD_TIMEOUT)
     try:
         yield tag
     finally:
@@ -62,13 +91,27 @@ def test_image_runs_as_non_root_without_env(image: str) -> None:
     assert run("docker", "run", "--rm", image, "test", "-e", "/app/.env", check=False).returncode == 1
 
 
+def test_image_leaves_out_compose_files_and_credentials(image: str) -> None:
+    paths = " ".join(f"/app/{name}" for name in KEPT_OUT)
+    found = run("docker", "run", "--rm", image, "sh", "-c", f"for f in {paths}; do [ -e $f ] && echo $f; done; true")
+    assert found.stdout.strip() == ""
+    secret = run("docker", "run", "--rm", image, "grep", "-rl", FAKE_SECRET, "/app", check=False)
+    assert secret.returncode == 1 and secret.stdout == "", secret.stdout  # 1: not found anywhere
+
+
+def test_image_listens_on_and_checks_the_platform_port(image: str, plain_project: Project) -> None:
+    """A platform's PORT moves both the server and the HEALTHCHECK."""
+    port = "9000"
+    options = ("-e", f"APP_KEY={plain_project.app_key}", "-e", f"PORT={port}", "-p", f"127.0.0.1::{port}")
+    with _container(image, *options) as container:
+        _wait_healthy(container)
+        address = run("docker", "port", container, f"{port}/tcp").stdout.splitlines()[0]
+        assert httpx.get(f"http://{address}/health", timeout=10).status_code == 200
+
+
 def test_image_becomes_healthy(image: str, plain_project: Project) -> None:
     with _container(image, "-e", f"APP_KEY={plain_project.app_key}", "-p", "127.0.0.1::8000") as container:
-        deadline = time.monotonic() + HEALTHY_WITHIN
-        while (status := _health(container)) != "healthy" and time.monotonic() < deadline:
-            time.sleep(1)
-        logs = run("docker", "logs", container, check=False)
-        assert status == "healthy", f"health is {status!r} after {HEALTHY_WITHIN} s:\n{logs.stdout}{logs.stderr}"
+        _wait_healthy(container)
         address = run("docker", "port", container, "8000/tcp").stdout.splitlines()[0]
         response = httpx.get(f"http://{address}/health", timeout=10)
         assert response.status_code == 200
@@ -138,11 +181,8 @@ def _stack(project: Project) -> Generator[list[str]]:
         )  # fmt: skip
         if up.returncode != 0:
             output = up.stdout + up.stderr
-            if "429 Too Many Requests" in output:
-                pytest.skip(
-                    "Docker Hub refused an image pull with 429 Too Many Requests (its anonymous pull limit); "
-                    "this test runs where the limit is higher, such as GitHub's runners"
-                )
+            if pull_rate_limited(output):
+                pytest.skip(PULL_LIMIT_SKIP)
             logs = run(*compose, "logs", "--no-color", "--tail", "50", cwd=project.root, check=False)
             tail = "\n".join(output.splitlines()[-40:])  # the build's own log is long
             pytest.fail(f"`docker compose up` exited {up.returncode}:\n{tail}\n{logs.stdout}")

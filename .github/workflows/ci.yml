@@ -381,11 +381,17 @@ jobs:
           enable-cache: true
           cache-dependency-glob: uv.lock
       - run: uv sync --locked --extra dev
-      - name: Build and run the generated image and stacks (none may be skipped, except for a Docker Hub 429)
+      # The tests need Compose 2.24 or later (`!override`, `--wait` with one-shot services) and BuildKit.
+      - name: Docker and Compose versions
+        run: |
+          docker version
+          docker compose version
+      - name: Build and run the generated image and stacks (none may be skipped, except for an image pull rate limit)
         shell: bash
         env:
           BAST_DOCKER_TESTS: "1"
         run: |
           uv run pytest -m docker -v -rs | tee docker.txt
           # The -rs summary lines (`SKIPPED [n] file: reason`) carry the whole reason; the -v lines may not.
-          if grep "^SKIPPED \[" docker.txt | grep -v "429 Too Many Requests"; then echo "a docker test was skipped" >&2; exit 1; fi
+          # The patterns are tests/docker/conftest.py's PULL_LIMIT_PATTERNS (test_pull_limit.py checks they agree).
+          if grep "^SKIPPED \[" docker.txt | grep -v -E "429 Too Many Requests|toomanyrequests"; then echo "a docker test was skipped" >&2; exit 1; fi

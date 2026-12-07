@@ -85,6 +85,37 @@ def run(
     return result
 
 
+PULL_LIMIT_PATTERNS = ("429 Too Many Requests", "toomanyrequests")
+"""How a registry's pull rate limit shows in `docker build` and `docker compose up` output."""
+_PULL_MARKERS = ("docker.io", "ghcr.io", "pull rate limit", "pull access")
+"""What marks the line as an image pull (uv's 429 from PyPI has none of these)."""
+PULL_LIMIT_SKIP = (
+    "a registry refused an image pull with 429 Too Many Requests (toomanyrequests: the anonymous pull "
+    "limit); this test runs where the limit is higher, such as GitHub's runners"
+)
+
+
+def pull_rate_limited(output: str) -> bool:
+    """Whether `output` has an image pull refused for the registry's rate limit (not any other 429)."""
+    return any(
+        any(pattern in line for pattern in PULL_LIMIT_PATTERNS) and any(marker in line for marker in _PULL_MARKERS)
+        for line in output.splitlines()
+    )
+
+
+def build_or_skip(*args: str, cwd: Path, timeout: float) -> None:
+    """Run `docker build` or `docker compose up --build`: a pull refused for the rate limit skips the test,
+    any other failure fails it with the end of the output."""
+    result = run(*args, cwd=cwd, timeout=timeout, check=False)
+    if result.returncode == 0:
+        return
+    output = result.stdout + result.stderr
+    if pull_rate_limited(output):
+        pytest.skip(PULL_LIMIT_SKIP)
+    tail = "\n".join(output.splitlines()[-60:])  # a build's own log is long
+    pytest.fail(f"`{' '.join(args)}` exited {result.returncode}:\n{tail}")
+
+
 def unique_name() -> str:
     return f"{PREFIX}-{secrets.token_hex(4)}"
 

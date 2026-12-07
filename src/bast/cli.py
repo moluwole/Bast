@@ -1020,6 +1020,7 @@ def docker(database: str | None, force: bool) -> None:
     features = found
     chosen = _compose_database(features, database)
     has_storage_config = Path("config/storage.py").is_file()
+    has_cache_config = Path("config/cache.py").is_file()
     schedule = Path("config/schedule.py")
     has_schedule = schedule.is_file()
     try:  # read as text: importing it would import the app's actions
@@ -1031,6 +1032,7 @@ def docker(database: str | None, force: bool) -> None:
         database=chosen,
         has_schedule=has_schedule and not empty_schedule,
         has_storage_config=has_storage_config,
+        has_cache_config=has_cache_config,
         project=_project_name(),
     )
     _check_writable(files, force=force)
@@ -1054,6 +1056,15 @@ def docker(database: str | None, force: bool) -> None:
             + "\n\nand make it the default in Compose with a compose.override.yaml (`--force` leaves that file alone):\n\n"
             + "services:\n  app:\n    environment:\n      STORAGE_DISK: compose-s3\n"
             + "(add worker and scheduler the same way when compose.yaml has them)"
+        )
+    if "cache" in features and has_cache_config:
+        click.echo(
+            "config/cache.py exists, so compose.yaml sets no CACHE_STORE (CACHE_STORE=redis would name none of its "
+            "stores). Unless it has a store named redis, name its default in a compose.override.yaml (`--force` "
+            "leaves that file alone):\n\n"
+            "services:\n  app:\n    environment:\n      CACHE_STORE: <a store in config/cache.py>\n"
+            "(add worker and scheduler the same way when compose.yaml has them). Its redis stores without a url of "
+            "their own reach the redis service through REDIS_URL."
         )
     _extras_advice(features, chosen)
     if not Path("uv.lock").is_file():

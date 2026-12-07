@@ -774,7 +774,7 @@ image is pinned by digest. Which services it holds depends on the features:
 | `database` | `db` (PostgreSQL 17, or MySQL 8.4 with `--database mysql`) and `migrate`, which runs `panther migration:run` once |
 | `jobs` | `worker`, `redis`, and `scheduler` when `config/schedule.py` has entries (read as text; an empty schedule is left out, with a note). Worker and scheduler health checks use [`--heartbeat`](#worker) |
 | `rate_limits` | `redis`, with `RATE_LIMIT_STORE=redis` |
-| `cache` | `redis`, with `CACHE_STORE=redis` |
+| `cache` | `redis`, with `CACHE_STORE=redis`; with a `config/cache.py`, no `CACHE_STORE` (it would name none of that file's stores): name the default in a `compose.override.yaml`, as the command prints |
 | `storage` | `s3` (SeaweedFS, on `127.0.0.1:8333`) and `s3-bucket`, which creates the bucket `bast-dev`. The app gets `STORAGE_ALLOW_HTTP_ENDPOINT=true`; see [S3 in the stack](../how-to/docker.md#s3-in-the-stack) |
 
 The passwords come from `DB_PASSWORD`, `DB_ROOT_PASSWORD`, `REDIS_PASSWORD` and `S3_SECRET` in your

@@ -182,6 +182,21 @@ services:
 The `x-app` block in `compose.yaml` is shared by `app`, `migrate`, `worker` and `scheduler`. An
 override for a setting the worker also needs has to name that service too.
 
+## The cache in the stack
+
+With the `cache` feature, the stack runs `redis` and sets `CACHE_STORE=redis` with `REDIS_URL`. With a
+`config/cache.py`, it sets no `CACHE_STORE`, because `redis` would name none of that file's stores and the
+app would refuse to start. Name its default store in `compose.override.yaml`, as `panther docker` prints;
+its redis stores without a `url` of their own reach the `redis` service through `REDIS_URL`:
+
+```yaml
+# compose.override.yaml
+services:
+  app:
+    environment:
+      CACHE_STORE: main
+```
+
 ## S3 in the stack
 
 With the `storage` feature, the stack runs an S3 server so uploads and links work on your machine. Two

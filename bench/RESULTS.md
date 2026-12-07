@@ -297,7 +297,16 @@ different ones. In the first three sharded runs of the branch (bench.yml runs 47
 for the fifteen single-job runs before them (46 for run 47704903306, the last). With runners free the whole check
 took **13.6 minutes** (the first run). The other two, dispatched together while other pull requests' CI held the
 account's runners, waited for runners: their shards started up to 20 minutes late, and they took 22.5 and 45
-minutes. Four runners per check instead of one makes that wait likelier when many pull requests run at once.
+minutes. Four runners per check instead of one makes that wait likelier when many pull requests run at once. Two
+later runs (47719324654 and 47719343400, dispatched together at 23:58 UTC with other CI queued) again ran 10 to
+14 minutes a shard but waited 7 to 30 minutes for runners, 36 and 47 minutes end to end: when the account's
+runners are busy, the queue, not the ladder, sets the wall clock.
+
+**It still catches a slowdown.** A throwaway commit (80d8d69, reverted by ec532f3) put a blocking 0.1 ms sleep in
+Bast's rung 1 quote. Its run 47719343400 failed the gate on that row alone, with steady runs, so as a REGRESSION
+and without a retry: `rung 1 POST /api/quote: Bast/FastAPI requests/s ratio 0.501 against a baseline of 1.178
+(-57.5%)`. The clean run of the same code without it, 47719324654, passed every row on four CPU models (EPYC 9V74,
+EPYC 7763, EPYC 9V45, Xeon Platinum 8370C) with no shard retried.
 
 **Same ratios as one job.** On the same CPU model, a shard gives the ratios the single job gave: on an EPYC 7763,
 rung 6 approve 0.99 (0.99 in run 47704903306), jobs/s at concurrency 1 0.66 (0.66) and at 4 0.73 (0.74). The baseline

@@ -22,6 +22,8 @@ you which when the app starts.
                      and MAIL_FROM_ADDRESS.
     "storage"        files on named disks with expiring links (local by default, DigitalOcean Spaces or
                      any S3-compatible service with `pip install 'Bast[s3]'`). Local disks need APP_KEY.
+    "notifications"  tell users that something happened, by mail and in the app. Needs "database" and
+                     "auth"; a notification that sends mail needs "mail".
     "mcp"            actions marked `tool = True` served to AI agents over MCP at /mcp. Needs
                      `pip install 'Bast[mcp]'` and an ASGI server that runs the app's lifespan.
     "rate_limits"    limits on how often an action may be called (login and password reset are limited

@@ -7,6 +7,7 @@ queued event handlers, with empty `runs` and `controls`.
 """
 
 import asyncio
+from collections.abc import AsyncIterator, Iterable, Iterator
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -14,10 +15,12 @@ from pydantic import BaseModel, SecretBytes, SecretStr
 
 from bast import Action, Context, Job, Model, policy
 from bast import field as model_field
-from bast._context import Actor, Via
+from bast._context import Actor, Via, context
 from bast.auth import User
-from bast.errors import InvalidInput, NotFound, NotRetryable, PolicyDenied
+from bast.errors import ConfigurationError, InvalidInput, NotFound, NotRetryable, PolicyDenied
 from bast.events import on
+from bast.jobs.drivers.memory import MemoryDriver
+from bast.jobs.runtime import runtime
 
 
 @dataclass(frozen=True)
@@ -35,6 +38,12 @@ class Controls:
     """How many more runs of `Flaky` (or `FlakySecret`) fail."""
     reached: asyncio.Event = field(default_factory=asyncio.Event)
     release: asyncio.Event = field(default_factory=asyncio.Event)
+    fail_at_row: int | None = None
+    """The row the next `ChunkedImport` run fails on (once: cleared as it fails)."""
+    source_fails_at: int | None = None
+    """The row a `ChunkedImport` generator of rows raises on instead of giving it (once: cleared as it raises)."""
+    sleep_at_row: int | None = None
+    """The row a `ChunkedImport` run stops at for a minute (once: cleared as it sleeps), past its time limit."""
 
 
 runs: list[Run] = []
@@ -191,6 +200,186 @@ class ImportRows(Job):
         await ctx.progress(4000, 20000, "rows")
         controls.reached.set()
         await controls.release.wait()
+
+
+def _numbers(count: int) -> Iterator[int]:
+    for row in range(1, count + 1):
+        if row == controls.source_fails_at:
+            controls.source_fails_at = None
+            raise RuntimeError(f"row {row} could not be read")
+        yield row
+
+
+async def _numbers_async(count: int) -> AsyncIterator[int]:
+    for row in range(1, count + 1):
+        yield row
+
+
+class ChunkedImport(Job):
+    """Save a user for each of rows 1..`count` in a `ctx.chunks` loop of `size` rows a chunk, the rows
+    given as a list (`source` "list"), a generator ("generator") or an async generator ("async").
+
+    Each batch is recorded in `runs` with the labels of the `RecordRun` jobs waiting in the in-process
+    queue as it starts; with `queue_jobs`, each batch then queues a `RecordRun` labelled "chunk N";
+    with `announce`, each batch emits "shop.chunk_started" (`chunk_started` dispatches a `RecordRun`
+    for it); with `total`, it reports progress 0 of `count` before the loop. It fails (RuntimeError) on
+    row `controls.fail_at_row`, once, and stops for a minute at `controls.sleep_at_row`, once (its
+    time limit is 2 s); with `stop_after`, it leaves the loop (`break`) after that many batches; with
+    `save` False, it saves nothing (for an app without a database); with `token` (a secret input, sealed
+    in the queue), each batch records the value it reached `handle` with."""
+
+    policy = "jobs.anyone"
+    retries = 2
+    backoff = 5.0
+    timeout = 2.0
+
+    async def handle(
+        self,
+        ctx: Context,
+        count: int = 5,
+        size: int = 2,
+        source: str = "list",
+        queue_jobs: bool = False,
+        stop_after: int | None = None,
+        announce: bool = False,
+        total: bool = False,
+        save: bool = True,
+        token: SecretStr | None = None,
+    ) -> None:
+        if total:
+            await ctx.progress(0, count)
+        rows: Iterable[int] | AsyncIterator[int]
+        if source == "generator":
+            rows = _numbers(count)
+        elif source == "async":
+            rows = _numbers_async(count)
+        else:
+            rows = list(range(1, count + 1))
+        batches = 0
+        async for batch in ctx.chunks(rows, size=size):
+            batches += 1
+            driver = runtime().driver
+            waiting = driver.queued() if isinstance(driver, MemoryDriver) else []
+            seen = [e.inputs["label"] for e in waiting if e.name == "record_run"]
+            seen_by: dict[str, Any] = {"batch": batch, "queued": seen}
+            if token is not None:
+                seen_by["token"] = token.get_secret_value()
+            runs.append(Run("chunked_import", ctx.actor, ctx.organization_id, ctx.via, seen_by))
+            if queue_jobs:
+                await RecordRun.dispatch(label=f"chunk {batches}")
+            if announce:
+                ctx.emit("shop.chunk_started", {"chunk": batches})
+            for row in batch:
+                if row == controls.fail_at_row:
+                    controls.fail_at_row = None
+                    raise RuntimeError(f"row {row} could not be imported")
+                if row == controls.sleep_at_row:
+                    controls.sleep_at_row = None
+                    await asyncio.sleep(60)
+                if not save:
+                    continue
+                await User(email=f"row{row}@example.com", password_hash="x", name=f"Row {row}", is_active=True).save()
+            if batches == stop_after:
+                break
+
+
+@on("shop.chunk_started")
+async def chunk_started(payload: Any) -> None:
+    """Queue a `RecordRun` labelled "handler, chunk N" (a plain after-commit handler)."""
+    await RecordRun.dispatch(label=f"handler, chunk {payload['chunk']}")
+
+
+class ChunkedReader(Job):
+    """Read the users once per batch of rows 1..`count`, in a job declared read-only."""
+
+    policy = "jobs.anyone"
+    mutates = False
+
+    async def handle(self, ctx: Context, count: int = 5) -> None:
+        async for batch in ctx.chunks(list(range(1, count + 1)), size=2):
+            users = await User.query().get()
+            runs.append(Run("chunked_reader", ctx.actor, ctx.organization_id, ctx.via, {"batch": batch, "users": len(users)}))
+
+
+class ChunkedProgress(Job):
+    """Loop over rows 1..5 in batches of 2 while reporting progress of its own: before the loop, in a
+    task it starts in each batch (racing that batch's commit), and after the loop."""
+
+    policy = "jobs.anyone"
+    mutates = False
+
+    async def handle(self, ctx: Context) -> None:
+        await ctx.progress(0, 10, "starting")
+        tasks: list[asyncio.Task[None]] = []
+        async for batch in ctx.chunks([1, 2, 3, 4, 5], size=2):
+            tasks.append(asyncio.create_task(ctx.progress(batch[-1], 10, f"batch {batch[0]}")))
+        await asyncio.gather(*tasks)
+        await ctx.progress(7, 10, "finished")
+
+
+class ChunksInAnotherContext(Job):
+    """Save rows 1..5 while a context the job opened is current: around the whole loop (`where`
+    "around"), or only while asking for the second batch ("between")."""
+
+    policy = "jobs.anyone"
+    retries = 0
+
+    async def handle(self, ctx: Context, where: str) -> None:
+        async def save(batch: list[int]) -> None:
+            for row in batch:
+                await User(email=f"row{row}@example.com", password_hash="x", name=f"Row {row}", is_active=True).save()
+
+        if where == "around":
+            async with context(actor=ctx.actor, org=None):
+                async for batch in ctx.chunks([1, 2, 3, 4, 5], size=2):
+                    await save(batch)
+            return
+        loop = aiter(ctx.chunks([1, 2, 3, 4, 5], size=2))
+        await save(await anext(loop))
+        async with context(actor=ctx.actor, org=None):
+            await save(await anext(loop))
+
+
+class ChunkRefusals(Job):
+    """Ask `ctx.chunks` for what it refuses: sizes 0, -1, True and 1.5, a loop in a context opened
+    inside the job (as "internal", as "job", and as "job" with marker attributes set on it), and a
+    second loop after a first; record each refusal in `runs`."""
+
+    policy = "jobs.anyone"
+    retries = 0
+
+    async def handle(self, ctx: Context) -> None:
+        refused: list[str] = []
+        sizes: tuple[Any, ...] = (0, -1, True, 1.5)
+        for size in sizes:
+            try:
+                ctx.chunks([1], size=size)
+            except ConfigurationError:
+                refused.append(repr(size))
+        async with context(actor=ctx.actor, org=None) as inner:
+            try:
+                inner.chunks([1])
+            except ConfigurationError:
+                refused.append("nested context")
+        async with context(actor=ctx.actor, org=None, via="job") as inner:
+            try:
+                inner.chunks([1])
+            except ConfigurationError:
+                refused.append("nested job context")
+        async with context(actor=ctx.actor, org=None, via="job") as inner:
+            for name in ("job_run", "own_job", "is_job"):  # whatever marker app code might set
+                setattr(inner, name, True)
+            try:
+                inner.chunks([1])
+            except ConfigurationError:
+                refused.append("marked nested context")
+        async for _ in ctx.chunks([1, 2], size=1):
+            pass
+        try:
+            ctx.chunks([3])
+        except ConfigurationError:
+            refused.append("second loop")
+        runs.append(Run("chunk_refusals", ctx.actor, ctx.organization_id, ctx.via, {"refused": refused}))
 
 
 class ReadOnlyWriter(Job):

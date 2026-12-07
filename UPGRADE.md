@@ -15,6 +15,36 @@ the [quickstart](docs/quickstart.md) shows.
 
 ## Unreleased
 
+### Chunked commits in jobs add an audit column and a session provider method
+
+**Likelihood of impact: high for an app with `audit` on, low otherwise.** Jobs can now commit their work
+a chunk at a time with `ctx.chunks`, and a retry resumes after the last chunk that committed. See
+[Chunked commits](docs/features/jobs.md#chunked-commits). Two things change for existing apps:
+
+- **A new nullable column, `bast_audit_entries.chunks`**, with `audit` on. It holds the number of
+  chunks a job attempt committed; it is empty for existing rows, for jobs that never use `ctx.chunks`
+  and for every other action. With `audit` on, **until the `chunks` column is migrated, every audited
+  request returns a 500** (requests refused for invalid input still get 422), because the new code
+  writes the column, as `NULL`, on every audit entry, and a refused call is audited too. That includes
+  sign-in and token refresh, so nobody can sign in, and every job attempt. An audited call's own data
+  change is committed before the audit write fails, so the 500 does not mean the change was rolled
+  back. Generate and apply a migration as for any model change, with the new Bast installed and your
+  `features` as they will run:
+
+  ```sh
+  panther migration:create -m "audit chunks"
+  panther migration:run
+  ```
+
+  Read the generated file before you commit it (it should add only this column), and apply it on each
+  deploy before the new version starts serving, as the [deploying guide](docs/deploying.md#migrations)
+  describes.
+- **`SessionProvider` has a new method, `commit(ctx)`**, which commits a context's transaction mid-way.
+  Bast's own `database` feature provides it. A session provider of your own (`bast.hooks` is internal,
+  see [extension points](docs/architecture/extension-points.md#internal-may-change)) must add it, or a
+  job's chunked loop fails when it commits its first chunk. **If you do not install your own session
+  provider, there is nothing to do.**
+
 ### Secret job inputs are sealed in the queue
 
 **Likelihood of impact: medium if a job takes a hidden field or a `SecretStr`, none otherwise.** A job's

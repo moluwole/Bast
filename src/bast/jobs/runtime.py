@@ -4,12 +4,13 @@ progress, and queuing a job once the transaction that dispatched it has committe
 import asyncio
 import logging
 import time
-from collections.abc import Callable, Generator
+from collections.abc import AsyncIterable, AsyncIterator, Callable, Generator, Iterable
 from contextlib import AbstractAsyncContextManager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Final, Protocol
 
+from bast._context import Context
 from bast.errors import ConfigurationError
 from bast.events import register_builtin
 from bast.hooks import get_hooks
@@ -109,6 +110,16 @@ class JobsRuntime:
             status = replace(running.status, state="running", done=done, total=total, note=note)
             if await running.driver.update_status(running.envelope, status):
                 running.status = status
+
+    def chunks[T](self, ctx: Context, rows: Iterable[T] | AsyncIterable[T], size: int) -> AsyncIterator[list[T]]:
+        """The running job's chunked loop over `rows` (`Context.chunks`; see `bast.jobs.chunks`).
+        ConfigurationError outside a running job."""
+        running = _running.get()
+        if running is None:
+            raise ConfigurationError("chunks is only available inside a running job")
+        from bast.jobs.chunks import open_loop  # bast.jobs.chunks imports this module
+
+        return open_loop(ctx, running, rows, size)
 
     async def close(self) -> None:
         await self.driver.close()

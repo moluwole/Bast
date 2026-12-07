@@ -6,7 +6,7 @@ digest (`scripts/docker-digests` refreshes them).
 
 The Compose stack is for local development: the `app` service, a one-shot `migrate` and a `db`
 (Postgres or MySQL) with `database`, `redis` with `jobs` or `rate_limits`, a `worker` with `jobs` (and a
-`scheduler` when there is a `config/schedule.py`), and an `s3` server (SeaweedFS) with a one-shot
+`scheduler` when `config/schedule.py` has entries), and an `s3` server (SeaweedFS) with a one-shot
 `s3-bucket` with `storage`.
 
 With a `config/storage.py`, compose.yaml sets no STORAGE_DISK or SPACES_* settings: it gives the app the

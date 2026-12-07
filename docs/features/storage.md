@@ -129,6 +129,8 @@ from bast.storage import disk
 
 
 class ReportText(Action):
+    """The text of a stored report."""
+
     policy = "reports.read"
     mutates = False
 
@@ -146,6 +148,8 @@ class Unreadable(Exception, NotRetryable):
 
 
 class ImportReport(Job):
+    """Import a CSV report from the imports folder."""
+
     policy = "reports.import"
 
     async def handle(self, ctx: Context, name: str) -> None:
@@ -348,6 +352,7 @@ A link is a URL that works without signing in, until it expires.
 (S3's own limit): anything else is `ValueError` (`a link can last at most 7 days`). Make them as short as
 the job allows: five minutes for a button the user is about to click, an hour for a large upload.
 
+<!-- skip: next "the body of an action's handle: needs a built app" -->
 ```python
 from datetime import timedelta
 
@@ -462,6 +467,7 @@ An upload link is for one path, one content type and one size limit.
   size is refused by the provider. Other disks check `size` when you give it and otherwise go by
   `max_bytes`.
 
+<!-- skip: next "needs a built app with an r2 disk in config/storage.py" -->
 ```python
 link = await disk("r2").upload_link("avatars/ada.png", content_type="image/png", max_bytes=2_000_000, size=48_213)
 ```

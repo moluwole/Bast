@@ -76,6 +76,7 @@ door and how to call it from `curl` and from Python.
 
 3. **Call it from Python.** `httpx` is enough for either door:
 
+    <!-- skip: next "needs the notes app running on localhost:8000" -->
     ```python
     # try_httpx.py
     import httpx

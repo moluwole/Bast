@@ -157,7 +157,8 @@ def _check(fields: dict[str, Any], kind: Any, *names: str) -> None:
 @dataclass(frozen=True)
 class JobStatus:
     """What can be told about a job: its state and progress, never its inputs. `error` is the
-    class name of what stopped it, never a message."""
+    class name of what stopped it, never a message. `checkpoint` has a default, so a status stored
+    before it existed still reads."""
 
     id: str
     name: str
@@ -172,6 +173,12 @@ class JobStatus:
     organization_id: int | None
     created_at: float
     finished_at: float | None
+    checkpoint: int | None = None
+    """The rows a chunked loop (`Context.chunks`) has committed in total, where a retry resumes; None
+    if none has. Kept for the job, not shown in the public status (`done` shows the same count)."""
+    checkpoint_seal: str | None = None
+    """HMAC of `checkpoint` with a key derived from APP_KEY (`bast.jobs.chunks.seal_checkpoint`): a
+    checkpoint someone wrote to the queue without the key is not trusted. Never shown either."""
 
     @classmethod
     def queued(cls, envelope: Envelope) -> "JobStatus":

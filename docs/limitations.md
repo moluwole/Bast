@@ -126,6 +126,10 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
   Recurring jobs are queued at most once per fire (see
   [Scheduling](features/scheduling.md#recurring-jobs)); the hosts running `panther scheduler` must
   keep their clocks within two hours of each other.
+- A job's [chunked commits](features/jobs.md#chunked-commits) (`ctx.chunks`) are at least once, not
+  exactly once: the checkpoint is written to Redis after the chunk commits, so a worker that dies in
+  between does that chunk again on the retry. One chunked loop per attempt; the rows must be the same,
+  in the same order, on every attempt; and the time limit still covers the whole attempt.
 - A timeout cancels a job at an `await`. Synchronous work that blocks the event loop is not interrupted
   by it.
 - A crash between the commit and the queue write loses the job, and Bast has no outbox. See

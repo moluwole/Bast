@@ -76,6 +76,7 @@ An entry has these columns:
 | `outcome` | `succeeded`, `denied` or `failed` |
 | `error` | the exception's class name on `failed` and `denied` (never its message; cut at 200 characters) |
 | `credential` | the name of the [personal MCP token](mcp-tokens.md) a call came through; empty (`NULL`) for every other call |
+| `chunks` | for a job attempt that ran a [chunked loop](jobs.md#chunked-commits) (`ctx.chunks`), the number of chunks it committed (`0` if it committed none); empty (`NULL`) for a job that never started one and for every other action |
 | `created_at`, `updated_at` | when |
 
 What gets an entry:
@@ -94,7 +95,10 @@ What gets an entry:
 
   A read-only action that tries to write is refused and audited as `failed` even without `audit_reads`.
 - **Jobs:** every attempt writes an entry, `via` `job`, whose actor is whoever queued it (or the system
-  actor of a [scheduled](scheduling.md) entry).
+  actor of a [scheduled](scheduling.md) entry). An attempt of a job that commits
+  [in chunks](jobs.md#chunked-commits) is still one entry, written when the attempt ends, with the
+  chunks it committed in `chunks`. Its outcome is that of the attempt: a `failed` entry can sit beside
+  rows that its committed chunks wrote and that stay written.
 - **`bast.context(...)` blocks** (scripts, seeds, event handlers) write one entry, named by the block's
   `label`, if anything was written inside; a block that only reads records nothing.
 - **Personal MCP tokens:** a call made with one stores the token's name in `credential`, so you can tell
@@ -190,6 +194,7 @@ you hand the record to the sink.
 |---|---|---|
 | `'audit' needs 'database': add it to features in config/app.py` | `audit` is on without `database` | add `database` |
 | An action fails with the audit write's own error | the database refused the entry (table missing, connection lost) | run `panther migration:create` and `migration:run` after turning `audit` on |
+| Every audited request is a `500` after an upgrade; the database says `bast_audit_entries` has no column `chunks` (or `credential`) | the table predates the column, and every entry writes it | run `panther migration:create` and `migration:run` ([`UPGRADE.md`](https://github.com/moluwole/Bast/blob/main/UPGRADE.md)) |
 | `ValueError: Audit error must be an exception class name, not exception text` | code calling `bast.audit.record` (internal) passed text as `error` | pass the class name; you should not need to call it |
 | Entries missing for a read | the action is `mutates = False` | set `audit_reads = True` on it |
 

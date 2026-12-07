@@ -237,3 +237,33 @@ def test_config_file_bad_types_refused(
     monkeypatch.chdir(tmp_path)
     with pytest.raises(ConfigurationError, match=r"config/rate_limits\.py"):
         load_rate_limits_config()
+
+
+def test_sign_in_follows_logins_override_and_own_limits() -> None:
+    import bast.views.signin  # noqa: F401  (registers sign_in)
+
+    tight = (RateLimit("3/hour", by="input:email", fail="closed"),)
+    table = resolve_table(registry.values(), [registry["login"], registry["sign_in"]], DEFAULT, {"login": tight})
+    assert table["sign_in"] == table["login"] == tight  # same limits, so one counter
+    table = resolve_table(registry.values(), [registry["login"], registry["sign_in"]], DEFAULT, {"login": ()})
+    assert "sign_in" not in table and "login" not in table
+    own = (RateLimit("5/hour", by="ip"),)
+    sign_in_own = (RateLimit("7/hour", by="ip"),)
+    table = resolve_table(
+        [_spec("login", own), registry["sign_in"]], [_spec("login", own), registry["sign_in"]], DEFAULT, {}
+    )
+    assert table["sign_in"] == own
+    table = resolve_table(registry.values(), [registry["sign_in"]], DEFAULT, {"sign_in": sign_in_own, "login": tight})
+    assert table["sign_in"] == sign_in_own  # its own override still wins
+    assert resolve_table(registry.values(), [registry["sign_in"]], DEFAULT, {})["sign_in"] == BUILT_IN["sign_in"]
+
+
+def test_limits_whose_doors_leave_out_pages_are_named() -> None:
+    from bast.rate_limits.table import without_pages
+
+    table = {
+        "a": (RateLimit("1/minute"),),
+        "b": (RateLimit("1/minute", doors=("rest", "graphql", "tool")),),
+        "c": (RateLimit("1/minute"), RateLimit("2/minute", doors=("rest",))),
+    }
+    assert without_pages(table) == ["b", "c"]

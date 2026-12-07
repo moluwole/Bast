@@ -79,7 +79,7 @@ from bast.actions import ActionSpec, ensure_input_complete, runs_with
 from bast.body_limit import RequestBodyLimit, body_limits
 from bast.config import find_features, find_middleware
 from bast.cors import CorsLayer, cors_config
-from bast.csrf import CrossSiteGuard, csrf_config
+from bast.csrf import CrossSiteGuard, CsrfConfig, csrf_config
 from bast.doors import served
 from bast.errors import ConfigurationError, TooLarge
 from bast.graphql import PATH as GRAPHQL_PATH
@@ -128,6 +128,12 @@ class Bast:
     mcp_caller_steps: tuple[CallerStep, ...] | None
     """The caller steps the MCP door runs instead of its own (the personal token step, then the REST steps);
     None: its own. With `organizations`, REST's organization rules still run after them."""
+    csrf_config: CsrfConfig | None
+    """The cross-site guard's rules (`bast.csrf`); None with `CSRF_PROTECTION=false`. The page door (`views`)
+    applies them to page posts too."""
+    page_specs: tuple[ActionSpec, ...] = ()
+    """The actions only the page door runs (the `views` feature's cookie sign-in: `sign_in`, `sign_out`, ...),
+    which no other door serves; set by the `views` feature, read by `rate_limits`."""
     config_package: str | None
     """The package `config/schedule.py` is read from (with the `jobs` feature): the one the features
     came from, or the one given; None when the features were given in code without one, and then
@@ -148,6 +154,7 @@ class Bast:
         mcp_caller_steps: Sequence[CallerStep] | None = None,
     ) -> None:
         self.settings = settings if settings is not None else get_settings()
+        self.modules = tuple(modules)
         if features is None:
             self.config_package = config_package or "config"
             features = _configured_features(modules, self.config_package)
@@ -167,6 +174,7 @@ class Bast:
         configure_settings(self.settings)
         cors = cors_config(self.settings)  # a bad CORS_ALLOWED_ORIGINS entry fails here, before any import
         csrf = csrf_config(self.settings, cors)  # and a bad CSRF_TRUSTED_ORIGINS entry
+        self.csrf_config = csrf
         body_default, body_ceiling = body_limits(self.settings, self.features)  # and a bad REQUEST_*_MAX_BYTES
         self._database: Database | None = None
 

@@ -137,8 +137,8 @@ as before. When a policy refuses one related record, that record is `null` with 
 siblings are unaffected.
 
 Each root field has its own loaders, and they keep nothing after the field is done. A later root field
-in the same mutation reads what the earlier ones wrote. Relation loads still run one at a time within
-a request, using one extra connection.
+in the same mutation reads what the earlier ones wrote. Relation loads run one batch at a time within
+a request, each taking one of the request's `GRAPHQL_MAX_CONNECTIONS` turns (see the limits below).
 
 ### Limits
 
@@ -147,10 +147,15 @@ a request, using one extra connection.
 | Selection depth | `GRAPHQL_MAX_DEPTH` | 10 | Refused before anything runs, `bad_request` |
 | Root fields (aliases and root fragments included) | `GRAPHQL_MAX_ROOT_FIELDS` | 20 | Refused before anything runs, `bad_request` |
 | Relation loads per request | `GRAPHQL_MAX_RELATION_LOADS` | 2000 | Further relation fields resolve to `null`, with a `bad_request` error |
+| Database connections held at once | `GRAPHQL_MAX_CONNECTIONS` | 1 | Nothing is refused: root fields and relation loads wait their turn inside the request |
 
 The limits bound the shape of a query. They are not a cost model: a query within them can still ask
 for 2000 relation loads. `GRAPHQL_MAX_RELATION_LOADS` counts relation fields resolved, not queries run,
 so batching does not change what it counts. Pagination caps (`MAX_PAGE_SIZE`) apply per list.
+Query root fields run concurrently, but each root field's database work (its caller lookup and its
+action) and each relation batch takes one of the request's `GRAPHQL_MAX_CONNECTIONS` turns, so however
+many root fields a query has, one request never holds more connections than that. The setting is refused above the pool size;
+keep it below, since a value equal to the pool lets one request hold every connection.
 
 ### What the GraphQL door does not do
 

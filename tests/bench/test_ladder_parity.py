@@ -11,16 +11,24 @@ At rung 6 an approve also queues a `notify_customer` job. After the requests eac
 queued: Bast its memory queue (`run_pending`), the FastAPI twin each recorded `enqueue` call through
 the Celery task, in process (`apply`: no broker, no Redis). Then the audit rows and what the job did
 (`common.NOTIFIED`) are compared too.
+
+At rung 7 the requests are page views (`GET /orders` with a seeded session cookie, or none): the HTML is
+compared whole (both apps render the same templates) and as what a reader sees (the signed-in user's
+name, the table's rows, the next-page link), with the page's security headers, the redirect's location
+and the cookie it clears.
 """
 
 import json
 import os
+import re
 from base64 import urlsafe_b64encode
 from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 import pytest
@@ -44,6 +52,8 @@ BIG_ORDER = LIST_ORDERS + 1
 POOL_ORDER = common.APPROVE_FIRST_ID
 MISSING = 987_654
 SEED_UPDATED = "2026-01-01T00:00:00Z"
+JOB_RUNG = 6
+"""The rung whose approve queues a job (rung 7 branches off rung 5: no jobs)."""
 LADDER_DATABASES = frozenset({"postgresql", "sqlite"})
 """Where the ladder's seed SQL runs: the benchmark is Postgres-only by design; SQLite is the default suite."""
 
@@ -127,9 +137,31 @@ def signed_in_requests(tokens: dict[str, str], organization: int | None) -> list
     return requests
 
 
+def session_cookie(session_id: str) -> dict[str, str]:
+    return {"Cookie": f"{common.SESSION_COOKIE}={session_id}"}
+
+
+def page_requests() -> list[Request]:
+    """Rung 7: the orders page, signed in as the manager or the clerk (clerk scope), or not at all."""
+    path, page_two = common.PAGE_PATH, f"{common.PAGE_PATH}?after={cursor(25)}"
+    manager, clerk = session_cookie(common.MANAGER_SESSION), session_cookie(common.CLERK_SESSION)
+    return [
+        Request("manager views orders", "GET", path, 200, manager),
+        Request("manager views page two", "GET", page_two, 200, manager),
+        Request("clerk views orders", "GET", path, 200, clerk),
+        Request("clerk views page two", "GET", page_two, 200, clerk),
+        Request("anonymous views orders", "GET", path, 303),
+        Request("anonymous views page two", "GET", page_two, 303),
+        Request("unknown session", "GET", path, 303, session_cookie("u" * 43)),
+        Request("malformed session", "GET", path, 303, session_cookie("nope")),
+    ]
+
+
 def requests_for(rung: int, tokens: dict[str, str]) -> list[Request]:
     if rung == 1:
         return quote_requests()
+    if rung == 7:
+        return page_requests()
     if rung == 2:
         return open_requests()
     return signed_in_requests(tokens, None if rung == 3 else common.LIST_ORG)
@@ -170,7 +202,7 @@ class Ladder:
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
             for request in requests_for(self.rung, self.tokens):
                 response = await client.request(request.method, request.path, headers=request.headers, json=request.json)
-                body: Any = response.json()
+                body: Any = response.json() if self.rung < 7 else seen(response)
                 assert response.status_code == request.status, (request.name, response.status_code, body)
                 responses.append((response.status_code, normalise(request, body)))
         if between is not None:
@@ -179,8 +211,8 @@ class Ladder:
         return Outcome(responses, *await self.side_effects())
 
     async def run_jobs(self, app: ASGIApp) -> None:
-        """Run every job `app` queued (rung 6): Bast's memory queue, or the twin's recorded calls."""
-        if self.rung < 6:
+        """Run every job `app` queued (rung 6 only): Bast's memory queue, or the twin's recorded calls."""
+        if self.rung != JOB_RUNG:
             return
         if app is self.bast:
             await run_pending()
@@ -227,6 +259,40 @@ class Ladder:
             await engine.dispose()
 
 
+PAGE_HEADERS = ("content-security-policy", "x-content-type-options", "x-frame-options", "referrer-policy", "cache-control")
+ROW = re.compile(r"<tr><td>(.*?)</td><td>(.*?)</td><td>(.*?)</td><td>(.*?)</td></tr>")
+USER = re.compile(r'<strong class="user">(.*?)</strong>')
+NEXT = re.compile(r'<a rel="next" href="(.*?)">')
+
+
+@dataclass(frozen=True)
+class Seen:
+    """A rung 7 response as a reader (and a browser) sees it, and its HTML (but for Bast's kept trailing newline:
+    the two apps render the same templates to the same page)."""
+
+    html: str
+    user: str | None
+    rows: list[tuple[str, ...]]
+    next: str | None
+    location: str | None
+    set_cookie: list[str]
+    headers: dict[str, str | None]
+
+
+def seen(response: httpx.Response) -> Seen:
+    html = response.text if response.headers.get("content-type", "").startswith("text/html") else ""
+    user, link = USER.search(html), NEXT.search(html)
+    return Seen(
+        html=html.strip(),
+        user=user.group(1) if user else None,
+        rows=[tuple(row) for row in ROW.findall(html)],
+        next=link.group(1) if link else None,
+        location=response.headers.get("location"),
+        set_cookie=response.headers.get_list("set-cookie"),
+        headers={name: response.headers.get(name) for name in PAGE_HEADERS},
+    )
+
+
 def normalise(request: Request, body: Any) -> Any:
     """An approve stamps `updated_at` with the time it ran: check it moved, then compare the rest."""
     if request.status == 200 and request.path.endswith("/approve"):
@@ -251,10 +317,10 @@ async def ladder(rung: int, tmp_path: Path, fresh_process: None) -> AsyncIterato
         rung,
         database_url=url if rung >= 2 else None,
         app_key=APP_KEY,
-        redis_url=NEVER_CONNECTED if rung >= 6 else None,
-        enqueue=enqueue if rung >= 6 else None,
+        redis_url=NEVER_CONNECTED if rung == JOB_RUNG else None,
+        enqueue=enqueue if rung == JOB_RUNG else None,
     )
-    worker = celery_app.make_celery(NEVER_CONNECTED, url) if rung >= 6 else None
+    worker = celery_app.make_celery(NEVER_CONNECTED, url) if rung == JOB_RUNG else None
     if rung < 2:
         yield Ladder(rung, url, app, twin, queued, worker)
         return
@@ -342,6 +408,131 @@ async def test_rung_five_writes_audit_rows_and_events(rung: int, ladder: Ladder)
         "approve_order", "succeeded", None, "user", str(common.MANAGER_ID), "rest", 1, common.LIST_ORG, {"order_id": 1}
     )
     assert out.audit[3][:4] == ("approve_order", "denied", "Unauthenticated", "anonymous")
+
+
+@pytest.mark.parametrize("rung", [7])
+async def test_rung_seven_page_shows_the_organization_s_orders(rung: int, ladder: Ladder) -> None:
+    out = await ladder.run(ladder.bast)
+    manager, manager_two, clerk, clerk_two, anonymous, anonymous_two, unknown, malformed = (
+        body for _, body in out.responses
+    )
+    assert manager.user == "Manager" and clerk.user == "Clerk"
+    assert [row[0] for row in manager.rows] == [str(n) for n in range(1, 26)]
+    assert manager.rows[0] == ("1", "1", "11.50", "pending")
+    assert manager.next == f"/orders?after={cursor(25)}"
+    assert [row[0] for row in manager_two.rows] == [str(n) for n in range(26, BIG_ORDER + 1)]
+    assert [row[0] for row in clerk_two.rows] == [str(n) for n in range(26, BIG_ORDER)]  # the clerk scope hides the big one
+    assert manager_two.next is None and clerk_two.next is None
+    assert manager.headers == {
+        "content-security-policy": common.PAGE_CSP,
+        "x-content-type-options": "nosniff",
+        "x-frame-options": "DENY",
+        "referrer-policy": "same-origin",
+        "cache-control": "no-store",
+    }
+    assert anonymous.location == "/sign-in?next=%2Forders"
+    assert anonymous_two.location == f"/sign-in?next={quote(f'/orders?after={cursor(25)}', safe='')}"
+    assert anonymous.set_cookie == [] and anonymous.headers["cache-control"] is None
+    for ended in (unknown, malformed):
+        assert ended.location == "/sign-in?next=%2Forders"
+        assert ended.set_cookie == [fastapi_app.CLEAR_SESSION_COOKIE]
+        assert ended.headers["cache-control"] == "no-store"
+    assert out.audit == []  # a successful list is not audited, and an anonymous visitor's refusal neither
+
+
+async def page_status(app: ASGIApp, session_id: str) -> httpx.Response:
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        return await client.get(common.PAGE_PATH, headers=session_cookie(session_id))
+
+
+async def session_rows(ladder: Ladder) -> dict[int, Any]:
+    """Each seeded session's last-seen time, by user (a deleted session is missing)."""
+    engine = create_async_engine(ladder.url)
+    try:
+        async with engine.connect() as conn:
+            rows = await conn.execute(text("SELECT user_id, last_seen_at FROM browser_sessions"))
+            return {row[0]: row[1] for row in rows}
+    finally:
+        await engine.dispose()
+
+
+ENDED = {
+    "signed out everywhere": "UPDATE users SET session_generation = 1 WHERE id = :user",
+    "deactivated": "UPDATE users SET is_active = false WHERE id = :user",
+    "expired": "UPDATE browser_sessions SET expires_at = :past WHERE user_id = :user",
+    "idle": "UPDATE browser_sessions SET last_seen_at = :past WHERE user_id = :user",
+}
+
+
+@pytest.mark.parametrize("rung", [7])
+@pytest.mark.parametrize("change", sorted(ENDED))
+async def test_rung_seven_ended_session_signs_out_in_both_apps(rung: int, change: str, ladder: Ladder) -> None:
+    past = datetime.now(UTC) - timedelta(days=1)
+    for app in (ladder.bast, ladder.fastapi):
+        await ladder.reset()
+        await ladder.execute(ENDED[change], user=common.MANAGER_ID, past=past_value(ladder, past))
+        response = await page_status(app, common.MANAGER_SESSION)
+        assert response.status_code == 303, (app, response.text)
+        assert response.headers["location"] == "/sign-in?next=%2Forders"
+        assert response.headers.get_list("set-cookie") == [fastapi_app.CLEAR_SESSION_COOKIE]
+        assert list(await session_rows(ladder)) == [common.CLERK_ID]  # the ended session is deleted
+
+
+@pytest.mark.parametrize("rung", [7])
+async def test_rung_seven_writes_last_seen_at_most_once_a_minute(rung: int, ladder: Ladder) -> None:
+    stale = datetime.now(UTC) - timedelta(seconds=common.SESSION_TOUCH_EVERY + 5)
+    for app in (ladder.bast, ladder.fastapi):
+        await ladder.reset()
+        fresh = await session_rows(ladder)
+        await ladder.execute(
+            "UPDATE browser_sessions SET last_seen_at = :stale WHERE user_id = :user",
+            stale=past_value(ladder, stale),
+            user=common.CLERK_ID,
+        )
+        assert (await page_status(app, common.MANAGER_SESSION)).status_code == 200
+        assert (await page_status(app, common.CLERK_SESSION)).status_code == 200
+        after = await session_rows(ladder)
+        assert after[common.MANAGER_ID] == fresh[common.MANAGER_ID], app  # seen moments ago: not written
+        assert as_utc(after[common.CLERK_ID]) > stale + timedelta(seconds=30), app  # stale: written now
+
+
+@pytest.mark.parametrize("rung", [7])
+async def test_rung_seven_member_no_more_is_refused_in_both_apps(rung: int, ladder: Ladder) -> None:
+    for app in (ladder.bast, ladder.fastapi):
+        await ladder.reset()
+        await ladder.execute(REMOVE_MEMBERSHIP, user=common.MANAGER_ID, org=common.LIST_ORG)
+        response = await page_status(app, common.MANAGER_SESSION)
+        assert response.status_code == 403, app
+        assert response.headers["cache-control"] == "no-store"
+
+
+def past_value(ladder: Ladder, moment: datetime) -> datetime | str:
+    """`moment` as the seed binds a timestamp: a datetime on Postgres, text on SQLite."""
+    if make_url(ladder.url).get_backend_name() == "postgresql":
+        return moment
+    return moment.strftime("%Y-%m-%d %H:%M:%S.%f")
+
+
+def as_utc(value: Any) -> datetime:
+    moment = value if isinstance(value, datetime) else datetime.fromisoformat(str(value))
+    return moment if moment.tzinfo is not None else moment.replace(tzinfo=UTC)
+
+
+def test_rung_seven_constants_are_bast_s() -> None:
+    """The twin's copies of Bast's cookie, timing and header values (it must not import Bast)."""
+    from bast.settings import DEFAULT_CSP
+    from bast.views import cookies
+
+    defaults = Settings.model_fields
+    assert common.SESSION_COOKIE == cookies.SESSION_COOKIE
+    assert common.SESSION_TOUCH_EVERY == cookies.TOUCH_EVERY
+    assert common.SESSION_IDLE_TIMEOUT == defaults["session_idle_timeout"].default
+    assert common.SIGN_IN_PATH == defaults["sign_in_path"].default
+    assert common.PAGE_CSP == DEFAULT_CSP
+    assert common.session_hash(common.MANAGER_SESSION) == cookies.hash_id(common.MANAGER_SESSION)
+    for value in (common.MANAGER_SESSION, common.CLERK_SESSION, common.SESSION_CSRF_SECRET):
+        assert cookies.is_secret_shape(value) and common.SESSION_ID_SHAPE.fullmatch(value)
+    assert fastapi_app.CLEAR_SESSION_COOKIE == cookies.cookie_header(cookies.SESSION_COOKIE, "", secure=True, clear=True)
 
 
 def test_the_redaction_is_bast_s() -> None:

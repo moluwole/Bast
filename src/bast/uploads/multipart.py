@@ -259,7 +259,9 @@ def _text(value: bytes) -> str:
     try:
         return value.decode("utf-8")
     except UnicodeDecodeError:
-        raise InvalidInput("A multipart name or field is not valid UTF-8") from None
+        pass
+    # raised outside the `except`, so the exception has no __context__ (the field's bytes)
+    raise InvalidInput("A multipart name or field is not valid UTF-8")
 
 
 def _value(text: str) -> Any:

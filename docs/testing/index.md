@@ -120,6 +120,7 @@ error code and message if the call failed.
 | `mail` | A `MailFake`: what the app sent. |
 | `jobs` | A `JobsFake`: what the app queued, and a way to run it. |
 | `storage` | A `StorageFake`: what the app stored. |
+| `bast_cache` | The app's cache runtime, on memory stores that start empty each test. Raises `UsageError` when the app has no `cache` feature. |
 | `events` | A `CapturedEvents` that records every event the test dispatches. |
 | `bast_app_factory` | A string, where the app is built (the ini option). Override it to build another app. |
 

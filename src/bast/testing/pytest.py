@@ -11,7 +11,7 @@ and say where your app is built, in `pytest.ini` / `pyproject.toml` (default `ap
 
 The factory takes the settings and answers the app: `def create_app(settings=None) -> Bast`.
 
-Fixtures: `bast_settings`, `bast_app`, `client`, `mail`, `jobs`, `storage` and `events`, and the
+Fixtures: `bast_settings`, `bast_app`, `client`, `mail`, `jobs`, `storage`, `bast_cache` and `events`, and the
 overridable `bast_app_factory` (a string). Needs pytest-asyncio (the `testing` extra); set
 `asyncio_mode = auto` in your pytest configuration, or mark the tests yourself.
 
@@ -22,7 +22,10 @@ server database use one app shape per session: the tables are created once per U
 the session's end from the model registry as last configured. Under pytest-xdist (`-n`) each worker
 gets its own database, `<name>_gw0`, `<name>_gw1`, ... (created when missing; not on SQL Server).
 
-`bast_settings` never reads `.env` and queue, mail and storage are in memory or under `tmp_path`. The
+`bast_settings` never reads `.env` and queue, mail, cache and storage are in memory or under `tmp_path`.
+With the `cache` feature every store of `config/cache.py` is a memory store, new for each test, so each test
+starts on an empty cache; the default store is `memory` (set `cache_store` in an overridden `bast_settings`
+to make one of your stores the default). The
 factory must build the app with the settings it is given: one that ignores them would fall back to the
 environment and `.env`, so the plugin refuses it (a pytest.UsageError) before it writes anything. A
 SQLite file passes the guard only under pytest's temporary directory or with `test` in its name.
@@ -32,7 +35,7 @@ import importlib
 import os
 from collections.abc import AsyncIterator, Callable, Iterator
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 import pytest_asyncio
@@ -53,6 +56,9 @@ from bast.testing.database import (
 )
 from bast.testing.factories import reset_all_sequences
 from bast.testing.fakes import JobsFake, MailFake, StorageFake, test_storage_config
+
+if TYPE_CHECKING:
+    from bast.cache.runtime import CacheRuntime
 
 __all__ = ["pytest_addoption"]
 
@@ -151,6 +157,7 @@ def bast_settings(tmp_path: Path, _bast_worker_url: str | None) -> Settings:
         queue_driver="memory",
         mail_mailer="memory",
         realtime_broker="memory",
+        cache_store="memory",
         storage_root=str(tmp_path / "storage"),
         app_url="http://test",
     )
@@ -201,10 +208,20 @@ async def bast_app(
     def load_storage_config(*args: Any, **kwargs: Any) -> dict[str, dict[str, Any]]:
         return test_storage_config(tmp_path, real_load(*args, **kwargs))
 
+    real_cache_load: Callable[..., dict[str, dict[str, Any]] | None] = config.load_cache_config
+
+    def load_cache_config(*args: Any, **kwargs: Any) -> dict[str, dict[str, Any]] | None:
+        stores = real_cache_load(*args, **kwargs)
+        if stores is None:
+            return None
+        return {name: {"driver": "memory"} for name in (*stores, "memory")}  # no Redis, nothing shared between tests
+
     monkeypatch.setattr(config, "load_storage_config", load_storage_config)
+    monkeypatch.setattr(config, "load_cache_config", load_cache_config)
     app = factory(bast_settings)
     if "database" not in app.features:
         yield app  # no database: nothing to create, empty or dispose
+        await _clear_cache()
         return
     engine = app.database.engine
     if engine.url != connection_url(url):
@@ -233,6 +250,17 @@ async def bast_app(
         finally:
             await engine.dispose()
             bast_db.reset()
+            await _clear_cache()
+
+
+async def _clear_cache() -> None:
+    """Empty the app's cache after a test. Belt and braces: each test's app builds new memory stores anyway, so a
+    cache whose hooks were already reset (nothing to clear) is fine."""
+    from bast.hooks import get_hooks
+
+    runtime = get_hooks().cache
+    if runtime is not None:
+        await runtime.clear_all()
 
 
 @pytest_asyncio.fixture
@@ -255,6 +283,18 @@ def jobs(bast_app: Bast) -> JobsFake:
 @pytest.fixture
 def storage(bast_app: Bast) -> StorageFake:
     return StorageFake.for_app(bast_app)
+
+
+@pytest.fixture
+def bast_cache(bast_app: Bast) -> "CacheRuntime":
+    """The app's cache (its stores, all in memory), empty at the start of the test. Use `bast.cache.cache`
+    to read and write it as the app does; this is for looking inside, e.g. `bast_cache.stores`."""
+    from bast.hooks import get_hooks
+
+    runtime = get_hooks().cache
+    if runtime is None:
+        raise pytest.UsageError("bast_cache needs the 'cache' feature in the app")
+    return runtime
 
 
 @pytest.fixture

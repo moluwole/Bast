@@ -43,10 +43,12 @@ storage = ["python-multipart>=0.0.31"]  # the storage feature's multipart upload
 s3 = ["Bast[storage]", "aiobotocore>=3.0"]  # the s3 storage disk (S3, DigitalOcean Spaces, Cloudflare R2, MinIO); aiobotocore pins an exact botocore
 otel = ["opentelemetry-api>=1.46,<2"]  # the observability feature: traces and metrics through the OpenTelemetry API (an SDK is the app's choice)
 mcp = ["mcp>=2.3,<3"]  # the mcp feature: the MCP tool door (the official MCP SDK)
+cache = ["redis>=5.2"]  # CACHE_STORE=redis (the default): the cache feature's Redis store
 rate-limits = ["redis>=5.2"]  # RATE_LIMIT_STORE=redis (the default): the rate_limits feature's Redis store
 realtime = ["redis>=5.2"]  # REALTIME_BROKER=redis (the default): the realtime feature's fan-out across processes
+views = ["jinja2>=3.1.6"]  # the views feature: server-rendered pages, templates, static files and cookie sign-in
 testing = ["httpx>=0.28", "pytest>=8", "pytest-asyncio>=1.0"]  # bast.testing: the TestClient (an in-process httpx client) and the pytest plugin
-all = ["Bast[postgres,sqlite,mysql,auth,jobs,rate-limits,realtime,mailgun,resend,ses,storage,s3,otel,mcp]"]
+all = ["Bast[postgres,sqlite,mysql,auth,jobs,rate-limits,realtime,cache,mailgun,resend,ses,storage,s3,otel,mcp,views]"]
 bench = ["fastapi>=0.115", "celery[redis]>=5.5", "psycopg2-binary>=2.9", "websockets>=15"]  # the benchmark apps (bench/run.sh, bench/ladder); Celery on Redis and sync psycopg2 for the rung 6 twin; a WebSocket client for the realtime rung
 docs = ["zensical>=0.1.5", "mkdocstrings[python]>=1.0", "sybil>=10.2"]  # the docs site (mkdocs.yml); the API reference is read from source
 dev = [
@@ -57,6 +59,7 @@ dev = [
     "httpx>=0.29",
     "pyright>=1.1.414",
     "opentelemetry-sdk>=1.46,<2",  # the observability tests read spans and metrics from the SDK's in-memory exporters
+    "pyyaml>=6.0",  # the `panther docker` tests read the compose.yaml they render
 ]
 
 [project.scripts]
@@ -85,4 +88,5 @@ filterwarnings = [
 markers = [
     "live_mail: sends one real message through a provider sandbox; skipped unless its TEST_* variables are set",
     "s3: needs an S3-compatible server (scripts/test-s3); skipped unless TEST_S3_URL is set",
+    "docker: builds and runs images; skipped unless Docker is available and BAST_DOCKER_TESTS=1",
 ]

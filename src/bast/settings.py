@@ -4,9 +4,9 @@ Real environment variables override `.env`. Every setting is optional: each modu
 
 import json
 import math
-from typing import Annotated, Final, Literal, cast
+from typing import Annotated, Final, Literal, Self, cast
 
-from pydantic import AfterValidator, BeforeValidator, Field, SecretStr
+from pydantic import AfterValidator, BeforeValidator, Field, SecretStr, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from bast._client import parse_trusted
@@ -68,6 +68,10 @@ def _comma_list(value: object) -> object:
 
 CommaList = Annotated[list[str], NoDecode, BeforeValidator(_comma_list)]
 """A list setting that takes a comma-separated string or a JSON list from the environment, or a list."""
+
+
+DEFAULT_CSP: Final = "default-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; object-src 'none'"
+"""The default `Content-Security-Policy` of a page (`VIEWS_CSP`)."""
 
 
 class Settings(BaseSettings):
@@ -153,6 +157,11 @@ class Settings(BaseSettings):
     """Most root fields (aliases and fragments included) in one GraphQL operation; refused before execution."""
     graphql_max_relation_loads: int = 2000
     """Most relation fields one GraphQL request may load; further ones fail with `bad_request`."""
+    graphql_max_connections: int = Field(default=1, ge=1)
+    """Most database connections one GraphQL request holds at once (`GRAPHQL_MAX_CONNECTIONS`): root fields
+    and relation loads past it wait their turn inside the request. At most `database_pool_size` +
+    `database_max_overflow` (refused above it). Keep it below the pool: equal to it, one request can still
+    hold every connection."""
     graphql_ide: Annotated[bool | None, BeforeValidator(_empty_is_unset)] = None
     """Serve GraphiQL at GET /graphql; unset (or empty), it follows `debug`. Read `graphql_ide_enabled`, the
     effective value, rather than this field. Introspection is always on."""
@@ -172,6 +181,12 @@ class Settings(BaseSettings):
     spaces_endpoint: str | None = None
     spaces_path_style: bool = False
     """Put the bucket in the URL path (`SPACES_ENDPOINT` pointing at MinIO without MINIO_DOMAIN) rather than the host name."""
+    spaces_public_endpoint: Annotated[str | None, BeforeValidator(_empty_is_unset)] = None
+    """Where presigned links point, when a browser reaches the storage server differently from the app
+    (`http://localhost:8333` for a server the app reaches as `http://s3:8333`). Unset (or empty), links use `SPACES_ENDPOINT`."""
+    storage_allow_http_endpoint: bool = False
+    """Accept plain-http S3 endpoints to hosts other than this machine, for a storage server in a local
+    Compose network. Honoured only with `DEBUG=true`: set without it, startup refuses (credentials would travel in the clear)."""
     upload_max_bytes: int = 10 * 1024 * 1024
     """The largest file an upload may be (10 MB)."""
     request_max_bytes: int = 1024 * 1024
@@ -204,6 +219,25 @@ class Settings(BaseSettings):
     trusted_proxies: Annotated[str, AfterValidator(_trusted_proxies)] = ""
     """Reverse proxies whose `X-Forwarded-For` is believed (`TRUSTED_PROXIES`): comma-separated addresses or CIDR
     ranges. Empty: the socket peer is the client. Read through `bast._client.parse_trusted`."""
+
+    views_templates_dir: str = "templates"
+    """The app's templates (`VIEWS_TEMPLATES_DIR`, the `views` feature), relative to the working directory at startup."""
+    views_static_dir: str = "static"
+    """The app's static files (`VIEWS_STATIC_DIR`), relative to the working directory at startup; served at `STATIC_URL`."""
+    static_url: str = "/static"
+    """The path static files are served under (`STATIC_URL`): starts with `/`, no trailing `/`."""
+    views_csp: str = DEFAULT_CSP
+    """The `Content-Security-Policy` of every page (`VIEWS_CSP`); it must contain a `frame-ancestors` directive."""
+    views_form_max_bytes: int = Field(default=1_000_000, ge=1)
+    """The largest form body a page route takes (`VIEWS_FORM_MAX_BYTES`); larger is refused with 413."""
+    session_store: Literal["database", "redis"] = "database"
+    """Where cookie sign-in sessions are kept (`SESSION_STORE`): the database, or Redis (`REDIS_URL`)."""
+    session_idle_timeout: int = Field(default=1800, ge=60)
+    """Seconds a signed-in browser session may go unused before it ends (`SESSION_IDLE_TIMEOUT`, 30 minutes)."""
+    session_absolute_timeout: int = Field(default=28800, ge=60)
+    """Seconds after sign-in a browser session ends however it is used (`SESSION_ABSOLUTE_TIMEOUT`, 8 hours)."""
+    sign_in_path: str = "/sign-in"
+    """Where an anonymous visitor is sent when a page's action needs a signed-in user (`SIGN_IN_PATH`)."""
 
     rate_limit_store: Literal["redis", "memory"] = "redis"
     """Where the `rate_limits` feature keeps its counters (`RATE_LIMIT_STORE`): Redis (`REDIS_URL`), shared by every
@@ -242,6 +276,44 @@ class Settings(BaseSettings):
     realtime_recheck_interval: float = Field(default=30, gt=0, allow_inf_nan=False)
     """Seconds between two checks of a connection's credential and membership (`REALTIME_RECHECK_INTERVAL`): the
     longest a revocation Bast is not told about directly takes to close the connection."""
+    cache_store: str = "redis"
+    """The default cache store (`CACHE_STORE`, the `cache` feature): a store named in `config/cache.py`, or (without
+    that file) `redis` (`REDIS_URL`), shared by every process, or `memory`, one process's own (tests, development)."""
+    cache_prefix: str = "bast:cache:"
+    """The prefix of every key the Redis cache store writes (`CACHE_PREFIX`); a store in `config/cache.py` gets
+    this plus its name unless it sets its own `prefix`."""
+    cache_max_value_bytes: int = Field(default=1024 * 1024, ge=1)
+    """The largest value the cache stores, encoded (`CACHE_MAX_VALUE_BYTES`, 1 MiB): a larger one is not cached."""
+    cache_timeout: float = Field(default=0.25, gt=0, allow_inf_nan=False)
+    """Seconds a Redis cache call may take before it counts as a miss (`CACHE_TIMEOUT`)."""
+    cache_lock_timeout: float = Field(default=10, gt=0, allow_inf_nan=False)
+    """Seconds other processes wait for one computing a missing `remember` value before computing it themselves
+    (`CACHE_LOCK_TIMEOUT`)."""
+    cache_memory_max_entries: int = Field(default=10_000, ge=1)
+    """The most entries the memory cache store keeps (`CACHE_MEMORY_MAX_ENTRIES`); past it the least recently used go."""
+
+    @field_validator("storage_allow_http_endpoint")
+    @classmethod
+    def _http_endpoint_only_in_debug(cls, value: bool, info: ValidationInfo) -> bool:
+        # A field error, not a model one: it names this setting, and its input is this value alone (a
+        # model-level error would quote the start of every setting, APP_KEY first). `debug` is declared
+        # above, so it is read already; when it is itself invalid, its own error is reported instead.
+        if value and info.data.get("debug") is False:
+            raise ValueError(
+                "STORAGE_ALLOW_HTTP_ENDPOINT=true is only for development: set DEBUG=true as well, or remove "
+                "STORAGE_ALLOW_HTTP_ENDPOINT (production S3 endpoints must be https)"
+            )
+        return value
+
+    @model_validator(mode="after")
+    def _graphql_connections_within_pool(self) -> Self:
+        pool = self.database_pool_size + self.database_max_overflow
+        if self.graphql_max_connections > pool:
+            raise ValueError(
+                f"GRAPHQL_MAX_CONNECTIONS ({self.graphql_max_connections}) is more than the pool holds "
+                f"(DATABASE_POOL_SIZE + DATABASE_MAX_OVERFLOW = {pool}): one GraphQL request could want more connections than the pool has"
+            )
+        return self
 
     @property
     def graphql_ide_enabled(self) -> bool:

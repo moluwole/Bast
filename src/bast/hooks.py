@@ -16,6 +16,8 @@ hook here:
 - `mail`: the named mailers (`mail`);
 - `storage`: the named disks (`storage`);
 - `rate_limiter`: checks each action call against its limits (`rate_limits`);
+- `views`: the templates, static files and cookie sign-in sessions (`views`);
+- `cache`: the named cache stores, the action-result cache and tag invalidation (`cache`);
 - `routes`: extra routes the app serves outside the action pipeline (no caller steps, no session):
   `storage` mounts its signed-link routes here;
 - `lifespans`: async context managers the app's lifespan enters on startup, in order, and exits on
@@ -34,7 +36,7 @@ The installed hooks are process-wide, like the settings: `install(hooks)` replac
 `get_hooks()` reads them (an empty `Hooks()` until something is installed).
 """
 
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol
@@ -49,11 +51,13 @@ if TYPE_CHECKING:
     from bast._context import Context
     from bast.actions import ActionSpec
     from bast.actors import ActorRef
+    from bast.cache.runtime import CacheRuntime
     from bast.mail.mailers import Mailers
     from bast.middleware import ActionMiddleware, Middleware
     from bast.rate_limits.limiter import Limiter
     from bast.realtime.runtime import Realtime
     from bast.storage.disks import Disks
+    from bast.views.runtime import ViewsRuntime
 
 
 @dataclass(frozen=True)
@@ -158,6 +162,13 @@ class SessionProvider(Protocol):
         shields it). A failure to close is logged, not raised."""
         ...
 
+    async def commit(self, ctx: "Context") -> None:
+        """Commit `ctx`'s transaction now (on its own session or the joined request session alike);
+        its next statement begins the next transaction, which the context's exit commits or rolls
+        back as before. What this committed stays committed if the context later fails. A job's
+        chunked loop commits each chunk with it."""
+        ...
+
     def translate_error(self, exc: BaseException) -> BastError | None:
         """The client error `exc` (escaping an action's context) stands for, if it is a database
         error the caller caused (a constraint violation, a rejected value); else None. The
@@ -186,6 +197,8 @@ class AuditRecord:
     error: str | None = None
     credential: str | None = None
     """The credential the call came through when it is not the actor itself: a personal MCP token's name."""
+    chunks: int | None = None
+    """The chunks a job's `ctx.chunks` loop committed in this attempt; None if it never started one."""
 
 
 class AuditSink(Protocol):
@@ -195,10 +208,16 @@ class AuditSink(Protocol):
 
 
 class JobRuntime(Protocol):
-    """What a running job's context reaches (`Context.progress`); the `jobs` feature provides it."""
+    """What a running job's context reaches (`Context.progress`, `Context.chunks`); the `jobs`
+    feature provides it."""
 
     async def progress(self, done: int, total: int | None, note: str | None) -> None:
         """Record how far the running job has got."""
+        ...
+
+    def chunks[T](self, ctx: "Context", rows: Iterable[T] | AsyncIterable[T], size: int) -> AsyncIterator[list[T]]:
+        """`ctx`'s chunked loop over `rows`, `size` rows a batch, each batch committed when the next is
+        asked for (see `bast.jobs.chunks`). ConfigurationError outside the running job's own context."""
         ...
 
 
@@ -227,6 +246,8 @@ class Hooks:
     storage: "Disks | None" = None
     rate_limiter: "Limiter | None" = None
     realtime: "Realtime | None" = None
+    views: "ViewsRuntime | None" = None
+    cache: "CacheRuntime | None" = None
     routes: tuple["BaseRoute", ...] = ()
     lifespans: tuple[Callable[[], AbstractAsyncContextManager[None]], ...] = ()
     shutdown: tuple[Callable[[], Awaitable[None]], ...] = ()

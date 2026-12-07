@@ -4,8 +4,8 @@ Bast 2 is a first release. Know these before you depend on it. The list is group
 each limit. What Bast does not have at all (sessions, OAuth, GraphQL subscriptions and the
 rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that exist but have an edge.
 
-- Eleven features exist (`observability`, `database`, `auth`, `organizations`, `audit`, `jobs`, `mail`, `storage`, `mcp`, `realtime`, `rate_limits`).
-  Notifications and reports are planned, not built.
+- Fourteen features exist (`observability`, `database`, `auth`, `organizations`, `audit`, `jobs`, `mail`, `storage`,
+  `notifications`, `mcp`, `realtime`, `views`, `rate_limits`, `cache`). Reports are planned, not built.
 - The `mcp` tool door has no approval step (a mutating tool runs straight away), serves tools only (no resources
   or prompts), and has no OAuth sign-in for MCP clients yet: see [MCP](features/mcp.md#not-built-yet) and
   [AI safety](ai-safety.md).
@@ -18,10 +18,12 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
 - GraphQL requests are bounded by depth (10, `GRAPHQL_MAX_DEPTH`), by root fields per operation (20,
   aliases and root fragments included; `GRAPHQL_MAX_ROOT_FIELDS`), by relation loads per request (2000,
   past which relation fields fail with `bad_request`; `GRAPHQL_MAX_RELATION_LOADS`) and by the has-many
-  cap (100 records per parent). Relation fields are loaded in batches (one query per relation per
-  level within a root field), but the relation-load limit still counts relation fields, not queries.
-  There is no finer cost analysis, and a query's root fields still run concurrently, so a wide query
-  can use many connections at once.
+  cap (100 records per parent). Relation fields are loaded in batches (one query per relation per level
+  within a root field), but the relation-load limit still counts relation fields, not queries. There is
+  no finer cost analysis.
+- A GraphQL request holds at most `GRAPHQL_MAX_CONNECTIONS` (1) database connections at once: root fields
+  and relation loads wait their turn, so a wide query cannot take the pool (while the setting stays below
+  the pool size). At the default, its root fields read one after another rather than in parallel.
 - The GraphQL door takes `POST` with a JSON body only, and also multipart (the GraphQL multipart
   request spec) when the `storage` feature is on and an action takes an `Upload`: no `GET` queries, no
   batching, and no subscriptions (live updates come from the [`realtime`](features/realtime.md) WebSocket door). Introspection is always on and cannot be turned off from
@@ -139,7 +141,7 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
   the commit; if Redis is down at that moment the job is lost and the failure is logged. A read-only
   action (`mutates = False`) cannot queue a job that writes (`ConfigurationError`, audited like a
   refused write); it may queue a job that is itself `mutates = False`. Jobs are
-  signed, not encrypted (mail jobs excepted): their inputs sit in Redis as plain JSON, and the status records are not
+  signed, not encrypted (mail jobs and secret inputs excepted, see [secret inputs](features/jobs.md#secret-inputs)): their inputs sit in Redis as plain JSON, and the status records are not
   signed (only the jobs themselves are). Without `APP_KEY` nothing is signed: anyone who can write to Redis can run any job as a system actor with every role, so keep Redis private. A job queued from an event handler runs as the system actor `dispatch` (every role, no organization), not as the user whose action raised the event. `QUEUE_DRIVER=memory` keeps jobs in the process that queued
   them and runs nothing by itself: only `run_pending()` (tests and scripts) runs them. It is not for production, and `panther worker` refuses it. The Redis
   queue needs one Redis or Valkey 7+ server, not a cluster, and the clocks of worker hosts must
@@ -147,6 +149,10 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
   Recurring jobs are queued at most once per fire (see
   [Scheduling](features/scheduling.md#recurring-jobs)); the hosts running `panther scheduler` must
   keep their clocks within two hours of each other.
+- A job's [chunked commits](features/jobs.md#chunked-commits) (`ctx.chunks`) are at least once, not
+  exactly once: the checkpoint is written to Redis after the chunk commits, so a worker that dies in
+  between does that chunk again on the retry. One chunked loop per attempt; the rows must be the same,
+  in the same order, on every attempt; and the time limit still covers the whole attempt.
 - A timeout cancels a job at an `await`. Synchronous work that blocks the event loop is not interrupted
   by it.
 - A crash between the commit and the queue write loses the job, and Bast has no outbox. See
@@ -182,6 +188,11 @@ rest) is on [Not in Bast yet](project/not-yet.md). This page covers things that 
 - With no peer address (a server on a unix socket behind a proxy), every client counts as one address and a
   per-address limit applies site-wide. Connect the proxy over TCP.
 - The Redis key prefix of the rate limiter is fixed (`bast:rl:`): give each app its own Redis database.
+- The cache ([Cache](features/cache.md)) is opt-in. The memory store is one process: entries and invalidations are
+  not shared between workers, so use Redis in production. Automatic invalidation sees ORM writes, not raw SQL. A
+  store that cannot be reached is a miss, and an invalidation it did not take leaves entries until their TTL.
+  Only reads can be cached, and GraphQL runs an action whose result holds records uncached. It has not been
+  tested on Redis Cluster.
 - CORS is built in and closed by default ([how](how-to/cors.md)). The cross-site guard is built in and on
   by default ([how](how-to/csrf.md)). Action middleware cannot use the
   database, does not run for jobs, and cannot change an action's input or result.

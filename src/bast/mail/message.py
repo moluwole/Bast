@@ -136,10 +136,13 @@ class Message:
                 raise ValueError("The field 'attachments' must hold mappings of filename and content")
             fields = cast("Mapping[str, Any]", item)
             content = _text(fields, "content", required=True, where="attachments")
+            raw: bytes | None = None
             try:
                 raw = base64.b64decode(cast(str, content), validate=True)
             except ValueError:  # binascii.Error is one
-                raise ValueError("The field 'content' of an attachment is not valid base64") from None
+                pass
+            if raw is None:  # raised outside the `except`, so the exception has no __context__ (the content)
+                raise ValueError("The field 'content' of an attachment is not valid base64")
             attachments.append(
                 Attachment(
                     filename=cast(str, _text(fields, "filename", required=True, where="attachments")),

@@ -38,8 +38,10 @@ imported. With no features, Bast is a plain action server, with no database and 
 | `jobs` | background jobs, progress, schedules | `REDIS_URL` and `Bast[jobs]`, or `QUEUE_DRIVER=memory` |
 | `mail` | outgoing mail through named mailers | nothing for the console mailer; a from address and credentials to deliver. With `jobs` on too (mail is then sent from the queue): `APP_KEY` (32+ bytes) and `Bast[jobs]`, because queued mail is signed and encrypted with the key |
 | `storage` | files on named disks with expiring links, and files as action input | `APP_KEY` for the local disk; `Bast[storage]` for multipart uploads; `Bast[s3]` (which includes it) for S3-compatible disks |
+| `notifications` | notifications by mail and in an in-app list | `database` and `auth`; a mail notification needs `mail` |
 | `rate_limits` | limits on how often an action may be called, with built-in limits on login, registration and password reset ([details](features/rate-limiting.md)) | `REDIS_URL` and `Bast[rate-limits]`, or `RATE_LIMIT_STORE=memory` |
 | `realtime` | a WebSocket door at `/realtime`: calls through the same pipeline, and pushes to channels ([details](features/realtime.md)) | `REDIS_URL` and `Bast[realtime]`, or `REALTIME_BROKER=memory` (one process only) |
+| `cache` | a cache scoped to the organization, tag invalidation, cached read actions and `ETag`/`304` on REST reads ([details](features/cache.md)) | `REDIS_URL` and `Bast[cache]`, or `CACHE_STORE=memory` |
 | `mcp` | actions marked `tool = True` served to AI agents as tools at `/mcp` ([details](features/mcp.md)); with `auth`, people can create personal tokens for their AI clients ([details](features/mcp-tokens.md)) | `Bast[mcp]`, and an ASGI server that runs the app's lifespan |
 
 Order in the list does not matter. Bast always loads features in dependency order. Each feature's
@@ -193,14 +195,20 @@ On by default. See [Refuse cross-site requests (CSRF)](how-to/csrf.md).
 | `CSRF_PROTECTION` | `true` | Refuse state-changing requests a browser marks as sent from another origin, a sibling subdomain included. `false` installs no guard |
 | `CSRF_TRUSTED_ORIGINS` | empty | Extra origins whose pages may send state-changing requests without credentials, in the forms `CORS_ALLOWED_ORIGINS` takes. A lone `*` is refused |
 
-### Jobs, rate limits, mail, storage and GraphQL
+### Jobs, rate limits, cache, mail, storage and GraphQL
 
 | Setting | Default | Meaning |
 |---|---|---|
 | `QUEUE_DRIVER` | `redis` | `redis` (shared with `panther worker`) or `memory` (this process only) |
-| `REDIS_URL` | none | The Redis server for `QUEUE_DRIVER=redis`, `RATE_LIMIT_STORE=redis` and `REALTIME_BROKER=redis` |
+| `REDIS_URL` | none | The Redis server for `QUEUE_DRIVER=redis`, `RATE_LIMIT_STORE=redis`, `REALTIME_BROKER=redis` and `CACHE_STORE=redis` |
 | `RATE_LIMIT_STORE` | `redis` | With `rate_limits`: `redis` (uses `REDIS_URL`, shared by every process) or `memory` (counts per process) |
 | `REALTIME_BROKER` | `redis` | With `realtime`: `redis` (uses `REDIS_URL`, reaches every process) or `memory` (one process only). The other `REALTIME_*` settings are in the [settings reference](reference/settings.md#realtime) |
+| `CACHE_STORE` | `redis` | With `cache`: `redis` (uses `REDIS_URL`) or `memory` (this process only), or a store named in `config/cache.py` |
+| `CACHE_PREFIX` | `bast:cache:` | With `cache`: the start of every key the Redis store writes |
+| `CACHE_MAX_VALUE_BYTES` | `1048576` | With `cache`: the largest value stored |
+| `CACHE_TIMEOUT` | `0.25` | With `cache`: seconds a Redis call may take before it is a miss |
+| `CACHE_LOCK_TIMEOUT` | `10` | With `cache`: seconds other processes wait for a `remember` value |
+| `CACHE_MEMORY_MAX_ENTRIES` | `10000` | With `cache`: entries a memory store keeps |
 | `RATE_LIMIT_FAIL` | `open` | With `rate_limits`: let calls through (`open`) or refuse them (`closed`) when the store is down |
 | `TRUSTED_PROXIES` | empty | Reverse proxies whose `X-Forwarded-For` is believed when counting by client address |
 | `JOB_STATUS_RETENTION` | `604800` | Seconds a finished job's status can be read (7 days) |
@@ -210,6 +218,8 @@ On by default. See [Refuse cross-site requests (CSRF)](how-to/csrf.md).
 | `MAIL_FROM_ADDRESS` | none | The default from address |
 | `APP_URL` | `http://127.0.0.1:8000` | Where the app is reached; local storage links point here. Its origin is the only one `/mcp` accepts, and one the cross-site guard trusts |
 | `STORAGE_DISK` | `local` | The default disk; see [Storage](features/storage.md) for `STORAGE_ROOT` and the `SPACES_*` settings |
+| `STORAGE_ALLOW_HTTP_ENDPOINT` | `false` | Development only: allow a plain-http S3 endpoint to a host other than this machine, such as `http://s3:8333` in Docker Compose. Needs `DEBUG=true`; with `DEBUG` off the app refuses to start. See [a server in a Compose network](features/storage.md#a-server-in-a-compose-network) |
+| `SPACES_PUBLIC_ENDPOINT` | none | The address S3 links are signed for when a browser reaches the server differently from the app (`http://localhost:8333`). Unset, links use `SPACES_ENDPOINT` |
 | `UPLOAD_MAX_BYTES` | `10485760` | The largest file an upload link may allow (10 MB): the ceiling of `upload_link(max_bytes=...)` |
 | `REQUEST_MAX_BYTES` | `1048576` | The largest request body on any route but an upload route (1 MiB): REST, GraphQL, `/mcp` and any route a module adds. Over it is `413 too_large`, refused on its `Content-Length` before a byte is read, or the moment a streamed body passes it. Must be above zero (checked at startup) |
 | `REQUEST_UPLOAD_MAX_BYTES` | `10485760` | The largest multipart request body on a REST route whose action takes an `Upload`, and the largest multipart GraphQL request (10 MB). A JSON body keeps `REQUEST_MAX_BYTES`, even on those routes. Over it is `413 too_large`; see [Uploads in actions](features/storage.md#uploads-in-actions). Must be at least `REQUEST_MAX_BYTES` (checked at startup) |
@@ -217,6 +227,7 @@ On by default. See [Refuse cross-site requests (CSRF)](how-to/csrf.md).
 | `GRAPHQL_MAX_DEPTH` | `10` | Deepest selection nesting a GraphQL query may have |
 | `GRAPHQL_MAX_ROOT_FIELDS` | `20` | Most root fields (aliases and root fragments included) in one GraphQL operation |
 | `GRAPHQL_MAX_RELATION_LOADS` | `2000` | Most relation fields one GraphQL request may resolve (batching does not change the count) |
+| `GRAPHQL_MAX_CONNECTIONS` | `1` | Most database connections one GraphQL request holds at once; root fields and relation loads past it wait their turn. At most `DATABASE_POOL_SIZE` + `DATABASE_MAX_OVERFLOW`; keep it below, or one request can hold every connection |
 | `GRAPHQL_IDE` | follows `DEBUG` | Serve the GraphiQL page at `GET /graphql`. Unset or empty, it follows `DEBUG`; `true` or `false` overrides it. Queries are never served over `GET` either way |
 
 ### Reading settings in your code
@@ -380,6 +391,7 @@ see, and the fix for each:
 | `'auth' needs: pip install 'Bast[auth]'` | Install the extra it names (each feature names its own) |
 | `'jobs' needs REDIS_URL (or QUEUE_DRIVER=memory)` | Set `REDIS_URL`, or use the memory queue for development |
 | `'rate_limits' needs REDIS_URL (or RATE_LIMIT_STORE=memory)` | Set `REDIS_URL`, or use the memory store for development |
+| `'cache' needs REDIS_URL (or CACHE_STORE=memory)` | Set `REDIS_URL`, or use the memory store for development |
 | `'mail' with 'jobs' needs APP_KEY: queued mail is signed and encrypted with it` | `panther generate:key` |
 | `'mail' with 'jobs' needs an APP_KEY of at least 32 bytes` | `panther generate:key --force` |
 | `'mail' with 'jobs' needs: pip install 'Bast[jobs]'` | Install the extra: queued mail is encrypted with `cryptography` |

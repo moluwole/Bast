@@ -140,7 +140,9 @@ stability promise, and a minor release may change or remove them.
 - **`bast.hooks`** (`Hooks`, `SessionProvider`, `RecordLoader`, `CallerStep`, `AuditSink`, the actor
   resolver, `install`, `get_hooks`). This is how each feature attaches to the kernel (see the
   [architecture overview](index.md#the-shape-of-bast)), its own middleware included (`Hooks.middleware`
-  and `Hooks.action_middleware`). The hooks are process-wide.
+  and `Hooks.action_middleware`). The hooks are process-wide. A session provider of your own must
+  implement every method of `SessionProvider`, including `commit(ctx)`, which commits a context's
+  transaction mid-way (a job's [chunked commits](../features/jobs.md#chunked-commits) call it).
 - **`CallerStep`.** The protocol of a caller step, such as the `auth` and `organizations` ones. Writing
   your own would give you a custom credential scheme, but you would have to install it into the hooks
   yourself, after the features, and match the order and error rules the doors assume. The

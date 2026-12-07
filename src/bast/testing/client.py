@@ -48,6 +48,7 @@ if TYPE_CHECKING:
     from bast.auth.models import User
     from bast.organizations.models import Organization
     from bast.rest import RestRoute
+    from bast.testing.browser import Browser
     from bast.testing.websocket import RealtimeSocket
 
 
@@ -339,6 +340,28 @@ class TestClient:
         if organization is not None and organization.isdigit():
             credential["organization"] = int(organization)
         return credential
+
+    def browser(self) -> "Browser":
+        """A new browser onto the running app's pages (the `views` feature): its own cookies, signed out.
+
+        It uses `https` (so the `__Host-` session cookie is kept), or plain http in `DEBUG` on a localhost
+        `APP_URL` (the development cookies). See `bast.testing.browser`."""
+        root = self._root
+        if root._transport is None:
+            raise RuntimeError("TestClient is not running: use `async with TestClient(app) as client`")
+        if "views" not in self.app.features:
+            raise ConfigurationError("client.browser() needs the 'views' feature: add it to features in config/app.py")
+        import httpx
+
+        from bast.testing.browser import Browser
+        from bast.views.cookies import cookie_names
+
+        names = cookie_names(self.app.settings)
+        netloc = urlsplit(self.base_url).netloc
+        base_url = f"{'https' if names.secure else 'http'}://{netloc}"
+        # Never entered: the transport is the root's, which the root closes.
+        client = httpx.AsyncClient(transport=root._transport, base_url=base_url)
+        return Browser(client, sign_in_path=self.app.settings.sign_in_path, session_cookie=names.session)
 
     @property
     def rest(self) -> "httpx.AsyncClient":

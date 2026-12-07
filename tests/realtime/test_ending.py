@@ -90,7 +90,7 @@ async def test_changing_the_password_closes_the_users_connections_at_once(shop: 
                 "change_password",
                 {"current_password": "password-for-tests", "new_password": "a-fresh-long-passphrase-9"},
             )
-            assert changed.ok, changed
+            changed.ok()
             assert await ws.closed(timeout=3) == CloseCode.REVOKED
             assert (await bystander.ping("p"))["type"] == "pong"
 

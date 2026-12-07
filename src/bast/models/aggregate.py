@@ -197,17 +197,31 @@ class Aggregate[M: "Model"]:
         dialect = dialect_name(ctx.session)
         parts = {o.name: o.expressions(dialect) for o in self._outputs}
         keys = [e for o in self._outputs if o.group for e in parts[o.name]]
-        statement = (
-            select(*(e for o in self._outputs for e in parts[o.name]))
+        # Group in a subquery whose columns are labelled, then order the outer query by those labels: an
+        # ORDER BY that wraps a grouped expression (nulls_last's CASE on extract(...)) is refused by MySQL's
+        # only_full_group_by, which cannot see it depends only on the GROUP BY. Ordering a derived table's
+        # columns is plain SQL on every database.
+        labels: dict[str, list[str]] = {}
+        selected: list[ColumnElement[Any]] = []
+        for output in self._outputs:
+            names = labels.setdefault(output.name, [])
+            for expression in parts[output.name]:
+                names.append(f"c{len(selected)}")
+                selected.append(expression.label(names[-1]))
+        grouped = (
+            select(*selected)
             .select_from(self._query.model.__table__)
             .where(*self._query._scoped_conditions(ctx))  # pyright: ignore[reportPrivateUsage]
         )
         if keys:
-            statement = statement.group_by(*keys)
+            grouped = grouped.group_by(*keys)
+        derived = grouped.subquery("aggregated")
+        statement = select(*derived.c)
         order: list[ColumnElement[Any]] = []
         for output, descending in self._ordering:
-            for expression in parts[output.name]:
-                order.extend(nulls_last(expression.desc() if descending else expression.asc(), dialect))
+            for label in labels[output.name]:
+                column = derived.c[label]
+                order.extend(nulls_last(column.desc() if descending else column.asc(), dialect))
         if order:
             statement = statement.order_by(*order)
         if self._limit is not None:

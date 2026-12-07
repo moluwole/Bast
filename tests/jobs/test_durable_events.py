@@ -389,3 +389,34 @@ async def test_read_only_action_may_raise_an_event_whose_queued_handler_writes(b
     assert await user_exists("found@x.io")
     [entry] = await audit_entries(via="job")
     assert (entry.action, entry.outcome) == ("event.shop.looked_up.save_looked_up", "succeeded")
+
+
+
+# The handler job's inputs are {"payload":{"json":{"label":"..."}}}: 33 bytes plus the label.
+_EVENT_WRAPPING = len('{"payload":{"json":{"label":""}}}')
+
+
+@both_drivers
+async def test_an_event_payload_exactly_at_the_cap_is_queued_whole(build: Build) -> None:
+    await build(job_payload_max_bytes=1024)
+    ada = await make_user("ada@x.io")
+    label = "x" * (1024 - _EVENT_WRAPPING)
+    assert await announce(ada, label) == label
+    [envelope] = await queued()
+    assert envelope.inputs == {"payload": {"json": {"label": label}}}
+
+
+@both_drivers
+async def test_an_event_payload_over_the_cap_fails_the_emitting_action(build: Build) -> None:
+    await build(job_payload_max_bytes=1024)
+    ada = await make_user("ada@x.io")
+    label = "x" * (1025 - _EVENT_WRAPPING)
+    with pytest.raises(ConfigurationError) as raised:
+        await announce(ada, label)
+    message = str(raised.value)
+    assert "1025 bytes" in message and "JOB_PAYLOAD_MAX_BYTES (1024)" in message and label not in message
+    assert await nothing_stored()
+    assert await run_pending(queues=EVENTS) == 0
+    assert shop().runs == []
+    assert [e.outcome for e in await audit_entries(action="announce")] == ["failed"]
+    assert await audit_entries(via="job") == []

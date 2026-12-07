@@ -18,8 +18,8 @@ from bast.actors import ref_of
 from bast.errors import ConfigurationError, InvalidInput
 from bast.jobs import Job, run_pending
 from bast.jobs.drivers.memory import MemoryDriver
+from bast.jobs.job import _envelope, envelope_inputs, queue_as  # pyright: ignore[reportPrivateUsage]
 from bast.jobs.reseal import _checked_inputs  # pyright: ignore[reportPrivateUsage]
-from bast.jobs.job import _envelope, queue_as  # pyright: ignore[reportPrivateUsage]
 from bast.jobs.runtime import JobsRuntime, register_handler, runtime
 from bast.pipeline import run_action
 from bast.storage.disks import Disks
@@ -151,7 +151,8 @@ async def test_saved_spool_dispatches_its_saved_copy(
 async def _queue_stored(job: type[Job], stored: dict[str, Any], org: int | None) -> str:
     spec = spec_for(job)
     validated = spec.input_model.model_validate({"file": stored}, context={"bast_job": True})
-    envelope = _envelope(job, spec, validated, ref_of(SYSTEM, org), 0)
+    full, public = envelope_inputs(spec, validated)
+    envelope = _envelope(job, spec, full, public, ref_of(SYSTEM, org), 0)
     await runtime().enqueue(envelope)
     return envelope.job_id
 

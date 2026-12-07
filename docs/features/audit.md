@@ -111,10 +111,13 @@ is never swallowed, so an action does not quietly go unrecorded.
 
 ### Redacted from the stored inputs
 
-The value becomes `"[redacted]"`; the key stays:
+Bast redacts the inputs before the entry reaches any audit sink, not inside the database sink, so
+the rules below apply to every entry whichever sink receives it. The value becomes `"[redacted]"`;
+the key stays:
 
-- any key whose name contains password, passwd, secret, token, authorization, api key
-  (`api_key`, `api-key`, `apikey`), credential, cookie, private key or session, in any case;
+- any key whose name contains password, passwd, secret, token, authorization, `api_key`
+  (`api-key`, `apikey`), credential, cookie, `private_key` (`private-key`, `privatekey`) or
+  session, in any case;
 - every `field(hidden=True)` of the action's models (its resource, its record parameters, and any
   model whose `input_model()`, or a subclass of it, it takes), whatever the field is called: as an
   argument, inside a model input, or nested in a list, dict, type alias, TypedDict or dataclass.
@@ -133,6 +136,20 @@ The real `register` entry above stored
 
 Secrets written inside free-text values are not redacted.
 
+### Custom audit sinks
+
+The `audit` feature installs a sink that writes to `bast_audit_entries`. You can replace it, or add
+your own, through `bast.hooks`: an `AuditSink` is an object with `async record(entry: AuditRecord)`,
+set as `Hooks.audit`. Bast redacts the entry's `inputs` (both kinds above) before it calls the sink,
+so a custom sink never receives a hidden field or a secret-named key in clear. The database sink
+then only converts the inputs to JSON; it does not redact a second time. The sink gets a redacted
+copy built from plain dicts and lists: a tuple arrives as a list, a mapping subclass as a dict, and
+a structure that contains itself shows as `"[circular]"`.
+
+This holds for every entry Bast builds. If your own code builds an `AuditRecord` and hands it to a
+sink, Bast is not in that path: redact the inputs yourself, by key name and by hidden field, before
+you hand the record to the sink.
+
 ## Advanced use
 
 - **Choose what is audited with `mutates`.** An action that only reads should say `mutates = False`;
@@ -147,9 +164,10 @@ Secrets written inside free-text values are not redacted.
 
 - **The log holds personal data:** actor ids, record ids and the inputs of every write. Restrict who
   can read the table, and decide how long to keep it.
-- **Redaction is by key name.** A secret passed under an ordinary key (`note`, `body`) or inside a
-  free-text string is stored as written. Name secret fields `password`, `token` and so on, or mark
-  them `field(hidden=True)`: that is redacted whether or not the field is read-only.
+- **Redaction is by key name, and happens before any sink.** A secret passed under an ordinary key
+  (`note`, `body`) or inside a free-text string is stored as written. Name secret fields
+  `password`, `token` and so on, or mark them `field(hidden=True)`: that is redacted whether or not
+  the field is read-only.
 - **Errors are class names only.** The `error` column never holds an exception's text, since a message
   can carry anything the action saw.
 - **Entries are not signed or write-once.** Anyone with write access to the database can change them.

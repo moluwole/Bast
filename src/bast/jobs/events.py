@@ -5,6 +5,7 @@ code can queue it (the emit path does), no door serves it.
 """
 
 import logging
+import sys
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -45,6 +46,10 @@ def build_handler_job(
         name = job_name
         policy = "events.handle"
         requires = ("jobs",)
+        payload_max_bytes = sys.maxsize
+        """Not capped again here: `bast.events.deliveries` already held the payload to
+        `JOB_PAYLOAD_MAX_BYTES` when it was emitted, where a refusal rolls the action back. This job is
+        queued after the commit, where a refusal could only be logged and the event lost."""
 
         async def handle(self, ctx: Context, payload: dict[str, Any]) -> None:
             await handler(ctx, await decode_payload(payload))
@@ -66,10 +71,10 @@ async def enqueue_delivery(delivery: Delivery) -> None:
     job = delivery.handler.job
     name, job_id = delivery.handler.job_name, new_job_id()
     try:
-        spec, validated = _prepare(job, {"payload": delivery.payload})
+        spec, _, full, public = _prepare(job, {"payload": delivery.payload})
         ref = delivery.ref
         check_organizations_enabled(ref)
-        await runtime().enqueue(_envelope(job, spec, validated, ref, 0, job_id=job_id))
+        await runtime().enqueue(_envelope(job, spec, full, public, ref, 0, job_id=job_id))
     except Exception as exc:
         logger.error(
             "Could not queue event handler job %s (id %s) on queue %r: %s",

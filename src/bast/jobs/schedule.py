@@ -92,6 +92,8 @@ def _check_entry(entry: Schedule, features: frozenset[str]) -> None:
         entry.parsed
     except ValueError as exc:
         raise _error(entry, f"cron {entry.cron!r} is not valid: {exc}") from None
+    if not entry.parsed.can_fire:
+        raise _error(entry, f"cron {entry.cron!r} can never fire: no month it names has that day of the month")
     try:
         entry.zone
     except (ZoneInfoNotFoundError, ValueError, OSError):

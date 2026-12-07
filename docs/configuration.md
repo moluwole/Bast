@@ -203,12 +203,14 @@ On by default. See [Refuse cross-site requests (CSRF)](how-to/csrf.md).
 | `TRUSTED_PROXIES` | empty | Reverse proxies whose `X-Forwarded-For` is believed when counting by client address |
 | `JOB_STATUS_RETENTION` | `604800` | Seconds a finished job's status can be read (7 days) |
 | `JOB_VISIBILITY_MARGIN` | `30` | Seconds after a job's time limit before it is handed out again (at least 10) |
+| `JOB_PAYLOAD_MAX_BYTES` | `1048576` | Largest a job's inputs may be as JSON (1 MiB, at least 1024); larger is refused at `dispatch` |
 | `MAIL_MAILER` | `console` | The default mailer; see [Mail](features/mail.md) for the `MAIL_*`, `MAILGUN_*`, `RESEND_KEY` and `SES_*` settings |
 | `MAIL_FROM_ADDRESS` | none | The default from address |
 | `APP_URL` | `http://127.0.0.1:8000` | Where the app is reached; local storage links point here. Its origin is the only one `/mcp` accepts, and one the cross-site guard trusts |
 | `STORAGE_DISK` | `local` | The default disk; see [Storage](features/storage.md) for `STORAGE_ROOT` and the `SPACES_*` settings |
 | `UPLOAD_MAX_BYTES` | `10485760` | The largest file an upload link may allow (10 MB): the ceiling of `upload_link(max_bytes=...)` |
-| `REQUEST_UPLOAD_MAX_BYTES` | `10485760` | The largest request body on a REST route whose action takes an `Upload`, JSON or multipart, and the largest multipart GraphQL request (10 MB). Over it is `413 too_large`; see [Uploads in actions](features/storage.md#uploads-in-actions) |
+| `REQUEST_MAX_BYTES` | `1048576` | The largest request body on any route but an upload route (1 MiB): REST, GraphQL, `/mcp` and any route a module adds. Over it is `413 too_large`, refused on its `Content-Length` before a byte is read, or the moment a streamed body passes it. Must be above zero (checked at startup) |
+| `REQUEST_UPLOAD_MAX_BYTES` | `10485760` | The largest multipart request body on a REST route whose action takes an `Upload`, and the largest multipart GraphQL request (10 MB). A JSON body keeps `REQUEST_MAX_BYTES`, even on those routes. Over it is `413 too_large`; see [Uploads in actions](features/storage.md#uploads-in-actions). Must be at least `REQUEST_MAX_BYTES` (checked at startup) |
 | `UPLOAD_REFERENCE_LIFETIME` | `86400` | Seconds an upload reference stays valid (24 hours), from `60` to `604800` (7 days); never shorter than its link's own lifetime |
 | `GRAPHQL_MAX_DEPTH` | `10` | Deepest selection nesting a GraphQL query may have |
 | `GRAPHQL_MAX_ROOT_FIELDS` | `20` | Most root fields (aliases and root fragments included) in one GraphQL operation |

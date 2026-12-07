@@ -198,8 +198,9 @@ If the key leaked, anyone holding it can forge access tokens and jobs. So the ol
 accepted for anything. Whoever saw `APP_KEY` most likely saw the keys beside it in `APP_KEY_PREVIOUS`
 too, so `key:rotate --leaked` drops those as well. It does it all in one step:
 
-1. **Save the old key if mail is queued.** Queued mail is encrypted with the leaked key, and
-   resealing it later (step 5) needs that key once more. If any `mail.send` job is waiting, copy the
+1. **Save the old key if mail or secret inputs are queued.** Queued mail, and the secret inputs of
+   queued jobs, are encrypted with the leaked key, and resealing them later (step 5) needs that key
+   once more. If any `mail.send` job or job with secret inputs is waiting, copy the
    current `APP_KEY` from `.env` somewhere safe first. The command says so and asks before it
    changes anything.
 2. **Replace the key.** This writes a new `APP_KEY` to `.env`, does not keep the old one, removes
@@ -211,7 +212,7 @@ too, so `key:rotate --leaked` drops those as well. It does it all in one step:
     ```
 
     ```text
-    Queued mail was sealed with the current APP_KEY: resealing it later (`panther jobs:reseal`) needs that old key, and this replaces it. If mail is queued, copy the current APP_KEY from .env somewhere safe first.
+    Queued mail and the secret inputs of queued jobs were sealed with the current APP_KEY: resealing them later (`panther jobs:reseal`) needs that old key, and this replaces it. If mail or jobs with secret inputs are queued, copy the current APP_KEY from .env somewhere safe first.
     Replace APP_KEY now? [y/N]: y
     APP_KEY replaced in .env; the old key was not kept.
     Removed 1 previous key from APP_KEY_PREVIOUS.
@@ -242,12 +243,13 @@ too, so `key:rotate --leaked` drops those as well. It does it all in one step:
    and asks you to confirm. Anyone who held the leaked key could have written a job, so Bast does not
    re-sign them in bulk, and [`jobs:retry`](../cli/commands.md#jobsretry) refuses them. Do not script
    `jobs:reseal --yes` over every row of `jobs:failed`: that re-signs, unseen, whatever a forger
-   wrote, the bulk re-sign this flow exists to avoid. A queued mail job also needs the old key you
-   saved in step 1: the command asks for it, hidden, to read the recipients and subject and seal the
-   message again, and never stores it. See [`jobs:reseal`](../cli/commands.md#jobsreseal).
-6. **Delete the parked mail you will not reseal.** A parked `mail.send` job still holds its message,
-   encrypted with the leaked key, so anyone with that key and access to Redis can read it. No command
-   deletes a parked job yet. With the default key prefix, remove it from Redis by hand:
+   wrote, the bulk re-sign this flow exists to avoid. A queued mail job, or a job with secret inputs, also needs the old key you
+   saved in step 1: the command asks for it, hidden, to read a mail job's recipients and subject and seal the
+   message or inputs again, and never stores it. See [`jobs:reseal`](../cli/commands.md#jobsreseal).
+6. **Delete the parked mail or jobs with secret inputs you will not reseal.** A parked `mail.send`
+   job still holds its message, and a parked job with secret inputs still holds them, encrypted with
+   the leaked key, so anyone with that key and access to Redis can read them. No command deletes a
+   parked job yet. With the default key prefix, remove each one from Redis by hand:
 
     ```sh
     redis-cli ZREM bast:jobs:parked JOB_ID

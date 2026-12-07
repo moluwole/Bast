@@ -323,6 +323,17 @@ async def test_inputs_one_byte_over_the_cap_are_refused_outside_a_context(build:
 
 
 @both_drivers
+async def test_the_cap_counts_a_secret_input_as_its_real_text(build: Build) -> None:
+    """A secret is measured revealed (the inputs the job gets), not as its "[redacted]" public copy."""
+    await build(job_payload_max_bytes=1024)
+    secret = "k" * 1100  # the public copy is a few dozen bytes; the real inputs are over the cap
+    with pytest.raises(ConfigurationError, match="JOB_PAYLOAD_MAX_BYTES") as raised:
+        await shop().UsesApiKey.dispatch(api_key=secret, label="x")
+    assert secret not in str(raised.value)
+    assert await nothing_stored()
+
+
+@both_drivers
 async def test_the_cap_counts_utf8_bytes_not_characters(build: Build) -> None:
     await build(job_payload_max_bytes=1024)
     fits = "é" * ((1024 - _WRAPPING) // 2)  # two bytes each in UTF-8

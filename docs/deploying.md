@@ -155,7 +155,7 @@ Worker serving default, mail (concurrency 4)
 - Delivery is at least once: a job whose worker dies is run again. Write jobs that can safely run
   twice.
 - The queue needs one Redis or Valkey 7+ server, not a cluster. Keep it private and give it a
-  password: jobs are signed with `APP_KEY` but not encrypted (queued mail excepted), so their
+  password: jobs are signed with `APP_KEY` but not encrypted (queued mail and [secret inputs](features/jobs.md#secret-inputs) excepted), so their
   inputs sit in it as plain JSON. Without an `APP_KEY` nothing is signed, and anyone who can write
   to Redis can run any job as a system actor with every role. The clocks of worker hosts must
   agree to well within `JOB_VISIBILITY_MARGIN` (30 seconds by default).

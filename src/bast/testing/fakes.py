@@ -185,15 +185,22 @@ class JobsFake:
 
     def assert_queued(self, job: "type[Job] | str", **payload_subset: Any) -> Envelope:
         """The last queued run of `job` whose inputs include every `payload_subset` item;
-        AssertionError listing what is queued otherwise. A job's payload is shown (except a mail job's)."""
+        AssertionError listing what is queued otherwise. A job's payload is shown (except a mail job's).
+
+        A job with secret inputs is matched on the inputs it will run with (its sealed inputs, opened
+        with APP_KEY), so a test can assert on the real value of a secret, as JSON (a `SecretStr` as its
+        text); the listing shows only the public copy, with "[redacted]" in place of each secret."""
         name = _job_name(job)
         if name == _MAIL_JOB and payload_subset:
             raise ValueError("a mail job's payload is sealed: assert on what was sent (MailFake) instead")
-        found = [
-            envelope
-            for envelope in self.queued(name)
-            if all(key in envelope.inputs and envelope.inputs[key] == value for key, value in payload_subset.items())
-        ]
+
+        def matches(envelope: Envelope) -> bool:
+            if not payload_subset:
+                return True
+            inputs = _run_inputs(envelope)
+            return all(key in inputs and inputs[key] == value for key, value in payload_subset.items())
+
+        found = [envelope for envelope in self.queued(name) if matches(envelope)]
         if not found:
             wanted = f" with {payload_subset!r}" if payload_subset else ""
             raise AssertionError(f"Expected {name} to be queued{wanted}; {self._queue_listing()}")
@@ -250,6 +257,19 @@ class JobsFake:
         if not unsettled or not raise_failures:
             return ""
         return f"\nfailed so far:\n{_listing(list(unsettled.values()))}"
+
+
+def _run_inputs(envelope: Envelope) -> dict[str, Any]:
+    """The inputs a queued job runs with: its sealed inputs opened when it has some (its public copy
+    when they do not open: the run would park it), else its inputs."""
+    if envelope.sealed is None:
+        return envelope.inputs
+    from bast.jobs.sealed import unseal
+
+    try:
+        return unseal(envelope.sealed, name=envelope.name, job_id=envelope.job_id)
+    except (ValueError, ConfigurationError):
+        return envelope.inputs
 
 
 # --- storage ---------------------------------------------------------------------------------------

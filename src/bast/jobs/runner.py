@@ -19,8 +19,10 @@ What becomes of a run:
   job that writes, say): audited "failed", parked "failed", not retried: retrying cannot fix
   configuration (ruling R5; `jobs:retry` once it is fixed);
 - the job's policy refuses the actor (PolicyDenied): parked "denied", not retried;
-- its inputs no longer validate (InvalidInput), or a record they name is gone (NotFound): parked
-  "failed", not retried: the same signed inputs would fail the same way;
+- its sealed (secret) inputs do not open (no configured key opens them, or they were sealed for
+  another job), or its inputs no longer validate: parked "failed", error "InvalidInput", and audited
+  "failed", never run and not retried; a record they name is gone (NotFound): parked "failed", not
+  retried: the same signed inputs would fail the same way;
 - it raises a `NotRetryable` error (a mail the provider refused for good): parked "failed" at once,
   whatever retries it has left;
 - any other error, its time limit included (TimeoutError): retried with backoff while it has
@@ -60,6 +62,7 @@ from bast.jobs.drivers import QueueDriver
 from bast.jobs.envelope import REJECTED, Envelope, JobStatus, check_signature, sign
 from bast.jobs.job import Job
 from bast.jobs.runtime import running_job, status_of
+from bast.jobs.sealed import unseal
 from bast.pipeline import record_audit, run_action
 from bast.uploads.resolve import stored_audit_forms
 from bast.uploads.upload import JOB_CONTEXT
@@ -120,9 +123,10 @@ async def run_one(
             await _audit(spec, envelope, "failed", type(exc).__name__)
         return None
     try:
+        inputs = _inputs_of(envelope)
         # The one place besides `run_action(via="job")` that allows an upload's stored form.
-        spec.input_model.model_validate(envelope.inputs, context={JOB_CONTEXT: True})
-    except ValidationError:
+        spec.input_model.model_validate(inputs, context={JOB_CONTEXT: True})
+    except (ValueError, ValidationError):  # sealed inputs that do not open, or inputs that no longer validate
         await _park_audited(driver, spec, envelope, "failed", InvalidInput.__name__)
         return None
 
@@ -130,11 +134,12 @@ async def run_one(
         with running_job(driver, envelope, running) as job:
             await run_action(
                 spec,
-                envelope.inputs,
+                inputs,
                 actor=actor,
                 organization_id=envelope.organization_id,
                 via="job",
                 timeout=envelope.timeout,
+                audited_inputs=None if envelope.sealed is None else envelope.inputs,
             )
     except PolicyDenied as exc:
         await _park(driver, envelope, "denied", type(exc).__name__)
@@ -201,6 +206,19 @@ async def _park_audited(
     so a stale delivery (settled, and audited, by its current holder) adds no second entry."""
     if await _park(driver, envelope, state, error):
         await _audit(spec, envelope, state, error, actor=actor)
+
+
+def _inputs_of(envelope: Envelope) -> dict[str, Any]:
+    """The inputs the job runs with: its sealed inputs opened (APP_KEY, APP_KEY_NEXT, then each
+    APP_KEY_PREVIOUS), or its plain `inputs` when nothing was sealed. ValueError (never quoting the
+    sealed text, a key or a value) when they do not open, no usable APP_KEY to try included."""
+    if envelope.sealed is None:
+        return envelope.inputs
+    try:
+        return unseal(envelope.sealed, name=envelope.name, job_id=envelope.job_id)
+    except ConfigurationError:
+        pass
+    raise ValueError("The job's sealed inputs cannot be opened: no usable APP_KEY")  # with no __context__
 
 
 def _stale(envelope: Envelope) -> None:

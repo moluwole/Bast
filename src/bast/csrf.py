@@ -127,7 +127,7 @@ class CrossSiteGuard:
         self.config = config
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http" or scope["method"] in SAFE_METHODS or self._allowed(scope):
+        if scope["type"] != "http" or scope["method"] in SAFE_METHODS or cross_site_allowed(scope, self.config):
             await self.app(scope, receive, send)
             return
         # Cut each raw value to one character past the cap before joining or decoding it: a huge one costs nothing.
@@ -140,9 +140,6 @@ class CrossSiteGuard:
             _loggable(origin),
         )
         await json_response(error_body("forbidden", REFUSED_MESSAGE), 403)(scope, receive, send)
-
-    def _allowed(self, scope: Scope) -> bool:
-        return cross_site_allowed(scope, self.config)
 
 
 def cross_site_allowed(scope: Scope, config: CsrfConfig) -> bool:

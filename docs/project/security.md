@@ -48,11 +48,14 @@ These behaviours are built in. They are facts about this version, not settings.
   fields an action returns and out of list filters. It is also read-only, so the generated create
   and update refuse it as input, unless you declare it `read_only=False` for a write-only value.
   See [Models](../models.md).
-- **The audit log redacts secrets.** With `audit` on, the stored inputs of an action replace the value
-  of any key whose name contains `password`, `passwd`, `secret`, `token`, `authorization`, `api key`
-  (`api_key`, `api-key`, `apikey`), `credential`, `cookie`, `private key` or `session`
-  (in any case) with `[redacted]`, and do the same for every hidden field of the action's
-  models. Secrets written inside free text are not redacted. See [Audit](../features/audit.md).
+- **The audit log redacts secrets, before any audit sink sees them.** With `audit` on, the inputs
+  of an action, as stored and as passed to a custom audit sink, replace the value of any key whose
+  name contains `password`, `passwd`, `secret`, `token`, `authorization`, `api_key`
+  (`api-key`, `apikey`), `credential`, `cookie`, `private_key` (`private-key`, `privatekey`) or
+  `session` (in any case) with `[redacted]`, and do the same for every hidden field of the action's
+  models.
+- **An app that builds its own audit record must redact its inputs** before handing the record to
+  a sink. Secrets written inside free text are not redacted. See [Audit](../features/audit.md).
 - **Errors from the command line and the database never hold URLs or passwords.** `panther` withholds
   details of database, Redis and settings errors, and replaces a configured URL or password that
   appears in other text with `***`.
@@ -63,8 +66,11 @@ These behaviours are built in. They are facts about this version, not settings.
   the routes that serve them send `X-Content-Type-Options: nosniff` and
   `Cache-Control: private, no-store`. Bast does not write a link or a signature into a log or error.
 - **GraphQL is bounded.** Query depth (10), root fields (20) and relation fields (2000) are limited.
-  `GRAPHQL_MAX_DEPTH`, `GRAPHQL_MAX_ROOT_FIELDS` and `GRAPHQL_MAX_RELATION_LOADS` set them. The GraphiQL page is on when `DEBUG` is on, unless
-  `GRAPHQL_IDE=false`, or when `GRAPHQL_IDE=true`; leave both off in production.
+  `GRAPHQL_MAX_DEPTH`, `GRAPHQL_MAX_ROOT_FIELDS` and `GRAPHQL_MAX_RELATION_LOADS` set them. One request
+  holds at most `GRAPHQL_MAX_CONNECTIONS` (1) database connections at once, so a query with many root
+  fields cannot take the connection pool from other requests (keep `GRAPHQL_MAX_CONNECTIONS` below the
+  pool size). The GraphiQL page is on when `DEBUG` is on, unless `GRAPHQL_IDE=false`, or when
+  `GRAPHQL_IDE=true`; leave both off in production.
 
 ## What Bast leaves to you
 

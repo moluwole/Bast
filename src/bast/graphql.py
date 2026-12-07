@@ -74,7 +74,8 @@ Transport: POST with a JSON body (no GET queries, no batching). With the `storag
 an action taking an `Upload` served, also `multipart/form-data` (the GraphQL multipart request
 spec: `operations`, `map` and the files; each file mapped to at most one path, under `variables.`), capped at `REQUEST_UPLOAD_MAX_BYTES` on its
 `Content-Length` and while it is received (413 `too_large`, before Strawberry reads the body); its
-files are closed when the request ends, whatever the outcome. JSON bodies are not capped. GraphiQL at
+files are closed when the request ends, whatever the outcome. A JSON body is capped at `REQUEST_MAX_BYTES`
+(413 `too_large`, the same way; `bast.body_limit`). GraphiQL at
 GET only when `Settings.graphql_ide_enabled` (`GRAPHQL_IDE`, or `DEBUG` when that is unset);
 introspection is on; queries nested deeper than `Settings.graphql_max_depth`, or selecting more than `Settings.graphql_max_root_fields` root fields
 (aliases and root fragments included), are refused before anything runs (`bad_request`); past
@@ -128,7 +129,7 @@ from starlette.datastructures import UploadFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import ClientDisconnect, Request
 from starlette.responses import Response
-from starlette.types import Message, Receive, Scope, Send
+from starlette.types import Receive, Scope, Send
 from strawberry.asgi import GraphQL
 from strawberry.dataloader import DataLoader
 from strawberry.extensions import AddValidationRules, QueryDepthLimiter
@@ -144,6 +145,7 @@ from bast._context import Actor, open_context
 from bast._lazy import is_model_class, page_class
 from bast._naming import snake_case
 from bast.actions import ActionSpec
+from bast.body_limit import allow_body
 from bast.doors import (
     audit_refused_caller,
     error_details,
@@ -160,13 +162,11 @@ from bast.settings import Settings
 from bast.uploads.multipart import (
     INCOMPLETE_BODY,
     NOT_MULTIPART,
-    check_length,
     media_type,
     not_sent,
     not_upload_field,
     part_content_type,
     part_filename,
-    too_large,
 )
 from bast.uploads.upload import SpooledPart
 
@@ -738,8 +738,13 @@ class _RequestContext:
         self._settings = settings
         self._resolved: dict[bool, Caller | BastError] = {}
         self._resolve_lock = asyncio.Lock()
+        self.slots = asyncio.Semaphore(settings.graphql_max_connections)
+        """A turn to use the database: each root field's work and each relation batch takes one, so a
+        request holds at most `Settings.graphql_max_connections` connections at once, however many root
+        fields run concurrently. Order: `nested_lock`, then a slot, then `_resolve_lock`; nothing waits
+        for `nested_lock` while holding a slot, so turns never wait on each other in a cycle."""
         self.nested_lock = asyncio.Lock()
-        """Relation fields load one at a time, so a request holds at most one extra connection."""
+        """Relation fields load one batch at a time (each batch also takes a slot)."""
         self.relation_loads = 0
         self._relation_loaders: dict[tuple[str, type[Model], str], DataLoader[_Row, Any]] = {}
 
@@ -785,23 +790,6 @@ _NOT_A_FILE: Final = "The multipart request's map names a part that is not a fil
 
 def _is_multipart(request: Request) -> bool:
     return media_type(request.headers.get("content-type", "")).startswith("multipart/")
-
-
-def _capped(receive: Receive, max_bytes: int) -> Receive:
-    """`receive`, raising TooLarge the moment the body it has delivered passes `max_bytes`: the
-    chunk that passes it never reaches the form parser."""
-    seen = 0
-
-    async def capped() -> Message:
-        nonlocal seen
-        message = await receive()
-        if message["type"] == "http.request":
-            seen += len(message.get("body", b""))
-            if seen > max_bytes:
-                raise too_large(max_bytes)
-        return message
-
-    return capped
 
 
 def uploads_served(specs: Iterable[ActionSpec], features: Iterable[str]) -> bool:
@@ -884,12 +872,12 @@ class GraphQLApp(GraphQL[_RequestContext, None]):
         response: Response
         request = Request(scope, receive)
         multipart = self.multipart_uploads_enabled and _is_multipart(request)
-        max_bytes = self._settings.request_upload_max_bytes
-        if multipart:
-            request = Request(scope, _capped(receive, max_bytes))
         try:
             if multipart:
-                check_length(request, max_bytes)  # refused before a byte is read
+                # The app's body cap (`bast.body_limit`): REQUEST_UPLOAD_MAX_BYTES for this request, on its
+                # Content-Length before a byte is read, then counted as it arrives. Anything else keeps
+                # REQUEST_MAX_BYTES.
+                allow_body(scope, self._settings.request_upload_max_bytes)
             response = await self.run(request)
             wait = getattr(request.state, "retry_after", None)
             if wait is not None:
@@ -1307,7 +1295,7 @@ class _Builder:
             from bast.models.persistence import load_related  # a model exists, so the model layer is loaded
 
             try:
-                async with request.nested_lock:
+                async with request.nested_lock, request.slots:  # this order: see `_RequestContext.slots`
                     # The parents' context is closed: read in a new one for the same actor and
                     # organization, so org scoping and policy scopes apply as at the top level.
                     async with open_context(
@@ -1399,14 +1387,15 @@ class _Builder:
             raw = {arg.field: self.plain(kwargs[arg.param]) for arg in args if arg.param in kwargs}
             request = cast(_RequestContext, info.context)
             try:
-                caller = await request.caller(spec)
-                if request.multipart:
-                    raw = _upload_input(spec, raw)
-                http = request.request
-                result = await run_served(
-                    spec, raw, Caller(caller.actor, caller.organization_id), via="graphql", headers=http.headers,
-                    client=http.client.host if http.client else None,
-                )
+                async with request.slots:  # the caller lookup, a refusal's audit entry and the action
+                    caller = await request.caller(spec)
+                    if request.multipart:
+                        raw = _upload_input(spec, raw)
+                    http = request.request
+                    result = await run_served(
+                        spec, raw, Caller(caller.actor, caller.organization_id), via="graphql", headers=http.headers,
+                        client=http.client.host if http.client else None,
+                    )
                 return output.present(result, caller)
             except Exception as exc:
                 raise _as_graphql_error(exc, f"action {spec.name}") from None

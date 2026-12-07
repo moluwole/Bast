@@ -13,6 +13,7 @@ from starlette.datastructures import Headers
 
 from bast._action_chain import ActionCall, run_chain
 from bast._context import ANONYMOUS, Via, caller_lookup
+from bast._redaction import audit_inputs
 from bast.actions import ActionSpec, runs_with
 from bast.errors import BastError, ConfigurationError, InvalidInput, PolicyDenied, Unauthenticated
 from bast.hooks import AuditRecord, Caller, CallerDenied, CallerStep, CredentialRefused, get_hooks
@@ -151,7 +152,7 @@ async def audit_refused_caller(
         action=spec.name,
         via=via,
         record_id=None,
-        inputs={"claimed_organization": headers.get(settings.organization_header)},
+        inputs=audit_inputs({"claimed_organization": headers.get(settings.organization_header)}),
         outcome="denied",
         error=error,
         credential=credential,

@@ -78,6 +78,7 @@ settings in your own code, call `bast.settings.get_settings()`.
 | `GRAPHQL_MAX_DEPTH` | integer | `10` | GraphQL | Deepest selection nesting. Deeper queries are refused before they run |
 | `GRAPHQL_MAX_ROOT_FIELDS` | integer | `20` | GraphQL | Most root fields (aliases and fragments counted) in one operation; a larger operation is refused before it runs, as `bad_request` |
 | `GRAPHQL_MAX_RELATION_LOADS` | integer | `2000` | GraphQL | Most relation fields one request may load. Past it, further ones are `null` with a `bad_request` error |
+| `GRAPHQL_MAX_CONNECTIONS` | integer, at least 1 and at most `DATABASE_POOL_SIZE` + `DATABASE_MAX_OVERFLOW` | `1` | GraphQL | Most database connections one request holds at once. Root fields and relation loads past it wait their turn inside the request; none is refused. A larger value is refused when settings load; keep it below the pool, or one request can hold every connection |
 | `GRAPHQL_IDE` | true or false | none | GraphQL | Serve GraphiQL at `GET /graphql`. No fixed default: unset or empty, it follows `DEBUG`; `true` or `false` overrides it. Introspection is always on |
 
 ## Jobs
@@ -88,6 +89,7 @@ settings in your own code, call `bast.settings.get_settings()`.
 | `REDIS_URL` | secret text | none | `jobs`, `rate_limits` | The Redis (or Valkey) server. Required with `QUEUE_DRIVER=redis`; also used by `rate_limits`. With `rate_limits`, a single Redis or Valkey server, not Cluster |
 | `JOB_STATUS_RETENTION` | integer (seconds) | `604800` | `jobs` | How long a finished job's status is kept (seven days) |
 | `JOB_VISIBILITY_MARGIN` | integer, at least 10 | `30` | `jobs` | Seconds added to a job's time limit before an unsettled job is delivered again |
+| `JOB_PAYLOAD_MAX_BYTES` | integer, at least 1024 | `1048576` | `jobs` | The largest a job's inputs may be, as compact UTF-8 JSON (1 MiB). Larger is a `ConfigurationError` at `dispatch` and `queue_as`, and nothing is queued. A job's own `payload_max_bytes` replaces it ([the size cap](../features/jobs.md#the-size-cap-on-inputs)) |
 
 ## Mail
 

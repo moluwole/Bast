@@ -266,6 +266,10 @@ Bast raises some events of its own. Their names are taken: do not emit an event 
 handlers run for both:
 
 - `member.removed`, raised when an owner or admin [removes a member](organizations.md#members).
+- `bast.auth.credentials_changed`, raised when a user is signed out everywhere or changes their password, and
+  when an API key is revoked or rotated. Its data is `actor_type` (`"user"` or `"api_key"`) and `actor_id`.
+  The `realtime` feature uses it to close that caller's open connections
+  ([Ending connections](realtime.md)).
 - `bast.notifications.created` and `bast.notifications.read`, raised by the `notifications` feature when an
   in-app notification is written and when notifications are marked read
   ([Live updates](notifications.md#live-updates)).

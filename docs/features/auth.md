@@ -154,6 +154,10 @@ running, and for a login with the old password that raced it: tokens are issued 
 user row, and login first checks that the row still has the password it verified. No clock decides, so
 app hosts whose clocks disagree change nothing. Every live refresh token is also revoked, as cleanup.
 
+With the [`realtime` feature](realtime.md), signing out everywhere, changing the password and revoking or
+rotating an API key also close that caller's open WebSocket connections at once, in every process, with close
+code `4441`.
+
 **Upgrading an older project.** A project made before these columns existed gets them from `panther migration:create`: three nullable
 columns, `users.session_generation`, `refresh_tokens.generation` and `refresh_tokens.revoked_reason`. Run
 the migration before deploying the new code: without the columns, Refresh and Logout fail. Existing rows

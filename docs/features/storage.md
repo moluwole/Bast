@@ -800,7 +800,7 @@ raises `PolicyDenied` (a `403` in an action) instead of handing out the whole di
 
 - with no context at all: an event handler (handlers run after the commit, with no context) or a
   bare script;
-- in a context that came through a door (REST, GraphQL) without an organization, such as a
+- in a context that came through a door (REST, GraphQL, WebSocket) without an organization, such as a
   public action or a request with no organization header;
 - in any context acting as the anonymous actor without an organization: `bast.context(actor=ANONYMOUS)`,
   or a job queued anonymously (from a public action, say) with no organization.

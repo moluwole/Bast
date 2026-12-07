@@ -454,6 +454,20 @@ class PlainChain:
     next: "PlainChain | None" = None
 
 
+@pydantic_dataclass
+class PydanticInitOnly:
+    """An `InitVar` is taken by `__init__` and never kept, so it is left out of the dump."""
+
+    region: str
+    token: dataclasses.InitVar[str] = ""
+
+
+@dataclasses.dataclass
+class StdlibInitOnly:
+    region: str
+    token: dataclasses.InitVar[str] = ""
+
+
 class PlainDict(TypedDict):
     region: str
     limit: int
@@ -505,6 +519,8 @@ SHAPES_LOSSY: list[tuple[str, object]] = [
     ("stdlib dataclass field with exclude_if", StdlibExcludeIf),
     ("TypedDict field with exclude=True", DictExcluded),
     ("self-referencing dataclass with a secret", SecretChain),
+    ("pydantic dataclass with an InitVar", PydanticInitOnly),
+    ("stdlib dataclass with an InitVar", StdlibInitOnly),
 ]
 
 

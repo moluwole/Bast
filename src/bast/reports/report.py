@@ -58,8 +58,9 @@ class Report(Action, abstract=True):
     - `series`: None for a table of rows; a `Series` to send the values as series along an axis.
     - `max_rows`: the most rows read (1 to 100000); more, and the first `max_rows` are sent with `truncated` set.
     - `cache_ttl`: seconds a result may be reused (1 to 3600), or None not to cache it. Refused on a report
-      with a parameter that is or holds a secret or excluded field at any depth (in any shape pydantic
-      validates), whose value the cache key cannot hold, or whose type pydantic cannot build yet.
+      with a parameter that is or holds a secret or excluded field (a dataclass `InitVar` included) at any
+      depth (in any shape pydantic validates), whose value the cache key cannot hold, or whose type pydantic
+      cannot build yet.
 
     `query`'s parameters after `ctx` are the report's parameters, with every rule of an action's
     `handle` (a parameter typed as a Model is loaded, org-scoped, and the first one is the record
@@ -271,8 +272,8 @@ def _make_handle(cls: type[Report], query: Callable[..., Any]) -> Callable[..., 
 
 def _lossy_input(spec: ActionSpec) -> tuple[str, str] | None:
     """The first input a cache key could not tell two callers' values apart by, and why: `"lossy"` if its
-    JSON form loses its value (a secret, dumped as asterisks, or a field excluded from dumps, anywhere in
-    it), `"unchecked"` if its type cannot be looked at (pydantic cannot build it yet). None if none.
+    JSON form loses its value (a secret, dumped as asterisks, or a field excluded from dumps or a dataclass
+    `InitVar`, never dumped, anywhere in it), `"unchecked"` if its type cannot be looked at (pydantic cannot build it yet). None if none.
 
     It reads the input model's resolved core schema, the one the doors validate and the key dumps with,
     so every shape a value may take is seen the way pydantic sees it: models, dataclasses, TypedDicts,
@@ -369,7 +370,9 @@ def _verdict(node: object, definitions: Mapping[str, Mapping[str, object]], seen
             schema = cast(Mapping[str, object], current)
             kind = schema.get("type")
             if kind in _FIELD_TYPES and (
-                schema.get("serialization_exclude") is True or schema.get("serialization_exclude_if") is not None
+                schema.get("serialization_exclude") is True
+                or schema.get("serialization_exclude_if") is not None
+                or schema.get("init_only") is True  # a dataclass InitVar: taken by __init__, never dumped
             ):
                 return "lossy"
             if isinstance(kind, str) and _is_secret_schema(schema):

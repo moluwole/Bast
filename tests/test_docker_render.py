@@ -267,6 +267,17 @@ def test_compose_cache_alone_adds_redis_without_worker() -> None:
     assert services["app"]["depends_on"]["redis"]["condition"] == "service_healthy"
 
 
+def test_compose_realtime_alone_adds_redis_without_worker() -> None:
+    # REALTIME_BROKER's default is redis: pushes fan out across the app's processes through it.
+    services = _services("realtime")
+    assert set(services) == {"app", "redis"}
+    environment = services["app"]["environment"]
+    assert environment["REALTIME_BROKER"] == "redis"
+    assert "@redis:6379" in environment["REDIS_URL"]
+    assert "QUEUE_DRIVER" not in environment
+    assert services["app"]["depends_on"]["redis"]["condition"] == "service_healthy"
+
+
 def test_compose_cache_with_config_leaves_the_store_to_it() -> None:
     # config/cache.py names its own stores: CACHE_STORE=redis would name none of them and stop the app.
     services = _services("cache", has_cache_config=True)

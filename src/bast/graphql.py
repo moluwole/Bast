@@ -738,8 +738,13 @@ class _RequestContext:
         self._settings = settings
         self._resolved: dict[bool, Caller | BastError] = {}
         self._resolve_lock = asyncio.Lock()
+        self.slots = asyncio.Semaphore(settings.graphql_max_connections)
+        """A turn to use the database: each root field's work and each relation batch takes one, so a
+        request holds at most `Settings.graphql_max_connections` connections at once, however many root
+        fields run concurrently. Order: `nested_lock`, then a slot, then `_resolve_lock`; nothing waits
+        for `nested_lock` while holding a slot, so turns never wait on each other in a cycle."""
         self.nested_lock = asyncio.Lock()
-        """Relation fields load one at a time, so a request holds at most one extra connection."""
+        """Relation fields load one batch at a time (each batch also takes a slot)."""
         self.relation_loads = 0
         self._relation_loaders: dict[tuple[str, type[Model], str], DataLoader[_Row, Any]] = {}
 
@@ -1290,7 +1295,7 @@ class _Builder:
             from bast.models.persistence import load_related  # a model exists, so the model layer is loaded
 
             try:
-                async with request.nested_lock:
+                async with request.nested_lock, request.slots:  # this order: see `_RequestContext.slots`
                     # The parents' context is closed: read in a new one for the same actor and
                     # organization, so org scoping and policy scopes apply as at the top level.
                     async with open_context(
@@ -1382,14 +1387,15 @@ class _Builder:
             raw = {arg.field: self.plain(kwargs[arg.param]) for arg in args if arg.param in kwargs}
             request = cast(_RequestContext, info.context)
             try:
-                caller = await request.caller(spec)
-                if request.multipart:
-                    raw = _upload_input(spec, raw)
-                http = request.request
-                result = await run_served(
-                    spec, raw, Caller(caller.actor, caller.organization_id), via="graphql", headers=http.headers,
-                    client=http.client.host if http.client else None,
-                )
+                async with request.slots:  # the caller lookup, a refusal's audit entry and the action
+                    caller = await request.caller(spec)
+                    if request.multipart:
+                        raw = _upload_input(spec, raw)
+                    http = request.request
+                    result = await run_served(
+                        spec, raw, Caller(caller.actor, caller.organization_id), via="graphql", headers=http.headers,
+                        client=http.client.host if http.client else None,
+                    )
                 return output.present(result, caller)
             except Exception as exc:
                 raise _as_graphql_error(exc, f"action {spec.name}") from None

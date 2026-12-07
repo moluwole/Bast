@@ -33,8 +33,8 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Self, cast, get
 
 from pydantic import BaseModel, TypeAdapter
 from sqlalchemy import Column, ForeignKey, Index, MetaData, Table, UniqueConstraint
-from sqlalchemy import ColumnElement
-from sqlalchemy.dialects import mssql
+from sqlalchemy import ColumnElement, text
+from sqlalchemy.dialects import mssql, postgresql
 from sqlalchemy.ext.compiler import compiles
 
 from bast._naming import pluralize, snake_case
@@ -56,12 +56,13 @@ from bast.models.fields import (
 )
 
 if TYPE_CHECKING:
+    from bast.cache.declare import Cached
     from bast.models.query import Query
 
 Operation = Literal["list", "get", "create", "update", "delete"]
 OPERATIONS: Final[frozenset[str]] = frozenset({"list", "get", "create", "update", "delete"})
 META_OPTIONS: Final[frozenset[str]] = frozenset(
-    {"table", "global_model", "expose", "tools", "plural", "requires", "excluded_by"}
+    {"table", "global_model", "expose", "tools", "plural", "requires", "excluded_by", "cached"}
 )
 
 
@@ -98,6 +99,8 @@ class ModelInfo:
     requires: tuple[str, ...] = ()
     excluded_by: tuple[str, ...] = ()
     tools: tuple[Operation, ...] = ()
+    cached: "dict[str, Cached]" = dataclass_field(default_factory=lambda: {})
+    """`Meta.cached`: the cache of the generated `list` and `get`, by operation."""
     fields: dict[str, FieldSpec] = dataclass_field(default_factory=lambda: {})
     relations: dict[str, Relation] = dataclass_field(default_factory=lambda: {})
     tenant: bool = False
@@ -321,6 +324,29 @@ class _Meta:
     requires: tuple[str, ...]
     excluded_by: tuple[str, ...]
     tools: tuple[Operation, ...] = ()
+    cached: "dict[str, Cached]" = dataclass_field(default_factory=lambda: {})
+
+
+def _cached_ops(where: str, raw: Any, expose: tuple[Operation, ...]) -> "dict[str, Cached]":
+    """`Meta.cached` as {operation: Cached}: one Cached for every exposed `list` and `get`, or a dict naming them."""
+    from bast.cache.declare import Cached
+
+    if raw is None:
+        return {}
+    if isinstance(raw, Cached):
+        return {op: raw for op in ("list", "get") if op in expose}
+    if not isinstance(raw, dict):
+        raise ConfigurationError(f"{where} must be a Cached, or a dict of 'list'/'get' to a Cached")
+    out: dict[str, Cached] = {}
+    for op, value in cast(dict[object, object], raw).items():
+        if op not in ("list", "get"):
+            raise ConfigurationError(f"{where}: only 'list' and 'get' can be cached (they do not write), not {op!r}")
+        if op not in expose:
+            raise ConfigurationError(f"{where} names {op!r}, which is not exposed: add it to Meta.expose")
+        if not isinstance(value, Cached):
+            raise ConfigurationError(f"{where}[{op!r}] must be a bast.cache.Cached")
+        out[op] = value
+    return out
 
 
 def _feature_names(where: str, value: Any) -> tuple[str, ...]:
@@ -364,7 +390,8 @@ def _parse_meta(cls: type) -> _Meta:
         raise ConfigurationError(f"{cls.__name__}.Meta.table and Meta.plural must be strings")
     requires = _feature_names(f"{cls.__name__}.Meta.requires", options.get("requires", ()))
     excluded_by = _feature_names(f"{cls.__name__}.Meta.excluded_by", options.get("excluded_by", ()))
-    return _Meta(table, plural, global_model, expose, requires, excluded_by, tools)
+    cached = _cached_ops(f"{cls.__name__}.Meta.cached", options.get("cached"), expose)
+    return _Meta(table, plural, global_model, expose, requires, excluded_by, tools, cached)
 
 
 def _declare(cls: type[Model]) -> None:
@@ -522,6 +549,7 @@ def _declare(cls: type[Model]) -> None:
         requires=meta.requires,
         excluded_by=meta.excluded_by,
         tools=meta.tools,
+        cached=meta.cached,
     )
     registry.register(cls)
 
@@ -561,7 +589,8 @@ def build_table(model: type[Model], metadata: MetaData) -> Table:
     """The table of `model` as its features left it (`ModelInfo.apply_features`), in `metadata`.
 
     Foreign keys of belongs-to relations are added by `registry.configure()` once targets resolve.
-    A model may list extra unique column sets in a private `_bast_unique_together` class attribute.
+    A model may list extra unique column sets in a private `_bast_unique_together` class attribute, and extra
+    indexes in a private `_bast_indexes` one (see `_index`).
     Only `organization_id`, when the `organizations` feature that its field requires is off, is left out of a set (a set left empty
     is a `ConfigurationError`); any other column the features leave out fails as an unknown column.
     On SQLite the table is AUTOINCREMENT: without it SQLite hands out a deleted row's id again, and stored
@@ -572,17 +601,19 @@ def build_table(model: type[Model], metadata: MetaData) -> Table:
     drop_organization = (
         organization is not None and organization.requires == "organizations" and "organization_id" not in info.fields
     )
-    declared: tuple[tuple[str, ...], ...] = getattr(model, "_bast_unique_together", ())
-    together = tuple(
-        tuple(name for name in columns if not (drop_organization and name == "organization_id"))
-        for columns in declared
-    )
-    for columns in together:
-        if not columns:
+
+    def kept(columns: tuple[str, ...], attribute: str) -> tuple[str, ...]:
+        left = tuple(name for name in columns if not (drop_organization and name == "organization_id"))
+        if not left:
             raise ConfigurationError(
-                f"{model.__name__}: _bast_unique_together is left empty without the organizations feature "
+                f"{model.__name__}: {attribute} is left empty without the organizations feature "
                 "(it names only organization_id)"
             )
+        return left
+
+    declared: tuple[tuple[str, ...], ...] = getattr(model, "_bast_unique_together", ())
+    together = tuple(kept(columns, "_bast_unique_together") for columns in declared)
+    indexes: tuple[tuple[tuple[str, ...], str | None], ...] = getattr(model, "_bast_indexes", ())
     keyed = {name for columns in together for name in columns}
     keys: list[tuple[str, ...]] = list(together)
     for spec in info.fields.values():
@@ -593,7 +624,41 @@ def build_table(model: type[Model], metadata: MetaData) -> Table:
     )
     for columns in keys:
         _unique_key(table, columns)
+    for columns, null in indexes:
+        _index(table, kept(columns, "_bast_indexes"), null)
     return table
+
+
+MAX_INDEX_NAME: Final = 63
+"""The longest index name PostgreSQL keeps (MySQL allows 64, SQL Server 128)."""
+
+
+def _index(table: Table, names: tuple[str, ...], null: str | None) -> None:
+    """A (non-unique) index of `table` over `names`, declared by a built-in model in `_bast_indexes` as
+    `((columns...), null)`: partial to the rows where the column `null` IS NULL when it is given, else over
+    every row. Named `ix_<table>_<columns>` (plus `_<null>_null` when partial); a name over 63 characters
+    is a ConfigurationError.
+
+    PostgreSQL, SQLite and SQL Server keep only the matching rows. MySQL and MariaDB have no partial
+    indexes and index every row: the same queries use it, it is only larger. The filter is written in the
+    quoting every one of them reads, whatever database a migration is autogenerated against: `"col"` for
+    PostgreSQL and SQLite, `[col]` for SQL Server."""
+    name = f"ix_{table.name}_{'_'.join(names)}" + (f"_{null}_null" if null else "")
+    if len(name) > MAX_INDEX_NAME:
+        raise ConfigurationError(f"{table.name}: the index name {name} is longer than {MAX_INDEX_NAME} characters")
+    columns = [table.c[column] for column in names]
+    if null is None:
+        Index(name, *columns)
+        return
+    null_column = table.c[null]  # an unknown column fails here, as one in `names` does
+    ansi = text(f"{_POSTGRESQL_PREPARER.quote_identifier(null_column.name)} IS NULL")
+    Index(
+        name,
+        *columns,
+        postgresql_where=ansi,
+        sqlite_where=ansi,
+        mssql_where=SqlServerPresent((null_column.name,), present=False),
+    )
 
 
 def _unique_key(table: Table, names: tuple[str, ...]) -> None:
@@ -614,23 +679,27 @@ def _unique_key(table: Table, names: tuple[str, ...]) -> None:
 
 
 class SqlServerPresent(ColumnElement[bool]):
-    """`<col> IS NOT NULL AND ...`, quoted as SQL Server quotes (`[key] IS NOT NULL`) whatever database compiles
-    it: it is only ever read by SQL Server (an index's `mssql_where`), and a migration autogenerated against
-    another database writes it in that database's quoting otherwise (`key` on MySQL), which SQL Server rejects."""
+    """`<col> IS NOT NULL AND ...` (or, with `present=False`, `<col> IS NULL AND ...`), quoted as SQL Server
+    quotes (`[key] IS NOT NULL`) whatever database compiles it: it is only ever read by SQL Server (an index's
+    `mssql_where`), and a migration autogenerated against another database writes it in that database's quoting
+    otherwise (`key` on MySQL), which SQL Server rejects."""
 
     inherit_cache = False  # DDL only: never cached
 
-    def __init__(self, names: tuple[str, ...]) -> None:
+    def __init__(self, names: tuple[str, ...], *, present: bool = True) -> None:
         self.names = names
+        self.present = present
 
 
 @compiles(SqlServerPresent)
 def _sql_server_present(element: SqlServerPresent, compiler: Any, **kw: Any) -> str:
     quote = _MSSQL_PREPARER.quote
-    return " AND ".join(f"{quote(name)} IS NOT NULL" for name in element.names)
+    test = "IS NOT NULL" if element.present else "IS NULL"
+    return " AND ".join(f"{quote(name)} {test}" for name in element.names)
 
 
 _MSSQL_PREPARER: Final = mssql.dialect().identifier_preparer
+_POSTGRESQL_PREPARER: Final = postgresql.dialect().identifier_preparer
 
 
 def _columns(fields: dict[str, FieldSpec], tenant: bool, keyed: set[str]) -> list[Any]:

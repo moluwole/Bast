@@ -92,7 +92,7 @@ def decode_access_claims(token: str) -> tuple[int, int]:
         except jwt.InvalidSignatureError:
             continue  # signed by another key: try the next; any other failure is final
         except jwt.PyJWTError:
-            raise Unauthenticated("Invalid or expired access token") from None
+            break  # refused below, outside the `except`: no __context__ (the error may quote the token's parts)
     if claims is None:
         raise Unauthenticated("Invalid or expired access token")
     sub = claims.get("sub")

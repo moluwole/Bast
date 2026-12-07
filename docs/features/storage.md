@@ -199,7 +199,8 @@ starts.
 | `local` | `url` | where its links point (`APP_URL` by default) |
 | `s3` | `bucket` | required |
 | `s3` | `region` | for example `nyc3`, or `us-east-1` |
-| `s3` | `endpoint` | for a service that is not AWS. It must be `https` (plain `http` only to `localhost`, `127.0.0.1` or `::1`), so credentials never travel in the clear |
+| `s3` | `endpoint` | for a service that is not AWS. It must be `https` (plain `http` only to `localhost`, `127.0.0.1` or `::1`, or to any host with [`STORAGE_ALLOW_HTTP_ENDPOINT`](#a-server-in-a-compose-network) in development), so credentials never travel in the clear |
+| `s3` | `public_endpoint` | the address links are signed for, when whoever follows them reaches the server differently from the app: `http://localhost:8333` for a browser, while the app uses `http://s3:8333`. Used for links only; every other request goes to `endpoint`. Unset, links use `endpoint`. It follows the same https rule |
 | `s3` | `key`, `secret`, `token` | credentials. Give `key` and `secret` together, or neither to use AWS's standard chain (environment, `~/.aws`, instance and container roles, IRSA, SSO). A `SecretStr` works too |
 | `s3` | `profile` | an `~/.aws` profile for the chain |
 | `s3` | `path_style` | `True` puts the bucket in the URL path (MinIO, SeaweedFS). Otherwise a custom `endpoint` gets the bucket as a host name prefix, as Spaces and R2 document |
@@ -764,9 +765,9 @@ the copy. On a local disk, clean the folder up yourself.
 
 ### Cross-site requests
 
-A multipart `POST` is a request a plain HTML form on another site can send. Bast's authentication is
-bearer tokens and API keys only, in headers, with no cookies, so such a form post carries no
-credentials. The cross-site guard, which is on by default, also refuses it with a `403` before the body
+A multipart `POST` is a request a plain HTML form on another site can send. Bast's API
+authentication is bearer tokens and API keys only, in headers (the pages' session cookie is never read
+here), so such a form post carries no credentials. The cross-site guard, which is on by default, also refuses it with a `403` before the body
 is read, as it does any other state-changing request from another site without credentials (see
 [Refuse cross-site requests (CSRF)](../how-to/csrf.md)). No preflight header (such as
 `Apollo-Require-Preflight`) is required.
@@ -935,12 +936,37 @@ uv run --extra dev pytest -q -m s3
 scripts/test-s3 stop
 ```
 
+## A server in a Compose network
+
+An app in Docker Compose reaches an S3 server as `http://s3:8333`, a host on the Compose network, not
+`localhost`. Bast refuses plain `http` to such a host, because credentials and signed links would cross
+a network unencrypted. In development you can allow it:
+
+```sh
+DEBUG=true
+STORAGE_ALLOW_HTTP_ENDPOINT=true
+```
+
+`STORAGE_ALLOW_HTTP_ENDPOINT` applies to every `s3` disk and to the `spaces` disk. It is honoured only
+with `DEBUG=true`: set without it, the app refuses to start (`invalid settings for
+storage_allow_http_endpoint (values withheld)`), so it cannot be left on in production by accident. A
+production endpoint keeps the `https` rule. An `S3Disk` you build in code is held to the same rule: its
+`allow_http` is ignored while `DEBUG` is off.
+
+A browser on your machine cannot resolve `s3`. Give the disk a `public_endpoint` (the settings-only
+`spaces` disk takes `SPACES_PUBLIC_ENDPOINT`) for the address the browser uses, such as
+`http://localhost:8333`. The app signs links for it, and talks to the server at `endpoint`.
+
+`panther docker` sets all of this up. See [Deploy with Docker](../how-to/docker.md#s3-in-the-stack).
+
 ## Security considerations
 
 - **Links are secrets.** A link works for anyone who holds it until it expires, and it sits in access
   logs. Keep lifetimes short and never log or paste one.
 - **Stored files cannot run script on your site.** Downloads are served as attachments unless the
   type is on a short inline allowlist, with `nosniff` and, for local files, a sandboxing CSP.
+- **Plain-http endpoints are for development.** `STORAGE_ALLOW_HTTP_ENDPOINT` needs `DEBUG=true`, and
+  startup refuses it otherwise. Never set it for a server you reach over a real network.
 - **Keep buckets private** ([above](#keeping-a-bucket-private)) and give the disk's credentials only
   the IAM permissions listed.
 - **`APP_KEY` signs local links.** Keep it secret. A planned rotation keeps outstanding links valid; replacing a leaked key does not
@@ -1020,6 +1046,8 @@ scripts/test-s3 stop
 | `SPACES_KEY`, `SPACES_SECRET`, `SPACES_REGION`, `SPACES_BUCKET` | none | the `spaces` disk (`STORAGE_DISK=spaces`, no `config/storage.py`). All four are required |
 | `SPACES_ENDPOINT` | `https://<region>.digitaloceanspaces.com` | the Spaces endpoint, if it is not the usual one |
 | `SPACES_PATH_STYLE` | `false` | put the bucket in the URL path instead of the host name (for MinIO standing in for Spaces, see [Testing against SeaweedFS](#testing-against-seaweedfs)) |
+| `SPACES_PUBLIC_ENDPOINT` | none | the `public_endpoint` of the `spaces` disk: the address its links are signed for. Unset or empty, links use `SPACES_ENDPOINT` |
+| `STORAGE_ALLOW_HTTP_ENDPOINT` | `false` | development only: allow plain-`http` endpoints (`SPACES_ENDPOINT`, `SPACES_PUBLIC_ENDPOINT`, and `endpoint` and `public_endpoint` of every `s3` disk) to hosts other than this machine, such as `http://s3:8333` in a Compose network. Honoured only with `DEBUG=true`: with `DEBUG` off, startup refuses it. Startup logs a warning while a plain-http endpoint is in use |
 | `UPLOAD_MAX_BYTES` | `10485760` | the ceiling of every upload link, on every disk: `upload_link(max_bytes=...)` above it is `ValueError`. Must be above zero (checked at startup) |
 | `REQUEST_UPLOAD_MAX_BYTES` | `10485760` | the largest multipart request body on a REST route whose action takes an `Upload`, and the largest multipart GraphQL request (10 MB); a JSON body keeps `REQUEST_MAX_BYTES`. Must be above zero and at least `REQUEST_MAX_BYTES` (checked at startup) |
 | `UPLOAD_REFERENCE_LIFETIME` | `86400` | seconds an upload reference stays valid (24 hours), from `60` to `604800` (7 days); never shorter than its link's own lifetime (checked at startup) |

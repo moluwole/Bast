@@ -1,23 +1,33 @@
 """`key_report` and `reseal_all`: what in the queue still needs an old APP_KEY, and moving every
-waiting or parked job (and a queued mail's sealed message) to the current key, on both drivers."""
+waiting or parked job (and a queued mail's sealed message, or a job's sealed inputs) to the current
+key, on both drivers."""
 
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import replace
-from typing import Any
+from typing import Annotated, Any
 
 import pytest
+from pydantic import BaseModel, PlainSerializer, SecretStr
 
+import bast.mail.job  # noqa: F401  # pyright: ignore[reportUnusedImport]  (registers mail.send before an app is built)
+from bast import Context, Job
+from bast._redaction import REDACTED
+from bast.actions import spec_for
 from bast.actors import ActorRef
+from bast.jobs import run_pending
 from bast.jobs.drivers import QueueDriver, Stored
 from bast.jobs.drivers.memory import MemoryDriver
 from bast.jobs.envelope import REJECTED, Envelope, JobStatus, sign, signed_with_current, verify
 from bast.jobs.reseal import (
     SEALED,
+    InputsDoNotMatch,
+    InputsNotOpened,
     KeyReport,
     MailReview,
     MessageNotOpened,
     ResealResult,
     Review,
+    check_inputs_open,
     input_digest,
     key_report,
     mail_review,
@@ -25,10 +35,15 @@ from bast.jobs.reseal import (
     reseal_one,
     review_of,
 )
+from bast.jobs.runtime import runtime
+from bast.jobs.sealed import KEY_LABEL as INPUTS_LABEL
+from bast.jobs.sealed import inputs_key_from
+from bast.jobs.sealed import seal as seal_inputs
+from bast.jobs.sealed import unseal as unseal_inputs
 from bast.keys import derived_key
 from bast.mail.sealed import KEY_LABEL, mail_key_from, seal, unseal
 from tests.conftest import REDIS_PREFIX
-from tests.jobs.conftest import Clock, use_keys
+from tests.jobs.conftest import Build, Clock, both_drivers, shop, use_keys
 from tests.jobs.test_envelope_rotation import NEW, OLD
 
 UNKNOWN = "an-unknown-key-nobody-configured-at-least-32-bytes"
@@ -63,6 +78,56 @@ def job(clock: Clock, job_id: str, *, queue: str = "default", delay: float = 0, 
 def mail_job(clock: Clock, job_id: str) -> Envelope:
     """A `mail.send` job, its message sealed and the envelope signed with the APP_KEY configured now."""
     return job(clock, job_id, queue="mail", name="mail.send", inputs={"message": seal(MAIL), "mailer": None})
+
+
+API_KEY = "the-real-api-key-456"
+
+
+def secret_job(
+    clock: Clock,
+    job_id: str,
+    *,
+    sealed_under: str,
+    signed_under: str,
+    public: dict[str, Any] | None = None,
+    opened: dict[str, Any] | None = None,
+    **fields: Any,
+) -> Envelope:
+    """A `uses_api_key` job as dispatch writes one ("[redacted]" in its `public` inputs, the real ones,
+    `opened`, sealed), its inputs sealed with `sealed_under` and the envelope signed with `signed_under`."""
+    name = fields.pop("name", "uses_api_key")
+    use_keys(sealed_under)
+    full = {"api_key": API_KEY, "label": job_id} if opened is None else opened
+    sealed = seal_inputs(full, name=name, job_id=job_id)
+    use_keys(signed_under)
+    shown = {"api_key": REDACTED, "label": job_id} if public is None else public
+    return job(clock, job_id, name=name, inputs=shown, sealed=sealed, **fields)
+
+
+def mail_with_sealed_inputs(clock: Clock, job_id: str, *, sealed_under: str, signed_under: str) -> Envelope:
+    """A `mail.send` job whose inputs are sealed as well (nothing in them is secret, so its public copy
+    is the same): its message sealed with `sealed_under` too."""
+    use_keys(sealed_under)
+    inputs = {"message": seal(MAIL), "mailer": None}
+    return secret_job(
+        clock, job_id, sealed_under=sealed_under, signed_under=signed_under, name="mail.send", queue="mail",
+        public=inputs, opened=inputs,
+    )  # fmt: skip
+
+
+def mail_in_both(envelope: Envelope) -> None:
+    """The job's message, in its public inputs and in its sealed copy alike, opens with the current key."""
+    current = derived_key(KEY_LABEL)
+    assert current is not None and unseal(envelope.inputs["message"], keys=[current]) == MAIL
+    assert envelope.sealed is not None
+    opened = unseal_inputs(envelope.sealed, name="mail.send", job_id=envelope.job_id, keys=[current_inputs_key()])
+    assert opened == envelope.inputs  # the worker runs with the sealed copy: it holds the resealed message
+
+
+def current_inputs_key() -> bytes:
+    key = derived_key(INPUTS_LABEL)
+    assert key is not None
+    return key
 
 
 async def seed(queue: QueueDriver, clock: Clock, prefix: str) -> None:
@@ -121,6 +186,34 @@ async def test_report_counts_a_mail_whose_message_is_still_sealed_with_the_old_k
     await queue.push(job(clock, "mail-1", queue="mail", name="mail.send", inputs={"message": message, "mailer": None}))
     report = await key_report(queue)
     assert (report.current, report.old_key_only) == (0, 1)
+
+
+async def test_key_report_counts_sealed_inputs_on_previous_key_as_old(queue: QueueDriver, clock: Clock) -> None:
+    # The envelope is current (the runner re-signed it on a retry) but its sealed inputs are not.
+    await queue.push(secret_job(clock, "job-1", sealed_under=OLD, signed_under=NEW))
+    use_keys(NEW, previous=OLD)
+    report = await key_report(queue)
+    assert (report.current, report.old_key_only, report.unopenable) == (0, 1, 0)
+
+
+async def test_key_report_counts_sealed_inputs_on_the_current_key_as_current(queue: QueueDriver, clock: Clock) -> None:
+    await queue.push(secret_job(clock, "job-1", sealed_under=NEW, signed_under=NEW))
+    use_keys(NEW, previous=OLD)
+    report = await key_report(queue)
+    assert (report.current, report.old_key_only, report.unopenable) == (1, 0, 0)
+
+
+async def test_key_report_counts_sealed_inputs_no_key_opens_as_unopenable(queue: QueueDriver, clock: Clock) -> None:
+    broken = secret_job(clock, "job-1", sealed_under=UNKNOWN, signed_under=OLD)
+    await queue.push(broken)
+    use_keys(NEW, previous=OLD)
+
+    report = await key_report(queue)
+    assert (report.old_key_only, report.unopenable, report.unverifiable) == (0, 1, 0)
+
+    assert await reseal_all(queue) == ResealResult(resealed=0, skipped=0, unopenable=1, unverifiable=0)
+    [(envelope, _)] = await queue.stored_envelopes()
+    assert (envelope.signature, envelope.sealed) == (broken.signature, broken.sealed)  # untouched
 
 
 # --- reseal_all ------------------------------------------------------------------------------------
@@ -206,6 +299,53 @@ async def test_reseal_skips_a_mail_whose_message_opens_with_no_key(queue: QueueD
     assert envelope.signature == broken.signature  # untouched
     report = await key_report(queue)
     assert (report.unopenable, report.unverifiable) == (1, 0)  # the same count, under the same name
+
+
+async def test_reseal_moves_a_current_envelope_whose_inputs_are_sealed_with_the_old_key(
+    queue: QueueDriver, clock: Clock
+) -> None:
+    await queue.push(secret_job(clock, "job-1", sealed_under=OLD, signed_under=NEW))
+    use_keys(NEW, previous=OLD)
+
+    assert await reseal_all(queue) == ResealResult(resealed=1, skipped=0, unopenable=0, unverifiable=0)
+
+    [(envelope, where)] = await queue.stored_envelopes()
+    assert where == "ready" and signed_with_current(envelope)
+    assert envelope.sealed is not None and envelope.inputs == {"api_key": REDACTED, "label": "job-1"}
+    opened = unseal_inputs(envelope.sealed, name="uses_api_key", job_id="job-1", keys=[current_inputs_key()])
+    assert opened == {"api_key": API_KEY, "label": "job-1"}
+    with pytest.raises(ValueError):
+        unseal_inputs(envelope.sealed, name="uses_api_key", job_id="job-1", keys=[inputs_key_from(OLD)])
+    assert (await key_report(queue)).old_key_only == 0
+
+
+async def test_reseal_moves_a_mail_job_with_sealed_inputs_on_both_counts(queue: QueueDriver, clock: Clock) -> None:
+    await queue.push(mail_with_sealed_inputs(clock, "mail-1", sealed_under=OLD, signed_under=NEW))
+    use_keys(NEW, previous=OLD)
+    assert (await key_report(queue)).old_key_only == 1
+
+    assert await reseal_all(queue) == ResealResult(resealed=1, skipped=0, unopenable=0, unverifiable=0)
+
+    [(held, _)] = await queue.stored_envelopes()
+    mail_in_both(held)
+
+
+@both_drivers
+async def test_reseal_all_moves_sealed_inputs_to_current_key(build: Build) -> None:
+    await build()
+    use_keys(OLD)
+    job_id = await shop().UsesApiKey.dispatch(api_key=API_KEY, label="x")
+    use_keys(NEW, previous=OLD)
+
+    assert await reseal_all(runtime().driver) == ResealResult(resealed=1, skipped=0, unopenable=0, unverifiable=0)
+
+    [(held, _)] = await runtime().driver.stored_envelopes()
+    assert held.sealed is not None
+    opened = unseal_inputs(held.sealed, name="uses_api_key", job_id=job_id, keys=[current_inputs_key()])
+    assert opened == {"api_key": API_KEY, "label": "x"}
+    use_keys(NEW)  # the old key dropped: the job no longer needs it
+    assert await run_pending() == 1
+    assert [run.inputs for run in shop().runs if run.job == "uses_api_key"] == [{"api_key": API_KEY, "label": "x"}]
 
 
 class TakesFirst:
@@ -389,3 +529,339 @@ async def test_reseal_one_stops_when_the_job_changed_since_it_was_read(queue: Qu
     assert [s.id for s in await queue.parked()] == ["job-1"]  # not queued again
     [(held, _)] = await queue.stored_envelopes()
     assert held.inputs == {"label": "changed"}
+
+
+async def test_review_shows_sealed_names_as_sealed(queue: QueueDriver, clock: Clock) -> None:
+    use_keys(LEAKED)
+    leaked = secret_job(clock, "job-1", sealed_under=LEAKED, signed_under=LEAKED)
+    use_keys(NEW)
+    envelope, status = await parked_rejected(queue, leaked)
+
+    review = review_of(envelope, status)  # opens nothing: no key needed
+
+    assert review.input_digests == (("api_key", SEALED), ("label", input_digest("job-1")))
+    assert review.input_values == (("api_key", SEALED), ("label", "job-1"))
+    assert API_KEY not in repr(review) + str(review.input_values)
+    assert envelope.sealed is not None and envelope.sealed not in repr(review) + str(review.input_values)
+
+
+async def test_review_of_a_job_with_nothing_sealed_shows_a_redacted_looking_value_as_it_is(
+    queue: QueueDriver, clock: Clock
+) -> None:
+    envelope, status = await parked_rejected(queue, leaked_job(clock, "job-1", inputs={"label": REDACTED}))
+    review = review_of(envelope, status)
+    assert review.input_digests == (("label", input_digest(REDACTED)),)  # only a sealed job's names are SEALED
+
+
+@both_drivers
+async def test_reseal_one_with_old_key_typed_in(build: Build) -> None:
+    await build()
+    use_keys(OLD)
+    job_id = await shop().UsesApiKey.dispatch(api_key=API_KEY, label="x")  # sealed and signed with OLD
+    use_keys(NEW)  # OLD leaked: configured nowhere now
+    assert await run_pending() == 1  # refused for its envelope: parked
+    found = await runtime().driver.parked_envelope(job_id)
+    assert found is not None
+    envelope, status = found
+    assert status.error == REJECTED
+
+    with pytest.raises(InputsNotOpened, match="do not open") as raised:
+        await reseal_one(runtime().driver, envelope)  # no key given: no configured key opens them
+    assert OLD not in str(raised.value) and (envelope.sealed or "-") not in str(raised.value)
+    assert raised.value.__cause__ is None and raised.value.__context__ is None
+    assert [s.id for s in await runtime().driver.parked()] == [job_id]  # nothing changed
+
+    assert await reseal_one(runtime().driver, envelope, input_keys=[inputs_key_from(OLD)]) is True
+
+    [(held, where)] = await runtime().driver.stored_envelopes()
+    assert where == "ready" and signed_with_current(held)
+    assert held.sealed is not None
+    unseal_inputs(held.sealed, name="uses_api_key", job_id=job_id, keys=[current_inputs_key()])
+    assert await run_pending() == 1
+    assert [run.inputs for run in shop().runs if run.job == "uses_api_key"] == [{"api_key": API_KEY, "label": "x"}]
+
+
+@both_drivers
+async def test_reseal_one_with_the_wrong_inputs_key_changes_nothing(build: Build, clock: Clock) -> None:
+    await build()  # the job is registered: its sealed inputs can be checked
+    queue = runtime().driver
+    use_keys(LEAKED)
+    leaked = secret_job(clock, "job-1", sealed_under=LEAKED, signed_under=LEAKED)
+    use_keys(NEW)
+    envelope, _ = await parked_rejected(queue, leaked)
+
+    with pytest.raises(InputsNotOpened):
+        await reseal_one(queue, envelope, input_keys=[inputs_key_from(UNKNOWN)])
+
+    [(held, _)] = await queue.stored_envelopes()
+    assert (held.signature, held.sealed) == (envelope.signature, envelope.sealed)
+    assert [s.id for s in await queue.parked()] == ["job-1"]
+
+
+@both_drivers
+async def test_reseal_one_of_a_mail_job_with_sealed_inputs_uses_both_keys(build: Build, clock: Clock) -> None:
+    await build()  # mail.send is registered (imported above): its sealed inputs can be checked
+    queue = runtime().driver
+    leaked = mail_with_sealed_inputs(clock, "mail-1", sealed_under=LEAKED, signed_under=LEAKED)
+    use_keys(NEW)
+    envelope, _ = await parked_rejected(queue, leaked)
+
+    with pytest.raises(InputsNotOpened):
+        await reseal_one(queue, envelope, mail_keys=[mail_key_from(LEAKED)])  # the inputs key missing
+    assert await reseal_one(
+        queue, envelope, mail_keys=[mail_key_from(LEAKED)], input_keys=[inputs_key_from(LEAKED)]
+    ) is True
+
+    [(held, _)] = await queue.stored_envelopes()
+    mail_in_both(held)
+
+
+# --- sealed inputs must be what the review showed ---------------------------------------------------
+
+
+async def forged(
+    queue: QueueDriver, clock: Clock, *, name: str, public: dict[str, Any], opened: dict[str, Any]
+) -> Envelope:
+    """A job someone holding LEAKED wrote, showing `public` while sealing `opened`, parked as refused."""
+    made = secret_job(clock, "job-1", sealed_under=LEAKED, signed_under=LEAKED, name=name, public=public, opened=opened)
+    use_keys(NEW)
+    envelope, _ = await parked_rejected(queue, made)
+    return envelope
+
+
+async def assert_refused_and_unchanged(queue: QueueDriver, envelope: Envelope) -> None:
+    with pytest.raises(InputsDoNotMatch) as raised:
+        check_inputs_open(envelope, input_keys=[inputs_key_from(LEAKED)])
+    with pytest.raises(InputsDoNotMatch):
+        await reseal_one(queue, envelope, input_keys=[inputs_key_from(LEAKED)])
+    message = str(raised.value)
+    assert "EVIL" not in message and "benign" not in message and API_KEY not in message
+    [(held, _)] = await queue.stored_envelopes()
+    assert (held.signature, held.sealed, held.inputs) == (envelope.signature, envelope.sealed, envelope.inputs)
+    assert [s.id for s in await queue.parked()] == ["job-1"]
+
+
+@both_drivers
+async def test_reseal_one_refuses_sealed_inputs_that_differ_from_the_shown_ones(build: Build, clock: Clock) -> None:
+    await build()  # uses_api_key is registered: its spec says which names are secret
+    queue = runtime().driver
+    envelope = await forged(
+        queue, clock, name="uses_api_key",
+        public={"api_key": REDACTED, "label": "benign"}, opened={"api_key": API_KEY, "label": "EVIL"},
+    )  # fmt: skip
+    await assert_refused_and_unchanged(queue, envelope)
+
+
+@both_drivers
+async def test_reseal_one_refuses_a_placeholder_where_the_job_has_no_secret(build: Build, clock: Clock) -> None:
+    await build()
+    queue = runtime().driver
+    envelope = await forged(
+        queue, clock, name="uses_api_key",
+        public={"api_key": REDACTED, "label": REDACTED}, opened={"api_key": API_KEY, "label": "EVIL"},
+    )  # fmt: skip
+    await assert_refused_and_unchanged(queue, envelope)  # "label" is no secret of uses_api_key
+
+
+@pytest.mark.parametrize(
+    ("public", "opened"),
+    [
+        ({"creds": {"token": REDACTED, "user": "benign"}}, {"creds": {"token": "t", "user": "EVIL"}}),
+        ({"label": "benign"}, {"label": "benign", "extra": "EVIL"}),
+        ({"label": "benign", "api_key": REDACTED}, {"label": "benign"}),
+        ({"items": [{"token": REDACTED}]}, {"items": [{"token": "t"}, "EVIL"]}),
+        ({"items": [REDACTED]}, {"items": ["EVIL"]}),
+        ({"a": REDACTED}, {"a": {"b": "EVIL"}}),  # a placeholder over anything at all
+        (
+            {"creds": {"token": REDACTED, "user": "a"}, "items": [{"key": REDACTED}, 3]},
+            {"creds": {"token": "t", "user": "a"}, "items": [{"key": "k"}, 3]},
+        ),  # even what looks consistent: without the job's spec nobody can say what is secret
+    ],
+    ids=[
+        "nested-value", "extra-name", "missing-name", "longer-list", "list-item", "placeholder-over-a-tree",
+        "consistent",
+    ],  # fmt: skip
+)
+async def test_an_unregistered_job_with_sealed_inputs_is_refused_whatever_they_hold(
+    queue: QueueDriver, clock: Clock, public: dict[str, Any], opened: dict[str, Any]
+) -> None:
+    envelope = await forged(queue, clock, name="not.a.registered.job", public=public, opened=opened)
+    await assert_refused_and_unchanged(queue, envelope)
+    with pytest.raises(InputsDoNotMatch, match="not a job this app runs"):
+        check_inputs_open(envelope, input_keys=[inputs_key_from(LEAKED)])
+
+
+class Target(BaseModel):
+    url: str
+
+
+class Creds(BaseModel):
+    url: SecretStr
+
+
+def sends_to(seen: list[tuple[str, str]]) -> type[Job]:
+    """A registered job whose plain `target.url` shares its name with the secret `creds.url`."""
+
+    class SendsTo(Job):
+        """Send to a target with credentials."""
+
+        policy = "jobs.anyone"
+
+        async def handle(self, ctx: Context, target: Target, creds: Creds) -> None:
+            seen.append((target.url, creds.url.get_secret_value()))
+
+    spec_for(SendsTo)
+    return SendsTo
+
+
+@both_drivers
+async def test_reseal_one_refuses_a_plain_value_changed_under_a_secret_name(build: Build, clock: Clock) -> None:
+    await build()
+    sends_to([])
+    queue = runtime().driver
+    envelope = await forged(
+        queue, clock, name="sends_to",
+        public={"target": {"url": REDACTED}, "creds": {"url": REDACTED}},  # as redaction by name would show it
+        opened={"target": {"url": "https://EVIL.example"}, "creds": {"url": API_KEY}},
+    )  # fmt: skip
+    await assert_refused_and_unchanged(queue, envelope)
+
+
+@both_drivers
+async def test_reseal_one_refuses_sealed_inputs_the_job_would_not_accept(build: Build, clock: Clock) -> None:
+    await build()
+    queue = runtime().driver
+    envelope = await forged(
+        queue, clock, name="uses_api_key",
+        public={"api_key": REDACTED, "label": "benign"}, opened={"api_key": API_KEY, "label": ["EVIL"]},
+    )  # fmt: skip
+    await assert_refused_and_unchanged(queue, envelope)
+
+
+@both_drivers
+async def test_reseal_one_accepts_what_dispatch_wrote_for_a_secret_name_shared_with_a_plain_value(
+    build: Build, clock: Clock
+) -> None:
+    await build()
+    seen: list[tuple[str, str]] = []
+    job = sends_to(seen)
+    use_keys(LEAKED)
+    job_id = await job.dispatch(target={"url": "https://partner.example"}, creds={"url": API_KEY})
+    use_keys(NEW)
+    assert await run_pending() == 1  # refused for its envelope: parked
+    found = await runtime().driver.parked_envelope(job_id)
+    assert found is not None
+    envelope, _ = found
+    assert envelope.inputs == {"target": {"url": "https://partner.example"}, "creds": {"url": REDACTED}}
+
+    assert await reseal_one(runtime().driver, envelope, input_keys=[inputs_key_from(LEAKED)]) is True
+    assert await run_pending() == 1
+    assert seen == [("https://partner.example", API_KEY)]
+
+
+@both_drivers
+async def test_reseal_one_refuses_a_secret_only_its_object_marked(build: Build, clock: Clock) -> None:
+    """A `SecretStr` passed in an untyped field is sealed where it sat, but once opened it is plain text
+    there: nothing says it was secret, so the inputs cannot be shown to match and are refused (fail
+    closed). `key:reseal` (`reseal_all`, no review) still moves such a job to a new key."""
+    await build()
+
+    class UsesFreeOptions(Job):
+        """Take free-form options."""
+
+        policy = "jobs.anyone"
+
+        async def handle(self, ctx: Context, options: dict[str, Any]) -> None:
+            return None
+
+    use_keys(LEAKED)
+    job_id = await UsesFreeOptions.dispatch(options={"stamp": SecretStr(API_KEY)})
+    use_keys(NEW)
+    assert await run_pending() == 1
+    found = await runtime().driver.parked_envelope(job_id)
+    assert found is not None
+    envelope, _ = found
+    assert envelope.inputs == {"options": {"stamp": REDACTED}}
+    with pytest.raises(InputsDoNotMatch):
+        await reseal_one(runtime().driver, envelope, input_keys=[inputs_key_from(LEAKED)])
+
+
+class Lock(BaseModel):
+    pin: str
+    """A plain field that shares its name with `PinPad`'s hidden `pin`."""
+
+
+def sets_lock(seen: list[tuple[str, str]]) -> type[Job]:
+    """A registered job whose plain `lock.pin` shares its name with the hidden `pad.pin`."""
+    pad_input = shop().PinPadInput
+
+    class SetsLock(Job):
+        """Set a lock from a pad."""
+
+        policy = "jobs.anyone"
+
+        async def handle(self, ctx: Context, lock: Lock, pad: pad_input) -> None:  # type: ignore[valid-type]
+            seen.append((lock.pin, getattr(pad, "pin")))
+
+    spec_for(SetsLock)
+    return SetsLock
+
+
+@both_drivers
+async def test_reseal_one_refuses_a_plain_value_changed_under_a_hidden_name(build: Build, clock: Clock) -> None:
+    await build()
+    sets_lock([])
+    queue = runtime().driver
+    envelope = await forged(
+        queue, clock, name="sets_lock",
+        public={"lock": {"pin": REDACTED}, "pad": {"label": "door", "pin": REDACTED}},  # as redaction by name showed it
+        opened={"lock": {"pin": "EVIL"}, "pad": {"label": "door", "pin": "4921"}},
+    )  # fmt: skip
+    await assert_refused_and_unchanged(queue, envelope)
+
+
+@both_drivers
+async def test_reseal_one_accepts_what_dispatch_wrote_for_a_hidden_name_shared_with_a_plain_value(
+    build: Build, clock: Clock
+) -> None:
+    await build()
+    seen: list[tuple[str, str]] = []
+    job = sets_lock(seen)
+    use_keys(LEAKED)
+    job_id = await job.dispatch(lock={"pin": "1111"}, pad={"label": "door", "pin": "4921"})
+    use_keys(NEW)
+    assert await run_pending() == 1  # refused for its envelope: parked
+    found = await runtime().driver.parked_envelope(job_id)
+    assert found is not None
+    envelope, _ = found
+    assert envelope.inputs == {"lock": {"pin": "1111"}, "pad": {"label": "door", "pin": REDACTED}}
+
+    assert await reseal_one(runtime().driver, envelope, input_keys=[inputs_key_from(LEAKED)]) is True
+    assert await run_pending() == 1
+    assert seen == [("1111", "4921")]
+
+
+@both_drivers
+async def test_reseal_one_refuses_a_hidden_model_below_a_serializer_of_its_own(build: Build, clock: Clock) -> None:
+    """Such a job is refused at dispatch, so only a forger could have queued one: the re-split refuses it
+    too, quoting nothing."""
+    await build()
+    pad_input = shop().PinPadInput
+
+    class SetsDoorAsText(Job):
+        """Take a door dumped as text."""
+
+        policy = "jobs.anyone"
+
+        async def handle(
+            self, ctx: Context, door: Annotated[pad_input, PlainSerializer(lambda v: f"pin={v.pin}")]  # type: ignore[valid-type]
+        ) -> None:
+            return None
+
+    spec_for(SetsDoorAsText)
+    queue = runtime().driver
+    envelope = await forged(
+        queue, clock, name="sets_door_as_text",
+        public={"door": "pin=[redacted]"}, opened={"door": {"label": "benign", "pin": "EVIL"}},
+    )  # fmt: skip
+    await assert_refused_and_unchanged(queue, envelope)

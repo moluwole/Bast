@@ -1,0 +1,10 @@
+"""The $title page. Registered when the app starts (the `views` package is in `modules`)."""
+
+from bast.views import Page, Rendered, page
+
+
+@page("$path")
+async def $snake_name(page: Page) -> Rendered:
+    """Show templates/$snake_name.html. Read data with `await page.run("an_action", ...)`: it runs the
+    action as the signed-in user, through its policy, as every other door does."""
+    return await page.render("$snake_name.html", title="$title")

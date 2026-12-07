@@ -66,8 +66,11 @@ These behaviours are built in. They are facts about this version, not settings.
   the routes that serve them send `X-Content-Type-Options: nosniff` and
   `Cache-Control: private, no-store`. Bast does not write a link or a signature into a log or error.
 - **GraphQL is bounded.** Query depth (10), root fields (20) and relation fields (2000) are limited.
-  `GRAPHQL_MAX_DEPTH`, `GRAPHQL_MAX_ROOT_FIELDS` and `GRAPHQL_MAX_RELATION_LOADS` set them. The GraphiQL page is on when `DEBUG` is on, unless
-  `GRAPHQL_IDE=false`, or when `GRAPHQL_IDE=true`; leave both off in production.
+  `GRAPHQL_MAX_DEPTH`, `GRAPHQL_MAX_ROOT_FIELDS` and `GRAPHQL_MAX_RELATION_LOADS` set them. One request
+  holds at most `GRAPHQL_MAX_CONNECTIONS` (1) database connections at once, so a query with many root
+  fields cannot take the connection pool from other requests (keep `GRAPHQL_MAX_CONNECTIONS` below the
+  pool size). The GraphiQL page is on when `DEBUG` is on, unless `GRAPHQL_IDE=false`, or when
+  `GRAPHQL_IDE=true`; leave both off in production.
 
 ## What Bast leaves to you
 
@@ -79,7 +82,7 @@ These behaviours are built in. They are facts about this version, not settings.
 - **Which origins may call the API from a browser.** CORS is closed until you set `CORS_ALLOWED_ORIGINS`.
   Name exact origins; `*` allows every origin. [Call Bast from a browser](../how-to/cors.md).
 - **Redis.** Keep it private and password-protected. Jobs are signed, not encrypted (mail jobs
-  excepted): their inputs sit in it as plain JSON. Without an `APP_KEY`, nothing is signed, and anyone who
+  and [secret inputs](../features/jobs.md#secret-inputs) excepted): their inputs sit in it as plain JSON. Without an `APP_KEY`, nothing is signed, and anyone who
   can write to Redis can run any job as a system actor with every role.
 - **Introspection.** GraphQL introspection is always on: treat your schema as public.
 - **Logs.** Tracebacks can hold details of your environment, and access logs record storage links.

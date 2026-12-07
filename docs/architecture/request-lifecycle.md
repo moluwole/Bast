@@ -124,6 +124,13 @@ reads the organization header:
 - **No credentials:** `401`, because you cannot act in an organization anonymously.
 - A header that is not an integer, or sent twice, is `422`.
 
+**A deferred check is never lost.** The fold remembers every user a step left unchecked, with the
+token's session generation, and once every step has run it checks the account of any whose check it
+did not see pass. A caller step installed between `auth` and `organizations` (or among the steps another
+step runs itself, as the MCP door's personal-token step does) that rebuilds the caller and drops the
+pending user therefore cannot let a deactivated or signed-out user through: the request is still
+`401`. With the built-in steps the organization step's check is seen, so this costs no query.
+
 **Which error wins.** The order is fixed, and a test pins it: a bad or expired token, or a user who
 is gone or inactive, is `401` before the organization header is even looked at. Then a malformed
 header is `422`. Then a non-member is `403`. Run against a small SQLite app with `database`, `auth` and `organizations` on, a bad token with a

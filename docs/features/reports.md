@@ -321,14 +321,18 @@ What you accept by turning it on:
 - **It lives in the process, in memory.** Each worker has its own, and a restart empties it. Bast's hooks
   are process-wide, so one app per process is the supported setup, and the report cache follows the same
   rule: two apps built in one process (as tests do) share it.
-- **Its size is bounded in cells.** An answer counts rows x columns (a series counts labels x series,
-  plus the labels). The cache holds at most 1,000,000 cells in all and at most 1024 answers. An answer of
-  more than 80,000 cells (20,000 rows of four columns, say) is returned but never kept, so one large export
-  cannot push every dashboard out. Past either bound, the least recently used answers go, and expired ones
-  are dropped as new ones are stored.
-- **What that costs in memory depends on the values.** Measured, a cell of short text or a number takes
-  about 110 to 130 bytes in a table of rows and about 35 in a series, so a full cache of such values is in
-  the region of 130 MB per worker. Long text values cost more per cell: the bound is on cells, not bytes.
+- **Its size is bounded by weight.** An answer weighs its cells (rows x columns; for a series, labels x
+  series), plus one per row (per label in a series, since a row costs about as much as a cell whatever its
+  width), plus the total length of its text values in units of 128 characters. So one column of short
+  values weighs two per row, and a 1 KB text value about eight times a short one. The cache holds at most
+  1,000,000 in all and at most 1024 answers. An answer weighing more than 100,000 (20,000 rows of four
+  numeric columns) is returned but never kept, so one large export cannot push every dashboard out. Past
+  either bound, the least recently used answers go, and expired ones are dropped as new ones are stored.
+- **What that costs in memory.** A unit of weight is meant to be about 128 bytes. Measured, it took 92 to
+  138 bytes in a table of rows (the most for one column of short text), 125 to 130 with 1 KB text values,
+  and about 40 in a series of short values. So a full cache is in the region of 140 MB per worker at the
+  worst measured. Text is counted in characters: text mostly outside Latin-1 takes Python two to four bytes
+  per character, so a cache full of it could use up to about four times that.
 
 This store will move onto the `cache` feature when that exists (a shared store, with the in-process one as
 the fallback). `cache_ttl` stays as it is, so report code does not change.

@@ -11,23 +11,28 @@ process is the supported setup, and the store follows the same rule: apps that c
 writes, so a result may be up to `cache_ttl` seconds stale. That is the trade a report opts into; short
 TTLs keep it small.
 
-Memory is bounded in cells, not only in entries: a result counts rows x columns (a series counts labels
-x series, plus the labels), the store holds at most `MAX_STORED_CELLS` cells in all and `MAX_ENTRIES`
-results, and a result over `MAX_ENTRY_CELLS` cells is returned but never stored (one large export must
-not push out every small dashboard). Past either bound, the least recently used results go. Expired
-results are dropped whenever one is stored.
+Memory is bounded by weight, not only in entries. A result weighs its cells (rows x columns; for a
+series, labels x series), plus one per row (one per label for a series: a row's dict costs about as
+much as a cell whatever its width), plus the total length of its text and bytes values in units of 128
+(`weight_of`). The store holds at most `MAX_STORED_WEIGHT` in all and `MAX_ENTRIES` results, and a result
+over `MAX_ENTRY_WEIGHT` is returned but never stored (one large export must not push out every small
+dashboard). Past either bound, the least recently used results go. Expired results are dropped whenever
+one is stored.
 
-What a cell costs depends on its value: measured, a cell of a short text or a number takes about 110 to
-130 bytes in a rows result (the row's dict, the key slot and the value) and about 35 in a series. So a
-full store of short values is in the region of 130 MB; long text values cost more per cell, and nothing
-here measures bytes.
+A unit of weight is meant to be about 128 bytes. Measured with tracemalloc (20,000-row results; 1 to 12
+columns; short text, integers, floats; and 1 KB text values), a unit of a rows result took 92 to 138
+bytes (the most for one column of short text) and 125 to 130 with 1 KB text values; a series of short
+values about 40, and of 1 KB text about 117. So a store full of the worst measured shape is in the region
+of 140 MB per process. Values are counted by `len()`: text of characters outside Latin-1 costs Python 2
+to 4 bytes per character, so a store full of such text could hold up to about four times that.
 """
 
 import asyncio
 import hashlib
+import itertools
 import time
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from typing import Any, Final
 
 import orjson
@@ -39,19 +44,22 @@ from bast.serialization import to_jsonable
 MAX_ENTRIES: Final = 1024
 """The most results kept; past it, the least recently used goes."""
 
-MAX_STORED_CELLS: Final = 1_000_000
-"""The most cells kept across every result (see `cells_in`; about 130 MB when full of short text and
-numbers); past it, the least recently used results go."""
+MAX_STORED_WEIGHT: Final = 1_000_000
+"""The most weight kept across every result (see `weight_of`; about 140 MB at the most measured per unit);
+past it, the least recently used results go."""
 
-MAX_ENTRY_CELLS: Final = 80_000
-"""A result with more cells than this (a 20,000-row, 4-column one, say) is returned to its caller but not
-stored; it is under a tenth of the store, so one result can never push out most of the others."""
+MAX_ENTRY_WEIGHT: Final = 100_000
+"""A result weighing more than this (a 20,000-row, 4-column result of numbers weighs 100,000) is returned to
+its caller but not stored; it is a tenth of the store, so one result can never push out most of the others."""
+
+_TEXT_UNIT: Final = 128
+"""Bytes of text (by `len()`) that weigh as much as one cell."""
 
 _store: OrderedDict[str, tuple[float, ReportData, int]] = OrderedDict()
-"""key -> (monotonic time it expires, the result, its cells), least recently used first."""
+"""key -> (monotonic time it expires, the result, its weight), least recently used first."""
 
-_cells = 0
-"""The cells held in `_store`, kept in step with it by `_put` and `_drop`."""
+_weight = 0
+"""The weight held in `_store`, kept in step with it by `_put` and `_drop`."""
 
 _inflight: dict[str, asyncio.Future[ReportData | None]] = {}
 """key -> the result being computed for it now; None in it means the computation failed."""
@@ -62,18 +70,33 @@ def _now() -> float:
     return time.monotonic()
 
 
-def cells_in(data: ReportData) -> int:
-    """How many cells `data` counts as against the budget: rows x columns (at least one column), or for a
-    series labels x series plus the labels themselves."""
+def _shape_weight(data: ReportData) -> int:
+    """The weight of `data` without its text: cells plus one per row (per label, for a series)."""
     if data.rows is not None:
-        return len(data.rows) * max(1, len(data.columns))
+        return len(data.rows) * (max(1, len(data.columns)) + 1)
     labels = len(data.labels or ())
     return labels * (len(data.series or ()) + 1)
 
 
-def stored_cells() -> int:
-    """The cells the store holds now."""
-    return _cells
+def _text_weight(data: ReportData) -> int:
+    """The total `len()` of the text and bytes values in `data`, in units of `_TEXT_UNIT`."""
+    if data.rows is not None:
+        values: Iterable[object] = (value for row in data.rows for value in row.values())
+    else:
+        values = itertools.chain(data.labels or (), *(series.data for series in data.series or ()))
+    return sum(len(value) for value in values if isinstance(value, str | bytes)) // _TEXT_UNIT
+
+
+def weight_of(data: ReportData) -> int:
+    """What `data` weighs against the budget: its cells (rows x columns, at least one column; for a series
+    labels x series), plus one per row (per label for a series), plus the total length of its text and
+    bytes values // 128. One unit is about 128 bytes in memory (see the module's docstring)."""
+    return _shape_weight(data) + _text_weight(data)
+
+
+def stored_weight() -> int:
+    """The weight the store holds now."""
+    return _weight
 
 
 def cache_key(report: str, ctx: Context, inputs: Mapping[str, Any]) -> str:
@@ -86,7 +109,7 @@ def cache_key(report: str, ctx: Context, inputs: Mapping[str, Any]) -> str:
 
 async def remember(key: str, ttl: int, compute: Callable[[], Awaitable[ReportData]]) -> ReportData:
     """The result stored under `key` if it is under `ttl` seconds old; else `await compute()`, stored
-    for `ttl` seconds (unless it is over `MAX_ENTRY_CELLS` cells) and returned. An error from `compute`
+    for `ttl` seconds (unless it weighs over `MAX_ENTRY_WEIGHT`) and returned. An error from `compute`
     is raised and nothing is stored.
 
     This is the one seam between reports and their store. When the `cache` feature (ClickUp
@@ -152,32 +175,35 @@ def _store_result(key: str, ttl: int, data: ReportData) -> None:
     # (at most MAX_ENTRIES, and only when a result is stored).
     for stale in [k for k, (expires, _, _) in _store.items() if expires <= now]:
         _drop(stale)
-    cells = cells_in(data)
-    if cells > MAX_ENTRY_CELLS:
+    weight = _shape_weight(data)
+    if weight > MAX_ENTRY_WEIGHT:  # too large by its shape alone: its text need not be read
+        return
+    weight += _text_weight(data)  # read once, here, and kept with the entry
+    if weight > MAX_ENTRY_WEIGHT:
         return
     _drop(key)  # a waiter storing after its leader failed may find an entry there already
-    _put(key, (now + ttl, data, cells))
-    while len(_store) > MAX_ENTRIES or _cells > MAX_STORED_CELLS:
+    _put(key, (now + ttl, data, weight))
+    while len(_store) > MAX_ENTRIES or _weight > MAX_STORED_WEIGHT:
         _drop(next(iter(_store)))
 
 
 def _put(key: str, entry: tuple[float, ReportData, int]) -> None:
-    global _cells
+    global _weight
     _store[key] = entry
-    _cells += entry[2]
+    _weight += entry[2]
 
 
 def _drop(key: str) -> None:
-    global _cells
+    global _weight
     entry = _store.pop(key, None)
     if entry is not None:
-        _cells -= entry[2]
+        _weight -= entry[2]
 
 
 def clear() -> None:
     """Forget every stored result and every computation in flight (an app installing its modules starts
     with none; a computation still running finishes for its own callers, but no new caller waits on it)."""
-    global _cells
+    global _weight
     _store.clear()
     _inflight.clear()
-    _cells = 0
+    _weight = 0

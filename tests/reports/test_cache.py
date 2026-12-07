@@ -330,67 +330,103 @@ def _returning(value: ReportData, calls: list[int]) -> Any:
 
 
 def test_the_budget_constants() -> None:
-    assert cache.MAX_STORED_CELLS == 1_000_000
-    assert cache.MAX_ENTRY_CELLS == 80_000
-    assert cache.MAX_ENTRY_CELLS * 10 <= cache.MAX_STORED_CELLS  # one entry is a small share of the store
+    assert cache.MAX_STORED_WEIGHT == 1_000_000
+    assert cache.MAX_ENTRY_WEIGHT == 100_000
+    assert cache.MAX_ENTRY_WEIGHT * 10 <= cache.MAX_STORED_WEIGHT  # one entry is a small share of the store
     assert cache.MAX_ENTRIES == 1024
 
 
-def test_cells_of_a_result() -> None:
-    assert cache.cells_in(rows_of(7)) == 7
-    assert cache.cells_in(rows_of(7, width=4)) == 28
-    assert cache.cells_in(series_of(5, 3)) == 20  # 5 labels x 3 series, plus the 5 labels
-    assert cache.cells_in(rows_of(0, width=4)) == 0
-    assert cache.cells_in(series_of(0, 3)) == 0
+def text_rows(n: int, width: int, text: str) -> ReportData:
+    columns = [ColumnOut(key=f"c{j}", label=f"C{j}", type="string") for j in range(width)]
+    rows = [{f"c{j}": text for j in range(width)} for _ in range(n)]
+    return ReportData(report="r", kind="rows", generated_at=datetime.now(UTC), truncated=False, columns=columns, rows=rows)
 
 
-def test_a_wide_result_counts_more_than_a_narrow_one() -> None:
-    assert cache.cells_in(rows_of(100, width=12)) > cache.cells_in(rows_of(100, width=2))
+def test_weight_of_a_result() -> None:
+    assert cache.weight_of(rows_of(7)) == 14  # 7 cells, plus 7 rows
+    assert cache.weight_of(rows_of(7, width=4)) == 35
+    assert cache.weight_of(series_of(5, 3)) == 20  # 5 labels x 3 series, plus the 5 labels
+    assert cache.weight_of(rows_of(0, width=4)) == 0
+    assert cache.weight_of(series_of(0, 3)) == 0
 
 
-async def test_stored_cells_never_exceed_the_budget(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(cache, "MAX_STORED_CELLS", 100)
+def test_a_wide_result_weighs_more_than_a_narrow_one() -> None:
+    assert cache.weight_of(rows_of(100, width=12)) > cache.weight_of(rows_of(100, width=2))
+
+
+def test_a_narrow_result_weighs_more_per_cell_than_a_wide_one() -> None:
+    # A row costs its dict whatever its width: one column pays it for one cell, four share it.
+    assert cache.weight_of(rows_of(100, width=1)) / 100 > cache.weight_of(rows_of(100, width=4)) / 400
+
+
+def test_long_text_weighs_about_eight_times_short_text_of_the_same_shape() -> None:
+    short = cache.weight_of(text_rows(100, 4, "abc"))
+    long = cache.weight_of(text_rows(100, 4, "x" * 1024))
+    assert short == 500 + (400 * 3) // 128  # 400 cells and 100 rows, plus 1,200 characters of text
+    assert long == 500 + 400 * 8  # 1 KB is 8 units of 128 bytes per cell
+    assert 7 <= long / short <= 9
+
+
+def test_text_in_a_series_counts_in_its_labels_and_values() -> None:
+    labels = ["x" * 1024] * 10
+    text = ReportData(
+        report="r", kind="series", generated_at=datetime.now(UTC), truncated=False, columns=[], x="x", labels=labels,
+        series=[SeriesOut(key="s", label="S", type="string", data=[b"y" * 256] * 10)],
+    )
+    assert cache.weight_of(text) == 10 + 10 + (10 * 1024 + 10 * 256) // 128
+
+
+async def test_stored_weight_never_exceeds_the_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cache, "MAX_STORED_WEIGHT", 200)
     calls: list[int] = []
     for i in range(10):
-        await cache.remember(f"k{i}", 60, _returning(rows_of(30), calls))
-        assert cache.stored_cells() <= 100
-        assert cache.stored_cells() == sum(cache.cells_in(d) for _, d, _ in cache._store.values())  # pyright: ignore[reportPrivateUsage]
+        await cache.remember(f"k{i}", 60, _returning(rows_of(30), calls))  # 60 each
+        assert cache.stored_weight() <= 200
+        assert cache.stored_weight() == sum(cache.weight_of(d) for _, d, _ in cache._store.values())  # pyright: ignore[reportPrivateUsage]
     assert list(cache._store) == ["k7", "k8", "k9"]  # pyright: ignore[reportPrivateUsage]  # least recently used went first
-    await cache.remember("series", 60, _returning(series_of(10, 4), calls))  # 50 cells: two of the three go
-    assert list(cache._store) == ["k9", "series"] and cache.stored_cells() == 80  # pyright: ignore[reportPrivateUsage]
-    await cache.remember("wide", 60, _returning(rows_of(10, width=3), calls))  # 30 cells, not 10: "k9" goes
-    assert list(cache._store) == ["series", "wide"] and cache.stored_cells() == 80  # pyright: ignore[reportPrivateUsage]
+    await cache.remember("series", 60, _returning(series_of(25, 4), calls))  # 125: two of the three go
+    assert list(cache._store) == ["k9", "series"] and cache.stored_weight() == 185  # pyright: ignore[reportPrivateUsage]
+    await cache.remember("wide", 60, _returning(rows_of(10, width=3), calls))  # 40, not 20: "k9" goes
+    assert list(cache._store) == ["series", "wide"] and cache.stored_weight() == 165  # pyright: ignore[reportPrivateUsage]
     cache.clear()
-    assert cache.stored_cells() == 0
+    assert cache.stored_weight() == 0
 
 
 async def test_a_result_over_the_entry_threshold_is_returned_not_stored(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(cache, "MAX_ENTRY_CELLS", 10)
+    monkeypatch.setattr(cache, "MAX_ENTRY_WEIGHT", 20)
     calls: list[int] = []
-    big = rows_of(11)
+    big = rows_of(11)  # 22
     assert await cache.remember("big", 60, _returning(big, calls)) is big
-    assert "big" not in cache._store and cache.stored_cells() == 0  # pyright: ignore[reportPrivateUsage]
+    assert "big" not in cache._store and cache.stored_weight() == 0  # pyright: ignore[reportPrivateUsage]
     await cache.remember("big", 60, _returning(big, calls))
     assert len(calls) == 2  # computed again
+    await cache.remember("fits", 60, _returning(rows_of(10), calls))  # 20
     await cache.remember("fits", 60, _returning(rows_of(10), calls))
-    await cache.remember("fits", 60, _returning(rows_of(10), calls))
-    assert len(calls) == 3 and cache.stored_cells() == 10
+    assert len(calls) == 3 and cache.stored_weight() == 20
 
 
-async def test_a_wide_result_over_the_entry_threshold_in_cells_is_not_stored(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(cache, "MAX_ENTRY_CELLS", 10)
+async def test_a_wide_result_over_the_entry_threshold_is_not_stored(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cache, "MAX_ENTRY_WEIGHT", 10)
     calls: list[int] = []
-    wide = rows_of(4, width=3)  # 4 rows, but 12 cells
+    wide = rows_of(4, width=3)  # 4 rows, but 16
     assert await cache.remember("wide", 60, _returning(wide, calls)) is wide
-    assert "wide" not in cache._store and cache.stored_cells() == 0  # pyright: ignore[reportPrivateUsage]
+    assert "wide" not in cache._store and cache.stored_weight() == 0  # pyright: ignore[reportPrivateUsage]
 
 
-async def test_expired_entries_leave_the_cell_count(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_a_few_rows_of_long_text_over_the_entry_threshold_are_not_stored(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cache, "MAX_ENTRY_WEIGHT", 100)
+    calls: list[int] = []
+    text = text_rows(5, 2, "x" * 2048)  # 15 cells and rows, but 160 units of text
+    assert await cache.remember("text", 60, _returning(text, calls)) is text
+    assert "text" not in cache._store and cache.stored_weight() == 0  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_expired_entries_leave_the_weight(monkeypatch: pytest.MonkeyPatch) -> None:
     now = cache._now()  # pyright: ignore[reportPrivateUsage]
     await cache.remember("short", 5, _returning(rows_of(4), []))
     monkeypatch.setattr(cache, "_now", lambda: now + 10)
     await cache.remember("short", 5, _returning(rows_of(6), []))  # the expired entry is replaced
-    assert cache.stored_cells() == 6
+    assert cache.stored_weight() == 12
 
 
 # --- single flight --------------------------------------------------------------------------------

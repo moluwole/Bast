@@ -14,6 +14,7 @@ Anything else is internal and may change without notice.
 - [Mail](mail.md): `bast.mail`
 - [Storage](storage.md): `bast.storage`
 - [Notifications](notifications.md): `bast.notifications`
+- [Reports](reports.md): `bast.reports`
 - [MCP](mcp.md): `bast.mcp`
 - [Testing](testing.md): `bast.testing` and the pytest plugin `bast.testing.pytest`
 

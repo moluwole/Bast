@@ -47,6 +47,7 @@ nav:
       - Storage: features/storage.md
       - Pages and templates: features/views.md
       - Cookie sign-in: features/sign-in.md
+      - Reports: features/reports.md
       - Middleware: features/middleware.md
       - MCP (AI tools): features/mcp.md
       - Personal MCP tokens: features/mcp-tokens.md
@@ -114,6 +115,7 @@ nav:
       - Mail: reference/mail.md
       - Notifications: reference/notifications.md
       - Storage: reference/storage.md
+      - Reports: reference/reports.md
       - MCP: reference/mcp.md
       - Views: reference/views.md
       - Testing: reference/testing.md

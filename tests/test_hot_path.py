@@ -331,7 +331,7 @@ class _Recorder:
         yield
 
     @asynccontextmanager
-    async def request(self) -> AsyncGenerator[None]:
+    async def request(self, *, read_only: bool = False) -> AsyncGenerator[None]:
         yield
 
     async def release_request(self) -> None:

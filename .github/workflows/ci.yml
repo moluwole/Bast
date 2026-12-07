@@ -365,3 +365,27 @@ jobs:
       - name: SeaweedFS logs
         if: failure()
         run: docker logs "${BAST_TEST_PREFIX:-bast}-test-s3" || true
+
+  # Builds the Dockerfile and compose.yaml `panther docker` writes and runs them (tests/docker). Every
+  # image there is pinned by digest. Bast goes into the images as a wheel of this commit, served from the
+  # runner (see tests/docker/conftest.py).
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30  # a hang fails the job, not six hours later
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
+        with:
+          version: "0.11.21"
+          python-version: "3.13"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - run: uv sync --locked --extra dev
+      - name: Build and run the generated image and stacks (none may be skipped, except for a Docker Hub 429)
+        shell: bash
+        env:
+          BAST_DOCKER_TESTS: "1"
+        run: |
+          uv run pytest -m docker -v -rs | tee docker.txt
+          # The -rs summary lines (`SKIPPED [n] file: reason`) carry the whole reason; the -v lines may not.
+          if grep "^SKIPPED \[" docker.txt | grep -v "429 Too Many Requests"; then echo "a docker test was skipped" >&2; exit 1; fi

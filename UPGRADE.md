@@ -45,6 +45,21 @@ a chunk at a time with `ctx.chunks`, and a retry resumes after the last chunk th
   job's chunked loop fails when it commits its first chunk. **If you do not install your own session
   provider, there is nothing to do.**
 
+### GraphQL requests hold one database connection at a time
+
+**Likelihood of impact: low.** A GraphQL query's root fields used to run their database work in
+parallel, one connection each, so one query with 20 root fields could take every connection of the
+default 15-connection pool and leave other requests waiting. A new setting, `GRAPHQL_MAX_CONNECTIONS`
+(default `1`), bounds the connections one GraphQL request holds at once; root fields and relation loads
+past it wait their turn inside the request, and none is refused. Two things change:
+
+- **At the default, a query's root fields read one after another.** A query with many root fields takes
+  longer than before when the server is otherwise idle; under load, other requests keep their
+  connections. To get the old parallelism back for such queries, set `GRAPHQL_MAX_CONNECTIONS` higher,
+  but below `DATABASE_POOL_SIZE` + `DATABASE_MAX_OVERFLOW`, so one request cannot hold every connection.
+- **`GRAPHQL_MAX_CONNECTIONS` above `DATABASE_POOL_SIZE` + `DATABASE_MAX_OVERFLOW` is refused when
+  settings load.** Only a value you set yourself can be; the default always fits.
+
 ### Audit redaction runs before every audit sink
 
 **Likelihood of impact: low.** Bast now redacts the inputs of an audit entry before the entry

@@ -473,17 +473,23 @@ def _merge_files(out: Path, inputs: list[Path]) -> int:
         shards = [json.loads(path.read_text()) for path in inputs]
         merged = merge(shards)
     except (OSError, ValueError) as exc:  # MergeError and json.JSONDecodeError are ValueErrors
-        print(f"MERGE REFUSED {exc}")
+        _say(f"MERGE REFUSED {exc}")
         return 2
     target = partial_path(out) if merged["meta"].get("partial") else out
     if target != out:  # an earlier merge's joined file is not this run's
         out.unlink(missing_ok=True)
     target.write_text(json.dumps(merged, indent=2) + "\n")
     if merged["meta"].get("partial"):
-        print(f"wrote {target}: a shard is partial ({json.dumps(merged['meta']['error'])}); {out} is not written")
+        _say(f"wrote {target}: a shard is partial ({json.dumps(merged['meta']['error'])}); {out} is not written")
         return 1
-    print(f"wrote {target} from {len(inputs)} shard(s)")
+    _say(f"wrote {target} from {len(inputs)} shard(s)")
     return 0
+
+
+def _say(text: str) -> None:
+    """Print `text` on one line: names and errors come from the results files, and a line of theirs starting
+    with `::` would be a GitHub workflow command in the CI log."""
+    print(" ".join(text.splitlines()))
 
 
 def is_provisional(baseline: Json) -> bool:
@@ -513,30 +519,30 @@ def main(argv: list[str] | None = None) -> int:
     current: Json = json.loads(args.results_json.read_text())
     if args.command == "write":
         update(args.results, render(current), args.marker)
-        print(f"wrote {args.results}")
+        _say(f"wrote {args.results}")
         return 0
     baseline: Json = json.loads(args.baseline_json.read_text())
     broken, slower = compare(current, baseline, args.shard)
     noisy = set(noisy_slower(current, baseline, args.shard))
     provisional = is_provisional(baseline)
-    print(f"this run{_runners(current.get('meta', {})) or ' (no machine recorded)'}")
+    _say(f"this run{_runners(current.get('meta', {})) or ' (no machine recorded)'}")
     for message in broken:
-        print(f"REGRESSION {message}")
+        _say(f"REGRESSION {message}")
     for message in slower:
-        print(f"{'WARNING' if provisional else 'NOISY' if message in noisy else 'REGRESSION'} {message}")
+        _say(f"{'WARNING' if provisional else 'NOISY' if message in noisy else 'REGRESSION'} {message}")
     for message in p99_notes(current, baseline):
-        print(f"NOTE {message}")
+        _say(f"NOTE {message}")
     failed = broken + ([] if provisional else slower)
     if provisional and slower:
-        print(
+        _say(
             f"{len(slower)} warning(s): the baseline is provisional, so slower numbers do not fail the gate "
             "(re-baseline from this workflow's bench-results artifact and drop the flag)"
         )
     if failed and not broken and all(message in noisy for message in failed):
-        then = "measuring the shard once more" if args.shard else "a noisy runner, not necessarily Bast; run the check again"
-        print(f"{len(failed)} slower row(s), every one noisy: {then}")
+        then = "measuring the shard once more" if args.shard else "a noisy runner, not necessarily Bast; re-run the failing shard (or the workflow)"
+        _say(f"{len(failed)} slower row(s), every one noisy: {then}")
         return 3
-    print("no regression against the baseline" if not failed else f"{len(failed)} regression(s)")
+    _say("no regression against the baseline" if not failed else f"{len(failed)} regression(s)")
     return 1 if failed else 0
 
 

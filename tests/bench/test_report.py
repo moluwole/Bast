@@ -770,10 +770,19 @@ def test_whole_run_check_of_noisy_rows_does_not_promise_a_retry(tmp_path: Path, 
     current["results"]["1"]["POST /api/quote"]["bast"]["runs"] = [run(400, 1, 1), run(500, 1, 1), run(700, 1, 1)]
     assert _check(tmp_path, current, baseline) == 3
     out = capsys.readouterr().out
-    assert "retr" not in out and "noisy runner" in out
+    assert "retr" not in out and "noisy runner" in out and "re-run the failing shard" in out
 
 
 def test_provisional_baseline_only_warns_on_a_noisy_row(tmp_path: Path) -> None:
     baseline, current = _provisional(tight()), tight()
     current["results"]["1"]["POST /api/quote"]["bast"]["runs"] = [run(400, 1, 1), run(500, 1, 1), run(700, 1, 1)]
     assert _check(tmp_path, current, baseline) == 0
+
+
+def test_check_prints_every_message_on_one_line(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    baseline, current = tight(), tight()
+    current["meta"]["machine"] = "X\n::warning::m"  # no workflow command in the CI log
+    entries = current["results"]["1"]
+    entries["GET /x\r\n::error::e"] = entries.pop("POST /api/quote")
+    _check(tmp_path, current, baseline)
+    assert not any(line.startswith("::") for line in capsys.readouterr().out.splitlines())

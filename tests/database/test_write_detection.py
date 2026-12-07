@@ -515,3 +515,28 @@ async def test_a_long_expanded_in_list_is_read_by_its_compiled_shape(
         rows = (await ctx.session.execute(select(Country).where(Country.id.in_(range(1, 2001))))).scalars().all()
     assert [row.name for row in rows] == ["Ghana"]
     assert seen and max(seen) < 1000
+
+
+@postgres_only
+async def test_a_read_only_context_stays_read_only_after_a_mid_way_commit(countries: str) -> None:
+    """`commit(ctx)` (chunked commits) ends one READ ONLY transaction; the next one is READ ONLY too,
+    and nothing of it reaches the next context on the pool."""
+    from bast.hooks import get_hooks
+
+    provider = get_hooks().session
+    assert provider is not None
+    async with context(actor=system("seed"), org=None, label="seed") as ctx:
+        await ctx.session.execute(text("CREATE SEQUENCE IF NOT EXISTS t_mid_way_commit"))
+    try:
+        with pytest.raises(ConfigurationError, match=READ_ONLY_MESSAGE):
+            async with _read_only() as ctx:
+                assert await _transaction_read_only(ctx.session) == "on"
+                await provider.commit(ctx)
+                await provider.commit(ctx)
+                assert await _transaction_read_only(ctx.session) == "on"
+                await ctx.session.execute(text("SELECT nextval('t_mid_way_commit')"))
+        async with context(actor=system("plain"), org=None) as ctx:
+            assert await _transaction_read_only(ctx.session) == "off"
+    finally:
+        async with context(actor=system("seed"), org=None, label="seed") as ctx:
+            await ctx.session.execute(text("DROP SEQUENCE IF EXISTS t_mid_way_commit"))

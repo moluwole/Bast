@@ -52,7 +52,8 @@ and a `.env` with a fresh `APP_KEY`. Every setting, with its default, is in the
 | `cache` | nothing (`REDIS_URL` with the default Redis store) | `Bast[cache]` with `CACHE_STORE=redis` (the default); none with `memory` | `CACHE_STORE`, `CACHE_PREFIX`, `CACHE_MAX_VALUE_BYTES`, `CACHE_TIMEOUT`, `CACHE_LOCK_TIMEOUT`, `CACHE_MEMORY_MAX_ENTRIES`, `REDIS_URL` |
 
 The kernel's own settings (`APP_NAME`, `DEBUG`, `DEFAULT_PAGE_SIZE`, `MAX_PAGE_SIZE`,
-`GRAPHQL_MAX_DEPTH`, `GRAPHQL_MAX_ROOT_FIELDS`, `GRAPHQL_MAX_RELATION_LOADS`, `GRAPHQL_IDE`) apply
+`GRAPHQL_MAX_DEPTH`, `GRAPHQL_MAX_ROOT_FIELDS`, `GRAPHQL_MAX_RELATION_LOADS`, `GRAPHQL_MAX_CONNECTIONS`,
+`GRAPHQL_IDE`) apply
 whatever is on; `.env.example` lists them with their defaults. `GRAPHQL_IDE` has no fixed default: unset,
 it follows `DEBUG`.
 

@@ -76,6 +76,7 @@ notes/
 │   ├── conftest.py     test setup: a fresh app and a `client` for each test
 │   └── test_health.py  a first test
 ├── pytest.ini
+├── pyproject.toml      the project's dependencies for uv: Bast, and where to fetch it from
 ├── .env                settings and secrets for this machine; never commit it
 ├── .env.example        every setting, documented; commit it
 └── .gitignore
@@ -172,6 +173,14 @@ A notification is a class that says what a user is told, by mail and in the app'
 
 A first test and the setup that gives every test a fresh app with a throwaway database. See
 [Testing](testing/index.md).
+
+### `pyproject.toml`
+
+`pyproject.toml` is for [uv](https://docs.astral.sh/uv/) and for `panther docker`. It names the project,
+asks for Python 3.12 or newer, and depends on `Bast[sqlite]`. Because Bast is not on PyPI, it also has a
+`[tool.uv.sources]` entry that fetches Bast from its GitHub repository: pinned to the commit you installed
+from when that is a GitHub install, otherwise to the `main` branch, with a comment to pin a commit.
+Nothing reads it until you build an image: see [Deploy with Docker](how-to/docker.md).
 
 ### `.env`, `.env.example` and `.gitignore`
 

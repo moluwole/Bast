@@ -62,6 +62,22 @@ def test_data_that_is_not_json_is_refused_without_keeping_the_encoder_error(data
     assert_says_only_where_and_why(raised.value)
 
 
+@pytest.mark.parametrize(
+    ("key", "named"),
+    [
+        pytest.param(SECRET.encode(), "bytes", id="bytes key"),
+        pytest.param((SECRET,), "tuple", id="tuple key"),
+    ],
+)
+def test_a_key_that_is_not_text_is_refused_by_its_type_not_its_value(key: Any, named: str) -> None:
+    with pytest.raises(
+        InvalidInput, match=f"^An in-app notification's data must be JSON: a key is a {named}, not text$"
+    ) as raised:
+        InAppContent(title="t", data={key: 1})
+    assert_unchained(raised.value)
+    assert_says_only_where_and_why(raised.value)
+
+
 def test_a_kind_that_is_not_utf8_is_refused_without_keeping_it() -> None:
     with pytest.raises(ConfigurationError, match=r"Bad\.kind is not valid UTF-8 text") as raised:
         type("Bad", (Notification,), {"kind": LONE_SURROGATE, "to_in_app": _in_app})

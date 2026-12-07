@@ -113,7 +113,8 @@ def _plain(value: Any, depth: int) -> Any:
         copied: dict[str, Any] = {}
         for key, item in cast("Mapping[Any, Any]", value).items():
             if not isinstance(key, str):
-                raise InvalidInput(f"An in-app notification's data must be JSON: the key {key!r} is not text")
+                kind = type(key).__name__  # the type, never the key itself: it may be the caller's content
+                raise InvalidInput(f"An in-app notification's data must be JSON: a key is a {kind}, not text")
             _text("An in-app notification's data key", key)
             copied[key] = _plain(item, depth + 1)
         return copied

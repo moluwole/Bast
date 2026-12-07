@@ -210,6 +210,34 @@ uv run pytest tests/docs tests/test_docs_database.py -q
 If you change something a check reads, such as adding a `panther` command or a driver, the check
 fails until the page is updated. That is its purpose.
 
+### Python examples run as tests
+
+`uv run pytest docs -n auto -rs` runs the complete `python` blocks of every page, and CI runs it too.
+It needs `uv sync --extra dev`, because the examples import every feature.
+Each page gets a fresh Python, in an empty temporary folder, with none of your settings
+(`DATABASE_URL`, `APP_KEY`, tokens and keys are not passed on). Its blocks run in order and share their names,
+as if you typed them into one session; top-level `await` works.
+
+- A block that uses a name it never defines (`Note`, `ctx`), imports a module of a project
+  (`from models import Note`), uses a relative import or is a `--8<--` include is a fragment. It is
+  skipped, and `-rs` prints why (`uses Note`). A forgotten import is the exception: a block that
+  only uses `bast.Model` or `datetime.date` (`bast` or a standard-library module, followed by
+  something the module has) without importing it runs and fails. A name used any other way, such as
+  `print(token)` or `email.verified`, is the project's own name and makes the block a fragment.
+- A block with a title (`python title="actions/pin_note.py"`) is a file of a project and is not run.
+- A complete block that cannot run on its own, because it needs a project's packages, a running
+  server or a real service, takes a marker on the line just before its fence, at the fence's
+  indentation: `<!-- skip: next "needs the notes app running" -->`. The reason is optional, and
+  `-rs` prints it. Do not use the marker to hide an example that is wrong: fix the example.
+
+A complete block that fails is a failure of the check, with the traceback pointing at the page and
+line. The usual cause is an API that changed. A block that forgets to import one of its own names
+(`from bast import Model`) is not a failure: it looks like a fragment and is skipped. After you
+change an example, glance at the `-rs` list to check that it still runs.
+
+On a pull request, CI also lists the feature pages whose code the pull request changed without
+changing the page. It is a reminder, and never fails the build.
+
 ## Keep the API reference current
 
 The [API reference](../reference/index.md) is generated from the source by mkdocstrings. A reference page
@@ -292,6 +320,7 @@ page that moved or went.
 - [ ] A new page is in `nav` and linked from another page, and ends with Related or Next links.
 - [ ] New public names are in `__all__`, have docstrings and have a `:::` entry.
 - [ ] `uv run pytest tests/docs tests/test_docs_database.py -q` passes.
+- [ ] `uv run pytest docs -n auto -rs` passes.
 - [ ] `uv run zensical build --strict` passes.
 - [ ] A breaking change is in `UPGRADE.md` and the pull request description.
 

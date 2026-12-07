@@ -129,6 +129,12 @@ nav:
       - Writing the docs: project/writing-docs.md
       - Security: project/security.md
 
+# `pytest docs` runs the examples (docs/conftest.py, docs/examples_runner.py); they are not pages
+exclude_docs: |
+  conftest.py
+  examples_runner.py
+  __pycache__/
+
 theme:
   custom_dir: overrides
   logo: assets/brand/bast-icon-full-color.svg

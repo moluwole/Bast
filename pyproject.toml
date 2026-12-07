@@ -72,7 +72,7 @@ packages = ["src/bast"]
 [tool.pyright]
 typeCheckingMode = "strict"
 pythonVersion = "3.12"
-include = ["src", "examples", "tests/support", "tests/apps", "tests/e2e", "bench/ladder"]
+include = ["src", "examples", "tests/support", "tests/apps", "tests/e2e", "bench/ladder", "docs/conftest.py", "docs/examples_runner.py", "scripts"]
 exclude = ["examples/notes/extras"]  # pieces of the notes app the docs add; they type-check once placed (tests/docs)
 venvPath = "."
 venv = ".venv"

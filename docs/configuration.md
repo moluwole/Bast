@@ -355,6 +355,7 @@ schedule.
 `Bast(...)` takes three optional arguments that override the files. They are mostly useful in
 tests and in apps laid out as a package:
 
+<!-- skip: next "needs a project's models, policies and actions packages" -->
 ```python
 from bast import Bast, Settings
 
